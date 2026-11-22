@@ -608,6 +608,34 @@ void TestDirectoryFetchKey() {
     GVK::Shutdown();
 }
 
+/// The format witness of a program is published once per program address and answers null until
+/// then and after shutdown; its misses are counted apart from the ordinary pipeline misses.
+void TestDirectoryProgramWitness() {
+    GVK::Initialize();
+    GVK::ProgramWitness witness;
+    witness.valid = true;
+    witness.formatted_buffers.push_back(
+        GVK::WitnessBuffer{.kind = 0, .dwords = 4, .usage = 0x200});
+    GVK::PublishProgramWitness(0x771000, witness);
+    const GVK::ProgramWitness* const found = GVK::FindProgramWitness(0x771000);
+    Check(found != nullptr && found->valid && found->formatted_buffers.size() == 1 &&
+              found->formatted_buffers[0].usage == 0x200,
+          "a program witness is found after publication");
+    Check(GVK::FindProgramWitness(0x772000) == nullptr,
+          "an unpublished program has no witness");
+    GVK::PublishProgramWitness(0x771000, GVK::ProgramWitness{});
+    Check(GVK::FindProgramWitness(0x771000) == found,
+          "the first publication of a program's plan stays published");
+    GVK::NoteWitnessMiss(true);
+    GVK::NoteWitnessMiss(false);
+    const GVK::DirectoryCounters counters = GVK::GetDirectoryCounters();
+    Check(counters.witness_miss == 1 && counters.witness_unresolved == 1,
+          "a witness mismatch and an unresolvable V# are counted apart");
+    GVK::Shutdown();
+    Check(GVK::FindProgramWitness(0x771000) == nullptr,
+          "shutdown clears the program witness table");
+}
+
 /// Plan ids are 0-based: plan 0 is the first plan the GPU prep publishes, so only ~0u may mean
 /// "no plan". The directory must keep both apart.
 void TestPlanIdSentinel() {
@@ -2703,6 +2731,7 @@ int main() {
     TestPipelineRegSnapshot();
     TestDirectory();
     TestDirectoryFetchKey();
+    TestDirectoryProgramWitness();
     TestDirectoryAdaptiveRefreshGeneration();
     TestDirectoryMultiVariant();
     TestPlanIdSentinel();

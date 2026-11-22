@@ -72,6 +72,10 @@ struct GpuPrepDraw {
                               vk::DeviceAddress zero_bda);
 void GpuPrepShutdown() noexcept;
 [[nodiscard]] bool GpuPrepAvailable() noexcept;
+/// Whether the plan/table state may be read by a dispatch now: every deleted plan has been
+/// retired and no table epoch sync is pending. The draw path refuses to dispatch otherwise; a
+/// queued pre-dispatch wave is optional and waits for a later flush.
+[[nodiscard]] bool SafeForGpu();
 /// BB_GAME_VK_DIRECT: the shared prep compute pipeline and its layout (null while off).
 [[nodiscard]] vk::Pipeline GpuPrepComputePipeline() noexcept;
 [[nodiscard]] vk::PipelineLayout GpuPrepComputeLayout() noexcept;

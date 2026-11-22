@@ -20,7 +20,10 @@
 #include "render/pipeline.h"
 #include "render/pipeline_rendering_formats.h"
 #include "render/scheduler.h"
+#include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_vertex_pull.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_reads.h"
 #include "shader/abi_v2/bindless.h"
@@ -104,6 +107,12 @@ struct Counters {
     std::atomic<u64> pipe_miss_nocand{0};
     std::atomic<u64> pipe_miss_statics{0};
     std::atomic<u64> pipe_miss_seed{0};
+    std::atomic<u64> pipe_miss_witness{0};
+    /// BB_GAME_VK_DIRECT_GATE_CHECK: D1-recorded draws whose stage roots/buffers touch CE RAM or
+    /// are not backed for the page table (the per-draw gate the old path asks before its Ready
+    /// pipeline; the publication path does not).
+    std::atomic<u64> gate_ce{0};
+    std::atomic<u64> gate_unbacked{0};
     /// no_candidate subtypes: one of the two program addresses is zero in the sliced shadow.
     std::atomic<u64> pipe_miss_ps_zero{0};
     std::atomic<u64> pipe_miss_vs_zero{0};
@@ -186,6 +195,9 @@ struct Counters {
         pipe_miss_nocand.store(0, std::memory_order_relaxed);
         pipe_miss_statics.store(0, std::memory_order_relaxed);
         pipe_miss_seed.store(0, std::memory_order_relaxed);
+        pipe_miss_witness.store(0, std::memory_order_relaxed);
+        gate_ce.store(0, std::memory_order_relaxed);
+        gate_unbacked.store(0, std::memory_order_relaxed);
         pipe_miss_ps_zero.store(0, std::memory_order_relaxed);
         pipe_miss_vs_zero.store(0, std::memory_order_relaxed);
         pipe_miss_pair_unknown.store(0, std::memory_order_relaxed);
@@ -1296,6 +1308,196 @@ void ReportDrawReject(const char* reason, const char* detail, const DcbStream& s
     }
 }
 
+/// BB_GAME_VK_DIRECT_WITNESS (on unless set to 0): a directory entry names the draw's V# formats
+/// (the fetch attributes' and the two v2 plans' formatted buffers' word 3). The pipeline's module
+/// bakes the format's unpack/conversion code in, so an entry published for another format must
+/// not be recorded: the draw falls back to the old path, which publishes its own variant.
+bool WitnessEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_WITNESS");
+    return enabled;
+}
+
+u64 WitnessMix(u64 hash, u64 value) noexcept {
+    hash ^= value + 0x9E3779B97F4A7C15ull + (hash << 6) + (hash >> 2);
+    hash *= 0xFF51AFD7ED558CCDull;
+    hash ^= hash >> 32;
+    return hash;
+}
+
+/// The V# word 3 a fetch attribute reads from `ud`: the table pointer in the attribute's SGPR
+/// pair, the V# at its dword offset, then the instruction's typed-format override, exactly as
+/// VertexAttribute::GetSharp builds it. Only word 3 (dst_sel/num_format/data_format/type) names
+/// the format; the base address and stride are per-draw data the module reads at run time.
+bool WitnessFetchWord3(const WitnessAttribute& attr, std::span<const u32> ud,
+                       u32& word3) noexcept {
+    if (u32(attr.sgpr_base) + 1 >= ud.size()) {
+        return false;
+    }
+    const u64 table = (u64(ud[attr.sgpr_base]) | (u64(ud[u32(attr.sgpr_base) + 1]) << 32)) &
+                      kFetchAddressMask;
+    std::array<u32, 4> words{};
+    if (table != 0) {
+        V2BindTables::Snapshot(table + u64(attr.dword_offset) * 4, 16, words);
+    }
+    Gcn::Buffer sharp;
+    std::memcpy(&sharp, words.data(), sizeof(sharp));
+    sharp.base_address += attr.inst_offset;
+    if (attr.data_format != 0) {
+        sharp.data_format = attr.data_format;
+        sharp.num_format = attr.num_format;
+    }
+    std::memcpy(&word3, reinterpret_cast<const u8*>(&sharp) + 12, sizeof(word3));
+    return true;
+}
+
+/// Word 3 of one plan V# as the draw's own user data resolves it. A table V# is read through the
+/// guest page table (V2BindTables::Resolve, the binder's read); false when it cannot be read, so
+/// the draw is not recorded rather than recorded against a witness the draw does not share.
+bool WitnessBufferWord3(const WitnessBuffer& buffer, std::span<const u32> ud,
+                        u32& word3) noexcept {
+    ShaderV2::DescriptorBinding binding{};
+    binding.kind = ShaderV2::DescriptorKind(buffer.kind);
+    binding.dwords = buffer.dwords;
+    binding.usage = buffer.usage;
+    binding.table_mask = buffer.table_mask;
+    binding.source = buffer.source;
+    binding.table_offset = buffer.table_offset;
+    binding.immediate = buffer.immediate;
+    std::array<u32, 8> dwords{};
+    if (!V2BindTables::Resolve(binding, ud, dwords)) {
+        return false;
+    }
+    word3 = dwords[3];
+    return true;
+}
+
+/// The witness of one draw against its entry: the fetch shader's static layout plus every
+/// format-bearing V# word 3, in the entry's publication order.
+bool DrawWitness(const PublishedPipeline& entry, const ProgramWitness& vs_witness,
+                 const ProgramWitness* ps_witness, std::span<const u32> vs_ud,
+                 std::span<const u32> ps_ud, u64& out) noexcept {
+    u64 hash = WitnessMix(0x5749544E45535331ull, entry.fetch_spec_hash); // "WITNESS1"
+    for (const WitnessAttribute& attr : entry.fetch_attributes) {
+        u32 word3 = 0;
+        if (!WitnessFetchWord3(attr, vs_ud, word3)) {
+            return false;
+        }
+        hash = WitnessMix(hash, word3);
+    }
+    for (const WitnessBuffer& buffer : vs_witness.formatted_buffers) {
+        u32 word3 = 0;
+        if (!WitnessBufferWord3(buffer, vs_ud, word3)) {
+            return false;
+        }
+        hash = WitnessMix(hash, word3);
+    }
+    if (ps_witness != nullptr) {
+        for (const WitnessBuffer& buffer : ps_witness->formatted_buffers) {
+            u32 word3 = 0;
+            if (!WitnessBufferWord3(buffer, ps_ud, word3)) {
+                return false;
+            }
+            hash = WitnessMix(hash, word3);
+        }
+    }
+    out = hash;
+    return true;
+}
+
+bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
+                    std::span<const u32> ps_ud) noexcept;
+bool GateFilterEnabled() noexcept;
+
+enum class WitnessCheck : u8 {
+    Match,
+    Mismatch,
+    Unresolved, ///< a plan is not published yet or a V# cannot be read
+};
+
+/// Whether the draw's live formats select `entry`. With the switch off every entry matches (the
+/// old behaviour; the entry still carries its witness for a later run).
+WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u32> vs_ud,
+                              std::span<const u32> ps_ud) noexcept {
+    if (!WitnessEnabled()) {
+        return WitnessCheck::Match;
+    }
+    if (!entry.witness_valid) {
+        return WitnessCheck::Mismatch;
+    }
+    const ProgramWitness* const vs_witness = FindProgramWitness(entry.vs_pgm_addr);
+    if (vs_witness == nullptr || !vs_witness->valid) {
+        return WitnessCheck::Unresolved;
+    }
+    const ProgramWitness* const ps_witness =
+        entry.ps_pgm_addr != 0 ? FindProgramWitness(entry.ps_pgm_addr) : nullptr;
+    if (entry.ps_pgm_addr != 0 && (ps_witness == nullptr || !ps_witness->valid)) {
+        return WitnessCheck::Unresolved;
+    }
+    u64 witness = 0;
+    if (!DrawWitness(entry, *vs_witness, ps_witness, vs_ud, ps_ud, witness)) {
+        return WitnessCheck::Unresolved;
+    }
+    if (witness != entry.witness) {
+        return WitnessCheck::Mismatch;
+    }
+    if (!DrawGatesAllow(entry, vs_ud, ps_ud)) {
+        return GateFilterEnabled() ? WitnessCheck::Mismatch : WitnessCheck::Match;
+    }
+    return WitnessCheck::Match;
+}
+
+/// BB_GAME_VK_DIRECT_GATE_CHECK (off): the per-draw Ready gates (V2Ready::PipelineAllowed) are
+/// asked by the old path before it draws a Ready pipeline; D1 records from the publication's
+/// static state and never asks them. Count the draws the gates would refuse: a stage root or V#
+/// in CE RAM, or a range the page table cannot back. BB_GAME_VK_DIRECT_GATE_FILTER additionally
+/// sends such a draw to the old path instead of recording it.
+bool GateCheckEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_GATE_CHECK");
+    return enabled;
+}
+
+bool GateFilterEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_GATE_FILTER");
+    return enabled;
+}
+
+bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
+                    std::span<const u32> ps_ud) noexcept {
+    if (!GateCheckEnabled() || entry.pipeline == nullptr) {
+        return true;
+    }
+    const Pipeline& pipeline = *entry.pipeline;
+    bool allowed = true;
+    for (const Shader::Info* const stage : pipeline.GetStages()) {
+        if (stage == nullptr) {
+            continue;
+        }
+        const u32 st = u32(stage->sw_stage);
+        const std::span<const u32> ud =
+            stage->sw_stage == Shader::SwStage::Vertex ? vs_ud : ps_ud;
+        const auto& summary = pipeline.GetV2StageSummary(st);
+        if (V2Ready::StageTouchesCe(u16(summary.pending_read_mask), ud,
+                                    summary.pending_read_bytes) ||
+            V2Ready::StageTouchesCe(pipeline.ReadyRootMask(st), ud,
+                                    pipeline.ReadyRootBytes(st))) {
+            g_count.gate_ce.fetch_add(1, std::memory_order_relaxed);
+            allowed = false;
+            continue;
+        }
+        if (!V2Ready::StageRootsBacked(u16(summary.pending_read_mask), ud,
+                                       summary.pending_read_bytes) ||
+            !V2Ready::StageRootsBacked(pipeline.ReadyRootMask(st), ud,
+                                       pipeline.ReadyRootBytes(st)) ||
+            !V2Ready::StageInlineBuffersBacked(pipeline.V2Descriptors(st), ud) ||
+            (stage->sw_stage == Shader::SwStage::Vertex &&
+             !V2VertexPull::DataBacked(pipeline, ud))) {
+            g_count.gate_unbacked.fetch_add(1, std::memory_order_relaxed);
+            allowed = false;
+        }
+    }
+    return allowed;
+}
+
 bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packet_addr) noexcept {
     const RecordProfScope bine_prof{ctx, RecordProf::RecordDraw};
     DcbStream& stream = ctx.streams.Active();
@@ -1366,6 +1568,11 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                      kFetchAddressMask;
     }
 
+    // The draw's live shader user data: the format witness resolves the V# tables the draw names
+    // and the recorded prep row copies the same words.
+    const std::span<const u32> vs_ud = stream.shadow.vs_program.user_data;
+    const std::span<const u32> ps_ud = stream.shadow.ps_program.user_data;
+
     const Gcn::Regs* effective = nullptr;
     const PublishedPipeline* pub = nullptr;
     PipelineRenderingFormats formats{};
@@ -1392,8 +1599,15 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (exact != nullptr && exact->eligible && exact->handle &&
             exact->plan_id != kInvalidPlanId && formats_known &&
             HashRenderingFormats(formats) == exact->formats_hash) {
-            pub = exact;
-            effective = &stream.shadow;
+            // The exact key names the programs and the fixed state, not the V# formats the
+            // pipeline's module baked in: another format is another pipeline (witness).
+            const WitnessCheck witness = CheckDrawWitness(*exact, vs_ud, ps_ud);
+            if (witness == WitnessCheck::Match) {
+                pub = exact;
+                effective = &stream.shadow;
+            } else {
+                NoteWitnessMiss(witness == WitnessCheck::Mismatch);
+            }
         }
     }
 
@@ -1406,12 +1620,18 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     u64 seed_dynamic_hash = 0;
     u64 seed_generation = 0;
     if (effective == nullptr) {
-        const bool cached = SeedCacheEnabled() && ctx.seed_cache.valid &&
-                            ctx.seed_cache.serial == stream.serial &&
-                            ctx.seed_cache.version == stream.seed_version &&
-                            ctx.seed_cache.directory_generation == DirectoryGeneration() &&
-                            ctx.seed_cache.fetch_addr == fetch_addr &&
-                            ctx.seed_cache.pub != nullptr;
+        bool cached = SeedCacheEnabled() && ctx.seed_cache.valid &&
+                      ctx.seed_cache.serial == stream.serial &&
+                      ctx.seed_cache.version == stream.seed_version &&
+                      ctx.seed_cache.directory_generation == DirectoryGeneration() &&
+                      ctx.seed_cache.fetch_addr == fetch_addr &&
+                      ctx.seed_cache.pub != nullptr;
+        if (cached &&
+            CheckDrawWitness(*ctx.seed_cache.pub, vs_ud, ps_ud) != WitnessCheck::Match) {
+            // The cached variant was published for another format, or its V# is unreadable now:
+            // the candidate pass below may still find a matching variant of the pair.
+            cached = false;
+        }
         Gcn::Regs& seeded = *ctx.effective_regs;
         if (cached) {
             seed_cache_hit = true;
@@ -1429,6 +1649,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 const PublishedPipeline* first_ineligible = nullptr;
                 bool saw_ineligible = false;
                 bool saw_no_plan = false;
+                bool saw_witness_mismatch = false;
+                bool saw_witness_unresolved = false;
                 std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
                 u32 matching_count = 0;
                 for (u32 i = 0; i < candidate_count; ++i) {
@@ -1452,6 +1674,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     }
                     if (!SnapshotMatchesWrittenStatics(candidate->snapshot, stream.shadow,
                                                        stream.known, Gcn::Regs::NumRegs)) {
+                        continue;
+                    }
+                    const WitnessCheck witness = CheckDrawWitness(*candidate, vs_ud, ps_ud);
+                    if (witness != WitnessCheck::Match) {
+                        saw_witness_mismatch |= witness == WitnessCheck::Mismatch;
+                        saw_witness_unresolved |= witness == WitnessCheck::Unresolved;
                         continue;
                     }
                     matching[matching_count++] = candidate;
@@ -1530,6 +1758,13 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         g_count.pipe_no_plan.fetch_add(1, std::memory_order_relaxed);
                         ReportDrawReject("pipe_no_plan", nullptr, stream, nullptr,
                                          candidate_count);
+                    } else if (saw_witness_mismatch || saw_witness_unresolved) {
+                        NoteWitnessMiss(saw_witness_mismatch);
+                        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                        g_count.pipe_miss_witness.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("pipe_miss",
+                                         saw_witness_mismatch ? "witness" : "witness_unresolved",
+                                         stream, nullptr, candidate_count);
                     } else {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                         g_count.pipe_miss_statics.fetch_add(1, std::memory_order_relaxed);
@@ -2745,6 +2980,60 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     ctx->last_range_end = 0;
 }
 
+/// The static half of the fetch-shader witness: the attribute layout and typed formats. The draw
+/// may name another V# table (per-draw words) but not another fetch shader at the same address.
+u64 FetchWitnessSpec(const Shader::Gcn::FetchShaderData* fetch) noexcept {
+    u64 hash = WitnessMix(0x4645544348574954ull, fetch != nullptr ? 1u : 0u); // "FETCHWIT"
+    if (fetch == nullptr) {
+        return hash;
+    }
+    hash = WitnessMix(hash, fetch->size);
+    hash = WitnessMix(hash, u64(u8(fetch->vertex_offset_sgpr)) |
+                               (u64(u8(fetch->instance_offset_sgpr)) << 8));
+    for (const auto& attr : fetch->attributes) {
+        hash = WitnessMix(hash, u64(attr.semantic) | (u64(attr.dest_vgpr) << 8) |
+                                   (u64(attr.num_elements) << 16) |
+                                   (u64(attr.sgpr_base) << 24) |
+                                   (u64(attr.dword_offset) << 32) |
+                                   (u64(attr.instance_data) << 40) |
+                                   (u64(attr.inst_offset) << 48) |
+                                   (u64(attr.data_format) << 56));
+        hash = WitnessMix(hash, attr.num_format);
+    }
+    return hash;
+}
+
+/// The format-bearing V#s of one stage's v2 plan, in descriptor order. A stage without a v2
+/// module cannot name them: the publication is then ineligible rather than aliasing formats.
+ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage) noexcept {
+    ProgramWitness witness;
+    if ((graphics.V2Stages() & (1u << sw_stage)) == 0) {
+        return witness;
+    }
+    witness.valid = true;
+    for (const ShaderV2::DescriptorBinding& descriptor : graphics.V2Descriptors(sw_stage)) {
+        if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer ||
+            (descriptor.usage & u16(GcnV2::Plan::UsageFormatted)) == 0) {
+            continue;
+        }
+        WitnessBuffer buffer{};
+        buffer.kind = u8(descriptor.kind);
+        buffer.dwords = descriptor.dwords;
+        buffer.usage = descriptor.usage;
+        buffer.table_mask = descriptor.table_mask;
+        buffer.source = descriptor.source;
+        buffer.table_offset = descriptor.table_offset;
+        buffer.immediate = descriptor.immediate;
+        witness.formatted_buffers.push_back(buffer);
+    }
+    return witness;
+}
+
+/// A publication that is ineligible only because its formats could not be witnessed (a V# table
+/// not yet mapped on the publication draw): a later draw may resolve them, so the early return
+/// below lets it publish again. Other ineligible reasons are static and stop the retries.
+inline constexpr u8 kIneligibleWitness = 32;
+
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
                          const Gcn::Regs& regs) noexcept {
     if (!g_initialized.load(std::memory_order_acquire) || g_instance == nullptr) {
@@ -2796,10 +3085,12 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     }
     // An entry that is ineligible for a static reason (formats, no plan, a motion-vector
     // pipeline, ...) would be dropped by PublishPipeline as well: the recording threads would
-    // otherwise allocate and lock on every draw of such a pipeline for nothing.
+    // otherwise allocate and lock on every draw of such a pipeline for nothing. A witness-only
+    // refusal may be transient (a V# table not yet mapped), so a later draw retries it.
     if (const PublishedPipeline* existing =
             FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr);
-        existing != nullptr && !existing->eligible) {
+        existing != nullptr && !existing->eligible &&
+        existing->ineligible_flags != kIneligibleWitness) {
         return;
     }
     auto entry = std::make_unique<PublishedPipeline>();
@@ -2832,21 +3123,70 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     entry->ps_pgm_addr = ps_pgm_addr;
     entry->fetch_addr = fetch_addr;
     entry->fetch_sgpr_base = fetch_sgpr_base;
+    // The fetch attributes the witness resolves per draw (their V# word 3), plus the static
+    // layout hash: the pair's own user data names the table each attribute reads.
+    const auto& fetch = graphics.GetFetchShader();
+    entry->fetch_spec_hash = FetchWitnessSpec(fetch.has_value() ? &*fetch : nullptr);
+    if (fetch.has_value()) {
+        entry->fetch_attributes.reserve(fetch->attributes.size());
+        for (const Shader::Gcn::VertexAttribute& attr : fetch->attributes) {
+            entry->fetch_attributes.push_back(WitnessAttribute{
+                .sgpr_base = attr.sgpr_base,
+                .dword_offset = attr.dword_offset,
+                .data_format = attr.data_format,
+                .num_format = attr.num_format,
+                .inst_offset = attr.inst_offset,
+            });
+        }
+    }
     entry->motion_vectors = key.motion_vectors != 0;
     entry->scene_mip_bias = graphics.UsesReadySceneMipBias();
     CaptureRegSnapshot(regs, entry->snapshot);
     entry->write_masks = key.write_masks;
+    // The format witness: publish the programs' plans first (the recording threads find the
+    // entry and then the plans; the entry's release store orders them), then hash this draw's
+    // V# words. A plan that cannot name the stage's formats makes the entry ineligible.
+    bool witness_ok = !WitnessEnabled();
+    if (WitnessEnabled()) {
+        const ProgramWitness vs_witness =
+            MakeProgramWitness(graphics, u32(Shader::SwStage::Vertex));
+        ProgramWitness ps_witness;
+        if (ps_pgm_addr != 0) {
+            ps_witness = MakeProgramWitness(graphics, u32(Shader::SwStage::Fragment));
+        }
+        // A depth-only draw has no fragment stage to name.
+        const bool plans_ok =
+            vs_witness.valid && (ps_pgm_addr == 0 || ps_witness.valid);
+        if (plans_ok) {
+            // The witness must be computed from the same data a recording thread will read: the
+            // plans are local here (the publication's V# tables are live), so compute directly.
+            u64 witness = 0;
+            witness_ok = DrawWitness(*entry, vs_witness,
+                                     ps_pgm_addr != 0 ? &ps_witness : nullptr,
+                                     regs.vs_program.user_data, regs.ps_program.user_data,
+                                     witness);
+            entry->witness = witness;
+        }
+        entry->witness_valid = witness_ok;
+        PublishProgramWitness(vs_pgm_addr, vs_witness);
+        if (ps_pgm_addr != 0) {
+            PublishProgramWitness(ps_pgm_addr, ps_witness);
+        }
+    }
     // A motion-vector pipeline takes its jitter from state D1 cannot name, so it is never
     // recorded directly: the old path keeps drawing it.
-    entry->eligible = formats_ok && has_plan && no_vertex_input && !entry->motion_vectors;
+    entry->eligible =
+        formats_ok && has_plan && no_vertex_input && !entry->motion_vectors && witness_ok;
     // What made the entry ineligible, bit by bit: 1 formats, 2 no plan, 4 a fixed-function
-    // vertex input, 8 a Ready pipeline that does not pull its attributes, 16 motion vectors.
+    // vertex input, 8 a Ready pipeline that does not pull its attributes, 16 motion vectors,
+    // 32 a format witness that could not be read (or a stage without a v2 plan).
     entry->ineligible_flags = entry->eligible
                                   ? u8{0}
                                   : u8((formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
                                        (no_vertex_input ? 0 : 4) |
                                        (graphics.VertexPulled() ? 0 : 8) |
-                                       (entry->motion_vectors ? 16 : 0));
+                                       (entry->motion_vectors ? 16 : 0) |
+                                       (witness_ok ? 0 : kIneligibleWitness));
     PublishPipeline(std::move(entry));
 }
 
@@ -3031,7 +3371,8 @@ void Report() noexcept {
                 (unsigned long long)g_count.env_sets.exchange(0),
                 (unsigned long long)g_count.env_jitter_stale.exchange(0));
     std::printf("Game VK direct pipeline rejects: miss %llu, ineligible %llu, no-plan %llu, "
-                "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, seed %llu\n",
+                "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, seed %llu, "
+                "witness %llu\n",
                 (unsigned long long)g_count.pipe_miss.exchange(0),
                 (unsigned long long)g_count.pipe_ineligible.exchange(0),
                 (unsigned long long)g_count.pipe_no_plan.exchange(0),
@@ -3039,12 +3380,20 @@ void Report() noexcept {
                 (unsigned long long)pipe_total,
                 (unsigned long long)g_count.pipe_miss_nocand.exchange(0),
                 (unsigned long long)g_count.pipe_miss_statics.exchange(0),
-                (unsigned long long)g_count.pipe_miss_seed.exchange(0));
+                (unsigned long long)g_count.pipe_miss_seed.exchange(0),
+                (unsigned long long)g_count.pipe_miss_witness.exchange(0));
     std::printf("Game VK direct no-candidate pairs: ps_zero %llu, vs_zero %llu, pair_unknown "
                 "%llu\n",
                 (unsigned long long)g_count.pipe_miss_ps_zero.exchange(0),
                 (unsigned long long)g_count.pipe_miss_vs_zero.exchange(0),
                 (unsigned long long)g_count.pipe_miss_pair_unknown.exchange(0));
+    if (GateCheckEnabled()) {
+        std::printf("Game VK direct gate check: ce %llu, unbacked %llu (filter %d)\n",
+                    (unsigned long long)g_count.gate_ce.exchange(0, std::memory_order_relaxed),
+                    (unsigned long long)g_count.gate_unbacked.exchange(0,
+                                                                       std::memory_order_relaxed),
+                    int(GateFilterEnabled()));
+    }
     std::printf("Game VK direct no-candidate pair kinds: unknown %llu, known %llu, ambiguous "
                 "%llu, overflowed %llu\n",
                 (unsigned long long)g_count.pipe_miss_pair_kind[u32(TemplatePair::Unknown)]
@@ -3060,10 +3409,12 @@ void Report() noexcept {
         // the pair or overflowed its variants.
         const DirectoryCounters dir_now = GetDirectoryCounters();
         std::printf("Game VK direct directory: %llu pipelines, %llu templates, %llu ambiguous, "
-                    "%llu full, %llu template overflowed\n",
+                    "%llu full, %llu template overflowed, witness miss %llu unresolved %llu\n",
                     (unsigned long long)dir_now.published, (unsigned long long)dir_now.templates,
                     (unsigned long long)dir_now.ambiguous, (unsigned long long)dir_now.full,
-                    (unsigned long long)dir_now.template_overflowed);
+                    (unsigned long long)dir_now.template_overflowed,
+                    (unsigned long long)dir_now.witness_miss,
+                    (unsigned long long)dir_now.witness_unresolved);
         struct TopPair {
             u64 vs = 0;
             u64 ps = 0;

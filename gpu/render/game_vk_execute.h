@@ -12,6 +12,7 @@ namespace BbCp {
 class CommandProcessor;
 }
 namespace Vulkan {
+class Pipeline;
 class Rasterizer;
 namespace GameVkDirect {
 
@@ -26,6 +27,9 @@ struct RecordedSpan;
 void VerifyArm(const RecordedSpan& span, const u32* end) noexcept;
 /// Verify mode: when `at` is the armed end, compares the expected deltas with `regs`.
 void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept;
+/// Verify mode: the draw's selected pipeline must be the one the recorded entry named (the
+/// register comparison alone cannot see an aliased pipeline; only a mismatch is counted).
+void VerifyPipeline(const Pipeline& pipeline) noexcept;
 /// Verify mode: a span's packets are being walked normally; no other span may be armed.
 [[nodiscard]] bool VerifyArmed() noexcept;
 
