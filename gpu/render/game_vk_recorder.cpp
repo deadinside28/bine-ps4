@@ -1649,6 +1649,24 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
                 }
                 required_seq = std::max(required_seq, result.required_seq);
             }
+            // The module's S# chain may bake the edit masks into the sharp it looks up; the
+            // ordinary admission registers that edited sharp as well (bbport_gnm_ready.cpp).
+            // Without it the prep lookup misses by the edited dword 0 and the module reads
+            // NoIndex (a default sampler: wrong wrap/clamp, the HUD's clamp-last-texel cases).
+            if (resource.sampler_edits != 0) {
+                const u32 edited0 =
+                    GcnV2::Plan::ApplySamplerEdits(raw4[0], resource.sampler_edits);
+                if (edited0 != raw4[0]) {
+                    const std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
+                    const V2Ready::ReadyRegisterResult edit_result =
+                        V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
+                    if (edit_result.status != V2Ready::RegStatus::PublishedEligible &&
+                        edit_result.status != V2Ready::RegStatus::Pending) {
+                        return WitnessCheck::Mismatch;
+                    }
+                    required_seq = std::max(required_seq, edit_result.required_seq);
+                }
+            }
             // The module reads the S# with the plan's edits applied; the edited sharp is another
             // table entry and needs its own publication before the shader reads it.
             if (resource.sampler_edits != 0) {
