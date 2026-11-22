@@ -5,6 +5,7 @@
 // lock or records a command, so an answer is a pure function of the register file.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -14,6 +15,7 @@
 #include "gcn/regs.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_rendering_formats.h"
+#include "shader/runtime_info.h"
 #include "shim/bb_env.h"
 #include "vulkan/vk_common.h"
 
@@ -152,7 +154,8 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
 template <typename InstanceLike>
 bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& regs,
                               PipelineRenderingFormats& out,
-                              bool* out_invalid = nullptr) noexcept {
+                              bool* out_invalid = nullptr,
+                              bool motion_vectors = false) noexcept {
     out = {};
     if (out_invalid != nullptr) {
         *out_invalid = false;
@@ -165,6 +168,12 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
     };
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    if (motion_vectors) {
+        // The motion key declares eight attachments; the slots between the exported targets and
+        // the motion one are null in the pass but still carry the pipeline's one-sample default
+        // (FillPipelineRenderingFormatsImpl maps an unset key sample to e1).
+        out.color_samples.fill(vk::SampleCountFlagBits::e1);
+    }
     const u32 shader_mask = regs.color_shader_mask.raw;
     // CB_SHADER_MASK names the targets the fragment stage writes; CB_TARGET_MASK the bound
     // ones. The pipeline's attachment count is the highest one either names.
@@ -198,8 +207,22 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
                 : vk::SampleCountFlagBits::e1;
     }
     out.num_color_attachments = num_color;
+    if (motion_vectors) {
+        // The motion attachment is not a register: a motion pipeline always declares it at
+        // Shader::MotionVectors::Output (FillMotionTarget), one sample, regardless of the
+        // targets the fragment stage exports below it.
+        constexpr u32 motion = Shader::MotionVectors::Output;
+        out.color_formats[motion] = instance.GetSupportedFormat(
+            GcnToVk::SurfaceFormat(Gcn::DataFormat::Format32_32, Gcn::NumberFormat::Uint),
+            vk::FormatFeatureFlagBits2::eColorAttachment);
+        if (out.color_formats[motion] == vk::Format::eUndefined) {
+            return fail_invalid();
+        }
+        out.color_samples[motion] = vk::SampleCountFlagBits::e1;
+        out.num_color_attachments = std::max<u32>(num_color, motion + 1);
+    }
     out.sample_counts = vk::AttachmentSampleCountInfoAMD{};
-    out.sample_counts.colorAttachmentCount = num_color;
+    out.sample_counts.colorAttachmentCount = out.num_color_attachments;
     out.sample_counts.pColorAttachmentSamples = out.color_samples.data();
     const Gcn::DepthBuffer& db = regs.depth_buffer;
     const u32 db_samples = db.NumSamples();
@@ -236,13 +259,15 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
         out.stencil_format == vk::Format::eUndefined) {
         return fail_invalid();
     }
-    return num_color != 0 || out.depth_format != vk::Format::eUndefined ||
+    return num_color != 0 || out.num_color_attachments != 0 ||
+           out.depth_format != vk::Format::eUndefined ||
            out.stencil_format != vk::Format::eUndefined;
 }
 
 [[nodiscard]] bool BuildFormatsFromRegs(const Instance& instance, const Gcn::Regs& regs,
                                        PipelineRenderingFormats& out,
-                                       bool* out_invalid = nullptr) noexcept;
+                                       bool* out_invalid = nullptr,
+                                       bool motion_vectors = false) noexcept;
 
 /// Hash of the attachment formats/samples of a pass (the formats hash Compare passes use).
 [[nodiscard]] u64 HashRenderingFormats(const PipelineRenderingFormats& formats) noexcept;

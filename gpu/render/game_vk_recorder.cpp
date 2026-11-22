@@ -21,6 +21,7 @@
 #include "render/game_vk_execute.h"
 #include "render/game_vk_stream.h"
 #include "render/pipeline.h"
+#include "render/pipeline_motion.h"
 #include "render/pipeline_rendering_formats.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
@@ -36,6 +37,7 @@
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
+#include "upscale/motion_history.h"
 #include "upscale/ui_composition.h"
 #include "vulkan/instance.h"
 #include "vulkan/timeline.h"
@@ -120,6 +122,16 @@ struct Counters {
     std::atomic<u64> pipe_miss_statics{0};
     std::atomic<u64> pipe_miss_seed{0};
     std::atomic<u64> pipe_miss_witness{0};
+    /// The draw's motion class did not agree with the entry the lookup/chosen candidate names
+    /// (the template seed's registers or the V#s decide it per draw): the draw takes the old path.
+    std::atomic<u64> pipe_miss_motion{0};
+    /// The motion class of every draw whose registers could carry the motion attachment: the
+    /// gated static class D1 records, the dynamic classes it leaves to the ordinary path, and
+    /// draws the vertex V#s keep plain.
+    std::atomic<u64> motion_static{0};
+    std::atomic<u64> motion_dynamic{0};
+    std::atomic<u64> motion_plain{0};
+    std::atomic<u64> motion_unknown{0};
     /// Draws a matching entry was found for but whose T#/S# registration did not reach an
     /// admitting answer (Missing/ContextUnavailable, or a table that refused the value): the
     /// draw takes the old path instead of recording against unpublished tables.
@@ -228,6 +240,11 @@ struct Counters {
         pipe_miss_statics.store(0, std::memory_order_relaxed);
         pipe_miss_seed.store(0, std::memory_order_relaxed);
         pipe_miss_witness.store(0, std::memory_order_relaxed);
+        pipe_miss_motion.store(0, std::memory_order_relaxed);
+        motion_static.store(0, std::memory_order_relaxed);
+        motion_dynamic.store(0, std::memory_order_relaxed);
+        motion_plain.store(0, std::memory_order_relaxed);
+        motion_unknown.store(0, std::memory_order_relaxed);
         pipe_miss_register.store(0, std::memory_order_relaxed);
         gate_ce.store(0, std::memory_order_relaxed);
         gate_unbacked.store(0, std::memory_order_relaxed);
@@ -470,6 +487,9 @@ struct GameThreadCtx {
         /// The fetch address the draw named: user-data words are outside the snapshot ranges, so
         /// a rewired fetch pointer does not bump seed_version and must be compared here.
         u64 fetch_addr = 0;
+        /// The motion bit the variant was chosen for: the V# sizes in the draw's user data decide
+        /// it and are outside the snapshot ranges too (the format witness hashes only word 3).
+        bool motion = false;
     } seed_cache;
 
     /// BB_GAME_VK_DIRECT_PREP_REUSE: the last resolved index binding, valid while neither the
@@ -989,7 +1009,9 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     Shader::AbiV2::ReadyCompactPassPush& pass = span.recorded_cpass;
     pass = {};
     FillPassTransform(regs, env.target_scale, pass);
-    pass.motion_param = env.ui_motion_param;
+    // A motion span's draws are the gated static class: the ordinary path's own parameter for
+    // them is 0 (no history slot), whatever the last inline draw published in the environment.
+    pass.motion_param = pub.motion_vectors ? 0u : env.ui_motion_param;
     pass.scene_size = env.scene_size;
     pass.zero_bda_lo = u32(env.zero_bda);
     pass.zero_bda_hi = u32(env.zero_bda >> 32);
@@ -1408,6 +1430,62 @@ bool WitnessBufferWord3(const WitnessBuffer& buffer, std::span<const u32> ud,
     }
     word3 = dwords[3];
     return true;
+}
+
+/// How D1 may record a motion-vector draw. `Static`: the mip/POS0 history the ordinary path
+/// prepares for this draw is the constant slot (`motion_param` 0): no Skeleton V# and no
+/// per-instance world matrix. `Dynamic`: a bone palette or an instanced matrix feed the draw's
+/// history slot, so the secondary would need the per-draw motion parameter; the draw falls back
+/// to the ordinary path. `Unknown`: a plan V# could not be read.
+enum class MotionClass : u8 { Plain, Static, Dynamic, Unknown };
+
+/// PipelineCache::MotionWanted over the draw's own V#s (the same stride-16 palette rule), then
+/// the classes D1 records. Every plan StorageBuffer is resolved from the draw's user data, like
+/// the format witness resolves its formatted ones.
+MotionClass ClassifyMotion(const ProgramWitness& witness, std::span<const u32> ud,
+                           u32 instances) noexcept {
+    // BB_OBJECT_MOTION_ALL=1: the old broad selection clears `gated` for every draw, so the
+    // ordinary path asks PrepareDraw/PrepareInstancedDraw for a history slot even without a
+    // palette. D1 cannot name that parameter here: keep every draw on the ordinary path.
+    static const bool all_motion = bb_env_on("BB_OBJECT_MOTION_ALL");
+    if (all_motion) {
+        return MotionClass::Dynamic;
+    }
+    bool wanted = false;
+    for (const WitnessBuffer& buffer : witness.storage_buffers) {
+        ShaderV2::DescriptorBinding binding{};
+        binding.kind = ShaderV2::DescriptorKind(buffer.kind);
+        binding.dwords = buffer.dwords;
+        binding.usage = buffer.usage;
+        binding.table_mask = buffer.table_mask;
+        binding.source = buffer.source;
+        binding.table_offset = buffer.table_offset;
+        binding.immediate = buffer.immediate;
+        std::array<u32, 8> dwords{};
+        if (!V2BindTables::Resolve(binding, ud, dwords)) {
+            return MotionClass::Unknown;
+        }
+        Gcn::Buffer sharp{};
+        std::memcpy(&sharp, dwords.data(), sizeof(sharp));
+        if (!sharp.Valid() || sharp.GetStride() != 16) {
+            continue;
+        }
+        const Motion::BufferRole role = Motion::ClassifyBuffer(sharp.GetSize());
+        if (role == Motion::BufferRole::Other) {
+            continue;
+        }
+        if (role == Motion::BufferRole::Skeleton) {
+            return MotionClass::Dynamic;
+        }
+        wanted = true;
+    }
+    if (!wanted) {
+        return MotionClass::Plain;
+    }
+    if (instances > 1 && witness.motion_instance_matrix) {
+        return MotionClass::Dynamic;
+    }
+    return MotionClass::Static;
 }
 
 /// The witness of one draw against its entry: the fetch shader's static layout plus every
@@ -1907,6 +1985,50 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     const std::span<const u32> vs_ud = stream.shadow.vs_program.user_data;
     const std::span<const u32> ps_ud = stream.shadow.ps_program.user_data;
 
+    // The directory key carries the motion-vector bit: a static G-buffer draw (a motion pipeline
+    // whose V#s name no bone palette and no per-instance world matrix) is recorded with the
+    // constant motion parameter 0. Anything else keeps the ordinary path, which prepares the
+    // draw's own history slot. Without the format witness the class cannot be named, and the
+    // post-seed check below refuses the draw rather than record a variant the live pass did not
+    // select.
+    const bool motion_possible =
+        PipelineStore::MotionPossibleFromRegs(stream.shadow);
+    MotionClass motion_class = MotionClass::Plain;
+    if (motion_possible) {
+        const ProgramWitness* const vs_witness = FindProgramWitness(vs);
+        motion_class = vs_witness != nullptr && vs_witness->valid
+                           ? ClassifyMotion(*vs_witness, vs_ud,
+                                            stream.shadow.num_instances.NumInstances())
+                           : MotionClass::Unknown;
+    }
+    const bool motion_draw = motion_class == MotionClass::Static;
+    if (motion_possible) {
+        switch (motion_class) {
+        case MotionClass::Static:
+            g_count.motion_static.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case MotionClass::Dynamic:
+            g_count.motion_dynamic.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case MotionClass::Plain:
+            g_count.motion_plain.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case MotionClass::Unknown:
+            g_count.motion_unknown.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    if (motion_possible && motion_class == MotionClass::Unknown) {
+        // Without a readable VS plan the static/dynamic class cannot be named: recording a
+        // plain pipeline for a draw the GPU thread selected as a motion one (or the reverse)
+        // would record another variant's attachment set than the live pass holds.
+        g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
+        ReportDrawReject("pipe_miss", "motion_unknown", stream, nullptr);
+        return false;
+    }
+
     const Gcn::Regs* effective = nullptr;
     const PublishedPipeline* pub = nullptr;
     PipelineRenderingFormats formats{};
@@ -1920,8 +2042,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
          DrawStateKnown(stream.known, Gcn::Regs::NumRegs, indexed));
     if (self_contained) {
         bool formats_invalid = false;
-        const bool formats_known =
-            BuildFormatsFromRegs(*g_instance, stream.shadow, formats, &formats_invalid);
+        const bool formats_known = BuildFormatsFromRegs(*g_instance, stream.shadow, formats,
+                                                        &formats_invalid, motion_draw);
         if (formats_invalid) {
             g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
             g_count.pipe_fmt_mismatch.fetch_add(1, std::memory_order_relaxed);
@@ -1929,7 +2051,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             return false;
         }
         const PublishedPipeline* exact =
-            FindPipeline(vs, ps, HashGamePipelineStaticState(stream.shadow, prim), fetch_addr);
+            FindPipeline(vs, ps, HashGamePipelineStaticState(stream.shadow, prim), fetch_addr,
+                         motion_draw);
         if (exact != nullptr && exact->eligible && exact->handle &&
             exact->plan_id != kInvalidPlanId && formats_known &&
             HashRenderingFormats(formats) == exact->formats_hash) {
@@ -1954,12 +2077,15 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     bool seed_cache_hit = false;
     u64 seed_dynamic_hash = 0;
     u64 seed_generation = 0;
+    std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
+    u32 matching_count = 0;
     if (effective == nullptr) {
         bool cached = SeedCacheEnabled() && ctx.seed_cache.valid &&
                       ctx.seed_cache.serial == stream.serial &&
                       ctx.seed_cache.version == stream.seed_version &&
                       ctx.seed_cache.directory_generation == DirectoryGeneration() &&
                       ctx.seed_cache.fetch_addr == fetch_addr &&
+                      ctx.seed_cache.motion == motion_draw &&
                       ctx.seed_cache.pub != nullptr;
         if (cached &&
             CheckDrawWitness(*ctx.seed_cache.pub, vs_ud, ps_ud, env.scene_mip_bias_active) !=
@@ -1969,6 +2095,29 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             cached = false;
         }
         Gcn::Regs& seeded = *ctx.effective_regs;
+        const auto apply_seed = [&](const PublishedPipeline& entry) {
+            if (stream.clear_state_seen) {
+                std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
+            } else {
+                ApplyRegSnapshot(entry.snapshot, seeded);
+                for (const u32 word : stream.written_snapshot_words) {
+                    if (word < Gcn::Regs::NumRegs) {
+                        seeded.reg_array[word] = stream.shadow.reg_array[word];
+                    }
+                }
+            }
+        };
+        // The per-draw registers are never part of the template seed: a sliced DCB writes them
+        // before every draw, and the seed cache keeps them out of its key.
+        const auto apply_draw_regs = [&] {
+            seeded.vs_program = stream.shadow.vs_program;
+            seeded.ps_program = stream.shadow.ps_program;
+            seeded.index_base_address = stream.shadow.index_base_address;
+            seeded.index_buffer_type = stream.shadow.index_buffer_type;
+            seeded.num_indices = stream.shadow.num_indices;
+            seeded.num_instances = stream.shadow.num_instances;
+            seeded.index_offset = stream.shadow.index_offset;
+        };
         if (cached) {
             seed_cache_hit = true;
             pub = ctx.seed_cache.pub;
@@ -1987,8 +2136,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 bool saw_no_plan = false;
                 bool saw_witness_mismatch = false;
                 bool saw_witness_unresolved = false;
-                std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
-                u32 matching_count = 0;
+                matching_count = 0;
                 for (u32 i = 0; i < candidate_count; ++i) {
                     const PublishedPipeline* const candidate = candidates[i];
                     if (candidate == nullptr) {
@@ -1999,6 +2147,13 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                             first_ineligible = candidate;
                         }
                         saw_ineligible = true;
+                        continue;
+                    }
+                    // A self-contained stream's registers are authoritative for the motion bit;
+                    // a slice's are not (its color/depth words may come from the seed), and the
+                    // post-seed check below decides between the two variants.
+                    if (self_contained &&
+                        (candidate->motion_vectors ? 1 : 0) != (motion_draw ? 1 : 0)) {
                         continue;
                     }
                     if (candidate->fetch_addr != fetch_addr) {
@@ -2112,27 +2267,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             }
             {
                 const RecordProfScope bine_prof{ctx, RecordProf::SeedApply};
-                if (stream.clear_state_seen) {
-                    std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
-                } else {
-                    ApplyRegSnapshot(pub->snapshot, seeded);
-                    for (const u32 word : stream.written_snapshot_words) {
-                        if (word < Gcn::Regs::NumRegs) {
-                            seeded.reg_array[word] = stream.shadow.reg_array[word];
-                        }
-                    }
-                }
+                apply_seed(*pub);
             }
         }
         // The per-draw registers are never part of the template seed: a sliced DCB writes them
         // before every draw, and the seed cache keeps them out of its key.
-        seeded.vs_program = stream.shadow.vs_program;
-        seeded.ps_program = stream.shadow.ps_program;
-        seeded.index_base_address = stream.shadow.index_base_address;
-        seeded.index_buffer_type = stream.shadow.index_buffer_type;
-        seeded.num_indices = stream.shadow.num_indices;
-        seeded.num_instances = stream.shadow.num_instances;
-        seeded.index_offset = stream.shadow.index_offset;
+        apply_draw_regs();
         if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
                          seeded.num_indices == 0)) ||
             (!indexed && seeded.num_indices == 0)) {
@@ -2148,6 +2288,29 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_seed.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_miss", "seed_hash", stream, pub, 0);
+                return false;
+            }
+        }
+        // A sliced stream's shadow may not carry the color/depth words that made the selected
+        // pipeline motion: the seeded register file and the draw's own V#s decide the class. A
+        // disagreement falls back rather than record a variant the live pass may not hold.
+        {
+            const auto motion_class_of = [&](const Gcn::Regs& regs) {
+                if (!PipelineStore::MotionPossibleFromRegs(regs)) {
+                    return MotionClass::Plain;
+                }
+                const ProgramWitness* const witness = FindProgramWitness(vs);
+                return witness != nullptr && witness->valid
+                           ? ClassifyMotion(*witness, vs_ud, regs.num_instances.NumInstances())
+                           : MotionClass::Unknown;
+            };
+            const MotionClass seeded_class = motion_class_of(seeded);
+            if (seeded_class == MotionClass::Unknown ||
+                (seeded_class == MotionClass::Static) != (pub->motion_vectors != 0)) {
+                g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+                g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
+                ReportDrawReject("pipe_miss", "motion_seed", stream, pub);
                 return false;
             }
         }
@@ -2199,7 +2362,11 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (span.formats_hash != HashRenderingFormats(formats) ||
             span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
             span.set1 != env.bindless_set || span.set2 != env.ready_set ||
-            (MotionKeyEnabled() && span.recorded_cpass.motion_param != env.ui_motion_param) ||
+            (MotionKeyEnabled() &&
+             span.recorded_cpass.motion_param !=
+                 (span.published != nullptr && span.published->motion_vectors
+                      ? 0u
+                      : env.ui_motion_param)) ||
             (span.has_indexed &&
              span.gpu_write_seq !=
                  (g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0))) {
@@ -2400,6 +2567,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         ctx.seed_cache.pub = pub;
         ctx.seed_cache.dynamic_hash = dynamic_hash;
         ctx.seed_cache.fetch_addr = fetch_addr;
+        // The bit the cache guards is the chosen entry's, not the shadow's: a sliced stream may
+        // have looked the variant up before its registers were seeded.
+        ctx.seed_cache.motion = pub->motion_vectors != 0;
     }
     ++ctx.recorded_draws;
     return true;
@@ -3414,6 +3584,11 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
     }
     witness.valid = true;
     const bool force_degamma = graphics.ReadyForceDegamma(sw_stage);
+    if (sw_stage == u32(Shader::SwStage::Vertex)) {
+        if (const auto* motion = graphics.V2MotionPlan(sw_stage); motion != nullptr) {
+            witness.motion_instance_matrix = motion->has_instance_matrix;
+        }
+    }
     for (const ShaderV2::DescriptorBinding& descriptor : graphics.V2Descriptors(sw_stage)) {
         if (descriptor.kind == ShaderV2::DescriptorKind::SampledImage ||
             descriptor.kind == ShaderV2::DescriptorKind::Sampler) {
@@ -3445,8 +3620,7 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
             witness.ready_resources.push_back(resource);
             continue;
         }
-        if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer ||
-            (descriptor.usage & u16(GcnV2::Plan::UsageFormatted)) == 0) {
+        if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
             continue;
         }
         WitnessBuffer buffer{};
@@ -3457,7 +3631,12 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
         buffer.source = descriptor.source;
         buffer.table_offset = descriptor.table_offset;
         buffer.immediate = descriptor.immediate;
-        witness.formatted_buffers.push_back(buffer);
+        // The motion class needs every V# the plan binds, not only the format-bearing ones:
+        // a bone palette or an instance matrix is an unformatted buffer.
+        witness.storage_buffers.push_back(buffer);
+        if ((descriptor.usage & u16(GcnV2::Plan::UsageFormatted)) != 0) {
+            witness.formatted_buffers.push_back(buffer);
+        }
     }
     return witness;
 }
@@ -3513,15 +3692,16 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     // budget is spent, a new copy would be dropped by PublishPipeline; skip `Handle()` (which
     // may compile) and the allocation instead of freezing the first snapshot forever.
     if (HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
-                       dynamic_base_hash)) {
+                       dynamic_base_hash, key.motion_vectors != 0)) {
         return;
     }
-    // An entry that is ineligible for a static reason (formats, no plan, a motion-vector
-    // pipeline, ...) would be dropped by PublishPipeline as well: the recording threads would
-    // otherwise allocate and lock on every draw of such a pipeline for nothing. A witness-only
-    // refusal may be transient (a V# table not yet mapped), so a later draw retries it.
+    // An entry that is ineligible for a static reason (formats, no plan, ...) would be dropped
+    // by PublishPipeline as well: the recording threads would otherwise allocate and lock on
+    // every draw of such a pipeline for nothing. A witness-only refusal may be transient (a V#
+    // table not yet mapped), so a later draw retries it.
     if (const PublishedPipeline* existing =
-            FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr);
+            FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                         key.motion_vectors != 0);
         existing != nullptr && !existing->eligible &&
         existing->ineligible_flags != kIneligibleWitness) {
         return;
@@ -3610,19 +3790,21 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
             PublishProgramWitness(ps_pgm_addr, ps_witness);
         }
     }
-    // A motion-vector pipeline takes its jitter from state D1 cannot name, so it is never
-    // recorded directly: the old path keeps drawing it.
-    entry->eligible =
-        formats_ok && has_plan && no_vertex_input && !entry->motion_vectors && witness_ok;
+    // A motion-vector pipeline is eligible like any other: the recording thread admits only its
+    // gated static class (the directory key carries the bit, and a dynamic draw falls back). A
+    // pipeline without the format witness cannot name that class, so it stays out.
+    entry->eligible = formats_ok && has_plan && no_vertex_input && witness_ok &&
+                      (WitnessEnabled() || !entry->motion_vectors);
     // What made the entry ineligible, bit by bit: 1 formats, 2 no plan, 4 a fixed-function
-    // vertex input, 8 a Ready pipeline that does not pull its attributes, 16 motion vectors,
-    // 32 a format witness that could not be read (or a stage without a v2 plan).
+    // vertex input, 8 a Ready pipeline that does not pull its attributes, 16 a motion-vector
+    // pipeline without a format witness (BB_GAME_VK_DIRECT_WITNESS=0), 32 a format witness that
+    // could not be read (or a stage without a v2 plan).
     entry->ineligible_flags = entry->eligible
                                   ? u8{0}
                                   : u8((formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
                                        (no_vertex_input ? 0 : 4) |
                                        (graphics.VertexPulled() ? 0 : 8) |
-                                       (entry->motion_vectors ? 16 : 0) |
+                                       (entry->motion_vectors && !WitnessEnabled() ? 16 : 0) |
                                        (witness_ok ? 0 : kIneligibleWitness));
     PublishPipeline(std::move(entry));
 }
@@ -3825,7 +4007,7 @@ void Report() noexcept {
                 (unsigned long long)g_count.env_jitter_stale.exchange(0));
     std::printf("Game VK direct pipeline rejects: miss %llu, ineligible %llu, no-plan %llu, "
                 "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, seed %llu, "
-                "witness %llu, register %llu\n",
+                "witness %llu, motion %llu, register %llu\n",
                 (unsigned long long)g_count.pipe_miss.exchange(0),
                 (unsigned long long)g_count.pipe_ineligible.exchange(0),
                 (unsigned long long)g_count.pipe_no_plan.exchange(0),
@@ -3835,12 +4017,19 @@ void Report() noexcept {
                 (unsigned long long)g_count.pipe_miss_statics.exchange(0),
                 (unsigned long long)g_count.pipe_miss_seed.exchange(0),
                 (unsigned long long)g_count.pipe_miss_witness.exchange(0),
+                (unsigned long long)g_count.pipe_miss_motion.exchange(0),
                 (unsigned long long)g_count.pipe_miss_register.exchange(0));
     std::printf("Game VK direct no-candidate pairs: ps_zero %llu, vs_zero %llu, pair_unknown "
                 "%llu\n",
                 (unsigned long long)g_count.pipe_miss_ps_zero.exchange(0),
                 (unsigned long long)g_count.pipe_miss_vs_zero.exchange(0),
                 (unsigned long long)g_count.pipe_miss_pair_unknown.exchange(0));
+    std::printf("Game VK direct motion class: static %llu, dynamic %llu, plain %llu, unknown "
+                "%llu\n",
+                (unsigned long long)g_count.motion_static.exchange(0),
+                (unsigned long long)g_count.motion_dynamic.exchange(0),
+                (unsigned long long)g_count.motion_plain.exchange(0),
+                (unsigned long long)g_count.motion_unknown.exchange(0));
     if (GateCheckEnabled()) {
         std::printf("Game VK direct gate check: ce %llu, unbacked %llu, admit %llu, unready "
                     "%llu (filter %d)\n",

@@ -13,9 +13,11 @@
 #include <cstring>
 #include <unordered_set>
 
+#include "bbport_settings.h"
 #include "common/hash.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
+#include "gcn/regs.h"
 #include "render/bindless.h"
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"
@@ -207,6 +209,22 @@ u32 CurrentShaderBinaryVersion() {
         version |= ShaderBinaryVersionGcnNanBit;
     }
     return version;
+}
+
+bool MotionPossibleFromRegs(const Gcn::Regs& regs) noexcept {
+    // Not for FSR 1 (spatial: no motion vectors).
+    const auto& db = regs.depth_buffer;
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    u32 num_bound = 0;
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        num_bound += !color_disabled && regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb);
+    }
+    return Shader::MotionVectors::positions_address != 0 && num_bound >= 5 &&
+           !BbSettings::IsSpatial(BbSettings::Get().upscaler.load(std::memory_order_relaxed)) &&
+           !regs.color_buffers[Shader::MotionVectors::Output] && db.DepthValid() &&
+           db.NumSamples() == 1 && !regs.IsClipDisabled() &&
+           regs.stage_enable.raw == Gcn::ShaderStageEnable::VgtStages::Vs;
 }
 
 bool MotionStagesConsistent(const u32 key_motion, const Shader::RuntimeInfo* fragment,

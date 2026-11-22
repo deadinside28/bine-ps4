@@ -952,8 +952,9 @@ bool SameRenderingFormats(const PipelineRenderingFormats& a,
 }
 
 bool BuildFormatsFromRegs(const Instance& instance, const Gcn::Regs& regs,
-                          PipelineRenderingFormats& out, bool* out_invalid) noexcept {
-    return BuildFormatsFromRegsImpl(instance, regs, out, out_invalid);
+                          PipelineRenderingFormats& out, bool* out_invalid,
+                          bool motion_vectors) noexcept {
+    return BuildFormatsFromRegsImpl(instance, regs, out, out_invalid, motion_vectors);
 }
 
 bool DynamicStateKnown(std::span<const u64> known, u32 known_words) noexcept {

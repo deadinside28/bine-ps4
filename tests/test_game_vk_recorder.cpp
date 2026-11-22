@@ -24,6 +24,7 @@
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_state.h"
 #include "render/game_vk_stream.h"
+#include "render/pipeline_store.h"
 #include "render/scheduler.h"
 
 namespace GVK = Vulkan::GameVkDirect;
@@ -438,6 +439,40 @@ void TestFormatsMatchKey() {
           "the formats hash matches the key's formats");
     Check(from_regs.num_color_attachments == 2, "two colour attachments");
     Check(from_regs.rasterization_samples == vk::SampleCountFlagBits::e4, "four samples");
+
+    // A motion pipeline adds the attachment the registers cannot name: BuildFormatsFromRegs
+    // must declare the same R32G32_UINT slot FillMotionTarget puts into the key, or Path A's
+    // formats hash never matches the motion entry.
+    Vulkan::GraphicsPipelineKey motion_key;
+    motion_key.mrt_mask = 0x3;
+    motion_key.num_color_attachments = 2;
+    for (u32 i = 0; i < 2; ++i) {
+        motion_key.color_buffers[i] = key.color_buffers[i];
+        motion_key.color_samples[i] = key.color_samples[i];
+    }
+    motion_key.depth_samples = key.depth_samples;
+    motion_key.num_samples = key.num_samples;
+    motion_key.z_format = key.z_format;
+    motion_key.stencil_format = key.stencil_format;
+    Vulkan::PipelineStore::FillMotionTarget(motion_key);
+    Vulkan::PipelineRenderingFormats motion_from_key;
+    Vulkan::FillPipelineRenderingFormatsImpl(instance, motion_key, motion_from_key);
+    Vulkan::PipelineRenderingFormats motion_from_regs;
+    bool motion_invalid = false;
+    Check(GVK::BuildFormatsFromRegsImpl(instance, regs, motion_from_regs, &motion_invalid, true) &&
+              !motion_invalid,
+          "the registers also name the motion attachment");
+    Check(GVK::SameRenderingFormats(motion_from_regs, motion_from_key),
+          "BuildFormatsFromRegsImpl matches a motion GraphicsPipelineKey");
+    Check(GVK::HashRenderingFormats(motion_from_regs) ==
+              GVK::HashRenderingFormats(motion_from_key),
+          "the motion formats hash matches the key's formats");
+    Check(motion_from_regs.num_color_attachments == 8 &&
+              motion_from_regs.color_formats[Shader::MotionVectors::Output] ==
+                  vk::Format::eR32G32Uint &&
+              motion_from_regs.color_samples[Shader::MotionVectors::Output] ==
+                  vk::SampleCountFlagBits::e1,
+          "the motion attachment is R32G32_UINT at the key's slot, one sample");
     Check(from_regs.depth_format != vk::Format::eUndefined, "a depth format");
     Check(from_regs.stencil_format != vk::Format::eUndefined, "a stencil format");
     Check(from_regs.sample_counts.colorAttachmentCount == 2, "the AMD chain names both colours");
@@ -594,7 +629,8 @@ void TestKnownState() {
 
 std::unique_ptr<GVK::PublishedPipeline> MakeEntry(u64 vs, u64 ps, u64 static_hash, u64 plain,
                                                   u64 formats_hash, u64 inherited, u64 dynamic,
-                                                  bool eligible, u64 fetch = 0) {
+                                                  bool eligible, u64 fetch = 0,
+                                                  bool motion = false) {
     auto entry = std::make_unique<GVK::PublishedPipeline>();
     entry->vs_pgm_addr = vs;
     entry->ps_pgm_addr = ps;
@@ -605,6 +641,7 @@ std::unique_ptr<GVK::PublishedPipeline> MakeEntry(u64 vs, u64 ps, u64 static_has
     entry->dynamic_base_hash = dynamic;
     entry->fetch_addr = fetch;
     entry->eligible = eligible;
+    entry->motion_vectors = motion;
     return entry;
 }
 
@@ -747,6 +784,39 @@ void TestDirectoryFetchKey() {
     std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
     Check(GVK::FindCandidates(vs, ps, candidates) == 2,
           "both fetch variants stay candidates of the pair");
+    GVK::Shutdown();
+}
+
+/// The same (vs, ps), static state and fetch layout are used with and without the motion
+/// attachment (the vertex V#s decide it per draw): the directory key must keep the two variants
+/// apart, and stability must be per variant.
+void TestDirectoryMotionKey() {
+    GVK::Initialize();
+    constexpr u64 vs = 0xA1000;
+    constexpr u64 ps = 0xA2000;
+    constexpr u64 statics = 0xA1;
+    constexpr u64 fetch = 0x0000A3000000ull;
+    auto plain = MakeEntry(vs, ps, statics, 0xA2, 0xA3, 0xA4, 0xA5, true, fetch, false);
+    const GVK::PublishedPipeline* const plain_raw = plain.get();
+    GVK::PublishPipeline(std::move(plain));
+    auto motion = MakeEntry(vs, ps, statics, 0xA2, 0xA3, 0xA4, 0xA5, true, fetch, true);
+    const GVK::PublishedPipeline* const motion_raw = motion.get();
+    GVK::PublishPipeline(std::move(motion));
+
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false) == plain_raw,
+          "the plain variant is found by its own key");
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, true) == motion_raw,
+          "the motion variant is found by its own key");
+    Check(GVK::FindPipeline(vs, ps, statics, fetch) == plain_raw,
+          "the default lookup is the plain key");
+    Check(GVK::HasStableEntry(vs, ps, statics, fetch, 0xA5, false) &&
+              GVK::HasStableEntry(vs, ps, statics, fetch, 0xA5, true),
+          "stability is per motion bit");
+    Check(!GVK::HasStableEntry(vs, ps, statics, fetch, 0xA6, true),
+          "another dynamic state is not stable for the motion variant");
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
+    Check(GVK::FindCandidates(vs, ps, candidates) == 2,
+          "both motion variants stay candidates of the pair");
     GVK::Shutdown();
 }
 
@@ -2907,6 +2977,7 @@ int main() {
     TestPipelineRegSnapshot();
     TestDirectory();
     TestDirectoryFetchKey();
+    TestDirectoryMotionKey();
     TestDirectoryProgramWitness();
     TestDirectoryAdaptiveRefreshGeneration();
     TestDirectoryMultiVariant();
