@@ -78,6 +78,10 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats) noexcept
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         hash = Mix(hash, regs.reg_array[RegWord(regs, regs.blend_control[i])]);
     }
+    // The v2 stage modules are keyed by more than the fixed-function fields above (the fragment
+    // inputs, the vertex exports and clip planes, the instance step rates). A directory entry
+    // published for one module must not serve a draw whose live path selects another.
+    hash = Mix(hash, HashModuleInputs(regs));
     if (!formats) {
         return hash;
     }
@@ -235,6 +239,49 @@ bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::R
             return false;
         }
     }
+    // The v2 module state (HashModuleInputs): a written word that names another module than the
+    // snapshot's excludes this candidate. Two publications of one (vs, ps, statics, fetch) key
+    // with different SPI inputs are different pipelines and have different exact keys.
+    if (!same(0xA207)) { // PA_CL_VS_OUT_CNTL
+        return false;
+    }
+    if (!same(0xA1B3) || !same(0xA1B4) || !same(0xA1B6) || !same(0xA1B8) ||
+        !same(0xA1C3)) { // SPI_PS_INPUT_ENA/ADDR, SPI_PS_IN_CONTROL, SPI_BARYC_CNTL, POS_FORMAT
+        return false;
+    }
+    if (!same(0xA2A8) || !same(0xA2A9)) { // VGT_INSTANCE_STEP_RATE_0/1
+        return false;
+    }
+    // SPI_PS_INPUT_CNTL_<i> names the module's inputs below SPI_PS_IN_CONTROL's count; the slots
+    // above it are not module content and must not split an entry.
+    const u32 snap_num_interp = SnapshotWord(snap, 0xA1B6) & 0x3F;
+    for (u32 slot = 0; slot < snap_num_interp; ++slot) {
+        if (!same(0xA191 + slot)) { // SPI_PS_INPUT_CNTL_<slot>
+            return false;
+        }
+    }
+    // The clip planes and the sample count are module content only when the module reads them:
+    // a written plane of a draw without an enabled plane (or AA_CONFIG without sample coverage)
+    // must not split an entry.
+    Gcn::ClipperControl snap_clip{};
+    const u32 clip_word = SnapshotWord(snap, 0xA204);
+    std::memcpy(&snap_clip, &clip_word, sizeof(clip_word));
+    if (snap_clip.user_clip_plane_enable != 0) {
+        for (u32 word = 0xA16F; word < 0xA187; ++word) { // PA_CL_UCP_0_X..PA_CL_UCP_5_W
+            if (!same(word)) {
+                return false;
+            }
+        }
+    }
+    Gcn::PsInput snap_ena{};
+    Gcn::PsInput snap_addr{};
+    const u32 ena_word = SnapshotWord(snap, 0xA1B3); // SPI_PS_INPUT_ENA
+    const u32 addr_word = SnapshotWord(snap, 0xA1B4); // SPI_PS_INPUT_ADDR
+    std::memcpy(&snap_ena, &ena_word, sizeof(ena_word));
+    std::memcpy(&snap_addr, &addr_word, sizeof(addr_word));
+    if (snap_ena.sample_coverage_ena && snap_addr.sample_coverage_ena && !same(0xA2F8)) {
+        return false; // PA_SC_AA_CONFIG
+    }
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         if (!same(0xA1E0 + i)) { // CB_BLEND<i>_CONTROL
             return false;
@@ -285,6 +332,53 @@ u64 HashGamePipelineStaticState(const Gcn::Regs& regs, u32 prim_topology) noexce
 
 u64 HashGamePipelineStaticStateNoFormats(const Gcn::Regs& regs, u32 prim_topology) noexcept {
     return HashStatics(regs, prim_topology, false);
+}
+
+u64 HashModuleInputs(const Gcn::Regs& regs) noexcept {
+    u64 hash = Mix(kMix, 0x4D4F44554C45494Eull); // "MODULEIN"
+    // PA_CL_CLIP_CNTL: the user-plane enable and the clip disable the vertex module reads. The
+    // static hash names only the clip space and the Z clip.
+    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.clipper_control)]);
+    // PA_CL_VS_OUT_CNTL: every POS1..3 export map (point size, layer, viewport index, clip and
+    // cull distances) is baked into the vertex module.
+    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.vs_output_control)]);
+    // PA_CL_UCP_*: the planes the module writes into gl_ClipDistance when the enable mask names
+    // them (a draw without planes keeps its old module, so they only hash when enabled).
+    if (regs.clipper_control.user_clip_plane_enable != 0) {
+        hash = Mix(hash, regs.clipper_control.user_clip_plane_enable);
+        for (const Gcn::ClipUserData& plane : regs.clip_user_data) {
+            const u32 first = RegWord(regs, plane);
+            for (u32 word = 0; word < sizeof(plane) / sizeof(u32); ++word) {
+                hash = Mix(hash, regs.reg_array[first + word]);
+            }
+        }
+    }
+    // VGT_INSTANCE_STEP_RATE_0/1: the per-instance attribute step the vertex module emits.
+    hash = Mix(hash, regs.vgt_instance_step_rate_0);
+    hash = Mix(hash, regs.vgt_instance_step_rate_1);
+    // SPI_PS_INPUT_ENA/ADDR: which interpolants the fragment module declares and how it reads
+    // them (persp/linear, centre/sample/centroid, pull model, line stipple, front face, the
+    // positioning exports and the sample-coverage bit).
+    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.ps_input_ena)]);
+    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.ps_input_addr)]);
+    // SPI_PS_INPUT_CNTL_0..: each used interpolant's VGPR location, default value and flat bit.
+    hash = Mix(hash, u64(regs.num_interp));
+    for (u32 slot = 0; slot < regs.num_interp && slot < regs.ps_inputs.size(); ++slot) {
+        hash = Mix(hash, regs.reg_array[RegWord(regs, regs.ps_inputs[slot])]);
+    }
+    // SPI_BARYC_CNTL: the front-face-all-bits mode the module reads. SPI_SHADER_POS_FORMAT: the
+    // export formats of the positions the module writes.
+    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.barycentric_control)]);
+    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.shader_pos_format)]);
+    // PA_SC_AA_CONFIG: the sample count the fragment module interpolates for, only when the
+    // coverage inputs actually select it (otherwise the module hardcodes one sample and a
+    // pass-level AA_CONFIG change must not split the entry).
+    const u32 fs_samples =
+        regs.ps_input_addr.sample_coverage_ena && regs.ps_input_ena.sample_coverage_ena
+            ? regs.aa_config.NumSamples()
+            : 1u;
+    hash = Mix(hash, fs_samples);
+    return hash;
 }
 
 u64 HashInheritedPassState(const Gcn::Regs& regs) noexcept {
