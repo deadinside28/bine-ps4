@@ -1747,9 +1747,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
     // BB_GAME_VK_DIRECT=verify: the draw the walk reaches must select the pipeline the recorded
-    // entry named; the register delta alone cannot see an aliased module.
+    // entry named and carry the same base offsets; the register delta alone cannot see either.
     if (GameVkDirect::VerifyMode()) {
-        GameVkDirect::VerifyPipeline(*pipeline);
+        GameVkDirect::VerifyPipeline(*pipeline, vertex_offset, instance_offset);
     }
     BeginDraw(pipeline, state, is_indexed,
               regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx,

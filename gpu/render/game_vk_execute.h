@@ -28,9 +28,12 @@ struct RecordedSpan;
 void VerifyArm(const RecordedSpan& span, const u32* end) noexcept;
 /// Verify mode: when `at` is the armed end, compares the expected deltas with `regs`.
 void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept;
-/// Verify mode: the draw's selected pipeline must be the one the recorded entry named (the
-/// register comparison alone cannot see an aliased pipeline; only a mismatch is counted).
-void VerifyPipeline(const GraphicsPipeline& pipeline) noexcept;
+/// Verify mode: the draw's selected pipeline and the base offsets it is drawn with must be the
+/// ones the recorded draw carries (the register comparison alone cannot see an aliased pipeline,
+/// and the register delta cannot see a base vertex/instance read from the fetch shader SGPRs;
+/// only a mismatch is counted).
+void VerifyPipeline(const GraphicsPipeline& pipeline, u32 first_vertex,
+                    u32 first_instance) noexcept;
 /// Verify mode: Report starts a new window; the per-window limit of printed mismatch details
 /// restarts so the steady-state draws are not crowded out by the loading screens.
 void ResetVerifyWindow() noexcept;

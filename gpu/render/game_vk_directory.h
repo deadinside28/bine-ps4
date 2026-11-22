@@ -125,6 +125,12 @@ struct PublishedPipeline {
     /// The VS user-data SGPR pair that held `fetch_addr` (from Shader::Info; -1: none). Recorded
     /// for diagnostics and for the per-program table the game threads read.
     s32 fetch_sgpr_base = -1;
+    /// The fetch shader's base-vertex/base-instance user-data SGPRs (-1: the fetch shader adds
+    /// none). The ordinary path passes these as the draw call's firstVertex/firstInstance
+    /// (GetDrawOffsets); the v2 vertex module replaces them with BaseVertex/BaseInstance, so a D1
+    /// draw must carry them or a Ready UI/Scaleform draw reads the wrong vertices.
+    s32 fetch_vertex_offset_sgpr = -1;
+    s32 fetch_instance_offset_sgpr = -1;
     /// The fetch shader's static layout (attribute list, typed formats) as one hash. The per-draw
     /// part of the witness is each attribute's V# word 3, which the recording thread resolves
     /// from its own draw's user data.
