@@ -320,19 +320,7 @@ u32 PipelineCache::FillColorTargets(const Gcn::Regs& regs, GraphicsPipelineKey& 
 }
 
 bool PipelineCache::MotionPossible(const Gcn::Regs& regs) const {
-    // Not for FSR 1 (spatial: no motion vectors).
-    const auto& db = regs.depth_buffer;
-    const bool color_disabled =
-        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
-    u32 num_bound = 0;
-    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-        num_bound += !color_disabled && regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb);
-    }
-    return Shader::MotionVectors::positions_address != 0 && num_bound >= 5 &&
-           !BbSettings::IsSpatial(BbSettings::Get().upscaler.load(std::memory_order_relaxed)) &&
-           !regs.color_buffers[Shader::MotionVectors::Output] && db.DepthValid() &&
-           db.NumSamples() == 1 && !regs.IsClipDisabled() &&
-           regs.stage_enable.raw == Gcn::ShaderStageEnable::VgtStages::Vs;
+    return PipelineStore::MotionPossibleFromRegs(regs);
 }
 
 bool PipelineCache::MotionWanted(const Shader::Info* vs) const {

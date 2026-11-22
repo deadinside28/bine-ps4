@@ -28,11 +28,14 @@ inline u64 Mix(u64 hash, u64 value) noexcept {
     return hash;
 }
 
-inline u64 KeyHash(u64 vs, u64 ps, u64 static_hash, u64 fetch_addr) noexcept {
+inline u64 KeyHash(u64 vs, u64 ps, u64 static_hash, u64 fetch_addr, u64 motion) noexcept {
     u64 hash = Mix(0x564B444952454354ull, vs); // "VKDIRECT"
     hash = Mix(hash, ps);
     hash = Mix(hash, static_hash);
     hash = Mix(hash, fetch_addr);
+    // The motion attachment is not a register: the vertex V# sizes decide it per draw (a static
+    // world piece and a character share the fixed-function state but not the pipeline).
+    hash = Mix(hash, motion);
     return hash;
 }
 
@@ -59,6 +62,8 @@ struct EntrySlot {
     /// The fetch address the key names (0 for a pair without a fetch shader): KeyHash is a hash,
     /// so the lookup compares the components it was built from before trusting a slot.
     std::atomic<u64> fetch{0};
+    /// The motion-vector bit of the key (0/1).
+    std::atomic<u8> motion{0};
     std::atomic<const PublishedPipeline*> value{nullptr};
     /// Bounded replacements of an eligible entry (see kSnapshotRefreshLimit); 0 for the first.
     std::atomic<u32> snapshot_updates{0};
@@ -130,10 +135,12 @@ Me& State() {
     return me;
 }
 
-/// Finds the exact slot of `(vs, ps, statics, fetch)` without taking a lock; null when absent.
+/// Finds the exact slot of `(vs, ps, statics, fetch, motion)` without taking a lock; null when
+/// absent.
 EntrySlot* FindEntrySlot(Me& me, u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
-                         u64 fetch_addr) noexcept {
-    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr);
+                         u64 fetch_addr, bool motion_vectors) noexcept {
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                            motion_vectors ? 1 : 0);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots;
          ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
@@ -145,7 +152,8 @@ EntrySlot* FindEntrySlot(Me& me, u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_re
         if (seen == key + 1 && slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == static_regs_hash &&
-            slot.fetch.load(std::memory_order_relaxed) == fetch_addr) {
+            slot.fetch.load(std::memory_order_relaxed) == fetch_addr &&
+            slot.motion.load(std::memory_order_relaxed) == (motion_vectors ? 1 : 0)) {
             return &slot;
         }
     }
@@ -205,6 +213,7 @@ void Shutdown() noexcept {
         slot.miss_draws.store(0, std::memory_order_release);
         slot.hit_draws.store(0, std::memory_order_release);
         slot.fetch.store(0, std::memory_order_release);
+        slot.motion.store(0, std::memory_order_release);
         slot.key.store(0, std::memory_order_release);
     }
     for (auto& slot : me.program_fetch) {
@@ -303,10 +312,10 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
     std::scoped_lock lock{me.publish_mutex};
     PublishedPipeline* const raw = entry.get();
 
-    // The exact directory first: one entry per (vs, ps, static hash, fetch address). Only an
-    // object that is kept in `storage` may be named by the template table.
+    // The exact directory first: one entry per (vs, ps, static hash, fetch address, motion).
+    // Only an object that is kept in `storage` may be named by the template table.
     const u64 key = KeyHash(raw->vs_pgm_addr, raw->ps_pgm_addr, raw->static_regs_hash,
-                            raw->fetch_addr);
+                            raw->fetch_addr, raw->motion_vectors ? 1 : 0);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots; ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
         EntrySlot& slot = me.entries[index];
@@ -316,6 +325,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             slot.ps.store(raw->ps_pgm_addr, std::memory_order_relaxed);
             slot.statics.store(raw->static_regs_hash, std::memory_order_relaxed);
             slot.fetch.store(raw->fetch_addr, std::memory_order_relaxed);
+            slot.motion.store(raw->motion_vectors ? 1 : 0, std::memory_order_relaxed);
             slot.value.store(raw, std::memory_order_relaxed);
             slot.snapshot_updates.store(0, std::memory_order_relaxed);
             slot.stage_updates.store(0, std::memory_order_relaxed);
@@ -332,7 +342,8 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
         if (seen == key + 1 && slot.vs.load(std::memory_order_relaxed) == raw->vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == raw->ps_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == raw->static_regs_hash &&
-            slot.fetch.load(std::memory_order_relaxed) == raw->fetch_addr) {
+            slot.fetch.load(std::memory_order_relaxed) == raw->fetch_addr &&
+            slot.motion.load(std::memory_order_relaxed) == (raw->motion_vectors ? 1 : 0)) {
             const PublishedPipeline* const existing =
                 slot.value.load(std::memory_order_relaxed);
             // The key was first published before the pipeline could be recorded (a Ready variant
@@ -490,9 +501,11 @@ s32 FindProgramFetch(u64 vs_pgm_addr) noexcept {
 }
 
 const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
-                                      u64 static_regs_hash, u64 fetch_addr) noexcept {
+                                      u64 static_regs_hash, u64 fetch_addr,
+                                      bool motion_vectors) noexcept {
     Me& me = State();
-    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr);
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                            motion_vectors ? 1 : 0);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots; ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
         const EntrySlot& slot = me.entries[index];
@@ -506,7 +519,8 @@ const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
         if (slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == static_regs_hash &&
-            slot.fetch.load(std::memory_order_relaxed) == fetch_addr) {
+            slot.fetch.load(std::memory_order_relaxed) == fetch_addr &&
+            slot.motion.load(std::memory_order_relaxed) == (motion_vectors ? 1 : 0)) {
             return slot.value.load(std::memory_order_acquire);
         }
     }
@@ -514,9 +528,10 @@ const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
 }
 
 bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
-                    u64 fetch_addr, u64 dynamic_base_hash) noexcept {
+                    u64 fetch_addr, u64 dynamic_base_hash, bool motion_vectors) noexcept {
     Me& me = State();
-    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr);
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                            motion_vectors ? 1 : 0);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots; ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
         const EntrySlot& slot = me.entries[index];
@@ -530,7 +545,8 @@ bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
         if (slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == static_regs_hash &&
-            slot.fetch.load(std::memory_order_relaxed) == fetch_addr) {
+            slot.fetch.load(std::memory_order_relaxed) == fetch_addr &&
+            slot.motion.load(std::memory_order_relaxed) == (motion_vectors ? 1 : 0)) {
             const PublishedPipeline* const value = slot.value.load(std::memory_order_acquire);
             if (value == nullptr || !value->eligible) {
                 return false;
@@ -613,7 +629,7 @@ void NoteDynamicHit(const PublishedPipeline& entry, u32 draws) noexcept {
     Me& me = State();
     EntrySlot* const slot =
         FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.static_regs_hash,
-                                          entry.fetch_addr);
+                      entry.fetch_addr, entry.motion_vectors);
     if (slot == nullptr) {
         return;
     }
@@ -630,7 +646,7 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     Me& me = State();
     EntrySlot* const slot =
         FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.static_regs_hash,
-                                          entry.fetch_addr);
+                      entry.fetch_addr, entry.motion_vectors);
     if (slot == nullptr || slot->value.load(std::memory_order_acquire) != &entry ||
         slot->majority_updates.load(std::memory_order_relaxed) >= kMajorityRefreshLimit) {
         return;

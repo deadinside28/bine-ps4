@@ -86,6 +86,15 @@ struct WitnessResource {
 /// from its own draw's user data and hashes (or compares) the words/keys.
 struct ProgramWitness {
     std::vector<WitnessBuffer> formatted_buffers;
+    /// Every StorageBuffer V# of the plan (formatted or not). The recording thread resolves the
+    /// draw's own sharp for each and applies PipelineCache::MotionWanted's rule: a stride-16
+    /// buffer whose size names a palette makes the draw's pipeline the motion variant. The same
+    /// list tells a static world piece (no Skeleton buffer) from a character.
+    std::vector<WitnessBuffer> storage_buffers;
+    /// The vertex program's v2 motion plan says a world matrix per instance can move the draw:
+    /// D1 records only the gated static class (motion_param 0) and leaves instanced history to
+    /// the ordinary path.
+    bool motion_instance_matrix = false;
     /// Every bindless sampled image and sampler of the plan with the compilation's expected
     /// spec key: D1 must register the draw's own T#/S# and only record a draw whose live spec
     /// key matches the one the module was compiled for.
@@ -105,7 +114,9 @@ struct PublishedPipeline {
     bool eligible = false; ///< no fixed-function vertex bindings, single-stage Ready
     /// Why `eligible` is false (0 for an eligible entry): 1 formats, 2 no plan, 4 a
     /// fixed-function vertex input, 8 a Ready pipeline that does not pull its attributes,
-    /// 16 a motion-vector pipeline (D1 cannot reproduce its jitter state).
+    /// 16 a motion-vector pipeline without a format witness (its V#s cannot name the static
+    /// class; BB_GAME_VK_DIRECT_WITNESS=0), 32 a format witness that could not be read (or a
+    /// stage without a v2 plan).
     u8 ineligible_flags = 0;
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
@@ -141,10 +152,11 @@ struct PublishedPipeline {
     /// with another format cannot share the entry (BB_GAME_VK_DIRECT_WITNESS).
     u64 witness = 0;
     bool witness_valid = false;
-    /// The pipeline writes motion vectors (GraphicsPipelineKey::motion_vectors) and takes the
-    /// scene mip bias. D1 cannot reproduce either from registers alone (the audit's open
-    /// question): a motion-vector pipeline is published ineligible (flag 16), while the scene
-    /// mip bias, which only shifts the sampled level, stays a diagnostic.
+    /// The pipeline writes motion vectors (GraphicsPipelineKey::motion_vectors). The directory
+    /// key carries the bit, and the recording thread admits only the gated static class: no
+    /// Skeleton V# and no per-instance world matrix, for which the ordinary path also uses the
+    /// constant motion_param 0. A moving character or instanced draw falls back to the ordinary
+    /// path, which supplies the draw's own history slot.
     bool motion_vectors = false;
     bool scene_mip_bias = false;
     /// The registers the pipeline's static state and a secondary's dynamic state were derived
@@ -223,15 +235,18 @@ void PublishProgramWitness(u64 pgm_addr, ProgramWitness witness) noexcept;
 /// Recording threads: a draw's format witness disagreed with its entry (`resolved` false: a V#
 /// could not be read, so the draw was not recorded).
 void NoteWitnessMiss(bool resolved) noexcept;
-/// Exact key lookup.
+/// Exact key lookup. `motion_vectors` is part of the key: the same (vs, ps, static, fetch) is
+/// used with and without the motion attachment (the vertex V#s decide it at draw time).
 [[nodiscard]] const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
                                                     u64 static_regs_hash,
-                                                    u64 fetch_addr) noexcept;
+                                                    u64 fetch_addr,
+                                                    bool motion_vectors = false) noexcept;
 /// Whether the exact key already has an eligible entry the draw may use without a publication:
 /// it was recorded with this dynamic state, or its bounded snapshot refresh budget is spent (the
 /// directory then keeps the last snapshot). Lock-free, no allocation.
 [[nodiscard]] bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
-                                  u64 fetch_addr, u64 dynamic_base_hash) noexcept;
+                                  u64 fetch_addr, u64 dynamic_base_hash,
+                                  bool motion_vectors = false) noexcept;
 /// The unique (vs, ps) template whose non-format static state agrees with `plain_static_hash`;
 /// null when the pair never appeared, is ambiguous, or its state differs.
 [[nodiscard]] const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
