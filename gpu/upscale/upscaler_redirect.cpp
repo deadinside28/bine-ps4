@@ -103,6 +103,21 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
     }
 }
 
+bool TemporalUpscaler::UiPhaseCandidate(u64 vs_hash, bool native_viewport) const {
+    if (!Scaled()) {
+        // The SMAA path runs at the game's size before the first UI draw of a frame, even if
+        // the live settings turned scaling off in the middle of a UI phase.
+        return vs_hash == ui_trigger_vs;
+    }
+    if (ui_phase) {
+        return false;
+    }
+    // The movie test: Scaleform's hashes, the UI trigger and (for a 1080p guest session) any
+    // native-size viewport. The target's format and size are not known here; a false positive
+    // only makes the executor flush a batch it could have kept.
+    return vs_hash == ui_trigger_vs || UiComposition::MovieShader(vs_hash) || native_viewport;
+}
+
 void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
                               VideoCore::ImageId depth, bool native_viewport) {
     if (!Scaled() && vs_hash == ui_trigger_vs) {

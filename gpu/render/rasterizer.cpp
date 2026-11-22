@@ -625,17 +625,6 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
          !regs.viewport_control.yscale_enable);
     const auto& key = pipeline->GetGraphicsKey();
-    // The inline path reports each accepted draw to the upscaler between PrepareRenderState and
-    // BeginRendering. The span's draws were recorded without that walk, so the hook runs here, at
-    // the same point of the command stream, with the values captured per draw.
-    bool upscaler_noted = false;
-    const auto note_upscaler_draws = [&] {
-        if (upscaler_noted) {
-            return;
-        }
-        upscaler_noted = true;
-        NoteUpscalerSpan(span, W().draw_bindings);
-    };
 
     // Fast join path: a continuing run of the same pass needs no target resolve, no prepare and
     // no pass begin of its own; the whole run executes when a packet a secondary cannot carry
@@ -687,15 +676,28 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             (inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0) ==
                 pending_game_vk.inf_taa_redirect &&
             GameVkDirect::MatchesPassRangeWords(regs, pending_game_vk.pass_regs.data());
-        if (joins) {
-            // The batch's pass was begun with the upscaler state before this span's hook ran. A
-            // draw that moves the upscaler into its UI phase must begin its own redirected pass:
-            // flush the batch and take the full path instead of appending to the stale one.
-            note_upscaler_draws();
-            if (u32(upscaler->RedirectState()) != pending_game_vk.upscaler_redirect ||
-                (inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0) !=
-                    pending_game_vk.inf_taa_redirect) {
-                FlushPendingGameVkSpans();
+        if (joins && upscaler->Enabled() && !span.upscaler_draws.empty()) {
+            // The batch's pass was begun before this span's draws would reach the upscaler (its
+            // UI phase is entered per frame). A draw that starts that phase, or that would
+            // prepare the UI depth of this pass, must begin its own redirected pass: the hook's
+            // upscale/UI commands belong after the batch's draws, so flush the batch and let the
+            // full path report them. The pass targets are the batch's (the join key requires the
+            // same pass registers): color/depth are read from its context here.
+            const DrawBindingContext& batch_ctx = W().draw_bindings;
+            const VideoCore::ImageId batch_color = batch_ctx.cb_descs[0].first;
+            const VideoCore::ImageId batch_depth = batch_ctx.db_desc.first;
+            bool hook_changes_state =
+                upscaler->InUiPhase() && upscaler->UiDepthChange(batch_depth) &&
+                (!batch_color || upscaler->IsUiColor(batch_color));
+            for (const GameVkDirect::SpanUpscalerDraw& note : span.upscaler_draws) {
+                if (!hook_changes_state && note.pipeline != nullptr &&
+                    upscaler->UiPhaseCandidate(
+                        note.pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                        note.native_viewport)) {
+                    hook_changes_state = true;
+                }
+            }
+            if (hook_changes_state) {
                 joins = false;
             }
         }
@@ -759,7 +761,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         }
     } scope_cleanup{*this, ctx};
     PrepareRenderState(pipeline, ctx);
-    note_upscaler_draws();
+    // The inline path reports each accepted draw between PrepareRenderState and BeginRendering;
+    // a pending batch of earlier same-pass draws was flushed above, so the hook's commands land
+    // after them in the stream (a joined span shares a pass whose hook already ran).
+    NoteUpscalerSpan(span, ctx);
     const RenderState state = BeginRendering(pipeline, ctx);
     // BB_GAME_VK_DIRECT_CLEAR_KEEP: the begin above consumed the colour targets' clear meta. A
     // reject below lets the inline replay begin the same pass again, and without the bits put
