@@ -16,6 +16,7 @@ namespace Shader {
 struct Info;
 namespace Gcn {
 struct FetchShaderData;
+struct VertexAttribute;
 }
 }
 
@@ -33,6 +34,14 @@ namespace Vulkan::V2VertexPull {
 /// is specialized for is supported, and every current V# uses a format the decoder covers.
 [[nodiscard]] bool CanPull(const Shader::Info& vs, const Shader::Gcn::FetchShaderData& fetch,
                            bool motion_vectors) noexcept;
+
+/// BB_V2_READY_TYPED_PULL (with BB_V2_READY_TYPED_SPEC): the data/number format one pulled
+/// attribute decodes with. A typed fetch (TBUFFER) carries it in the instruction; a
+/// BUFFER_LOAD_FORMAT_* fetch leaves it to the draw's V#, which the stage state hashes so the
+/// folded decoder is selected with the format it was built for. A V# format the typed decoder
+/// does not take keeps the generic decoder, still keyed by that format.
+void PulledFormat(const Shader::Info& vs, const Shader::Gcn::VertexAttribute& attrib,
+                  u8& data_format, u8& num_format) noexcept;
 
 /// The pulled form of a vertex stage state: `in` without vertex inputs, with the fetch shader's
 /// attributes as module loads. False (keep the inputs) when CanPull refuses.

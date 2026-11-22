@@ -162,6 +162,7 @@ u64 PipelineCache::StageDrawSpec(const Shader::Info& info,
         info.sw_stage == SwStage::Vertex ? Shader::Gcn::ParseFetchShaderRef(info) : nullptr;
     if (fetch != nullptr) {
         auto* sharp_attribs = capture != nullptr ? &capture->vertex_attributes : nullptr;
+        const bool typed_pull = ShaderV2::ReadyTypedPullWanted();
         u32 attrib_count = 0;
         for (const auto& attr : fetch->attributes) {
             const auto sharp = attr.GetSharp(info);
@@ -179,6 +180,12 @@ u64 PipelineCache::StageDrawSpec(const Shader::Info& info,
             MixU64(hash, sharp ? u64(sharp.GetNumberFmt()) |
                                      (u64(sharp.GetNumberConversion()) << 32)
                                : 0);
+            if (typed_pull && sharp) {
+                // BB_V2_READY_TYPED_PULL folds the V#'s dfmt into a pulled decoder, so the draw
+                // memo must not reuse the module of another width whose number class and
+                // conversion are the same (8_8_8_8 vs 16_16_16_16). Off: the old key stays.
+                MixU64(hash, u64(sharp.GetDataFmt()));
+            }
             ++attrib_count;
         }
         if (sharp_attribs != nullptr) {
@@ -572,6 +579,13 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     skip_upgrade = true;
                 }
             }
+            // BB_V2_READY_TYPED_PULL: a pulled Ready module folds each attribute's V# format
+            // into its decoder, so the draw memo's vs_spec (StageDrawSpec mixes that dfmt under
+            // the same switch) already names it. The fetched sharp set is asked here too: the
+            // memo key is the cheap dword set, and a variant remembered for another dfmt must
+            // not hand this draw the wrong folded decoder. Kept lazy: only a Ready pulled
+            // variant asks for it.
+            u64 pulled_ready_fetch = 0;
             for (size_t variant = 0; variant < RememberedDrawVariants; ++variant) {
                 RememberedVariant& v = h.variants[variant];
                 // The variant holds one pipeline for one full stage state: the descriptors and
@@ -580,6 +594,16 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     v.fetch != fetch_spec || v.motion != u8(motion) ||
                     v.table_formats != spec_table_formats) {
                     continue;
+                }
+                if (v.pipeline->UsesReady() && v.pipeline->VertexPulled() &&
+                    ShaderV2::ReadyTypedPullWanted()) {
+                    if (pulled_ready_fetch == 0) {
+                        pulled_ready_fetch = ReadyFetchSpec(
+                            h.vs->info, Shader::Gcn::ParseFetchShaderRef(h.vs->info), nullptr);
+                    }
+                    if (v.ready_fetch != pulled_ready_fetch) {
+                        continue;
+                    }
                 }
                 if (v.vs_perm >= h.vs->modules.size() ||
                     (h.ps != nullptr && v.ps_perm >= h.ps->modules.size())) {
@@ -717,6 +741,11 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             PermEntrySet(select_key, vs_perm, ps_perm, motion) * RememberedEntryWays;
         RememberedEntry* ready_entry = nullptr;
         RememberedEntry* fallback_entry = nullptr;
+        // BB_V2_READY_TYPED_PULL: a pulled Ready module folds each fetched V#'s dfmt, which
+        // vs_v2_state (number format and conversion only) does not name; ask the fetched sharp
+        // set as the Ready variants do. Kept lazy: only a Ready pulled entry asks.
+        bool pulled_fetch_known = false;
+        u64 pulled_fetch = 0;
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
@@ -724,6 +753,17 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 e.motion != u8(motion) || e.table_formats != table_formats ||
                 e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state) {
                 continue;
+            }
+            if (ShaderV2::ReadyTypedPullWanted() && h.vs != nullptr &&
+                e.pipeline->UsesReady() && e.pipeline->VertexPulled()) {
+                if (!pulled_fetch_known) {
+                    pulled_fetch = ReadyFetchSpec(
+                        h.vs->info, Shader::Gcn::ParseFetchShaderRef(h.vs->info), nullptr);
+                    pulled_fetch_known = true;
+                }
+                if (e.ready_fetch != pulled_fetch) {
+                    continue;
+                }
             }
             if (suppress_ready_ && e.pipeline->UsesReady()) continue;
             if (!V2Ready::PipelineAllowed(*e.pipeline)) continue;
@@ -968,13 +1008,20 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     }
     const size_t entry_set = PermEntrySet(select_key, vs_perm, ps_perm, motion);
     const size_t entry_base = entry_set * RememberedEntryWays;
+    // BB_V2_READY_TYPED_PULL: a pulled Ready module folds the draw's V# format, so an entry of
+    // one names the fetched sharp set like its Ready variant does (0 for every other pipeline).
+    const u64 ready_fetch =
+        ShaderV2::ReadyTypedPullWanted() && pipeline->UsesReady() && pipeline->VertexPulled()
+            ? ReadyFetchSpec(vs_prog->info,
+                             Shader::Gcn::ParseFetchShaderRef(vs_prog->info), nullptr)
+            : 0;
     for (size_t way = 0; way < RememberedEntryWays; ++way) {
         RememberedEntry& e = remembered_entries[entry_base + way];
         if (e.pipeline != nullptr && e.pipeline->UsesReady() == pipeline->UsesReady() &&
             e.key == select_key && e.vs == vs_prog && e.ps == ps_prog &&
             e.vs_perm == vs_perm && e.ps_perm == ps_perm && e.motion == u8(motion) &&
             e.table_formats == table_formats && e.vs_v2_state == vs_v2_state &&
-            e.ps_v2_state == ps_v2_state) {
+            e.ps_v2_state == ps_v2_state && e.ready_fetch == ready_fetch) {
             e.pipeline = pipeline;
             e.pub_gen = upgrade ? ReadyPublishGeneration(vs_prog, ps_prog) : 0;
             e.admit_asked_seq = 0;
@@ -997,6 +1044,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .table_formats = table_formats,
          .vs_v2_state = vs_v2_state,
          .ps_v2_state = ps_v2_state,
+         .ready_fetch = ready_fetch,
          .vs_gate_state = vs_gate_state,
          .ps_gate_state = ps_gate_state,
          .pipeline = pipeline,

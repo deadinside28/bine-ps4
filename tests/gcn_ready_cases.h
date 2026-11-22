@@ -1433,6 +1433,192 @@ void TestReadyModules() {
         Expect(!tail_member, "flag off: the push block keeps its 168-byte layout");
     }
 
+    // Part 3b: BB_V2_READY_UNIFORM_INDEX. A T#/S# from entry SGPRs is wave uniform, so the
+    // picked bindless index goes through the subgroup's first lane and neither the access chain
+    // nor the sampled image keeps a NonUniform decoration the driver would turn into a
+    // waterfall. The old module's decorations are what the flag removes.
+    for (const bool uniform_index : {false, true}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.allow_images = true;
+        mode.tsharp_index = true;
+        mode.uniform_index = uniform_index;
+        const std::vector<GcnInst> indexed{direct_sample, end};
+        const bool ok = Generate(indexed, Spirv::Stage::Fragment, words, error,
+                                 nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                                 nullptr, false, nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "Ready uniform-index module generates");
+        if (!ok) {
+            continue;
+        }
+        Expect(Validate(words), "Ready uniform-index module validates for Vulkan 1.1");
+        u32 nonuniform = 0;
+        for (const auto& op : FindOps(words, spv::Op::OpDecorate)) {
+            if (op.operands[1] == u32(spv::Decoration::NonUniform)) {
+                ++nonuniform;
+            }
+        }
+        if (uniform_index) {
+            ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformBroadcastFirst), 2u,
+                     "uniform T# and S# each pick through the subgroup's first lane");
+            ExpectEq(nonuniform, 0u,
+                     "a wave-uniform bindless index keeps no NonUniform decoration");
+        } else {
+            ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformBroadcastFirst), 0u,
+                     "without the flag the index keeps the old NonUniform path");
+            Expect(nonuniform != 0, "without the flag the bindless access is NonUniform");
+        }
+    }
+
+    // Part 3c: BB_V2_READY_LAZY_SHARP. With the index picker answering "index or ReadyNoIndex",
+    // the descriptor words become parameters of no function: they are read in main's fallback
+    // arm, so the eager pickers' 8+4 parameters disappear (the two lookups keep theirs).
+    for (const bool lazy : {false, true}) {
+        std::vector<u32> words;
+        Spirv::Error error;
+        Spirv::ReadyInfo mode{16};
+        mode.allow_images = true;
+        mode.tsharp_index = true;
+        mode.lazy_sharp = lazy;
+        const std::vector<GcnInst> indexed{load_tsharp, load_ssharp, srt_sample, end};
+        const bool ok = Generate(indexed,
+                                 Spirv::Stage::Fragment, words, error, nullptr, nullptr, 64,
+                                 nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, false, 0, &mode);
+        Expect(ok, "Ready lazy-sharp module generates");
+        if (!ok) {
+            continue;
+        }
+        Expect(Validate(words), "Ready lazy-sharp module validates for Vulkan 1.1");
+        if (lazy) {
+            ExpectEq(CountOpcode(words, spv::Op::OpFunctionParameter) + 12u,
+                     [&] {
+                         std::vector<u32> eager_words;
+                         Spirv::Error eager_error;
+                         Spirv::ReadyInfo eager{16};
+                         eager.allow_images = true;
+                         eager.tsharp_index = true;
+                         const bool eager_ok =
+                             Generate(indexed, Spirv::Stage::Fragment, eager_words, eager_error,
+                                      nullptr, nullptr, 64, nullptr, nullptr, false, nullptr,
+                                      nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                                      &eager);
+                         return eager_ok ? CountOpcode(eager_words, spv::Op::OpFunctionParameter)
+                                         : 0u;
+                     }(),
+                     "lazy pickers take no descriptor parameters (8 T# + 4 S# fewer)");
+            // The lazy picker itself has no hash lookup: the module's two lookup calls (T# and
+            // S#) now sit in main's fallback arms, after the picker call. The guest's descriptor
+            // reads therefore moved from before the picker to after it.
+            const auto first_call_pos = [](std::span<const u32> module, u32 fn) -> size_t {
+                for (size_t at = 5; at < module.size();) {
+                    const u32 length = module[at] >> 16;
+                    if (length == 0 || at + length > module.size()) {
+                        break;
+                    }
+                    if ((module[at] & 0xffffu) == u32(spv::Op::OpFunctionCall) &&
+                        length >= 4 && module[at + 3] == fn) {
+                        return at;
+                    }
+                    at += length;
+                }
+                return module.size();
+            };
+            u32 picker = 0;
+            for (const auto& op : FindOps(words, spv::Op::OpName)) {
+                if (std::strncmp(reinterpret_cast<const char*>(op.operands + 1),
+                                 "ready_index_image_", 18) == 0) {
+                    picker = op.operands[0];
+                    break;
+                }
+            }
+            const u32 reader = FunctionIdByName(words, "ready_read_aligned_u32");
+            const size_t pick_at = first_call_pos(words, picker);
+            const size_t read_at = first_call_pos(words, reader);
+            Expect(picker != 0 && reader != 0 && pick_at < read_at,
+                   "lazy sharp: the descriptor read runs after the picker call, in its fallback");
+            // A descriptor shared by two image operations must stay at its guest position: one
+            // image may have a CPU index while the other falls back, so a deferred load would
+            // never run for the first and the second's fallback would read nothing.
+            GcnInst second_sample = srt_sample;
+            Dst(second_sample, 0, OperandField::VectorGPR, 8);
+            std::vector<u32> shared_words;
+            Spirv::Error shared_error;
+            const std::vector<GcnInst> two_images{load_tsharp, load_ssharp, srt_sample,
+                                                  second_sample, end};
+            const bool shared_ok = Generate(two_images, Spirv::Stage::Fragment, shared_words,
+                                            shared_error, nullptr, nullptr, 64, nullptr, nullptr,
+                                            false, nullptr, nullptr, nullptr, false, nullptr,
+                                            nullptr, false, 0, &mode);
+            Expect(shared_ok, "Ready lazy-sharp module with a shared sharp generates");
+            if (shared_ok) {
+                u32 shared_picker = 0;
+                for (const auto& op : FindOps(shared_words, spv::Op::OpName)) {
+                    if (std::strncmp(reinterpret_cast<const char*>(op.operands + 1),
+                                     "ready_index_image_", 18) == 0) {
+                        shared_picker = op.operands[0];
+                        break;
+                    }
+                }
+                const u32 shared_reader =
+                    FunctionIdByName(shared_words, "ready_read_aligned_u32");
+                Expect(shared_picker != 0 && shared_reader != 0 &&
+                           first_call_pos(shared_words, shared_reader) <
+                               first_call_pos(shared_words, shared_picker),
+                       "lazy sharp: a sharp shared by two images keeps its guest read");
+            }
+            // The IR's uniformity flags are advisory inputs to the emitter. GCN scalar registers
+            // are wave-uniform in practice, but the module must stay valid if a T# word is
+            // marked non-uniform: with the lazy declaration the pickers take no sharp
+            // parameters, so such a sharp has to take the hash lookup, never an OpFunctionCall
+            // that passes eight operands to a zero-parameter function.
+            {
+                Ir::Program mutated;
+                Cfg::Program cfg;
+                Cfg::Dominators dominators;
+                Cfg::Tree tree;
+                if (BuildPipeline(indexed, cfg, dominators, tree, mutated)) {
+                    u32 tsharp_group = Ir::NoValue;
+                    for (u32 i = 0; i < mutated.mem.size(); ++i) {
+                        const Ir::MemInfo& m = mutated.mem[i];
+                        if (m.kind == Ir::MemKind::ScalarLoad && m.word == 0 && m.words == 8) {
+                            tsharp_group = i;
+                            break;
+                        }
+                    }
+                    Expect(tsharp_group != Ir::NoValue,
+                           "lazy sharp: the T# S_LOAD group is in the IR");
+                    for (Ir::Block& b : mutated.blocks) {
+                        for (const Ir::Inst& i : b.insts) {
+                            if (!Ir::IsMemoryOp(i.op) || i.imm >= mutated.mem.size() ||
+                                i.result == Ir::NoValue) {
+                                continue;
+                            }
+                            if (mutated.mem[i.imm].group == tsharp_group) {
+                                mutated.Value(i.result).uniform = false;
+                            }
+                        }
+                    }
+                    const Plan::Plan plan = Plan::BuildPlan(mutated);
+                    std::vector<u32> mutated_words;
+                    Spirv::Error mutated_error;
+                    const bool mutated_ok = Spirv::Generate(
+                        mutated, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+                        mutated_words, &mutated_error, nullptr, 64, nullptr, nullptr, nullptr,
+                        65535, nullptr, nullptr, 0, false, true, nullptr, nullptr, nullptr,
+                        false, false, 0, &mode, Plan::VsRole::Unknown, nullptr);
+                    Expect(mutated_ok, "lazy sharp: a non-uniform sharp still generates: " +
+                                           mutated_error.reason + " " + mutated_error.detail);
+                    if (mutated_ok) {
+                        Expect(Validate(mutated_words),
+                               "lazy sharp: a non-uniform sharp keeps the module valid");
+                    }
+                }
+            }
+        }
+    }
+
     // Part 4: both flags together. The pickers' fallback hashes the same sharp whose SRT words
     // the wide reader fills; the two features declare their helpers and entry-block scratch in
     // the same module, which is where a bad declaration order or a missing reader arm shows up.

@@ -870,6 +870,13 @@ bool ReadyTypedSpecWanted() {
     return on;
 }
 
+bool ReadyTypedPullWanted() {
+    static const bool on = [] {
+        return ReadyTypedSpecWanted() && bb_env_on("BB_V2_READY_TYPED_PULL");
+    }();
+    return on;
+}
+
 bool ReadyTypedHwWanted() {
     static const bool on = [] {
         return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_HW") && ReadyFlatRootsWanted();
@@ -880,6 +887,20 @@ bool ReadyTypedHwWanted() {
 bool ReadyUniformReadsWanted() {
     static const bool on = [] {
         return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_READS");
+    }();
+    return on;
+}
+
+bool ReadyUniformIndexWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_INDEX");
+    }();
+    return on;
+}
+
+bool ReadyLazySharpWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_LAZY_SHARP");
     }();
     return on;
 }
