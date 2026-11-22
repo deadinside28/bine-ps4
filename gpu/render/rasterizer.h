@@ -1005,6 +1005,11 @@ private:
         u32 table_epoch = 0;
         u32 table_masks = 0;
         u64 invalidation_epoch = 0;
+        /// The highest Ready registration sequence the batch's spans require. The flush must
+        /// publish it (PreparePass) before the secondaries' draws read the tables; a span that
+        /// is not covered may not join the run (and a run that is still not covered after the
+        /// prepare is executed only with a diagnostic: the guest packets were already skipped).
+        u64 max_ready_req_seq = 0;
         vk::DescriptorSet set1{};
         vk::DescriptorSet set2{};
         u32 scene_size = 0;

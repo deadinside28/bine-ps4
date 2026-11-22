@@ -205,6 +205,14 @@ struct RecordedSpan {
     /// The published pipeline (its GraphicsPipeline outlives every span: the cache owns it).
     const PublishedPipeline* published = nullptr;
     u32 prim_topology = 0;
+    /// BB_V2_READY: the highest registration sequence the span's draws require from the Ready
+    /// tables (PreRegisterImageSlot/PreRegisterSamplerSlot). The GPU thread must publish that
+    /// sequence before the secondary's commands read the tables (V2Ready::IsPublishedSeqCovered).
+    u64 ready_req_seq = 0;
+    /// Verify mode only: the pipeline handle each recorded draw bound, in walk order. One span
+    /// may bind several pipelines (a continuing secondary), so the verify check must compare the
+    /// ordinary path's selection draw by draw instead of with the span's first pipeline.
+    std::vector<vk::Pipeline> draw_pipelines;
 };
 
 /// GPU thread: consumes the span that starts at `start_addr` when it fits `max_dwords` and its
@@ -369,7 +377,7 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
 void NoteSpanExecuted() noexcept;
 void NoteSpanFailed(bool execute_side) noexcept;
 /// Why the GPU thread refused to execute a recorded span; Report prints the breakdown.
-enum class ExecuteReject : u8 { Other, HashStatic, HashDynamic, Mem, Epoch, Formats };
+enum class ExecuteReject : u8 { Other, HashStatic, HashDynamic, Mem, Epoch, ReadySeq, Formats };
 void NoteExecuteReject(ExecuteReject reason) noexcept;
 /// BB_GAME_VK_DIRECT_REPORT: prints one sample (at most 4 per class) of an execute reject, with
 /// the span's draw count, the detail string, and — for hash/format mismatches or a non-zero
@@ -388,6 +396,16 @@ void ReportExecuteFormats(const RecordedSpan& span, const PipelineRenderingForma
 void ReportExecuteHashDiff(const char* kind, const RecordedSpan& span, const Gcn::Regs& live_regs,
                            u64 expected_hash, u64 live_hash) noexcept;
 void NoteVerify(bool mismatch) noexcept;
+/// Verify mode, per compared draw: whether the ordinary path selected the pipeline the recorded
+/// draw bound.
+void NoteVerifyPipeline(bool mismatch) noexcept;
+/// Verify mode: recorded draws the ordinary walk never reached before the span ended (a skipped
+/// empty draw), counted apart from a mismatch.
+void NoteVerifyPipelineMissing(u32 missing) noexcept;
+/// GPU thread: a flushed batch's Ready registration sequence was still unpublished after its
+/// PreparePass (a fatal table failure): its draws read NoIndex. A diagnostic counter, printed by
+/// Report; the guest packets were already skipped, so the flush cannot fall back per draw.
+void NoteFlushReadyUncovered() noexcept;
 
 /// Prints the span counters (BB_GAME_VK_DIRECT_REPORT or at shutdown).
 void Report() noexcept;
