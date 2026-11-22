@@ -3,6 +3,7 @@
 #include "render/game_vk_execute.h"
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -37,12 +38,165 @@ struct VerifyState {
     /// The pipeline each recorded draw of the span bound, in walk order: one continuing secondary
     /// may bind several pipelines, so comparing every draw with the span's first one reports the
     /// later draws as false mismatches.
-    std::vector<vk::Pipeline> draw_pipelines;
+    std::vector<VerifyDraw> draws;
     u32 next_draw = 0;
+    u64 span_start = 0;
+    u32 span_dwords = 0;
+    u32 span_draws = 0;
     bool armed = false;
 };
 VerifyState g_verify;
 
+/// Verify mode's per-window cap of printed mismatch details: a loading screen or a broken run
+/// must not flood the log, but every steady-state mismatch (a handful per window) is printed.
+constexpr u32 kVerifyDetailPerWindow = 24;
+std::atomic<u32> g_verify_detail_told{0};
+
+u64 VerifyHashBytes(const void* data, size_t size) noexcept {
+    u64 hash = 0xcbf29ce484222325ull;
+    const auto* bytes = static_cast<const u8*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
+}
+
+struct StageProgramHashes {
+    u64 vs = 0;
+    u64 ps = 0;
+};
+
+StageProgramHashes VerifyStagePrograms(const Pipeline& pipeline) noexcept {
+    StageProgramHashes hashes;
+    for (const Shader::Info* const stage : pipeline.GetStages()) {
+        if (stage == nullptr) {
+            continue;
+        }
+        if (stage->sw_stage == Shader::SwStage::Vertex) {
+            hashes.vs = stage->pgm_hash;
+        } else if (stage->sw_stage == Shader::SwStage::Fragment) {
+            hashes.ps = stage->pgm_hash;
+        }
+    }
+    return hashes;
+}
+
+/// The first fixed-function field that differs, for the mismatch line. "same-key" means the two
+/// pipelines bake identical state and differ only in their module objects (a twin or a rebuild).
+const char* VerifyKeyDifference(const GraphicsPipelineKey& recorded,
+                                const GraphicsPipelineKey& live) noexcept {
+    if (recorded.stage_hashes != live.stage_hashes) {
+        return "stages";
+    }
+    if (recorded.mrt_mask != live.mrt_mask) {
+        return "mrt_mask";
+    }
+    if (recorded.num_color_attachments != live.num_color_attachments) {
+        return "color_attachments";
+    }
+    if (recorded.color_samples != live.color_samples) {
+        return "color_samples";
+    }
+    if (recorded.num_samples != live.num_samples) {
+        return "num_samples";
+    }
+    if (recorded.depth_samples != live.depth_samples) {
+        return "depth_samples";
+    }
+    if (VerifyHashBytes(recorded.color_buffers.data(), sizeof(recorded.color_buffers)) !=
+        VerifyHashBytes(live.color_buffers.data(), sizeof(live.color_buffers))) {
+        return "color_formats";
+    }
+    if (recorded.blend_controls != live.blend_controls) {
+        return "blend";
+    }
+    if (recorded.write_masks != live.write_masks) {
+        return "write_masks";
+    }
+    if (recorded.cb_shader_mask.raw != live.cb_shader_mask.raw) {
+        return "shader_mask";
+    }
+    if (recorded.logic_op != live.logic_op) {
+        return "logic_op";
+    }
+    if (recorded.z_format != live.z_format || recorded.stencil_format != live.stencil_format) {
+        return "depth_format";
+    }
+    if (recorded.depth_clamp_enable != live.depth_clamp_enable) {
+        return "depth_clamp";
+    }
+    if (recorded.prim_type != live.prim_type) {
+        return "prim_type";
+    }
+    if (recorded.polygon_mode != live.polygon_mode) {
+        return "polygon_mode";
+    }
+    if (recorded.clip_space != live.clip_space) {
+        return "clip_space";
+    }
+    if (recorded.provoking_vtx_last != live.provoking_vtx_last) {
+        return "provoking";
+    }
+    if (recorded.depth_clip_enable != live.depth_clip_enable) {
+        return "depth_clip";
+    }
+    if (recorded.motion_vectors != live.motion_vectors) {
+        return "motion_vectors";
+    }
+    if (recorded.v2_stages != live.v2_stages) {
+        return "v2_stages";
+    }
+    if (recorded.patch_control_points != live.patch_control_points) {
+        return "patch_points";
+    }
+    return "same-key";
+}
+
+void VerifyPrintMismatch(const VerifyDraw& recorded, const GraphicsPipeline& live) noexcept {
+    const GraphicsPipelineKey* const rec_key =
+        recorded.entry != nullptr && recorded.entry->pipeline != nullptr
+            ? &recorded.entry->pipeline->GetGraphicsKey()
+            : nullptr;
+    const GraphicsPipelineKey& live_key = live.GetGraphicsKey();
+    const StageProgramHashes rec_stages =
+        recorded.entry != nullptr && recorded.entry->pipeline != nullptr
+            ? VerifyStagePrograms(*recorded.entry->pipeline)
+            : StageProgramHashes{};
+    const StageProgramHashes live_stages = VerifyStagePrograms(live);
+    const char* const differs =
+        rec_key != nullptr ? VerifyKeyDifference(*rec_key, live_key) : "no-recorded-pipeline";
+    std::printf(
+        "Game VK direct verify: span %#llx+%u (%u draws), draw %u: pipeline differs in %s; "
+        "recorded %p plan %u vs %#llx ps %#llx (guest %#llx/%#llx) mrt %#x ca %u ns %u "
+        "cs %08x blend %016llx; live %p vs %#llx ps %#llx mrt %#x ca %u ns %u cs %08x "
+        "blend %016llx; ready img %u smp %u keys %#llx\n",
+        (unsigned long long)g_verify.span_start, g_verify.span_dwords, g_verify.span_draws,
+        g_verify.next_draw - 1,
+        differs,
+        recorded.entry != nullptr
+            ? reinterpret_cast<void*>(static_cast<VkPipeline>(recorded.handle))
+            : nullptr,
+        recorded.entry != nullptr ? recorded.entry->plan_id : 0u,
+        (unsigned long long)rec_stages.vs, (unsigned long long)rec_stages.ps,
+        (unsigned long long)(recorded.entry != nullptr ? recorded.entry->vs_pgm_addr : 0),
+        (unsigned long long)(recorded.entry != nullptr ? recorded.entry->ps_pgm_addr : 0),
+        rec_key != nullptr ? rec_key->mrt_mask : 0u,
+        rec_key != nullptr ? rec_key->num_color_attachments : 0u,
+        rec_key != nullptr ? rec_key->num_samples : 0u,
+        rec_key != nullptr ? rec_key->color_samples[0] : 0u,
+        (unsigned long long)(rec_key != nullptr
+                                 ? VerifyHashBytes(rec_key->blend_controls.data(),
+                                                   sizeof(rec_key->blend_controls))
+                                 : 0),
+        reinterpret_cast<void*>(static_cast<VkPipeline>(live.Handle())),
+        (unsigned long long)live_stages.vs, (unsigned long long)live_stages.ps,
+        live_key.mrt_mask, live_key.num_color_attachments, live_key.num_samples,
+        live_key.color_samples[0],
+        (unsigned long long)VerifyHashBytes(live_key.blend_controls.data(),
+                                            sizeof(live_key.blend_controls)),
+        recorded.images, recorded.samplers, (unsigned long long)recorded.res_key_hash);
+}
 } // namespace
 
 void VerifyArm(const RecordedSpan& span, const u32* end) noexcept {
@@ -56,39 +210,42 @@ void VerifyArm(const RecordedSpan& span, const u32* end) noexcept {
     g_verify.num_instances = span.final_num_instances;
     // Only reallocates when the span carries more draws than the previous one: verify runs are
     // diagnostic and one span's list is reused across spans.
-    g_verify.draw_pipelines.assign(span.draw_pipelines.begin(), span.draw_pipelines.end());
+    g_verify.draws.assign(span.draw_pipelines.begin(), span.draw_pipelines.end());
     g_verify.next_draw = 0;
+    g_verify.span_start = span.start_addr;
+    g_verify.span_dwords = span.dwords;
+    g_verify.span_draws = span.draws;
     g_verify.armed = true;
 }
 
-void VerifyPipeline(const Pipeline& pipeline) noexcept {
+void ResetVerifyWindow() noexcept {
+    g_verify_detail_told.store(0, std::memory_order_relaxed);
+}
+
+void VerifyPipeline(const GraphicsPipeline& pipeline) noexcept {
     if (!g_verify.armed) {
         return;
     }
-    const bool recorded = g_verify.next_draw < g_verify.draw_pipelines.size();
-    const vk::Pipeline expected =
-        recorded ? g_verify.draw_pipelines[g_verify.next_draw] : vk::Pipeline{};
+    const bool recorded = g_verify.next_draw < g_verify.draws.size();
+    const VerifyDraw* const expected = recorded ? &g_verify.draws[g_verify.next_draw] : nullptr;
     const u32 draw = g_verify.next_draw++;
-    const bool mismatch = !recorded || pipeline.Handle() != expected;
+    const bool mismatch = expected == nullptr || pipeline.Handle() != expected->handle;
     NoteVerifyPipeline(mismatch);
     if (!mismatch) {
         return;
     }
-    static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
-    static std::atomic<u32> told{0};
-    if (report && told.fetch_add(1, std::memory_order_relaxed) < 8) {
-        if (!recorded) {
-            std::printf("Game VK direct verify: the walk drew more pipelines than the span "
-                        "recorded (draw %u, live %p)\n",
-                        draw,
-                        reinterpret_cast<void*>(static_cast<VkPipeline>(pipeline.Handle())));
-        } else {
-            std::printf("Game VK direct verify: draw %u selected another pipeline than the "
-                        "recorded entry named (expected %p live %p)\n",
-                        draw, reinterpret_cast<void*>(static_cast<VkPipeline>(expected)),
-                        reinterpret_cast<void*>(static_cast<VkPipeline>(pipeline.Handle())));
-        }
+    if (g_verify_detail_told.fetch_add(1, std::memory_order_relaxed) >= kVerifyDetailPerWindow) {
+        return;
     }
+    if (expected == nullptr) {
+        std::printf("Game VK direct verify: span %#llx+%u (%u draws), draw %u: the walk drew more "
+                    "pipelines than the span recorded (live %p)\n",
+                    (unsigned long long)g_verify.span_start, g_verify.span_dwords,
+                    g_verify.span_draws, draw,
+                    reinterpret_cast<void*>(static_cast<VkPipeline>(pipeline.Handle())));
+        return;
+    }
+    VerifyPrintMismatch(*expected, pipeline);
 }
 
 bool VerifyArmed() noexcept {
@@ -151,12 +308,12 @@ void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
     }
     // The ordinary walk skipped a draw the recorder published (e.g. an empty draw the old path
     // never reaches): report it apart from a mismatch so the pipeline denominator stays exact.
-    if (g_verify.next_draw < g_verify.draw_pipelines.size()) {
-        NoteVerifyPipelineMissing(u32(g_verify.draw_pipelines.size() - g_verify.next_draw));
+    if (g_verify.next_draw < g_verify.draws.size()) {
+        NoteVerifyPipelineMissing(u32(g_verify.draws.size() - g_verify.next_draw));
     }
     g_verify.armed = false;
     g_verify.next_draw = 0;
-    g_verify.draw_pipelines.clear();
+    g_verify.draws.clear();
     g_verify.delta.clear();
     g_verify.end = nullptr;
 }

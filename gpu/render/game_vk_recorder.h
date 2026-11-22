@@ -143,6 +143,16 @@ struct ReadyDrawReads {
     return span_start < submit_hi && submit_start < span_hi;
 }
 
+/// Verify mode only: the pipeline one recorded draw bound and the Ready resources its witness
+/// registered, so a mismatch can name both sides instead of two bare handles.
+struct VerifyDraw {
+    vk::Pipeline handle{};
+    const PublishedPipeline* entry = nullptr;
+    u64 res_key_hash = 0;
+    u32 images = 0;
+    u32 samplers = 0;
+};
+
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
 struct RecordedSpan {
     u64 start_addr = 0; ///< guest address of the first draw packet the span covers
@@ -209,10 +219,10 @@ struct RecordedSpan {
     /// tables (PreRegisterImageSlot/PreRegisterSamplerSlot). The GPU thread must publish that
     /// sequence before the secondary's commands read the tables (V2Ready::IsPublishedSeqCovered).
     u64 ready_req_seq = 0;
-    /// Verify mode only: the pipeline handle each recorded draw bound, in walk order. One span
-    /// may bind several pipelines (a continuing secondary), so the verify check must compare the
-    /// ordinary path's selection draw by draw instead of with the span's first pipeline.
-    std::vector<vk::Pipeline> draw_pipelines;
+    /// Verify mode only: each recorded draw's pipeline and resource summary, in walk order. One
+    /// span may bind several pipelines (a continuing secondary), so the verify check must compare
+    /// the ordinary path's selection draw by draw instead of with the span's first pipeline.
+    std::vector<VerifyDraw> draw_pipelines;
 };
 
 /// GPU thread: consumes the span that starts at `start_addr` when it fits `max_dwords` and its
