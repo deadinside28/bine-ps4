@@ -118,6 +118,9 @@ struct Counters {
     /// resources were not admitted for this draw, so the old path takes the non-Ready twin).
     std::atomic<u64> gate_admit{0};
     std::atomic<u64> gate_unready{0};
+    /// The default admission gate: draws whose Ready stage state the GNM admission refuses (they
+    /// go to the old path instead of being recorded with the wrong baked resource specs).
+    std::atomic<u64> admit_miss{0};
     /// no_candidate subtypes: one of the two program addresses is zero in the sliced shadow.
     std::atomic<u64> pipe_miss_ps_zero{0};
     std::atomic<u64> pipe_miss_vs_zero{0};
@@ -205,6 +208,7 @@ struct Counters {
         gate_unbacked.store(0, std::memory_order_relaxed);
         gate_admit.store(0, std::memory_order_relaxed);
         gate_unready.store(0, std::memory_order_relaxed);
+        admit_miss.store(0, std::memory_order_relaxed);
         pipe_miss_ps_zero.store(0, std::memory_order_relaxed);
         pipe_miss_vs_zero.store(0, std::memory_order_relaxed);
         pipe_miss_pair_unknown.store(0, std::memory_order_relaxed);
@@ -1414,6 +1418,7 @@ bool DrawWitness(const PublishedPipeline& entry, const ProgramWitness& vs_witnes
 bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
                     std::span<const u32> ps_ud) noexcept;
 bool GateFilterEnabled() noexcept;
+bool AdmitGateEnabled() noexcept;
 
 enum class WitnessCheck : u8 {
     Match,
@@ -1429,6 +1434,24 @@ WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u3
     // flag check when BB_GAME_VK_DIRECT_GATE_CHECK is off.
     if (!DrawGatesAllow(entry, vs_ud, ps_ud) && GateFilterEnabled()) {
         return WitnessCheck::Mismatch;
+    }
+    // The default correctness gate: the ordinary path would hand this draw to the non-Ready
+    // twin, so the entry's baked resource specs do not name its T#/S#.
+    if (AdmitGateEnabled() && entry.pipeline != nullptr) {
+        for (const Shader::Info* const stage : entry.pipeline->GetStages()) {
+            if (stage == nullptr) {
+                continue;
+            }
+            const u32 st = u32(stage->sw_stage);
+            if (!entry.pipeline->StageHasReadyResources(st)) {
+                continue;
+            }
+            if (!BbGnmReady::IsStageAdmitted(st, stage->pgm_hash,
+                                             entry.pipeline->ReadyStageState(st))) {
+                g_count.admit_miss.fetch_add(1, std::memory_order_relaxed);
+                return WitnessCheck::Mismatch;
+            }
+        }
     }
     if (!WitnessEnabled()) {
         return WitnessCheck::Match;
@@ -1459,6 +1482,18 @@ WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u3
 /// sends such a draw to the old path instead of recording it.
 bool GateCheckEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_GATE_CHECK");
+    return enabled;
+}
+
+/// The GNM admission is the ordinary path's last per-draw gate (GateReadySelection): a Ready
+/// pipeline whose stage state was not admitted for this draw's resources is handed to its
+/// non-Ready twin. D1 records from the publication's static state, so without this check it
+/// records such a draw with a plan whose baked T#/S# spec keys do not name the draw's resources;
+/// the compute prep then misses the bindless lookup and the draw reads null descriptors (the
+/// white UI frame and missing HUD of the TYPED+D1 corruption). Checking the thread-local
+/// admission of the game thread's current draw is a few comparisons; on by default.
+bool AdmitGateEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_ADMIT");
     return enabled;
 }
 
@@ -3391,7 +3426,7 @@ void Report() noexcept {
                 (unsigned long long)g_count.env_jitter_stale.exchange(0));
     std::printf("Game VK direct pipeline rejects: miss %llu, ineligible %llu, no-plan %llu, "
                 "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, seed %llu, "
-                "witness %llu\n",
+                "witness %llu, admit %llu\n",
                 (unsigned long long)g_count.pipe_miss.exchange(0),
                 (unsigned long long)g_count.pipe_ineligible.exchange(0),
                 (unsigned long long)g_count.pipe_no_plan.exchange(0),
@@ -3400,7 +3435,8 @@ void Report() noexcept {
                 (unsigned long long)g_count.pipe_miss_nocand.exchange(0),
                 (unsigned long long)g_count.pipe_miss_statics.exchange(0),
                 (unsigned long long)g_count.pipe_miss_seed.exchange(0),
-                (unsigned long long)g_count.pipe_miss_witness.exchange(0));
+                (unsigned long long)g_count.pipe_miss_witness.exchange(0),
+                (unsigned long long)g_count.admit_miss.exchange(0));
     std::printf("Game VK direct no-candidate pairs: ps_zero %llu, vs_zero %llu, pair_unknown "
                 "%llu\n",
                 (unsigned long long)g_count.pipe_miss_ps_zero.exchange(0),
