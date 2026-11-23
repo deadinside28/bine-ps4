@@ -372,11 +372,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         return reject(ExecuteReject::HashDynamic);
     }
     const BbLayer::GpuMemory& memory = BbLayer::GpuMemory::Get();
-    // Only an indexed span binds guest memory resolved as one in-place range at recording time.
-    // A source change (SourceVersion) elsewhere in the frame must not reject it; the check is
-    // limited to the blocks its index buffers actually covered. A span without an indexed draw
-    // reads every buffer through the GPU's own page tables and has no such snapshot to protect.
-    if (span.has_indexed) {
+    // Only a span with in-place bindings (index or hardware vertex buffers) binds guest memory
+    // resolved at recording time. A source change (SourceVersion) elsewhere in the frame must not
+    // reject non-in-place spans; a span without in-place bindings reads every buffer through the
+    // GPU's own page tables and has no such snapshot to protect.
+    if (span.has_in_place) {
         if (memory.SourceVersion() != span.gpu_write_seq) {
             ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_write_seq,
                                 memory.SourceVersion(), "source_version");
@@ -392,12 +392,12 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         rasterizer.DrainDrawPipe();
         scheduler.PopPendingOperations();
     }
-    // An in-place index read reads guest RAM: a GPU write into those blocks may live only in a
-    // VRAM mirror, so it must fall back inline before the span's commands run.
-    if (span.has_indexed) {
+    // An in-place index or vertex buffer read reads guest RAM: a GPU write into those blocks may
+    // live only in a VRAM mirror, so it must fall back inline before the span's commands run.
+    if (span.has_in_place) {
         const u32 block_shift = memory.BlockShift();
         VideoCore::BufferCache& buffer_cache = rasterizer.GetBufferCache();
-        for (const SpanIndexBlockRange& range : span.index_ranges) {
+        for (const SpanIndexBlockRange& range : span.in_place_ranges) {
             if (range.end_block <= range.first_block) {
                 continue;
             }
@@ -407,7 +407,8 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                 continue;
             }
             if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
-                ReportExecuteReject(ExecuteReject::Mem, span, addr, size, "index_gpu_modified");
+                ReportExecuteReject(ExecuteReject::Mem, span, addr, size,
+                                    "in_place_gpu_modified");
                 return reject(ExecuteReject::Mem);
             }
         }

@@ -3064,6 +3064,74 @@ void TestBuildHwVertexInput() {
     }
 }
 
+void TestHwVbCacheAndInPlaceRanges() {
+    GVK::HwVbCache cache{};
+    const auto fake_buf = [](u64 id) {
+        return vk::Buffer(reinterpret_cast<VkBuffer>(static_cast<std::uintptr_t>(id)));
+    };
+    vk::Buffer out_buf{};
+    u64 out_off = 0;
+
+    Check(!cache.Lookup(0x100000, 4096, 1, out_buf, out_off), "empty HwVbCache misses");
+    Check(!cache.Lookup(0, 4096, 1, out_buf, out_off), "zero va misses");
+    Check(!cache.Lookup(0x100000, 0, 1, out_buf, out_off), "zero size misses");
+
+    const vk::Buffer b1 = fake_buf(0x1111);
+    const vk::Buffer b2 = fake_buf(0x2222);
+    cache.Insert(0x100000, 4096, 1, b1, 0x200);
+    Check(cache.Lookup(0x100000, 4096, 1, out_buf, out_off) && out_buf == b1 && out_off == 0x200,
+          "HwVbCache hits matching (va, size, source_version)");
+    Check(!cache.Lookup(0x100000, 4096, 2, out_buf, out_off),
+          "HwVbCache misses on bumped source_version");
+    Check(!cache.Lookup(0x100000, 8192, 1, out_buf, out_off),
+          "HwVbCache misses on different size");
+
+    // Updating the same (va, size) under a newer source_version replaces the stale slot.
+    cache.Insert(0x100000, 4096, 2, b2, 0x400);
+    Check(cache.Lookup(0x100000, 4096, 2, out_buf, out_off) && out_buf == b2 && out_off == 0x400,
+          "HwVbCache hits updated source_version");
+    Check(!cache.Lookup(0x100000, 4096, 1, out_buf, out_off),
+          "old source_version no longer hits after replacement");
+
+    // 2-way set eviction: pick three keys landing in the same set.
+    const u32 target_set = GVK::HwVbCache::SetIndex(0x200000, 1024);
+    std::array<u64, 3> same_set_vas{};
+    u32 found = 0;
+    for (u64 va = 0x200000; found < 3; va += 0x1000) {
+        if (GVK::HwVbCache::SetIndex(va, 1024) == target_set) {
+            same_set_vas[found++] = va;
+        }
+    }
+    cache.Insert(same_set_vas[0], 1024, 5, fake_buf(1), 0x10);
+    cache.Insert(same_set_vas[1], 1024, 5, fake_buf(2), 0x20);
+    Check(cache.Lookup(same_set_vas[0], 1024, 5, out_buf, out_off) && out_off == 0x10,
+          "2-way set holds way 0");
+    Check(cache.Lookup(same_set_vas[1], 1024, 5, out_buf, out_off) && out_off == 0x20,
+          "2-way set holds way 1");
+    cache.Insert(same_set_vas[2], 1024, 5, fake_buf(3), 0x30);
+    Check(cache.Lookup(same_set_vas[2], 1024, 5, out_buf, out_off) && out_off == 0x30,
+          "3rd key in same set is cached");
+    const bool hit0 = cache.Lookup(same_set_vas[0], 1024, 5, out_buf, out_off);
+    const bool hit1 = cache.Lookup(same_set_vas[1], 1024, 5, out_buf, out_off);
+    Check(hit0 != hit1, "3rd key in 2-way set evicts exactly one prior way");
+
+    // RecordedSpan::in_place_ranges coalesces index + hardware VB ranges.
+    GVK::RecordedSpan span{};
+    constexpr u32 kShift = 16; // 64 KiB blocks
+    GVK::NoteSpanIndexRange(span.in_place_ranges, 0x100000, 0x4000, kShift); // IB: block 16
+    GVK::NoteSpanIndexRange(span.in_place_ranges, 0x200000, 0x8000, kShift); // VB0: block 32
+    GVK::NoteSpanIndexRange(span.in_place_ranges, 0x210000, 0x2000, kShift); // VB1: block 33 (adj)
+    span.has_in_place = true;
+    Check(span.has_in_place && span.in_place_ranges.size() == 2,
+          "in_place_ranges coalesces adjacent VB blocks separately from IB");
+    Check(span.in_place_ranges[0].first_block == 16 && span.in_place_ranges[0].end_block == 17,
+          "IB block range preserved");
+    Check(span.in_place_ranges[1].first_block == 32 && span.in_place_ranges[1].end_block == 34,
+          "adjacent VB blocks coalesced");
+    Check(GVK::SpanIndexRangeBytes(span.in_place_ranges[1], kShift) == 0x20000,
+          "coalesced VB byte window matches");
+}
+
 } // namespace
 
 int main() {
@@ -3126,6 +3194,7 @@ int main() {
     TestOpenPassClearNormMatchesLaterDraw();
     TestRecorderHooksWithoutDevice();
     TestBuildHwVertexInput();
+    TestHwVbCacheAndInPlaceRanges();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;
