@@ -65,7 +65,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                     bool table_draw_id,
                                     const GcnV2::Spirv::TessellationInfo* tess,
                                     const GcnV2::Spirv::GeometryInfo* geometry,
-                                    bool multistage, bool ready) {
+                                    bool multistage, bool ready, bool pulled) {
     if (!ShaderV2::Enabled() || code.empty()) {
         return;
     }
@@ -131,7 +131,9 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
         .allow_formatted = ShaderV2::ReadyFormattedWanted(),
         .uniform_flat = ShaderV2::ReadyUniformFlatWanted() && V2Ready::FlatRootsUsable(),
-        .flat_only = ShaderV2::ReadyFlatOnlyWanted() && V2Ready::FlatRootsUsable(),
+        .flat_only = (ShaderV2::ReadyFlatOnlyWanted() ||
+                      (ready && pulled && ShaderV2::ReadyPullFlatOnlyWanted())) &&
+                     V2Ready::FlatRootsUsable(),
         .bda_const = ShaderV2::ReadyBdaConstWanted(),
         .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
     };

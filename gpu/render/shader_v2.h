@@ -276,6 +276,17 @@ enum class ReadyResourceDetail : u8 {
 /// fallback arm. The draw's flat row must be complete; an unresolved entry reads the zero page.
 [[nodiscard]] bool ReadyFlatOnlyWanted();
 
+/// BB_V2_READY_PULL_FLAT_ONLY (with BB_V2_READY, BB_V2_READY_FLAT_ROOTS): a pulled Ready vertex
+/// module gets BB_V2_READY_FLAT_ONLY's flat reads even when the global flag is off. The recorder's
+/// rows are complete, so its pulled draws pay no page-table arm; the flag is part of the stage
+/// state, so the inline (hardware fetch) modules keep the old shape.
+[[nodiscard]] bool ReadyPullFlatOnlyWanted();
+
+/// BB_V2_READY_PULL_DST_SEL (with BB_V2_READY and BB_V2_READY_TYPED_SPEC): a pulled attribute's
+/// V# DST_SEL is copied into the pulled stage state and its hash, so the folded decoder emits
+/// the component selects as constants. Changes the module, so it is part of the stage state.
+[[nodiscard]] bool ReadyPullDstSelWanted();
+
 /// BB_V2_READY_BDA_CONST: a read-only PhysicalStorageBuffer load is emitted through a
 /// one-member Block with NonWritable, so the driver can use its constant (scalar) load path.
 [[nodiscard]] bool ReadyBdaConstWanted();

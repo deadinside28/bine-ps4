@@ -431,6 +431,11 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
                                          (u64(a.dword_offset) << 16) | (u64(a.inst_offset) << 24) |
                                          (u64(a.instance_data) << 32) | (u64(a.data_format) << 40) |
                                          (u64(a.num_format) << 48));
+            // BB_V2_READY_PULL_DST_SEL: the folded select is module content. Only then does it
+            // enter the hash, so the modules built before this field keep their key.
+            if (a.static_dst_sel) {
+                hash = HashCombine(hash, 0x44535453454C0000ull | a.dst_sel);
+            }
         }
     }
     if (info.scene_jitter) {

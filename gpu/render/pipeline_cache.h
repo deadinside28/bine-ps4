@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -240,6 +241,12 @@ public:
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams bine_params = {},
                                                 const PreparedDraw* bine_prepared = nullptr,
                                                 bool bine_indirect = false);
+
+    /// BB_GAME_VK_DIRECT: the pulled twin of a non-pulled Ready pipeline for the recorder's
+    /// catalog (BB_GAME_VK_DIRECT), built by a full selection in V2VertexPull::CatalogScope and
+    /// kept for the pipeline's lifetime. `plain` itself when it is not Ready, already pulled,
+    /// has no fetch shader, or no pulled form can be built. The drawing selection is untouched.
+    const GraphicsPipeline* CatalogTwin(const GraphicsPipeline* bine_plain);
 
     /// BB_V2_READY_DRAW_POOL=shadow: a read-only lookup of a pipeline by key, for a producer that
     /// must not compile and must not wait for a compile. Takes the graphics map's shared lock
@@ -482,7 +489,7 @@ private:
                          bool bine_tableDrawId = false,
                          const GcnV2::Spirv::TessellationInfo* bine_tess = nullptr,
                          const GcnV2::Spirv::GeometryInfo* bine_geometry = nullptr,
-                         bool bine_multistage = false, bool ready = false);
+                         bool bine_multistage = false, bool ready = false, bool bine_pulled = false);
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
     [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;
@@ -555,6 +562,9 @@ private:
     tsl::robin_map<GraphicsPipelineKey,
                    std::unique_ptr<GraphicsPipeline, std::default_delete<GraphicsPipeline>>>
         graphics_pipelines;
+    /// PipelineCache::CatalogTwin's answer per drawn pipeline; cleared with graphics_pipelines.
+    std::mutex catalog_twins_mutex;
+    std::unordered_map<const GraphicsPipeline*, const GraphicsPipeline*> catalog_twins;
     /// BB_SHADER_V2=on: modules of programs that fit the slice, by ShaderV2ModuleKey(stage
     /// hash). The GPU thread inserts; draw-preparation workers read (the entries never move and
     /// are never erased, so a returned pointer stays valid).

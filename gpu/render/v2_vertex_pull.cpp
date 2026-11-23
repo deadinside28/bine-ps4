@@ -63,20 +63,48 @@ bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
                   const std::function<bool(VAddr, u64)>& visit);
 } // namespace
 
-bool Wanted() {
-    // BB_PASS_LIGHT_VERTEX=pull is the pass-light experiment's way in: the pulled module is the
-    // only draw form that makes a light draw's vertex cost disappear. A pulled pipeline keeps the
-    // kStageVertexPulled flag in the Ready key, not a StageState bit, so the gate sees it as the
-    // module it is. BB_GAME_VK_DIRECT records secondaries only for pipelines without a
-    // fixed-function vertex input, so it pulls unless BB_V2_READY_VERTEX_PULL=0 says otherwise.
+namespace {
+/// The selections a catalog twin runs are nested only by construction, never recursively.
+thread_local u32 catalog_scope_depth = 0;
+
+bool ExplicitPull() {
+    static const bool on = bb_env_on("BB_V2_READY_VERTEX_PULL") || PassLight::VertexPull();
+    return on;
+}
+} // namespace
+
+bool CatalogWanted() {
+    // BB_GAME_VK_DIRECT records secondaries only for pipelines without a fixed-function vertex
+    // input, so every Ready pipeline it publishes needs a pulled form. BB_V2_READY_VERTEX_PULL=1
+    // asks for the pulled form everywhere; =0 keeps the catalog on the old path (nothing is
+    // published). A pulled pipeline keeps the kStageVertexPulled flag in the Ready key, not a
+    // StageState bit, so the gate sees it as the module it is.
     static const bool on = [] {
         if (!ShaderV2::ReadyWanted()) {
             return false;
         }
-        return bb_env_on("BB_V2_READY_VERTEX_PULL") || PassLight::VertexPull() ||
+        return ExplicitPull() ||
                (GameVkDirectRequested() && !bb_env_off("BB_V2_READY_VERTEX_PULL"));
     }();
     return on;
+}
+
+bool Wanted() {
+    // Outside a catalog publication the inline draw keeps the hardware vertex fetch: the pull
+    // costs 2-3x the VFETCH on the G-buffer, and only the recorder's secondaries cannot bind
+    // vertex buffers.
+    if (ExplicitPull()) {
+        return true;
+    }
+    return CatalogWanted() && catalog_scope_depth != 0;
+}
+
+CatalogScope::CatalogScope() noexcept {
+    ++catalog_scope_depth;
+}
+
+CatalogScope::~CatalogScope() noexcept {
+    --catalog_scope_depth;
 }
 
 bool CanPull(const Shader::Info& vs, const Shader::Gcn::FetchShaderData& fetch,
@@ -147,11 +175,14 @@ bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
     out = in;
     out.attributes.clear();
     out.pulled.clear();
+    // BB_V2_READY_PULL_DST_SEL: the fetch shader applies the V#'s DST_SEL; folding it into the
+    // pulled stage state (and its hash) turns the runtime select chain into constants.
+    const bool static_dst = ShaderV2::ReadyPullDstSelWanted();
     for (const auto& attrib : fetch->attributes) {
         u8 data_format{};
         u8 num_format{};
         PulledFormat(vs, attrib, data_format, num_format);
-        out.pulled.push_back({
+        GcnV2::Spirv::PulledVertexAttribute pulled{
             .dest_vgpr = attrib.dest_vgpr,
             .sgpr_base = attrib.sgpr_base,
             .dword_offset = attrib.dword_offset,
@@ -159,7 +190,16 @@ bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
             .instance_data = attrib.instance_data,
             .data_format = data_format,
             .num_format = num_format,
-        });
+        };
+        if (static_dst) {
+            // The raw 3-bit fields the runtime decoder reads; DstSelect()'s remap is the old
+            // path's value transform, not this select chain.
+            const auto sharp = attrib.GetSharp(vs);
+            pulled.dst_sel = u16(u32(sharp.dst_sel_x) | (u32(sharp.dst_sel_y) << 3) |
+                                 (u32(sharp.dst_sel_z) << 6) | (u32(sharp.dst_sel_w) << 9));
+            pulled.static_dst_sel = true;
+        }
+        out.pulled.push_back(pulled);
     }
     return true;
 }

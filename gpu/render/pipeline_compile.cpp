@@ -63,6 +63,7 @@ extern char** environ;
 #include "render/shader_capture.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_vertex_pull.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_float_modes.h"
 #include "render/vk_draw_prep.h"
@@ -218,6 +219,40 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         EnsureNonReadyFallback(pipeline, params, indirect);
     }
     return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain) {
+    if (plain == nullptr || !plain->UsesReady() || plain->VertexPulled() ||
+        !plain->GetFetchShader().has_value()) {
+        // Already the catalog's form: a pulled pipeline, one without vertex attributes (the
+        // publication's own no-vertex-input rule), or a non-Ready draw.
+        return plain;
+    }
+    {
+        const std::lock_guard lock{catalog_twins_mutex};
+        if (const auto it = catalog_twins.find(plain); it != catalog_twins.end()) {
+            return it->second;
+        }
+    }
+    const GraphicsPipeline* twin = nullptr;
+    {
+        // The drawing selection already ran in this draw: a full selection inside the scope
+        // builds (or finds) the pulled variant of the same key. The memo's plain variant cannot
+        // answer it (the form check in TryRememberedSelection misses once), and no non-Ready
+        // fallback is needed: this pipeline is only published, never drawn.
+        V2VertexPull::CatalogScope scope;
+        twin = GetGraphicsPipelineImpl({}, nullptr, false);
+    }
+    if (twin == nullptr || !twin->UsesReady() || !twin->VertexPulled()) {
+        // No pulled form for this draw's fetch (a format the decoder refuses, no attributes):
+        // publish the drawn pipeline itself; NotePublishPipeline decides its eligibility.
+        twin = plain;
+    }
+    {
+        const std::lock_guard lock{catalog_twins_mutex};
+        catalog_twins.emplace(plain, twin);
+    }
+    return twin;
 }
 
 void PipelineCache::EnsureNonReadyFallback(const GraphicsPipeline* pipeline,

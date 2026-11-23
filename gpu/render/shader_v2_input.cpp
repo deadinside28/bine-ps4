@@ -202,6 +202,9 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
         writer.Write(u32(a.dest_vgpr) | (u32(a.sgpr_base) << 8) | (u32(a.dword_offset) << 16) |
                      (u32(a.inst_offset) << 24));
         writer.Write(u32(a.instance_data) | (u32(a.data_format) << 8) | (u32(a.num_format) << 16));
+        // BB_V2_READY_PULL_DST_SEL: the folded V# select; the writer and the reader are the
+        // same binary (a shader-import worker), so the record simply grows by one word.
+        writer.Write(u32(a.dst_sel) | (u32(a.static_dst_sel) << 16));
     }
 }
 
@@ -279,13 +282,16 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
     }
     out.pulled.clear();
     for (u32 i = 0; i < pulled; ++i) {
-        u32 first = 0, second = 0;
+        u32 first = 0, second = 0, third = 0;
         reader.Read(first);
         reader.Read(second);
+        reader.Read(third);
         out.pulled.push_back({.dest_vgpr = u8(first), .sgpr_base = u8(first >> 8),
                               .dword_offset = u8(first >> 16), .inst_offset = u8(first >> 24),
                               .instance_data = u8(second), .data_format = u8(second >> 8),
-                              .num_format = u8(second >> 16)});
+                              .num_format = u8(second >> 16),
+                              .dst_sel = u16(third & 0xFFFFu),
+                              .static_dst_sel = (third >> 16) != 0});
     }
 }
 
