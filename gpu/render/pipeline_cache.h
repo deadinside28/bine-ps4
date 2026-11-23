@@ -244,8 +244,11 @@ public:
 
     /// BB_GAME_VK_DIRECT: the pulled twin of a non-pulled Ready pipeline for the recorder's
     /// catalog (BB_GAME_VK_DIRECT), built by a full selection in V2VertexPull::CatalogScope and
-    /// kept for the pipeline's lifetime. `plain` itself when it is not Ready, already pulled,
-    /// has no fetch shader, or no pulled form can be built. The drawing selection is untouched.
+    /// kept for the pipeline's lifetime. `plain` itself when it is not Ready, already pulled or
+    /// has no fetch shader; `plain` when the fetch can never be pulled; null while the pulled
+    /// form is not built yet (a transient admission refusal): the caller then publishes nothing,
+    /// because an ineligible directory entry would hide the twin built by a later retry. The
+    /// drawing selection is untouched.
     const GraphicsPipeline* CatalogTwin(const GraphicsPipeline* bine_plain);
 
     /// BB_V2_READY_DRAW_POOL=shadow: a read-only lookup of a pipeline by key, for a producer that

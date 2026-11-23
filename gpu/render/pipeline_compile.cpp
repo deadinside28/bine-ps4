@@ -278,9 +278,13 @@ const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain
     }
     if (++catalog_twin_attempts[plain] >= 64) {
         catalog_twin_attempts.erase(plain);
-        catalog_twins.emplace(plain, plain);
+        return nullptr;
     }
-    return plain;
+    // No twin yet: publish nothing. A plain Ready pipeline with a fetch shader is not eligible
+    // for the catalog anyway, and an ineligible directory entry is permanent (NotePublishPipeline
+    // skips a static refusal on every later draw), so publishing it here would hide the twin
+    // built by a later retry for the rest of the session.
+    return nullptr;
 }
 
 void PipelineCache::EnsureNonReadyFallback(const GraphicsPipeline* pipeline,
