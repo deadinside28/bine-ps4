@@ -349,6 +349,9 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         // execute before it, in recording order.
         rasterizer.FlushPendingGameVkSpans();
         NoteExecuteReject(reason);
+        if (reason != ExecuteReject::Mem && ReportEnabled()) {
+            NoteZeroAbExecOther(span.draws);
+        }
         ReleaseUnusedSpan(span);
         return false;
     };
@@ -378,6 +381,9 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     // GPU's own page tables and has no such snapshot to protect.
     if (span.has_in_place) {
         if (memory.SourceVersion() != span.gpu_write_seq) {
+            if (ReportEnabled()) {
+                NoteZeroAbExecMem(!span.hw_vb_pubs.empty(), span.draws);
+            }
             ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_write_seq,
                                 memory.SourceVersion(), "source_version");
             return reject(ExecuteReject::Mem);
@@ -407,13 +413,17 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                 continue;
             }
             if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
-                if (GameVkDirect::HwVfetchTwinEnabled()) {
-                    for (const RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
-                        if (item.pub != nullptr && item.first_block < range.end_block &&
-                            range.first_block < item.end_block) {
+                bool vb_overlap = false;
+                for (const RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                    if (item.first_block < range.end_block && range.first_block < item.end_block) {
+                        vb_overlap = true;
+                        if (GameVkDirect::HwVfetchTwinEnabled() && item.pub != nullptr) {
                             item.pub->gpu_vb_rejected.store(true, std::memory_order_release);
                         }
                     }
+                }
+                if (ReportEnabled()) {
+                    NoteZeroAbExecMem(vb_overlap, span.draws);
                 }
                 ReportExecuteReject(ExecuteReject::Mem, span, addr, size,
                                     "in_place_gpu_modified");

@@ -264,8 +264,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         scheduler.PopPendingOperations();
         if (!FilterDraw()) {
             SkipCensus::NoteDraw(SkipCensus::Site::PassOperation);
+            if (GameVkDirect::ReportEnabled()) {
+                GameVkDirect::NoteZeroAbSpecialFilter();
+            }
             return;
         }
+    }
+    if (GameVkDirect::ReportEnabled()) {
+        GameVkDirect::NoteZeroAbInlineDraw();
     }
     // BB_GAME_ASYNC: the pipeline selection below and the V# read in PostDraw both need the slot
     // the submission thread published for this packet. Hold it once around the whole draw: the
@@ -607,6 +613,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::ExecuteSpan};
     const auto reject = [&span](GameVkDirect::ExecuteReject reason) {
         GameVkDirect::NoteExecuteReject(reason);
+        if (GameVkDirect::ReportEnabled()) {
+            GameVkDirect::NoteZeroAbExecOther(span.draws);
+        }
         GameVkDirect::ReleaseUnusedSpan(span);
         return false;
     };
@@ -724,6 +733,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             GameVkDirect::NoteSpanExecuted();
             GameVkDirect::NoteDynamicHit(*published, span.draws);
             BbStats::span_draws.fetch_add(span.draws, std::memory_order_relaxed);
+            if (GameVkDirect::ReportEnabled()) {
+                GameVkDirect::NoteZeroAbSpanDraws(span.draws);
+            }
             NoteGameVkIdleWork(span.draws);
             return true;
         }
@@ -923,6 +935,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         GameVkDirect::NoteSpanExecuted();
         GameVkDirect::NoteDynamicHit(*published, span.draws);
         BbStats::span_draws.fetch_add(span.draws, std::memory_order_relaxed);
+        if (GameVkDirect::ReportEnabled()) {
+            GameVkDirect::NoteZeroAbSpanDraws(span.draws);
+        }
     };
     PrepareSpanDynamicMotion(span);
     if (GameVkDirect::PreDispatchEnabled()) {
@@ -1160,10 +1175,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         V2Ready::OnFrameBoundary(*this);
         if (GameVkDirect::Enabled()) {
             GameVkDirect::OnFrameBoundary(scheduler);
-            static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
-            static std::atomic<u64> frames{0};
-            if (report && (frames.fetch_add(1, std::memory_order_relaxed) % 120) == 0) {
-                GameVkDirect::Report();
+            if (GameVkDirect::ReportEnabled()) {
+                GameVkDirect::NoteZeroAbFrame();
+                static std::atomic<u64> frames{0};
+                if ((frames.fetch_add(1, std::memory_order_relaxed) % 120) == 0) {
+                    GameVkDirect::Report();
+                }
             }
         }
         if (auto* profiler = GpuProfiler::Get()) {
@@ -1799,7 +1816,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     // BB_GAME_VK_DIRECT=verify: the draw the walk reaches must select the pipeline the recorded
     // entry named and carry the same base offsets; the register delta alone cannot see either.
-    if (GameVkDirect::VerifyMode()) {
+    if (GameVkDirect::VerifyMode() &&
+        !(GameVkDirect::ZeroIndexEnabled() && num_indices == 0)) {
         GameVkDirect::VerifyPipeline(*pipeline, vertex_offset, instance_offset, index_offset);
     }
     BeginDraw(pipeline, state, is_indexed,
@@ -1815,6 +1833,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // BB_GAME_VK_DIRECT: the game's own GX threads find the Ready pipeline and the pass
     // environment here. Both are the values the draw was prepared and recorded with: the
     // handle (and the key the directory names) and the pass constants, sets and table epoch.
+    if (GameVkDirect::Enabled()) {
+        if (GameVkDirect::ReportEnabled()) {
+            if (!pipeline->UsesReady()) {
+                GameVkDirect::NoteZeroAbDrawKind(GameVkDirect::ZeroAbDrawKind::NonReady);
+            } else if (pipeline->IsMultiStageReady()) {
+                GameVkDirect::NoteZeroAbDrawKind(GameVkDirect::ZeroAbDrawKind::MultiStageReady);
+            }
+        }
+    }
     if (GameVkDirect::Enabled() && pipeline->UsesReady()) {
         // The drawn pipeline keeps the hardware vertex fetch; the catalog publishes its pulled
         // twin (a full selection cached per pipeline), because a recorded secondary binds no
