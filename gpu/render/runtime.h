@@ -125,6 +125,12 @@ public:
         BeforeImageAccess();
         return bool(B().pending_stages) || !B().image_barriers.empty();
     }
+    /// HasPendingBarriers without the read-only stages: a pending write or image transition only.
+    /// A span joining an open pass only reads what earlier draws wrote, so reads need no barrier.
+    [[nodiscard]] bool HasPendingWriteBarriers() {
+        BeforeImageAccess();
+        return HasPendingWrites() || !B().image_barriers.empty();
+    }
     /// AccessBuffer for a binding of the game's memory at `guest`: its write is also known by the
     /// game's address (PagedReadNeedsBarrier).
     void AccessGuestBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
