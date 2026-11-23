@@ -397,7 +397,10 @@ void FlushInputs(u32 first_slot, u32 count) noexcept;
 /// GPU thread: writes a dynamic draw's object motion parameter into its prep input record,
 /// flushes it, and clears the owning chunk's pre-dispatch mark so PreDispatchReadyChunks runs it.
 void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept;
+inline constexpr u32 kInputMultistageFlag = 1u << 1;
+
 [[nodiscard]] u64 RowsBaseBda() noexcept;
+[[nodiscard]] u64 MultiRowsBaseBda() noexcept;
 
 /// A reservation the caller abandoned before it could be submitted: marks those slots unused; the
 /// chunk itself is freed to reuse once no live slot of it remains.
@@ -417,7 +420,7 @@ void RetireCompleted(Scheduler& scheduler, bool refresh = false) noexcept;
 /// device rows with the shared compute pipeline, in `chunks` order, then emits one compute ->
 /// vertex|fragment shader-write/read barrier.
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
-                    std::span<const SlotChunk> chunks) noexcept;
+                    std::span<const SlotChunk> chunks, u64 rows_bda = 0) noexcept;
 
 /// Whether a pre-dispatch wave is packed into one slot-list dispatch
 /// (BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT; on unless set to 0).
