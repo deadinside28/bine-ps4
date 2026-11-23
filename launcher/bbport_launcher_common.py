@@ -408,10 +408,6 @@ def game_environment(s):
     env["BB_FPS"] = s["fps_mode"]
     if s["fps_limit"] > 0:
         env["BB_FPS_LIMIT"] = str(s["fps_limit"])
-    # BB_DRAW_PIPE from the shell wins: an explicit value (a D1 run, an A/B) is a choice the
-    # launcher's stored setting must not overwrite.
-    if s["draw_pipe"] and "BB_DRAW_PIPE" not in os.environ:
-        env["BB_DRAW_PIPE"] = s["draw_pipe"]
     if s["mangohud"]:
         env["MANGOHUD"] = "1"
         # Its default lines and the game's RAM and VRAM (a MANGOHUD_CONFIG of the user's wins;
@@ -443,6 +439,12 @@ def game_environment(s):
         if "=" in item:
             key, value = item.split("=", 1)
             env[key] = value
+    # BB_DRAW_PIPE from the shell or extra_env wins: an explicit value is a choice the launcher's
+    # stored setting must not overwrite. When BB_GAME_VK_DIRECT is on (1/on/true/verify), leave
+    # BB_DRAW_PIPE unset unless explicitly provided so DrawPipeWanted() keeps stage B off.
+    if (s["draw_pipe"] and "BB_DRAW_PIPE" not in env
+            and env.get("BB_GAME_VK_DIRECT") not in ("1", "on", "true", "verify")):
+        env["BB_DRAW_PIPE"] = s["draw_pipe"]
     return env
 
 
