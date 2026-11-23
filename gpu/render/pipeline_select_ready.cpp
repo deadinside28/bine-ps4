@@ -111,28 +111,29 @@ const GraphicsPipeline* PipelineCache::TryReadySelection(RememberedHeader& h,
         V2Ready::NoteReadySelection(true);
         return v.pipeline;
     };
-    // A pulled variant of the same draw state wins over an unpulled one: only the former lets
-    // the recorder's secondaries bind it.
+    // The kind of vertex module the caller asked for: a catalog publication needs the pulled
+    // form (only it lets the recorder's secondaries bind the pipeline), an inline draw keeps
+    // the hardware fetch. A remembered variant of the other form runs the full selection once
+    // so it can build the requested one.
+    const bool want_pull = V2VertexPull::Wanted();
+    const auto other_form = [&](const RememberedVariant& v) {
+        return v.pipeline->UsesReady() && v.pipeline->VertexPulled() != want_pull;
+    };
     for (auto& v : h.variants) {
-        if (matches(v) && v.pipeline->VertexPulled()) {
+        if (matches(v) && !other_form(v)) {
             return take(v);
         }
     }
     for (auto& v : h.variants) {
-        if (!matches(v)) {
+        if (!matches(v) || !other_form(v)) {
             continue;
         }
-        // The draw can be pulled but the remembered Ready pipeline is not: run the full
-        // selection once, which builds/selects the pulled variant. On the next draws the
-        // pulled variant is remembered (or this one is used when the upgrade really cannot
-        // happen, e.g. the translator refuses the module).
-        if (fetch != nullptr && V2VertexPull::Wanted() &&
-            V2VertexPull::CanPull(h.vs->info, *fetch, motion)) {
-            if (!v.pull_upgrade_tried) {
-                v.pull_upgrade_tried = true;
-                ++remembered_misses;
-                return nullptr;
-            }
+        // The form the caller wants may not be buildable (the translator refuses the module):
+        // try the full selection once, then draw with what the memo has.
+        if (V2VertexPull::CatalogWanted() && !v.pull_upgrade_tried) {
+            v.pull_upgrade_tried = true;
+            ++remembered_misses;
+            return nullptr;
         }
         return take(v);
     }

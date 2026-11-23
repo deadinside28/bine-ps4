@@ -1802,7 +1802,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // environment here. Both are the values the draw was prepared and recorded with: the
     // handle (and the key the directory names) and the pass constants, sets and table epoch.
     if (GameVkDirect::Enabled() && pipeline->UsesReady()) {
-        GameVkDirect::NotePublishPipeline(*pipeline, *pipeline, regs);
+        // The drawn pipeline keeps the hardware vertex fetch; the catalog publishes its pulled
+        // twin (a full selection cached per pipeline), because a recorded secondary binds no
+        // vertex buffers. A draw whose fetch cannot be pulled publishes as it is.
+        const GraphicsPipeline* const catalog = pipeline_cache.CatalogTwin(pipeline);
+        if (catalog != nullptr) {
+            GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs);
+        }
         // Only a scene pass reads the jitter buffer; every other pass must hold the zero the
         // inline pass start would write there, not the last scene value still kept above.
         const bool jitter_scene =

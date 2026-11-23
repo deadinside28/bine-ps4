@@ -27,8 +27,25 @@ class Scheduler;
 
 namespace Vulkan::V2VertexPull {
 
-/// BB_V2_READY_VERTEX_PULL=1 (default 0) with BB_V2_READY active.
+/// BB_V2_READY_VERTEX_PULL=1 (default 0) with BB_V2_READY active: every Ready vertex module
+/// pulls its attributes; a PassLight pull draw does too.
 [[nodiscard]] bool Wanted();
+
+/// BB_GAME_VK_DIRECT: the recorder's catalog names only pipelines without a fixed-function vertex
+/// input, so a pulled twin of each published Ready pipeline has to exist. The inline draw itself
+/// keeps the hardware vertex fetch (Wanted() is false outside a CatalogScope unless
+/// BB_V2_READY_VERTEX_PULL=1 was asked for explicitly).
+[[nodiscard]] bool CatalogWanted();
+
+/// Makes Wanted() true for the selection that builds a catalog twin (thread-local, one scope
+/// around the second selection of the draw; the drawing selection itself stays unpulled).
+class CatalogScope {
+public:
+    CatalogScope() noexcept;
+    ~CatalogScope() noexcept;
+    CatalogScope(const CatalogScope&) = delete;
+    CatalogScope& operator=(const CatalogScope&) = delete;
+};
 
 /// Whether this draw's fetch shader can be pulled at all: the switch is on, the mode the stage
 /// is specialized for is supported, and every current V# uses a format the decoder covers.

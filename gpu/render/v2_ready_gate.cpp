@@ -72,7 +72,7 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
 }
 
 u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool scene_mip_bias,
-               bool multistage) {
+               bool multistage, bool flat_only) {
     // The page cache, its one-walk read, the cost diagnostic, the wide SRT reader, the pushed T#/S#
     // index, the typed element's wide read, the uniform read and the flat roots all change the
     // emitted module, so each is part of the key, like allow_images/verify. cost is two bits
@@ -110,7 +110,7 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(ShaderV2::ReadyLazySharpWanted() && IndexUsable() && !verify) << 28) |
                       (u64(ShaderV2::ReadyIndexPrologueWanted() && FlatRootsUsable()) << 29) |
                       (u64(ShaderV2::ReadyUniformFlatWanted() && FlatRootsUsable()) << 30) |
-                      (u64(ShaderV2::ReadyFlatOnlyWanted() && FlatRootsUsable()) << 31) |
+                      (u64(flat_only && FlatRootsUsable()) << 31) |
                       (u64(ShaderV2::ReadyBdaConstWanted()) << 32) |
                       (u64(ShaderV2::ReadyTypedLazyWindowWanted()) << 33);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);

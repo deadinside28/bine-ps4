@@ -772,6 +772,10 @@ void PipelineCache::DropPreloaded() {
         std::unique_lock lk{graphics_mutex};
         graphics_pipelines.clear();
     }
+    {
+        const std::lock_guard lock{catalog_twins_mutex};
+        catalog_twins.clear();
+    }
     compute_pipelines.clear();
     ForgetRemembered();
     {

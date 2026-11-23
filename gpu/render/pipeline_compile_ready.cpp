@@ -77,12 +77,18 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
                                       std::popcount(eff_mrt & 0xffu) >= 5 &&
                                       ShaderV2::ReadyMipBiasWanted() &&
                                       V2Ready::SceneMipBiasActive();
+    // BB_V2_READY_PULL_FLAT_ONLY: the pulled module (the recorder's draws) gets the flat-read
+    // form without forcing it on the inline hardware-fetch modules. The bit is module content,
+    // so the stage state and the compiled module always agree.
+    const bool flat_only =
+        ShaderV2::ReadyFlatOnlyWanted() || (pulled && ShaderV2::ReadyPullFlatOnlyWanted());
     state = V2Ready::StageState(state, profile.sparse_page_shift, ShaderV2::ReadyImagesWanted(),
-                                ShaderV2::ReadyVerifyWanted(), stage_scene_mip_bias, multistage);
+                                ShaderV2::ReadyVerifyWanted(), stage_scene_mip_bias, multistage,
+                                flat_only);
     key = PipelineStore::ShaderV2ModuleKey(
         ShaderV2::StageHash(info.pgm_hash, u32(info.sw_stage), state));
     if (!worker) CompileV2Module(info, code, state, vertex, fragment, modes,
-        nullptr, false, false, tess, geometry, multistage, true);
+        nullptr, false, false, tess, geometry, multistage, true, pulled);
     const auto* module = FindV2ModuleByKey(key);
     if (!module || !module->ready) {
         if (out_reason != nullptr) {

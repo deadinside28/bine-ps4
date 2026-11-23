@@ -586,6 +586,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             // not hand this draw the wrong folded decoder. Kept lazy: only a Ready pulled
             // variant asks for it.
             u64 pulled_ready_fetch = 0;
+            const bool want_pull = V2VertexPull::Wanted();
             for (size_t variant = 0; variant < RememberedDrawVariants; ++variant) {
                 RememberedVariant& v = h.variants[variant];
                 // The variant holds one pipeline for one full stage state: the descriptors and
@@ -593,6 +594,20 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 if (v.pipeline == nullptr || v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
                     v.fetch != fetch_spec || v.motion != u8(motion) ||
                     v.table_formats != spec_table_formats) {
+                    continue;
+                }
+                // A catalog publication wants the pulled form, an inline draw the hardware
+                // fetch: a remembered variant of the other form misses once (the full
+                // selection then builds the requested one, or the draw keeps this one when
+                // the translator cannot build it).
+                const bool other_form = v.pipeline->UsesReady() &&
+                                        v.pipeline->VertexPulled() != want_pull;
+                if (other_form && V2VertexPull::CatalogWanted() && !v.pull_upgrade_tried) {
+                    v.pull_upgrade_tried = true;
+                    ++remembered_misses;
+                    return nullptr;
+                }
+                if (other_form) {
                     continue;
                 }
                 if (v.pipeline->UsesReady() && v.pipeline->VertexPulled() &&
@@ -611,18 +626,6 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 }
                 if (suppress_ready_ && v.pipeline->UsesReady()) continue;
                 if (!V2Ready::PipelineAllowed(*v.pipeline)) continue;
-                if (!suppress_ready_ && v.pipeline->UsesReady() &&
-                    !v.pipeline->VertexPulled() && V2VertexPull::Wanted() &&
-                    !v.pull_upgrade_tried && h.vs != nullptr) {
-                    // The remembered Ready pipeline has no pulled vertex module: the full
-                    // selection may build one (BB_GAME_VK_DIRECT secondaries need it).
-                    const auto* fetch = Shader::Gcn::ParseFetchShaderRef(h.vs->info);
-                    if (fetch != nullptr && V2VertexPull::CanPull(h.vs->info, *fetch, motion)) {
-                        v.pull_upgrade_tried = true;
-                        ++remembered_misses;
-                        return nullptr;
-                    }
-                }
                 if (!suppress_ready_ && !v.pipeline->UsesReady() &&
                     (!motion || ShaderV2::ReadyMotionWanted()) && V2Ready::Available()) {
                     // BB_V2_READY_PLAIN_UPGRADE: a Ready variant of one of the pair's stages was
@@ -746,12 +749,24 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         // set as the Ready variants do. Kept lazy: only a Ready pulled entry asks.
         bool pulled_fetch_known = false;
         u64 pulled_fetch = 0;
+        const bool want_pull = V2VertexPull::Wanted();
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
                 e.ps != h.ps || e.vs_perm != vs_perm || e.ps_perm != ps_perm ||
                 e.motion != u8(motion) || e.table_formats != table_formats ||
                 e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state) {
+                continue;
+            }
+            // The same form rule as the remembered variants above.
+            const bool other_form =
+                e.pipeline->UsesReady() && e.pipeline->VertexPulled() != want_pull;
+            if (other_form && V2VertexPull::CatalogWanted() && !e.pull_upgrade_tried) {
+                e.pull_upgrade_tried = true;
+                ++remembered_misses;
+                return nullptr;
+            }
+            if (other_form) {
                 continue;
             }
             if (ShaderV2::ReadyTypedPullWanted() && h.vs != nullptr &&
@@ -768,17 +783,6 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             if (suppress_ready_ && e.pipeline->UsesReady()) continue;
             if (!V2Ready::PipelineAllowed(*e.pipeline)) continue;
             if (e.pipeline->UsesReady()) {
-                if (!suppress_ready_ && !e.pipeline->VertexPulled() && V2VertexPull::Wanted() &&
-                    !e.pull_upgrade_tried && h.vs != nullptr) {
-                    // Same one-shot upgrade as a remembered variant: run the full selection
-                    // once so it can choose or build the pulled Ready pipeline.
-                    const auto* fetch = Shader::Gcn::ParseFetchShaderRef(h.vs->info);
-                    if (fetch != nullptr && V2VertexPull::CanPull(h.vs->info, *fetch, motion)) {
-                        e.pull_upgrade_tried = true;
-                        ++remembered_misses;
-                        return nullptr;
-                    }
-                }
                 ready_entry = &e;
                 break;
             }

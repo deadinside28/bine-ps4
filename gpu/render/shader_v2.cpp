@@ -905,6 +905,20 @@ bool ReadyFlatOnlyWanted() {
     return on;
 }
 
+bool ReadyPullFlatOnlyWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_PULL_FLAT_ONLY") && ReadyFlatRootsWanted();
+    }();
+    return on;
+}
+
+bool ReadyPullDstSelWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_PULL_DST_SEL") && ReadyTypedSpecWanted();
+    }();
+    return on;
+}
+
 bool ReadyBdaConstWanted() {
     static const bool on = [] {
         return ReadyWanted() && bb_env_on("BB_V2_READY_BDA_CONST");
