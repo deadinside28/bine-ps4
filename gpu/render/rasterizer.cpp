@@ -1818,8 +1818,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // single-call selection state, which belongs to the GPU thread. The catalog is not
         // supported together with the draw pipe (Rasterizer::DrawPipeWanted turns stage B off
         // under BB_GAME_VK_DIRECT), so there the drawn pipeline is the publication.
+        const bool hw_vfetch =
+            GameVkDirect::HwVfetchEnabled() && instance.IsVertexInputDynamicState();
         const GraphicsPipeline* const catalog =
-            DrawPipe::OnStageB() ? pipeline : pipeline_cache.CatalogTwin(pipeline);
+            (hw_vfetch || DrawPipe::OnStageB()) ? pipeline : pipeline_cache.CatalogTwin(pipeline);
         if (catalog != nullptr) {
             GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs, pipeline->Handle());
         }

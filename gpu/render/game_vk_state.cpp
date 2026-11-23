@@ -11,8 +11,10 @@
 #include <tuple>
 
 #include "gcn/regs_targets.h"
+#include "render/game_vk_directory.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_rendering_formats.h"
+#include "shader/frontend/fetch_shader.h"
 #include "vulkan/instance.h"
 
 namespace Vulkan::GameVkDirect {
@@ -1001,7 +1003,8 @@ bool DrawStateKnown(std::span<const u64> known, u32 known_words, bool indexed) n
 
 void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
                       const float target_scale[2], const DynamicDeviceCaps& caps,
-                      const vk::ColorComponentFlags* write_masks) noexcept {
+                      const vk::ColorComponentFlags* write_masks,
+                      bool emit_empty_vertex_input) noexcept {
     const Gcn::Scissor combined = CombinedScissor(regs);
     const auto& ctl = regs.viewport_control;
     const bool scaled = target_scale[0] != 1.0f || target_scale[1] != 1.0f;
@@ -1126,12 +1129,87 @@ void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
     if (caps.color_write_mask && write_masks != nullptr) {
         cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, write_masks);
     }
-    if (caps.dynamic_vertex_input) {
+    if (caps.dynamic_vertex_input && emit_empty_vertex_input) {
         // Every pipeline GameVkDirect records declares no fixed-function vertex input (it pulls
         // its attributes or has no fetch shader); dynamic state may not stay unset between a
         // pipeline bind and the draw (VUID-vkCmdDraw-None-04914 / -Input-07939).
         cmd.setVertexInputEXT({}, {});
     }
+}
+
+bool BuildHwVertexInput(std::span<const WitnessAttribute> attributes,
+                        std::span<const Gcn::Buffer> sharps, u32 rate0, u32 rate1,
+                        u32 max_vertex_stride, HwVertexInputDesc& out) noexcept {
+    using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+    if (attributes.size() != sharps.size() || attributes.size() > kMaxHwVertexAttributes) {
+        return false;
+    }
+    out.count = u32(attributes.size());
+    for (u32 i = 0; i < out.count; ++i) {
+        const WitnessAttribute& attr = attributes[i];
+        const Gcn::Buffer& sharp = sharps[i];
+        if (attr.semantic != i) {
+            return false;
+        }
+        const vk::Format format =
+            GcnToVk::TrySurfaceFormat(sharp.GetDataFmt(), sharp.GetNumberFmt());
+        if (format == vk::Format::eUndefined) {
+            return false;
+        }
+        const u32 stride = sharp.GetStride();
+        if (stride > max_vertex_stride) {
+            return false;
+        }
+        vk::VertexInputRate input_rate = vk::VertexInputRate::eVertex;
+        u32 divisor = 1;
+        switch (InstanceIdType(attr.instance_data)) {
+        case InstanceIdType::None:
+            input_rate = vk::VertexInputRate::eVertex;
+            divisor = 1;
+            break;
+        case InstanceIdType::OverStepRate0:
+            input_rate = vk::VertexInputRate::eInstance;
+            divisor = rate0;
+            break;
+        case InstanceIdType::OverStepRate1:
+            input_rate = vk::VertexInputRate::eInstance;
+            divisor = rate1;
+            break;
+        case InstanceIdType::Plain:
+            input_rate = vk::VertexInputRate::eInstance;
+            divisor = 1;
+            break;
+        default:
+            return false;
+        }
+        if (divisor == 0) {
+            return false;
+        }
+        const u64 size =
+            stride == 0 ? u64(sharp.num_records) : u64(stride) * u64(sharp.num_records);
+        if (size > kMaxHwVertexBufferBytes) {
+            return false;
+        }
+        const u64 va = sharp.base_address;
+        if (va != 0 && size != 0 && size - 1 > ~u64{0} - va) {
+            return false;
+        }
+        out.attrs[i] = vk::VertexInputAttributeDescription2EXT{
+            .location = attr.semantic,
+            .binding = attr.semantic,
+            .format = format,
+            .offset = 0,
+        };
+        out.bindings[i] = vk::VertexInputBindingDescription2EXT{
+            .binding = attr.semantic,
+            .stride = stride,
+            .inputRate = input_rate,
+            .divisor = divisor,
+        };
+        out.vas[i] = (va != 0 && size != 0) ? va : 0;
+        out.sizes[i] = (va != 0 && size != 0) ? size : 0;
+    }
+    return true;
 }
 
 } // namespace Vulkan::GameVkDirect

@@ -1013,7 +1013,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (13)
+## Experimental (14)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1022,6 +1022,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_BATCH_READY` | =1: a span may join a pending same-pass run while V2Ready has pending table work or the invalidation epoch moved, as long as that run is not yet part of an open pass and the table epoch and masks still match (its flush re-prepares and re-dispatches); the default keeps the strict join so a run is never extended across a table epoch it did not dispatch under |
 | `BB_GAME_VK_DIRECT_CLEAR_KEEP` | =1: a game span rejected after its pass began puts the consumed colour clear bits back, so the inline fallback still executes the game's clear (default: off) |
 | `BB_GAME_VK_DIRECT_GATE_FILTER` | =1: a draw the per-draw Ready gates would refuse (a stage root or V# in CE RAM or not backed, an unready program, an unadmitted stage state) falls back to the old path instead of being recorded; the filter also evaluates the gates BB_GAME_VK_DIRECT_GATE_CHECK counts (default: off; on the 2026-11-23 Deck D1 scene it sent back 101.8k of 182.9k draws and coverage fell 64.1 % -> 7.9 %) |
+| `BB_GAME_VK_DIRECT_HW_VFETCH` | =1: publish and record non-pulled Ready pipelines in BB_GAME_VK_DIRECT secondaries using dynamic vertex input (VK_EXT_vertex_input_dynamic_state) and in-place vertex buffer bindings instead of pulled catalog twins (default: off) |
 | `BB_GAME_VK_DIRECT_INHERITED_QUERIES` | =0 / 1 (default 1): allow BB_GAME_VK_DIRECT secondaries to execute inside active Vulkan occlusion queries when the device supports inheritedQueries |
 | `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |
 | `BB_GAME_VK_DIRECT_MOTION_KEY` | =1: include the pass constant motion_param in a span's environment: a span recorded with a stale UI-edge parameter does not execute or join a batch (default: off) |

@@ -93,6 +93,7 @@ struct Counters {
     std::atomic<u64> spans_rejected_env{0};
     std::atomic<u64> spans_rejected_pipeline{0};
     std::atomic<u64> spans_rejected_index{0};
+    std::atomic<u64> spans_rejected_vfetch{0};
     std::atomic<u64> spans_rejected_limit{0};
     std::atomic<u64> spans_rejected_state{0};
     std::atomic<u64> spans_rejected_execute{0};
@@ -219,6 +220,7 @@ struct Counters {
         spans_rejected_env.store(0, std::memory_order_relaxed);
         spans_rejected_pipeline.store(0, std::memory_order_relaxed);
         spans_rejected_index.store(0, std::memory_order_relaxed);
+        spans_rejected_vfetch.store(0, std::memory_order_relaxed);
         spans_rejected_limit.store(0, std::memory_order_relaxed);
         spans_rejected_state.store(0, std::memory_order_relaxed);
         spans_rejected_execute.store(0, std::memory_order_relaxed);
@@ -436,6 +438,13 @@ struct GameThreadCtx {
         u64 last_index_offset = 0;
         vk::IndexType last_index_type = vk::IndexType::eUint16;
         bool has_last_index = false;
+        /// The last vkCmdSetVertexInputEXT / vkCmdBindVertexBuffers2 this secondary emitted.
+        bool has_last_vertex_input = false;
+        u64 last_vertex_input_hash = 0;
+        std::array<vk::Buffer, kMaxHwVertexAttributes> last_vb_buffers{};
+        std::array<vk::DeviceSize, kMaxHwVertexAttributes> last_vb_offsets{};
+        std::array<vk::DeviceSize, kMaxHwVertexAttributes> last_vb_sizes{};
+        u32 last_vb_count = 0;
         /// The register writes up to the last accepted draw; PublishBuild finalizes it.
         SpanDeltaTracker delta{};
         /// FNV-1a of the packets walked since `span.start_addr`: `pending_*` covers every word
@@ -692,6 +701,12 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_index_offset = 0;
     build.last_index_type = vk::IndexType::eUint16;
     build.has_last_index = false;
+    build.has_last_vertex_input = false;
+    build.last_vertex_input_hash = 0;
+    build.last_vb_buffers = {};
+    build.last_vb_offsets = {};
+    build.last_vb_sizes = {};
+    build.last_vb_count = 0;
     build.last_cpass = {};
     build.last_write_masks = {};
     build.has_last_write_masks = false;
@@ -1389,8 +1404,8 @@ u64 WitnessMix(u64 hash, u64 value) noexcept {
 /// pair, the V# at its dword offset, then the instruction's typed-format override, exactly as
 /// VertexAttribute::GetSharp builds it. Only word 3 (dst_sel/num_format/data_format/type) names
 /// the format; the base address and stride are per-draw data the module reads at run time.
-bool WitnessFetchWord3(const WitnessAttribute& attr, std::span<const u32> ud,
-                       u32& word3) noexcept {
+bool WitnessFetchSharp(const WitnessAttribute& attr, std::span<const u32> ud,
+                       Gcn::Buffer& out_sharp) noexcept {
     if (u32(attr.sgpr_base) + 1 >= ud.size()) {
         return false;
     }
@@ -1400,15 +1415,154 @@ bool WitnessFetchWord3(const WitnessAttribute& attr, std::span<const u32> ud,
     if (table != 0) {
         V2BindTables::Snapshot(table + u64(attr.dword_offset) * 4, 16, words);
     }
-    Gcn::Buffer sharp;
-    std::memcpy(&sharp, words.data(), sizeof(sharp));
-    sharp.base_address += attr.inst_offset;
+    std::memcpy(&out_sharp, words.data(), sizeof(out_sharp));
+    out_sharp.base_address += attr.inst_offset;
     if (attr.data_format != 0) {
-        sharp.data_format = attr.data_format;
-        sharp.num_format = attr.num_format;
+        out_sharp.data_format = attr.data_format;
+        out_sharp.num_format = attr.num_format;
+    }
+    return true;
+}
+
+bool WitnessFetchWord3(const WitnessAttribute& attr, std::span<const u32> ud,
+                       u32& word3) noexcept {
+    Gcn::Buffer sharp;
+    if (!WitnessFetchSharp(attr, ud, sharp)) {
+        return false;
     }
     std::memcpy(&word3, reinterpret_cast<const u8*>(&sharp) + 12, sizeof(word3));
     return true;
+}
+
+bool ResolveHwVertexBuffers(const PublishedPipeline& pub, const Gcn::Regs& effective,
+                            const DynamicDeviceCaps& caps, HwVertexInputDesc& out_vi,
+                            std::array<vk::Buffer, kMaxHwVertexAttributes>& out_buffers,
+                            std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_offsets,
+                            std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_sizes) noexcept {
+    const u32 count = u32(pub.fetch_attributes.size());
+    if (count > kMaxHwVertexAttributes) {
+        return false;
+    }
+    std::array<Gcn::Buffer, kMaxHwVertexAttributes> sharps{};
+    const std::span<const u32> vs_ud = effective.vs_program.user_data;
+    for (u32 i = 0; i < count; ++i) {
+        if (!WitnessFetchSharp(pub.fetch_attributes[i], vs_ud, sharps[i])) {
+            return false;
+        }
+    }
+    if (!BuildHwVertexInput(pub.fetch_attributes, {sharps.data(), count},
+                            effective.vgt_instance_step_rate_0,
+                            effective.vgt_instance_step_rate_1, caps.max_vertex_stride, out_vi)) {
+        return false;
+    }
+    if (count == 0) {
+        return true;
+    }
+    if (g_gpu_memory == nullptr) {
+        for (u32 i = 0; i < count; ++i) {
+            if (out_vi.vas[i] != 0) {
+                return false;
+            }
+            out_buffers[i] = VK_NULL_HANDLE;
+            out_offsets[i] = 0;
+            out_sizes[i] = 0;
+        }
+        return true;
+    }
+    struct Range {
+        u64 begin = 0;
+        u64 end = 0;
+        u32 members = 0;
+        BbLayer::InPlaceBinding binding{};
+        bool resolved = false;
+    };
+    std::array<Range, kMaxHwVertexAttributes> ranges{};
+    u32 range_count = 0;
+    for (u32 i = 0; i < count; ++i) {
+        if (out_vi.vas[i] == 0 || out_vi.sizes[i] == 0) {
+            out_buffers[i] = VK_NULL_HANDLE;
+            out_offsets[i] = 0;
+            out_sizes[i] = 0;
+            continue;
+        }
+        ranges[range_count++] = Range{
+            .begin = out_vi.vas[i],
+            .end = out_vi.vas[i] + out_vi.sizes[i],
+            .members = 1,
+        };
+    }
+    if (range_count == 0) {
+        return true;
+    }
+    std::sort(ranges.begin(), ranges.begin() + range_count,
+              [](const Range& a, const Range& b) { return a.begin < b.begin; });
+    u32 merged_count = 0;
+    for (u32 i = 0; i < range_count; ++i) {
+        if (merged_count == 0 || ranges[merged_count - 1].end < ranges[i].begin) {
+            ranges[merged_count++] = ranges[i];
+        } else {
+            ranges[merged_count - 1].end = std::max(ranges[merged_count - 1].end, ranges[i].end);
+            ++ranges[merged_count - 1].members;
+        }
+    }
+    bool need_individual = false;
+    for (u32 m = 0; m < merged_count; ++m) {
+        ranges[m].resolved = g_gpu_memory->ResolveInPlaceNoPopulate(
+            ranges[m].begin, ranges[m].end - ranges[m].begin, ranges[m].binding);
+        if (!ranges[m].resolved) {
+            if (ranges[m].members == 1) {
+                return false;
+            }
+            need_individual = true;
+        }
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const u64 va = out_vi.vas[i];
+        const u64 size = out_vi.sizes[i];
+        if (va == 0 || size == 0) {
+            continue;
+        }
+        bool bound = false;
+        for (u32 m = 0; m < merged_count; ++m) {
+            if (ranges[m].resolved && va >= ranges[m].begin && va + size <= ranges[m].end) {
+                out_buffers[i] = vk::Buffer(ranges[m].binding.buffer);
+                out_offsets[i] = ranges[m].binding.offset + (va - ranges[m].begin);
+                out_sizes[i] = size;
+                bound = true;
+                break;
+            }
+        }
+        if (!bound) {
+            if (!need_individual) {
+                return false;
+            }
+            BbLayer::InPlaceBinding binding{};
+            if (!g_gpu_memory->ResolveInPlaceNoPopulate(va, size, binding) ||
+                binding.buffer == VK_NULL_HANDLE) {
+                return false;
+            }
+            out_buffers[i] = vk::Buffer(binding.buffer);
+            out_offsets[i] = binding.offset;
+            out_sizes[i] = size;
+        }
+        if (!out_buffers[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+u64 HashHwVertexInput(const HwVertexInputDesc& desc) noexcept {
+    u64 h = WitnessMix(0x485756494E505554ull, desc.count); // "HWVINPUT"
+    for (u32 i = 0; i < desc.count; ++i) {
+        const auto& b = desc.bindings[i];
+        const auto& a = desc.attrs[i];
+        h = WitnessMix(h, u64(b.binding) | (u64(b.stride) << 8) | (u64(b.inputRate) << 40));
+        h = WitnessMix(h, u64(b.divisor) | (u64(a.location) << 32) | (u64(a.binding) << 40) |
+                              (u64(a.format) << 48));
+        h = WitnessMix(h, a.offset);
+    }
+    return h;
 }
 
 /// Word 3 of one plan V# as the draw's own user data resolves it. A table V# is read through the
@@ -2376,6 +2530,19 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         return false;
     }
 
+    HwVertexInputDesc hw_vi{};
+    std::array<vk::Buffer, kMaxHwVertexAttributes> hw_vb_buffers{};
+    std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_offsets{};
+    std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_sizes{};
+    if (pub->hw_vertex_input) {
+        if (!ResolveHwVertexBuffers(*pub, *effective, env.caps, hw_vi, hw_vb_buffers,
+                                    hw_vb_offsets, hw_vb_sizes)) {
+            g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
+            ReportDrawReject("vfetch", nullptr, stream, pub);
+            return false;
+        }
+    }
+
     // A span is one pass instance: everything the executor re-checks must still name it. The
     // invalidation epoch is deliberately absent: a bump only stales the rows, and
     // PreDispatchReadyChunks re-dispatches them with the live epoch. The source version is
@@ -2486,21 +2653,59 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         const RecordProfScope bine_prof{ctx, RecordProf::HashDynamic};
         return HashDynamicBaseState(*effective);
     }();
+    const bool emit_empty_vi = !pub->hw_vertex_input || hw_vi.count == 0;
     if (ctx.build.last_dynamic_hash != dynamic_hash) {
         EmitDynamicState(cmd, *effective, env.target_scale, env.caps,
-                         pub->write_masks.data());
+                         pub->write_masks.data(), emit_empty_vi);
         ctx.build.last_dynamic_hash = dynamic_hash;
         ctx.build.last_write_masks = pub->write_masks;
         ctx.build.has_last_write_masks = true;
-    } else if (env.caps.color_write_mask &&
-               (!ctx.build.has_last_write_masks ||
-                std::memcmp(ctx.build.last_write_masks.data(), pub->write_masks.data(),
-                            sizeof(ctx.build.last_write_masks)) != 0)) {
-        // The rest of the dynamic state is unchanged and this pipeline only differs in its
-        // colour write masks: update them in place instead of re-emitting everything.
-        cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, pub->write_masks.data());
-        ctx.build.last_write_masks = pub->write_masks;
-        ctx.build.has_last_write_masks = true;
+        if (emit_empty_vi) {
+            ctx.build.has_last_vertex_input = false;
+        }
+    } else {
+        if (env.caps.color_write_mask &&
+            (!ctx.build.has_last_write_masks ||
+             std::memcmp(ctx.build.last_write_masks.data(), pub->write_masks.data(),
+                         sizeof(ctx.build.last_write_masks)) != 0)) {
+            // The rest of the dynamic state is unchanged and this pipeline only differs in its
+            // colour write masks: update them in place instead of re-emitting everything.
+            cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, pub->write_masks.data());
+            ctx.build.last_write_masks = pub->write_masks;
+            ctx.build.has_last_write_masks = true;
+        }
+        if (emit_empty_vi && ctx.build.has_last_vertex_input && env.caps.dynamic_vertex_input) {
+            cmd.setVertexInputEXT({}, {});
+            ctx.build.has_last_vertex_input = false;
+        }
+    }
+    if (pub->hw_vertex_input && hw_vi.count > 0) {
+        const u64 vi_hash = HashHwVertexInput(hw_vi);
+        if (!ctx.build.has_last_vertex_input || ctx.build.last_vertex_input_hash != vi_hash) {
+            cmd.setVertexInputEXT(hw_vi.count, hw_vi.bindings.data(), hw_vi.count,
+                                  hw_vi.attrs.data());
+            ctx.build.last_vertex_input_hash = vi_hash;
+            ctx.build.has_last_vertex_input = true;
+        }
+        bool vb_same = ctx.build.last_vb_count == hw_vi.count;
+        if (vb_same) {
+            for (u32 i = 0; i < hw_vi.count; ++i) {
+                if (ctx.build.last_vb_buffers[i] != hw_vb_buffers[i] ||
+                    ctx.build.last_vb_offsets[i] != hw_vb_offsets[i] ||
+                    ctx.build.last_vb_sizes[i] != hw_vb_sizes[i]) {
+                    vb_same = false;
+                    break;
+                }
+            }
+        }
+        if (!vb_same) {
+            cmd.bindVertexBuffers2(0, hw_vi.count, hw_vb_buffers.data(), hw_vb_offsets.data(),
+                                   hw_vb_sizes.data(), nullptr);
+            std::copy_n(hw_vb_buffers.data(), hw_vi.count, ctx.build.last_vb_buffers.data());
+            std::copy_n(hw_vb_offsets.data(), hw_vi.count, ctx.build.last_vb_offsets.data());
+            std::copy_n(hw_vb_sizes.data(), hw_vi.count, ctx.build.last_vb_sizes.data());
+            ctx.build.last_vb_count = hw_vi.count;
+        }
     }
     const u32 row = slot;
     cmd.pushConstants(layout, AllGraphicsStageBits, Shader::AbiV2::ReadyCompactDrawIdOffset,
@@ -2943,6 +3148,11 @@ bool VerifyMode() noexcept {
     return GetMode() == Mode::Verify;
 }
 
+bool HwVfetchEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH");
+    return on;
+}
+
 void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
                        BbLayer::GpuMemory* gpu_memory) {
     if (!Enabled()) {
@@ -2960,6 +3170,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     g_caps = {};
     g_caps.max_viewport_width = instance.GetMaxViewportWidth();
     g_caps.max_viewport_height = instance.GetMaxViewportHeight();
+    g_caps.max_vertex_stride = instance.GetMaxVertexInputBindingStride();
     g_caps.depth_range_unrestricted = instance.IsDepthRangeUnrestrictedSupported();
     g_caps.depth_bounds = instance.IsDepthBoundsSupported();
     g_caps.color_write_mask = instance.IsDynamicColorWriteMaskSupported();
@@ -3688,9 +3899,14 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
             break;
         }
     }
+    const bool hw_vertex_input = HwVfetchEnabled() && g_caps.dynamic_vertex_input &&
+                                 !graphics.VertexPulled() &&
+                                 graphics.GetFetchShader().has_value() &&
+                                 !graphics.GetFetchShader()->attributes.empty();
     // A pipeline declares zero Vulkan vertex inputs when it pulls its attributes itself or has
     // no fetch shader at all; with dynamic vertex input the key's formats may be empty even when
-    // the shader still expects vs_in_attr* inputs, so a non-pulled pipeline stays ineligible.
+    // the shader still expects vs_in_attr* inputs, so a non-pulled pipeline stays ineligible
+    // unless BB_GAME_VK_DIRECT_HW_VFETCH is enabled.
     const bool no_vertex_input =
         graphics.VertexPulled() || (!graphics.GetFetchShader().has_value() && !any_vertex_format);
     const u32 prim = u32(regs.primitive_type);
@@ -3784,6 +4000,8 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
                 .data_format = attr.data_format,
                 .num_format = attr.num_format,
                 .inst_offset = attr.inst_offset,
+                .semantic = attr.semantic,
+                .instance_data = attr.instance_data,
             });
         }
     }
@@ -3824,8 +4042,9 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     // A motion-vector pipeline is eligible like any other: the recording thread admits only its
     // gated static class (the directory key carries the bit, and a dynamic draw falls back). A
     // pipeline without the format witness cannot name that class, so it stays out.
-    entry->eligible = formats_ok && has_plan && no_vertex_input && witness_ok &&
-                      (WitnessEnabled() || !entry->motion_vectors);
+    entry->hw_vertex_input = hw_vertex_input;
+    entry->eligible = formats_ok && has_plan && (no_vertex_input || hw_vertex_input) &&
+                      witness_ok && (WitnessEnabled() || !entry->motion_vectors);
     // What made the entry ineligible, bit by bit: 1 formats, 2 no plan, 4 a fixed-function
     // vertex input, 8 a Ready pipeline that does not pull its attributes, 16 a motion-vector
     // pipeline without a format witness (BB_GAME_VK_DIRECT_WITNESS=0), 32 a format witness that
@@ -3833,8 +4052,8 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     entry->ineligible_flags = entry->eligible
                                   ? u8{0}
                                   : u8((formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
-                                       (no_vertex_input ? 0 : 4) |
-                                       (graphics.VertexPulled() ? 0 : 8) |
+                                       ((no_vertex_input || hw_vertex_input) ? 0 : 4) |
+                                       ((graphics.VertexPulled() || hw_vertex_input) ? 0 : 8) |
                                        (entry->motion_vectors && !WitnessEnabled() ? 16 : 0) |
                                        (witness_ok ? 0 : kIneligibleWitness));
     PublishPipeline(std::move(entry));
@@ -4012,11 +4231,13 @@ void Report() noexcept {
     const u64 pipe_total =
         g_count.spans_rejected_pipeline.exchange(0, std::memory_order_relaxed);
     const u64 exec_total = g_count.spans_rejected_execute.exchange(0, std::memory_order_relaxed);
-    std::printf("Game VK direct rejects: env %llu, pipeline %llu, index %llu, limit %llu, "
-                "state %llu, execute %llu, evicted %llu; verify %llu checked, %llu mismatch\n",
+    std::printf("Game VK direct rejects: env %llu, pipeline %llu, index %llu, vfetch %llu, "
+                "limit %llu, state %llu, execute %llu, evicted %llu; verify %llu checked, "
+                "%llu mismatch\n",
                 (unsigned long long)g_count.spans_rejected_env.exchange(0),
                 (unsigned long long)pipe_total,
                 (unsigned long long)g_count.spans_rejected_index.exchange(0),
+                (unsigned long long)g_count.spans_rejected_vfetch.exchange(0),
                 (unsigned long long)g_count.spans_rejected_limit.exchange(0),
                 (unsigned long long)g_count.spans_rejected_state.exchange(0),
                 (unsigned long long)exec_total,

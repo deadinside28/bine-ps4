@@ -26,6 +26,7 @@
 #include "render/game_vk_stream.h"
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
+#include "shader/frontend/fetch_shader.h"
 
 namespace GVK = Vulkan::GameVkDirect;
 
@@ -2971,6 +2972,98 @@ void TestPrepChunkPoolActiveRetire() {
     pool.Reset();
 }
 
+Gcn::Buffer MakeVertexSharp(u64 base, u32 stride, u32 num_records, Gcn::DataFormat dfmt,
+                            Gcn::NumberFormat nfmt) {
+    Gcn::Buffer sharp{};
+    sharp.base_address = base;
+    sharp.stride = stride;
+    sharp.num_records = num_records;
+    sharp.data_format = u32(dfmt);
+    sharp.num_format = u32(nfmt);
+    return sharp;
+}
+
+void TestBuildHwVertexInput() {
+    using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+    const std::array<GVK::WitnessAttribute, 4> attrs{{
+        {.semantic = 0, .instance_data = u8(InstanceIdType::None)},
+        {.semantic = 1, .instance_data = u8(InstanceIdType::OverStepRate0)},
+        {.semantic = 2, .instance_data = u8(InstanceIdType::OverStepRate1)},
+        {.semantic = 3, .instance_data = u8(InstanceIdType::Plain)},
+    }};
+    const std::array<Gcn::Buffer, 4> sharps{{
+        MakeVertexSharp(0x100000, 32, 100, Gcn::DataFormat::Format32_32_32,
+                        Gcn::NumberFormat::Float),
+        MakeVertexSharp(0x200000, 16, 10, Gcn::DataFormat::Format8_8_8_8,
+                        Gcn::NumberFormat::Unorm),
+        MakeVertexSharp(0, 64, 0, Gcn::DataFormat::Format16_16_16_16, Gcn::NumberFormat::Snorm),
+        MakeVertexSharp(0x300000, 0, 128, Gcn::DataFormat::Format32_32, Gcn::NumberFormat::Uint),
+    }};
+    GVK::HwVertexInputDesc out{};
+    Check(GVK::BuildHwVertexInput(attrs, sharps, 4, 8, 2048, out),
+          "BuildHwVertexInput accepts valid vertex/instance/null attributes");
+    Check(out.count == 4, "BuildHwVertexInput outputs 4 attributes");
+    Check(out.attrs[0].location == 0 && out.attrs[0].binding == 0 &&
+              out.attrs[0].format == vk::Format::eR32G32B32Sfloat && out.attrs[0].offset == 0,
+          "attr 0 format/location/binding");
+    Check(out.bindings[0].binding == 0 && out.bindings[0].stride == 32 &&
+              out.bindings[0].inputRate == vk::VertexInputRate::eVertex &&
+              out.bindings[0].divisor == 1,
+          "binding 0 vertex rate");
+    Check(out.vas[0] == 0x100000 && out.sizes[0] == 3200, "binding 0 VA and size");
+
+    Check(out.attrs[1].format == vk::Format::eR8G8B8A8Unorm, "attr 1 R8G8B8A8Unorm");
+    Check(out.bindings[1].inputRate == vk::VertexInputRate::eInstance &&
+              out.bindings[1].divisor == 4,
+          "binding 1 OverStepRate0 divisor");
+    Check(out.vas[1] == 0x200000 && out.sizes[1] == 160, "binding 1 VA and size");
+
+    Check(out.attrs[2].format == vk::Format::eR16G16B16A16Snorm, "attr 2 R16G16B16A16Snorm");
+    Check(out.bindings[2].inputRate == vk::VertexInputRate::eInstance &&
+              out.bindings[2].divisor == 8,
+          "binding 2 OverStepRate1 divisor");
+    Check(out.vas[2] == 0 && out.sizes[2] == 0, "binding 2 null buffer VA/size zero");
+
+    Check(out.attrs[3].format == vk::Format::eR32G32Uint, "attr 3 R32G32Uint");
+    Check(out.bindings[3].stride == 0 &&
+              out.bindings[3].inputRate == vk::VertexInputRate::eInstance &&
+              out.bindings[3].divisor == 1,
+          "binding 3 Plain instance rate with zero stride");
+    Check(out.vas[3] == 0x300000 && out.sizes[3] == 128,
+          "binding 3 zero-stride size equals num_records");
+
+    // Rejects: unsupported format (FormatInvalid), stride > max, zero divisor, >256 MiB, wrap.
+    {
+        auto bad_sharps = sharps;
+        bad_sharps[0].data_format = u32(Gcn::DataFormat::FormatInvalid);
+        Check(!GVK::BuildHwVertexInput(attrs, bad_sharps, 4, 8, 2048, out),
+              "BuildHwVertexInput rejects FormatInvalid");
+    }
+    {
+        auto bad_sharps = sharps;
+        bad_sharps[0].stride = 2049;
+        Check(!GVK::BuildHwVertexInput(attrs, bad_sharps, 4, 8, 2048, out),
+              "BuildHwVertexInput rejects stride > max_vertex_stride");
+    }
+    {
+        Check(!GVK::BuildHwVertexInput(attrs, sharps, 0, 8, 2048, out),
+              "BuildHwVertexInput rejects zero instance divisor");
+    }
+    {
+        auto bad_sharps = sharps;
+        bad_sharps[0].stride = 1024;
+        bad_sharps[0].num_records = 300000; // > 256 MiB
+        Check(!GVK::BuildHwVertexInput(attrs, bad_sharps, 4, 8, 2048, out),
+              "BuildHwVertexInput rejects buffer > 256 MiB");
+    }
+    {
+        auto bad_attrs = attrs;
+        bad_attrs[0].semantic = 5;
+        Check(!GVK::BuildHwVertexInput(bad_attrs, sharps, 4, 8, 2048, out),
+              "BuildHwVertexInput rejects non-sequential semantic");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3032,6 +3125,7 @@ int main() {
     TestNormalizeOpenRenderState();
     TestOpenPassClearNormMatchesLaterDraw();
     TestRecorderHooksWithoutDevice();
+    TestBuildHwVertexInput();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;
