@@ -565,6 +565,8 @@ private:
     /// PipelineCache::CatalogTwin's answer per drawn pipeline; cleared with graphics_pipelines.
     std::mutex catalog_twins_mutex;
     std::unordered_map<const GraphicsPipeline*, const GraphicsPipeline*> catalog_twins;
+    /// Transient CatalogTwin refusals per drawn pipeline (see CatalogTwin); same lock.
+    std::unordered_map<const GraphicsPipeline*, u8> catalog_twin_attempts;
     /// BB_SHADER_V2=on: modules of programs that fit the slice, by ShaderV2ModuleKey(stage
     /// hash). The GPU thread inserts; draw-preparation workers read (the entries never move and
     /// are never erased, so a returned pointer stays valid).

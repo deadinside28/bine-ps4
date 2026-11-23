@@ -298,7 +298,8 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords);
 /// GPU thread: a Ready pipeline passed the draw-time gate. Builds its PublishedPipeline (plan id,
 /// static/dynamic hashes, formats, write masks) and publishes it to the directory.
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
-                         const Gcn::Regs& regs) noexcept;
+                         const Gcn::Regs& regs,
+                         vk::Pipeline bine_sourceHandle = {}) noexcept;
 /// Whether consecutive same-pass spans may be batched into one compute prep dispatch and one
 /// executeCommands pass (BB_GAME_VK_DIRECT_BATCH; on unless set to 0).
 [[nodiscard]] bool BatchEnabled() noexcept;

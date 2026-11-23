@@ -239,20 +239,45 @@ const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain
         // The drawing selection already ran in this draw: a full selection inside the scope
         // builds (or finds) the pulled variant of the same key. The memo's plain variant cannot
         // answer it (the form check in TryRememberedSelection misses once), and no non-Ready
-        // fallback is needed: this pipeline is only published, never drawn.
-        V2VertexPull::CatalogScope scope;
-        twin = GetGraphicsPipelineImpl({}, nullptr, false);
-    }
-    if (twin == nullptr || !twin->UsesReady() || !twin->VertexPulled()) {
-        // No pulled form for this draw's fetch (a format the decoder refuses, no attributes):
-        // publish the drawn pipeline itself; NotePublishPipeline decides its eligibility.
-        twin = plain;
+        // fallback is needed: this pipeline is only published, never drawn. The nested selection
+        // rewrites `sel`; the gate states are what a following memo hit reads, so keep this
+        // draw's.
+        const auto gate_states = sel.v2_ready_gate_states;
+        {
+            V2VertexPull::CatalogScope scope;
+            twin = GetGraphicsPipelineImpl({}, nullptr, false);
+        }
+        sel.v2_ready_gate_states = gate_states;
     }
     {
         const std::lock_guard lock{catalog_twins_mutex};
-        catalog_twins.emplace(plain, twin);
+        if (twin != nullptr && twin->UsesReady() && twin->VertexPulled()) {
+            catalog_twins.emplace(plain, twin);
+            return twin;
+        }
+        // The selection can refuse transiently: a pulled module published by this very selection
+        // is admitted by a later scan, so the first draws of a pipeline miss on purpose. Retry
+        // those instead of hiding the catalog entry for the session. A refusal that cannot change
+        // (the fetch's formats or SGPR use) is cached at once, and a transient one is given up
+        // after a budget so a permanently refused admission costs a lookup, not a selection.
+        bool static_refusal = false;
+        {
+            V2VertexPull::CatalogScope scope;
+            static_refusal =
+                !V2VertexPull::CanPull(plain->GetStage(Shader::SwStage::Vertex),
+                                       *plain->GetFetchShader(),
+                                       plain->GetGraphicsKey().motion_vectors != 0);
+        }
+        if (static_refusal) {
+            catalog_twins.emplace(plain, plain);
+            return plain;
+        }
+        if (++catalog_twin_attempts[plain] >= 16) {
+            catalog_twin_attempts.erase(plain);
+            catalog_twins.emplace(plain, plain);
+        }
+        return plain;
     }
-    return twin;
 }
 
 void PipelineCache::EnsureNonReadyFallback(const GraphicsPipeline* pipeline,

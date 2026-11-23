@@ -21,12 +21,13 @@ namespace Vulkan::PipelineStore {
 
 /// Increment when the record's layout changes (a record of another layout is dropped).
 constexpr u32 ShaderV2InputVersion =
-    10u; // 3: table_draw_id; 5: is_srgb, samplers and the user clip planes in the stage info;
+    11u; // 3: table_draw_id; 5: is_srgb, samplers and the user clip planes in the stage info;
         // 6: the image specialization's number conversion; 7: BB_V2_BINDLESS_ALL in the
         // fragment flags; 8: scene_jitter and scene_jitter_address in the vertex stage info, and
         // the pulled vertex attributes (BB_V2_READY_VERTEX_PULL); 9: the barycentric mode, manual
         // interpolation and clip-distance emulation of both stages; 10: the record carries the
-        // fields of 8 and 9 together (the Ready and lane branches merged)
+        // fields of 8 and 9 together (the Ready and lane branches merged); 11: a pulled vertex
+        // attribute also carries its folded DST_SEL (BB_V2_READY_PULL_DST_SEL)
 
 /// One module's inputs: what `ShaderV2::Generate` was called with, and the key its `.v2` is
 /// stored under (ShaderV2ModuleKey of the stage hash).

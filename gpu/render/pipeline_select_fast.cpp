@@ -982,7 +982,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     const auto gate_state = [this](u64 raw, bool scene_mip_bias) {
         return raw != 0 ? V2Ready::StageState(raw, profile.sparse_page_shift,
                                               ShaderV2::ReadyImagesWanted(),
-                                              ShaderV2::ReadyVerifyWanted(), scene_mip_bias)
+                                              ShaderV2::ReadyVerifyWanted(), scene_mip_bias,
+                                              false, ShaderV2::ReadyFlatOnlyWanted())
                         : 0;
     };
     const bool ps_scene_mip_bias =
