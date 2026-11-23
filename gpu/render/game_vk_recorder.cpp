@@ -3250,7 +3250,7 @@ bool HwVfetchEnabled() noexcept {
 }
 
 bool HwVfetchTwinEnabled() noexcept {
-    static const bool on = HwVfetchEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH_TWIN");
+    static const bool on = HwVfetchEnabled() && bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH_TWIN");
     return on;
 }
 
