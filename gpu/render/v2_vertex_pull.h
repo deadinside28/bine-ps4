@@ -28,7 +28,8 @@ class Scheduler;
 namespace Vulkan::V2VertexPull {
 
 /// BB_V2_READY_VERTEX_PULL=1 (default 0) with BB_V2_READY active: every Ready vertex module
-/// pulls its attributes; a PassLight pull draw does too.
+/// pulls its attributes; a PassLight pull draw does too. BB_GAME_VK_DIRECT=verify also selects
+/// the pulled form for its ordinary walk (the spans it compares must reach the catalog).
 [[nodiscard]] bool Wanted();
 
 /// BB_GAME_VK_DIRECT: the recorder's catalog names only pipelines without a fixed-function vertex

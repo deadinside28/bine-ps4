@@ -57,6 +57,16 @@ bool GameVkDirectRequested() {
     return on;
 }
 
+/// BB_GAME_VK_DIRECT=verify: the ordinary walk draws in place of the recorded spans, and the
+/// comparison needs those spans to exist, so the walk has to select the catalog's form.
+bool GameVkDirectVerify() {
+    static const bool on = [] {
+        const char* value = bb_env("BB_GAME_VK_DIRECT");
+        return value != nullptr && std::strcmp(value, "verify") == 0;
+    }();
+    return on;
+}
+
 /// Each guest range the pulled module of `pipeline` reads for this user data; stops at the
 /// first `visit` returning false. False also when a range cannot be bounded.
 bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
@@ -92,11 +102,12 @@ bool CatalogWanted() {
 bool Wanted() {
     // Outside a catalog publication the inline draw keeps the hardware vertex fetch: the pull
     // costs 2-3x the VFETCH on the G-buffer, and only the recorder's secondaries cannot bind
-    // vertex buffers.
+    // vertex buffers. verify is the exception: its ordinary walk stands in for the spans, and a
+    // plain pipeline cannot be published, so the walk selects the pulled form too.
     if (ExplicitPull()) {
         return true;
     }
-    return CatalogWanted() && catalog_scope_depth != 0;
+    return CatalogWanted() && (catalog_scope_depth != 0 || GameVkDirectVerify());
 }
 
 CatalogScope::CatalogScope() noexcept {
