@@ -596,6 +596,13 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     GameVkDirect::RetireCompleted(scheduler);
 }
 
+// BB_GAME_VK_DIRECT_WRITE_BARRIERS (default on): a span joins an open pass unless a write or an image
+// transition is pending; =0 restores the old check that also counted read-only stages.
+static bool SpanPendingBarriers(Runtime& runtime) {
+    static const bool write_only = !bb_env_off("BB_GAME_VK_DIRECT_WRITE_BARRIERS");
+    return write_only ? runtime.HasPendingWriteBarriers() : runtime.HasPendingBarriers();
+}
+
 bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::ExecuteSpan};
     const auto reject = [&span](GameVkDirect::ExecuteReject reason) {
@@ -932,7 +939,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                               span.table_masks == live_table_masks &&
                               span.set2 == V2Ready::Set();
         if (already_predispatched && !has_clear && !ctx.needs_barrier &&
-            !runtime.HasPendingBarriers() && scheduler.IsRenderingWith(state) &&
+            !SpanPendingBarriers(runtime) && scheduler.IsRenderingWith(state) &&
             scheduler.PassIsSecondaryContents() && set1_ok && ready_ok) {
             // The secondary executes inside the pass this inline stream keeps open: an active
             // occlusion scope of the primary may only be inherited, never entered by a secondary
@@ -958,7 +965,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::HasClear);
         } else if (ctx.needs_barrier) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::CtxBarrier);
-        } else if (runtime.HasPendingBarriers()) {
+        } else if (SpanPendingBarriers(runtime)) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::RuntimeBarrier);
         } else if (!already_predispatched) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::NotPreDispatched);
