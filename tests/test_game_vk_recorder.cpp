@@ -3263,6 +3263,53 @@ void TestPipeMemoGenerationInvalidation() {
     GVK::Initialize();
 }
 
+void TestZeroAbCountersSnapshotAndReset() {
+    (void)GVK::TakeZeroAbSnapshot();
+    GVK::NoteZeroAbFrame();
+    GVK::NoteZeroAbFrame();
+    GVK::NoteZeroAbSpanDraws(10);
+    GVK::NoteZeroAbSpanDraws(5);
+    GVK::NoteZeroAbInlineDraw();
+    GVK::NoteZeroAbSpecialFilter();
+    GVK::NoteZeroAbIndirectDraw();
+    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Witness);
+    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Statics);
+    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Fetch);
+    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Vfetch);
+    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Index);
+    GVK::NoteZeroAbDrawKind(GVK::ZeroAbDrawKind::MultiStageReady);
+    GVK::NoteZeroAbDrawKind(GVK::ZeroAbDrawKind::NonReady);
+    GVK::NoteZeroAbExecMem(true, 4);
+    GVK::NoteZeroAbExecMem(false, 7);
+    GVK::NoteZeroAbExecOther(3);
+
+    const GVK::ZeroAbCountersSnapshot snap = GVK::TakeZeroAbSnapshot();
+    Check(snap.frames == 2, "zero-ab frames");
+    Check(snap.span_draws == 15, "zero-ab span draws");
+    Check(snap.inline_draws == 1, "zero-ab inline draws");
+    Check(snap.special_filter == 1, "zero-ab special filter");
+    Check(snap.rec_witness == 1, "zero-ab rec_witness");
+    Check(snap.rec_statics == 1, "zero-ab rec_statics");
+    Check(snap.rec_fetch == 1, "zero-ab rec_fetch");
+    Check(snap.rec_vfetch == 1, "zero-ab rec_vfetch");
+    Check(snap.rec_index == 1, "zero-ab rec_index");
+    Check(snap.rec_indirect == 1, "zero-ab rec_indirect");
+    Check(snap.rec_nocand_multistage == 1, "zero-ab rec_nocand_multistage");
+    Check(snap.rec_nocand_nonready == 1, "zero-ab rec_nocand_nonready");
+    Check(snap.exec_mem_vb == 4, "zero-ab exec_mem_vb");
+    Check(snap.exec_mem_ib == 7, "zero-ab exec_mem_ib");
+    Check(snap.exec_other == 3, "zero-ab exec_other");
+
+    const GVK::ZeroAbCountersSnapshot zero = GVK::TakeZeroAbSnapshot();
+    Check(zero.frames == 0 && zero.span_draws == 0 && zero.inline_draws == 0 &&
+              zero.special_filter == 0 && zero.rec_witness == 0 && zero.rec_statics == 0 &&
+              zero.rec_fetch == 0 && zero.rec_vfetch == 0 && zero.rec_index == 0 &&
+              zero.rec_indirect == 0 && zero.rec_nocand_multistage == 0 &&
+              zero.rec_nocand_nonready == 0 && zero.exec_mem_vb == 0 && zero.exec_mem_ib == 0 &&
+              zero.exec_other == 0,
+          "zero-ab snapshot resets counters");
+}
+
 } // namespace
 
 int main() {
@@ -3328,6 +3375,7 @@ int main() {
     TestHwVbCacheAndInPlaceRanges();
     TestResCacheEpochInvalidation();
     TestPipeMemoGenerationInvalidation();
+    TestZeroAbCountersSnapshotAndReset();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

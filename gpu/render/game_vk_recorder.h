@@ -41,6 +41,8 @@ enum class Mode : u8 { Off, On, Verify };
 [[nodiscard]] Mode GetMode() noexcept;
 [[nodiscard]] bool Enabled() noexcept;
 [[nodiscard]] bool VerifyMode() noexcept;
+[[nodiscard]] bool ReportEnabled() noexcept;
+[[nodiscard]] bool ZeroIndexEnabled() noexcept;
 [[nodiscard]] bool HwVfetchEnabled() noexcept;
 [[nodiscard]] bool HwVfetchTwinEnabled() noexcept;
 
@@ -551,6 +553,47 @@ void NoteVerifyPipelineMissing(u32 missing) noexcept;
 /// PreparePass (a fatal table failure): its draws read NoIndex. A diagnostic counter, printed by
 /// Report; the guest packets were already skipped, so the flush cannot fall back per draw.
 void NoteFlushReadyUncovered() noexcept;
+
+/// Zero-AB telemetry (BB_GAME_VK_DIRECT_REPORT=1): executed draws in D1 spans vs inline Stage A/B,
+/// plus the inline fallback breakdown.
+enum class ZeroAbRecordReject : u8 {
+    Witness,
+    Statics,
+    Fetch,
+    Vfetch,
+    Index,
+};
+enum class ZeroAbDrawKind : u8 {
+    MultiStageReady,
+    NonReady,
+};
+struct ZeroAbCountersSnapshot {
+    u64 frames = 0;
+    u64 span_draws = 0;
+    u64 inline_draws = 0;
+    u64 special_filter = 0;
+    u64 rec_witness = 0;
+    u64 rec_statics = 0;
+    u64 rec_fetch = 0;
+    u64 rec_nocand_multistage = 0;
+    u64 rec_nocand_nonready = 0;
+    u64 rec_vfetch = 0;
+    u64 rec_index = 0;
+    u64 rec_indirect = 0;
+    u64 exec_mem_vb = 0;
+    u64 exec_mem_ib = 0;
+    u64 exec_other = 0;
+};
+void NoteZeroAbFrame() noexcept;
+void NoteZeroAbSpanDraws(u32 draws) noexcept;
+void NoteZeroAbInlineDraw() noexcept;
+void NoteZeroAbSpecialFilter() noexcept;
+void NoteZeroAbIndirectDraw() noexcept;
+void NoteZeroAbRecordReject(ZeroAbRecordReject reason) noexcept;
+void NoteZeroAbDrawKind(ZeroAbDrawKind kind) noexcept;
+void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept;
+void NoteZeroAbExecOther(u32 draws) noexcept;
+[[nodiscard]] ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept;
 
 /// Prints the span counters (BB_GAME_VK_DIRECT_REPORT or at shutdown).
 void Report() noexcept;

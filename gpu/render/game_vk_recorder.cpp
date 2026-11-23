@@ -215,6 +215,22 @@ struct Counters {
     /// buckets are read and written by every game and GPU thread through the atomics).
     std::array<std::atomic<u64>, u32(DirectProf::Count)> prof_ns{};
     std::array<std::atomic<u64>, u32(DirectProf::Count)> prof_calls{};
+    /// Zero-AB telemetry (BB_GAME_VK_DIRECT_REPORT=1): relaxed atomics, zero cost when off.
+    std::atomic<u64> zero_ab_frames{0};
+    std::atomic<u64> zero_ab_span_draws{0};
+    std::atomic<u64> zero_ab_inline_draws{0};
+    std::atomic<u64> zero_ab_special_filter{0};
+    std::atomic<u64> zero_ab_rec_witness{0};
+    std::atomic<u64> zero_ab_rec_statics{0};
+    std::atomic<u64> zero_ab_rec_fetch{0};
+    std::atomic<u64> zero_ab_rec_nocand_multistage{0};
+    std::atomic<u64> zero_ab_rec_nocand_nonready{0};
+    std::atomic<u64> zero_ab_rec_vfetch{0};
+    std::atomic<u64> zero_ab_rec_index{0};
+    std::atomic<u64> zero_ab_rec_indirect{0};
+    std::atomic<u64> zero_ab_exec_mem_vb{0};
+    std::atomic<u64> zero_ab_exec_mem_ib{0};
+    std::atomic<u64> zero_ab_exec_other{0};
 
     void Reset() {
         spans_published.store(0, std::memory_order_relaxed);
@@ -308,6 +324,21 @@ struct Counters {
         predispatch_chunks.store(0, std::memory_order_relaxed);
         predispatch_dispatches.store(0, std::memory_order_relaxed);
         in_pass_spans.store(0, std::memory_order_relaxed);
+        zero_ab_frames.store(0, std::memory_order_relaxed);
+        zero_ab_span_draws.store(0, std::memory_order_relaxed);
+        zero_ab_inline_draws.store(0, std::memory_order_relaxed);
+        zero_ab_special_filter.store(0, std::memory_order_relaxed);
+        zero_ab_rec_witness.store(0, std::memory_order_relaxed);
+        zero_ab_rec_statics.store(0, std::memory_order_relaxed);
+        zero_ab_rec_fetch.store(0, std::memory_order_relaxed);
+        zero_ab_rec_nocand_multistage.store(0, std::memory_order_relaxed);
+        zero_ab_rec_nocand_nonready.store(0, std::memory_order_relaxed);
+        zero_ab_rec_vfetch.store(0, std::memory_order_relaxed);
+        zero_ab_rec_index.store(0, std::memory_order_relaxed);
+        zero_ab_rec_indirect.store(0, std::memory_order_relaxed);
+        zero_ab_exec_mem_vb.store(0, std::memory_order_relaxed);
+        zero_ab_exec_mem_ib.store(0, std::memory_order_relaxed);
+        zero_ab_exec_other.store(0, std::memory_order_relaxed);
         for (std::atomic<u64>& ns : prof_ns) {
             ns.store(0, std::memory_order_relaxed);
         }
@@ -2333,11 +2364,21 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         ReportDrawReject("state", "programs", stream, nullptr);
         return false;
     }
+    if (ZeroIndexEnabled() && stream.shadow.num_indices == 0 && ctx.build.open &&
+        ctx.build.span.draws != 0) {
+        RecordedSpan& span = ctx.build.span;
+        span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
+        span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
+        return true;
+    }
     if (EarlyRejectEnabled() &&
         ((indexed && (stream.shadow.index_base_address.Address<u64>() == 0 ||
                       stream.shadow.num_indices == 0)) ||
          (!indexed && stream.shadow.num_indices == 0))) {
         g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
+        if (ReportEnabled()) {
+            NoteZeroAbRecordReject(ZeroAbRecordReject::Index);
+        }
         ReportDrawReject("index", "slice", stream, nullptr, 0);
         return false;
     }
@@ -2546,6 +2587,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 const PublishedPipeline* first_ineligible = nullptr;
                 bool saw_ineligible = false;
                 bool saw_no_plan = false;
+                bool saw_fetch_mismatch = false;
+                bool saw_statics_mismatch = false;
                 bool saw_witness_mismatch = false;
                 bool saw_witness_unresolved = false;
                 matching_count = 0;
@@ -2569,6 +2612,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         continue;
                     }
                     if (candidate->fetch_addr != fetch_addr) {
+                        saw_fetch_mismatch = true;
                         continue; // another uber-shader fetch layout: its vertices are not ours
                     }
                     if (!candidate->handle || candidate->plan_id == kInvalidPlanId) {
@@ -2577,6 +2621,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     }
                     if (!SnapshotMatchesWrittenStatics(candidate->snapshot, stream.shadow,
                                                        stream.known, Gcn::Regs::NumRegs)) {
+                        saw_statics_mismatch = true;
                         continue;
                     }
                     WitnessCheck witness = WitnessCheck::Unresolved;
@@ -2670,12 +2715,20 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         NoteWitnessMiss(saw_witness_mismatch);
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                         g_count.pipe_miss_witness.fetch_add(1, std::memory_order_relaxed);
+                        if (ReportEnabled()) {
+                            NoteZeroAbRecordReject(ZeroAbRecordReject::Witness);
+                        }
                         ReportDrawReject("pipe_miss",
                                          saw_witness_mismatch ? "witness" : "witness_unresolved",
                                          stream, nullptr, candidate_count);
                     } else {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                         g_count.pipe_miss_statics.fetch_add(1, std::memory_order_relaxed);
+                        if (ReportEnabled()) {
+                            NoteZeroAbRecordReject((!saw_statics_mismatch && saw_fetch_mismatch)
+                                                       ? ZeroAbRecordReject::Fetch
+                                                       : ZeroAbRecordReject::Statics);
+                        }
                         ReportDrawReject("pipe_miss", "statics", stream, nullptr, candidate_count);
                     }
                     return false;
@@ -2689,10 +2742,20 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         // The per-draw registers are never part of the template seed: a sliced DCB writes them
         // before every draw, and the seed cache keeps them out of its key.
         apply_draw_regs();
+        if (ZeroIndexEnabled() && seeded.num_indices == 0 && ctx.build.open &&
+            ctx.build.span.draws != 0) {
+            RecordedSpan& span = ctx.build.span;
+            span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
+            span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
+            return true;
+        }
         if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
                          seeded.num_indices == 0)) ||
             (!indexed && seeded.num_indices == 0)) {
             g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
+            if (ReportEnabled()) {
+                NoteZeroAbRecordReject(ZeroAbRecordReject::Index);
+            }
             ReportDrawReject("index", "slice", stream, pub, 0);
             return false;
         }
@@ -2800,6 +2863,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                                     hw_vb_buffers, hw_vb_offsets, hw_vb_sizes,
                                     vb_source_version)) {
             g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
+            if (ReportEnabled()) {
+                NoteZeroAbRecordReject(ZeroAbRecordReject::Vfetch);
+            }
             ReportDrawReject("vfetch", nullptr, stream, pub);
             return false;
         }
@@ -2857,6 +2923,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         const RecordProfScope bine_prof{ctx, RecordProf::ResolveIndex};
         if (!ResolveIndexCached(ctx, *effective, op, index_offset, index)) {
             g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
+            if (ReportEnabled()) {
+                NoteZeroAbRecordReject(ZeroAbRecordReject::Index);
+            }
             ReportDrawReject("index", nullptr, stream, pub);
             CloseSpan(ctx, CloseReason::DrawReject);
             return false;
@@ -3095,7 +3164,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     span.gpu_write_seq = vb_source_version;
                 }
                 NoteSpanIndexRange(span.in_place_ranges, va, size, block_shift);
-                if (HwVfetchTwinEnabled()) {
+                if (HwVfetchTwinEnabled() || ReportEnabled()) {
                     const u64 first_block = va >> block_shift;
                     const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
                     const u64 last_block = last_byte >> block_shift;
@@ -3480,6 +3549,16 @@ bool Enabled() noexcept {
 
 bool VerifyMode() noexcept {
     return GetMode() == Mode::Verify;
+}
+
+bool ReportEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+    return on;
+}
+
+bool ZeroIndexEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_ZERO_INDEX");
+    return on;
 }
 
 bool HwVfetchEnabled() noexcept {
@@ -4619,9 +4698,40 @@ void Report() noexcept {
     const u64 executed = g_count.spans_executed.exchange(0, std::memory_order_relaxed);
     const u64 recorded = recorded_ctx;
     const u64 observed = observed_ctx;
+    const ZeroAbCountersSnapshot zero_ab = TakeZeroAbSnapshot();
     if (published == 0 && taken == 0 && recorded == 0 && observed == 0) {
         return;
     }
+    const u64 zero_ab_executed = zero_ab.span_draws + zero_ab.inline_draws;
+    const double zero_ab_per_frame =
+        zero_ab.frames != 0 ? double(zero_ab_executed) / double(zero_ab.frames) : 0.0;
+    const double no_ab_pct =
+        zero_ab_executed != 0 ? (100.0 * double(zero_ab.span_draws) / double(zero_ab_executed))
+                              : 0.0;
+    const double ab_inline_pct =
+        zero_ab_executed != 0 ? (100.0 * double(zero_ab.inline_draws) / double(zero_ab_executed))
+                              : 0.0;
+    std::printf("Zero-AB: executed %llu (%.1f/f) | no_ab %llu (%.1f%%) | ab_inline %llu (%.1f%%) "
+                "| special_filter %llu\n",
+                (unsigned long long)zero_ab_executed, zero_ab_per_frame,
+                (unsigned long long)zero_ab.span_draws, no_ab_pct,
+                (unsigned long long)zero_ab.inline_draws, ab_inline_pct,
+                (unsigned long long)zero_ab.special_filter);
+    std::printf("Zero-AB inline breakdown: rec_witness %llu, rec_statics %llu, rec_fetch %llu, "
+                "rec_nocand_multistage %llu, rec_nocand_nonready %llu, rec_vfetch %llu, "
+                "rec_index %llu, rec_indirect %llu, exec_mem_vb %llu, exec_mem_ib %llu, "
+                "exec_other %llu\n",
+                (unsigned long long)zero_ab.rec_witness,
+                (unsigned long long)zero_ab.rec_statics,
+                (unsigned long long)zero_ab.rec_fetch,
+                (unsigned long long)zero_ab.rec_nocand_multistage,
+                (unsigned long long)zero_ab.rec_nocand_nonready,
+                (unsigned long long)zero_ab.rec_vfetch,
+                (unsigned long long)zero_ab.rec_index,
+                (unsigned long long)zero_ab.rec_indirect,
+                (unsigned long long)zero_ab.exec_mem_vb,
+                (unsigned long long)zero_ab.exec_mem_ib,
+                (unsigned long long)zero_ab.exec_other);
     const DirectoryCounters dir = GetDirectoryCounters();
     std::printf("Game VK direct (%s): %llu spans published, %llu taken, %llu executed, "
                 "%llu/%llu draws recorded, %.1f draws/span, directory %llu pipelines, %llu "
@@ -5176,6 +5286,98 @@ void NoteVerifyPipelineMissing(u32 missing) noexcept {
 
 void NoteFlushReadyUncovered() noexcept {
     g_count.flush_ready_uncovered.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteZeroAbFrame() noexcept {
+    g_count.zero_ab_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteZeroAbSpanDraws(u32 draws) noexcept {
+    if (draws != 0) {
+        g_count.zero_ab_span_draws.fetch_add(draws, std::memory_order_relaxed);
+    }
+}
+
+void NoteZeroAbInlineDraw() noexcept {
+    g_count.zero_ab_inline_draws.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteZeroAbSpecialFilter() noexcept {
+    g_count.zero_ab_special_filter.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteZeroAbIndirectDraw() noexcept {
+    g_count.zero_ab_rec_indirect.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteZeroAbRecordReject(ZeroAbRecordReject reason) noexcept {
+    switch (reason) {
+    case ZeroAbRecordReject::Witness:
+        g_count.zero_ab_rec_witness.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case ZeroAbRecordReject::Statics:
+        g_count.zero_ab_rec_statics.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case ZeroAbRecordReject::Fetch:
+        g_count.zero_ab_rec_fetch.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case ZeroAbRecordReject::Vfetch:
+        g_count.zero_ab_rec_vfetch.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case ZeroAbRecordReject::Index:
+        g_count.zero_ab_rec_index.fetch_add(1, std::memory_order_relaxed);
+        break;
+    }
+}
+
+void NoteZeroAbDrawKind(ZeroAbDrawKind kind) noexcept {
+    switch (kind) {
+    case ZeroAbDrawKind::MultiStageReady:
+        g_count.zero_ab_rec_nocand_multistage.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case ZeroAbDrawKind::NonReady:
+        g_count.zero_ab_rec_nocand_nonready.fetch_add(1, std::memory_order_relaxed);
+        break;
+    }
+}
+
+void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept {
+    if (draws == 0) {
+        return;
+    }
+    if (is_vb) {
+        g_count.zero_ab_exec_mem_vb.fetch_add(draws, std::memory_order_relaxed);
+    } else {
+        g_count.zero_ab_exec_mem_ib.fetch_add(draws, std::memory_order_relaxed);
+    }
+}
+
+void NoteZeroAbExecOther(u32 draws) noexcept {
+    if (draws != 0) {
+        g_count.zero_ab_exec_other.fetch_add(draws, std::memory_order_relaxed);
+    }
+}
+
+ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept {
+    ZeroAbCountersSnapshot out;
+    out.frames = g_count.zero_ab_frames.exchange(0, std::memory_order_relaxed);
+    out.span_draws = g_count.zero_ab_span_draws.exchange(0, std::memory_order_relaxed);
+    out.inline_draws = g_count.zero_ab_inline_draws.exchange(0, std::memory_order_relaxed);
+    out.special_filter = g_count.zero_ab_special_filter.exchange(0, std::memory_order_relaxed);
+    out.rec_witness = g_count.zero_ab_rec_witness.exchange(0, std::memory_order_relaxed);
+    out.rec_statics = g_count.zero_ab_rec_statics.exchange(0, std::memory_order_relaxed);
+    out.rec_fetch = g_count.zero_ab_rec_fetch.exchange(0, std::memory_order_relaxed);
+    out.rec_nocand_multistage =
+        g_count.zero_ab_rec_nocand_multistage.exchange(0, std::memory_order_relaxed);
+    out.rec_nocand_nonready =
+        g_count.zero_ab_rec_nocand_nonready.exchange(0, std::memory_order_relaxed);
+    out.rec_vfetch = g_count.zero_ab_rec_vfetch.exchange(0, std::memory_order_relaxed);
+    out.rec_index = g_count.zero_ab_rec_index.exchange(0, std::memory_order_relaxed);
+    out.rec_indirect = g_count.zero_ab_rec_indirect.exchange(0, std::memory_order_relaxed);
+    out.exec_mem_vb = g_count.zero_ab_exec_mem_vb.exchange(0, std::memory_order_relaxed);
+    out.exec_mem_ib = g_count.zero_ab_exec_mem_ib.exchange(0, std::memory_order_relaxed);
+    out.exec_other = g_count.zero_ab_exec_other.exchange(0, std::memory_order_relaxed);
+    return out;
 }
 
 } // namespace Vulkan::GameVkDirect

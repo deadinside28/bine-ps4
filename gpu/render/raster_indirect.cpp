@@ -108,8 +108,15 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         scheduler.PopPendingOperations();
         if (!FilterDraw()) {
             SkipCensus::NoteDraw(SkipCensus::Site::PassOperation);
+            if (GameVkDirect::ReportEnabled()) {
+                GameVkDirect::NoteZeroAbSpecialFilter();
+            }
             return;
         }
+    }
+    if (GameVkDirect::ReportEnabled()) {
+        GameVkDirect::NoteZeroAbInlineDraw();
+        GameVkDirect::NoteZeroAbIndirectDraw();
     }
 
     const DrawIndirectParams params = {
