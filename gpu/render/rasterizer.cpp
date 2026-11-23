@@ -1831,7 +1831,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             (hw_vfetch || DrawPipe::OnStageB()) ? pipeline : pipeline_cache.CatalogTwin(pipeline);
         if (catalog != nullptr) {
             GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs, pipeline->Handle());
-            if (hw_vfetch && GameVkDirect::HwVfetchTwinEnabled() && !DrawPipe::OnStageB() &&
+            if (hw_vfetch && !DrawPipe::OnStageB() &&
                 GameVkDirect::NeedsPulledTwin(*pipeline, regs)) {
                 if (const GraphicsPipeline* const twin = pipeline_cache.CatalogTwin(pipeline);
                     twin != nullptr) {
