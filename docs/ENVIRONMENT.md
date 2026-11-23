@@ -1019,7 +1019,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (15)
+## Experimental (16)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1038,5 +1038,6 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |
 | `BB_GAME_VK_DIRECT_SUBMIT_INTERSECT` | =1: a guest submission closes another GX thread's open span when their address ranges intersect, not only when the span starts inside the submission (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =1: retire a flushed game span's secondary and prep chunks at the tick of the submission that actually carries their commands instead of the CurrentTick() read while recording them (default: off, the old tick) |
+| `BB_GAME_VK_DIRECT_WITNESS_KEY` | =1: include the draw's V#/T#/S# specialization witness in the directory key (KeyHash/EntrySlot) so multiple specializations of the same (vs, ps, static_hash, fetch, motion) coexist without overwriting each other (default: off) |
 | `BB_GAME_VK_IDLE_FLUSH` | =1: a long BB_GAME_VK_DIRECT decode hands the spans it has accumulated to the GPU as soon as the GPU is idle instead of waiting for the guest submission's end (mid-DCB, off by default) |
 | `BB_READY_UNKNOWN_SCOPED` | =1: a CPU fallback command write waits for a queued Ready draw with unresolved reads (unknown_tick) only when the write range has at least one 64 KiB page backed in the Ready page table; outside that window no Ready module - resolved or not - can read the bytes, so the write does not wait (default off: the old global wait) |

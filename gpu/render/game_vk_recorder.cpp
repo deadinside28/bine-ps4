@@ -1762,13 +1762,106 @@ MotionClass ClassifyMotion(const ProgramWitness& witness, std::span<const u32> u
     return MotionClass::Static;
 }
 
-/// The witness of one draw against its entry: the fetch shader's static layout plus every
-/// format-bearing V# word 3, in the entry's publication order.
-bool DrawWitness(const PublishedPipeline& entry, const ProgramWitness& vs_witness,
-                 const ProgramWitness* ps_witness, std::span<const u32> vs_ud,
-                 std::span<const u32> ps_ud, u64& out) noexcept {
-    u64 hash = WitnessMix(0x5749544E45535331ull, entry.fetch_spec_hash); // "WITNESS1"
-    for (const WitnessAttribute& attr : entry.fetch_attributes) {
+bool WitnessResourceWords(const WitnessResource& resource, std::span<const u32> ud,
+                          std::array<u32, 8>& dwords) noexcept;
+ResCache::Epoch CaptureResEpoch() noexcept;
+
+bool ComputeStageResourceWitness(const ProgramWitness& witness, std::span<const u32> ud,
+                                 ResCache* res_cache, bool use_expected_spec,
+                                 u64& hash) noexcept {
+    const ResCache::Epoch res_epoch =
+        res_cache != nullptr ? CaptureResEpoch() : ResCache::Epoch{};
+    for (const WitnessResource& resource : witness.ready_resources) {
+        std::array<u32, 8> dwords{};
+        if (!WitnessResourceWords(resource, ud, dwords)) {
+            return false;
+        }
+        if (resource.kind == u8(ShaderV2::DescriptorKind::SampledImage)) {
+            ResCache::ImageKey cache_key{dwords, 0, resource.usage, 0, resource.force_degamma};
+            if (res_cache != nullptr) {
+                u32 cached_spec = 0;
+                u8 cached_kind = 0;
+                bool cached_null = false;
+                if (res_cache->LookupImageSpec(cache_key, res_epoch, cached_spec, cached_kind,
+                                               cached_null)) {
+                    const u64 val = cached_null
+                                        ? 0x4E554C4C00000000ull
+                                        : (use_expected_spec
+                                               ? (u64(resource.expected_spec_key) |
+                                                  (u64(resource.bindless_kind) << 32))
+                                               : (u64(cached_spec) | (u64(cached_kind) << 32)));
+                    hash = WitnessMix(hash, val);
+                    continue;
+                }
+            }
+            const BbResources::ReadyValues::ImageLookup lookup =
+                BbResources::ReadyValues::LookupImage(dwords, resource.usage,
+                                                      resource.force_degamma);
+            if (!lookup.value.matched) {
+                return false;
+            }
+            if (lookup.value.is_null) {
+                if (res_cache != nullptr) {
+                    res_cache->StoreImage(cache_key, res_epoch, 0, 0, 0, true);
+                }
+                hash = WitnessMix(hash, 0x4E554C4C00000000ull);
+                continue;
+            }
+            if (res_cache != nullptr && lookup.memo_valid &&
+                (lookup.value.memo.status ==
+                     BbResources::ReadyValues::ValueStatus::PublishedEligible ||
+                 lookup.value.memo.status == BbResources::ReadyValues::ValueStatus::Pending)) {
+                cache_key.spec_key = lookup.value.spec_key;
+                cache_key.bindless_kind = lookup.value.bindless_kind;
+                res_cache->StoreImage(cache_key, res_epoch, lookup.value.memo.image_tag,
+                                      lookup.value.memo.image_gen,
+                                      lookup.value.memo.required_seq, false);
+            }
+            const u32 spec = use_expected_spec ? resource.expected_spec_key : lookup.value.spec_key;
+            const u8 kind =
+                use_expected_spec ? resource.bindless_kind : lookup.value.bindless_kind;
+            hash = WitnessMix(hash, u64(spec) | (u64(kind) << 32));
+        } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
+            const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
+            ResCache::SamplerKey cache_key{raw4, 0, resource.sampler_edits, resource.usage,
+                                           resource.apply_scene_mip_bias};
+            if (res_cache != nullptr) {
+                u32 cached_spec = 0;
+                if (res_cache->LookupSamplerSpec(cache_key, res_epoch, cached_spec)) {
+                    const u32 spec = use_expected_spec ? resource.expected_spec_key : cached_spec;
+                    hash = WitnessMix(hash, u64(spec) | (u64(resource.sampler_edits) << 32));
+                    continue;
+                }
+            }
+            const BbResources::ReadyValues::SamplerLookup lookup =
+                BbResources::ReadyValues::LookupSampler(raw4, resource.usage,
+                                                        resource.sampler_edits,
+                                                        resource.apply_scene_mip_bias);
+            if (!lookup.value.matched) {
+                return false;
+            }
+            if (res_cache != nullptr && resource.sampler_edits == 0 && lookup.memo_valid &&
+                (lookup.value.memo.status ==
+                     BbResources::ReadyValues::ValueStatus::PublishedEligible ||
+                 lookup.value.memo.status == BbResources::ReadyValues::ValueStatus::Pending)) {
+                cache_key.spec_key = lookup.value.spec_key;
+                res_cache->StoreSampler(cache_key, res_epoch, lookup.value.memo.required_seq);
+            }
+            const u32 spec = use_expected_spec ? resource.expected_spec_key : lookup.value.spec_key;
+            hash = WitnessMix(hash, u64(spec) | (u64(resource.sampler_edits) << 32));
+        }
+    }
+    return true;
+}
+
+/// The witness of one draw: the fetch shader's static layout plus every format-bearing V# word 3,
+/// and (when BB_GAME_VK_DIRECT_WITNESS_KEY=1) the live T#/S# specialization keys.
+bool ComputeDrawWitness(u64 fetch_spec_hash, std::span<const WitnessAttribute> fetch_attrs,
+                        const ProgramWitness& vs_witness, const ProgramWitness* ps_witness,
+                        std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                        ResCache* res_cache, u64& out, bool use_expected_spec = false) noexcept {
+    u64 hash = WitnessMix(0x5749544E45535331ull, fetch_spec_hash); // "WITNESS1"
+    for (const WitnessAttribute& attr : fetch_attrs) {
         u32 word3 = 0;
         if (!WitnessFetchWord3(attr, vs_ud, word3)) {
             return false;
@@ -1791,8 +1884,26 @@ bool DrawWitness(const PublishedPipeline& entry, const ProgramWitness& vs_witnes
             hash = WitnessMix(hash, word3);
         }
     }
+    if (WitnessKeyEnabled()) {
+        if (!ComputeStageResourceWitness(vs_witness, vs_ud, res_cache, use_expected_spec, hash)) {
+            return false;
+        }
+        if (ps_witness != nullptr &&
+            !ComputeStageResourceWitness(*ps_witness, ps_ud, res_cache, use_expected_spec, hash)) {
+            return false;
+        }
+    }
     out = hash;
     return true;
+}
+
+/// The witness of one draw against its entry: the fetch shader's static layout plus every
+/// format-bearing V# word 3, in the entry's publication order.
+bool DrawWitness(const PublishedPipeline& entry, const ProgramWitness& vs_witness,
+                 const ProgramWitness* ps_witness, std::span<const u32> vs_ud,
+                 std::span<const u32> ps_ud, u64& out) noexcept {
+    return ComputeDrawWitness(entry.fetch_spec_hash, entry.fetch_attributes, vs_witness,
+                              ps_witness, vs_ud, ps_ud, nullptr, out);
 }
 
 bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
@@ -1833,10 +1944,14 @@ ResCache::Epoch CaptureResEpoch() noexcept {
 }
 
 WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
+                                    std::span<const u32> expected_spec_keys,
                                     std::span<const u32> ud,
                                     ResCache* res_cache = nullptr) noexcept {
     const ResCache::Epoch res_epoch = res_cache != nullptr ? CaptureResEpoch() : ResCache::Epoch{};
-    for (const WitnessResource& resource : witness.ready_resources) {
+    for (std::size_t idx = 0; idx < witness.ready_resources.size(); ++idx) {
+        const WitnessResource& resource = witness.ready_resources[idx];
+        const u32 expected_spec_key =
+            idx < expected_spec_keys.size() ? expected_spec_keys[idx] : resource.expected_spec_key;
         std::array<u32, 8> dwords{};
         if (!WitnessResourceWords(resource, ud, dwords)) {
             return WitnessCheck::Unresolved;
@@ -1844,7 +1959,7 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
         if (resource.kind == u8(ShaderV2::DescriptorKind::SampledImage)) {
             ResCache::ImageKey cache_key{};
             if (res_cache != nullptr) {
-                cache_key = {dwords, resource.expected_spec_key, resource.usage,
+                cache_key = {dwords, expected_spec_key, resource.usage,
                              resource.bindless_kind, resource.force_degamma};
                 u64 dummy_seq = 0;
                 bool dummy_null = false;
@@ -1863,7 +1978,7 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
                 }
                 continue;
             }
-            if (lookup.value.spec_key != resource.expected_spec_key ||
+            if (lookup.value.spec_key != expected_spec_key ||
                 lookup.value.bindless_kind != resource.bindless_kind) {
                 return WitnessCheck::Mismatch;
             }
@@ -1878,7 +1993,7 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
             const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
             ResCache::SamplerKey cache_key{};
             if (res_cache != nullptr) {
-                cache_key = {raw4, resource.expected_spec_key, resource.sampler_edits,
+                cache_key = {raw4, expected_spec_key, resource.sampler_edits,
                              resource.usage, resource.apply_scene_mip_bias};
                 u64 dummy_seq = 0;
                 if (res_cache->LookupSampler(cache_key, res_epoch, dummy_seq)) {
@@ -1892,7 +2007,7 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
             if (!lookup.value.matched) {
                 return WitnessCheck::Unresolved;
             }
-            if (lookup.value.spec_key != resource.expected_spec_key) {
+            if (lookup.value.spec_key != expected_spec_key) {
                 return WitnessCheck::Mismatch;
             }
             if (res_cache != nullptr && resource.sampler_edits == 0 && lookup.memo_valid &&
@@ -1906,23 +2021,7 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
     return WitnessCheck::Match;
 }
 
-WitnessCheck CheckReadyResources(const PublishedPipeline& entry,
-                                 const ProgramWitness& vs_witness,
-                                 const ProgramWitness* ps_witness,
-                                 std::span<const u32> vs_ud,
-                                 std::span<const u32> ps_ud,
-                                 bool scene_mip_bias_active,
-                                 ResCache* res_cache = nullptr) noexcept {
-    if (const WitnessCheck vs = CheckOneStageResources(vs_witness, vs_ud, res_cache);
-        vs != WitnessCheck::Match) {
-        return vs;
-    }
-    if (ps_witness != nullptr) {
-        if (const WitnessCheck ps = CheckOneStageResources(*ps_witness, ps_ud, res_cache);
-            ps != WitnessCheck::Match) {
-            return ps;
-        }
-    }
+bool CheckSceneMipBias(const PublishedPipeline& entry, bool scene_mip_bias_active) noexcept {
     // RecordAllowed's scene-mip-bias rule: a G-buffer Ready draw may only run when the module
     // baked the bias the upscaler is using now (the bias changes the sampled level, so a module
     // compiled for another state reads the wrong mip).
@@ -1935,22 +2034,50 @@ WitnessCheck CheckReadyResources(const PublishedPipeline& entry,
                    entry.pipeline->StageHasReadyResources(u32(Shader::SwStage::Vertex)))
                 : entry.pipeline->UsesReadySceneMipBias();
         if (mismatch) {
-            return WitnessCheck::Mismatch;
+            return false;
         }
     }
-    return WitnessCheck::Match;
+    return true;
+}
+
+WitnessCheck CheckReadyResources(const PublishedPipeline& entry,
+                                 const ProgramWitness& vs_witness,
+                                 const ProgramWitness* ps_witness,
+                                 std::span<const u32> vs_ud,
+                                 std::span<const u32> ps_ud,
+                                 bool scene_mip_bias_active,
+                                 ResCache* res_cache = nullptr) noexcept {
+    if (const WitnessCheck vs =
+            CheckOneStageResources(vs_witness, entry.vs_ready_spec_keys, vs_ud, res_cache);
+        vs != WitnessCheck::Match) {
+        return vs;
+    }
+    if (ps_witness != nullptr) {
+        if (const WitnessCheck ps =
+                CheckOneStageResources(*ps_witness, entry.ps_ready_spec_keys, ps_ud, res_cache);
+            ps != WitnessCheck::Match) {
+            return ps;
+        }
+    }
+    return CheckSceneMipBias(entry, scene_mip_bias_active) ? WitnessCheck::Match
+                                                           : WitnessCheck::Mismatch;
 }
 
 /// Register the chosen draw's own T#/S# and return the sequence the GPU thread must publish
 /// before the secondary runs. The by-value memo answers most draws without the table lock; a miss
 /// runs the same PreRegister call the admission scan runs, including the edited S# the module
 /// reads.
-WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<const u32> ud,
+WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
+                                       std::span<const u32> expected_spec_keys,
+                                       std::span<const u32> ud,
                                        u64& required_seq, u32& images, u32& samplers,
                                        u64& res_key_hash,
                                        ResCache* res_cache = nullptr) noexcept {
     const ResCache::Epoch res_epoch = res_cache != nullptr ? CaptureResEpoch() : ResCache::Epoch{};
-    for (const WitnessResource& resource : witness.ready_resources) {
+    for (std::size_t idx = 0; idx < witness.ready_resources.size(); ++idx) {
+        const WitnessResource& resource = witness.ready_resources[idx];
+        const u32 expected_spec_key =
+            idx < expected_spec_keys.size() ? expected_spec_keys[idx] : resource.expected_spec_key;
         std::array<u32, 8> dwords{};
         if (!WitnessResourceWords(resource, ud, dwords)) {
             return WitnessCheck::Unresolved;
@@ -1958,7 +2085,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
         if (resource.kind == u8(ShaderV2::DescriptorKind::SampledImage)) {
             ResCache::ImageKey cache_key{};
             if (res_cache != nullptr) {
-                cache_key = {dwords, resource.expected_spec_key, resource.usage,
+                cache_key = {dwords, expected_spec_key, resource.usage,
                              resource.bindless_kind, resource.force_degamma};
                 u64 cached_seq = 0;
                 bool cached_null = false;
@@ -1967,7 +2094,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
                         required_seq = std::max(required_seq, cached_seq);
                         ++images;
                         res_key_hash = WitnessMix(res_key_hash,
-                                                  u64(resource.expected_spec_key) |
+                                                  u64(expected_spec_key) |
                                                       (u64(resource.bindless_kind) << 32));
                     }
                     continue;
@@ -1985,7 +2112,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
                 continue;
             }
             const u32 spec_key = lookup.value.spec_key;
-            if (spec_key != resource.expected_spec_key ||
+            if (spec_key != expected_spec_key ||
                 lookup.value.bindless_kind != resource.bindless_kind) {
                 return WitnessCheck::Mismatch;
             }
@@ -2040,14 +2167,14 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
             const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
             ResCache::SamplerKey cache_key{};
             if (res_cache != nullptr) {
-                cache_key = {raw4, resource.expected_spec_key, resource.sampler_edits,
+                cache_key = {raw4, expected_spec_key, resource.sampler_edits,
                              resource.usage, resource.apply_scene_mip_bias};
                 u64 cached_seq = 0;
                 if (res_cache->LookupSampler(cache_key, res_epoch, cached_seq)) {
                     required_seq = std::max(required_seq, cached_seq);
                     ++samplers;
                     res_key_hash = WitnessMix(res_key_hash,
-                                              u64(resource.expected_spec_key) |
+                                              u64(expected_spec_key) |
                                                   (u64(resource.sampler_edits) << 32));
                     continue;
                 }
@@ -2060,7 +2187,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness, std::span<
                 return WitnessCheck::Unresolved;
             }
             const u32 spec_key = lookup.value.spec_key;
-            if (spec_key != resource.expected_spec_key) {
+            if (spec_key != expected_spec_key) {
                 return WitnessCheck::Mismatch;
             }
             u64 sampler_req_seq = 0;
@@ -2145,15 +2272,16 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
     u32 images = 0;
     u32 samplers = 0;
     u64 res_key_hash = 0xcbf29ce484222325ull;
-    if (const WitnessCheck vs = RegisterOneStageResources(*vs_witness, vs_ud, required_seq, images,
-                                                          samplers, res_key_hash, res_cache);
+    if (const WitnessCheck vs = RegisterOneStageResources(
+            *vs_witness, entry.vs_ready_spec_keys, vs_ud, required_seq, images, samplers,
+            res_key_hash, res_cache);
         vs != WitnessCheck::Match) {
         return vs;
     }
     if (ps_witness != nullptr) {
-        if (const WitnessCheck ps = RegisterOneStageResources(*ps_witness, ps_ud, required_seq,
-                                                              images, samplers, res_key_hash,
-                                                              res_cache);
+        if (const WitnessCheck ps = RegisterOneStageResources(
+                *ps_witness, entry.ps_ready_spec_keys, ps_ud, required_seq, images, samplers,
+                res_key_hash, res_cache);
             ps != WitnessCheck::Match) {
             return ps;
         }
@@ -2201,6 +2329,35 @@ WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u3
     }
     return CheckReadyResources(entry, *vs_witness, ps_witness, vs_ud, ps_ud,
                                scene_mip_bias_active, res_cache);
+}
+
+WitnessCheck TryComputeDrawWitness(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 fetch_addr,
+                                   std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                                   ResCache* res_cache, u64& out_witness) noexcept {
+    const ProgramWitness* const vs_witness = FindProgramWitness(vs_pgm_addr);
+    if (vs_witness == nullptr || !vs_witness->valid) {
+        return WitnessCheck::Unresolved;
+    }
+    const ProgramWitness* const ps_witness =
+        ps_pgm_addr != 0 ? FindProgramWitness(ps_pgm_addr) : nullptr;
+    if (ps_pgm_addr != 0 && (ps_witness == nullptr || !ps_witness->valid)) {
+        return WitnessCheck::Unresolved;
+    }
+    u64 fetch_spec_hash = 0;
+    std::span<const WitnessAttribute> fetch_attrs{};
+    if (fetch_addr != 0) {
+        const FetchWitness* const fetch_witness = FindFetchWitness(fetch_addr);
+        if (fetch_witness == nullptr || !fetch_witness->valid) {
+            return WitnessCheck::Unresolved;
+        }
+        fetch_spec_hash = fetch_witness->fetch_spec_hash;
+        fetch_attrs = fetch_witness->attributes;
+    }
+    if (!ComputeDrawWitness(fetch_spec_hash, fetch_attrs, *vs_witness, ps_witness, vs_ud, ps_ud,
+                            res_cache, out_witness)) {
+        return WitnessCheck::Unresolved;
+    }
+    return WitnessCheck::Match;
 }
 
 /// BB_GAME_VK_DIRECT_GATE_CHECK (off): the per-draw Ready gates (V2Ready::PipelineAllowed) are
@@ -2423,6 +2580,21 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     const PublishedPipeline* pub = nullptr;
     PipelineRenderingFormats formats{};
 
+    const bool witness_key_active = WitnessEnabled() && WitnessKeyEnabled();
+    bool draw_witness_computed = false;
+    bool draw_witness_ok = false;
+    u64 draw_witness = 0;
+    const auto ensure_draw_witness = [&]() -> bool {
+        if (!draw_witness_computed) {
+            draw_witness_computed = true;
+            const RecordProfScope bine_witness{ctx, RecordProf::WitnessCheck};
+            draw_witness_ok =
+                TryComputeDrawWitness(vs, ps, fetch_addr, vs_ud, ps_ud, res_cache, draw_witness) ==
+                WitnessCheck::Match;
+        }
+        return draw_witness_ok;
+    };
+
     // Path A: the stream knows the whole pass, so the draw's own register file is authoritative.
     if (self_contained) {
         const RecordProfScope bine_path_a{ctx, RecordProf::PathALookup};
@@ -2438,31 +2610,51 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (formats_known) {
             const u64 static_hash = HashGamePipelineStaticState(stream.shadow, prim);
             const u64 formats_hash = HashRenderingFormats(formats);
-            const u64 dir_gen = PipeMemoEnabled() ? DirectoryGeneration() : 0;
-            const PipeMemo::ExactKey memo_key{vs, ps, static_hash, fetch_addr, formats_hash,
-                                              motion_draw};
-            const PublishedPipeline* exact = nullptr;
-            if (!PipeMemoEnabled() || !ctx.pipe_memo.LookupExact(memo_key, dir_gen, exact)) {
-                exact = FindPipeline(vs, ps, static_hash, fetch_addr, motion_draw);
-                if (PipeMemoEnabled() && exact != nullptr && exact->eligible && exact->handle &&
+            const u64 lookup_witness =
+                (witness_key_active && ensure_draw_witness()) ? draw_witness : 0;
+            if (!witness_key_active || draw_witness_ok) {
+                const u64 dir_gen = PipeMemoEnabled() ? DirectoryGeneration() : 0;
+                const PipeMemo::ExactKey memo_key{vs,           ps,           static_hash,
+                                                  fetch_addr,   formats_hash, lookup_witness,
+                                                  motion_draw};
+                const PublishedPipeline* exact = nullptr;
+                if (!PipeMemoEnabled() || !ctx.pipe_memo.LookupExact(memo_key, dir_gen, exact)) {
+                    exact = FindPipeline(vs, ps, static_hash, fetch_addr, motion_draw,
+                                         lookup_witness);
+                    if (PipeMemoEnabled() && exact != nullptr && exact->eligible && exact->handle &&
+                        exact->plan_id != kInvalidPlanId && formats_hash == exact->formats_hash) {
+                        ctx.pipe_memo.StoreExact(memo_key, dir_gen, exact);
+                    }
+                }
+                if (exact != nullptr && exact->eligible && exact->handle &&
                     exact->plan_id != kInvalidPlanId && formats_hash == exact->formats_hash) {
-                    ctx.pipe_memo.StoreExact(memo_key, dir_gen, exact);
+                    if (witness_key_active) {
+                        const bool gate_ok =
+                            !GateFilterEnabled() || DrawGatesAllow(*exact, vs_ud, ps_ud);
+                        if (gate_ok && exact->witness_valid &&
+                            CheckSceneMipBias(*exact, env.scene_mip_bias_active)) {
+                            pub = exact;
+                            effective = &stream.shadow;
+                        } else {
+                            NoteWitnessMiss(true);
+                        }
+                    } else {
+                        WitnessCheck witness = WitnessCheck::Unresolved;
+                        {
+                            const RecordProfScope bine_witness{ctx, RecordProf::WitnessCheck};
+                            witness = CheckDrawWitness(*exact, vs_ud, ps_ud,
+                                                       env.scene_mip_bias_active, res_cache);
+                        }
+                        if (witness == WitnessCheck::Match) {
+                            pub = exact;
+                            effective = &stream.shadow;
+                        } else {
+                            NoteWitnessMiss(witness == WitnessCheck::Mismatch);
+                        }
+                    }
                 }
-            }
-            if (exact != nullptr && exact->eligible && exact->handle &&
-                exact->plan_id != kInvalidPlanId && formats_hash == exact->formats_hash) {
-                WitnessCheck witness = WitnessCheck::Unresolved;
-                {
-                    const RecordProfScope bine_witness{ctx, RecordProf::WitnessCheck};
-                    witness = CheckDrawWitness(*exact, vs_ud, ps_ud, env.scene_mip_bias_active,
-                                               res_cache);
-                }
-                if (witness == WitnessCheck::Match) {
-                    pub = exact;
-                    effective = &stream.shadow;
-                } else {
-                    NoteWitnessMiss(witness == WitnessCheck::Mismatch);
-                }
+            } else {
+                NoteWitnessMiss(false);
             }
         }
     }
@@ -2486,16 +2678,26 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                       ctx.seed_cache.motion == motion_draw &&
                       ctx.seed_cache.pub != nullptr;
         if (cached) {
-            WitnessCheck witness = WitnessCheck::Unresolved;
-            {
-                const RecordProfScope bine_witness{ctx, RecordProf::WitnessCheck};
-                witness = CheckDrawWitness(*ctx.seed_cache.pub, vs_ud, ps_ud,
-                                           env.scene_mip_bias_active, res_cache);
-            }
-            if (witness != WitnessCheck::Match) {
-                // The cached variant was published for another format, or its V# is unreadable now:
-                // the candidate pass below may still find a matching variant of the pair.
-                cached = false;
+            if (witness_key_active) {
+                if (!ensure_draw_witness() || !ctx.seed_cache.pub->witness_valid ||
+                    ctx.seed_cache.pub->witness != draw_witness ||
+                    !CheckSceneMipBias(*ctx.seed_cache.pub, env.scene_mip_bias_active) ||
+                    (GateFilterEnabled() &&
+                     !DrawGatesAllow(*ctx.seed_cache.pub, vs_ud, ps_ud))) {
+                    cached = false;
+                }
+            } else {
+                WitnessCheck witness = WitnessCheck::Unresolved;
+                {
+                    const RecordProfScope bine_witness{ctx, RecordProf::WitnessCheck};
+                    witness = CheckDrawWitness(*ctx.seed_cache.pub, vs_ud, ps_ud,
+                                               env.scene_mip_bias_active, res_cache);
+                }
+                if (witness != WitnessCheck::Match) {
+                    // The cached variant was published for another format, or its V# is unreadable
+                    // now: the candidate pass below may still find a matching variant of the pair.
+                    cached = false;
+                }
             }
         }
         Gcn::Regs& seeded = *ctx.effective_regs;
@@ -2579,16 +2781,30 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                                                        stream.known, Gcn::Regs::NumRegs)) {
                         continue;
                     }
-                    WitnessCheck witness = WitnessCheck::Unresolved;
-                    {
-                        const RecordProfScope bine_witness{ctx, RecordProf::WitnessCheck};
-                        witness = CheckDrawWitness(*candidate, vs_ud, ps_ud,
-                                                   env.scene_mip_bias_active, res_cache);
-                    }
-                    if (witness != WitnessCheck::Match) {
-                        saw_witness_mismatch |= witness == WitnessCheck::Mismatch;
-                        saw_witness_unresolved |= witness == WitnessCheck::Unresolved;
-                        continue;
+                    if (witness_key_active) {
+                        if (!ensure_draw_witness()) {
+                            saw_witness_unresolved = true;
+                            break;
+                        }
+                        if (!candidate->witness_valid || candidate->witness != draw_witness ||
+                            !CheckSceneMipBias(*candidate, env.scene_mip_bias_active) ||
+                            (GateFilterEnabled() &&
+                             !DrawGatesAllow(*candidate, vs_ud, ps_ud))) {
+                            saw_witness_mismatch = true;
+                            continue;
+                        }
+                    } else {
+                        WitnessCheck witness = WitnessCheck::Unresolved;
+                        {
+                            const RecordProfScope bine_witness{ctx, RecordProf::WitnessCheck};
+                            witness = CheckDrawWitness(*candidate, vs_ud, ps_ud,
+                                                       env.scene_mip_bias_active, res_cache);
+                        }
+                        if (witness != WitnessCheck::Match) {
+                            saw_witness_mismatch |= witness == WitnessCheck::Mismatch;
+                            saw_witness_unresolved |= witness == WitnessCheck::Unresolved;
+                            continue;
+                        }
                     }
                     matching[matching_count++] = candidate;
                 }
@@ -4268,24 +4484,35 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     }
     const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
     const u64 dynamic_base_hash = HashDynamicBaseState(regs);
+    u64 pre_witness = 0;
+    bool pre_witness_ok = !(WitnessEnabled() && WitnessKeyEnabled());
+    if (!pre_witness_ok) {
+        pre_witness_ok =
+            TryComputeDrawWitness(vs_pgm_addr, ps_pgm_addr, fetch_addr, regs.vs_program.user_data,
+                                  regs.ps_program.user_data, nullptr, pre_witness) ==
+            WitnessCheck::Match;
+    }
     // The GPU thread calls this for every draw of the pipeline. While an eligible entry already
     // describes this draw's static state and either its dynamic state or the bounded refresh
     // budget is spent, a new copy would be dropped by PublishPipeline; skip `Handle()` (which
     // may compile) and the allocation instead of freezing the first snapshot forever.
-    if (HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
-                       dynamic_base_hash, key.motion_vectors != 0)) {
+    if (pre_witness_ok &&
+        HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                       dynamic_base_hash, key.motion_vectors != 0, pre_witness)) {
         return;
     }
     // An entry that is ineligible for a static reason (formats, no plan, ...) would be dropped
     // by PublishPipeline as well: the recording threads would otherwise allocate and lock on
     // every draw of such a pipeline for nothing. A witness-only refusal may be transient (a V#
     // table not yet mapped), so a later draw retries it.
-    if (const PublishedPipeline* existing =
-            FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
-                         key.motion_vectors != 0);
-        existing != nullptr && !existing->eligible &&
-        existing->ineligible_flags != kIneligibleWitness) {
-        return;
+    if (pre_witness_ok) {
+        if (const PublishedPipeline* existing =
+                FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                             key.motion_vectors != 0, pre_witness);
+            existing != nullptr && !existing->eligible &&
+            existing->ineligible_flags != kIneligibleWitness) {
+            return;
+        }
     }
     auto entry = std::make_unique<PublishedPipeline>();
     entry->handle = pipeline.Handle();
@@ -4363,16 +4590,34 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
         const bool plans_ok =
             vs_witness.valid && (ps_pgm_addr == 0 || ps_witness.valid);
         if (plans_ok) {
+            entry->vs_ready_spec_keys.reserve(vs_witness.ready_resources.size());
+            for (const WitnessResource& res : vs_witness.ready_resources) {
+                entry->vs_ready_spec_keys.push_back(res.expected_spec_key);
+            }
+            if (ps_pgm_addr != 0) {
+                entry->ps_ready_spec_keys.reserve(ps_witness.ready_resources.size());
+                for (const WitnessResource& res : ps_witness.ready_resources) {
+                    entry->ps_ready_spec_keys.push_back(res.expected_spec_key);
+                }
+            }
             // The witness must be computed from the same data a recording thread will read: the
             // plans are local here (the publication's V# tables are live), so compute directly.
             u64 witness = 0;
-            witness_ok = DrawWitness(*entry, vs_witness,
-                                     ps_pgm_addr != 0 ? &ps_witness : nullptr,
-                                     regs.vs_program.user_data, regs.ps_program.user_data,
-                                     witness);
+            witness_ok = ComputeDrawWitness(entry->fetch_spec_hash, entry->fetch_attributes,
+                                            vs_witness,
+                                            ps_pgm_addr != 0 ? &ps_witness : nullptr,
+                                            regs.vs_program.user_data, regs.ps_program.user_data,
+                                            nullptr, witness, /*use_expected_spec=*/true);
             entry->witness = witness;
         }
         entry->witness_valid = witness_ok;
+        if (fetch_addr != 0) {
+            FetchWitness fw;
+            fw.fetch_spec_hash = entry->fetch_spec_hash;
+            fw.attributes = entry->fetch_attributes;
+            fw.valid = true;
+            PublishFetchWitness(fetch_addr, std::move(fw));
+        }
         PublishProgramWitness(vs_pgm_addr, vs_witness);
         if (ps_pgm_addr != 0) {
             PublishProgramWitness(ps_pgm_addr, ps_witness);
@@ -4416,8 +4661,16 @@ const PublishedPipeline* FindPublishedForGraphics(const GraphicsPipeline& graphi
             kFetchAddressMask;
     }
     const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
+    u64 witness = 0;
+    if (WitnessEnabled() && WitnessKeyEnabled()) {
+        if (TryComputeDrawWitness(vs_pgm_addr, ps_pgm_addr, fetch_addr, regs.vs_program.user_data,
+                                  regs.ps_program.user_data, nullptr,
+                                  witness) != WitnessCheck::Match) {
+            return nullptr;
+        }
+    }
     return FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
-                        graphics.GetGraphicsKey().motion_vectors != 0);
+                        graphics.GetGraphicsKey().motion_vectors != 0, witness);
 }
 
 } // namespace

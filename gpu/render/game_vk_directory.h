@@ -28,12 +28,12 @@ class GraphicsPipeline;
 
 namespace GameVkDirect {
 
-inline constexpr u32 kDirectorySlots = 4096;
+inline constexpr u32 kDirectorySlots = 8192;
 inline constexpr u32 kTemplateSlots = 1024;
 /// A (vs, ps) pair usually has a handful of fixed-function variants (formats, blend, topology)
 /// and, for an uber-shader, several fetch shaders. The template table keeps them all so a sliced
 /// DCB can pick by the words its slice wrote and by the fetch address its user data names.
-inline constexpr u32 kMaxTemplateVariants = 16;
+inline constexpr u32 kMaxTemplateVariants = 64;
 /// plan ids are 0-based: an entry without one must not be mistaken for plan 0.
 inline constexpr u32 kInvalidPlanId = ~0u;
 /// The guest virtual address mask of a fetch shader pointer (48-bit, like the old path's reads).
@@ -161,6 +161,11 @@ struct PublishedPipeline {
     /// with another format cannot share the entry (BB_GAME_VK_DIRECT_WITNESS).
     u64 witness = 0;
     bool witness_valid = false;
+    /// Module compile-time expected_spec_key per ready_resources entry (in ProgramWitness order),
+    /// because ProgramWitness is published once per pgm_addr while different specializations of
+    /// the same program pair can bake different T#/S# spec keys.
+    std::vector<u32> vs_ready_spec_keys;
+    std::vector<u32> ps_ready_spec_keys;
     /// The pipeline writes motion vectors (GraphicsPipelineKey::motion_vectors). The directory
     /// key carries the bit, and the recording thread admits only the gated static class: no
     /// Skeleton V# and no per-instance world matrix, for which the ordinary path also uses the
@@ -253,6 +258,23 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry);
 void PublishProgramFetch(u64 vs_pgm_addr, s32 fetch_sgpr_base) noexcept;
 /// Any thread: the fetch-shader user-data pair of a vertex program; -1 when unknown.
 [[nodiscard]] s32 FindProgramFetch(u64 vs_pgm_addr) noexcept;
+/// Fetch-shader attribute layout published once per fetch_addr, so Path A can compute a draw's
+/// V# witness before looking up the directory entry.
+struct FetchWitness {
+    u64 fetch_spec_hash = 0;
+    std::vector<WitnessAttribute> attributes;
+    bool valid = false;
+};
+
+/// GPU thread: publishes a fetch shader's attribute layout (first publication wins).
+void PublishFetchWitness(u64 fetch_addr, FetchWitness witness) noexcept;
+/// Any thread: a fetch shader's attribute layout; null when not published yet.
+[[nodiscard]] const FetchWitness* FindFetchWitness(u64 fetch_addr) noexcept;
+/// Whether BB_GAME_VK_DIRECT_WITNESS_KEY is enabled (witness included in KeyHash/EntrySlot).
+[[nodiscard]] bool WitnessKeyEnabled() noexcept;
+/// Unit-test override for WitnessKeyEnabled(): -1 restores env, 0 off, 1 on.
+void SetWitnessKeyForTest(int state) noexcept;
+
 /// GPU thread: the format witness of one shader program. The first publication wins; the plan is
 /// a property of the program's code, not of the draw that happened to publish it.
 void PublishProgramWitness(u64 pgm_addr, ProgramWitness witness) noexcept;
@@ -263,16 +285,19 @@ void PublishProgramWitness(u64 pgm_addr, ProgramWitness witness) noexcept;
 void NoteWitnessMiss(bool resolved) noexcept;
 /// Exact key lookup. `motion_vectors` is part of the key: the same (vs, ps, static, fetch) is
 /// used with and without the motion attachment (the vertex V#s decide it at draw time).
+/// When BB_GAME_VK_DIRECT_WITNESS_KEY=1, `witness` is also part of the key.
 [[nodiscard]] const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
                                                     u64 static_regs_hash,
                                                     u64 fetch_addr,
-                                                    bool motion_vectors = false) noexcept;
+                                                    bool motion_vectors = false,
+                                                    u64 witness = 0) noexcept;
 /// Whether the exact key already has an eligible entry the draw may use without a publication:
 /// it was recorded with this dynamic state, or its bounded snapshot refresh budget is spent (the
 /// directory then keeps the last snapshot). Lock-free, no allocation.
 [[nodiscard]] bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
                                   u64 fetch_addr, u64 dynamic_base_hash,
-                                  bool motion_vectors = false) noexcept;
+                                  bool motion_vectors = false,
+                                  u64 witness = 0) noexcept;
 /// The unique (vs, ps) template whose non-format static state agrees with `plain_static_hash`;
 /// null when the pair never appeared, is ambiguous, or its state differs.
 [[nodiscard]] const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
