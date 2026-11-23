@@ -50,6 +50,7 @@ struct GpuPrepDraw {
     u32 input = 0;        ///< input ring slot
     u32 row_id = 0;       ///< row id inside the arena
     u64 rows_base = 0;    ///< BDA of the arena the row id indexes
+    u32 motion_param = 0; ///< object motion parameter copied into ReadyGpuPrepInput
     /// The table epoch the dispatch that built this row read. The record phase only reuses a
     /// dispatched row while the GPU still holds that epoch: the shader's index halves are only
     /// meaningful against the tables they were resolved from.

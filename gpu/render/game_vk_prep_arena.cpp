@@ -106,6 +106,19 @@ void FlushInputs(u32 first_slot, u32 count) noexcept {
                       u64(count) * sizeof(ReadyGpuPrepInput));
 }
 
+void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
+    if (!PrepArenaAvailable() || slot >= kPrepCapacity) {
+        return;
+    }
+    if (auto* input = InputPtr(slot); input != nullptr) {
+        input->motion_param = motion_param;
+        FlushInputs(slot, 1);
+    }
+    const u32 c = slot / kPrepChunkSlots;
+    std::scoped_lock lk{me->pool.LockFor(c)};
+    me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
+}
+
 void RefreshInputEnv(std::span<const SlotChunk> chunks) noexcept {
     // ready_flat_prep.comp compares a table entry's epoch with the input record's; a game thread
     // recorded its rows against the last environment it saw, and the flush's PreparePass may

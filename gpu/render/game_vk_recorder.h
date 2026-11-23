@@ -233,6 +233,22 @@ struct SpanUpscalerDraw {
     bool native_viewport = false;
 };
 
+/// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: one dynamic motion-vector draw (bone palette or instanced
+/// matrix) recorded into a D1 secondary with deferred `motion_param`. The GPU thread computes
+/// `motion_param` via ObjectMotion and writes it into ReadyGpuPrepInput before prep dispatch.
+struct DynamicMotionDraw {
+    u32 slot = 0; ///< ReadyGpuPrepInput / ReadyGpuDrawRow slot
+    const GraphicsPipeline* pipeline = nullptr;
+    u64 index_addr = 0; ///< 0 for non-indexed draws
+    u32 count = 0;      ///< index count (indexed) or vertex count (non-indexed)
+    u32 instances = 1;
+    s32 first_vertex = 0;
+    u32 first_instance = 0;
+    u8 index_size = 0; ///< 2 or 4 when indexed, 0 when non-indexed
+    bool primitive_restart = false;
+    std::array<u32, 16> vs_ud{};
+};
+
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
 struct RecordedSpan {
     u64 start_addr = 0; ///< guest address of the first draw packet the span covers
@@ -246,6 +262,9 @@ struct RecordedSpan {
     std::vector<ReadyDrawReads> ready_reads{};
     /// The span's draws that take the temporal upscaler's single-target hook, in draw order.
     std::vector<SpanUpscalerDraw> upscaler_draws{};
+    /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: dynamic motion draws in this span needing GPU-thread
+    /// ObjectMotion::PrepareDraw/PrepareInstancedDraw before prep dispatch.
+    std::vector<DynamicMotionDraw> dynamic_motion{};
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
     u64 expected_static_hash = 0;
@@ -395,6 +414,10 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// (BB_GAME_VK_DIRECT_MOTION_KEY; off by default): a span recorded with a stale UI-edge parameter
 /// would otherwise execute a push block no live inline draw would use.
 [[nodiscard]] bool MotionKeyEnabled() noexcept;
+/// Whether D1 records dynamic motion-vector draws (skeletons/instanced) with deferred
+/// `motion_param` computed on the GPU thread before prep dispatch
+/// (BB_GAME_VK_DIRECT_MOTION_DYNAMIC; off by default).
+[[nodiscard]] bool MotionDynamicEnabled() noexcept;
 
 /// Whether recording resolves each draw's effective `target_scale` and `scene_size` from the
 /// draw's render targets and the published UI redirect (BB_GAME_VK_DIRECT_SCALE_KEY; on by

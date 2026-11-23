@@ -129,6 +129,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .allow_motion = ShaderV2::ReadyMotionWanted(),
         .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
         .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
+        .motion_param_from_row =
+            ready && V2Ready::GpuFlatPrepUsable() && ShaderV2::ReadyMotionParamFromRowWanted(),
         .allow_formatted = ShaderV2::ReadyFormattedWanted(),
         .uniform_flat = ShaderV2::ReadyUniformFlatWanted() && V2Ready::FlatRootsUsable(),
         .flat_only = (ShaderV2::ReadyFlatOnlyWanted() ||
