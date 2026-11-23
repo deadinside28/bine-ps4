@@ -433,13 +433,14 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
     const double us_per_draw = all_draws > window_draws
                                    ? double(gpu_us - window_gpu_us) / (all_draws - window_draws)
                                    : 0.0;
-    const double draws_per_frame = frames ? double(all_draws - window_draws) / frames : 0.0;
     // BB_DRAW_STAT_SPANS: a recorded span's draws never enter Rasterizer::Draw, so the classic
     // us/draw denominator only names the fallback draws. The span line prints the real total.
     static const bool span_stat = bb_env_on("BB_DRAW_STAT_SPANS");
     const u64 all_span_draws = BbStats::span_draws.load(std::memory_order_relaxed);
     const u64 span_window_draws = all_span_draws - window_span_draws;
     const u64 total_window_draws = (all_draws - window_draws) + span_window_draws;
+    const double draws_per_frame = frames ? double(total_window_draws) / frames : 0.0;
+    const double span_draws_per_frame = frames ? double(span_window_draws) / frames : 0.0;
     const double total_us_per_draw =
         total_window_draws != 0 ? double(gpu_us - window_gpu_us) / double(total_window_draws)
                                 : 0.0;
@@ -483,7 +484,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
     std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                 "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
                 "%.0f write faults/s, %lld hot pages; GPU thread %.2f us/draw, "
-                "%.0f draws/frame (%.0f v2, %.0f%%; %.0f bindless, %.0f%%, %.0f%% layout stable, "
+                "%.0f draws/frame (span %.0f) (%.0f v2, %.0f%%; %.0f bindless, %.0f%%, %.0f%% layout stable, "
                 "%llu relayouts, %llu pool full), idle %.1f%%; blocked: recorder %.1f%%, host copies "
                 "%.1f%% (%.0f/frame, %.0f/frame not needed), copy threads %.1f%%, GPU ticks %.1f%%, "
                 "presenter frames %.1f%%, frames ahead %.1f%%, present calls %.1f%%; "
@@ -491,7 +492,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                 frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                 compile_ns / 1e6, static_cast<unsigned long long>(direct),
                 faults / window, static_cast<long long>(BbStats::hot_pages.load()),
-                us_per_draw, draws_per_frame, v2_draws_per_frame, v2_share,
+                us_per_draw, draws_per_frame, span_draws_per_frame, v2_draws_per_frame, v2_share,
                 bindless_per_frame, bindless_share, bindless_stable_share,
                 static_cast<unsigned long long>(relayouts),
                 static_cast<unsigned long long>(pool_full),
