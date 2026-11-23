@@ -94,6 +94,8 @@ struct Counters {
     std::atomic<u64> spans_rejected_pipeline{0};
     std::atomic<u64> spans_rejected_index{0};
     std::atomic<u64> spans_rejected_vfetch{0};
+    std::atomic<u64> vfetch_twins_attached{0};
+    std::atomic<u64> vfetch_twin_draws{0};
     std::atomic<u64> spans_rejected_limit{0};
     std::atomic<u64> spans_rejected_state{0};
     std::atomic<u64> spans_rejected_execute{0};
@@ -221,6 +223,8 @@ struct Counters {
         spans_rejected_pipeline.store(0, std::memory_order_relaxed);
         spans_rejected_index.store(0, std::memory_order_relaxed);
         spans_rejected_vfetch.store(0, std::memory_order_relaxed);
+        vfetch_twins_attached.store(0, std::memory_order_relaxed);
+        vfetch_twin_draws.store(0, std::memory_order_relaxed);
         spans_rejected_limit.store(0, std::memory_order_relaxed);
         spans_rejected_state.store(0, std::memory_order_relaxed);
         spans_rejected_execute.store(0, std::memory_order_relaxed);
@@ -1442,7 +1446,9 @@ bool ResolveHwVertexBuffers(HwVbCache& vb_cache, const PublishedPipeline& pub,
                             HwVertexInputDesc& out_vi,
                             std::array<vk::Buffer, kMaxHwVertexAttributes>& out_buffers,
                             std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_offsets,
-                            std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_sizes) noexcept {
+                            std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_sizes,
+                            u64& out_source_version) noexcept {
+    out_source_version = 0;
     const u32 count = u32(pub.fetch_attributes.size());
     if (count > kMaxHwVertexAttributes) {
         return false;
@@ -1510,6 +1516,7 @@ bool ResolveHwVertexBuffers(HwVbCache& vb_cache, const PublishedPipeline& pub,
         }
     }
     const u64 source_version = g_gpu_memory->SourceVersion();
+    out_source_version = source_version;
     bool need_individual = false;
     for (u32 m = 0; m < merged_count; ++m) {
         const u64 range_size = ranges[m].end - ranges[m].begin;
@@ -2561,14 +2568,25 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         return false;
     }
 
+    const bool use_pulled_twin =
+        HwVfetchTwinEnabled() && pub->hw_vertex_input &&
+        pub->gpu_vb_rejected.load(std::memory_order_acquire) &&
+        pub->twin_ready.load(std::memory_order_acquire);
+    const bool use_hw_vi = pub->hw_vertex_input && !use_pulled_twin;
+    if (use_pulled_twin) {
+        g_count.vfetch_twin_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+
     HwVertexInputDesc hw_vi{};
     std::array<vk::Buffer, kMaxHwVertexAttributes> hw_vb_buffers{};
     std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_offsets{};
     std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_sizes{};
-    if (pub->hw_vertex_input) {
+    u64 vb_source_version = 0;
+    if (use_hw_vi) {
         const RecordProfScope bine_prof{ctx, RecordProf::ResolveVb};
         if (!ResolveHwVertexBuffers(ctx.vb_cache, *pub, *effective, env.caps, hw_vi,
-                                    hw_vb_buffers, hw_vb_offsets, hw_vb_sizes)) {
+                                    hw_vb_buffers, hw_vb_offsets, hw_vb_sizes,
+                                    vb_source_version)) {
             g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
             ReportDrawReject("vfetch", nullptr, stream, pub);
             return false;
@@ -2578,10 +2596,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     // A span is one pass instance: everything the executor re-checks must still name it. The
     // invalidation epoch is deliberately absent: a bump only stales the rows, and
     // PreDispatchReadyChunks re-dispatches them with the live epoch. The source version is
-    // checked per span by the executor, and only for an indexed span (its binding is resolved
-    // now); a bump that touches no index block must not split every span of the frame.
+    // checked per span by the executor, and only for an indexed/HW-VB span (its binding is
+    // resolved now); a bump that touches no in-place block must not split every span of the frame.
     if (ctx.build.open) {
         const RecordedSpan& span = ctx.build.span;
+        const u64 live_source_version =
+            g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
         if (span.formats_hash != HashRenderingFormats(formats) ||
             span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
             span.set1 != env.bindless_set || span.set2 != env.ready_set ||
@@ -2591,8 +2611,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                       ? 0u
                       : env.ui_motion_param)) ||
             (span.has_in_place &&
-             span.gpu_write_seq !=
-                 (g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0))) {
+             (span.gpu_write_seq != live_source_version ||
+              (use_hw_vi && hw_vi.count > 0 && g_gpu_memory != nullptr &&
+               span.gpu_write_seq != vb_source_version)))) {
             CloseSpan(ctx, CloseReason::EnvChange);
         }
     }
@@ -2620,6 +2641,11 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         }
         RecordedSpan& span = ctx.build.span;
         if (!span.has_in_place && g_gpu_memory != nullptr) {
+            if (use_hw_vi && hw_vi.count > 0 &&
+                g_gpu_memory->SourceVersion() != vb_source_version) {
+                CloseSpan(ctx, CloseReason::DrawReject);
+                return false;
+            }
             span.gpu_write_seq = g_gpu_memory->SourceVersion();
         }
         NoteSpanIndexRange(span.in_place_ranges, index.va, index.byte_size,
@@ -2644,7 +2670,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     if (!PrepNoZeroEnabled()) {
         std::memset(input, 0, sizeof(*input));
     }
-    input->plan_id = pub->plan_id;
+    input->plan_id = use_pulled_twin ? pub->twin_plan_id : pub->plan_id;
     input->table_epoch = env.table_epoch;
     input->table_masks = env.table_masks;
     input->page_shift = env.page_shift;
@@ -2661,17 +2687,18 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     // BB_V2_READY_WRITE_WAIT: the span runs in a later submission than this recording, so its
     // draws are logged when the GPU thread flushes it (with the tick that carries it). Keep the
     // pipeline and the exact user data the row carries: the read ranges are resolved from them.
-    if (Vulkan::V2ReadyReads::RangesWanted() && pub->pipeline != nullptr) {
+    const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
+    if (Vulkan::V2ReadyReads::RangesWanted() && draw_pipeline != nullptr) {
         RecordedSpan& span = ctx.build.span;
         ReadyDrawReads reads;
-        reads.pipeline = pub->pipeline;
+        reads.pipeline = draw_pipeline;
         std::copy_n(input->vs_ud.begin(), reads.vs_ud.size(), reads.vs_ud.begin());
         std::copy_n(input->ps_ud.begin(), reads.ps_ud.size(), reads.ps_ud.begin());
         span.ready_reads.push_back(reads);
     }
 
     const RecordProfScope bine_vk_prof{ctx, RecordProf::VkRecord};
-    const vk::Pipeline handle = pub->handle;
+    const vk::Pipeline handle = use_pulled_twin ? pub->twin_handle : pub->handle;
     if (ctx.build.last_pipeline != handle) {
         cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         ctx.build.last_pipeline = handle;
@@ -2688,7 +2715,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         const RecordProfScope bine_prof{ctx, RecordProf::HashDynamic};
         return HashDynamicBaseState(*effective);
     }();
-    const bool emit_empty_vi = !pub->hw_vertex_input || hw_vi.count == 0;
+    const bool emit_empty_vi = !use_hw_vi || hw_vi.count == 0;
     if (ctx.build.last_dynamic_hash != dynamic_hash) {
         EmitDynamicState(cmd, *effective, env.target_scale, env.caps,
                          pub->write_masks.data(), emit_empty_vi);
@@ -2714,7 +2741,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             ctx.build.has_last_vertex_input = false;
         }
     }
-    if (pub->hw_vertex_input && hw_vi.count > 0) {
+    if (use_hw_vi && hw_vi.count > 0) {
         const u64 vi_hash = HashHwVertexInput(hw_vi);
         if (!ctx.build.has_last_vertex_input || ctx.build.last_vertex_input_hash != vi_hash) {
             cmd.setVertexInputEXT(hw_vi.count, hw_vi.bindings.data(), hw_vi.count,
@@ -2820,15 +2847,35 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
     span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
     bool has_hw_vb = false;
-    if (pub->hw_vertex_input && hw_vi.count > 0 && g_gpu_memory != nullptr) {
+    if (use_hw_vi && hw_vi.count > 0 && g_gpu_memory != nullptr) {
         const u32 block_shift = g_gpu_memory->BlockShift();
         for (u32 i = 0; i < hw_vi.count; ++i) {
-            if (hw_vi.vas[i] != 0 && hw_vi.sizes[i] != 0) {
+            const u64 va = hw_vi.vas[i];
+            const u64 size = hw_vi.sizes[i];
+            if (va != 0 && size != 0) {
                 if (!span.has_in_place && !has_hw_vb && !indexed) {
-                    span.gpu_write_seq = g_gpu_memory->SourceVersion();
+                    span.gpu_write_seq = vb_source_version;
                 }
-                NoteSpanIndexRange(span.in_place_ranges, hw_vi.vas[i], hw_vi.sizes[i],
-                                   block_shift);
+                NoteSpanIndexRange(span.in_place_ranges, va, size, block_shift);
+                if (HwVfetchTwinEnabled()) {
+                    const u64 first_block = va >> block_shift;
+                    const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
+                    const u64 last_block = last_byte >> block_shift;
+                    const u64 end_block = last_block == ~u64{0} ? ~u64{0} : last_block + 1;
+                    bool covered = false;
+                    for (RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                        if (item.pub == pub && first_block <= item.end_block &&
+                            item.first_block <= end_block) {
+                            item.first_block = std::min(item.first_block, first_block);
+                            item.end_block = std::max(item.end_block, end_block);
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (!covered) {
+                        span.hw_vb_pubs.push_back({pub, first_block, end_block});
+                    }
+                }
                 has_hw_vb = true;
             }
         }
@@ -3199,6 +3246,11 @@ bool VerifyMode() noexcept {
 
 bool HwVfetchEnabled() noexcept {
     static const bool on = bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH");
+    return on;
+}
+
+bool HwVfetchTwinEnabled() noexcept {
+    static const bool on = HwVfetchEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH_TWIN");
     return on;
 }
 
@@ -4108,6 +4160,62 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     PublishPipeline(std::move(entry));
 }
 
+namespace {
+
+const PublishedPipeline* FindPublishedForGraphics(const GraphicsPipeline& graphics,
+                                                  const Gcn::Regs& regs) noexcept {
+    const u32 prim = u32(regs.primitive_type);
+    const u64 vs_pgm_addr = regs.vs_program.Address<u64>();
+    const u64 ps_pgm_addr = regs.ps_program.Address<u64>();
+    const Shader::Info& vs_info = graphics.GetStage(Shader::SwStage::Vertex);
+    const s32 fetch_sgpr_base =
+        vs_info.has_fetch_shader ? s32(vs_info.fetch_shader_sgpr_base) : -1;
+    u64 fetch_addr = 0;
+    if (fetch_sgpr_base >= 0 && u32(fetch_sgpr_base) + 1 < Gcn::NUM_USER_DATA) {
+        const auto& ud = regs.vs_program.user_data;
+        fetch_addr =
+            (u64(ud[u32(fetch_sgpr_base)]) | (u64(ud[u32(fetch_sgpr_base) + 1]) << 32)) &
+            kFetchAddressMask;
+    }
+    const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
+    return FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                        graphics.GetGraphicsKey().motion_vectors != 0);
+}
+
+} // namespace
+
+bool NeedsPulledTwin(const GraphicsPipeline& graphics, const Gcn::Regs& regs) noexcept {
+    const PublishedPipeline* const existing = FindPublishedForGraphics(graphics, regs);
+    return existing != nullptr && existing->eligible && existing->hw_vertex_input &&
+           existing->gpu_vb_rejected.load(std::memory_order_acquire) &&
+           !existing->twin_ready.load(std::memory_order_relaxed) &&
+           !existing->twin_unavailable.load(std::memory_order_relaxed);
+}
+
+void AttachPulledTwin(const GraphicsPipeline& graphics, const GraphicsPipeline& twin,
+                      const Gcn::Regs& regs) noexcept {
+    const PublishedPipeline* const existing = FindPublishedForGraphics(graphics, regs);
+    if (existing == nullptr || !existing->hw_vertex_input ||
+        existing->twin_ready.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (&twin == &graphics || !twin.UsesReady() || !twin.VertexPulled()) {
+        existing->twin_unavailable.store(true, std::memory_order_relaxed);
+        return;
+    }
+    const vk::Pipeline twin_handle = twin.Handle();
+    u32 twin_plan_id = kInvalidPlanId;
+    if (!twin_handle || !V2Ready::GpuFlatPrepUsable() ||
+        !V2Ready::GpuPrepEnsurePlanId(twin, twin_plan_id) || twin_plan_id == kInvalidPlanId) {
+        return;
+    }
+    existing->twin_pipeline = &twin;
+    existing->twin_handle = twin_handle;
+    existing->twin_plan_id = twin_plan_id;
+    existing->twin_ready.store(true, std::memory_order_release);
+    g_count.vfetch_twins_attached.fetch_add(1, std::memory_order_relaxed);
+}
+
 void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shift,
                     u32 scene_size, u32 motion_param, const float target_scale[2],
                     bool jitter_zero, bool jitter_scene, const float jitter_ndc[2]) noexcept {
@@ -4293,6 +4401,11 @@ void Report() noexcept {
                 (unsigned long long)g_count.spans_evicted.exchange(0),
                 (unsigned long long)g_count.verify_checked.exchange(0),
                 (unsigned long long)g_count.verify_mismatch.exchange(0));
+    if (HwVfetchTwinEnabled()) {
+        std::printf("Game VK direct hw-vfetch twin: %llu attached, %llu draws\n",
+                    (unsigned long long)g_count.vfetch_twins_attached.exchange(0),
+                    (unsigned long long)g_count.vfetch_twin_draws.exchange(0));
+    }
     if (VerifyMode()) {
         std::printf("Game VK direct verify pipeline: %llu checked, %llu mismatch, %llu recorded "
                     "draws not reached\n",

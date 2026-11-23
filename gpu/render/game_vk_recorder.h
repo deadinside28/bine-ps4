@@ -42,6 +42,7 @@ enum class Mode : u8 { Off, On, Verify };
 [[nodiscard]] bool Enabled() noexcept;
 [[nodiscard]] bool VerifyMode() noexcept;
 [[nodiscard]] bool HwVfetchEnabled() noexcept;
+[[nodiscard]] bool HwVfetchTwinEnabled() noexcept;
 
 /// Creates the per-thread context registry, the directory and the prep arena. Called by the
 /// rasterizer once V2Ready (and its compute prep) is up; a no-op while the mode is off.
@@ -269,6 +270,14 @@ struct RecordedSpan {
     /// and no GPU-write check at execution.
     std::vector<SpanIndexBlockRange> in_place_ranges{};
     bool has_in_place = false;
+    /// Published HW-vfetch pipelines and their VB block ranges in this span, so TryExecuteSpan can
+    /// mark only the offending pipeline(s) when in_place_gpu_modified rejects the span.
+    struct SpanHwVbPub {
+        const PublishedPipeline* pub = nullptr;
+        u64 first_block = 0;
+        u64 end_block = 0;
+    };
+    std::vector<SpanHwVbPub> hw_vb_pubs{};
     /// Every register word the span's packets wrote (absolute values), so the GPU thread can
     /// apply what its own walk would have written after skipping the span.
     std::vector<std::pair<u32, u32>> final_regs_delta{};
@@ -457,6 +466,14 @@ enum class InPassMiss : u8 {
     Count
 };
 void NoteInPassMiss(InPassMiss reason) noexcept;
+/// GPU thread: true when `graphics` was published as HW-vfetch, has been rejected for
+/// in_place_gpu_modified, and does not yet have a pulled CatalogTwin attached.
+[[nodiscard]] bool NeedsPulledTwin(const GraphicsPipeline& graphics,
+                                   const Gcn::Regs& regs) noexcept;
+/// GPU thread: attaches `twin` (or marks unavailable if `twin` is not pulled) to the
+/// PublishedPipeline matching `graphics` and `regs`.
+void AttachPulledTwin(const GraphicsPipeline& graphics, const GraphicsPipeline& twin,
+                      const Gcn::Regs& regs) noexcept;
 /// GPU thread, per draw: publishes the current Set 1/Set 2, table epoch and pass constants.
 /// `jitter_zero` is false while the port shifts scene viewports (the secondary's dynamic state
 /// cannot express that shift, so no span may be recorded then). `jitter_scene` says the draw is

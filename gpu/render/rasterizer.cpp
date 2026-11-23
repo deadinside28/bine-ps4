@@ -1824,6 +1824,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             (hw_vfetch || DrawPipe::OnStageB()) ? pipeline : pipeline_cache.CatalogTwin(pipeline);
         if (catalog != nullptr) {
             GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs, pipeline->Handle());
+            if (hw_vfetch && GameVkDirect::HwVfetchTwinEnabled() && !DrawPipe::OnStageB() &&
+                GameVkDirect::NeedsPulledTwin(*pipeline, regs)) {
+                if (const GraphicsPipeline* const twin = pipeline_cache.CatalogTwin(pipeline);
+                    twin != nullptr) {
+                    GameVkDirect::AttachPulledTwin(*pipeline, *twin, regs);
+                }
+            }
         }
         // Only a scene pass reads the jitter buffer; every other pass must hold the zero the
         // inline pass start would write there, not the last scene value still kept above.

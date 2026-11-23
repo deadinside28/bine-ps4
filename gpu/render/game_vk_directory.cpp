@@ -377,6 +377,16 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
                 if (stage_change) {
                     slot.stage_updates.fetch_add(1, std::memory_order_release);
                 }
+                if (existing->gpu_vb_rejected.load(std::memory_order_acquire)) {
+                    raw->gpu_vb_rejected.store(true, std::memory_order_release);
+                }
+                if (existing->twin_ready.load(std::memory_order_acquire) &&
+                    existing->pipeline == raw->pipeline) {
+                    raw->twin_pipeline = existing->twin_pipeline;
+                    raw->twin_handle = existing->twin_handle;
+                    raw->twin_plan_id = existing->twin_plan_id;
+                    raw->twin_ready.store(true, std::memory_order_release);
+                }
                 // The old object stays alive in `storage` until Shutdown; no reader keeps a
                 // stale copy.
                 me.storage.push_back(std::move(entry));
