@@ -1,0 +1,8 @@
+; Sample GCN disassembly for isa_coverage --usage tests
+0000: s_mov_b32 s0, 0
+0004: s_load_dword s4, s[0:1], 0x0
+0008: v_add_f32 v0, v1, v2
+000c: v_cvt_off_f32_i4 v3, v0
+0010: flat_load_dword v4, v[0:1]
+0014: exp mrt0, v0, v1, v2, v3 done
+0018: s_endpgm
