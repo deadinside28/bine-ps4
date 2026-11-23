@@ -233,6 +233,13 @@ struct Counters {
     std::atomic<u64> zero_ab_exec_mem_vb{0};
     std::atomic<u64> zero_ab_exec_mem_ib{0};
     std::atomic<u64> zero_ab_exec_other{0};
+    std::atomic<u64> zero_ab_exec_mem_src_vb{0};
+    std::atomic<u64> zero_ab_exec_mem_src_ib{0};
+    std::atomic<u64> zero_ab_exec_mem_false_col{0};
+    std::atomic<u64> zero_ab_exec_mem_true_vb{0};
+    std::atomic<u64> zero_ab_exec_mem_true_ib{0};
+    std::atomic<u64> zero_ab_gpu_vb_twin_draws{0};
+    std::atomic<u64> zero_ab_gpu_ib_mirror_draws{0};
 
     void Reset() {
         spans_published.store(0, std::memory_order_relaxed);
@@ -386,6 +393,93 @@ bool SubmitIntersectEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SUBMIT_INTERSECT");
     return enabled;
 }
+
+/// Lock-free 2-way set-associative table of 4 KiB pages (va >> 12) that had a GPU write hit
+/// in TryExecuteSpan, so RecordDraw switches only draws reading those VAs (not the whole
+/// pipeline) to pulled twin or mirror IB.
+struct GpuWrittenPageTable {
+    static constexpr u32 kSets = 1024;
+    static constexpr u32 kWays = 2;
+    static constexpr u32 kPageShift = 12;
+    static constexpr u64 kMaxPagesPerRange = 256;
+
+    std::array<std::atomic<u64>, kSets * kWays> pages{};
+    std::atomic<u32> evict_toggle{0};
+
+    static constexpr u32 SetIndex(u64 page_key) noexcept {
+        u64 h = page_key * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 30;
+        return u32(h) & (kSets - 1);
+    }
+
+    void InsertPage(u64 page) noexcept {
+        const u64 key = page + 1; // 0 means empty
+        const u32 base = SetIndex(key) * kWays;
+        const u64 w0 = pages[base].load(std::memory_order_relaxed);
+        const u64 w1 = pages[base + 1].load(std::memory_order_relaxed);
+        if (w0 == key || w1 == key) {
+            return;
+        }
+        if (w0 == 0) {
+            pages[base].store(key, std::memory_order_relaxed);
+        } else if (w1 == 0) {
+            pages[base + 1].store(key, std::memory_order_relaxed);
+        } else {
+            const u32 way = evict_toggle.fetch_add(1, std::memory_order_relaxed) & 1u;
+            pages[base + way].store(key, std::memory_order_relaxed);
+        }
+    }
+
+    [[nodiscard]] bool ContainsPage(u64 page) const noexcept {
+        const u64 key = page + 1;
+        const u32 base = SetIndex(key) * kWays;
+        return pages[base].load(std::memory_order_relaxed) == key ||
+               pages[base + 1].load(std::memory_order_relaxed) == key;
+    }
+
+    void NoteRange(u64 begin, u64 end) noexcept {
+        if (end <= begin) {
+            return;
+        }
+        const u64 first_page = begin >> kPageShift;
+        const u64 last_page = (end - 1) >> kPageShift;
+        if (last_page - first_page >= kMaxPagesPerRange) {
+            InsertPage(first_page);
+            InsertPage(last_page);
+            return;
+        }
+        for (u64 p = first_page; p <= last_page; ++p) {
+            InsertPage(p);
+        }
+    }
+
+    [[nodiscard]] bool ContainsRange(u64 va, u64 size) const noexcept {
+        if (va == 0 || size == 0) {
+            return false;
+        }
+        const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
+        const u64 first_page = va >> kPageShift;
+        const u64 last_page = last_byte >> kPageShift;
+        if (last_page - first_page >= kMaxPagesPerRange) {
+            return ContainsPage(first_page) || ContainsPage(last_page);
+        }
+        for (u64 p = first_page; p <= last_page; ++p) {
+            if (ContainsPage(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Reset() noexcept {
+        for (std::atomic<u64>& slot : pages) {
+            slot.store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
+GpuWrittenPageTable g_gpu_vb_table;
+GpuWrittenPageTable g_gpu_ib_table;
 std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
@@ -1269,6 +1363,8 @@ struct IndexSource {
     /// The guest bytes the binding names, for the span's index-range tracking.
     u64 va = 0;
     u64 byte_size = 0;
+    bool is_mirror = false;
+    u64 valid_version = 0;
 };
 
 /// The guest range one indexed draw reads, derived from the register file alone.
@@ -1303,6 +1399,31 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
     if (!ResolveIndexRange(regs, index_offset, range)) {
         return false;
     }
+    if (GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size)) {
+        const u64 valid_version = g_gpu_memory->ValidVersion();
+        if (const auto mirror = g_gpu_memory->MirrorAt(range.base)) {
+            const u64 mirror_end = mirror->base + mirror->size;
+            if (mirror->buffer != VK_NULL_HANDLE && range.base >= mirror->base &&
+                range.byte_size <= mirror_end - range.base) {
+                const u32 block_shift = g_gpu_memory->BlockShift();
+                const u64 first_block = range.base >> block_shift;
+                const u64 end_block = ((range.base + range.byte_size - 1) >> block_shift) + 1;
+                if (g_gpu_memory->AllValid(first_block, end_block) &&
+                    g_gpu_memory->ValidVersion() == valid_version) {
+                    out.buffer = vk::Buffer(mirror->buffer);
+                    out.offset = range.base - mirror->base;
+                    out.type = range.index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+                    out.count = range.count;
+                    out.first_index = 0;
+                    out.va = range.base;
+                    out.byte_size = range.byte_size;
+                    out.is_mirror = true;
+                    out.valid_version = valid_version;
+                    return true;
+                }
+            }
+        }
+    }
     BbLayer::InPlaceBinding binding{};
     if (!g_gpu_memory->ResolveInPlaceNoPopulate(range.base, range.byte_size, binding)) {
         return false;
@@ -1317,6 +1438,8 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
     out.first_index = 0;
     out.va = range.base;
     out.byte_size = range.byte_size;
+    out.is_mirror = false;
+    out.valid_version = 0;
     return static_cast<bool>(out.buffer);
 }
 
@@ -1331,6 +1454,9 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
     IndexRange range{};
     if (!ResolveIndexRange(regs, index_offset, range)) {
         return false;
+    }
+    if (GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size)) {
+        return ResolveIndex(regs, op, index_offset, out);
     }
     GameThreadCtx::IndexCache& cache = ctx.index_cache;
     const u64 source_version = g_gpu_memory->SourceVersion();
@@ -2901,6 +3027,31 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 ReportDrawReject("vfetch", nullptr, stream, pub);
                 return false;
             }
+        } else if (GpuVbIbEnabled() && hw_vi.count > 0) {
+            bool gpu_vb_hit = false;
+            for (u32 i = 0; i < hw_vi.count; ++i) {
+                if (hw_vi.vas[i] != 0 && hw_vi.sizes[i] != 0 &&
+                    IsGpuWrittenVbRange(hw_vi.vas[i], hw_vi.sizes[i])) {
+                    gpu_vb_hit = true;
+                    break;
+                }
+            }
+            if (gpu_vb_hit) {
+                if (pub->twin_ready.load(std::memory_order_acquire)) {
+                    use_pulled_twin = true;
+                    use_hw_vi = false;
+                    g_count.vfetch_twin_draws.fetch_add(1, std::memory_order_relaxed);
+                    NoteZeroAbGpuVbTwinDraw();
+                } else {
+                    pub->vfetch_rejected.store(true, std::memory_order_release);
+                    g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
+                    if (ReportEnabled()) {
+                        NoteZeroAbRecordReject(ZeroAbRecordReject::Vfetch);
+                    }
+                    ReportDrawReject("vfetch_gpu_vb", nullptr, stream, pub);
+                    return false;
+                }
+            }
         }
     }
 
@@ -2964,16 +3115,31 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             return false;
         }
         RecordedSpan& span = ctx.build.span;
-        if (!span.has_in_place && g_gpu_memory != nullptr) {
-            if (use_hw_vi && hw_vi.count > 0 &&
-                g_gpu_memory->SourceVersion() != vb_source_version) {
+        if (index.is_mirror) {
+            if (span.has_mirror_ib && span.expected_valid_version != index.valid_version) {
                 CloseSpan(ctx, CloseReason::DrawReject);
                 return false;
             }
-            span.gpu_write_seq = g_gpu_memory->SourceVersion();
+            span.has_mirror_ib = true;
+            span.expected_valid_version = index.valid_version;
+            if (ReportEnabled()) {
+                NoteZeroAbGpuIbMirrorDraw();
+            }
+        } else {
+            if (!span.has_in_place && g_gpu_memory != nullptr) {
+                if (use_hw_vi && hw_vi.count > 0 &&
+                    g_gpu_memory->SourceVersion() != vb_source_version) {
+                    CloseSpan(ctx, CloseReason::DrawReject);
+                    return false;
+                }
+                span.gpu_write_seq = g_gpu_memory->SourceVersion();
+            }
+            NoteSpanIndexRange(span.in_place_ranges, index.va, index.byte_size,
+                               g_gpu_memory->BlockShift());
+            if (GpuVbIbEnabled() || ReportEnabled()) {
+                NoteSpanByteRange(span.exact_ib_ranges, index.va, index.byte_size);
+            }
         }
-        NoteSpanIndexRange(span.in_place_ranges, index.va, index.byte_size,
-                           g_gpu_memory->BlockShift());
     }
 
     if (!BeginSecondary(ctx)) {
@@ -3193,10 +3359,13 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             const u64 va = hw_vi.vas[i];
             const u64 size = hw_vi.sizes[i];
             if (va != 0 && size != 0) {
-                if (!span.has_in_place && !has_hw_vb && !indexed) {
+                if (!span.has_in_place && !has_hw_vb && (!indexed || index.is_mirror)) {
                     span.gpu_write_seq = vb_source_version;
                 }
                 NoteSpanIndexRange(span.in_place_ranges, va, size, block_shift);
+                if (GpuVbIbEnabled() || ReportEnabled()) {
+                    NoteSpanByteRange(span.exact_vb_ranges, va, size);
+                }
                 if (HwVfetchTwinEnabled() || ReportEnabled()) {
                     const u64 first_block = va >> block_shift;
                     const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
@@ -3220,7 +3389,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             }
         }
     }
-    span.has_in_place = span.has_in_place || indexed || has_hw_vb;
+    span.has_in_place = span.has_in_place || (indexed && !index.is_mirror) || has_hw_vb;
     ctx.build.any_draw = true;
     stream.last_formats_hash = pub->formats_hash;
     stream.last_inherited_hash = span.expected_inherited_hash;
@@ -4535,7 +4704,7 @@ const PublishedPipeline* FindPublishedForGraphics(const GraphicsPipeline& graphi
 } // namespace
 
 bool NeedsPulledTwin(const GraphicsPipeline& graphics, const Gcn::Regs& regs) noexcept {
-    if (!HwVfetchTwinEnabled() && !StaticsMaskEnabled()) {
+    if (!HwVfetchTwinEnabled() && !StaticsMaskEnabled() && !GpuVbIbEnabled()) {
         return false;
     }
     const PublishedPipeline* const existing = FindPublishedForGraphics(graphics, regs);
@@ -4545,7 +4714,8 @@ bool NeedsPulledTwin(const GraphicsPipeline& graphics, const Gcn::Regs& regs) no
         return false;
     }
     return (HwVfetchTwinEnabled() && existing->gpu_vb_rejected.load(std::memory_order_acquire)) ||
-           (StaticsMaskEnabled() && existing->vfetch_rejected.load(std::memory_order_acquire));
+           ((StaticsMaskEnabled() || GpuVbIbEnabled()) &&
+            existing->vfetch_rejected.load(std::memory_order_acquire));
 }
 
 void AttachPulledTwin(const GraphicsPipeline& graphics, const GraphicsPipeline& twin,
@@ -4771,6 +4941,19 @@ void Report() noexcept {
                 (unsigned long long)zero_ab.exec_mem_vb,
                 (unsigned long long)zero_ab.exec_mem_ib,
                 (unsigned long long)zero_ab.exec_other);
+    if ((zero_ab.exec_mem_src_vb | zero_ab.exec_mem_src_ib | zero_ab.exec_mem_false_col |
+         zero_ab.exec_mem_true_vb | zero_ab.exec_mem_true_ib | zero_ab.gpu_vb_twin_draws |
+         zero_ab.gpu_ib_mirror_draws) != 0) {
+        std::printf("Zero-AB exec_mem detail: src_vb %llu, src_ib %llu, false_col %llu, "
+                    "true_vb %llu, true_ib %llu, per_va_twin %llu, mirror_ib %llu\n",
+                    (unsigned long long)zero_ab.exec_mem_src_vb,
+                    (unsigned long long)zero_ab.exec_mem_src_ib,
+                    (unsigned long long)zero_ab.exec_mem_false_col,
+                    (unsigned long long)zero_ab.exec_mem_true_vb,
+                    (unsigned long long)zero_ab.exec_mem_true_ib,
+                    (unsigned long long)zero_ab.gpu_vb_twin_draws,
+                    (unsigned long long)zero_ab.gpu_ib_mirror_draws);
+    }
     const DirectoryCounters dir = GetDirectoryCounters();
     std::printf("Game VK direct (%s): %llu spans published, %llu taken, %llu executed, "
                 "%llu/%llu draws recorded, %.1f draws/span, directory %llu pipelines, %llu "
@@ -5409,6 +5592,63 @@ void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept {
     }
 }
 
+bool GpuVbIbEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_GPU_VB_IB");
+    return on;
+}
+
+void NoteGpuWrittenVbRange(u64 begin, u64 end) noexcept {
+    g_gpu_vb_table.NoteRange(begin, end);
+}
+
+bool IsGpuWrittenVbRange(u64 va, u64 size) noexcept {
+    return g_gpu_vb_table.ContainsRange(va, size);
+}
+
+void NoteGpuWrittenIbRange(u64 begin, u64 end) noexcept {
+    g_gpu_ib_table.NoteRange(begin, end);
+}
+
+bool IsGpuWrittenIbRange(u64 va, u64 size) noexcept {
+    return g_gpu_ib_table.ContainsRange(va, size);
+}
+
+void ResetGpuWrittenTablesForTest() noexcept {
+    g_gpu_vb_table.Reset();
+    g_gpu_ib_table.Reset();
+}
+
+void NoteZeroAbExecMemDetail(ZeroAbExecMemDetail detail, u32 draws) noexcept {
+    if (draws == 0) {
+        return;
+    }
+    switch (detail) {
+    case ZeroAbExecMemDetail::SrcVb:
+        g_count.zero_ab_exec_mem_src_vb.fetch_add(draws, std::memory_order_relaxed);
+        break;
+    case ZeroAbExecMemDetail::SrcIb:
+        g_count.zero_ab_exec_mem_src_ib.fetch_add(draws, std::memory_order_relaxed);
+        break;
+    case ZeroAbExecMemDetail::FalseCollision:
+        g_count.zero_ab_exec_mem_false_col.fetch_add(draws, std::memory_order_relaxed);
+        break;
+    case ZeroAbExecMemDetail::TrueVb:
+        g_count.zero_ab_exec_mem_true_vb.fetch_add(draws, std::memory_order_relaxed);
+        break;
+    case ZeroAbExecMemDetail::TrueIb:
+        g_count.zero_ab_exec_mem_true_ib.fetch_add(draws, std::memory_order_relaxed);
+        break;
+    }
+}
+
+void NoteZeroAbGpuVbTwinDraw() noexcept {
+    g_count.zero_ab_gpu_vb_twin_draws.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteZeroAbGpuIbMirrorDraw() noexcept {
+    g_count.zero_ab_gpu_ib_mirror_draws.fetch_add(1, std::memory_order_relaxed);
+}
+
 void NoteZeroAbExecOther(u32 draws) noexcept {
     if (draws != 0) {
         g_count.zero_ab_exec_other.fetch_add(draws, std::memory_order_relaxed);
@@ -5434,6 +5674,16 @@ ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept {
     out.exec_mem_vb = g_count.zero_ab_exec_mem_vb.exchange(0, std::memory_order_relaxed);
     out.exec_mem_ib = g_count.zero_ab_exec_mem_ib.exchange(0, std::memory_order_relaxed);
     out.exec_other = g_count.zero_ab_exec_other.exchange(0, std::memory_order_relaxed);
+    out.exec_mem_src_vb = g_count.zero_ab_exec_mem_src_vb.exchange(0, std::memory_order_relaxed);
+    out.exec_mem_src_ib = g_count.zero_ab_exec_mem_src_ib.exchange(0, std::memory_order_relaxed);
+    out.exec_mem_false_col =
+        g_count.zero_ab_exec_mem_false_col.exchange(0, std::memory_order_relaxed);
+    out.exec_mem_true_vb = g_count.zero_ab_exec_mem_true_vb.exchange(0, std::memory_order_relaxed);
+    out.exec_mem_true_ib = g_count.zero_ab_exec_mem_true_ib.exchange(0, std::memory_order_relaxed);
+    out.gpu_vb_twin_draws =
+        g_count.zero_ab_gpu_vb_twin_draws.exchange(0, std::memory_order_relaxed);
+    out.gpu_ib_mirror_draws =
+        g_count.zero_ab_gpu_ib_mirror_draws.exchange(0, std::memory_order_relaxed);
     return out;
 }
 

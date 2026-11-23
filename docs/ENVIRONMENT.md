@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (414)
+## Tuning (415)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -203,6 +203,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_DELTA_FAST` | =1: finalize a span's register delta with reusable dense stamp arrays and an in-place sort instead of a vector copy and std::stable_sort (default: off) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
 | `BB_GAME_VK_DIRECT_EARLY_REJECT` | =0 (default 1): reject zero-index and motion_dynamic draws before program fetch/format/pipeline lookups (default: on) |
+| `BB_GAME_VK_DIRECT_GPU_VB_IB` | =1 (default 0): use exact byte ranges instead of 64 KiB BlockShift blocks for HasGpuWrittenInRange, switch GPU-written VBs per-VA (not sticky per-pipeline) to pulled CatalogTwin, and bind GPU-written IBs from GpuMemory mirrors with a compute-to-index barrier |
 | `BB_GAME_VK_DIRECT_HW_VFETCH_TWIN` | =1 (default 0): enable the pulled CatalogTwin fallback for HW_VFETCH pipelines whose spans are rejected by in_place_gpu_modified; on 2026-11-23 Deck D1 (s3) =1 reduced mem rejects (~7793 -> ~4486) but raised GPU work 36.84 -> 40.84 Gcycles and dropped FPS 21.28 -> 17.55 (default off) |
 | `BB_GAME_VK_DIRECT_PIPE_MEMO` | =0 (default 1): memoize per-GX-thread pipeline directory lookups (exact Path A and template candidates Path B) keyed by DirectoryGeneration() (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT` | =0: dispatch coalesced prep chunks separately instead of packing a wave into a single slot-list compute dispatch (default: on) |

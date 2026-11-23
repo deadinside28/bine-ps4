@@ -3404,6 +3404,45 @@ void TestZeroAbCountersSnapshotAndReset() {
 
 } // namespace
 
+void TestGpuVbIbRangeAndTables() {
+    std::vector<GVK::SpanByteRange> ranges;
+    GVK::NoteSpanByteRange(ranges, 0, 128);
+    GVK::NoteSpanByteRange(ranges, 0x1000, 0);
+    Check(ranges.empty(), "zero va or size is ignored in NoteSpanByteRange");
+
+    GVK::NoteSpanByteRange(ranges, 0x1000200, 0x100);
+    GVK::NoteSpanByteRange(ranges, 0x1005000, 0x200);
+    Check(ranges.size() == 2, "separate ranges inside one 64 KiB block stay separate");
+
+    GVK::NoteSpanByteRange(ranges, 0x1000300, 0x100); // adjacent to 0x1000200..0x1000300
+    Check(ranges.size() == 2 && ranges[0].begin == 0x1000200 && ranges[0].end == 0x1000400,
+          "adjacent exact ranges coalesce");
+
+    GVK::NoteSpanByteRange(ranges, 0x1000380, 0x4D00); // bridges both ranges
+    Check(ranges.size() == 1 && ranges[0].begin == 0x1000200 && ranges[0].end == 0x1005200,
+          "bridging exact range merges existing intervals");
+
+    GVK::NoteSpanByteRange(ranges, ~u64{0} - 16, 64);
+    Check(ranges.size() == 2 && ranges[1].end == ~u64{0},
+          "NoteSpanByteRange saturates at UINT64_MAX");
+
+    GVK::ResetGpuWrittenTablesForTest();
+    GVK::NoteGpuWrittenVbRange(0x1000200, 0x1000400);
+    Check(GVK::IsGpuWrittenVbRange(0x1000000, 64),
+          "same 4 KiB page as GPU-written VB matches");
+    Check(!GVK::IsGpuWrittenVbRange(0x1005000, 64),
+          "different 4 KiB page in same 64 KiB block does not false-collide");
+    Check(!GVK::IsGpuWrittenIbRange(0x1000200, 64),
+          "GPU-written VB table does not pollute IB table");
+
+    GVK::NoteGpuWrittenIbRange(0x2000800, 0x2002800);
+    Check(GVK::IsGpuWrittenIbRange(0x2001000, 64) && GVK::IsGpuWrittenIbRange(0x2002000, 64),
+          "multi-page GPU-written IB range marks all spanned 4 KiB pages");
+    Check(!GVK::IsGpuWrittenIbRange(0x2003000, 64),
+          "page after GPU-written IB range does not match");
+    GVK::ResetGpuWrittenTablesForTest();
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -3468,6 +3507,7 @@ int main() {
     TestResCacheEpochInvalidation();
     TestPipeMemoGenerationInvalidation();
     TestZeroAbCountersSnapshotAndReset();
+    TestGpuVbIbRangeAndTables();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

@@ -554,6 +554,20 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 });
             }
             log_ready_reads();
+            if (batch.has_mirror_ib) {
+                scheduler.Record([](vk::CommandBuffer cmd) {
+                    const vk::MemoryBarrier2 barrier{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                        vk::PipelineStageFlagBits2::eTransfer |
+                                        vk::PipelineStageFlagBits2::eAllGraphics,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
+                                         vk::AccessFlagBits2::eTransferWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eIndexInput,
+                        .dstAccessMask = vk::AccessFlagBits2::eIndexRead,
+                    };
+                    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+                });
+            }
             scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, std::move(secondaries),
                                                             batch.was_rendering_same_pass);
         }
@@ -591,6 +605,20 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
         });
         log_ready_reads();
+        if (batch.has_mirror_ib) {
+            scheduler.Record([](vk::CommandBuffer cmd) {
+                const vk::MemoryBarrier2 barrier{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                    vk::PipelineStageFlagBits2::eTransfer |
+                                    vk::PipelineStageFlagBits2::eAllGraphics,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
+                                     vk::AccessFlagBits2::eTransferWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eIndexInput,
+                    .dstAccessMask = vk::AccessFlagBits2::eIndexRead,
+                };
+                cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+            });
+        }
         scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
                                                 batch.was_rendering_same_pass);
     }
@@ -648,6 +676,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (pending_game_vk.active) {
         bool joins =
             GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
+            !span.has_mirror_ib && !pending_game_vk.has_mirror_ib &&
             pending_game_vk.spans.size() < 128 &&
             pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512 &&
             span.formats_hash == pending_game_vk.formats_hash &&
@@ -889,6 +918,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.active = true;
         pending_game_vk.was_rendering_same_pass = was_open;
         pending_game_vk.has_clear = has_clear;
+        pending_game_vk.has_mirror_ib = span.has_mirror_ib;
         pending_game_vk.in_open_pass = in_open_pass;
         pending_game_vk.state = state;
         pending_game_vk.target_images.assign(ctx.bound_images.begin(), ctx.bound_images.end());
@@ -957,7 +987,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                               span.table_masks == live_table_masks &&
                               span.set2 == V2Ready::Set();
         if (already_predispatched && span.dynamic_motion.empty() && !has_clear &&
-            !ctx.needs_barrier && !SpanPendingBarriers(runtime) &&
+            !span.has_mirror_ib && !ctx.needs_barrier && !SpanPendingBarriers(runtime) &&
             scheduler.IsRenderingWith(state) && scheduler.PassIsSecondaryContents() && set1_ok &&
             ready_ok) {
             // The secondary executes inside the pass this inline stream keeps open: an active
