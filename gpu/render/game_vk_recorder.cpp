@@ -373,6 +373,7 @@ enum class RecordProf : u8 {
     HashStatic,
     HashDynamic,
     ResolveIndex,
+    ResolveVb,
     VkRecord,
     Publish,
     DeltaCommit,
@@ -512,6 +513,8 @@ struct GameThreadCtx {
         vk::Buffer buffer{};
         vk::IndexType type = vk::IndexType::eUint16;
     } index_cache;
+
+    HwVbCache vb_cache{};
 };
 
 namespace {
@@ -1434,8 +1437,9 @@ bool WitnessFetchWord3(const WitnessAttribute& attr, std::span<const u32> ud,
     return true;
 }
 
-bool ResolveHwVertexBuffers(const PublishedPipeline& pub, const Gcn::Regs& effective,
-                            const DynamicDeviceCaps& caps, HwVertexInputDesc& out_vi,
+bool ResolveHwVertexBuffers(HwVbCache& vb_cache, const PublishedPipeline& pub,
+                            const Gcn::Regs& effective, const DynamicDeviceCaps& caps,
+                            HwVertexInputDesc& out_vi,
                             std::array<vk::Buffer, kMaxHwVertexAttributes>& out_buffers,
                             std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_offsets,
                             std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_sizes) noexcept {
@@ -1505,11 +1509,26 @@ bool ResolveHwVertexBuffers(const PublishedPipeline& pub, const Gcn::Regs& effec
             ++ranges[merged_count - 1].members;
         }
     }
+    const u64 source_version = g_gpu_memory->SourceVersion();
     bool need_individual = false;
     for (u32 m = 0; m < merged_count; ++m) {
-        ranges[m].resolved = g_gpu_memory->ResolveInPlaceNoPopulate(
-            ranges[m].begin, ranges[m].end - ranges[m].begin, ranges[m].binding);
-        if (!ranges[m].resolved) {
+        const u64 range_size = ranges[m].end - ranges[m].begin;
+        vk::Buffer cached_buf{};
+        u64 cached_off = 0;
+        if (vb_cache.Lookup(ranges[m].begin, range_size, source_version, cached_buf, cached_off)) {
+            ranges[m].binding.buffer = cached_buf;
+            ranges[m].binding.offset = cached_off;
+            ranges[m].resolved = true;
+            continue;
+        }
+        ranges[m].resolved = g_gpu_memory->ResolveInPlaceNoPopulate(ranges[m].begin, range_size,
+                                                                    ranges[m].binding);
+        if (ranges[m].resolved) {
+            if (g_gpu_memory->SourceVersion() == source_version) {
+                vb_cache.Insert(ranges[m].begin, range_size, source_version,
+                                vk::Buffer(ranges[m].binding.buffer), ranges[m].binding.offset);
+            }
+        } else {
             if (ranges[m].members == 1) {
                 return false;
             }
@@ -1536,14 +1555,26 @@ bool ResolveHwVertexBuffers(const PublishedPipeline& pub, const Gcn::Regs& effec
             if (!need_individual) {
                 return false;
             }
-            BbLayer::InPlaceBinding binding{};
-            if (!g_gpu_memory->ResolveInPlaceNoPopulate(va, size, binding) ||
-                binding.buffer == VK_NULL_HANDLE) {
-                return false;
+            vk::Buffer cached_buf{};
+            u64 cached_off = 0;
+            if (vb_cache.Lookup(va, size, source_version, cached_buf, cached_off)) {
+                out_buffers[i] = cached_buf;
+                out_offsets[i] = cached_off;
+                out_sizes[i] = size;
+            } else {
+                BbLayer::InPlaceBinding binding{};
+                if (!g_gpu_memory->ResolveInPlaceNoPopulate(va, size, binding) ||
+                    binding.buffer == VK_NULL_HANDLE) {
+                    return false;
+                }
+                if (g_gpu_memory->SourceVersion() == source_version) {
+                    vb_cache.Insert(va, size, source_version, vk::Buffer(binding.buffer),
+                                    binding.offset);
+                }
+                out_buffers[i] = vk::Buffer(binding.buffer);
+                out_offsets[i] = binding.offset;
+                out_sizes[i] = size;
             }
-            out_buffers[i] = vk::Buffer(binding.buffer);
-            out_offsets[i] = binding.offset;
-            out_sizes[i] = size;
         }
         if (!out_buffers[i]) {
             return false;
@@ -2535,8 +2566,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_offsets{};
     std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_sizes{};
     if (pub->hw_vertex_input) {
-        if (!ResolveHwVertexBuffers(*pub, *effective, env.caps, hw_vi, hw_vb_buffers,
-                                    hw_vb_offsets, hw_vb_sizes)) {
+        const RecordProfScope bine_prof{ctx, RecordProf::ResolveVb};
+        if (!ResolveHwVertexBuffers(ctx.vb_cache, *pub, *effective, env.caps, hw_vi,
+                                    hw_vb_buffers, hw_vb_offsets, hw_vb_sizes)) {
             g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
             ReportDrawReject("vfetch", nullptr, stream, pub);
             return false;
@@ -2558,7 +2590,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                  (span.published != nullptr && span.published->motion_vectors
                       ? 0u
                       : env.ui_motion_param)) ||
-            (span.has_indexed &&
+            (span.has_in_place &&
              span.gpu_write_seq !=
                  (g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0))) {
             CloseSpan(ctx, CloseReason::EnvChange);
@@ -2587,7 +2619,10 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             return false;
         }
         RecordedSpan& span = ctx.build.span;
-        NoteSpanIndexRange(span.index_ranges, index.va, index.byte_size,
+        if (!span.has_in_place && g_gpu_memory != nullptr) {
+            span.gpu_write_seq = g_gpu_memory->SourceVersion();
+        }
+        NoteSpanIndexRange(span.in_place_ranges, index.va, index.byte_size,
                            g_gpu_memory->BlockShift());
     }
 
@@ -2784,7 +2819,21 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     }
     span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
     span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
-    span.has_indexed = span.has_indexed || indexed;
+    bool has_hw_vb = false;
+    if (pub->hw_vertex_input && hw_vi.count > 0 && g_gpu_memory != nullptr) {
+        const u32 block_shift = g_gpu_memory->BlockShift();
+        for (u32 i = 0; i < hw_vi.count; ++i) {
+            if (hw_vi.vas[i] != 0 && hw_vi.sizes[i] != 0) {
+                if (!span.has_in_place && !has_hw_vb && !indexed) {
+                    span.gpu_write_seq = g_gpu_memory->SourceVersion();
+                }
+                NoteSpanIndexRange(span.in_place_ranges, hw_vi.vas[i], hw_vi.sizes[i],
+                                   block_shift);
+                has_hw_vb = true;
+            }
+        }
+    }
+    span.has_in_place = span.has_in_place || indexed || has_hw_vb;
     ctx.build.any_draw = true;
     stream.last_formats_hash = pub->formats_hash;
     stream.last_inherited_hash = span.expected_inherited_hash;
@@ -4140,8 +4189,8 @@ void Report() noexcept {
         if (ProfileEnabled()) {
             static constexpr std::array<const char*, kRecordProfCount> kRecordProfNames{{
                 "hook",      "walk_to",    "record_draw", "read_env",   "path_b_lookup",
-                "seed_apply", "hash_static", "hash_dynamic", "resolve_index", "vk_record",
-                "publish",   "delta_commit", "observe_range",
+                "seed_apply", "hash_static", "hash_dynamic", "resolve_index", "resolve_vb",
+                "vk_record",  "publish",     "delta_commit", "observe_range",
             }};
             std::printf("Game VK direct record profile (report interval, game threads):");
             for (u32 i = 0; i < kRecordProfCount; ++i) {

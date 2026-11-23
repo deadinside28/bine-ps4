@@ -66,10 +66,12 @@ void PulledFormat(const Shader::Info& vs, const Shader::Gcn::VertexAttribute& at
 [[nodiscard]] bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
                               GcnV2::Spirv::VertexStageInfo& out);
 
-/// The V# tables and vertex data a pulled draw reads, from the user data it was recorded with
-/// (the tables are already Ready roots; this adds the data). False when a range is unbounded.
+/// The V# tables and vertex data a pulled (or, with `include_non_pulled`, hardware-vfetch D1)
+/// draw reads, from the user data it was recorded with (the tables are already Ready roots; this
+/// adds the data). False when a range is unbounded.
 [[nodiscard]] bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
-                             const std::function<void(VAddr, u64)>& note);
+                             const std::function<void(VAddr, u64)>& note,
+                             bool include_non_pulled = false);
 
 /// The Ready gate: every vertex range a pulled draw reads is mapped in the guest page table
 /// (true for a pipeline that is not pulled).

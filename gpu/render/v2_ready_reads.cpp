@@ -40,6 +40,7 @@ struct Entry {
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
     std::array<std::array<u32, 16>, 3> aux_ud{}; ///< HS (0), DS (1), GS (2)
+    bool include_vertex_inputs = false;
 };
 
 /// The read ranges of resolved draws, hashed per granule: 256 bytes for ranges up to 64 KiB (SRT
@@ -264,11 +265,13 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
             probe = base;
             sharp = true;
         }
-        // BB_V2_READY_VERTEX_PULL: the vertex data the module loads itself (its V# tables are
-        // roots above).
-        if (vertex && !V2VertexPull::NoteReads(*e.pipeline, ud, [&](VAddr address, u64 bytes) {
-                ranges.Note(address, bytes, e.tick);
-            })) {
+        // BB_V2_READY_VERTEX_PULL (and D1 HW-VFETCH): the vertex data the module or hardware
+        // vertex input loads directly from guest memory (its V# tables are roots above).
+        if (vertex &&
+            !V2VertexPull::NoteReads(
+                *e.pipeline, ud,
+                [&](VAddr address, u64 bytes) { ranges.Note(address, bytes, e.tick); },
+                e.include_vertex_inputs)) {
             return NoteUnbounded(s, Unbounded::VertexPull);
         }
     }
@@ -362,7 +365,7 @@ void QueueFlushTask(Rasterizer& rasterizer) {
 } // namespace
 
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
-              const std::array<u32, 16>& ps_ud, u64 tick) {
+              const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs) {
     if (!RangesWanted()) {
         return;
     }
@@ -379,6 +382,7 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
     e.pipeline = &pipeline;
     e.vs_ud = vs_ud;
     e.ps_ud = ps_ud;
+    e.include_vertex_inputs = include_vertex_inputs;
     if (pipeline.IsMultiStageReady()) {
         constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
             {Shader::SwStage::TessellationControl, 0u},

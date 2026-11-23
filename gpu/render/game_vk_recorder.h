@@ -110,6 +110,63 @@ struct ReadyDrawReads {
     std::array<u32, 16> ps_ud{};
 };
 
+/// Per-game-thread 2-way set-associative cache of resolved in-place vertex buffer ranges, keyed
+/// by (va, size, source_version). Avoids repeating VA->PA translation and RCU guest-source binary
+/// search across attributes and consecutive draws.
+struct HwVbCache {
+    static constexpr u32 kSets = 32;
+    static constexpr u32 kWays = 2;
+
+    struct Entry {
+        u64 va = 0;
+        u64 size = 0;
+        u64 source_version = 0;
+        u64 offset = 0;
+        vk::Buffer buffer{};
+    };
+
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<u8, kSets> next_way{};
+
+    [[nodiscard]] static constexpr u32 SetIndex(u64 va, u64 size) noexcept {
+        u64 h = va * 0x9E3779B97F4A7C15ull ^ (size * 0xBF58476D1CE4E5B9ull);
+        h ^= h >> 30;
+        return u32(h) & (kSets - 1);
+    }
+
+    [[nodiscard]] bool Lookup(u64 va, u64 size, u64 source_version, vk::Buffer& out_buffer,
+                              u64& out_offset) const noexcept {
+        if (va == 0 || size == 0) {
+            return false;
+        }
+        const u32 set = SetIndex(va, size);
+        for (const Entry& e : sets[set]) {
+            if (e.buffer && e.va == va && e.size == size && e.source_version == source_version) {
+                out_buffer = e.buffer;
+                out_offset = e.offset;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Insert(u64 va, u64 size, u64 source_version, vk::Buffer buffer, u64 offset) noexcept {
+        if (va == 0 || size == 0 || !buffer) {
+            return;
+        }
+        const u32 set = SetIndex(va, size);
+        for (Entry& e : sets[set]) {
+            if (!e.buffer || (e.va == va && e.size == size)) {
+                e = Entry{va, size, source_version, offset, buffer};
+                return;
+            }
+        }
+        const u8 way = next_way[set] & 1u;
+        next_way[set] = way ^ 1u;
+        sets[set][way] = Entry{va, size, source_version, offset, buffer};
+    }
+};
+
 /// The byte size of one tracked index block range. `end_block` may be UINT64_MAX (the range
 /// reaches the top of the address space), and `blocks << block_shift` overflows in u64; the size
 /// saturates to the last representable byte instead of wrapping to a small or zero window, which
@@ -208,9 +265,10 @@ struct RecordedSpan {
     vk::DescriptorSet set2{};
     u64 gpu_write_seq = 0;
     /// Sorted, coalesced GpuMemory block ranges [first_block, end_block) covered by this span's
-    /// indexed draws; empty means no indexed draw and no GPU-write check at execution.
-    std::vector<SpanIndexBlockRange> index_ranges{};
-    bool has_indexed = false;
+    /// in-place bindings (index and hardware vertex buffers); empty means no in-place binding
+    /// and no GPU-write check at execution.
+    std::vector<SpanIndexBlockRange> in_place_ranges{};
+    bool has_in_place = false;
     /// Every register word the span's packets wrote (absolute values), so the GPU thread can
     /// apply what its own walk would have written after skipping the span.
     std::vector<std::pair<u32, u32>> final_regs_delta{};

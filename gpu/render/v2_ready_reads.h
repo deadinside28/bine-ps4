@@ -38,8 +38,10 @@ namespace Vulkan::V2ReadyReads {
 void NotePipeBusy(bool tick_zero, bool flushed);
 
 /// Recording thread, after a Ready draw's pushes: `tick` is the submission that carries it.
+/// `include_vertex_inputs` tracks fetch-shader vertex buffers even when the pipeline is not
+/// vertex-pulled (D1 hardware vertex fetch binds guest memory in-place without BufferCache).
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
-              const std::array<u32, 16>& ps_ud, u64 tick);
+              const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs = false);
 
 /// Writer side (stage B, or stage A with the draw pipe drained): the newest tick of a Ready draw
 /// the GPU has not run yet whose reads may overlap [address, address + size); 0 when none. A

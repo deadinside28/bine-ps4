@@ -222,8 +222,11 @@ bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
 }
 
 bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
-               const std::function<void(VAddr, u64)>& note) {
-    if (!pipeline.VertexPulled() || pipeline.IsCompute()) {
+               const std::function<void(VAddr, u64)>& note, bool include_non_pulled) {
+    if ((!pipeline.VertexPulled() && !include_non_pulled) || pipeline.IsCompute()) {
+        return true;
+    }
+    if (!static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader().has_value()) {
         return true;
     }
     return ForEachRange(pipeline, vs_ud, [&](VAddr base, u64 bytes) {

@@ -448,7 +448,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         for (const PendingGameVkSpan& span : batch.spans) {
             for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
                 if (read.pipeline != nullptr) {
-                    V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick);
+                    V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick, true);
                 }
             }
         }
