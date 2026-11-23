@@ -711,6 +711,8 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
                          std::memory_order_relaxed);
     copy->gpu_vb_rejected.store(entry.gpu_vb_rejected.load(std::memory_order_relaxed),
                                 std::memory_order_relaxed);
+    copy->vfetch_rejected.store(entry.vfetch_rejected.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
     copy->twin_unavailable.store(entry.twin_unavailable.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
     if (entry.twin_ready.load(std::memory_order_acquire)) {

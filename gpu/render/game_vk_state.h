@@ -93,13 +93,60 @@ void CaptureRegSnapshot(const Gcn::Regs& regs, PipelineRegSnapshot& out) noexcep
 /// Writes every snapshot range into `dst`; words outside the ranges keep whatever `dst` had.
 void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
 
+/// Diagnostic classification of why SnapshotMatchesWrittenStatics rejected a candidate.
+enum class StaticsMismatchKind : u32 {
+    None = 0,
+    VgtShaderStages,
+    VgtPrimitiveType,
+    PolygonStatic,
+    PolygonDynamic,
+    ClipperStatic,
+    ClipperDynamic,
+    DbShaderControl,
+    DbRenderOverrideStatic,
+    DbRenderOverrideOther,
+    ColorControlStatic,
+    ColorControlOther,
+    LsHsConfig,
+    TargetMask,
+    ShaderMask,
+    SpiZFormat,
+    SpiColFormat,
+    VsOutCntl,
+    SpiPsInputs,
+    InstanceStepRate,
+    ClipUserPlanes,
+    AaConfig,
+    BlendControl,
+    ColorInfoUnbound,
+    ColorInfoBoundDynamic,
+    ColorInfoBoundFormat,
+    ColorAttrib,
+    ColorBaseBound,
+    DbZInfoInactive,
+    DbZInfoActive,
+    DbStencilInfoInactive,
+    DbStencilInfoActive,
+    DbZBaseBound,
+    DbStencilBaseBound,
+    Count,
+};
+
+[[nodiscard]] const char* StaticsMismatchName(StaticsMismatchKind kind) noexcept;
+
+[[nodiscard]] inline bool StaticsMaskEnabled() noexcept;
+
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same
 /// pipeline is used with different targets), and HashStatics uses them only through `bound`.
-[[nodiscard]] bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap,
-                                                 const Gcn::Regs& shadow,
-                                                 std::span<const u64> written,
-                                                 u32 written_words) noexcept;
+[[nodiscard]] bool SnapshotMatchesWrittenStatics(
+    const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, std::span<const u64> written,
+    u32 written_words, bool mask_statics = StaticsMaskEnabled()) noexcept;
+
+/// Diagnostic version of SnapshotMatchesWrittenStatics: returns the first mismatch reason.
+[[nodiscard]] StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(
+    const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, std::span<const u64> written,
+    u32 written_words, bool mask_statics = StaticsMaskEnabled()) noexcept;
 
 /// A fixed-function pipeline state hash over the fields GraphicsPipelineKey takes from the
 /// registers (the attachment formats/samples, blend, logic op, primitive assembly, clip and
@@ -107,13 +154,16 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
 /// addresses, extents, viewports, scissors and the depth/stencil test (dynamic state) are not
 /// part of it. The same registers always give the same value on the recording and on the
 /// consuming side.
-[[nodiscard]] u64 HashGamePipelineStaticState(const Gcn::Regs& regs, u32 prim_topology) noexcept;
+[[nodiscard]] u64 HashGamePipelineStaticState(
+    const Gcn::Regs& regs, u32 prim_topology,
+    bool mask_statics = StaticsMaskEnabled()) noexcept;
 
 /// The same hash without the parts derived from colour/depth attachment formats: a sliced DCB
 /// that never wrote a CB_COLOR* / DB_* register still names the shader pair and the remaining
 /// static state, and the (vs, ps) template may supply the formats.
-[[nodiscard]] u64 HashGamePipelineStaticStateNoFormats(const Gcn::Regs& regs,
-                                                       u32 prim_topology) noexcept;
+[[nodiscard]] u64 HashGamePipelineStaticStateNoFormats(
+    const Gcn::Regs& regs, u32 prim_topology,
+    bool mask_statics = StaticsMaskEnabled()) noexcept;
 
 /// The draw state the v2 stage modules bake in that the fixed-function key alone does not name:
 /// the fragment stage's interpolant registers (SPI_PS_INPUT_ENA/ADDR/CNTL, SPI_PS_IN_CONTROL,
@@ -123,7 +173,8 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
 /// two draws with one fixed-function key but another module state are different pipelines; a
 /// directory entry published for one must not serve the other. Folded into HashStatics, so the
 /// exact key, the span check and the seed hash all see it. A pure function of the register file.
-[[nodiscard]] u64 HashModuleInputs(const Gcn::Regs& regs) noexcept;
+[[nodiscard]] u64 HashModuleInputs(const Gcn::Regs& regs,
+                                   bool mask_statics = StaticsMaskEnabled()) noexcept;
 
 /// Render-target and depth/stencil target identity: attachment base addresses and extents
 /// CB_TARGET_MASK/CB_SHADER_MASK select, depth/stencil addresses, the screen scissor and the
@@ -280,6 +331,14 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
 /// (BB_GAME_VK_DIRECT_DEPTH_MASK; on unless set to 0).
 [[nodiscard]] inline bool DepthMaskEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_MASK");
+    return enabled;
+}
+
+/// Whether dynamic/unused register bits are masked in SnapshotMatchesWrittenStatics (and
+/// PA_CL_CLIP_CNTL in HashModuleInputs) and failed HW VB resolution falls back per-draw to the
+/// pulled CatalogTwin (BB_GAME_VK_DIRECT_STATICS_MASK; off by default).
+[[nodiscard]] inline bool StaticsMaskEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_STATICS_MASK");
     return enabled;
 }
 
