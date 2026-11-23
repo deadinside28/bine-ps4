@@ -323,7 +323,13 @@ void Rasterizer::NoteReadyCeDump(VAddr address, u64 size) {
     if (!V2Ready::Available() || size == 0) return;
     if (!UseDrawPipe()) {
         // Synchronous recording still leaves the live read queued on the GPU.
-        Finish();
+        // BB_READY_CE_DUMP_SCOPED_WAIT=0: fall back to the full Finish().
+        static const bool scoped_wait = !bb_env_off("BB_READY_CE_DUMP_SCOPED_WAIT");
+        if (scoped_wait && V2ReadyReads::RangesWanted()) {
+            WaitForInPlaceReadsOf(address, size);
+        } else {
+            Finish();
+        }
     }
 }
 
