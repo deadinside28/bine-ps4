@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (403)
+## Tuning (404)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -208,6 +208,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_RANGE_FAST` | =1: ObserveDcbRange's repeated-call fast path runs without the context lock; streams are owner-thread state and a submission only closes the build (default: off) |
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
 | `BB_GAME_VK_DIRECT_WITNESS` | =0: a directory entry no longer checks the draw's live V# formats (the fetch shader's attributes and the two v2 plans' formatted buffers) against the formats its pipeline was published for; the check keeps a draw from being recorded with a module built for another format (default: on) |
+| `BB_GAME_VK_DIRECT_WRITE_BARRIERS` | =0 (default 1): a recorded span joins the open mixed pass unless a write or an image transition is pending; =0 also counts read-only stages as a pending barrier (the old check, which closed the pass after every Ready draw and left 0 in-pass spans on the 2026-11-23 Deck D1 scene) |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
