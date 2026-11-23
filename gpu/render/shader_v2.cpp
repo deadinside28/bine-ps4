@@ -1440,6 +1440,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             if (descriptor.kind == DescriptorKind::SampledImage) {
                 slot.expected_spec_key = GcnV2::Spirv::ReadyImageSpecKey(resource, image_spec);
                 slot.bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(resource, image_spec));
+                descriptor.bindless_kind = slot.bindless_kind;
+                slot.binding.bindless_kind = slot.bindless_kind;
             } else {
                 const GcnV2::Spirv::SamplerSpecialization* sampler_spec =
                     stage_samplers != nullptr
