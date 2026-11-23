@@ -788,7 +788,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // scene size, a moved target scale or UI-edge parameter would change them under the recorded
     // commands.
     if (ctx.push_data.scene_size != span.recorded_cpass.scene_size ||
-        (GameVkDirect::MotionKeyEnabled() &&
+        ((GameVkDirect::MotionKeyEnabled() || published->motion_vectors) &&
          ctx.push_data.motion_param != span.recorded_cpass.motion_param) ||
         target_scale[0] != span.recorded_target_scale[0] ||
         target_scale[1] != span.recorded_target_scale[1]) {

@@ -132,6 +132,9 @@ struct Counters {
     std::atomic<u64> motion_dynamic{0};
     std::atomic<u64> motion_plain{0};
     std::atomic<u64> motion_unknown{0};
+    /// Static motion draws left inline because a game occlusion query was open: a deferred
+    /// secondary would contribute no samples to it and the game would cull the scene.
+    std::atomic<u64> motion_query{0};
     /// Draws a matching entry was found for but whose T#/S# registration did not reach an
     /// admitting answer (Missing/ContextUnavailable, or a table that refused the value): the
     /// draw takes the old path instead of recording against unpublished tables.
@@ -245,6 +248,7 @@ struct Counters {
         motion_dynamic.store(0, std::memory_order_relaxed);
         motion_plain.store(0, std::memory_order_relaxed);
         motion_unknown.store(0, std::memory_order_relaxed);
+        motion_query.store(0, std::memory_order_relaxed);
         pipe_miss_register.store(0, std::memory_order_relaxed);
         gate_ce.store(0, std::memory_order_relaxed);
         gate_unbacked.store(0, std::memory_order_relaxed);
@@ -346,6 +350,9 @@ std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
 std::atomic<u64> g_frame_index{0};
+/// The game's occlusion-query state as of the last query event of the walked stream (see
+/// NoteOcclusionQueryOpen): a motion draw inside an open query must stay inline.
+std::atomic<bool> g_occlusion_open{false};
 /// Bumped on every initialize/shutdown: a context cached in another thread's `t_ctx_owner` from
 /// an older session is never dereferenced after that session's contexts were destroyed.
 std::atomic<u64> g_session{0};
@@ -2018,6 +2025,18 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             break;
         }
     }
+    if (motion_draw && OcclusionQueryOpen()) {
+        // The game counts the samples of every draw inside its occlusion query and reads the
+        // result next frame. A secondary executed after the query ended contributes none, the
+        // result reads zero, and the game culls the scene it thinks occluded (every query zero,
+        // ~290 draws left). Keep the draw inline; the ordinary path supplies its motion_param.
+        g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
+        g_count.motion_query.fetch_add(1, std::memory_order_relaxed);
+        ReportDrawReject("pipe_miss", "motion_query", stream, nullptr);
+        return false;
+    }
     if (motion_possible && motion_class == MotionClass::Unknown) {
         // Without a readable VS plan the static/dynamic class cannot be named: recording a
         // plain pipeline for a draw the GPU thread selected as a motion one (or the reverse)
@@ -2026,6 +2045,18 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
         g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("pipe_miss", "motion_unknown", stream, nullptr);
+        return false;
+    }
+    if (motion_possible && motion_class == MotionClass::Dynamic) {
+        // The ordinary path prepares this draw's own history slot (a bone palette or an
+        // instanced world matrix) and hands a per-draw motion parameter to the renderer. D1
+        // cannot reproduce it, so the draw keeps the ordinary path: recording it on a plain
+        // entry would drop the motion attachment the live pipeline writes (and the reverse
+        // after a seed), leaving the temporal upscaler with a wrong character velocity.
+        g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+        g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
+        ReportDrawReject("pipe_miss", "motion_dynamic", stream, nullptr);
         return false;
     }
 
@@ -2305,8 +2336,11 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                            : MotionClass::Unknown;
             };
             const MotionClass seeded_class = motion_class_of(seeded);
-            if (seeded_class == MotionClass::Unknown ||
-                (seeded_class == MotionClass::Static) != (pub->motion_vectors != 0)) {
+            // The entry must be exactly the class the seeded registers name: a plain entry
+            // cannot stand in for a dynamic draw (the old plain/static boolean let Dynamic pass
+            // as Plain, recording a character without its motion attachment).
+            if (seeded_class !=
+                (pub->motion_vectors ? MotionClass::Static : MotionClass::Plain)) {
                 g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
@@ -4025,11 +4059,12 @@ void Report() noexcept {
                 (unsigned long long)g_count.pipe_miss_vs_zero.exchange(0),
                 (unsigned long long)g_count.pipe_miss_pair_unknown.exchange(0));
     std::printf("Game VK direct motion class: static %llu, dynamic %llu, plain %llu, unknown "
-                "%llu\n",
+                "%llu, query %llu\n",
                 (unsigned long long)g_count.motion_static.exchange(0),
                 (unsigned long long)g_count.motion_dynamic.exchange(0),
                 (unsigned long long)g_count.motion_plain.exchange(0),
-                (unsigned long long)g_count.motion_unknown.exchange(0));
+                (unsigned long long)g_count.motion_unknown.exchange(0),
+                (unsigned long long)g_count.motion_query.exchange(0));
     if (GateCheckEnabled()) {
         std::printf("Game VK direct gate check: ce %llu, unbacked %llu, admit %llu, unready "
                     "%llu (filter %d)\n",
@@ -4359,6 +4394,14 @@ void NoteSpanFailed(bool execute_side) noexcept {
 
 void NoteSpanExecuted() noexcept {
     g_count.spans_executed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteOcclusionQueryOpen(bool open) noexcept {
+    g_occlusion_open.store(open, std::memory_order_relaxed);
+}
+
+bool OcclusionQueryOpen() noexcept {
+    return g_occlusion_open.load(std::memory_order_relaxed);
 }
 
 bool BatchEnabled() noexcept {
