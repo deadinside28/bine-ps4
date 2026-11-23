@@ -4402,7 +4402,9 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
             resource.usage = descriptor.usage;
             resource.sampler_edits = descriptor.sampler_edits;
             resource.table_mask = descriptor.table_mask;
-            resource.bindless_kind = descriptor.bindless_kind;
+            resource.bindless_kind =
+                WitnessKeyEnabled() ? descriptor.bindless_kind
+                                    : (descriptor.bindless ? descriptor.bindless_kind : u8{0});
             resource.force_degamma = force_degamma;
             resource.apply_scene_mip_bias = descriptor.apply_scene_mip_bias;
             resource.expected_spec_key = descriptor.ready_spec_key;
