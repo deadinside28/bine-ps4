@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (409)
+## Tuning (412)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -202,11 +202,14 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_BATCH` | =1: batch consecutive same-pass BB_GAME_VK_DIRECT spans into one compute prep dispatch and one vkCmdExecuteCommands call (set to 0 to execute each span individually) |
 | `BB_GAME_VK_DIRECT_DELTA_FAST` | =1: finalize a span's register delta with reusable dense stamp arrays and an in-place sort instead of a vector copy and std::stable_sort (default: off) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
+| `BB_GAME_VK_DIRECT_EARLY_REJECT` | =0 (default 1): reject zero-index and motion_dynamic draws before program fetch/format/pipeline lookups (default: on) |
 | `BB_GAME_VK_DIRECT_HW_VFETCH_TWIN` | =1 (default 0): enable the pulled CatalogTwin fallback for HW_VFETCH pipelines whose spans are rejected by in_place_gpu_modified; on 2026-11-23 Deck D1 (s3) =1 reduced mem rejects (~7793 -> ~4486) but raised GPU work 36.84 -> 40.84 Gcycles and dropped FPS 21.28 -> 17.55 (default off) |
+| `BB_GAME_VK_DIRECT_PIPE_MEMO` | =0 (default 1): memoize per-GX-thread pipeline directory lookups (exact Path A and template candidates Path B) keyed by DirectoryGeneration() (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT` | =0: dispatch coalesced prep chunks separately instead of packing a wave into a single slot-list compute dispatch (default: on) |
 | `BB_GAME_VK_DIRECT_PREP_NO_ZERO` | =1: skip the per-draw 384-byte memset of the prep input record; the arena is zeroed once at allocation and only the recorder writes a record (default: off) |
 | `BB_GAME_VK_DIRECT_PREP_REUSE` | =1: skip a repeated index-buffer bind and reuse a resolved index binding while the GPU memory source and mirror valid versions are unchanged (default: off) |
 | `BB_GAME_VK_DIRECT_RANGE_FAST` | =1: ObserveDcbRange's repeated-call fast path runs without the context lock; streams are owner-thread state and a submission only closes the build (default: off) |
+| `BB_GAME_VK_DIRECT_RES_CACHE` | =0 (default 1): cache per-GX-thread T#/S# Ready registration results keyed by sharp words, spec key, memo stamp and target write generation (default: on) |
 | `BB_GAME_VK_DIRECT_SCALE_KEY` | =0 (default 1): resolve each recorded draw's effective target_scale and scene_size from its render targets and published UI redirect so UI/scene transitions do not bake a stale scale (default: on; =0 restores raw PassEnv) |
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
 | `BB_GAME_VK_DIRECT_WITNESS` | =0: a directory entry no longer checks the draw's live V# formats (the fetch shader's attributes and the two v2 plans' formatted buffers) against the formats its pipeline was published for; the check keeps a draw from being recorded with a module built for another format (default: on) |
