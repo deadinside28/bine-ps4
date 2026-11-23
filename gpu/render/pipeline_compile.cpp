@@ -249,35 +249,33 @@ const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain
         }
         sel.v2_ready_gate_states = gate_states;
     }
-    {
-        const std::lock_guard lock{catalog_twins_mutex};
-        if (twin != nullptr && twin->UsesReady() && twin->VertexPulled()) {
-            catalog_twins.emplace(plain, twin);
-            return twin;
-        }
-        // The selection can refuse transiently: a pulled module published by this very selection
-        // is admitted by a later scan, so the first draws of a pipeline miss on purpose. Retry
-        // those instead of hiding the catalog entry for the session. A refusal that cannot change
-        // (the fetch's formats or SGPR use) is cached at once, and a transient one is given up
-        // after a budget so a permanently refused admission costs a lookup, not a selection.
-        bool static_refusal = false;
-        {
-            V2VertexPull::CatalogScope scope;
-            static_refusal =
-                !V2VertexPull::CanPull(plain->GetStage(Shader::SwStage::Vertex),
-                                       *plain->GetFetchShader(),
-                                       plain->GetGraphicsKey().motion_vectors != 0);
-        }
-        if (static_refusal) {
-            catalog_twins.emplace(plain, plain);
-            return plain;
-        }
-        if (++catalog_twin_attempts[plain] >= 16) {
-            catalog_twin_attempts.erase(plain);
-            catalog_twins.emplace(plain, plain);
-        }
+    // The selection can refuse transiently: a pulled module published by this very selection
+    // is admitted by a later scan, so the first draws of a pipeline miss on purpose. Retry those
+    // instead of hiding the catalog entry for the session. A refusal that cannot change (the
+    // fetch's formats or SGPR use) is cached at once, and a transient one is given up after a
+    // budget so a permanently refused admission costs a lookup, not a selection.
+    bool static_refusal = false;
+    if (twin == nullptr || !twin->UsesReady() || !twin->VertexPulled()) {
+        V2VertexPull::CatalogScope scope;
+        static_refusal = !V2VertexPull::CanPull(plain->GetStage(Shader::SwStage::Vertex),
+                                               *plain->GetFetchShader(),
+                                               plain->GetGraphicsKey().motion_vectors != 0);
+    }
+    const std::lock_guard lock{catalog_twins_mutex};
+    if (twin != nullptr && twin->UsesReady() && twin->VertexPulled()) {
+        catalog_twins.emplace(plain, twin);
+        catalog_twin_attempts.erase(plain);
+        return twin;
+    }
+    if (static_refusal) {
+        catalog_twins.emplace(plain, plain);
         return plain;
     }
+    if (++catalog_twin_attempts[plain] >= 64) {
+        catalog_twin_attempts.erase(plain);
+        catalog_twins.emplace(plain, plain);
+    }
+    return plain;
 }
 
 void PipelineCache::EnsureNonReadyFallback(const GraphicsPipeline* pipeline,

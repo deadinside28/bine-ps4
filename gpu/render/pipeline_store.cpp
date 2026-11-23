@@ -769,13 +769,15 @@ void PipelineCache::DropPreloaded() {
     // the startup preload's damaged-cache rebuild (Ready pipelines compile synchronously, no
     // swap in FinishPipeline), so a queue cannot exist yet. Do not call it once draws run.
     {
-        std::unique_lock lk{graphics_mutex};
-        graphics_pipelines.clear();
-    }
-    {
+        // The catalog maps name pipelines of `graphics_pipelines`; drop them before the map that
+        // owns those objects.
         const std::lock_guard lock{catalog_twins_mutex};
         catalog_twins.clear();
         catalog_twin_attempts.clear();
+    }
+    {
+        std::unique_lock lk{graphics_mutex};
+        graphics_pipelines.clear();
     }
     compute_pipelines.clear();
     ForgetRemembered();
