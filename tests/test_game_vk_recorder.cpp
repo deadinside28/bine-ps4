@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gcn/regs.h"
+#include "render/game_vk_caches.h"
 #include "render/game_vk_directory.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_recorder.h"
@@ -26,6 +27,7 @@
 #include "render/game_vk_stream.h"
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 #include "shader/frontend/fetch_shader.h"
 
 namespace GVK = Vulkan::GameVkDirect;
@@ -3132,6 +3134,135 @@ void TestHwVbCacheAndInPlaceRanges() {
           "coalesced VB byte window matches");
 }
 
+void TestResCacheEpochInvalidation() {
+    using namespace BbResources::ReadyValues;
+    ResetImageWriteGensForUnitTest();
+    GVK::ResCache cache{};
+
+    const GVK::ResCache::ImageKey img_key{
+        {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80}, 0x1111, 2, 1, false};
+    const GVK::ResCache::ImageKey other_img_key{
+        {0x11, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80}, 0x1111, 2, 1, false};
+    const GVK::ResCache::SamplerKey samp_key{{0x1, 0x2, 0x3, 0x4}, 0x2222, 0x5, 1, true};
+
+    const GVK::ResCache::Epoch epoch0{
+        .table_epoch = Vulkan::V2Ready::CurrentEpoch(),
+        .invalidation_epoch = Vulkan::V2Ready::InvalidationEpoch(),
+        .release_epoch = 1,
+    };
+    u64 seq = 0;
+    bool is_null = true;
+    Check(!cache.LookupImage(img_key, epoch0, seq, is_null), "res cache image initial miss");
+    Check(!cache.LookupSampler(samp_key, epoch0, seq), "res cache sampler initial miss");
+
+    // Store image tagged with image_index 7 (image_tag = 8) and another with image_tag = 0.
+    const u64 gen7 = ImageWriteGen(8);
+    cache.StoreImage(img_key, epoch0, 8, gen7, 42, false);
+    cache.StoreImage(other_img_key, epoch0, 0, 0, 99, false);
+    cache.StoreSampler(samp_key, epoch0, 77);
+
+    Check(cache.LookupImage(img_key, epoch0, seq, is_null) && seq == 42 && !is_null,
+          "res cache image hit preserves required_seq");
+    Check(cache.LookupImage(other_img_key, epoch0, seq, is_null) && seq == 99 && !is_null,
+          "res cache untagged image hit preserves required_seq");
+    Check(cache.LookupSampler(samp_key, epoch0, seq) && seq == 77,
+          "res cache sampler hit preserves required_seq");
+
+    // Spec key mismatch must miss.
+    GVK::ResCache::ImageKey diff_spec = img_key;
+    diff_spec.spec_key = 0x9999;
+    Check(!cache.LookupImage(diff_spec, epoch0, seq, is_null),
+          "res cache image misses on different spec_key");
+
+    // Writing render target image_index 7 invalidates only img_key, not other_img_key or sampler.
+    NoteImageWritten(7);
+    Check(!cache.LookupImage(img_key, epoch0, seq, is_null),
+          "res cache tagged image invalidated by NoteImageWritten");
+    Check(cache.LookupImage(other_img_key, epoch0, seq, is_null) && seq == 99,
+          "res cache untagged image survives NoteImageWritten");
+    Check(cache.LookupSampler(samp_key, epoch0, seq) && seq == 77,
+          "res cache sampler survives NoteImageWritten");
+
+    // NoteMemoEpoch (e.g. NextRegSeq / published_seq) does NOT invalidate ResCache.
+    NoteMemoEpoch();
+    Check(cache.LookupImage(other_img_key, epoch0, seq, is_null) && seq == 99,
+          "res cache survives NoteMemoEpoch");
+    Check(cache.LookupSampler(samp_key, epoch0, seq) && seq == 77,
+          "res cache sampler survives NoteMemoEpoch");
+
+    // InvalidationEpoch bump invalidates everything.
+    GVK::ResCache::Epoch epoch1 = epoch0;
+    ++epoch1.invalidation_epoch;
+    Check(!cache.LookupImage(other_img_key, epoch1, seq, is_null),
+          "res cache image invalidated by InvalidationEpoch");
+    Check(!cache.LookupSampler(samp_key, epoch1, seq),
+          "res cache sampler invalidated by InvalidationEpoch");
+
+    // TableEpoch bump invalidates everything.
+    cache.StoreSampler(samp_key, epoch1, 123);
+    Check(cache.LookupSampler(samp_key, epoch1, seq) && seq == 123,
+          "res cache sampler re-stored at epoch1");
+    GVK::ResCache::Epoch epoch2 = epoch1;
+    ++epoch2.table_epoch;
+    Check(!cache.LookupSampler(samp_key, epoch2, seq),
+          "res cache sampler invalidated by table_epoch");
+
+    // Bindless release_epoch bump invalidates everything.
+    cache.StoreSampler(samp_key, epoch2, 456);
+    GVK::ResCache::Epoch epoch3 = epoch2;
+    ++epoch3.release_epoch;
+    Check(!cache.LookupSampler(samp_key, epoch3, seq),
+          "res cache sampler invalidated by release_epoch");
+}
+
+void TestPipeMemoGenerationInvalidation() {
+    GVK::Initialize();
+    GVK::PipeMemo memo{};
+
+    auto pub = std::make_unique<GVK::PublishedPipeline>();
+    pub->vs_pgm_addr = 0x910000;
+    pub->ps_pgm_addr = 0x920000;
+    pub->static_regs_hash = 0xdeadbeef;
+    pub->fetch_addr = 0x930000;
+    pub->formats_hash = 0x940000;
+    pub->motion_vectors = false;
+    pub->eligible = true;
+    const GVK::PublishedPipeline* const raw_pub = pub.get();
+    GVK::PublishPipeline(std::move(pub));
+
+    const u64 gen0 = GVK::DirectoryGeneration();
+    const GVK::PipeMemo::ExactKey ekey{0x910000, 0x920000, 0xdeadbeef, 0x930000, 0x940000, false};
+    const GVK::PublishedPipeline* out_pub = nullptr;
+    Check(!memo.LookupExact(ekey, gen0, out_pub), "pipe memo exact initial miss");
+    memo.StoreExact(ekey, gen0, raw_pub);
+    Check(memo.LookupExact(ekey, gen0, out_pub) && out_pub == raw_pub,
+          "pipe memo exact hit at same DirectoryGeneration");
+
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> cands{};
+    cands[0] = raw_pub;
+    memo.StoreCandidates(0x910000, 0x920000, gen0, cands, 1);
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> out_cands{};
+    u32 out_count = 0;
+    Check(memo.LookupCandidates(0x910000, 0x920000, gen0, out_cands, out_count) &&
+              out_count == 1 && out_cands[0] == raw_pub,
+          "pipe memo candidates hit at same DirectoryGeneration");
+
+    // Publishing another pipeline bumps DirectoryGeneration and invalidates both memos.
+    auto pub2 = std::make_unique<GVK::PublishedPipeline>();
+    pub2->vs_pgm_addr = 0x950000;
+    pub2->ps_pgm_addr = 0x960000;
+    pub2->eligible = true;
+    GVK::PublishPipeline(std::move(pub2));
+
+    const u64 gen1 = GVK::DirectoryGeneration();
+    Check(gen1 != gen0, "PublishPipeline bumps DirectoryGeneration");
+    Check(!memo.LookupExact(ekey, gen1, out_pub),
+          "pipe memo exact invalidated by DirectoryGeneration");
+    Check(!memo.LookupCandidates(0x910000, 0x920000, gen1, out_cands, out_count),
+          "pipe memo candidates invalidated by DirectoryGeneration");
+    GVK::Initialize();
+}
+
 } // namespace
 
 int main() {
@@ -3195,6 +3326,8 @@ int main() {
     TestRecorderHooksWithoutDevice();
     TestBuildHwVertexInput();
     TestHwVbCacheAndInPlaceRanges();
+    TestResCacheEpochInvalidation();
+    TestPipeMemoGenerationInvalidation();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;
