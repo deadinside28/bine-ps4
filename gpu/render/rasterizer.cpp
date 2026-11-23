@@ -789,10 +789,14 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         return reject_after_begin(GameVkDirect::ExecuteReject::Other);
     }
     // The secondary's draws read the pass constants its own recording resolved; a republished
-    // scene size, a moved target scale or UI-edge parameter would change them under the recorded
-    // commands.
+    // scene size, a moved target scale or a changed motion parameter would change them under the
+    // recorded commands. `motion_param` is the history slot of a motion pipeline but the UI-edge
+    // parameter of every other one: only a motion span's value belongs to the draw itself (the
+    // gated class records 0). The UI-edge value is the environment's and Execute ran no inline
+    // draw to republish it, so the live value here is always 0; the recorder closes a UI span
+    // when the environment value moves (BB_GAME_VK_DIRECT_MOTION_KEY) instead.
     if (ctx.push_data.scene_size != span.recorded_cpass.scene_size ||
-        ((GameVkDirect::MotionKeyEnabled() || published->motion_vectors) &&
+        (published->motion_vectors &&
          ctx.push_data.motion_param != span.recorded_cpass.motion_param) ||
         target_scale[0] != span.recorded_target_scale[0] ||
         target_scale[1] != span.recorded_target_scale[1]) {
