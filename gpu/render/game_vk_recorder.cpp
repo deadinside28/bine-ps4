@@ -816,7 +816,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         span.packets_hash = build.committed_hash;
         // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
         // dispatch them ahead of the next pass instead of inside the batch flush.
-        if (PreDispatchEnabled()) {
+        if (PreDispatchEnabled() && span.dynamic_motion.empty()) {
             // The live invalidation epoch, not the span's recording one: a bump between
             // recording and publication stales the rows, and dispatching them now against the
             // current tables makes them ready for the pass that is about to open.
@@ -2390,7 +2390,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 ReportDrawReject("pipe_miss", "motion_unknown", stream, nullptr);
                 return false;
             }
-            if (motion_class == MotionClass::Dynamic) {
+            if (motion_class == MotionClass::Dynamic && !MotionDynamicEnabled()) {
                 g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
@@ -2398,7 +2398,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 return false;
             }
         }
-        motion_draw = motion_class == MotionClass::Static;
+        motion_draw = motion_class == MotionClass::Static ||
+                      (motion_class == MotionClass::Dynamic && MotionDynamicEnabled());
 
         // The fetch address this draw names. The pulled vertex module bakes one uber-shader fetch
         // layout in, so a pipeline (exact or candidate) only matches when this agrees.
@@ -2418,6 +2419,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     }
 
     const Gcn::Regs* effective = nullptr;
+    MotionClass effective_motion_class = motion_class;
     const PublishedPipeline* pub = nullptr;
     PipelineRenderingFormats formats{};
 
@@ -2722,14 +2724,19 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             // The entry must be exactly the class the seeded registers name: a plain entry
             // cannot stand in for a dynamic draw (the old plain/static boolean let Dynamic pass
             // as Plain, recording a character without its motion attachment).
-            if (seeded_class !=
-                (pub->motion_vectors ? MotionClass::Static : MotionClass::Plain)) {
+            const bool motion_match =
+                pub->motion_vectors
+                    ? (seeded_class == MotionClass::Static ||
+                       (MotionDynamicEnabled() && seeded_class == MotionClass::Dynamic))
+                    : (seeded_class == MotionClass::Plain);
+            if (!motion_match) {
                 g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_miss", "motion_seed", stream, pub);
                 return false;
             }
+            effective_motion_class = seeded_class;
         }
         formats = pub->formats;
         effective = &seeded;
@@ -2948,6 +2955,25 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         }
     }
     const u32 count = effective->num_indices;
+    if (MotionDynamicEnabled() && effective_motion_class == MotionClass::Dynamic &&
+        pub->pipeline != nullptr) {
+        DynamicMotionDraw dyn{};
+        dyn.slot = slot;
+        dyn.pipeline = pub->pipeline;
+        dyn.index_addr = indexed ? index.va : 0;
+        dyn.count = count;
+        dyn.instances = instances;
+        dyn.first_vertex = s32(first_vertex);
+        dyn.first_instance = first_instance;
+        dyn.index_size =
+            indexed ? (index.type == vk::IndexType::eUint16 ? u8(2) : u8(4)) : u8(0);
+        dyn.primitive_restart = effective->enable_primitive_restart != 0;
+        std::copy_n(effective->vs_program.user_data.begin(),
+                    std::min<std::size_t>(effective->vs_program.user_data.size(),
+                                          dyn.vs_ud.size()),
+                    dyn.vs_ud.begin());
+        ctx.build.span.dynamic_motion.push_back(dyn);
+    }
     {
         const RecordProfScope bine_vk_calls{ctx, RecordProf::VkCalls};
         if (ctx.build.last_pipeline != handle) {
@@ -5071,6 +5097,11 @@ bool DbCtlFilterEnabled() noexcept {
 
 bool MotionKeyEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_MOTION_KEY");
+    return enabled;
+}
+
+bool MotionDynamicEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_MOTION_DYNAMIC");
     return enabled;
 }
 

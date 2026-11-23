@@ -20,8 +20,11 @@
 #include "render/pass_mt.h"
 #include "render/pass_light.h"
 #include "games/game_profile.h"
+#include "render/game_vk_prep_arena.h"
+#include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
 #include "render/v2_jitter_shader.h"
+#include "render/v2_motion_bind.h"
 #include "render/multi_draw.h"
 #include "render/shader_v2.h"
 #include "render/skip_census.h"
@@ -462,6 +465,229 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
     }
 }
 
+void Rasterizer::PrepareSpanDynamicMotion(const GameVkDirect::RecordedSpan& span) {
+    if (span.dynamic_motion.empty() || !object_motion || !object_motion->Enabled()) {
+        return;
+    }
+    static const bool all_motion = bb_env_on("BB_OBJECT_MOTION_ALL");
+    const bool instance_motion = V2InstanceMotionEnabled();
+    const bool quantize = V2Motion::InstanceQuantizeEnabled();
+    std::vector<u64> instance_hashes;
+    for (const GameVkDirect::DynamicMotionDraw& dyn : span.dynamic_motion) {
+        if (dyn.pipeline == nullptr) {
+            continue;
+        }
+        const auto& vs = dyn.pipeline->GetStage(Shader::SwStage::Vertex);
+        const auto descriptors = dyn.pipeline->V2Descriptors(u32(Shader::SwStage::Vertex));
+        const std::span<const u32> ud{dyn.vs_ud};
+
+        // Match PrepareReadyResources's pulled-attribute geometry identity.
+        u64 motion_geometry = 0;
+        const auto& fetch = dyn.pipeline->GetFetchShader();
+        if (fetch && !fetch->attributes.empty()) {
+            std::array<Gcn::Buffer, MaxVertexBufferCount> pulled_sharps{};
+            const u32 attr_count =
+                u32(std::min<size_t>(fetch->attributes.size(), pulled_sharps.size()));
+            for (u32 i = 0; i < attr_count; ++i) {
+                const auto& attr = fetch->attributes[i];
+                std::array<u32, 4> words{};
+                if (attr.sgpr_base == Shader::IR::NumScalarRegs) {
+                    for (u32 w = 0; w < 4 && attr.dword_offset + w < ud.size(); ++w) {
+                        words[w] = ud[attr.dword_offset + w];
+                    }
+                } else if (attr.sgpr_base + 1u < ud.size()) {
+                    const VAddr table =
+                        u64(ud[attr.sgpr_base]) | (u64(ud[attr.sgpr_base + 1u] & 0xFFFFu) << 32);
+                    V2BindTables::Snapshot(table + u64(attr.dword_offset) * 4u, 16u, words);
+                }
+                Gcn::Buffer sharp{};
+                std::memcpy(&sharp, words.data(), sizeof(sharp));
+                sharp.base_address += attr.inst_offset;
+                if (attr.data_format) {
+                    sharp.data_format = attr.data_format;
+                    sharp.num_format = attr.num_format;
+                }
+                pulled_sharps[i] = sharp;
+            }
+            if (attr_count != 0) {
+                motion_geometry =
+                    XXH3_64bits(pulled_sharps.data(), attr_count * sizeof(Gcn::Buffer));
+            }
+        }
+        if (motion_geometry == 0) {
+            motion_geometry = vs.pgm_hash | 1ull;
+        }
+
+        const GcnV2::Plan::MotionPlan* instance_plan = nullptr;
+        if (dyn.instances > 1 && dyn.instances <= 16384 && instance_motion) {
+            const auto* plan = dyn.pipeline->V2MotionPlan(u32(Shader::SwStage::Vertex));
+            if (plan != nullptr && plan->has_instance_matrix && !plan->has_bone_palette &&
+                plan->instance_slot != GcnV2::Plan::NoSlot) {
+                const u32 target_binding =
+                    Shader::AbiV2::ResourceBinding(true, plan->instance_slot);
+                for (const auto& desc : descriptors) {
+                    if (desc.binding != target_binding ||
+                        desc.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                        continue;
+                    }
+                    std::array<u32, 8> words{};
+                    if (!V2BindTables::Resolve(desc, ud, words)) {
+                        break;
+                    }
+                    Gcn::Buffer sharp{};
+                    std::memcpy(&sharp, words.data(), sizeof(sharp));
+                    const VAddr addr = sharp.base_address;
+                    const u64 clamped =
+                        addr != 0 && sharp.GetSize() != 0 && memory->IsValidGpuMapping(addr, 0)
+                            ? memory->ClampRangeSize(addr, sharp.GetSize())
+                            : 0;
+                    const u32 stride = plan->instance_stride != 0 ? plan->instance_stride
+                                       : sharp.GetStride() >= 48  ? sharp.GetStride()
+                                       : clamped % 48 == 0        ? 48
+                                                                  : 0;
+                    if (stride >= 48 && stride <= 256) {
+                        const u32 bytes = std::min<u32>(stride, 64);
+                        const u64 last = u64(plan->instance_offset) +
+                                         (u64(dyn.first_instance) + dyn.instances - 1) * stride +
+                                         bytes;
+                        if (last <= clamped && memory->ClampRangeSize(addr, last) == last) {
+                            const auto* data = reinterpret_cast<const u8*>(addr);
+                            instance_hashes.resize(dyn.instances);
+                            for (u32 i = 0; i < dyn.instances; ++i) {
+                                const void* matrix =
+                                    data + plan->instance_offset +
+                                    (u64(dyn.first_instance) + i) * stride;
+                                instance_hashes[i] =
+                                    V2Motion::HashInstanceMatrix(matrix, bytes, quantize);
+                            }
+                            instance_plan = plan;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        bool gated = !all_motion && instance_plan == nullptr;
+        u64 palette = 0, instance_data = 0;
+        Motion::Anchor anchor{};
+        if (instance_plan == nullptr) {
+            for (const auto& desc : descriptors) {
+                if (desc.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                    continue;
+                }
+                std::array<u32, 8> words{};
+                if (!V2BindTables::Resolve(desc, ud, words)) {
+                    continue;
+                }
+                Gcn::Buffer buffer{};
+                std::memcpy(&buffer, words.data(), sizeof(buffer));
+                const u32 size = buffer.GetSize();
+                if (!buffer.Valid() || buffer.GetStride() != 16) {
+                    continue;
+                }
+                const auto role = Motion::ClassifyBuffer(size);
+                if (role == Motion::BufferRole::Other) {
+                    continue;
+                }
+                const VAddr address = buffer.base_address;
+                if (!memory->IsValidGpuMapping(address, 0) ||
+                    memory->ClampRangeSize(address, size) != size) {
+                    continue;
+                }
+                const void* data = reinterpret_cast<const void*>(address);
+                if (!anchor.valid) {
+                    const float* bone = static_cast<const float*>(data);
+                    anchor = {bone[3], bone[7], bone[11], true};
+                }
+                if (dyn.instances > 1 && size % 48 == 0) {
+                    instance_data = XXH3_64bits_withSeed(
+                        data, std::min<u64>(size, u64(dyn.instances) * 48), instance_data | 1);
+                }
+                if (role == Motion::BufferRole::Skeleton) {
+                    gated = false;
+                } else if (gated) {
+                    palette = XXH3_64bits_withSeed(data, size, palette);
+                }
+            }
+        }
+
+        bool moving = !gated;
+        if (!moving) {
+            moving = object_motion->Moving({.shader = vs.pgm_hash,
+                                            .geometry = motion_geometry,
+                                            .indices = dyn.index_addr,
+                                            .index_count = dyn.count,
+                                            .instances = dyn.instances,
+                                            .first_instance = dyn.first_instance},
+                                           palette, anchor);
+        }
+        u32 motion_param = 0;
+        if (moving) {
+            Motion::VertexRange range{dyn.first_vertex, dyn.count};
+            u64 topology = 0;
+            if (dyn.index_addr != 0 && dyn.index_size != 0) {
+                range = {};
+                const u64 bytes = u64(dyn.count) * dyn.index_size;
+                if (memory->IsValidGpuMapping(dyn.index_addr, 0) &&
+                    memory->ClampRangeSize(dyn.index_addr, bytes) == bytes) {
+                    const bool restart = dyn.primitive_restart;
+                    const u32 count = dyn.count;
+                    const u8 index_size = dyn.index_size;
+                    const s32 base_vertex = dyn.first_vertex;
+                    const VAddr index_address = dyn.index_addr;
+                    const auto scanned = object_motion->IndexRange(
+                        {index_address, count, index_size, base_vertex, restart}, [&] {
+                            const auto* data = reinterpret_cast<const void*>(index_address);
+                            const auto scan_range =
+                                index_size == 2
+                                    ? Motion::IndexedRange(
+                                          std::span(static_cast<const u16*>(data), count),
+                                          base_vertex, restart)
+                                    : Motion::IndexedRange(
+                                          std::span(static_cast<const u32*>(data), count),
+                                          base_vertex, restart);
+                            return Motion::IndexRangeCache::Result{scan_range,
+                                                                   XXH3_64bits(data, bytes)};
+                        });
+                    range = scanned.range;
+                    topology = scanned.topology;
+                }
+            }
+            if (instance_plan != nullptr) {
+                motion_param = object_motion->PrepareInstancedDraw(
+                    {
+                        .shader = vs.pgm_hash,
+                        .geometry = motion_geometry,
+                        .indices = dyn.index_addr,
+                        .topology = topology,
+                        .index_count = dyn.count,
+                        .instances = dyn.instances,
+                        .first_instance = dyn.first_instance,
+                        .vertices = range,
+                    },
+                    instance_hashes,
+                    !instance_plan->has_procedural_vertex_offset || v2_motion.camera_relative);
+            } else {
+                motion_param = object_motion->PrepareDraw(
+                    {
+                        .shader = vs.pgm_hash,
+                        .geometry = motion_geometry,
+                        .indices = dyn.index_addr,
+                        .topology = topology,
+                        .instance_data = instance_data,
+                        .index_count = dyn.count,
+                        .instances = dyn.instances,
+                        .first_instance = dyn.first_instance,
+                        .vertices = range,
+                    },
+                    anchor);
+            }
+        }
+        GameVkDirect::WriteInputMotionParam(dyn.slot, motion_param);
+    }
+}
+
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
                            bool is_indexed, bool jitter_eligible, DrawBindingContext& ctx,
                            const V2Ready::GpuPrepDraw* pre_dispatched) {
@@ -623,6 +849,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
             ctx.gpu_prep = *pre_dispatched;
         } else if (pass_starts && !scheduler.IsRendering() && !scheduler.InStream() &&
                    pipeline != nullptr && (!PassLight::Enabled() || ctx.gpu_prep.verify)) {
+            ctx.gpu_prep.motion_param = ctx.push_data.motion_param;
             if (ctx.gpu_prep.verify) {
                 // Build the CPU reference row before the dispatch publishes its input record:
                 // the record must be complete before the command buffer may read it.

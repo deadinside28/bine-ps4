@@ -1898,6 +1898,23 @@ void TestReadyModules() {
             Expect(Validate(words), "Ready VS with motion_vectors validates for Vulkan 1.1");
         }
 
+        words.clear();
+        error = {};
+        Spirv::ReadyInfo mode_row = mode_on;
+        mode_row.tsharp_index = true;
+        mode_row.flat_roots = true;
+        mode_row.gpu_flat_prep = true;
+        mode_row.motion_param_from_row = true;
+        const bool vs_row_ok = Generate(vs_insts, Spirv::Stage::Vertex, words, error, nullptr,
+                                        nullptr, 64, nullptr, nullptr, false, nullptr, &vertex,
+                                        nullptr, false, nullptr, nullptr, false, 0, &mode_row);
+        Expect(vs_row_ok, "Ready VS with motion_param_from_row compiles: " + error.reason + " " +
+                              error.detail);
+        if (vs_row_ok) {
+            Expect(Validate(words),
+                   "Ready VS with motion_param_from_row validates for Vulkan 1.1");
+        }
+
         GcnInst fs_exp = MakeExp(0, 0xF);
         for (u32 i = 0; i < 4; ++i) {
             Src(fs_exp, i, OperandField::VectorGPR, i);
@@ -2022,6 +2039,7 @@ void TestReadyGpuFlatPrep() {
     // Input record: the compute shader reads plan_id/flags/epoch/masks at word 0..3, the user
     // data at 32/96/160 and the verify row at 352/356.
     ExpectEq(sizeof(ReadyGpuPrepInput), 384, "gpu prep input size");
+    ExpectEq(offsetof(ReadyGpuPrepInput, motion_param), 28, "gpu prep input motion_param");
     ExpectEq(offsetof(ReadyGpuPrepInput, vs_ud), 32, "gpu prep input vs_ud");
     ExpectEq(offsetof(ReadyGpuPrepInput, ps_ud), 96, "gpu prep input ps_ud");
     ExpectEq(offsetof(ReadyGpuPrepInput, aux_ud), 160, "gpu prep input aux_ud");
@@ -2039,19 +2057,21 @@ void TestReadyGpuFlatPrep() {
     ExpectEq(sizeof(ReadyGpuPrepControl), 32, "gpu prep verify control");
     // Rows: ReadyFlatArgs first, then the user data and packed index halves, then the
     // BB_V2_READY_TYPED_HW pulled-attribute array (704/1856 stay the offsets the module reads).
-    ExpectEq(sizeof(ReadyGpuDrawRow), 960, "gpu prep single row size");
-    ExpectEq(ReadyGpuRowBytes(false), 960, "gpu prep single row stride");
+    ExpectEq(sizeof(ReadyGpuDrawRow), 1024, "gpu prep single row size");
+    ExpectEq(ReadyGpuRowBytes(false), 1024, "gpu prep single row stride");
     ExpectEq(ReadyGpuRowVsUdOffset(false), 512, "gpu prep single vs_ud");
     ExpectEq(ReadyGpuRowPsUdOffset(false), 576, "gpu prep single ps_ud");
     ExpectEq(ReadyGpuRowImageIndexOffset(false), 640, "gpu prep single image_index");
     ExpectEq(ReadyGpuRowSamplerIndexOffset(false), 672, "gpu prep single sampler_index");
     ExpectEq(ReadyFlatPullAttrRowOffsetSingle, 704, "gpu prep single pulled attributes");
-    ExpectEq(sizeof(ReadyGpuMultiDrawRow), 2112, "gpu prep multistage row size");
-    ExpectEq(ReadyGpuRowBytes(true), 2112, "gpu prep multistage row stride");
+    ExpectEq(ReadyGpuRowMotionParamOffset(false), 960, "gpu prep single motion_param");
+    ExpectEq(sizeof(ReadyGpuMultiDrawRow), 2176, "gpu prep multistage row size");
+    ExpectEq(ReadyGpuRowBytes(true), 2176, "gpu prep multistage row stride");
     ExpectEq(ReadyGpuRowVsUdOffset(true), 1664, "gpu prep multistage vs_ud");
     ExpectEq(ReadyGpuRowImageIndexOffset(true), 1792, "gpu prep multistage image_index");
     ExpectEq(ReadyGpuRowSamplerIndexOffset(true), 1824, "gpu prep multistage sampler_index");
     ExpectEq(ReadyFlatPullAttrRowOffsetMulti, 1856, "gpu prep multistage pulled attributes");
+    ExpectEq(ReadyGpuRowMotionParamOffset(true), 2112, "gpu prep multistage motion_param");
     // Compact push: 48 bytes of pass constants, the draw id at 48.
     ExpectEq(sizeof(ReadyCompactPassPush), 48, "gpu prep compact pass block");
     ExpectEq(ReadyCompactDrawIdOffset, 48, "gpu prep draw id offset");

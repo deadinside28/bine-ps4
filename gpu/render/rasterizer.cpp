@@ -658,8 +658,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
              (GameVkDirect::BatchAcrossReadyWork() && !pending_game_vk.in_open_pass)) &&
             span.set1 == pending_game_vk.set1 && span.set2 == pending_game_vk.set2 &&
             (!pending_game_vk.in_open_pass ||
-             GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
-                                                  live_inv_epoch, span.set2)) &&
+             (span.dynamic_motion.empty() &&
+              GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
+                                                   live_inv_epoch, span.set2))) &&
             V2Ready::Available() &&
             // The batch's prep rows are dispatched at its flush (or already are, for an open
             // pass): a draw whose T#/S# registration is not published yet must not join, it
@@ -709,6 +710,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             }
         }
         if (joins) {
+            PrepareSpanDynamicMotion(span);
             const u32 chunks = u32(span.slot_chunks.size());
             pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
                                              std::move(span.slot_chunks),
@@ -922,6 +924,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         GameVkDirect::NoteDynamicHit(*published, span.draws);
         BbStats::span_draws.fetch_add(span.draws, std::memory_order_relaxed);
     };
+    PrepareSpanDynamicMotion(span);
     if (GameVkDirect::PreDispatchEnabled()) {
         // BB_GAME_VK_DIRECT_PREDISPATCH: the prep rows of this span may already be in the device
         // table from its publication. Then the span can be appended to the pass that is already
@@ -938,9 +941,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                               span.table_epoch == V2Ready::PublishedEpoch() &&
                               span.table_masks == live_table_masks &&
                               span.set2 == V2Ready::Set();
-        if (already_predispatched && !has_clear && !ctx.needs_barrier &&
-            !SpanPendingBarriers(runtime) && scheduler.IsRenderingWith(state) &&
-            scheduler.PassIsSecondaryContents() && set1_ok && ready_ok) {
+        if (already_predispatched && span.dynamic_motion.empty() && !has_clear &&
+            !ctx.needs_barrier && !SpanPendingBarriers(runtime) &&
+            scheduler.IsRenderingWith(state) && scheduler.PassIsSecondaryContents() && set1_ok &&
+            ready_ok) {
             // The secondary executes inside the pass this inline stream keeps open: an active
             // occlusion scope of the primary may only be inherited, never entered by a secondary
             // that was recorded without inheritedQueries.

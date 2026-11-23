@@ -1019,7 +1019,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (14)
+## Experimental (15)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1031,6 +1031,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_HW_VFETCH` | =1: publish and record non-pulled Ready pipelines in BB_GAME_VK_DIRECT secondaries using dynamic vertex input (VK_EXT_vertex_input_dynamic_state) and in-place vertex buffer bindings instead of pulled catalog twins (default: off) |
 | `BB_GAME_VK_DIRECT_INHERITED_QUERIES` | =0 / 1 (default 1): allow BB_GAME_VK_DIRECT secondaries to execute inside active Vulkan occlusion queries when the device supports inheritedQueries |
 | `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |
+| `BB_GAME_VK_DIRECT_MOTION_DYNAMIC` | =1: record dynamic motion-vector draws (skeletons/instanced) in D1, reading motion_param from ReadyGpuDrawRow and filling it on the GPU thread before prep dispatch (default: off) |
 | `BB_GAME_VK_DIRECT_MOTION_KEY` | =1: include the pass constant motion_param in a span's environment: a span recorded with a stale UI-edge parameter does not execute or join a batch (default: off) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
 | `BB_GAME_VK_DIRECT_SEED_CACHE` | =1: a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B (default: off) |

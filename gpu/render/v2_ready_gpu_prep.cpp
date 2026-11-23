@@ -588,6 +588,7 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
     auto* input = reinterpret_cast<ReadyGpuPrepInput*>(
         me->inputs.buffer->mapped_data.data() + input_offset);
     input->row_id = row_id;
+    input->motion_param = out.motion_param;
     // The gate wrote the epoch/masks it saw; the pass's prepare step may have published a new
     // epoch or grown a table since. The compute shader must look up under the same epoch the
     // graphics push below carries, or its row would hold an index the module discards.
@@ -801,6 +802,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         auto* input = reinterpret_cast<ReadyGpuPrepInput*>(
             me->inputs.buffer->mapped_data.data() + offset);
         input->row_id = row_ids[i];
+        input->motion_param = draw.motion_param;
         input->table_epoch = epoch;
         input->table_masks = masks;
         if (draw.verify) {

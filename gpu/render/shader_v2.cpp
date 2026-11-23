@@ -984,6 +984,13 @@ bool ReadyMotionWanted() {
     return on;
 }
 
+bool ReadyMotionParamFromRowWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_GAME_VK_DIRECT_MOTION_DYNAMIC");
+    }();
+    return on;
+}
+
 bool ReadyRectQuadWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_RECT_QUAD"); }();
     return on;

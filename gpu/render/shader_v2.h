@@ -328,6 +328,7 @@ enum class ReadyResourceDetail : u8 {
 /// BB_V2_READY_MOTION: Ready VS/PS and VertexPull modules may carry object motion vectors
 /// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
 [[nodiscard]] bool ReadyMotionWanted();
+[[nodiscard]] bool ReadyMotionParamFromRowWanted();
 
 /// BB_V2_READY_RECT_QUAD: a RectList/QuadList draw may take the Ready pair. The generated
 /// RectListTCS/QuadListTCS and PassthroughTES stages neither read the Ready push block nor

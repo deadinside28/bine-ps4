@@ -1426,6 +1426,10 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
                 aux_ud[Shader::AbiV2::ReadyAuxSlotHull] = entry.aux_ud[0];
                 aux_ud[Shader::AbiV2::ReadyAuxSlotDomain] = entry.aux_ud[1];
                 aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry] = entry.aux_ud[0];
+                if (pipeline->GetGraphicsKey().motion_vectors != 0 &&
+                    ShaderV2::ReadyMotionParamFromRowWanted()) {
+                    continue;
+                }
                 V2Ready::GpuPrepDraw prep;
                 if (!V2Ready::GpuPrepPrepare(rasterizer, *pipeline, vs_ud, ps_ud, aux_ud,
                                              V2Ready::PublishedEpoch(),

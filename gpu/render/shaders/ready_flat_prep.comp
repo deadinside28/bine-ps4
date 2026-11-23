@@ -49,6 +49,7 @@ const uint InEpoch = 2u;
 const uint InMasks = 3u;
 const uint InPageShift = 4u;
 const uint InRowId = 5u;
+const uint InMotionParam = 7u;
 const uint InVsUd = 8u;
 const uint InPsUd = 24u;
 const uint InAuxUd = 40u;
@@ -127,6 +128,8 @@ const uint RowSingleSampler = 168u;
 const uint RowSinglePull = 176u;
 const uint RowMultiPull = 464u;
 const uint PullAttrWords = 8u;
+const uint RowSingleMotionParam = 240u;
+const uint RowMultiMotionParam = 528u;
 
 const uint AuxSlotNone = 0xFFFFFFFFu;
 const uint NoIndex = 0xFFFFu;
@@ -539,6 +542,8 @@ void Main() {
             }
         }
     }
+
+    row.words[multistage ? RowMultiMotionParam : RowSingleMotionParam] = in_rec.words[InMotionParam];
 
     if ((in_flags & InVerifyFlag) != 0u) {
         atomicAdd(prep_control.words[6], 1u); // verify-flagged invocations

@@ -1124,6 +1124,10 @@ private:
     /// The hashes of the draw's instance world matrices into v2_instance_hashes; false when the
     /// instance buffer is not readable there.
     bool HashV2Instances(const GcnV2::Plan::MotionPlan& bine_plan, u32 bine_instances, u32 bine_firstInstance);
+    /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: computes per-draw `motion_param` via ObjectMotion on
+    /// the GPU thread for a span's dynamic motion draws and writes them into ReadyGpuPrepInput
+    /// before prep dispatch.
+    void PrepareSpanDynamicMotion(const GameVkDirect::RecordedSpan& span);
     /// Whether any reader of the plan's camera/instance matrices is on this run (temporal
     /// upscaler or BB_DEBUG_MOTION camera, object motion). False: the per-draw plan work is
     /// skipped (upscaler=none has no velocity attachment).

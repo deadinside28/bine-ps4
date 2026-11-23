@@ -527,6 +527,7 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->ps_ud = push.ps_ud;
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
+        row->motion_param = push.motion_param;
     } else {
         auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuDrawRow*>(data);
         std::memset(row, 0, sizeof(*row));
@@ -536,6 +537,7 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->ps_ud = push.ps_ud;
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
+        row->motion_param = push.motion_param;
     }
     V2Ready::GpuPrepFlushHostRow(row_id, multistage);
     return true;
@@ -681,6 +683,7 @@ bool Rasterizer::PrepareVerifyReferenceRow(const Pipeline& pipeline, DrawBinding
         return false;
     }
     Shader::AbiV2::ReadyPushData push;
+    push.motion_param = ctx.push_data.motion_param;
     for (const auto* stage : pipeline.GetStages()) {
         if (stage == nullptr) {
             continue;
