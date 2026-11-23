@@ -984,9 +984,21 @@ bool ReadyMotionWanted() {
     return on;
 }
 
+bool DirectRequested() noexcept {
+    static const bool on = [] {
+        const char* direct = bb_env("BB_GAME_VK_DIRECT");
+        return direct != nullptr &&
+               (std::strcmp(direct, "1") == 0 || std::strcmp(direct, "on") == 0 ||
+                std::strcmp(direct, "true") == 0 || std::strcmp(direct, "verify") == 0);
+    }();
+    return on;
+}
+
 bool ReadyMotionParamFromRowWanted() {
     static const bool on = [] {
-        return ReadyWanted() && bb_env_on("BB_GAME_VK_DIRECT_MOTION_DYNAMIC");
+        return ReadyWanted() &&
+               (bb_env_on("BB_GAME_VK_DIRECT_MOTION_DYNAMIC") ||
+                (DirectRequested() && !bb_env_off("BB_GAME_VK_DIRECT_MOTION_DYNAMIC")));
     }();
     return on;
 }

@@ -680,10 +680,12 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     }
     auto copy = std::make_unique<PublishedPipeline>();
     copy->handle = entry.handle;
+    copy->source_handle = entry.source_handle;
     copy->pipeline = entry.pipeline;
     copy->plan_id = entry.plan_id;
     copy->multistage = entry.multistage;
     copy->eligible = entry.eligible;
+    copy->hw_vertex_input = entry.hw_vertex_input;
     copy->ineligible_flags = entry.ineligible_flags;
     copy->formats = entry.formats;
     copy->formats_hash = entry.formats_hash;
@@ -696,6 +698,8 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     copy->ps_pgm_addr = entry.ps_pgm_addr;
     copy->fetch_addr = entry.fetch_addr;
     copy->fetch_sgpr_base = entry.fetch_sgpr_base;
+    copy->fetch_vertex_offset_sgpr = entry.fetch_vertex_offset_sgpr;
+    copy->fetch_instance_offset_sgpr = entry.fetch_instance_offset_sgpr;
     copy->fetch_spec_hash = entry.fetch_spec_hash;
     copy->fetch_attributes = entry.fetch_attributes;
     copy->witness = entry.witness;
@@ -705,6 +709,16 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     copy->write_masks = entry.write_masks;
     copy->use_hits.store(entry.use_hits.load(std::memory_order_relaxed),
                          std::memory_order_relaxed);
+    copy->gpu_vb_rejected.store(entry.gpu_vb_rejected.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+    copy->twin_unavailable.store(entry.twin_unavailable.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+    if (entry.twin_ready.load(std::memory_order_acquire)) {
+        copy->twin_pipeline = entry.twin_pipeline;
+        copy->twin_handle = entry.twin_handle;
+        copy->twin_plan_id = entry.twin_plan_id;
+        copy->twin_ready.store(true, std::memory_order_release);
+    }
     copy->dynamic_base_hash = live_dynamic_hash;
     CaptureRegSnapshot(live_regs, copy->snapshot);
     PublishedPipeline* const raw = copy.get();
