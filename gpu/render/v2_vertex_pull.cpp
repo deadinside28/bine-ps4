@@ -68,7 +68,7 @@ bool GameVkDirectVerify() {
 }
 
 bool GameVkDirectHwVfetch() {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH");
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH");
     return on;
 }
 
