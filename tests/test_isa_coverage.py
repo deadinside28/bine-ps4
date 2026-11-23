@@ -13,6 +13,7 @@ import isa_coverage  # noqa: E402
 
 
 FIXTURE = ROOT / "tests/fixtures/amd_isa_sample.xml"
+USAGE_FIXTURE = ROOT / "tests/fixtures/isa_usage_sample.txt"
 
 
 class IsaCoverageTest(unittest.TestCase):
@@ -92,6 +93,36 @@ class IsaCoverageTest(unittest.TestCase):
         )
         self.assertIn("# GCN v2 ISA Coverage Report (`amd_isa_sample.xml`)", proc.stdout)
         self.assertIn("| EXP | 1 | 1 | 0 | 100.0% |", proc.stdout)
+
+    def test_usage_on_fixture(self) -> None:
+        by_enc = isa_coverage.parse_isa_table(ROOT / "gpu/gcn/isa_table.inc")
+        known = set().union(*by_enc.values())
+        supported = isa_coverage.extract_v2_supported(ROOT)
+        usage = isa_coverage.collect_usage(USAGE_FIXTURE, known)
+        self.assertEqual(usage.files_scanned, 1)
+        self.assertEqual(usage.total_instructions, 7)
+        self.assertEqual(usage.opcode_counts["V_CVT_OFF_F32_I4"], 1)
+        self.assertEqual(usage.opcode_counts["FLAT_LOAD_DWORD"], 1)
+        report = isa_coverage.format_usage_report(usage, supported, USAGE_FIXTURE.name)
+        self.assertIn("Total instructions: **7**", report)
+        self.assertIn("| `FLAT_LOAD_DWORD` | 1 | 1 |", report)
+        self.assertIn("| `V_CVT_OFF_F32_I4` | 1 | 1 |", report)
+        self.assertNotIn("| `V_ADD_F32`", report)
+
+    def test_cli_usage_on_fixture(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/isa_coverage.py"),
+                "--usage",
+                str(USAGE_FIXTURE),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("# GCN v2 ISA Usage Report (`isa_usage_sample.txt`)", proc.stdout)
+        self.assertIn("`V_CVT_OFF_F32_I4`", proc.stdout)
 
 
 if __name__ == "__main__":

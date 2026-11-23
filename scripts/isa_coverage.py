@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import sys
@@ -58,6 +59,9 @@ _GCN_OP_RE = re.compile(r"^\s*GCN_OP\(\s*(\w+)\s*,\s*\d+\s*,\s*(\w+)\s*,")
 _NAME_CMP_RE = re.compile(
     r'(?:\bname|std::string_view\s*\(\s*inst\.name\s*\))\s*(?:==|!=)\s*"([A-Z0-9_]+)"'
 )
+_GCN_MNEMONIC_RE = re.compile(r"^(?:(?:S|V|DS|BUFFER|TBUFFER|IMAGE|FLAT)_[A-Z0-9_]+|EXP)$")
+_COUNT_OP_RE = re.compile(r"^\s*(\d+)\s+([A-Za-z][A-Za-z0-9_]+)\s*$")
+_OP_COUNT_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_]+)\s*[,:\t ]+\s*(\d+)\s*$")
 
 
 @dataclass(frozen=True)
@@ -271,6 +275,163 @@ def format_markdown_report(
     return "\n".join(lines) + "\n"
 
 
+@dataclass(frozen=True)
+class UsageStats:
+    files_scanned: int
+    total_instructions: int
+    opcode_counts: dict[str, int]
+    opcode_files: dict[str, int]
+
+
+def _is_opcode_token(token: str, known_opcodes: set[str]) -> bool:
+    upper = token.upper()
+    return upper in known_opcodes or bool(_GCN_MNEMONIC_RE.match(upper))
+
+
+def parse_usage_file(path: Path, known_opcodes: set[str]) -> dict[str, int]:
+    """Parse opcode frequencies from a JSON histogram, count table, or disassembly file."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    counts: dict[str, int] = {}
+
+    if path.suffix.lower() == ".json":
+        data = json.loads(text)
+        raw = data.get("opcodes", data) if isinstance(data, dict) else {}
+        if isinstance(raw, dict):
+            for key, val in raw.items():
+                if isinstance(key, str) and isinstance(val, int) and val > 0:
+                    name = key.strip().upper()
+                    if _is_opcode_token(name, known_opcodes):
+                        counts[name] = counts.get(name, 0) + val
+        return counts
+
+    for raw_line in text.splitlines():
+        line = raw_line.split("//", 1)[0].split(";", 1)[0].split("#", 1)[0].strip()
+        if not line:
+            continue
+        m_count_op = _COUNT_OP_RE.match(line)
+        if m_count_op and _is_opcode_token(m_count_op.group(2), known_opcodes):
+            name = m_count_op.group(2).upper()
+            counts[name] = counts.get(name, 0) + int(m_count_op.group(1))
+            continue
+        m_op_count = _OP_COUNT_RE.match(line)
+        if m_op_count and _is_opcode_token(m_op_count.group(1), known_opcodes):
+            name = m_op_count.group(1).upper()
+            counts[name] = counts.get(name, 0) + int(m_op_count.group(2))
+            continue
+        for tok in re.split(r"[\s,]+", line):
+            tok_clean = tok.strip(":[]()")
+            if tok_clean and _is_opcode_token(tok_clean, known_opcodes):
+                name = tok_clean.upper()
+                counts[name] = counts.get(name, 0) + 1
+                break
+
+    return counts
+
+
+def collect_usage(usage_path: Path, known_opcodes: set[str]) -> UsageStats:
+    """Collect opcode counts and per-file presence from a file or directory."""
+    if usage_path.is_file():
+        if usage_path.suffix.lower() == ".json":
+            data = json.loads(usage_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and isinstance(data.get("opcodes"), dict):
+                counts: dict[str, int] = {}
+                files_map: dict[str, int] = {}
+                raw_affected = data.get("programs_affected")
+                for key, val in data["opcodes"].items():
+                    if isinstance(key, str) and isinstance(val, int) and val > 0:
+                        name = key.strip().upper()
+                        if _is_opcode_token(name, known_opcodes):
+                            counts[name] = counts.get(name, 0) + val
+                            if isinstance(raw_affected, dict) and isinstance(raw_affected.get(key), int):
+                                files_map[name] = raw_affected[key]
+                            else:
+                                files_map[name] = 1
+                files_scanned = data["programs"] if isinstance(data.get("programs"), int) else 1
+                return UsageStats(
+                    files_scanned=files_scanned,
+                    total_instructions=sum(counts.values()),
+                    opcode_counts=counts,
+                    opcode_files=files_map,
+                )
+        files = [usage_path]
+    elif usage_path.is_dir():
+        files = sorted(p for p in usage_path.rglob("*") if p.is_file())
+    else:
+        raise FileNotFoundError(f"Usage path does not exist: {usage_path}")
+
+    opcode_counts: dict[str, int] = {}
+    opcode_files: dict[str, int] = {}
+    total_instructions = 0
+
+    for file_path in files:
+        file_counts = parse_usage_file(file_path, known_opcodes)
+        for name, count in file_counts.items():
+            opcode_counts[name] = opcode_counts.get(name, 0) + count
+            opcode_files[name] = opcode_files.get(name, 0) + 1
+            total_instructions += count
+
+    return UsageStats(
+        files_scanned=len(files),
+        total_instructions=total_instructions,
+        opcode_counts=opcode_counts,
+        opcode_files=opcode_files,
+    )
+
+
+def format_usage_report(
+    usage: UsageStats,
+    supported_names: set[str],
+    label: str,
+) -> str:
+    """Format a markdown report of used vs unsupported instructions."""
+    unsupported = sorted(
+        ((name, count) for name, count in usage.opcode_counts.items() if name not in supported_names),
+        key=lambda item: (-item[1], item[0]),
+    )
+    supported_used = [
+        (name, count) for name, count in usage.opcode_counts.items() if name in supported_names
+    ]
+    unsupported_insts = sum(count for _, count in unsupported)
+    total_unique = len(usage.opcode_counts)
+    sup_unique = len(supported_used)
+    unsup_unique = len(unsupported)
+    inst_cov_pct = (
+        ((usage.total_instructions - unsupported_insts) * 100.0 / usage.total_instructions)
+        if usage.total_instructions
+        else 100.0
+    )
+
+    lines: list[str] = [
+        f"# GCN v2 ISA Usage Report (`{label}`)",
+        "",
+        f"- Files scanned: **{usage.files_scanned}**",
+        f"- Total instructions: **{usage.total_instructions}**",
+        f"- Unique opcodes used: **{total_unique}** "
+        f"(supported: **{sup_unique}**, unsupported: **{unsup_unique}**)",
+        f"- Instruction-weighted coverage: **{inst_cov_pct:.2f}%** "
+        f"({usage.total_instructions - unsupported_insts} / {usage.total_instructions})",
+        "",
+        "## Unsupported Instructions Used",
+        "",
+    ]
+
+    if not unsupported:
+        lines.append("- _None (100% of used instructions are supported)_")
+    else:
+        lines.extend(
+            [
+                "| Opcode | Count | Files Affected | Share |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for name, count in unsupported:
+            files_cnt = usage.opcode_files.get(name, 0)
+            share = (count * 100.0 / usage.total_instructions) if usage.total_instructions else 0.0
+            lines.append(f"| `{name}` | {count} | {files_cnt} | {share:.3f}% |")
+
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate a markdown ISA coverage report for bine's GCN v2 translator."
@@ -278,8 +439,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--xml",
         type=Path,
-        required=True,
+        default=None,
         help="Path to AMD machine-readable ISA XML file.",
+    )
+    parser.add_argument(
+        "--usage",
+        type=Path,
+        default=None,
+        help="Path to a shader disassembly/usage file or directory.",
     )
     parser.add_argument(
         "--repo",
@@ -294,16 +461,33 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    xml_by_enc = parse_amd_isa_xml(args.xml)
+    if args.xml is None and args.usage is None:
+        parser.error("at least one of --xml or --usage is required")
+
     supported = extract_v2_supported(args.repo)
-    coverages = compute_coverage(xml_by_enc, supported)
-    sys.stdout.write(
-        format_markdown_report(
-            coverages,
-            args.xml.name,
-            include_missing_lists=not args.summary_only,
+    outputs: list[str] = []
+
+    if args.xml is not None:
+        xml_by_enc = parse_amd_isa_xml(args.xml)
+        coverages = compute_coverage(xml_by_enc, supported)
+        outputs.append(
+            format_markdown_report(
+                coverages,
+                args.xml.name,
+                include_missing_lists=not args.summary_only,
+            )
         )
-    )
+
+    if args.usage is not None:
+        by_enc = parse_isa_table(args.repo / "gpu/gcn/isa_table.inc")
+        known_opcodes = set().union(*by_enc.values()) if by_enc else set()
+        if args.xml is not None:
+            for names in xml_by_enc.values():
+                known_opcodes.update(names)
+        usage = collect_usage(args.usage, known_opcodes)
+        outputs.append(format_usage_report(usage, supported, args.usage.name))
+
+    sys.stdout.write("\n".join(outputs))
     return 0
 
 
