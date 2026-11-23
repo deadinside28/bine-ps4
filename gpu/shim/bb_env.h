@@ -56,6 +56,10 @@ static const BbEnvReadyPreset bb_env_ready_preset_entries[] = {
     {"BB_V2_READY_LAZY_SHARP", "1"},
     {"BB_V2_READY_FLAT_ROOTS", "1"},
     {"BB_V2_GPU_FLAT_PREP", "1"},
+    // One-prep-per-thin-pass was the largest Ready cost outside the shaders on the Bloodborne
+    // D0 G-buffer (6.26 ms/frame, +12.9 % FPS); the 2026-11-23 Deck series verified the host row
+    // and 4x180 s stability. Batch pass replay keeps its own prep and is not affected.
+    {"BB_V2_GPU_FLAT_PREP_SINGLE", "0"},
     {"BB_V2_READY_BDA_CONST", "1"},
     // The typed decoders promoted by the 2026-11-22 Deck G-buffer series: TYPED_SPEC,
     // TYPED_LAZY_WINDOW and TYPED_FAST gave verify 0 and 24 artifact-free frames on D0.
