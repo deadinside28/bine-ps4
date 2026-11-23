@@ -25,6 +25,7 @@
 #include "gcn/regs_raster.h"
 #include "common/hash.h"
 #include "render/bindless.h"
+#include "render/game_vk_directory.h"
 #include "render/v2_vsharp_bind.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
@@ -1440,8 +1441,12 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             if (descriptor.kind == DescriptorKind::SampledImage) {
                 slot.expected_spec_key = GcnV2::Spirv::ReadyImageSpecKey(resource, image_spec);
                 slot.bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(resource, image_spec));
-                descriptor.bindless_kind = slot.bindless_kind;
-                slot.binding.bindless_kind = slot.bindless_kind;
+                // BB_GAME_VK_DIRECT_WITNESS_KEY only: the D1 program witness reads these; D0 keeps the old
+                // (Plain2D) descriptor kind so its bindings and module cache stay unchanged.
+                if (GameVkDirect::WitnessKeyEnabled()) {
+                    descriptor.bindless_kind = slot.bindless_kind;
+                    slot.binding.bindless_kind = slot.bindless_kind;
+                }
             } else {
                 const GcnV2::Spirv::SamplerSpecialization* sampler_spec =
                     stage_samplers != nullptr
