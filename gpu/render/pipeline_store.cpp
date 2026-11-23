@@ -775,6 +775,7 @@ void PipelineCache::DropPreloaded() {
     {
         const std::lock_guard lock{catalog_twins_mutex};
         catalog_twins.clear();
+        catalog_twin_attempts.clear();
     }
     compute_pipelines.clear();
     ForgetRemembered();

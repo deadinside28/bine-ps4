@@ -2568,8 +2568,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     if (VerifyMode()) {
         // Per-draw entries: a continuing secondary may bind several pipelines, so VerifyPipeline
         // must compare each draw's selection with the handle its own recorded draw bound, and the
-        // diagnostic needs that draw's resource summary.
-        verify_draw.handle = handle;
+        // diagnostic needs that draw's resource summary. The catalog entry's handle is the pulled
+        // twin the secondary binds; the draw's own selection is the entry's source pipeline.
+        verify_draw.handle = pub->source_handle ? pub->source_handle : handle;
         verify_draw.entry = pub;
         verify_draw.first_vertex = first_vertex;
         verify_draw.first_instance = first_instance;
@@ -3672,7 +3673,7 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
 inline constexpr u8 kIneligibleWitness = 32;
 
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
-                         const Gcn::Regs& regs) noexcept {
+                         const Gcn::Regs& regs, vk::Pipeline bine_sourceHandle) noexcept {
     if (!g_initialized.load(std::memory_order_acquire) || g_instance == nullptr) {
         return;
     }
@@ -3736,6 +3737,11 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     if (!entry->handle) {
         return;
     }
+    // BB_GAME_VK_DIRECT verify: the recording threads name the pipeline the catalog published
+    // (the pulled twin), while the verify walk draws the pipeline the inline selection picked
+    // (the hardware-fetch form). Both threads must still agree on the draw's selection, so the
+    // entry carries the drawn pipeline's handle for VerifyPipeline to compare against.
+    entry->source_handle = bine_sourceHandle ? bine_sourceHandle : entry->handle;
     entry->pipeline = &graphics;
     u32 plan_id = kInvalidPlanId;
     const bool has_plan =

@@ -1811,10 +1811,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (GameVkDirect::Enabled() && pipeline->UsesReady()) {
         // The drawn pipeline keeps the hardware vertex fetch; the catalog publishes its pulled
         // twin (a full selection cached per pipeline), because a recorded secondary binds no
-        // vertex buffers. A draw whose fetch cannot be pulled publishes as it is.
-        const GraphicsPipeline* const catalog = pipeline_cache.CatalogTwin(pipeline);
+        // vertex buffers. A draw whose fetch cannot be pulled publishes as it is. The drawn
+        // handle goes along: verify's walk draws this pipeline, not the twin.
+        //
+        // A stage B worker only publishes: the twin's full selection would use the cache's
+        // single-call selection state, which belongs to the GPU thread. The catalog is not
+        // supported together with the draw pipe (Rasterizer::DrawPipeWanted turns stage B off
+        // under BB_GAME_VK_DIRECT), so there the drawn pipeline is the publication.
+        const GraphicsPipeline* const catalog =
+            DrawPipe::OnStageB() ? pipeline : pipeline_cache.CatalogTwin(pipeline);
         if (catalog != nullptr) {
-            GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs);
+            GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs, pipeline->Handle());
         }
         // Only a scene pass reads the jitter buffer; every other pass must hold the zero the
         // inline pass start would write there, not the last scene value still kept above.

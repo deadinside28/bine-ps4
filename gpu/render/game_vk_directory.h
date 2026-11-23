@@ -108,6 +108,10 @@ struct ProgramWitness {
 /// What a published pipeline names; immutable after publication.
 struct PublishedPipeline {
     vk::Pipeline handle{};
+    /// The pipeline the drawing thread selected for this entry (the inline, hardware-fetch form);
+    /// the verify walk compares its own selection with this handle. Zero or equal to `handle`
+    /// when the entry is the drawn pipeline itself.
+    vk::Pipeline source_handle{};
     const GraphicsPipeline* pipeline = nullptr;
     u32 plan_id = kInvalidPlanId;
     bool multistage = false;
