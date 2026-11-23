@@ -124,8 +124,10 @@ struct Counters {
     /// match no variant, and a matched candidate whose seeded hash disagreed.
     std::atomic<u64> pipe_miss_nocand{0};
     std::atomic<u64> pipe_miss_statics{0};
+    std::atomic<u64> pipe_miss_fetch_addr{0};
     std::atomic<u64> pipe_miss_seed{0};
     std::atomic<u64> pipe_miss_witness{0};
+    std::array<std::atomic<u64>, std::size_t(StaticsMismatchKind::Count)> statics_mismatch{};
     /// The draw's motion class did not agree with the entry the lookup/chosen candidate names
     /// (the template seed's registers or the V#s decide it per draw): the draw takes the old path.
     std::atomic<u64> pipe_miss_motion{0};
@@ -245,8 +247,12 @@ struct Counters {
         pipe_fmt_mismatch.store(0, std::memory_order_relaxed);
         pipe_miss_nocand.store(0, std::memory_order_relaxed);
         pipe_miss_statics.store(0, std::memory_order_relaxed);
+        pipe_miss_fetch_addr.store(0, std::memory_order_relaxed);
         pipe_miss_seed.store(0, std::memory_order_relaxed);
         pipe_miss_witness.store(0, std::memory_order_relaxed);
+        for (auto& c : statics_mismatch) {
+            c.store(0, std::memory_order_relaxed);
+        }
         pipe_miss_motion.store(0, std::memory_order_relaxed);
         motion_static.store(0, std::memory_order_relaxed);
         motion_dynamic.store(0, std::memory_order_relaxed);
@@ -2548,6 +2554,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 bool saw_no_plan = false;
                 bool saw_witness_mismatch = false;
                 bool saw_witness_unresolved = false;
+                bool saw_fetch_mismatch = false;
+                bool saw_statics_mismatch = false;
+                const PublishedPipeline* first_statics_candidate = nullptr;
                 matching_count = 0;
                 for (u32 i = 0; i < candidate_count; ++i) {
                     const PublishedPipeline* const candidate = candidates[i];
@@ -2569,6 +2578,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         continue;
                     }
                     if (candidate->fetch_addr != fetch_addr) {
+                        saw_fetch_mismatch = true;
                         continue; // another uber-shader fetch layout: its vertices are not ours
                     }
                     if (!candidate->handle || candidate->plan_id == kInvalidPlanId) {
@@ -2577,6 +2587,10 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     }
                     if (!SnapshotMatchesWrittenStatics(candidate->snapshot, stream.shadow,
                                                        stream.known, Gcn::Regs::NumRegs)) {
+                        saw_statics_mismatch = true;
+                        if (first_statics_candidate == nullptr) {
+                            first_statics_candidate = candidate;
+                        }
                         continue;
                     }
                     WitnessCheck witness = WitnessCheck::Unresolved;
@@ -2673,9 +2687,24 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         ReportDrawReject("pipe_miss",
                                          saw_witness_mismatch ? "witness" : "witness_unresolved",
                                          stream, nullptr, candidate_count);
+                    } else if (!saw_statics_mismatch && saw_fetch_mismatch) {
+                        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                        g_count.pipe_miss_fetch_addr.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("pipe_miss", "fetch_addr", stream, nullptr,
+                                         candidate_count);
                     } else {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                         g_count.pipe_miss_statics.fetch_add(1, std::memory_order_relaxed);
+                        static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+                        if (report && first_statics_candidate != nullptr) {
+                            const StaticsMismatchKind kind = DiagnoseSnapshotStaticsMismatch(
+                                first_statics_candidate->snapshot, stream.shadow, stream.known,
+                                Gcn::Regs::NumRegs);
+                            if (kind != StaticsMismatchKind::None) {
+                                g_count.statics_mismatch[u32(kind)].fetch_add(
+                                    1, std::memory_order_relaxed);
+                            }
+                        }
                         ReportDrawReject("pipe_miss", "statics", stream, nullptr, candidate_count);
                     }
                     return false;
@@ -2780,11 +2809,11 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         return false;
     }
 
-    const bool use_pulled_twin =
+    bool use_pulled_twin =
         HwVfetchTwinEnabled() && pub->hw_vertex_input &&
         pub->gpu_vb_rejected.load(std::memory_order_acquire) &&
         pub->twin_ready.load(std::memory_order_acquire);
-    const bool use_hw_vi = pub->hw_vertex_input && !use_pulled_twin;
+    bool use_hw_vi = pub->hw_vertex_input && !use_pulled_twin;
     if (use_pulled_twin) {
         g_count.vfetch_twin_draws.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2799,9 +2828,22 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (!ResolveHwVertexBuffers(ctx.vb_cache, *pub, *effective, env.caps, hw_vi,
                                     hw_vb_buffers, hw_vb_offsets, hw_vb_sizes,
                                     vb_source_version)) {
-            g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
-            ReportDrawReject("vfetch", nullptr, stream, pub);
-            return false;
+            if (StaticsMaskEnabled()) {
+                if (pub->twin_ready.load(std::memory_order_acquire)) {
+                    use_pulled_twin = true;
+                    use_hw_vi = false;
+                    g_count.vfetch_twin_draws.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    pub->vfetch_rejected.store(true, std::memory_order_release);
+                    g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
+                    ReportDrawReject("vfetch", nullptr, stream, pub);
+                    return false;
+                }
+            } else {
+                g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
+                ReportDrawReject("vfetch", nullptr, stream, pub);
+                return false;
+            }
         }
     }
 
@@ -4423,11 +4465,17 @@ const PublishedPipeline* FindPublishedForGraphics(const GraphicsPipeline& graphi
 } // namespace
 
 bool NeedsPulledTwin(const GraphicsPipeline& graphics, const Gcn::Regs& regs) noexcept {
+    if (!HwVfetchTwinEnabled() && !StaticsMaskEnabled()) {
+        return false;
+    }
     const PublishedPipeline* const existing = FindPublishedForGraphics(graphics, regs);
-    return existing != nullptr && existing->eligible && existing->hw_vertex_input &&
-           existing->gpu_vb_rejected.load(std::memory_order_acquire) &&
-           !existing->twin_ready.load(std::memory_order_relaxed) &&
-           !existing->twin_unavailable.load(std::memory_order_relaxed);
+    if (existing == nullptr || !existing->eligible || !existing->hw_vertex_input ||
+        existing->twin_ready.load(std::memory_order_relaxed) ||
+        existing->twin_unavailable.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return (HwVfetchTwinEnabled() && existing->gpu_vb_rejected.load(std::memory_order_acquire)) ||
+           (StaticsMaskEnabled() && existing->vfetch_rejected.load(std::memory_order_acquire));
 }
 
 void AttachPulledTwin(const GraphicsPipeline& graphics, const GraphicsPipeline& twin,
@@ -4653,7 +4701,7 @@ void Report() noexcept {
                 (unsigned long long)g_count.spans_evicted.exchange(0),
                 (unsigned long long)g_count.verify_checked.exchange(0),
                 (unsigned long long)g_count.verify_mismatch.exchange(0));
-    if (HwVfetchTwinEnabled()) {
+    if (HwVfetchTwinEnabled() || StaticsMaskEnabled()) {
         std::printf("Game VK direct hw-vfetch twin: %llu attached, %llu draws\n",
                     (unsigned long long)g_count.vfetch_twins_attached.exchange(0),
                     (unsigned long long)g_count.vfetch_twin_draws.exchange(0));
@@ -4672,8 +4720,8 @@ void Report() noexcept {
                 (unsigned long long)g_count.env_sets.exchange(0),
                 (unsigned long long)g_count.env_jitter_stale.exchange(0));
     std::printf("Game VK direct pipeline rejects: miss %llu, ineligible %llu, no-plan %llu, "
-                "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, seed %llu, "
-                "witness %llu, motion %llu, register %llu\n",
+                "formats %llu (total %llu); miss: no_candidate %llu, statics %llu, fetch_addr %llu, "
+                "seed %llu, witness %llu, motion %llu, register %llu\n",
                 (unsigned long long)g_count.pipe_miss.exchange(0),
                 (unsigned long long)g_count.pipe_ineligible.exchange(0),
                 (unsigned long long)g_count.pipe_no_plan.exchange(0),
@@ -4681,10 +4729,28 @@ void Report() noexcept {
                 (unsigned long long)pipe_total,
                 (unsigned long long)g_count.pipe_miss_nocand.exchange(0),
                 (unsigned long long)g_count.pipe_miss_statics.exchange(0),
+                (unsigned long long)g_count.pipe_miss_fetch_addr.exchange(0),
                 (unsigned long long)g_count.pipe_miss_seed.exchange(0),
                 (unsigned long long)g_count.pipe_miss_witness.exchange(0),
                 (unsigned long long)g_count.pipe_miss_motion.exchange(0),
                 (unsigned long long)g_count.pipe_miss_register.exchange(0));
+    {
+        bool any_statics = false;
+        for (std::size_t i = 1; i < g_count.statics_mismatch.size(); ++i) {
+            const u64 n = g_count.statics_mismatch[i].exchange(0, std::memory_order_relaxed);
+            if (n != 0) {
+                if (!any_statics) {
+                    std::printf("Game VK direct statics mismatch:");
+                    any_statics = true;
+                }
+                std::printf(" %s=%llu", StaticsMismatchName(StaticsMismatchKind(i)),
+                            (unsigned long long)n);
+            }
+        }
+        if (any_statics) {
+            std::printf("\n");
+        }
+    }
     std::printf("Game VK direct no-candidate pairs: ps_zero %llu, vs_zero %llu, pair_unknown "
                 "%llu\n",
                 (unsigned long long)g_count.pipe_miss_ps_zero.exchange(0),
