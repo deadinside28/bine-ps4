@@ -759,20 +759,12 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
                 e.ps != h.ps || e.vs_perm != vs_perm || e.ps_perm != ps_perm ||
                 e.motion != u8(motion) || e.table_formats != table_formats ||
-                e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state) {
+                e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state ||
+                e.pipeline->VertexPulled() != want_pull) {
                 continue;
             }
-            // The same form rule as the remembered variants above.
-            const bool other_form =
-                e.pipeline->UsesReady() && e.pipeline->VertexPulled() != want_pull;
-            if (other_form && V2VertexPull::CatalogWanted() && !e.pull_upgrade_tried) {
-                e.pull_upgrade_tried = true;
-                ++remembered_misses;
-                return nullptr;
-            }
-            if (other_form) {
-                continue;
-            }
+            // The form is part of the match, so an entry of the other form cannot answer this
+            // caller: the loop misses and the full selection builds the requested one.
             if (ShaderV2::ReadyTypedPullWanted() && h.vs != nullptr &&
                 e.pipeline->UsesReady() && e.pipeline->VertexPulled()) {
                 if (!pulled_fetch_known) {
@@ -1027,6 +1019,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     for (size_t way = 0; way < RememberedEntryWays; ++way) {
         RememberedEntry& e = remembered_entries[entry_base + way];
         if (e.pipeline != nullptr && e.pipeline->UsesReady() == pipeline->UsesReady() &&
+            e.pipeline->VertexPulled() == pipeline->VertexPulled() &&
             e.key == select_key && e.vs == vs_prog && e.ps == ps_prog &&
             e.vs_perm == vs_perm && e.ps_perm == ps_perm && e.motion == u8(motion) &&
             e.table_formats == table_formats && e.vs_v2_state == vs_v2_state &&

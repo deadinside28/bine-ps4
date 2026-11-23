@@ -245,15 +245,19 @@ const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain
         const auto gate_states = sel.v2_ready_gate_states;
         {
             V2VertexPull::CatalogScope scope;
-            twin = GetGraphicsPipelineImpl({}, nullptr, false);
+            // skip_memo: a remembered plain variant would answer at once (with its one-shot
+            // probe spent) and the translator would never be asked again, so the twin would be
+            // given up on after a transient admission refusal.
+            twin = GetGraphicsPipelineImpl({}, nullptr, false, true);
         }
         sel.v2_ready_gate_states = gate_states;
     }
     // The selection can refuse transiently: a pulled module published by this very selection
     // is admitted by a later scan, so the first draws of a pipeline miss on purpose. Retry those
-    // instead of hiding the catalog entry for the session. A refusal that cannot change (the
-    // fetch's formats or SGPR use) is cached at once, and a transient one is given up after a
-    // budget so a permanently refused admission costs a lookup, not a selection.
+    // instead of hiding the catalog entry for the session (skip_memo above makes every attempt a
+    // real selection, so the admission is asked again). A refusal that cannot change (the fetch's
+    // formats or SGPR use) is cached at once, and a transient one is given up after a budget so a
+    // permanently refused admission costs a bounded number of selections.
     bool static_refusal = false;
     if (twin == nullptr || !twin->UsesReady() || !twin->VertexPulled()) {
         V2VertexPull::CatalogScope scope;
@@ -269,6 +273,7 @@ const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain
     }
     if (static_refusal) {
         catalog_twins.emplace(plain, plain);
+        catalog_twin_attempts.erase(plain);
         return plain;
     }
     if (++catalog_twin_attempts[plain] >= 64) {
@@ -360,7 +365,7 @@ const GraphicsPipeline* PipelineCache::GateReadySelection(const GraphicsPipeline
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirectParams params,
                                                                const PreparedDraw* prepared,
-                                                               bool indirect) {
+                                                               bool indirect, bool skip_memo) {
     BB_SECTION(APipeline);
     SkipCensus::SetReason(SkipCensus::Reason::None);
     if (!suppress_ready_ && Shader::DrawSharpsEnabled()) {
@@ -398,8 +403,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     // the stages' flat user data comes from the thread that built the draw (a miss falls back to
     // the live SRT walk). The prepared path above compares the live walk with the worker's copy.
     // The previous draw's selection while it holds (pipeline_select_fast.cpp); BB_PIPELINE_MEMO=2
-    // makes the full one too and compares.
-    const bool remember = select_regs && !indirect;
+    // makes the full one too and compares. A catalog twin's retry skips the memo: a remembered
+    // variant of the other form would answer at once and the full selection would never ask the
+    // translator again.
+    const bool remember = select_regs && !indirect && !skip_memo;
     sel.draw_indirect_params = params;
     const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
     // BB_PIPELINE_DRAW_MEMO=2: the memo's result is checked against the full selection below.
