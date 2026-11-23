@@ -112,8 +112,10 @@ inline bool IsNonOcclusionEventWrite(const u32* body, u32 body_words) noexcept {
 }
 
 /// DRAW_INDEX_OFFSET_2's index offset: the second body word (VGT_DMA_MAX_SIZE is the first).
-/// The draw reads its indices at `index_base + offset * index_size`; a truncated body shorter
-/// than two words names no offset (the decoder does not accept such a draw).
+/// The draw reads its indices at `index_base + offset * index_size`. A body shorter than two
+/// words names no offset of its own (the ordinary path reads body[1] regardless, so the two
+/// disagree on a truncated packet); the recorder returns 0 instead of reading past the body it
+/// was handed, which no packet of the game's stream has needed.
 inline u32 DrawIndexOffset2Offset(const u32* body, u32 body_words) noexcept {
     return body_words >= 2 ? body[1] : 0;
 }
