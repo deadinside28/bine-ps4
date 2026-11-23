@@ -243,6 +243,10 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
         RememberedVariant& candidate = header.variants[way];
         if (candidate.pipeline != nullptr &&
             candidate.pipeline->UsesReady() == pipeline->UsesReady() &&
+            // The hardware-fetch draw and its pulled catalog twin share every specialization
+            // input, so without the form they would overwrite each other's slot and an inline
+            // draw would keep the twin (pulled) after the twin's publication.
+            candidate.pipeline->VertexPulled() == pipeline->VertexPulled() &&
             candidate.vs_spec == vs_spec && candidate.ps_spec == ps_spec &&
             candidate.fetch == fetch && candidate.motion == u8(motion) &&
             candidate.table_formats == table_formats) {

@@ -349,6 +349,8 @@ private:
         bool gnm_ready_checked = false;
         /// A remembered Ready variant that does not pull its vertex attributes: the full
         /// selection was re-run once to let it build the pulled variant (BB_GAME_VK_DIRECT).
+        /// The variant's identity includes the vertex-module form, so the hardware-fetch draw
+        /// and its catalog twin hold separate slots and the flag never names the other form.
         bool pull_upgrade_tried = false;
     };
     static constexpr size_t RememberedDrawVariants = 4;
