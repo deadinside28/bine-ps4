@@ -326,6 +326,7 @@ inline void MaskGameVkDepthFormats(const Gcn::Regs& regs,
 struct DynamicDeviceCaps {
     u32 max_viewport_width = 16384;
     u32 max_viewport_height = 16384;
+    u32 max_vertex_stride = 2048;
     bool depth_range_unrestricted = false;
     bool depth_bounds = false;
     bool color_write_mask = false;
@@ -335,11 +336,12 @@ struct DynamicDeviceCaps {
     bool inherited_queries = false;
     bool occlusion_query_precise = false;
 };
-static_assert(sizeof(DynamicDeviceCaps) == 16, "no padding bytes in DynamicDeviceCaps");
+static_assert(sizeof(DynamicDeviceCaps) == 20, "no padding bytes in DynamicDeviceCaps");
 
 void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
                       const float target_scale[2], const DynamicDeviceCaps& caps,
-                      const vk::ColorComponentFlags* write_masks) noexcept;
+                      const vk::ColorComponentFlags* write_masks,
+                      bool emit_empty_vertex_input = true) noexcept;
 
 } // namespace GameVkDirect
 } // namespace Vulkan

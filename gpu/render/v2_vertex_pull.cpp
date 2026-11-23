@@ -67,6 +67,11 @@ bool GameVkDirectVerify() {
     return on;
 }
 
+bool GameVkDirectHwVfetch() {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH");
+    return on;
+}
+
 /// Each guest range the pulled module of `pipeline` reads for this user data; stops at the
 /// first `visit` returning false. False also when a range cannot be bounded.
 bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
@@ -107,7 +112,8 @@ bool Wanted() {
     if (ExplicitPull()) {
         return true;
     }
-    return CatalogWanted() && (catalog_scope_depth != 0 || GameVkDirectVerify());
+    return CatalogWanted() &&
+           (catalog_scope_depth != 0 || (GameVkDirectVerify() && !GameVkDirectHwVfetch()));
 }
 
 CatalogScope::CatalogScope() noexcept {

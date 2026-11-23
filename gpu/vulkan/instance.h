@@ -201,6 +201,9 @@ public:
     u32 GetMaxViewportWidth() const {
         return properties.limits.maxViewportDimensions[0];
     }
+    u32 GetMaxVertexInputBindingStride() const {
+        return properties.limits.maxVertexInputBindingStride;
+    }
     u32 GetMaxSamplerAllocationCount() const {
         // KosmicKrisp fails sampler creation past 1024 unique samplers whatever it reports.
         const u32 bine_reported = properties.limits.maxSamplerAllocationCount;

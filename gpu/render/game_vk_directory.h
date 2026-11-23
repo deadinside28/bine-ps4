@@ -13,9 +13,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 #include "common/types.h"
+#include "gcn/sharps.h"
 #include "render/game_vk_state.h"
 #include "render/pipeline_rendering_formats.h"
 #include "vulkan/vk_common.h"
@@ -46,6 +48,8 @@ struct WitnessAttribute {
     u8 data_format = 0;
     u8 num_format = 0;
     u8 inst_offset = 0;
+    u8 semantic = 0;
+    u8 instance_data = 0;
 };
 
 /// One format-bearing V# of a program's v2 plan, as the draw's user data resolves it: the same
@@ -115,7 +119,8 @@ struct PublishedPipeline {
     const GraphicsPipeline* pipeline = nullptr;
     u32 plan_id = kInvalidPlanId;
     bool multistage = false;
-    bool eligible = false; ///< no fixed-function vertex bindings, single-stage Ready
+    bool eligible = false; ///< no fixed-function vertex bindings (or hw_vertex_input), single-stage Ready
+    bool hw_vertex_input = false; ///< BB_GAME_VK_DIRECT_HW_VFETCH: non-pulled VS with dynamic vertex input
     /// Why `eligible` is false (0 for an eligible entry): 1 formats, 2 no plan, 4 a
     /// fixed-function vertex input, 8 a Ready pipeline that does not pull its attributes,
     /// 16 a motion-vector pipeline without a format witness (its V#s cannot name the static
@@ -300,6 +305,25 @@ enum class TemplatePair : u8 {
 /// upgraded or refreshed variant, a new template candidate, ambiguity or overflow). A caller that
 /// caches a chosen variant across draws compares it instead of assuming the answer is immutable.
 [[nodiscard]] u64 DirectoryGeneration() noexcept;
+
+inline constexpr u32 kMaxHwVertexAttributes = 32;
+inline constexpr u64 kMaxHwVertexBufferBytes = 256ull << 20;
+
+struct HwVertexInputDesc {
+    std::array<vk::VertexInputBindingDescription2EXT, kMaxHwVertexAttributes> bindings{};
+    std::array<vk::VertexInputAttributeDescription2EXT, kMaxHwVertexAttributes> attrs{};
+    std::array<u64, kMaxHwVertexAttributes> vas{};
+    std::array<u64, kMaxHwVertexAttributes> sizes{};
+    u32 count = 0;
+};
+
+/// Builds VK_EXT_vertex_input_dynamic_state descriptions and guest VA/size ranges from the
+/// published fetch attributes and live V#s. Returns false when any attribute has an unsupported
+/// format, exceeds `max_vertex_stride`, uses an unsupported zero instance divisor, exceeds the
+/// 256 MiB per-binding limit, or wraps the 64-bit address space.
+[[nodiscard]] bool BuildHwVertexInput(std::span<const WitnessAttribute> attributes,
+                                      std::span<const Gcn::Buffer> sharps, u32 rate0, u32 rate1,
+                                      u32 max_vertex_stride, HwVertexInputDesc& out) noexcept;
 
 } // namespace GameVkDirect
 } // namespace Vulkan

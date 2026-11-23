@@ -41,6 +41,7 @@ enum class Mode : u8 { Off, On, Verify };
 [[nodiscard]] Mode GetMode() noexcept;
 [[nodiscard]] bool Enabled() noexcept;
 [[nodiscard]] bool VerifyMode() noexcept;
+[[nodiscard]] bool HwVfetchEnabled() noexcept;
 
 /// Creates the per-thread context registry, the directory and the prep arena. Called by the
 /// rasterizer once V2Ready (and its compute prep) is up; a no-op while the mode is off.
