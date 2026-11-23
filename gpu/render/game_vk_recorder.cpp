@@ -994,6 +994,50 @@ bool IsIndexedDraw(BbCp::Op op) noexcept {
     return op == BbCp::Op::DrawIndex2 || op == BbCp::Op::DrawIndexOffset2;
 }
 
+/// Resolves the `target_scale` and `scene_size` a draw will have at execute time so spans
+/// recorded ahead of `bb:GpuComm` across a scene<->UI pass boundary do not bake a stale scale.
+void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
+                        std::array<float, 2>& out_scale, u32& out_scene_size) noexcept {
+    if (!ScaleKeyEnabled()) {
+        out_scale = {env.target_scale[0], env.target_scale[1]};
+        out_scene_size = env.scene_size;
+        return;
+    }
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const u64 raw_cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+    const u64 cb0_addr =
+        (!color_disabled && regs.color_target_mask.GetMask(0) != 0) ? raw_cb0_addr : 0;
+    const u64 db_addr =
+        regs.depth_buffer.DepthValid()
+            ? regs.depth_buffer.DepthAddress()
+            : (regs.depth_buffer.StencilValid() ? regs.depth_buffer.StencilAddress() : 0);
+    const bool is_ui_target =
+        env.ui_output_width != 0 &&
+        ((cb0_addr != 0 && cb0_addr == env.ui_color_addr) ||
+         (cb0_addr == 0 && db_addr != 0 &&
+          (db_addr == env.ui_depth_addr || raw_cb0_addr == env.ui_color_addr)));
+    if (is_ui_target) {
+        out_scene_size = 0;
+        const auto& vp = regs.viewports[0];
+        const bool native_coords =
+            env.ui_native_ui != 0 &&
+            (UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
+             (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
+              !regs.viewport_control.yscale_enable));
+        out_scale = UiComposition::Scale(env.ui_guest_width, env.ui_guest_height,
+                                         env.ui_output_width, env.ui_output_height, native_coords);
+        return;
+    }
+    if (env.scene_size == 0) {
+        out_scene_size = 0;
+        out_scale = {1.0f, 1.0f};
+        return;
+    }
+    out_scene_size = env.scene_size;
+    out_scale = {env.target_scale[0], env.target_scale[1]};
+}
+
 /// The viewport transform of the first viewport, as the pass push block carries it (raster_bind's
 /// MakeUserData and ScaleToTarget).
 void FillPassTransform(const Gcn::Regs& regs, const float target_scale[2],
@@ -1025,16 +1069,19 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     span.gpu_write_seq = g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
     span.published = &pub;
     span.prim_topology = u32(regs.primitive_type);
-    span.recorded_target_scale = {env.target_scale[0], env.target_scale[1]};
+    std::array<float, 2> effective_scale{};
+    u32 effective_scene_size = 0;
+    EffectivePassScale(regs, env, effective_scale, effective_scene_size);
+    span.recorded_target_scale = effective_scale;
     span.jitter_scene = env.jitter_scene;
     span.jitter_ndc = {env.jitter_ndc[0], env.jitter_ndc[1]};
     Shader::AbiV2::ReadyCompactPassPush& pass = span.recorded_cpass;
     pass = {};
-    FillPassTransform(regs, env.target_scale, pass);
+    FillPassTransform(regs, effective_scale.data(), pass);
     // A motion span's draws are the gated static class: the ordinary path's own parameter for
     // them is 0 (no history slot), whatever the last inline draw published in the environment.
     pass.motion_param = pub.motion_vectors ? 0u : env.ui_motion_param;
-    pass.scene_size = env.scene_size;
+    pass.scene_size = effective_scene_size;
     pass.zero_bda_lo = u32(env.zero_bda);
     pass.zero_bda_hi = u32(env.zero_bda >> 32);
     pass.table_epoch = env.table_epoch;
@@ -2593,6 +2640,10 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         }
     }
 
+    std::array<float, 2> effective_scale{};
+    u32 effective_scene_size = 0;
+    EffectivePassScale(*effective, env, effective_scale, effective_scene_size);
+
     // A span is one pass instance: everything the executor re-checks must still name it. The
     // invalidation epoch is deliberately absent: a bump only stales the rows, and
     // PreDispatchReadyChunks re-dispatches them with the live epoch. The source version is
@@ -2605,6 +2656,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (span.formats_hash != HashRenderingFormats(formats) ||
             span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
             span.set1 != env.bindless_set || span.set2 != env.ready_set ||
+            (ScaleKeyEnabled() &&
+             (span.recorded_target_scale != effective_scale ||
+              span.recorded_cpass.scene_size != effective_scene_size)) ||
             (MotionKeyEnabled() &&
              span.recorded_cpass.motion_param !=
                  (span.published != nullptr && span.published->motion_vectors
@@ -2706,7 +2760,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     // One secondary may hold several pipelines: each draw that moved its viewport (or the
     // scene scale) updates the pass block without ending the span.
     Shader::AbiV2::ReadyCompactPassPush cur_cpass = ctx.build.last_cpass;
-    FillPassTransform(*effective, env.target_scale, cur_cpass);
+    FillPassTransform(*effective, effective_scale.data(), cur_cpass);
     if (std::memcmp(&cur_cpass, &ctx.build.last_cpass, sizeof(cur_cpass)) != 0) {
         cmd.pushConstants(layout, AllGraphicsStageBits, 0, sizeof(cur_cpass), &cur_cpass);
         ctx.build.last_cpass = cur_cpass;
@@ -2717,7 +2771,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     }();
     const bool emit_empty_vi = !use_hw_vi || hw_vi.count == 0;
     if (ctx.build.last_dynamic_hash != dynamic_hash) {
-        EmitDynamicState(cmd, *effective, env.target_scale, env.caps,
+        EmitDynamicState(cmd, *effective, effective_scale.data(), env.caps,
                          pub->write_masks.data(), emit_empty_vi);
         ctx.build.last_dynamic_hash = dynamic_hash;
         ctx.build.last_write_masks = pub->write_masks;
@@ -4218,7 +4272,9 @@ void AttachPulledTwin(const GraphicsPipeline& graphics, const GraphicsPipeline& 
 
 void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shift,
                     u32 scene_size, u32 motion_param, const float target_scale[2],
-                    bool jitter_zero, bool jitter_scene, const float jitter_ndc[2]) noexcept {
+                    bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
+                    u64 ui_color_addr, u64 ui_depth_addr, u32 ui_guest_width, u32 ui_guest_height,
+                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui) noexcept {
     (void)scheduler;
     if (!g_initialized.load(std::memory_order_acquire)) {
         return;
@@ -4249,16 +4305,26 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
     // another frame's value (the inline path republishes the live one).
     env.frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
     env.invalidation_epoch = V2Ready::InvalidationEpoch();
+    env.ui_color_addr = ui_color_addr;
+    env.ui_depth_addr = ui_depth_addr;
+    env.ui_guest_width = ui_guest_width;
+    env.ui_guest_height = ui_guest_height;
+    env.ui_output_width = ui_output_width;
+    env.ui_output_height = ui_output_height;
+    env.ui_native_ui = ui_native_ui ? 1u : 0u;
     env.caps = g_caps;
     env.caps.max_viewport_width = instance.GetMaxViewportWidth();
     env.caps.max_viewport_height = instance.GetMaxViewportHeight();
     PublishPassEnv(env);
 }
 
+static std::atomic<u32> g_scale_or_scene_report_budget{0};
+
 void Report() noexcept {
     if (!Enabled()) {
         return;
     }
+    g_scale_or_scene_report_budget.store(0, std::memory_order_relaxed);
     ResetVerifyWindow();
     u64 observed_ctx = 0;
     u64 recorded_ctx = 0;
@@ -4635,6 +4701,29 @@ void NoteExecuteReject(ExecuteReject reason) noexcept {
     }
 }
 
+void ReportScaleOrSceneReject(const RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
+                              const float live_target_scale[2], bool ui_phase,
+                              bool scene_started) noexcept {
+    static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
+    if (!report) {
+        return;
+    }
+    if (g_scale_or_scene_report_budget.fetch_add(1, std::memory_order_relaxed) >= 6) {
+        return;
+    }
+    const u64 vs = span.published != nullptr ? span.published->vs_pgm_addr : 0;
+    const u64 ps = span.published != nullptr ? span.published->ps_pgm_addr : 0;
+    const bool mv = span.published != nullptr && span.published->motion_vectors;
+    std::printf(
+        "Game VK direct report: execute reject other (scale_or_scene): draws %u, "
+        "scene rec=%#x live=%#x, scale rec=(%.3f,%.3f) live=(%.3f,%.3f), "
+        "mv=%d mp rec=%u live=%u, ui=%d scene=%d, vs=%#llx ps=%#llx\n",
+        span.draws, span.recorded_cpass.scene_size, live_scene_size, span.recorded_target_scale[0],
+        span.recorded_target_scale[1], live_target_scale[0], live_target_scale[1], mv ? 1 : 0,
+        span.recorded_cpass.motion_param, live_motion_param, ui_phase ? 1 : 0,
+        scene_started ? 1 : 0, (unsigned long long)vs, (unsigned long long)ps);
+}
+
 void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 expected_hash,
                          u64 live_hash, const char* detail) noexcept {
     static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
@@ -4823,6 +4912,11 @@ bool DbCtlFilterEnabled() noexcept {
 
 bool MotionKeyEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_MOTION_KEY");
+    return enabled;
+}
+
+bool ScaleKeyEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_KEY");
     return enabled;
 }
 

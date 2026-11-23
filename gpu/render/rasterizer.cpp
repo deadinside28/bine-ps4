@@ -807,9 +807,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
          ctx.push_data.motion_param != span.recorded_cpass.motion_param) ||
         target_scale[0] != span.recorded_target_scale[0] ||
         target_scale[1] != span.recorded_target_scale[1]) {
-        GameVkDirect::ReportExecuteReject(GameVkDirect::ExecuteReject::Other, span,
-                                          span.recorded_cpass.scene_size,
-                                          ctx.push_data.scene_size, "scale_or_scene");
+        GameVkDirect::ReportScaleOrSceneReject(
+            span, ctx.push_data.scene_size, ctx.push_data.motion_param, target_scale.data(),
+            upscaler->InUiPhase(), scene_started);
         return reject_after_begin(GameVkDirect::ExecuteReject::Other);
     }
     // The secondary was recorded with its own inheritance info; executing it inside this pass
@@ -1043,6 +1043,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     }
     runtime.FlushBarriers();
     enqueue_batch(false, was_rendering_same_pass);
+    if (GameVkDirect::ScaleKeyEnabled()) {
+        PublishGameVkDrawEnv(ctx);
+    }
     if (!GameVkDirect::BatchEnabled() || has_clear) {
         FlushPendingGameVkSpans();
     }
@@ -1834,16 +1837,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         // Only a scene pass reads the jitter buffer; every other pass must hold the zero the
         // inline pass start would write there, not the last scene value still kept above.
-        const bool jitter_scene =
-            b_pass_pixel_jitter[0] != 0.0f || b_pass_pixel_jitter[1] != 0.0f;
-        const std::array<float, 2> published_jitter =
-            jitter_scene ? b_pass_jitter_ndc : std::array<float, 2>{};
-        GameVkDirect::PublishDrawEnv(instance, scheduler,
-                                     pipeline_cache.GetProfile().sparse_page_shift,
-                                     ctx.push_data.scene_size, ctx.push_data.motion_param,
-                                     target_scale.data(),
-                                     draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f,
-                                     jitter_scene, published_jitter.data());
+        PublishGameVkDrawEnv(ctx);
     }
     ph_dynamic.End();
     V2Ready::DrawPhases::Phase ph_census{ready_cpu, V2Ready::PhB_Census};
@@ -2097,6 +2091,20 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
                          ctx.cb_descs[0].first, ctx.db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
+}
+
+void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexcept {
+    const bool jitter_scene =
+        b_pass_pixel_jitter[0] != 0.0f || b_pass_pixel_jitter[1] != 0.0f;
+    const std::array<float, 2> published_jitter =
+        jitter_scene ? b_pass_jitter_ndc : std::array<float, 2>{};
+    GameVkDirect::PublishDrawEnv(
+        instance, scheduler, pipeline_cache.GetProfile().sparse_page_shift,
+        ctx.push_data.scene_size, ctx.push_data.motion_param, target_scale.data(),
+        draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f, jitter_scene, published_jitter.data(),
+        ui_redirect_env.color_addr, ui_redirect_env.depth_addr, ui_redirect_env.guest_width,
+        ui_redirect_env.guest_height, ui_redirect_env.output_width,
+        ui_redirect_env.output_height, ui_redirect_env.native_ui);
 }
 
 void Rasterizer::NoteUpscalerSpan(const GameVkDirect::RecordedSpan& span,
