@@ -25,6 +25,7 @@ constexpr u32 kCapacity = kPrepCapacity;
 struct Me {
     std::unique_ptr<VideoCore::Buffer> inputs;
     std::unique_ptr<VideoCore::Buffer> rows;
+    std::unique_ptr<VideoCore::Buffer> multi_rows;
     /// The packed slot lists of the compact pre-dispatch waves (host-cached, device addressable).
     std::unique_ptr<VideoCore::Buffer> slot_list;
     /// Guards slot_list writes and the ring's cursor: one GPU thread today, but a second caller
@@ -50,11 +51,18 @@ bool PrepArenaInitialize(const Instance& instance) {
     created->rows = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kCapacity) * sizeof(ReadyGpuDrawRow), VideoCore::MemoryType::DeviceLocal,
         "game vk direct rows");
+    const bool multistage = bb_env_on("BB_GAME_VK_DIRECT_MULTISTAGE");
+    if (multistage) {
+        created->multi_rows = std::make_unique<VideoCore::Buffer>(
+            instance, 0, u64(kCapacity) * sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow),
+            VideoCore::MemoryType::DeviceLocal, "game vk direct multi rows");
+    }
     created->slot_list = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kSlotListCapacity) * sizeof(u32), VideoCore::MemoryType::HostCached,
         "game vk direct slot list");
     created->pool.Initialize();
     created->available = created->inputs->Valid() && created->rows->Valid() &&
+                         (!multistage || (created->multi_rows && created->multi_rows->Valid())) &&
                          created->inputs->mapped_data.size() >=
                              u64(kCapacity) * sizeof(ReadyGpuPrepInput);
     if (!created->available) {
@@ -145,6 +153,10 @@ u64 RowsBaseBda() noexcept {
     return PrepArenaAvailable() ? me->rows->BufferDeviceAddress() : 0;
 }
 
+u64 MultiRowsBaseBda() noexcept {
+    return PrepArenaAvailable() && me->multi_rows ? me->multi_rows->BufferDeviceAddress() : 0;
+}
+
 void DiscardChunk(u32 first_slot, u32 count) noexcept {
     if (!PrepArenaAvailable()) {
         return;
@@ -185,9 +197,37 @@ void RetireCompleted(Scheduler& scheduler, bool refresh) noexcept {
 }
 
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
-                    std::span<const SlotChunk> chunks) noexcept {
+                    std::span<const SlotChunk> chunks, u64 rows_bda) noexcept {
     if (!PrepArenaAvailable() || chunks.empty() || !V2Ready::GpuPrepAvailable()) {
         return;
+    }
+    if (rows_bda == 0) {
+        if (me->multi_rows) {
+            std::vector<SlotChunk> single_runs;
+            std::vector<SlotChunk> multi_runs;
+            for (const SlotChunk& chunk : chunks) {
+                for (u32 k = 0; k < chunk.count; ++k) {
+                    const u32 slot = chunk.first_slot + k;
+                    const auto* rec = InputPtr(slot);
+                    auto& dst = (rec != nullptr && (rec->flags & kInputMultistageFlag) != 0u)
+                                    ? multi_runs
+                                    : single_runs;
+                    if (!dst.empty() && dst.back().first_slot + dst.back().count == slot) {
+                        ++dst.back().count;
+                    } else {
+                        dst.push_back(SlotChunk{slot, 1});
+                    }
+                }
+            }
+            if (!single_runs.empty()) {
+                DispatchChunks(cmd, ready_set, single_runs, me->rows->BufferDeviceAddress());
+            }
+            if (!multi_runs.empty()) {
+                DispatchChunks(cmd, ready_set, multi_runs, me->multi_rows->BufferDeviceAddress());
+            }
+            return;
+        }
+        rows_bda = me->rows->BufferDeviceAddress();
     }
     const vk::Pipeline pipeline = V2Ready::GpuPrepComputePipeline();
     const vk::PipelineLayout layout = V2Ready::GpuPrepComputeLayout();
@@ -196,7 +236,6 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
     }
     const u64 input_base = me->inputs->BufferDeviceAddress();
     const u64 plan_bda = V2Ready::GpuPrepPlanBufferBda();
-    const u64 rows_bda = me->rows->BufferDeviceAddress();
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
     if (ready_set) {
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
@@ -239,6 +278,9 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader |
+                        vk::PipelineStageFlagBits2::eTessellationControlShader |
+                        vk::PipelineStageFlagBits2::eTessellationEvaluationShader |
+                        vk::PipelineStageFlagBits2::eGeometryShader |
                         vk::PipelineStageFlagBits2::eFragmentShader |
                         vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
@@ -252,15 +294,14 @@ namespace {
 /// One dispatch over a packed slot list: invocation `i` reads the slot index the host wrote at
 /// `slot_list_bda[i]` instead of a contiguous run.
 void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 slot_list_bda,
-                        u32 count) noexcept {
+                        u32 count, u64 rows_bda) noexcept {
     const vk::Pipeline pipeline = V2Ready::GpuPrepComputePipeline();
     const vk::PipelineLayout layout = V2Ready::GpuPrepComputeLayout();
-    if (!pipeline || !layout) {
+    if (!pipeline || !layout || rows_bda == 0) {
         return;
     }
     const u64 input_base = me->inputs->BufferDeviceAddress();
     const u64 plan_bda = V2Ready::GpuPrepPlanBufferBda();
-    const u64 rows_bda = me->rows->BufferDeviceAddress();
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
     if (ready_set) {
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
@@ -300,6 +341,9 @@ void EmitPrepBarrier(vk::CommandBuffer cmd) noexcept {
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader |
+                        vk::PipelineStageFlagBits2::eTessellationControlShader |
+                        vk::PipelineStageFlagBits2::eTessellationEvaluationShader |
+                        vk::PipelineStageFlagBits2::eGeometryShader |
                         vk::PipelineStageFlagBits2::eFragmentShader |
                         vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
@@ -519,6 +563,94 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         return result;
     }
     result.waves = 1;
+    const u64 single_rows_bda = me->rows->BufferDeviceAddress();
+    const u64 multi_rows_bda = me->multi_rows ? me->multi_rows->BufferDeviceAddress() : 0;
+    if (multi_rows_bda != 0) {
+        std::vector<u32> single_slots;
+        std::vector<u32> multi_slots;
+        for (const SlotChunk& chunk : coalesced) {
+            for (u32 k = 0; k < chunk.count; ++k) {
+                const u32 slot = chunk.first_slot + k;
+                const auto* rec = InputPtr(slot);
+                if (rec != nullptr && (rec->flags & kInputMultistageFlag) != 0u) {
+                    multi_slots.push_back(slot);
+                } else {
+                    single_slots.push_back(slot);
+                }
+            }
+        }
+        if (!multi_slots.empty()) {
+            const u32 total = u32(single_slots.size() + multi_slots.size());
+            if (total <= kSlotListSegmentCapacity && me->slot_list && me->slot_list->Valid() &&
+                me->slot_list->mapped_data.size() >= u64(kSlotListCapacity) * sizeof(u32) &&
+                V2Ready::GpuPrepAvailable()) {
+                Semaphore* const sem = scheduler.GetWorkSemaphore();
+                const u64 done = std::max(me->pool.completed_tick.load(std::memory_order_acquire),
+                                          sem != nullptr ? sem->KnownGpuTick() : 0);
+                std::scoped_lock lock{me->slot_list_mutex};
+                u32 base_index = 0;
+                u32 seg = 0;
+                if (me->slot_ring.TryAlloc(total, tick, done, base_index, seg)) {
+                    u32* const dst =
+                        reinterpret_cast<u32*>(me->slot_list->mapped_data.data()) + base_index;
+                    const u32 single_count = u32(single_slots.size());
+                    const u32 multi_count = u32(multi_slots.size());
+                    if (single_count != 0) {
+                        std::memcpy(dst, single_slots.data(), single_count * sizeof(u32));
+                    }
+                    std::memcpy(dst + single_count, multi_slots.data(), multi_count * sizeof(u32));
+                    me->slot_list->Flush(u64(base_index) * sizeof(u32),
+                                         u64(total) * sizeof(u32));
+                    const u64 single_bda =
+                        me->slot_list->BufferDeviceAddress() + u64(base_index) * sizeof(u32);
+                    const u64 multi_bda = single_bda + u64(single_count) * sizeof(u32);
+                    const u32 dispatches = (single_count != 0 ? 1u : 0u) + 1u;
+                    scheduler.RecordInternal(
+                        "internal dispatch: prep arena multistage slot list", 0,
+                        (single_count + 63) / 64 + (multi_count + 63) / 64,
+                        [single_bda, single_count, single_rows_bda, multi_bda, multi_count,
+                         multi_rows_bda, ready_set](vk::CommandBuffer cmdbuf) {
+                            if (single_count != 0) {
+                                DispatchSlotListVk(cmdbuf, ready_set, single_bda, single_count,
+                                                   single_rows_bda);
+                            }
+                            DispatchSlotListVk(cmdbuf, ready_set, multi_bda, multi_count,
+                                               multi_rows_bda);
+                            EmitPrepBarrier(cmdbuf);
+                        });
+                    result.dispatches = dispatches;
+                    return result;
+                }
+            }
+            // Fallback when slot_list cannot fit the wave: dispatch per-slot chunks by kind.
+            auto make_runs = [](const std::vector<u32>& slots) {
+                std::vector<SlotChunk> runs;
+                for (const u32 s : slots) {
+                    if (!runs.empty() && runs.back().first_slot + runs.back().count == s) {
+                        ++runs.back().count;
+                    } else {
+                        runs.push_back(SlotChunk{s, 1});
+                    }
+                }
+                return runs;
+            };
+            std::vector<SlotChunk> single_runs = make_runs(single_slots);
+            std::vector<SlotChunk> multi_runs = make_runs(multi_slots);
+            result.dispatches = u32(single_runs.size() + multi_runs.size());
+            scheduler.RecordInternal(
+                "internal dispatch: prep arena multistage chunks", 0, 0,
+                [s_runs = std::move(single_runs), m_runs = std::move(multi_runs),
+                 single_rows_bda, multi_rows_bda, ready_set](vk::CommandBuffer cmdbuf) {
+                    if (!s_runs.empty()) {
+                        DispatchChunks(cmdbuf, ready_set, s_runs, single_rows_bda);
+                    }
+                    if (!m_runs.empty()) {
+                        DispatchChunks(cmdbuf, ready_set, m_runs, multi_rows_bda);
+                    }
+                });
+            return result;
+        }
+    }
     // BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT: the coalesced runs of a wave still leave the gaps
     // their partial tails created; a packed slot list lets one dispatch cover every run.
     u32 total_draws = 0;
@@ -556,8 +688,9 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
                 me->slot_list->BufferDeviceAddress() + u64(base_index) * sizeof(u32);
             const u32 count = total_draws;
             scheduler.RecordInternal("internal dispatch: prep arena slot list", 0, (count + 63) / 64,
-                                    [slot_list_bda, count, ready_set](vk::CommandBuffer cmdbuf) {
-                DispatchSlotListVk(cmdbuf, ready_set, slot_list_bda, count);
+                                    [slot_list_bda, count, single_rows_bda,
+                                     ready_set](vk::CommandBuffer cmdbuf) {
+                DispatchSlotListVk(cmdbuf, ready_set, slot_list_bda, count, single_rows_bda);
                 EmitPrepBarrier(cmdbuf);
             });
             result.dispatches = 1;
@@ -566,9 +699,9 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
     }
     result.dispatches = u32(coalesced.size());
     scheduler.RecordInternal("internal dispatch: prep arena chunks", 0, 0,
-                            [chunks = std::move(coalesced),
+                            [chunks = std::move(coalesced), single_rows_bda,
                       ready_set](vk::CommandBuffer cmdbuf) {
-        DispatchChunks(cmdbuf, ready_set, chunks);
+        DispatchChunks(cmdbuf, ready_set, chunks, single_rows_bda);
     });
     return result;
 }

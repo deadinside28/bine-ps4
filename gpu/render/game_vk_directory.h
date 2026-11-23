@@ -137,6 +137,9 @@ struct PublishedPipeline {
     u8 vgt_shader_stages_en = 0;
     u64 vs_pgm_addr = 0;
     u64 ps_pgm_addr = 0;
+    u64 hs_pgm_addr = 0; ///< SwStage::TessellationControl (0 when absent)
+    u64 ds_pgm_addr = 0; ///< SwStage::TessellationEval (0 when absent)
+    u64 gs_pgm_addr = 0; ///< SwStage::Geometry (0 when absent)
     /// The vertex fetch shader this variant was selected for: the 48-bit guest address its
     /// pipeline baked into the pulled vertex module (0 for a pair without a fetch shader). The
     /// same (vs, ps) and fixed-function state is used with several uber-shader fetch layouts, so
@@ -267,22 +270,32 @@ void NoteWitnessMiss(bool resolved) noexcept;
 [[nodiscard]] const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
                                                     u64 static_regs_hash,
                                                     u64 fetch_addr,
-                                                    bool motion_vectors = false) noexcept;
+                                                    bool motion_vectors = false,
+                                                    u64 hs_pgm_addr = 0,
+                                                    u64 ds_pgm_addr = 0,
+                                                    u64 gs_pgm_addr = 0) noexcept;
 /// Whether the exact key already has an eligible entry the draw may use without a publication:
 /// it was recorded with this dynamic state, or its bounded snapshot refresh budget is spent (the
 /// directory then keeps the last snapshot). Lock-free, no allocation.
 [[nodiscard]] bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
                                   u64 fetch_addr, u64 dynamic_base_hash,
-                                  bool motion_vectors = false) noexcept;
+                                  bool motion_vectors = false,
+                                  u64 hs_pgm_addr = 0,
+                                  u64 ds_pgm_addr = 0,
+                                  u64 gs_pgm_addr = 0) noexcept;
 /// The unique (vs, ps) template whose non-format static state agrees with `plain_static_hash`;
 /// null when the pair never appeared, is ambiguous, or its state differs.
 [[nodiscard]] const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
-                                                    u64 plain_static_hash) noexcept;
+                                                    u64 plain_static_hash,
+                                                    u64 hs_pgm_addr = 0,
+                                                    u64 ds_pgm_addr = 0,
+                                                    u64 gs_pgm_addr = 0) noexcept;
 /// Every distinct variant published for a (vs, ps) pair (at most kMaxTemplateVariants); 0 when
 /// the pair is unknown or overflowed. A sliced DCB filters them by the static words it wrote.
 [[nodiscard]] u32 FindCandidates(
     u64 vs_pgm_addr, u64 ps_pgm_addr,
-    std::array<const PublishedPipeline*, kMaxTemplateVariants>& out) noexcept;
+    std::array<const PublishedPipeline*, kMaxTemplateVariants>& out,
+    u64 hs_pgm_addr = 0, u64 ds_pgm_addr = 0, u64 gs_pgm_addr = 0) noexcept;
 
 /// Records `draws` draws served by `entry` (and its directory slot) so Path B can prefer the
 /// dominant variant and the adaptive refresh can compare hits with mismatches. Lock-free.
@@ -318,7 +331,9 @@ enum class TemplatePair : u8 {
     Overflowed ///< kMaxTemplateVariants reached: FindCandidates refuses the pair
 };
 [[nodiscard]] TemplatePair LookupTemplatePair(u64 vs_pgm_addr, u64 ps_pgm_addr,
-                                              u32& variants) noexcept;
+                                              u32& variants, u64 hs_pgm_addr = 0,
+                                              u64 ds_pgm_addr = 0,
+                                              u64 gs_pgm_addr = 0) noexcept;
 /// Bumped whenever a publication changes what FindPipeline/FindCandidates answer (a new entry, an
 /// upgraded or refreshed variant, a new template candidate, ambiguity or overflow). A caller that
 /// caches a chosen variant across draws compares it instead of assuming the answer is immutable.
