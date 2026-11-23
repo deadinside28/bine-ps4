@@ -2926,6 +2926,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     const vk::Pipeline handle = use_pulled_twin ? pub->twin_handle : pub->handle;
     Shader::AbiV2::ReadyCompactPassPush cur_cpass = ctx.build.last_cpass;
     FillPassTransform(*effective, effective_scale.data(), cur_cpass);
+    cur_cpass.motion_param = pub->motion_vectors ? 0u : env.ui_motion_param;
     const u64 dynamic_hash = seed_cache_hit ? seed_dynamic_hash : [&] {
         const RecordProfScope bine_prof{ctx, RecordProf::HashDynamic};
         return HashDynamicBaseState(*effective);
