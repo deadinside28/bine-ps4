@@ -71,6 +71,40 @@ class LauncherGpuTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BB_DRAW_PIPE": "0"}):
             self.assertEqual(launcher.game_environment(self.settings)["BB_DRAW_PIPE"], "0")
 
+    def test_draw_pipe_setting_dropped_under_game_vk_direct(self):
+        self.settings["draw_pipe"] = "1"
+        for mode in ("1", "on", "true", "verify"):
+            with mock.patch.dict(os.environ, {"BB_GAME_VK_DIRECT": mode}, clear=False):
+                os.environ.pop("BB_DRAW_PIPE", None)
+                self.assertNotIn("BB_DRAW_PIPE", launcher.game_environment(self.settings))
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BB_DRAW_PIPE", None)
+            os.environ.pop("BB_GAME_VK_DIRECT", None)
+            self.settings["extra_env"] = "BB_GAME_VK_DIRECT=1"
+            self.assertNotIn("BB_DRAW_PIPE", launcher.game_environment(self.settings))
+
+    def test_explicit_draw_pipe_respected_under_game_vk_direct(self):
+        self.settings["draw_pipe"] = "1"
+        with mock.patch.dict(os.environ, {"BB_GAME_VK_DIRECT": "1", "BB_DRAW_PIPE": "1"}):
+            self.assertEqual(launcher.game_environment(self.settings)["BB_DRAW_PIPE"], "1")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BB_DRAW_PIPE", None)
+            os.environ.pop("BB_GAME_VK_DIRECT", None)
+            self.settings["extra_env"] = "BB_GAME_VK_DIRECT=1 BB_DRAW_PIPE=1"
+            self.assertEqual(launcher.game_environment(self.settings)["BB_DRAW_PIPE"], "1")
+
+    def test_draw_pipe_setting_kept_without_game_vk_direct(self):
+        self.settings["draw_pipe"] = "1"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BB_DRAW_PIPE", None)
+            os.environ.pop("BB_GAME_VK_DIRECT", None)
+            self.assertEqual(launcher.game_environment(self.settings).get("BB_DRAW_PIPE"), "1")
+        with mock.patch.dict(os.environ, {"BB_GAME_VK_DIRECT": "0"}, clear=False):
+            os.environ.pop("BB_DRAW_PIPE", None)
+            self.assertEqual(launcher.game_environment(self.settings).get("BB_DRAW_PIPE"), "1")
+
 
 if __name__ == "__main__":
     unittest.main()
