@@ -323,6 +323,13 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// would otherwise execute a push block no live inline draw would use.
 [[nodiscard]] bool MotionKeyEnabled() noexcept;
 
+/// Whether one of the game's occlusion queries is open (vk_occlusion.h updates it on every
+/// query event). A draw inside a query contributes samples the game reads next frame; a deferred
+/// secondary would execute after the query and contribute none, and the game then culls the
+/// whole scene (every query reads zero). A motion draw inside an open query stays inline.
+void NoteOcclusionQueryOpen(bool open) noexcept;
+[[nodiscard]] bool OcclusionQueryOpen() noexcept;
+
 /// BB_GAME_VK_DIRECT_CLEAR_KEEP (off by default): BeginRendering consumes a colour target's
 /// clear meta before the span commits. With the flag on the consumed (address, slice) pairs are
 /// kept and put back when the span is rejected after the pass began, so the inline fallback

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/vk_occlusion.h"
+#include "render/game_vk_recorder.h"
 #include "shim/bb_env.h"
 
 #include <algorithm>
@@ -418,6 +419,9 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
         WatchReads(address, events + 1);
     }
     NoteInterval(address);
+    // The recorder leaves a motion draw inline while the game counts its samples: a deferred
+    // secondary contributes none and the game then culls everything it thinks occluded.
+    GameVkDirect::NoteOcclusionQueryOpen(started && Counting());
     if (Counting()) {
         BeginSegment(scheduler.IsRendering());
     }
