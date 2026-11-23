@@ -1186,6 +1186,17 @@ private:
     std::array<float, 2> jitter_pass_ndc{};
     bool jitter_pass_valid = false;
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
+    struct UiRedirectEnv {
+        VAddr color_addr = 0;
+        VAddr depth_addr = 0;
+        u32 guest_width = 0;
+        u32 guest_height = 0;
+        u32 output_width = 0;
+        u32 output_height = 0;
+        bool native_ui = false;
+    };
+    UiRedirectEnv ui_redirect_env{};
+    void PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexcept;
     UiPlacement ui_placement;
     /// A solid fill of the UI on the edges of the game's screen reaches the output's edges.
     void UiEdgeStretch(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);

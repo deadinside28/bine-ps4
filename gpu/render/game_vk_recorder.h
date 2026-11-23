@@ -396,6 +396,11 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// would otherwise execute a push block no live inline draw would use.
 [[nodiscard]] bool MotionKeyEnabled() noexcept;
 
+/// Whether recording resolves each draw's effective `target_scale` and `scene_size` from the
+/// draw's render targets and the published UI redirect (BB_GAME_VK_DIRECT_SCALE_KEY; on by
+/// default, =0 keeps the raw PassEnv values).
+[[nodiscard]] bool ScaleKeyEnabled() noexcept;
+
 /// BB_GAME_VK_DIRECT_CLEAR_KEEP (off by default): BeginRendering consumes a colour target's
 /// clear meta before the span commits. With the flag on the consumed (address, slice) pairs are
 /// kept and put back when the span is rejected after the pass began, so the inline fallback
@@ -481,7 +486,9 @@ void AttachPulledTwin(const GraphicsPipeline& graphics, const GraphicsPipeline& 
 /// value the buffer holds for the open pass (valid for the whole pass, not just this draw).
 void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shift,
                     u32 scene_size, u32 motion_param, const float target_scale[2],
-                    bool jitter_zero, bool jitter_scene, const float jitter_ndc[2]) noexcept;
+                    bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
+                    u64 ui_color_addr, u64 ui_depth_addr, u32 ui_guest_width, u32 ui_guest_height,
+                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui) noexcept;
 
 /// Statistics from the execute side (game_vk_execute.cpp).
 void NoteSpanExecuted() noexcept;
@@ -494,6 +501,11 @@ void NoteExecuteReject(ExecuteReject reason) noexcept;
 /// hash — the expected and live values.
 void ReportExecuteReject(ExecuteReject reason, const RecordedSpan& span, u64 expected_hash,
                          u64 live_hash, const char* detail = nullptr) noexcept;
+/// BB_GAME_VK_DIRECT_REPORT: prints up to 6 `scale_or_scene` rejects per report window with the
+/// recorded vs live scene_size, target_scale, and motion_param.
+void ReportScaleOrSceneReject(const RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
+                              const float live_target_scale[2], bool ui_phase,
+                              bool scene_started) noexcept;
 /// BB_GAME_VK_DIRECT_REPORT: a formats reject names both attachment sets (colour count, depth,
 /// stencil, samples) and whether each still fits the pipeline key. Single-draw and multi-draw
 /// spans keep separate budgets (4 / 6 prints): boot single draws must not hide a batch mismatch.

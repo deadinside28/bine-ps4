@@ -225,6 +225,14 @@ struct PassEnv {
     /// must have a defined value.
     u8 reserved[1]{};
     u64 invalidation_epoch = 0;
+    u64 ui_color_addr = 0;
+    u64 ui_depth_addr = 0;
+    u32 ui_guest_width = 0;
+    u32 ui_guest_height = 0;
+    u32 ui_output_width = 0;
+    u32 ui_output_height = 0;
+    u32 ui_native_ui = 0;
+    u32 ui_reserved = 0;
     DynamicDeviceCaps caps{};
 };
 

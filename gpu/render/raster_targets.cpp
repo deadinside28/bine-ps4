@@ -1128,6 +1128,26 @@ void Rasterizer::ApplyTargetRedirect(RenderState& bine_state, const TargetRedire
     target_scale = UiComposition::Scale(bine_redirect.guest_extent.first, bine_redirect.guest_extent.second,
                                         bine_redirect.target.width, bine_redirect.target.height,
                                         bine_nativeCoordinates);
+    if (bine_redirect.color) {
+        const VAddr bine_cb0Addr =
+            bine_cbDescs[0].first ? texture_cache.GetImage(bine_cbDescs[0].first).info.guest_address
+                                  : 0;
+        if (bine_cb0Addr != 0 && !FrameCapture::IsDisplayBuffer(bine_cb0Addr)) {
+            ui_redirect_env = {
+                .color_addr = bine_cb0Addr,
+                .depth_addr = bine_dbDesc.first
+                                  ? texture_cache.GetImage(bine_dbDesc.first).info.guest_address
+                                  : 0,
+                .guest_width = bine_redirect.guest_extent.first,
+                .guest_height = bine_redirect.guest_extent.second,
+                .output_width = bine_redirect.target.width,
+                .output_height = bine_redirect.target.height,
+                .native_ui = bine_redirect.target.native_ui,
+            };
+        }
+    } else if (bine_redirect.depth && bine_dbDesc.first && ui_redirect_env.output_width != 0) {
+        ui_redirect_env.depth_addr = texture_cache.GetImage(bine_dbDesc.first).info.guest_address;
+    }
     if (const auto bine_edges = UiComposition::ScreenEdges(bine_redirect.target.width, bine_redirect.target.height);
         bine_nativeCoordinates && (bine_edges[0] < 1.0f || bine_edges[1] < 1.0f)) {
         ui_placement = {bine_edges[0], bine_edges[1]};
