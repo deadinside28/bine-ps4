@@ -350,9 +350,31 @@ std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
 std::atomic<u64> g_frame_index{0};
-/// The game's occlusion-query state as of the last query event of the walked stream (see
-/// NoteOcclusionQueryOpen): a motion draw inside an open query must stay inline.
+/// The game's occlusion-query state, counted from the ZPASS_DONE events of the walked stream
+/// itself (the rasterizer's query object is fed asynchronously on another thread and is stale
+/// while the recorder walks ahead). A motion draw inside an open query must stay inline.
+std::atomic<u32> g_query_open_depth{0};
 std::atomic<bool> g_occlusion_open{false};
+
+void NoteOcclusionCounter(VAddr address) noexcept {
+    // A query's begin counter sits at a 16-byte step, its end counter 8 bytes after it (the
+    // same pairing OcclusionQueries::NoteInterval uses).
+    u32 depth = g_query_open_depth.load(std::memory_order_relaxed);
+    if (address % 16 == 0) {
+        if (depth < 4096) {
+            g_query_open_depth.store(depth + 1, std::memory_order_relaxed);
+        }
+    } else if (address % 16 == 8 && depth > 0) {
+        g_query_open_depth.store(depth - 1, std::memory_order_relaxed);
+    }
+    g_occlusion_open.store(g_query_open_depth.load(std::memory_order_relaxed) != 0,
+                           std::memory_order_relaxed);
+}
+
+void ResetOcclusionCounter() noexcept {
+    g_query_open_depth.store(0, std::memory_order_relaxed);
+    g_occlusion_open.store(false, std::memory_order_relaxed);
+}
 /// Bumped on every initialize/shutdown: a context cached in another thread's `t_ctx_owner` from
 /// an older session is never dereferenced after that session's contexts were destroyed.
 std::atomic<u64> g_session{0};
@@ -2664,6 +2686,16 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept;
 bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const u32* packet,
                   u32 body_words) noexcept {
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
+    // The occlusion counter the game reads next frame: its ZPASS_DONE events are in this same
+    // stream, in order, so the recorder can track the open state synchronously (the rasterizer's
+    // query object is fed on another thread and is stale here). The pair is a begin counter at a
+    // 16-byte step and its end 8 bytes after; a frame boundary starts from a clean slate.
+    if (op == BbCp::Op::EventWrite && !IsNonOcclusionEventWrite(packet + 1, body_words)) {
+        NoteOcclusionCounter(BbCp::EventWrite::From(packet + 1, body_words).Address());
+    } else if (op == BbCp::Op::Nop && body_words >= 1 &&
+               packet[1] == BbCp::NopPayload::PatchedFlip) {
+        ResetOcclusionCounter();
+    }
     // A changed CB_TARGET_MASK channel mask is expressible inside a continuing secondary only
     // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
     // every target-mask write still splits the span.
@@ -2959,6 +2991,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     if (g_initialized.load(std::memory_order_acquire)) {
         return;
     }
+    ResetOcclusionCounter();
     g_spans = std::make_unique<std::array<SpanBucket, kSpanStripes>>();
     g_frame_index.store(0, std::memory_order_relaxed);
     Initialize();
