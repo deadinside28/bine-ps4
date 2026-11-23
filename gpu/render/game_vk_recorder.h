@@ -156,6 +156,10 @@ struct VerifyDraw {
     /// with the wrong vertices and the register/index checks cannot see it.
     u32 first_vertex = 0;
     u32 first_instance = 0;
+    /// DRAW_INDEX_OFFSET_2's index offset the recorded draw resolves its index buffer with (the
+    /// ordinary path's `Draw(is_indexed, index_offset, ...)`): a wrong decode reads another
+    /// range of indices, which neither the register delta nor the pipeline handle can see.
+    u32 index_offset = 0;
 };
 
 /// The temporal upscaler's per-draw hook (Rasterizer::NoteUpscalerDraw / OnDraw) sees every draw
@@ -322,13 +326,6 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// (BB_GAME_VK_DIRECT_MOTION_KEY; off by default): a span recorded with a stale UI-edge parameter
 /// would otherwise execute a push block no live inline draw would use.
 [[nodiscard]] bool MotionKeyEnabled() noexcept;
-
-/// Whether one of the game's occlusion queries is open (vk_occlusion.h updates it on every
-/// query event). A draw inside a query contributes samples the game reads next frame; a deferred
-/// secondary would execute after the query and contribute none, and the game then culls the
-/// whole scene (every query reads zero). A motion draw inside an open query stays inline.
-void NoteOcclusionQueryOpen(bool open) noexcept;
-[[nodiscard]] bool OcclusionQueryOpen() noexcept;
 
 /// BB_GAME_VK_DIRECT_CLEAR_KEEP (off by default): BeginRendering consumes a colour target's
 /// clear meta before the span commits. With the flag on the consumed (address, slice) pairs are

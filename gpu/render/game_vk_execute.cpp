@@ -230,8 +230,8 @@ void ResetVerifyWindow() noexcept {
     g_verify_detail_told.store(0, std::memory_order_relaxed);
 }
 
-void VerifyPipeline(const GraphicsPipeline& pipeline, u32 first_vertex,
-                    u32 first_instance) noexcept {
+void VerifyPipeline(const GraphicsPipeline& pipeline, u32 first_vertex, u32 first_instance,
+                    u32 index_offset) noexcept {
     if (!g_verify.armed) {
         return;
     }
@@ -241,7 +241,8 @@ void VerifyPipeline(const GraphicsPipeline& pipeline, u32 first_vertex,
     const bool handle_mismatch = expected == nullptr || pipeline.Handle() != expected->handle;
     const bool offsets_mismatch =
         expected != nullptr && (expected->first_vertex != first_vertex ||
-                                expected->first_instance != first_instance);
+                                expected->first_instance != first_instance ||
+                                expected->index_offset != index_offset);
     const bool mismatch = handle_mismatch || offsets_mismatch;
     NoteVerifyPipeline(mismatch);
     if (!mismatch) {
@@ -260,10 +261,10 @@ void VerifyPipeline(const GraphicsPipeline& pipeline, u32 first_vertex,
     }
     if (!handle_mismatch) {
         std::printf("Game VK direct verify: span %#llx+%u (%u draws), draw %u: the walk's base "
-                    "offsets differ (recorded %u/%u, live %u/%u)\n",
+                    "offsets differ (recorded %u/%u/%u, live %u/%u/%u)\n",
                     (unsigned long long)g_verify.span_start, g_verify.span_dwords,
                     g_verify.span_draws, draw, expected->first_vertex, expected->first_instance,
-                    first_vertex, first_instance);
+                    expected->index_offset, first_vertex, first_instance, index_offset);
         return;
     }
     VerifyPrintMismatch(*expected, pipeline);

@@ -736,6 +736,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     ctx.needs_barrier = false;
     ctx.attachment_feedback_loop = false;
     ctx.push_data.scene_size = 0;
+    // The span's draws carry the motion parameter its own pass was recorded with; a stale value
+    // from an earlier inline draw (a dynamic motion draw's history slot or a UI edge parameter)
+    // would reject the first static motion span after it as `other (scale_or_scene)`.
+    ctx.push_data.motion_param = 0;
     ctx.clear_keep.clear();
     // Every exit, an early reject and a normal return alike, must clear the images this draw
     // marked as targets (`is_target` outliving the span breaks the next binding) and flush the
@@ -1778,7 +1782,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // BB_GAME_VK_DIRECT=verify: the draw the walk reaches must select the pipeline the recorded
     // entry named and carry the same base offsets; the register delta alone cannot see either.
     if (GameVkDirect::VerifyMode()) {
-        GameVkDirect::VerifyPipeline(*pipeline, vertex_offset, instance_offset);
+        GameVkDirect::VerifyPipeline(*pipeline, vertex_offset, instance_offset, index_offset);
     }
     BeginDraw(pipeline, state, is_indexed,
               regs.num_indices > 6 || regs.num_instances.NumInstances() > 1, ctx,

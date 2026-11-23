@@ -2366,6 +2366,21 @@ void TestIndexRangeTracking() {
           "a one-byte range at UINT64_MAX stays inside the last block");
 }
 
+/// DRAW_INDEX_OFFSET_2's body is (VGT_DMA_MAX_SIZE, index offset, index count, draw initiator);
+/// the draw's indices start at `index_base + index_offset * index_size`. Reading the first word
+/// (the max size) resolved the index buffer thousands of indices past its start, which drew the
+/// garbage geometry every D1-recorded static mesh showed. A truncated body names no offset.
+void TestDrawIndexOffset2() {
+    const u32 body[4] = {1000, 12, 300, 2};
+    Check(GVK::DrawIndexOffset2Offset(body, 4) == 12,
+          "DRAW_INDEX_OFFSET_2 takes its index offset from body[1], not max size from body[0]");
+    Check(GVK::DrawIndexOffset2Offset(body, 2) == 12,
+          "a two-word DRAW_INDEX_OFFSET_2 body still names its index offset");
+    const u32 truncated[1] = {1000};
+    Check(GVK::DrawIndexOffset2Offset(truncated, 1) == 0,
+          "a DRAW_INDEX_OFFSET_2 body shorter than two words names offset 0");
+}
+
 /// SpanIndexRangeBytes: the tracked block range is turned into a byte window for
 /// HasGpuWrittenInRange; a range that reaches the top of the address space must saturate instead
 /// of wrapping (a wrapped size made the check cover a tiny, wrong window).
@@ -3006,6 +3021,7 @@ int main() {
     TestPrepPoolPreDispatchLifetime();
     TestSlotListSegmentRing();
     TestIndexRangeTracking();
+    TestDrawIndexOffset2();
     TestSpanIndexRangeBytes();
     TestSubmitRangeIntersection();
     TestDepthMaskFormats();

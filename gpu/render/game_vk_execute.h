@@ -30,10 +30,11 @@ void VerifyArm(const RecordedSpan& span, const u32* end) noexcept;
 void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept;
 /// Verify mode: the draw's selected pipeline and the base offsets it is drawn with must be the
 /// ones the recorded draw carries (the register comparison alone cannot see an aliased pipeline,
-/// and the register delta cannot see a base vertex/instance read from the fetch shader SGPRs;
-/// only a mismatch is counted).
-void VerifyPipeline(const GraphicsPipeline& pipeline, u32 first_vertex,
-                    u32 first_instance) noexcept;
+/// and the register delta cannot see a base vertex/instance read from the fetch shader SGPRs or
+/// the DRAW_INDEX_OFFSET_2 index offset the ordinary path resolves the index buffer with; only a
+/// mismatch is counted).
+void VerifyPipeline(const GraphicsPipeline& pipeline, u32 first_vertex, u32 first_instance,
+                    u32 index_offset) noexcept;
 /// Verify mode: Report starts a new window; the per-window limit of printed mismatch details
 /// restarts so the steady-state draws are not crowded out by the loading screens.
 void ResetVerifyWindow() noexcept;
