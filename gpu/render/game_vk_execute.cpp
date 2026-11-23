@@ -407,6 +407,14 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                 continue;
             }
             if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
+                if (GameVkDirect::HwVfetchTwinEnabled()) {
+                    for (const RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                        if (item.pub != nullptr && item.first_block < range.end_block &&
+                            range.first_block < item.end_block) {
+                            item.pub->gpu_vb_rejected.store(true, std::memory_order_release);
+                        }
+                    }
+                }
                 ReportExecuteReject(ExecuteReject::Mem, span, addr, size,
                                     "in_place_gpu_modified");
                 return reject(ExecuteReject::Mem);

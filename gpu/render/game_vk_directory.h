@@ -178,6 +178,15 @@ struct PublishedPipeline {
     /// Path B breaks equal scores by it, and the adaptive refresh compares it with the
     /// dominant mismatch's draw count. Mutable: readers update it through a const pointer.
     mutable std::atomic<u64> use_hits{0};
+    /// BB_GAME_VK_DIRECT_HW_VFETCH_TWIN: set when a span using this pipeline's HW vertex buffers
+    /// was rejected for in_place_gpu_modified. Once `twin_ready` is published, RecordDraw switches
+    /// this pipeline to its pulled CatalogTwin (which reads VBs via BDA/table, not in-place).
+    mutable std::atomic<bool> gpu_vb_rejected{false};
+    mutable std::atomic<bool> twin_unavailable{false};
+    mutable std::atomic<bool> twin_ready{false};
+    mutable const GraphicsPipeline* twin_pipeline = nullptr;
+    mutable vk::Pipeline twin_handle{};
+    mutable u32 twin_plan_id = kInvalidPlanId;
 };
 
 /// Set 1/Set 2, table epoch and push layout read by a recording thread. Written whole by the

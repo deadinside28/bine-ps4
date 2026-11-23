@@ -1191,7 +1191,7 @@ bool BuildHwVertexInput(std::span<const WitnessAttribute> attributes,
             return false;
         }
         const u64 va = sharp.base_address;
-        if (va != 0 && size != 0 && size - 1 > ~u64{0} - va) {
+        if (va != 0 && size != 0 && size > ~u64{0} - va) {
             return false;
         }
         out.attrs[i] = vk::VertexInputAttributeDescription2EXT{

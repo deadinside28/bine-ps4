@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (406)
+## Tuning (407)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -202,6 +202,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_BATCH` | =1: batch consecutive same-pass BB_GAME_VK_DIRECT spans into one compute prep dispatch and one vkCmdExecuteCommands call (set to 0 to execute each span individually) |
 | `BB_GAME_VK_DIRECT_DELTA_FAST` | =1: finalize a span's register delta with reusable dense stamp arrays and an in-place sort instead of a vector copy and std::stable_sort (default: off) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
+| `BB_GAME_VK_DIRECT_HW_VFETCH_TWIN` | =0: disable the pulled CatalogTwin fallback for HW_VFETCH pipelines whose spans are rejected by in_place_gpu_modified (default: 1 when BB_GAME_VK_DIRECT_HW_VFETCH=1) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT` | =0: dispatch coalesced prep chunks separately instead of packing a wave into a single slot-list compute dispatch (default: on) |
 | `BB_GAME_VK_DIRECT_PREP_NO_ZERO` | =1: skip the per-draw 384-byte memset of the prep input record; the arena is zeroed once at allocation and only the recorder writes a record (default: off) |
 | `BB_GAME_VK_DIRECT_PREP_REUSE` | =1: skip a repeated index-buffer bind and reuse a resolved index binding while the GPU memory source and mirror valid versions are unchanged (default: off) |
