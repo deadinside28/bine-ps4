@@ -3482,7 +3482,7 @@ bool VerifyMode() noexcept {
 }
 
 bool HwVfetchEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH");
     return on;
 }
 
@@ -5101,7 +5101,7 @@ bool MotionKeyEnabled() noexcept {
 }
 
 bool MotionDynamicEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_MOTION_DYNAMIC");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_MOTION_DYNAMIC");
     return enabled;
 }
 

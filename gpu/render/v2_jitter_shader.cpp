@@ -11,6 +11,7 @@
 #include <system_error>
 
 #include "common/path_util.h"
+#include "render/game_vk_recorder.h"
 #include "render/scheduler.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
@@ -163,7 +164,9 @@ bool CreateReplayBuffer(const Instance& instance, vk::Buffer& buffer, VkDeviceMe
 } // namespace
 
 bool V2JitterShader::Enabled() noexcept {
-    static const bool on = bb_env_on("BB_V2_JITTER_SHADER") != 0;
+    static const bool on =
+        bb_env_on("BB_V2_JITTER_SHADER") != 0 ||
+        (GameVkDirect::Enabled() && !bb_env_off("BB_V2_JITTER_SHADER"));
     return on;
 }
 
