@@ -1848,8 +1848,12 @@ WitnessCheck CheckDrawWitness(const PublishedPipeline& entry, std::span<const u3
 /// BB_GAME_VK_DIRECT_GATE_CHECK (off): the per-draw Ready gates (V2Ready::PipelineAllowed) are
 /// asked by the old path before it draws a Ready pipeline; D1 records from the publication's
 /// static state and never asks them. Count the draws the gates would refuse: a stage root or V#
-/// in CE RAM, or a range the page table cannot back. BB_GAME_VK_DIRECT_GATE_FILTER additionally
-/// sends such a draw to the old path instead of recording it.
+/// in CE RAM, or a range the page table cannot back. BB_GAME_VK_DIRECT_GATE_FILTER sends such a
+/// draw to the old path instead of recording it and implies the gate evaluation GATE_CHECK=1
+/// asks for. It stays off by default: on the 2026-11-23 Deck D1 scene the gate refused 112k of
+/// 183k draws (101.8k more than without the filter) and coverage fell 64.1 % -> 7.9 %, because
+/// the admission gate refuses most catalog entries the old path still draws through its non-Ready
+/// twins.
 bool GateCheckEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_GATE_CHECK");
     return enabled;
@@ -1862,7 +1866,8 @@ bool GateFilterEnabled() noexcept {
 
 bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
                     std::span<const u32> ps_ud) noexcept {
-    if (!GateCheckEnabled() || entry.pipeline == nullptr) {
+    // One cached flag check when neither the diagnostic nor the filter is on.
+    if (!(GateCheckEnabled() || GateFilterEnabled()) || entry.pipeline == nullptr) {
         return true;
     }
     const Pipeline& pipeline = *entry.pipeline;
