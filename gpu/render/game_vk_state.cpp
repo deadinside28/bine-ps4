@@ -61,7 +61,8 @@ inline u64 HashColorFormat(u64 hash, const Gcn::ColorBuffer& cb, bool bound) noe
     return hash;
 }
 
-u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats) noexcept {
+u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
+                bool mask_statics) noexcept {
     u64 hash = Mix(kMix, 0x47414D45564B4449ull); // "GAMEVKDI"
     hash = Mix(hash, regs.stage_enable.raw);
     hash = Mix(hash, u64(regs.vs_program.Address<u64>()));
@@ -83,7 +84,7 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats) noexcept
     // The v2 stage modules are keyed by more than the fixed-function fields above (the fragment
     // inputs, the vertex exports and clip planes, the instance step rates). A directory entry
     // published for one module must not serve a draw whose live path selects another.
-    hash = Mix(hash, HashModuleInputs(regs));
+    hash = Mix(hash, HashModuleInputs(regs, mask_statics));
     if (!formats) {
         return hash;
     }
@@ -209,69 +210,132 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept 
     }
 }
 
-bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,
-                                   std::span<const u64> written,
-                                   u32 written_words) noexcept {
+namespace {
+
+bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,
+                                       std::span<const u64> written, u32 written_words,
+                                       bool mask_statics,
+                                       StaticsMismatchKind* out_mismatch) noexcept {
+    if (out_mismatch != nullptr) {
+        *out_mismatch = StaticsMismatchKind::None;
+    }
     if (written.empty()) {
         return true;
     }
-    const auto writes = [&](u32 word) {
+    const auto fail = [out_mismatch](StaticsMismatchKind kind) noexcept {
+        if (out_mismatch != nullptr) {
+            *out_mismatch = kind;
+        }
+        return false;
+    };
+    const auto writes = [&](u32 word) noexcept {
         return word < written_words && (written[word / 64] & (u64{1} << (word % 64))) != 0;
     };
-    const auto same = [&](u32 word) {
+    const auto same = [&](u32 word) noexcept {
         return !writes(word) || shadow.reg_array[word] == SnapshotWord(snap, word);
     };
-    // The non-address words HashStatics consumes whole.
-    static constexpr std::array<u32, 12> kStaticWords{{
-        0xA2D5, // VGT_SHADER_STAGES_EN
-        0xC242, // VGT_PRIMITIVE_TYPE
-        0xA205, // PA_SU_SC_MODE_CNTL
-        0xA204, // PA_CL_CLIP_CNTL
-        0xA203, // DB_SHADER_CONTROL
-        0xA003, // DB_RENDER_OVERRIDE
-        0xA202, // CB_COLOR_CONTROL
-        0xA2D6, // VGT_LS_HS_CONFIG
-        0xA08E, // CB_TARGET_MASK
-        0xA08F, // CB_SHADER_MASK
-        0xA1C4, // SPI_SHADER_Z_FORMAT
-        0xA1C5, // SPI_SHADER_COL_FORMAT
-    }};
-    for (const u32 word : kStaticWords) {
-        if (!same(word)) {
-            return false;
+    if (!same(0xA2D5)) { // VGT_SHADER_STAGES_EN
+        return fail(StaticsMismatchKind::VgtShaderStages);
+    }
+    if (!same(0xC242)) { // VGT_PRIMITIVE_TYPE
+        return fail(StaticsMismatchKind::VgtPrimitiveType);
+    }
+    if (writes(0xA205)) { // PA_SU_SC_MODE_CNTL
+        const u32 snap_poly_word = SnapshotWord(snap, 0xA205);
+        Gcn::PolygonControl snap_poly{};
+        std::memcpy(&snap_poly, &snap_poly_word, sizeof(snap_poly_word));
+        if (snap_poly.PolyMode() != shadow.polygon_control.PolyMode() ||
+            snap_poly.provoking_vtx_last != shadow.polygon_control.provoking_vtx_last) {
+            return fail(StaticsMismatchKind::PolygonStatic);
         }
+        if (!mask_statics && shadow.reg_array[0xA205] != snap_poly_word) {
+            return fail(StaticsMismatchKind::PolygonDynamic);
+        }
+    }
+    const u32 clip_word = SnapshotWord(snap, 0xA204);
+    Gcn::ClipperControl snap_clip{};
+    std::memcpy(&snap_clip, &clip_word, sizeof(clip_word));
+    if (writes(0xA204)) { // PA_CL_CLIP_CNTL
+        if (snap_clip.user_clip_plane_enable != shadow.clipper_control.user_clip_plane_enable ||
+            snap_clip.clip_space != shadow.clipper_control.clip_space ||
+            snap_clip.ZclipEnable() != shadow.clipper_control.ZclipEnable()) {
+            return fail(StaticsMismatchKind::ClipperStatic);
+        }
+        if (!mask_statics && shadow.reg_array[0xA204] != clip_word) {
+            return fail(StaticsMismatchKind::ClipperDynamic);
+        }
+    }
+    if (!same(0xA203)) { // DB_SHADER_CONTROL
+        return fail(StaticsMismatchKind::DbShaderControl);
+    }
+    if (writes(0xA003)) { // DB_RENDER_OVERRIDE
+        const u32 snap_ovr_word = SnapshotWord(snap, 0xA003);
+        Gcn::DepthRenderOverride snap_ovr{};
+        std::memcpy(&snap_ovr, &snap_ovr_word, sizeof(snap_ovr_word));
+        if (snap_ovr.disable_viewport_clamp !=
+            shadow.depth_render_override.disable_viewport_clamp) {
+            return fail(StaticsMismatchKind::DbRenderOverrideStatic);
+        }
+        if (!mask_statics && shadow.reg_array[0xA003] != snap_ovr_word) {
+            return fail(StaticsMismatchKind::DbRenderOverrideOther);
+        }
+    }
+    const u32 snap_color_control = SnapshotWord(snap, 0xA202);
+    if (writes(0xA202)) { // CB_COLOR_CONTROL
+        Gcn::ColorControl snap_cc{};
+        std::memcpy(&snap_cc, &snap_color_control, sizeof(snap_color_control));
+        if (snap_cc.rop3 != shadow.color_control.rop3 ||
+            snap_cc.degamma_enable != shadow.color_control.degamma_enable ||
+            snap_cc.mode != shadow.color_control.mode) {
+            return fail(StaticsMismatchKind::ColorControlStatic);
+        }
+        if (!mask_statics && shadow.reg_array[0xA202] != snap_color_control) {
+            return fail(StaticsMismatchKind::ColorControlOther);
+        }
+    }
+    if (!same(0xA2D6)) { // VGT_LS_HS_CONFIG
+        return fail(StaticsMismatchKind::LsHsConfig);
+    }
+    if (!same(0xA08E)) { // CB_TARGET_MASK
+        return fail(StaticsMismatchKind::TargetMask);
+    }
+    if (!same(0xA08F)) { // CB_SHADER_MASK
+        return fail(StaticsMismatchKind::ShaderMask);
+    }
+    if (!same(0xA1C4)) { // SPI_SHADER_Z_FORMAT
+        return fail(StaticsMismatchKind::SpiZFormat);
+    }
+    if (!same(0xA1C5)) { // SPI_SHADER_COL_FORMAT
+        return fail(StaticsMismatchKind::SpiColFormat);
     }
     // The v2 module state (HashModuleInputs): a written word that names another module than the
     // snapshot's excludes this candidate. Two publications of one (vs, ps, statics, fetch) key
     // with different SPI inputs are different pipelines and have different exact keys.
     if (!same(0xA207)) { // PA_CL_VS_OUT_CNTL
-        return false;
+        return fail(StaticsMismatchKind::VsOutCntl);
     }
     if (!same(0xA1B3) || !same(0xA1B4) || !same(0xA1B6) || !same(0xA1B8) ||
         !same(0xA1C3)) { // SPI_PS_INPUT_ENA/ADDR, SPI_PS_IN_CONTROL, SPI_BARYC_CNTL, POS_FORMAT
-        return false;
+        return fail(StaticsMismatchKind::SpiPsInputs);
     }
     if (!same(0xA2A8) || !same(0xA2A9)) { // VGT_INSTANCE_STEP_RATE_0/1
-        return false;
+        return fail(StaticsMismatchKind::InstanceStepRate);
     }
     // SPI_PS_INPUT_CNTL_<i> names the module's inputs below SPI_PS_IN_CONTROL's count; the slots
     // above it are not module content and must not split an entry.
     const u32 snap_num_interp = SnapshotWord(snap, 0xA1B6) & 0x3F;
     for (u32 slot = 0; slot < snap_num_interp; ++slot) {
         if (!same(0xA191 + slot)) { // SPI_PS_INPUT_CNTL_<slot>
-            return false;
+            return fail(StaticsMismatchKind::SpiPsInputs);
         }
     }
     // The clip planes and the sample count are module content only when the module reads them:
     // a written plane of a draw without an enabled plane (or AA_CONFIG without sample coverage)
     // must not split an entry.
-    Gcn::ClipperControl snap_clip{};
-    const u32 clip_word = SnapshotWord(snap, 0xA204);
-    std::memcpy(&snap_clip, &clip_word, sizeof(clip_word));
     if (snap_clip.user_clip_plane_enable != 0) {
         for (u32 word = 0xA16F; word < 0xA187; ++word) { // PA_CL_UCP_0_X..PA_CL_UCP_5_W
             if (!same(word)) {
-                return false;
+                return fail(StaticsMismatchKind::ClipUserPlanes);
             }
         }
     }
@@ -282,65 +346,209 @@ bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::R
     std::memcpy(&snap_ena, &ena_word, sizeof(ena_word));
     std::memcpy(&snap_addr, &addr_word, sizeof(addr_word));
     if (snap_ena.sample_coverage_ena && snap_addr.sample_coverage_ena && !same(0xA2F8)) {
-        return false; // PA_SC_AA_CONFIG
+        return fail(StaticsMismatchKind::AaConfig); // PA_SC_AA_CONFIG
     }
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         if (!same(0xA1E0 + i)) { // CB_BLEND<i>_CONTROL
-            return false;
+            return fail(StaticsMismatchKind::BlendControl);
         }
     }
-    const u32 snap_color_control = SnapshotWord(snap, 0xA202);
     const bool snap_color_disabled = ((snap_color_control >> 4) & 0x7) == 0; // Disable
     const u32 snap_target_mask = SnapshotWord(snap, 0xA08E);
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         const u32 base = 0xA318 + i * 15; // one CB_COLOR<i> block
         const u32 snap_base = SnapshotWord(snap, base);
-        const u32 snap_info = SnapshotWord(snap, base + 4);
+        const u32 snap_info_word = SnapshotWord(snap, base + 4);
         const bool snap_bound =
-            snap_base != 0 && ((snap_info >> kColorInfoFormatShift) & kColorInfoFormatMask) != 0;
-        if (!same(base + 4)) { // info: format, number type, swizzle, blend bypass
-            return false;
+            snap_base != 0 &&
+            ((snap_info_word >> kColorInfoFormatShift) & kColorInfoFormatMask) != 0;
+        const bool snap_target_enabled =
+            !snap_color_disabled && ((snap_target_mask >> (i * 4)) & 0xF) != 0;
+        const u32 eff_base = writes(base) ? shadow.color_buffers[i].base_address : snap_base;
+        if (writes(base + 4)) { // info: format, number type, swizzle, blend bypass
+            const auto shadow_info = shadow.color_buffers[i].info;
+            Gcn::ColorBuffer::Color0Info snap_info{};
+            snap_info.raw = snap_info_word;
+            if (!snap_target_enabled || (eff_base == 0 && snap_base == 0)) {
+                if (!mask_statics && shadow_info.raw != snap_info.raw) {
+                    return fail(StaticsMismatchKind::ColorInfoUnbound);
+                }
+            } else {
+                if (shadow_info.format != snap_info.format ||
+                    shadow_info.number_type != snap_info.number_type ||
+                    shadow_info.comp_swap != snap_info.comp_swap ||
+                    shadow_info.blend_bypass != snap_info.blend_bypass) {
+                    return fail(StaticsMismatchKind::ColorInfoBoundFormat);
+                }
+                if (!mask_statics && shadow_info.raw != snap_info.raw) {
+                    return fail(StaticsMismatchKind::ColorInfoBoundDynamic);
+                }
+            }
         }
         // attrib carries the fragment/sample counts; formats are part of the pipeline.
         if (writes(base + 5) && snap_bound && bool(shadow.color_buffers[i]) &&
             shadow.reg_array[base + 5] != SnapshotWord(snap, base + 5)) {
-            return false;
+            return fail(StaticsMismatchKind::ColorAttrib);
         }
         // A written base address changes only `bound`: the address itself is inherited state.
-        if (writes(base) && !snap_color_disabled &&
-            ((snap_target_mask >> (i * 4)) & 0xF) != 0 &&
+        if (writes(base) && snap_target_enabled &&
             (shadow.color_buffers[i].base_address != 0) != (snap_base != 0)) {
-            return false;
+            return fail(StaticsMismatchKind::ColorBaseBound);
         }
     }
-    if (!same(0xA010) || !same(0xA011)) { // DB_Z_INFO, DB_STENCIL_INFO
-        return false;
+    const u32 snap_z_info = SnapshotWord(snap, 0xA010);
+    const u32 snap_s_info = SnapshotWord(snap, 0xA011);
+    const u32 snap_z_base = SnapshotWord(snap, 0xA012);
+    const u32 snap_s_base = SnapshotWord(snap, 0xA013);
+    const u32 eff_z_base = writes(0xA012) ? shadow.depth_buffer.z_read_base : snap_z_base;
+    const u32 eff_s_base = writes(0xA013) ? shadow.depth_buffer.stencil_read_base : snap_s_base;
+    const bool snap_depth_valid = (snap_z_info & 0x3) != 0 && snap_z_base != 0;
+    const bool eff_depth_valid = (shadow.reg_array[0xA010] & 0x3) != 0 && eff_z_base != 0;
+    const bool snap_stencil_valid = (snap_s_info & 0x1) != 0 && snap_s_base != 0;
+    const bool eff_stencil_valid = (shadow.reg_array[0xA011] & 0x1) != 0 && eff_s_base != 0;
+    if (writes(0xA010) && shadow.reg_array[0xA010] != snap_z_info) { // DB_Z_INFO
+        const bool samples_matter = (snap_stencil_valid || eff_stencil_valid) &&
+                                    ((shadow.reg_array[0xA010] & 0xC) != (snap_z_info & 0xC));
+        if (snap_depth_valid || eff_depth_valid || samples_matter) {
+            return fail(StaticsMismatchKind::DbZInfoActive);
+        }
+        if (!mask_statics) {
+            return fail(StaticsMismatchKind::DbZInfoInactive);
+        }
+    }
+    if (writes(0xA011) && shadow.reg_array[0xA011] != snap_s_info) { // DB_STENCIL_INFO
+        if (snap_stencil_valid || eff_stencil_valid) {
+            return fail(StaticsMismatchKind::DbStencilInfoActive);
+        }
+        if (!mask_statics) {
+            return fail(StaticsMismatchKind::DbStencilInfoInactive);
+        }
     }
     // DepthValid/StencilValid require a non-zero read base; the address is inherited state.
-    if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) !=
-                              (SnapshotWord(snap, 0xA012) != 0)) {
-        return false;
+    if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) != (snap_z_base != 0)) {
+        return fail(StaticsMismatchKind::DbZBaseBound);
     }
-    if (writes(0xA013) && (shadow.depth_buffer.stencil_read_base != 0) !=
-                              (SnapshotWord(snap, 0xA013) != 0)) {
-        return false;
+    if (writes(0xA013) && (shadow.depth_buffer.stencil_read_base != 0) != (snap_s_base != 0)) {
+        return fail(StaticsMismatchKind::DbStencilBaseBound);
     }
     return true;
 }
 
-u64 HashGamePipelineStaticState(const Gcn::Regs& regs, u32 prim_topology) noexcept {
-    return HashStatics(regs, prim_topology, true);
+} // namespace
+
+const char* StaticsMismatchName(StaticsMismatchKind kind) noexcept {
+    switch (kind) {
+    case StaticsMismatchKind::None:
+        return "none";
+    case StaticsMismatchKind::VgtShaderStages:
+        return "vgt_stages";
+    case StaticsMismatchKind::VgtPrimitiveType:
+        return "vgt_prim";
+    case StaticsMismatchKind::PolygonStatic:
+        return "poly_static";
+    case StaticsMismatchKind::PolygonDynamic:
+        return "poly_dyn";
+    case StaticsMismatchKind::ClipperStatic:
+        return "clip_static";
+    case StaticsMismatchKind::ClipperDynamic:
+        return "clip_dyn";
+    case StaticsMismatchKind::DbShaderControl:
+        return "db_shader_ctl";
+    case StaticsMismatchKind::DbRenderOverrideStatic:
+        return "db_ovr_static";
+    case StaticsMismatchKind::DbRenderOverrideOther:
+        return "db_ovr_other";
+    case StaticsMismatchKind::ColorControlStatic:
+        return "cb_ctl_static";
+    case StaticsMismatchKind::ColorControlOther:
+        return "cb_ctl_other";
+    case StaticsMismatchKind::LsHsConfig:
+        return "ls_hs";
+    case StaticsMismatchKind::TargetMask:
+        return "cb_tmask";
+    case StaticsMismatchKind::ShaderMask:
+        return "cb_smask";
+    case StaticsMismatchKind::SpiZFormat:
+        return "spi_z_fmt";
+    case StaticsMismatchKind::SpiColFormat:
+        return "spi_col_fmt";
+    case StaticsMismatchKind::VsOutCntl:
+        return "vs_out_cntl";
+    case StaticsMismatchKind::SpiPsInputs:
+        return "spi_ps_in";
+    case StaticsMismatchKind::InstanceStepRate:
+        return "step_rate";
+    case StaticsMismatchKind::ClipUserPlanes:
+        return "clip_ucp";
+    case StaticsMismatchKind::AaConfig:
+        return "aa_config";
+    case StaticsMismatchKind::BlendControl:
+        return "cb_blend";
+    case StaticsMismatchKind::ColorInfoUnbound:
+        return "cb_info_unbound";
+    case StaticsMismatchKind::ColorInfoBoundDynamic:
+        return "cb_info_dyn";
+    case StaticsMismatchKind::ColorInfoBoundFormat:
+        return "cb_info_fmt";
+    case StaticsMismatchKind::ColorAttrib:
+        return "cb_attrib";
+    case StaticsMismatchKind::ColorBaseBound:
+        return "cb_base_bound";
+    case StaticsMismatchKind::DbZInfoInactive:
+        return "db_z_inact";
+    case StaticsMismatchKind::DbZInfoActive:
+        return "db_z_act";
+    case StaticsMismatchKind::DbStencilInfoInactive:
+        return "db_s_inact";
+    case StaticsMismatchKind::DbStencilInfoActive:
+        return "db_s_act";
+    case StaticsMismatchKind::DbZBaseBound:
+        return "db_z_base";
+    case StaticsMismatchKind::DbStencilBaseBound:
+        return "db_s_base";
+    case StaticsMismatchKind::Count:
+        break;
+    }
+    return "unknown";
 }
 
-u64 HashGamePipelineStaticStateNoFormats(const Gcn::Regs& regs, u32 prim_topology) noexcept {
-    return HashStatics(regs, prim_topology, false);
+bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,
+                                   std::span<const u64> written, u32 written_words,
+                                   bool mask_statics) noexcept {
+    return SnapshotMatchesWrittenStaticsImpl(snap, shadow, written, written_words, mask_statics,
+                                             nullptr);
 }
 
-u64 HashModuleInputs(const Gcn::Regs& regs) noexcept {
+StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(const PipelineRegSnapshot& snap,
+                                                   const Gcn::Regs& shadow,
+                                                   std::span<const u64> written, u32 written_words,
+                                                   bool mask_statics) noexcept {
+    StaticsMismatchKind kind = StaticsMismatchKind::None;
+    SnapshotMatchesWrittenStaticsImpl(snap, shadow, written, written_words, mask_statics, &kind);
+    return kind;
+}
+
+u64 HashGamePipelineStaticState(const Gcn::Regs& regs, u32 prim_topology,
+                                bool mask_statics) noexcept {
+    return HashStatics(regs, prim_topology, true, mask_statics);
+}
+
+u64 HashGamePipelineStaticStateNoFormats(const Gcn::Regs& regs, u32 prim_topology,
+                                         bool mask_statics) noexcept {
+    return HashStatics(regs, prim_topology, false, mask_statics);
+}
+
+u64 HashModuleInputs(const Gcn::Regs& regs, bool mask_statics) noexcept {
     u64 hash = Mix(kMix, 0x4D4F44554C45494Eull); // "MODULEIN"
-    // PA_CL_CLIP_CNTL: the user-plane enable and the clip disable the vertex module reads. The
-    // static hash names only the clip space and the Z clip.
-    hash = Mix(hash, regs.reg_array[RegWord(regs, regs.clipper_control)]);
+    // PA_CL_CLIP_CNTL: the user-plane enable and clip space/Z clip the vertex module/pipeline
+    // read. Dynamic bits (dx_rasterization_kill, clip_disable) do not affect the module.
+    if (mask_statics) {
+        hash = Mix(hash, u64(regs.clipper_control.user_clip_plane_enable));
+        hash = Mix(hash, u64(regs.clipper_control.clip_space));
+        hash = Mix(hash, regs.clipper_control.ZclipEnable() ? 1u : 0u);
+    } else {
+        hash = Mix(hash, regs.reg_array[RegWord(regs, regs.clipper_control)]);
+    }
     // PA_CL_VS_OUT_CNTL: every POS1..3 export map (point size, layer, viewport index, clip and
     // cull distances) is baked into the vertex module.
     hash = Mix(hash, regs.reg_array[RegWord(regs, regs.vs_output_control)]);

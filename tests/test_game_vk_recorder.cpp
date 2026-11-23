@@ -1812,6 +1812,98 @@ void TestPipelineRegSnapshot() {
     mutated.reg_array[0xA204] ^= 0xFF;
     Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs),
           "an unwritten static word is not compared");
+
+    // BB_GAME_VK_DIRECT_STATICS_MASK: dynamic/unused bits are masked and match HashStatics.
+    const u64 masked_statics = GVK::HashGamePipelineStaticState(regs, prim, true);
+    auto set_written = [&](u32 word) { written[word / 64] |= u64{1} << (word % 64); };
+    set_written(0xA205);
+    set_written(0xA204);
+    set_written(0xA003);
+    set_written(0xA318 + 4);
+    set_written(0xA318 + 2 * 15 + 4);
+    set_written(0xA010);
+    set_written(0xA011);
+
+    // 1. PA_SU_SC_MODE_CNTL: cull/front_face/offset are dynamic; PolyMode/provoking are static.
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.polygon_control.cull_front ^= 1;
+    mutated.polygon_control.front_face =
+        mutated.polygon_control.front_face == Gcn::FrontFace::Clockwise
+            ? Gcn::FrontFace::CounterClockwise
+            : Gcn::FrontFace::Clockwise;
+    mutated.polygon_control.enable_polygon_offset_front ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, false),
+          "unmasked rejects dynamic PA_SU_SC_MODE_CNTL");
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked accepts dynamic PA_SU_SC_MODE_CNTL");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true) == masked_statics,
+          "masked HashStatics ignores dynamic PA_SU_SC_MODE_CNTL");
+    mutated.polygon_control.provoking_vtx_last =
+        mutated.polygon_control.provoking_vtx_last == Gcn::ProvokingVtxLast::Last
+            ? Gcn::ProvokingVtxLast::First
+            : Gcn::ProvokingVtxLast::Last;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked still rejects provoking_vtx_last");
+
+    // 2. PA_CL_CLIP_CNTL: dx_rasterization_kill/clip_disable are dynamic; clip_space is static.
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.clipper_control.dx_rasterization_kill ^= 1;
+    mutated.clipper_control.clip_disable ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, false),
+          "unmasked rejects dynamic PA_CL_CLIP_CNTL");
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked accepts dynamic PA_CL_CLIP_CNTL");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true) == masked_statics,
+          "masked HashStatics ignores dynamic PA_CL_CLIP_CNTL");
+    mutated.clipper_control.zclip_near_disable ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked still rejects ZclipEnable change");
+
+    // 3. DB_RENDER_OVERRIDE: fast_z_disable is unused; disable_viewport_clamp is static.
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.depth_render_override.fast_z_disable ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, false),
+          "unmasked rejects non-clamp DB_RENDER_OVERRIDE");
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked accepts non-clamp DB_RENDER_OVERRIDE");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true) == masked_statics,
+          "masked HashStatics ignores non-clamp DB_RENDER_OVERRIDE");
+    mutated.depth_render_override.disable_viewport_clamp ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked still rejects disable_viewport_clamp");
+
+    // 4. CB_COLOR<i>_INFO: bound fast_clear & unbound slot are masked; bound format is not.
+    std::memcpy(&mutated, &regs, sizeof(mutated));
+    mutated.color_buffers[0].info.fast_clear ^= 1;
+    mutated.color_buffers[2].info.format ^= 1; // slot 2 is unbound
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, false),
+          "unmasked rejects bound fast_clear / unbound CB_COLOR_INFO");
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked accepts bound fast_clear and unbound CB_COLOR_INFO");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true) == masked_statics,
+          "masked HashStatics ignores bound fast_clear and unbound CB_COLOR_INFO");
+    mutated.color_buffers[0].info.format ^= 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true),
+          "masked still rejects bound CB_COLOR0_INFO format");
+
+    // 5. Inactive DB_Z_INFO / DB_STENCIL_INFO (z_read_base == 0, stencil_read_base == 0).
+    Gcn::Regs no_db = regs;
+    no_db.depth_buffer.z_read_base = 0;
+    no_db.depth_buffer.stencil_read_base = 0;
+    GVK::PipelineRegSnapshot no_db_snap{};
+    GVK::CaptureRegSnapshot(no_db, no_db_snap);
+    const u64 no_db_statics = GVK::HashGamePipelineStaticState(no_db, prim, true);
+    mutated = no_db;
+    mutated.reg_array[0xA010] ^= 0x1000000u;
+    mutated.reg_array[0xA011] ^= 0x1u;
+    Check(!GVK::SnapshotMatchesWrittenStatics(no_db_snap, mutated, written, Gcn::Regs::NumRegs,
+                                              false),
+          "unmasked rejects inactive DB_Z_INFO/DB_STENCIL_INFO");
+    Check(GVK::SnapshotMatchesWrittenStatics(no_db_snap, mutated, written, Gcn::Regs::NumRegs,
+                                             true),
+          "masked accepts inactive DB_Z_INFO/DB_STENCIL_INFO");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true) == no_db_statics,
+          "masked HashStatics ignores inactive DB_Z_INFO/DB_STENCIL_INFO");
 }
 
 /// The adaptive refresh (NoteDynamicMismatch) replaces the chosen variant without a publication

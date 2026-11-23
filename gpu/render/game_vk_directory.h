@@ -182,6 +182,7 @@ struct PublishedPipeline {
     /// was rejected for in_place_gpu_modified. Once `twin_ready` is published, RecordDraw switches
     /// this pipeline to its pulled CatalogTwin (which reads VBs via BDA/table, not in-place).
     mutable std::atomic<bool> gpu_vb_rejected{false};
+    mutable std::atomic<bool> vfetch_rejected{false};
     mutable std::atomic<bool> twin_unavailable{false};
     mutable std::atomic<bool> twin_ready{false};
     mutable const GraphicsPipeline* twin_pipeline = nullptr;
