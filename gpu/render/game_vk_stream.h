@@ -111,6 +111,13 @@ inline bool IsNonOcclusionEventWrite(const u32* body, u32 body_words) noexcept {
             event.Type() != BbCp::EventWrite::ZpassDone);
 }
 
+/// DRAW_INDEX_OFFSET_2's index offset: the second body word (VGT_DMA_MAX_SIZE is the first).
+/// The draw reads its indices at `index_base + offset * index_size`; a truncated body shorter
+/// than two words names no offset (the decoder does not accept such a draw).
+inline u32 DrawIndexOffset2Offset(const u32* body, u32 body_words) noexcept {
+    return body_words >= 2 ? body[1] : 0;
+}
+
 /// Whether a DMA_DATA packet targets the dummy register 0x3022C that cp_graphics.cpp,
 /// cp_compute.cpp, and gnm_state.cpp ignore (no memory copy, no draw-pipe drain, no state
 /// change).

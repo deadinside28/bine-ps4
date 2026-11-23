@@ -132,9 +132,6 @@ struct Counters {
     std::atomic<u64> motion_dynamic{0};
     std::atomic<u64> motion_plain{0};
     std::atomic<u64> motion_unknown{0};
-    /// Static motion draws left inline because a game occlusion query was open: a deferred
-    /// secondary would contribute no samples to it and the game would cull the scene.
-    std::atomic<u64> motion_query{0};
     /// Draws a matching entry was found for but whose T#/S# registration did not reach an
     /// admitting answer (Missing/ContextUnavailable, or a table that refused the value): the
     /// draw takes the old path instead of recording against unpublished tables.
@@ -248,7 +245,6 @@ struct Counters {
         motion_dynamic.store(0, std::memory_order_relaxed);
         motion_plain.store(0, std::memory_order_relaxed);
         motion_unknown.store(0, std::memory_order_relaxed);
-        motion_query.store(0, std::memory_order_relaxed);
         pipe_miss_register.store(0, std::memory_order_relaxed);
         gate_ce.store(0, std::memory_order_relaxed);
         gate_unbacked.store(0, std::memory_order_relaxed);
@@ -350,31 +346,6 @@ std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
 std::atomic<u64> g_frame_index{0};
-/// The game's occlusion-query state, counted from the ZPASS_DONE events of the walked stream
-/// itself (the rasterizer's query object is fed asynchronously on another thread and is stale
-/// while the recorder walks ahead). A motion draw inside an open query must stay inline.
-std::atomic<u32> g_query_open_depth{0};
-std::atomic<bool> g_occlusion_open{false};
-
-void NoteOcclusionCounter(VAddr address) noexcept {
-    // A query's begin counter sits at a 16-byte step, its end counter 8 bytes after it (the
-    // same pairing OcclusionQueries::NoteInterval uses).
-    u32 depth = g_query_open_depth.load(std::memory_order_relaxed);
-    if (address % 16 == 0) {
-        if (depth < 4096) {
-            g_query_open_depth.store(depth + 1, std::memory_order_relaxed);
-        }
-    } else if (address % 16 == 8 && depth > 0) {
-        g_query_open_depth.store(depth - 1, std::memory_order_relaxed);
-    }
-    g_occlusion_open.store(g_query_open_depth.load(std::memory_order_relaxed) != 0,
-                           std::memory_order_relaxed);
-}
-
-void ResetOcclusionCounter() noexcept {
-    g_query_open_depth.store(0, std::memory_order_relaxed);
-    g_occlusion_open.store(false, std::memory_order_relaxed);
-}
 /// Bumped on every initialize/shutdown: a context cached in another thread's `t_ctx_owner` from
 /// an older session is never dereferenced after that session's contexts were destroyed.
 std::atomic<u64> g_session{0};
@@ -1944,7 +1915,11 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     DcbStream& stream = ctx.streams.Active();
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
     const bool indexed = IsIndexedDraw(op);
-    const u32 index_offset = op == BbCp::Op::DrawIndexOffset2 ? packet[1] : 0;
+    // body[0] is VGT_DMA_MAX_SIZE and body[1] the draw's index offset (cp_graphics.cpp passes
+    // body[1] to Rasterizer::Draw); reading body[0] resolved the index buffer max_size * stride
+    // past its start and drew garbage for every D1-recorded static mesh.
+    const u32 index_offset =
+        op == BbCp::Op::DrawIndexOffset2 ? DrawIndexOffset2Offset(packet + 1, body_words) : 0;
 
     PassEnv env{};
     bool env_ok = false;
@@ -2046,18 +2021,6 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             g_count.motion_unknown.fetch_add(1, std::memory_order_relaxed);
             break;
         }
-    }
-    if (motion_draw && OcclusionQueryOpen()) {
-        // The game counts the samples of every draw inside its occlusion query and reads the
-        // result next frame. A secondary executed after the query ended contributes none, the
-        // result reads zero, and the game culls the scene it thinks occluded (every query zero,
-        // ~290 draws left). Keep the draw inline; the ordinary path supplies its motion_param.
-        g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
-        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-        g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
-        g_count.motion_query.fetch_add(1, std::memory_order_relaxed);
-        ReportDrawReject("pipe_miss", "motion_query", stream, nullptr);
-        return false;
     }
     if (motion_possible && motion_class == MotionClass::Unknown) {
         // Without a readable VS plan the static/dynamic class cannot be named: recording a
@@ -2605,6 +2568,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         verify_draw.entry = pub;
         verify_draw.first_vertex = first_vertex;
         verify_draw.first_instance = first_instance;
+        verify_draw.index_offset = index_offset;
         span.draw_pipelines.push_back(verify_draw);
     }
     span.dwords = u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
@@ -2686,16 +2650,6 @@ void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept;
 bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const u32* packet,
                   u32 body_words) noexcept {
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
-    // The occlusion counter the game reads next frame: its ZPASS_DONE events are in this same
-    // stream, in order, so the recorder can track the open state synchronously (the rasterizer's
-    // query object is fed on another thread and is stale here). The pair is a begin counter at a
-    // 16-byte step and its end 8 bytes after; a frame boundary starts from a clean slate.
-    if (op == BbCp::Op::EventWrite && !IsNonOcclusionEventWrite(packet + 1, body_words)) {
-        NoteOcclusionCounter(BbCp::EventWrite::From(packet + 1, body_words).Address());
-    } else if (op == BbCp::Op::Nop && body_words >= 1 &&
-               packet[1] == BbCp::NopPayload::PatchedFlip) {
-        ResetOcclusionCounter();
-    }
     // A changed CB_TARGET_MASK channel mask is expressible inside a continuing secondary only
     // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
     // every target-mask write still splits the span.
@@ -2991,7 +2945,6 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     if (g_initialized.load(std::memory_order_acquire)) {
         return;
     }
-    ResetOcclusionCounter();
     g_spans = std::make_unique<std::array<SpanBucket, kSpanStripes>>();
     g_frame_index.store(0, std::memory_order_relaxed);
     Initialize();
@@ -4092,12 +4045,11 @@ void Report() noexcept {
                 (unsigned long long)g_count.pipe_miss_vs_zero.exchange(0),
                 (unsigned long long)g_count.pipe_miss_pair_unknown.exchange(0));
     std::printf("Game VK direct motion class: static %llu, dynamic %llu, plain %llu, unknown "
-                "%llu, query %llu\n",
+                "%llu\n",
                 (unsigned long long)g_count.motion_static.exchange(0),
                 (unsigned long long)g_count.motion_dynamic.exchange(0),
                 (unsigned long long)g_count.motion_plain.exchange(0),
-                (unsigned long long)g_count.motion_unknown.exchange(0),
-                (unsigned long long)g_count.motion_query.exchange(0));
+                (unsigned long long)g_count.motion_unknown.exchange(0));
     if (GateCheckEnabled()) {
         std::printf("Game VK direct gate check: ce %llu, unbacked %llu, admit %llu, unready "
                     "%llu (filter %d)\n",
@@ -4427,14 +4379,6 @@ void NoteSpanFailed(bool execute_side) noexcept {
 
 void NoteSpanExecuted() noexcept {
     g_count.spans_executed.fetch_add(1, std::memory_order_relaxed);
-}
-
-void NoteOcclusionQueryOpen(bool open) noexcept {
-    g_occlusion_open.store(open, std::memory_order_relaxed);
-}
-
-bool OcclusionQueryOpen() noexcept {
-    return g_occlusion_open.load(std::memory_order_relaxed);
 }
 
 bool BatchEnabled() noexcept {
