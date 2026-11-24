@@ -63,7 +63,8 @@ struct ReservedFlatRow {
 [[nodiscard]] bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                                 std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                                 Shader::AbiV2::ReadyFlatArgs& out,
-                                std::span<Shader::AbiV2::ReadyFlatPullAttr> pull) noexcept;
+                                std::span<Shader::AbiV2::ReadyFlatPullAttr> pull,
+                                bool allow_ce_ring = true) noexcept;
 
 /// The multistage variant: fills ReadyMultiStageFlatArgs (base + HS/DS/GS aux blocks) in
 /// ordinary memory, including the aux user data and T#/S# indices.

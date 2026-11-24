@@ -8,9 +8,12 @@
 #include "buffers/buffer.h"
 #include "render/game_vk_recorder.h"
 #include "render/scheduler.h"
+#include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_ce_ring.h"
+#include "render/v2_ready_flat.h"
 #include "render/v2_ready_gpu_prep.h"
+#include "render/vk_gpu_profiler.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/timeline.h"
@@ -28,7 +31,9 @@ constexpr u32 kInvalidMultiRow = ~0u;
 struct Me {
     std::unique_ptr<VideoCore::Buffer> inputs;
     std::unique_ptr<VideoCore::Buffer> rows;
+    std::unique_ptr<VideoCore::Buffer> verify_rows;
     std::unique_ptr<VideoCore::Buffer> multi_rows;
+    VideoCore::BufferCache* buffer_cache = nullptr;
     /// The packed slot lists of the compact pre-dispatch waves (host-cached, device addressable).
     std::unique_ptr<VideoCore::Buffer> slot_list;
     /// Guards slot_list writes and the ring's cursor: one GPU thread today, but a second caller
@@ -41,23 +46,43 @@ struct Me {
     std::vector<u32> multi_row_for_slot;
     u32 multi_cursor = 0;
     bool available = false;
+    std::atomic<u64> stat_chunks_marked{0};
+    std::atomic<u64> stat_chunks_skipped{0};
+    std::atomic<u64> stat_stale_table_epoch{0};
+    std::atomic<u64> stat_stale_inv_epoch{0};
+    std::atomic<u64> stat_stale_ready_set{0};
+    std::atomic<u64> stat_stale_snapshot{0};
+    std::atomic<u64> stat_not_host_prepped{0};
 };
 
 std::unique_ptr<Me> me;
 
 } // namespace
 
+bool HostPrepEnabled() noexcept {
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_HOST_PREP");
+    return on;
+}
+
 bool PrepArenaInitialize(const Instance& instance) {
     if (me) {
         return me->available;
     }
     auto created = std::make_unique<Me>();
+    const bool host_prep = HostPrepEnabled();
+    const VideoCore::MemoryType row_mem =
+        host_prep ? VideoCore::MemoryType::HostCached : VideoCore::MemoryType::DeviceLocal;
     created->inputs = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kCapacity) * sizeof(ReadyGpuPrepInput), VideoCore::MemoryType::HostCached,
         "game vk direct inputs");
     created->rows = std::make_unique<VideoCore::Buffer>(
-        instance, 0, u64(kCapacity) * sizeof(ReadyGpuDrawRow), VideoCore::MemoryType::DeviceLocal,
+        instance, 0, u64(kCapacity) * sizeof(ReadyGpuDrawRow), row_mem,
         "game vk direct rows");
+    if (host_prep && ShaderV2::ReadyGpuFlatPrepVerify()) {
+        created->verify_rows = std::make_unique<VideoCore::Buffer>(
+            instance, 0, u64(kCapacity) * sizeof(ReadyGpuDrawRow),
+            VideoCore::MemoryType::HostCached, "game vk direct verify rows");
+    }
     const bool multistage = MultistageEnabled();
     if (multistage) {
         created->multi_rows = std::make_unique<VideoCore::Buffer>(
@@ -71,6 +96,13 @@ bool PrepArenaInitialize(const Instance& instance) {
         "game vk direct slot list");
     created->pool.Initialize();
     created->available = created->inputs->Valid() && created->rows->Valid() &&
+                         (!host_prep ||
+                          created->rows->mapped_data.size() >=
+                              u64(kCapacity) * sizeof(ReadyGpuDrawRow)) &&
+                         (!created->verify_rows ||
+                          (created->verify_rows->Valid() &&
+                           created->verify_rows->mapped_data.size() >=
+                               u64(kCapacity) * sizeof(ReadyGpuDrawRow))) &&
                          (!multistage || (created->multi_rows && created->multi_rows->Valid())) &&
                          created->inputs->mapped_data.size() >=
                              u64(kCapacity) * sizeof(ReadyGpuPrepInput);
@@ -103,6 +135,12 @@ bool PrepArenaInitialize(const Instance& instance) {
                     static_cast<void*>(me->inputs->mapped_data.data()));
     }
     return true;
+}
+
+void PrepArenaSetBufferCache(VideoCore::BufferCache* buffer_cache) noexcept {
+    if (me) {
+        me->buffer_cache = buffer_cache;
+    }
 }
 
 void PrepArenaShutdown() noexcept {
@@ -153,6 +191,78 @@ void FlushInputs(u32 first_slot, u32 count) noexcept {
                       u64(count) * sizeof(ReadyGpuPrepInput));
 }
 
+ReadyGpuDrawRow* RowPtr(u32 slot) noexcept {
+    if (!PrepArenaAvailable() || !HostPrepEnabled() || slot >= kCapacity ||
+        me->rows->mapped_data.size() < u64(slot + 1) * sizeof(ReadyGpuDrawRow)) {
+        return nullptr;
+    }
+    return reinterpret_cast<ReadyGpuDrawRow*>(me->rows->mapped_data.data() +
+                                              u64(slot) * sizeof(ReadyGpuDrawRow));
+}
+
+ReadyGpuDrawRow* VerifyRowPtr(u32 slot) noexcept {
+    if (!PrepArenaAvailable() || !me->verify_rows || slot >= kCapacity ||
+        me->verify_rows->mapped_data.size() < u64(slot + 1) * sizeof(ReadyGpuDrawRow)) {
+        return nullptr;
+    }
+    return reinterpret_cast<ReadyGpuDrawRow*>(me->verify_rows->mapped_data.data() +
+                                              u64(slot) * sizeof(ReadyGpuDrawRow));
+}
+
+u64 VerifyRowsBaseBda() noexcept {
+    return (PrepArenaAvailable() && me->verify_rows) ? me->verify_rows->BufferDeviceAddress() : 0;
+}
+
+void FlushRows(u32 first_slot, u32 count) noexcept {
+    if (!PrepArenaAvailable() || !HostPrepEnabled() || count == 0) {
+        return;
+    }
+    me->rows->Flush(u64(first_slot) * sizeof(ReadyGpuDrawRow),
+                    u64(count) * sizeof(ReadyGpuDrawRow));
+}
+
+void FlushVerifyRows(u32 first_slot, u32 count) noexcept {
+    if (!PrepArenaAvailable() || !me->verify_rows || count == 0) {
+        return;
+    }
+    me->verify_rows->Flush(u64(first_slot) * sizeof(ReadyGpuDrawRow),
+                           u64(count) * sizeof(ReadyGpuDrawRow));
+}
+
+void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoch,
+                          vk::DescriptorSet ready_set, u64 resolve_snapshot) noexcept {
+    if (!PrepArenaAvailable() || !HostPrepEnabled() || first_slot >= kPrepCapacity) {
+        return;
+    }
+    const u32 c = first_slot / kPrepChunkSlots;
+    std::scoped_lock lk{me->pool.LockFor(c)};
+    PrepChunkPool::Chunk& slot = me->pool.chunks[c];
+    if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick) {
+        return;
+    }
+    slot.dispatched_table_epoch = table_epoch;
+    slot.dispatched_invalidation_epoch = invalidation_epoch;
+    slot.dispatched_ready_set = ready_set;
+    slot.host_resolve_snapshot = resolve_snapshot;
+    slot.host_prepped = true;
+    me->stat_chunks_marked.fetch_add(1, std::memory_order_relaxed);
+}
+
+HostPrepStats TakeHostPrepStats() noexcept {
+    HostPrepStats out{};
+    if (!me) {
+        return out;
+    }
+    out.chunks_marked = me->stat_chunks_marked.exchange(0, std::memory_order_relaxed);
+    out.chunks_skipped = me->stat_chunks_skipped.exchange(0, std::memory_order_relaxed);
+    out.stale_table_epoch = me->stat_stale_table_epoch.exchange(0, std::memory_order_relaxed);
+    out.stale_inv_epoch = me->stat_stale_inv_epoch.exchange(0, std::memory_order_relaxed);
+    out.stale_ready_set = me->stat_stale_ready_set.exchange(0, std::memory_order_relaxed);
+    out.stale_snapshot = me->stat_stale_snapshot.exchange(0, std::memory_order_relaxed);
+    out.not_host_prepped = me->stat_not_host_prepped.exchange(0, std::memory_order_relaxed);
+    return out;
+}
+
 void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
     if (!PrepArenaAvailable() || slot >= kPrepCapacity) {
         return;
@@ -161,9 +271,20 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
         input->motion_param = motion_param;
         FlushInputs(slot, 1);
     }
+    if (auto* vrow = VerifyRowPtr(slot); vrow != nullptr) {
+        vrow->motion_param = motion_param;
+        FlushVerifyRows(slot, 1);
+    }
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
-    me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
+    if (me->pool.chunks[c].host_prepped) {
+        if (auto* row = RowPtr(slot); row != nullptr) {
+            row->motion_param = motion_param;
+            FlushRows(slot, 1);
+        }
+    } else {
+        me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
+    }
 }
 
 void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept {
@@ -173,11 +294,13 @@ void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept {
     if (auto* input = InputPtr(slot); input != nullptr) {
         input->ce_override_bda_lo = u32(ce_override_bda & 0xFFFFFFFFull);
         input->ce_override_bda_hi = u32(ce_override_bda >> 32);
+        input->flags &= ~Shader::AbiV2::ReadyGpuPrepInputVerify;
         FlushInputs(slot, 1);
         V2ReadyCeRing::NotePrepWrite();
     }
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
+    me->pool.chunks[c].host_prepped = false;
     me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
 }
 
@@ -195,6 +318,9 @@ void RefreshInputEnv(std::span<const SlotChunk> chunks) noexcept {
     for (const SlotChunk& chunk : chunks) {
         for (u32 i = 0; i < chunk.count; ++i) {
             if (auto* input = InputPtr(chunk.first_slot + i); input != nullptr) {
+                if (input->table_epoch != live_epoch || input->table_masks != live_masks) {
+                    input->flags &= ~Shader::AbiV2::ReadyGpuPrepInputVerify;
+                }
                 input->table_epoch = live_epoch;
                 input->table_masks = live_masks;
             }
@@ -475,6 +601,10 @@ bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
     if (!PrepArenaAvailable()) {
         return false;
     }
+    const u64 resolve_snapshot =
+        (HostPrepEnabled() && me->buffer_cache != nullptr)
+            ? V2Ready::ResolveSnapshot(*me->buffer_cache)
+            : 0;
     for (const SlotChunk& chunk : chunks) {
         if (chunk.count == 0) {
             continue;
@@ -490,10 +620,8 @@ bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
         // A published span's chunk is still the recording: a submitted tick means this span was
         // already tracked for retirement and no live secondary names the chunk any more.
         if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick ||
-            slot.dispatched_tick.load(std::memory_order_relaxed) == 0 ||
-            slot.dispatched_table_epoch != table_epoch ||
-            slot.dispatched_invalidation_epoch != invalidation_epoch ||
-            slot.dispatched_ready_set != ready_set) {
+            PrepChunkPool::NeedsDispatchLocked(slot, table_epoch, invalidation_epoch, ready_set,
+                                               resolve_snapshot)) {
             return false;
         }
     }
@@ -571,6 +699,10 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
     std::vector<SlotChunk> exact;
     exact.reserve(targets.size());
     const u64 tick = scheduler.CurrentTick();
+    const u64 resolve_snapshot =
+        (HostPrepEnabled() && me->buffer_cache != nullptr)
+            ? V2Ready::ResolveSnapshot(*me->buffer_cache)
+            : 0;
     for (std::size_t i = 0; i < targets.size();) {
         // One stripe per chunk for the whole group: validate, mark and collect under one lock.
         std::size_t j = i;
@@ -585,9 +717,30 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         // say whether the rows still are.
         if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick ||
             !PrepChunkPool::NeedsDispatchLocked(slot, table_epoch, invalidation_epoch,
-                                                ready_set)) {
+                                                ready_set, resolve_snapshot)) {
+            if (slot.tick.load(std::memory_order_relaxed) == kRecordingTick && slot.host_prepped) {
+                me->stat_chunks_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
             i = j;
             continue;
+        }
+        if (HostPrepEnabled()) {
+            if (!slot.host_prepped) {
+                me->stat_not_host_prepped.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                if (slot.dispatched_table_epoch != table_epoch) {
+                    me->stat_stale_table_epoch.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (slot.dispatched_invalidation_epoch != invalidation_epoch) {
+                    me->stat_stale_inv_epoch.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (slot.dispatched_ready_set != ready_set) {
+                    me->stat_stale_ready_set.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (slot.host_resolve_snapshot != resolve_snapshot) {
+                    me->stat_stale_snapshot.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
         }
         const u32 current_gen = slot.gen.load(std::memory_order_relaxed);
         bool any = false;
@@ -614,6 +767,7 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         slot.dispatched_table_epoch = table_epoch;
         slot.dispatched_invalidation_epoch = invalidation_epoch;
         slot.dispatched_ready_set = ready_set;
+        slot.host_prepped = false;
         slot.dispatched_tick.store(std::max(mark_tick, existing), std::memory_order_release);
         ++result.chunks;
         i = j;
@@ -777,6 +931,14 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             const u64 slot_list_bda =
                 me->slot_list->BufferDeviceAddress() + u64(base_index) * sizeof(u32);
             const u32 count = total_draws;
+            static const bool prep_profile = bb_env_on("BB_GPU_PROFILE_PREP") != 0;
+            if (prep_profile) {
+                if (auto* profiler = GpuProfiler::Get(); profiler != nullptr && profiler->Current() != 0) {
+                    profiler->Mark(0x5B342ull, [] {
+                        return std::string{"prep arena slot list (ready_flat_prep.comp + barriers)"};
+                    });
+                }
+            }
             scheduler.RecordInternal("internal dispatch: prep arena slot list", 0, (count + 63) / 64,
                                     [slot_list_bda, count, single_rows_bda,
                                      ready_set](vk::CommandBuffer cmdbuf) {
@@ -794,6 +956,14 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
                 r != nullptr && (r->ce_override_bda_lo != 0 || r->ce_override_bda_hi != 0)) {
                 V2ReadyCeRing::NotePrepDispatch();
             }
+        }
+    }
+    static const bool prep_profile = bb_env_on("BB_GPU_PROFILE_PREP") != 0;
+    if (prep_profile) {
+        if (auto* profiler = GpuProfiler::Get(); profiler != nullptr && profiler->Current() != 0) {
+            profiler->Mark(0x5B343ull, [] {
+                return std::string{"prep arena chunks (ready_flat_prep.comp + barriers)"};
+            });
         }
     }
     scheduler.RecordInternal("internal dispatch: prep arena chunks", 0, 0,
