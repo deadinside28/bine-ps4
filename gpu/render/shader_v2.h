@@ -274,6 +274,7 @@ enum class ReadyResourceDetail : u8 {
 
 /// BB_V2_READY_FLAT_ONLY (with BB_V2_READY_FLAT_ROOTS): a flat root/V# read has no page-table
 /// fallback arm. The draw's flat row must be complete; an unresolved entry reads the zero page.
+/// Defaults to on with BB_GAME_VK_DIRECT (outside BB_V2_READY=verify) unless set to 0.
 [[nodiscard]] bool ReadyFlatOnlyWanted();
 
 /// BB_V2_READY_PULL_FLAT_ONLY (with BB_V2_READY, BB_V2_READY_FLAT_ROOTS): a pulled Ready vertex
