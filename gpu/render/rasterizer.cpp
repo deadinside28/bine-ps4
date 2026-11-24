@@ -292,10 +292,18 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             PassRecord::SkipDraw(guest_draw_addr, submit_stamp, liverpool->regs,
                                  liverpool->pipe_dirty, ready_epoch_at_draw);
         if (skip.action == PassRecord::SkipAction::Marker) {
+            if (GameVkDirect::ReportEnabled()) {
+                GameVkDirect::NoteZeroAbInlineReason(
+                    GameVkDirect::ResolveZeroAbInlineReason(guest_draw_addr, nullptr));
+            }
             PostRecordedPass(skip.pass, guest_draw_addr, submit_stamp);
             return;
         }
         if (skip.action == PassRecord::SkipAction::Draw) {
+            if (GameVkDirect::ReportEnabled()) {
+                GameVkDirect::NoteZeroAbInlineReason(
+                    GameVkDirect::ResolveZeroAbInlineReason(guest_draw_addr, nullptr));
+            }
             return;
         }
     }
@@ -373,6 +381,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                              : DrawPreparation::OtherPrograms);
     }
     if (!pipeline) {
+        if (GameVkDirect::ReportEnabled()) {
+            GameVkDirect::NoteZeroAbInlineReason(
+                GameVkDirect::ResolveZeroAbInlineReason(guest_draw_addr, nullptr));
+        }
         SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
@@ -396,6 +408,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
     if (pipelined && FilterDrawPasses()) {
+        if (GameVkDirect::ReportEnabled()) {
+            GameVkDirect::NoteZeroAbInlineReason(
+                GameVkDirect::ResolveZeroAbInlineReason(guest_draw_addr, pipeline));
+        }
         if (PostThreadTakes()) {
             EnqueuePostDraw(pipeline, used_prepared, is_indexed, index_offset, ready_inv_epoch,
                             ready_req_seq, guest_draw_addr, submit_stamp, v2_ready_index_ptr);
@@ -405,6 +421,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                  ready_inv_epoch, ready_req_seq, guest_draw_addr, submit_stamp,
                  v2_ready_index_ptr);
         return;
+    }
+    if (GameVkDirect::ReportEnabled()) {
+        GameVkDirect::NoteZeroAbInlineReason(
+            GameVkDirect::ResolveZeroAbInlineReason(guest_draw_addr, pipeline));
     }
     {
         const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::InlineDraw};
@@ -642,7 +662,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const auto reject = [&span](GameVkDirect::ExecuteReject reason) {
         GameVkDirect::NoteExecuteReject(reason);
         if (GameVkDirect::ReportEnabled()) {
-            GameVkDirect::NoteZeroAbExecOther(span.draws);
+            GameVkDirect::NoteZeroAbSpanFate(span.draw_addrs,
+                                             GameVkDirect::ZeroAbInlineReason::ExecOther);
         }
         GameVkDirect::ReleaseUnusedSpan(span);
         return false;
@@ -1863,17 +1884,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // BB_GAME_VK_DIRECT: the game's own GX threads find the Ready pipeline and the pass
     // environment here. Both are the values the draw was prepared and recorded with: the
     // handle (and the key the directory names) and the pass constants, sets and table epoch.
-    if (GameVkDirect::Enabled()) {
-        if (GameVkDirect::ReportEnabled()) {
-            if (!pipeline->UsesReady()) {
-                GameVkDirect::NoteZeroAbDrawKind(GameVkDirect::ZeroAbDrawKind::NonReady);
-                if (V2ReadyCensus::Enabled()) {
-                    GameVkDirect::NoteNonReadyDetail(*pipeline, u32(regs.primitive_type));
-                }
-            } else if (pipeline->IsMultiStageReady() && !GameVkDirect::MultistageEnabled()) {
-                GameVkDirect::NoteZeroAbDrawKind(GameVkDirect::ZeroAbDrawKind::MultiStageReady);
-            }
-        }
+    if (GameVkDirect::Enabled() && GameVkDirect::ReportEnabled() && !pipeline->UsesReady() &&
+        V2ReadyCensus::Enabled()) {
+        GameVkDirect::NoteNonReadyDetail(*pipeline, u32(regs.primitive_type));
     }
     if (GameVkDirect::Enabled() && pipeline->UsesReady()) {
         // The drawn pipeline keeps the hardware vertex fetch; the catalog publishes its pulled

@@ -223,17 +223,7 @@ struct Counters {
     std::atomic<u64> zero_ab_span_draws{0};
     std::atomic<u64> zero_ab_inline_draws{0};
     std::atomic<u64> zero_ab_special_filter{0};
-    std::atomic<u64> zero_ab_rec_witness{0};
-    std::atomic<u64> zero_ab_rec_statics{0};
-    std::atomic<u64> zero_ab_rec_fetch{0};
-    std::atomic<u64> zero_ab_rec_nocand_multistage{0};
-    std::atomic<u64> zero_ab_rec_nocand_nonready{0};
-    std::atomic<u64> zero_ab_rec_vfetch{0};
-    std::atomic<u64> zero_ab_rec_index{0};
-    std::atomic<u64> zero_ab_rec_indirect{0};
-    std::atomic<u64> zero_ab_exec_mem_vb{0};
-    std::atomic<u64> zero_ab_exec_mem_ib{0};
-    std::atomic<u64> zero_ab_exec_other{0};
+    std::array<std::atomic<u64>, std::size_t(ZeroAbInlineReason::Count)> zero_ab_reasons{};
     std::atomic<u64> zero_ab_exec_mem_src_vb{0};
     std::atomic<u64> zero_ab_exec_mem_src_ib{0};
     std::atomic<u64> zero_ab_exec_mem_false_col{0};
@@ -342,17 +332,9 @@ struct Counters {
         zero_ab_span_draws.store(0, std::memory_order_relaxed);
         zero_ab_inline_draws.store(0, std::memory_order_relaxed);
         zero_ab_special_filter.store(0, std::memory_order_relaxed);
-        zero_ab_rec_witness.store(0, std::memory_order_relaxed);
-        zero_ab_rec_statics.store(0, std::memory_order_relaxed);
-        zero_ab_rec_fetch.store(0, std::memory_order_relaxed);
-        zero_ab_rec_nocand_multistage.store(0, std::memory_order_relaxed);
-        zero_ab_rec_nocand_nonready.store(0, std::memory_order_relaxed);
-        zero_ab_rec_vfetch.store(0, std::memory_order_relaxed);
-        zero_ab_rec_index.store(0, std::memory_order_relaxed);
-        zero_ab_rec_indirect.store(0, std::memory_order_relaxed);
-        zero_ab_exec_mem_vb.store(0, std::memory_order_relaxed);
-        zero_ab_exec_mem_ib.store(0, std::memory_order_relaxed);
-        zero_ab_exec_other.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& r : zero_ab_reasons) {
+            r.store(0, std::memory_order_relaxed);
+        }
         for (std::atomic<u64>& ns : prof_ns) {
             ns.store(0, std::memory_order_relaxed);
         }
@@ -961,6 +943,9 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
             result = build.cmdbuf.end();
         }
         if (result != vk::Result::eSuccess) {
+            if (ReportEnabled()) {
+                NoteZeroAbSpanFate(span.draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            }
             (void)build.cmdbuf.reset();
             PushReturned(ctx, {build.cmdbuf, 0});
             ResetBuild(ctx);
@@ -1018,6 +1003,12 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 ++it;
                 continue;
             }
+            if (ReportEnabled()) {
+                NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            }
+            if (ReportEnabled()) {
+                NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            }
             RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
             for (const SlotChunk& chunk : it->slot_chunks) {
                 DiscardChunk(chunk.first_slot, chunk.count);
@@ -1027,6 +1018,9 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         }
         if (bucket.spans.size() >= kSpansPerStripe) {
             RecordedSpan& old = bucket.spans.front();
+            if (ReportEnabled()) {
+                NoteZeroAbSpanFate(old.draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            }
             RecycleSecondary(old.owner, old.secondary_cmdbuf, 0);
             for (const SlotChunk& chunk : old.slot_chunks) {
                 DiscardChunk(chunk.first_slot, chunk.count);
@@ -2146,7 +2140,8 @@ bool DrawWitness(const PublishedPipeline& entry, const ProgramWitness& vs_witnes
 
 bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
                     std::span<const u32> ps_ud, std::span<const u32> hs_ud,
-                    std::span<const u32> ds_ud, std::span<const u32> gs_ud) noexcept;
+                    std::span<const u32> ds_ud, std::span<const u32> gs_ud,
+                    bool* out_ce = nullptr) noexcept;
 bool GateFilterEnabled() noexcept;
 
 enum class WitnessCheck : u8 {
@@ -2692,7 +2687,8 @@ bool GateFilterEnabled() noexcept {
 
 bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
                     std::span<const u32> ps_ud, std::span<const u32> hs_ud,
-                    std::span<const u32> ds_ud, std::span<const u32> gs_ud) noexcept {
+                    std::span<const u32> ds_ud, std::span<const u32> gs_ud,
+                    bool* out_ce) noexcept {
     // One cached flag check when neither the diagnostic nor the filter is on.
     if (!(GateCheckEnabled() || GateFilterEnabled()) || entry.pipeline == nullptr) {
         return true;
@@ -2729,6 +2725,9 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
                                            pipeline.ReadyRootBytes(st)));
         if (ce_touches) {
             g_count.gate_ce.fetch_add(1, std::memory_order_relaxed);
+            if (out_ce != nullptr) {
+                *out_ce = true;
+            }
             allowed = false;
             continue;
         }
@@ -2754,7 +2753,40 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
     return allowed;
 }
 
+namespace {
+constexpr std::size_t kZeroAbFateSlots = 131072; // 1 MiB, allocated only under REPORT=1
+constexpr u64 kZeroAbFateAddrMask = (u64{1} << 56) - 1;
+std::once_flag g_zero_ab_fate_once;
+std::unique_ptr<std::atomic<u64>[]> g_zero_ab_fate;
+
+std::atomic<u64>* ZeroAbFateTable() noexcept {
+    std::call_once(g_zero_ab_fate_once, [] {
+        g_zero_ab_fate = std::make_unique<std::atomic<u64>[]>(kZeroAbFateSlots);
+    });
+    return g_zero_ab_fate.get();
+}
+
+std::size_t ZeroAbFateSlot(u64 addr) noexcept {
+    const u64 h = (addr >> 2) ^ (addr >> 19);
+    return std::size_t(h) & (kZeroAbFateSlots - 1);
+}
+
+void NoteDrawFate(u64 addr, ZeroAbInlineReason reason) noexcept {
+    if (addr == 0) {
+        return;
+    }
+    const u64 packed = (addr & kZeroAbFateAddrMask) | (u64(reason) << 56);
+    ZeroAbFateTable()[ZeroAbFateSlot(addr)].store(packed, std::memory_order_release);
+}
+} // namespace
+
 bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packet_addr) noexcept {
+    const auto reject_fate = [packet_addr](ZeroAbInlineReason reason) {
+        if (ReportEnabled()) {
+            NoteDrawFate(packet_addr, reason);
+        }
+        return false;
+    };
     const RecordProfScope bine_prof{ctx, RecordProf::RecordDraw};
     DcbStream& stream = ctx.streams.Active();
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
@@ -2775,13 +2807,13 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
         g_count.env_no_env.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "no_env", stream, nullptr);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
     if (!env.jitter_zero) {
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
         g_count.env_jitter.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "jitter", stream, nullptr);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
     // BB_V2_JITTER_SHADER: a scene span carries the pass's NDC jitter so the GPU thread can put
     // it into the pass's BDA buffer before the span's draws run. The value is the one the last
@@ -2793,18 +2825,18 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
         g_count.env_jitter_stale.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "jitter_stale", stream, nullptr);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
     if (!env.ready_layout || !env.bindless_set || !env.ready_set) {
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
         g_count.env_sets.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("env", "layout_or_sets", stream, nullptr);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
     if (!PrepArenaAvailable() || RowsBaseBda() == 0 || ctx.effective_regs == nullptr) {
         g_count.spans_rejected_state.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("state", nullptr, stream, nullptr);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
 
     const StagePrograms progs = ResolveStagePrograms(stream.shadow);
@@ -2816,7 +2848,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     if (!progs.valid_mode || vs == 0) {
         g_count.spans_rejected_state.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("state", "programs", stream, nullptr);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
     if (ZeroIndexEnabled() && stream.shadow.num_indices == 0 && ctx.build.open &&
         ctx.build.span.draws != 0) {
@@ -2830,11 +2862,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                       stream.shadow.num_indices == 0)) ||
          (!indexed && stream.shadow.num_indices == 0))) {
         g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-        if (ReportEnabled()) {
-            NoteZeroAbRecordReject(ZeroAbRecordReject::Index);
-        }
         ReportDrawReject("index", "slice", stream, nullptr, 0);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecIndex);
     }
 
     ResCache* const res_cache = ResCacheEnabled() ? &ctx.res_cache : nullptr;
@@ -2889,14 +2918,14 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_miss", "motion_unknown", stream, nullptr);
-                return false;
+                return reject_fate(ZeroAbInlineReason::RecOther);
             }
             if (motion_class == MotionClass::Dynamic && !MotionDynamicEnabled()) {
                 g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_miss", "motion_dynamic", stream, nullptr);
-                return false;
+                return reject_fate(ZeroAbInlineReason::RecOther);
             }
         }
         motion_draw = motion_class == MotionClass::Static ||
@@ -2948,7 +2977,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
             g_count.pipe_fmt_mismatch.fetch_add(1, std::memory_order_relaxed);
             ReportDrawReject("pipe_fmt_corrupt", nullptr, stream, nullptr);
-            return false;
+            return reject_fate(ZeroAbInlineReason::RecOther);
         }
         if (formats_known) {
             const u64 static_hash = HashGamePipelineStaticState(stream.shadow, prim);
@@ -3101,6 +3130,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 bool saw_statics_mismatch = false;
                 bool saw_witness_mismatch = false;
                 bool saw_witness_unresolved = false;
+                bool saw_gate_ce = false;
                 const PublishedPipeline* first_statics_candidate = nullptr;
                 matching_count = 0;
                 for (u32 i = 0; i < candidate_count; ++i) {
@@ -3146,7 +3176,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         if (!candidate->witness_valid || candidate->witness != draw_witness ||
                             !CheckSceneMipBias(*candidate, env.scene_mip_bias_active) ||
                             (GateFilterEnabled() &&
-                             !DrawGatesAllow(*candidate, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud))) {
+                             !DrawGatesAllow(*candidate, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud,
+                                             &saw_gate_ce))) {
                             saw_witness_mismatch = true;
                             continue;
                         }
@@ -3218,13 +3249,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     pub = matching[best];
                 } else {
                     g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+                    ZeroAbInlineReason pipe_reason = ZeroAbInlineReason::RecOther;
                     if (candidate_count == 0) {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-                        if (MultistageEnabled() && ReportEnabled() &&
-                            (hs != 0 || ds != 0 || gs != 0)) {
-                            g_count.zero_ab_rec_nocand_multistage.fetch_add(
-                                1, std::memory_order_relaxed);
-                        }
+                        pipe_reason = (hs != 0 || ds != 0 || gs != 0)
+                                          ? ZeroAbInlineReason::RecNocandMultistage
+                                          : ZeroAbInlineReason::RecNocandReady;
                         g_count.pipe_miss_nocand.fetch_add(1, std::memory_order_relaxed);
                         if (vs == 0) {
                             g_count.pipe_miss_vs_zero.fetch_add(1, std::memory_order_relaxed);
@@ -3244,28 +3274,30 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         g_count.pipe_no_plan.fetch_add(1, std::memory_order_relaxed);
                         ReportDrawReject("pipe_no_plan", nullptr, stream, nullptr,
                                          candidate_count);
+                    } else if (saw_gate_ce) {
+                        g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                        g_count.pipe_miss_witness.fetch_add(1, std::memory_order_relaxed);
+                        pipe_reason = ZeroAbInlineReason::RecCe;
+                        ReportDrawReject("pipe_miss", "gate_ce", stream, nullptr, candidate_count);
                     } else if (saw_witness_mismatch || saw_witness_unresolved) {
                         NoteWitnessMiss(saw_witness_mismatch);
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                         g_count.pipe_miss_witness.fetch_add(1, std::memory_order_relaxed);
-                        if (ReportEnabled()) {
-                            NoteZeroAbRecordReject(ZeroAbRecordReject::Witness);
-                        }
+                        pipe_reason = ZeroAbInlineReason::RecWitness;
                         ReportDrawReject("pipe_miss",
                                          saw_witness_mismatch ? "witness" : "witness_unresolved",
                                          stream, nullptr, candidate_count);
                     } else if (!saw_statics_mismatch && saw_fetch_mismatch) {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                         g_count.pipe_miss_fetch_addr.fetch_add(1, std::memory_order_relaxed);
+                        pipe_reason = ZeroAbInlineReason::RecFetch;
                         ReportDrawReject("pipe_miss", "fetch_addr", stream, nullptr,
                                          candidate_count);
                     } else {
                         g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                         g_count.pipe_miss_statics.fetch_add(1, std::memory_order_relaxed);
+                        pipe_reason = ZeroAbInlineReason::RecStatics;
                         if (ReportEnabled()) {
-                            NoteZeroAbRecordReject((!saw_statics_mismatch && saw_fetch_mismatch)
-                                                       ? ZeroAbRecordReject::Fetch
-                                                       : ZeroAbRecordReject::Statics);
                             if (first_statics_candidate != nullptr) {
                                 const StaticsMismatchKind kind = DiagnoseSnapshotStaticsMismatch(
                                     first_statics_candidate->snapshot, stream.shadow, stream.known,
@@ -3278,7 +3310,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         }
                         ReportDrawReject("pipe_miss", "statics", stream, nullptr, candidate_count);
                     }
-                    return false;
+                    return reject_fate(pipe_reason);
                 }
             }
             {
@@ -3300,11 +3332,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                          seeded.num_indices == 0)) ||
             (!indexed && seeded.num_indices == 0)) {
             g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-            if (ReportEnabled()) {
-                NoteZeroAbRecordReject(ZeroAbRecordReject::Index);
-            }
             ReportDrawReject("index", "slice", stream, pub, 0);
-            return false;
+            return reject_fate(ZeroAbInlineReason::RecIndex);
         }
         if (!seed_cache_hit) {
             const RecordProfScope bine_prof{ctx, RecordProf::HashStatic};
@@ -3314,7 +3343,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_seed.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_miss", "seed_hash", stream, pub, 0);
-                return false;
+                return reject_fate(ZeroAbInlineReason::RecStatics);
             }
         }
         // A sliced stream's shadow may not carry the color/depth words that made the selected
@@ -3344,7 +3373,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
                 g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("pipe_miss", "motion_seed", stream, pub);
-                return false;
+                return reject_fate(ZeroAbInlineReason::RecOther);
             }
             effective_motion_class = seeded_class;
         }
@@ -3369,7 +3398,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
             g_count.pipe_miss_register.fetch_add(1, std::memory_order_relaxed);
             ReportDrawReject("pipe_miss", "witness_register", stream, pub);
-            return false;
+            return reject_fate(ZeroAbInlineReason::RecWitness);
         }
     }
 
@@ -3387,7 +3416,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
         g_count.pipe_fmt_mismatch.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("pipe_fmt_mismatch", "all_masked", stream, pub);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
 
     bool use_pulled_twin =
@@ -3418,11 +3447,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     pub->vfetch_rejected.store(true, std::memory_order_release);
                 }
                 g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
-                if (ReportEnabled()) {
-                    NoteZeroAbRecordReject(ZeroAbRecordReject::Vfetch);
-                }
                 ReportDrawReject("vfetch", nullptr, stream, pub);
-                return false;
+                return reject_fate(ZeroAbInlineReason::RecVfetch);
             }
         } else if (GpuVbIbEnabled() && hw_vi.count > 0) {
             bool gpu_vb_hit = false;
@@ -3442,11 +3468,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 } else {
                     pub->vfetch_rejected.store(true, std::memory_order_release);
                     g_count.spans_rejected_vfetch.fetch_add(1, std::memory_order_relaxed);
-                    if (ReportEnabled()) {
-                        NoteZeroAbRecordReject(ZeroAbRecordReject::Vfetch);
-                    }
                     ReportDrawReject("vfetch_gpu_vb", nullptr, stream, pub);
-                    return false;
+                    return reject_fate(ZeroAbInlineReason::RecVfetch);
                 }
             }
         }
@@ -3488,14 +3511,14 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         }
         if (!ctx.build.open) {
             if (!BeginSpan(ctx, *pub, formats, env, packet_addr, *effective)) {
-                return false;
+                return reject_fate(ZeroAbInlineReason::RecOther);
             }
         }
 
         if (!ReserveSlot(ctx, slot)) {
             ReportDrawReject("limit", nullptr, stream, pub);
             CloseSpan(ctx, CloseReason::DrawReject);
-            return false;
+            return reject_fate(ZeroAbInlineReason::RecOther);
         }
     }
 
@@ -3504,18 +3527,15 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         const RecordProfScope bine_prof{ctx, RecordProf::ResolveIndex};
         if (!ResolveIndexCached(ctx, *effective, op, index_offset, index)) {
             g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-            if (ReportEnabled()) {
-                NoteZeroAbRecordReject(ZeroAbRecordReject::Index);
-            }
             ReportDrawReject("index", nullptr, stream, pub);
             CloseSpan(ctx, CloseReason::DrawReject);
-            return false;
+            return reject_fate(ZeroAbInlineReason::RecIndex);
         }
         RecordedSpan& span = ctx.build.span;
         if (index.is_mirror) {
             if (span.has_mirror_ib && span.expected_valid_version != index.valid_version) {
                 CloseSpan(ctx, CloseReason::DrawReject);
-                return false;
+                return reject_fate(ZeroAbInlineReason::RecOther);
             }
             span.has_mirror_ib = true;
             span.expected_valid_version = index.valid_version;
@@ -3527,7 +3547,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 if (use_hw_vi && hw_vi.count > 0 &&
                     g_gpu_memory->SourceVersion() != vb_source_version) {
                     CloseSpan(ctx, CloseReason::DrawReject);
-                    return false;
+                    return reject_fate(ZeroAbInlineReason::RecOther);
                 }
                 span.gpu_write_seq = g_gpu_memory->SourceVersion();
             }
@@ -3541,12 +3561,12 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
 
     if (!BeginSecondary(ctx)) {
         CloseSpan(ctx, CloseReason::DrawReject);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecOther);
     }
     u32 row = slot;
     if (pub->multistage && !ReserveMultiRow(slot, row)) {
         CloseSpan(ctx, CloseReason::DrawReject);
-        return false;
+        return reject_fate(ZeroAbInlineReason::RecMultistageRow);
     }
     vk::CommandBuffer cmd = ctx.build.cmdbuf;
     const vk::PipelineLayout layout = env.ready_layout;
@@ -3556,7 +3576,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         Shader::AbiV2::ReadyGpuPrepInput* input = InputPtr(slot);
         if (input == nullptr) {
             CloseSpan(ctx, CloseReason::DrawReject);
-            return false;
+            return reject_fate(ZeroAbInlineReason::RecOther);
         }
         // BB_GAME_VK_DIRECT_PREP_NO_ZERO: the arena is zeroed once at allocation and only this
         // recorder writes an input record, so the unused fields (flags, aux user data, verify
@@ -3718,6 +3738,10 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     ctx.build.slots.Advance();
     RecordedSpan& span = ctx.build.span;
     ++span.draws;
+    if (ReportEnabled()) {
+        span.draw_addrs.push_back(packet_addr);
+        NoteDrawFate(packet_addr, ZeroAbInlineReason::SpanNotTaken);
+    }
     span.ready_req_seq = std::max(span.ready_req_seq, draw_ready_req_seq);
     // The inline path reports every single-target draw to the temporal upscaler before its pass
     // begins (Rasterizer::NoteUpscalerDraw). The span's draws are executed in place of that walk,
@@ -4364,6 +4388,9 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
             if (frame <= it->publish_frame + 4) {
                 ++it;
                 continue;
+            }
+            if (ReportEnabled()) {
+                NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
             }
             RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
             for (const SlotChunk& chunk : it->slot_chunks) {
@@ -5421,21 +5448,29 @@ void Report() noexcept {
                 (unsigned long long)zero_ab.span_draws, no_ab_pct,
                 (unsigned long long)zero_ab.inline_draws, ab_inline_pct,
                 (unsigned long long)zero_ab.special_filter);
-    std::printf("Zero-AB inline breakdown: rec_witness %llu, rec_statics %llu, rec_fetch %llu, "
-                "rec_nocand_multistage %llu, rec_nocand_nonready %llu, rec_vfetch %llu, "
-                "rec_index %llu, rec_indirect %llu, exec_mem_vb %llu, exec_mem_ib %llu, "
-                "exec_other %llu\n",
+    std::printf("Zero-AB inline breakdown: rec_witness %llu, rec_ce %llu, rec_statics %llu, "
+                "rec_fetch %llu, rec_nocand_multistage %llu, rec_nocand_nonready %llu, "
+                "rec_nocand_ready %llu, rec_vfetch %llu, rec_index %llu, rec_indirect %llu, "
+                "rec_multistage_row %llu, rec_other %llu, exec_mem_vb %llu, exec_mem_ib %llu, "
+                "exec_other %llu, exec_evicted %llu, span_not_taken %llu, not_recorded %llu\n",
                 (unsigned long long)zero_ab.rec_witness,
+                (unsigned long long)zero_ab.rec_ce,
                 (unsigned long long)zero_ab.rec_statics,
                 (unsigned long long)zero_ab.rec_fetch,
                 (unsigned long long)zero_ab.rec_nocand_multistage,
                 (unsigned long long)zero_ab.rec_nocand_nonready,
+                (unsigned long long)zero_ab.rec_nocand_ready,
                 (unsigned long long)zero_ab.rec_vfetch,
                 (unsigned long long)zero_ab.rec_index,
                 (unsigned long long)zero_ab.rec_indirect,
+                (unsigned long long)zero_ab.rec_multistage_row,
+                (unsigned long long)zero_ab.rec_other,
                 (unsigned long long)zero_ab.exec_mem_vb,
                 (unsigned long long)zero_ab.exec_mem_ib,
-                (unsigned long long)zero_ab.exec_other);
+                (unsigned long long)zero_ab.exec_other,
+                (unsigned long long)zero_ab.exec_evicted,
+                (unsigned long long)zero_ab.span_not_taken,
+                (unsigned long long)zero_ab.not_recorded);
     if ((zero_ab.exec_mem_src_vb | zero_ab.exec_mem_src_ib | zero_ab.exec_mem_false_col |
          zero_ab.exec_mem_true_vb | zero_ab.exec_mem_true_ib | zero_ab.gpu_vb_twin_draws |
          zero_ab.gpu_ib_mirror_draws) != 0) {
@@ -6082,37 +6117,50 @@ void NoteZeroAbSpecialFilter() noexcept {
 }
 
 void NoteZeroAbIndirectDraw() noexcept {
-    g_count.zero_ab_rec_indirect.fetch_add(1, std::memory_order_relaxed);
+    g_count.zero_ab_reasons[std::size_t(ZeroAbInlineReason::RecIndirect)].fetch_add(
+        1, std::memory_order_relaxed);
 }
 
-void NoteZeroAbRecordReject(ZeroAbRecordReject reason) noexcept {
-    switch (reason) {
-    case ZeroAbRecordReject::Witness:
-        g_count.zero_ab_rec_witness.fetch_add(1, std::memory_order_relaxed);
-        break;
-    case ZeroAbRecordReject::Statics:
-        g_count.zero_ab_rec_statics.fetch_add(1, std::memory_order_relaxed);
-        break;
-    case ZeroAbRecordReject::Fetch:
-        g_count.zero_ab_rec_fetch.fetch_add(1, std::memory_order_relaxed);
-        break;
-    case ZeroAbRecordReject::Vfetch:
-        g_count.zero_ab_rec_vfetch.fetch_add(1, std::memory_order_relaxed);
-        break;
-    case ZeroAbRecordReject::Index:
-        g_count.zero_ab_rec_index.fetch_add(1, std::memory_order_relaxed);
-        break;
+void NoteZeroAbInlineReason(ZeroAbInlineReason reason) noexcept {
+    g_count.zero_ab_reasons[std::size_t(reason)].fetch_add(1, std::memory_order_relaxed);
+}
+
+ZeroAbInlineReason ResolveZeroAbInlineReason(u64 guest_draw_addr,
+                                             const GraphicsPipeline* pipeline) noexcept {
+    if (guest_draw_addr != 0) {
+        std::atomic<u64>& slot = ZeroAbFateTable()[ZeroAbFateSlot(guest_draw_addr)];
+        const u64 expected_addr = guest_draw_addr & kZeroAbFateAddrMask;
+        u64 val = slot.load(std::memory_order_acquire);
+        while ((val & kZeroAbFateAddrMask) == expected_addr) {
+            if (slot.compare_exchange_weak(val, 0, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+                const auto reason = ZeroAbInlineReason(val >> 56);
+                if (reason == ZeroAbInlineReason::RecNocandReady && pipeline != nullptr) {
+                    if (!pipeline->UsesReady()) {
+                        return ZeroAbInlineReason::RecNocandNonready;
+                    }
+                    if (pipeline->IsMultiStageReady()) {
+                        return ZeroAbInlineReason::RecNocandMultistage;
+                    }
+                }
+                return reason;
+            }
+        }
     }
+    if (pipeline != nullptr) {
+        if (!pipeline->UsesReady()) {
+            return ZeroAbInlineReason::RecNocandNonready;
+        }
+        if (pipeline->IsMultiStageReady() && !MultistageEnabled()) {
+            return ZeroAbInlineReason::RecNocandMultistage;
+        }
+    }
+    return ZeroAbInlineReason::NotRecorded;
 }
 
-void NoteZeroAbDrawKind(ZeroAbDrawKind kind) noexcept {
-    switch (kind) {
-    case ZeroAbDrawKind::MultiStageReady:
-        g_count.zero_ab_rec_nocand_multistage.fetch_add(1, std::memory_order_relaxed);
-        break;
-    case ZeroAbDrawKind::NonReady:
-        g_count.zero_ab_rec_nocand_nonready.fetch_add(1, std::memory_order_relaxed);
-        break;
+void NoteZeroAbSpanFate(std::span<const u64> draw_addrs, ZeroAbInlineReason reason) noexcept {
+    for (const u64 addr : draw_addrs) {
+        NoteDrawFate(addr, reason);
     }
 }
 
@@ -6193,17 +6241,6 @@ void NoteNonReadyDetail(const GraphicsPipeline& pipeline, u32 prim) noexcept {
     }
 }
 
-void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept {
-    if (draws == 0) {
-        return;
-    }
-    if (is_vb) {
-        g_count.zero_ab_exec_mem_vb.fetch_add(draws, std::memory_order_relaxed);
-    } else {
-        g_count.zero_ab_exec_mem_ib.fetch_add(draws, std::memory_order_relaxed);
-    }
-}
-
 bool GpuVbIbEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_GPU_VB_IB");
     return on;
@@ -6261,31 +6298,33 @@ void NoteZeroAbGpuIbMirrorDraw() noexcept {
     g_count.zero_ab_gpu_ib_mirror_draws.fetch_add(1, std::memory_order_relaxed);
 }
 
-void NoteZeroAbExecOther(u32 draws) noexcept {
-    if (draws != 0) {
-        g_count.zero_ab_exec_other.fetch_add(draws, std::memory_order_relaxed);
-    }
-}
-
 ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept {
     ZeroAbCountersSnapshot out;
     out.frames = g_count.zero_ab_frames.exchange(0, std::memory_order_relaxed);
     out.span_draws = g_count.zero_ab_span_draws.exchange(0, std::memory_order_relaxed);
     out.inline_draws = g_count.zero_ab_inline_draws.exchange(0, std::memory_order_relaxed);
     out.special_filter = g_count.zero_ab_special_filter.exchange(0, std::memory_order_relaxed);
-    out.rec_witness = g_count.zero_ab_rec_witness.exchange(0, std::memory_order_relaxed);
-    out.rec_statics = g_count.zero_ab_rec_statics.exchange(0, std::memory_order_relaxed);
-    out.rec_fetch = g_count.zero_ab_rec_fetch.exchange(0, std::memory_order_relaxed);
-    out.rec_nocand_multistage =
-        g_count.zero_ab_rec_nocand_multistage.exchange(0, std::memory_order_relaxed);
-    out.rec_nocand_nonready =
-        g_count.zero_ab_rec_nocand_nonready.exchange(0, std::memory_order_relaxed);
-    out.rec_vfetch = g_count.zero_ab_rec_vfetch.exchange(0, std::memory_order_relaxed);
-    out.rec_index = g_count.zero_ab_rec_index.exchange(0, std::memory_order_relaxed);
-    out.rec_indirect = g_count.zero_ab_rec_indirect.exchange(0, std::memory_order_relaxed);
-    out.exec_mem_vb = g_count.zero_ab_exec_mem_vb.exchange(0, std::memory_order_relaxed);
-    out.exec_mem_ib = g_count.zero_ab_exec_mem_ib.exchange(0, std::memory_order_relaxed);
-    out.exec_other = g_count.zero_ab_exec_other.exchange(0, std::memory_order_relaxed);
+    const auto take_reason = [](ZeroAbInlineReason r) {
+        return g_count.zero_ab_reasons[std::size_t(r)].exchange(0, std::memory_order_relaxed);
+    };
+    out.rec_witness = take_reason(ZeroAbInlineReason::RecWitness);
+    out.rec_ce = take_reason(ZeroAbInlineReason::RecCe);
+    out.rec_statics = take_reason(ZeroAbInlineReason::RecStatics);
+    out.rec_fetch = take_reason(ZeroAbInlineReason::RecFetch);
+    out.rec_nocand_multistage = take_reason(ZeroAbInlineReason::RecNocandMultistage);
+    out.rec_nocand_nonready = take_reason(ZeroAbInlineReason::RecNocandNonready);
+    out.rec_nocand_ready = take_reason(ZeroAbInlineReason::RecNocandReady);
+    out.rec_vfetch = take_reason(ZeroAbInlineReason::RecVfetch);
+    out.rec_index = take_reason(ZeroAbInlineReason::RecIndex);
+    out.rec_indirect = take_reason(ZeroAbInlineReason::RecIndirect);
+    out.rec_multistage_row = take_reason(ZeroAbInlineReason::RecMultistageRow);
+    out.rec_other = take_reason(ZeroAbInlineReason::RecOther);
+    out.exec_mem_vb = take_reason(ZeroAbInlineReason::ExecMemVb);
+    out.exec_mem_ib = take_reason(ZeroAbInlineReason::ExecMemIb);
+    out.exec_other = take_reason(ZeroAbInlineReason::ExecOther);
+    out.exec_evicted = take_reason(ZeroAbInlineReason::ExecEvicted);
+    out.span_not_taken = take_reason(ZeroAbInlineReason::SpanNotTaken);
+    out.not_recorded = take_reason(ZeroAbInlineReason::NotRecorded);
     out.exec_mem_src_vb = g_count.zero_ab_exec_mem_src_vb.exchange(0, std::memory_order_relaxed);
     out.exec_mem_src_ib = g_count.zero_ab_exec_mem_src_ib.exchange(0, std::memory_order_relaxed);
     out.exec_mem_false_col =

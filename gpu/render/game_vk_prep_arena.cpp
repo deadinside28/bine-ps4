@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "buffers/buffer.h"
+#include "render/game_vk_recorder.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_gpu_prep.h"
@@ -56,7 +57,7 @@ bool PrepArenaInitialize(const Instance& instance) {
     created->rows = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kCapacity) * sizeof(ReadyGpuDrawRow), VideoCore::MemoryType::DeviceLocal,
         "game vk direct rows");
-    const bool multistage = bb_env_on("BB_GAME_VK_DIRECT_MULTISTAGE");
+    const bool multistage = MultistageEnabled();
     if (multistage) {
         created->multi_rows = std::make_unique<VideoCore::Buffer>(
             instance, 0, u64(kMultiPrepCapacity) * sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow),

@@ -330,6 +330,9 @@ struct RecordedSpan {
     /// Sorted, coalesced GpuMemory block ranges [first_block, end_block) covered by this span's
     /// in-place bindings (index and hardware vertex buffers); empty means no in-place binding
     /// and no GPU-write check at execution.
+    /// BB_GAME_VK_DIRECT_REPORT: guest draw packet addresses in this span, for exact inline
+    /// breakdown attribution when the span is evicted or rejected at execute time.
+    std::vector<u64> draw_addrs{};
     std::vector<SpanIndexBlockRange> in_place_ranges{};
     /// Exact coalesced guest byte intervals [begin, end) for IB and HW VB bindings (populated
     /// under BB_GAME_VK_DIRECT_GPU_VB_IB or BB_GAME_VK_DIRECT_REPORT).
@@ -468,7 +471,7 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// (BB_GAME_VK_DIRECT_MOTION_DYNAMIC; off by default).
 [[nodiscard]] bool MotionDynamicEnabled() noexcept;
 /// Whether D1 admits multi-stage Ready pipelines (ES/GS/LS/HS)
-/// (BB_GAME_VK_DIRECT_MULTISTAGE; off by default).
+/// (BB_GAME_VK_DIRECT_MULTISTAGE; on by default with BB_GAME_VK_DIRECT).
 [[nodiscard]] bool MultistageEnabled() noexcept;
 /// Populates one ReadyGpuPrepInput record from `regs` (main vs_ud/ps_ud plus HS/DS/GS aux_ud
 /// according to `regs.stage_enable`), matching the ordinary Ready path's stage mapping.
@@ -610,17 +613,28 @@ void NoteVerifyPipelineMissing(u32 missing) noexcept;
 void NoteFlushReadyUncovered() noexcept;
 
 /// Zero-AB telemetry (BB_GAME_VK_DIRECT_REPORT=1): executed draws in D1 spans vs inline Stage A/B,
-/// plus the inline fallback breakdown.
-enum class ZeroAbRecordReject : u8 {
-    Witness,
-    Statics,
-    Fetch,
-    Vfetch,
-    Index,
-};
-enum class ZeroAbDrawKind : u8 {
-    MultiStageReady,
-    NonReady,
+/// plus the complete inline fallback breakdown (every Rasterizer::Draw / DrawIndirect after
+/// FilterDraw resolves to exactly one reason, so the sum equals ab_inline).
+enum class ZeroAbInlineReason : u8 {
+    RecWitness,
+    RecCe,
+    RecStatics,
+    RecFetch,
+    RecNocandMultistage,
+    RecNocandNonready,
+    RecNocandReady,
+    RecVfetch,
+    RecIndex,
+    RecIndirect,
+    RecMultistageRow,
+    RecOther,
+    ExecMemVb,
+    ExecMemIb,
+    ExecOther,
+    ExecEvicted,
+    SpanNotTaken,
+    NotRecorded,
+    Count,
 };
 struct ZeroAbCountersSnapshot {
     u64 frames = 0;
@@ -628,16 +642,23 @@ struct ZeroAbCountersSnapshot {
     u64 inline_draws = 0;
     u64 special_filter = 0;
     u64 rec_witness = 0;
+    u64 rec_ce = 0;
     u64 rec_statics = 0;
     u64 rec_fetch = 0;
     u64 rec_nocand_multistage = 0;
     u64 rec_nocand_nonready = 0;
+    u64 rec_nocand_ready = 0;
     u64 rec_vfetch = 0;
     u64 rec_index = 0;
     u64 rec_indirect = 0;
+    u64 rec_multistage_row = 0;
+    u64 rec_other = 0;
     u64 exec_mem_vb = 0;
     u64 exec_mem_ib = 0;
     u64 exec_other = 0;
+    u64 exec_evicted = 0;
+    u64 span_not_taken = 0;
+    u64 not_recorded = 0;
     u64 exec_mem_src_vb = 0;
     u64 exec_mem_src_ib = 0;
     u64 exec_mem_false_col = 0;
@@ -664,14 +685,14 @@ void NoteZeroAbSpanDraws(u32 draws) noexcept;
 void NoteZeroAbInlineDraw() noexcept;
 void NoteZeroAbSpecialFilter() noexcept;
 void NoteZeroAbIndirectDraw() noexcept;
-void NoteZeroAbRecordReject(ZeroAbRecordReject reason) noexcept;
-void NoteZeroAbDrawKind(ZeroAbDrawKind kind) noexcept;
+void NoteZeroAbInlineReason(ZeroAbInlineReason reason) noexcept;
+[[nodiscard]] ZeroAbInlineReason ResolveZeroAbInlineReason(u64 guest_draw_addr,
+                                                           const GraphicsPipeline* pipeline) noexcept;
+void NoteZeroAbSpanFate(std::span<const u64> draw_addrs, ZeroAbInlineReason reason) noexcept;
 void NoteNonReadyDetail(const GraphicsPipeline& pipeline, u32 prim) noexcept;
-void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept;
 void NoteZeroAbExecMemDetail(ZeroAbExecMemDetail detail, u32 draws) noexcept;
 void NoteZeroAbGpuVbTwinDraw() noexcept;
 void NoteZeroAbGpuIbMirrorDraw() noexcept;
-void NoteZeroAbExecOther(u32 draws) noexcept;
 [[nodiscard]] ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept;
 
 /// Prints the span counters (BB_GAME_VK_DIRECT_REPORT or at shutdown).
