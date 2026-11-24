@@ -5848,7 +5848,7 @@ void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept {
 }
 
 bool GpuVbIbEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_GPU_VB_IB");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_GPU_VB_IB");
     return on;
 }
 

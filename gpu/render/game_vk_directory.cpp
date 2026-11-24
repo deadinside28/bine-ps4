@@ -207,12 +207,14 @@ void ReplaceTemplateVariant(Me& me, const PublishedPipeline& from,
 
 } // namespace
 
+bool Enabled() noexcept;
+
 bool WitnessKeyEnabled() noexcept {
     const int override_val = g_witness_key_override.load(std::memory_order_acquire);
     if (override_val >= 0) {
         return override_val != 0;
     }
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_WITNESS_KEY");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_WITNESS_KEY");
     return enabled;
 }
 
