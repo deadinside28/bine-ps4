@@ -62,6 +62,47 @@ struct SpanIndexBlockRange {
     u64 first_block = 0;
     u64 end_block = 0;
 };
+/// Exact guest byte interval [begin, end) covered by an in-place index or vertex buffer binding.
+struct SpanByteRange {
+    u64 begin = 0;
+    u64 end = 0;
+};
+/// Notes [va, va + size) into a sorted, coalesced vector of half-open byte intervals [begin, end).
+/// Saturates at UINT64_MAX instead of wrapping.
+inline void NoteSpanByteRange(std::vector<SpanByteRange>& ranges, u64 va, u64 size) {
+    if (va == 0 || size == 0) {
+        return;
+    }
+    const u64 end = (size > ~u64{0} - va) ? ~u64{0} : (va + size);
+    if (!ranges.empty()) {
+        SpanByteRange& back = ranges.back();
+        if (va >= back.begin && va <= back.end) {
+            if (end > back.end) {
+                back.end = end;
+            }
+            return;
+        }
+    }
+    auto it = std::lower_bound(
+        ranges.begin(), ranges.end(), va,
+        [](const SpanByteRange& r, u64 v) { return r.end < v; });
+    if (it == ranges.end() || it->begin > end) {
+        ranges.insert(it, {va, end});
+        return;
+    }
+    it->begin = std::min(it->begin, va);
+    u64 merged_end = std::max(it->end, end);
+    auto erase_begin = it + 1;
+    auto erase_end = erase_begin;
+    while (erase_end != ranges.end() && erase_end->begin <= merged_end) {
+        merged_end = std::max(merged_end, erase_end->end);
+        ++erase_end;
+    }
+    it->end = merged_end;
+    if (erase_begin != erase_end) {
+        ranges.erase(erase_begin, erase_end);
+    }
+}
 /// Notes the blocks [va, va + size) covers into a sorted, coalesced vector of half-open block
 /// intervals [first_block, end_block). Never overflows.
 inline void NoteSpanIndexRange(std::vector<SpanIndexBlockRange>& ranges, u64 va, u64 size,
@@ -290,7 +331,13 @@ struct RecordedSpan {
     /// in-place bindings (index and hardware vertex buffers); empty means no in-place binding
     /// and no GPU-write check at execution.
     std::vector<SpanIndexBlockRange> in_place_ranges{};
+    /// Exact coalesced guest byte intervals [begin, end) for IB and HW VB bindings (populated
+    /// under BB_GAME_VK_DIRECT_GPU_VB_IB or BB_GAME_VK_DIRECT_REPORT).
+    std::vector<SpanByteRange> exact_ib_ranges{};
+    std::vector<SpanByteRange> exact_vb_ranges{};
     bool has_in_place = false;
+    bool has_mirror_ib = false;
+    u64 expected_valid_version = 0;
     /// Published HW-vfetch pipelines and their VB block ranges in this span, so TryExecuteSpan can
     /// mark only the offending pipeline(s) when in_place_gpu_modified rejects the span.
     struct SpanHwVbPub {
@@ -591,7 +638,27 @@ struct ZeroAbCountersSnapshot {
     u64 exec_mem_vb = 0;
     u64 exec_mem_ib = 0;
     u64 exec_other = 0;
+    u64 exec_mem_src_vb = 0;
+    u64 exec_mem_src_ib = 0;
+    u64 exec_mem_false_col = 0;
+    u64 exec_mem_true_vb = 0;
+    u64 exec_mem_true_ib = 0;
+    u64 gpu_vb_twin_draws = 0;
+    u64 gpu_ib_mirror_draws = 0;
 };
+enum class ZeroAbExecMemDetail : u8 {
+    SrcVb,
+    SrcIb,
+    FalseCollision,
+    TrueVb,
+    TrueIb,
+};
+[[nodiscard]] bool GpuVbIbEnabled() noexcept;
+void NoteGpuWrittenVbRange(u64 begin, u64 end) noexcept;
+[[nodiscard]] bool IsGpuWrittenVbRange(u64 va, u64 size) noexcept;
+void NoteGpuWrittenIbRange(u64 begin, u64 end) noexcept;
+[[nodiscard]] bool IsGpuWrittenIbRange(u64 va, u64 size) noexcept;
+void ResetGpuWrittenTablesForTest() noexcept;
 void NoteZeroAbFrame() noexcept;
 void NoteZeroAbSpanDraws(u32 draws) noexcept;
 void NoteZeroAbInlineDraw() noexcept;
@@ -600,6 +667,9 @@ void NoteZeroAbIndirectDraw() noexcept;
 void NoteZeroAbRecordReject(ZeroAbRecordReject reason) noexcept;
 void NoteZeroAbDrawKind(ZeroAbDrawKind kind) noexcept;
 void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept;
+void NoteZeroAbExecMemDetail(ZeroAbExecMemDetail detail, u32 draws) noexcept;
+void NoteZeroAbGpuVbTwinDraw() noexcept;
+void NoteZeroAbGpuIbMirrorDraw() noexcept;
 void NoteZeroAbExecOther(u32 draws) noexcept;
 [[nodiscard]] ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept;
 

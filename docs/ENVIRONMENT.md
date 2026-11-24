@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (415)
+## Tuning (416)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -203,6 +203,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_DELTA_FAST` | =1: finalize a span's register delta with reusable dense stamp arrays and an in-place sort instead of a vector copy and std::stable_sort (default: off) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
 | `BB_GAME_VK_DIRECT_EARLY_REJECT` | =0 (default 1): reject zero-index and motion_dynamic draws before program fetch/format/pipeline lookups (default: on) |
+| `BB_GAME_VK_DIRECT_GPU_VB_IB` | =1 (default 0): use exact byte ranges instead of 64 KiB BlockShift blocks for HasGpuWrittenInRange, switch GPU-written VBs per-VA (not sticky per-pipeline) to pulled CatalogTwin, and bind GPU-written IBs from GpuMemory mirrors with a compute-to-index barrier |
 | `BB_GAME_VK_DIRECT_HW_VFETCH_TWIN` | =1 (default 0): enable the pulled CatalogTwin fallback for HW_VFETCH pipelines whose spans are rejected by in_place_gpu_modified; on 2026-11-23 Deck D1 (s3) =1 reduced mem rejects (~7793 -> ~4486) but raised GPU work 36.84 -> 40.84 Gcycles and dropped FPS 21.28 -> 17.55 (default off) |
 | `BB_GAME_VK_DIRECT_MULTISTAGE` | =1 (default 0): admit multi-stage Ready pipelines (ES/GS/LS/HS) in BB_GAME_VK_DIRECT, keying by (vs/ls/es, hs, ds, gs, ps) and filling aux_ud in ReadyGpuPrepInput |
 | `BB_GAME_VK_DIRECT_PIPE_MEMO` | =0 (default 1): memoize per-GX-thread pipeline directory lookups (exact Path A and template candidates Path B) keyed by DirectoryGeneration() (default: on) |
@@ -1022,7 +1023,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (15)
+## Experimental (16)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1041,5 +1042,6 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |
 | `BB_GAME_VK_DIRECT_SUBMIT_INTERSECT` | =1: a guest submission closes another GX thread's open span when their address ranges intersect, not only when the span starts inside the submission (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =1: retire a flushed game span's secondary and prep chunks at the tick of the submission that actually carries their commands instead of the CurrentTick() read while recording them (default: off, the old tick) |
+| `BB_GAME_VK_DIRECT_WITNESS_KEY` | =1: include the draw's V#/T#/S# specialization witness in the directory key (KeyHash/EntrySlot) so multiple specializations of the same (vs, ps, static_hash, fetch, motion) coexist without overwriting each other (default: off) |
 | `BB_GAME_VK_IDLE_FLUSH` | =1: a long BB_GAME_VK_DIRECT decode hands the spans it has accumulated to the GPU as soon as the GPU is idle instead of waiting for the guest submission's end (mid-DCB, off by default) |
 | `BB_READY_UNKNOWN_SCOPED` | =1: a CPU fallback command write waits for a queued Ready draw with unresolved reads (unknown_tick) only when the write range has at least one 64 KiB page backed in the Ready page table; outside that window no Ready module - resolved or not - can read the bytes, so the write does not wait (default off: the old global wait) |

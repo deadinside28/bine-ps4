@@ -823,6 +823,74 @@ void TestDirectoryMotionKey() {
     GVK::Shutdown();
 }
 
+/// With BB_GAME_VK_DIRECT_WITNESS_KEY=1, two entries with the same (vs, ps, static, fetch,
+/// motion) and different V#/T#/S# specialization witnesses occupy separate directory slots and do
+/// not overwrite or shadow each other.
+void TestDirectoryWitnessKey() {
+    constexpr u64 vs = 0xB1000;
+    constexpr u64 ps = 0xB2000;
+    constexpr u64 statics = 0xB1;
+    constexpr u64 fetch = 0x0000B3000000ull;
+    constexpr u64 w1 = 0x1111222233334444ull;
+    constexpr u64 w2 = 0x5555666677778888ull;
+
+    // Default (flag off): both map to the same slot, so the second publication is ignored.
+    GVK::SetWitnessKeyForTest(0);
+    GVK::Initialize();
+    auto off_first = MakeEntry(vs, ps, statics, 0xB2, 0xB3, 0xB4, 0xB5, true, fetch, false);
+    off_first->witness = w1;
+    off_first->witness_valid = true;
+    const GVK::PublishedPipeline* const off_first_raw = off_first.get();
+    GVK::PublishPipeline(std::move(off_first));
+    auto off_second = MakeEntry(vs, ps, statics, 0xB2, 0xB3, 0xB4, 0xB5, true, fetch, false);
+    off_second->witness = w2;
+    off_second->witness_valid = true;
+    GVK::PublishPipeline(std::move(off_second));
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, w2) == off_first_raw,
+          "with WITNESS_KEY=0, different witnesses share the single slot");
+    GVK::Shutdown();
+
+    // Flag on: two witnesses get two separate slots and coexist in templates.
+    GVK::SetWitnessKeyForTest(1);
+    GVK::Initialize();
+    auto on_first = MakeEntry(vs, ps, statics, 0xB2, 0xB3, 0xB4, 0xB5, true, fetch, false);
+    on_first->witness = w1;
+    on_first->witness_valid = true;
+    const GVK::PublishedPipeline* const on_first_raw = on_first.get();
+    GVK::PublishPipeline(std::move(on_first));
+    auto on_second = MakeEntry(vs, ps, statics, 0xB2, 0xB3, 0xB4, 0xB5, true, fetch, false);
+    on_second->witness = w2;
+    on_second->witness_valid = true;
+    const GVK::PublishedPipeline* const on_second_raw = on_second.get();
+    GVK::PublishPipeline(std::move(on_second));
+
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, w1) == on_first_raw,
+          "with WITNESS_KEY=1, witness 1 finds its own slot");
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, w2) == on_second_raw,
+          "with WITNESS_KEY=1, witness 2 finds its own slot");
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, 0x9999ull) == nullptr,
+          "with WITNESS_KEY=1, an unknown witness misses");
+    Check(GVK::HasStableEntry(vs, ps, statics, fetch, 0xB5, false, 0, 0, 0, w1) &&
+              GVK::HasStableEntry(vs, ps, statics, fetch, 0xB5, false, 0, 0, 0, w2),
+          "stability is tracked per witness slot");
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
+    Check(GVK::FindCandidates(vs, ps, candidates) == 2,
+          "both witness variants stay candidates of the pair");
+
+    GVK::FetchWitness fw;
+    fw.fetch_spec_hash = 0xCAFEBABEull;
+    fw.valid = true;
+    fw.attributes.push_back(GVK::WitnessAttribute{.sgpr_base = 2, .dword_offset = 4});
+    GVK::PublishFetchWitness(fetch, fw);
+    const GVK::FetchWitness* const found_fw = GVK::FindFetchWitness(fetch);
+    Check(found_fw != nullptr && found_fw->valid && found_fw->fetch_spec_hash == 0xCAFEBABEull &&
+              found_fw->attributes.size() == 1,
+          "PublishFetchWitness/FindFetchWitness round-trips fetch attributes");
+
+    GVK::Shutdown();
+    GVK::SetWitnessKeyForTest(-1);
+}
+
 /// The format witness of a program is published once per program address and answers null until
 /// then and after shutdown; its misses are counted apart from the ordinary pipeline misses.
 void TestDirectoryProgramWitness() {
@@ -3487,10 +3555,78 @@ void TestMultistagePrepInputAndDirectory() {
           "template table isolates LsHs candidates");
     Check(GVK::FindCandidates(0xA000, 0xB000, cands, 0, 0, 0xE000) == 1 && cands[0] == raw_esgs,
           "template table isolates EsGs candidates");
+
+    // VGT_LS_HS_CONFIG masking under STATICS_MASK: ignored when !hs_en, bits 0..19 checked when
+    // hs_en=1 (bits 20..31 are reserved padding).
+    Gcn::Regs snap_regs{};
+    snap_regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::EsGs;
+    snap_regs.ls_hs_config.num_patches = 4;
+    snap_regs.ls_hs_config.hs_input_control_points = 3;
+    GVK::PipelineRegSnapshot esgs_snap{};
+    GVK::CaptureRegSnapshot(snap_regs, esgs_snap);
+    Gcn::Regs live_regs = snap_regs;
+    live_regs.ls_hs_config.num_patches = 8;
+    std::array<u64, (0xD000 + 63) / 64> written{};
+    written[0xA2D6 / 64] |= u64{1} << (0xA2D6 % 64);
+    Check(!GVK::SnapshotMatchesWrittenStatics(esgs_snap, live_regs, written, 0xD000, false),
+          "unmasked SnapshotMatchesWrittenStatics rejects ls_hs mismatch when !hs_en");
+    Check(GVK::SnapshotMatchesWrittenStatics(esgs_snap, live_regs, written, 0xD000, true),
+          "masked SnapshotMatchesWrittenStatics ignores ls_hs when !hs_en");
+
+    snap_regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::LsHs;
+    GVK::PipelineRegSnapshot lshs_snap{};
+    GVK::CaptureRegSnapshot(snap_regs, lshs_snap);
+    live_regs = snap_regs;
+    live_regs.reg_array[0xA2D6] |= 0xFFF00000u; // reserved bits 20..31
+    Check(GVK::SnapshotMatchesWrittenStatics(lshs_snap, live_regs, written, 0xD000, true),
+          "masked SnapshotMatchesWrittenStatics ignores reserved ls_hs bits when hs_en=1");
+    live_regs.ls_hs_config.num_patches = 8;
+    Check(!GVK::SnapshotMatchesWrittenStatics(lshs_snap, live_regs, written, 0xD000, true),
+          "masked SnapshotMatchesWrittenStatics still rejects num_patches change when hs_en=1");
+
     GVK::Shutdown();
 }
 
 } // namespace
+
+void TestGpuVbIbRangeAndTables() {
+    std::vector<GVK::SpanByteRange> ranges;
+    GVK::NoteSpanByteRange(ranges, 0, 128);
+    GVK::NoteSpanByteRange(ranges, 0x1000, 0);
+    Check(ranges.empty(), "zero va or size is ignored in NoteSpanByteRange");
+
+    GVK::NoteSpanByteRange(ranges, 0x1000200, 0x100);
+    GVK::NoteSpanByteRange(ranges, 0x1005000, 0x200);
+    Check(ranges.size() == 2, "separate ranges inside one 64 KiB block stay separate");
+
+    GVK::NoteSpanByteRange(ranges, 0x1000300, 0x100); // adjacent to 0x1000200..0x1000300
+    Check(ranges.size() == 2 && ranges[0].begin == 0x1000200 && ranges[0].end == 0x1000400,
+          "adjacent exact ranges coalesce");
+
+    GVK::NoteSpanByteRange(ranges, 0x1000380, 0x4D00); // bridges both ranges
+    Check(ranges.size() == 1 && ranges[0].begin == 0x1000200 && ranges[0].end == 0x1005200,
+          "bridging exact range merges existing intervals");
+
+    GVK::NoteSpanByteRange(ranges, ~u64{0} - 16, 64);
+    Check(ranges.size() == 2 && ranges[1].end == ~u64{0},
+          "NoteSpanByteRange saturates at UINT64_MAX");
+
+    GVK::ResetGpuWrittenTablesForTest();
+    GVK::NoteGpuWrittenVbRange(0x1000200, 0x1000400);
+    Check(GVK::IsGpuWrittenVbRange(0x1000000, 64),
+          "same 4 KiB page as GPU-written VB matches");
+    Check(!GVK::IsGpuWrittenVbRange(0x1005000, 64),
+          "different 4 KiB page in same 64 KiB block does not false-collide");
+    Check(!GVK::IsGpuWrittenIbRange(0x1000200, 64),
+          "GPU-written VB table does not pollute IB table");
+
+    GVK::NoteGpuWrittenIbRange(0x2000800, 0x2002800);
+    Check(GVK::IsGpuWrittenIbRange(0x2001000, 64) && GVK::IsGpuWrittenIbRange(0x2002000, 64),
+          "multi-page GPU-written IB range marks all spanned 4 KiB pages");
+    Check(!GVK::IsGpuWrittenIbRange(0x2003000, 64),
+          "page after GPU-written IB range does not match");
+    GVK::ResetGpuWrittenTablesForTest();
+}
 
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
@@ -3512,6 +3648,7 @@ int main() {
     TestDirectory();
     TestDirectoryFetchKey();
     TestDirectoryMotionKey();
+    TestDirectoryWitnessKey();
     TestDirectoryProgramWitness();
     TestDirectoryAdaptiveRefreshGeneration();
     TestDirectoryMultiVariant();
@@ -3557,6 +3694,7 @@ int main() {
     TestPipeMemoGenerationInvalidation();
     TestZeroAbCountersSnapshotAndReset();
     TestMultistagePrepInputAndDirectory();
+    TestGpuVbIbRangeAndTables();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

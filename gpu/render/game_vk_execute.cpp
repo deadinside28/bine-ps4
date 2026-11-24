@@ -382,12 +382,25 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     if (span.has_in_place) {
         if (memory.SourceVersion() != span.gpu_write_seq) {
             if (ReportEnabled()) {
-                NoteZeroAbExecMem(!span.hw_vb_pubs.empty(), span.draws);
+                const bool is_vb = !span.hw_vb_pubs.empty();
+                NoteZeroAbExecMem(is_vb, span.draws);
+                NoteZeroAbExecMemDetail(is_vb ? ZeroAbExecMemDetail::SrcVb
+                                              : ZeroAbExecMemDetail::SrcIb,
+                                        span.draws);
             }
             ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_write_seq,
                                 memory.SourceVersion(), "source_version");
             return reject(ExecuteReject::Mem);
         }
+    }
+    if (span.has_mirror_ib && memory.ValidVersion() != span.expected_valid_version) {
+        if (ReportEnabled()) {
+            NoteZeroAbExecMem(false, span.draws);
+            NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::SrcIb, span.draws);
+        }
+        ReportExecuteReject(ExecuteReject::Mem, span, span.expected_valid_version,
+                            memory.ValidVersion(), "mirror_valid_version");
+        return reject(ExecuteReject::Mem);
     }
 
     Scheduler& scheduler = rasterizer.GetScheduler();
@@ -401,33 +414,101 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     // An in-place index or vertex buffer read reads guest RAM: a GPU write into those blocks may
     // live only in a VRAM mirror, so it must fall back inline before the span's commands run.
     if (span.has_in_place) {
-        const u32 block_shift = memory.BlockShift();
         VideoCore::BufferCache& buffer_cache = rasterizer.GetBufferCache();
-        for (const SpanIndexBlockRange& range : span.in_place_ranges) {
-            if (range.end_block <= range.first_block) {
-                continue;
-            }
-            const u64 addr = range.first_block << block_shift;
-            const u64 size = SpanIndexRangeBytes(range, block_shift);
-            if (size == 0) {
-                continue;
-            }
-            if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
-                bool vb_overlap = false;
-                for (const RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
-                    if (item.first_block < range.end_block && range.first_block < item.end_block) {
-                        vb_overlap = true;
-                        if (GameVkDirect::HwVfetchTwinEnabled() && item.pub != nullptr) {
-                            item.pub->gpu_vb_rejected.store(true, std::memory_order_release);
+        if (GpuVbIbEnabled()) {
+            for (const SpanByteRange& range : span.exact_vb_ranges) {
+                if (range.end <= range.begin) {
+                    continue;
+                }
+                const u64 size = range.end - range.begin;
+                if (buffer_cache.HasGpuWrittenInRange(range.begin, size)) {
+                    NoteGpuWrittenVbRange(range.begin, range.end);
+                    if (HwVfetchTwinEnabled()) {
+                        const u32 block_shift = memory.BlockShift();
+                        const u64 first_block = range.begin >> block_shift;
+                        const u64 end_block = ((range.end - 1) >> block_shift) + 1;
+                        for (const RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                            if (item.first_block < end_block && first_block < item.end_block &&
+                                item.pub != nullptr) {
+                                item.pub->gpu_vb_rejected.store(true, std::memory_order_release);
+                            }
                         }
                     }
+                    if (ReportEnabled()) {
+                        NoteZeroAbExecMem(true, span.draws);
+                        NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::TrueVb, span.draws);
+                    }
+                    ReportExecuteReject(ExecuteReject::Mem, span, range.begin, size,
+                                        "in_place_gpu_modified_vb");
+                    return reject(ExecuteReject::Mem);
                 }
-                if (ReportEnabled()) {
-                    NoteZeroAbExecMem(vb_overlap, span.draws);
+            }
+            for (const SpanByteRange& range : span.exact_ib_ranges) {
+                if (range.end <= range.begin) {
+                    continue;
                 }
-                ReportExecuteReject(ExecuteReject::Mem, span, addr, size,
-                                    "in_place_gpu_modified");
-                return reject(ExecuteReject::Mem);
+                const u64 size = range.end - range.begin;
+                if (buffer_cache.HasGpuWrittenInRange(range.begin, size)) {
+                    NoteGpuWrittenIbRange(range.begin, range.end);
+                    if (ReportEnabled()) {
+                        NoteZeroAbExecMem(false, span.draws);
+                        NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::TrueIb, span.draws);
+                    }
+                    ReportExecuteReject(ExecuteReject::Mem, span, range.begin, size,
+                                        "in_place_gpu_modified_ib");
+                    return reject(ExecuteReject::Mem);
+                }
+            }
+        } else {
+            const u32 block_shift = memory.BlockShift();
+            for (const SpanIndexBlockRange& range : span.in_place_ranges) {
+                if (range.end_block <= range.first_block) {
+                    continue;
+                }
+                const u64 addr = range.first_block << block_shift;
+                const u64 size = SpanIndexRangeBytes(range, block_shift);
+                if (size == 0) {
+                    continue;
+                }
+                if (buffer_cache.HasGpuWrittenInRange(addr, size)) {
+                    bool vb_overlap = false;
+                    for (const RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                        if (item.first_block < range.end_block && range.first_block < item.end_block) {
+                            vb_overlap = true;
+                            if (GameVkDirect::HwVfetchTwinEnabled() && item.pub != nullptr) {
+                                item.pub->gpu_vb_rejected.store(true, std::memory_order_release);
+                            }
+                        }
+                    }
+                    if (ReportEnabled()) {
+                        NoteZeroAbExecMem(vb_overlap, span.draws);
+                        bool exact_vb = false;
+                        bool exact_ib = false;
+                        for (const SpanByteRange& er : span.exact_vb_ranges) {
+                            if (er.end > er.begin &&
+                                buffer_cache.HasGpuWrittenInRange(er.begin, er.end - er.begin)) {
+                                exact_vb = true;
+                                break;
+                            }
+                        }
+                        if (!exact_vb) {
+                            for (const SpanByteRange& er : span.exact_ib_ranges) {
+                                if (er.end > er.begin &&
+                                    buffer_cache.HasGpuWrittenInRange(er.begin, er.end - er.begin)) {
+                                    exact_ib = true;
+                                    break;
+                                }
+                            }
+                        }
+                        NoteZeroAbExecMemDetail(exact_vb   ? ZeroAbExecMemDetail::TrueVb
+                                                : exact_ib ? ZeroAbExecMemDetail::TrueIb
+                                                           : ZeroAbExecMemDetail::FalseCollision,
+                                                span.draws);
+                    }
+                    ReportExecuteReject(ExecuteReject::Mem, span, addr, size,
+                                        "in_place_gpu_modified");
+                    return reject(ExecuteReject::Mem);
+                }
             }
         }
     }

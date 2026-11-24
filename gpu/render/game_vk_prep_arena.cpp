@@ -21,6 +21,7 @@ using Shader::AbiV2::ReadyGpuPrepDispatchPush;
 using Shader::AbiV2::ReadyGpuPrepInput;
 
 constexpr u32 kCapacity = kPrepCapacity;
+constexpr u32 kInvalidMultiRow = ~0u;
 
 struct Me {
     std::unique_ptr<VideoCore::Buffer> inputs;
@@ -33,6 +34,10 @@ struct Me {
     std::mutex slot_list_mutex;
     SlotListRing slot_ring;
     PrepChunkPool pool;
+    std::mutex multi_pool_mutex;
+    std::vector<u64> multi_ticks;
+    std::vector<u32> multi_row_for_slot;
+    u32 multi_cursor = 0;
     bool available = false;
 };
 
@@ -54,8 +59,10 @@ bool PrepArenaInitialize(const Instance& instance) {
     const bool multistage = bb_env_on("BB_GAME_VK_DIRECT_MULTISTAGE");
     if (multistage) {
         created->multi_rows = std::make_unique<VideoCore::Buffer>(
-            instance, 0, u64(kCapacity) * sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow),
+            instance, 0, u64(kMultiPrepCapacity) * sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow),
             VideoCore::MemoryType::DeviceLocal, "game vk direct multi rows");
+        created->multi_ticks.assign(kMultiPrepCapacity, 0);
+        created->multi_row_for_slot.assign(kCapacity, kInvalidMultiRow);
     }
     created->slot_list = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kSlotListCapacity) * sizeof(u32), VideoCore::MemoryType::HostCached,
@@ -80,9 +87,19 @@ bool PrepArenaInitialize(const Instance& instance) {
         created->slot_list->Flush(0, u64(kSlotListCapacity) * sizeof(u32));
     }
     me = std::move(created);
-    std::printf("Game VK direct: prep arena %u slots (%zu B input, %zu B row), inputs at %p\n",
-                kCapacity, sizeof(ReadyGpuPrepInput), sizeof(ReadyGpuDrawRow),
-                static_cast<void*>(me->inputs->mapped_data.data()));
+    if (multistage) {
+        std::printf("Game VK direct: prep arena %u slots (%zu B input, %zu B row) + %u multi "
+                    "slots (%zu B row, %.2f MiB), inputs at %p\n",
+                    kCapacity, sizeof(ReadyGpuPrepInput), sizeof(ReadyGpuDrawRow),
+                    kMultiPrepCapacity, sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow),
+                    double(u64(kMultiPrepCapacity) * sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow)) /
+                        (1024.0 * 1024.0),
+                    static_cast<void*>(me->inputs->mapped_data.data()));
+    } else {
+        std::printf("Game VK direct: prep arena %u slots (%zu B input, %zu B row), inputs at %p\n",
+                    kCapacity, sizeof(ReadyGpuPrepInput), sizeof(ReadyGpuDrawRow),
+                    static_cast<void*>(me->inputs->mapped_data.data()));
+    }
     return true;
 }
 
@@ -99,6 +116,26 @@ bool ReserveChunk(u32 count, u32& out_first_slot) noexcept {
         return false;
     }
     return me->pool.Reserve(count, out_first_slot);
+}
+
+bool ReserveMultiRow(u32 input_slot, u32& out_row_id) noexcept {
+    if (!PrepArenaAvailable() || !me->multi_rows || input_slot >= kCapacity) {
+        return false;
+    }
+    const u64 done = me->pool.completed_tick.load(std::memory_order_acquire);
+    std::scoped_lock lk{me->multi_pool_mutex};
+    for (u32 probe = 0; probe < kMultiPrepCapacity; ++probe) {
+        const u32 r = (me->multi_cursor + probe) % kMultiPrepCapacity;
+        const u64 t = me->multi_ticks[r];
+        if (t == 0 || (t != kRecordingTick && t <= done)) {
+            me->multi_ticks[r] = kRecordingTick;
+            me->multi_cursor = (r + 1) % kMultiPrepCapacity;
+            me->multi_row_for_slot[input_slot] = r;
+            out_row_id = r;
+            return true;
+        }
+    }
+    return false;
 }
 
 Shader::AbiV2::ReadyGpuPrepInput* InputPtr(u32 slot) noexcept {
@@ -161,12 +198,43 @@ void DiscardChunk(u32 first_slot, u32 count) noexcept {
     if (!PrepArenaAvailable()) {
         return;
     }
+    if (me->multi_rows) {
+        const u32 end = std::min(first_slot + count, kCapacity);
+        std::scoped_lock lk{me->multi_pool_mutex};
+        for (u32 s = first_slot; s < end; ++s) {
+            const u32 r = me->multi_row_for_slot[s];
+            if (r != kInvalidMultiRow) {
+                const u64 disp =
+                    me->pool.chunks[s / kPrepChunkSlots].dispatched_tick.load(
+                        std::memory_order_acquire);
+                me->multi_ticks[r] = disp;
+                me->multi_row_for_slot[s] = kInvalidMultiRow;
+            }
+        }
+    }
     me->pool.Discard(first_slot, count);
 }
 
 void TrackSubmittedRange(u32 first_slot, u32 count, u64 tick) noexcept {
     if (!PrepArenaAvailable()) {
         return;
+    }
+    if (me->multi_rows) {
+        const u32 end = std::min(first_slot + count, kCapacity);
+        const u64 mark = tick != 0 ? tick : 1;
+        std::scoped_lock lk{me->multi_pool_mutex};
+        for (u32 s = first_slot; s < end; ++s) {
+            const u32 r = me->multi_row_for_slot[s];
+            if (r != kInvalidMultiRow) {
+                const u64 disp =
+                    me->pool.chunks[s / kPrepChunkSlots].dispatched_tick.load(
+                        std::memory_order_acquire);
+                const u64 retire = std::max(mark, disp);
+                const u64 prev = me->multi_ticks[r];
+                me->multi_ticks[r] = prev == kRecordingTick ? retire : std::max(prev, retire);
+                me->multi_row_for_slot[s] = kInvalidMultiRow;
+            }
+        }
     }
     me->pool.TrackSubmitted(first_slot, count, tick);
 }
