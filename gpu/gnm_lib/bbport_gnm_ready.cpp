@@ -1415,6 +1415,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 const auto res = Vulkan::V2Ready::PreRegisterImageSlot(dwords, spec_key);
                 BbResources::ReadyValues::MemoFill fill;
                 fill.status = ValueStatusOf(res.status);
+                fill.table_slot = res.table_slot;
                 fill.required_seq = res.required_seq;
                 fill.image_tag = res.image_tag;
                 fill.image_gen = res.image_gen;
@@ -1459,6 +1460,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 const auto res = Vulkan::V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
                 BbResources::ReadyValues::MemoFill sampler_fill;
                 sampler_fill.status = ValueStatusOf(res.status);
+                sampler_fill.table_slot = res.table_slot;
                 sampler_fill.required_seq = res.required_seq;
                 sampler_fill.epoch = sampler_epoch;
                 BbResources::ReadyValues::ShadowSamplerMemo(

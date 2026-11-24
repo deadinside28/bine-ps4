@@ -47,6 +47,7 @@ enum class RegStatus : u8 {
 
 struct ReadyRegisterResult {
     RegStatus status = RegStatus::Missing;
+    u16 table_slot = 0xFFFFu;
     u64 required_seq = 0;
     /// The render-target image the T# was tagged with in the registration table, as index + 1
     /// (0: the key has no tagged image). The by-value registry keys the memo's write generation

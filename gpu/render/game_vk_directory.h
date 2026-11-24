@@ -76,6 +76,7 @@ struct WitnessResource {
     u32 sampler_edits = 0;
     u8 table_mask = 0;
     u8 bindless_kind = 0;
+    u8 ordinal = 255;
     bool force_degamma = false;
     bool apply_scene_mip_bias = false;
     u32 expected_spec_key = 0; ///< ReadyImageSpecKey / ReadySamplerSpecKey of the module
@@ -99,6 +100,7 @@ struct ProgramWitness {
     /// D1 records only the gated static class (motion_param 0) and leaves instanced history to
     /// the ordinary path.
     bool motion_instance_matrix = false;
+    bool has_storage_image = false;
     /// Every bindless sampled image and sampler of the plan with the compilation's expected
     /// spec key: D1 must register the draw's own T#/S# and only record a draw whose live spec
     /// key matches the one the module was compiled for.
