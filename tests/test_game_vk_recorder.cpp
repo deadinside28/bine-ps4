@@ -2201,6 +2201,48 @@ void TestDcbStreamSeedVersion() {
           "created streams get unique serials");
 }
 
+/// Granular static_regs_version vs dynamic_version and DrawCache key/tag validation.
+void TestGranularSeedAndDrawCache() {
+    Check(GVK::StaticSeedWordMask(0xA200) == 0u,
+          "DB_DEPTH_CONTROL (0xA200) is purely dynamic and does not affect static seed");
+    Check(GVK::StaticSeedWordMask(0xA205, true) == 0x000800F8u,
+          "PA_SU_SC_MODE_CNTL (0xA205) masks out cull/front-face dynamic bits");
+    Check(GVK::StaticSeedWordMask(0xA205, false) == ~0u,
+          "PA_SU_SC_MODE_CNTL (0xA205) keeps all bits when mask_statics is false");
+    Check(GVK::StaticSeedWordMask(0xA203) == ~0u,
+          "DB_SHADER_CONTROL (0xA203) is a full static seed word");
+    Check(GVK::StaticSeedWordMask(0xA318 + 4) == ~0u && GVK::StaticSeedWordMask(0xA318 + 1) == 0u,
+          "CB_COLOR0 info (+4) is static while pitch (+1) is not");
+
+    GVK::DcbStream stream;
+    Check(stream.static_regs_version == 0 && stream.dynamic_version == 0,
+          "fresh stream starts with granular versions at 0");
+    stream.MarkKnown(0xA200, 1); // DB_DEPTH_CONTROL: dynamic snapshot word
+    Check(stream.static_regs_version == 0 && stream.dynamic_version == 1,
+          "dynamic snapshot word bumps dynamic_version, not static_regs_version");
+    stream.MarkKnown(0xA203, 1); // DB_SHADER_CONTROL: static snapshot word
+    Check(stream.static_regs_version == 1 && stream.dynamic_version == 1,
+          "static snapshot word bumps static_regs_version");
+    stream.MarkKnown(0xA203, 1);
+    Check(stream.static_regs_version == 1 && stream.dynamic_version == 1,
+          "rewriting known word does not bump granular versions");
+
+    GVK::DrawCache::Key a{};
+    a.vs = 0x1000;
+    a.ps = 0x2000;
+    a.material_hash = 0x12345678ull;
+    GVK::DrawCache::Key b = a;
+    Check(GVK::DrawCache::KeysEqual(a, b), "identical DrawCache keys match");
+    b.material_hash = 0x87654321ull;
+    Check(!GVK::DrawCache::KeysEqual(a, b), "changed material_hash invalidates DrawCache key");
+
+    GVK::DrawResTags tags;
+    tags.Add(0, 1);
+    Check(tags.count == 0 && tags.StillValid(), "tag 0 is ignored and always valid");
+    tags.Add(GVK::ResCache::kMaxImageTag + 1, 1);
+    Check(tags.overflow && !tags.StillValid(), "out-of-range image tag marks overflow");
+}
+
 /// The streaming digest the recorder folds in while it walks: an overwrite of the ring buffer
 /// after publication must not change the digest the span committed.
 void TestIncrementalPacketHash() {
@@ -3686,6 +3728,7 @@ int main() {
     TestSpanDeltaTracker();
     TestSpanDeltaTrackerFastFinalize();
     TestDcbStreamSeedVersion();
+    TestGranularSeedAndDrawCache();
     TestTargetHintFlagTracking();
     TestDcbStreamsInterleave();
     TestPacketClassification();

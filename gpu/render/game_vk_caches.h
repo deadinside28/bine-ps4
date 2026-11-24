@@ -103,7 +103,9 @@ struct ResCache {
     }
 
     [[nodiscard]] bool LookupImage(const ImageKey& key, const Epoch& current_epoch,
-                                   u64& out_required_seq, bool& out_is_null) const noexcept {
+                                   u64& out_required_seq, bool& out_is_null,
+                                   u32* out_image_tag = nullptr,
+                                   u64* out_image_gen = nullptr) const noexcept {
         const ImageEntry& entry = images[ImageSlot(key)];
         if (!entry.valid || !(entry.epoch == current_epoch) || !(entry.key == key)) {
             return false;
@@ -116,6 +118,12 @@ struct ResCache {
         }
         out_required_seq = entry.required_seq;
         out_is_null = entry.is_null;
+        if (out_image_tag != nullptr) {
+            *out_image_tag = entry.image_tag;
+        }
+        if (out_image_gen != nullptr) {
+            *out_image_gen = entry.image_gen;
+        }
         return true;
     }
 
@@ -307,6 +315,208 @@ struct PipeMemo {
             std::copy_n(in_candidates.begin(), entry.count, entry.candidates.begin());
         }
         entry.valid = true;
+    }
+};
+
+/// Tagged render-target image dependencies recorded during RegisterDrawReadyResources.
+/// If any tracked tag's ImageWriteGen advances, a cached draw entry must re-register.
+struct DrawResTags {
+    static constexpr u32 kMaxTags = 8;
+    std::array<u32, kMaxTags> tags{};
+    std::array<u64, kMaxTags> gens{};
+    u8 count = 0;
+    bool overflow = false;
+
+    void Add(u32 tag, u64 gen) noexcept {
+        if (tag == 0 || overflow) {
+            return;
+        }
+        if (tag > ResCache::kMaxImageTag) {
+            overflow = true;
+            return;
+        }
+        for (u8 i = 0; i < count; ++i) {
+            if (tags[i] == tag) {
+                return;
+            }
+        }
+        if (count >= kMaxTags) {
+            overflow = true;
+            return;
+        }
+        tags[count] = tag;
+        gens[count] = gen;
+        ++count;
+    }
+
+    [[nodiscard]] bool StillValid() const noexcept {
+        if (overflow) {
+            return false;
+        }
+        for (u8 i = 0; i < count; ++i) {
+            if (BbResources::ReadyValues::ImageWriteGen(tags[i]) != gens[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+/// Small per-thread memo mapping (vs, ps, hs, ds, gs, fetch_addr) -> witness pointers so
+/// DrawCache can compute `material_hash` before probing its 2048-entry table without calling
+/// FindProgramWitness / FindFetchWitness on every draw.
+struct WitnessMemo {
+    static constexpr u32 kSets = 256;
+    static constexpr u32 kWays = 2;
+
+    struct Entry {
+        bool valid = false;
+        u8 lru = 0;
+        u64 directory_generation = 0;
+        u64 vs = 0;
+        u64 ps = 0;
+        u64 hs = 0;
+        u64 ds = 0;
+        u64 gs = 0;
+        u64 fetch_addr = 0;
+        const ProgramWitness* vs_witness = nullptr;
+        const ProgramWitness* ps_witness = nullptr;
+        const ProgramWitness* hs_witness = nullptr;
+        const ProgramWitness* ds_witness = nullptr;
+        const ProgramWitness* gs_witness = nullptr;
+        const FetchWitness* fetch_witness = nullptr;
+    };
+
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+
+    static u32 SetIndex(u64 vs, u64 ps, u64 hs, u64 ds, u64 gs, u64 fetch_addr) noexcept {
+        u64 h = ResCache::Mix64(vs, ps);
+        h = ResCache::Mix64(h, hs ^ ds ^ gs);
+        h = ResCache::Mix64(h, fetch_addr);
+        return u32(h ^ (h >> 32)) & (kSets - 1u);
+    }
+
+    [[nodiscard]] const Entry* Lookup(u64 vs, u64 ps, u64 hs, u64 ds, u64 gs,
+                                      u64 fetch_addr, u64 dir_gen) noexcept {
+        auto& set = sets[SetIndex(vs, ps, hs, ds, gs, fetch_addr)];
+        for (u32 w = 0; w < kWays; ++w) {
+            Entry& e = set[w];
+            if (e.valid && e.directory_generation == dir_gen && e.vs == vs && e.ps == ps &&
+                e.hs == hs && e.ds == ds && e.gs == gs && e.fetch_addr == fetch_addr) {
+                e.lru = 1;
+                set[1u - w].lru = 0;
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    void Store(u64 vs, u64 ps, u64 hs, u64 ds, u64 gs, u64 fetch_addr, u64 dir_gen,
+               const ProgramWitness* vs_w, const ProgramWitness* ps_w,
+               const ProgramWitness* hs_w, const ProgramWitness* ds_w,
+               const ProgramWitness* gs_w, const FetchWitness* fetch_w) noexcept {
+        auto& set = sets[SetIndex(vs, ps, hs, ds, gs, fetch_addr)];
+        for (u32 w = 0; w < kWays; ++w) {
+            if (set[w].valid && set[w].vs == vs && set[w].ps == ps && set[w].hs == hs &&
+                set[w].ds == ds && set[w].gs == gs && set[w].fetch_addr == fetch_addr) {
+                set[w].directory_generation = dir_gen;
+                set[w].vs_witness = vs_w;
+                set[w].ps_witness = ps_w;
+                set[w].hs_witness = hs_w;
+                set[w].ds_witness = ds_w;
+                set[w].gs_witness = gs_w;
+                set[w].fetch_witness = fetch_w;
+                set[w].lru = 1;
+                set[1u - w].lru = 0;
+                return;
+            }
+        }
+        const u32 victim = (!set[0].valid || set[0].lru == 0) ? 0u : 1u;
+        Entry& e = set[victim];
+        e.directory_generation = dir_gen;
+        e.vs = vs;
+        e.ps = ps;
+        e.hs = hs;
+        e.ds = ds;
+        e.gs = gs;
+        e.fetch_addr = fetch_addr;
+        e.vs_witness = vs_w;
+        e.ps_witness = ps_w;
+        e.hs_witness = hs_w;
+        e.ds_witness = ds_w;
+        e.gs_witness = gs_w;
+        e.fetch_witness = fetch_w;
+        e.lru = 1;
+        set[1u - victim].lru = 0;
+        e.valid = true;
+    }
+};
+
+/// Per-GX-thread draw/material cache (BB_GAME_VK_DIRECT_DRAW_CACHE).
+/// Keyed by (vs, ps, hs, ds, gs, fetch_addr, material_hash, motion, self_contained,
+/// scene_mip_bias_active), where `material_hash` covers ONLY the descriptors read by
+/// WitnessCheck / RegisterDrawReadyResources (fetch V# word3, formatted buffer V# word3, and
+/// Ready T#/S# dwords), ignoring per-object CB/VB pointers in user data.
+/// For Path B, static register compatibility is verified per-hit via SnapshotMatchesWrittenStatics
+/// instead of a monotonic version counter, so entries survive across chunks, submissions, and
+/// temporary static register toggles.
+struct DrawCache {
+    static constexpr u32 kSets = 512;
+    static constexpr u32 kWays = 4;
+
+    struct Key {
+        u64 vs = 0;
+        u64 ps = 0;
+        u64 hs = 0;
+        u64 ds = 0;
+        u64 gs = 0;
+        u64 fetch_addr = 0;
+        u64 material_hash = 0;
+        u8 motion_class = 0;
+        bool motion_draw = false;
+        bool instanced = false;
+        bool self_contained = false;
+        bool scene_mip_bias_active = false;
+    };
+
+    struct Entry {
+        bool valid = false;
+        u8 lru = 0;
+        u8 effective_motion_class = 0;
+        Key key{};
+        u64 stream_serial = 0;
+        u64 static_regs_version = 0;
+        u64 directory_generation = 0;
+        ResCache::Epoch res_epoch{};
+        DrawResTags res_tags{};
+        const PublishedPipeline* pub = nullptr;
+        PipelineRenderingFormats formats{};
+        u64 draw_ready_req_seq = 0;
+        u32 verify_images = 0;
+        u32 verify_samplers = 0;
+        u64 verify_res_key_hash = 0;
+        u64 dynamic_hash = 0;
+        u64 dynamic_version = 0;
+        u64 dynamic_serial = 0;
+    };
+
+    WitnessMemo witness_memo{};
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+
+    static u32 SetIndex(const Key& key) noexcept {
+        u64 h = ResCache::Mix64(key.vs, key.ps);
+        h = ResCache::Mix64(h, key.hs ^ key.ds ^ key.gs);
+        h = ResCache::Mix64(h, key.fetch_addr);
+        h = ResCache::Mix64(h, key.material_hash);
+        return u32(h ^ (h >> 32)) & (kSets - 1u);
+    }
+
+    static bool KeysEqual(const Key& a, const Key& b) noexcept {
+        return a.material_hash == b.material_hash && a.vs == b.vs && a.ps == b.ps &&
+               a.fetch_addr == b.fetch_addr && a.hs == b.hs && a.ds == b.ds && a.gs == b.gs &&
+               a.motion_class == b.motion_class && a.motion_draw == b.motion_draw &&
+               a.instanced == b.instanced && a.self_contained == b.self_contained &&
+               a.scene_mip_bias_active == b.scene_mip_bias_active;
     }
 };
 

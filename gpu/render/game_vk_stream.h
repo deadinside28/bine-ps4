@@ -309,6 +309,12 @@ struct DcbStream {
     /// the stream's known/written bookkeeping was reset. A draw that finds it unchanged reuses
     /// the last seeded register file, its pipeline and its hashes instead of re-running Path B.
     u64 seed_version = 0;
+    /// Granular versions for BB_GAME_VK_DIRECT_DRAW_CACHE:
+    /// `static_regs_version` bumps only when a static pipeline register word/bit changes or becomes
+    /// newly known (NOT on program switches or purely dynamic state like cull/depth/stencil/scissor).
+    /// `dynamic_version` bumps when any snapshot-range dynamic register changes or becomes known.
+    u64 static_regs_version = 0;
+    u64 dynamic_version = 0;
     /// A process-wide unique id: the table may evict a stream and allocate another at the same
     /// address, and a seed cache that only compares pointers would then accept a stale seed.
     u64 serial = 0;
@@ -327,6 +333,11 @@ struct DcbStream {
                 // from now on, and it moves the seed from the template's value to the shadow's
                 // even when the written value equals the default: invalidate the seed.
                 ++seed_version;
+                if (StaticSeedWordMask(bit) != 0) {
+                    ++static_regs_version;
+                } else {
+                    ++dynamic_version;
+                }
             }
             if (written != nullptr) {
                 written->push_back(bit);
@@ -715,6 +726,8 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
     stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
     ++stream.seed_version;
+    ++stream.static_regs_version;
+    ++stream.dynamic_version;
 }
 
 /// The same reset for a DCB chunk rollover inside one persistent context: the buffer moved to a
@@ -732,6 +745,8 @@ inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 
     stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
     ++stream.seed_version;
+    ++stream.static_regs_version;
+    ++stream.dynamic_version;
 }
 
 inline void ExtendStreamEnd(DcbStream& stream, u64 endptr) noexcept {
