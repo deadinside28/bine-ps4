@@ -296,7 +296,8 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<std::array<u32, 16>, MaxShaderStages> ready_root_bytes_,
     std::array<bool, MaxShaderStages> ready_force_degamma_,
     ShaderV2::ReadyRefusal ready_refusal_, u32 ready_refusal_stage_,
-    u8 ready_refusal_detail_, bool uses_ready_scene_mip_bias_)
+    u8 ready_refusal_detail_, bool uses_ready_scene_mip_bias_,
+    std::array<u16, MaxShaderStages> ready_cpu_root_masks_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
       fetch_shader{std::move(initial_fetch)} {
     v2_stages = key.v2_stages;
@@ -316,6 +317,7 @@ GraphicsPipeline::GraphicsPipeline(
             v2_upscale[stage] = v2_upscale_[stage];
             v2_ready_stage_states[stage] = ready_stage_states_[stage];
             v2_ready_root_masks[stage] = ready_root_masks_[stage];
+            v2_ready_cpu_root_masks[stage] = ready_cpu_root_masks_[stage];
             v2_ready_root_bytes[stage] = ready_root_bytes_[stage];
             v2_ready_force_degamma[stage] = ready_force_degamma_[stage];
             v2_ready_stage_has_resources[stage] = std::ranges::any_of(

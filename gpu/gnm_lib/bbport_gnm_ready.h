@@ -103,6 +103,7 @@ struct StagePublishInfo {
     u32 sw_stage = 0;
     u64 stage_state = 0;
     u16 root_ptr_mask = 0;
+    u16 cpu_root_ptr_mask = 0;
     std::array<u32, 16> root_read_bytes{};
     u16 sharp_ud_mask = 0;
     bool force_degamma = false;

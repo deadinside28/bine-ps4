@@ -170,6 +170,7 @@ void MarkBoundThisPass() noexcept;
 void ResetCeForUnitTest() noexcept;
 [[nodiscard]] bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
                                    std::span<const u32> root_read_bytes = {}) noexcept;
+[[nodiscard]] bool NonReadyAdmitWanted() noexcept;
 
 /// Bumps epoch when guest memory backing the Ready page table is unmapped.
 void NotePageTableUnmapped() noexcept;

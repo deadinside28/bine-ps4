@@ -115,6 +115,7 @@ struct PublishedVariant {
     u32 sw_stage = 0;
     u64 stage_state = 0;
     u16 root_ptr_mask = 0;
+    u16 cpu_root_ptr_mask = 0;
     std::array<u32, 16> root_read_bytes{};
     u16 sharp_ud_mask = 0;
     u32 flags = kStageReady;
@@ -1354,7 +1355,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
             note_reject(RejectReason::Prov);
             return;
         }
-        if (Vulkan::V2Ready::StageTouchesCe(v.root_ptr_mask, ud_span, v.root_read_bytes)) {
+        const u16 ce_mask =
+            Vulkan::V2Ready::NonReadyAdmitWanted() ? v.cpu_root_ptr_mask : v.root_ptr_mask;
+        if (Vulkan::V2Ready::StageTouchesCe(ce_mask, ud_span, v.root_read_bytes)) {
             note_reject(RejectReason::Ce);
             return;
         }
@@ -2158,6 +2161,7 @@ bool PublishReadyStage(const StagePublishInfo& info) noexcept {
     var.sw_stage = info.sw_stage;
     var.stage_state = info.stage_state;
     var.root_ptr_mask = info.root_ptr_mask;
+    var.cpu_root_ptr_mask = info.cpu_root_ptr_mask;
     var.root_read_bytes = info.root_read_bytes;
     var.sharp_ud_mask = info.sharp_ud_mask;
     var.force_degamma = info.force_degamma;
@@ -2224,6 +2228,7 @@ void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
         view.flags = v.flags;
         view.mrt_mask = v.mrt_mask;
         view.root_ptr_mask = v.root_ptr_mask;
+        view.cpu_root_ptr_mask = v.cpu_root_ptr_mask;
         view.sharp_ud_mask = v.sharp_ud_mask;
         view.force_degamma = v.force_degamma;
         view.uses_scene_mip_bias = v.uses_scene_mip_bias;

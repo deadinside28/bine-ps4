@@ -126,8 +126,9 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         }
         return nullptr;
     };
-    if (V2Ready::StageTouchesCe(module->ready_root_mask, info.UserData(),
-                               module->ready_root_bytes)) {
+    const u16 ce_mask =
+        V2Ready::NonReadyAdmitWanted() ? module->ready_cpu_root_mask : module->ready_root_mask;
+    if (V2Ready::StageTouchesCe(ce_mask, info.UserData(), module->ready_root_bytes)) {
         if (!worker) V2Ready::NoteReadySelection(false, "ce");
         return gate(ShaderV2::ReadyRefusal::GateCe, "ce_touches");
     }
@@ -196,6 +197,7 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
             .sw_stage = u32(info.sw_stage),
             .stage_state = state,
             .root_ptr_mask = module->ready_root_mask,
+            .cpu_root_ptr_mask = module->ready_cpu_root_mask,
             .root_read_bytes = module->ready_root_bytes,
             .sharp_ud_mask = module->ready_sharp_ud_mask,
             .force_degamma = module->ready_force_degamma,

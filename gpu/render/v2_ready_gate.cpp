@@ -48,10 +48,15 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
         if (IsProgramUnready(stage->pgm_hash)) return fail("program_unready");
         const u32 st = u32(stage->sw_stage);
         const auto& summary = pipeline.GetV2StageSummary(st);
-        if (StageTouchesCe(u16(summary.pending_read_mask), stage->UserData(),
-                            summary.pending_read_bytes) ||
-            StageTouchesCe(pipeline.ReadyRootMask(st), stage->UserData(),
-                           pipeline.ReadyRootBytes(st))) {
+        const bool ce_touches =
+            NonReadyAdmitWanted()
+                ? StageTouchesCe(pipeline.ReadyCpuRootMask(st), stage->UserData(),
+                                 pipeline.ReadyRootBytes(st))
+                : (StageTouchesCe(u16(summary.pending_read_mask), stage->UserData(),
+                                  summary.pending_read_bytes) ||
+                   StageTouchesCe(pipeline.ReadyRootMask(st), stage->UserData(),
+                                  pipeline.ReadyRootBytes(st)));
+        if (ce_touches) {
             return fail("ce_touches");
         }
         if (!StageRootsBacked(u16(summary.pending_read_mask), stage->UserData(),
