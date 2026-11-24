@@ -455,5 +455,74 @@ void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
                       const vk::ColorComponentFlags* write_masks,
                       bool emit_empty_vertex_input = true) noexcept;
 
+/// Last dynamic state emitted into the current secondary command buffer. Reset at the start of
+/// every secondary (Vulkan does not inherit dynamic state across secondary command buffers).
+struct EmittedDynamicState {
+    enum class VertexInputMode : u8 { Unset, Empty, Hw };
+
+    struct StencilFaceState {
+        vk::StencilOp fail = vk::StencilOp::eKeep;
+        vk::StencilOp zpass = vk::StencilOp::eKeep;
+        vk::StencilOp zfail = vk::StencilOp::eKeep;
+        vk::CompareOp compare = vk::CompareOp::eAlways;
+        u32 reference = 0;
+        u32 write_mask = 0;
+        u32 compare_mask = 0;
+    };
+
+    bool valid = false;
+    u32 viewport_count = 0;
+    u32 scissor_count = 0;
+    std::array<vk::Viewport, Gcn::NUM_VIEWPORTS> viewports{};
+    std::array<vk::Rect2D, Gcn::NUM_VIEWPORTS> scissors{};
+
+    bool depth_test = false;
+    bool depth_write = false;
+    vk::CompareOp depth_compare_op = vk::CompareOp::eNever;
+
+    bool depth_bounds_test = false;
+    bool has_depth_bounds_values = false;
+    float depth_bounds_min = 0.0f;
+    float depth_bounds_max = 1.0f;
+
+    bool depth_bias_enable = false;
+    bool has_depth_bias_values = false;
+    float depth_bias_constant = 0.0f;
+    float depth_bias_clamp = 0.0f;
+    float depth_bias_slope = 0.0f;
+
+    bool stencil_test = false;
+    bool has_stencil_values = false;
+    std::array<StencilFaceState, 2> stencil_faces{};
+
+    std::array<float, 4> blend_constants{};
+    float line_width = 1.0f;
+    bool primitive_restart = false;
+    bool rasterizer_discard = false;
+    vk::CullModeFlags cull_mode = vk::CullModeFlagBits::eNone;
+    vk::FrontFace front_face = vk::FrontFace::eCounterClockwise;
+
+    bool has_write_masks = false;
+    std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> write_masks{};
+
+    VertexInputMode vertex_input_mode = VertexInputMode::Unset;
+
+    void Reset() noexcept {
+        valid = false;
+        has_depth_bounds_values = false;
+        has_depth_bias_values = false;
+        has_stencil_values = false;
+        has_write_masks = false;
+        vertex_input_mode = VertexInputMode::Unset;
+    }
+};
+
+/// Incremental variant of EmitDynamicState: on the first draw in a secondary (`!state.valid`)
+/// emits all dynamic state; on subsequent draws emits only groups whose values changed.
+void EmitDynamicStateDiff(vk::CommandBuffer cmd, const Gcn::Regs& regs,
+                          const float target_scale[2], const DynamicDeviceCaps& caps,
+                          const vk::ColorComponentFlags* write_masks,
+                          bool emit_empty_vertex_input, EmittedDynamicState& state) noexcept;
+
 } // namespace GameVkDirect
 } // namespace Vulkan
