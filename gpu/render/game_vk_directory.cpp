@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "render/pipeline.h"
+#include "shim/bb_env.h"
 
 namespace Vulkan::GameVkDirect {
 
@@ -28,16 +29,33 @@ inline u64 Mix(u64 hash, u64 value) noexcept {
     return hash;
 }
 
-inline u64 KeyHash(u64 vs, u64 ps, u64 static_hash, u64 fetch_addr, u64 motion) noexcept {
+inline u64 KeyHash(u64 vs, u64 ps, u64 hs, u64 ds, u64 gs, u64 static_hash, u64 fetch_addr,
+                   u64 motion, u64 witness) noexcept {
     u64 hash = Mix(0x564B444952454354ull, vs); // "VKDIRECT"
     hash = Mix(hash, ps);
+    hash = Mix(hash, hs);
+    hash = Mix(hash, ds);
+    hash = Mix(hash, gs);
     hash = Mix(hash, static_hash);
     hash = Mix(hash, fetch_addr);
     // The motion attachment is not a register: the vertex V# sizes decide it per draw (a static
     // world piece and a character share the fixed-function state but not the pipeline).
     hash = Mix(hash, motion);
+    if (witness != 0) {
+        hash = Mix(hash, witness);
+    }
     return hash;
 }
+
+inline u64 TemplateKeyHash(u64 vs, u64 ps, u64 hs, u64 ds, u64 gs) noexcept {
+    u64 hash = Mix(vs, ps);
+    hash = Mix(hash, hs);
+    hash = Mix(hash, ds);
+    hash = Mix(hash, gs);
+    return hash;
+}
+
+std::atomic<int> g_witness_key_override{-1};
 
 /// How many times an eligible entry's snapshot may be replaced by a publication with another
 /// dynamic state. The first publication already carries the recording thread's state; shadow
@@ -58,10 +76,15 @@ struct EntrySlot {
     std::atomic<u64> key{0}; ///< 0: never used; else KeyHash + 1
     std::atomic<u64> vs{0};
     std::atomic<u64> ps{0};
+    std::atomic<u64> hs{0};
+    std::atomic<u64> ds{0};
+    std::atomic<u64> gs{0};
     std::atomic<u64> statics{0};
     /// The fetch address the key names (0 for a pair without a fetch shader): KeyHash is a hash,
     /// so the lookup compares the components it was built from before trusting a slot.
     std::atomic<u64> fetch{0};
+    /// The V#/T#/S# specialization witness of the key (0 when BB_GAME_VK_DIRECT_WITNESS_KEY=0).
+    std::atomic<u64> witness{0};
     /// The motion-vector bit of the key (0/1).
     std::atomic<u8> motion{0};
     std::atomic<const PublishedPipeline*> value{nullptr};
@@ -80,6 +103,9 @@ struct EntrySlot {
 struct TemplateSlot {
     std::atomic<u64> vs{0};
     std::atomic<u64> ps{0};
+    std::atomic<u64> hs{0};
+    std::atomic<u64> ds{0};
+    std::atomic<u64> gs{0};
     std::array<std::atomic<const PublishedPipeline*>, kMaxTemplateVariants> variants{};
     std::atomic<u32> variant_count{0};
     std::atomic<u8> ambiguous{0};
@@ -102,6 +128,11 @@ struct ProgramWitnessSlot {
     std::atomic<const ProgramWitness*> value{nullptr};
 };
 
+struct FetchWitnessSlot {
+    std::atomic<u64> fetch_addr{0}; ///< 0: never used
+    std::atomic<const FetchWitness*> value{nullptr};
+};
+
 struct Me {
     std::array<EntrySlot, kDirectorySlots> entries{};
     std::array<TemplateSlot, kTemplateSlots> templates{};
@@ -111,6 +142,9 @@ struct Me {
     /// Per-program format witnesses (the plan's formatted V#s) and the objects they point at.
     std::array<ProgramWitnessSlot, kTemplateSlots> program_witness{};
     std::vector<std::unique_ptr<ProgramWitness>> witness_storage;
+    /// Per-fetch-shader attribute layouts and the objects they point at.
+    std::array<FetchWitnessSlot, kTemplateSlots> fetch_witness{};
+    std::vector<std::unique_ptr<FetchWitness>> fetch_witness_storage;
     EnvSlot env{};
     std::mutex publish_mutex; ///< publications only; readers take no lock
     /// Serializes environment writers (the draw recording threads); the seqlock itself assumes
@@ -135,12 +169,14 @@ Me& State() {
     return me;
 }
 
-/// Finds the exact slot of `(vs, ps, statics, fetch, motion)` without taking a lock; null when
-/// absent.
-EntrySlot* FindEntrySlot(Me& me, u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
-                         u64 fetch_addr, bool motion_vectors) noexcept {
-    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
-                            motion_vectors ? 1 : 0);
+/// Finds the exact slot of `(vs, ps, hs, ds, gs, statics, fetch, motion, witness)` without taking
+/// a lock; null when absent.
+EntrySlot* FindEntrySlot(Me& me, u64 vs_pgm_addr, u64 ps_pgm_addr, u64 hs_pgm_addr,
+                         u64 ds_pgm_addr, u64 gs_pgm_addr, u64 static_regs_hash,
+                         u64 fetch_addr, bool motion_vectors, u64 witness) noexcept {
+    const u64 key_witness = WitnessKeyEnabled() ? witness : 0;
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr,
+                            static_regs_hash, fetch_addr, motion_vectors ? 1 : 0, key_witness);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots;
          ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
@@ -151,8 +187,12 @@ EntrySlot* FindEntrySlot(Me& me, u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_re
         }
         if (seen == key + 1 && slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
+            slot.hs.load(std::memory_order_relaxed) == hs_pgm_addr &&
+            slot.ds.load(std::memory_order_relaxed) == ds_pgm_addr &&
+            slot.gs.load(std::memory_order_relaxed) == gs_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == static_regs_hash &&
             slot.fetch.load(std::memory_order_relaxed) == fetch_addr &&
+            slot.witness.load(std::memory_order_relaxed) == key_witness &&
             slot.motion.load(std::memory_order_relaxed) == (motion_vectors ? 1 : 0)) {
             return &slot;
         }
@@ -164,7 +204,8 @@ EntrySlot* FindEntrySlot(Me& me, u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_re
 /// adaptive refresh must leave the template table coherent with the exact table).
 void ReplaceTemplateVariant(Me& me, const PublishedPipeline& from,
                             const PublishedPipeline* to) noexcept {
-    const u64 template_key = Mix(from.vs_pgm_addr, from.ps_pgm_addr);
+    const u64 template_key = TemplateKeyHash(from.vs_pgm_addr, from.ps_pgm_addr, from.hs_pgm_addr,
+                                             from.ds_pgm_addr, from.gs_pgm_addr);
     u32 at = u32(template_key) & (kTemplateSlots - 1);
     for (u32 probe = 0; probe < kTemplateSlots;
          ++probe, at = (at + 1) & (kTemplateSlots - 1)) {
@@ -173,7 +214,10 @@ void ReplaceTemplateVariant(Me& me, const PublishedPipeline& from,
             return;
         }
         if (tslot.vs.load(std::memory_order_relaxed) != from.vs_pgm_addr ||
-            tslot.ps.load(std::memory_order_relaxed) != from.ps_pgm_addr) {
+            tslot.ps.load(std::memory_order_relaxed) != from.ps_pgm_addr ||
+            tslot.hs.load(std::memory_order_relaxed) != from.hs_pgm_addr ||
+            tslot.ds.load(std::memory_order_relaxed) != from.ds_pgm_addr ||
+            tslot.gs.load(std::memory_order_relaxed) != from.gs_pgm_addr) {
             continue;
         }
         const u32 count = tslot.variant_count.load(std::memory_order_acquire);
@@ -187,6 +231,21 @@ void ReplaceTemplateVariant(Me& me, const PublishedPipeline& from,
 }
 
 } // namespace
+
+bool Enabled() noexcept;
+
+bool WitnessKeyEnabled() noexcept {
+    const int override_val = g_witness_key_override.load(std::memory_order_acquire);
+    if (override_val >= 0) {
+        return override_val != 0;
+    }
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_WITNESS_KEY");
+    return enabled;
+}
+
+void SetWitnessKeyForTest(int state) noexcept {
+    g_witness_key_override.store(state, std::memory_order_release);
+}
 
 void Initialize() noexcept {
     Me& me = State();
@@ -213,6 +272,7 @@ void Shutdown() noexcept {
         slot.miss_draws.store(0, std::memory_order_release);
         slot.hit_draws.store(0, std::memory_order_release);
         slot.fetch.store(0, std::memory_order_release);
+        slot.witness.store(0, std::memory_order_release);
         slot.motion.store(0, std::memory_order_release);
         slot.key.store(0, std::memory_order_release);
     }
@@ -225,6 +285,11 @@ void Shutdown() noexcept {
         slot.pgm.store(0, std::memory_order_release);
     }
     me.witness_storage.clear();
+    for (auto& slot : me.fetch_witness) {
+        slot.value.store(nullptr, std::memory_order_release);
+        slot.fetch_addr.store(0, std::memory_order_release);
+    }
+    me.fetch_witness_storage.clear();
     for (auto& slot : me.templates) {
         for (auto& variant : slot.variants) {
             variant.store(nullptr, std::memory_order_release);
@@ -312,10 +377,13 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
     std::scoped_lock lock{me.publish_mutex};
     PublishedPipeline* const raw = entry.get();
 
-    // The exact directory first: one entry per (vs, ps, static hash, fetch address, motion).
+    // The exact directory first: one entry per (vs, ps, hs, ds, gs, static hash, fetch address,
+    // motion, witness when BB_GAME_VK_DIRECT_WITNESS_KEY=1).
     // Only an object that is kept in `storage` may be named by the template table.
-    const u64 key = KeyHash(raw->vs_pgm_addr, raw->ps_pgm_addr, raw->static_regs_hash,
-                            raw->fetch_addr, raw->motion_vectors ? 1 : 0);
+    const u64 key_witness = WitnessKeyEnabled() ? raw->witness : 0;
+    const u64 key = KeyHash(raw->vs_pgm_addr, raw->ps_pgm_addr, raw->hs_pgm_addr, raw->ds_pgm_addr,
+                            raw->gs_pgm_addr, raw->static_regs_hash, raw->fetch_addr,
+                            raw->motion_vectors ? 1 : 0, key_witness);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots; ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
         EntrySlot& slot = me.entries[index];
@@ -323,8 +391,12 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
         if (seen == 0) {
             slot.vs.store(raw->vs_pgm_addr, std::memory_order_relaxed);
             slot.ps.store(raw->ps_pgm_addr, std::memory_order_relaxed);
+            slot.hs.store(raw->hs_pgm_addr, std::memory_order_relaxed);
+            slot.ds.store(raw->ds_pgm_addr, std::memory_order_relaxed);
+            slot.gs.store(raw->gs_pgm_addr, std::memory_order_relaxed);
             slot.statics.store(raw->static_regs_hash, std::memory_order_relaxed);
             slot.fetch.store(raw->fetch_addr, std::memory_order_relaxed);
+            slot.witness.store(key_witness, std::memory_order_relaxed);
             slot.motion.store(raw->motion_vectors ? 1 : 0, std::memory_order_relaxed);
             slot.value.store(raw, std::memory_order_relaxed);
             slot.snapshot_updates.store(0, std::memory_order_relaxed);
@@ -341,8 +413,12 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
         }
         if (seen == key + 1 && slot.vs.load(std::memory_order_relaxed) == raw->vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == raw->ps_pgm_addr &&
+            slot.hs.load(std::memory_order_relaxed) == raw->hs_pgm_addr &&
+            slot.ds.load(std::memory_order_relaxed) == raw->ds_pgm_addr &&
+            slot.gs.load(std::memory_order_relaxed) == raw->gs_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == raw->static_regs_hash &&
             slot.fetch.load(std::memory_order_relaxed) == raw->fetch_addr &&
+            slot.witness.load(std::memory_order_relaxed) == key_witness &&
             slot.motion.load(std::memory_order_relaxed) == (raw->motion_vectors ? 1 : 0)) {
             const PublishedPipeline* const existing =
                 slot.value.load(std::memory_order_relaxed);
@@ -410,13 +486,17 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
     // The (vs, ps) template table learns from every kept publication, including the ones that
     // are not eligible for direct recording. Distinct variants stay selectable as candidates: a
     // sliced DCB picks the one whose static words its slice actually wrote.
-    const u64 template_key = Mix(raw->vs_pgm_addr, raw->ps_pgm_addr);
+    const u64 template_key = TemplateKeyHash(raw->vs_pgm_addr, raw->ps_pgm_addr, raw->hs_pgm_addr,
+                                             raw->ds_pgm_addr, raw->gs_pgm_addr);
     u32 at = u32(template_key) & (kTemplateSlots - 1);
     for (u32 probe = 0; probe < kTemplateSlots; ++probe, at = (at + 1) & (kTemplateSlots - 1)) {
         TemplateSlot& slot = me.templates[at];
         if (slot.used.load(std::memory_order_relaxed) == 0) {
             slot.vs.store(raw->vs_pgm_addr, std::memory_order_relaxed);
             slot.ps.store(raw->ps_pgm_addr, std::memory_order_relaxed);
+            slot.hs.store(raw->hs_pgm_addr, std::memory_order_relaxed);
+            slot.ds.store(raw->ds_pgm_addr, std::memory_order_relaxed);
+            slot.gs.store(raw->gs_pgm_addr, std::memory_order_relaxed);
             slot.variants[0].store(raw, std::memory_order_relaxed);
             slot.variant_count.store(1, std::memory_order_release);
             slot.ambiguous.store(0, std::memory_order_relaxed);
@@ -427,7 +507,10 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             return;
         }
         if (slot.vs.load(std::memory_order_relaxed) != raw->vs_pgm_addr ||
-            slot.ps.load(std::memory_order_relaxed) != raw->ps_pgm_addr) {
+            slot.ps.load(std::memory_order_relaxed) != raw->ps_pgm_addr ||
+            slot.hs.load(std::memory_order_relaxed) != raw->hs_pgm_addr ||
+            slot.ds.load(std::memory_order_relaxed) != raw->ds_pgm_addr ||
+            slot.gs.load(std::memory_order_relaxed) != raw->gs_pgm_addr) {
             continue;
         }
         const u32 count = slot.variant_count.load(std::memory_order_acquire);
@@ -512,10 +595,12 @@ s32 FindProgramFetch(u64 vs_pgm_addr) noexcept {
 
 const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
                                       u64 static_regs_hash, u64 fetch_addr,
-                                      bool motion_vectors) noexcept {
+                                      bool motion_vectors, u64 hs_pgm_addr,
+                                      u64 ds_pgm_addr, u64 gs_pgm_addr, u64 witness) noexcept {
     Me& me = State();
-    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
-                            motion_vectors ? 1 : 0);
+    const u64 key_witness = WitnessKeyEnabled() ? witness : 0;
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr,
+                            static_regs_hash, fetch_addr, motion_vectors ? 1 : 0, key_witness);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots; ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
         const EntrySlot& slot = me.entries[index];
@@ -528,8 +613,12 @@ const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
         }
         if (slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
+            slot.hs.load(std::memory_order_relaxed) == hs_pgm_addr &&
+            slot.ds.load(std::memory_order_relaxed) == ds_pgm_addr &&
+            slot.gs.load(std::memory_order_relaxed) == gs_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == static_regs_hash &&
             slot.fetch.load(std::memory_order_relaxed) == fetch_addr &&
+            slot.witness.load(std::memory_order_relaxed) == key_witness &&
             slot.motion.load(std::memory_order_relaxed) == (motion_vectors ? 1 : 0)) {
             return slot.value.load(std::memory_order_acquire);
         }
@@ -538,10 +627,12 @@ const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
 }
 
 bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
-                    u64 fetch_addr, u64 dynamic_base_hash, bool motion_vectors) noexcept {
+                    u64 fetch_addr, u64 dynamic_base_hash, bool motion_vectors,
+                    u64 hs_pgm_addr, u64 ds_pgm_addr, u64 gs_pgm_addr, u64 witness) noexcept {
     Me& me = State();
-    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
-                            motion_vectors ? 1 : 0);
+    const u64 key_witness = WitnessKeyEnabled() ? witness : 0;
+    const u64 key = KeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr,
+                            static_regs_hash, fetch_addr, motion_vectors ? 1 : 0, key_witness);
     u32 index = u32(key) & (kDirectorySlots - 1);
     for (u32 probe = 0; probe < kDirectorySlots; ++probe, index = (index + 1) & (kDirectorySlots - 1)) {
         const EntrySlot& slot = me.entries[index];
@@ -554,8 +645,12 @@ bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
         }
         if (slot.vs.load(std::memory_order_relaxed) == vs_pgm_addr &&
             slot.ps.load(std::memory_order_relaxed) == ps_pgm_addr &&
+            slot.hs.load(std::memory_order_relaxed) == hs_pgm_addr &&
+            slot.ds.load(std::memory_order_relaxed) == ds_pgm_addr &&
+            slot.gs.load(std::memory_order_relaxed) == gs_pgm_addr &&
             slot.statics.load(std::memory_order_relaxed) == static_regs_hash &&
             slot.fetch.load(std::memory_order_relaxed) == fetch_addr &&
+            slot.witness.load(std::memory_order_relaxed) == key_witness &&
             slot.motion.load(std::memory_order_relaxed) == (motion_vectors ? 1 : 0)) {
             const PublishedPipeline* const value = slot.value.load(std::memory_order_acquire);
             if (value == nullptr || !value->eligible) {
@@ -571,9 +666,11 @@ bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
 }
 
 const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
-                                      u64 plain_static_hash) noexcept {
+                                      u64 plain_static_hash, u64 hs_pgm_addr,
+                                      u64 ds_pgm_addr, u64 gs_pgm_addr) noexcept {
     Me& me = State();
-    const u64 key = Mix(vs_pgm_addr, ps_pgm_addr);
+    const u64 key = TemplateKeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr,
+                                    gs_pgm_addr);
     u32 index = u32(key) & (kTemplateSlots - 1);
     for (u32 probe = 0; probe < kTemplateSlots; ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
         const TemplateSlot& slot = me.templates[index];
@@ -581,7 +678,10 @@ const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
             return nullptr;
         }
         if (slot.vs.load(std::memory_order_relaxed) != vs_pgm_addr ||
-            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr) {
+            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr ||
+            slot.hs.load(std::memory_order_relaxed) != hs_pgm_addr ||
+            slot.ds.load(std::memory_order_relaxed) != ds_pgm_addr ||
+            slot.gs.load(std::memory_order_relaxed) != gs_pgm_addr) {
             continue;
         }
         if (slot.ambiguous.load(std::memory_order_acquire) != 0 ||
@@ -600,9 +700,11 @@ const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
 }
 
 u32 FindCandidates(u64 vs_pgm_addr, u64 ps_pgm_addr,
-                   std::array<const PublishedPipeline*, kMaxTemplateVariants>& out) noexcept {
+                   std::array<const PublishedPipeline*, kMaxTemplateVariants>& out,
+                   u64 hs_pgm_addr, u64 ds_pgm_addr, u64 gs_pgm_addr) noexcept {
     Me& me = State();
-    const u64 key = Mix(vs_pgm_addr, ps_pgm_addr);
+    const u64 key = TemplateKeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr,
+                                    gs_pgm_addr);
     u32 index = u32(key) & (kTemplateSlots - 1);
     for (u32 probe = 0; probe < kTemplateSlots; ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
         const TemplateSlot& slot = me.templates[index];
@@ -610,7 +712,10 @@ u32 FindCandidates(u64 vs_pgm_addr, u64 ps_pgm_addr,
             return 0;
         }
         if (slot.vs.load(std::memory_order_relaxed) != vs_pgm_addr ||
-            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr) {
+            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr ||
+            slot.hs.load(std::memory_order_relaxed) != hs_pgm_addr ||
+            slot.ds.load(std::memory_order_relaxed) != ds_pgm_addr ||
+            slot.gs.load(std::memory_order_relaxed) != gs_pgm_addr) {
             continue;
         }
         if (slot.overflowed.load(std::memory_order_acquire) != 0) {
@@ -638,8 +743,9 @@ void NoteDynamicHit(const PublishedPipeline& entry, u32 draws) noexcept {
     entry.use_hits.fetch_add(draws, std::memory_order_relaxed);
     Me& me = State();
     EntrySlot* const slot =
-        FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.static_regs_hash,
-                      entry.fetch_addr, entry.motion_vectors);
+        FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.hs_pgm_addr,
+                      entry.ds_pgm_addr, entry.gs_pgm_addr, entry.static_regs_hash,
+                      entry.fetch_addr, entry.motion_vectors, entry.witness);
     if (slot == nullptr) {
         return;
     }
@@ -655,8 +761,9 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     }
     Me& me = State();
     EntrySlot* const slot =
-        FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.static_regs_hash,
-                      entry.fetch_addr, entry.motion_vectors);
+        FindEntrySlot(me, entry.vs_pgm_addr, entry.ps_pgm_addr, entry.hs_pgm_addr,
+                      entry.ds_pgm_addr, entry.gs_pgm_addr, entry.static_regs_hash,
+                      entry.fetch_addr, entry.motion_vectors, entry.witness);
     if (slot == nullptr || slot->value.load(std::memory_order_acquire) != &entry ||
         slot->majority_updates.load(std::memory_order_relaxed) >= kMajorityRefreshLimit) {
         return;
@@ -696,6 +803,9 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     copy->vgt_shader_stages_en = entry.vgt_shader_stages_en;
     copy->vs_pgm_addr = entry.vs_pgm_addr;
     copy->ps_pgm_addr = entry.ps_pgm_addr;
+    copy->hs_pgm_addr = entry.hs_pgm_addr;
+    copy->ds_pgm_addr = entry.ds_pgm_addr;
+    copy->gs_pgm_addr = entry.gs_pgm_addr;
     copy->fetch_addr = entry.fetch_addr;
     copy->fetch_sgpr_base = entry.fetch_sgpr_base;
     copy->fetch_vertex_offset_sgpr = entry.fetch_vertex_offset_sgpr;
@@ -704,6 +814,8 @@ void NoteDynamicMismatch(const PublishedPipeline& entry, const Gcn::Regs& live_r
     copy->fetch_attributes = entry.fetch_attributes;
     copy->witness = entry.witness;
     copy->witness_valid = entry.witness_valid;
+    copy->vs_ready_spec_keys = entry.vs_ready_spec_keys;
+    copy->ps_ready_spec_keys = entry.ps_ready_spec_keys;
     copy->motion_vectors = entry.motion_vectors;
     copy->scene_mip_bias = entry.scene_mip_bias;
     copy->write_masks = entry.write_masks;
@@ -818,15 +930,72 @@ const ProgramWitness* FindProgramWitness(u64 pgm_addr) noexcept {
     return nullptr;
 }
 
+void PublishFetchWitness(u64 fetch_addr, FetchWitness witness) noexcept {
+    if (fetch_addr == 0 || !witness.valid) {
+        return;
+    }
+    Me& me = State();
+    const u64 key = Mix(0x4645544348574954ull, fetch_addr); // "FETCHWIT"
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots;
+         ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        FetchWitnessSlot& slot = me.fetch_witness[index];
+        const u64 seen = slot.fetch_addr.load(std::memory_order_acquire);
+        if (seen == fetch_addr) {
+            return;
+        }
+        if (seen != 0) {
+            continue;
+        }
+        std::scoped_lock lock{me.publish_mutex};
+        const u64 claimed = slot.fetch_addr.load(std::memory_order_relaxed);
+        if (claimed == fetch_addr) {
+            return;
+        }
+        if (claimed != 0) {
+            continue;
+        }
+        auto owned = std::make_unique<FetchWitness>(std::move(witness));
+        const FetchWitness* const raw = owned.get();
+        me.fetch_witness_storage.push_back(std::move(owned));
+        slot.value.store(raw, std::memory_order_relaxed);
+        slot.fetch_addr.store(fetch_addr, std::memory_order_release);
+        return;
+    }
+}
+
+const FetchWitness* FindFetchWitness(u64 fetch_addr) noexcept {
+    if (fetch_addr == 0) {
+        return nullptr;
+    }
+    Me& me = State();
+    const u64 key = Mix(0x4645544348574954ull, fetch_addr);
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots;
+         ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        const FetchWitnessSlot& slot = me.fetch_witness[index];
+        const u64 seen = slot.fetch_addr.load(std::memory_order_acquire);
+        if (seen == 0) {
+            return nullptr;
+        }
+        if (seen == fetch_addr) {
+            return slot.value.load(std::memory_order_acquire);
+        }
+    }
+    return nullptr;
+}
+
 void NoteWitnessMiss(bool resolved) noexcept {
     Me& me = State();
     (resolved ? me.witness_miss : me.witness_unresolved).fetch_add(1, std::memory_order_relaxed);
 }
 
-TemplatePair LookupTemplatePair(u64 vs_pgm_addr, u64 ps_pgm_addr, u32& variants) noexcept {
+TemplatePair LookupTemplatePair(u64 vs_pgm_addr, u64 ps_pgm_addr, u32& variants,
+                                u64 hs_pgm_addr, u64 ds_pgm_addr, u64 gs_pgm_addr) noexcept {
     variants = 0;
     Me& me = State();
-    const u64 key = Mix(vs_pgm_addr, ps_pgm_addr);
+    const u64 key = TemplateKeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr,
+                                    gs_pgm_addr);
     u32 index = u32(key) & (kTemplateSlots - 1);
     for (u32 probe = 0; probe < kTemplateSlots; ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
         const TemplateSlot& slot = me.templates[index];
@@ -834,7 +1003,10 @@ TemplatePair LookupTemplatePair(u64 vs_pgm_addr, u64 ps_pgm_addr, u32& variants)
             return TemplatePair::Unknown;
         }
         if (slot.vs.load(std::memory_order_relaxed) != vs_pgm_addr ||
-            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr) {
+            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr ||
+            slot.hs.load(std::memory_order_relaxed) != hs_pgm_addr ||
+            slot.ds.load(std::memory_order_relaxed) != ds_pgm_addr ||
+            slot.gs.load(std::memory_order_relaxed) != gs_pgm_addr) {
             continue;
         }
         variants = slot.variant_count.load(std::memory_order_acquire);

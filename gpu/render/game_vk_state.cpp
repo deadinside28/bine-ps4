@@ -77,7 +77,10 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
     hash = Mix(hash, regs.color_control.degamma_enable ? 1u : 0u);
     hash = Mix(hash, regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable ? 0u
                                                                                           : 1u);
-    hash = Mix(hash, u64(regs.ls_hs_config.hs_input_control_points));
+    hash = Mix(hash,
+               (mask_statics && !regs.stage_enable.hs_en)
+                   ? 0ull
+                   : u64(regs.ls_hs_config.hs_input_control_points));
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         hash = Mix(hash, regs.reg_array[RegWord(regs, regs.blend_control[i])]);
     }
@@ -293,8 +296,24 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
             return fail(StaticsMismatchKind::ColorControlOther);
         }
     }
-    if (!same(0xA2D6)) { // VGT_LS_HS_CONFIG
-        return fail(StaticsMismatchKind::LsHsConfig);
+    if (writes(0xA2D6)) { // VGT_LS_HS_CONFIG
+        const u32 snap_stages_word = SnapshotWord(snap, 0xA2D5);
+        Gcn::ShaderStageEnable snap_stages{};
+        std::memcpy(&snap_stages, &snap_stages_word, sizeof(snap_stages_word));
+        if (!mask_statics) {
+            if (!same(0xA2D6)) {
+                return fail(StaticsMismatchKind::LsHsConfig);
+            }
+        } else if (snap_stages.hs_en) {
+            // When HS is active, num_patches + hs_input_cp + hs_output_cp (bits 0..19) are
+            // pipeline/module content; bits 20..31 are reserved padding. When !hs_en, VGT_LS_HS_CONFIG
+            // is not read by any shader or Vulkan state.
+            constexpr u32 kLsHsUsedMask = 0xFFFFFu;
+            const u32 snap_ls_hs = SnapshotWord(snap, 0xA2D6);
+            if ((shadow.reg_array[0xA2D6] & kLsHsUsedMask) != (snap_ls_hs & kLsHsUsedMask)) {
+                return fail(StaticsMismatchKind::LsHsConfig);
+            }
+        }
     }
     if (!same(0xA08E)) { // CB_TARGET_MASK
         return fail(StaticsMismatchKind::TargetMask);

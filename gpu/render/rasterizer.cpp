@@ -1870,7 +1870,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 if (V2ReadyCensus::Enabled()) {
                     GameVkDirect::NoteNonReadyDetail(*pipeline, u32(regs.primitive_type));
                 }
-            } else if (pipeline->IsMultiStageReady()) {
+            } else if (pipeline->IsMultiStageReady() && !GameVkDirect::MultistageEnabled()) {
                 GameVkDirect::NoteZeroAbDrawKind(GameVkDirect::ZeroAbDrawKind::MultiStageReady);
             }
         }
