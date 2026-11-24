@@ -544,6 +544,35 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
     return true;
 }
 
+void Rasterizer::CaptureSceneCameraConstants(const GraphicsPipeline& pipeline) {
+    if (!gbuffer_draw || camera_motion->HasPassCamera() || camera_motion->IsSidePass()) {
+        return;
+    }
+    const auto& stage = pipeline.GetStage(Shader::SwStage::Vertex);
+    const auto ud = stage.UserData();
+    const auto descriptors = pipeline.V2Descriptors(u32(stage.sw_stage));
+    for (const auto& descriptor : descriptors) {
+        if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+            continue;
+        }
+        std::array<u32, 8> words{};
+        if (!V2BindTables::Resolve(descriptor, ud, words)) {
+            continue;
+        }
+        Gcn::Buffer sharp{};
+        std::memcpy(&sharp, words.data(), sizeof(sharp));
+        if (sharp.GetSize() != 864 || sharp.base_address == 0) {
+            continue;
+        }
+        const VAddr address = sharp.base_address;
+        if (memory->IsValidGpuMapping(address, 0) &&
+            memory->ClampRangeSize(address, 864) == 864) {
+            camera_motion->OnConstants(reinterpret_cast<const float*>(address));
+            break;
+        }
+    }
+}
+
 void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingContext& ctx) {
     ctx.ClearDescriptorWrites();
     ctx.pipeline_is_compute = false;
@@ -556,28 +585,7 @@ void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingCont
 
     // Bloodborne's 864-byte scene camera constants: read once per G-buffer pass when a Ready
     // draw runs in place of BindV2Buffer.
-    if (gbuffer_draw && !camera_motion->HasPassCamera() && !camera_motion->IsSidePass()) {
-        for (const auto& descriptor : descriptors) {
-            if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
-                continue;
-            }
-            std::array<u32, 8> words{};
-            if (!V2BindTables::Resolve(descriptor, ud, words)) {
-                continue;
-            }
-            Gcn::Buffer sharp{};
-            std::memcpy(&sharp, words.data(), sizeof(sharp));
-            if (sharp.GetSize() != 864 || sharp.base_address == 0) {
-                continue;
-            }
-            const VAddr address = sharp.base_address;
-            if (memory->IsValidGpuMapping(address, 0) &&
-                memory->ClampRangeSize(address, 864) == 864) {
-                camera_motion->OnConstants(reinterpret_cast<const float*>(address));
-                break;
-            }
-        }
-    }
+    CaptureSceneCameraConstants(static_cast<const GraphicsPipeline&>(pipeline));
 
     // Object motion geometry identity for VertexPulled Ready draws (non-pulled Ready draws still
     // run ResolveVertexBuffers, which computes W().motion_geometry from the bound streams).

@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (418)
+## Tuning (419)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -216,6 +216,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_SCALE_KEY` | =0 (default 1): resolve each recorded draw's effective target_scale and scene_size from its render targets and published UI redirect so UI/scene transitions do not bake a stale scale (default: on; =0 restores raw PassEnv) |
 | `BB_GAME_VK_DIRECT_STATICS_MASK` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 mask dynamic/unused bits in SnapshotMatchesWrittenStatics (and PA_CL_CLIP_CNTL in HashModuleInputs) to match HashStatics/pipeline state, and fall back per-draw to the pulled CatalogTwin on ResolveHwVertexBuffers failure |
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
+| `BB_GAME_VK_DIRECT_UPSCALER` | =0 (default 1 with BB_GAME_VK_DIRECT): capture Bloodborne's 864-byte scene camera constants and compute pass V2 jitter in ExecuteGameVkSpan so temporal upscalers (FSR 3.1 / FSR 4) run in D1 |
 | `BB_GAME_VK_DIRECT_WITNESS` | =0: a directory entry no longer checks the draw's live V# formats (the fetch shader's attributes and the two v2 plans' formatted buffers) against the formats its pipeline was published for; the check keeps a draw from being recorded with a module built for another format (default: on) |
 | `BB_GAME_VK_DIRECT_WRITE_BARRIERS` | =0 (default 1): a recorded span joins the open mixed pass unless a write or an image transition is pending; =0 also counts read-only stages as a pending barrier (the old check, which closed the pass after every Ready draw and left 0 in-pass spans on the 2026-11-23 Deck D1 scene) |
 | `BB_GAME_VK_DIRECT_ZERO_INDEX` | =1: absorb num_indices == 0 draws inside an open BB_GAME_VK_DIRECT span without closing the span (default: off) |
