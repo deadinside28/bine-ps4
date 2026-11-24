@@ -23,6 +23,11 @@
 
 namespace Vulkan::GameVkDirect {
 
+struct HookDirectStream;
+struct HookDirectStreamDeleter {
+    void operator()(HookDirectStream* p) const noexcept;
+};
+
 /// The key of the imported driver's own buffers, which have no guest DCB structure.
 inline constexpr u64 kImportedStreamKey = ~0ull;
 /// Imported streams are keyed above this base: their addresses name no Gnm::CommandBuffer.
@@ -318,6 +323,8 @@ struct DcbStream {
     /// A process-wide unique id: the table may evict a stream and allocate another at the same
     /// address, and a seed cache that only compares pointers would then accept a stale seed.
     u64 serial = 0;
+    /// R2 (BB_GAME_VK_DIRECT_HOOK_DIRECT): per-stream direct-hook state; null when off.
+    std::unique_ptr<HookDirectStream, HookDirectStreamDeleter> hook_direct{};
 
     void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr) noexcept {
         if (count == 0 || word >= Gcn::Regs::NumRegs) {
