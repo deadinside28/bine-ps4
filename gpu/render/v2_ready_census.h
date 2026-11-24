@@ -23,6 +23,7 @@ enum class SlotRefusal : std::uint8_t;
 namespace Vulkan::V2ReadyCensus {
 
 bool Enabled();
+[[nodiscard]] const char* ReadyRefusalName(ShaderV2::ReadyRefusal reason) noexcept;
 
 /// The program registry behind a guest program address: what the Ready translation and the
 /// pipeline gate decided for this stage. Filled once per (program, stage) by ReadyModule.

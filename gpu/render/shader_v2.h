@@ -486,6 +486,7 @@ struct Generated {
     /// varying (fragment).
     bool table_draw_id = false;
     u16 ready_root_mask = 0;
+    u16 ready_cpu_root_mask = 0;
     std::array<u32, 16> ready_root_bytes{};
     /// Bit s: user-data SGPR s feeds a T#, S#, or SRT pointer used by a Ready image/sampler slot.
     u16 ready_sharp_ud_mask = 0;

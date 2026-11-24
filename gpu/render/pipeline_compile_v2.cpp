@@ -229,6 +229,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.ready = ready;
     compiled.stage_state = stage_state;
     compiled.ready_root_mask = generated.ready_root_mask;
+    compiled.ready_cpu_root_mask = generated.ready_cpu_root_mask;
     compiled.ready_root_bytes = generated.ready_root_bytes;
     compiled.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
     compiled.ready_force_degamma = generated.ready_force_degamma;
@@ -265,6 +266,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_ready_stage_states.fill(0);
     selection.v2_ready_gate_states.fill(0);
     selection.v2_ready_root_masks.fill(0);
+    selection.v2_ready_cpu_root_masks.fill(0);
     selection.v2_ready_root_bytes = {};
     selection.v2_ready_force_degamma.fill(false);
     selection.v2_ready_has_images = false;
@@ -552,6 +554,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         if (vs_module->ready) {
             selection.v2_ready_stage_states[u32(Shader::SwStage::Vertex)] = vs_module->stage_state;
             selection.v2_ready_root_masks[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_mask;
+            selection.v2_ready_cpu_root_masks[u32(Shader::SwStage::Vertex)] =
+                vs_module->ready_cpu_root_mask;
             selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
             selection.v2_ready_force_degamma[u32(Shader::SwStage::Vertex)] =
                 vs_module->ready_force_degamma;
@@ -841,6 +845,10 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.v2_ready_stage_states[u32(Shader::SwStage::Fragment)] = fs_module->stage_state;
         selection.v2_ready_root_masks[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_mask;
         selection.v2_ready_root_masks[u32(Shader::SwStage::Fragment)] = fs_module->ready_root_mask;
+        selection.v2_ready_cpu_root_masks[u32(Shader::SwStage::Vertex)] =
+            vs_module->ready_cpu_root_mask;
+        selection.v2_ready_cpu_root_masks[u32(Shader::SwStage::Fragment)] =
+            fs_module->ready_cpu_root_mask;
         selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
         selection.v2_ready_root_bytes[u32(Shader::SwStage::Fragment)] = fs_module->ready_root_bytes;
         selection.v2_ready_force_degamma[u32(Shader::SwStage::Vertex)] =

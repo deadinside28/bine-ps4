@@ -658,6 +658,7 @@ void NoteZeroAbSpecialFilter() noexcept;
 void NoteZeroAbIndirectDraw() noexcept;
 void NoteZeroAbRecordReject(ZeroAbRecordReject reason) noexcept;
 void NoteZeroAbDrawKind(ZeroAbDrawKind kind) noexcept;
+void NoteNonReadyDetail(const GraphicsPipeline& pipeline, u32 prim) noexcept;
 void NoteZeroAbExecMem(bool is_vb, u32 draws) noexcept;
 void NoteZeroAbExecMemDetail(ZeroAbExecMemDetail detail, u32 draws) noexcept;
 void NoteZeroAbGpuVbTwinDraw() noexcept;

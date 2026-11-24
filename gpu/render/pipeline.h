@@ -232,6 +232,9 @@ public:
     [[nodiscard]] u16 ReadyRootMask(u32 stage) const noexcept {
         return v2_ready_root_masks[stage];
     }
+    [[nodiscard]] u16 ReadyCpuRootMask(u32 stage) const noexcept {
+        return v2_ready_cpu_root_masks[stage];
+    }
     [[nodiscard]] std::span<const u32> ReadyRootBytes(u32 stage) const noexcept {
         return v2_ready_root_bytes[stage];
     }
@@ -343,6 +346,7 @@ protected:
     std::array<u64, Shader::MaxStageTypes> v2_ready_stage_states{};
     std::array<bool, Shader::MaxStageTypes> v2_ready_stage_has_resources{};
     std::array<u16, Shader::MaxStageTypes> v2_ready_root_masks{};
+    std::array<u16, Shader::MaxStageTypes> v2_ready_cpu_root_masks{};
     std::array<std::array<u32, 16>, Shader::MaxStageTypes> v2_ready_root_bytes{};
     std::array<bool, Shader::MaxStageTypes> v2_ready_force_degamma{};
     bool table_draw_id = false; ///< the row is the pushed base plus gl_DrawID
@@ -493,7 +497,8 @@ public:
                      std::array<bool, MaxShaderStages> ready_force_degamma_ = {},
                      ShaderV2::ReadyRefusal ready_refusal_ = ShaderV2::ReadyRefusal::Unknown,
                      u32 ready_refusal_stage_ = 0xFF, u8 ready_refusal_detail_ = 0,
-                     bool uses_ready_scene_mip_bias_ = false);
+                     bool uses_ready_scene_mip_bias_ = false,
+                     std::array<u16, MaxShaderStages> ready_cpu_root_masks_ = {});
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()

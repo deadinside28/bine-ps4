@@ -113,6 +113,7 @@ struct V2ProgramModule {
     bool ready = false; ///< session-local Ready module
     u64 stage_state = 0; ///< exact stage_state under which the module was compiled
     u16 ready_root_mask = 0;
+    u16 ready_cpu_root_mask = 0;
     std::array<u32, 16> ready_root_bytes{};
     u16 ready_sharp_ud_mask = 0;
     bool ready_force_degamma = false;
@@ -153,6 +154,7 @@ struct PipelineSelection {
     std::array<u64, MaxShaderStages> v2_ready_stage_states{};
     std::array<u64, MaxShaderStages> v2_ready_gate_states{};
     std::array<u16, MaxShaderStages> v2_ready_root_masks{};
+    std::array<u16, MaxShaderStages> v2_ready_cpu_root_masks{};
     std::array<std::array<u32, 16>, MaxShaderStages> v2_ready_root_bytes{};
     /// BB_V2_READY_TSHARP_INDEX: the stage's software-degamma flag, as baked into the module's
     /// image spec keys; the record path reproduces that key from the draw's T#.

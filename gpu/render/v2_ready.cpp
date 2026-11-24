@@ -1747,6 +1747,11 @@ bool TouchesCeRange(VAddr dst_va, u64 size) noexcept {
     return Available() && state->ce.Touches(dst_va, size);
 }
 
+bool NonReadyAdmitWanted() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_NONREADY_ADMIT") != 0;
+    return on;
+}
+
 void ResetCeForUnitTest() noexcept {
     if (Available()) {
         state->ce.ResetForUnitTest();

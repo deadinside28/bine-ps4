@@ -347,6 +347,10 @@ bool Enabled() {
     return enabled;
 }
 
+const char* ReadyRefusalName(ShaderV2::ReadyRefusal reason) noexcept {
+    return ReasonName(reason);
+}
+
 void NoteProgram(u64 pgm_addr, u64 pgm_hash, u32 sw_stage, ProgramStatus status,
                  std::string_view reason) {
     if (!Enabled() || pgm_addr == 0) {

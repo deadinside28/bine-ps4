@@ -28,6 +28,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_reads.h"
@@ -2406,10 +2407,15 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
             continue;
         }
         const auto& summary = pipeline.GetV2StageSummary(st);
-        if (V2Ready::StageTouchesCe(u16(summary.pending_read_mask), ud,
-                                    summary.pending_read_bytes) ||
-            V2Ready::StageTouchesCe(pipeline.ReadyRootMask(st), ud,
-                                    pipeline.ReadyRootBytes(st))) {
+        const bool ce_touches =
+            V2Ready::NonReadyAdmitWanted()
+                ? V2Ready::StageTouchesCe(pipeline.ReadyCpuRootMask(st), ud,
+                                          pipeline.ReadyRootBytes(st))
+                : (V2Ready::StageTouchesCe(u16(summary.pending_read_mask), ud,
+                                           summary.pending_read_bytes) ||
+                   V2Ready::StageTouchesCe(pipeline.ReadyRootMask(st), ud,
+                                           pipeline.ReadyRootBytes(st)));
+        if (ce_touches) {
             g_count.gate_ce.fetch_add(1, std::memory_order_relaxed);
             allowed = false;
             continue;
@@ -4792,6 +4798,10 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
 
 static std::atomic<u32> g_scale_or_scene_report_budget{0};
 
+namespace {
+void ReportNonReadyGroups(u64 frames, u64 total) noexcept;
+}
+
 void Report() noexcept {
     if (!Enabled()) {
         return;
@@ -4953,6 +4963,9 @@ void Report() noexcept {
                     (unsigned long long)zero_ab.exec_mem_true_ib,
                     (unsigned long long)zero_ab.gpu_vb_twin_draws,
                     (unsigned long long)zero_ab.gpu_ib_mirror_draws);
+    }
+    if (V2ReadyCensus::Enabled() && zero_ab.rec_nocand_nonready != 0) {
+        ReportNonReadyGroups(zero_ab.frames, zero_ab.rec_nocand_nonready);
     }
     const DirectoryCounters dir = GetDirectoryCounters();
     std::printf("Game VK direct (%s): %llu spans published, %llu taken, %llu executed, "
@@ -5578,6 +5591,83 @@ void NoteZeroAbDrawKind(ZeroAbDrawKind kind) noexcept {
     case ZeroAbDrawKind::NonReady:
         g_count.zero_ab_rec_nocand_nonready.fetch_add(1, std::memory_order_relaxed);
         break;
+    }
+}
+
+namespace {
+struct NonReadyGroup {
+    u64 vs_hash = 0;
+    u64 ps_hash = 0;
+    u32 refusal = 0;
+    u8 stage = 0xFF;
+    u8 detail = 0;
+    u8 prim = 0;
+    u8 z_fmt = 0;
+    u16 mrt_mask = 0;
+    u8 bindless = 0;
+    u64 count = 0;
+};
+std::mutex g_nonready_mutex;
+std::vector<NonReadyGroup> g_nonready_groups;
+
+void ReportNonReadyGroups(u64 frames, u64 total) noexcept {
+    std::vector<NonReadyGroup> snap;
+    {
+        std::scoped_lock lock{g_nonready_mutex};
+        snap.swap(g_nonready_groups);
+    }
+    if (snap.empty()) {
+        return;
+    }
+    std::ranges::sort(snap, [](const NonReadyGroup& a, const NonReadyGroup& b) {
+        return a.count > b.count;
+    });
+    const double div = frames != 0 ? double(frames) : 1.0;
+    std::printf("Zero-AB nonready top (%zu groups, total %llu, %.1f/f):\n", snap.size(),
+                (unsigned long long)total, double(total) / div);
+    for (std::size_t i = 0; i < std::min<std::size_t>(25, snap.size()); ++i) {
+        const NonReadyGroup& g = snap[i];
+        const char* rname = V2ReadyCensus::ReadyRefusalName(ShaderV2::ReadyRefusal(g.refusal));
+        const char* dname =
+            g.detail != 0
+                ? ShaderV2::ReadyResourceDetailName(ShaderV2::ReadyResourceDetail(g.detail))
+                : "";
+        std::printf("  #%zu vs=%016llx ps=%016llx n=%llu (%.2f/f) reason=%s%s%s st=%u prim=%u "
+                    "mrt=0x%x z=%u bindless=%u\n",
+                    i + 1, (unsigned long long)g.vs_hash, (unsigned long long)g.ps_hash,
+                    (unsigned long long)g.count, double(g.count) / div, rname,
+                    dname[0] != '\0' ? ":" : "", dname, unsigned(g.stage), unsigned(g.prim),
+                    unsigned(g.mrt_mask), unsigned(g.z_fmt), unsigned(g.bindless));
+    }
+}
+} // namespace
+
+void NoteNonReadyDetail(const GraphicsPipeline& pipeline, u32 prim) noexcept {
+    const auto stages = pipeline.GetStages();
+    const u64 vs_hash = stages[u32(Shader::SwStage::Vertex)] != nullptr
+                            ? stages[u32(Shader::SwStage::Vertex)]->pgm_hash
+                            : 0;
+    const u64 ps_hash = stages[u32(Shader::SwStage::Fragment)] != nullptr
+                            ? stages[u32(Shader::SwStage::Fragment)]->pgm_hash
+                            : 0;
+    const u32 refusal = u32(pipeline.ReadyRefusal());
+    const u8 stage = u8(pipeline.ReadyRefusalStage());
+    const u8 detail = pipeline.ReadyRefusalDetail();
+    const GraphicsPipelineKey& gk = pipeline.GetGraphicsKey();
+    const u16 mrt = u16(gk.mrt_mask & 0xFFFFu);
+    const u8 z_fmt = u8(gk.z_format);
+    const u8 bindless = pipeline.HasBindless() ? 1u : 0u;
+    std::scoped_lock lock{g_nonready_mutex};
+    for (auto& g : g_nonready_groups) {
+        if (g.vs_hash == vs_hash && g.ps_hash == ps_hash && g.refusal == refusal &&
+            g.stage == stage && g.detail == detail && g.prim == u8(prim) && g.mrt_mask == mrt) {
+            ++g.count;
+            return;
+        }
+    }
+    if (g_nonready_groups.size() < 256) {
+        g_nonready_groups.push_back({vs_hash, ps_hash, refusal, stage, detail, u8(prim), z_fmt,
+                                     mrt, bindless, 1});
     }
 }
 
