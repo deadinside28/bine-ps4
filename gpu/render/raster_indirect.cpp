@@ -787,21 +787,18 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     }
     draw_jitter = {};
     std::array<float, 2> pass_pixel_jitter{};
-    bool is_scene_pass = false;
+    std::array<float, 2> pass_ndc_jitter{};
     if (V2JitterShader::Enabled()) {
+        ComputeScenePassJitter(ctx, pass_pixel_jitter, pass_ndc_jitter);
         const bool has_v2_vs =
             (pipeline->GetGraphicsKey().v2_stages & (1u << u32(Shader::SwStage::Vertex))) != 0;
         if (inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled() && InOrder() &&
             b_scene_jitter.scene_pass) {
-            pass_pixel_jitter = inf_taa_fsr->JitterForPhase(b_scene_jitter.phase);
-            is_scene_pass = true;
             if (!has_v2_vs && b_scene_jitter.scene_draw) {
                 draw_jitter = pass_pixel_jitter;
             }
         } else if (upscaler->Enabled() && ctx.db_desc.first &&
                    ctx.db_desc.first == camera_motion->Depth()) {
-            pass_pixel_jitter = upscaler->Jitter();
-            is_scene_pass = true;
             if (!has_v2_vs && jitter_eligible) {
                 draw_jitter = pass_pixel_jitter;
             }
@@ -944,28 +941,13 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         }
     }
     if (pass_starts && v2_jitter_shader && V2JitterShader::Enabled()) {
-        const auto& jregs = Regs();
-        const auto& jctl = jregs.viewport_control;
-        const auto& jvp = jregs.viewports[0];
-        float jxscale = b_scene_jitter.gbuffer_vp_scale[0];
-        float jyscale = b_scene_jitter.gbuffer_vp_scale[1];
-        if (!jregs.IsClipDisabled() && jctl.xscale_enable && jctl.yscale_enable &&
-            jvp.xscale != 0.0f && jvp.yscale != 0.0f) {
-            jxscale = jvp.xscale;
-            jyscale = jvp.yscale;
-            if (is_scene_pass && InOrder()) {
-                b_scene_jitter.gbuffer_vp_scale = {jxscale, jyscale};
-            }
-        }
         const bool force_write =
             !InOrder() || &W() != &main_worker || pass_runner != nullptr || pool_stream != nullptr;
-        const std::array<float, 2> jitter_ndc = V2JitterShader::ComputeNdcJitter(
-            pass_pixel_jitter, jxscale, jyscale, target_scale);
-        v2_jitter_shader->UpdatePassJitter(scheduler, jitter_ndc, force_write);
+        v2_jitter_shader->UpdatePassJitter(scheduler, pass_ndc_jitter, force_write);
         // The direct flush opens some passes itself; it writes this value before its draws run
         // and may append to this pass only while the value still matches.
-        b_pass_jitter_ndc = jitter_ndc;
-        jitter_pass_ndc = jitter_ndc;
+        b_pass_jitter_ndc = pass_ndc_jitter;
+        jitter_pass_ndc = pass_ndc_jitter;
         jitter_pass_valid = true;
     }
     {

@@ -619,6 +619,14 @@ private:
     /// executor reports them before it begins the span's pass, as DrawRecord does per draw.
     void NoteUpscalerSpan(const GameVkDirect::RecordedSpan& span,
                           const DrawBindingContext& bine_ctx);
+    /// Reads Bloodborne's 864-byte scene camera constants from the vertex stage's StorageBuffer
+    /// descriptors once per G-buffer pass (shared by PrepareReadyResources and ExecuteGameVkSpan).
+    void CaptureSceneCameraConstants(const GraphicsPipeline& pipeline);
+    /// Computes the live scene-pass pixel and NDC jitter for V2JitterShader from the current pass
+    /// depth, viewport scale, and upscaler state.
+    void ComputeScenePassJitter(const DrawBindingContext& ctx,
+                                std::array<float, 2>& out_pixel_jitter,
+                                std::array<float, 2>& out_ndc_jitter);
     void ScaleToTarget(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     void BeginDraw(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state, bool bine_isIndexed,
                    bool bine_jitterEligible, DrawBindingContext& bine_ctx,

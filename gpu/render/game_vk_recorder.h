@@ -496,6 +496,9 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether D1 admits multi-stage Ready pipelines (ES/GS/LS/HS)
 /// (BB_GAME_VK_DIRECT_MULTISTAGE; on by default with BB_GAME_VK_DIRECT).
 [[nodiscard]] bool MultistageEnabled() noexcept;
+/// Whether D1 captures scene camera constants and pass V2 jitter in ExecuteGameVkSpan
+/// (BB_GAME_VK_DIRECT_UPSCALER; on by default with BB_GAME_VK_DIRECT).
+[[nodiscard]] bool UpscalerEnabled() noexcept;
 /// Populates one ReadyGpuPrepInput record from `regs` (main vs_ud/ps_ud plus HS/DS/GS aux_ud
 /// according to `regs.stage_enable`), matching the ordinary Ready path's stage mapping.
 void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u32 table_epoch,

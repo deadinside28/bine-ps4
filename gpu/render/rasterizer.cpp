@@ -714,6 +714,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             target_scale[0] == pending_game_vk.target_scale[0] &&
             target_scale[1] == pending_game_vk.target_scale[1] &&
             (!v2_jitter_shader || !V2JitterShader::Enabled() ||
+             GameVkDirect::UpscalerEnabled() ||
              span.jitter_ndc == pending_game_vk.jitter_ndc) &&
             span.table_epoch == pending_game_vk.table_epoch &&
             span.table_masks == live_table_masks &&
@@ -774,6 +775,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             }
         }
         if (joins) {
+            if (GameVkDirect::UpscalerEnabled()) {
+                CaptureSceneCameraConstants(*pipeline);
+            }
             PrepareSpanDynamicMotion(span);
             PrepareSpanCeConstants(span);
             const u32 chunks = u32(span.slot_chunks.size());
@@ -842,6 +846,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         }
     } scope_cleanup{*this, ctx};
     PrepareRenderState(pipeline, ctx);
+    if (GameVkDirect::UpscalerEnabled()) {
+        CaptureSceneCameraConstants(*pipeline);
+    }
     // The inline path reports each accepted draw between PrepareRenderState and BeginRendering;
     // a pending batch of earlier same-pass draws was flushed above, so the hook's commands land
     // after them in the stream (a joined span shares a pass whose hook already ran).
@@ -940,6 +947,11 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             break;
         }
     }
+    std::array<float, 2> pass_pixel_jitter{};
+    std::array<float, 2> pass_jitter_ndc{};
+    if (GameVkDirect::UpscalerEnabled() && v2_jitter_shader && V2JitterShader::Enabled()) {
+        ComputeScenePassJitter(ctx, pass_pixel_jitter, pass_jitter_ndc);
+    }
     const auto enqueue_batch = [&](bool in_open_pass, bool was_open) {
         pending_game_vk = {};
         pending_game_vk.active = true;
@@ -963,8 +975,16 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.scene_size = ctx.push_data.scene_size;
         pending_game_vk.motion_param = ctx.push_data.motion_param;
         pending_game_vk.target_scale = {target_scale[0], target_scale[1]};
-        pending_game_vk.jitter_scene = span.jitter_scene;
-        pending_game_vk.jitter_ndc = span.jitter_ndc;
+        if (GameVkDirect::UpscalerEnabled()) {
+            pending_game_vk.jitter_scene =
+                pass_pixel_jitter[0] != 0.0f || pass_pixel_jitter[1] != 0.0f;
+            pending_game_vk.jitter_ndc = pass_jitter_ndc;
+            b_pass_pixel_jitter = pass_pixel_jitter;
+            b_pass_jitter_ndc = pass_jitter_ndc;
+        } else {
+            pending_game_vk.jitter_scene = span.jitter_scene;
+            pending_game_vk.jitter_ndc = span.jitter_ndc;
+        }
         pending_game_vk.registry_generation = texture_cache.RegistryGeneration();
         pending_game_vk.scene_started = scene_started;
         pending_game_vk.upscaler_redirect = u32(upscaler->RedirectState());
@@ -2176,6 +2196,41 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
                          ctx.cb_descs[0].first, ctx.db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
+}
+
+void Rasterizer::ComputeScenePassJitter(const DrawBindingContext& ctx,
+                                        std::array<float, 2>& out_pixel_jitter,
+                                        std::array<float, 2>& out_ndc_jitter) {
+    out_pixel_jitter = {};
+    out_ndc_jitter = {};
+    if (!v2_jitter_shader || !V2JitterShader::Enabled()) {
+        return;
+    }
+    bool is_scene_pass = false;
+    if (inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled() && InOrder() &&
+        b_scene_jitter.scene_pass) {
+        out_pixel_jitter = inf_taa_fsr->JitterForPhase(b_scene_jitter.phase);
+        is_scene_pass = true;
+    } else if (upscaler->Enabled() && ctx.db_desc.first &&
+               ctx.db_desc.first == camera_motion->Depth()) {
+        out_pixel_jitter = upscaler->Jitter();
+        is_scene_pass = true;
+    }
+    const auto& jregs = Regs();
+    const auto& jctl = jregs.viewport_control;
+    const auto& jvp = jregs.viewports[0];
+    float jxscale = b_scene_jitter.gbuffer_vp_scale[0];
+    float jyscale = b_scene_jitter.gbuffer_vp_scale[1];
+    if (!jregs.IsClipDisabled() && jctl.xscale_enable && jctl.yscale_enable &&
+        jvp.xscale != 0.0f && jvp.yscale != 0.0f) {
+        jxscale = jvp.xscale;
+        jyscale = jvp.yscale;
+        if (is_scene_pass && InOrder()) {
+            b_scene_jitter.gbuffer_vp_scale = {jxscale, jyscale};
+        }
+    }
+    out_ndc_jitter =
+        V2JitterShader::ComputeNdcJitter(out_pixel_jitter, jxscale, jyscale, target_scale);
 }
 
 void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexcept {
