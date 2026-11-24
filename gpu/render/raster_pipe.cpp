@@ -31,6 +31,7 @@
 #include "render/shader_v2.h"
 #include "render/game_vk_recorder.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_reads.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_jitter_shader.h"
@@ -746,6 +747,7 @@ void Rasterizer::NoteStreamWrite(VAddr address, u64 size) {
     if (size == 0) {
         return;
     }
+    V2ReadyCeRing::InvalidateRange(address, size);
     ++stream_write_seq;
     stream_writes[stream_write_seq % StreamWriteSlots] = {address, address + size,
                                                           stream_write_seq};

@@ -1260,6 +1260,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
             result.ready_root_mask |= u16(1u << a.sgpr_base);
             result.ready_cpu_root_mask |= u16(1u << a.sgpr_base);
+            result.ready_const_only_root_mask |= u16(1u << a.sgpr_base);
             result.ready_root_bytes[a.sgpr_base] =
                 std::max(result.ready_root_bytes[a.sgpr_base], u32(a.dword_offset) * 4u + 16u);
         }
@@ -1467,18 +1468,25 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         }
         if (descriptor.kind == DescriptorKind::SampledImage ||
             descriptor.kind == DescriptorKind::Sampler ||
-            (descriptor.kind == DescriptorKind::StorageBuffer &&
-             ((descriptor.usage & u16(GcnV2::Plan::UsageFormatted)) != 0 ||
-              (vertex_info != nullptr && vertex_info->motion_vectors)))) {
+            descriptor.kind == DescriptorKind::StorageBuffer) {
+            const bool cpu_read =
+                descriptor.kind != DescriptorKind::StorageBuffer ||
+                (descriptor.usage & u16(GcnV2::Plan::UsageFormatted)) != 0 ||
+                (vertex_info != nullptr && vertex_info->motion_vectors);
             for (u32 i = 0; i < descriptor.dwords && i < 8; ++i) {
                 if (((descriptor.table_mask >> i) & 1u) != 0 && descriptor.source[i] < 15) {
-                    result.ready_cpu_root_mask |= u16(1u << descriptor.source[i]);
+                    const u16 bit = u16(1u << descriptor.source[i]);
+                    result.ready_const_only_root_mask |= bit;
+                    if (cpu_read) {
+                        result.ready_cpu_root_mask |= bit;
+                    }
                 }
             }
         }
         result.descriptors.push_back(descriptor);
     }
     result.ready_cpu_root_mask &= result.ready_root_mask;
+    result.ready_const_only_root_mask = result.ready_root_mask & ~result.ready_const_only_root_mask;
     std::string validation;
     if (!GcnV2::ValidateModule(translation.spirv, validation)) {
         result.reason = "invalid";

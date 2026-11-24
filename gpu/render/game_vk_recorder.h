@@ -152,6 +152,14 @@ struct ReadyDrawReads {
     const Pipeline* pipeline = nullptr;
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
+    std::array<u16, 5> ce_redirected_mask{};
+};
+
+/// BB_V2_READY_CE_RING: draw recorded on a game thread whose constant-only roots touch CE.
+/// The GPU thread resolves snapshot BDAs in ExecuteGameVkSpan after preceding DumpConstRam.
+struct CeConstDraw {
+    u32 prep_slot = 0;
+    u32 ready_read_index = 0;
 };
 
 /// Per-game-thread 2-way set-associative cache of resolved in-place vertex buffer ranges, keyed
@@ -308,6 +316,8 @@ struct RecordedSpan {
     /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: dynamic motion draws in this span needing GPU-thread
     /// ObjectMotion::PrepareDraw/PrepareInstancedDraw before prep dispatch.
     std::vector<DynamicMotionDraw> dynamic_motion{};
+    /// BB_V2_READY_CE_RING: draws in this span whose constant-only roots touch CE.
+    std::vector<CeConstDraw> ce_draws{};
     PipelineRenderingFormats formats{};
     u64 formats_hash = 0;
     u64 expected_static_hash = 0;

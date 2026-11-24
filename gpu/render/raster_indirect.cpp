@@ -25,6 +25,7 @@
 #include "render/raster_internal.h"
 #include "render/v2_jitter_shader.h"
 #include "render/v2_motion_bind.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/multi_draw.h"
 #include "render/shader_v2.h"
 #include "render/skip_census.h"
@@ -469,6 +470,78 @@ void Rasterizer::PrepareMotion(const GraphicsPipeline* pipeline, DrawBindingCont
             .first_instance = first_instance,
             .vertices = range,
         }, anchor);
+    }
+}
+
+void Rasterizer::PrepareSpanCeConstants(GameVkDirect::RecordedSpan& span) {
+    if (span.ce_draws.empty() || !V2ReadyCeRing::Enabled()) {
+        return;
+    }
+    const u64 tick = scheduler.CurrentTick();
+    for (const GameVkDirect::CeConstDraw& ce : span.ce_draws) {
+        if (ce.ready_read_index >= span.ready_reads.size()) {
+            continue;
+        }
+        GameVkDirect::ReadyDrawReads& read = span.ready_reads[ce.ready_read_index];
+        if (read.pipeline == nullptr) {
+            continue;
+        }
+        boost::container::static_vector<V2ReadyCeRing::OverrideEntry, 6> overrides;
+        std::array<u16, 5> redir_mask{};
+        for (const Shader::Info* stage : read.pipeline->GetStages()) {
+            if (stage == nullptr) {
+                continue;
+            }
+            const u32 st = u32(stage->sw_stage);
+            if (st >= 5) {
+                continue;
+            }
+            const u16 mask = read.pipeline->ReadyConstOnlyRootMask(st);
+            if (mask == 0) {
+                continue;
+            }
+            std::span<const u32> ud;
+            if (stage->sw_stage == Shader::SwStage::Vertex) {
+                ud = read.vs_ud;
+            } else if (stage->sw_stage == Shader::SwStage::Fragment) {
+                ud = read.ps_ud;
+            } else if (const auto* prep_in = GameVkDirect::InputPtr(ce.prep_slot)) {
+                switch (stage->sw_stage) {
+                case Shader::SwStage::TessellationControl:
+                    ud = prep_in->aux_ud[Shader::AbiV2::ReadyAuxSlotHull];
+                    break;
+                case Shader::SwStage::TessellationEval:
+                    ud = prep_in->aux_ud[Shader::AbiV2::ReadyAuxSlotDomain];
+                    break;
+                case Shader::SwStage::Geometry:
+                    ud = prep_in->aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry];
+                    break;
+                default: break;
+                }
+            }
+            const auto bytes = read.pipeline->ReadyRootBytes(st);
+            for (u32 r = 0; r < 16 && r < bytes.size(); ++r) {
+                if ((mask & (1u << r)) == 0 || bytes[r] == 0 || r + 1 >= ud.size()) {
+                    continue;
+                }
+                if (overrides.size() >= 6) {
+                    break;
+                }
+                const VAddr guest_va = u64(ud[r]) | (u64(ud[r + 1] & 0xFFFFu) << 32);
+                const u64 snap_bda = V2ReadyCeRing::Lookup(guest_va, bytes[r], tick);
+                if (snap_bda != 0) {
+                    overrides.push_back({u8(st), u8(r), snap_bda});
+                    redir_mask[st] |= u16(1u << r);
+                }
+            }
+        }
+        if (!overrides.empty()) {
+            const u64 ov_bda = V2ReadyCeRing::AllocOverrides(overrides, tick);
+            if (ov_bda != 0) {
+                GameVkDirect::WriteInputCeOverride(ce.prep_slot, ov_bda);
+                read.ce_redirected_mask = redir_mask;
+            }
+        }
     }
 }
 

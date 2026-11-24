@@ -1129,6 +1129,9 @@ private:
     /// the GPU thread for a span's dynamic motion draws and writes them into ReadyGpuPrepInput
     /// before prep dispatch.
     void PrepareSpanDynamicMotion(const GameVkDirect::RecordedSpan& span);
+    /// BB_V2_READY_CE_RING: resolves CE snapshot BDAs on the GPU thread for a span's CE-const
+    /// draws and writes their override BDA into ReadyGpuPrepInput before prep dispatch.
+    void PrepareSpanCeConstants(GameVkDirect::RecordedSpan& span);
     /// Whether any reader of the plan's camera/instance matrices is on this run (temporal
     /// upscaler or BB_DEBUG_MOTION camera, object motion). False: the per-draw plan work is
     /// skipped (upscaler=none has no velocity attachment).
