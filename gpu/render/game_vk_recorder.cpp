@@ -4227,7 +4227,7 @@ bool VerifyMode() noexcept {
 }
 
 bool ShadowSkipEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SHADOW_SKIP");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SHADOW_SKIP");
     return enabled;
 }
 
