@@ -4466,7 +4466,7 @@ bool ShadowSkipEnabled() noexcept {
 }
 
 bool OnDemandAdmitEnabled() noexcept {
-    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT");
     return enabled;
 }
 
