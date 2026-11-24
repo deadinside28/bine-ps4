@@ -196,6 +196,9 @@ struct PipeMemo {
     struct ExactKey {
         u64 vs = 0;
         u64 ps = 0;
+        u64 hs = 0;
+        u64 ds = 0;
+        u64 gs = 0;
         u64 static_hash = 0;
         u64 fetch_addr = 0;
         u64 formats_hash = 0;
@@ -203,9 +206,10 @@ struct PipeMemo {
         bool motion = false;
 
         bool operator==(const ExactKey& o) const noexcept {
-            return vs == o.vs && ps == o.ps && static_hash == o.static_hash &&
-                   fetch_addr == o.fetch_addr && formats_hash == o.formats_hash &&
-                   witness == o.witness && motion == o.motion;
+            return vs == o.vs && ps == o.ps && hs == o.hs && ds == o.ds && gs == o.gs &&
+                   static_hash == o.static_hash && fetch_addr == o.fetch_addr &&
+                   formats_hash == o.formats_hash && witness == o.witness &&
+                   motion == o.motion;
         }
     };
 
@@ -219,6 +223,9 @@ struct PipeMemo {
     struct CandidatesEntry {
         u64 vs = 0;
         u64 ps = 0;
+        u64 hs = 0;
+        u64 ds = 0;
+        u64 gs = 0;
         u64 directory_generation = 0;
         u32 count = 0;
         bool valid = false;
@@ -230,6 +237,9 @@ struct PipeMemo {
 
     static u32 ExactSlot(const ExactKey& key) noexcept {
         u64 h = ResCache::Mix64(key.vs, key.ps);
+        h = ResCache::Mix64(h, key.hs);
+        h = ResCache::Mix64(h, key.ds);
+        h = ResCache::Mix64(h, key.gs);
         h = ResCache::Mix64(h, key.static_hash);
         h = ResCache::Mix64(h, key.fetch_addr);
         h = ResCache::Mix64(h, key.formats_hash ^ (key.motion ? 1ull : 0ull));
@@ -239,8 +249,11 @@ struct PipeMemo {
         return u32(h ^ (h >> 32)) & (kExactSlots - 1u);
     }
 
-    static u32 CandidateSlot(u64 vs, u64 ps) noexcept {
-        const u64 h = ResCache::Mix64(vs, ps);
+    static u32 CandidateSlot(u64 vs, u64 ps, u64 hs = 0, u64 ds = 0, u64 gs = 0) noexcept {
+        u64 h = ResCache::Mix64(vs, ps);
+        h = ResCache::Mix64(h, hs);
+        h = ResCache::Mix64(h, ds);
+        h = ResCache::Mix64(h, gs);
         return u32(h ^ (h >> 32)) & (kCandidateSlots - 1u);
     }
 
@@ -263,12 +276,12 @@ struct PipeMemo {
     }
 
     [[nodiscard]] bool LookupCandidates(
-        u64 vs, u64 ps, u64 dir_gen,
+        u64 vs, u64 ps, u64 hs, u64 ds, u64 gs, u64 dir_gen,
         std::array<const PublishedPipeline*, kMaxTemplateVariants>& out_candidates,
         u32& out_count) const noexcept {
-        const CandidatesEntry& entry = candidates[CandidateSlot(vs, ps)];
+        const CandidatesEntry& entry = candidates[CandidateSlot(vs, ps, hs, ds, gs)];
         if (!entry.valid || entry.directory_generation != dir_gen || entry.vs != vs ||
-            entry.ps != ps) {
+            entry.ps != ps || entry.hs != hs || entry.ds != ds || entry.gs != gs) {
             return false;
         }
         out_count = entry.count;
@@ -279,12 +292,15 @@ struct PipeMemo {
     }
 
     void StoreCandidates(
-        u64 vs, u64 ps, u64 dir_gen,
+        u64 vs, u64 ps, u64 hs, u64 ds, u64 gs, u64 dir_gen,
         const std::array<const PublishedPipeline*, kMaxTemplateVariants>& in_candidates,
         u32 count) noexcept {
-        CandidatesEntry& entry = candidates[CandidateSlot(vs, ps)];
+        CandidatesEntry& entry = candidates[CandidateSlot(vs, ps, hs, ds, gs)];
         entry.vs = vs;
         entry.ps = ps;
+        entry.hs = hs;
+        entry.ds = ds;
+        entry.gs = gs;
         entry.directory_generation = dir_gen;
         entry.count = std::min(count, kMaxTemplateVariants);
         if (entry.count != 0) {
