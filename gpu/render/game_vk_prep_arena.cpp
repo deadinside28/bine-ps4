@@ -60,7 +60,7 @@ std::unique_ptr<Me> me;
 } // namespace
 
 bool HostPrepEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_HOST_PREP") != 0;
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_HOST_PREP");
     return on;
 }
 
