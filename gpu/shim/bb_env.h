@@ -27,9 +27,10 @@ typedef struct BbEnvReadyPreset {
 /// docs/ENVIRONMENT.md). An entry is written into the environment only when its variable is
 /// not set, so `BB_V2_READY=full BB_V2_READY_TYPED=0` keeps TYPED off. Diagnostics, experiments
 /// and the switches that start worker threads are left out on purpose: the Steam Deck budget
-/// (four cores, 15 W) does not pay for extra Ready workers. BB_V2_READY_FLAT_ONLY also stays out:
-/// BB_V2_READY=verify cannot compare its flat reads (the flat-only module has no page-table arm),
-/// so only the 2026-11-22 Bloodborne D0 frames cover it; =1 remains an explicit opt-in.
+/// (four cores, 15 W) does not pay for extra Ready workers. BB_V2_READY_FLAT_ONLY also stays out
+/// of the D0 preset: BB_V2_READY=verify cannot compare its flat reads (the flat-only module has no
+/// page-table arm), so D0 keeps it an explicit opt-in; with BB_GAME_VK_DIRECT (outside
+/// BB_V2_READY=verify), ReadyFlatOnlyWanted() turns it on by default unless set to 0.
 static const BbEnvReadyPreset bb_env_ready_preset_entries[] = {
     // Wider admission: the functional set the 2026-11 runs measured as growth of the Ready share.
     // Vertex pull is deliberately not here: D0 draws keep the hardware vertex fetch, and only
