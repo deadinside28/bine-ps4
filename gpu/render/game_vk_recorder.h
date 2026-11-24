@@ -431,8 +431,21 @@ void CloseDcbSpan(u64 dcb_ptr);
 void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept;
 /// The imported driver is about to write a boundary packet at `cmdbuf`: close the open span.
 void CloseAddrSpan(const u32* cmdbuf);
+/// Coverage of a submitted GFX DCB by D1-recorded draws.
+struct SubmitCoverage {
+    u32 total_draws = 0;
+    u32 recorded_draws = 0;
+    bool all_covered = false;
+};
 /// The guest submitted `dwords` from `guest_dcb_addr`: walk the tail and publish what is left.
-void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords);
+/// When `words` is provided and `ShadowSkipEnabled()` is on, also returns draw coverage.
+SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words = nullptr);
+/// Whether `BB_GAME_VK_DIRECT_SHADOW_SKIP` is enabled (default: false).
+[[nodiscard]] bool ShadowSkipEnabled() noexcept;
+/// Per-draw skip predicate for `BbGnmShadow::ObserveSubmission` on partially-covered submits.
+[[nodiscard]] bool ConsumeRecordedDrawForShadow(u64 packet_addr) noexcept;
+/// Whether `BB_GAME_VK_DIRECT_REPORT` is enabled (default: false).
+[[nodiscard]] bool ReportEnabled() noexcept;
 
 /// GPU thread: a Ready pipeline passed the draw-time gate. Builds its PublishedPipeline (plan id,
 /// static/dynamic hashes, formats, write masks) and publishes it to the directory.
@@ -666,6 +679,12 @@ struct ZeroAbCountersSnapshot {
     u64 exec_mem_true_ib = 0;
     u64 gpu_vb_twin_draws = 0;
     u64 gpu_ib_mirror_draws = 0;
+    u64 no_a_draws = 0;
+    u64 dcb_dwords_skipped = 0;
+    u64 dcb_dwords_fast_packets = 0;
+    u64 dcb_dwords_non_draw = 0;
+    u64 shadow_skipped_submits = 0;
+    u64 shadow_run_submits = 0;
 };
 enum class ZeroAbExecMemDetail : u8 {
     SrcVb,
@@ -682,7 +701,12 @@ void NoteGpuWrittenIbRange(u64 begin, u64 end) noexcept;
 void ResetGpuWrittenTablesForTest() noexcept;
 void NoteZeroAbFrame() noexcept;
 void NoteZeroAbSpanDraws(u32 draws) noexcept;
+void NoteZeroAbNoADraws(u32 draws) noexcept;
 void NoteZeroAbInlineDraw() noexcept;
+void NoteDcbDwordsSkipped(u32 dwords) noexcept;
+void NoteDcbDwordsFastPackets(u32 dwords) noexcept;
+void NoteDcbDwordsNonDraw(u32 dwords) noexcept;
+void NoteShadowSubmit(bool skipped) noexcept;
 void NoteZeroAbSpecialFilter() noexcept;
 void NoteZeroAbIndirectDraw() noexcept;
 void NoteZeroAbInlineReason(ZeroAbInlineReason reason) noexcept;

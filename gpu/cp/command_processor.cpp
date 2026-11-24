@@ -520,9 +520,10 @@ void CommandProcessor::Run(std::stop_token stop) {
                 // verdict.
                 if (BbGnmReady::StitchOverlapWanted()) {
                     BbGnmReady::BeginOverlapSubmission(
-                        work->stamp, BbGnmShadow::BeginSubmissionOverlap(work->stamp) ||
+                        work->stamp, (!work->shadow_skipped &&
+                                      BbGnmShadow::BeginSubmissionOverlap(work->stamp)) ||
                                          BbGnmReady::AdmitPending(work->stamp));
-                } else {
+                } else if (!work->shadow_skipped) {
                     BbGnmShadow::WaitSubmission(work->stamp);
                 }
             }
@@ -543,7 +544,7 @@ void CommandProcessor::Run(std::stop_token stop) {
                 last_decoded = work;
                 BbTimeline::Note(BbTimeline::DecodeBegin, u64(current_queue), decoded_total);
             }
-            if (current_queue == GfxQueueId && !record_admission) {
+            if (current_queue == GfxQueueId && !record_admission && !work->shadow_skipped) {
                 // The capture's records are published by the fold; the decode reads them at the
                 // draws. Waiting here keeps the queue worker off the game thread.
                 BbGnmShadow::WaitSubmission(work->stamp);
@@ -796,11 +797,13 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             BbGameAsync::ObserveSubmission(
                 dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
         }
+        Vulkan::GameVkDirect::SubmitCoverage direct_cov{};
         if (Vulkan::GameVkDirect::Enabled()) {
             // BB_GAME_VK_DIRECT: the game's DCB writers may have stopped before the buffer's end;
             // walk and publish the tail of what it submitted.
             const BbCpSubmitProfile::Scope prof_direct{BbCpSubmitProfile::Direct};
-            Vulkan::GameVkDirect::OnSubmitGfx(guest_dcb_addr, static_cast<u32>(dcb.size()));
+            direct_cov = Vulkan::GameVkDirect::OnSubmitGfx(
+                guest_dcb_addr, static_cast<u32>(dcb.size()), dcb.data());
         }
         {
             const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};
@@ -810,11 +813,24 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
         // previous submission left, in this same submission order. With the async flag only the
         // job is queued here; the command processor's copy keeps the words alive for the worker.
-        {
+        const bool skip_shadow = Vulkan::GameVkDirect::Enabled() &&
+                                 Vulkan::GameVkDirect::ShadowSkipEnabled() &&
+                                 !Vulkan::GameVkDirect::VerifyMode() &&
+                                 direct_cov.all_covered;
+        work->shadow_skipped = skip_shadow;
+        if (Vulkan::GameVkDirect::ReportEnabled()) {
+            Vulkan::GameVkDirect::NoteShadowSubmit(skip_shadow);
+        }
+        if (!skip_shadow) {
             const BbCpSubmitProfile::Scope prof_shadow{BbCpSubmitProfile::Shadow};
+            const BbGnmShadow::SkipDrawFn skip_fn =
+                (Vulkan::GameVkDirect::Enabled() && Vulkan::GameVkDirect::ShadowSkipEnabled() &&
+                 !Vulkan::GameVkDirect::VerifyMode())
+                    ? &Vulkan::GameVkDirect::ConsumeRecordedDrawForShadow
+                    : nullptr;
             BbGnmShadow::ObserveSubmission(
                 dcb.data(), static_cast<std::uint32_t>(dcb.size()),
-                guest_dcb_addr, work->stamp, &BbGnmReady::HasPublishedDraw, work->copy);
+                guest_dcb_addr, work->stamp, &BbGnmReady::HasPublishedDraw, work->copy, skip_fn);
         }
         std::scoped_lock lock{queue.mutex};
         {

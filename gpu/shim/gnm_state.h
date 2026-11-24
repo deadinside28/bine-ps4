@@ -66,6 +66,9 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
 /// the Ready admission scan. Passed in by the command processor: this file does not link against
 /// the libGnm layer (the shadow test builds it alone).
 using ReadyLookup = bool (*)(std::uint64_t draw, std::uint64_t stamp);
+/// Optional per-draw skip predicate: returns true if `draw` (guest packet address) was already
+/// recorded by GameVkDirect and does not need Ready admission / capture publishing.
+using SkipDrawFn = bool (*)(std::uint64_t draw);
 
 /// Submission thread, in submission order after BbGnmReady::ObserveSubmission: applies the
 /// command buffer's words (read from `words`, whose packets live at `guest_dcb` in guest memory)
@@ -74,7 +77,8 @@ using ReadyLookup = bool (*)(std::uint64_t draw, std::uint64_t stamp);
 /// processor's copy of the buffer alive while a queued job (BB_GNM_READY_CAPTURE_ASYNC) reads it.
 void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t guest_dcb,
                        std::uint64_t stamp, ReadyLookup ready_lookup = nullptr,
-                       std::shared_ptr<const void> keepalive = nullptr);
+                       std::shared_ptr<const void> keepalive = nullptr,
+                       SkipDrawFn skip_draw = nullptr);
 
 /// GPU thread, before decoding a submission: waits until the queue has folded it (no-op when the
 /// capture is off or synchronous; bounded so a missed job cannot park the command processor).
