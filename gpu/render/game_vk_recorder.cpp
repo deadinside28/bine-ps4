@@ -2548,7 +2548,10 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 lookup.value.bindless_kind != resource.bindless_kind) {
                 return WitnessCheck::Mismatch;
             }
-            if (lookup.memo_valid) {
+            if (lookup.memo_valid &&
+                lookup.value.memo.status != BbResources::ReadyValues::ValueStatus::Pending &&
+                (host_indices == nullptr ||
+                 lookup.value.memo.table_slot != Shader::AbiV2::ReadyNoIndex)) {
                 const BbResources::ReadyValues::ValueStatus status = lookup.value.memo.status;
                 if (status != BbResources::ReadyValues::ValueStatus::PublishedEligible &&
                     status != BbResources::ReadyValues::ValueStatus::Pending) {
@@ -2583,21 +2586,22 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 BbResources::ReadyValues::CaptureMemoEpoch();
             const V2Ready::ReadyRegisterResult result =
                 V2Ready::PreRegisterImageSlot(dwords, spec_key);
-            BbResources::ReadyValues::MemoFill fill;
-            fill.status = result.status == V2Ready::RegStatus::PublishedEligible
-                              ? BbResources::ReadyValues::ValueStatus::PublishedEligible
-                          : result.status == V2Ready::RegStatus::Pending
-                              ? BbResources::ReadyValues::ValueStatus::Pending
-                          : result.status == V2Ready::RegStatus::ContextUnavailable
-                              ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
-                              : BbResources::ReadyValues::ValueStatus::Missing;
-            fill.table_slot = result.table_slot;
-            fill.required_seq = result.required_seq;
-            fill.image_tag = result.image_tag;
-            fill.image_gen = result.image_gen;
-            fill.epoch = epoch;
-            (void)BbResources::ReadyValues::NoteImageMemo(dwords, resource.usage,
-                                                          resource.force_degamma, fill);
+            if (result.status != V2Ready::RegStatus::Pending &&
+                result.table_slot != Shader::AbiV2::ReadyNoIndex) {
+                BbResources::ReadyValues::MemoFill fill;
+                fill.status = result.status == V2Ready::RegStatus::PublishedEligible
+                                  ? BbResources::ReadyValues::ValueStatus::PublishedEligible
+                              : result.status == V2Ready::RegStatus::ContextUnavailable
+                                  ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
+                                  : BbResources::ReadyValues::ValueStatus::Missing;
+                fill.table_slot = result.table_slot;
+                fill.required_seq = result.required_seq;
+                fill.image_tag = result.image_tag;
+                fill.image_gen = result.image_gen;
+                fill.epoch = epoch;
+                (void)BbResources::ReadyValues::NoteImageMemo(dwords, resource.usage,
+                                                              resource.force_degamma, fill);
+            }
             if (result.status != V2Ready::RegStatus::PublishedEligible &&
                 result.status != V2Ready::RegStatus::Pending) {
                 return WitnessCheck::Mismatch;
@@ -2666,7 +2670,10 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             u64 sampler_req_seq = 0;
             u16 sampler_slot = Shader::AbiV2::ReadyNoIndex;
             bool sampler_published = false;
-            if (lookup.memo_valid) {
+            if (lookup.memo_valid &&
+                lookup.value.memo.status != BbResources::ReadyValues::ValueStatus::Pending &&
+                (host_indices == nullptr ||
+                 lookup.value.memo.table_slot != Shader::AbiV2::ReadyNoIndex)) {
                 const BbResources::ReadyValues::ValueStatus status = lookup.value.memo.status;
                 if (status != BbResources::ReadyValues::ValueStatus::PublishedEligible &&
                     status != BbResources::ReadyValues::ValueStatus::Pending) {
@@ -2680,20 +2687,21 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                     BbResources::ReadyValues::CaptureMemoEpoch();
                 const V2Ready::ReadyRegisterResult result =
                     V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
-                BbResources::ReadyValues::MemoFill fill;
-                fill.status = result.status == V2Ready::RegStatus::PublishedEligible
-                                  ? BbResources::ReadyValues::ValueStatus::PublishedEligible
-                              : result.status == V2Ready::RegStatus::Pending
-                                  ? BbResources::ReadyValues::ValueStatus::Pending
-                              : result.status == V2Ready::RegStatus::ContextUnavailable
-                                  ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
-                                  : BbResources::ReadyValues::ValueStatus::Missing;
-                fill.table_slot = result.table_slot;
-                fill.required_seq = result.required_seq;
-                fill.epoch = epoch;
-                (void)BbResources::ReadyValues::NoteSamplerMemo(
-                    raw4, resource.usage, resource.sampler_edits, fill,
-                    resource.apply_scene_mip_bias);
+                if (result.status != V2Ready::RegStatus::Pending &&
+                    result.table_slot != Shader::AbiV2::ReadyNoIndex) {
+                    BbResources::ReadyValues::MemoFill fill;
+                    fill.status = result.status == V2Ready::RegStatus::PublishedEligible
+                                      ? BbResources::ReadyValues::ValueStatus::PublishedEligible
+                                  : result.status == V2Ready::RegStatus::ContextUnavailable
+                                      ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
+                                      : BbResources::ReadyValues::ValueStatus::Missing;
+                    fill.table_slot = result.table_slot;
+                    fill.required_seq = result.required_seq;
+                    fill.epoch = epoch;
+                    (void)BbResources::ReadyValues::NoteSamplerMemo(
+                        raw4, resource.usage, resource.sampler_edits, fill,
+                        resource.apply_scene_mip_bias);
+                }
                 if (result.status != V2Ready::RegStatus::PublishedEligible &&
                     result.status != V2Ready::RegStatus::Pending) {
                     return WitnessCheck::Mismatch;
