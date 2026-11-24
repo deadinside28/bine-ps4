@@ -15,6 +15,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/frontend/fetch_shader.h"
@@ -275,17 +276,30 @@ VAddr RootAddress(std::span<const u32> ud, u32 root) noexcept {
 }
 
 void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
-               std::span<u64> out) noexcept {
+               std::span<u64> out, u32& ce_redirects) noexcept {
     const u16 mask = pipeline.ReadyRootMask(stage);
+    const u16 ce_const_mask = pipeline.ReadyConstOnlyRootMask(stage);
     const auto bytes = pipeline.ReadyRootBytes(stage);
     if (mask == 0 || bytes.empty()) {
         return;
     }
+    const bool ce_enabled = V2ReadyCeRing::Enabled();
     for (u32 root = 0; root < out.size() && root < bytes.size(); ++root) {
         if ((mask & (1u << root)) == 0 || bytes[root] == 0) {
             continue;
         }
-        out[root] = ResolveBda(ctx, RootAddress(ud, root), bytes[root]);
+        const VAddr addr = RootAddress(ud, root);
+        u64 bda = 0;
+        if (ce_enabled && ce_redirects < 6 && (ce_const_mask & (1u << root)) != 0) {
+            bda = V2ReadyCeRing::Lookup(addr, bytes[root], 0);
+            if (bda != 0) {
+                ++ce_redirects;
+            }
+        }
+        if (bda == 0) {
+            bda = ResolveBda(ctx, addr, bytes[root]);
+        }
+        out[root] = bda;
         if (out[root] != 0) {
             ++ctx.roots;
         }
@@ -463,8 +477,9 @@ bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline
     const u32 fragment = u32(Shader::SwStage::Fragment);
     out = {};
     RowContext ctx{.key = CurrentKey(buffer_cache)};
-    FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda);
-    FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda);
+    u32 ce_redirects = 0;
+    FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda, ce_redirects);
+    FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda, ce_redirects);
     FillVSharp(ctx, pipeline, vertex, vs_ud, out.vs_vsharp);
     FillVSharp(ctx, pipeline, fragment, ps_ud, out.ps_vsharp);
     FillPullAttrs(ctx, pipeline, vs_ud, pull);
@@ -571,8 +586,9 @@ bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
     RowContext ctx{.key = CurrentKey(buffer_cache)};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
-    FillRoots(ctx, pipeline, vertex, vs_ud, out.base.vs_root_bda);
-    FillRoots(ctx, pipeline, fragment, ps_ud, out.base.ps_root_bda);
+    u32 ce_redirects = 0;
+    FillRoots(ctx, pipeline, vertex, vs_ud, out.base.vs_root_bda, ce_redirects);
+    FillRoots(ctx, pipeline, fragment, ps_ud, out.base.ps_root_bda, ce_redirects);
     FillVSharp(ctx, pipeline, vertex, vs_ud, out.base.vs_vsharp);
     FillVSharp(ctx, pipeline, fragment, ps_ud, out.base.ps_vsharp);
 
@@ -589,7 +605,7 @@ bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
         auto& dst = out.aux[aux_slot];
         const auto src_ud = stage->UserData();
         std::copy_n(src_ud.begin(), std::min(dst.ud.size(), src_ud.size()), dst.ud.begin());
-        FillRoots(ctx, pipeline, u32(sw), dst.ud, dst.root_bda);
+        FillRoots(ctx, pipeline, u32(sw), dst.ud, dst.root_bda, ce_redirects);
         FillVSharp(ctx, pipeline, u32(sw), dst.ud, dst.vsharp);
     }
     if (ctx.hits != 0) {

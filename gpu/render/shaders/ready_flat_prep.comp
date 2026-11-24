@@ -35,6 +35,7 @@ layout(push_constant) uniform Push {
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer InputRef { uint words[96]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer PlanRef { uint words[4096]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer RowRef { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer CeOverrideRef { uint words[16]; };
 // Guest words are arbitrary 4-byte addresses: a 64-byte aligned reference here would claim an
 // alignment the page-table reader does not hold.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer WordRef { uint words[]; };
@@ -55,6 +56,8 @@ const uint InPsUd = 24u;
 const uint InAuxUd = 40u;
 const uint InVerifyLo = 88u;
 const uint InVerifyHi = 89u;
+const uint InCeOverrideLo = 90u;
+const uint InCeOverrideHi = 91u;
 const uint InVerifyFlag = 1u;
 
 // ReadyGpuPrepPlan words.
@@ -208,10 +211,12 @@ uint GuestWord(uint64_t address, uint page_shift, out bool mapped) {
     return ref.words[0];
 }
 
+uint64_t LookupCeOverride(uint64_t ce_bda, uint stage, uint root);
+
 // `out` is load-bearing: a GLSL array parameter without it is an `in` copy, so every
 // resolved word stayed in the callee and the callers hashed/published zeros.
 bool ResolveDescriptor(PlanRef plan, uint resolve_word, uint ud[16], uint page_shift,
-                       out uint words[8]) {
+                       uint64_t ce_bda, uint stage, out uint words[8]) {
     const uint dwords = plan.words[resolve_word + RsDwords];
     const uint mask = plan.words[resolve_word + RsTableMask];
     for (uint i = 0u; i < 8u; ++i) {
@@ -223,13 +228,27 @@ bool ResolveDescriptor(PlanRef plan, uint resolve_word, uint ud[16], uint page_s
             if (root >= 15u) {
                 return false; // FlatNone (0xFFFFFFFF) must not wrap past this check
             }
-            const uint64_t table = (uint64_t(ud[root]) |
-                                    (uint64_t(ud[root + 1u] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFul;
-            bool mapped = false;
-            const uint64_t address = (table + uint64_t(plan.words[resolve_word + RsTableOffset + i])) & 0xFFFFFFFFFFFFul;
-            words[i] = GuestWord(address, page_shift, mapped);
-            if (!mapped) {
-                return false;
+            uint64_t root_ce_bda = 0ul;
+            if (ce_bda != 0ul) {
+                root_ce_bda = LookupCeOverride(ce_bda, stage, root);
+            }
+            if (root_ce_bda != 0ul) {
+                const uint64_t snap_addr =
+                    root_ce_bda + uint64_t(plan.words[resolve_word + RsTableOffset + i]);
+                if ((snap_addr & 3ul) != 0ul) {
+                    return false;
+                }
+                WordRef ref = WordRef(snap_addr);
+                words[i] = ref.words[0];
+            } else {
+                const uint64_t table = (uint64_t(ud[root]) |
+                                        (uint64_t(ud[root + 1u] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFul;
+                bool mapped = false;
+                const uint64_t address = (table + uint64_t(plan.words[resolve_word + RsTableOffset + i])) & 0xFFFFFFFFFFFFul;
+                words[i] = GuestWord(address, page_shift, mapped);
+                if (!mapped) {
+                    return false;
+                }
             }
         } else {
             const uint source = plan.words[resolve_word + RsSource + i];
@@ -293,6 +312,21 @@ void ClearWords(RowRef row, uint base, uint count) {
     }
 }
 
+uint64_t LookupCeOverride(uint64_t ce_bda, uint stage, uint root) {
+    CeOverrideRef ov = CeOverrideRef(ce_bda);
+    const uint count = min(ov.words[0], 6u);
+    const uint target = (stage << 4) | root;
+    for (uint k = 0u; k < count; ++k) {
+        const uint word = ov.words[2u + (k >> 2)];
+        const uint key = (word >> ((k & 3u) * 8u)) & 0xFFu;
+        if (key == target) {
+            return uint64_t(ov.words[4u + k * 2u]) |
+                   (uint64_t(ov.words[4u + k * 2u + 1u]) << 32);
+        }
+    }
+    return 0ul;
+}
+
 void Main() {
     const uint gid = gl_GlobalInvocationID.x;
     if (gid >= pc.num_draws) {
@@ -310,6 +344,8 @@ void Main() {
     const uint masks = in_rec.words[InMasks];
     const uint page_shift = in_rec.words[InPageShift];
     const uint row_id = in_rec.words[InRowId];
+    const uint64_t ce_bda = uint64_t(in_rec.words[InCeOverrideLo]) |
+                            (uint64_t(in_rec.words[InCeOverrideHi]) << 32);
     PlanRef plan = PlanRef(PackUvec2(pc.plan_bda) + uint64_t(plan_id) * PlanStride);
     const uint flags = plan.words[PlanFlags];
     const uint stage_mask = plan.words[PlanStageMask];
@@ -402,7 +438,13 @@ void Main() {
             }
             const uint64_t address = (uint64_t(ud[r]) |
                                       (uint64_t(ud[r + 1u] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFul;
-            const uint64_t bda = ResolveRange(address, uint64_t(bytes), page_shift);
+            uint64_t bda = 0ul;
+            if (ce_bda != 0ul) {
+                bda = LookupCeOverride(ce_bda, stage, r);
+            }
+            if (bda == 0ul) {
+                bda = ResolveRange(address, uint64_t(bytes), page_shift);
+            }
             row.words[root_base + r * 2u] = uint(bda & 0xFFFFFFFFul);
             row.words[root_base + r * 2u + 1u] = uint(bda >> 32);
         }
@@ -415,7 +457,7 @@ void Main() {
                 continue; // the CPU's FillVSharp skips a slot past the eight dense ones
             }
             uint words[8];
-            if (!ResolveDescriptor(plan, vsharp_word + 1u, ud, page_shift, words)) {
+            if (!ResolveDescriptor(plan, vsharp_word + 1u, ud, page_shift, ce_bda, stage, words)) {
                 continue;
             }
             const uint stride = (words[1] >> 16) & 0x3FFFu;
@@ -452,7 +494,7 @@ void Main() {
                 continue;
             }
             uint words[8];
-            if (!ResolveDescriptor(plan, entry_word + IsResolve, ud, page_shift, words)) {
+            if (!ResolveDescriptor(plan, entry_word + IsResolve, ud, page_shift, ce_bda, stage, words)) {
                 continue;
             }
             const uint index = LookupEntry(0u, 8u, plan.words[entry_word + IsSpecKey], words,
@@ -471,7 +513,7 @@ void Main() {
                 continue;
             }
             uint words[8];
-            if (!ResolveDescriptor(plan, entry_word + IsResolve, ud, page_shift, words)) {
+            if (!ResolveDescriptor(plan, entry_word + IsResolve, ud, page_shift, ce_bda, stage, words)) {
                 continue;
             }
             const uint index = LookupEntry(1u, 4u, plan.words[entry_word + IsSpecKey], words,

@@ -29,6 +29,7 @@
 #include "render/v2_table.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_reads.h"
 #include "render/game_vk_execute.h"
 #include "render/game_vk_recorder.h"
@@ -77,6 +78,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         (void)V2Table::Initialize(instance, buffer_cache, scheduler);
     }
     V2Ready::Initialize(instance, scheduler, runtime, buffer_cache);
+    V2ReadyCeRing::Initialize(instance, scheduler, UseDrawPipe());
     GameVkDirect::RecorderInitialize(instance, scheduler, &BbLayer::GpuMemory::Get());
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
@@ -207,6 +209,7 @@ Rasterizer::~Rasterizer() {
         pending_game_vk = {};
     }
     GameVkDirect::RecorderShutdown();
+    V2ReadyCeRing::Shutdown();
     V2Ready::Shutdown();
 }
 
@@ -471,10 +474,12 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             return;
         }
         const u64 tick = scheduler.CurrentTick();
+        V2ReadyCeRing::TouchActiveSegments(tick);
         for (const PendingGameVkSpan& span : batch.spans) {
             for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
                 if (read.pipeline != nullptr) {
-                    V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick, true);
+                    V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick, true,
+                                           read.ce_redirected_mask);
                 }
             }
         }
@@ -717,7 +722,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
              (GameVkDirect::BatchAcrossReadyWork() && !pending_game_vk.in_open_pass)) &&
             span.set1 == pending_game_vk.set1 && span.set2 == pending_game_vk.set2 &&
             (!pending_game_vk.in_open_pass ||
-             (span.dynamic_motion.empty() &&
+             (span.dynamic_motion.empty() && span.ce_draws.empty() &&
               GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
                                                    live_inv_epoch, span.set2))) &&
             V2Ready::Available() &&
@@ -770,6 +775,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         }
         if (joins) {
             PrepareSpanDynamicMotion(span);
+            PrepareSpanCeConstants(span);
             const u32 chunks = u32(span.slot_chunks.size());
             pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
                                              std::move(span.slot_chunks),
@@ -991,6 +997,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         }
     };
     PrepareSpanDynamicMotion(span);
+    PrepareSpanCeConstants(span);
     if (GameVkDirect::PreDispatchEnabled()) {
         // BB_GAME_VK_DIRECT_PREDISPATCH: the prep rows of this span may already be in the device
         // table from its publication. Then the span can be appended to the pass that is already
@@ -1007,7 +1014,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                               span.table_epoch == V2Ready::PublishedEpoch() &&
                               span.table_masks == live_table_masks &&
                               span.set2 == V2Ready::Set();
-        if (already_predispatched && span.dynamic_motion.empty() && !has_clear &&
+        if (already_predispatched && span.dynamic_motion.empty() && span.ce_draws.empty() &&
+            !has_clear &&
             !span.has_mirror_ib && !ctx.needs_barrier && !SpanPendingBarriers(runtime) &&
             scheduler.IsRenderingWith(state) && scheduler.PassIsSecondaryContents() && set1_ok &&
             ready_ok) {

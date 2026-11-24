@@ -23,6 +23,7 @@
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_flat.h"
 #include "render/vk_gpu_profiler.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
@@ -530,6 +531,53 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
                 input.ps_ud.begin());
     for (u32 i = 0; i < input.aux_ud.size(); ++i) {
         std::copy_n(aux_ud[i].begin(), input.aux_ud[i].size(), input.aux_ud[i].begin());
+    }
+    if (V2ReadyCeRing::Enabled()) {
+        std::array<V2ReadyCeRing::OverrideEntry, 6> overrides{};
+        u32 ov_count = 0;
+        const u64 tick = me->scheduler->CurrentTick();
+        for (const Shader::Info* stage : pipeline.GetStages()) {
+            if (stage == nullptr || ov_count >= 6) {
+                continue;
+            }
+            const u32 st = u32(stage->sw_stage);
+            const u16 mask = pipeline.ReadyConstOnlyRootMask(st);
+            if (mask == 0) {
+                continue;
+            }
+            std::span<const u32> ud;
+            switch (stage->sw_stage) {
+            case Shader::SwStage::Vertex: ud = input.vs_ud; break;
+            case Shader::SwStage::Fragment: ud = input.ps_ud; break;
+            case Shader::SwStage::TessellationControl:
+                ud = input.aux_ud[Shader::AbiV2::ReadyAuxSlotHull];
+                break;
+            case Shader::SwStage::TessellationEval:
+                ud = input.aux_ud[Shader::AbiV2::ReadyAuxSlotDomain];
+                break;
+            case Shader::SwStage::Geometry:
+                ud = input.aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry];
+                break;
+            default: break;
+            }
+            const auto bytes = pipeline.ReadyRootBytes(st);
+            for (u32 r = 0; r < 16 && r < bytes.size() && ov_count < 6; ++r) {
+                if ((mask & (1u << r)) == 0 || bytes[r] == 0 || r + 1 >= ud.size()) {
+                    continue;
+                }
+                const VAddr guest_va = u64(ud[r]) | (u64(ud[r + 1] & 0xFFFFu) << 32);
+                const u64 snap_bda = V2ReadyCeRing::Lookup(guest_va, bytes[r], tick);
+                if (snap_bda != 0) {
+                    overrides[ov_count++] = {u8(st), u8(r), snap_bda};
+                }
+            }
+        }
+        if (ov_count > 0) {
+            const u64 ov_bda = V2ReadyCeRing::AllocOverrides(
+                std::span<const V2ReadyCeRing::OverrideEntry>{overrides.data(), ov_count}, tick);
+            input.ce_override_bda_lo = u32(ov_bda & 0xFFFFFFFFull);
+            input.ce_override_bda_hi = u32(ov_bda >> 32);
+        }
     }
     const u64 offset = u64(slot) * sizeof(ReadyGpuPrepInput);
     std::memcpy(me->inputs.buffer->mapped_data.data() + offset, &input, sizeof(input));
