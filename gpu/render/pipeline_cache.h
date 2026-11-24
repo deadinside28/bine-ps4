@@ -315,7 +315,8 @@ private:
     bool MotionPossible(const Gcn::Regs& bine_regs) const;
     /// The key's color targets from the registers (what the fragment stage's runtime info takes);
     /// returns how many are bound.
-    static u32 FillColorTargets(const Gcn::Regs& bine_regs, GraphicsPipelineKey& bine_key);
+    static u32 FillColorTargets(const Gcn::Regs& bine_regs, GraphicsPipelineKey& bine_key,
+                                bool bine_keepTmaskZero = false);
     bool MotionWanted(const Shader::Info* bine_vs) const;
 
     // Direct draws' selections by the key of their registers, reused while their programs and

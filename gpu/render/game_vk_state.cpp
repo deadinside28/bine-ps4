@@ -21,6 +21,7 @@ namespace Vulkan::GameVkDirect {
 namespace {
 
 constexpr u64 kMix = 0x9E3779B97F4A7C15ull;
+std::atomic<bool> g_tmask_in_pass_supported{false};
 
 inline u64 Mix(u64 hash, u64 value) noexcept {
     hash ^= value + kMix + (hash << 6) + (hash >> 2);
@@ -98,9 +99,10 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
     hash = Mix(hash, regs.reg_array[0xA203]); // DB_SHADER_CONTROL
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool keep_tmask_zero = TmaskInPassActive();
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         const bool bound = !color_disabled && regs.color_buffers[i] &&
-                           regs.color_target_mask.GetMask(i) != 0;
+                           (keep_tmask_zero || regs.color_target_mask.GetMask(i) != 0);
         hash = HashColorFormat(hash, regs.color_buffers[i], bound);
     }
     const Gcn::DepthBuffer& db = regs.depth_buffer;
@@ -610,16 +612,25 @@ u64 HashModuleInputs(const Gcn::Regs& regs, bool mask_statics) noexcept {
     return hash;
 }
 
+void SetTmaskInPassSupported(bool supported) noexcept {
+    g_tmask_in_pass_supported.store(supported, std::memory_order_relaxed);
+}
+
+bool TmaskInPassActive() noexcept {
+    return TmaskInPassEnabled() && g_tmask_in_pass_supported.load(std::memory_order_relaxed);
+}
+
 u64 HashInheritedPassState(const Gcn::Regs& regs) noexcept {
     u64 hash = Mix(kMix, 0x494E4845524954ull); // "INHERIT"
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool keep_tmask_zero = TmaskInPassActive();
     hash = Mix(hash, regs.color_target_mask.raw);
     hash = Mix(hash, regs.color_shader_mask.raw);
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         const Gcn::ColorBuffer& cb = regs.color_buffers[i];
         const bool bound =
-            !color_disabled && cb && regs.color_target_mask.GetMask(i) != 0;
+            !color_disabled && cb && (keep_tmask_zero || regs.color_target_mask.GetMask(i) != 0);
         hash = Mix(hash, bound ? cb.Address() : 0ull);
         hash = Mix(hash, bound ? u64(cb.CmaskAddress()) : 0ull);
         hash = Mix(hash, bound ? u64(cb.FmaskAddress()) : 0ull);
@@ -851,13 +862,14 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
             expected.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
         const bool live_color_disabled =
             live.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+        const bool keep_tmask_zero = TmaskInPassActive();
         for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
             const bool expected_bound =
                 !expected_color_disabled && expected.color_buffers[i] &&
-                expected.color_target_mask.GetMask(i) != 0;
+                (keep_tmask_zero || expected.color_target_mask.GetMask(i) != 0);
             const bool live_bound =
                 !live_color_disabled && live.color_buffers[i] &&
-                live.color_target_mask.GetMask(i) != 0;
+                (keep_tmask_zero || live.color_target_mask.GetMask(i) != 0);
             if (differs_at("color_target_bound", i, expected_bound, live_bound)) {
                 return;
             }
