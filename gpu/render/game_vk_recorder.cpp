@@ -707,7 +707,7 @@ bool SeedCacheEnabled() noexcept {
 /// BB_GAME_VK_DIRECT_DRAW_CACHE (off): granular seed_version and per-thread draw/material cache
 /// reusing Path A/B lookup, witness check, Ready resource registration, and dynamic state hash.
 bool DrawCacheEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_DRAW_CACHE");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DRAW_CACHE");
     return on;
 }
 /// BB_GAME_VK_DIRECT_RANGE_FAST (off): ObserveDcbRange's repeated-call fast path runs without
