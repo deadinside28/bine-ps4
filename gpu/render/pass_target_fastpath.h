@@ -136,7 +136,8 @@ inline bool Matches(const Key& bine_key, const Gcn::Regs& bine_regs, u32 bine_mr
                     const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& bine_cbExtent,
                     Gcn::CbDbExtent bine_dbExtent, u64 bine_generation, bool bine_sceneStarted,
                     bool bine_upscalerEnabled, bool bine_rasterScaling, u64 bine_upscalerState,
-                    u64 bine_infTaaState, u8 bine_cameraMode, u64 bine_memoEpoch) {
+                    u64 bine_infTaaState, u8 bine_cameraMode, u64 bine_memoEpoch,
+                    bool bine_tmaskInPass = false) {
     if (bine_key.mrt_mask != bine_mrtMask || bine_key.num_samples != bine_numSamples ||
         bine_key.motion_vectors != bine_motionVectors ||
         bine_key.color_samples != bine_colorSamples) {
@@ -158,7 +159,8 @@ inline bool Matches(const Key& bine_key, const Gcn::Regs& bine_regs, u32 bine_mr
     if (bine_key.db_extent.raw != bine_dbExtent.raw ||
         std::memcmp(&bine_key.color_control, &bine_regs.color_control,
                     sizeof(bine_key.color_control)) != 0 ||
-        bine_key.color_target_mask.raw != bine_regs.color_target_mask.raw ||
+        (!bine_tmaskInPass &&
+         bine_key.color_target_mask.raw != bine_regs.color_target_mask.raw) ||
         std::memcmp(&bine_key.depth_render_control, &bine_regs.depth_render_control,
                     sizeof(bine_key.depth_render_control)) != 0 ||
         std::memcmp(&bine_key.depth_control, &bine_regs.depth_control,
