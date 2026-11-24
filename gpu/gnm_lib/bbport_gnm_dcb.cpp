@@ -183,7 +183,8 @@ DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
     return {beginptr, cmdptr, endptr};
 }
 
-void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
+void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr, u32 index_count = 0,
+                     u32 index_offset = 0) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState dcb_state = TrackDcb(rdi, method);
@@ -193,7 +194,8 @@ void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
     if (Vulkan::GameVkDirect::Enabled()) {
         if (method <= kDrawIndexOffset) {
             Vulkan::GameVkDirect::ObserveDcbDraw(rdi, u32(method), dcb_state.beginptr,
-                                                 dcb_state.endptr, dcb_state.cmdptr, index_addr);
+                                                 dcb_state.endptr, dcb_state.cmdptr, index_addr,
+                                                 index_count, index_offset);
         } else {
             // An indirect draw's arguments are resolved from memory the DCB does not carry: the
             // run a secondary could continue ends before it.
@@ -228,7 +230,9 @@ void ObserveStateCore(DcbMethod method, u64 rdi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, method);
-    NoteDcbRange(rdi, st);
+    if (!Vulkan::GameVkDirect::HookDirectOn()) {
+        NoteDcbRange(rdi, st);
+    }
     g_state_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -643,7 +647,7 @@ void ObserveSetLibOnlyCore(u64 rdi) {
     u64 endptr = 0;
     u64 cmdptr = 0;
     const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
-    if (have_dcb && Vulkan::GameVkDirect::Enabled()) {
+    if (have_dcb && Vulkan::GameVkDirect::Enabled() && !Vulkan::GameVkDirect::HookDirectOn()) {
         Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
     }
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
@@ -684,14 +688,26 @@ void ObserveSetLibOnlyCore(u64 rdi) {
     }
 
 void ObserveDrawIndex(u32, const Core::GuestRegisterSnapshot& r) {
-    ObserveDrawCore(kDrawIndex, r.rdi, r.rdx);
+    ObserveDrawCore(kDrawIndex, r.rdi, r.rdx, u32(r.rsi), 0);
 }
 void __attribute__((sysv_abi)) ObserveDrawIndexFast(u64, const Core::FastEntryArgs* a) {
-    ObserveDrawCore(kDrawIndex, a->rdi, a->rdx);
+    ObserveDrawCore(kDrawIndex, a->rdi, a->rdx, u32(a->rsi), 0);
 }
 
-BB_DCB_DRAW_NOADDR_HANDLER(DrawIndexAuto, kDrawIndexAuto)
-BB_DCB_DRAW_NOADDR_HANDLER(DrawIndexOffset, kDrawIndexOffset)
+void ObserveDrawIndexAuto(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveDrawCore(kDrawIndexAuto, r.rdi, 0, u32(r.rsi), 0);
+}
+void __attribute__((sysv_abi)) ObserveDrawIndexAutoFast(u64, const Core::FastEntryArgs* a) {
+    ObserveDrawCore(kDrawIndexAuto, a->rdi, 0, u32(a->rsi), 0);
+}
+
+void ObserveDrawIndexOffset(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveDrawCore(kDrawIndexOffset, r.rdi, 0, u32(r.rdx), u32(r.rsi));
+}
+void __attribute__((sysv_abi)) ObserveDrawIndexOffsetFast(u64, const Core::FastEntryArgs* a) {
+    ObserveDrawCore(kDrawIndexOffset, a->rdi, 0, u32(a->rdx), u32(a->rsi));
+}
+
 BB_DCB_DRAW_NOADDR_HANDLER(DrawIndirect, kDrawIndirect)
 BB_DCB_DRAW_NOADDR_HANDLER(DrawIndexIndirect, kDrawIndexIndirect)
 
