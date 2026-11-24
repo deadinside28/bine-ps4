@@ -8,6 +8,7 @@
 #include "gnm_state.h"
 #include "gnm_lib/bbport_hot_consts.h"
 #include "cp/cp_diagnostics.h"
+#include "render/game_vk_recorder.h"
 
 #include <algorithm>
 #include <array>
@@ -839,9 +840,10 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
     // point; they need the shadow state, initialised once the build table is chosen. The Ready
     // draw pool (BB_V2_READY_DRAW_POOL=shadow) is fed by the same record, so PassWanted() asks
     // for the capture too: one flag has to raise the whole path.
+    const bool on_demand_admit = Vulkan::GameVkDirect::OnDemandAdmitEnabled();
     const bool shadow_requested = bb_env_on("BB_GNM_SHADOW") || bb_env_on("BB_GNM_READY_PROBE") ||
                                   bb_env("BB_GNM_READY_CAPTURE") != nullptr ||
-                                  BbGnmShadow::PassWanted();
+                                  (!on_demand_admit && BbGnmShadow::PassWanted());
     if (!observe && !census_on && !shadow_requested && !hot_consts_census && !race_stacks) {
         return;
     }

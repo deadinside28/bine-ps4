@@ -483,7 +483,8 @@ void CommandProcessor::Run(std::stop_token stop) {
     // BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1: the fold publishes the
     // admission and the wait must come before the Ready publication. Pure env (no capture state):
     // with the capture off the wait is a no-op, so the order is unchanged for every other run.
-    const bool record_admission = BbGnmReady::RecordAdmissionWanted();
+    const bool record_admission =
+        BbGnmReady::RecordAdmissionWanted() && !Vulkan::GameVkDirect::OnDemandAdmitEnabled();
 
     while (!stop.stop_requested()) {
         WaitForWork(stop);
@@ -783,10 +784,13 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             order_lock.lock();
         }
         work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const bool on_demand_admit = Vulkan::GameVkDirect::OnDemandAdmitEnabled();
         // Once: BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1 hand the fold the
         // record admission's callbacks. Installed before the submission that first uses them.
-        static const bool fold_installed = [] {
-            BbGnmShadow::InstallFoldRecordHooks();
+        static const bool fold_installed = [on_demand_admit] {
+            if (!on_demand_admit) {
+                BbGnmShadow::InstallFoldRecordHooks();
+            }
             return true;
         }();
         (void)fold_installed;
@@ -805,7 +809,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             direct_cov = Vulkan::GameVkDirect::OnSubmitGfx(
                 guest_dcb_addr, static_cast<u32>(dcb.size()), dcb.data());
         }
-        {
+        if (!on_demand_admit) {
             const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};
             BbGnmReady::ObserveSubmission(
                 dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
@@ -813,10 +817,11 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
         // previous submission left, in this same submission order. With the async flag only the
         // job is queued here; the command processor's copy keeps the words alive for the worker.
-        const bool skip_shadow = Vulkan::GameVkDirect::Enabled() &&
-                                 Vulkan::GameVkDirect::ShadowSkipEnabled() &&
-                                 !Vulkan::GameVkDirect::VerifyMode() &&
-                                 direct_cov.all_covered;
+        const bool skip_shadow = on_demand_admit ||
+                                 (Vulkan::GameVkDirect::Enabled() &&
+                                  Vulkan::GameVkDirect::ShadowSkipEnabled() &&
+                                  !Vulkan::GameVkDirect::VerifyMode() &&
+                                  direct_cov.all_covered);
         work->shadow_skipped = skip_shadow;
         if (Vulkan::GameVkDirect::ReportEnabled()) {
             Vulkan::GameVkDirect::NoteShadowSubmit(skip_shadow);

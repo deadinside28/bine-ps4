@@ -15,6 +15,7 @@ struct DescriptorBinding;
 
 namespace Gcn {
 struct Buffer;
+union Regs;
 } // namespace Gcn
 
 namespace BbGnmReady {
@@ -349,6 +350,10 @@ void NoteFoldedSubmission(bool captured, bool workers, const BbGnmShadow::FoldCo
 void CountSettledSubmission(bool captured) noexcept;
 
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept;
+/// BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT: admit one inline draw on bb:GpuComm directly from
+/// `regs` (without BbGnmShadow or BbGnmReady::ObserveSubmission) and enter its slot.
+bool BeginDrawOnDemand(const Gcn::Regs& regs, u64 guest_draw_addr, u64 submit_stamp,
+                       u64 dcb_lo = 0, u64 dcb_hi = 0, u64 ib_lo = 0, u64 ib_hi = 0) noexcept;
 void EndDraw() noexcept;
 bool HasAdmittedDraw() noexcept;
 u64 CurrentRequiredSeq() noexcept;
@@ -404,9 +409,16 @@ bool CurrentIndexBlock(Vulkan::V2Ready::IndexBlock& out) noexcept;
 /// V#s into a ReadyFetchSpec hash and AdmittedStageInfo carries the stage's flags and MR T mask.
 bool CaptureKeyWanted() noexcept;
 
+struct OnDemandTag {};
+
 struct ScopedDraw {
     ScopedDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
         active = BeginDraw(guest_draw_addr, submit_stamp);
+    }
+    ScopedDraw(OnDemandTag, const Gcn::Regs& regs, u64 guest_draw_addr, u64 submit_stamp,
+               u64 dcb_lo = 0, u64 dcb_hi = 0, u64 ib_lo = 0, u64 ib_hi = 0) noexcept {
+        active = BeginDrawOnDemand(regs, guest_draw_addr, submit_stamp, dcb_lo, dcb_hi, ib_lo,
+                                   ib_hi);
     }
     ~ScopedDraw() {
         if (active) {

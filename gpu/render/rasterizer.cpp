@@ -317,7 +317,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         game_async_slot.emplace(guest_draw_addr, submit_stamp);
     }
     if (guest_draw_addr != 0) {
-        gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
+        if (GameVkDirect::OnDemandAdmitEnabled()) {
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp, direct_dcb_lo, direct_dcb_hi, direct_ib_lo,
+                                   direct_ib_hi);
+        } else {
+            gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
+        }
     }
     const u64 slots_ticks = slots_start ? V2Ready::CpuNow() - slots_start : 0;
     if (ShaderV2::ReadyWanted()) {

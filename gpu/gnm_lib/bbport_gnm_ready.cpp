@@ -23,8 +23,10 @@
 #include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
 #include "common/hash.h"
+#include "gcn/regs.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
+#include "render/game_vk_recorder.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
@@ -2475,9 +2477,9 @@ void NoteFoldContext(const BbGnmShadow::FoldContext& context) noexcept {
 
 } // namespace
 
-bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 guest_draw_addr,
-                              u64 submit_stamp) noexcept {
-    if (!RecordAdmissionActive() || guest_draw_addr == 0) {
+bool PublishAdmissionForDraw(const BbResources::RecordedDrawState& draw, u64 guest_draw_addr,
+                             u64 submit_stamp) noexcept {
+    if (guest_draw_addr == 0) {
         return false;
     }
     const bool prof = BbGnmShadow::FoldProfileOn();
@@ -2667,6 +2669,69 @@ bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 gu
     return true;
 }
 
+bool PublishRecordedAdmission(const BbResources::RecordedDrawState& draw, u64 guest_draw_addr,
+                              u64 submit_stamp) noexcept {
+    if (!RecordAdmissionActive()) {
+        return false;
+    }
+    return PublishAdmissionForDraw(draw, guest_draw_addr, submit_stamp);
+}
+
+bool BeginDrawOnDemand(const Gcn::Regs& regs, u64 guest_draw_addr, u64 submit_stamp,
+                       u64 dcb_lo, u64 dcb_hi, u64 ib_lo, u64 ib_hi) noexcept {
+    if (!Wanted() || guest_draw_addr == 0) {
+        return false;
+    }
+    BbResources::RecordedDrawState draw{};
+    draw.stage_enable = regs.stage_enable.raw;
+    draw.ps_pgm = regs.ps_program.Address<u64>();
+    std::copy_n(regs.ps_program.user_data.begin(), 16, draw.ps_ud.begin());
+    draw.ps_valid = 0xFFFFu;
+    draw.ps_lib = 0xFFFFu;
+    using Vgt = Gcn::ShaderStageEnable::VgtStages;
+    switch (static_cast<Vgt>(regs.stage_enable.raw)) {
+    case Vgt::Vs:
+        draw.vs_pgm = regs.vs_program.Address<u64>();
+        std::copy_n(regs.vs_program.user_data.begin(), 16, draw.vs_ud.begin());
+        draw.vs_valid = 0xFFFFu;
+        draw.vs_lib = 0xFFFFu;
+        break;
+    case Vgt::LsHs:
+        draw.vs_pgm = regs.ls_program.Address<u64>();
+        std::copy_n(regs.ls_program.user_data.begin(), 16, draw.vs_ud.begin());
+        draw.vs_valid = 0xFFFFu;
+        draw.vs_lib = 0xFFFFu;
+        draw.aux_pgm[0] = regs.hs_program.Address<u64>();
+        std::copy_n(regs.hs_program.user_data.begin(), 16, draw.aux_ud[0].begin());
+        draw.aux_valid[0] = 0xFFFFu;
+        draw.aux_lib[0] = 0xFFFFu;
+        draw.aux_pgm[1] = regs.vs_program.Address<u64>();
+        std::copy_n(regs.vs_program.user_data.begin(), 16, draw.aux_ud[1].begin());
+        draw.aux_valid[1] = 0xFFFFu;
+        draw.aux_lib[1] = 0xFFFFu;
+        break;
+    case Vgt::EsGs:
+        draw.vs_pgm = regs.es_program.Address<u64>();
+        std::copy_n(regs.es_program.user_data.begin(), 16, draw.vs_ud.begin());
+        draw.vs_valid = 0xFFFFu;
+        draw.vs_lib = 0xFFFFu;
+        draw.aux_pgm[0] = regs.gs_program.Address<u64>();
+        std::copy_n(regs.gs_program.user_data.begin(), 16, draw.aux_ud[0].begin());
+        draw.aux_valid[0] = 0xFFFFu;
+        draw.aux_lib[0] = 0xFFFFu;
+        break;
+    default:
+        draw.stage_enable_known = false;
+        break;
+    }
+    draw.dcb_lo = dcb_lo;
+    draw.dcb_hi = dcb_hi;
+    draw.ib_lo = ib_lo;
+    draw.ib_hi = ib_hi;
+    (void)PublishAdmissionForDraw(draw, guest_draw_addr, submit_stamp);
+    return BeginDraw(guest_draw_addr, submit_stamp);
+}
+
 void NoteFoldedSubmission(bool captured, bool workers, const BbGnmShadow::FoldContext& mirror,
                           const u32* words, std::size_t dword_count, u64 guest_dcb,
                           u64 submit_stamp) noexcept {
@@ -2732,7 +2797,8 @@ void CountSettledSubmission(bool captured) noexcept {
 
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
                        u64 submit_stamp, std::shared_ptr<const void> keepalive) noexcept {
-    if (!Wanted() || dwords == nullptr || dword_count == 0) {
+    if (!Wanted() || dwords == nullptr || dword_count == 0 ||
+        Vulkan::GameVkDirect::OnDemandAdmitEnabled()) {
         return;
     }
     g_submissions.fetch_add(1, std::memory_order_relaxed);

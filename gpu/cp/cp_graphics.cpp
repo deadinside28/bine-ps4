@@ -279,6 +279,11 @@ void CommandProcessor::BeginGraphics(Work& work) {
     work.walk.Push(work.dcb, 0, top, guest_dcb);
     work.walk.levels[work.walk.top].stamp = work.stamp;
     work.walk.levels[work.walk.top].entered = true; // scanned and reset above
+    if (rasterizer && Vulkan::GameVkDirect::OnDemandAdmitEnabled()) {
+        const u64 dcb_lo = reinterpret_cast<u64>(guest_dcb);
+        const u64 dcb_hi = dcb_lo + u64(work.dcb.size()) * sizeof(u32);
+        rasterizer->SetDirectCbRanges(dcb_lo, dcb_hi, 0, 0);
+    }
     if (!selftest.before.empty()) {
         work.walk.Push(selftest.before, 1);
     }
@@ -1442,6 +1447,15 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
             }
             BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
                                      regs.reg_array.data(), ready_admitted, submit_stamp);
+        }
+        if (Vulkan::GameVkDirect::OnDemandAdmitEnabled()) {
+            if (level.depth == 0) {
+                rasterizer->SetDirectIbRange(0, 0);
+            } else {
+                const u64 ib_lo = reinterpret_cast<u64>(level.guest_begin);
+                const u64 ib_hi = ib_lo + u64(level.end - level.begin) * sizeof(u32);
+                rasterizer->SetDirectIbRange(ib_lo, ib_hi);
+            }
         }
         NoteReadyTargets();
         switch (op) {
