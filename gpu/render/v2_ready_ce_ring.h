@@ -87,6 +87,11 @@ void TouchActiveSegments(u64 touch_tick) noexcept;
 /// (or `0` if empty or unavailable).
 [[nodiscard]] u64 AllocOverrides(std::span<const OverrideEntry> entries, u64 touch_tick);
 
+void ReportStats() noexcept;
+void NoteRecorderCeDraw() noexcept;
+void NotePrepWrite() noexcept;
+void NotePrepDispatch() noexcept;
+
 } // namespace V2ReadyCeRing
 
 } // namespace Vulkan

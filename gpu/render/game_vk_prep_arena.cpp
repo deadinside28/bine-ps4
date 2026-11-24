@@ -8,6 +8,7 @@
 #include "buffers/buffer.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
@@ -172,6 +173,7 @@ void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept {
         input->ce_override_bda_lo = u32(ce_override_bda & 0xFFFFFFFFull);
         input->ce_override_bda_hi = u32(ce_override_bda >> 32);
         FlushInputs(slot, 1);
+        V2ReadyCeRing::NotePrepWrite();
     }
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
@@ -762,7 +764,12 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             u32 at = 0;
             for (const SlotChunk& chunk : coalesced) {
                 for (u32 k = 0; k < chunk.count; ++k) {
-                    dst[at++] = chunk.first_slot + k;
+                    const u32 s = chunk.first_slot + k;
+                    dst[at++] = s;
+                    if (const auto* r = InputPtr(s);
+                        r != nullptr && (r->ce_override_bda_lo != 0 || r->ce_override_bda_hi != 0)) {
+                        V2ReadyCeRing::NotePrepDispatch();
+                    }
                 }
             }
             me->slot_list->Flush(u64(base_index) * sizeof(u32), u64(total_draws) * sizeof(u32));
@@ -780,6 +787,14 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         }
     }
     result.dispatches = u32(coalesced.size());
+    for (const SlotChunk& chunk : coalesced) {
+        for (u32 k = 0; k < chunk.count; ++k) {
+            if (const auto* r = InputPtr(chunk.first_slot + k);
+                r != nullptr && (r->ce_override_bda_lo != 0 || r->ce_override_bda_hi != 0)) {
+                V2ReadyCeRing::NotePrepDispatch();
+            }
+        }
+    }
     scheduler.RecordInternal("internal dispatch: prep arena chunks", 0, 0,
                             [chunks = std::move(coalesced), single_rows_bda,
                       ready_set](vk::CommandBuffer cmdbuf) {

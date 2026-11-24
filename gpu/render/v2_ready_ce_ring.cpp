@@ -99,6 +99,10 @@ struct Me {
     std::atomic<u64> dumps{0};
     std::atomic<u64> redirects{0};
     std::atomic<u64> ring_waits{0};
+    std::atomic<u64> ce_draws{0};
+    std::atomic<u64> lookups{0};
+    std::atomic<u64> prep_writes{0};
+    std::atomic<u64> prep_dispatches{0};
 };
 
 std::unique_ptr<Me> me;
@@ -199,6 +203,7 @@ u64 Lookup(VAddr root_va, u32 root_bytes, u64 touch_tick) noexcept {
     if (!Enabled()) {
         return 0;
     }
+    me->lookups.fetch_add(1, std::memory_order_relaxed);
     std::scoped_lock lk{me->mutex};
     const u64 bda = me->live_map.Lookup(root_va, root_bytes, touch_tick);
     if (bda != 0) {
@@ -250,6 +255,47 @@ u64 AllocOverrides(std::span<const OverrideEntry> entries, u64 touch_tick) {
     ++me->ov_seg_slot;
     me->ov_segment_tick[me->ov_seg] = std::max(me->ov_segment_tick[me->ov_seg], touch_tick);
     return me->ov_base_bda + offset;
+}
+
+void NoteRecorderCeDraw() noexcept {
+    if (Enabled()) {
+        me->ce_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NotePrepWrite() noexcept {
+    if (Enabled()) {
+        me->prep_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NotePrepDispatch() noexcept {
+    if (Enabled()) {
+        me->prep_dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void ReportStats() noexcept {
+    if (!Enabled()) {
+        return;
+    }
+    const u64 d = me->dumps.exchange(0, std::memory_order_relaxed);
+    const u64 r = me->redirects.exchange(0, std::memory_order_relaxed);
+    const u64 w = me->ring_waits.exchange(0, std::memory_order_relaxed);
+    const u64 cd = me->ce_draws.exchange(0, std::memory_order_relaxed);
+    const u64 lu = me->lookups.exchange(0, std::memory_order_relaxed);
+    const u64 pw = me->prep_writes.exchange(0, std::memory_order_relaxed);
+    const u64 pd = me->prep_dispatches.exchange(0, std::memory_order_relaxed);
+    std::size_t live = 0;
+    {
+        std::scoped_lock lk{me->mutex};
+        live = me->live_map.Size();
+    }
+    std::printf("V2 ready CE ring: dumps=%llu ce_draws=%llu lookups=%llu redirects=%llu "
+                "prep_w=%llu prep_d=%llu ring_waits=%llu live=%zu\n",
+                (unsigned long long)d, (unsigned long long)cd, (unsigned long long)lu,
+                (unsigned long long)r, (unsigned long long)pw, (unsigned long long)pd,
+                (unsigned long long)w, live);
 }
 
 } // namespace Vulkan::V2ReadyCeRing
