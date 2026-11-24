@@ -639,6 +639,8 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                     selection.v2_ready_stage_states[slot] = st.module->stage_state;
                     selection.v2_ready_root_masks[slot] = st.module->ready_root_mask;
                     selection.v2_ready_cpu_root_masks[slot] = st.module->ready_cpu_root_mask;
+                    selection.v2_ready_const_only_root_masks[slot] =
+                        st.module->ready_const_only_root_mask;
                     selection.v2_ready_root_bytes[slot] = st.module->ready_root_bytes;
                     selection.v2_ready_force_degamma[slot] = st.module->ready_force_degamma;
                     selection.v2_ready_has_images |= !st.module->ready_resources.empty();
