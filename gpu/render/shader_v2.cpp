@@ -899,9 +899,19 @@ bool ReadyUniformFlatWanted() {
     return on;
 }
 
+bool DirectRequested() noexcept;
+
 bool ReadyFlatOnlyWanted() {
     static const bool on = [] {
-        return ReadyWanted() && bb_env_on("BB_V2_READY_FLAT_ONLY") && ReadyFlatRootsWanted();
+        if (!ReadyWanted() || !ReadyFlatRootsWanted()) {
+            return false;
+        }
+        if (bb_env_on("BB_V2_READY_FLAT_ONLY")) {
+            return true;
+        }
+        // D1 (BB_GAME_VK_DIRECT) is GPU-bound and already enables flat roots; drop the
+        // page-table fallback arm unless BB_V2_READY=verify needs both arms or =0 is set.
+        return DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_ONLY");
     }();
     return on;
 }
