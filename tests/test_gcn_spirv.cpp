@@ -48,6 +48,7 @@
 #include "shader/v2/inject.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
+#include "shader/v2/ir/local_predicate.h"
 #include "shader/v2/pipeline.h"
 #include "render/pipeline_store.h"
 #include "shader/v2/plan/plan.h"
@@ -6283,6 +6284,181 @@ void TestAutoWave32() {
     }
 }
 
+void TestLocalPredicate() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+
+    // Helper: build IR (optionally running EliminateLocalBallots), check Wave64, and validate
+    // SPIR-V at both subgroup_size=64 and subgroup_size=32.
+    const auto check_case = [&](const std::vector<GcnInst>& insts, bool run_elim, bool wave32_local,
+                                bool expect_wave64, int expect_ballots, std::string_view label) {
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        Expect(BuildPipeline(insts, cfg, dominators, tree, ir),
+               std::string(label) + ": BuildPipeline");
+        if (run_elim) {
+            Ir::EliminateLocalBallots(ir);
+        }
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        setenv("BB_V2_AUTO_WAVE32_LOCAL", wave32_local ? "1" : "0", 1);
+        const bool req_w64 = GcnV2::RequiresWave64(ir, plan, Spirv::Stage::Fragment);
+        unsetenv("BB_V2_AUTO_WAVE32_LOCAL");
+        ExpectEq(req_w64 ? 1 : 0, expect_wave64 ? 1 : 0,
+                 std::string(label) + ": RequiresWave64");
+
+        for (const u32 sg_size : {64u, 32u}) {
+            std::vector<u32> words;
+            Spirv::Error error;
+            const bool ok =
+                Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                                &error, nullptr, sg_size);
+            Expect(ok, std::string(label) + " sg=" + std::to_string(sg_size) + ": SPIR-V ok (" +
+                           error.reason + ")");
+            if (ok) {
+                Expect(Validate(words),
+                       std::string(label) + " sg=" + std::to_string(sg_size) + ": spirv-val");
+                if (expect_ballots >= 0) {
+                    // At subgroup_size=32, the prologue emits 1 OpGroupNonUniformBallot for
+                    // live_mask_ (spirv_generate.cpp).
+                    const int want = sg_size == 32 ? expect_ballots + 1 : expect_ballots;
+                    ExpectEq(CountOpcode(words, spv::Op::OpGroupNonUniformBallot), want,
+                             std::string(label) + " sg=" + std::to_string(sg_size) +
+                                 ": OpGroupNonUniformBallot count");
+                }
+            }
+        }
+    };
+
+    // 1. V_CMP_LT_F32 -> V_CNDMASK_B32: EliminateLocalBallots removes Ballot completely.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst cnd = Make("V_CNDMASK_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(cnd, 0, OperandField::VectorGPR, 0);
+        Src(cnd, 1, OperandField::VectorGPR, 1);
+        Src(cnd, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(cnd, 0, OperandField::VectorGPR, 2);
+
+        GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+        exp.control.exp.target = 0;
+        exp.control.exp.en = 0xF;
+        exp.control.exp.done = 1;
+        exp.control.exp.vm = 1;
+        Src(exp, 0, OperandField::VectorGPR, 2);
+        Src(exp, 1, OperandField::VectorGPR, 2);
+        Src(exp, 2, OperandField::VectorGPR, 2);
+        Src(exp, 3, OperandField::VectorGPR, 2);
+
+        check_case({cmp, cnd, exp, end}, /*run_elim=*/true, /*wave32_local=*/false,
+                   /*expect_wave64=*/false, /*expect_ballots=*/0, "local_pred V_CMP->V_CNDMASK");
+    }
+
+    // 2. V_CMP + V_CMP + S_NOR_B64 + V_CNDMASK_B32 (bb10e440 pattern).
+    {
+        GcnInst cmp1 = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp1, 0, OperandField::VectorGPR, 0);
+        Src(cmp1, 1, OperandField::VectorGPR, 1);
+        Dst(cmp1, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+
+        GcnInst cmp2 = Make("V_CMP_GT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp2, 0, OperandField::VectorGPR, 2);
+        Src(cmp2, 1, OperandField::VectorGPR, 3);
+        Dst(cmp2, 0, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+
+        GcnInst nor = Make("S_NOR_B64", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(nor, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+        Src(nor, 1, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+        Dst(nor, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst cnd = Make("V_CNDMASK_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(cnd, 0, OperandField::VectorGPR, 0);
+        Src(cnd, 1, OperandField::VectorGPR, 1);
+        Src(cnd, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(cnd, 0, OperandField::VectorGPR, 4);
+
+        const std::vector<GcnInst> insts{cmp1, cmp2, nor, cnd, end};
+        // With EliminateLocalBallots: 0 Ballots, Wave32 even without AUTO_WAVE32_LOCAL.
+        check_case(insts, /*run_elim=*/true, /*wave32_local=*/false,
+                   /*expect_wave64=*/false, /*expect_ballots=*/0,
+                   "local_pred V_CMP+S_NOR_B64+V_CNDMASK");
+        // Without EliminateLocalBallots, with transitive AUTO_WAVE32_LOCAL: Wave32 allowed.
+        check_case(insts, /*run_elim=*/false, /*wave32_local=*/true,
+                   /*expect_wave64=*/false, /*expect_ballots=*/-1,
+                   "auto_wave32_local transitive S_NOR_B64");
+    }
+
+    // 3. V_ADD_I32 -> V_ADDC_U32 (carry-out -> carry-in): Ballot eliminated.
+    {
+        GcnInst add = Make("V_ADD_I32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(add, 0, OperandField::VectorGPR, 0);
+        Src(add, 1, OperandField::VectorGPR, 1);
+        Dst(add, 0, OperandField::VectorGPR, 2);
+        Dst(add, 1, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst addc = Make("V_ADDC_U32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(addc, 0, OperandField::VectorGPR, 3);
+        Src(addc, 1, OperandField::VectorGPR, 4);
+        Src(addc, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(addc, 0, OperandField::VectorGPR, 5);
+        Dst(addc, 1, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        // Second V_ADDC_U32 consumes the carry-out of the first, and its own carry-out is unused.
+        check_case({add, addc, end}, /*run_elim=*/true, /*wave32_local=*/false,
+                   /*expect_wave64=*/false, /*expect_ballots=*/0,
+                   "local_pred V_ADD_I32->V_ADDC_U32");
+    }
+
+    // 4. Negative test: V_CMP_LT_F32 -> S_FF1_I32_B64 must keep Ballot and Wave64.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+
+        GcnInst ff1 = Make("S_FF1_I32_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(ff1, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+        Dst(ff1, 0, OperandField::ScalarGPR, 2);
+
+        check_case({cmp, ff1, end}, /*run_elim=*/true, /*wave32_local=*/true,
+                   /*expect_wave64=*/true, /*expect_ballots=*/1,
+                   "local_pred negative V_CMP->S_FF1");
+    }
+
+    // 5. S_WQM_B64 (QuadMask): Wave32-safe only when consumer is local.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+
+        GcnInst wqm = Make("S_WQM_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(wqm, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+        Dst(wqm, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst cnd = Make("V_CNDMASK_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(cnd, 0, OperandField::VectorGPR, 0);
+        Src(cnd, 1, OperandField::VectorGPR, 1);
+        Src(cnd, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(cnd, 0, OperandField::VectorGPR, 2);
+
+        check_case({cmp, wqm, cnd, end}, /*run_elim=*/true, /*wave32_local=*/true,
+                   /*expect_wave64=*/false, /*expect_ballots=*/-1,
+                   "auto_wave32_local S_WQM_B64->V_CNDMASK");
+
+        GcnInst ff1 = Make("S_FF1_I32_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(ff1, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(ff1, 0, OperandField::ScalarGPR, 2);
+
+        check_case({cmp, wqm, ff1, end}, /*run_elim=*/true, /*wave32_local=*/true,
+                   /*expect_wave64=*/true, /*expect_ballots=*/-1,
+                   "auto_wave32_local negative S_WQM_B64->S_FF1");
+    }
+}
+
 void TestFrontEndCacheAndTranslateOptions() {
     constexpr u32 EndPgm = 0xBF810000u;
     constexpr u32 CvtU32F32 = 7; // VOP1
@@ -6722,6 +6898,7 @@ int main() {
     TestInjectionVertexPosition();
     TestGrassTrampleAsset();
     TestAutoWave32();
+    TestLocalPredicate();
     TestFrontEndCacheAndTranslateOptions();
     TestDeterministicOutput();
     if (failures == 0) {
