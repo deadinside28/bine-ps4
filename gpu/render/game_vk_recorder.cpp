@@ -20,6 +20,7 @@
 #include "render/game_vk_caches.h"
 #include "render/game_vk_directory.h"
 #include "render/game_vk_execute.h"
+#include "render/game_vk_hook_direct.h"
 #include "render/game_vk_stream.h"
 #include "render/pipeline.h"
 #include "render/pipeline_motion.h"
@@ -5137,6 +5138,9 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
             } else {
                 ResetStreamCursor(*stream, beginptr, endptr, cmdptr);
             }
+            if (stream->hook_direct) {
+                ResetHookDirectFromStream(*stream->hook_direct, *stream, beginptr, endptr, cmdptr);
+            }
             ctx.last_range_dcb = 0;
         } else {
             ExtendStreamEnd(*stream, endptr);
@@ -5150,9 +5154,15 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
         ((beginptr != 0 && stream->walk_begin != beginptr) ||
          (beginptr == 0 && stream->walk_cursor == 0))) {
         AdvanceStreamChunk(*stream, beginptr, endptr, cmdptr);
+        if (stream->hook_direct) {
+            ResetHookDirectFromStream(*stream->hook_direct, *stream, beginptr, endptr, cmdptr);
+        }
         ctx.last_range_dcb = 0;
     } else if (StreamCursorNeedsReset(*stream, beginptr, cmdptr, created)) {
         ResetStreamCursor(*stream, beginptr, endptr, cmdptr);
+        if (stream->hook_direct) {
+            ResetHookDirectFromStream(*stream->hook_direct, *stream, beginptr, endptr, cmdptr);
+        }
         ctx.last_range_dcb = 0;
     } else {
         ExtendStreamEnd(*stream, endptr);
@@ -5326,10 +5336,211 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
             CloseSpan(*ctx, CloseReason::Rollover);
         }
         AdvanceStreamChunk(*s, beginptr, endptr, cmdptr);
+        if (s->hook_direct) {
+            ResetHookDirectFromStream(*s->hook_direct, *s, beginptr, endptr, cmdptr);
+        }
     } else {
         ExtendStreamEnd(*s, endptr);
     }
     s->last_use = ++ctx->streams.use_seq;
+}
+
+namespace {
+
+template <typename Fn>
+void WithHookDirectStream(u64 dcb_ptr, Fn&& fn) noexcept {
+    if (!HookDirectEnabled() || dcb_ptr == 0 || (dcb_ptr & 7u) != 0) {
+        return;
+    }
+    u64 beginptr = 0;
+    u64 endptr = 0;
+    u64 cmdptr = 0;
+    if (!ReadDcb(dcb_ptr, beginptr, endptr, cmdptr)) {
+        return;
+    }
+    ObserveDcbRange(dcb_ptr, beginptr, endptr, cmdptr);
+    GameThreadCtx* ctx = CtxForThread();
+    if (ctx == nullptr) {
+        return;
+    }
+    std::scoped_lock ctx_lk{ctx->ctx_mutex};
+    if (!ctx->live.load(std::memory_order_relaxed)) {
+        return;
+    }
+    DcbStream* s = ctx->streams.Find(dcb_ptr);
+    if (s == nullptr) {
+        return;
+    }
+    if (!s->hook_direct) {
+        s->hook_direct.reset(new HookDirectStream{});
+    }
+    fn(*s->hook_direct, *s, beginptr, endptr, cmdptr);
+}
+
+} // namespace
+
+void ObserveHookSetReg(u64 dcb_ptr, u32 packet_bytes, u32 reg_word, u32 value,
+                       u32 hook_id) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectWriteReg(hd, b, e, c, packet_bytes, reg_word, value, &s, hook_id);
+    });
+}
+
+void ObserveHookSetRegPair(u64 dcb_ptr, u32 packet_bytes, u32 first_word, u32 v0, u32 v1,
+                           u32 hook_id) noexcept {
+    const u32 vals[2] = {v0, v1};
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectWriteRegRange(hd, b, e, c, packet_bytes, first_word, 2, vals, &s, hook_id);
+    });
+}
+
+void ObserveHookSetBlendColor(u64 dcb_ptr, u32 r, u32 g, u32 b, u32 a) noexcept {
+    const u32 vals[4] = {r, g, b, a};
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 beg, u64 end,
+                                      u64 cmd) {
+        HookDirectWriteRegRange(hd, beg, end, cmd, 24u, 0xA105u, 4, vals, &s, 0x1073100u);
+    });
+}
+
+void ObserveHookSetUserData(u64 dcb_ptr, u32 packet_bytes, u32 stage, u32 start_slot, u32 count,
+                            const u32* values, u32 hook_id) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectWriteUserData(hd, b, e, c, packet_bytes, stage, start_slot, count, values, &s,
+                                hook_id);
+    });
+}
+
+void ObserveHookSetPointerInUserData(u64 dcb_ptr, u32 stage, u32 start_slot, u64 ptr) noexcept {
+    const u32 vals[2] = {u32(ptr), u32(ptr >> 32)};
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectWriteUserData(hd, b, e, c, 16u, stage, start_slot, 2, vals, &s, 0x1076390u);
+    });
+}
+
+void ObserveHookSetVsShader(u64 dcb_ptr, const u32* vs_regs, u32 modifier, bool update) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetVsShader(hd, b, e, c, vs_regs, modifier, update, &s);
+    });
+}
+
+void ObserveHookSetPsShader(u64 dcb_ptr, const u32* ps_regs, bool update, bool sdk350,
+                            u32 packet_bytes) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetPsShader(hd, b, e, c, ps_regs, update, sdk350, packet_bytes, &s);
+    });
+}
+
+void ObserveHookSetLsShader(u64 dcb_ptr, const u32* ls_regs, u32 modifier) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetLsShader(hd, b, e, c, ls_regs, modifier, &s);
+    });
+}
+
+void ObserveHookSetEsShader(u64 dcb_ptr, const u32* es_regs, u32 modifier) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetEsShader(hd, b, e, c, es_regs, modifier, &s);
+    });
+}
+
+void ObserveHookSetHsShader(u64 dcb_ptr, const u32* hs_regs, u32 ls_hs_config,
+                            bool update) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetHsShader(hd, b, e, c, hs_regs, ls_hs_config, update, &s);
+    });
+}
+
+void ObserveHookSetGsShader(u64 dcb_ptr, const u32* gs_regs, bool update) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetGsShader(hd, b, e, c, gs_regs, update, &s);
+    });
+}
+
+void ObserveHookSetIndexBuffer(u64 dcb_ptr, u64 index_addr) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetIndexBuffer(hd, b, e, c, index_addr, &s);
+    });
+}
+
+void ObserveHookSetIndexSize(u64 dcb_ptr, u32 index_size) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetIndexSize(hd, b, e, c, index_size, &s);
+    });
+}
+
+void ObserveHookSetNumInstances(u64 dcb_ptr, u32 count) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetNumInstances(hd, b, e, c, count, &s);
+    });
+}
+
+void ObserveHookSetViewport(u64 dcb_ptr, u32 vp_id, u32 dmin_bits, u32 dmax_bits, const u32* scale,
+                            const u32* offset) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetViewport(hd, b, e, c, vp_id, dmin_bits, dmax_bits, scale, offset, &s);
+    });
+}
+
+void ObserveHookSetRenderTarget(u64 dcb_ptr, u32 slot, const u32* target, u32 sdk) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetRenderTarget(hd, b, e, c, slot, target, sdk, &s);
+    });
+}
+
+void ObserveHookSetDepthRenderTarget(u64 dcb_ptr, const u32* target) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetDepthRenderTarget(hd, b, e, c, target, &s);
+    });
+}
+
+void ObserveHookSetPredication(u64 dcb_ptr, u32 pred_op) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectSetPredication(hd, b, e, c, pred_op, &s);
+    });
+}
+
+void ObserveHookClearState(u64 dcb_ptr, u32 packet_bytes) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectClearState(hd, b, e, c, packet_bytes, &s);
+    });
+}
+
+void ObserveHookAdvanceRaw(u64 dcb_ptr, u32 packet_bytes, u32 hook_id) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        HookDirectAdvanceRaw(hd, b, e, c, packet_bytes, &s, hook_id);
+    });
+}
+
+void ObserveHookAllocate(u64 dcb_ptr, u32 bytes, u32 align_pow2) noexcept {
+    WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
+                                      u64 c) {
+        if (bytes == 0 || align_pow2 >= 24 || c == 0 || e <= c) {
+            HookDirectAdvanceRaw(hd, b, e, c, 0, &s, 0x10760C0u);
+            return;
+        }
+        const u64 align = u64(1) << align_pow2;
+        const u64 slice = (c + 8 + align - 1) & ~(align - 1);
+        const u64 total_bytes = (slice + bytes <= e) ? (slice + bytes - c) : 0;
+        HookDirectAdvanceRaw(hd, b, e, c, u32(total_bytes), &s, 0x10760C0u);
+    });
 }
 
 void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdptr,
@@ -5346,8 +5557,20 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
         return;
     }
     const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
-    (void)PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
+    DcbStream& s = PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
     WalkTo(*ctx, cmdptr);
+    if (HookDirectEnabled()) {
+        if (!s.hook_direct) {
+            s.hook_direct.reset(new HookDirectStream{});
+        }
+        if (HookDirectVerify()) {
+            VerifyHookDirectAgainstStream(*s.hook_direct, s, beginptr, endptr, cmdptr, true);
+        }
+        // DcbMethod: 0=drawIndex (6 dw=24B), 1=drawIndexAuto (3 dw=12B), 2=drawIndexOffset (5 dw=20B).
+        const u32 draw_bytes = method == 0 ? 24u : (method == 1 ? 12u : 20u);
+        HookDirectNoteDraw(*s.hook_direct, beginptr, endptr, cmdptr, method, 0, index_addr,
+                           draw_bytes, &s);
+    }
 }
 
 void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_arg, u32 flags) {
@@ -5405,8 +5628,16 @@ void CloseDcbSpan(u64 dcb_ptr) {
         }
         return;
     }
-    (void)PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
+    DcbStream& s = PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
     WalkTo(*ctx, cmdptr);
+    if (HookDirectEnabled()) {
+        if (!s.hook_direct) {
+            s.hook_direct.reset(new HookDirectStream{});
+        }
+        if (HookDirectVerify()) {
+            VerifyHookDirectAgainstStream(*s.hook_direct, s, beginptr, endptr, cmdptr, false);
+        }
+    }
     CloseSpan(*ctx, CloseReason::CloseHook);
 }
 
@@ -6255,6 +6486,7 @@ void Report() noexcept {
     const u64 observed = observed_ctx;
     const ZeroAbCountersSnapshot zero_ab = TakeZeroAbSnapshot();
     if (published == 0 && taken == 0 && recorded == 0 && observed == 0) {
+        ReportHookDirect();
         return;
     }
     const u64 zero_ab_executed = zero_ab.span_draws + zero_ab.inline_draws;
@@ -6395,6 +6627,7 @@ void Report() noexcept {
                     (unsigned long long)g_count.verify_pipeline_mismatch.exchange(0),
                     (unsigned long long)g_count.verify_pipeline_missing.exchange(0));
     }
+    ReportHookDirect();
     std::printf("Game VK direct env rejects: no_env %llu, jitter %llu, sets %llu, "
                 "jitter_stale %llu\n",
                 (unsigned long long)g_count.env_no_env.exchange(0),
