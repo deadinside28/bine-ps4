@@ -411,7 +411,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
         const u32 bine_curSecond = BbStats::coarse_second.load(std::memory_order_relaxed);
         const bool bine_addrGenMatch = bine_memo.key.address == bine_deviceAddr &&
                                        bine_memo.key.size == bine_size &&
-                                       bine_memo.key.generation == layer_generation;
+                                       bine_memo.key.generation == layer_generation.load(std::memory_order_relaxed);
         const bool bine_othersMatch = bine_addrGenMatch && bine_memo.key.second == bine_curSecond;
         if (bine_memo.shadow) {
             ShadowBindMemo(bine_memo, bine_deviceAddr, bine_size,
@@ -459,7 +459,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
             return bine_smallToVram({bine_memo.value.buffer, bine_memo.value.offset});
         }
         NoteBindMemo(bine_memo.key.address != bine_deviceAddr || bine_memo.key.size != bine_size ? 1
-                     : bine_memo.key.generation != layer_generation                              ? 2
+                     : bine_memo.key.generation != layer_generation.load(std::memory_order_relaxed) ? 2
                      : bine_memo.key.second != bine_curSecond                                    ? 3
                                                                                                  : 4);
     }

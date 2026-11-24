@@ -30,6 +30,7 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_census.h"
+#include "render/v2_ready_flat.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_reads.h"
@@ -221,6 +222,10 @@ struct Counters {
     std::atomic<u64> predispatch_waves{0};
     std::atomic<u64> predispatch_chunks{0};
     std::atomic<u64> predispatch_dispatches{0};
+    std::atomic<u64> hp_fail_multi{0};
+    std::atomic<u64> hp_fail_storage{0};
+    std::atomic<u64> hp_fail_pending{0};
+    std::atomic<u64> hp_fail_snap{0};
     std::atomic<u64> in_pass_spans{0};
     /// BB_GAME_VK_DIRECT_PROFILE: per-site CPU nanoseconds and call counts (never TLS: the
     /// buckets are read and written by every game and GPU thread through the atomics).
@@ -379,6 +384,7 @@ std::mutex g_registry_mutex;
 const Instance* g_instance = nullptr;
 Scheduler* g_scheduler = nullptr;
 BbLayer::GpuMemory* g_gpu_memory = nullptr;
+VideoCore::BufferCache* g_buffer_cache = nullptr;
 DynamicDeviceCaps g_caps{};
 /// BB_GAME_VK_DIRECT_INHERITED_QUERIES=0 turns off recording secondaries with inherited queries.
 bool InheritedQueriesEnabled() noexcept {
@@ -1036,6 +1042,18 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         if (build.slots.held) {
             if (build.slots.used > 0) {
                 FlushInputs(build.slots.first, build.slots.used);
+                if (HostPrepEnabled()) {
+                    if (ShaderV2::ReadyGpuFlatPrepVerify()) {
+                        FlushVerifyRows(build.slots.first, build.slots.used);
+                    } else if (build.slots.host_ok) {
+                        FlushRows(build.slots.first, build.slots.used);
+                        MarkChunkHostPrepped(build.slots.first, build.slots.host_table_epoch,
+                                             build.slots.host_inv_epoch, build.slots.host_ready_set,
+                                             build.slots.host_resolve_snapshot);
+                    } else {
+                        span.any_gpu_prep_needed = true;
+                    }
+                }
                 span.slot_chunks.push_back(
                     SlotChunk{build.slots.first, build.slots.used});
             }
@@ -1061,7 +1079,8 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         span.packets_hash = build.committed_hash;
         // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
         // dispatch them ahead of the next pass instead of inside the batch flush.
-        if (PreDispatchEnabled() && span.dynamic_motion.empty() && span.ce_draws.empty()) {
+        if (PreDispatchEnabled() && (!HostPrepEnabled() || span.any_gpu_prep_needed) &&
+            span.dynamic_motion.empty() && span.ce_draws.empty()) {
             // The live invalidation epoch, not the span's recording one: a bump between
             // recording and publication stales the rows, and dispatching them now against the
             // current tables makes them ready for the pass that is about to open.
@@ -1429,6 +1448,17 @@ bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept {
         if (slots.held) {
             // The current chunk is full: flush it and keep it as part of this span.
             FlushInputs(slots.first, slots.used);
+            if (HostPrepEnabled()) {
+                if (ShaderV2::ReadyGpuFlatPrepVerify()) {
+                    FlushVerifyRows(slots.first, slots.used);
+                } else if (slots.host_ok) {
+                    FlushRows(slots.first, slots.used);
+                    MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
+                                         slots.host_ready_set, slots.host_resolve_snapshot);
+                } else {
+                    ctx.build.span.any_gpu_prep_needed = true;
+                }
+            }
             ctx.build.span.slot_chunks.push_back(slots.CompleteFull());
         }
         u32 first = 0;
@@ -2323,7 +2353,8 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
                  lookup.value.memo.status == BbResources::ReadyValues::ValueStatus::Pending)) {
                 res_cache->StoreImage(cache_key, res_epoch,
                                       lookup.value.memo.image_tag, lookup.value.memo.image_gen,
-                                      lookup.value.memo.required_seq, false);
+                                      lookup.value.memo.required_seq, false,
+                                      lookup.value.memo.table_slot);
             }
         } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
             const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
@@ -2350,7 +2381,8 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
                 (lookup.value.memo.status == BbResources::ReadyValues::ValueStatus::PublishedEligible ||
                  lookup.value.memo.status == BbResources::ReadyValues::ValueStatus::Pending)) {
                 res_cache->StoreSampler(cache_key, res_epoch,
-                                        lookup.value.memo.required_seq);
+                                        lookup.value.memo.required_seq,
+                                        lookup.value.memo.table_slot);
             }
         }
     }
@@ -2420,7 +2452,6 @@ WitnessCheck CheckReadyResources(const PublishedPipeline& entry,
 
 /// Register the chosen draw's own T#/S# and return the sequence the GPU thread must publish
 /// before the secondary runs. The by-value memo answers most draws without the table lock; a miss
-/// runs the same PreRegister call the admission scan runs, including the edited S# the module
 /// reads.
 WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                        std::span<const u32> expected_spec_keys,
@@ -2428,7 +2459,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                        u64& required_seq, u32& images, u32& samplers,
                                        u64& res_key_hash,
                                        ResCache* res_cache = nullptr,
-                                       DrawResTags* out_tags = nullptr) noexcept {
+                                       DrawResTags* out_tags = nullptr,
+                                       HostRowIndices* host_indices = nullptr,
+                                       u32 image_base = 0) noexcept {
+    if (host_indices != nullptr && witness.has_storage_image) {
+        host_indices->has_storage_image = true;
+        host_indices->all_published = false;
+    }
     const ResCache::Epoch res_epoch = res_cache != nullptr ? CaptureResEpoch() : ResCache::Epoch{};
     for (std::size_t idx = 0; idx < witness.ready_resources.size(); ++idx) {
         const WitnessResource& resource = witness.ready_resources[idx];
@@ -2447,9 +2484,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 bool cached_null = false;
                 u32 cached_tag = 0;
                 u64 cached_gen = 0;
+                u16 cached_slot = Shader::AbiV2::ReadyNoIndex;
                 if (res_cache->LookupImage(cache_key, res_epoch, cached_seq, cached_null,
                                            out_tags != nullptr ? &cached_tag : nullptr,
-                                           out_tags != nullptr ? &cached_gen : nullptr)) {
+                                           out_tags != nullptr ? &cached_gen : nullptr,
+                                           host_indices != nullptr ? &cached_slot : nullptr) &&
+                    (host_indices == nullptr || cached_null ||
+                     cached_slot != Shader::AbiV2::ReadyNoIndex)) {
                     if (!cached_null) {
                         if (out_tags != nullptr && cached_tag != 0) {
                             out_tags->Add(cached_tag, cached_gen);
@@ -2459,6 +2500,17 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                         res_key_hash = WitnessMix(res_key_hash,
                                                   u64(expected_spec_key) |
                                                       (u64(resource.bindless_kind) << 32));
+                    }
+                    if (host_indices != nullptr) {
+                        if (!cached_null && cached_slot == Shader::AbiV2::ReadyNoIndex) {
+                            host_indices->all_published = false;
+                        }
+                        if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                            host_indices->images[image_base + resource.ordinal] =
+                                cached_null ? Shader::AbiV2::ReadyNoIndex : cached_slot;
+                        } else {
+                            host_indices->all_published = false;
+                        }
                     }
                     continue;
                 }
@@ -2470,7 +2522,16 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             }
             if (lookup.value.is_null) {
                 if (res_cache != nullptr) {
-                    res_cache->StoreImage(cache_key, res_epoch, 0, 0, 0, true);
+                    res_cache->StoreImage(cache_key, res_epoch, 0, 0, 0, true,
+                                          Shader::AbiV2::ReadyNoIndex);
+                }
+                if (host_indices != nullptr) {
+                    if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                        host_indices->images[image_base + resource.ordinal] =
+                            Shader::AbiV2::ReadyNoIndex;
+                    } else {
+                        host_indices->all_published = false;
+                    }
                 }
                 continue;
             }
@@ -2485,10 +2546,21 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                     status != BbResources::ReadyValues::ValueStatus::Pending) {
                     return WitnessCheck::Mismatch;
                 }
+                const u16 memo_slot = lookup.value.memo.table_slot;
                 if (res_cache != nullptr) {
                     res_cache->StoreImage(cache_key, res_epoch,
                                           lookup.value.memo.image_tag, lookup.value.memo.image_gen,
-                                          lookup.value.memo.required_seq, false);
+                                          lookup.value.memo.required_seq, false, memo_slot);
+                }
+                if (host_indices != nullptr) {
+                    if (memo_slot == Shader::AbiV2::ReadyNoIndex) {
+                        host_indices->all_published = false;
+                    }
+                    if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                        host_indices->images[image_base + resource.ordinal] = memo_slot;
+                    } else {
+                        host_indices->all_published = false;
+                    }
                 }
                 if (out_tags != nullptr && lookup.value.memo.image_tag != 0) {
                     out_tags->Add(lookup.value.memo.image_tag, lookup.value.memo.image_gen);
@@ -2511,6 +2583,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                           : result.status == V2Ready::RegStatus::ContextUnavailable
                               ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
                               : BbResources::ReadyValues::ValueStatus::Missing;
+            fill.table_slot = result.table_slot;
             fill.required_seq = result.required_seq;
             fill.image_tag = result.image_tag;
             fill.image_gen = result.image_gen;
@@ -2523,7 +2596,17 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             }
             if (res_cache != nullptr) {
                 res_cache->StoreImage(cache_key, res_epoch, result.image_tag, result.image_gen,
-                                      result.required_seq, false);
+                                      result.required_seq, false, result.table_slot);
+            }
+            if (host_indices != nullptr) {
+                if (result.table_slot == Shader::AbiV2::ReadyNoIndex) {
+                    host_indices->all_published = false;
+                }
+                if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                    host_indices->images[image_base + resource.ordinal] = result.table_slot;
+                } else {
+                    host_indices->all_published = false;
+                }
             }
             if (out_tags != nullptr && result.image_tag != 0) {
                 out_tags->Add(result.image_tag, result.image_gen);
@@ -2539,12 +2622,25 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 cache_key = {raw4, expected_spec_key, resource.sampler_edits,
                              resource.usage, resource.apply_scene_mip_bias};
                 u64 cached_seq = 0;
-                if (res_cache->LookupSampler(cache_key, res_epoch, cached_seq)) {
+                u16 cached_slot = Shader::AbiV2::ReadyNoIndex;
+                if (res_cache->LookupSampler(cache_key, res_epoch, cached_seq,
+                                             host_indices != nullptr ? &cached_slot : nullptr) &&
+                    (host_indices == nullptr || cached_slot != Shader::AbiV2::ReadyNoIndex)) {
                     required_seq = std::max(required_seq, cached_seq);
                     ++samplers;
                     res_key_hash = WitnessMix(res_key_hash,
                                               u64(expected_spec_key) |
                                                   (u64(resource.sampler_edits) << 32));
+                    if (host_indices != nullptr) {
+                        if (cached_slot == Shader::AbiV2::ReadyNoIndex) {
+                            host_indices->all_published = false;
+                        }
+                        if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                            host_indices->samplers[image_base + resource.ordinal] = cached_slot;
+                        } else {
+                            host_indices->all_published = false;
+                        }
+                    }
                     continue;
                 }
             }
@@ -2560,6 +2656,8 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 return WitnessCheck::Mismatch;
             }
             u64 sampler_req_seq = 0;
+            u16 sampler_slot = Shader::AbiV2::ReadyNoIndex;
+            bool sampler_published = false;
             if (lookup.memo_valid) {
                 const BbResources::ReadyValues::ValueStatus status = lookup.value.memo.status;
                 if (status != BbResources::ReadyValues::ValueStatus::PublishedEligible &&
@@ -2567,6 +2665,8 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                     return WitnessCheck::Mismatch;
                 }
                 sampler_req_seq = lookup.value.memo.required_seq;
+                sampler_slot = lookup.value.memo.table_slot;
+                sampler_published = sampler_slot != Shader::AbiV2::ReadyNoIndex;
             } else {
                 const BbResources::ReadyValues::ValueEpoch epoch =
                     BbResources::ReadyValues::CaptureMemoEpoch();
@@ -2580,6 +2680,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                               : result.status == V2Ready::RegStatus::ContextUnavailable
                                   ? BbResources::ReadyValues::ValueStatus::ContextUnavailable
                                   : BbResources::ReadyValues::ValueStatus::Missing;
+                fill.table_slot = result.table_slot;
                 fill.required_seq = result.required_seq;
                 fill.epoch = epoch;
                 (void)BbResources::ReadyValues::NoteSamplerMemo(
@@ -2590,6 +2691,8 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                     return WitnessCheck::Mismatch;
                 }
                 sampler_req_seq = result.required_seq;
+                sampler_slot = result.table_slot;
+                sampler_published = sampler_slot != Shader::AbiV2::ReadyNoIndex;
             }
             // The module's S# chain may bake the edit masks into the sharp it looks up; the
             // ordinary admission registers that edited sharp as well (bbport_gnm_ready.cpp).
@@ -2611,7 +2714,19 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             }
             required_seq = std::max(required_seq, sampler_req_seq);
             if (res_cache != nullptr) {
-                res_cache->StoreSampler(cache_key, res_epoch, sampler_req_seq);
+                res_cache->StoreSampler(cache_key, res_epoch, sampler_req_seq,
+                                        sampler_published ? sampler_slot
+                                                          : Shader::AbiV2::ReadyNoIndex);
+            }
+            if (host_indices != nullptr) {
+                if (!sampler_published) {
+                    host_indices->all_published = false;
+                }
+                if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                    host_indices->samplers[image_base + resource.ordinal] = sampler_slot;
+                } else {
+                    host_indices->all_published = false;
+                }
             }
             ++samplers;
             res_key_hash = WitnessMix(res_key_hash, u64(spec_key) |
@@ -2629,8 +2744,12 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
                                         std::span<const u32> gs_ud,
                                         u64& required_seq, VerifyDraw* detail,
                                         ResCache* res_cache = nullptr,
-                                        DrawResTags* out_tags = nullptr) noexcept {
+                                        DrawResTags* out_tags = nullptr,
+                                        HostRowIndices* host_indices = nullptr) noexcept {
     if (!WitnessEnabled() || entry.pipeline == nullptr) {
+        if (host_indices != nullptr && !WitnessEnabled()) {
+            host_indices->all_published = false;
+        }
         return WitnessCheck::Match;
     }
     const auto find_stage_witness = [](u64 pgm_addr, const ProgramWitness*& out) -> bool {
@@ -2658,28 +2777,36 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
     u64 res_key_hash = 0xcbf29ce484222325ull;
     const auto reg_stage = [&](const ProgramWitness* witness,
                                std::span<const u32> expected_spec_keys,
-                               std::span<const u32> ud) -> WitnessCheck {
+                               std::span<const u32> ud,
+                               HostRowIndices* stage_host_indices,
+                               u32 stage_image_base) -> WitnessCheck {
         if (witness == nullptr) {
             return WitnessCheck::Match;
         }
         return RegisterOneStageResources(*witness, expected_spec_keys, ud, required_seq, images,
-                                         samplers, res_key_hash, res_cache, out_tags);
+                                         samplers, res_key_hash, res_cache, out_tags,
+                                         stage_host_indices, stage_image_base);
     };
-    if (const WitnessCheck vs = reg_stage(vs_witness, entry.vs_ready_spec_keys, vs_ud);
+    if (const WitnessCheck vs =
+            reg_stage(vs_witness, entry.vs_ready_spec_keys, vs_ud, host_indices, 8u);
         vs != WitnessCheck::Match) {
         return vs;
     }
-    if (const WitnessCheck ps = reg_stage(ps_witness, entry.ps_ready_spec_keys, ps_ud);
+    if (const WitnessCheck ps =
+            reg_stage(ps_witness, entry.ps_ready_spec_keys, ps_ud, host_indices, 0u);
         ps != WitnessCheck::Match) {
         return ps;
     }
-    if (const WitnessCheck hs = reg_stage(hs_witness, {}, hs_ud); hs != WitnessCheck::Match) {
+    if (const WitnessCheck hs = reg_stage(hs_witness, {}, hs_ud, nullptr, 0u);
+        hs != WitnessCheck::Match) {
         return hs;
     }
-    if (const WitnessCheck ds = reg_stage(ds_witness, {}, ds_ud); ds != WitnessCheck::Match) {
+    if (const WitnessCheck ds = reg_stage(ds_witness, {}, ds_ud, nullptr, 0u);
+        ds != WitnessCheck::Match) {
         return ds;
     }
-    if (const WitnessCheck gs = reg_stage(gs_witness, {}, gs_ud); gs != WitnessCheck::Match) {
+    if (const WitnessCheck gs = reg_stage(gs_witness, {}, gs_ud, nullptr, 0u);
+        gs != WitnessCheck::Match) {
         return gs;
     }
     if (detail != nullptr) {
@@ -3146,6 +3273,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     u64 seed_generation = 0;
     u64 draw_ready_req_seq = 0;
     VerifyDraw verify_draw{};
+    HostRowIndices host_indices{};
     bool draw_cache_hit = false;
     bool draw_cache_key_ready = false;
     DrawCache::Key draw_cache_key{};
@@ -3261,6 +3389,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 formats = key_match->formats;
                 effective_motion_class = MotionClass(key_match->effective_motion_class);
                 draw_ready_req_seq = key_match->draw_ready_req_seq;
+                if (HostPrepEnabled()) {
+                    host_indices = key_match->host_indices;
+                }
                 if (VerifyMode()) {
                     verify_draw.images = key_match->verify_images;
                     verify_draw.samplers = key_match->verify_samplers;
@@ -3777,7 +3908,8 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
         if (const WitnessCheck registered = RegisterDrawReadyResources(
                 *pub, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud, draw_ready_req_seq,
                 VerifyMode() ? &verify_draw : nullptr, res_cache,
-                DrawCacheEnabled() ? &draw_res_tags : nullptr);
+                DrawCacheEnabled() ? &draw_res_tags : nullptr,
+                HostPrepEnabled() ? &host_indices : nullptr);
             registered != WitnessCheck::Match) {
             NoteWitnessMiss(false);
             g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
@@ -3971,10 +4103,70 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                                    row, env.table_epoch, env.table_masks, env.page_shift,
                                    !PrepNoZeroEnabled(), *input);
 
+        const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
+        if (HostPrepEnabled()) {
+            const bool verify_prep = ShaderV2::ReadyGpuFlatPrepVerify();
+            Shader::AbiV2::ReadyGpuDrawRow* const dst_row =
+                verify_prep ? VerifyRowPtr(slot) : RowPtr(slot);
+            if (!pub->multistage && g_buffer_cache != nullptr && dst_row != nullptr &&
+                !host_indices.has_storage_image && host_indices.all_published &&
+                draw_pipeline != nullptr) {
+                const u64 cur_snapshot = V2Ready::ResolveSnapshot(*g_buffer_cache);
+                const u64 cur_inv = V2Ready::InvalidationEpoch();
+                std::memset(dst_row, 0, sizeof(*dst_row));
+                std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
+                if (ShaderV2::ReadyTypedHwWanted()) {
+                    pull = dst_row->pull;
+                }
+                (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
+                                            dst_row->flat, pull, false);
+                std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), dst_row->vs_ud.size()),
+                            dst_row->vs_ud.begin());
+                std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst_row->ps_ud.size()),
+                            dst_row->ps_ud.begin());
+                for (u32 i = 0; i < dst_row->image_index.size(); ++i) {
+                    dst_row->image_index[i] = u32(host_indices.images[i * 2]) |
+                                              (u32(host_indices.images[i * 2 + 1]) << 16);
+                    dst_row->sampler_index[i] = u32(host_indices.samplers[i * 2]) |
+                                                (u32(host_indices.samplers[i * 2 + 1]) << 16);
+                }
+                if (verify_prep) {
+                    const u64 ref_bda =
+                        VerifyRowsBaseBda() + u64(slot) * sizeof(Shader::AbiV2::ReadyGpuDrawRow);
+                    input->flags |= Shader::AbiV2::ReadyGpuPrepInputVerify;
+                    input->verify_row_bda_lo = u32(ref_bda);
+                    input->verify_row_bda_hi = u32(ref_bda >> 32);
+                } else if (ctx.build.slots.used == 0) {
+                    ctx.build.slots.host_ok = true;
+                    ctx.build.slots.host_resolve_snapshot = cur_snapshot;
+                    ctx.build.slots.host_inv_epoch = cur_inv;
+                    ctx.build.slots.host_table_epoch = env.table_epoch;
+                    ctx.build.slots.host_ready_set = env.ready_set;
+                } else if (ctx.build.slots.host_resolve_snapshot != cur_snapshot ||
+                           ctx.build.slots.host_inv_epoch != cur_inv ||
+                           ctx.build.slots.host_table_epoch != env.table_epoch ||
+                           ctx.build.slots.host_ready_set != env.ready_set) {
+                    ctx.build.slots.host_ok = false;
+                    g_count.hp_fail_snap.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                if (pub->multistage) {
+                    g_count.hp_fail_multi.fetch_add(1, std::memory_order_relaxed);
+                } else if (host_indices.has_storage_image) {
+                    g_count.hp_fail_storage.fetch_add(1, std::memory_order_relaxed);
+                } else if (!host_indices.all_published) {
+                    g_count.hp_fail_pending.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (verify_prep) {
+                    input->flags &= ~Shader::AbiV2::ReadyGpuPrepInputVerify;
+                }
+                ctx.build.slots.host_ok = false;
+            }
+        }
+
         // BB_V2_READY_WRITE_WAIT: the span runs in a later submission than this recording, so its
         // draws are logged when the GPU thread flushes it (with the tick that carries it). Keep the
         // pipeline and the exact user data the row carries: the read ranges are resolved from them.
-        const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
         if (Vulkan::V2ReadyReads::RangesWanted() && draw_pipeline != nullptr) {
             RecordedSpan& span = ctx.build.span;
             ReadyDrawReads reads;
@@ -4053,7 +4245,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                 seed_generation != 0 ? seed_generation : DirectoryGeneration();
             ctx.draw_cache->witness_memo.Store(vs, ps, hs, ds, gs, fetch_addr, store_dir_gen,
                                                vs_w, ps_w, hs_w, ds_w, gs_w, fetch_w);
-            if (!draw_res_tags.overflow) {
+            if (!draw_res_tags.overflow &&
+                (!HostPrepEnabled() || host_indices.has_storage_image ||
+                 host_indices.all_published)) {
                 u64 mat_hash = draw_cache_key.material_hash;
                 if (draw_cache_key_ready ||
                     ComputeMaterialDescriptorHash(fetch_w, vs_w, ps_w, hs_w, ds_w, gs_w, vs_ud,
@@ -4093,6 +4287,9 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     e.directory_generation = store_dir_gen;
                     e.res_epoch = CaptureResEpoch();
                     e.res_tags = draw_res_tags;
+                    if (HostPrepEnabled()) {
+                        e.host_indices = host_indices;
+                    }
                     e.pub = pub;
                     e.formats = pub->formats;
                     e.draw_ready_req_seq = draw_ready_req_seq;
@@ -4701,7 +4898,8 @@ bool HwVfetchTwinEnabled() noexcept {
 }
 
 void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
-                       BbLayer::GpuMemory* gpu_memory) {
+                        BbLayer::GpuMemory* gpu_memory,
+                        VideoCore::BufferCache* buffer_cache) {
     if (!Enabled()) {
         return;
     }
@@ -4714,6 +4912,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     g_instance = &instance;
     g_scheduler = &scheduler;
     g_gpu_memory = gpu_memory;
+    g_buffer_cache = buffer_cache;
     g_caps = {};
     g_caps.max_viewport_width = instance.GetMaxViewportWidth();
     g_caps.max_viewport_height = instance.GetMaxViewportHeight();
@@ -4732,6 +4931,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
         g_spans.reset();
         return;
     }
+    PrepArenaSetBufferCache(buffer_cache);
     if (!V2Ready::GpuFlatPrepUsable() || !V2Ready::GpuPrepAvailable()) {
         std::printf("Game VK direct: warning - V2 GPU flat prep unavailable (usable=%d, "
                     "prep=%d; plan IDs will be unavailable)\n",
@@ -4796,6 +4996,7 @@ void RecorderShutdown() noexcept {
     g_instance = nullptr;
     g_scheduler = nullptr;
     g_gpu_memory = nullptr;
+    g_buffer_cache = nullptr;
 }
 
 bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
@@ -5446,9 +5647,18 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
             witness.motion_instance_matrix = motion->has_instance_matrix;
         }
     }
+    u32 image_ordinal = 0;
+    u32 sampler_ordinal = 0;
     for (const ShaderV2::DescriptorBinding& descriptor : graphics.V2Descriptors(sw_stage)) {
+        if (descriptor.kind == ShaderV2::DescriptorKind::StorageImage) {
+            ++image_ordinal;
+            witness.has_storage_image = true;
+            continue;
+        }
         if (descriptor.kind == ShaderV2::DescriptorKind::SampledImage ||
             descriptor.kind == ShaderV2::DescriptorKind::Sampler) {
+            const bool is_image = descriptor.kind == ShaderV2::DescriptorKind::SampledImage;
+            const u32 ord = is_image ? image_ordinal++ : sampler_ordinal++;
             // A stage that compiled a Ready module reads every sampled image and sampler through
             // the set-1 arrays (its translator runs with bindless off, so DescriptorBinding::
             // bindless describes the other module and says nothing here); each has the compile-
@@ -5470,6 +5680,7 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
             resource.bindless_kind =
                 WitnessKeyEnabled() ? descriptor.bindless_kind
                                     : (descriptor.bindless ? descriptor.bindless_kind : u8{0});
+            resource.ordinal = ord < 255u ? u8(ord) : u8(255u);
             resource.force_degamma = force_degamma;
             resource.apply_scene_mip_bias = descriptor.apply_scene_mip_bias;
             resource.expected_spec_key = descriptor.ready_spec_key;
@@ -5995,6 +6206,27 @@ void Report() noexcept {
                     (unsigned long long)predispatch_chunks,
                     (unsigned long long)predispatch_dispatches,
                     (unsigned long long)in_pass_spans);
+        if (HostPrepEnabled()) {
+            const HostPrepStats hp = TakeHostPrepStats();
+            const u64 f_multi = g_count.hp_fail_multi.exchange(0, std::memory_order_relaxed);
+            const u64 f_stor = g_count.hp_fail_storage.exchange(0, std::memory_order_relaxed);
+            const u64 f_pend = g_count.hp_fail_pending.exchange(0, std::memory_order_relaxed);
+            const u64 f_snap = g_count.hp_fail_snap.exchange(0, std::memory_order_relaxed);
+            std::printf("Game VK direct host_prep: marked %llu, skipped %llu, not_hp %llu, "
+                        "stale(table=%llu inv=%llu set=%llu snap=%llu) "
+                        "fail(multi=%llu stor=%llu pend=%llu snap=%llu)\n",
+                        (unsigned long long)hp.chunks_marked,
+                        (unsigned long long)hp.chunks_skipped,
+                        (unsigned long long)hp.not_host_prepped,
+                        (unsigned long long)hp.stale_table_epoch,
+                        (unsigned long long)hp.stale_inv_epoch,
+                        (unsigned long long)hp.stale_ready_set,
+                        (unsigned long long)hp.stale_snapshot,
+                        (unsigned long long)f_multi,
+                        (unsigned long long)f_stor,
+                        (unsigned long long)f_pend,
+                        (unsigned long long)f_snap);
+        }
     }
     if (ProfileEnabled()) {
         static constexpr std::array<const char*, u32(DirectProf::Count)> kProfNames{{

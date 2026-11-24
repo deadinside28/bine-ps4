@@ -26,6 +26,7 @@
 
 namespace VideoCore {
 class Buffer;
+class BufferCache;
 }
 namespace Vulkan {
 
@@ -150,6 +151,11 @@ struct PrepChunkPool {
         u64 dispatched_table_epoch = 0;
         u64 dispatched_invalidation_epoch = 0;
         vk::DescriptorSet dispatched_ready_set{};
+        /// BB_GAME_VK_DIRECT_HOST_PREP: true when the GX recording thread built every ReadyGpuDrawRow
+        /// in this chunk directly into host-cached memory; skipped by PreDispatchReadyChunks while
+        /// epochs and host_resolve_snapshot still match.
+        bool host_prepped = false;
+        u64 host_resolve_snapshot = 0;
     };
 
     /// Striped per-chunk state serialization. A caller holds at most one stripe at a time and
@@ -179,7 +185,14 @@ struct PrepChunkPool {
     /// was last prepared for. Call under LockFor(chunk).
     [[nodiscard]] static bool NeedsDispatchLocked(const Chunk& slot, u64 table_epoch,
                                                   u64 invalidation_epoch,
-                                                  vk::DescriptorSet ready_set) noexcept {
+                                                  vk::DescriptorSet ready_set,
+                                                  u64 resolve_snapshot = 0) noexcept {
+        if (slot.host_prepped) {
+            return slot.dispatched_table_epoch != table_epoch ||
+                   slot.dispatched_invalidation_epoch != invalidation_epoch ||
+                   slot.dispatched_ready_set != ready_set ||
+                   slot.host_resolve_snapshot != resolve_snapshot;
+        }
         return slot.dispatched_tick.load(std::memory_order_relaxed) == 0 ||
                slot.dispatched_table_epoch != table_epoch ||
                slot.dispatched_invalidation_epoch != invalidation_epoch ||
@@ -234,6 +247,8 @@ struct PrepChunkPool {
             chunks[c].dispatched_table_epoch = 0;
             chunks[c].dispatched_invalidation_epoch = 0;
             chunks[c].dispatched_ready_set = vk::DescriptorSet{};
+            chunks[c].host_prepped = false;
+            chunks[c].host_resolve_snapshot = 0;
             chunks[c].gen.fetch_add(1, std::memory_order_release);
             chunks[c].live_mask.store(mask, std::memory_order_release);
             chunks[c].tick.store(kRecordingTick, std::memory_order_release);
@@ -387,8 +402,10 @@ struct PrepChunkPool {
 
 /// Creates the input/row buffers. False (the feature stays off) on allocation failure.
 [[nodiscard]] bool PrepArenaInitialize(const Instance& instance);
+void PrepArenaSetBufferCache(VideoCore::BufferCache* buffer_cache) noexcept;
 void PrepArenaShutdown() noexcept;
 [[nodiscard]] bool PrepArenaAvailable() noexcept;
+[[nodiscard]] bool HostPrepEnabled() noexcept;
 
 /// Multi-producer bump allocation of `count` consecutive slots. False when the ring has no room
 /// for the whole chunk (the caller closes its span and keeps recording later).
@@ -396,6 +413,25 @@ void PrepArenaShutdown() noexcept;
 [[nodiscard]] bool ReserveMultiRow(u32 input_slot, u32& out_row_id) noexcept;
 [[nodiscard]] Shader::AbiV2::ReadyGpuPrepInput* InputPtr(u32 slot) noexcept;
 void FlushInputs(u32 first_slot, u32 count) noexcept;
+/// BB_GAME_VK_DIRECT_HOST_PREP: direct access to host-cached ReadyGpuDrawRow (or verify reference
+/// row when BB_V2_GPU_FLAT_PREP=verify). Null when HostPrepEnabled() is false or unavailable.
+[[nodiscard]] Shader::AbiV2::ReadyGpuDrawRow* RowPtr(u32 slot) noexcept;
+[[nodiscard]] Shader::AbiV2::ReadyGpuDrawRow* VerifyRowPtr(u32 slot) noexcept;
+[[nodiscard]] u64 VerifyRowsBaseBda() noexcept;
+void FlushRows(u32 first_slot, u32 count) noexcept;
+void FlushVerifyRows(u32 first_slot, u32 count) noexcept;
+void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoch,
+                          vk::DescriptorSet ready_set, u64 resolve_snapshot) noexcept;
+struct HostPrepStats {
+    u64 chunks_marked = 0;
+    u64 chunks_skipped = 0;
+    u64 stale_table_epoch = 0;
+    u64 stale_inv_epoch = 0;
+    u64 stale_ready_set = 0;
+    u64 stale_snapshot = 0;
+    u64 not_host_prepped = 0;
+};
+HostPrepStats TakeHostPrepStats() noexcept;
 /// GPU thread: writes a dynamic draw's object motion parameter into its prep input record,
 /// flushes it, and clears the owning chunk's pre-dispatch mark so PreDispatchReadyChunks runs it.
 void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept;

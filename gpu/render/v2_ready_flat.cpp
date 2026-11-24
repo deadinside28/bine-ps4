@@ -276,14 +276,14 @@ VAddr RootAddress(std::span<const u32> ud, u32 root) noexcept {
 }
 
 void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
-               std::span<u64> out, u32& ce_redirects) noexcept {
+               std::span<u64> out, u32& ce_redirects, bool allow_ce_ring = true) noexcept {
     const u16 mask = pipeline.ReadyRootMask(stage);
     const u16 ce_const_mask = pipeline.ReadyConstOnlyRootMask(stage);
     const auto bytes = pipeline.ReadyRootBytes(stage);
     if (mask == 0 || bytes.empty()) {
         return;
     }
-    const bool ce_enabled = V2ReadyCeRing::Enabled();
+    const bool ce_enabled = allow_ce_ring && V2ReadyCeRing::Enabled();
     for (u32 root = 0; root < out.size() && root < bytes.size(); ++root) {
         if ((mask & (1u << root)) == 0 || bytes[root] == 0) {
             continue;
@@ -465,7 +465,8 @@ u64 ResolveSnapshot(VideoCore::BufferCache& buffer_cache) noexcept {
 bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                   std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                   Shader::AbiV2::ReadyFlatArgs& out,
-                  std::span<Shader::AbiV2::ReadyFlatPullAttr> pull) noexcept {
+                  std::span<Shader::AbiV2::ReadyFlatPullAttr> pull,
+                  bool allow_ce_ring) noexcept {
     if (!FlatRootsUsable()) {
         return false;
     }
@@ -478,8 +479,8 @@ bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline
     out = {};
     RowContext ctx{.key = CurrentKey(buffer_cache)};
     u32 ce_redirects = 0;
-    FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda, ce_redirects);
-    FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda, ce_redirects);
+    FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda, ce_redirects, allow_ce_ring);
+    FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda, ce_redirects, allow_ce_ring);
     FillVSharp(ctx, pipeline, vertex, vs_ud, out.vs_vsharp);
     FillVSharp(ctx, pipeline, fragment, ps_ud, out.ps_vsharp);
     FillPullAttrs(ctx, pipeline, vs_ud, pull);
