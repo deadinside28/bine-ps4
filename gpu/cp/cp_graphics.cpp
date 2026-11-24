@@ -334,7 +334,8 @@ CommandProcessor::CpFastPath CommandProcessor::FastPathMode() {
 }
 
 bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
-    const u32* at = level.at;
+    const u32* const start_at = level.at;
+    const u32* at = start_at;
     const u32* const end = level.end;
     // A packet that waited is tried again where the walk stopped; anywhere else the note is
     // stale (the game rewrote the packet the walk waited at away).
@@ -547,6 +548,9 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     if (!any) {
         return false;
     }
+    if (Vulkan::GameVkDirect::ReportEnabled()) {
+        Vulkan::GameVkDirect::NoteDcbDwordsFastPackets(u32(at - start_at));
+    }
     level.at = at;
     return true;
 }
@@ -690,6 +694,9 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                                 (void)rasterizer->GetDrawPreparation().NextDraw();
                             }
                         }
+                        if (Vulkan::GameVkDirect::ReportEnabled()) {
+                            Vulkan::GameVkDirect::NoteDcbDwordsSkipped(span.dwords);
+                        }
                         NoteJump(level.last_jump, JumpInfo::Kind::Span, level.at, span.dwords);
                         level.at += span.dwords;
                         level.prev_at = nullptr;
@@ -776,6 +783,9 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         const u32 header = *level.at;
         const u32 type = header >> 30;
         if (type == 2) { // filler
+            if (Vulkan::GameVkDirect::ReportEnabled()) {
+                Vulkan::GameVkDirect::NoteDcbDwordsNonDraw(1);
+            }
             ++level.at;
             continue;
         }
@@ -842,9 +852,15 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         }
         switch (step) {
         case Step::Next:
+            if (Vulkan::GameVkDirect::ReportEnabled()) {
+                Vulkan::GameVkDirect::NoteDcbDwordsNonDraw(1 + body_words);
+            }
             level.at += 1 + body_words;
             break;
         case Step::Moved:
+            if (Vulkan::GameVkDirect::ReportEnabled()) {
+                Vulkan::GameVkDirect::NoteDcbDwordsNonDraw(1 + body_words);
+            }
             break;
         case Step::Wait:
             return Status::Wait;

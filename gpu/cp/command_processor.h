@@ -232,6 +232,7 @@ private:
         bool started = false;
         bool ce_started = false;
         bool ccb_prescanned = false;
+        bool shadow_skipped = false;
         std::shared_ptr<SubmittedCopy> copy;
         /// The packet that waited, tried again next time (its registers are applied already).
         const u32* waiting_at = nullptr;

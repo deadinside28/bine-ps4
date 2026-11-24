@@ -231,6 +231,12 @@ struct Counters {
     std::atomic<u64> zero_ab_exec_mem_true_ib{0};
     std::atomic<u64> zero_ab_gpu_vb_twin_draws{0};
     std::atomic<u64> zero_ab_gpu_ib_mirror_draws{0};
+    std::atomic<u64> zero_ab_no_a_draws{0};
+    std::atomic<u64> dcb_dwords_skipped{0};
+    std::atomic<u64> dcb_dwords_fast_packets{0};
+    std::atomic<u64> dcb_dwords_non_draw{0};
+    std::atomic<u64> shadow_skipped_submits{0};
+    std::atomic<u64> shadow_run_submits{0};
 
     void Reset() {
         spans_published.store(0, std::memory_order_relaxed);
@@ -332,6 +338,12 @@ struct Counters {
         zero_ab_span_draws.store(0, std::memory_order_relaxed);
         zero_ab_inline_draws.store(0, std::memory_order_relaxed);
         zero_ab_special_filter.store(0, std::memory_order_relaxed);
+        zero_ab_no_a_draws.store(0, std::memory_order_relaxed);
+        dcb_dwords_skipped.store(0, std::memory_order_relaxed);
+        dcb_dwords_fast_packets.store(0, std::memory_order_relaxed);
+        dcb_dwords_non_draw.store(0, std::memory_order_relaxed);
+        shadow_skipped_submits.store(0, std::memory_order_relaxed);
+        shadow_run_submits.store(0, std::memory_order_relaxed);
         for (std::atomic<u64>& r : zero_ab_reasons) {
             r.store(0, std::memory_order_relaxed);
         }
@@ -925,6 +937,46 @@ void ResetBuild(GameThreadCtx& ctx) noexcept {
 }
 
 /// Closes the open span: flushes the inputs, ends the secondary and publishes it.
+constexpr std::size_t kRecordedDrawSlots = 131072; // 1 MiB, allocated only under SHADOW_SKIP=1
+std::once_flag g_recorded_draw_once;
+std::unique_ptr<std::atomic<u64>[]> g_recorded_draws;
+
+std::atomic<u64>* RecordedDrawTable() noexcept {
+    std::call_once(g_recorded_draw_once, [] {
+        g_recorded_draws = std::make_unique<std::atomic<u64>[]>(kRecordedDrawSlots);
+    });
+    return g_recorded_draws.get();
+}
+
+std::size_t RecordedDrawSlot(u64 addr) noexcept {
+    const u64 h = (addr >> 2) ^ (addr >> 19);
+    return std::size_t(h) & (kRecordedDrawSlots - 1);
+}
+
+void NoteRecordedDraw(u64 addr) noexcept {
+    if (addr == 0) {
+        return;
+    }
+    RecordedDrawTable()[RecordedDrawSlot(addr)].store(addr, std::memory_order_release);
+}
+
+bool HasRecordedDraw(u64 addr) noexcept {
+    if (addr == 0) {
+        return false;
+    }
+    return RecordedDrawTable()[RecordedDrawSlot(addr)].load(std::memory_order_acquire) == addr;
+}
+
+bool ConsumeRecordedDraw(u64 addr) noexcept {
+    if (addr == 0) {
+        return false;
+    }
+    std::atomic<u64>& slot = RecordedDrawTable()[RecordedDrawSlot(addr)];
+    u64 expected = addr;
+    return slot.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                        std::memory_order_relaxed);
+}
+
 void PublishBuild(GameThreadCtx& ctx) noexcept {
     const RecordProfScope bine_prof{ctx, RecordProf::Publish};
     GameThreadCtx::Build& build = ctx.build;
@@ -1027,6 +1079,11 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
             }
             bucket.spans.erase(bucket.spans.begin());
             g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (ShadowSkipEnabled() && !VerifyMode()) {
+            for (const u64 addr : span.draw_addrs) {
+                NoteRecordedDraw(addr);
+            }
         }
         bucket.spans.push_back(std::move(span));
         g_count.spans_published.fetch_add(1, std::memory_order_relaxed);
@@ -4169,9 +4226,18 @@ bool VerifyMode() noexcept {
     return GetMode() == Mode::Verify;
 }
 
+bool ShadowSkipEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SHADOW_SKIP");
+    return enabled;
+}
+
+bool ConsumeRecordedDrawForShadow(u64 packet_addr) noexcept {
+    return ConsumeRecordedDraw(packet_addr);
+}
+
 bool ReportEnabled() noexcept {
     static const bool on = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
-    return on;
+    return Enabled() && on;
 }
 
 bool ZeroIndexEnabled() noexcept {
@@ -4706,10 +4772,11 @@ void CloseAddrSpan(const u32* cmdbuf) {
     CloseSpan(*ctx, CloseReason::CloseHook);
 }
 
-void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
+SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words) {
+    SubmitCoverage cov{};
     GameThreadCtx* ctx = CtxForThread();
     if (ctx == nullptr) {
-        return;
+        return cov;
     }
     // How often another thread's span is still open inside the range this submission covers — a
     // signal for CloseReason::Other spans that outlive their command buffer. The registry is
@@ -4770,7 +4837,7 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     }
     std::scoped_lock self_lk{ctx->ctx_mutex};
     if (!ctx->live.load(std::memory_order_relaxed)) {
-        return;
+        return cov;
     }
     DcbStream* stream = nullptr;
     if (guest_dcb_addr != 0 && dwords != 0) {
@@ -4825,6 +4892,69 @@ void OnSubmitGfx(u64 guest_dcb_addr, u32 dwords) {
     ctx->last_range_dcb = 0;
     ctx->last_range_begin = 0;
     ctx->last_range_end = 0;
+    if (ShadowSkipEnabled() && !VerifyMode() && words != nullptr && dwords != 0 &&
+        guest_dcb_addr != 0) {
+        static thread_local std::vector<u64> covered_addrs;
+        covered_addrs.clear();
+        bool has_uncovered = false;
+        u32 i = 0;
+        while (i < dwords) {
+            const u32 hdr = words[i];
+            const u32 type = hdr >> 30;
+            if (type == 2) {
+                ++i;
+                continue;
+            }
+            if (type != 3) {
+                has_uncovered = true;
+                break;
+            }
+            const BbCp::Header h{hdr};
+            const u32 body_words = h.BodyWords();
+            if (i + 1 + body_words > dwords) {
+                has_uncovered = true;
+                break;
+            }
+            switch (h.Opcode()) {
+            case BbCp::Op::DrawIndex2:
+            case BbCp::Op::DrawIndexOffset2:
+            case BbCp::Op::DrawIndexAuto: {
+                ++cov.total_draws;
+                const u64 pkt_addr = guest_dcb_addr + u64(i) * 4;
+                if (HasRecordedDraw(pkt_addr)) {
+                    ++cov.recorded_draws;
+                    if (!has_uncovered) {
+                        covered_addrs.push_back(pkt_addr);
+                    }
+                } else {
+                    has_uncovered = true;
+                }
+                break;
+            }
+            case BbCp::Op::DrawIndirect:
+            case BbCp::Op::DrawIndirectMulti:
+            case BbCp::Op::DrawIndexIndirect:
+            case BbCp::Op::DrawIndexIndirectMulti:
+            case BbCp::Op::DrawIndexIndirectCountMulti:
+                ++cov.total_draws;
+                has_uncovered = true;
+                break;
+            case BbCp::Op::IndirectBuffer:
+                has_uncovered = true;
+                break;
+            default:
+                break;
+            }
+            i += 1 + body_words;
+        }
+        cov.all_covered = !has_uncovered && cov.total_draws == cov.recorded_draws;
+        if (cov.all_covered) {
+            for (const u64 addr : covered_addrs) {
+                (void)ConsumeRecordedDraw(addr);
+            }
+        }
+    }
+    return cov;
 }
 
 /// The static half of the fetch-shader witness: the attribute layout and typed formats. The draw
@@ -5322,6 +5452,9 @@ void Report() noexcept {
     ResetVerifyWindow();
     u64 observed_ctx = 0;
     u64 recorded_ctx = 0;
+    u64 report_flushes = 0;
+    u64 report_batched_spans = 0;
+    u64 report_in_pass_spans = 0;
     {
         std::size_t contexts = 0;
         u64 owned = 0;
@@ -5393,6 +5526,9 @@ void Report() noexcept {
         const u64 predispatch_dispatches =
             g_count.predispatch_dispatches.exchange(0, std::memory_order_relaxed);
         const u64 in_pass_spans = g_count.in_pass_spans.exchange(0, std::memory_order_relaxed);
+        report_flushes = flushes;
+        report_batched_spans = batched_spans;
+        report_in_pass_spans = in_pass_spans;
         std::printf("Game VK direct pool: contexts %zu, owned %llu, free %llu, returned %llu, "
                     "buckets %llu; batches %llu flushes, %llu spans (%.1f spans/batch), %llu "
                     "chunks -> %llu dispatches (%.1f dispatches/batch); predispatch %llu waves, "
@@ -5471,6 +5607,36 @@ void Report() noexcept {
                 (unsigned long long)zero_ab.exec_evicted,
                 (unsigned long long)zero_ab.span_not_taken,
                 (unsigned long long)zero_ab.not_recorded);
+    {
+        const double no_a_pct = zero_ab_executed != 0
+                                    ? (100.0 * double(zero_ab.no_a_draws) / double(zero_ab_executed))
+                                    : 0.0;
+        const u64 total_dwords = zero_ab.dcb_dwords_skipped + zero_ab.dcb_dwords_fast_packets +
+                                 zero_ab.dcb_dwords_non_draw;
+        const auto dwords_pct = [total_dwords](u64 n) {
+            return total_dwords != 0 ? (100.0 * double(n) / double(total_dwords)) : 0.0;
+        };
+        const u64 total_submits = zero_ab.shadow_skipped_submits + zero_ab.shadow_run_submits;
+        const double shadow_skip_pct =
+            total_submits != 0
+                ? (100.0 * double(zero_ab.shadow_skipped_submits) / double(total_submits))
+                : 0.0;
+        const double flushes_per_frame =
+            zero_ab.frames != 0 ? double(report_flushes) / double(zero_ab.frames) : 0.0;
+        const double spans_per_batch =
+            report_flushes != 0 ? double(report_batched_spans) / double(report_flushes) : 0.0;
+        const double in_pass_pct =
+            executed != 0 ? (100.0 * double(report_in_pass_spans) / double(executed)) : 0.0;
+        std::printf(
+            "Zero-AB Stage-A: no_a %llu/%llu (%.1f%%) | dcb_dwords skipped %.1f%% "
+            "(fast_packets %.1f%%, non_draw %.1f%%) | shadow_skipped %.1f%% (%llu/%llu submits) | "
+            "span_flushes %.1f/f (%.1f spans/batch, %.1f%% in-pass)\n",
+            (unsigned long long)zero_ab.no_a_draws, (unsigned long long)zero_ab_executed, no_a_pct,
+            dwords_pct(zero_ab.dcb_dwords_skipped), dwords_pct(zero_ab.dcb_dwords_fast_packets),
+            dwords_pct(zero_ab.dcb_dwords_non_draw), shadow_skip_pct,
+            (unsigned long long)zero_ab.shadow_skipped_submits, (unsigned long long)total_submits,
+            flushes_per_frame, spans_per_batch, in_pass_pct);
+    }
     if ((zero_ab.exec_mem_src_vb | zero_ab.exec_mem_src_ib | zero_ab.exec_mem_false_col |
          zero_ab.exec_mem_true_vb | zero_ab.exec_mem_true_ib | zero_ab.gpu_vb_twin_draws |
          zero_ab.gpu_ib_mirror_draws) != 0) {
@@ -6108,8 +6274,40 @@ void NoteZeroAbSpanDraws(u32 draws) noexcept {
     }
 }
 
+void NoteZeroAbNoADraws(u32 draws) noexcept {
+    if (draws != 0) {
+        g_count.zero_ab_no_a_draws.fetch_add(draws, std::memory_order_relaxed);
+    }
+}
+
 void NoteZeroAbInlineDraw() noexcept {
     g_count.zero_ab_inline_draws.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteDcbDwordsSkipped(u32 dwords) noexcept {
+    if (dwords != 0) {
+        g_count.dcb_dwords_skipped.fetch_add(dwords, std::memory_order_relaxed);
+    }
+}
+
+void NoteDcbDwordsFastPackets(u32 dwords) noexcept {
+    if (dwords != 0) {
+        g_count.dcb_dwords_fast_packets.fetch_add(dwords, std::memory_order_relaxed);
+    }
+}
+
+void NoteDcbDwordsNonDraw(u32 dwords) noexcept {
+    if (dwords != 0) {
+        g_count.dcb_dwords_non_draw.fetch_add(dwords, std::memory_order_relaxed);
+    }
+}
+
+void NoteShadowSubmit(bool skipped) noexcept {
+    if (skipped) {
+        g_count.shadow_skipped_submits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_count.shadow_run_submits.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void NoteZeroAbSpecialFilter() noexcept {
@@ -6335,6 +6533,14 @@ ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept {
         g_count.zero_ab_gpu_vb_twin_draws.exchange(0, std::memory_order_relaxed);
     out.gpu_ib_mirror_draws =
         g_count.zero_ab_gpu_ib_mirror_draws.exchange(0, std::memory_order_relaxed);
+    out.no_a_draws = g_count.zero_ab_no_a_draws.exchange(0, std::memory_order_relaxed);
+    out.dcb_dwords_skipped = g_count.dcb_dwords_skipped.exchange(0, std::memory_order_relaxed);
+    out.dcb_dwords_fast_packets =
+        g_count.dcb_dwords_fast_packets.exchange(0, std::memory_order_relaxed);
+    out.dcb_dwords_non_draw = g_count.dcb_dwords_non_draw.exchange(0, std::memory_order_relaxed);
+    out.shadow_skipped_submits =
+        g_count.shadow_skipped_submits.exchange(0, std::memory_order_relaxed);
+    out.shadow_run_submits = g_count.shadow_run_submits.exchange(0, std::memory_order_relaxed);
     return out;
 }
 

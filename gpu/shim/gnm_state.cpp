@@ -2745,7 +2745,8 @@ struct SubmissionPublish;
 bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
-                      SubmissionPublish* published = nullptr, bool prof = false);
+                      SubmissionPublish* published = nullptr, bool prof = false,
+                      SkipDrawFn skip_draw = nullptr);
 
 /// BB_GNM_READY_HOOK_SUMMARY=shadow: the word walk reports each draw to the summary shadow.
 void ShadowCompareDraw(u64 at, u32 op, const BbResources::RecordedDrawState& draw);
@@ -3205,7 +3206,8 @@ bool AdmitWorkersOn(const FoldRecordHooks* hooks) noexcept {
 bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 publish_hi,
                       u64 stamp, ReadyLookup ready_lookup, bool move_cursor, int depth,
                       bool executed, const u8* read_base, u64 guest_base,
-                      SubmissionPublish* published, bool prof) {
+                      SubmissionPublish* published, bool prof,
+                      SkipDrawFn skip_draw) {
     // The words of the submitted buffer may live in the command processor's copy: packet
     // addresses stay guest addresses, the bytes are read at read_base + (address - guest_base).
     const auto read_at = [&](u64 at) {
@@ -3316,6 +3318,10 @@ bool FoldCaptureRange(CaptureGen& gen, u64 begin, u64 end, u64 publish_lo, u64 p
             AddFoldPart(kFoldApply, __rdtsc() - t_apply);
         }
         if (IsDraw(op)) {
+            if (skip_draw != nullptr && skip_draw(at)) {
+                at += u64(words) * 4;
+                continue;
+            }
             // BB_V2_READY_SCAN_OFF_CAPTURED: the record is the authority, not the scan this fold
             // used to ask. The verdict is published before the draw's pass record, so the draw's
             // `ready` and the admission slot BeginDraw reads name the same answer.
@@ -3798,7 +3804,7 @@ void AdvanceSummaryCursor(CaptureGen& gen, u64 end) {
 // marker scan but are not consulted for state: a range can be evicted before its submission,
 // and its older state is not the base (see the double-buffered frame note below).
 void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
-                         ReadyLookup ready_lookup) {
+                         ReadyLookup ready_lookup, SkipDrawFn skip_draw = nullptr) {
     const u64 t0 = __rdtsc();
     capture_submissions.fetch_add(1, std::memory_order_relaxed);
     const u64 lo = guest_dcb;
@@ -3934,7 +3940,7 @@ void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
     if (!summary_done) {
         complete = FoldCaptureRange(fold, walk_begin, hi, lo, hi, stamp, ready_lookup, false, 0,
                                     true, reinterpret_cast<const u8*>(words), lo, &published,
-                                    prof);
+                                    prof, skip_draw);
     } else {
         complete = true;
         capture_summary_folds.fetch_add(1, std::memory_order_relaxed);
@@ -4125,7 +4131,8 @@ void WaitForFoldedSubmission(u64 stamp) {
 }
 
 void CaptureObserveSubmissionV2(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
-                                ReadyLookup ready_lookup, std::shared_ptr<const void> keepalive) {
+                                ReadyLookup ready_lookup, std::shared_ptr<const void> keepalive,
+                                SkipDrawFn skip_draw = nullptr) {
     const u64 lo = guest_dcb;
     const u64 hi = lo + u64(dwords) * 4;
     if (capture_async.load(std::memory_order_relaxed)) {
@@ -4142,7 +4149,7 @@ void CaptureObserveSubmissionV2(const u32* words, u32 dwords, u64 guest_dcb, u64
                          (unsigned long long)sd.ready);
         }
     }
-    FoldSubmissionWords(words, dwords, guest_dcb, stamp, ready_lookup);
+    FoldSubmissionWords(words, dwords, guest_dcb, stamp, ready_lookup, skip_draw);
 }
 
 void ReportCapture(double tsc_hz) {
@@ -4361,14 +4368,15 @@ bool AnyCaptureMarker(u64 packet) {
 }
 
 void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
-                              ReadyLookup ready_lookup, std::shared_ptr<const void> keepalive) {
+                              ReadyLookup ready_lookup, std::shared_ptr<const void> keepalive,
+                              SkipDrawFn skip_draw = nullptr) {
     if (!capture_enabled.load(std::memory_order_relaxed) || guest_dcb == 0 || dwords == 0 ||
         words == nullptr) {
         return;
     }
     if (capture_version.load(std::memory_order_relaxed) == 2) {
         CaptureObserveSubmissionV2(words, dwords, guest_dcb, stamp, ready_lookup,
-                                   std::move(keepalive));
+                                   std::move(keepalive), skip_draw);
         return;
     }
     const u64 t0 = __rdtsc();
@@ -5101,12 +5109,12 @@ void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* arg
 
 void ObserveSubmission(const void* words, std::uint32_t dwords, std::uint64_t guest_dcb,
                        std::uint64_t stamp, ReadyLookup ready_lookup,
-                       std::shared_ptr<const void> keepalive) {
+                       std::shared_ptr<const void> keepalive, SkipDrawFn skip_draw) {
     if (!enabled.load(std::memory_order_relaxed)) {
         return;
     }
     CaptureObserveSubmission(static_cast<const std::uint32_t*>(words), dwords, guest_dcb, stamp,
-                             ready_lookup, std::move(keepalive));
+                             ready_lookup, std::move(keepalive), skip_draw);
 }
 
 void WaitSubmission(std::uint64_t stamp) {
