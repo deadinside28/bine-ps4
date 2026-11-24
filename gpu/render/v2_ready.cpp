@@ -1371,8 +1371,7 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
         const bool dirty = s.image_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
                            s.dirty_image_buckets[bucket] != 0;
         const bool slot_stable =
-            !s.image_table_needs_realloc && !s.table_needs_zero && !s.epoch_dirty &&
-            e->bindless_index != 0;
+            !s.image_table_needs_realloc && !s.table_needs_zero && !s.epoch_dirty;
         const u16 stable_slot =
             slot_stable ? u16(e->bindless_index) : Shader::AbiV2::ReadyNoIndex;
         if (!dirty) {
@@ -1412,8 +1411,7 @@ ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp, u32
         const bool dirty = s.sampler_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
                            s.dirty_sampler_buckets[bucket] != 0;
         const bool slot_stable =
-            !s.sampler_table_needs_realloc && !s.table_needs_zero && !s.epoch_dirty &&
-            e->bindless_index != 0;
+            !s.sampler_table_needs_realloc && !s.table_needs_zero && !s.epoch_dirty;
         const u16 stable_slot =
             slot_stable ? u16(e->bindless_index) : Shader::AbiV2::ReadyNoIndex;
         if (!dirty) {
