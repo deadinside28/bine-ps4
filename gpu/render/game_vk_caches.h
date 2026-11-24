@@ -50,6 +50,7 @@ struct ResCache {
         u64 image_gen = 0;
         u64 required_seq = 0;
         u32 image_tag = 0;
+        u16 table_slot = 0xFFFFu;
         bool valid = false;
         bool is_null = false;
     };
@@ -72,6 +73,7 @@ struct ResCache {
         SamplerKey key{};
         Epoch epoch{};
         u64 required_seq = 0;
+        u16 table_slot = 0xFFFFu;
         bool valid = false;
     };
 
@@ -103,7 +105,8 @@ struct ResCache {
     }
 
     [[nodiscard]] bool LookupImage(const ImageKey& key, const Epoch& current_epoch,
-                                   u64& out_required_seq, bool& out_is_null) const noexcept {
+                                   u64& out_required_seq, bool& out_is_null,
+                                   u16* out_table_slot = nullptr) const noexcept {
         const ImageEntry& entry = images[ImageSlot(key)];
         if (!entry.valid || !(entry.epoch == current_epoch) || !(entry.key == key)) {
             return false;
@@ -116,6 +119,9 @@ struct ResCache {
         }
         out_required_seq = entry.required_seq;
         out_is_null = entry.is_null;
+        if (out_table_slot != nullptr) {
+            *out_table_slot = entry.table_slot;
+        }
         return true;
     }
 
@@ -141,7 +147,7 @@ struct ResCache {
     }
 
     void StoreImage(const ImageKey& key, const Epoch& epoch, u32 image_tag, u64 image_gen,
-                    u64 required_seq, bool is_null) noexcept {
+                    u64 required_seq, bool is_null, u16 table_slot = 0xFFFFu) noexcept {
         if (image_tag > kMaxImageTag) {
             return;
         }
@@ -151,17 +157,22 @@ struct ResCache {
         entry.image_tag = image_tag;
         entry.image_gen = image_gen;
         entry.required_seq = required_seq;
+        entry.table_slot = table_slot;
         entry.is_null = is_null;
         entry.valid = true;
     }
 
     [[nodiscard]] bool LookupSampler(const SamplerKey& key, const Epoch& current_epoch,
-                                     u64& out_required_seq) const noexcept {
+                                     u64& out_required_seq,
+                                     u16* out_table_slot = nullptr) const noexcept {
         const SamplerEntry& entry = samplers[SamplerSlot(key)];
         if (!entry.valid || !(entry.epoch == current_epoch) || !(entry.key == key)) {
             return false;
         }
         out_required_seq = entry.required_seq;
+        if (out_table_slot != nullptr) {
+            *out_table_slot = entry.table_slot;
+        }
         return true;
     }
 
@@ -178,11 +189,13 @@ struct ResCache {
         return true;
     }
 
-    void StoreSampler(const SamplerKey& key, const Epoch& epoch, u64 required_seq) noexcept {
+    void StoreSampler(const SamplerKey& key, const Epoch& epoch, u64 required_seq,
+                      u16 table_slot = 0xFFFFu) noexcept {
         SamplerEntry& entry = samplers[SamplerSlot(key)];
         entry.key = key;
         entry.epoch = epoch;
         entry.required_seq = required_seq;
+        entry.table_slot = table_slot;
         entry.valid = true;
     }
 };
