@@ -344,13 +344,17 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                     RecordedSpan& span) noexcept {
     const DirectProfScope bine_prof{DirectProf::TryExecuteSpan};
     (void)cp;
-    const auto reject = [&span, &rasterizer](ExecuteReject reason) {
+    const auto reject = [&span, &rasterizer](ExecuteReject reason,
+                                             ZeroAbInlineReason mem_reason =
+                                                 ZeroAbInlineReason::ExecOther) {
         // This span's fallback runs inline: a pending batch of earlier same-pass spans must
         // execute before it, in recording order.
         rasterizer.FlushPendingGameVkSpans();
         NoteExecuteReject(reason);
-        if (reason != ExecuteReject::Mem && ReportEnabled()) {
-            NoteZeroAbExecOther(span.draws);
+        if (ReportEnabled()) {
+            NoteZeroAbSpanFate(span.draw_addrs,
+                               reason == ExecuteReject::Mem ? mem_reason
+                                                            : ZeroAbInlineReason::ExecOther);
         }
         ReleaseUnusedSpan(span);
         return false;
@@ -381,26 +385,25 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     // GPU's own page tables and has no such snapshot to protect.
     if (span.has_in_place) {
         if (memory.SourceVersion() != span.gpu_write_seq) {
+            const bool is_vb = !span.hw_vb_pubs.empty();
             if (ReportEnabled()) {
-                const bool is_vb = !span.hw_vb_pubs.empty();
-                NoteZeroAbExecMem(is_vb, span.draws);
                 NoteZeroAbExecMemDetail(is_vb ? ZeroAbExecMemDetail::SrcVb
                                               : ZeroAbExecMemDetail::SrcIb,
                                         span.draws);
             }
             ReportExecuteReject(ExecuteReject::Mem, span, span.gpu_write_seq,
                                 memory.SourceVersion(), "source_version");
-            return reject(ExecuteReject::Mem);
+            return reject(ExecuteReject::Mem,
+                          is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
         }
     }
     if (span.has_mirror_ib && memory.ValidVersion() != span.expected_valid_version) {
         if (ReportEnabled()) {
-            NoteZeroAbExecMem(false, span.draws);
             NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::SrcIb, span.draws);
         }
         ReportExecuteReject(ExecuteReject::Mem, span, span.expected_valid_version,
                             memory.ValidVersion(), "mirror_valid_version");
-        return reject(ExecuteReject::Mem);
+        return reject(ExecuteReject::Mem, ZeroAbInlineReason::ExecMemIb);
     }
 
     Scheduler& scheduler = rasterizer.GetScheduler();
@@ -435,12 +438,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                         }
                     }
                     if (ReportEnabled()) {
-                        NoteZeroAbExecMem(true, span.draws);
                         NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::TrueVb, span.draws);
                     }
                     ReportExecuteReject(ExecuteReject::Mem, span, range.begin, size,
                                         "in_place_gpu_modified_vb");
-                    return reject(ExecuteReject::Mem);
+                    return reject(ExecuteReject::Mem, ZeroAbInlineReason::ExecMemVb);
                 }
             }
             for (const SpanByteRange& range : span.exact_ib_ranges) {
@@ -451,12 +453,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                 if (buffer_cache.HasGpuWrittenInRange(range.begin, size)) {
                     NoteGpuWrittenIbRange(range.begin, range.end);
                     if (ReportEnabled()) {
-                        NoteZeroAbExecMem(false, span.draws);
                         NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::TrueIb, span.draws);
                     }
                     ReportExecuteReject(ExecuteReject::Mem, span, range.begin, size,
                                         "in_place_gpu_modified_ib");
-                    return reject(ExecuteReject::Mem);
+                    return reject(ExecuteReject::Mem, ZeroAbInlineReason::ExecMemIb);
                 }
             }
         } else {
@@ -481,7 +482,6 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                         }
                     }
                     if (ReportEnabled()) {
-                        NoteZeroAbExecMem(vb_overlap, span.draws);
                         bool exact_vb = false;
                         bool exact_ib = false;
                         for (const SpanByteRange& er : span.exact_vb_ranges) {
@@ -507,7 +507,9 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                     }
                     ReportExecuteReject(ExecuteReject::Mem, span, addr, size,
                                         "in_place_gpu_modified");
-                    return reject(ExecuteReject::Mem);
+                    return reject(ExecuteReject::Mem,
+                                  vb_overlap ? ZeroAbInlineReason::ExecMemVb
+                                             : ZeroAbInlineReason::ExecMemIb);
                 }
             }
         }

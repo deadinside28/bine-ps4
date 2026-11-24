@@ -3432,16 +3432,35 @@ void TestZeroAbCountersSnapshotAndReset() {
     GVK::NoteZeroAbInlineDraw();
     GVK::NoteZeroAbSpecialFilter();
     GVK::NoteZeroAbIndirectDraw();
-    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Witness);
-    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Statics);
-    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Fetch);
-    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Vfetch);
-    GVK::NoteZeroAbRecordReject(GVK::ZeroAbRecordReject::Index);
-    GVK::NoteZeroAbDrawKind(GVK::ZeroAbDrawKind::MultiStageReady);
-    GVK::NoteZeroAbDrawKind(GVK::ZeroAbDrawKind::NonReady);
-    GVK::NoteZeroAbExecMem(true, 4);
-    GVK::NoteZeroAbExecMem(false, 7);
-    GVK::NoteZeroAbExecOther(3);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecWitness);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecCe);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecStatics);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecFetch);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecVfetch);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecIndex);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecNocandMultistage);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecNocandNonready);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecNocandReady);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecMultistageRow);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::RecOther);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::ExecMemVb);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::ExecMemIb);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::ExecOther);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::ExecEvicted);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::SpanNotTaken);
+    GVK::NoteZeroAbInlineReason(GVK::ZeroAbInlineReason::NotRecorded);
+
+    const std::array<u64, 2> span_addrs{0x10001000ULL, 0x10001040ULL};
+    GVK::NoteZeroAbSpanFate(span_addrs, GVK::ZeroAbInlineReason::ExecEvicted);
+    Check(GVK::ResolveZeroAbInlineReason(span_addrs[0], nullptr) ==
+              GVK::ZeroAbInlineReason::ExecEvicted,
+          "zero-ab fate table resolves span addr 0");
+    Check(GVK::ResolveZeroAbInlineReason(span_addrs[1], nullptr) ==
+              GVK::ZeroAbInlineReason::ExecEvicted,
+          "zero-ab fate table resolves span addr 1");
+    Check(GVK::ResolveZeroAbInlineReason(span_addrs[0], nullptr) ==
+              GVK::ZeroAbInlineReason::NotRecorded,
+          "zero-ab fate table consumes entry");
 
     const GVK::ZeroAbCountersSnapshot snap = GVK::TakeZeroAbSnapshot();
     Check(snap.frames == 2, "zero-ab frames");
@@ -3449,6 +3468,7 @@ void TestZeroAbCountersSnapshotAndReset() {
     Check(snap.inline_draws == 1, "zero-ab inline draws");
     Check(snap.special_filter == 1, "zero-ab special filter");
     Check(snap.rec_witness == 1, "zero-ab rec_witness");
+    Check(snap.rec_ce == 1, "zero-ab rec_ce");
     Check(snap.rec_statics == 1, "zero-ab rec_statics");
     Check(snap.rec_fetch == 1, "zero-ab rec_fetch");
     Check(snap.rec_vfetch == 1, "zero-ab rec_vfetch");
@@ -3456,17 +3476,25 @@ void TestZeroAbCountersSnapshotAndReset() {
     Check(snap.rec_indirect == 1, "zero-ab rec_indirect");
     Check(snap.rec_nocand_multistage == 1, "zero-ab rec_nocand_multistage");
     Check(snap.rec_nocand_nonready == 1, "zero-ab rec_nocand_nonready");
-    Check(snap.exec_mem_vb == 4, "zero-ab exec_mem_vb");
-    Check(snap.exec_mem_ib == 7, "zero-ab exec_mem_ib");
-    Check(snap.exec_other == 3, "zero-ab exec_other");
+    Check(snap.rec_nocand_ready == 1, "zero-ab rec_nocand_ready");
+    Check(snap.rec_multistage_row == 1, "zero-ab rec_multistage_row");
+    Check(snap.rec_other == 1, "zero-ab rec_other");
+    Check(snap.exec_mem_vb == 1, "zero-ab exec_mem_vb");
+    Check(snap.exec_mem_ib == 1, "zero-ab exec_mem_ib");
+    Check(snap.exec_other == 1, "zero-ab exec_other");
+    Check(snap.exec_evicted == 1, "zero-ab exec_evicted");
+    Check(snap.span_not_taken == 1, "zero-ab span_not_taken");
+    Check(snap.not_recorded == 1, "zero-ab not_recorded");
 
     const GVK::ZeroAbCountersSnapshot zero = GVK::TakeZeroAbSnapshot();
     Check(zero.frames == 0 && zero.span_draws == 0 && zero.inline_draws == 0 &&
-              zero.special_filter == 0 && zero.rec_witness == 0 && zero.rec_statics == 0 &&
-              zero.rec_fetch == 0 && zero.rec_vfetch == 0 && zero.rec_index == 0 &&
-              zero.rec_indirect == 0 && zero.rec_nocand_multistage == 0 &&
-              zero.rec_nocand_nonready == 0 && zero.exec_mem_vb == 0 && zero.exec_mem_ib == 0 &&
-              zero.exec_other == 0,
+              zero.special_filter == 0 && zero.rec_witness == 0 && zero.rec_ce == 0 &&
+              zero.rec_statics == 0 && zero.rec_fetch == 0 && zero.rec_vfetch == 0 &&
+              zero.rec_index == 0 && zero.rec_indirect == 0 && zero.rec_nocand_multistage == 0 &&
+              zero.rec_nocand_nonready == 0 && zero.rec_nocand_ready == 0 &&
+              zero.rec_multistage_row == 0 && zero.rec_other == 0 && zero.exec_mem_vb == 0 &&
+              zero.exec_mem_ib == 0 && zero.exec_other == 0 && zero.exec_evicted == 0 &&
+              zero.span_not_taken == 0 && zero.not_recorded == 0,
           "zero-ab snapshot resets counters");
 }
 
