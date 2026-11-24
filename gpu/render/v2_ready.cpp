@@ -1353,13 +1353,13 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
         return {RegStatus::Missing, 0};
     }
     if (ReadyIsNullTSharp(tsharp[0], tsharp[1], tsharp[3])) {
-        return {RegStatus::PublishedEligible, 0};
+        return {RegStatus::PublishedEligible, Shader::AbiV2::ReadyNoIndex, 0};
     }
     State& s = *state;
     std::scoped_lock lock{s.mutex};
     EnsureEpochLocked(s);
     if (s.context_unavailable) {
-        return {RegStatus::ContextUnavailable, 0};
+        return {RegStatus::ContextUnavailable, Shader::AbiV2::ReadyNoIndex, 0};
     }
     u32 bucket = 0;
     u32 slot = 0;
@@ -1370,25 +1370,30 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
         const u64 image_gen = BbResources::ReadyValues::ImageWriteGen(image_tag);
         const bool dirty = s.image_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
                            s.dirty_image_buckets[bucket] != 0;
+        const bool slot_stable =
+            !s.image_table_needs_realloc && !s.table_needs_zero && !s.epoch_dirty &&
+            e->bindless_index != 0;
+        const u16 stable_slot =
+            slot_stable ? u16(e->bindless_index) : Shader::AbiV2::ReadyNoIndex;
         if (!dirty) {
-            return {RegStatus::PublishedEligible, 0, image_tag, image_gen};
+            return {RegStatus::PublishedEligible, stable_slot, 0, image_tag, image_gen};
         }
         if (s.dirty_max_seq == 0) {
             s.dirty_max_seq = NextRegSeq(s);
         }
         UpdatePendingFlushFlagLocked(s);
-        return {RegStatus::Pending, s.dirty_max_seq, image_tag, image_gen};
+        return {RegStatus::Pending, stable_slot, s.dirty_max_seq, image_tag, image_gen};
     }
     const PendingImgKey key{tsharp, spec_key};
     if (const auto it = s.pending_image_map.find(key); it != s.pending_image_map.end()) {
-        return {RegStatus::Pending, it->second};
+        return {RegStatus::Pending, Shader::AbiV2::ReadyNoIndex, it->second};
     }
     const u64 seq = NextRegSeq(s);
     s.pending_images.push_back({tsharp, spec_key, seq});
     s.pending_image_map.emplace(key, seq);
     s.has_pending_admissions.store(true, std::memory_order_release);
     UpdatePendingFlushFlagLocked(s);
-    return {RegStatus::Pending, seq};
+    return {RegStatus::Pending, Shader::AbiV2::ReadyNoIndex, seq};
 }
 
 ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp, u32 spec_key) {
@@ -1403,28 +1408,33 @@ ReadyRegisterResult PreRegisterSamplerSlot(const std::array<u32, 4>& ssharp, u32
         return {RegStatus::ContextUnavailable, 0};
     }
     u32 bucket = 0;
-    if (FindSamplerLocked(s, ssharp, spec_key, nullptr, &bucket) != nullptr) {
+    if (const auto* e = FindSamplerLocked(s, ssharp, spec_key, nullptr, &bucket)) {
         const bool dirty = s.sampler_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
                            s.dirty_sampler_buckets[bucket] != 0;
+        const bool slot_stable =
+            !s.sampler_table_needs_realloc && !s.table_needs_zero && !s.epoch_dirty &&
+            e->bindless_index != 0;
+        const u16 stable_slot =
+            slot_stable ? u16(e->bindless_index) : Shader::AbiV2::ReadyNoIndex;
         if (!dirty) {
-            return {RegStatus::PublishedEligible, 0};
+            return {RegStatus::PublishedEligible, stable_slot, 0};
         }
         if (s.dirty_max_seq == 0) {
             s.dirty_max_seq = NextRegSeq(s);
         }
         UpdatePendingFlushFlagLocked(s);
-        return {RegStatus::Pending, s.dirty_max_seq};
+        return {RegStatus::Pending, stable_slot, s.dirty_max_seq};
     }
     const PendingSmpKey key{ssharp, spec_key};
     if (const auto it = s.pending_sampler_map.find(key); it != s.pending_sampler_map.end()) {
-        return {RegStatus::Pending, it->second};
+        return {RegStatus::Pending, Shader::AbiV2::ReadyNoIndex, it->second};
     }
     const u64 seq = NextRegSeq(s);
     s.pending_samplers.push_back({ssharp, spec_key, seq});
     s.pending_sampler_map.emplace(key, seq);
     s.has_pending_admissions.store(true, std::memory_order_release);
     UpdatePendingFlushFlagLocked(s);
-    return {RegStatus::Pending, seq};
+    return {RegStatus::Pending, Shader::AbiV2::ReadyNoIndex, seq};
 }
 
 void TakePendingAdmissions(std::vector<PendingImageSlot>& out_images,

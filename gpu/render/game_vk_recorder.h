@@ -27,6 +27,9 @@ namespace BbLayer {
 class GpuMemory;
 }
 
+namespace VideoCore {
+class BufferCache;
+}
 namespace Vulkan {
 
 class Instance;
@@ -49,7 +52,8 @@ enum class Mode : u8 { Off, On, Verify };
 /// Creates the per-thread context registry, the directory and the prep arena. Called by the
 /// rasterizer once V2Ready (and its compute prep) is up; a no-op while the mode is off.
 void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
-                        BbLayer::GpuMemory* gpu_memory);
+                        BbLayer::GpuMemory* gpu_memory,
+                        VideoCore::BufferCache* buffer_cache = nullptr);
 void RecorderShutdown() noexcept;
 
 struct GameThreadCtx;
@@ -350,6 +354,7 @@ struct RecordedSpan {
     std::vector<SpanByteRange> exact_vb_ranges{};
     bool has_in_place = false;
     bool has_mirror_ib = false;
+    bool any_gpu_prep_needed = false;
     u64 expected_valid_version = 0;
     /// Published HW-vfetch pipelines and their VB block ranges in this span, so TryExecuteSpan can
     /// mark only the offending pipeline(s) when in_place_gpu_modified rejects the span.
