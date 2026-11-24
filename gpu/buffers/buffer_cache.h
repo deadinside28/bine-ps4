@@ -303,7 +303,7 @@ public:
     /// what ObtainBuffer returned for a read-only range stays valid while this and
     /// BbMem::cpu_change_epoch hold (the same pair the layer's binding memo uses).
     [[nodiscard]] u64 BindingGeneration() const noexcept {
-        return ResidencyGeneration() + layer_generation;
+        return ResidencyGeneration() + layer_generation.load(std::memory_order_acquire);
     }
     /// bbport: [addr, addr + size) gets data through a path
     /// the GPU side hears of (file reads, the game's resource loaders, DMA): its blocks may then
@@ -360,7 +360,7 @@ public:
         return ready_maps_queued.load(std::memory_order_acquire);
     }
     [[nodiscard]] u64 LayerGeneration() const noexcept {
-        return layer_generation;
+        return layer_generation.load(std::memory_order_acquire);
     }
     /// bbport BB_LAYER_MEMORY: whether the layer's memory module binds the game's memory.
     static bool LayerActive();
@@ -796,7 +796,7 @@ private:
     /// Retired mirrors to free, a few a frame (LayerDrainMirrorFrees).
     std::deque<std::unique_ptr<Buffer>> mirror_free_queue;
     void LayerDrainMirrorFrees();
-    u64 layer_generation = 0;
+    std::atomic<u64> layer_generation{0};
     u64 layer_copied_back_bytes = 0; ///< statistics
     IntervalList<> layer_published; ///< blocks whose page table entries are written
     /// BB_PAGED_VERIFY=1 (diagnostics): the current-view entries as written (block -> address).

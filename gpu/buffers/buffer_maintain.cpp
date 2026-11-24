@@ -458,7 +458,7 @@ void BufferCache::ProcessPendingUnmaps() {
                 LayerRepublish(first, end); // paged bindings read zero there now
             }
             layer_published.Subtract(first, end);
-            ++layer_generation; // the mapping changed: memoized resolutions (LayerBind) go
+            layer_generation.fetch_add(1, std::memory_order_release); // the mapping changed: memoized resolutions (LayerBind) go
         }
         asset_bytes.Subtract(first << block_shift, end << block_shift);
         gpu_written_bytes.Subtract(first << block_shift, end << block_shift);

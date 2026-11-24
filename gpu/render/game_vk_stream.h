@@ -841,6 +841,11 @@ struct SpanSlots {
     u32 first = 0;
     u32 used = 0;
     bool held = false;
+    bool host_ok = false;
+    u64 host_resolve_snapshot = 0;
+    u64 host_inv_epoch = 0;
+    u32 host_table_epoch = 0;
+    vk::DescriptorSet host_ready_set{};
 
     [[nodiscard]] bool NeedsChunk() const noexcept {
         return !held || used >= kChunkSlots;
@@ -853,6 +858,11 @@ struct SpanSlots {
         first = new_first;
         used = 0;
         held = true;
+        host_ok = false;
+        host_resolve_snapshot = 0;
+        host_inv_epoch = 0;
+        host_table_epoch = 0;
+        host_ready_set = vk::DescriptorSet{};
     }
     [[nodiscard]] u32 Next() const noexcept {
         return first + used;

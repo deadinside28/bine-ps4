@@ -79,7 +79,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     V2Ready::Initialize(instance, scheduler, runtime, buffer_cache);
     V2ReadyCeRing::Initialize(instance, scheduler, UseDrawPipe());
-    GameVkDirect::RecorderInitialize(instance, scheduler, &BbLayer::GpuMemory::Get());
+    GameVkDirect::RecorderInitialize(instance, scheduler, &BbLayer::GpuMemory::Get(), &buffer_cache);
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     // A program (or fetch shader) that does not look like one yet: the game may have copied it
