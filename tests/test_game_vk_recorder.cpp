@@ -846,7 +846,7 @@ void TestDirectoryWitnessKey() {
     off_second->witness = w2;
     off_second->witness_valid = true;
     GVK::PublishPipeline(std::move(off_second));
-    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, w2) == off_first_raw,
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, w2) == off_first_raw,
           "with WITNESS_KEY=0, different witnesses share the single slot");
     GVK::Shutdown();
 
@@ -864,14 +864,14 @@ void TestDirectoryWitnessKey() {
     const GVK::PublishedPipeline* const on_second_raw = on_second.get();
     GVK::PublishPipeline(std::move(on_second));
 
-    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, w1) == on_first_raw,
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, w1) == on_first_raw,
           "with WITNESS_KEY=1, witness 1 finds its own slot");
-    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, w2) == on_second_raw,
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, w2) == on_second_raw,
           "with WITNESS_KEY=1, witness 2 finds its own slot");
-    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0x9999ull) == nullptr,
+    Check(GVK::FindPipeline(vs, ps, statics, fetch, false, 0, 0, 0, 0x9999ull) == nullptr,
           "with WITNESS_KEY=1, an unknown witness misses");
-    Check(GVK::HasStableEntry(vs, ps, statics, fetch, 0xB5, false, w1) &&
-              GVK::HasStableEntry(vs, ps, statics, fetch, 0xB5, false, w2),
+    Check(GVK::HasStableEntry(vs, ps, statics, fetch, 0xB5, false, 0, 0, 0, w1) &&
+              GVK::HasStableEntry(vs, ps, statics, fetch, 0xB5, false, 0, 0, 0, w2),
           "stability is tracked per witness slot");
     std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> candidates{};
     Check(GVK::FindCandidates(vs, ps, candidates) == 2,
@@ -3391,7 +3391,7 @@ void TestPipeMemoGenerationInvalidation() {
     GVK::PublishPipeline(std::move(pub));
 
     const u64 gen0 = GVK::DirectoryGeneration();
-    const GVK::PipeMemo::ExactKey ekey{0x910000, 0x920000, 0xdeadbeef, 0x930000, 0x940000, false};
+    const GVK::PipeMemo::ExactKey ekey{0x910000, 0x920000, 0, 0, 0, 0xdeadbeef, 0x930000, 0x940000, false};
     const GVK::PublishedPipeline* out_pub = nullptr;
     Check(!memo.LookupExact(ekey, gen0, out_pub), "pipe memo exact initial miss");
     memo.StoreExact(ekey, gen0, raw_pub);
@@ -3400,10 +3400,10 @@ void TestPipeMemoGenerationInvalidation() {
 
     std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> cands{};
     cands[0] = raw_pub;
-    memo.StoreCandidates(0x910000, 0x920000, gen0, cands, 1);
+    memo.StoreCandidates(0x910000, 0x920000, 0, 0, 0, gen0, cands, 1);
     std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> out_cands{};
     u32 out_count = 0;
-    Check(memo.LookupCandidates(0x910000, 0x920000, gen0, out_cands, out_count) &&
+    Check(memo.LookupCandidates(0x910000, 0x920000, 0, 0, 0, gen0, out_cands, out_count) &&
               out_count == 1 && out_cands[0] == raw_pub,
           "pipe memo candidates hit at same DirectoryGeneration");
 
@@ -3418,7 +3418,7 @@ void TestPipeMemoGenerationInvalidation() {
     Check(gen1 != gen0, "PublishPipeline bumps DirectoryGeneration");
     Check(!memo.LookupExact(ekey, gen1, out_pub),
           "pipe memo exact invalidated by DirectoryGeneration");
-    Check(!memo.LookupCandidates(0x910000, 0x920000, gen1, out_cands, out_count),
+    Check(!memo.LookupCandidates(0x910000, 0x920000, 0, 0, 0, gen1, out_cands, out_count),
           "pipe memo candidates invalidated by DirectoryGeneration");
     GVK::Initialize();
 }
@@ -3468,6 +3468,123 @@ void TestZeroAbCountersSnapshotAndReset() {
               zero.rec_nocand_nonready == 0 && zero.exec_mem_vb == 0 && zero.exec_mem_ib == 0 &&
               zero.exec_other == 0,
           "zero-ab snapshot resets counters");
+}
+
+void TestMultistagePrepInputAndDirectory() {
+    Gcn::Regs regs{};
+    regs.SetDefaults();
+    for (u32 i = 0; i < 16; ++i) {
+        regs.vs_program.user_data[i] = 0x100u + i;
+        regs.ps_program.user_data[i] = 0x200u + i;
+        regs.hs_program.user_data[i] = 0x300u + i;
+        regs.es_program.user_data[i] = 0x400u + i;
+        regs.gs_program.user_data[i] = 0x500u + i;
+        regs.ls_program.user_data[i] = 0x600u + i;
+    }
+
+    Shader::AbiV2::ReadyGpuPrepInput input{};
+    // EsGs: Vertex = ES, Geometry = GS
+    regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::EsGs;
+    GVK::FillReadyPrepInputFromRegs(regs, 42, 7, 3, 0xAu, 12, true, input);
+    Check(input.plan_id == 42 && input.row_id == 7 && input.table_epoch == 3 &&
+              input.table_masks == 0xAu && input.page_shift == 12 && input.aux_stage_mask == 0 &&
+              (input.flags & GVK::kInputMultistageFlag) != 0u,
+          "multistage prep input header fields");
+    Check(input.vs_ud[0] == 0x400u && input.vs_ud[15] == 0x40Fu, "EsGs vs_ud comes from ES");
+    Check(input.ps_ud[0] == 0x200u && input.ps_ud[15] == 0x20Fu, "EsGs ps_ud comes from PS");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotHull][0] == 0, "EsGs hull aux_ud zeroed");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotDomain][0] == 0, "EsGs domain aux_ud zeroed");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry][0] == 0x500u &&
+              input.aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry][15] == 0x50Fu,
+          "EsGs geometry aux_ud comes from GS");
+
+    // LsHs: Vertex = LS, Hull = HS, Domain = VS
+    regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::LsHs;
+    GVK::FillReadyPrepInputFromRegs(regs, 43, 8, 4, 0xBu, 12, false, input);
+    Check(input.vs_ud[0] == 0x600u, "LsHs vs_ud comes from LS");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotHull][0] == 0x300u,
+          "LsHs hull aux_ud comes from HS");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotDomain][0] == 0x100u,
+          "LsHs domain aux_ud comes from VS");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry][0] == 0,
+          "LsHs geometry aux_ud zeroed on reuse");
+
+    // LsHsEsGs: Vertex = LS, Hull = HS, Domain = ES, Geometry = GS
+    regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::LsHsEsGs;
+    GVK::FillReadyPrepInputFromRegs(regs, 44, 9, 5, 0xCu, 12, false, input);
+    Check(input.vs_ud[0] == 0x600u, "LsHsEsGs vs_ud comes from LS");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotHull][0] == 0x300u,
+          "LsHsEsGs hull aux_ud comes from HS");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotDomain][0] == 0x400u,
+          "LsHsEsGs domain aux_ud comes from ES");
+    Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry][0] == 0x500u,
+          "LsHsEsGs geometry aux_ud comes from GS");
+
+    // Vs with zero_input=false clears stale aux_ud
+    regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::Vs;
+    GVK::FillReadyPrepInputFromRegs(regs, 45, 10, 6, 0xDu, 12, false, input);
+    Check(input.vs_ud[0] == 0x100u && input.aux_ud[0][0] == 0 && input.aux_ud[1][0] == 0 &&
+              input.aux_ud[2][0] == 0 && (input.flags & GVK::kInputMultistageFlag) == 0u,
+          "Vs clears stale aux_ud on slot reuse");
+
+    // Directory keying by (vs, ps, hs, ds, gs)
+    GVK::Initialize();
+    auto e_vs = MakeEntry(0xA000, 0xB000, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, true);
+    auto e_lshs = MakeEntry(0xA000, 0xB000, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, true);
+    e_lshs->multistage = true;
+    e_lshs->hs_pgm_addr = 0xC000;
+    e_lshs->ds_pgm_addr = 0xD000;
+    auto e_esgs = MakeEntry(0xA000, 0xB000, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, true);
+    e_esgs->multistage = true;
+    e_esgs->gs_pgm_addr = 0xE000;
+    const auto* raw_vs = e_vs.get();
+    const auto* raw_lshs = e_lshs.get();
+    const auto* raw_esgs = e_esgs.get();
+    GVK::PublishPipeline(std::move(e_vs));
+    GVK::PublishPipeline(std::move(e_lshs));
+    GVK::PublishPipeline(std::move(e_esgs));
+    Check(GVK::FindPipeline(0xA000, 0xB000, 0x1111, 0, false, 0, 0, 0) == raw_vs,
+          "directory finds single-stage entry");
+    Check(GVK::FindPipeline(0xA000, 0xB000, 0x1111, 0, false, 0xC000, 0xD000, 0) == raw_lshs,
+          "directory finds LsHs entry");
+    Check(GVK::FindPipeline(0xA000, 0xB000, 0x1111, 0, false, 0, 0, 0xE000) == raw_esgs,
+          "directory finds EsGs entry");
+    std::array<const GVK::PublishedPipeline*, GVK::kMaxTemplateVariants> cands{};
+    Check(GVK::FindCandidates(0xA000, 0xB000, cands, 0xC000, 0xD000, 0) == 1 &&
+              cands[0] == raw_lshs,
+          "template table isolates LsHs candidates");
+    Check(GVK::FindCandidates(0xA000, 0xB000, cands, 0, 0, 0xE000) == 1 && cands[0] == raw_esgs,
+          "template table isolates EsGs candidates");
+
+    // VGT_LS_HS_CONFIG masking under STATICS_MASK: ignored when !hs_en, bits 0..19 checked when
+    // hs_en=1 (bits 20..31 are reserved padding).
+    Gcn::Regs snap_regs{};
+    snap_regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::EsGs;
+    snap_regs.ls_hs_config.num_patches = 4;
+    snap_regs.ls_hs_config.hs_input_control_points = 3;
+    GVK::PipelineRegSnapshot esgs_snap{};
+    GVK::CaptureRegSnapshot(snap_regs, esgs_snap);
+    Gcn::Regs live_regs = snap_regs;
+    live_regs.ls_hs_config.num_patches = 8;
+    std::array<u64, (0xD000 + 63) / 64> written{};
+    written[0xA2D6 / 64] |= u64{1} << (0xA2D6 % 64);
+    Check(!GVK::SnapshotMatchesWrittenStatics(esgs_snap, live_regs, written, 0xD000, false),
+          "unmasked SnapshotMatchesWrittenStatics rejects ls_hs mismatch when !hs_en");
+    Check(GVK::SnapshotMatchesWrittenStatics(esgs_snap, live_regs, written, 0xD000, true),
+          "masked SnapshotMatchesWrittenStatics ignores ls_hs when !hs_en");
+
+    snap_regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::LsHs;
+    GVK::PipelineRegSnapshot lshs_snap{};
+    GVK::CaptureRegSnapshot(snap_regs, lshs_snap);
+    live_regs = snap_regs;
+    live_regs.reg_array[0xA2D6] |= 0xFFF00000u; // reserved bits 20..31
+    Check(GVK::SnapshotMatchesWrittenStatics(lshs_snap, live_regs, written, 0xD000, true),
+          "masked SnapshotMatchesWrittenStatics ignores reserved ls_hs bits when hs_en=1");
+    live_regs.ls_hs_config.num_patches = 8;
+    Check(!GVK::SnapshotMatchesWrittenStatics(lshs_snap, live_regs, written, 0xD000, true),
+          "masked SnapshotMatchesWrittenStatics still rejects num_patches change when hs_en=1");
+
+    GVK::Shutdown();
 }
 
 } // namespace
@@ -3576,6 +3693,7 @@ int main() {
     TestResCacheEpochInvalidation();
     TestPipeMemoGenerationInvalidation();
     TestZeroAbCountersSnapshotAndReset();
+    TestMultistagePrepInputAndDirectory();
     TestGpuVbIbRangeAndTables();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
