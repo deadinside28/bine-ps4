@@ -83,6 +83,57 @@ inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
     return SnapshotSlotForWord(word) >= 0;
 }
 
+/// Bitmask of the bits in `word` that affect Path B pipeline selection, static state hashing, or
+/// motion eligibility. Words outside static pipeline state (purely dynamic state like cull, depth
+/// control, stencil ref, viewport/scissor, depth bounds, blend constants) return 0 so changing them
+/// does not invalidate static seed/draw caches.
+[[nodiscard]] constexpr u32 StaticSeedWordMask(u32 word, bool mask_statics = true) noexcept {
+    if (!InSnapshotRanges(word)) {
+        return 0u;
+    }
+    switch (word) {
+    case 0xA205: // PA_SU_SC_MODE_CNTL: PolyMode (bits 3..7) + provoking_vtx_last (bit 19)
+        return mask_statics ? 0x000800F8u : ~0u;
+    case 0xA204: // PA_CL_CLIP_CNTL: user_clip_plane_enable (0..5), clip_disable (16), clip_space (19), ZclipEnable (26..27)
+        return mask_statics ? 0x0C09003Fu : ~0u;
+    case 0xA003: // DB_RENDER_OVERRIDE: disable_viewport_clamp (bit 17)
+        return mask_statics ? 0x00020000u : ~0u;
+    case 0xA202: // CB_COLOR_CONTROL: degamma_enable (3), mode (4..6), rop3 (16..23)
+        return mask_statics ? 0x00FF0078u : ~0u;
+    case 0xA2D6: // VGT_LS_HS_CONFIG: num_patches + hs_input_cp + hs_output_cp (bits 0..19)
+        return mask_statics ? 0x000FFFFFu : ~0u;
+    case 0xA2D5: // VGT_SHADER_STAGES_EN
+    case 0xC242: // VGT_PRIMITIVE_TYPE
+    case 0xA203: // DB_SHADER_CONTROL
+    case 0xA08E: // CB_TARGET_MASK
+    case 0xA08F: // CB_SHADER_MASK
+    case 0xA1C3: // SPI_SHADER_POS_FORMAT
+    case 0xA1C4: // SPI_SHADER_Z_FORMAT
+    case 0xA1C5: // SPI_SHADER_COL_FORMAT
+    case 0xA207: // PA_CL_VS_OUT_CNTL
+    case 0xA2A8: // VGT_INSTANCE_STEP_RATE_0
+    case 0xA2A9: // VGT_INSTANCE_STEP_RATE_1
+    case 0xA2F8: // PA_SC_AA_CONFIG
+    case 0xA010: // DB_Z_INFO
+    case 0xA011: // DB_STENCIL_INFO
+    case 0xA012: // DB_Z_READ_BASE
+    case 0xA013: // DB_STENCIL_READ_BASE
+        return ~0u;
+    default:
+        break;
+    }
+    if ((word >= 0xA16F && word < 0xA187) || // PA_CL_UCP_0_X..PA_CL_UCP_5_W
+        (word >= 0xA191 && word < 0xA1B9) || // SPI_PS_INPUT_CNTL_0..SPI_BARYC_CNTL
+        (word >= 0xA1E0 && word < 0xA1E8)) { // CB_BLEND0_CONTROL..CB_BLEND7_CONTROL
+        return ~0u;
+    }
+    if (word >= 0xA318 && word < 0xA390) { // CB_COLOR0..7: base (+0), info (+4), attrib (+5)
+        const u32 off = (word - 0xA318) % 15;
+        return (off == 0 || off == 4 || off == 5) ? ~0u : 0u;
+    }
+    return 0u;
+}
+
 /// A pipeline's fixed register state as the six state functions above read it. A sliced DCB
 /// seeds a secondary from this and overlays the words its own slice wrote.
 struct PipelineRegSnapshot {
