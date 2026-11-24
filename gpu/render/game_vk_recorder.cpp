@@ -3585,9 +3585,6 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                     }
                     const u32 st = u32(stage->sw_stage);
                     const u16 mask = draw_pipeline->ReadyConstOnlyRootMask(st);
-                    if (mask == 0) {
-                        continue;
-                    }
                     std::span<const u32> ud;
                     switch (stage->sw_stage) {
                     case Shader::SwStage::Vertex: ud = input->vs_ud; break;
@@ -3603,9 +3600,10 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
                         break;
                     default: break;
                     }
-                    if (!ud.empty() &&
+                    if (mask != 0 && !ud.empty() &&
                         V2Ready::StageTouchesCe(mask, ud, draw_pipeline->ReadyRootBytes(st))) {
                         span.ce_draws.push_back({slot, read_idx});
+                        V2ReadyCeRing::NoteRecorderCeDraw();
                         break;
                     }
                 }

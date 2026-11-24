@@ -24,6 +24,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_vertex_pull.h"
 #include "cp/command_processor.h"
 #include "shader/info.h"
@@ -629,6 +630,7 @@ void PrintSummary() {
                 (unsigned long long)requests.tasks.load(std::memory_order_relaxed),
                 (unsigned long long)requests.flushes.load(std::memory_order_relaxed),
                 (unsigned long long)requests.watchdogs.load(std::memory_order_relaxed));
+    V2ReadyCeRing::ReportStats();
     const u64 unknown_skipped = s.unknown_skipped.exchange(0, std::memory_order_relaxed);
     const auto reason = [&s](Unbounded why) {
         return s.unbounded[u32(why)].exchange(0, std::memory_order_relaxed);
