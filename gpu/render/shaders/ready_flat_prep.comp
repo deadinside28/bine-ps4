@@ -35,6 +35,7 @@ layout(push_constant) uniform Push {
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer InputRef { uint words[96]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer PlanRef { uint words[4096]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer RowRef { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer CeOverrideRef { uint words[16]; };
 // Guest words are arbitrary 4-byte addresses: a 64-byte aligned reference here would claim an
 // alignment the page-table reader does not hold.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer WordRef { uint words[]; };
@@ -55,6 +56,8 @@ const uint InPsUd = 24u;
 const uint InAuxUd = 40u;
 const uint InVerifyLo = 88u;
 const uint InVerifyHi = 89u;
+const uint InCeOverrideLo = 94u;
+const uint InCeOverrideHi = 95u;
 const uint InVerifyFlag = 1u;
 
 // ReadyGpuPrepPlan words.
@@ -293,6 +296,21 @@ void ClearWords(RowRef row, uint base, uint count) {
     }
 }
 
+uint64_t LookupCeOverride(uint64_t ce_bda, uint stage, uint root) {
+    CeOverrideRef ov = CeOverrideRef(ce_bda);
+    const uint count = min(ov.words[0], 6u);
+    const uint target = (stage << 4) | root;
+    for (uint k = 0u; k < count; ++k) {
+        const uint word = ov.words[2u + (k >> 2)];
+        const uint key = (word >> ((k & 3u) * 8u)) & 0xFFu;
+        if (key == target) {
+            return uint64_t(ov.words[4u + k * 2u]) |
+                   (uint64_t(ov.words[4u + k * 2u + 1u]) << 32);
+        }
+    }
+    return 0ul;
+}
+
 void Main() {
     const uint gid = gl_GlobalInvocationID.x;
     if (gid >= pc.num_draws) {
@@ -310,6 +328,8 @@ void Main() {
     const uint masks = in_rec.words[InMasks];
     const uint page_shift = in_rec.words[InPageShift];
     const uint row_id = in_rec.words[InRowId];
+    const uint64_t ce_bda = uint64_t(in_rec.words[InCeOverrideLo]) |
+                            (uint64_t(in_rec.words[InCeOverrideHi]) << 32);
     PlanRef plan = PlanRef(PackUvec2(pc.plan_bda) + uint64_t(plan_id) * PlanStride);
     const uint flags = plan.words[PlanFlags];
     const uint stage_mask = plan.words[PlanStageMask];
@@ -402,7 +422,13 @@ void Main() {
             }
             const uint64_t address = (uint64_t(ud[r]) |
                                       (uint64_t(ud[r + 1u] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFul;
-            const uint64_t bda = ResolveRange(address, uint64_t(bytes), page_shift);
+            uint64_t bda = 0ul;
+            if (ce_bda != 0ul) {
+                bda = LookupCeOverride(ce_bda, stage, r);
+            }
+            if (bda == 0ul) {
+                bda = ResolveRange(address, uint64_t(bytes), page_shift);
+            }
             row.words[root_base + r * 2u] = uint(bda & 0xFFFFFFFFul);
             row.words[root_base + r * 2u + 1u] = uint(bda >> 32);
         }

@@ -16,6 +16,7 @@
 #include "memory/chunk_epoch.h"
 #include "memory/writer_census.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_table_traps.h"
 
 namespace Vulkan {
@@ -129,6 +130,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
 }
 
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
+    V2ReadyCeRing::InvalidateRange(addr, size);
     FlushPendingGameVkSpans();
     DrainDrawPipe();
     if (!IsMapped(addr, size)) {
@@ -147,6 +149,7 @@ void Rasterizer::NoteAssetWrite(VAddr addr, u64 size) {
 }
 
 void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
+    V2ReadyCeRing::InvalidateRange(addr, size);
     if (!buffer_cache.IsRegionGpuModified(addr, size)) {
         InvalidateMemory(addr, size);
         return;
@@ -160,6 +163,7 @@ void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
 }
 
 void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool recording_thread) {
+    V2ReadyCeRing::InvalidateRange(addr, size);
     if (!IsMapped(addr, size)) {
         return; // the GPU does not use it
     }

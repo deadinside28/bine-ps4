@@ -35,6 +35,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_ready_index_block.h"
 #include "resources/ready_bindless_index.h"
@@ -1752,6 +1753,11 @@ bool NonReadyAdmitWanted() noexcept {
     return on;
 }
 
+bool CeRingWanted() noexcept {
+    static const bool on = bb_env_on("BB_V2_READY_CE_RING") != 0;
+    return on;
+}
+
 void ResetCeForUnitTest() noexcept {
     if (Available()) {
         state->ce.ResetForUnitTest();
@@ -1783,6 +1789,7 @@ bool StageTouchesCe(u16 root_ptr_mask, std::span<const u32> ud,
 void NotePageTableUnmapped() noexcept {
     // Command-buffer arena contracts name addresses, not mappings: a remapped VA is a new object.
     BbGnmAdmitContracts::NoteAddressSpaceChanged();
+    V2ReadyCeRing::Clear();
     if (!Available()) {
         return;
     }

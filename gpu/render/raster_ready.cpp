@@ -9,6 +9,7 @@
 #include "render/pass_light.h"
 #include "render/v2_bind_image.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_ready_flat.h"
 #include "render/v2_ready_gpu_prep.h"
@@ -964,6 +965,7 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
         cpass.rows_base_bda_hi = u32(rows_base >> 32);
         V2Ready::MarkBoundThisPass();
         V2Ready::RecordCompactPushes(scheduler, cpass, row_id);
+        V2ReadyCeRing::TouchActiveSegments(scheduler.CurrentTick());
         V2ReadyReads::NoteDraw(pipeline, push.vs_ud, push.ps_ud, scheduler.CurrentTick());
         BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);
         V2Ready::NoteReadyDraw(true);
@@ -999,6 +1001,7 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
     push.flat_bda_lo = u32(flat);
     push.flat_bda_hi = u32(flat >> 32);
     V2Ready::RecordPushes(scheduler, push);
+    V2ReadyCeRing::TouchActiveSegments(scheduler.CurrentTick());
     V2ReadyReads::NoteDraw(pipeline, push.vs_ud, push.ps_ud, scheduler.CurrentTick());
     BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);
     V2Ready::NoteReadyDraw(true);

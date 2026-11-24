@@ -28,6 +28,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready_gpu_prep.h"
@@ -997,7 +998,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         span.packets_hash = build.committed_hash;
         // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
         // dispatch them ahead of the next pass instead of inside the batch flush.
-        if (PreDispatchEnabled() && span.dynamic_motion.empty()) {
+        if (PreDispatchEnabled() && span.dynamic_motion.empty() && span.ce_draws.empty()) {
             // The live invalidation epoch, not the span's recording one: a bump between
             // recording and publication stales the rows, and dispatching them now against the
             // current tables makes them ready for the pass that is about to open.
@@ -3575,7 +3576,40 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             reads.pipeline = draw_pipeline;
             std::copy_n(input->vs_ud.begin(), reads.vs_ud.size(), reads.vs_ud.begin());
             std::copy_n(input->ps_ud.begin(), reads.ps_ud.size(), reads.ps_ud.begin());
+            const u32 read_idx = u32(span.ready_reads.size());
             span.ready_reads.push_back(reads);
+            if (V2ReadyCeRing::Enabled()) {
+                for (const Shader::Info* stage : draw_pipeline->GetStages()) {
+                    if (stage == nullptr) {
+                        continue;
+                    }
+                    const u32 st = u32(stage->sw_stage);
+                    const u16 mask = draw_pipeline->ReadyConstOnlyRootMask(st);
+                    if (mask == 0) {
+                        continue;
+                    }
+                    std::span<const u32> ud;
+                    switch (stage->sw_stage) {
+                    case Shader::SwStage::Vertex: ud = input->vs_ud; break;
+                    case Shader::SwStage::Fragment: ud = input->ps_ud; break;
+                    case Shader::SwStage::TessellationControl:
+                        ud = input->aux_ud[Shader::AbiV2::ReadyAuxSlotHull];
+                        break;
+                    case Shader::SwStage::TessellationEval:
+                        ud = input->aux_ud[Shader::AbiV2::ReadyAuxSlotDomain];
+                        break;
+                    case Shader::SwStage::Geometry:
+                        ud = input->aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry];
+                        break;
+                    default: break;
+                    }
+                    if (!ud.empty() &&
+                        V2Ready::StageTouchesCe(mask, ud, draw_pipeline->ReadyRootBytes(st))) {
+                        span.ce_draws.push_back({slot, read_idx});
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -5971,6 +6005,8 @@ void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u3
     out.page_shift = page_shift;
     out.row_id = slot;
     out.aux_stage_mask = 0;
+    out.ce_override_bda_lo = 0;
+    out.ce_override_bda_hi = 0;
     const StagePrograms progs = ResolveStagePrograms(regs);
     out.flags = (progs.hs_prog != nullptr || progs.ds_prog != nullptr || progs.gs_prog != nullptr)
                     ? kInputMultistageFlag

@@ -47,6 +47,7 @@
 #include "render/game_vk_stream.h"
 #include "render/game_vk_recorder.h"
 #include "render/rasterizer.h"
+#include "render/v2_ready_ce_ring.h"
 
 namespace BbCp {
 
@@ -1801,6 +1802,7 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             if (rasterizer) {
                 rasterizer->NoteStreamWrite(address, bytes);
                 rasterizer->NoteCommandWriteInOrder(address, from, bytes);
+                Vulkan::V2ReadyCeRing::RecordDump(address, from, static_cast<u32>(bytes));
             }
             break;
         }

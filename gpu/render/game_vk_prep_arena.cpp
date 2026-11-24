@@ -164,6 +164,20 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
     me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
 }
 
+void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept {
+    if (!PrepArenaAvailable() || slot >= kPrepCapacity) {
+        return;
+    }
+    if (auto* input = InputPtr(slot); input != nullptr) {
+        input->ce_override_bda_lo = u32(ce_override_bda & 0xFFFFFFFFull);
+        input->ce_override_bda_hi = u32(ce_override_bda >> 32);
+        FlushInputs(slot, 1);
+    }
+    const u32 c = slot / kPrepChunkSlots;
+    std::scoped_lock lk{me->pool.LockFor(c)};
+    me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
+}
+
 void RefreshInputEnv(std::span<const SlotChunk> chunks) noexcept {
     // ready_flat_prep.comp compares a table entry's epoch with the input record's; a game thread
     // recorded its rows against the last environment it saw, and the flush's PreparePass may

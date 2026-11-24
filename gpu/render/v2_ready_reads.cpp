@@ -40,6 +40,7 @@ struct Entry {
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
     std::array<std::array<u32, 16>, 3> aux_ud{}; ///< HS (0), DS (1), GS (2)
+    std::array<u16, 5> ce_redirected_mask{};
     bool include_vertex_inputs = false;
 };
 
@@ -211,11 +212,15 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
             return NoteUnbounded(s, Unbounded::Stage);
         }
         const u32 st = u32(stage->sw_stage);
+        const u16 ce_redir =
+            (!ShaderV2::ReadyVerifyWanted() && st < e.ce_redirected_mask.size())
+                ? e.ce_redirected_mask[st]
+                : 0;
         const auto& summary = e.pipeline->GetV2StageSummary(st);
         const u32 mask = u32(e.pipeline->ReadyRootMask(st)) | summary.pending_read_mask;
         const auto root_bytes = e.pipeline->ReadyRootBytes(st);
         for (u32 root = 0; root < 16; ++root) {
-            if ((mask & (1u << root)) == 0) {
+            if ((mask & (1u << root)) == 0 || (ce_redir & (1u << root)) != 0) {
                 continue;
             }
             const u32 bytes = std::max(root < root_bytes.size() ? root_bytes[root] : 0u,
@@ -233,6 +238,9 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
         for (const auto& desc : e.pipeline->V2Descriptors(st)) {
             if (desc.kind == ShaderV2::DescriptorKind::Constants) {
                 const u32 root = desc.source[0];
+                if (root < 16 && (ce_redir & (1u << root)) != 0) {
+                    continue;
+                }
                 if (root + 1 >= ud.size()) {
                     return NoteUnbounded(s, Unbounded::Constants);
                 }
@@ -365,7 +373,8 @@ void QueueFlushTask(Rasterizer& rasterizer) {
 } // namespace
 
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
-              const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs) {
+              const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs,
+              const std::array<u16, 5>& ce_redirected_mask) {
     if (!RangesWanted()) {
         return;
     }
@@ -382,6 +391,7 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
     e.pipeline = &pipeline;
     e.vs_ud = vs_ud;
     e.ps_ud = ps_ud;
+    e.ce_redirected_mask = ce_redirected_mask;
     e.include_vertex_inputs = include_vertex_inputs;
     if (pipeline.IsMultiStageReady()) {
         constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
