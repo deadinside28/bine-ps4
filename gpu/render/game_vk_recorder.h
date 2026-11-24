@@ -457,6 +457,8 @@ struct SubmitCoverage {
 SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words = nullptr);
 /// Whether `BB_GAME_VK_DIRECT_SHADOW_SKIP` is enabled (default: false).
 [[nodiscard]] bool ShadowSkipEnabled() noexcept;
+/// Whether `BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT` is enabled (default: false).
+[[nodiscard]] bool OnDemandAdmitEnabled() noexcept;
 /// Per-draw skip predicate for `BbGnmShadow::ObserveSubmission` on partially-covered submits.
 [[nodiscard]] bool ConsumeRecordedDrawForShadow(u64 packet_addr) noexcept;
 /// Whether `BB_GAME_VK_DIRECT_REPORT` is enabled (default: false).

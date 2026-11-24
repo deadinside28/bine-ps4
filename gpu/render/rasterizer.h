@@ -145,6 +145,16 @@ public:
     void Draw(bool bine_isIndexed, u32 bine_indexOffset = 0,
               const PreparedDraw* bine_prepared = nullptr, u64 bine_guestDrawAddr = 0,
               u64 bine_submitStamp = 0);
+    void SetDirectCbRanges(u64 dcb_lo, u64 dcb_hi, u64 ib_lo, u64 ib_hi) noexcept {
+        direct_dcb_lo = dcb_lo;
+        direct_dcb_hi = dcb_hi;
+        direct_ib_lo = ib_lo;
+        direct_ib_hi = ib_hi;
+    }
+    void SetDirectIbRange(u64 ib_lo, u64 ib_hi) noexcept {
+        direct_ib_lo = ib_lo;
+        direct_ib_hi = ib_hi;
+    }
 
     /// BB_PASS_RECORD_SKIP (render/pass_record.cpp, defined in pass_light.cpp): record one draw
     /// of a pass replayed from the record. The recorded user data becomes the draw's stage table
@@ -2076,6 +2086,10 @@ private:
     u32 game_vk_idle_next_check = 0;
     u64 game_vk_idle_units_tick = 0;
     u32 recorded_since_flush = 0;
+    u64 direct_dcb_lo = 0;
+    u64 direct_dcb_hi = 0;
+    u64 direct_ib_lo = 0;
+    u64 direct_ib_hi = 0;
     /// steady_clock nanoseconds of the last submission (written by both pipeline stages).
     std::atomic<s64> last_flush_ns{0};
     /// BB_STREAM_SUBMIT: work recorded since the last submission, and the gate that paces the

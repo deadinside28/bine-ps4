@@ -4465,6 +4465,11 @@ bool ShadowSkipEnabled() noexcept {
     return enabled;
 }
 
+bool OnDemandAdmitEnabled() noexcept {
+    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT");
+    return enabled;
+}
+
 bool ConsumeRecordedDrawForShadow(u64 packet_addr) noexcept {
     return ConsumeRecordedDraw(packet_addr);
 }
