@@ -14,6 +14,7 @@
 #include "games/game_profile.h"
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
+#include "shim/bb_env.h"
 
 namespace Shader {
 struct Info;
@@ -119,7 +120,8 @@ constexpr u32 ShaderV2ModuleVersion = 42u;
                         (ShaderV2::VsharpWritableOn() ? 0x500000000ull : 0) ^
                         (ShaderV2::VsharpFmtNullOn() ? 0x600000000ull : 0) ^
                         (Game::V2AccessWords() ? 0x800000000ull : 0) ^
-                        (Game::V2ExportF16Direct() ? 0x900000000ull : 0);
+                        (Game::V2ExportF16Direct() ? 0x900000000ull : 0) ^
+                        (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0 ? 0x1000000000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }
