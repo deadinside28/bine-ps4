@@ -432,7 +432,7 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept;
 /// A draw method of the game's statically linked libGnm is about to write its packet at
 /// `cmdptr`. The recorder walks the packets between its watermark and `cmdptr`.
 void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdptr,
-                    u64 index_addr);
+                    u64 index_addr, u32 index_count = 0, u32 index_offset = 0);
 /// The imported driver wrote its draw packet at `cmdbuf`; walk up to it.
 void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_arg, u32 flags);
 /// A state-writing driver call wrote its packets at `cmdbuf`; walk up to it.

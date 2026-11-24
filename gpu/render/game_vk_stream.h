@@ -325,6 +325,8 @@ struct DcbStream {
     u64 serial = 0;
     /// R2 (BB_GAME_VK_DIRECT_HOOK_DIRECT): per-stream direct-hook state; null when off.
     std::unique_ptr<HookDirectStream, HookDirectStreamDeleter> hook_direct{};
+    bool predicated = false;
+    u32 last_hook_id = 0;
 
     void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr) noexcept {
         if (count == 0 || word >= Gcn::Regs::NumRegs) {
