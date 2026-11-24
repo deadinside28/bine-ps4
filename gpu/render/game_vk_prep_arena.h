@@ -35,6 +35,7 @@ class Scheduler;
 namespace GameVkDirect {
 
 inline constexpr u32 kPrepCapacity = 131072;
+inline constexpr u32 kMultiPrepCapacity = 4096;
 inline constexpr u64 kRecordingTick = ~0ull;
 inline constexpr u32 kPrepChunkSlots = 16;
 inline constexpr u32 kPrepNumChunks = kPrepCapacity / kPrepChunkSlots; // 8192 chunks
@@ -392,6 +393,7 @@ void PrepArenaShutdown() noexcept;
 /// Multi-producer bump allocation of `count` consecutive slots. False when the ring has no room
 /// for the whole chunk (the caller closes its span and keeps recording later).
 [[nodiscard]] bool ReserveChunk(u32 count, u32& out_first_slot) noexcept;
+[[nodiscard]] bool ReserveMultiRow(u32 input_slot, u32& out_row_id) noexcept;
 [[nodiscard]] Shader::AbiV2::ReadyGpuPrepInput* InputPtr(u32 slot) noexcept;
 void FlushInputs(u32 first_slot, u32 count) noexcept;
 /// GPU thread: writes a dynamic draw's object motion parameter into its prep input record,
