@@ -2803,6 +2803,42 @@ void TestDepthMaskFormats() {
           "depth bounds testing keeps both formats");
 }
 
+void TestDepthOnlyFmtAllowAllMasked() {
+    Gcn::Regs regs;
+    regs.SetDefaults();
+    regs.depth_control.depth_enable = 0;
+    regs.depth_control.stencil_enable = 0;
+    regs.depth_control.depth_bounds_enable = 0;
+    regs.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+    regs.depth_buffer.z_read_base = 0x1000;
+    regs.depth_buffer.stencil_info.format = Gcn::DepthBuffer::StencilFormat::Stencil8;
+    regs.depth_buffer.stencil_read_base = 0x2000;
+
+    Vulkan::PipelineRenderingFormats formats{};
+    formats.num_color_attachments = 0;
+    formats.rasterization_samples = vk::SampleCountFlagBits::e1;
+    formats.depth_format = vk::Format::eD32SfloatS8Uint;
+    formats.stencil_format = vk::Format::eD32SfloatS8Uint;
+
+    const vk::SampleCountFlagBits pre_mask_samples = formats.rasterization_samples;
+    GVK::MaskGameVkDepthFormats(regs, formats);
+    Check(formats.depth_format == vk::Format::eUndefined &&
+              formats.stencil_format == vk::Format::eUndefined,
+          "zero-color inactive depth/stencil is masked to undefined");
+    Check(!GVK::DepthOnlyFmtEnabled(), "BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT defaults to off");
+    Check(!GVK::AllowAllMaskedDepthFormats(pre_mask_samples, formats, false),
+          "all_masked is rejected when DEPTH_ONLY_FMT is off");
+    Check(GVK::AllowAllMaskedDepthFormats(pre_mask_samples, formats, true),
+          "all_masked 1x pass is allowed when DEPTH_ONLY_FMT is on");
+    Check(!GVK::AllowAllMaskedDepthFormats(vk::SampleCountFlagBits::e4, formats, true),
+          "all_masked MSAA pass stays rejected even when DEPTH_ONLY_FMT is on");
+
+    Vulkan::PipelineRenderingFormats active_depth = formats;
+    active_depth.depth_format = vk::Format::eD32Sfloat;
+    Check(!GVK::AllowAllMaskedDepthFormats(vk::SampleCountFlagBits::e1, active_depth, true),
+          "non-masked depth format is not classified as all_masked");
+}
+
 void TestPrepArenaWithoutDevice() {
     GVK::PrepArenaShutdown(); // idempotent; the arena is uninitialized either way
     Check(!GVK::PrepArenaAvailable(), "the prep arena is unavailable without an Instance");
@@ -4151,6 +4187,7 @@ int main() {
     TestSpanIndexRangeBytes();
     TestSubmitRangeIntersection();
     TestDepthMaskFormats();
+    TestDepthOnlyFmtAllowAllMasked();
     TestPrepArenaWithoutDevice();
     TestHashPacketDwordsAssociativity();
     TestBreaksSpanSmartPassFiltering();
