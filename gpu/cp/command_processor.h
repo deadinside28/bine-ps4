@@ -153,6 +153,11 @@ public:
     u64 ready_targets_signature = ~0ull;
     /// Register blocks written since the last draw handed to the draw recording thread.
     RegDirty pipe_dirty;
+    /// Monotonically incremented whenever graphics registers in `regs` / `pipe_dirty` are
+    /// modified on the command processor thread, so TryExecuteSpan can skip redundant hashing.
+    u64 reg_gen = 0;
+    /// Last steady_clock timestamp (ns) when getrusage(RUSAGE_THREAD) was sampled in EndGraphics.
+    u64 last_rusage_ns = 0;
     /// `regs`' blocks written since the last CLEAR_STATE (Gcn::ResetRegs).
     Gcn::RegTouched gfx_touched;
     /// Running checksum of graphics-register packets (ApplyGraphicsRegisterPacket).

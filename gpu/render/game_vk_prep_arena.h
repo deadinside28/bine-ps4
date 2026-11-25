@@ -154,7 +154,9 @@ struct PrepChunkPool {
         /// BB_GAME_VK_DIRECT_HOST_PREP: true when the GX recording thread built every ReadyGpuDrawRow
         /// in this chunk directly into host-cached memory; skipped by PreDispatchReadyChunks while
         /// epochs and host_resolve_snapshot still match.
-        bool host_prepped = false;
+        std::atomic<bool> host_prepped{false};
+        /// Seqlock sequence for lock-free reader validation of host_prepped + dispatched_* fields.
+        std::atomic<u32> host_prep_seq{0};
         u64 host_resolve_snapshot = 0;
     };
 
@@ -180,6 +182,34 @@ struct PrepChunkPool {
     /// under the mutex, drained with a swap before a pass opens.
     std::mutex predispatch_mutex;
     std::vector<PendingPrepChunk> pending_predispatch;
+    std::atomic<u32> pending_predispatch_count{0};
+
+    /// Lock-free fast check: true when this chunk is still in kRecordingTick, host_prepped is set,
+    /// and its epochs/ready_set/resolve_snapshot match without taking LockFor(chunk).
+    [[nodiscard]] static bool TryMatchHostPreppedLockFree(const Chunk& slot, u64 table_epoch,
+                                                          u64 invalidation_epoch,
+                                                          vk::DescriptorSet ready_set,
+                                                          u64 resolve_snapshot = 0) noexcept {
+        const u32 s1 = slot.host_prep_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
+            return false;
+        }
+        if (slot.tick.load(std::memory_order_acquire) != kRecordingTick ||
+            !slot.host_prepped.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const bool match = slot.dispatched_table_epoch == table_epoch &&
+                           slot.dispatched_invalidation_epoch == invalidation_epoch &&
+                           slot.dispatched_ready_set == ready_set &&
+                           slot.host_resolve_snapshot == resolve_snapshot;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const u32 s2 = slot.host_prep_seq.load(std::memory_order_relaxed);
+        if (s1 != s2 || slot.tick.load(std::memory_order_acquire) != kRecordingTick ||
+            !slot.host_prepped.load(std::memory_order_acquire)) {
+            return false;
+        }
+        return match;
+    }
 
     /// Whether a dispatch started now would read a different environment than the one this chunk
     /// was last prepared for. Call under LockFor(chunk).
@@ -187,7 +217,7 @@ struct PrepChunkPool {
                                                   u64 invalidation_epoch,
                                                   vk::DescriptorSet ready_set,
                                                   u64 resolve_snapshot = 0) noexcept {
-        if (slot.host_prepped) {
+        if (slot.host_prepped.load(std::memory_order_relaxed)) {
             return slot.dispatched_table_epoch != table_epoch ||
                    slot.dispatched_invalidation_epoch != invalidation_epoch ||
                    slot.dispatched_ready_set != ready_set ||
@@ -217,6 +247,7 @@ struct PrepChunkPool {
         }
         std::scoped_lock lock{predispatch_mutex};
         pending_predispatch.clear();
+        pending_predispatch_count.store(0, std::memory_order_release);
     }
 
     [[nodiscard]] bool Initialized() const noexcept { return chunks != nullptr; }
@@ -247,7 +278,7 @@ struct PrepChunkPool {
             chunks[c].dispatched_table_epoch = 0;
             chunks[c].dispatched_invalidation_epoch = 0;
             chunks[c].dispatched_ready_set = vk::DescriptorSet{};
-            chunks[c].host_prepped = false;
+            chunks[c].host_prepped.store(false, std::memory_order_relaxed);
             chunks[c].host_resolve_snapshot = 0;
             chunks[c].gen.fetch_add(1, std::memory_order_release);
             chunks[c].live_mask.store(mask, std::memory_order_release);

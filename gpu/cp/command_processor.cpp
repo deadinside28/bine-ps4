@@ -551,12 +551,18 @@ void CommandProcessor::Run(std::stop_token stop) {
                 BbGnmShadow::WaitSubmission(work->stamp);
             }
             Status status;
-            {
-                BB_SECTION(ADecode);
-                status = current_queue == GfxQueueId ? RunGraphics(*work) : RunCompute(*work);
-            }
-            if (status == Status::Wait) {
+            do {
+                {
+                    BB_SECTION(ADecode);
+                    status = current_queue == GfxQueueId ? RunGraphics(*work) : RunCompute(*work);
+                }
+                if (status != Status::Wait) {
+                    break;
+                }
                 _mm_pause(); // the other queues' turn
+            } while (bb_cpu_deck_opt() && num_submits.load(std::memory_order_acquire) == 1 &&
+                     num_commands.load(std::memory_order_acquire) == 0 && !stop.stop_requested());
+            if (status == Status::Wait) {
                 continue;
             }
             BbTimeline::Note(BbTimeline::DecodeEnd, u64(current_queue), decoded_total + 1);
