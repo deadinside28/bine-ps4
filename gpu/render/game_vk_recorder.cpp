@@ -431,6 +431,11 @@ struct GpuWrittenPageTable {
 
     std::array<std::atomic<u64>, kSets * kWays> pages{};
     std::atomic<u32> evict_toggle{0};
+    std::atomic<u64> version{0};
+
+    [[nodiscard]] u64 Version() const noexcept {
+        return version.load(std::memory_order_acquire);
+    }
 
     static constexpr u32 SetIndex(u64 page_key) noexcept {
         u64 h = page_key * 0x9E3779B97F4A7C15ull;
@@ -447,13 +452,16 @@ struct GpuWrittenPageTable {
             return;
         }
         if (w0 == 0) {
-            pages[base].store(key, std::memory_order_relaxed);
+            pages[base].store(key, std::memory_order_release);
         } else if (w1 == 0) {
-            pages[base + 1].store(key, std::memory_order_relaxed);
+            pages[base + 1].store(key, std::memory_order_release);
         } else {
             const u32 way = evict_toggle.fetch_add(1, std::memory_order_relaxed) & 1u;
-            pages[base + way].store(key, std::memory_order_relaxed);
+            pages[base + way].store(key, std::memory_order_release);
         }
+        u64 v = version.load(std::memory_order_relaxed);
+        while (!version.compare_exchange_weak(v, (v + 2) | 1ull, std::memory_order_release,
+                                              std::memory_order_relaxed)) {}
     }
 
     [[nodiscard]] bool ContainsPage(u64 page) const noexcept {
@@ -501,6 +509,9 @@ struct GpuWrittenPageTable {
         for (std::atomic<u64>& slot : pages) {
             slot.store(0, std::memory_order_relaxed);
         }
+        u64 v = version.load(std::memory_order_relaxed);
+        while (!version.compare_exchange_weak(v, (v + 2) & ~1ull, std::memory_order_release,
+                                              std::memory_order_relaxed)) {}
     }
 };
 
@@ -674,6 +685,13 @@ struct GameThreadCtx {
         u32 committed_dwords = 0;
         u32 committed_first_word = 0;
         u32 committed_last_word = 0;
+        u64 last_noted_ib_va = 0;
+        u64 last_noted_ib_size = 0;
+        u64 last_noted_vb_begin = 0;
+        u64 last_noted_vb_end = 0;
+        const PublishedPipeline* last_hw_vb_pub = nullptr;
+        u64 last_hw_vb_first_block = 0;
+        u64 last_hw_vb_end_block = 0;
     } build{};
     /// Template-seeded register state for a sliced DCB (heap: never a thread_local, the port's
     /// TLS is size-checked). Initialized once with the CLEAR_STATE defaults.
@@ -759,6 +777,12 @@ bool ResCacheEnabled() noexcept {
 /// BB_GAME_VK_DIRECT_PIPE_MEMO (default 1): memoize per-thread pipeline directory lookups.
 bool PipeMemoEnabled() noexcept {
     static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_PIPE_MEMO");
+    return on;
+}
+/// BB_GAME_VK_DIRECT_VBIB_FAST (default 0): accelerate resolve_vb, resolve_index, and
+/// non-Vulkan vk_record bookkeeping.
+bool VbIbFastEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_VBIB_FAST");
     return on;
 }
 /// BB_GAME_VK_DIRECT_EARLY_REJECT (default 1): reject motion_dynamic, zero-index, and known
@@ -1101,6 +1125,13 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.committed_dwords = 0;
     build.committed_first_word = 0;
     build.committed_last_word = 0;
+    build.last_noted_ib_va = 0;
+    build.last_noted_ib_size = 0;
+    build.last_noted_vb_begin = 0;
+    build.last_noted_vb_end = 0;
+    build.last_hw_vb_pub = nullptr;
+    build.last_hw_vb_first_block = 0;
+    build.last_hw_vb_end_block = 0;
 }
 
 void ResetBuild(GameThreadCtx& ctx) noexcept {
@@ -1599,6 +1630,13 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     ctx.build.committed_dwords = 0;
     ctx.build.committed_first_word = 0;
     ctx.build.committed_last_word = 0;
+    ctx.build.last_noted_ib_va = 0;
+    ctx.build.last_noted_ib_size = 0;
+    ctx.build.last_noted_vb_begin = 0;
+    ctx.build.last_noted_vb_end = 0;
+    ctx.build.last_hw_vb_pub = nullptr;
+    ctx.build.last_hw_vb_first_block = 0;
+    ctx.build.last_hw_vb_end_block = 0;
     NoteOpenSpan(ctx, true, start_addr);
     return true;
 }
@@ -1724,9 +1762,13 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
     }
     ctx.build.last_cpass = span.recorded_cpass;
     ctx.build.has_last_write_masks = false;
-    // A fresh command buffer starts with no bound index buffer: the first indexed draw must
-    // emit its binding even if the previous secondary ended with the same one.
+    // A fresh command buffer starts with no bound index/vertex buffers: the first draw must
+    // emit its bindings even if the previous secondary ended with the same ones.
     ctx.build.has_last_index = false;
+    if (VbIbFastEnabled()) {
+        ctx.build.has_last_vertex_input = false;
+        ctx.build.last_vb_count = 0;
+    }
     ctx.build.cmdbuf = cmd;
     return true;
 }
@@ -1833,7 +1875,9 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
     if (!ResolveIndexRange(regs, index_offset, range)) {
         return false;
     }
-    if (GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size)) {
+    const bool vbib_fast = VbIbFastEnabled();
+    if (GpuVbIbEnabled() && (!vbib_fast || (g_gpu_ib_table.Version() & 1ull) != 0) &&
+        IsGpuWrittenIbRange(range.base, range.byte_size)) {
         return ResolveIndex(regs, op, index_offset, out);
     }
     GameThreadCtx::IndexCache& cache = ctx.index_cache;
@@ -2075,23 +2119,35 @@ bool WitnessFetchWord3(const WitnessAttribute& attr, std::span<const u32> ud,
     return true;
 }
 
-bool ResolveHwVertexBuffers(HwVbCache& vb_cache, const PublishedPipeline& pub,
-                            const Gcn::Regs& effective, const DynamicDeviceCaps& caps,
-                            HwVertexInputDesc& out_vi,
-                            std::array<vk::Buffer, kMaxHwVertexAttributes>& out_buffers,
-                            std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_offsets,
-                            std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_sizes,
-                            u64& out_source_version) noexcept {
+struct VbMergedRange {
+    u64 begin = 0;
+    u64 end = 0;
+};
+
+bool ResolveHwVertexBuffers(
+    HwVbCache& vb_cache, const PublishedPipeline& pub, const Gcn::Regs& effective,
+    const DynamicDeviceCaps& caps, HwVertexInputDesc& out_vi,
+    std::array<vk::Buffer, kMaxHwVertexAttributes>& out_buffers,
+    std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_offsets,
+    std::array<vk::DeviceSize, kMaxHwVertexAttributes>& out_sizes, u64& out_source_version,
+    bool vbib_fast = false, std::span<const u32> pre_vs_ud = {},
+    std::array<VbMergedRange, kMaxHwVertexAttributes>* out_merged_ranges = nullptr,
+    u32* out_merged_count = nullptr) noexcept {
     out_source_version = 0;
+    if (out_merged_count != nullptr) {
+        *out_merged_count = 0;
+    }
     const u32 count = u32(pub.fetch_attributes.size());
     if (count > kMaxHwVertexAttributes) {
         return false;
     }
     std::array<Gcn::Buffer, kMaxHwVertexAttributes> sharps{};
-    const StagePrograms progs = ResolveStagePrograms(effective);
-    const std::span<const u32> vs_ud =
-        progs.vertex_prog != nullptr ? std::span<const u32>{progs.vertex_prog->user_data}
-                                     : std::span<const u32>{};
+    std::span<const u32> vs_ud = pre_vs_ud;
+    if (!vbib_fast) {
+        const StagePrograms progs = ResolveStagePrograms(effective);
+        vs_ud = progs.vertex_prog != nullptr ? std::span<const u32>{progs.vertex_prog->user_data}
+                                             : std::span<const u32>{};
+    }
     for (u32 i = 0; i < count; ++i) {
         if (!WitnessFetchSharp(pub.fetch_attributes[i], vs_ud, sharps[i])) {
             return false;
@@ -2132,24 +2188,41 @@ bool ResolveHwVertexBuffers(HwVbCache& vb_cache, const PublishedPipeline& pub,
             out_sizes[i] = 0;
             continue;
         }
+        const u64 va = out_vi.vas[i];
+        const u64 end = va + out_vi.sizes[i];
+        if (vbib_fast && range_count == 1 && ranges[0].begin == va && ranges[0].end == end) {
+            ++ranges[0].members;
+            continue;
+        }
         ranges[range_count++] = Range{
-            .begin = out_vi.vas[i],
-            .end = out_vi.vas[i] + out_vi.sizes[i],
+            .begin = va,
+            .end = end,
             .members = 1,
         };
     }
     if (range_count == 0) {
         return true;
     }
-    std::sort(ranges.begin(), ranges.begin() + range_count,
-              [](const Range& a, const Range& b) { return a.begin < b.begin; });
     u32 merged_count = 0;
-    for (u32 i = 0; i < range_count; ++i) {
-        if (merged_count == 0 || ranges[merged_count - 1].end < ranges[i].begin) {
-            ranges[merged_count++] = ranges[i];
-        } else {
-            ranges[merged_count - 1].end = std::max(ranges[merged_count - 1].end, ranges[i].end);
-            ++ranges[merged_count - 1].members;
+    if (vbib_fast && range_count == 1) {
+        merged_count = 1;
+    } else {
+        std::sort(ranges.begin(), ranges.begin() + range_count,
+                  [](const Range& a, const Range& b) { return a.begin < b.begin; });
+        for (u32 i = 0; i < range_count; ++i) {
+            if (merged_count == 0 || ranges[merged_count - 1].end < ranges[i].begin) {
+                ranges[merged_count++] = ranges[i];
+            } else {
+                ranges[merged_count - 1].end =
+                    std::max(ranges[merged_count - 1].end, ranges[i].end);
+                ranges[merged_count - 1].members += ranges[i].members;
+            }
+        }
+    }
+    if (out_merged_ranges != nullptr && out_merged_count != nullptr) {
+        *out_merged_count = merged_count;
+        for (u32 m = 0; m < merged_count; ++m) {
+            (*out_merged_ranges)[m] = {ranges[m].begin, ranges[m].end};
         }
     }
     const u64 source_version = g_gpu_memory->SourceVersion();
@@ -4290,16 +4363,25 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         g_count.vfetch_twin_draws.fetch_add(1, std::memory_order_relaxed);
     }
 
+    const bool vbib_fast = VbIbFastEnabled();
+    const std::span<const u32> eff_vs_ud = [&] {
+        const StagePrograms eff_progs = ResolveStagePrograms(*effective);
+        return eff_progs.vertex_prog != nullptr ? std::span<const u32>{eff_progs.vertex_prog->user_data}
+                                                : std::span<const u32>{};
+    }();
     HwVertexInputDesc hw_vi{};
     std::array<vk::Buffer, kMaxHwVertexAttributes> hw_vb_buffers{};
     std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_offsets{};
     std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_sizes{};
+    std::array<VbMergedRange, kMaxHwVertexAttributes> vb_merged_ranges{};
+    u32 vb_merged_count = 0;
     u64 vb_source_version = 0;
     if (use_hw_vi) {
         const RecordProfScope bine_prof{ctx, RecordProf::ResolveVb};
         if (!ResolveHwVertexBuffers(ctx.vb_cache, *pub, *effective, env.caps, hw_vi,
-                                    hw_vb_buffers, hw_vb_offsets, hw_vb_sizes,
-                                    vb_source_version)) {
+                                    hw_vb_buffers, hw_vb_offsets, hw_vb_sizes, vb_source_version,
+                                    vbib_fast, eff_vs_ud, vbib_fast ? &vb_merged_ranges : nullptr,
+                                    vbib_fast ? &vb_merged_count : nullptr)) {
             if (StaticsMaskEnabled() && pub->twin_ready.load(std::memory_order_acquire)) {
                 use_pulled_twin = true;
                 use_hw_vi = false;
@@ -4314,11 +4396,24 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         } else if (GpuVbIbEnabled() && hw_vi.count > 0) {
             bool gpu_vb_hit = false;
-            for (u32 i = 0; i < hw_vi.count; ++i) {
-                if (hw_vi.vas[i] != 0 && hw_vi.sizes[i] != 0 &&
-                    IsGpuWrittenVbRange(hw_vi.vas[i], hw_vi.sizes[i])) {
-                    gpu_vb_hit = true;
-                    break;
+            if (vbib_fast) {
+                if ((g_gpu_vb_table.Version() & 1ull) != 0) {
+                    for (u32 m = 0; m < vb_merged_count; ++m) {
+                        const u64 va = vb_merged_ranges[m].begin;
+                        const u64 sz = vb_merged_ranges[m].end - vb_merged_ranges[m].begin;
+                        if (va != 0 && sz != 0 && IsGpuWrittenVbRange(va, sz)) {
+                            gpu_vb_hit = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (u32 i = 0; i < hw_vi.count; ++i) {
+                    if (hw_vi.vas[i] != 0 && hw_vi.sizes[i] != 0 &&
+                        IsGpuWrittenVbRange(hw_vi.vas[i], hw_vi.sizes[i])) {
+                        gpu_vb_hit = true;
+                        break;
+                    }
                 }
             }
             if (gpu_vb_hit) {
@@ -4442,10 +4537,17 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 }
                 span.gpu_write_seq = g_gpu_memory->SourceVersion();
             }
-            NoteSpanIndexRange(span.in_place_ranges, index.va, index.byte_size,
-                               g_gpu_memory->BlockShift());
-            if (GpuVbIbEnabled() || ReportEnabled()) {
-                NoteSpanByteRange(span.exact_ib_ranges, index.va, index.byte_size);
+            if (!vbib_fast || index.va != ctx.build.last_noted_ib_va ||
+                index.byte_size != ctx.build.last_noted_ib_size) {
+                NoteSpanIndexRange(span.in_place_ranges, index.va, index.byte_size,
+                                   g_gpu_memory->BlockShift());
+                if (GpuVbIbEnabled() || ReportEnabled()) {
+                    NoteSpanByteRange(span.exact_ib_ranges, index.va, index.byte_size);
+                }
+                if (vbib_fast) {
+                    ctx.build.last_noted_ib_va = index.va;
+                    ctx.build.last_noted_ib_size = index.byte_size;
+                }
             }
         }
     }
@@ -4733,10 +4835,6 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
     const bool emit_empty_vi = !use_hw_vi || hw_vi.count == 0;
     const u64 vi_hash = (use_hw_vi && hw_vi.count > 0) ? HashHwVertexInput(hw_vi) : 0;
-    const StagePrograms eff_progs = ResolveStagePrograms(*effective);
-    const std::span<const u32> eff_vs_ud =
-        eff_progs.vertex_prog != nullptr ? std::span<const u32>{eff_progs.vertex_prog->user_data}
-                                         : std::span<const u32>{};
     const u32 instances = effective->num_instances.NumInstances();
     u32 first_vertex = effective->index_offset;
     u32 first_instance = 0;
@@ -4925,37 +5023,84 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     bool has_hw_vb = false;
     if (use_hw_vi && hw_vi.count > 0 && g_gpu_memory != nullptr) {
         const u32 block_shift = g_gpu_memory->BlockShift();
-        for (u32 i = 0; i < hw_vi.count; ++i) {
-            const u64 va = hw_vi.vas[i];
-            const u64 size = hw_vi.sizes[i];
-            if (va != 0 && size != 0) {
+        if (vbib_fast) {
+            for (u32 m = 0; m < vb_merged_count; ++m) {
+                const u64 va = vb_merged_ranges[m].begin;
+                const u64 end = vb_merged_ranges[m].end;
+                const u64 size = end - va;
                 if (!span.has_in_place && !has_hw_vb && (!indexed || index.is_mirror)) {
                     span.gpu_write_seq = vb_source_version;
                 }
-                NoteSpanIndexRange(span.in_place_ranges, va, size, block_shift);
-                if (GpuVbIbEnabled() || ReportEnabled()) {
-                    NoteSpanByteRange(span.exact_vb_ranges, va, size);
+                if (va != ctx.build.last_noted_vb_begin || end != ctx.build.last_noted_vb_end) {
+                    NoteSpanIndexRange(span.in_place_ranges, va, size, block_shift);
+                    if (GpuVbIbEnabled() || ReportEnabled()) {
+                        NoteSpanByteRange(span.exact_vb_ranges, va, size);
+                    }
+                    ctx.build.last_noted_vb_begin = va;
+                    ctx.build.last_noted_vb_end = end;
                 }
                 if (HwVfetchTwinEnabled() || ReportEnabled()) {
                     const u64 first_block = va >> block_shift;
                     const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
                     const u64 last_block = last_byte >> block_shift;
                     const u64 end_block = last_block == ~u64{0} ? ~u64{0} : last_block + 1;
-                    bool covered = false;
-                    for (RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
-                        if (item.pub == pub && first_block <= item.end_block &&
-                            item.first_block <= end_block) {
-                            item.first_block = std::min(item.first_block, first_block);
-                            item.end_block = std::max(item.end_block, end_block);
-                            covered = true;
-                            break;
+                    if (pub != ctx.build.last_hw_vb_pub ||
+                        first_block != ctx.build.last_hw_vb_first_block ||
+                        end_block != ctx.build.last_hw_vb_end_block) {
+                        bool covered = false;
+                        for (RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                            if (item.pub == pub && first_block <= item.end_block &&
+                                item.first_block <= end_block) {
+                                item.first_block = std::min(item.first_block, first_block);
+                                item.end_block = std::max(item.end_block, end_block);
+                                covered = true;
+                                break;
+                            }
                         }
-                    }
-                    if (!covered) {
-                        span.hw_vb_pubs.push_back({pub, first_block, end_block});
+                        if (!covered) {
+                            span.hw_vb_pubs.push_back({pub, first_block, end_block});
+                        }
+                        ctx.build.last_hw_vb_pub = pub;
+                        ctx.build.last_hw_vb_first_block = first_block;
+                        ctx.build.last_hw_vb_end_block = end_block;
                     }
                 }
                 has_hw_vb = true;
+            }
+        } else {
+            for (u32 i = 0; i < hw_vi.count; ++i) {
+                const u64 va = hw_vi.vas[i];
+                const u64 size = hw_vi.sizes[i];
+                if (va != 0 && size != 0) {
+                    if (!span.has_in_place && !has_hw_vb && (!indexed || index.is_mirror)) {
+                        span.gpu_write_seq = vb_source_version;
+                    }
+                    NoteSpanIndexRange(span.in_place_ranges, va, size, block_shift);
+                    if (GpuVbIbEnabled() || ReportEnabled()) {
+                        NoteSpanByteRange(span.exact_vb_ranges, va, size);
+                    }
+                    if (HwVfetchTwinEnabled() || ReportEnabled()) {
+                        const u64 first_block = va >> block_shift;
+                        const u64 last_byte =
+                            (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
+                        const u64 last_block = last_byte >> block_shift;
+                        const u64 end_block = last_block == ~u64{0} ? ~u64{0} : last_block + 1;
+                        bool covered = false;
+                        for (RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                            if (item.pub == pub && first_block <= item.end_block &&
+                                item.first_block <= end_block) {
+                                item.first_block = std::min(item.first_block, first_block);
+                                item.end_block = std::max(item.end_block, end_block);
+                                covered = true;
+                                break;
+                            }
+                        }
+                        if (!covered) {
+                            span.hw_vb_pubs.push_back({pub, first_block, end_block});
+                        }
+                    }
+                    has_hw_vb = true;
+                }
             }
         }
     }
@@ -8293,6 +8438,9 @@ void NoteGpuWrittenVbRange(u64 begin, u64 end) noexcept {
 }
 
 bool IsGpuWrittenVbRange(u64 va, u64 size) noexcept {
+    if (VbIbFastEnabled() && (g_gpu_vb_table.Version() & 1ull) == 0) {
+        return false;
+    }
     return g_gpu_vb_table.ContainsRange(va, size);
 }
 
@@ -8301,6 +8449,9 @@ void NoteGpuWrittenIbRange(u64 begin, u64 end) noexcept {
 }
 
 bool IsGpuWrittenIbRange(u64 va, u64 size) noexcept {
+    if (VbIbFastEnabled() && (g_gpu_ib_table.Version() & 1ull) == 0) {
+        return false;
+    }
     return g_gpu_ib_table.ContainsRange(va, size);
 }
 
