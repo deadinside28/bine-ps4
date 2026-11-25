@@ -2052,7 +2052,7 @@ void TestReadyGpuFlatPrep() {
     ExpectEq(offsetof(ReadyGpuPrepStage, images), 944, "gpu prep image slots offset");
     ExpectEq(offsetof(ReadyGpuPrepStage, samplers), 1908, "gpu prep sampler slots offset");
     ExpectEq(ReadyGpuPrepStagesOffset, 16, "gpu prep stages offset");
-    ExpectEq(ReadyGpuPrepPlanStride, 16384, "gpu prep plan stride");
+    ExpectEq(ReadyGpuPrepPlanStride, 24576, "gpu prep plan stride");
     ExpectEq(sizeof(ReadyGpuPrepDispatchPush), 40, "gpu prep dispatch push");
     ExpectEq(sizeof(ReadyGpuPrepControl), 32, "gpu prep verify control");
     // Rows: ReadyFlatArgs first, then the user data and packed index halves, then the
@@ -2762,6 +2762,162 @@ void TestReadyMultiStageGs() {
                      "Ready Geometry stage emits one vertex");
             ExpectEq(CountOpcode(words, spv::Op::OpEndPrimitive), 1,
                      "Ready Geometry stage ends one primitive");
+        }
+    }
+}
+
+void TestReadyNestedSrt() {
+    using Shader::AbiV2::ReadyFlatExtArgs;
+    using Shader::AbiV2::ReadyGpuDrawRow;
+    using Shader::AbiV2::ReadyGpuMultiDrawRow;
+    using Shader::AbiV2::ReadyGpuPrepPlan;
+    using Shader::AbiV2::ReadyGpuPrepPlanStride;
+    using Shader::AbiV2::ReadyGpuRowBytes;
+    using Shader::AbiV2::ReadyGpuRowExtOffset;
+    ExpectEq(sizeof(ReadyFlatExtArgs), 384, "nested SRT ext block size");
+    ExpectEq(ReadyGpuRowExtOffset(false), 1024, "nested SRT single ext offset");
+    ExpectEq(ReadyGpuRowExtOffset(true), 2176, "nested SRT multi ext offset");
+    ExpectEq(ReadyGpuRowBytes(false, true), 1408, "nested SRT single row bytes");
+    ExpectEq(ReadyGpuRowBytes(true, true), 2560, "nested SRT multi row bytes");
+    Expect(sizeof(ReadyGpuPrepPlan) <= ReadyGpuPrepPlanStride, "gpu prep plan fits in stride");
+
+    // 2nd-level nested SRT: s[2:3] -> SRT1[16] -> SRT2 -> S_LOAD_DWORDX4 (V# at +32) -> S_BUFFER_LOAD_DWORD.
+    // Note: SMRD sbase encodes SGPR pairs (code * 2).
+    GcnInst load_ptr = Make("S_LOAD_DWORDX2", Encoding::SMRD, InstCategory::ScalarMemory);
+    load_ptr.control.smrd.imm = 1;
+    load_ptr.control.smrd.count = 2;
+    load_ptr.control.smrd.offset = 4; // 16 bytes
+    Src(load_ptr, 0, OperandField::ScalarGPR, 1); // s[2:3]
+    Dst(load_ptr, 0, OperandField::ScalarGPR, 4);
+
+    GcnInst load_vsharp = Make("S_LOAD_DWORDX4", Encoding::SMRD, InstCategory::ScalarMemory);
+    load_vsharp.control.smrd.imm = 1;
+    load_vsharp.control.smrd.count = 4;
+    load_vsharp.control.smrd.offset = 8; // 32 bytes
+    Src(load_vsharp, 0, OperandField::ScalarGPR, 2); // s[4:5]
+    Dst(load_vsharp, 0, OperandField::ScalarGPR, 8);
+
+    GcnInst sbuf_load = Make("S_BUFFER_LOAD_DWORD", Encoding::SMRD, InstCategory::ScalarMemory);
+    sbuf_load.control.smrd.imm = 1;
+    sbuf_load.control.smrd.count = 1;
+    sbuf_load.control.smrd.offset = 0;
+    Src(sbuf_load, 0, OperandField::ScalarGPR, 4); // s[8:11]
+    Dst(sbuf_load, 0, OperandField::ScalarGPR, 12);
+
+    GcnInst mov_color = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(mov_color, 0, OperandField::ScalarGPR, 12);
+    Dst(mov_color, 0, OperandField::VectorGPR, 0);
+
+    GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+    exp.control.exp.target = 0;
+    exp.control.exp.en = 0xF;
+    exp.control.exp.done = 1;
+    exp.control.exp.vm = 1;
+    Src(exp, 0, OperandField::VectorGPR, 0);
+    Src(exp, 1, OperandField::VectorGPR, 0);
+    Src(exp, 2, OperandField::VectorGPR, 0);
+    Src(exp, 3, OperandField::VectorGPR, 0);
+
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{load_ptr, load_vsharp, sbuf_load, mov_color, exp, end};
+
+    // Verify Plan::BuildPlan traces 2nd-level nested_table + ptr_offset.
+    Cfg::Program cfg;
+    Cfg::Dominators dom;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    Expect(BuildPipeline(insts, cfg, dom, tree, ir), "nested SRT pipeline builds");
+    const auto plan = Plan::BuildPlan(ir);
+    const Plan::Resource* buf_res = nullptr;
+    for (const auto& r : plan.resources) {
+        if (r.kind == Plan::ResourceKind::Buffer) {
+            buf_res = &r;
+            break;
+        }
+    }
+    Expect(buf_res != nullptr, "nested SRT plan has a Buffer resource");
+    if (buf_res != nullptr) {
+        ExpectEq(buf_res->source_count, 4, "nested SRT V# has 4 sources");
+        Expect(buf_res->sources[0].table && buf_res->sources[0].nested_table,
+               "nested SRT source 0 is nested_table");
+        ExpectEq(buf_res->sources[0].root, 2, "nested SRT root is s2");
+        ExpectEq(buf_res->sources[0].ptr_offset, 16, "nested SRT ptr_offset is 16");
+        ExpectEq(buf_res->sources[0].offset, 32, "nested SRT offset is 32");
+    }
+
+    // Verify RootSpans rejects without allow_nested and admits with allow_nested.
+    {
+        u16 rmask = 0;
+        std::array<u32, 16> rbytes{};
+        std::string rreason;
+        Expect(!Vulkan::V2Ready::RootSpans(ir, rmask, rbytes, rreason, nullptr, false),
+               "RootSpans rejects 2nd-level SRT when allow_nested=false");
+        std::vector<Vulkan::ShaderV2::ReadyNestedSrtSpan> nspans;
+        Expect(Vulkan::V2Ready::RootSpans(ir, rmask, rbytes, rreason, &nspans, true),
+               "RootSpans admits 2nd-level SRT when allow_nested=true");
+        ExpectEq(nspans.size(), 1, "RootSpans records 1 nested SRT span");
+        if (!nspans.empty()) {
+            ExpectEq(nspans[0].root, 2, "nested span root=2");
+            ExpectEq(nspans[0].ptr_offset, 16, "nested span ptr_offset=16");
+            ExpectEq(nspans[0].bytes, 48, "nested span bytes=48");
+        }
+    }
+
+    // Verify V2BindTables::Resolve resolves a 2nd-level nested descriptor from guest memory.
+    if (buf_res != nullptr) {
+        extern int (*bb_test_memory_is_mapped)(uintptr_t, uint64_t);
+        auto* prev_mapped = bb_test_memory_is_mapped;
+        bb_test_memory_is_mapped = [](uintptr_t, uint64_t) { return 1; };
+        alignas(16) std::array<u32, 16> srt2{};
+        srt2[8] = 0x11223344u;
+        srt2[9] = 0x55667788u;
+        srt2[10] = 0x99AABBCCu;
+        srt2[11] = 0xDDEEFF00u;
+        const u64 srt2_addr = reinterpret_cast<uintptr_t>(srt2.data());
+        alignas(16) std::array<u32, 8> srt1{};
+        srt1[4] = u32(srt2_addr & 0xFFFFFFFFu);
+        srt1[5] = u32((srt2_addr >> 32) & 0xFFFFu);
+        const u64 srt1_addr = reinterpret_cast<uintptr_t>(srt1.data());
+        std::array<u32, 16> ud{};
+        ud[2] = u32(srt1_addr & 0xFFFFFFFFu);
+        ud[3] = u32((srt1_addr >> 32) & 0xFFFFu);
+        const auto binding = Vulkan::ShaderV2::MakeDescriptor(*buf_res, 0, 0);
+        ExpectEq(binding.nested_mask, 0xFu, "MakeDescriptor sets nested_mask=0xF");
+        std::array<u32, 8> resolved{};
+        Expect(Vulkan::V2BindTables::Resolve(binding, ud, resolved),
+               "V2BindTables::Resolve resolves 2nd-level nested SRT");
+        ExpectEq(resolved[0], 0x11223344u, "nested resolved dword 0");
+        ExpectEq(resolved[1], 0x55667788u, "nested resolved dword 1");
+        ExpectEq(resolved[2], 0x99AABBCCu, "nested resolved dword 2");
+        ExpectEq(resolved[3], 0xDDEEFF00u, "nested resolved dword 3");
+        bb_test_memory_is_mapped = prev_mapped;
+    }
+
+    // Verify SPIR-V generation + spirv-val for sg=64 and sg=32 (flat_only and verify).
+    for (const u32 sg : {64u, 32u}) {
+        for (const bool flat_only : {true, false}) {
+            Spirv::ReadyInfo ready{};
+            ready.page_shift = 16;
+            ready.tsharp_index = true;
+            ready.flat_roots = true;
+            ready.gpu_flat_prep = true;
+            ready.bda_const = true;
+            ready.flat_only = flat_only;
+            ready.verify = !flat_only;
+            ready.nested_srt = true;
+            std::vector<u32> words;
+            Spirv::Error error;
+            const bool ok =
+                Generate(insts, Spirv::Stage::Fragment, words, error, nullptr, nullptr, sg, nullptr,
+                         nullptr, false, nullptr, nullptr, nullptr, false, nullptr, nullptr, false,
+                         0, &ready);
+            Expect(ok, "Ready nested SRT fragment builds (sg=" + std::to_string(sg) +
+                           ", flat_only=" + std::to_string(flat_only) + "): " + error.reason);
+            if (ok) {
+                Expect(ValidateVulkan13(words),
+                       "Ready nested SRT fragment validates (sg=" + std::to_string(sg) +
+                           ", flat_only=" + std::to_string(flat_only) + ")");
+            }
         }
     }
 }

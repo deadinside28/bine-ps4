@@ -3,9 +3,11 @@
 #pragma once
 #include <array>
 #include <string>
+#include <vector>
 #include "common/types.h"
 
 namespace GcnV2::Ir { struct Program; }
+namespace Vulkan::ShaderV2 { struct ReadyNestedSrtSpan; }
 
 namespace Vulkan::V2Ready {
 /// `flat_only`: the flat-read form of this module (BB_V2_READY_FLAT_ONLY, or the pulled module's
@@ -15,5 +17,7 @@ namespace Vulkan::V2Ready {
                              bool flat_only = false);
 /// The initial live subset requires bounded, direct UD roots or proven library SRTs.
 bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
-               std::array<u32, 16>& bytes, std::string& reason);
+               std::array<u32, 16>& bytes, std::string& reason,
+               std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans = nullptr,
+               bool allow_nested = false);
 }

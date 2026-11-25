@@ -241,6 +241,10 @@ public:
     [[nodiscard]] std::span<const u32> ReadyRootBytes(u32 stage) const noexcept {
         return v2_ready_root_bytes[stage];
     }
+    [[nodiscard]] std::span<const ShaderV2::ReadyNestedSrtSpan> ReadyNestedSrts(
+        u32 stage) const noexcept {
+        return v2_ready_nested_srts[stage];
+    }
     /// BB_V2_READY_TSHARP_INDEX: the stage's force_degamma as the module's image spec keys saw
     /// it; the draw record rebuilds the spec key from the live T# with this flag.
     [[nodiscard]] bool ReadyForceDegamma(u32 stage) const noexcept {
@@ -352,6 +356,8 @@ protected:
     std::array<u16, Shader::MaxStageTypes> v2_ready_cpu_root_masks{};
     std::array<u16, Shader::MaxStageTypes> v2_ready_const_only_root_masks{};
     std::array<std::array<u32, 16>, Shader::MaxStageTypes> v2_ready_root_bytes{};
+    std::array<std::vector<ShaderV2::ReadyNestedSrtSpan>, Shader::MaxStageTypes>
+        v2_ready_nested_srts{};
     std::array<bool, Shader::MaxStageTypes> v2_ready_force_degamma{};
     bool table_draw_id = false; ///< the row is the pushed base plus gl_DrawID
     bool can_rebase_first_vertex = false; ///< BB_VERTEX_REBASE: the shift cannot alter v0
@@ -503,7 +509,9 @@ public:
                      u32 ready_refusal_stage_ = 0xFF, u8 ready_refusal_detail_ = 0,
                      bool uses_ready_scene_mip_bias_ = false,
                      std::array<u16, MaxShaderStages> ready_cpu_root_masks_ = {},
-                     std::array<u16, MaxShaderStages> ready_const_only_root_masks_ = {});
+                     std::array<u16, MaxShaderStages> ready_const_only_root_masks_ = {},
+                     std::array<std::vector<ShaderV2::ReadyNestedSrtSpan>, MaxShaderStages>
+                         ready_nested_srts_ = {});
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()

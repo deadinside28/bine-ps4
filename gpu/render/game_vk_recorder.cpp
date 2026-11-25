@@ -4498,16 +4498,26 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 verify_prep ? VerifyRowPtr(slot) : RowPtr(slot);
             if (host_eligible && dst_row != nullptr) {
                 const bool typed_hw = ShaderV2::ReadyTypedHwWanted();
+                const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
+                const u32 row_bytes = Shader::AbiV2::ReadyGpuRowBytes(false, nested_srt);
                 std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
                 if (typed_hw) {
                     pull = dst_row->pull;
                 }
+                Shader::AbiV2::ReadyFlatExtArgs* ext =
+                    nested_srt ? reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(
+                                     reinterpret_cast<u8*>(dst_row) +
+                                     Shader::AbiV2::ReadyGpuRowExtOffset(false))
+                               : nullptr;
                 if (DrawCacheOptEnabled()) {
                     if (typed_hw || verify_prep) {
                         dst_row->pull.fill({});
                     }
+                    if (ext != nullptr) {
+                        std::memset(ext, 0, sizeof(*ext));
+                    }
                     (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
-                                                dst_row->flat, pull, false);
+                                                dst_row->flat, pull, false, ext);
                     const std::size_t n_vs = std::min(vs_ud.size(), dst_row->vs_ud.size());
                     std::copy_n(vs_ud.begin(), n_vs, dst_row->vs_ud.begin());
                     if (n_vs < dst_row->vs_ud.size()) {
@@ -4520,9 +4530,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     }
                     dst_row->motion_param = 0;
                 } else {
-                    std::memset(dst_row, 0, sizeof(*dst_row));
+                    std::memset(dst_row, 0, row_bytes);
                     (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
-                                                dst_row->flat, pull, false);
+                                                dst_row->flat, pull, false, ext);
                     std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), dst_row->vs_ud.size()),
                                 dst_row->vs_ud.begin());
                     std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst_row->ps_ud.size()),
@@ -4537,7 +4547,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 }
                 if (verify_prep) {
                     const u64 ref_bda =
-                        VerifyRowsBaseBda() + u64(slot) * sizeof(Shader::AbiV2::ReadyGpuDrawRow);
+                        VerifyRowsBaseBda() + u64(slot) * row_bytes;
                     input->flags |= Shader::AbiV2::ReadyGpuPrepInputVerify;
                     input->verify_row_bda_lo = u32(ref_bda);
                     input->verify_row_bda_hi = u32(ref_bda >> 32);
