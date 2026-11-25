@@ -800,7 +800,7 @@ void TemporalUpscaler::RunScaled() {
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
     const bool spatial = BbSettings::IsSpatial(BbSettings::Get().upscaler);
-    static const bool lean = bb_env_on("BB_FSR4_LEAN");
+    static const bool lean = !bb_env_off("BB_FSR4_LEAN");
     const bool is_fsr4_path = !spatial && !UseDlss() &&
                               BbSettings::Get().upscaler != BbSettings::UpscalerTaa && UseFsr4();
     if (!spatial) { // FSR 1 takes no motion vectors

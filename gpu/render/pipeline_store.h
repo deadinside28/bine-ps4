@@ -124,7 +124,7 @@ constexpr u32 ShaderV2ModuleVersion = 42u;
                         (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0 ? 0x1000000000ull : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC") != 0 ? 0x2000000000ull : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0 ? 0x4000000000ull : 0) ^
-                        (bb_env_on("BB_V2_READY_NESTED_SRT") != 0 ? 0x8000000000ull : 0);
+                        (ShaderV2::ReadyNestedSrtWanted() ? 0x8000000000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }
