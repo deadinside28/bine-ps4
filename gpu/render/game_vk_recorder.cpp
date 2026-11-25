@@ -12,6 +12,7 @@
 #include <mutex>
 #include <vector>
 
+#include "buffers/buffer_cache.h"
 #include "cp/command_processor.h"
 #include "cp/cp_pm4.h"
 #include "gnm_lib/bbport_gnm_ready.h"
@@ -249,6 +250,7 @@ struct Counters {
     std::atomic<u64> zero_ab_exec_mem_true_vb{0};
     std::atomic<u64> zero_ab_exec_mem_true_ib{0};
     std::atomic<u64> zero_ab_gpu_vb_twin_draws{0};
+    std::atomic<u64> zero_ab_gpu_vb_hw_draws{0};
     std::atomic<u64> zero_ab_gpu_ib_mirror_draws{0};
     std::atomic<u64> zero_ab_no_a_draws{0};
     std::atomic<u64> dcb_dwords_skipped{0};
@@ -1810,6 +1812,39 @@ bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out)
     return out.byte_size - 1 <= ~u64{0} - out.base;
 }
 
+/// Resolves `[va, va + size)` to a valid GpuMemory VRAM mirror buffer if the entire range is
+/// covered by a single mirror and all spanned blocks are valid. Reads ValidVersion() before and
+/// after to guard against TOCTOU.
+bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 size,
+                                vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
+                                u64& out_valid_version) noexcept {
+    if (memory == nullptr || va == 0 || size == 0 || size > ~u64{0} - va) {
+        return false;
+    }
+    const u64 valid_version = memory->ValidVersion();
+    const auto mirror = memory->MirrorAt(va);
+    if (!mirror || mirror->buffer == VK_NULL_HANDLE || va < mirror->base ||
+        size > (mirror->base + mirror->size) - va) {
+        return false;
+    }
+    const u32 block_shift = memory->BlockShift();
+    const u64 first_block = va >> block_shift;
+    const u64 end_block = ((va + size - 1) >> block_shift) + 1;
+    if (!memory->AllValid(first_block, end_block) || memory->ValidVersion() != valid_version) {
+        return false;
+    }
+    out_buffer = vk::Buffer(mirror->buffer);
+    out_offset = va - mirror->base;
+    out_valid_version = valid_version;
+    return true;
+}
+
+bool TryResolveMirrorBuffer(u64 va, u64 size, vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
+                            u64& out_valid_version) noexcept {
+    return TryResolveMirrorBufferFrom(g_gpu_memory, va, size, out_buffer, out_offset,
+                                      out_valid_version);
+}
+
 bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
                   IndexSource& out) noexcept {
     if (g_gpu_memory == nullptr) {
@@ -1820,28 +1855,21 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
         return false;
     }
     if (GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size)) {
-        const u64 valid_version = g_gpu_memory->ValidVersion();
-        if (const auto mirror = g_gpu_memory->MirrorAt(range.base)) {
-            const u64 mirror_end = mirror->base + mirror->size;
-            if (mirror->buffer != VK_NULL_HANDLE && range.base >= mirror->base &&
-                range.byte_size <= mirror_end - range.base) {
-                const u32 block_shift = g_gpu_memory->BlockShift();
-                const u64 first_block = range.base >> block_shift;
-                const u64 end_block = ((range.base + range.byte_size - 1) >> block_shift) + 1;
-                if (g_gpu_memory->AllValid(first_block, end_block) &&
-                    g_gpu_memory->ValidVersion() == valid_version) {
-                    out.buffer = vk::Buffer(mirror->buffer);
-                    out.offset = range.base - mirror->base;
-                    out.type = range.index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
-                    out.count = range.count;
-                    out.first_index = 0;
-                    out.va = range.base;
-                    out.byte_size = range.byte_size;
-                    out.is_mirror = true;
-                    out.valid_version = valid_version;
-                    return true;
-                }
-            }
+        vk::Buffer mirror_buf{};
+        vk::DeviceSize mirror_off = 0;
+        u64 valid_version = 0;
+        if (TryResolveMirrorBuffer(range.base, range.byte_size, mirror_buf, mirror_off,
+                                   valid_version)) {
+            out.buffer = mirror_buf;
+            out.offset = mirror_off;
+            out.type = range.index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+            out.count = range.count;
+            out.first_index = 0;
+            out.va = range.base;
+            out.byte_size = range.byte_size;
+            out.is_mirror = true;
+            out.valid_version = valid_version;
+            return true;
         }
     }
     BbLayer::InPlaceBinding binding{};
@@ -4375,6 +4403,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_sizes{};
     std::array<VbMergedRange, kMaxHwVertexAttributes> vb_merged_ranges{};
     u32 vb_merged_count = 0;
+    std::array<bool, kMaxHwVertexAttributes> hw_vb_is_mirror{};
+    bool draw_has_mirror_vb = false;
+    bool draw_has_vb_barrier = false;
+    u64 draw_mirror_valid_version = 0;
     u64 vb_source_version = 0;
     if (use_hw_vi) {
         const RecordProfScope bine_prof{ctx, RecordProf::ResolveVb};
@@ -4396,27 +4428,67 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         } else if (GpuVbIbEnabled() && hw_vi.count > 0) {
             bool gpu_vb_hit = false;
-            if (vbib_fast) {
-                if ((g_gpu_vb_table.Version() & 1ull) != 0) {
-                    for (u32 m = 0; m < vb_merged_count; ++m) {
-                        const u64 va = vb_merged_ranges[m].begin;
-                        const u64 sz = vb_merged_ranges[m].end - vb_merged_ranges[m].begin;
-                        if (va != 0 && sz != 0 && IsGpuWrittenVbRange(va, sz)) {
-                            gpu_vb_hit = true;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                for (u32 i = 0; i < hw_vi.count; ++i) {
-                    if (hw_vi.vas[i] != 0 && hw_vi.sizes[i] != 0 &&
-                        IsGpuWrittenVbRange(hw_vi.vas[i], hw_vi.sizes[i])) {
+            bool gpu_vb_need_twin = false;
+            const bool hw_vb_ok = GpuVbHwEnabled();
+            const bool table_nonempty = !vbib_fast || (g_gpu_vb_table.Version() & 1ull) != 0;
+            if (table_nonempty && vbib_fast && !hw_vb_ok) {
+                for (u32 m = 0; m < vb_merged_count; ++m) {
+                    const u64 va = vb_merged_ranges[m].begin;
+                    const u64 sz = vb_merged_ranges[m].end - vb_merged_ranges[m].begin;
+                    if (va != 0 && sz != 0 && IsGpuWrittenVbRange(va, sz)) {
                         gpu_vb_hit = true;
+                        gpu_vb_need_twin = true;
                         break;
                     }
                 }
+            } else if (table_nonempty) {
+                for (u32 i = 0; i < hw_vi.count; ++i) {
+                    const u64 va = hw_vi.vas[i];
+                    const u64 size = hw_vi.sizes[i];
+                    if (va == 0 || size == 0 || !IsGpuWrittenVbRange(va, size)) {
+                        continue;
+                    }
+                    gpu_vb_hit = true;
+                    if (!hw_vb_ok) {
+                        gpu_vb_need_twin = true;
+                        break;
+                    }
+                    vk::Buffer mirror_buf{};
+                    vk::DeviceSize mirror_off = 0;
+                    u64 valid_version = 0;
+                    if (TryResolveMirrorBuffer(va, size, mirror_buf, mirror_off, valid_version)) {
+                        if (draw_has_mirror_vb && valid_version != draw_mirror_valid_version) {
+                            gpu_vb_need_twin = true;
+                            break;
+                        }
+                        hw_vb_buffers[i] = mirror_buf;
+                        hw_vb_offsets[i] = mirror_off;
+                        hw_vb_is_mirror[i] = true;
+                        draw_has_mirror_vb = true;
+                        draw_has_vb_barrier = true;
+                        draw_mirror_valid_version = valid_version;
+                        continue;
+                    }
+                    // No valid mirror covers the whole range: if no mirror holds any valid or
+                    // GPU-modified data in [va, va + size), the GPU wrote directly to the in-place
+                    // buffer already resolved above and a VertexAttributeInput barrier suffices.
+                    const u32 block_shift = g_gpu_memory != nullptr ? g_gpu_memory->BlockShift() : 16;
+                    const u64 first_block = va >> block_shift;
+                    const u64 end_block =
+                        ((size > ~u64{0} - va ? ~u64{0} : va + size - 1) >> block_shift) + 1;
+                    if (g_gpu_memory != nullptr && g_buffer_cache != nullptr &&
+                        !g_gpu_memory->AnyValid(first_block, end_block) &&
+                        !g_buffer_cache->HasMirrorGpuModifiedInRange(va, size)) {
+                        draw_has_vb_barrier = true;
+                        continue;
+                    }
+                    gpu_vb_need_twin = true;
+                    break;
+                }
             }
-            if (gpu_vb_hit) {
+            if (gpu_vb_need_twin) {
+                draw_has_mirror_vb = false;
+                draw_has_vb_barrier = false;
                 if (pub->twin_ready.load(std::memory_order_acquire)) {
                     use_pulled_twin = true;
                     use_hw_vi = false;
@@ -4428,6 +4500,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     ReportDrawReject("vfetch_gpu_vb", nullptr, stream, pub);
                     return reject_fate(ZeroAbInlineReason::RecVfetch);
                 }
+            } else if (gpu_vb_hit && draw_has_vb_barrier && ReportEnabled()) {
+                NoteZeroAbGpuVbHwDraw();
             }
         }
     }
@@ -4489,7 +4563,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 (span.has_in_place &&
                  (span.gpu_write_seq != live_source_version ||
                   (use_hw_vi && hw_vi.count > 0 && g_gpu_memory != nullptr &&
-                   span.gpu_write_seq != vb_source_version)))) {
+                   span.gpu_write_seq != vb_source_version))) ||
+                ((span.has_mirror_ib || span.has_mirror_vb) && draw_has_mirror_vb &&
+                 span.expected_valid_version != draw_mirror_valid_version)) {
                 CloseSpan(ctx, CloseReason::EnvChange);
             }
         }
@@ -4519,7 +4595,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
         RecordedSpan& span = ctx.build.span;
         if (index.is_mirror) {
-            if (span.has_mirror_ib && span.expected_valid_version != index.valid_version) {
+            if (((span.has_mirror_ib || span.has_mirror_vb) &&
+                 span.expected_valid_version != index.valid_version) ||
+                (draw_has_mirror_vb && draw_mirror_valid_version != index.valid_version)) {
                 CloseSpan(ctx, CloseReason::DrawReject);
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }
@@ -5023,7 +5101,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     bool has_hw_vb = false;
     if (use_hw_vi && hw_vi.count > 0 && g_gpu_memory != nullptr) {
         const u32 block_shift = g_gpu_memory->BlockShift();
-        if (vbib_fast) {
+        if (vbib_fast && !draw_has_mirror_vb) {
             for (u32 m = 0; m < vb_merged_count; ++m) {
                 const u64 va = vb_merged_ranges[m].begin;
                 const u64 end = vb_merged_ranges[m].end;
@@ -5069,6 +5147,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         } else {
             for (u32 i = 0; i < hw_vi.count; ++i) {
+                if (hw_vb_is_mirror[i]) {
+                    continue;
+                }
                 const u64 va = hw_vi.vas[i];
                 const u64 size = hw_vi.sizes[i];
                 if (va != 0 && size != 0) {
@@ -5103,6 +5184,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 }
             }
         }
+    }
+    if (draw_has_mirror_vb) {
+        span.has_mirror_vb = true;
+        span.expected_valid_version = draw_mirror_valid_version;
+    }
+    if (draw_has_vb_barrier) {
+        span.has_vb_barrier = true;
     }
     span.has_in_place = span.has_in_place || (indexed && !index.is_mirror) || has_hw_vb;
     ctx.build.any_draw = true;
@@ -7589,15 +7677,16 @@ void Report() noexcept {
     }
     if ((zero_ab.exec_mem_src_vb | zero_ab.exec_mem_src_ib | zero_ab.exec_mem_false_col |
          zero_ab.exec_mem_true_vb | zero_ab.exec_mem_true_ib | zero_ab.gpu_vb_twin_draws |
-         zero_ab.gpu_ib_mirror_draws) != 0) {
+         zero_ab.gpu_vb_hw_draws | zero_ab.gpu_ib_mirror_draws) != 0) {
         std::printf("Zero-AB exec_mem detail: src_vb %llu, src_ib %llu, false_col %llu, "
-                    "true_vb %llu, true_ib %llu, per_va_twin %llu, mirror_ib %llu\n",
+                    "true_vb %llu, true_ib %llu, per_va_twin %llu, gpu_vb_hw %llu, mirror_ib %llu\n",
                     (unsigned long long)zero_ab.exec_mem_src_vb,
                     (unsigned long long)zero_ab.exec_mem_src_ib,
                     (unsigned long long)zero_ab.exec_mem_false_col,
                     (unsigned long long)zero_ab.exec_mem_true_vb,
                     (unsigned long long)zero_ab.exec_mem_true_ib,
                     (unsigned long long)zero_ab.gpu_vb_twin_draws,
+                    (unsigned long long)zero_ab.gpu_vb_hw_draws,
                     (unsigned long long)zero_ab.gpu_ib_mirror_draws);
     }
     if (V2ReadyCensus::Enabled() && zero_ab.rec_nocand_nonready != 0) {
@@ -8433,6 +8522,20 @@ bool GpuVbIbEnabled() noexcept {
     return on;
 }
 
+bool GpuVbHwEnabled() noexcept {
+    static const bool on = GpuVbIbEnabled() && bb_env_on("BB_GAME_VK_DIRECT_GPU_VB_HW");
+    return on;
+}
+
+bool TryResolveMirrorBufferForTest(u64 va, u64 size, vk::Buffer& out_buffer, u64& out_offset,
+                                   u64& out_valid_version) noexcept {
+    vk::DeviceSize offset = 0;
+    const bool ok = TryResolveMirrorBufferFrom(&BbLayer::GpuMemory::Get(), va, size, out_buffer,
+                                               offset, out_valid_version);
+    out_offset = offset;
+    return ok;
+}
+
 void NoteGpuWrittenVbRange(u64 begin, u64 end) noexcept {
     g_gpu_vb_table.NoteRange(begin, end);
 }
@@ -8487,6 +8590,10 @@ void NoteZeroAbGpuVbTwinDraw() noexcept {
     g_count.zero_ab_gpu_vb_twin_draws.fetch_add(1, std::memory_order_relaxed);
 }
 
+void NoteZeroAbGpuVbHwDraw() noexcept {
+    g_count.zero_ab_gpu_vb_hw_draws.fetch_add(1, std::memory_order_relaxed);
+}
+
 void NoteZeroAbGpuIbMirrorDraw() noexcept {
     g_count.zero_ab_gpu_ib_mirror_draws.fetch_add(1, std::memory_order_relaxed);
 }
@@ -8526,6 +8633,8 @@ ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept {
     out.exec_mem_true_ib = g_count.zero_ab_exec_mem_true_ib.exchange(0, std::memory_order_relaxed);
     out.gpu_vb_twin_draws =
         g_count.zero_ab_gpu_vb_twin_draws.exchange(0, std::memory_order_relaxed);
+    out.gpu_vb_hw_draws =
+        g_count.zero_ab_gpu_vb_hw_draws.exchange(0, std::memory_order_relaxed);
     out.gpu_ib_mirror_draws =
         g_count.zero_ab_gpu_ib_mirror_draws.exchange(0, std::memory_order_relaxed);
     out.no_a_draws = g_count.zero_ab_no_a_draws.exchange(0, std::memory_order_relaxed);
