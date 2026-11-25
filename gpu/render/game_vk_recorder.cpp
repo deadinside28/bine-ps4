@@ -781,10 +781,10 @@ bool PipeMemoEnabled() noexcept {
     static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_PIPE_MEMO");
     return on;
 }
-/// BB_GAME_VK_DIRECT_VBIB_FAST (default 0): accelerate resolve_vb, resolve_index, and
-/// non-Vulkan vk_record bookkeeping.
+/// BB_GAME_VK_DIRECT_VBIB_FAST (default 1 with BB_GAME_VK_DIRECT): accelerate resolve_vb,
+/// resolve_index, and non-Vulkan vk_record bookkeeping.
 bool VbIbFastEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_VBIB_FAST");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_VBIB_FAST");
     return on;
 }
 /// BB_GAME_VK_DIRECT_EARLY_REJECT (default 1): reject motion_dynamic, zero-index, and known
@@ -806,16 +806,17 @@ bool DrawCacheEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DRAW_CACHE");
     return on;
 }
-/// BB_GAME_VK_DIRECT_DRAW_CACHE_OPT (off): optimize DrawCache/ResCache hit rate and HostPrep
-/// row zeroing (ordinal_overflow caching, multi-pass lookup, self_contained validation across
-/// stream.serial, tag_refresh fast-path, larger heap caches, partial row zeroing).
+/// BB_GAME_VK_DIRECT_DRAW_CACHE_OPT (default 1 with DrawCache): optimize DrawCache/ResCache hit
+/// rate and HostPrep row zeroing (ordinal_overflow caching, multi-pass lookup, self_contained
+/// validation across stream.serial, tag_refresh fast-path, larger heap caches, partial row zeroing).
 bool DrawCacheOptEnabled() noexcept {
-    static const bool on = DrawCacheEnabled() && bb_env_on("BB_GAME_VK_DIRECT_DRAW_CACHE_OPT");
+    static const bool on = DrawCacheEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_DRAW_CACHE_OPT");
     return on;
 }
-/// BB_GAME_VK_DIRECT_DYN_DIFF (off): emit only changed dynamic-state groups inside each secondary.
+/// BB_GAME_VK_DIRECT_DYN_DIFF (default 1 with BB_GAME_VK_DIRECT): emit only changed dynamic-state
+/// groups inside each secondary.
 bool DynDiffEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_DYN_DIFF");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DYN_DIFF");
     return on;
 }
 /// BB_GAME_VK_DIRECT_RANGE_FAST (off): ObserveDcbRange's repeated-call fast path runs without
@@ -2117,7 +2118,7 @@ bool WitnessExtEnabledImpl() noexcept {
     if (ov >= 0) {
         return ov != 0;
     }
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_WITNESS_EXT");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_WITNESS_EXT");
     return enabled;
 }
 
@@ -8262,12 +8263,12 @@ bool TmaskSpanEnabled() noexcept {
 }
 
 bool TmaskInPassEnabled() noexcept {
-    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_TMASK_IN_PASS");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_TMASK_IN_PASS");
     return enabled;
 }
 
 bool SmaskInPassEnabled() noexcept {
-    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_SMASK_IN_PASS");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SMASK_IN_PASS");
     return enabled;
 }
 
@@ -8313,7 +8314,7 @@ bool UpscalerEnabled() noexcept {
 }
 
 bool OcclusionBatchEnabled() noexcept {
-    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_OCCLUSION_BATCH");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_OCCLUSION_BATCH");
     return enabled;
 }
 
@@ -8604,7 +8605,7 @@ bool GpuVbIbEnabled() noexcept {
 }
 
 bool GpuVbHwEnabled() noexcept {
-    static const bool on = GpuVbIbEnabled() && bb_env_on("BB_GAME_VK_DIRECT_GPU_VB_HW");
+    static const bool on = GpuVbIbEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_GPU_VB_HW");
     return on;
 }
 
