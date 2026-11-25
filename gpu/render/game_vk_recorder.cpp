@@ -4167,6 +4167,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             const bool depth_unused_ok =
                 formats.depth_format == vk::Format::eUndefined &&
                 formats.stencil_format == vk::Format::eUndefined &&
+                !effective->depth_control.depth_enable &&
+                !effective->depth_control.stencil_enable &&
+                !effective->depth_control.depth_bounds_enable &&
                 (TmaskInPassEnabled() || SmaskInPassEnabled() || OcclusionBatchEnabled());
             const bool unused_attachments_ok =
                 g_instance != nullptr && g_instance->HasDynamicRenderingUnusedAttachments() &&

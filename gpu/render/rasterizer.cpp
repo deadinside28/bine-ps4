@@ -773,23 +773,20 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.formats.num_color_attachments == pending_game_vk.formats.num_color_attachments &&
             span.formats.color_formats == pending_game_vk.formats.color_formats &&
             span.formats.color_samples == pending_game_vk.formats.color_samples;
-        const bool join_color_unused_ok =
-            span.formats.num_color_attachments == 0 &&
-            pending_game_vk.formats.num_color_attachments > 0 &&
-            ((GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported() &&
-              regs.color_target_mask.raw == 0) ||
-             (GameVkDirect::SmaskInPassEnabled() && regs.color_shader_mask.raw == 0));
         const bool join_depth_match =
             span.formats.depth_format == pending_game_vk.formats.depth_format &&
             span.formats.stencil_format == pending_game_vk.formats.stencil_format;
         const bool join_depth_unused_ok =
             span.formats.depth_format == vk::Format::eUndefined &&
             span.formats.stencil_format == vk::Format::eUndefined &&
+            !regs.depth_control.depth_enable &&
+            !regs.depth_control.stencil_enable &&
+            !regs.depth_control.depth_bounds_enable &&
             (GameVkDirect::TmaskInPassEnabled() || GameVkDirect::SmaskInPassEnabled() ||
              GameVkDirect::OcclusionBatchEnabled());
         const bool join_unused_attachments_ok =
             instance.HasDynamicRenderingUnusedAttachments() &&
-            (join_color_match || join_color_unused_ok) &&
+            join_color_match &&
             (join_depth_match || join_depth_unused_ok) &&
             span.formats.rasterization_samples == pending_game_vk.formats.rasterization_samples &&
             span.formats.mixed_depth_samples == pending_game_vk.formats.mixed_depth_samples &&
@@ -836,23 +833,22 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             pending_game_vk.table_epoch == V2Ready::PublishedEpoch();
         const bool ok_mrt =
             key.mrt_mask == pending_game_vk.mrt_mask ||
-            (instance.HasDynamicRenderingUnusedAttachments() && key.mrt_mask == 0 &&
-             pending_game_vk.mrt_mask != 0 &&
-             ((GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported() &&
-               regs.color_target_mask.raw == 0) ||
-              (GameVkDirect::SmaskInPassEnabled() && regs.color_shader_mask.raw == 0)));
+            (GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported() &&
+             instance.HasDynamicRenderingUnusedAttachments() && key.mrt_mask == 0 &&
+             regs.color_target_mask.raw == 0 && pending_game_vk.mrt_mask != 0 &&
+             span.formats.num_color_attachments == pending_game_vk.formats.num_color_attachments);
         const bool merge_flags_on = GameVkDirect::TmaskInPassEnabled() ||
                                     GameVkDirect::SmaskInPassEnabled() ||
                                     GameVkDirect::OcclusionBatchEnabled();
         const bool ok_depth =
             (bool(regs.depth_control.depth_enable) == pending_game_vk.depth_enable ||
              (merge_flags_on && instance.HasDynamicRenderingUnusedAttachments() &&
-              pending_game_vk.depth_enable)) &&
+              pending_game_vk.depth_enable && !regs.depth_control.depth_bounds_enable)) &&
             (bool(regs.depth_control.depth_write_enable) == pending_game_vk.depth_write_enable ||
              (merge_flags_on && pending_game_vk.depth_write_enable)) &&
             (bool(regs.depth_control.stencil_enable) == pending_game_vk.stencil_enable ||
              (merge_flags_on && instance.HasDynamicRenderingUnusedAttachments() &&
-              pending_game_vk.stencil_enable));
+              pending_game_vk.stencil_enable && !regs.depth_control.depth_bounds_enable));
         const bool ok_misc =
             key.num_samples == pending_game_vk.num_samples &&
             key.motion_vectors == pending_game_vk.motion_vectors &&
