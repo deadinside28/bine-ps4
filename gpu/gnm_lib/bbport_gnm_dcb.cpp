@@ -21,6 +21,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
+#include "render/game_vk_hook_direct.h"
 #include "render/game_vk_recorder.h"
 #include "render/v2_ready_hook_traps.h"
 #include "shim/gnm_state.h"
@@ -182,7 +183,8 @@ DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
     return {beginptr, cmdptr, endptr};
 }
 
-void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
+void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr, u32 index_count = 0,
+                     u32 index_offset = 0) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState dcb_state = TrackDcb(rdi, method);
@@ -192,7 +194,8 @@ void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr) {
     if (Vulkan::GameVkDirect::Enabled()) {
         if (method <= kDrawIndexOffset) {
             Vulkan::GameVkDirect::ObserveDcbDraw(rdi, u32(method), dcb_state.beginptr,
-                                                 dcb_state.endptr, dcb_state.cmdptr, index_addr);
+                                                 dcb_state.endptr, dcb_state.cmdptr, index_addr,
+                                                 index_count, index_offset);
         } else {
             // An indirect draw's arguments are resolved from memory the DCB does not carry: the
             // run a secondary could continue ends before it.
@@ -227,7 +230,9 @@ void ObserveStateCore(DcbMethod method, u64 rdi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, method);
-    NoteDcbRange(rdi, st);
+    if (!Vulkan::GameVkDirect::HookDirectOn()) {
+        NoteDcbRange(rdi, st);
+    }
     g_state_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -239,6 +244,37 @@ void ObserveSyncCore(DcbMethod method, u64 rdi) {
     if (Vulkan::GameVkDirect::Enabled()) {
         Vulkan::GameVkDirect::CloseDcbSpan(rdi);
     }
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        u32 bytes = 0;
+        u32 hook_id = 0;
+        switch (method) {
+        case kTriggerEvent:
+            bytes = 8u;
+            hook_id = 0x1075DA0u;
+            break;
+        case kFlushShaderCachesAndWait:
+            bytes = 28u;
+            hook_id = 0x1075E10u;
+            break;
+        case kWriteAtEndOfPipe:
+            bytes = 24u;
+            hook_id = 0x10778F0u;
+            break;
+        case kWaitOnAddress:
+            bytes = 28u;
+            hook_id = 0x1077B30u;
+            break;
+        case kDmaData:
+            bytes = 28u;
+            hook_id = 0x1073E60u;
+            break;
+        default:
+            break;
+        }
+        if (bytes != 0) {
+            Vulkan::GameVkDirect::ObserveHookAdvanceRaw(rdi, bytes, hook_id);
+        }
+    }
     g_sync_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -247,6 +283,9 @@ void ObserveIndexBufferCore(u64 rdi, u64 rsi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     TrackDcb(rdi, kSetIndexBuffer);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetIndexBuffer(rdi, rsi);
+    }
     if (rsi) {
         BbGnmObjects::PublishTransientBuffer(rsi & ~1ull, 0);
     }
@@ -260,6 +299,11 @@ void ObserveRenderTargetCore(u64 tag, u64 rdi, u64 rsi, u64 rdx) {
     TrackDcb(rdi, kSetRenderTarget);
     if (Vulkan::GameVkDirect::Enabled()) {
         Vulkan::GameVkDirect::CloseDcbSpan(rdi);
+    }
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetRenderTarget(rdi, u32(rsi),
+                                                         reinterpret_cast<const u32*>(rdx),
+                                                         BbGnmLib::MatchedSdk(tag));
     }
     if (u32(rsi) < Gcn::NUM_COLOR_BUFFERS && rdx != 0) {
         const auto* words = reinterpret_cast<const u32*>(rdx);
@@ -284,6 +328,10 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
     if (Vulkan::GameVkDirect::Enabled()) {
         Vulkan::GameVkDirect::CloseDcbSpan(rdi);
     }
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetDepthRenderTarget(rdi,
+                                                              reinterpret_cast<const u32*>(rsi));
+    }
     if (rsi != 0) {
         Gcn::DepthBuffer db{};
         std::memcpy(&db, reinterpret_cast<const void*>(rsi), sizeof(db));
@@ -301,8 +349,12 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 
 // SDK 4.00 matches ComputeCommandBuffer::set{V,T,S}sharpInUserData(ccb, start_slot, sharp),
 // whereas SDK 1.75..2.50 match DrawCommandBuffer::set{V,T,S}sharpInUserData(dcb, stage, slot, sharp).
-void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
+void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool direct = Vulkan::GameVkDirect::Enabled();
+    if (Vulkan::GameVkDirect::HookDirectEnabled() && BbGnmLib::MatchedSdk(tag) != kSdk400) {
+        Vulkan::GameVkDirect::ObserveHookSetUserData(
+            rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10761A0u);
+    }
     if ((BbGnmReady::Wanted() || direct) && rdi != 0 && (rdi & 0x7u) == 0) {
         // Read the range once here: it arms the recorder even when the object hooks below are
         // off (the early return), and the ready ticket needs the same cmdptr.
@@ -359,11 +411,15 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     FinishSample(sampled, start);
 }
 
-void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
+void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetTsharpInUserData);
     NoteDcbRange(rdi, st);
+    if (Vulkan::GameVkDirect::HookDirectEnabled() && BbGnmLib::MatchedSdk(tag) != kSdk400) {
+        Vulkan::GameVkDirect::ObserveHookSetUserData(
+            rdi, 48u, u32(rsi), u32(rdx), 8u, reinterpret_cast<const u32*>(rcx), 0x1076240u);
+    }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
     }
@@ -388,11 +444,15 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
     FinishSample(sampled, start);
 }
 
-void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
+void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetSsharpInUserData);
     NoteDcbRange(rdi, st);
+    if (Vulkan::GameVkDirect::HookDirectEnabled() && BbGnmLib::MatchedSdk(tag) != kSdk400) {
+        Vulkan::GameVkDirect::ObserveHookSetUserData(
+            rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10762F0u);
+    }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
     }
@@ -410,11 +470,14 @@ void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rdx, u64 rcx) {
 // in the reference SDK and in the 4.00 variant the signature table carries: both prologues save
 // rcx before the call writes the SET_SH_REG pair. (V/T#/S# have a 3-argument 4.00 form that puts
 // the sharp in rdx; setPointerInUserData has no such form.)
-void ObserveSetPointerCore(u64 rdi, u64 pointer) {
+void ObserveSetPointerCore(u64 rdi, u64 rsi, u64 rdx, u64 pointer) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetPointerInUserData);
     NoteDcbRange(rdi, st);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetPointerInUserData(rdi, u32(rsi), u32(rdx), pointer);
+    }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
     }
@@ -430,6 +493,9 @@ void ObserveSetPointerCore(u64 rdi, u64 pointer) {
 }
 
 void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAllocate(rdi, u32(rsi), u32(rdx));
+    }
     if (!BbGnmObjects::Enabled()) {
         if ((BbGnmConsts::SliceTracking() || BbGnmAdmitContracts::Enabled()) && rdi != 0 &&
             (rdi & 0x7u) == 0) {
@@ -581,7 +647,7 @@ void ObserveSetLibOnlyCore(u64 rdi) {
     u64 endptr = 0;
     u64 cmdptr = 0;
     const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
-    if (have_dcb && Vulkan::GameVkDirect::Enabled()) {
+    if (have_dcb && Vulkan::GameVkDirect::Enabled() && !Vulkan::GameVkDirect::HookDirectOn()) {
         Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
     }
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
@@ -622,35 +688,266 @@ void ObserveSetLibOnlyCore(u64 rdi) {
     }
 
 void ObserveDrawIndex(u32, const Core::GuestRegisterSnapshot& r) {
-    ObserveDrawCore(kDrawIndex, r.rdi, r.rdx);
+    ObserveDrawCore(kDrawIndex, r.rdi, r.rdx, u32(r.rsi), 0);
 }
 void __attribute__((sysv_abi)) ObserveDrawIndexFast(u64, const Core::FastEntryArgs* a) {
-    ObserveDrawCore(kDrawIndex, a->rdi, a->rdx);
+    ObserveDrawCore(kDrawIndex, a->rdi, a->rdx, u32(a->rsi), 0);
 }
 
-BB_DCB_DRAW_NOADDR_HANDLER(DrawIndexAuto, kDrawIndexAuto)
-BB_DCB_DRAW_NOADDR_HANDLER(DrawIndexOffset, kDrawIndexOffset)
+void ObserveDrawIndexAuto(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveDrawCore(kDrawIndexAuto, r.rdi, 0, u32(r.rsi), 0);
+}
+void __attribute__((sysv_abi)) ObserveDrawIndexAutoFast(u64, const Core::FastEntryArgs* a) {
+    ObserveDrawCore(kDrawIndexAuto, a->rdi, 0, u32(a->rsi), 0);
+}
+
+void ObserveDrawIndexOffset(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveDrawCore(kDrawIndexOffset, r.rdi, 0, u32(r.rdx), u32(r.rsi));
+}
+void __attribute__((sysv_abi)) ObserveDrawIndexOffsetFast(u64, const Core::FastEntryArgs* a) {
+    ObserveDrawCore(kDrawIndexOffset, a->rdi, 0, u32(a->rdx), u32(a->rsi));
+}
+
 BB_DCB_DRAW_NOADDR_HANDLER(DrawIndirect, kDrawIndirect)
 BB_DCB_DRAW_NOADDR_HANDLER(DrawIndexIndirect, kDrawIndexIndirect)
 
 BB_DCB_DISPATCH_HANDLER(Dispatch, kDispatch)
 BB_DCB_DISPATCH_HANDLER(DispatchIndirect, kDispatchIndirect)
 
-BB_DCB_STATE_HANDLER(SetRenderTargetMask, kSetRenderTargetMask)
-BB_DCB_STATE_HANDLER(SetBlendControl, kSetBlendControl)
-BB_DCB_STATE_HANDLER(SetBlendColor, kSetBlendColor)
-BB_DCB_STATE_HANDLER(SetStencil, kSetStencil)
-BB_DCB_STATE_HANDLER(SetDepthStencilControl, kSetDepthStencilControl)
-BB_DCB_STATE_HANDLER(SetPrimitiveType, kSetPrimitiveType)
-BB_DCB_STATE_HANDLER(SetIndexSize, kSetIndexSize)
-BB_DCB_STATE_HANDLER(SetVgtControl, kSetVgtControl)
-BB_DCB_STATE_HANDLER(SetActiveShaderStages, kSetActiveShaderStages)
-BB_DCB_STATE_HANDLER(SetViewport, kSetViewport)
-BB_DCB_STATE_HANDLER(SetScreenScissor, kSetScreenScissor)
-BB_DCB_STATE_HANDLER(SetDbRenderControl, kSetDbRenderControl)
-BB_DCB_STATE_HANDLER(SetClipControl, kSetClipControl)
-BB_DCB_STATE_HANDLER(SetPrimitiveSetup, kSetPrimitiveSetup)
-BB_DCB_STATE_HANDLER(SetScanModeControl, kSetScanModeControl)
+u32 XmmU32(const Core::GuestRegisterSnapshot& r, u32 idx) {
+    u32 v = 0;
+    std::memcpy(&v, r.ymm[idx].data(), sizeof(v));
+    return v;
+}
+
+void ObserveSetRenderTargetMask(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetRenderTargetMask, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA08Eu, u32(r.rsi), 0x1072FD0u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetRenderTargetMaskFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetRenderTargetMask, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA08Eu, u32(a->rsi), 0x1072FD0u);
+    }
+}
+
+void ObserveSetBlendControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetBlendControl, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA1E0u + (u32(r.rsi) & 7u),
+                                                u32(r.rdx) & 0xFFFF1FFFu, 0x1073090u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetBlendControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetBlendControl, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA1E0u + (u32(a->rsi) & 7u),
+                                                u32(a->rdx) & 0xFFFF1FFFu, 0x1073090u);
+    }
+}
+
+u32 FastXmmU32(const Core::FastEntryArgs* a, u32 idx) {
+    u32 v = 0;
+    // InstallFastGuestEntryHook places xmm0..xmm7 (16 bytes each) directly below FastEntryArgs.
+    const auto* base = reinterpret_cast<const u8*>(a) - 8 * 16;
+    std::memcpy(&v, base + idx * 16, sizeof(v));
+    return v;
+}
+
+void ObserveSetBlendColor(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetBlendColor, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetBlendColor(r.rdi, XmmU32(r, 0), XmmU32(r, 1),
+                                                       XmmU32(r, 2), XmmU32(r, 3));
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetBlendColorFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetBlendColor, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetBlendColor(a->rdi, FastXmmU32(a, 0), FastXmmU32(a, 1),
+                                                       FastXmmU32(a, 2), FastXmmU32(a, 3));
+    }
+}
+
+void ObserveSetStencil(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetStencil, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 v = u32(r.rsi);
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(r.rdi, 16u, 0xA10Cu, v, v, 0x1073190u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetStencilFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetStencil, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 v = u32(a->rsi);
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(a->rdi, 16u, 0xA10Cu, v, v, 0x1073190u);
+    }
+}
+
+void ObserveSetDepthStencilControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetDepthStencilControl, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA200u, u32(r.rsi) & 0xC07007FFu,
+                                                0x10733A0u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetDepthStencilControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetDepthStencilControl, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA200u, u32(a->rsi) & 0xC07007FFu,
+                                                0x10733A0u);
+    }
+}
+
+void ObserveSetPrimitiveType(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetPrimitiveType, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xC242u, u32(r.rsi) & 0x3Fu,
+                                                0x1073FE0u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetPrimitiveTypeFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetPrimitiveType, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xC242u, u32(a->rsi) & 0x3Fu,
+                                                0x1073FE0u);
+    }
+}
+
+void ObserveSetIndexSize(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetIndexSize, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetIndexSize(r.rdi, u32(r.rsi));
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetIndexSizeFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetIndexSize, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetIndexSize(a->rdi, u32(a->rsi));
+    }
+}
+
+void ObserveSetVgtControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetVgtControl, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = (u32(r.rsi) & 0xFFFFu) | ((u32(r.rdx) & 1u) << 16) |
+                        ((u32(r.rcx) & 1u) << 20);
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA2AAu, val, 0x1075960u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetVgtControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetVgtControl, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = (u32(a->rsi) & 0xFFFFu) | ((u32(a->rdx) & 1u) << 16) |
+                        ((u32(a->rcx) & 1u) << 20);
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA2AAu, val, 0x1075960u);
+    }
+}
+
+void ObserveSetActiveShaderStages(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetActiveShaderStages, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA2D5u, u32(r.rsi), 0x1076030u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetActiveShaderStagesFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetActiveShaderStages, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA2D5u, u32(a->rsi), 0x1076030u);
+    }
+}
+
+void ObserveSetViewport(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetViewport, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetViewport(
+            r.rdi, u32(r.rsi), XmmU32(r, 0), XmmU32(r, 1),
+            reinterpret_cast<const u32*>(r.rdx), reinterpret_cast<const u32*>(r.rcx));
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetViewportFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetViewport, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetViewport(
+            a->rdi, u32(a->rsi), FastXmmU32(a, 0), FastXmmU32(a, 1),
+            reinterpret_cast<const u32*>(a->rdx), reinterpret_cast<const u32*>(a->rcx));
+    }
+}
+
+void ObserveSetScreenScissor(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetScreenScissor, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 tl = (u32(r.rsi) & 0xFFFFu) | ((u32(r.rdx) & 0xFFFFu) << 16);
+        const u32 br = (u32(r.rcx) & 0xFFFFu) | ((u32(r.r8) & 0xFFFFu) << 16);
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(r.rdi, 16u, 0xA00Cu, tl, br, 0x1076790u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetScreenScissorFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetScreenScissor, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 tl = (u32(a->rsi) & 0xFFFFu) | ((u32(a->rdx) & 0xFFFFu) << 16);
+        const u32 br = (u32(a->rcx) & 0xFFFFu) | ((u32(a->r8) & 0xFFFFu) << 16);
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(a->rdi, 16u, 0xA00Cu, tl, br, 0x1076790u);
+    }
+}
+
+void ObserveSetDbRenderControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetDbRenderControl, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA000u, u32(r.rsi), 0x10769E0u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetDbRenderControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetDbRenderControl, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA000u, u32(a->rsi), 0x10769E0u);
+    }
+}
+
+void ObserveSetClipControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetClipControl, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA204u, u32(r.rsi), 0x1076B30u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetClipControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetClipControl, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA204u, u32(a->rsi), 0x1076B30u);
+    }
+}
+
+void ObserveSetPrimitiveSetup(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetPrimitiveSetup, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA205u, u32(r.rsi), 0x1076E00u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetPrimitiveSetupFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetPrimitiveSetup, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA205u, u32(a->rsi), 0x1076E00u);
+    }
+}
+
+void ObserveSetScanModeControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveStateCore(kSetScanModeControl, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = (u32(r.rsi) & 1u) | ((u32(r.rdx) & 1u) << 1);
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA292u, val, 0x1077150u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetScanModeControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveStateCore(kSetScanModeControl, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = (u32(a->rsi) & 1u) | ((u32(a->rdx) & 1u) << 1);
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA292u, val, 0x1077150u);
+    }
+}
 
 BB_DCB_SYNC_HANDLER(TriggerEvent, kTriggerEvent)
 BB_DCB_SYNC_HANDLER(WriteAtEndOfPipe, kWriteAtEndOfPipe)
@@ -680,7 +977,7 @@ void __attribute__((sysv_abi)) ObserveSetDepthRenderTargetFast(u64, const Core::
 }
 
 void ObserveSetVsharp(u32 tag, const Core::GuestRegisterSnapshot& r) {
-    ObserveSetVsharpCore(tag, r.rdi, r.rdx, r.rcx);
+    ObserveSetVsharpCore(tag, r.rdi, r.rsi, r.rdx, r.rcx);
 }
 // BB_DCB_THREADS (diagnostics): which guest threads write draw command buffers. Every
 // setVsharpInUserData call is counted per thread (name, calls, distinct DrawCommandBuffer
@@ -754,28 +1051,28 @@ void CensusDcbThread(u64 dcb) {
 
 void __attribute__((sysv_abi)) ObserveSetVsharpFast(u64 tag, const Core::FastEntryArgs* a) {
     CensusDcbThread(a->rdi);
-    ObserveSetVsharpCore(tag, a->rdi, a->rdx, a->rcx);
+    ObserveSetVsharpCore(tag, a->rdi, a->rsi, a->rdx, a->rcx);
 }
 
 void ObserveSetTsharp(u32 tag, const Core::GuestRegisterSnapshot& r) {
-    ObserveSetTsharpCore(tag, r.rdi, r.rdx, r.rcx);
+    ObserveSetTsharpCore(tag, r.rdi, r.rsi, r.rdx, r.rcx);
 }
 void __attribute__((sysv_abi)) ObserveSetTsharpFast(u64 tag, const Core::FastEntryArgs* a) {
-    ObserveSetTsharpCore(tag, a->rdi, a->rdx, a->rcx);
+    ObserveSetTsharpCore(tag, a->rdi, a->rsi, a->rdx, a->rcx);
 }
 
 void ObserveSetSsharp(u32 tag, const Core::GuestRegisterSnapshot& r) {
-    ObserveSetSsharpCore(tag, r.rdi, r.rdx, r.rcx);
+    ObserveSetSsharpCore(tag, r.rdi, r.rsi, r.rdx, r.rcx);
 }
 void __attribute__((sysv_abi)) ObserveSetSsharpFast(u64 tag, const Core::FastEntryArgs* a) {
-    ObserveSetSsharpCore(tag, a->rdi, a->rdx, a->rcx);
+    ObserveSetSsharpCore(tag, a->rdi, a->rsi, a->rdx, a->rcx);
 }
 
 void ObserveSetPointer(u32, const Core::GuestRegisterSnapshot& r) {
-    ObserveSetPointerCore(r.rdi, r.rcx);
+    ObserveSetPointerCore(r.rdi, r.rsi, r.rdx, r.rcx);
 }
 void __attribute__((sysv_abi)) ObserveSetPointerFast(u64, const Core::FastEntryArgs* a) {
-    ObserveSetPointerCore(a->rdi, a->rcx);
+    ObserveSetPointerCore(a->rdi, a->rsi, a->rdx, a->rcx);
 }
 
 void ObserveAllocate(u32, const Core::GuestRegisterSnapshot& r) {
@@ -811,6 +1108,584 @@ void ObserveSetLibOnly(u32, const Core::GuestRegisterSnapshot& r) {
 }
 void __attribute__((sysv_abi)) ObserveSetLibOnlyFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
+}
+
+// ---- R2.1: Additional libGnm DCB hooks (generic API, no game-specific logic) ----------------
+
+void ObserveSetUserData(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = u32(r.rcx);
+        Vulkan::GameVkDirect::ObserveHookSetUserData(r.rdi, 12u, u32(r.rsi), u32(r.rdx), 1u, &val,
+                                                     0x1076420u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetUserDataFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = u32(a->rcx);
+        Vulkan::GameVkDirect::ObserveHookSetUserData(a->rdi, 12u, u32(a->rsi), u32(a->rdx), 1u,
+                                                     &val, 0x1076420u);
+    }
+}
+
+void ObserveSetUserDataRegion(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 count = u32(r.r8);
+        Vulkan::GameVkDirect::ObserveHookSetUserData(
+            r.rdi, (4u + count) * 4u, u32(r.rsi), u32(r.rdx), count,
+            reinterpret_cast<const u32*>(r.rcx), 0x10764A0u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetUserDataRegionFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 count = u32(a->r8);
+        Vulkan::GameVkDirect::ObserveHookSetUserData(
+            a->rdi, (4u + count) * 4u, u32(a->rsi), u32(a->rdx), count,
+            reinterpret_cast<const u32*>(a->rcx), 0x10764A0u);
+    }
+}
+
+void ObserveSetCbControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = ((u32(r.rdx) << 16) & 0xFF0000u) | ((u32(r.rsi) << 4) & 0x70u);
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA202u, val, 0x1073320u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetCbControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = ((u32(a->rdx) << 16) & 0xFF0000u) | ((u32(a->rsi) << 4) & 0x70u);
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA202u, val, 0x1073320u);
+    }
+}
+
+void ObserveSetStencilOpControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA10Bu, u32(r.rsi) & 0x00FFFFFFu,
+                                                0x1073400u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetStencilOpControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA10Bu, u32(a->rsi) & 0x00FFFFFFu,
+                                                0x1073400u);
+    }
+}
+
+void ObserveSetDepthStencilDisable(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA200u, 0u, 0x10734C0u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetDepthStencilDisableFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA200u, 0u, 0x10734C0u);
+    }
+}
+
+void ObserveSetDepthBoundsRange(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(r.rdi, 16u, 0xA008u, XmmU32(r, 0),
+                                                    XmmU32(r, 1), 0x1073520u);
+    }
+}
+
+void ObserveSetViewportScissor(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, 0u, 0x1073840u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetViewportScissorFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, 0u, 0x1073840u);
+    }
+}
+
+void ObserveSetIndexOffset(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA102u, u32(r.rsi), 0x1074040u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetIndexOffsetFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA102u, u32(a->rsi), 0x1074040u);
+    }
+}
+
+void ObserveSetNumInstances(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetNumInstances(r.rdi, u32(r.rsi));
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetNumInstancesFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetNumInstances(a->rdi, u32(a->rsi));
+    }
+}
+
+void ObserveSetVertexQuantization(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = (u32(r.rsi) & 3u) | ((u32(r.rdx) & 7u) << 2) | ((u32(r.rcx) & 3u) << 5);
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA2F9u, val, 0x1076560u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetVertexQuantizationFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 val = (u32(a->rsi) & 3u) | ((u32(a->rdx) & 7u) << 2) | ((u32(a->rcx) & 3u) << 5);
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA2F9u, val, 0x1076560u);
+    }
+}
+
+void ObserveSetViewportTransformControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA206u, u32(r.rsi) & 0xF3Fu,
+                                                0x1076980u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetViewportTransformControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA206u, u32(a->rsi) & 0xF3Fu,
+                                                0x1076980u);
+    }
+}
+
+void ObserveSetDbCountControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, 0u, 0x1076AB0u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetDbCountControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, 0u, 0x1076AB0u);
+    }
+}
+
+void ObserveSetLineWidth(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA282u, u32(r.rsi) & 0xFFFFu,
+                                                0x1076E60u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetLineWidthFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA282u, u32(a->rsi) & 0xFFFFu,
+                                                0x1076E60u);
+    }
+}
+
+void ObserveSetPolygonOffsetClamp(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA2DFu, XmmU32(r, 0), 0x1076FA0u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetPolygonOffsetClampFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA2DFu, FastXmmU32(a, 0),
+                                                0x1076FA0u);
+    }
+}
+
+void ObserveSetPolygonOffsetZFormat(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA2DEu, u32(r.rsi), 0x1077000u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetPolygonOffsetZFormatFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA2DEu, u32(a->rsi), 0x1077000u);
+    }
+}
+
+void ObserveSetPolygonOffsetFront(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(r.rdi, 16u, 0xA2E0u, XmmU32(r, 0),
+                                                    XmmU32(r, 1), 0x1077070u);
+    }
+}
+
+void ObserveSetPolygonOffsetBack(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(r.rdi, 16u, 0xA2E2u, XmmU32(r, 0),
+                                                    XmmU32(r, 1), 0x10770E0u);
+    }
+}
+
+void ObserveSetAaSampleCount(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, 0u, 0x10771C0u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetAaSampleCountFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, 0u, 0x10771C0u);
+    }
+}
+
+void ObserveSetVsShader(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetVsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), false);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetVsShaderFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetVsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), false);
+    }
+}
+
+void ObserveUpdateVsShader(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetVsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), true);
+    }
+}
+void __attribute__((sysv_abi)) ObserveUpdateVsShaderFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetVsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), true);
+    }
+}
+
+void ObserveSetPsShader350(u32 tag, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+        Vulkan::GameVkDirect::ObserveHookSetPsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), false, sdk350, 160u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetPsShader350Fast(u64 tag, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+        Vulkan::GameVkDirect::ObserveHookSetPsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), false, sdk350, 160u);
+    }
+}
+
+void ObserveUpdatePsShader350(u32 tag, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+        Vulkan::GameVkDirect::ObserveHookSetPsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), true, sdk350, 160u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveUpdatePsShader350Fast(u64 tag, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+        Vulkan::GameVkDirect::ObserveHookSetPsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), true, sdk350, 160u);
+    }
+}
+
+void ObserveSetEsShader(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetEsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx));
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetEsShaderFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetEsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx));
+    }
+}
+
+void ObserveSetHsShader(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetHsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), false);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetHsShaderFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetHsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), false);
+    }
+}
+
+void ObserveUpdateHsShader(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetHsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), true);
+    }
+}
+void __attribute__((sysv_abi)) ObserveUpdateHsShaderFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetHsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), true);
+    }
+}
+
+void ObserveSetLsShader(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetLsShader(
+            r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx));
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetLsShaderFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetLsShader(
+            a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx));
+    }
+}
+
+void ObserveSetCsShader(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, 100u, 0x1075840u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetCsShaderFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, 100u, 0x1075840u);
+    }
+}
+
+void ObserveSetPredication(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetPredication(r.rdi, u32(r.rsi));
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetPredicationFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetPredication(a->rdi, u32(a->rsi));
+    }
+}
+
+void ObserveWaitForGraphicsWrites(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, 28u, 0x1077F40u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveWaitForGraphicsWritesFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, 28u, 0x1077F40u);
+    }
+}
+
+void ObserveInitDefaultHwState(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSyncCore(kTriggerEvent, r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, 0u, 0x10728D0u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveInitDefaultHwStateFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSyncCore(kTriggerEvent, a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, 0u, 0x10728D0u);
+    }
+}
+
+void ObserveSyncCloseOnly(u32, const Core::GuestRegisterSnapshot& r) {
+    if (Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::CloseDcbSpan(r.rdi);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSyncCloseOnlyFast(u64, const Core::FastEntryArgs* a) {
+    if (Vulkan::GameVkDirect::Enabled()) {
+        Vulkan::GameVkDirect::CloseDcbSpan(a->rdi);
+    }
+}
+
+#define BB_DCB_SYNC_CLOSE_ADVANCE(Name, Bytes, HookId)                                             \
+    void Observe##Name(u32, const Core::GuestRegisterSnapshot& r) {                                \
+        if (Vulkan::GameVkDirect::Enabled()) {                                                     \
+            Vulkan::GameVkDirect::CloseDcbSpan(r.rdi);                                             \
+        }                                                                                          \
+        if (Vulkan::GameVkDirect::HookDirectEnabled()) {                                           \
+            Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, Bytes, HookId);                     \
+        }                                                                                          \
+    }                                                                                              \
+    void __attribute__((sysv_abi)) Observe##Name##Fast(u64, const Core::FastEntryArgs* a) {        \
+        if (Vulkan::GameVkDirect::Enabled()) {                                                     \
+            Vulkan::GameVkDirect::CloseDcbSpan(a->rdi);                                            \
+        }                                                                                          \
+        if (Vulkan::GameVkDirect::HookDirectEnabled()) {                                           \
+            Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, Bytes, HookId);                    \
+        }                                                                                          \
+    }
+
+BB_DCB_SYNC_CLOSE_ADVANCE(WaitOnCe, 8u, 0x10781D0u)
+BB_DCB_SYNC_CLOSE_ADVANCE(IncrementDeCounter, 8u, 0x1078220u)
+BB_DCB_SYNC_CLOSE_ADVANCE(PrepareFlip, 256u, 0x10784A0u)
+#undef BB_DCB_SYNC_CLOSE_ADVANCE
+
+#define BB_DCB_ADVANCE_ONLY_HANDLER(Name, Bytes, HookId)                                           \
+    void Observe##Name(u32, const Core::GuestRegisterSnapshot& r) {                                \
+        ObserveSetLibOnlyCore(r.rdi);                                                              \
+        if (Vulkan::GameVkDirect::HookDirectEnabled()) {                                           \
+            Vulkan::GameVkDirect::ObserveHookAdvanceRaw(r.rdi, Bytes, HookId);                     \
+        }                                                                                          \
+    }                                                                                              \
+    void __attribute__((sysv_abi)) Observe##Name##Fast(u64, const Core::FastEntryArgs* a) {        \
+        ObserveSetLibOnlyCore(a->rdi);                                                             \
+        if (Vulkan::GameVkDirect::HookDirectEnabled()) {                                           \
+            Vulkan::GameVkDirect::ObserveHookAdvanceRaw(a->rdi, Bytes, HookId);                    \
+        }                                                                                          \
+    }
+
+BB_DCB_ADVANCE_ONLY_HANDLER(SetScratchSize, 12u, 0x1072ED0u)
+BB_DCB_ADVANCE_ONLY_HANDLER(PrefetchIntoL2, 28u, 0x1073F50u)
+BB_DCB_ADVANCE_ONLY_HANDLER(SetHardwareScreenOffset, 12u, 0x1073650u)
+BB_DCB_ADVANCE_ONLY_HANDLER(SetGuardBandClip, 24u, 0x10736D0u)
+BB_DCB_ADVANCE_ONLY_HANDLER(SetGuardBandDiscard, 24u, 0x1073750u)
+void ObserveSetVertexReuseEnable(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(r.rdi, 16u, 0xA2A8u, u32(r.rsi), u32(r.rdx),
+                                                    0x1074F90u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetVertexReuseEnableFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetRegPair(a->rdi, 16u, 0xA2A8u, u32(a->rsi), u32(a->rdx),
+                                                    0x1074F90u);
+    }
+}
+
+BB_DCB_ADVANCE_ONLY_HANDLER(SetCentroidPriority, 16u, 0x1077350u)
+BB_DCB_ADVANCE_ONLY_HANDLER(SetCentroidPriorityInternal, 88u, 0x10773B0u)
+#undef BB_DCB_ADVANCE_ONLY_HANDLER
+
+void ObserveSetPsShaderUsage(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 count = u32(r.rdx);
+        const u32 packet_bytes = (count != 0 && count <= 32u) ? (2u + count) * 4u : 0u;
+        Vulkan::GameVkDirect::ObserveHookSetUserData(
+            r.rdi, packet_bytes, 0u, 0u, count, reinterpret_cast<const u32*>(r.rsi), 0x1075000u);
+    }
+}
+void __attribute__((sysv_abi)) ObserveSetPsShaderUsageFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        const u32 count = u32(a->rdx);
+        const u32 packet_bytes = (count != 0 && count <= 32u) ? (2u + count) * 4u : 0u;
+        Vulkan::GameVkDirect::ObserveHookSetUserData(
+            a->rdi, packet_bytes, 0u, 0u, count, reinterpret_cast<const u32*>(a->rsi), 0x1075000u);
+    }
+}
+
+void ObserveSetAlphaToMaskControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA2DCu, u32(r.rsi), 0x1073030u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetAlphaToMaskControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA2DCu, u32(a->rsi), 0x1073030u);
+    }
+}
+
+void ObserveSetDepthEqaaControl(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA201u, u32(r.rsi) & 0x0F3F7777u,
+                                                0x1073460u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetDepthEqaaControlFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA201u, u32(a->rsi) & 0x0F3F7777u,
+                                                0x1073460u);
+    }
+}
+
+void ObserveSetDepthClearValue(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA00Bu, XmmU32(r, 0), 0x1073590u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetDepthClearValueFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA00Bu, FastXmmU32(a, 0),
+                                                0x1073590u);
+    }
+}
+
+void ObserveSetStencilClearValue(u32, const Core::GuestRegisterSnapshot& r) {
+    ObserveSetLibOnlyCore(r.rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(r.rdi, 12u, 0xA00Au, u32(r.rsi) & 0xFFu,
+                                                0x10735F0u);
+    }
+}
+void __attribute__((sysv_abi))
+ObserveSetStencilClearValueFast(u64, const Core::FastEntryArgs* a) {
+    ObserveSetLibOnlyCore(a->rdi);
+    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
+        Vulkan::GameVkDirect::ObserveHookSetReg(a->rdi, 12u, 0xA00Au, u32(a->rsi) & 0xFFu,
+                                                0x10735F0u);
+    }
 }
 
 #undef BB_DCB_STATE_HANDLER
@@ -876,8 +1751,82 @@ void RegisterImplementations() {
         {"dcb.setVsharpInUserDataGfx4", ObserveSetVsharpGfx4, nullptr, 0, ObserveSetVsharpGfx4Fast},
         {"dcb.setTsharpInUserDataGfx4", ObserveSetTsharpGfx4, nullptr, 0, ObserveSetTsharpGfx4Fast},
         ssharp_gfx4,
-        {"dcb.setUserData", ObserveSetLibOnly, nullptr, 0, ObserveSetLibOnlyFast},
-        {"dcb.setUserDataRegion", ObserveSetLibOnly, nullptr, 0, ObserveSetLibOnlyFast},
+        {"dcb.setUserData", ObserveSetUserData, nullptr, 0, ObserveSetUserDataFast},
+        {"dcb.setUserDataRegion", ObserveSetUserDataRegion, nullptr, 0,
+         ObserveSetUserDataRegionFast},
+        // R2.1 additional generic libGnm DCB hooks:
+        {"dcb.setCbControl", ObserveSetCbControl, nullptr, 0, ObserveSetCbControlFast},
+        {"dcb.setStencilOpControl", ObserveSetStencilOpControl, nullptr, 0,
+         ObserveSetStencilOpControlFast},
+        {"dcb.setDepthStencilDisable", ObserveSetDepthStencilDisable, nullptr, 0,
+         ObserveSetDepthStencilDisableFast},
+        {"dcb.setDepthBoundsRange", ObserveSetDepthBoundsRange, nullptr, 0, nullptr},
+        {"dcb.setViewportScissor?", ObserveSetViewportScissor, nullptr, 0,
+         ObserveSetViewportScissorFast},
+        {"dcb.setIndexOffset", ObserveSetIndexOffset, nullptr, 0, ObserveSetIndexOffsetFast},
+        {"dcb.setNumInstances", ObserveSetNumInstances, nullptr, 0, ObserveSetNumInstancesFast},
+        {"dcb.setVertexQuantization", ObserveSetVertexQuantization, nullptr, 0,
+         ObserveSetVertexQuantizationFast},
+        {"dcb.setViewportTransformControl", ObserveSetViewportTransformControl, nullptr, 0,
+         ObserveSetViewportTransformControlFast},
+        {"dcb.setDbCountControl", ObserveSetDbCountControl, nullptr, 0,
+         ObserveSetDbCountControlFast},
+        {"dcb.setLineWidth", ObserveSetLineWidth, nullptr, 0, ObserveSetLineWidthFast},
+        {"dcb.setPolygonOffsetClamp", ObserveSetPolygonOffsetClamp, nullptr, 0,
+         ObserveSetPolygonOffsetClampFast},
+        {"dcb.setPolygonOffsetZFormat", ObserveSetPolygonOffsetZFormat, nullptr, 0,
+         ObserveSetPolygonOffsetZFormatFast},
+        {"dcb.setPolygonOffsetFront", ObserveSetPolygonOffsetFront, nullptr, 0, nullptr},
+        {"dcb.setPolygonOffsetBack", ObserveSetPolygonOffsetBack, nullptr, 0, nullptr},
+        {"dcb.setAaSampleCount", ObserveSetAaSampleCount, nullptr, 0, ObserveSetAaSampleCountFast},
+        {"dcb.setAaSampleCount(internal)", ObserveSetAaSampleCount, nullptr, 0,
+         ObserveSetAaSampleCountFast},
+        {"dcb.waitForGraphicsWrites?", ObserveWaitForGraphicsWrites, nullptr, 0,
+         ObserveWaitForGraphicsWritesFast},
+        {"dcb.waitOnCe", ObserveWaitOnCe, nullptr, 0, ObserveWaitOnCeFast},
+        {"dcb.incrementDeCounter", ObserveIncrementDeCounter, nullptr, 0,
+         ObserveIncrementDeCounterFast},
+        {"dcb.prepareFlip", ObservePrepareFlip, nullptr, 0, ObservePrepareFlipFast},
+        {"dcb.setScratchSize", ObserveSetScratchSize, nullptr, 0, ObserveSetScratchSizeFast},
+        {"dcb.prefetchIntoL2", ObservePrefetchIntoL2, nullptr, 0, ObservePrefetchIntoL2Fast},
+        {"dcb.setAlphaToMaskControl", ObserveSetAlphaToMaskControl, nullptr, 0,
+         ObserveSetAlphaToMaskControlFast},
+        {"dcb.setDepthEqaaControl", ObserveSetDepthEqaaControl, nullptr, 0,
+         ObserveSetDepthEqaaControlFast},
+        {"dcb.setDepthClearValue", ObserveSetDepthClearValue, nullptr, 0,
+         ObserveSetDepthClearValueFast},
+        {"dcb.setStencilClearValue", ObserveSetStencilClearValue, nullptr, 0,
+         ObserveSetStencilClearValueFast},
+        {"dcb.setHardwareScreenOffset", ObserveSetHardwareScreenOffset, nullptr, 0,
+         ObserveSetHardwareScreenOffsetFast},
+        {"dcb.setGuardBandClip?", ObserveSetGuardBandClip, nullptr, 0, ObserveSetGuardBandClipFast},
+        {"dcb.setGuardBandDiscard?", ObserveSetGuardBandDiscard, nullptr, 0,
+         ObserveSetGuardBandDiscardFast},
+        {"dcb.setVertexReuseEnable", ObserveSetVertexReuseEnable, nullptr, 0,
+         ObserveSetVertexReuseEnableFast},
+        {"dcb.setCentroidPriority", ObserveSetCentroidPriority, nullptr, 0,
+         ObserveSetCentroidPriorityFast},
+        {"dcb.setCentroidPriority(internal)", ObserveSetCentroidPriorityInternal, nullptr, 0,
+         ObserveSetCentroidPriorityInternalFast},
+        {"dcb.setPsShaderUsage", ObserveSetPsShaderUsage, nullptr, 0x1075000u,
+         ObserveSetPsShaderUsageFast},
+        {"dcb.setPsShader350", ObserveSetPsShader350, nullptr, 0x10753C0u,
+         ObserveSetPsShader350Fast},
+        {"dcb.updatePsShader350", ObserveUpdatePsShader350, nullptr, 0x1075420u,
+         ObserveUpdatePsShader350Fast},
+        {"dcb.setVsShader", ObserveSetVsShader, nullptr, 0x1075480u, ObserveSetVsShaderFast},
+        {"dcb.updateVsShader", ObserveUpdateVsShader, nullptr, 0x10754F0u,
+         ObserveUpdateVsShaderFast},
+        {"dcb.setEsShader", ObserveSetEsShader, nullptr, 0x1075560u, ObserveSetEsShaderFast},
+        {"dcb.setHsShader", ObserveSetHsShader, nullptr, 0x10755D0u, ObserveSetHsShaderFast},
+        {"dcb.updateHsShader", ObserveUpdateHsShader, nullptr, 0x1075640u,
+         ObserveUpdateHsShaderFast},
+        {"dcb.setLsShader", ObserveSetLsShader, nullptr, 0x10757D0u, ObserveSetLsShaderFast},
+        {"dcb.setCsShader", ObserveSetCsShader, nullptr, 0x1075840u, ObserveSetCsShaderFast},
+        {"dcb.setPredication", ObserveSetPredication, nullptr, 0x1077570u,
+         ObserveSetPredicationFast},
+        {"dcb.initializeDefaultHardwareState", ObserveInitDefaultHwState, nullptr, 0x10728D0u,
+         ObserveInitDefaultHwStateFast},
     };
     for (const BbGnmLib::Implementation& impl : list) {
         BbGnmLib::RegisterImplementation(impl);

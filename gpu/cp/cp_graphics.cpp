@@ -616,7 +616,8 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                 span_op == Op::DrawIndexAuto) {
                 Vulkan::GameVkDirect::RecordedSpan span;
                 if (Vulkan::GameVkDirect::TryTakeSpan(GuestPacket(level, level.at), level.at,
-                                                      u32(level.end - level.at), span)) {
+                                                      u32(level.end - level.at), span,
+                                                      level.stamp)) {
                     if (Vulkan::GameVkDirect::VerifyMode()) {
                         // Run the packets normally and compare the walk's registers with the
                         // delta at the span's end. A pending run executes first: its spans are
