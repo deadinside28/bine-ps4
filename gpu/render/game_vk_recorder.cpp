@@ -593,6 +593,7 @@ struct GameThreadCtx {
         /// dynamic state was emitted at all).
         std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> last_write_masks{};
         bool has_last_write_masks = false;
+        EmittedDynamicState dyn_state{};
         bool any_draw = false;
         /// The last vkCmdBindIndexBuffer this secondary emitted: the same binding is not re-sent.
         vk::Buffer last_index_buffer{};
@@ -714,6 +715,11 @@ bool SeedCacheEnabled() noexcept {
 /// reusing Path A/B lookup, witness check, Ready resource registration, and dynamic state hash.
 bool DrawCacheEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DRAW_CACHE");
+    return on;
+}
+/// BB_GAME_VK_DIRECT_DYN_DIFF (off): emit only changed dynamic-state groups inside each secondary.
+bool DynDiffEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_DYN_DIFF");
     return on;
 }
 /// BB_GAME_VK_DIRECT_RANGE_FAST (off): ObserveDcbRange's repeated-call fast path runs without
@@ -953,6 +959,7 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_cpass = {};
     build.last_write_masks = {};
     build.has_last_write_masks = false;
+    build.dyn_state.Reset();
     build.any_draw = false;
     build.delta.Clear();
     build.pending_hash = 0;
@@ -1431,6 +1438,7 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     ctx.build.any_draw = false;
     ctx.build.last_pipeline = nullptr;
     ctx.build.last_dynamic_hash = 0;
+    ctx.build.dyn_state.Reset();
     ctx.build.delta.Clear();
     ctx.build.pending_hash = 0;
     ctx.build.pending_dwords = 0;
@@ -4372,7 +4380,29 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             cmd.pushConstants(layout, AllGraphicsStageBits, 0, sizeof(cur_cpass), &cur_cpass);
             ctx.build.last_cpass = cur_cpass;
         }
-        if (ctx.build.last_dynamic_hash != dynamic_hash) {
+        if (DynDiffEnabled()) {
+            if (!ctx.build.dyn_state.valid || ctx.build.last_dynamic_hash != dynamic_hash) {
+                EmitDynamicStateDiff(cmd, *effective, effective_scale.data(), env.caps,
+                                     pub->write_masks.data(), emit_empty_vi, ctx.build.dyn_state);
+                ctx.build.last_dynamic_hash = dynamic_hash;
+            } else {
+                if (env.caps.color_write_mask &&
+                    (!ctx.build.dyn_state.has_write_masks ||
+                     std::memcmp(ctx.build.dyn_state.write_masks.data(), pub->write_masks.data(),
+                                 sizeof(ctx.build.dyn_state.write_masks)) != 0)) {
+                    cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, pub->write_masks.data());
+                    ctx.build.dyn_state.write_masks = pub->write_masks;
+                    ctx.build.dyn_state.has_write_masks = true;
+                }
+                if (emit_empty_vi && env.caps.dynamic_vertex_input &&
+                    ctx.build.dyn_state.vertex_input_mode !=
+                        EmittedDynamicState::VertexInputMode::Empty) {
+                    cmd.setVertexInputEXT({}, {});
+                    ctx.build.dyn_state.vertex_input_mode =
+                        EmittedDynamicState::VertexInputMode::Empty;
+                }
+            }
+        } else if (ctx.build.last_dynamic_hash != dynamic_hash) {
             EmitDynamicState(cmd, *effective, effective_scale.data(), env.caps,
                              pub->write_masks.data(), emit_empty_vi);
             ctx.build.last_dynamic_hash = dynamic_hash;
@@ -4396,11 +4426,23 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
             }
         }
         if (use_hw_vi && hw_vi.count > 0) {
-            if (!ctx.build.has_last_vertex_input || ctx.build.last_vertex_input_hash != vi_hash) {
+            const bool need_hw_vi =
+                DynDiffEnabled()
+                    ? (ctx.build.dyn_state.vertex_input_mode !=
+                           EmittedDynamicState::VertexInputMode::Hw ||
+                       ctx.build.last_vertex_input_hash != vi_hash)
+                    : (!ctx.build.has_last_vertex_input ||
+                       ctx.build.last_vertex_input_hash != vi_hash);
+            if (need_hw_vi) {
                 cmd.setVertexInputEXT(hw_vi.count, hw_vi.bindings.data(), hw_vi.count,
                                       hw_vi.attrs.data());
                 ctx.build.last_vertex_input_hash = vi_hash;
-                ctx.build.has_last_vertex_input = true;
+                if (DynDiffEnabled()) {
+                    ctx.build.dyn_state.vertex_input_mode =
+                        EmittedDynamicState::VertexInputMode::Hw;
+                } else {
+                    ctx.build.has_last_vertex_input = true;
+                }
             }
             bool vb_same = ctx.build.last_vb_count == hw_vi.count;
             if (vb_same) {
