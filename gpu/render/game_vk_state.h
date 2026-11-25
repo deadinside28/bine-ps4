@@ -423,6 +423,25 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
     return enabled;
 }
 
+/// Whether D1 allows zero-attachment passes when inactive depth/stencil formats are masked out
+/// (BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT; default: false).
+[[nodiscard]] inline bool DepthOnlyFmtEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT");
+    return enabled;
+}
+
+/// Whether a secondary span whose inheritance formats were all masked out (no colour, depth or
+/// stencil attachments) is still valid to record and execute: only when `depth_only_fmt` is on
+/// and the pre-mask rasterization sample count is 1x (a 0-attachment pass has no MSAA target).
+[[nodiscard]] inline bool AllowAllMaskedDepthFormats(
+    vk::SampleCountFlagBits pre_mask_samples, const PipelineRenderingFormats& post_mask,
+    bool depth_only_fmt = DepthOnlyFmtEnabled()) noexcept {
+    return depth_only_fmt && pre_mask_samples == vk::SampleCountFlagBits::e1 &&
+           post_mask.num_color_attachments == 0 &&
+           post_mask.depth_format == vk::Format::eUndefined &&
+           post_mask.stencil_format == vk::Format::eUndefined;
+}
+
 /// Whether dynamic/unused register bits are masked in SnapshotMatchesWrittenStatics (and
 /// PA_CL_CLIP_CNTL in HashModuleInputs) and failed HW VB resolution falls back per-draw to the
 /// pulled CatalogTwin (BB_GAME_VK_DIRECT_STATICS_MASK; off by default).
