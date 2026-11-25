@@ -332,6 +332,42 @@ void TestResetCursorAndMixedGapSync() {
     Check(ok, "mixed hook + unhooked DrawIndexAuto gap verifies with 0 mismatches");
 }
 
+void TestChunkRolloverSync() {
+    std::vector<u32> chunk1(64, 0);
+    std::vector<u32> chunk2(64, 0);
+    const u64 b1 = reinterpret_cast<u64>(chunk1.data());
+    const u64 e1 = b1 + chunk1.size() * 4;
+    const u64 b2 = reinterpret_cast<u64>(chunk2.data());
+    const u64 e2 = b2 + chunk2.size() * 4;
+
+    // chunk2 starts with an unhooked SetShReg PS user_data[0..1] (0x2C0C..0x2C0D) at b2,
+    // followed by an observed write at b2 + 16.
+    chunk2[0] = MakeType3(BbCp::Op::SetShReg, 3); // 4 dwords = 16 bytes
+    chunk2[1] = 0x2C0Cu - BbCp::Bank::Sh;
+    chunk2[2] = 0x11223344u;
+    chunk2[3] = 0x55667788u;
+
+    HookDirectStream hd{};
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    ref.known.fill(0);
+    ref.walk_begin = b1;
+    ref.walk_end = e1;
+    ref.walk_cursor = b1;
+
+    HookDirectWriteReg(hd, b1, e1, b1, 12, 0xA000u, 0x1u, &ref, 1);
+    // Simulate rollover at end of chunk1: expected_next_cmdptr becomes 0.
+    HookDirectWriteReg(hd, b1, e1, e1 - 4, 12, 0xA000u, 0x2u, &ref, 2);
+    Check(hd.expected_next_cmdptr == 0, "rollover clears expected_next_cmdptr");
+
+    // Next hook lands in chunk2 at b2 + 16; SyncHookDirectTo must walk [b2, b2 + 16).
+    HookDirectWriteReg(hd, b2, e2, b2 + 16, 12, 0xA000u, 0x3u, &ref, 3);
+    Check(hd.Has(0x2C0Cu) && hd.shadow.reg_array[0x2C0Cu] == 0x11223344u,
+          "rollover sync walks prefix PS user_data[0] in new chunk");
+    Check(hd.Has(0x2C0Du) && hd.shadow.reg_array[0x2C0Du] == 0x55667788u,
+          "rollover sync walks prefix PS user_data[1] in new chunk");
+}
+
 } // namespace
 
 int main() {
@@ -339,6 +375,7 @@ int main() {
     TestGapFallbackAndVerify();
     TestRenderAndDepthTargets();
     TestResetCursorAndMixedGapSync();
+    TestChunkRolloverSync();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }
