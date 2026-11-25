@@ -16,7 +16,9 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "common/hash.h"
+#include "render/game_vk_state.h"
 #include "render/pipeline_cache.h"
+#include "vulkan/instance.h"
 #include "render/pipeline_plain_upgrade.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
@@ -679,7 +681,9 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             ++draw_memo_misses;
         }
         if (!filled_targets) {
-            FillColorTargets(regs, sel.graphics_key);
+            FillColorTargets(
+                regs, sel.graphics_key,
+                GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported());
             filled_targets = true;
         }
         // The stage order of RememberSelection: Fragment first, then Vertex. A stage whose

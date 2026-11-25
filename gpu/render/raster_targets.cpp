@@ -174,15 +174,19 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
 
     const bool bine_skipCbBinding =
         bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool bine_keepTmaskZero =
+        GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
     for (s32 bine_cb = 0; bine_cb < std::bit_width(bine_key.mrt_mask); ++bine_cb) {
         auto& [image_id, desc] = bine_cbDescs[bine_cb];
         const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
         const u32 bine_targetMask = bine_regs.color_target_mask.GetMask(bine_cb);
-        if (bine_skipCbBinding || !bine_colBuf || !bine_targetMask || (bine_key.mrt_mask & (1 << bine_cb)) == 0) {
+        if (bine_skipCbBinding || !bine_colBuf ||
+            (!bine_keepTmaskZero && !bine_targetMask) ||
+            (bine_key.mrt_mask & (1 << bine_cb)) == 0) {
             image_id = {};
             continue;
         }
-        if (BbGnmObjects::Enabled()) {
+        if (BbGnmObjects::Enabled() && bine_targetMask != 0) {
             BbGnmObjects::NoteColorTarget(bine_colBuf.Address());
         }
         const auto& bine_hint = CbExtent(bine_cb);
@@ -191,8 +195,16 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
             desc, W().last_targets[bine_cb], [&] { std::construct_at(&desc, bine_colBuf, bine_hint); }, bine_tag,
             bine_colBuf, bine_hint));
         auto& bine_image = texture_cache.GetImage(image_id);
+        if (bine_targetMask == 0 && instance.HasDynamicRenderingUnusedAttachments() &&
+            (bine_image.BindingState().is_bound || bine_image.BindingState().force_general)) {
+            image_id = {};
+            bine_boundImages.pop_back();
+            continue;
+        }
         bine_image.BindingState().is_target = 1u;
-        V2Ready::NoteWrittenTarget(image_id);
+        if (bine_targetMask != 0) {
+            V2Ready::NoteWrittenTarget(image_id);
+        }
     }
 
     if ((bine_regs.depth_control.depth_enable && bine_regs.depth_buffer.DepthValid()) ||
@@ -348,12 +360,14 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
     for (u32 bine_cb = 0; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
         bine_cbExtent[bine_cb] = CbExtent(bine_cb);
     }
+    const bool bine_keepTmaskZero =
+        GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
     if (!PassTargetFastPath::Matches(
             W().pass_target_snap->key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
             bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, DbExtent(),
             texture_cache.RegistryGeneration(), scene_started, upscaler->Enabled(),
             upscaler->RasterScaling(), upscaler->RedirectState(), inf_taa_fsr->RedirectState(),
-            static_cast<u8>(V2Camera::GetMode()), W().begin_memo_epoch)) {
+            static_cast<u8>(V2Camera::GetMode()), W().begin_memo_epoch, bine_keepTmaskZero)) {
         return false;
     }
 
@@ -365,18 +379,32 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
     const bool bine_skipCbBinding =
         bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
+        const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
+        const u32 bine_targetMask = bine_regs.color_target_mask.GetMask(bine_cb);
+        if (bine_keepTmaskZero && !bine_skipCbBinding && bine_colBuf && bine_targetMask != 0 &&
+            (bine_key.mrt_mask & (1u << bine_cb)) != 0 && !bine_snap.cb_ids[bine_cb]) {
+            return false;
+        }
+    }
+    for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
         auto& bine_imageId = bine_cbDescs[bine_cb].first;
         const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
+        const u32 bine_targetMask = bine_regs.color_target_mask.GetMask(bine_cb);
         const bool bine_active = !bine_skipCbBinding && bine_colBuf &&
-                                 bine_regs.color_target_mask.GetMask(bine_cb) &&
+                                 (bine_keepTmaskZero || bine_targetMask) &&
                                  (bine_key.mrt_mask & (1u << bine_cb));
         bine_imageId = bine_active ? bine_snap.cb_ids[bine_cb] : VideoCore::ImageId{};
-        if (bine_active) {
-            // The same side effects as FindTargetMemoized + GetImage below.
+        if (bine_active && bine_imageId) {
+            auto& bine_img = texture_cache.GetImage(bine_imageId);
+            if (bine_targetMask == 0 && instance.HasDynamicRenderingUnusedAttachments() &&
+                (bine_img.BindingState().is_bound || bine_img.BindingState().force_general)) {
+                bine_imageId = {};
+                continue;
+            }
             bine_boundImages.emplace_back(bine_imageId);
-            if (bine_imageId) {
-                texture_cache.MarkFound(bine_imageId);
-                texture_cache.GetImage(bine_imageId).BindingState().is_target = 1u;
+            texture_cache.MarkFound(bine_imageId);
+            bine_img.BindingState().is_target = 1u;
+            if (bine_targetMask != 0) {
                 V2Ready::NoteWrittenTarget(bine_imageId);
             }
         }
@@ -460,17 +488,26 @@ bool Rasterizer::FastPassBeginUsable(const GraphicsPipeline* bine_pipeline) {
     for (u32 bine_cb = 0; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
         bine_cbExtent[bine_cb] = CbExtent(bine_cb);
     }
+    const bool bine_keepTmaskZero =
+        GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
     if (!PassTargetFastPath::Matches(
             W().pass_target_snap->key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
             bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, DbExtent(),
             texture_cache.RegistryGeneration(), scene_started, upscaler->Enabled(),
             upscaler->RasterScaling(), upscaler->RedirectState(), inf_taa_fsr->RedirectState(),
-            static_cast<u8>(V2Camera::GetMode()), W().begin_memo_epoch)) {
+            static_cast<u8>(V2Camera::GetMode()), W().begin_memo_epoch, bine_keepTmaskZero)) {
         return false;
     }
     const u32 bine_numColor = std::bit_width(bine_key.mrt_mask);
+    const bool bine_skipCbBinding =
+        bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
         const auto bine_id = W().pass_target_snap->cb_ids[bine_cb];
+        if (bine_keepTmaskZero && !bine_skipCbBinding && bine_regs.color_buffers[bine_cb] &&
+            bine_regs.color_target_mask.GetMask(bine_cb) != 0 &&
+            (bine_key.mrt_mask & (1u << bine_cb)) != 0 && !bine_id) {
+            return false;
+        }
         if (bine_id) {
             const auto& bine_image = texture_cache.GetImage(bine_id);
             if (bine_image.BindingState().is_bound || bine_image.BindingState().needs_rebind) {
@@ -849,7 +886,9 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             bine_image = &texture_cache.GetImage(image_id);
         }
         texture_cache.UpdateImage(image_id);
-        V2Ready::NoteWrittenTarget(image_id);
+        if (bine_regs.color_target_mask.GetMask(bine_cb) != 0) {
+            V2Ready::NoteWrittenTarget(image_id);
+        }
         runtime.SetBackingSamples(bine_image, bine_key.color_samples[bine_cb]);
         const auto& bine_view = texture_cache.FindRenderTarget(image_id, desc);
         const u32 bine_slice = bine_view.info.range.base.layer;

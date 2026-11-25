@@ -87,14 +87,19 @@ inline void CopyPassRangeWords(const Gcn::Regs& regs, u32* dst) noexcept {
 }
 
 /// Whether `expected` holds exactly the pass-range words of `regs`.
-inline bool MatchesPassRangeWords(const Gcn::Regs& regs, const u32* expected) noexcept {
+inline bool MatchesPassRangeWords(const Gcn::Regs& regs, const u32* expected,
+                                  bool allow_tmask_in_pass = false) noexcept {
     if (expected == nullptr) {
         return false;
     }
     u32 slot = 0;
     for (const WordRange& range : kPassRanges) {
         for (u32 word = range.first; word < range.last; ++word) {
-            if (regs.reg_array[word] != expected[slot++]) {
+            const u32 exp = expected[slot++];
+            if (word == 0xA08E && allow_tmask_in_pass) {
+                continue;
+            }
+            if (regs.reg_array[word] != exp) {
                 return false;
             }
         }
@@ -418,7 +423,8 @@ inline constexpr u32 kDbRenderControlOpMask = 0x21Cu;
 /// pipeline and dynamic state into the secondary, never the pass instance.
 inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32* body,
                                 u32 body_words, bool allow_dynamic_write_mask = false,
-                                bool db_ctl_filter = false) noexcept {
+                                bool db_ctl_filter = false,
+                                bool allow_tmask_in_pass = false) noexcept {
     switch (op) {
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
@@ -449,8 +455,9 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
                 continue;
             }
             if (word == 0xA08E && allow_dynamic_write_mask && stream.Has(word) &&
-                NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
-                    NonZeroColorTargetMask(body[1 + k])) {
+                (allow_tmask_in_pass ||
+                 NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
+                     NonZeroColorTargetMask(body[1 + k]))) {
                 continue;
             }
             if (word == 0xA000 && stream.Has(word)) {
@@ -484,7 +491,8 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
 /// BreaksSpanForStream does.
 inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const u32* body,
                                      u32 body_words, bool allow_dynamic_write_mask = false,
-                                     bool db_ctl_filter = false) noexcept {
+                                     bool db_ctl_filter = false,
+                                     bool allow_tmask_in_pass = false) noexcept {
     if (op != BbCp::Op::SetContextReg || body == nullptr || body_words < 1) {
         return -1;
     }
@@ -497,8 +505,9 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
             continue;
         }
         if (word == 0xA08E && allow_dynamic_write_mask && stream.Has(word) &&
-            NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
-                NonZeroColorTargetMask(body[1 + k])) {
+            (allow_tmask_in_pass ||
+             NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
+                 NonZeroColorTargetMask(body[1 + k]))) {
             continue;
         }
         if (word == 0xA000 && stream.Has(word)) {

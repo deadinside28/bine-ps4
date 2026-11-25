@@ -248,6 +248,10 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
                       u32 expected_prim, u32 live_prim, char* out,
                       std::size_t out_size) noexcept;
 
+[[nodiscard]] bool TmaskInPassEnabled() noexcept;
+void SetTmaskInPassSupported(bool supported) noexcept;
+[[nodiscard]] bool TmaskInPassActive() noexcept;
+
 /// The Vulkan attachment formats/samples a pipeline for these registers is created with. Mirrors
 /// FillPipelineRenderingFormats' input side (CB_COLOR*_INFO, CB_TARGET_MASK, DB_Z_INFO,
 /// DB_STENCIL_INFO, CB_SHADER_MASK). False: the registers name no attachment at all.
@@ -276,14 +280,18 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
         // (FillPipelineRenderingFormatsImpl maps an unset key sample to e1).
         out.color_samples.fill(vk::SampleCountFlagBits::e1);
     }
+    bool keep_tmask_zero = TmaskInPassActive();
+    if constexpr (requires { instance.IsDynamicColorWriteMaskSupported(); }) {
+        keep_tmask_zero = TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
+    }
     const u32 shader_mask = regs.color_shader_mask.raw;
     // CB_SHADER_MASK names the targets the fragment stage writes; CB_TARGET_MASK the bound
     // ones. The pipeline's attachment count is the highest one either names.
     u32 num_color = 0;
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         const bool named = (shader_mask >> (i * 4)) & 0xf;
-        const bool bound =
-            !color_disabled && regs.color_buffers[i] && regs.color_target_mask.GetMask(i) != 0;
+        const bool bound = !color_disabled && regs.color_buffers[i] &&
+                           (keep_tmask_zero || regs.color_target_mask.GetMask(i) != 0);
         if (!named || !bound) {
             continue;
         }
