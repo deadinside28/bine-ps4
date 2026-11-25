@@ -407,6 +407,7 @@ void PrepArenaShutdown() noexcept;
 [[nodiscard]] bool PrepArenaAvailable() noexcept;
 [[nodiscard]] bool HostPrepEnabled() noexcept;
 [[nodiscard]] bool HostPrepV2Enabled() noexcept;
+[[nodiscard]] bool HostPrepMultiEnabled() noexcept;
 
 /// Multi-producer bump allocation of `count` consecutive slots. False when the ring has no room
 /// for the whole chunk (the caller closes its span and keeps recording later).
@@ -421,6 +422,13 @@ void FlushInputs(u32 first_slot, u32 count) noexcept;
 [[nodiscard]] u64 VerifyRowsBaseBda() noexcept;
 void FlushRows(u32 first_slot, u32 count) noexcept;
 void FlushVerifyRows(u32 first_slot, u32 count) noexcept;
+/// BB_GAME_VK_DIRECT_HOST_PREP_MULTI: direct access to host-cached ReadyGpuMultiDrawRow (or
+/// verify reference row when BB_V2_GPU_FLAT_PREP=verify). Null when HostPrepMultiEnabled() is false.
+[[nodiscard]] Shader::AbiV2::ReadyGpuMultiDrawRow* MultiRowPtr(u32 row_id) noexcept;
+[[nodiscard]] Shader::AbiV2::ReadyGpuMultiDrawRow* MultiVerifyRowPtr(u32 row_id) noexcept;
+[[nodiscard]] u64 MultiVerifyRowsBaseBda() noexcept;
+void FlushMultiRows(u32 first_slot, u32 count) noexcept;
+void FlushMultiVerifyRows(u32 first_slot, u32 count) noexcept;
 void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoch,
                           vk::DescriptorSet ready_set, u64 resolve_snapshot) noexcept;
 struct HostPrepStats {

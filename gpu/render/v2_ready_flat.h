@@ -76,6 +76,21 @@ struct ReservedFlatRow {
                                            const AuxIndexBlock& aux_index,
                                            Shader::AbiV2::ReadyMultiStageFlatArgs& out) noexcept;
 
+/// HostPrep multistage variant: fills ReadyMultiStageFlatArgs from per-draw HS/DS/GS user data
+/// and optional ReadyFlatExtArgs (for VS/PS nested SRTs and V# slots 8..15).
+[[nodiscard]] bool BuildMultiStageFlatRow(VideoCore::BufferCache& buffer_cache,
+                                          const Pipeline& pipeline,
+                                          std::span<const u32> vs_ud,
+                                          std::span<const u32> ps_ud,
+                                          std::span<const u32> hs_ud,
+                                          std::span<const u32> ds_ud,
+                                          std::span<const u32> gs_ud,
+                                          const AuxIndexBlock& aux_index,
+                                          Shader::AbiV2::ReadyMultiStageFlatArgs& out,
+                                          std::span<Shader::AbiV2::ReadyFlatPullAttr> pull = {},
+                                          bool allow_ce_ring = true,
+                                          Shader::AbiV2::ReadyFlatExtArgs* ext = nullptr) noexcept;
+
 /// Fills and publishes this draw's ReadyFlatArgs row, returning its device address (0: the draw
 /// needs no row - no root and no V# of either stage - or the device cannot push the block). Rows
 /// are unique for the life of the ring section, so a later draw never rewrites bytes a queued
