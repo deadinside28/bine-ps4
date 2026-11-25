@@ -397,13 +397,17 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                           is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
         }
     }
-    if (span.has_mirror_ib && memory.ValidVersion() != span.expected_valid_version) {
+    if ((span.has_mirror_ib || span.has_mirror_vb) &&
+        memory.ValidVersion() != span.expected_valid_version) {
+        const bool is_vb = span.has_mirror_vb;
         if (ReportEnabled()) {
-            NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::SrcIb, span.draws);
+            NoteZeroAbExecMemDetail(
+                is_vb ? ZeroAbExecMemDetail::SrcVb : ZeroAbExecMemDetail::SrcIb, span.draws);
         }
         ReportExecuteReject(ExecuteReject::Mem, span, span.expected_valid_version,
                             memory.ValidVersion(), "mirror_valid_version");
-        return reject(ExecuteReject::Mem, ZeroAbInlineReason::ExecMemIb);
+        return reject(ExecuteReject::Mem,
+                      is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
     }
 
     Scheduler& scheduler = rasterizer.GetScheduler();
@@ -424,7 +428,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                     continue;
                 }
                 const u64 size = range.end - range.begin;
-                if (buffer_cache.HasGpuWrittenInRange(range.begin, size)) {
+                const bool vb_gpu_modified =
+                    span.has_vb_barrier
+                        ? buffer_cache.HasMirrorGpuModifiedInRange(range.begin, size)
+                        : buffer_cache.HasGpuWrittenInRange(range.begin, size);
+                if (vb_gpu_modified) {
                     NoteGpuWrittenVbRange(range.begin, range.end);
                     if (HwVfetchTwinEnabled()) {
                         const u32 block_shift = memory.BlockShift();
@@ -450,7 +458,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                     continue;
                 }
                 const u64 size = range.end - range.begin;
-                if (buffer_cache.HasGpuWrittenInRange(range.begin, size)) {
+                const bool vb_gpu_modified =
+                    span.has_vb_barrier
+                        ? buffer_cache.HasMirrorGpuModifiedInRange(range.begin, size)
+                        : buffer_cache.HasGpuWrittenInRange(range.begin, size);
+                if (vb_gpu_modified) {
                     NoteGpuWrittenIbRange(range.begin, range.end);
                     if (ReportEnabled()) {
                         NoteZeroAbExecMemDetail(ZeroAbExecMemDetail::TrueIb, span.draws);
