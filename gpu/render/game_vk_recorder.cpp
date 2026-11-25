@@ -4152,16 +4152,30 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             const RecordedSpan& span = ctx.build.span;
             const u64 live_source_version =
                 g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
-            const bool unused_attachments_ok =
-                g_instance != nullptr && g_instance->HasDynamicRenderingUnusedAttachments() &&
+            const bool color_formats_match =
+                formats.num_color_attachments == span.formats.num_color_attachments &&
+                formats.color_formats == span.formats.color_formats &&
+                formats.color_samples == span.formats.color_samples;
+            const bool color_unused_ok =
                 formats.num_color_attachments == 0 && span.formats.num_color_attachments > 0 &&
-                !span.formats.mixed_depth_samples &&
-                formats.depth_format == span.formats.depth_format &&
-                formats.stencil_format == span.formats.stencil_format &&
-                formats.rasterization_samples == span.formats.rasterization_samples &&
                 ((g_caps.color_write_mask && TmaskInPassEnabled() &&
                   effective->color_target_mask.raw == 0) ||
                  (SmaskInPassEnabled() && effective->color_shader_mask.raw == 0));
+            const bool depth_formats_match =
+                formats.depth_format == span.formats.depth_format &&
+                formats.stencil_format == span.formats.stencil_format;
+            const bool depth_unused_ok =
+                formats.depth_format == vk::Format::eUndefined &&
+                formats.stencil_format == vk::Format::eUndefined &&
+                (TmaskInPassEnabled() || SmaskInPassEnabled() || OcclusionBatchEnabled());
+            const bool unused_attachments_ok =
+                g_instance != nullptr && g_instance->HasDynamicRenderingUnusedAttachments() &&
+                (color_formats_match || color_unused_ok) &&
+                (depth_formats_match || depth_unused_ok) &&
+                formats.rasterization_samples == span.formats.rasterization_samples &&
+                formats.mixed_depth_samples == span.formats.mixed_depth_samples &&
+                formats.sample_counts.depthStencilAttachmentSamples ==
+                    span.formats.sample_counts.depthStencilAttachmentSamples;
             if ((!unused_attachments_ok && span.formats_hash != HashRenderingFormats(formats)) ||
                 span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
                 span.set1 != env.bindless_set || span.set2 != env.ready_set ||
