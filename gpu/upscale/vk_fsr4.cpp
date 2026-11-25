@@ -381,6 +381,8 @@ struct Fsr4Upscaler::Impl {
         g.motion_scale[1] = BbToggle::Disabled(BbToggle::Fsr4MotionYFlip) ? -1.0f : 1.0f;
         g.sharpness = f.sharpness;
         g.sharpen = f.sharpen && f.sharpness > 0.0f;
+        g.skip_rcas = f.skip_rcas;
+        g.lean = f.lean;
         g.reset = f.reset;
         g.auto_exposure = f.auto_exposure;
         if (!fsr411->Record(g)) {
@@ -617,6 +619,12 @@ const char* Fsr4Upscaler::Problem() const noexcept {
 
 bool Fsr4Upscaler::Fatal() const noexcept {
     return impl->fatal;
+}
+
+vk::ImageView Fsr4Upscaler::MlsrOutputView() const noexcept {
+    return (impl->fsr411 && BbSettings::Get().upscaler == BbSettings::UpscalerFsr411)
+               ? vk::ImageView{impl->fsr411->MlsrOutputView()}
+               : vk::ImageView{};
 }
 
 } // namespace Vulkan

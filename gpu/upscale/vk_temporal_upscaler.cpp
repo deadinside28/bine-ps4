@@ -800,12 +800,17 @@ void TemporalUpscaler::RunScaled() {
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
     const bool spatial = BbSettings::IsSpatial(BbSettings::Get().upscaler);
+    static const bool lean = bb_env_on("BB_FSR4_LEAN");
+    const bool is_fsr4_path = !spatial && !UseDlss() &&
+                              BbSettings::Get().upscaler != BbSettings::UpscalerTaa && UseFsr4();
     if (!spatial) { // FSR 1 takes no motion vectors
         camera_motion.RecordMotion(depth_view, *motion_view, w, h);
     }
-    barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral,
-            vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
-            vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
+    if (!lean || !is_fsr4_path) {
+        barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral,
+                vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
+                vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
+    }
 
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
@@ -818,15 +823,22 @@ void TemporalUpscaler::RunScaled() {
     // bbport: FSR 4 writes its HDR-format output, copied into the output-size UI image.
     if (UseFsr4() || UseDlss() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa || spatial) {
         const auto cmdbuf = scheduler.CommandBuffer(); // after the commands recorded above
-        barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
-                vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
-                vk::ImageLayout::eGeneral, all, rw);
         bool ok4 = true;
+        bool fused_to_ui = false;
         if (BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
+            barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
+                    vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
+                    vk::ImageLayout::eGeneral, all, rw);
             RecordTaa(cmdbuf, color_view, depth_view);
         } else if (spatial) {
+            barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
+                    vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
+                    vk::ImageLayout::eGeneral, all, rw);
             RecordEasu(cmdbuf, color_view, w, h, source_width, source_height, ow, oh);
         } else if (UseDlss()) {
+            barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
+                    vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
+                    vk::ImageLayout::eGeneral, all, rw);
             fsr4_linear_frame = false;
             ok4 = RecordDlss(cmdbuf,
                              {color_image, color_view, color.info.pixel_format,
@@ -847,6 +859,15 @@ void TemporalUpscaler::RunScaled() {
                 vk::to_string(color.info.pixel_format).find("Srgb") != std::string::npos;
             fsr4_linear_frame = linear_env && fsr4_linear_image && !srgb_format &&
                                 !BbToggle::Disabled(BbToggle::Fsr4EncodedInput);
+            const auto& settings = BbSettings::Get();
+            const bool extra_sharpen = settings.sharpen && settings.sharpness.load() > 1.0f;
+            const bool encode_to_ui = lean && fsr4_linear_frame && !mask_ready && !extra_sharpen &&
+                                      DumpFrame() < 0 && ui_encode_view;
+            barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
+                    vk::ImageLayout::eUndefined,
+                    lean ? vk::PipelineStageFlagBits2::eComputeShader : all,
+                    vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
+                    lean ? vk::PipelineStageFlagBits2::eComputeShader : all, rw);
             Fsr4Upscaler::Image input{color_image, color_view, source_width, source_height,
                                       color.info.pixel_format};
             {
@@ -860,7 +881,8 @@ void TemporalUpscaler::RunScaled() {
             }
             if (fsr4_linear_frame) {
                 const vk::ImageMemoryBarrier2 to_write{
-                    .srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eNone,
+                    .srcStageMask = lean ? vk::PipelineStageFlagBits2::eComputeShader : all,
+                    .srcAccessMask = vk::AccessFlagBits2::eNone,
                     .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                     .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
                     .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
@@ -892,17 +914,53 @@ void TemporalUpscaler::RunScaled() {
                 cmdbuf.dispatch((source_width + 7) / 8, (source_height + 7) / 8, 1);
                 const vk::MemoryBarrier2 decoded{
                     .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                    .dstStageMask = all,
+                    .srcAccessMask = lean ? (vk::AccessFlagBits2::eShaderStorageWrite |
+                                             vk::AccessFlagBits2::eShaderWrite)
+                                          : vk::AccessFlagBits2::eShaderStorageWrite,
+                    .dstStageMask = lean ? vk::PipelineStageFlagBits2::eComputeShader : all,
                     .dstAccessMask = vk::AccessFlagBits2::eShaderRead};
                 cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &decoded});
                 input = {vk::Image(fsr4_linear_image), *fsr4_linear_view, source_width,
                          source_height, vk::Format::eR16G16B16A16Sfloat};
+            } else if (lean) {
+                barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor,
+                        vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
             }
             ok4 = RecordFsr4(cmdbuf, input,
                             {depth_image, depth_view, source_width, source_height, depth_format},
-                            w, h, ow, oh, frame_ms);
-            if (ok4 && fsr4_linear_frame) {
+                            w, h, ow, oh, frame_ms, false, lean);
+            if (ok4 && encode_to_ui) {
+                if (settings.upscaler != BbSettings::UpscalerFsr411) {
+                    const vk::MemoryBarrier2 upscaled{
+                        .srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead};
+                    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &upscaled});
+                }
+                const std::array<vk::DescriptorImageInfo, 2> infos{{
+                    {.imageView = *output_view, .imageLayout = vk::ImageLayout::eGeneral},
+                    {.imageView = *ui_encode_view, .imageLayout = vk::ImageLayout::eGeneral}}};
+                const std::array<vk::WriteDescriptorSet, 2> writes{{
+                    {.dstBinding = 0, .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[0]},
+                    {.dstBinding = 1, .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[1]}}};
+                const u32 unused = 0;
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fsr4_encode_to_ui_pipeline);
+                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+                                            *taa_sharpen_pipeline_layout, 0, writes);
+                cmdbuf.pushConstants(*taa_sharpen_pipeline_layout,
+                                     vk::ShaderStageFlagBits::eCompute, 0, sizeof(unused), &unused);
+                cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+                barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
+                        vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderStorageWrite, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
+                fused_to_ui = true;
+            } else if (ok4 && fsr4_linear_frame) {
                 const vk::MemoryBarrier2 upscaled{
                     .srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
                     .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -929,35 +987,37 @@ void TemporalUpscaler::RunScaled() {
                 cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &encoded});
             }
             // The game's (encoded) frame, as the output is encoded again by now.
-            if (ok4 && mask_ready) {
+            if (ok4 && !fused_to_ui && mask_ready) {
                 RecordFsr4Reactive(cmdbuf, color_view, w, h, ow, oh);
             }
         }
         if (ok4) {
-            if (BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
-                ExtraSharpen(vk::Image(output_image), false, ow, oh);
+            if (!fused_to_ui) {
+                if (BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
+                    ExtraSharpen(vk::Image(output_image), false, ow, oh);
+                }
+                barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
+                        vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
+                barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
+                        vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
+                const vk::ImageBlit region{
+                    .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                             vk::Offset3D{s32(ow), s32(oh), 1}},
+                    .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                             vk::Offset3D{s32(ow), s32(oh), 1}},
+                };
+                cmdbuf.blitImage(vk::Image(output_image), vk::ImageLayout::eGeneral,
+                                 vk::Image(ui_image), vk::ImageLayout::eGeneral, region,
+                                 vk::Filter::eNearest);
+                barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
+                        vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
+                        vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
             }
-            barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
-                    vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
-                    vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
-            barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
-                    vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
-                    vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
-            const vk::ImageBlit region{
-                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
-                                         vk::Offset3D{s32(ow), s32(oh), 1}},
-                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
-                                         vk::Offset3D{s32(ow), s32(oh), 1}},
-            };
-            cmdbuf.blitImage(vk::Image(output_image), vk::ImageLayout::eGeneral,
-                             vk::Image(ui_image), vk::ImageLayout::eGeneral, region,
-                             vk::Filter::eNearest);
-            barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
-                    vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
-                    vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
-                    vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
             reset = false;
             dispatched_last_frame = true;
             if (const int dump = DumpFrame(); dump >= 0) {

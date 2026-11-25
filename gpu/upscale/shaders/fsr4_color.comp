@@ -9,6 +9,9 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 #ifdef ENCODE
 layout(binding = 0, rgba16f) uniform image2D color_img;
+#elif defined(ENCODE_TO_UI)
+layout(binding = 0, rgba16f) uniform readonly image2D color_img;
+layout(binding = 1) uniform writeonly image2D result_img;
 #else
 layout(binding = 0) uniform texture2D source_tex;
 layout(binding = 1, rgba16f) uniform writeonly image2D result_img;
@@ -29,6 +32,12 @@ void main() {
     }
     const vec4 c = imageLoad(color_img, pixel);
     imageStore(color_img, pixel, vec4(ToSrgb(clamp(c.rgb, 0.0, 1.0)), c.a));
+#elif defined(ENCODE_TO_UI)
+    if (any(greaterThanEqual(pixel, imageSize(result_img)))) {
+        return;
+    }
+    const vec4 c = imageLoad(color_img, pixel);
+    imageStore(result_img, pixel, vec4(ToSrgb(clamp(c.rgb, 0.0, 1.0)), c.a));
 #else
     if (any(greaterThanEqual(pixel, imageSize(result_img)))) {
         return;

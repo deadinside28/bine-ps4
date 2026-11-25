@@ -553,6 +553,7 @@ BB_ENV(BB_DEBUG_KEEP, DEBUG, "tools/debug_attach.sh --keep sets it: gdb detaches
 BB_ENV(BB_FSR411_POSTPASS, DEBUG, "=lds / orig: FSR 4.1.1 post pass variant")
 BB_ENV(BB_FSR411_SKIP_EMPTY_BORDER, TUNING, "=0: FSR 4.1.1 records model border clears (_post) that have no cells to write")
 BB_ENV(BB_FSR4_MODEL_CYCLE, DEBUG, "=N: the FSR 4 model switched to the next one every N frames")
+BB_ENV(BB_FSR4_LEAN, EXPERIMENTAL, "=1: lean FSR 4.1.1 wrapper (fuse RCAS+sRGB encode directly into UI image, overlap motion+decode, merge border-clear barriers; default: off)")
 BB_ENV(BB_FSR4_PROFILE, DEBUG, "=1: FSR 4.1.1 GPU time per pass every 300 frames")
 BB_ENV(BB_FSR4_STATS, DEBUG, "=1: driver statistics of every FSR 4 pass (fsr4-bench --stats)")
 BB_ENV(BB_GAME_ASSERT_STOP, DEBUG, "=1: the game's known harmless asserts stop it, as before")
