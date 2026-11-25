@@ -771,7 +771,10 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                                 body[0] != NopPayload::MarkerPop);
                         break;
                     case Op::EventWrite:
-                        keep = Vulkan::GameVkDirect::IsNonOcclusionEventWrite(body, words);
+                        keep = Vulkan::GameVkDirect::IsNonOcclusionEventWrite(body, words) ||
+                               (Vulkan::GameVkDirect::OcclusionBatchEnabled() &&
+                                Vulkan::Rasterizer::OcclusionTranslated() &&
+                                rasterizer->CanBatchOcclusionEvent());
                         break;
                     case Op::DmaData:
                         // A copy to the ignored 0x3022C dummy destination is inert; any other
@@ -1079,6 +1082,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         // Occlusion counters: the samples that passed, counted by Vulkan occlusion queries and
         // written by the GPU in stream order (vk_occlusion.h).
         if (rasterizer && Vulkan::Rasterizer::OcclusionTranslated()) {
+            if (Vulkan::GameVkDirect::OcclusionBatchEnabled() &&
+                rasterizer->EnqueuePendingGameVkOcclusion(event.Address(), num_counter_pairs)) {
+                break;
+            }
             const Tasks::ZpassEvent zpass{event.Address(), num_counter_pairs};
             rasterizer->RunInOrder(&Tasks::ZpassDoneTask, &zpass, sizeof(zpass),
                                    BbToggle::PipelinedMemoryWrites, false);

@@ -7708,6 +7708,11 @@ bool UpscalerEnabled() noexcept {
     return enabled;
 }
 
+bool OcclusionBatchEnabled() noexcept {
+    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_OCCLUSION_BATCH");
+    return enabled;
+}
+
 void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u32 table_epoch,
                                 u32 table_masks, u32 page_shift, bool zero_input,
                                 Shader::AbiV2::ReadyGpuPrepInput& out) noexcept {
