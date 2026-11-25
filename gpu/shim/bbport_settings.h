@@ -83,7 +83,8 @@ const char* TextureQualityName(int quality);
 /// RDNA2 APU such as the Steam Deck, INT8 RDNA2 on other GPUs without matrix cores, else INT8);
 /// FP8 runs emulated (slower) without FP8 matrices.
 enum Fsr4Model : int {
-    Fsr4Auto = 0, Fsr4Fp8 = 1, Fsr4Int8 = 2, Fsr4Rdna2 = 3, Fsr4Lite = 4, Fsr4ModelCount
+    Fsr4Auto = 0, Fsr4Fp8 = 1, Fsr4Int8 = 2, Fsr4Rdna2 = 3, Fsr4Lite = 4, Fsr4LiteExact = 5,
+    Fsr4LiteLossy = 6, Fsr4ModelCount
 };
 const char* Fsr4ModelName(int model);
 /// SSR changes resource dimensions: the complete patch must precede construction.

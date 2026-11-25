@@ -39,13 +39,13 @@ struct Features {
     bool fp16_matrices = false;
     /// An integrated GPU (the Steam Deck): the Lite model by default, as AMD's driver picks it.
     bool integrated = false;
-    /// The model wanted: "auto", "fp8", "int8", "int8_rdna2" or "int8_lite" (bbport.ini fsr4_model;
-    /// BB_FSR411_VARIANT=int8, fp8, fp8emu, navi2 or lite overrides it).
+    /// The model wanted: "auto", "fp8", "int8", "int8_rdna2", "int8_lite", "lite_exact" or
+    /// "lite_lossy" (bbport.ini fsr4_model; BB_FSR411_VARIANT overrides it).
     std::string model = "auto";
 };
 
-/// The models (bits 1 fp8, 2 int8, 3 int8_rdna2, 4 int8_lite, as Features::model's order after
-/// "auto") whose asset sets are in `dir` and which the device runs.
+/// The models (bits 1 fp8, 2 int8, 3 int8_rdna2, 4 int8_lite, 5 lite_exact, 6 lite_lossy, as
+/// Features::model's order after "auto") whose asset sets are in `dir` and which the device runs.
 unsigned AvailableModels(const std::string& dir, const Features& features);
 
 struct Frame {

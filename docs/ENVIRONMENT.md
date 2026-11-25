@@ -37,7 +37,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_FRAME_GEN_MULTIPLIER` | =2..4: frames shown per rendered one with frame generation |
 | `BB_FRAME_STATS` | set: frame statistics in the log every 5 s and slow frames (the launcher's statistics switch) |
 | `BB_FSR411_DIR` | the FSR 4.1.1 assets folder (default fsr4_411) |
-| `BB_FSR411_VARIANT` | =int8 / fp8 / fp8emu / navi2 / lite: FSR 4.1.1 model variant (default: the menu's model) |
+| `BB_FSR411_VARIANT` | =int8 / fp8 / fp8emu / navi2 / lite / lite_exact / lite_lossy: FSR 4.1.1 model variant (default: the menu's model) |
 | `BB_FSR4_DIR` | the FSR 4 v07 assets folder (default fsr4_shaders) |
 | `BB_FSR_SHARPNESS` | =0..1: RCAS sharpening (the menu's) |
 | `BB_FULLSCREEN` | =0 / 1 / exclusive: window mode |
