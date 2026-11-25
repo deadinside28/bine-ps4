@@ -6740,6 +6740,195 @@ void TestStructuredExec() {
     }
 }
 
+void TestStructuredExecLoopAndSelectiveWave32() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const auto make_branch = [](const char* name, s16 simm16) {
+        GcnInst br = Make(name, Encoding::SOPP, InstCategory::FlowControl);
+        br.control.sopp.simm = static_cast<u16>(simm16);
+        br.length = 4;
+        return br;
+    };
+    const auto make_save_exec_mov = [](u32 s_save) {
+        GcnInst inst = Make("S_MOV_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(inst, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Dst(inst, 0, OperandField::ScalarGPR, s_save, ScalarType::Uint64);
+        return inst;
+    };
+    const auto make_or_exec = [](u32 s_save) {
+        GcnInst inst = Make("S_OR_B64", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(inst, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Src(inst, 1, OperandField::ScalarGPR, s_save, ScalarType::Uint64);
+        Dst(inst, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        return inst;
+    };
+    const auto make_exp = [](u32 target, u32 en, u32 vm) {
+        GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+        exp.control.exp.target = target;
+        exp.control.exp.en = en;
+        exp.control.exp.done = 1;
+        exp.control.exp.vm = vm;
+        Src(exp, 0, OperandField::VectorGPR, 2);
+        Src(exp, 1, OperandField::VectorGPR, 2);
+        Src(exp, 2, OperandField::VectorGPR, 2);
+        Src(exp, 3, OperandField::VectorGPR, 2);
+        return exp;
+    };
+
+    const auto check_loop = [&](std::vector<GcnInst> insts, bool expect_wave64,
+                                u32 expect_loops, std::string_view label) -> Cfg::ExecLiftStats {
+        for (GcnInst& inst : insts) {
+            if (inst.length == 0) {
+                inst.length = 4;
+            }
+        }
+        Cfg::Program cfg;
+        Cfg::BuildError cfg_error;
+        Expect(Cfg::Build(insts, cfg, &cfg_error),
+               std::string(label) + ": Cfg::Build: " + cfg_error.message);
+        Cfg::AnalyzeExec(insts, cfg);
+        Cfg::Dominators dominators;
+        Expect(Cfg::ComputeDominators(cfg, dominators),
+               std::string(label) + ": ComputeDominators");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dominators, loops), std::string(label) + ": FindLoops");
+        Cfg::Tree tree;
+        Expect(Cfg::Structure(cfg, dominators, loops, tree), std::string(label) + ": Structure");
+        Cfg::ExecLiftInfo exec_lifts;
+        Cfg::ExecLiftStats stats;
+        Cfg::LiftStructuredExec(insts, cfg, dominators, loops, tree, exec_lifts, &stats,
+                                 /*lift_ifs=*/true, /*lift_loops=*/true);
+        ExpectEq(stats.loop_lifted, expect_loops, std::string(label) + ": loop_lifted");
+
+        Ir::Program ir;
+        Ir::BuildError ir_error;
+        Expect(Ir::BuildIr(insts, cfg, dominators, tree, ir, &ir_error, &exec_lifts),
+               std::string(label) + ": BuildIr: " + ir_error.message);
+        Ir::EliminateLocalBallots(ir);
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const bool req_w64 = GcnV2::RequiresWave64(ir, plan, Spirv::Stage::Fragment);
+        ExpectEq(req_w64 ? 1 : 0, expect_wave64 ? 1 : 0,
+                 std::string(label) + ": RequiresWave64");
+
+        for (const u32 sg_size : {64u, 32u}) {
+            std::vector<u32> words;
+            Spirv::Error error;
+            const bool ok =
+                Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                                &error, nullptr, sg_size);
+            Expect(ok, std::string(label) + " sg=" + std::to_string(sg_size) + ": SPIR-V ok (" +
+                           error.reason + ")");
+            if (ok) {
+                Expect(Validate(words),
+                       std::string(label) + " sg=" + std::to_string(sg_size) + ": spirv-val");
+            }
+        }
+        return stats;
+    };
+
+    GcnInst cmp_lt = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+    Src(cmp_lt, 0, OperandField::VectorGPR, 0);
+    Src(cmp_lt, 1, OperandField::VectorGPR, 1);
+    Dst(cmp_lt, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+    GcnInst vadd = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+    Src(vadd, 0, OperandField::VectorGPR, 2);
+    Src(vadd, 1, OperandField::VectorGPR, 0);
+    Dst(vadd, 0, OperandField::VectorGPR, 2);
+
+    // 1. Positive: canonical divergent loop with S_ANDN2_B64 + S_CBRANCH_EXECZ exit.
+    {
+        GcnInst andn2 = Make("S_ANDN2_B64", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(andn2, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Src(andn2, 1, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(andn2, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+
+        // 0: s_mov s[4:5], exec
+        // 1 (header): cmp_lt; 2: s_andn2; 3: s_cbranch_execz +2 (to 6); 4: vadd; 5: s_branch -5 (to 1)
+        // 6 (merge): s_or exec, exec, s[4:5]; 7: exp; 8: end
+        const auto stats = check_loop(
+            {make_save_exec_mov(4), cmp_lt, andn2, make_branch("S_CBRANCH_EXECZ", 2), vadd,
+             make_branch("S_BRANCH", -5), make_or_exec(4), make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/false, 1, "structured_exec_loop andn2+execz");
+        ExpectEq(stats.loop_candidates, 1u, "loop_candidates andn2+execz");
+    }
+
+    // 2. Positive: do-while divergent loop with S_AND_B64 + S_CBRANCH_EXECNZ backedge.
+    {
+        GcnInst and_exec = Make("S_AND_B64", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(and_exec, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Src(and_exec, 1, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(and_exec, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+
+        // 0: s_mov s[4:5], exec
+        // 1 (header): vadd; 2: cmp_lt; 3: s_and_b64; 4: s_cbranch_execnz -4 (to 1)
+        // 5 (merge): s_or exec, exec, s[4:5]; 6: exp; 7: end
+        const auto stats = check_loop(
+            {make_save_exec_mov(4), vadd, cmp_lt, and_exec, make_branch("S_CBRANCH_EXECNZ", -4),
+             make_or_exec(4), make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/false, 1, "structured_exec_loop and+execnz");
+        ExpectEq(stats.loop_candidates, 1u, "loop_candidates and+execnz");
+    }
+
+    // 3. Positive: V_CMPX_LT_F32 + S_CBRANCH_EXECZ exit.
+    {
+        GcnInst cmpx = Make("V_CMPX_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmpx, 0, OperandField::VectorGPR, 0);
+        Src(cmpx, 1, OperandField::VectorGPR, 1);
+        Dst(cmpx, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+
+        const auto stats = check_loop(
+            {make_save_exec_mov(4), cmpx, make_branch("S_CBRANCH_EXECZ", 2), vadd,
+             make_branch("S_BRANCH", -4), make_or_exec(4), make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/false, 1, "structured_exec_loop cmpx+execz");
+        ExpectEq(stats.loop_candidates, 1u, "loop_candidates cmpx+execz");
+    }
+
+    // 4. Negative: cross-lane V_READFIRSTLANE_B32 inside loop -> rejected, stays Wave64.
+    {
+        GcnInst andn2 = Make("S_ANDN2_B64", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(andn2, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Src(andn2, 1, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(andn2, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+
+        GcnInst rfl = Make("V_READFIRSTLANE_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(rfl, 0, OperandField::VectorGPR, 0);
+        Dst(rfl, 0, OperandField::ScalarGPR, 10);
+
+        const auto stats = check_loop(
+            {make_save_exec_mov(4), cmp_lt, andn2, make_branch("S_CBRANCH_EXECZ", 2), rfl,
+             make_branch("S_BRANCH", -5), make_or_exec(4), make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/true, 0, "structured_exec_loop neg cross-lane");
+        ExpectEq(stats.rejected_cross_lane, 1u, "loop neg cross-lane reason");
+    }
+
+    // 5. Selective Wave32: cheap uniform PS stays Wave64, multi-MRT PS goes Wave32.
+    {
+        setenv("BB_V2_AUTO_WAVE32_SELECTIVE", "1", 1);
+        const std::vector<GcnInst> cheap_ps{vadd, make_exp(0, 0xF, 1), end};
+        Ir::Program ir_cheap;
+        Ir::BuildError err;
+        Expect(Ir::BuildFromInstructions(cheap_ps, ir_cheap, &err), "selective cheap BuildIr");
+        const Plan::Plan plan_cheap = Plan::BuildPlan(ir_cheap);
+        Expect(GcnV2::RequiresWave64(ir_cheap, plan_cheap, Spirv::Stage::Fragment),
+               "selective cheap PS stays Wave64");
+
+        const std::vector<GcnInst> mrt_ps{
+            vadd,
+            make_exp(0, 0xF, 1),
+            make_exp(1, 0xF, 1),
+            make_exp(2, 0xF, 1),
+            make_exp(3, 0xF, 1),
+            end,
+        };
+        Ir::Program ir_mrt;
+        Expect(Ir::BuildFromInstructions(mrt_ps, ir_mrt, &err), "selective mrt BuildIr");
+        const Plan::Plan plan_mrt = Plan::BuildPlan(ir_mrt);
+        Expect(!GcnV2::RequiresWave64(ir_mrt, plan_mrt, Spirv::Stage::Fragment),
+               "selective 4-MRT PS goes Wave32");
+        unsetenv("BB_V2_AUTO_WAVE32_SELECTIVE");
+    }
+}
+
 void TestFrontEndCacheAndTranslateOptions() {
     constexpr u32 EndPgm = 0xBF810000u;
     constexpr u32 CvtU32F32 = 7; // VOP1
@@ -7181,6 +7370,7 @@ int main() {
     TestAutoWave32();
     TestLocalPredicate();
     TestStructuredExec();
+    TestStructuredExecLoopAndSelectiveWave32();
     TestFrontEndCacheAndTranslateOptions();
     TestDeterministicOutput();
     if (failures == 0) {
