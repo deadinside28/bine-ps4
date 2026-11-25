@@ -1218,8 +1218,14 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 if (HostPrepEnabled()) {
                     if (ShaderV2::ReadyGpuFlatPrepVerify()) {
                         FlushVerifyRows(build.slots.first, build.slots.used);
+                        if (HostPrepMultiEnabled()) {
+                            FlushMultiVerifyRows(build.slots.first, build.slots.used);
+                        }
                     } else if (build.slots.host_ok) {
                         FlushRows(build.slots.first, build.slots.used);
+                        if (HostPrepMultiEnabled()) {
+                            FlushMultiRows(build.slots.first, build.slots.used);
+                        }
                         MarkChunkHostPrepped(build.slots.first, build.slots.host_table_epoch,
                                              build.slots.host_inv_epoch, build.slots.host_ready_set,
                                              build.slots.host_resolve_snapshot);
@@ -1652,8 +1658,14 @@ bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept {
             if (HostPrepEnabled()) {
                 if (ShaderV2::ReadyGpuFlatPrepVerify()) {
                     FlushVerifyRows(slots.first, slots.used);
+                    if (HostPrepMultiEnabled()) {
+                        FlushMultiVerifyRows(slots.first, slots.used);
+                    }
                 } else if (slots.host_ok) {
                     FlushRows(slots.first, slots.used);
+                    if (HostPrepMultiEnabled()) {
+                        FlushMultiRows(slots.first, slots.used);
+                    }
                     MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
                                          slots.host_ready_set, slots.host_resolve_snapshot);
                 } else {
@@ -1683,6 +1695,9 @@ bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept {
     FlushInputs(slots.first, slots.used);
     if (slots.host_ok) {
         FlushRows(slots.first, slots.used);
+        if (HostPrepMultiEnabled()) {
+            FlushMultiRows(slots.first, slots.used);
+        }
         MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
                              slots.host_ready_set, slots.host_resolve_snapshot);
     } else {
@@ -2765,7 +2780,37 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                        ResCache* res_cache = nullptr,
                                        DrawResTags* out_tags = nullptr,
                                        HostRowIndices* host_indices = nullptr,
-                                       u32 image_base = 0) noexcept {
+                                       u32 image_base = 0,
+                                       u32 aux_slot = ~0u) noexcept {
+    const auto set_host_slot = [host_indices, image_base, aux_slot](bool is_sampler, u32 ordinal,
+                                                                     u16 val) noexcept {
+        if (host_indices == nullptr) {
+            return;
+        }
+        if (aux_slot < Shader::AbiV2::ReadyAuxStageCount) {
+            const u32 limit = is_sampler ? Shader::AbiV2::ReadyAuxStageSamplers
+                                         : Shader::AbiV2::ReadyAuxStageImages;
+            if (ordinal < limit) {
+                if (is_sampler) {
+                    host_indices->aux_samplers[aux_slot][ordinal] = val;
+                } else {
+                    host_indices->aux_images[aux_slot][ordinal] = val;
+                }
+            } else {
+                host_indices->ordinal_overflow = true;
+            }
+            return;
+        }
+        if (ordinal < 8u && image_base + ordinal < 16u) {
+            if (is_sampler) {
+                host_indices->samplers[image_base + ordinal] = val;
+            } else {
+                host_indices->images[image_base + ordinal] = val;
+            }
+        } else {
+            host_indices->ordinal_overflow = true;
+        }
+    };
     if (host_indices != nullptr && witness.has_storage_image) {
         host_indices->has_storage_image = true;
     }
@@ -2808,12 +2853,8 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                         if (!cached_null && cached_slot == Shader::AbiV2::ReadyNoIndex) {
                             host_indices->has_pending = true;
                         }
-                        if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                            host_indices->images[image_base + resource.ordinal] =
-                                cached_null ? Shader::AbiV2::ReadyNoIndex : cached_slot;
-                        } else {
-                            host_indices->ordinal_overflow = true;
-                        }
+                        set_host_slot(false, resource.ordinal,
+                                      cached_null ? Shader::AbiV2::ReadyNoIndex : cached_slot);
                     }
                     continue;
                 }
@@ -2829,12 +2870,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                           Shader::AbiV2::ReadyNoIndex);
                 }
                 if (host_indices != nullptr) {
-                    if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                        host_indices->images[image_base + resource.ordinal] =
-                            Shader::AbiV2::ReadyNoIndex;
-                    } else {
-                        host_indices->ordinal_overflow = true;
-                    }
+                    set_host_slot(false, resource.ordinal, Shader::AbiV2::ReadyNoIndex);
                 }
                 continue;
             }
@@ -2862,11 +2898,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                     if (memo_slot == Shader::AbiV2::ReadyNoIndex) {
                         host_indices->has_pending = true;
                     }
-                    if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                        host_indices->images[image_base + resource.ordinal] = memo_slot;
-                    } else {
-                        host_indices->ordinal_overflow = true;
-                    }
+                    set_host_slot(false, resource.ordinal, memo_slot);
                 }
                 if (out_tags != nullptr && lookup.value.memo.image_tag != 0) {
                     out_tags->Add(lookup.value.memo.image_tag, lookup.value.memo.image_gen);
@@ -2909,11 +2941,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 if (result.table_slot == Shader::AbiV2::ReadyNoIndex) {
                     host_indices->has_pending = true;
                 }
-                if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                    host_indices->images[image_base + resource.ordinal] = result.table_slot;
-                } else {
-                    host_indices->ordinal_overflow = true;
-                }
+                set_host_slot(false, resource.ordinal, result.table_slot);
             }
             if (out_tags != nullptr && result.image_tag != 0) {
                 out_tags->Add(result.image_tag, result.image_gen);
@@ -2942,11 +2970,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                         if (cached_slot == Shader::AbiV2::ReadyNoIndex) {
                             host_indices->has_pending = true;
                         }
-                        if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                            host_indices->samplers[image_base + resource.ordinal] = cached_slot;
-                        } else {
-                            host_indices->ordinal_overflow = true;
-                        }
+                        set_host_slot(true, resource.ordinal, cached_slot);
                     }
                     continue;
                 }
@@ -3033,11 +3057,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 if (!sampler_published) {
                     host_indices->has_pending = true;
                 }
-                if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                    host_indices->samplers[image_base + resource.ordinal] = sampler_slot;
-                } else {
-                    host_indices->ordinal_overflow = true;
-                }
+                set_host_slot(true, resource.ordinal, sampler_slot);
             }
             ++samplers;
             res_key_hash = WitnessMix(res_key_hash, u64(spec_key) |
@@ -3090,13 +3110,14 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
                                std::span<const u32> expected_spec_keys,
                                std::span<const u32> ud,
                                HostRowIndices* stage_host_indices,
-                               u32 stage_image_base) -> WitnessCheck {
+                               u32 stage_image_base,
+                               u32 aux_slot = ~0u) -> WitnessCheck {
         if (witness == nullptr) {
             return WitnessCheck::Match;
         }
         return RegisterOneStageResources(*witness, expected_spec_keys, ud, required_seq, images,
                                          samplers, res_key_hash, res_cache, out_tags,
-                                         stage_host_indices, stage_image_base);
+                                         stage_host_indices, stage_image_base, aux_slot);
     };
     if (const WitnessCheck vs =
             reg_stage(vs_witness, entry.vs_ready_spec_keys, vs_ud, host_indices, 8u);
@@ -3108,15 +3129,20 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
         ps != WitnessCheck::Match) {
         return ps;
     }
-    if (const WitnessCheck hs = reg_stage(hs_witness, {}, hs_ud, nullptr, 0u);
+    HostRowIndices* const aux_host_indices =
+        (host_indices != nullptr && HostPrepMultiEnabled()) ? host_indices : nullptr;
+    if (const WitnessCheck hs =
+            reg_stage(hs_witness, {}, hs_ud, aux_host_indices, 0u, Shader::AbiV2::ReadyAuxSlotHull);
         hs != WitnessCheck::Match) {
         return hs;
     }
-    if (const WitnessCheck ds = reg_stage(ds_witness, {}, ds_ud, nullptr, 0u);
+    if (const WitnessCheck ds = reg_stage(ds_witness, {}, ds_ud, aux_host_indices, 0u,
+                                          Shader::AbiV2::ReadyAuxSlotDomain);
         ds != WitnessCheck::Match) {
         return ds;
     }
-    if (const WitnessCheck gs = reg_stage(gs_witness, {}, gs_ud, nullptr, 0u);
+    if (const WitnessCheck gs = reg_stage(gs_witness, {}, gs_ud, aux_host_indices, 0u,
+                                          Shader::AbiV2::ReadyAuxSlotGeometry);
         gs != WitnessCheck::Match) {
         return gs;
     }
@@ -4637,7 +4663,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
     const bool host_ord8_fail = !HostPrepV2Enabled() && active_host_indices->ordinal_overflow;
     const bool host_eligible =
-        HostPrepEnabled() && !pub->multistage && g_buffer_cache != nullptr &&
+        HostPrepEnabled() && (!pub->multistage || HostPrepMultiEnabled()) &&
+        g_buffer_cache != nullptr &&
         active_host_indices->CanHostPrep(HostPrepV2Enabled()) && draw_pipeline != nullptr;
     const u64 cur_snapshot = host_eligible ? V2Ready::ResolveSnapshot(*g_buffer_cache) : 0;
     const u64 cur_inv = host_eligible ? V2Ready::InvalidationEpoch() : 0;
@@ -4674,60 +4701,36 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
 
         if (HostPrepEnabled()) {
             const bool verify_prep = ShaderV2::ReadyGpuFlatPrepVerify();
-            Shader::AbiV2::ReadyGpuDrawRow* const dst_row =
-                verify_prep ? VerifyRowPtr(slot) : RowPtr(slot);
-            if (host_eligible && dst_row != nullptr) {
-                const bool typed_hw = ShaderV2::ReadyTypedHwWanted();
-                const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
-                const u32 row_bytes = Shader::AbiV2::ReadyGpuRowBytes(false, nested_srt);
-                std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
-                if (typed_hw) {
-                    pull = dst_row->pull;
-                }
-                Shader::AbiV2::ReadyFlatExtArgs* ext =
-                    nested_srt ? reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(
-                                     reinterpret_cast<u8*>(dst_row) +
-                                     Shader::AbiV2::ReadyGpuRowExtOffset(false))
-                               : nullptr;
-                if (DrawCacheOptEnabled()) {
-                    if (typed_hw || verify_prep) {
-                        dst_row->pull.fill({});
+            const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
+            const bool draw_cache_opt = DrawCacheOptEnabled();
+            const auto finish_host_row = [&](auto& dst, u64 verify_base_bda, u32 verify_index,
+                                             u32 row_bytes) {
+                if (draw_cache_opt) {
+                    const std::size_t n_vs = std::min(vs_ud.size(), dst.vs_ud.size());
+                    std::copy_n(vs_ud.begin(), n_vs, dst.vs_ud.begin());
+                    if (n_vs < dst.vs_ud.size()) {
+                        std::fill(dst.vs_ud.begin() + n_vs, dst.vs_ud.end(), 0u);
                     }
-                    if (ext != nullptr) {
-                        std::memset(ext, 0, sizeof(*ext));
+                    const std::size_t n_ps = std::min(ps_ud.size(), dst.ps_ud.size());
+                    std::copy_n(ps_ud.begin(), n_ps, dst.ps_ud.begin());
+                    if (n_ps < dst.ps_ud.size()) {
+                        std::fill(dst.ps_ud.begin() + n_ps, dst.ps_ud.end(), 0u);
                     }
-                    (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
-                                                dst_row->flat, pull, false, ext);
-                    const std::size_t n_vs = std::min(vs_ud.size(), dst_row->vs_ud.size());
-                    std::copy_n(vs_ud.begin(), n_vs, dst_row->vs_ud.begin());
-                    if (n_vs < dst_row->vs_ud.size()) {
-                        std::fill(dst_row->vs_ud.begin() + n_vs, dst_row->vs_ud.end(), 0u);
-                    }
-                    const std::size_t n_ps = std::min(ps_ud.size(), dst_row->ps_ud.size());
-                    std::copy_n(ps_ud.begin(), n_ps, dst_row->ps_ud.begin());
-                    if (n_ps < dst_row->ps_ud.size()) {
-                        std::fill(dst_row->ps_ud.begin() + n_ps, dst_row->ps_ud.end(), 0u);
-                    }
-                    dst_row->motion_param = 0;
+                    dst.motion_param = 0;
                 } else {
-                    std::memset(dst_row, 0, row_bytes);
-                    (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
-                                                dst_row->flat, pull, false, ext);
-                    std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), dst_row->vs_ud.size()),
-                                dst_row->vs_ud.begin());
-                    std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst_row->ps_ud.size()),
-                                dst_row->ps_ud.begin());
+                    std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), dst.vs_ud.size()),
+                                dst.vs_ud.begin());
+                    std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst.ps_ud.size()),
+                                dst.ps_ud.begin());
                 }
-                for (u32 i = 0; i < dst_row->image_index.size(); ++i) {
-                    dst_row->image_index[i] = u32(active_host_indices->images[i * 2]) |
-                                              (u32(active_host_indices->images[i * 2 + 1]) << 16);
-                    dst_row->sampler_index[i] =
-                        u32(active_host_indices->samplers[i * 2]) |
-                        (u32(active_host_indices->samplers[i * 2 + 1]) << 16);
+                for (u32 i = 0; i < dst.image_index.size(); ++i) {
+                    dst.image_index[i] = u32(active_host_indices->images[i * 2]) |
+                                         (u32(active_host_indices->images[i * 2 + 1]) << 16);
+                    dst.sampler_index[i] = u32(active_host_indices->samplers[i * 2]) |
+                                           (u32(active_host_indices->samplers[i * 2 + 1]) << 16);
                 }
                 if (verify_prep) {
-                    const u64 ref_bda =
-                        VerifyRowsBaseBda() + u64(slot) * row_bytes;
+                    const u64 ref_bda = verify_base_bda + u64(verify_index) * row_bytes;
                     input->flags |= Shader::AbiV2::ReadyGpuPrepInputVerify;
                     input->verify_row_bda_lo = u32(ref_bda);
                     input->verify_row_bda_hi = u32(ref_bda >> 32);
@@ -4744,8 +4747,84 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     ctx.build.slots.host_ok = false;
                     g_count.hp_fail_snap.fetch_add(1, std::memory_order_relaxed);
                 }
+            };
+            bool filled = false;
+            if (pub->multistage) {
+                Shader::AbiV2::ReadyGpuMultiDrawRow* const dst_multi =
+                    verify_prep ? MultiVerifyRowPtr(row) : MultiRowPtr(row);
+                if (host_eligible && dst_multi != nullptr) {
+                    const bool typed_hw = ShaderV2::ReadyTypedHwWanted();
+                    const u32 multi_row_bytes =
+                        Shader::AbiV2::ReadyGpuRowBytes(true, nested_srt);
+                    std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
+                    if (typed_hw) {
+                        pull = dst_multi->pull;
+                    }
+                    Shader::AbiV2::ReadyFlatExtArgs* ext =
+                        nested_srt ? reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(
+                                         reinterpret_cast<u8*>(dst_multi) +
+                                         Shader::AbiV2::ReadyGpuRowExtOffset(true))
+                                   : nullptr;
+                    if (draw_cache_opt) {
+                        if (typed_hw || verify_prep) {
+                            dst_multi->pull.fill({});
+                        }
+                        if (ext != nullptr) {
+                            std::memset(ext, 0, sizeof(*ext));
+                        }
+                    } else {
+                        std::memset(dst_multi, 0, multi_row_bytes);
+                    }
+                    V2Ready::AuxIndexBlock aux_index{};
+                    for (u32 a = 0; a < Shader::AbiV2::ReadyAuxStageCount; ++a) {
+                        for (u32 i = 0; i < 4; ++i) {
+                            aux_index.aux[a].image[i] =
+                                u32(active_host_indices->aux_images[a][i * 2]) |
+                                (u32(active_host_indices->aux_images[a][i * 2 + 1]) << 16);
+                            aux_index.aux[a].sampler[i] =
+                                u32(active_host_indices->aux_samplers[a][i * 2]) |
+                                (u32(active_host_indices->aux_samplers[a][i * 2 + 1]) << 16);
+                        }
+                    }
+                    (void)V2Ready::BuildMultiStageFlatRow(
+                        *g_buffer_cache, *draw_pipeline, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud,
+                        aux_index, dst_multi->flat, pull, false, ext);
+                    finish_host_row(*dst_multi, MultiVerifyRowsBaseBda(), row, multi_row_bytes);
+                    filled = true;
+                }
             } else {
-                if (pub->multistage) {
+                Shader::AbiV2::ReadyGpuDrawRow* const dst_row =
+                    verify_prep ? VerifyRowPtr(slot) : RowPtr(slot);
+                if (host_eligible && dst_row != nullptr) {
+                    const bool typed_hw = ShaderV2::ReadyTypedHwWanted();
+                    const u32 row_bytes = Shader::AbiV2::ReadyGpuRowBytes(false, nested_srt);
+                    std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
+                    if (typed_hw) {
+                        pull = dst_row->pull;
+                    }
+                    Shader::AbiV2::ReadyFlatExtArgs* ext =
+                        nested_srt ? reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(
+                                         reinterpret_cast<u8*>(dst_row) +
+                                         Shader::AbiV2::ReadyGpuRowExtOffset(false))
+                                   : nullptr;
+                    if (draw_cache_opt) {
+                        if (typed_hw || verify_prep) {
+                            dst_row->pull.fill({});
+                        }
+                        if (ext != nullptr) {
+                            std::memset(ext, 0, sizeof(*ext));
+                        }
+                    } else {
+                        std::memset(dst_row, 0, row_bytes);
+                    }
+                    (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
+                                                dst_row->flat, pull, false, ext);
+                    finish_host_row(*dst_row, VerifyRowsBaseBda(), slot, row_bytes);
+                    filled = true;
+                }
+            }
+            if (!filled) {
+                if (pub->multistage && !HostPrepMultiEnabled()) {
                     g_count.hp_fail_multi.fetch_add(1, std::memory_order_relaxed);
                 } else if (active_host_indices->has_storage_image) {
                     g_count.hp_fail_storage.fetch_add(1, std::memory_order_relaxed);
@@ -4753,6 +4832,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     g_count.hp_fail_pending.fetch_add(1, std::memory_order_relaxed);
                 } else if (host_ord8_fail) {
                     g_count.hp_fail_ord8.fetch_add(1, std::memory_order_relaxed);
+                } else if (pub->multistage) {
+                    g_count.hp_fail_multi.fetch_add(1, std::memory_order_relaxed);
                 }
                 if (verify_prep) {
                     input->flags &= ~Shader::AbiV2::ReadyGpuPrepInputVerify;

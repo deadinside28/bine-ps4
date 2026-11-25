@@ -11,6 +11,7 @@
 #include "common/types.h"
 #include "render/game_vk_directory.h"
 #include "resources/ready_value_epoch.h"
+#include "shader/abi_v2/ready.h"
 
 namespace Vulkan::GameVkDirect {
 
@@ -529,6 +530,12 @@ struct WitnessMemo {
 struct HostRowIndices {
     std::array<u16, 16> images{};
     std::array<u16, 16> samplers{};
+    std::array<std::array<u16, Shader::AbiV2::ReadyAuxStageImages>,
+               Shader::AbiV2::ReadyAuxStageCount>
+        aux_images{};
+    std::array<std::array<u16, Shader::AbiV2::ReadyAuxStageSamplers>,
+               Shader::AbiV2::ReadyAuxStageCount>
+        aux_samplers{};
     bool has_pending = false;
     bool ordinal_overflow = false;
     bool has_storage_image = false;
@@ -536,6 +543,12 @@ struct HostRowIndices {
     HostRowIndices() noexcept {
         images.fill(0xFFFFu);
         samplers.fill(0xFFFFu);
+        for (auto& a : aux_images) {
+            a.fill(0xFFFFu);
+        }
+        for (auto& a : aux_samplers) {
+            a.fill(0xFFFFu);
+        }
     }
 
     [[nodiscard]] bool CanHostPrep(bool allow_ord8 = false) const noexcept {
