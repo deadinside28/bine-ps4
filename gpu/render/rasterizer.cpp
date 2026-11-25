@@ -556,6 +556,33 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             GameVkDirect::NoteFlushReadyUncovered();
         }
     };
+    const auto emit_mirror_barriers = [&batch, this] {
+        if (!batch.has_mirror_ib && !batch.has_mirror_vb) {
+            return;
+        }
+        vk::PipelineStageFlags2 dst_stage{};
+        vk::AccessFlags2 dst_access{};
+        if (batch.has_mirror_ib) {
+            dst_stage |= vk::PipelineStageFlagBits2::eIndexInput;
+            dst_access |= vk::AccessFlagBits2::eIndexRead;
+        }
+        if (batch.has_mirror_vb) {
+            dst_stage |= vk::PipelineStageFlagBits2::eVertexAttributeInput;
+            dst_access |= vk::AccessFlagBits2::eVertexAttributeRead;
+        }
+        scheduler.Record([dst_stage, dst_access](vk::CommandBuffer cmd) {
+            const vk::MemoryBarrier2 barrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eTransfer |
+                                vk::PipelineStageFlagBits2::eAllGraphics,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite |
+                                 vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = dst_stage,
+                .dstAccessMask = dst_access,
+            };
+            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+        });
+    };
     const auto execute_interleaved = [&](bool pre_dispatch_mode, bool initial_resume) {
         if (batch.occlusion_events.empty()) {
             if (!pre_dispatch_mode) {
@@ -650,20 +677,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 });
             }
             log_ready_reads();
-            if (batch.has_mirror_ib) {
-                scheduler.Record([](vk::CommandBuffer cmd) {
-                    const vk::MemoryBarrier2 barrier{
-                        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                                        vk::PipelineStageFlagBits2::eTransfer |
-                                        vk::PipelineStageFlagBits2::eAllGraphics,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
-                                         vk::AccessFlagBits2::eTransferWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eIndexInput,
-                        .dstAccessMask = vk::AccessFlagBits2::eIndexRead,
-                    };
-                    cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-                });
-            }
+            emit_mirror_barriers();
             execute_interleaved(true, batch.was_rendering_same_pass);
         }
     } else {
@@ -700,20 +714,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
         });
         log_ready_reads();
-        if (batch.has_mirror_ib) {
-            scheduler.Record([](vk::CommandBuffer cmd) {
-                const vk::MemoryBarrier2 barrier{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                                    vk::PipelineStageFlagBits2::eTransfer |
-                                    vk::PipelineStageFlagBits2::eAllGraphics,
-                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite |
-                                     vk::AccessFlagBits2::eTransferWrite,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eIndexInput,
-                    .dstAccessMask = vk::AccessFlagBits2::eIndexRead,
-                };
-                cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-            });
-        }
+        emit_mirror_barriers();
         execute_interleaved(false, batch.was_rendering_same_pass);
     }
     for (PendingGameVkSpan& span : batch.spans) {
@@ -795,6 +796,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         const bool ok_basic =
             GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
             !span.has_mirror_ib && !pending_game_vk.has_mirror_ib &&
+            (!(span.has_vb_barrier || pending_game_vk.has_mirror_vb) ||
+             !pending_game_vk.in_open_pass) &&
             pending_game_vk.spans.size() < 128 &&
             pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512;
         const bool ok_occ =
@@ -903,6 +906,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             pending_game_vk.total_chunks += chunks;
             pending_game_vk.max_ready_req_seq =
                 std::max(pending_game_vk.max_ready_req_seq, span.ready_req_seq);
+            pending_game_vk.has_mirror_vb =
+                pending_game_vk.has_mirror_vb || span.has_vb_barrier;
             span.secondary_cmdbuf = nullptr;
             span.owner = nullptr;
             span.slot_chunks.clear();
@@ -1076,6 +1081,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.was_rendering_same_pass = was_open;
         pending_game_vk.has_clear = has_clear;
         pending_game_vk.has_mirror_ib = span.has_mirror_ib;
+        pending_game_vk.has_mirror_vb = span.has_vb_barrier;
         pending_game_vk.in_open_pass = in_open_pass;
         pending_game_vk.state = state;
         pending_game_vk.target_images.assign(ctx.bound_images.begin(), ctx.bound_images.end());
@@ -1154,7 +1160,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                               span.set2 == V2Ready::Set();
         if (already_predispatched && span.dynamic_motion.empty() && span.ce_draws.empty() &&
             !has_clear &&
-            !span.has_mirror_ib && !ctx.needs_barrier && !SpanPendingBarriers(runtime) &&
+            !span.has_mirror_ib && !span.has_vb_barrier && !ctx.needs_barrier &&
+            !SpanPendingBarriers(runtime) &&
             scheduler.IsRenderingWith(state) && scheduler.PassIsSecondaryContents() && set1_ok &&
             ready_ok) {
             // The secondary executes inside the pass this inline stream keeps open: an active

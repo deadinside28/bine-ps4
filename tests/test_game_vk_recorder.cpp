@@ -28,6 +28,7 @@
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "layer/bblayer_gpu_memory.h"
 #include "shader/frontend/fetch_shader.h"
 
 namespace GVK = Vulkan::GameVkDirect;
@@ -3847,6 +3848,42 @@ void TestGpuVbIbRangeAndTables() {
     Check(!GVK::IsGpuWrittenIbRange(0x2003000, 64),
           "page after GPU-written IB range does not match");
     GVK::ResetGpuWrittenTablesForTest();
+
+    // Test GpuMemory mirror resolution for GPU-written VB/IB HW_VFETCH.
+    BbLayer::GpuMemory& mem = BbLayer::GpuMemory::Get();
+    const u32 shift = mem.BlockShift();
+    const u64 block_bytes = u64{1} << shift;
+    const u64 mirror_base = u64{0x400} << shift;
+    const u64 mirror_blocks = 2;
+    const u64 mirror_size = mirror_blocks * block_bytes;
+    const VkBuffer fake_buf = reinterpret_cast<VkBuffer>(uintptr_t(0x12345678));
+    mem.AddMirror(mirror_base, mirror_size, fake_buf, 0xABCD0000ull, nullptr);
+    mem.MarkValid(0x400, 0x402);
+
+    vk::Buffer out_buf{};
+    u64 out_off = 0;
+    u64 out_ver = 0;
+    Check(GVK::TryResolveMirrorBufferForTest(mirror_base + 0x200, block_bytes, out_buf, out_off,
+                                             out_ver),
+          "TryResolveMirrorBuffer resolves valid multi-block mirror range");
+    Check(VkBuffer(out_buf) == fake_buf && out_off == 0x200 && out_ver == mem.ValidVersion(),
+          "TryResolveMirrorBuffer returns mirror handle, offset, and valid version");
+
+    Check(!GVK::TryResolveMirrorBufferForTest(mirror_base + mirror_size - 0x100, 0x200, out_buf,
+                                              out_off, out_ver),
+          "TryResolveMirrorBuffer rejects range extending past mirror end");
+    Check(!GVK::TryResolveMirrorBufferForTest(~u64{0} - 16, 64, out_buf, out_off, out_ver),
+          "TryResolveMirrorBuffer rejects va + size overflow");
+
+    mem.MarkInvalid(0x401, 0x402);
+    Check(!GVK::TryResolveMirrorBufferForTest(mirror_base + 0x200, block_bytes, out_buf, out_off,
+                                              out_ver),
+          "TryResolveMirrorBuffer rejects range with an invalid block");
+    Check(GVK::TryResolveMirrorBufferForTest(mirror_base + 0x200, 0x100, out_buf, out_off, out_ver),
+          "TryResolveMirrorBuffer still accepts range wholly inside valid block");
+
+    mem.MarkInvalid(0x400, 0x402);
+    mem.RemoveMirror(mirror_base);
 }
 
 void TestStaticsExtMasking() {

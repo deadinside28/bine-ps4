@@ -771,6 +771,17 @@ bool BufferCache::HasGpuWrittenInRange(VAddr bine_addr, size_t bine_size) {
     return IsRegionGpuModified(bine_addr, bine_size);
 }
 
+bool BufferCache::HasMirrorGpuModifiedInRange(VAddr bine_addr, size_t bine_size) {
+    const auto pool_lock = PoolLock();
+    if (gpu_modified_ranges.Intersects(bine_addr, bine_size)) {
+        return true;
+    }
+    static const bool bine_gpuDataCheck = !bb_env_off("BB_GPU_DATA_CHECK");
+    return bine_gpuDataCheck && !LayerMode() &&
+           gpu_written_bytes.Overlaps(bine_addr, bine_addr + bine_size) &&
+           !IsInPlace(bine_addr, bine_size);
+}
+
 bool BufferCache::IsRegionGpuModified(VAddr bine_addr, size_t bine_size) {
     const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     if (memory_tracker->IsRegionGpuModified(bine_addr, bine_size)) {
