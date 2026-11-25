@@ -354,6 +354,8 @@ struct RecordedSpan {
     std::vector<SpanByteRange> exact_vb_ranges{};
     bool has_in_place = false;
     bool has_mirror_ib = false;
+    bool has_mirror_vb = false;
+    bool has_vb_barrier = false;
     bool any_gpu_prep_needed = false;
     u64 expected_valid_version = 0;
     /// Published HW-vfetch pipelines and their VB block ranges in this span, so TryExecuteSpan can
@@ -719,6 +721,7 @@ struct ZeroAbCountersSnapshot {
     u64 exec_mem_true_vb = 0;
     u64 exec_mem_true_ib = 0;
     u64 gpu_vb_twin_draws = 0;
+    u64 gpu_vb_hw_draws = 0;
     u64 gpu_ib_mirror_draws = 0;
     u64 no_a_draws = 0;
     u64 dcb_dwords_skipped = 0;
@@ -735,6 +738,10 @@ enum class ZeroAbExecMemDetail : u8 {
     TrueIb,
 };
 [[nodiscard]] bool GpuVbIbEnabled() noexcept;
+[[nodiscard]] bool GpuVbHwEnabled() noexcept;
+[[nodiscard]] bool TryResolveMirrorBufferForTest(u64 va, u64 size, vk::Buffer& out_buffer,
+                                                 u64& out_offset,
+                                                 u64& out_valid_version) noexcept;
 void NoteGpuWrittenVbRange(u64 begin, u64 end) noexcept;
 [[nodiscard]] bool IsGpuWrittenVbRange(u64 va, u64 size) noexcept;
 void NoteGpuWrittenIbRange(u64 begin, u64 end) noexcept;
@@ -757,6 +764,7 @@ void NoteZeroAbSpanFate(std::span<const u64> draw_addrs, ZeroAbInlineReason reas
 void NoteNonReadyDetail(const GraphicsPipeline& pipeline, u32 prim) noexcept;
 void NoteZeroAbExecMemDetail(ZeroAbExecMemDetail detail, u32 draws) noexcept;
 void NoteZeroAbGpuVbTwinDraw() noexcept;
+void NoteZeroAbGpuVbHwDraw() noexcept;
 void NoteZeroAbGpuIbMirrorDraw() noexcept;
 [[nodiscard]] ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept;
 

@@ -262,6 +262,9 @@ public:
     /// (un-copied VRAM mirror writes in gpu_modified_ranges, page-tracked GPU writes, or in-flight
     /// GPU/command writes). Safe for the CP thread to guard in-place index reads against GPU writes.
     [[nodiscard]] bool HasGpuWrittenInRange(VAddr bine_addr, size_t bine_size);
+    /// True only when [addr, addr + size) has GPU-written data in a VRAM mirror/copy that may
+    /// not be present in the in-place backing buffer (ignores in-place GPU writes).
+    [[nodiscard]] bool HasMirrorGpuModifiedInRange(VAddr bine_addr, size_t bine_size);
     /// Diagnostics (BB_TRACE_CB): which check of IsRegionGpuModified holds: 1 the page tracker,
     /// 2 bytes the GPU wrote into a VRAM copy, 3 a GPU write not done yet, 0 none.
     [[nodiscard]] u32 GpuModifiedWhy(VAddr bine_addr, size_t bine_size);

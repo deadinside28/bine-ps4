@@ -1022,6 +1022,7 @@ private:
         bool was_rendering_same_pass = false;
         bool has_clear = false;
         bool has_mirror_ib = false;
+        bool has_mirror_vb = false;
         /// The batch executes into a pass already open for secondary contents: its prep chunks
         /// were pre-dispatched, so the flush appends executeCommands without closing the pass.
         bool in_open_pass = false;
