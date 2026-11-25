@@ -444,6 +444,29 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 
 
 
+bool Rasterizer::CanBatchOcclusionEvent() const noexcept {
+    if (!pending_game_vk.active) {
+        return false;
+    }
+    if (UseDrawPipe() && !BbToggle::Disabled(BbToggle::PipelinedMemoryWrites)) {
+        return false;
+    }
+    return pending_game_vk.occlusion_events.size() < 64;
+}
+
+bool Rasterizer::EnqueuePendingGameVkOcclusion(VAddr address, u32 pairs) {
+    if (!CanBatchOcclusionEvent() || pairs == 0) {
+        return false;
+    }
+    if (liverpool != nullptr &&
+        std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
+        return false;
+    }
+    pending_game_vk.occlusion_events.push_back(
+        {u32(pending_game_vk.spans.size()), address, pairs});
+    return true;
+}
+
 void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     if (!pending_game_vk.active) {
         return;
@@ -533,6 +556,48 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             GameVkDirect::NoteFlushReadyUncovered();
         }
     };
+    const auto execute_interleaved = [&](bool pre_dispatch_mode, bool initial_resume) {
+        if (batch.occlusion_events.empty()) {
+            if (!pre_dispatch_mode) {
+                scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
+                                                        initial_resume);
+            } else if (scheduler.IsRenderingWith(batch.state) &&
+                       scheduler.PassIsSecondaryContents()) {
+                scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
+            } else {
+                scheduler.ExecutePreRecordedSecondariesKeepOpen(
+                    batch.state, std::move(secondaries), initial_resume);
+            }
+            return;
+        }
+        bool resume_if_open = initial_resume;
+        u32 cursor = 0;
+        const auto exec_slice = [&](u32 begin_idx, u32 end_idx) {
+            if (begin_idx >= end_idx) {
+                return;
+            }
+            std::vector<vk::CommandBuffer> slice(secondaries.begin() + begin_idx,
+                                                 secondaries.begin() + end_idx);
+            if (!pre_dispatch_mode) {
+                scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(slice),
+                                                        resume_if_open);
+            } else if (scheduler.IsRenderingWith(batch.state) &&
+                       scheduler.PassIsSecondaryContents()) {
+                scheduler.ExecutePreRecordedInOpenPass(std::move(slice));
+            } else {
+                scheduler.ExecutePreRecordedSecondariesKeepOpen(
+                    batch.state, std::move(slice), resume_if_open);
+            }
+            resume_if_open = true;
+        };
+        for (const auto& ev : batch.occlusion_events) {
+            exec_slice(cursor, ev.after_span_idx);
+            cursor = ev.after_span_idx;
+            // pending_game_vk is already cleared above, so OcclusionEvent will not recurse.
+            OcclusionEvent(ev.address, ev.pairs);
+        }
+        exec_slice(cursor, u32(secondaries.size()));
+    };
     if (GameVkDirect::PreDispatchEnabled()) {
         const u64 live_inv_epoch =
             V2Ready::Available() ? V2Ready::InvalidationEpoch() : batch.invalidation_epoch;
@@ -551,7 +616,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 b_pass_jitter_ndc = batch.jitter_ndc;
             }
             log_ready_reads();
-            scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
+            execute_interleaved(true, true);
         } else {
             if (scheduler.IsRendering()) {
                 scheduler.EndRendering();
@@ -599,8 +664,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
                 });
             }
-            scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, std::move(secondaries),
-                                                            batch.was_rendering_same_pass);
+            execute_interleaved(true, batch.was_rendering_same_pass);
         }
     } else {
         // Adjacent 16-slot chunks become one contiguous run: one dispatch per run instead of one
@@ -650,8 +714,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
             });
         }
-        scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
-                                                batch.was_rendering_same_pass);
+        execute_interleaved(false, batch.was_rendering_same_pass);
     }
     for (PendingGameVkSpan& span : batch.spans) {
         GameVkDirect::DeferSpanRetire(scheduler, span.owner, span.secondary_cmdbuf,
@@ -711,6 +774,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             !span.has_mirror_ib && !pending_game_vk.has_mirror_ib &&
             pending_game_vk.spans.size() < 128 &&
             pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512 &&
+            (pending_game_vk.occlusion_events.empty() ||
+             (span.inherited_queries && pending_game_vk.occlusion_events.size() < 64)) &&
             span.formats_hash == pending_game_vk.formats_hash &&
             GameVkDirect::SameRenderingFormats(span.formats, pending_game_vk.formats) &&
             span.recorded_cpass.scene_size == pending_game_vk.scene_size &&
