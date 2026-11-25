@@ -1029,7 +1029,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (21)
+## Experimental (24)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1046,13 +1046,16 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |
 | `BB_GAME_VK_DIRECT_MOTION_DYNAMIC` | =0 (default 1 with BB_GAME_VK_DIRECT): record dynamic motion-vector draws (skeletons/instanced) in D1, reading motion_param from ReadyGpuDrawRow and filling it on the GPU thread before prep dispatch (=0 disables) |
 | `BB_GAME_VK_DIRECT_MOTION_KEY` | =1: include the pass constant motion_param in a span's environment: a span recorded with a stale UI-edge parameter does not execute or join a batch (default: off) |
+| `BB_GAME_VK_DIRECT_OCCLUSION_BATCH` | =1: keep a pending BB_GAME_VK_DIRECT span batch open across occlusion EVENT_WRITE (ZPASS_DONE) packets, interleaving BeginQuery/EndQuery between executeCommands inside the single render pass (default: off) |
 | `BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 with BB_GAME_VK_DIRECT, disable BbGnmShadow hooks/submission fold and BbGnmReady submission scan completely and admit remaining inline draws on demand on bb:GpuComm from liverpool->regs (default: 0) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
 | `BB_GAME_VK_DIRECT_SEED_CACHE` | =1: a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B (default: off) |
 | `BB_GAME_VK_DIRECT_SHADOW_SKIP` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 skip BbGnmShadow::ObserveSubmission for GFX submissions where D1 recorded every draw (default: 0) |
+| `BB_GAME_VK_DIRECT_SMASK_IN_PASS` | =1: keep a BB_GAME_VK_DIRECT span and pending pass batch open across CB_SHADER_MASK (0xA08F) writes when attachment formats stay compatible or dynamic rendering unused attachments is supported (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |
 | `BB_GAME_VK_DIRECT_SUBMIT_INTERSECT` | =1: a guest submission closes another GX thread's open span when their address ranges intersect, not only when the span starts inside the submission (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =1: retire a flushed game span's secondary and prep chunks at the tick of the submission that actually carries their commands instead of the CurrentTick() read while recording them (default: off, the old tick) |
+| `BB_GAME_VK_DIRECT_TMASK_IN_PASS` | =1: keep colour attachments in RenderState and pipelines when CB_TARGET_MASK=0 and disable writes via dynamic colour write mask so passes do not split (default: off) |
 | `BB_GAME_VK_DIRECT_WITNESS_KEY` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24; =0 restores the old key): include the draw's V#/T#/S# specialization witness in the directory key (KeyHash/EntrySlot) so multiple specializations of the same (vs, ps, static_hash, fetch, motion) coexist without overwriting each other (default: off) |
 | `BB_GAME_VK_IDLE_FLUSH` | =1: a long BB_GAME_VK_DIRECT decode hands the spans it has accumulated to the GPU as soon as the GPU is idle instead of waiting for the guest submission's end (mid-DCB, off by default) |
 | `BB_READY_UNKNOWN_SCOPED` | =1: a CPU fallback command write waits for a queued Ready draw with unresolved reads (unknown_tick) only when the write range has at least one 64 KiB page backed in the Ready page table; outside that window no Ready module - resolved or not - can read the bytes, so the write does not wait (default off: the old global wait) |

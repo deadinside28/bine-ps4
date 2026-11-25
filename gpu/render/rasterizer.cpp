@@ -444,6 +444,29 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 
 
 
+bool Rasterizer::CanBatchOcclusionEvent() const noexcept {
+    if (!pending_game_vk.active) {
+        return false;
+    }
+    if (UseDrawPipe() && !BbToggle::Disabled(BbToggle::PipelinedMemoryWrites)) {
+        return false;
+    }
+    return pending_game_vk.occlusion_events.size() < 64;
+}
+
+bool Rasterizer::EnqueuePendingGameVkOcclusion(VAddr address, u32 pairs) {
+    if (!CanBatchOcclusionEvent() || pairs == 0) {
+        return false;
+    }
+    if (liverpool != nullptr &&
+        std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
+        return false;
+    }
+    pending_game_vk.occlusion_events.push_back(
+        {u32(pending_game_vk.spans.size()), address, pairs});
+    return true;
+}
+
 void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     if (!pending_game_vk.active) {
         return;
@@ -533,6 +556,48 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             GameVkDirect::NoteFlushReadyUncovered();
         }
     };
+    const auto execute_interleaved = [&](bool pre_dispatch_mode, bool initial_resume) {
+        if (batch.occlusion_events.empty()) {
+            if (!pre_dispatch_mode) {
+                scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
+                                                        initial_resume);
+            } else if (scheduler.IsRenderingWith(batch.state) &&
+                       scheduler.PassIsSecondaryContents()) {
+                scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
+            } else {
+                scheduler.ExecutePreRecordedSecondariesKeepOpen(
+                    batch.state, std::move(secondaries), initial_resume);
+            }
+            return;
+        }
+        bool resume_if_open = initial_resume;
+        u32 cursor = 0;
+        const auto exec_slice = [&](u32 begin_idx, u32 end_idx) {
+            if (begin_idx >= end_idx) {
+                return;
+            }
+            std::vector<vk::CommandBuffer> slice(secondaries.begin() + begin_idx,
+                                                 secondaries.begin() + end_idx);
+            if (!pre_dispatch_mode) {
+                scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(slice),
+                                                        resume_if_open);
+            } else if (scheduler.IsRenderingWith(batch.state) &&
+                       scheduler.PassIsSecondaryContents()) {
+                scheduler.ExecutePreRecordedInOpenPass(std::move(slice));
+            } else {
+                scheduler.ExecutePreRecordedSecondariesKeepOpen(
+                    batch.state, std::move(slice), resume_if_open);
+            }
+            resume_if_open = true;
+        };
+        for (const auto& ev : batch.occlusion_events) {
+            exec_slice(cursor, ev.after_span_idx);
+            cursor = ev.after_span_idx;
+            // pending_game_vk is already cleared above, so OcclusionEvent will not recurse.
+            OcclusionEvent(ev.address, ev.pairs);
+        }
+        exec_slice(cursor, u32(secondaries.size()));
+    };
     if (GameVkDirect::PreDispatchEnabled()) {
         const u64 live_inv_epoch =
             V2Ready::Available() ? V2Ready::InvalidationEpoch() : batch.invalidation_epoch;
@@ -551,7 +616,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 b_pass_jitter_ndc = batch.jitter_ndc;
             }
             log_ready_reads();
-            scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
+            execute_interleaved(true, true);
         } else {
             if (scheduler.IsRendering()) {
                 scheduler.EndRendering();
@@ -599,8 +664,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
                 });
             }
-            scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, std::move(secondaries),
-                                                            batch.was_rendering_same_pass);
+            execute_interleaved(true, batch.was_rendering_same_pass);
         }
     } else {
         // Adjacent 16-slot chunks become one contiguous run: one dispatch per run instead of one
@@ -650,8 +714,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
             });
         }
-        scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
-                                                batch.was_rendering_same_pass);
+        execute_interleaved(false, batch.was_rendering_same_pass);
     }
     for (PendingGameVkSpan& span : batch.spans) {
         GameVkDirect::DeferSpanRetire(scheduler, span.owner, span.secondary_cmdbuf,
@@ -706,13 +769,42 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // no pass begin of its own; the whole run executes when a packet a secondary cannot carry
     // ends it (the flush hooks) or this span no longer fits the run.
     if (pending_game_vk.active) {
-        bool joins =
+        const bool join_color_match =
+            span.formats.num_color_attachments == pending_game_vk.formats.num_color_attachments &&
+            span.formats.color_formats == pending_game_vk.formats.color_formats &&
+            span.formats.color_samples == pending_game_vk.formats.color_samples;
+        const bool join_depth_match =
+            span.formats.depth_format == pending_game_vk.formats.depth_format &&
+            span.formats.stencil_format == pending_game_vk.formats.stencil_format;
+        const bool join_depth_unused_ok =
+            span.formats.depth_format == vk::Format::eUndefined &&
+            span.formats.stencil_format == vk::Format::eUndefined &&
+            !regs.depth_control.depth_enable &&
+            !regs.depth_control.stencil_enable &&
+            !regs.depth_control.depth_bounds_enable &&
+            (GameVkDirect::TmaskInPassEnabled() || GameVkDirect::SmaskInPassEnabled() ||
+             GameVkDirect::OcclusionBatchEnabled());
+        const bool join_unused_attachments_ok =
+            instance.HasDynamicRenderingUnusedAttachments() &&
+            join_color_match &&
+            (join_depth_match || join_depth_unused_ok) &&
+            span.formats.rasterization_samples == pending_game_vk.formats.rasterization_samples &&
+            span.formats.mixed_depth_samples == pending_game_vk.formats.mixed_depth_samples &&
+            span.formats.sample_counts.depthStencilAttachmentSamples ==
+                pending_game_vk.formats.sample_counts.depthStencilAttachmentSamples;
+        const bool ok_basic =
             GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
             !span.has_mirror_ib && !pending_game_vk.has_mirror_ib &&
             pending_game_vk.spans.size() < 128 &&
-            pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512 &&
-            span.formats_hash == pending_game_vk.formats_hash &&
-            GameVkDirect::SameRenderingFormats(span.formats, pending_game_vk.formats) &&
+            pending_game_vk.total_chunks + u32(span.slot_chunks.size()) <= 512;
+        const bool ok_occ =
+            pending_game_vk.occlusion_events.empty() ||
+            (span.inherited_queries && pending_game_vk.occlusion_events.size() < 64);
+        const bool ok_fmt =
+            join_unused_attachments_ok ||
+            (span.formats_hash == pending_game_vk.formats_hash &&
+             GameVkDirect::SameRenderingFormats(span.formats, pending_game_vk.formats));
+        const bool ok_scale =
             span.recorded_cpass.scene_size == pending_game_vk.scene_size &&
             (!GameVkDirect::MotionKeyEnabled() ||
              span.recorded_cpass.motion_param == pending_game_vk.motion_param) &&
@@ -721,7 +813,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             target_scale[1] == pending_game_vk.target_scale[1] &&
             (!v2_jitter_shader || !V2JitterShader::Enabled() ||
              GameVkDirect::UpscalerEnabled() ||
-             span.jitter_ndc == pending_game_vk.jitter_ndc) &&
+             span.jitter_ndc == pending_game_vk.jitter_ndc);
+        const bool ok_ready =
             span.table_epoch == pending_game_vk.table_epoch &&
             span.table_masks == live_table_masks &&
             pending_game_vk.table_masks == live_table_masks &&
@@ -733,28 +826,45 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
               GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
                                                    live_inv_epoch, span.set2))) &&
             V2Ready::Available() &&
-            // The batch's prep rows are dispatched at its flush (or already are, for an open
-            // pass): a draw whose T#/S# registration is not published yet must not join, it
-            // must become its own span so the full path runs PreparePass before the pass opens.
             V2Ready::IsPublishedSeqCovered(span.ready_req_seq) &&
             ((!GameVkDirect::BatchAcrossReadyWork() || pending_game_vk.in_open_pass)
                  ? (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync())
                  : true) &&
-            pending_game_vk.table_epoch == V2Ready::PublishedEpoch() &&
-            key.mrt_mask == pending_game_vk.mrt_mask &&
+            pending_game_vk.table_epoch == V2Ready::PublishedEpoch();
+        const bool ok_mrt =
+            key.mrt_mask == pending_game_vk.mrt_mask ||
+            (GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported() &&
+             instance.HasDynamicRenderingUnusedAttachments() && key.mrt_mask == 0 &&
+             regs.color_target_mask.raw == 0 && pending_game_vk.mrt_mask != 0 &&
+             span.formats.num_color_attachments == pending_game_vk.formats.num_color_attachments);
+        const bool merge_flags_on = GameVkDirect::TmaskInPassEnabled() ||
+                                    GameVkDirect::SmaskInPassEnabled() ||
+                                    GameVkDirect::OcclusionBatchEnabled();
+        const bool ok_depth =
+            (bool(regs.depth_control.depth_enable) == pending_game_vk.depth_enable ||
+             (merge_flags_on && instance.HasDynamicRenderingUnusedAttachments() &&
+              pending_game_vk.depth_enable && !regs.depth_control.depth_bounds_enable)) &&
+            (bool(regs.depth_control.depth_write_enable) == pending_game_vk.depth_write_enable ||
+             (merge_flags_on && pending_game_vk.depth_write_enable)) &&
+            (bool(regs.depth_control.stencil_enable) == pending_game_vk.stencil_enable ||
+             (merge_flags_on && instance.HasDynamicRenderingUnusedAttachments() &&
+              pending_game_vk.stencil_enable && !regs.depth_control.depth_bounds_enable));
+        const bool ok_misc =
             key.num_samples == pending_game_vk.num_samples &&
             key.motion_vectors == pending_game_vk.motion_vectors &&
             key.color_samples == pending_game_vk.color_samples &&
-            bool(regs.depth_control.depth_enable) == pending_game_vk.depth_enable &&
-            bool(regs.depth_control.depth_write_enable) == pending_game_vk.depth_write_enable &&
-            bool(regs.depth_control.stencil_enable) == pending_game_vk.stencil_enable &&
             native_viewport == pending_game_vk.native_viewport &&
             scene_started == pending_game_vk.scene_started &&
             texture_cache.RegistryGeneration() == pending_game_vk.registry_generation &&
             u32(upscaler->RedirectState()) == pending_game_vk.upscaler_redirect &&
             (inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0) ==
-                pending_game_vk.inf_taa_redirect &&
-            GameVkDirect::MatchesPassRangeWords(regs, pending_game_vk.pass_regs.data());
+                pending_game_vk.inf_taa_redirect;
+        const bool ok_pass_regs = GameVkDirect::MatchesPassRangeWords(
+            regs, pending_game_vk.pass_regs.data(),
+            GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported(),
+            GameVkDirect::SmaskInPassEnabled());
+        bool joins = ok_basic && ok_occ && ok_fmt && ok_scale && ok_ready && ok_mrt && ok_depth &&
+                     ok_misc && ok_pass_regs;
         if (joins && upscaler->Enabled() && !span.upscaler_draws.empty()) {
             // The batch's pass was begun before this span's draws would reach the upscaler (its
             // UI phase is entered per frame). A draw that starts that phase, or that would
