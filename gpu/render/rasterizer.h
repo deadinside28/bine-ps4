@@ -119,6 +119,24 @@ public:
     [[nodiscard]] bool HasPendingGameVkSpans() const noexcept {
         return pending_game_vk.active;
     }
+    [[nodiscard]] bool TryReusePendingGameVkHashes(u64 reg_gen, u32 primitive_type,
+                                                   u64& out_static_hash,
+                                                   u64& out_dynamic_base_hash) const noexcept {
+        if (!pending_game_vk.active || pending_game_vk_hash_cache.reg_gen != reg_gen ||
+            pending_game_vk_hash_cache.primitive_type != primitive_type) {
+            return false;
+        }
+        out_static_hash = pending_game_vk_hash_cache.static_hash;
+        out_dynamic_base_hash = pending_game_vk_hash_cache.dynamic_base_hash;
+        return true;
+    }
+    void NotePendingGameVkHashes(u64 reg_gen, u32 primitive_type, u64 static_hash,
+                                 u64 dynamic_base_hash) noexcept {
+        pending_game_vk_hash_cache.reg_gen = reg_gen;
+        pending_game_vk_hash_cache.primitive_type = primitive_type;
+        pending_game_vk_hash_cache.static_hash = static_hash;
+        pending_game_vk_hash_cache.dynamic_base_hash = dynamic_base_hash;
+    }
 
     /// BB_GAME_VK_DIRECT_OCCLUSION_BATCH: whether an occlusion EVENT_WRITE can be queued into the
     /// active pending span batch instead of flushing it immediately.
@@ -1078,6 +1096,12 @@ private:
     /// Only the command processor thread mutates this run; a game thread's hook sees `active`
     /// false or returns before touching it.
     PendingGameVkBatch pending_game_vk{};
+    struct {
+        u64 reg_gen = ~0ull;
+        u32 primitive_type = 0;
+        u64 static_hash = 0;
+        u64 dynamic_base_hash = 0;
+    } pending_game_vk_hash_cache{};
 
     const Instance& instance;
     Scheduler& scheduler;

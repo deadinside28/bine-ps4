@@ -21,6 +21,7 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/vk_frame_capture.h"
+#include "shim/bb_env.h"
 
 namespace Vulkan::GameVkDirect {
 namespace {
@@ -367,12 +368,25 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     // primary binds the live views of this frame's targets, the same pipeline is used with
     // double-buffered targets and shadow cascades, and the secondary's inheritance is verified
     // against the live instance in ExecuteGameVkSpan instead.
-    const u64 live_static = HashGamePipelineStaticState(regs, u32(regs.primitive_type));
+    u64 live_static = 0;
+    u64 live_dynamic = 0;
+    if (bb_cpu_deck_opt() &&
+        rasterizer.TryReusePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
+                                               live_dynamic)) {
+        // Reused cached static & dynamic base hashes while pending_game_vk.active and cp.reg_gen
+        // is unchanged.
+    } else {
+        live_static = HashGamePipelineStaticState(regs, u32(regs.primitive_type));
+        live_dynamic = HashDynamicBaseState(regs);
+        if (bb_cpu_deck_opt()) {
+            rasterizer.NotePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
+                                               live_dynamic);
+        }
+    }
     if (live_static != span.expected_static_hash) {
         ReportExecuteHashDiff("static", span, regs, span.expected_static_hash, live_static);
         return reject(ExecuteReject::HashStatic);
     }
-    const u64 live_dynamic = HashDynamicBaseState(regs);
     if (live_dynamic != span.expected_dynamic_base_hash) {
         ReportExecuteHashDiff("dynamic", span, regs, span.expected_dynamic_base_hash, live_dynamic);
         NoteDynamicMismatch(*span.published, regs, live_dynamic, span.draws);
