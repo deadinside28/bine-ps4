@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (424)
+## Tuning (425)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -221,6 +221,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
 | `BB_GAME_VK_DIRECT_UPSCALER` | =0 (default 1 with BB_GAME_VK_DIRECT): capture Bloodborne's 864-byte scene camera constants and compute pass V2 jitter in ExecuteGameVkSpan so temporal upscalers (FSR 3.1 / FSR 4) run in D1 |
 | `BB_GAME_VK_DIRECT_WITNESS` | =0: a directory entry no longer checks the draw's live V# formats (the fetch shader's attributes and the two v2 plans' formatted buffers) against the formats its pipeline was published for; the check keeps a draw from being recorded with a module built for another format (default: on) |
+| `BB_GAME_VK_DIRECT_WITNESS_EXT` | =1 (default 0): use FetchWitnessSpec(nullptr) instead of 0 when fetch_addr == 0 in TryComputeDrawWitness so draws without a fetch shader match their published entry->witness |
 | `BB_GAME_VK_DIRECT_WRITE_BARRIERS` | =0 (default 1): a recorded span joins the open mixed pass unless a write or an image transition is pending; =0 also counts read-only stages as a pending barrier (the old check, which closed the pass after every Ready draw and left 0 in-pass spans on the 2026-11-23 Deck D1 scene) |
 | `BB_GAME_VK_DIRECT_ZERO_INDEX` | =1: absorb num_indices == 0 draws inside an open BB_GAME_VK_DIRECT span without closing the span (default: off) |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
