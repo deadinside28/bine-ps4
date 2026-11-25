@@ -4169,6 +4169,33 @@ void TestHostPrepV2ChunkIsolation() {
           "chunk 2 freed after discard");
 }
 
+void TestHostPrepMultiAuxIndicesAndOffsets() {
+    GVK::HostRowIndices hi;
+    for (u32 a = 0; a < Shader::AbiV2::ReadyAuxStageCount; ++a) {
+        for (u32 i = 0; i < Shader::AbiV2::ReadyAuxStageImages; ++i) {
+            Check(hi.aux_images[a][i] == 0xFFFFu, "aux_images default to ReadyNoIndex");
+            Check(hi.aux_samplers[a][i] == 0xFFFFu, "aux_samplers default to ReadyNoIndex");
+        }
+    }
+    hi.aux_images[Shader::AbiV2::ReadyAuxSlotHull][0] = 42;
+    hi.aux_images[Shader::AbiV2::ReadyAuxSlotDomain][3] = 77;
+    hi.aux_samplers[Shader::AbiV2::ReadyAuxSlotGeometry][7] = 19;
+    Check(hi.CanHostPrep(true), "populated aux indices keep CanHostPrep");
+
+    Check(GVK::MultiRowPtr(0) == nullptr, "MultiRowPtr is null without device");
+    Check(GVK::MultiVerifyRowPtr(0) == nullptr, "MultiVerifyRowPtr is null without device");
+    Check(GVK::MultiVerifyRowsBaseBda() == 0, "MultiVerifyRowsBaseBda is 0 without device");
+    GVK::FlushMultiRows(0, 1);
+    GVK::FlushMultiVerifyRows(0, 1);
+
+    Check(Shader::AbiV2::ReadyGpuRowExtOffset(true) ==
+              sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow),
+          "multistage ext offset matches ReadyGpuMultiDrawRow size");
+    Check(Shader::AbiV2::ReadyGpuRowBytes(true, true) ==
+              sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow) + sizeof(Shader::AbiV2::ReadyFlatExtArgs),
+          "multistage nested_srt row bytes include ReadyFlatExtArgs");
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -4242,6 +4269,7 @@ int main() {
     TestStaticsExtMasking();
     TestWitnessExtNoFetch();
     TestHostPrepV2ChunkIsolation();
+    TestHostPrepMultiAuxIndicesAndOffsets();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

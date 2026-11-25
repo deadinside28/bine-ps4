@@ -22,6 +22,7 @@ namespace Vulkan::GameVkDirect {
 namespace {
 
 using Shader::AbiV2::ReadyGpuDrawRow;
+using Shader::AbiV2::ReadyGpuMultiDrawRow;
 using Shader::AbiV2::ReadyGpuPrepDispatchPush;
 using Shader::AbiV2::ReadyGpuPrepInput;
 
@@ -33,6 +34,7 @@ struct Me {
     std::unique_ptr<VideoCore::Buffer> rows;
     std::unique_ptr<VideoCore::Buffer> verify_rows;
     std::unique_ptr<VideoCore::Buffer> multi_rows;
+    std::unique_ptr<VideoCore::Buffer> verify_multi_rows;
     VideoCore::BufferCache* buffer_cache = nullptr;
     /// The packed slot lists of the compact pre-dispatch waves (host-cached, device addressable).
     std::unique_ptr<VideoCore::Buffer> slot_list;
@@ -69,6 +71,12 @@ bool HostPrepV2Enabled() noexcept {
     return on;
 }
 
+bool HostPrepMultiEnabled() noexcept {
+    static const bool on =
+        HostPrepV2Enabled() && bb_env_on("BB_GAME_VK_DIRECT_HOST_PREP_MULTI") != 0;
+    return on;
+}
+
 bool PrepArenaInitialize(const Instance& instance) {
     if (me) {
         return me->available;
@@ -93,10 +101,18 @@ bool PrepArenaInitialize(const Instance& instance) {
             VideoCore::MemoryType::HostCached, "game vk direct verify rows");
     }
     const bool multistage = MultistageEnabled();
+    const bool host_prep_multi = HostPrepMultiEnabled();
     if (multistage) {
+        const VideoCore::MemoryType multi_mem =
+            host_prep_multi ? VideoCore::MemoryType::HostCached : VideoCore::MemoryType::DeviceLocal;
         created->multi_rows = std::make_unique<VideoCore::Buffer>(
-            instance, 0, u64(kMultiPrepCapacity) * multi_row_bytes,
-            VideoCore::MemoryType::DeviceLocal, "game vk direct multi rows");
+            instance, 0, u64(kMultiPrepCapacity) * multi_row_bytes, multi_mem,
+            "game vk direct multi rows");
+        if (host_prep_multi && ShaderV2::ReadyGpuFlatPrepVerify()) {
+            created->verify_multi_rows = std::make_unique<VideoCore::Buffer>(
+                instance, 0, u64(kMultiPrepCapacity) * multi_row_bytes,
+                VideoCore::MemoryType::HostCached, "game vk direct verify multi rows");
+        }
         created->multi_ticks.assign(kMultiPrepCapacity, 0);
         created->multi_row_for_slot.assign(kCapacity, kInvalidMultiRow);
     }
@@ -112,7 +128,15 @@ bool PrepArenaInitialize(const Instance& instance) {
                           (created->verify_rows->Valid() &&
                            created->verify_rows->mapped_data.size() >=
                                u64(kCapacity) * single_row_bytes)) &&
-                         (!multistage || (created->multi_rows && created->multi_rows->Valid())) &&
+                         (!multistage ||
+                          (created->multi_rows && created->multi_rows->Valid() &&
+                           (!host_prep_multi ||
+                            created->multi_rows->mapped_data.size() >=
+                                u64(kMultiPrepCapacity) * multi_row_bytes) &&
+                           (!created->verify_multi_rows ||
+                            (created->verify_multi_rows->Valid() &&
+                             created->verify_multi_rows->mapped_data.size() >=
+                                 u64(kMultiPrepCapacity) * multi_row_bytes)))) &&
                          created->inputs->mapped_data.size() >=
                              u64(kCapacity) * sizeof(ReadyGpuPrepInput);
     if (!created->available) {
@@ -244,6 +268,94 @@ void FlushVerifyRows(u32 first_slot, u32 count) noexcept {
     me->verify_rows->Flush(u64(first_slot) * stride, u64(count) * stride);
 }
 
+ReadyGpuMultiDrawRow* MultiRowPtr(u32 row_id) noexcept {
+    const u32 stride =
+        Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
+    if (!PrepArenaAvailable() || !HostPrepMultiEnabled() || !me->multi_rows ||
+        row_id >= kMultiPrepCapacity || me->multi_rows->mapped_data.size() < u64(row_id + 1) * stride) {
+        return nullptr;
+    }
+    return reinterpret_cast<ReadyGpuMultiDrawRow*>(me->multi_rows->mapped_data.data() +
+                                                    u64(row_id) * stride);
+}
+
+ReadyGpuMultiDrawRow* MultiVerifyRowPtr(u32 row_id) noexcept {
+    const u32 stride =
+        Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
+    if (!PrepArenaAvailable() || !me->verify_multi_rows || row_id >= kMultiPrepCapacity ||
+        me->verify_multi_rows->mapped_data.size() < u64(row_id + 1) * stride) {
+        return nullptr;
+    }
+    return reinterpret_cast<ReadyGpuMultiDrawRow*>(me->verify_multi_rows->mapped_data.data() +
+                                                    u64(row_id) * stride);
+}
+
+u64 MultiVerifyRowsBaseBda() noexcept {
+    return (PrepArenaAvailable() && me->verify_multi_rows)
+               ? me->verify_multi_rows->BufferDeviceAddress()
+               : 0;
+}
+
+namespace {
+void FlushMultiBufferSlots(VideoCore::Buffer* buf, u32 first_slot, u32 count) noexcept {
+    if (!PrepArenaAvailable() || buf == nullptr || count == 0 || first_slot >= kCapacity ||
+        me->multi_row_for_slot.empty()) {
+        return;
+    }
+    const u32 end = std::min(first_slot + count, kCapacity);
+    std::array<u32, kPrepChunkSlots> stack_rows{};
+    std::vector<u32> heap_rows;
+    u32 n = 0;
+    {
+        std::scoped_lock lk{me->multi_pool_mutex};
+        for (u32 s = first_slot; s < end; ++s) {
+            const u32 r = me->multi_row_for_slot[s];
+            if (r == kInvalidMultiRow) {
+                continue;
+            }
+            if (n < stack_rows.size()) {
+                stack_rows[n++] = r;
+            } else {
+                if (heap_rows.empty()) {
+                    heap_rows.assign(stack_rows.begin(), stack_rows.end());
+                }
+                heap_rows.push_back(r);
+            }
+        }
+    }
+    const u32* rows = heap_rows.empty() ? stack_rows.data() : heap_rows.data();
+    const u32 total = heap_rows.empty() ? n : u32(heap_rows.size());
+    if (total == 0) {
+        return;
+    }
+    const u32 stride =
+        Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
+    u32 run_start = rows[0];
+    u32 run_len = 1;
+    for (u32 i = 1; i < total; ++i) {
+        if (rows[i] == run_start + run_len) {
+            ++run_len;
+        } else {
+            buf->Flush(u64(run_start) * stride, u64(run_len) * stride);
+            run_start = rows[i];
+            run_len = 1;
+        }
+    }
+    buf->Flush(u64(run_start) * stride, u64(run_len) * stride);
+}
+} // namespace
+
+void FlushMultiRows(u32 first_slot, u32 count) noexcept {
+    if (!HostPrepMultiEnabled()) {
+        return;
+    }
+    FlushMultiBufferSlots(me ? me->multi_rows.get() : nullptr, first_slot, count);
+}
+
+void FlushMultiVerifyRows(u32 first_slot, u32 count) noexcept {
+    FlushMultiBufferSlots(me ? me->verify_multi_rows.get() : nullptr, first_slot, count);
+}
+
 void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoch,
                           vk::DescriptorSet ready_set, u64 resolve_snapshot) noexcept {
     if (!PrepArenaAvailable() || !HostPrepEnabled() || first_slot >= kPrepCapacity) {
@@ -282,18 +394,38 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
     if (!PrepArenaAvailable() || slot >= kPrepCapacity) {
         return;
     }
+    bool multistage = false;
+    u32 row_id = slot;
     if (auto* input = InputPtr(slot); input != nullptr) {
         input->motion_param = motion_param;
+        multistage = (input->flags & kInputMultistageFlag) != 0u;
+        if (multistage) {
+            row_id = input->row_id;
+        }
         FlushInputs(slot, 1);
     }
-    if (auto* vrow = VerifyRowPtr(slot); vrow != nullptr) {
+    if (multistage) {
+        if (auto* mvrow = MultiVerifyRowPtr(row_id); mvrow != nullptr) {
+            mvrow->motion_param = motion_param;
+            const u32 stride =
+                Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
+            me->verify_multi_rows->Flush(u64(row_id) * stride, stride);
+        }
+    } else if (auto* vrow = VerifyRowPtr(slot); vrow != nullptr) {
         vrow->motion_param = motion_param;
         FlushVerifyRows(slot, 1);
     }
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
     if (me->pool.chunks[c].host_prepped) {
-        if (auto* row = RowPtr(slot); row != nullptr) {
+        if (multistage) {
+            if (auto* mrow = MultiRowPtr(row_id); mrow != nullptr) {
+                mrow->motion_param = motion_param;
+                const u32 stride =
+                    Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
+                me->multi_rows->Flush(u64(row_id) * stride, stride);
+            }
+        } else if (auto* row = RowPtr(slot); row != nullptr) {
             row->motion_param = motion_param;
             FlushRows(slot, 1);
         }
