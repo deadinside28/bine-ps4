@@ -375,6 +375,16 @@ public:
     bool IsDynamicColorWriteMaskSupported() const {
         return ext.dynamic_state_3 && dynamic_color_write_mask;
     }
+    bool IsDynamicDepthClipEnableSupported() const {
+        return ext.dynamic_state_3 && dynamic_depth_clip_enable && ext.depth_clip_enable;
+    }
+    bool IsDynamicDepthClipNegativeOneToOneSupported() const {
+        return ext.dynamic_state_3 && dynamic_depth_clip_negative_one_to_one &&
+               ext.depth_clip_control;
+    }
+    bool IsDynamicDepthClampEnableSupported() const {
+        return ext.dynamic_state_3 && dynamic_depth_clamp_enable;
+    }
     /// VK_KHR_maintenance7: one dynamic-rendering instance may carry inline commands and
     /// executeCommands together, so a game's recorded secondary joins an open pass instead of
     /// forcing a pass break.
@@ -589,6 +599,9 @@ private:
     Extensions ext{};
     // Features of extensions the renderer checks one by one.
     bool dynamic_color_write_mask = false;
+    bool dynamic_depth_clip_enable = false;
+    bool dynamic_depth_clip_negative_one_to_one = false;
+    bool dynamic_depth_clamp_enable = false;
     bool bindless = false;
     bool list_restart = false;
     bool patch_list_restart = false;

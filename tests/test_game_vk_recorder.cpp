@@ -3698,6 +3698,125 @@ void TestGpuVbIbRangeAndTables() {
     GVK::ResetGpuWrittenTablesForTest();
 }
 
+void TestStaticsExtMasking() {
+    Gcn::Regs regs{};
+    regs.SetDefaults();
+    regs.vs_program.address = 0x1000;
+    regs.ps_program.address = 0x2000;
+    regs.primitive_type = Gcn::PrimitiveType::TriangleList;
+    regs.color_control.mode = Gcn::ColorControl::OperationMode::Normal;
+    regs.color_control.rop3 = Gcn::ColorControl::LogicOp::Copy;
+    regs.color_target_mask.raw = 0xFu;
+    regs.color_shader_mask.raw = 0xFu;
+    regs.color_buffers[0].base_address = 0x1000;
+    regs.color_buffers[0].info.format = u32(Gcn::DataFormat::Format8_8_8_8);
+    regs.color_buffers[0].attrib.raw = 0x1CEu;
+    regs.depth_buffer.z_read_base = 0x2000;
+    regs.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z32Float;
+
+    GVK::PipelineRegSnapshot snap{};
+    GVK::CaptureRegSnapshot(regs, snap);
+    std::vector<u64> written((Gcn::Regs::NumRegs + 63) / 64, ~u64{0});
+    const u32 prim = u32(regs.primitive_type);
+
+    GVK::DynamicDeviceCaps caps{};
+    caps.dynamic_depth_clip_enable = true;
+    caps.dynamic_depth_clip_negative_one_to_one = true;
+    caps.dynamic_depth_clamp_enable = true;
+    GVK::SetDynamicDeviceCaps(caps);
+
+    const u64 base_hash = GVK::HashGamePipelineStaticState(regs, prim, true, true);
+
+    // 1. CB_COLOR_CONTROL: degamma_enable and non-Disable mode are masked; Disable and rop3 stay.
+    Gcn::Regs mutated = regs;
+    mutated.color_control.degamma_enable ^= 1;
+    mutated.color_control.mode = Gcn::ColorControl::OperationMode::EliminateFastClear;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                              false),
+          "statics_ext=0 rejects degamma_enable/non-Disable CB_COLOR_CONTROL");
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                             true),
+          "statics_ext=1 accepts degamma_enable/non-Disable CB_COLOR_CONTROL");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true, true) == base_hash,
+          "statics_ext=1 HashStatics ignores degamma_enable/non-Disable CB_COLOR_CONTROL");
+    mutated.color_control.mode = Gcn::ColorControl::OperationMode::Disable;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                              true),
+          "statics_ext=1 still rejects Disable CB_COLOR_CONTROL");
+
+    // 2. CB_COLOR0_ATTRIB: tile_mode_index/fmask_tile_mode_index masked; num_fragments_log2 kept.
+    mutated = regs;
+    mutated.color_buffers[0].attrib.raw = 0x1ADu;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                              false),
+          "statics_ext=0 rejects CB_COLOR0_ATTRIB tile_mode_index");
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                             true),
+          "statics_ext=1 accepts CB_COLOR0_ATTRIB tile_mode_index");
+    mutated.color_buffers[0].attrib.num_fragments_log2 = 2;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                              true),
+          "statics_ext=1 still rejects CB_COLOR0_ATTRIB num_fragments_log2");
+
+    // 3. Active DB_Z_INFO: tile_mode_index/allow_expclear masked; format/num_samples kept.
+    mutated = regs;
+    mutated.reg_array[0xA010] ^= 0x08100000u;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                              false),
+          "statics_ext=0 rejects active DB_Z_INFO non-format bits");
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                             true),
+          "statics_ext=1 accepts active DB_Z_INFO non-format bits");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true, true) == base_hash,
+          "statics_ext=1 HashStatics ignores active DB_Z_INFO non-format bits");
+    mutated.depth_buffer.z_info.format = Gcn::DepthBuffer::ZFormat::Z16;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                              true),
+          "statics_ext=1 still rejects active DB_Z_INFO format");
+
+    // 4. PA_CL_CLIP_CNTL & DB_RENDER_OVERRIDE with dynamic_state_3 caps.
+    mutated = regs;
+    mutated.clipper_control.clip_space = Gcn::ClipSpace::MinusWToW;
+    mutated.clipper_control.zclip_near_disable ^= 1;
+    mutated.depth_render_override.disable_viewport_clamp ^= 1;
+    Check(GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                             true),
+          "statics_ext=1 accepts dynamic clip_space, zclip, and depth_clamp");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true, true) == base_hash,
+          "statics_ext=1 HashStatics ignores dynamic clip_space, zclip, and depth_clamp");
+    mutated.clipper_control.user_clip_plane_enable = 1;
+    Check(!GVK::SnapshotMatchesWrittenStatics(snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                              true),
+          "statics_ext=1 still rejects user_clip_plane_enable");
+
+    // 5. Depth-only / no-color-exports (ps == 0): CB_COLOR_CONTROL.mode=Disable, CB_TARGET_MASK,
+    // and CB_COLOR* are ignored.
+    Gcn::Regs depth_only = regs;
+    depth_only.ps_program.address = 0;
+    GVK::PipelineRegSnapshot depth_snap{};
+    GVK::CaptureRegSnapshot(depth_only, depth_snap);
+    const u64 depth_hash = GVK::HashGamePipelineStaticState(depth_only, prim, true, true);
+    mutated = depth_only;
+    mutated.color_control.mode = Gcn::ColorControl::OperationMode::Disable;
+    mutated.color_target_mask.raw = 0;
+    mutated.color_shader_mask.raw = 0;
+    mutated.color_buffers[0].base_address = 0;
+    mutated.color_buffers[0].info.format = 0;
+    mutated.reg_array[0xA1C4] ^= 1u; // SPI_SHADER_Z_FORMAT
+    mutated.reg_array[0xA1B3] ^= 1u; // SPI_PS_INPUT_ENA
+    mutated.reg_array[0xA1E0] ^= 1u; // CB_BLEND0_CONTROL
+    Check(!GVK::SnapshotMatchesWrittenStatics(depth_snap, mutated, written, Gcn::Regs::NumRegs,
+                                              true, false),
+          "statics_ext=0 rejects CB state when ps == 0");
+    Check(GVK::SnapshotMatchesWrittenStatics(depth_snap, mutated, written, Gcn::Regs::NumRegs, true,
+                                             true),
+          "statics_ext=1 ignores CB state when ps == 0");
+    Check(GVK::HashGamePipelineStaticState(mutated, prim, true, true) == depth_hash,
+          "statics_ext=1 HashStatics ignores CB state when ps == 0");
+
+    GVK::SetDynamicDeviceCaps({});
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -3766,6 +3885,7 @@ int main() {
     TestZeroAbCountersSnapshotAndReset();
     TestMultistagePrepInputAndDirectory();
     TestGpuVbIbRangeAndTables();
+    TestStaticsExtMasking();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;
