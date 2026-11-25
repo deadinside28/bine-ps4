@@ -256,11 +256,29 @@ void Runtime::FlushBarriers() {
                         (unsigned long long)u64(B().pending_stages), (unsigned long long)images_only.load());
         }
     }
+    static const bool narrow_barriers = bb_env_on("BB_BARRIER_NARROW") != 0;
+    vk::PipelineStageFlags2 dst_stage = Stage::eAllCommands;
+    vk::AccessFlags2 dst_access = AccessBit::eMemoryRead | AccessBit::eMemoryWrite;
+    if (narrow_barriers && memory) {
+        if (!B().pending_writes) {
+            // Read-only WAR dependency: execution barrier suffices without L1/L2 cache
+            // invalidation (saves redundant cache flushes on image-only pass transitions).
+            dst_access = {};
+        } else if (B().pending_stages == Stage::eComputeShader &&
+                   B().pending_writes == AccessBit::eShaderWrite) {
+            // Compute shader buffer writes do not write color/depth attachments (storage images
+            // emit their own ImageMemoryBarrier2); avoid eMemoryRead|Write attachment flushes.
+            dst_access = AccessBit::eShaderRead | AccessBit::eShaderWrite |
+                         AccessBit::eUniformRead | AccessBit::eVertexAttributeRead |
+                         AccessBit::eIndexRead | AccessBit::eIndirectCommandRead |
+                         AccessBit::eTransferRead | AccessBit::eTransferWrite;
+        }
+    }
     scheduler.RecordInternal("barriers", 0, [barrier = vk::MemoryBarrier2{
                           .srcStageMask = B().pending_stages,
                           .srcAccessMask = B().pending_writes,
-                          .dstStageMask = Stage::eAllCommands,
-                          .dstAccessMask = AccessBit::eMemoryRead | AccessBit::eMemoryWrite,
+                          .dstStageMask = dst_stage,
+                          .dstAccessMask = dst_access,
                       },
                       memory,
                       images = scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
