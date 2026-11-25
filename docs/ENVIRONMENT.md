@@ -547,7 +547,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (417)
+## Diagnostics (418)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -923,6 +923,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_CLIP_EMULATION` | =0 / 1 (diagnostic): force the emulated clip-distance varying on or off; off keeps the host's built-in clip/cull-distance interface instead (a host without that built-in rejects those modules). Empty: no override |
 | `BB_V2_COST` | =1: the recording thread's own time in the v2 draw's prepare, binder, plan resources (buffers, tables, images), flat record and the push/descriptor writes, without BB_SECTIONS' per-section atomics (printed every 5 s) |
 | `BB_V2_DEFER_STATS` | =1: count divergent blocks by whether lane selects can be deferred, an EXEC write prevents it, or a cross-lane operation needs the current values |
+| `BB_V2_EXEC_LIFT_STATS` | =1 (default 0, with BB_V2_STRUCTURED_EXEC=1): print structured EXEC lift and rejection counters at exit |
 | `BB_V2_FLAT_STATS` | =1: how each v2 stage's flat user-data record reached stage B (the stage-A constant-ring copy, or the stream fallback) and why the ring copy was missing (printed every 5 s) |
 | `BB_V2_INTERP` | =khr / khr-host / amd (diagnostic): force the fragment interpolation interface: KHR barycentrics with the hand-written per-vertex interpolation (khr, the emulated Turing profile), KHR barycentrics with the host interpolating (khr-host), or AMD explicit vertex parameters (amd). Empty: no override |
 | `BB_V2_MATERIAL_TRACE` | =1 (with BB_V2_COST=1): count the distinct material identities among the material memo's misses, the entries found but invalidated, and the distinct bindless release epochs, to tell a varied scene or a wiped cache from a key that still changes per draw |
