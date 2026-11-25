@@ -391,7 +391,8 @@ bool FixedRenderSession() {
 }
 
 const char* Fsr4ModelName(int model) {
-    static constexpr const char* names[Fsr4ModelCount] = {"auto", "fp8", "int8", "int8_rdna2", "int8_lite"};
+    static constexpr const char* names[Fsr4ModelCount] = {
+        "auto", "fp8", "int8", "int8_rdna2", "int8_lite", "lite_exact", "lite_lossy"};
     return names[std::clamp(model, 0, Fsr4ModelCount - 1)];
 }
 

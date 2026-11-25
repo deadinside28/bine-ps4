@@ -128,6 +128,58 @@ constexpr Rules kLite = [] {
     }
     return r;
 }();
+/// FSR 4.1.2 Lite Exact (Faster FSR 4 by cyboman): 12 dispatches (pass2 before pass1_postb),
+/// 25 MB / 100 MB scratch, 131072-byte initializer buffer, tensor shifts 1..3.
+constexpr Rules kLiteExact = [] {
+    Rules r{"INT8 Lite Exact (cyboman)", "lite_exact/", {}, 0, 4, {1, 0, 1, 1, 2, 2, 2, 3, 3},
+            {25027392u, 99820992u}, 131072};
+    for (uint32_t i = 9; i < r.tensor_shift.size(); ++i) {
+        r.tensor_shift[i] = kNoTensor;
+    }
+    const PassDesc passes[] = {
+        {"spd", Kind::Spd, 0, {}},
+        {"prepass", Kind::Prepass, 0, {16, 16}},
+        {"pass0_post", Kind::Border, 1, {}},
+        {"pass1", Kind::Model, 1, {32, 4}},
+        {"pass1_post", Kind::Border, 1, {}},
+        {"pass2", Kind::Model, 2, {64, 1}},
+        {"pass1_postb", Kind::Border, 1, {}},
+        {"pass2_post", Kind::Border, 2, {}},
+        {"pass3", Kind::Model, 2, {64, 1}},
+        {"pass3_post", Kind::Border, 1, {}},
+        {"postpass", Kind::Postpass, 0, {32, 32}},
+        {"rcas", Kind::Rcas, 0, {}},
+    };
+    for (const PassDesc& p : passes) {
+        r.passes[r.pass_count++] = p;
+    }
+    return r;
+}();
+/// FSR 4.1.2 Lite Lossy (Faster FSR 4 by cyboman): 9 dispatches per frame (pass0_post, pass1_postb,
+/// pass3_post removed; alternating-frame reprojection handled in-shader with expanded scratch),
+/// 131072-byte initializer buffer.
+constexpr Rules kLiteLossy = [] {
+    Rules r{"INT8 Lite Lossy (cyboman)", "lite_lossy/", {}, 0, 4, {1, 0, 1, 1, 2, 2, 2, 3, 3},
+            {33369856u, 133094656u}, 131072};
+    for (uint32_t i = 9; i < r.tensor_shift.size(); ++i) {
+        r.tensor_shift[i] = kNoTensor;
+    }
+    const PassDesc passes[] = {
+        {"spd", Kind::Spd, 0, {}},
+        {"prepass", Kind::Prepass, 0, {16, 16}},
+        {"pass1", Kind::Model, 1, {32, 4}},
+        {"pass1_post", Kind::Border, 1, {}},
+        {"pass2", Kind::Model, 2, {64, 1}},
+        {"pass2_post", Kind::Border, 2, {}},
+        {"pass3", Kind::Model, 2, {64, 1}},
+        {"postpass", Kind::Postpass, 0, {32, 32}},
+        {"rcas", Kind::Rcas, 0, {}},
+    };
+    for (const PassDesc& p : passes) {
+        r.passes[r.pass_count++] = p;
+    }
+    return r;
+}();
 
 uint32_t CeilDiv(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
@@ -315,8 +367,8 @@ bool Built(const std::string& dir, const Rules& r) {
     return bool(std::ifstream(dir + "/" + r.folder + "t1080_m0/initializer.bin"));
 }
 
-/// The model's rules: BB_FSR411_VARIANT (int8, fp8, fp8emu, navi2, lite), else Features::model,
-/// else by the GPU; each only where its sets are built and the device runs it.
+/// The model's rules: BB_FSR411_VARIANT (int8, fp8, fp8emu, navi2, lite, lite_exact, lite_lossy),
+/// else Features::model, else by the GPU; each only where its sets are built and the device runs it.
 const Rules* Choose(const std::string& dir, const Features& f) {
     const char* env = bb_env("BB_FSR411_VARIANT");
     std::string wanted = env && *env ? env : f.model;
@@ -328,6 +380,8 @@ const Rules* Choose(const std::string& dir, const Features& f) {
     if (wanted == "fp8emu" && fp8emu) return &kFp8Emulated;
     if (wanted == "navi2" && Built(dir, kNavi2)) return &kNavi2;
     if (wanted == "lite" && Built(dir, kLite)) return &kLite;
+    if (wanted == "lite_exact" && Built(dir, kLiteExact)) return &kLiteExact;
+    if (wanted == "lite_lossy" && Built(dir, kLiteLossy)) return &kLiteLossy;
     if (wanted == "int8" && Built(dir, kInt8)) return &kInt8;
     // Auto (or a model not built): FP8 with FP8 matrices, else INT8. (Not yet the 4.1.2 models as
     // AMD's driver picks them: the Lite model drew garbage on a Steam Deck, 2026-10-23.)
@@ -949,7 +1003,56 @@ struct Upscaler::Impl {
                 else if (n == "AutoExposureSPDConstants") buffer(ubo.buffer, slot + ubo_align, sizeof(Spd));
                 else if (n == "cbRCAS") buffer(ubo.buffer, slot + 2 * ubo_align, sizeof(Rcas));
                 else if (n == "CsTensorSizes") buffer(tensor_ubo.buffer, 0, 272);
-                else {
+                else if (n.empty() || n == "SSBO") {
+                    // Stripped DXIL (e.g. cyboman 4.1.2l-exact / 4.1.2l-lossy): bind by --class-bindings.
+                    const uint32_t bind = b.binding;
+                    if (b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                        if (bind == 0) image(history.view);
+                        else if (bind == 1) image(f.motion.view);
+                        else if (bind == 2) image(f.depth.view);
+                        else if (bind == 3) image(f.color.view);
+                        else if (bind == 4) image(recurrent.view);
+                        else if (bind == 9) image(reprojected.view);
+                        else if (bind == 17) image(exposure_image.view);
+                        else if (bind == 18) image(mlsr_output.view);
+                        else {
+                            error = name + ": unknown sampled image binding " + std::to_string(bind);
+                            return false;
+                        }
+                    } else if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                        if (bind == 32) image(spd_atomic.view);
+                        else if (bind == 33) image(desc.kind == Kind::Spd ? spd_mip5.view : history.view);
+                        else if (bind == 34) image(desc.kind == Kind::Spd ? exposure.view : (f.sharpen ? mlsr_output.view : final_output->view));
+                        else if (bind == 35) image(reprojected.view);
+                        else if (bind == 38) image(recurrent.view);
+                        else if (bind == 43) image(final_output->view);
+                        else {
+                            error = name + ": unknown storage image binding " + std::to_string(bind);
+                            return false;
+                        }
+                    } else if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+                        if (bind == 18) buffer(initializer.buffer, 0, VK_WHOLE_SIZE);
+                        else if (bind == 43) buffer(scratch.buffer, 0, VK_WHOLE_SIZE);
+                        else {
+                            error = name + ": unknown storage buffer binding " + std::to_string(bind);
+                            return false;
+                        }
+                    } else if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                        if (bind == 64) {
+                            if (desc.kind == Kind::Spd) buffer(ubo.buffer, slot + ubo_align, sizeof(Spd));
+                            else if (desc.kind == Kind::Rcas) buffer(ubo.buffer, slot + 2 * ubo_align, sizeof(Rcas));
+                            else buffer(tensor_ubo.buffer, 0, 272);
+                        } else if (bind == 65) {
+                            buffer(ubo.buffer, slot, sizeof(Mlsr));
+                        } else {
+                            error = name + ": unknown uniform buffer binding " + std::to_string(bind);
+                            return false;
+                        }
+                    } else {
+                        error = name + ": unknown binding " + std::to_string(bind);
+                        return false;
+                    }
+                } else {
                     error = name + ": unknown resource " + n;
                     return false;
                 }
@@ -984,7 +1087,12 @@ struct Upscaler::Impl {
                 break;
             }
             case Kind::Model:
-                gx = CeilDiv(aw >> desc.level, desc.tile[0]);
+                if ((rules == &kLiteExact || rules == &kLiteLossy) &&
+                    std::string_view{desc.name} == "pass1") {
+                    gx = CeilDiv(aw >> desc.level, 64) * 2;
+                } else {
+                    gx = CeilDiv(aw >> desc.level, desc.tile[0]);
+                }
                 gy = CeilDiv(ah >> desc.level, desc.tile[1]);
                 break;
             }
@@ -1017,6 +1125,8 @@ unsigned AvailableModels(const std::string& dir, const Features& f) {
     if (Built(dir, kInt8)) bits |= 1u << 2;
     if (Built(dir, kNavi2)) bits |= 1u << 3;
     if (Built(dir, kLite)) bits |= 1u << 4;
+    if (Built(dir, kLiteExact)) bits |= 1u << 5;
+    if (Built(dir, kLiteLossy)) bits |= 1u << 6;
     return bits;
 }
 

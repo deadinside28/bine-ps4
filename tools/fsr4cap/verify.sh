@@ -17,10 +17,10 @@ variant=${VARIANT:-int8}
 source tools/fsr4cap/proton.sh
 export PROTONPATH=${PROTONPATH:-$(proton_candidates | head -1)}
 case $variant in
-int8 | navi2 | lite) ;;
+int8 | navi2 | lite | lite_exact | lite_lossy) ;;
 fp8) export VKD3D_DISABLE_EXTENSIONS= ;;
 fp8emu) export VKD3D_DISABLE_EXTENSIONS= DXIL_SPIRV_CONFIG=wmma_rdna3_workaround ;;
-*) echo "VARIANT: int8, navi2, lite, fp8 or fp8emu" >&2; exit 1 ;;
+*) echo "VARIANT: int8, navi2, lite, lite_exact, lite_lossy, fp8 or fp8emu" >&2; exit 1 ;;
 esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

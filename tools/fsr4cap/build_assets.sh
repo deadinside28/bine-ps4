@@ -214,26 +214,25 @@ bash "$here/capture_all.sh" "$work"
 echo "Translating the passes to SPIR-V..."
 rm -rf "$out.new"
 "$python" "$here/extract.py" "$dxil_spirv" "$work" "$out.new"
-if [[ ${VERIFY:-0} == 1 ]]; then
-    rm -rf "$out.old"
-    [[ ! -e $out ]] || mv "$out" "$out.old"
-    mv "$out.new" "$out"
-    for model in navi2 lite; do
-        [[ ! -d $out.old/$model ]] || mv "$out.old/$model" "$out/"
+if [[ ! -d $out.new/t1080_m0 ]]; then
+    for model in lite_exact lite_lossy; do
+        [[ ! -d $out.new/$model ]] || replace_sets "$out.new" "$model"
     done
-    bash build.sh
-    ninja -C out/gpu fsr4-bench >/dev/null
-    bash "$here/verify.sh" "$work"
-    rm -rf "$out.old"
+    rm -rf "$out.new"
 else
     rm -rf "$out.old"
     [[ ! -e $out ]] || mv "$out" "$out.old"
     mv "$out.new" "$out"
     # FSR 4.1.2's models from the driver (the second form) stay.
-    for model in navi2 lite; do
+    for model in navi2 lite lite_exact lite_lossy; do
         [[ ! -d $out.old/$model ]] || mv "$out.old/$model" "$out/"
     done
     rm -rf "$out.old"
+fi
+if [[ ${VERIFY:-0} == 1 ]]; then
+    bash build.sh
+    ninja -C out/gpu fsr4-bench >/dev/null
+    bash "$here/verify.sh" "$work"
 fi
 if [[ ${BB_FSR4CAP_CLEAN:-0} == 1 ]]; then
     rm -rf "$work"
