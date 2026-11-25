@@ -54,6 +54,16 @@ int main() {
     std::remove((root + "/lite/t1080_m0/initializer.bin").c_str());
     assert(Fsr411::AvailableModels(root, features) == ((1u << 3) | (1u << 1)));
 
+    // Faster FSR 4 by cyboman (lite_exact, lite_lossy) are offered independently.
+    Folder(root + "/lite_exact");
+    Folder(root + "/lite_exact/t1080_m0");
+    Touch(root + "/lite_exact/t1080_m0/initializer.bin");
+    assert(Fsr411::AvailableModels(root, features) == ((1u << 3) | (1u << 1) | (1u << 5)));
+    Folder(root + "/lite_lossy");
+    Folder(root + "/lite_lossy/t1080_m0");
+    Touch(root + "/lite_lossy/t1080_m0/initializer.bin");
+    assert(Fsr411::AvailableModels(root, features) == ((1u << 3) | (1u << 1) | (1u << 5) | (1u << 6)));
+
     std::string cleanup = "rm -rf '" + root + "'";
     assert(std::system(cleanup.c_str()) == 0);
     std::puts("FSR 4.1.1 models: Lite assets and AvailableModels PASS");

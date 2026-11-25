@@ -149,7 +149,8 @@ bool UpscalerSection(BbSettings::Values& s) {
         const char* models[BbSettings::Fsr4ModelCount] = {
             amd ? BbSettings::MenuText("Auto (the DLL's choice)", "Авто (выбор DLL)")
                 : BbSettings::MenuText("Auto (by the GPU)", "Авто (по видеокарте)"),
-            "FP8", "INT8", "INT8 RDNA2", "INT8 Lite"};
+            "FP8", "INT8", "INT8 RDNA2", "INT8 Lite",
+            "INT8 Lite Exact (cyboman)", "INT8 Lite Lossy (cyboman)"};
         const unsigned available = amd ? s.fsr_amd_models.load() : s.fsr4_models_available.load();
         const int model = std::clamp(s.fsr4_model.load(), 0, BbSettings::Fsr4ModelCount - 1);
         if (ImGui::BeginCombo(BbSettings::MenuText("FSR 4 model", "Модель FSR 4"), models[model])) {

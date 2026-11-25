@@ -57,12 +57,32 @@ LITE = [('spd', 'spd', 0, None), ('prepass', 'prepass', 0, (16, 16)), ('pass0_po
         ('pass2', 'model', 2, (64, 1)), ('pass2_post', 'border', 2, None), ('pass3', 'model', 2, (64, 1)),
         ('pass3_post', 'border', 1, None), ('postpass', 'postpass', 0, (32, 32)), ('rcas', 'rcas', 0, None)]
 LITE_SEQUENCE = [n if n != 'pass1_postb' else 'pass1_post' for n, *_ in LITE]
+# Faster FSR 4 by cyboman (4.1.2l-exact): 12 dispatches with pass2 before pass1_postb.
+LITE_EXACT = [('spd', 'spd', 0, None), ('prepass', 'prepass', 0, (16, 16)), ('pass0_post', 'border', 1, None),
+              ('pass1', 'model', 1, (32, 4)), ('pass1_post', 'border', 1, None),
+              ('pass2', 'model', 2, (64, 1)), ('pass1_postb', 'border', 1, None),
+              ('pass2_post', 'border', 2, None), ('pass3', 'model', 2, (64, 1)),
+              ('pass3_post', 'border', 1, None), ('postpass', 'postpass', 0, (32, 32)), ('rcas', 'rcas', 0, None)]
+LITE_EXACT_SEQUENCE = [n if n != 'pass1_postb' else 'pass1_post' for n, *_ in LITE_EXACT]
+# Faster FSR 4 by cyboman (4.1.2l-lossy): 9 dispatches (pass0_post, pass1_postb, pass3_post
+# removed; border clears carry no fsr4_model_ prefix so shader_name() returns 'spd').
+LITE_LOSSY = [('spd', 'spd', 0, None), ('prepass', 'prepass', 0, (16, 16)),
+              ('pass1', 'model', 1, (32, 4)), ('pass1_post', 'border', 1, None),
+              ('pass2', 'model', 2, (64, 1)), ('pass2_post', 'border', 2, None),
+              ('pass3', 'model', 2, (64, 1)), ('postpass', 'postpass', 0, (32, 32)),
+              ('rcas', 'rcas', 0, None)]
+LITE_LOSSY_RAW = ['spd', 'prepass', 'pass1', 'spd', 'pass2', 'spd', 'pass3', 'postpass', 'rcas']
 LITE_SHIFTS = [1, 0, 1, 2, 2, 1, 0, 0, 0]
+LITE_CYBO_SHIFTS = [1, 0, 1, 1, 2, 2, 2, 3, 3]
 VARIANTS['lite'] = dict(VARIANTS['int8'])
+VARIANTS['lite_exact'] = dict(VARIANTS['int8'])
+VARIANTS['lite_lossy'] = dict(VARIANTS['int8'])
 TRANSLATIONS = {
     'int8': [('', [], {})],
     'navi2': [('navi2', [], {})],
     'lite': [('lite', [], {})],
+    'lite_exact': [('lite_exact', [], {})],
+    'lite_lossy': [('lite_lossy', [], {})],
     'fp8': [('fp8', ['--full-wmma', '1', '0'], {}),
             ('fp8emu', [], {'DXIL_SPIRV_CONFIG': 'wmma_rdna3_workaround'})],
 }
@@ -92,6 +112,8 @@ def ceil_div(a, b):
 def tensor_sizes(aw, ah, variant='int8'):
     if variant == 'lite':
         return [(aw >> s, ah >> s) for s in LITE_SHIFTS]
+    if variant in ('lite_exact', 'lite_lossy'):
+        return [(aw >> s, ah >> s) for s in LITE_CYBO_SHIFTS]
     d = [1, 0, 1, 1, 2, 2, 2, 3, 3, 3, 2, 2, 1, 1, 0, 0, 0]
     return [(aw >> s, ah >> s) for s in d]
 
@@ -104,15 +126,17 @@ def border_groups(level, aw, ah, ow, oh, align):
     threads = (w + 1 + kx) + h + h * kx + (w + 1 + kx) * ky
     return (ceil_div(threads, POST_LOCAL_SIZE), 1, 1)
 
-def lite_groups(index, rw, rh, ow, oh):
-    _, kind, level, tile = LITE[index]
+def lite_groups(table, index, rw, rh, ow, oh, variant='lite'):
+    name, kind, level, tile = table[index]
     aw, ah = (ow + 7) & ~7, (oh + 7) & ~7
     if kind == 'spd':
         return (ceil_div(rw, 64), ceil_div(rh, 64), 1)
     if kind == 'rcas':
         return (ceil_div(aw, 16), ceil_div(ah, 16), 1)
     if kind == 'border':
-        return border_groups(level, aw, ah, ow, oh, VARIANTS['lite']['post_align'])
+        return border_groups(level, aw, ah, ow, oh, VARIANTS[variant]['post_align'])
+    if variant in ('lite_exact', 'lite_lossy') and name == 'pass1':
+        return (ceil_div(aw >> level, 64) * 2, ceil_div(ah >> level, tile[1]), 1)
     return (ceil_div(aw >> level, tile[0]), ceil_div(ah >> level, tile[1]), 1)
 
 def expected_groups(name, rw, rh, ow, oh, variant):
@@ -164,17 +188,42 @@ for variant, cap in captures:
     frame = re.split(r'MARK (?:frame \d+|end)\n', trace.split(mark)[1])[0]
     disp = re.findall(r'DISPATCH #\d+ cs=(\w+) root=\w+ groups=(\d+),(\d+),(\d+)\n((?:  .*\n)*)', frame)
     names = [shader_name(os.path.join(cap, f'cs_{h}.dxil')) for h, *_ in disp]
-    if names != (LITE_SEQUENCE if variant == 'lite' else SEQUENCE):
-        fail(f'{cap}: sequence {names}')
-        continue
+    if variant == 'int8':
+        if names == LITE_EXACT_SEQUENCE:
+            variant = 'lite_exact'
+            sets = variants.setdefault(variant, {})
+        elif names == LITE_LOSSY_RAW:
+            variant = 'lite_lossy'
+            sets = variants.setdefault(variant, {})
     if variant == 'lite':
+        if names != LITE_SEQUENCE:
+            fail(f'{cap}: sequence {names}')
+            continue
+        table = LITE
         names = [n for n, *_ in LITE]
+    elif variant == 'lite_exact':
+        if names != LITE_EXACT_SEQUENCE:
+            fail(f'{cap}: sequence {names}')
+            continue
+        table = LITE_EXACT
+        names = [n for n, *_ in LITE_EXACT]
+    elif variant == 'lite_lossy':
+        if names != LITE_LOSSY_RAW:
+            fail(f'{cap}: sequence {names}')
+            continue
+        table = LITE_LOSSY
+        names = [n for n, *_ in LITE_LOSSY]
+    else:
+        if names != SEQUENCE:
+            fail(f'{cap}: sequence {names}')
+            continue
+        table = None
     key = f'{tier}_{model}'
     entry = sets.setdefault(key, {'shaders': {}, 'init': None, 'caps': []})
     entry['caps'].append(os.path.basename(cap))
     for index, ((h, gx, gy, gz, body), name) in enumerate(zip(disp, names)):
         groups = (int(gx), int(gy), int(gz))
-        want = (lite_groups(index, rw, rh, ow, oh) if variant == 'lite'
+        want = (lite_groups(table, index, rw, rh, ow, oh, variant) if table is not None
                 else expected_groups(name, rw, rh, ow, oh, variant))
         if want != groups:
             fail(f'{cap} {name}: groups {groups}, rule {want}')
