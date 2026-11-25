@@ -7,6 +7,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_signatures.h"
+#include "render/game_vk_hook_direct.h"
 #include "render/game_vk_recorder.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
@@ -82,8 +83,8 @@ constexpr CoveredElsewhere kCoveredElsewhere[] = {
 constexpr std::uint32_t kCoveredElsewhereCount =
     sizeof(kCoveredElsewhere) / sizeof(kCoveredElsewhere[0]);
 
-// bbport_gnm_needed.inc has 42 entries; every one may become an implementation.
-constexpr std::uint32_t kMaxImplementations = 64;
+// bbport_gnm_needed.inc has 42 entries; plus R2 hook-direct dcb.* entries.
+constexpr std::uint32_t kMaxImplementations = 128;
 static_assert(kMaxImplementations >= kNeededCount,
               "kMaxImplementations must hold all entries of bbport_gnm_needed.inc");
 Implementation g_implementations[kMaxImplementations];
@@ -514,8 +515,11 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
              std::strcmp(implementation.name, "dcb.drawIndexOffset") == 0);
         const std::uint32_t sharp_bit = sharp_bit_for(implementation.name);
         const bool sharp_ready = BbGnmReady::Wanted() && sharp_bit != 0;
+        const bool hook_direct_dcb =
+            Vulkan::GameVkDirect::HookDirectEnabled() && implementation.name &&
+            std::strncmp(implementation.name, "dcb.", 4) == 0;
         if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer &&
-            !sharp_ready) {
+            !sharp_ready && !hook_direct_dcb) {
             g_hooked[index] = true;
             continue;
         }
