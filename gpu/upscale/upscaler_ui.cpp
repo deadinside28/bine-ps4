@@ -170,7 +170,7 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
                 vk::Offset3D{s32(ui_width), s32(ui_height), 1}},
         };
     }
-    static const bool lean = bb_env_on("BB_FSR4_LEAN");
+    static const bool lean = !bb_env_off("BB_FSR4_LEAN");
     const bool skip_clear = lean && source && ui_depth_format == vk::Format::eD32Sfloat;
     // bbport: recorded on the recording thread (direct recording here waited for it to finish
     // everything queued, every frame).

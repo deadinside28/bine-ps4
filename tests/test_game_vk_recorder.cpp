@@ -2826,7 +2826,8 @@ void TestDepthOnlyFmtAllowAllMasked() {
     Check(formats.depth_format == vk::Format::eUndefined &&
               formats.stencil_format == vk::Format::eUndefined,
           "zero-color inactive depth/stencil is masked to undefined");
-    Check(!GVK::DepthOnlyFmtEnabled(), "BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT defaults to off");
+    Check(GVK::DepthOnlyFmtEnabled() == GVK::Enabled(),
+          "BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT defaults to on with BB_GAME_VK_DIRECT");
     Check(!GVK::AllowAllMaskedDepthFormats(pre_mask_samples, formats, false),
           "all_masked is rejected when DEPTH_ONLY_FMT is off");
     Check(GVK::AllowAllMaskedDepthFormats(pre_mask_samples, formats, true),
@@ -4065,7 +4066,8 @@ void TestWitnessExtNoFetch() {
     Check(with_fetch_off == with_fetch_on, "fetch_addr!=0 is unaffected by witness_ext");
 
     GVK::SetWitnessExtOverrideForTest(-1);
-    Check(!GVK::WitnessExtEnabled(), "BB_GAME_VK_DIRECT_WITNESS_EXT defaults to off");
+    Check(GVK::WitnessExtEnabled() == GVK::Enabled(),
+          "BB_GAME_VK_DIRECT_WITNESS_EXT defaults to on with BB_GAME_VK_DIRECT");
     GVK::Shutdown();
 }
 
