@@ -1028,12 +1028,13 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (19)
+## Experimental (20)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
 | Variable | What it does |
 |---|---|
+| `BB_FSR4_LEAN` | =1: lean FSR 4.1.1 wrapper (fuse RCAS+sRGB encode directly into UI image, overlap motion+decode, merge border-clear barriers; default: off) |
 | `BB_GAME_VK_DIRECT_BATCH_READY` | =1: a span may join a pending same-pass run while V2Ready has pending table work or the invalidation epoch moved, as long as that run is not yet part of an open pass and the table epoch and masks still match (its flush re-prepares and re-dispatches); the default keeps the strict join so a run is never extended across a table epoch it did not dispatch under |
 | `BB_GAME_VK_DIRECT_CLEAR_KEEP` | =1: a game span rejected after its pass began puts the consumed colour clear bits back, so the inline fallback still executes the game's clear (default: off) |
 | `BB_GAME_VK_DIRECT_DRAW_CACHE` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1: granular seed_version and per-thread draw/material cache for BB_GAME_VK_DIRECT (reuses Path B lookup, witness check, Ready resource registration, and dynamic state hashes across repeated draws with the same material and static state; default: off) |

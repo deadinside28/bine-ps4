@@ -896,7 +896,8 @@ struct Upscaler::Impl {
         for (uint32_t index = 0; index < rules->pass_count; ++index) {
             const PassDesc& desc = rules->passes[index];
             const std::string name = desc.name;
-            if ((name == "spd" && !f.auto_exposure) || (name == "rcas" && !f.sharpen)) {
+            if ((name == "spd" && !f.auto_exposure) ||
+                (name == "rcas" && (!f.sharpen || f.skip_rcas))) {
                 continue;
             }
             const Pass& p = passes[index];
@@ -993,9 +994,15 @@ struct Upscaler::Impl {
                                     query_base + 1 + profiled);
                 profile_pass[ring][profiled++] = uint8_t(index);
             }
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, nullptr, 0,
-                                 nullptr);
+            // Consecutive border clears (_post / _postb) write disjoint tensor levels.
+            const bool next_is_border =
+                f.lean && desc.kind == Kind::Border && index + 1 < rules->pass_count &&
+                rules->passes[index + 1].kind == Kind::Border;
+            if (!next_is_border) {
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0,
+                                     nullptr, 0, nullptr);
+            }
         }
         profile_count[ring] = profiled;
         return true;
@@ -1052,6 +1059,10 @@ const char* Upscaler::ModelName() const {
 std::string Upscaler::Describe() const {
     return std::string(impl->rules->name) + " " + impl->set + " output " + std::to_string(impl->out_w) +
            "x" + std::to_string(impl->out_h);
+}
+
+VkImageView Upscaler::MlsrOutputView() const noexcept {
+    return impl->mlsr_output.view;
 }
 
 } // namespace Fsr411
