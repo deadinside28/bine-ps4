@@ -889,6 +889,22 @@ struct SpanSlots {
     [[nodiscard]] bool NeedsChunk() const noexcept {
         return !held || used >= kChunkSlots;
     }
+    /// BB_GAME_VK_DIRECT_HOST_PREP_V2: true when an open non-empty chunk should be sealed and a
+    /// fresh chunk begun so a snapshot/epoch change or an isolated non-host-prep draw does not
+    /// roll back already-filled host_ok slots (or drag later host_ok draws onto compute prep).
+    [[nodiscard]] bool NeedsHostPrepSplit(bool host_eligible, u64 resolve_snapshot,
+                                          u64 inv_epoch, u32 table_epoch,
+                                          vk::DescriptorSet ready_set) const noexcept {
+        if (!held || used == 0) {
+            return false;
+        }
+        if (host_ok) {
+            return !host_eligible || host_resolve_snapshot != resolve_snapshot ||
+                   host_inv_epoch != inv_epoch || host_table_epoch != table_epoch ||
+                   host_ready_set != ready_set;
+        }
+        return host_eligible;
+    }
     /// The unused slots of the current chunk (a full chunk has none left).
     [[nodiscard]] u32 Tail() const noexcept {
         return held ? kChunkSlots - used : 0;

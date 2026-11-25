@@ -226,6 +226,7 @@ struct Counters {
     std::atomic<u64> hp_fail_multi{0};
     std::atomic<u64> hp_fail_storage{0};
     std::atomic<u64> hp_fail_pending{0};
+    std::atomic<u64> hp_fail_ord8{0};
     std::atomic<u64> hp_fail_snap{0};
     std::atomic<u64> in_pass_spans{0};
     /// BB_GAME_VK_DIRECT_PROFILE: per-site CPU nanoseconds and call counts (never TLS: the
@@ -1618,6 +1619,37 @@ bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept {
     return true;
 }
 
+bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept {
+    SpanSlots& slots = ctx.build.slots;
+    if (!slots.held || slots.used == 0) {
+        out_slot = slots.Next();
+        return true;
+    }
+    FlushInputs(slots.first, slots.used);
+    if (slots.host_ok) {
+        FlushRows(slots.first, slots.used);
+        MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
+                             slots.host_ready_set, slots.host_resolve_snapshot);
+    } else {
+        ctx.build.span.any_gpu_prep_needed = true;
+    }
+    if (const u32 tail = slots.Tail(); tail != 0) {
+        DiscardChunk(slots.first + slots.used, tail);
+    }
+    SlotChunk chunk{};
+    if (slots.SealTail(chunk)) {
+        ctx.build.span.slot_chunks.push_back(chunk);
+    }
+    u32 first = 0;
+    if (!ReserveChunk(kChunkSlots, first)) {
+        g_count.spans_rejected_limit.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    slots.Begin(first);
+    out_slot = slots.Next();
+    return true;
+}
+
 bool BeginSecondary(GameThreadCtx& ctx) noexcept {
     if (ctx.build.cmdbuf) {
         return true;
@@ -2658,14 +2690,14 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                                       (u64(resource.bindless_kind) << 32));
                     }
                     if (host_indices != nullptr) {
-                        if (!cached_null && cached_slot == Shader::AbiV2::ReadyNoIndex) {
-                            host_indices->all_published = false;
-                        }
                         if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                            if (!cached_null && cached_slot == Shader::AbiV2::ReadyNoIndex) {
+                                host_indices->all_published = false;
+                            }
                             host_indices->images[image_base + resource.ordinal] =
                                 cached_null ? Shader::AbiV2::ReadyNoIndex : cached_slot;
                         } else {
-                            host_indices->all_published = false;
+                            host_indices->has_ord8 = true;
                         }
                     }
                     continue;
@@ -2686,7 +2718,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                         host_indices->images[image_base + resource.ordinal] =
                             Shader::AbiV2::ReadyNoIndex;
                     } else {
-                        host_indices->all_published = false;
+                        host_indices->has_ord8 = true;
                     }
                 }
                 continue;
@@ -2712,13 +2744,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                           lookup.value.memo.required_seq, false, memo_slot);
                 }
                 if (host_indices != nullptr) {
-                    if (memo_slot == Shader::AbiV2::ReadyNoIndex) {
-                        host_indices->all_published = false;
-                    }
                     if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                        if (memo_slot == Shader::AbiV2::ReadyNoIndex) {
+                            host_indices->all_published = false;
+                        }
                         host_indices->images[image_base + resource.ordinal] = memo_slot;
                     } else {
-                        host_indices->all_published = false;
+                        host_indices->has_ord8 = true;
                     }
                 }
                 if (out_tags != nullptr && lookup.value.memo.image_tag != 0) {
@@ -2759,13 +2791,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                       result.required_seq, false, result.table_slot);
             }
             if (host_indices != nullptr) {
-                if (result.table_slot == Shader::AbiV2::ReadyNoIndex) {
-                    host_indices->all_published = false;
-                }
                 if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                    if (result.table_slot == Shader::AbiV2::ReadyNoIndex) {
+                        host_indices->all_published = false;
+                    }
                     host_indices->images[image_base + resource.ordinal] = result.table_slot;
                 } else {
-                    host_indices->all_published = false;
+                    host_indices->has_ord8 = true;
                 }
             }
             if (out_tags != nullptr && result.image_tag != 0) {
@@ -2792,13 +2824,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                               u64(expected_spec_key) |
                                                   (u64(resource.sampler_edits) << 32));
                     if (host_indices != nullptr) {
-                        if (cached_slot == Shader::AbiV2::ReadyNoIndex) {
-                            host_indices->all_published = false;
-                        }
                         if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                            if (cached_slot == Shader::AbiV2::ReadyNoIndex) {
+                                host_indices->all_published = false;
+                            }
                             host_indices->samplers[image_base + resource.ordinal] = cached_slot;
                         } else {
-                            host_indices->all_published = false;
+                            host_indices->has_ord8 = true;
                         }
                     }
                     continue;
@@ -2883,13 +2915,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                                           : Shader::AbiV2::ReadyNoIndex);
             }
             if (host_indices != nullptr) {
-                if (!sampler_published) {
-                    host_indices->all_published = false;
-                }
                 if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
+                    if (!sampler_published) {
+                        host_indices->all_published = false;
+                    }
                     host_indices->samplers[image_base + resource.ordinal] = sampler_slot;
                 } else {
-                    host_indices->all_published = false;
+                    host_indices->has_ord8 = true;
                 }
             }
             ++samplers;
@@ -4271,6 +4303,22 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         CloseSpan(ctx, CloseReason::DrawReject);
         return reject_fate(ZeroAbInlineReason::RecOther);
     }
+    const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
+    const bool host_ord8_fail = !HostPrepV2Enabled() && host_indices.has_ord8;
+    const bool host_eligible = HostPrepEnabled() && !pub->multistage && g_buffer_cache != nullptr &&
+                               !host_indices.has_storage_image && host_indices.all_published &&
+                               !host_ord8_fail && draw_pipeline != nullptr;
+    const u64 cur_snapshot = host_eligible ? V2Ready::ResolveSnapshot(*g_buffer_cache) : 0;
+    const u64 cur_inv = host_eligible ? V2Ready::InvalidationEpoch() : 0;
+    if (HostPrepV2Enabled() && !ShaderV2::ReadyGpuFlatPrepVerify() &&
+        ctx.build.slots.NeedsHostPrepSplit(host_eligible, cur_snapshot, cur_inv, env.table_epoch,
+                                            env.ready_set)) {
+        if (!SplitHostPrepChunk(ctx, slot)) {
+            ReportDrawReject("limit", nullptr, stream, pub);
+            CloseSpan(ctx, CloseReason::DrawReject);
+            return reject_fate(ZeroAbInlineReason::RecOther);
+        }
+    }
     u32 row = slot;
     if (pub->multistage && !ReserveMultiRow(slot, row)) {
         CloseSpan(ctx, CloseReason::DrawReject);
@@ -4293,16 +4341,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                    row, env.table_epoch, env.table_masks, env.page_shift,
                                    !PrepNoZeroEnabled(), *input);
 
-        const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
         if (HostPrepEnabled()) {
             const bool verify_prep = ShaderV2::ReadyGpuFlatPrepVerify();
             Shader::AbiV2::ReadyGpuDrawRow* const dst_row =
                 verify_prep ? VerifyRowPtr(slot) : RowPtr(slot);
-            if (!pub->multistage && g_buffer_cache != nullptr && dst_row != nullptr &&
-                !host_indices.has_storage_image && host_indices.all_published &&
-                draw_pipeline != nullptr) {
-                const u64 cur_snapshot = V2Ready::ResolveSnapshot(*g_buffer_cache);
-                const u64 cur_inv = V2Ready::InvalidationEpoch();
+            if (host_eligible && dst_row != nullptr) {
                 std::memset(dst_row, 0, sizeof(*dst_row));
                 std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
                 if (ShaderV2::ReadyTypedHwWanted()) {
@@ -4346,6 +4389,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     g_count.hp_fail_storage.fetch_add(1, std::memory_order_relaxed);
                 } else if (!host_indices.all_published) {
                     g_count.hp_fail_pending.fetch_add(1, std::memory_order_relaxed);
+                } else if (host_ord8_fail) {
+                    g_count.hp_fail_ord8.fetch_add(1, std::memory_order_relaxed);
                 }
                 if (verify_prep) {
                     input->flags &= ~Shader::AbiV2::ReadyGpuPrepInputVerify;
@@ -7099,10 +7144,11 @@ void Report() noexcept {
             const u64 f_multi = g_count.hp_fail_multi.exchange(0, std::memory_order_relaxed);
             const u64 f_stor = g_count.hp_fail_storage.exchange(0, std::memory_order_relaxed);
             const u64 f_pend = g_count.hp_fail_pending.exchange(0, std::memory_order_relaxed);
+            const u64 f_ord8 = g_count.hp_fail_ord8.exchange(0, std::memory_order_relaxed);
             const u64 f_snap = g_count.hp_fail_snap.exchange(0, std::memory_order_relaxed);
             std::printf("Game VK direct host_prep: marked %llu, skipped %llu, not_hp %llu, "
                         "stale(table=%llu inv=%llu set=%llu snap=%llu) "
-                        "fail(multi=%llu stor=%llu pend=%llu snap=%llu)\n",
+                        "fail(multi=%llu stor=%llu pend=%llu ord8=%llu snap=%llu)\n",
                         (unsigned long long)hp.chunks_marked,
                         (unsigned long long)hp.chunks_skipped,
                         (unsigned long long)hp.not_host_prepped,
@@ -7113,6 +7159,7 @@ void Report() noexcept {
                         (unsigned long long)f_multi,
                         (unsigned long long)f_stor,
                         (unsigned long long)f_pend,
+                        (unsigned long long)f_ord8,
                         (unsigned long long)f_snap);
         }
     }
