@@ -32,12 +32,15 @@ constexpr u32 RowBytesPlain = sizeof(ReadyFlatArgs);
 constexpr u32 RowBytesTypedHw =
     Shader::AbiV2::ReadyFlatPullAttrRowOffsetSingle +
     Shader::AbiV2::ReadyFlatPullAttrCount * u32(sizeof(Shader::AbiV2::ReadyFlatPullAttr));
+constexpr u32 RowBytesNestedSrt = RowBytesTypedHw + u32(sizeof(Shader::AbiV2::ReadyFlatExtArgs));
 constexpr u32 RowAlign = 64;
 constexpr u32 SlabRows = 128;
 static_assert(RowBytesPlain == 512);
 static_assert(RowBytesTypedHw == 960);
+static_assert(RowBytesNestedSrt == 1344);
 static_assert(((RowBytesPlain * SlabRows) % RowAlign) == 0);
 static_assert(((RowBytesTypedHw * SlabRows) % RowAlign) == 0);
+static_assert(((RowBytesNestedSrt * SlabRows) % RowAlign) == 0);
 /// The window a small range is resolved in. Root SRTs and constant buffers are bump allocations
 /// of a few dozen bytes in one large source; resolving their whole 1 MiB window once turns
 /// thousands of per-allocation resolutions into one per window.
@@ -48,7 +51,10 @@ constexpr u32 LargeSets = 128;  ///< two-way: 256 exact ranges for V# buffers ab
 /// The row stride this process allocates: the typed-hw row only when the switch is on, so the
 /// default layout and stream-ring use stay byte for byte what they were.
 u32 RowBytes() noexcept {
-    static const u32 bytes = ShaderV2::ReadyTypedHwWanted() ? RowBytesTypedHw : RowBytesPlain;
+    static const u32 bytes = ShaderV2::ReadyNestedSrtWanted()
+                                 ? RowBytesNestedSrt
+                                 : (ShaderV2::ReadyTypedHwWanted() ? RowBytesTypedHw
+                                                                   : RowBytesPlain);
     return bytes;
 }
 u32 SlabBytes() noexcept { return RowBytes() * SlabRows; }
@@ -307,13 +313,19 @@ void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<c
 }
 
 void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
-                std::span<ReadyFlatBufferSlot> out) noexcept {
+                std::span<ReadyFlatBufferSlot> out,
+                std::span<ReadyFlatBufferSlot> out_ext = {}) noexcept {
     for (const auto& descriptor : pipeline.V2Descriptors(stage)) {
         if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
             continue;
         }
         const u32 slot = descriptor.table_index;
-        if (slot >= out.size()) {
+        ReadyFlatBufferSlot* dst_slot = nullptr;
+        if (slot < out.size()) {
+            dst_slot = &out[slot];
+        } else if (slot < out.size() + out_ext.size()) {
+            dst_slot = &out_ext[slot - out.size()];
+        } else {
             continue;
         }
         std::array<u32, 8> words{};
@@ -334,13 +346,41 @@ void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<
         if (bda == 0) {
             continue;
         }
-        ReadyFlatBufferSlot& slot_out = out[slot];
+        ReadyFlatBufferSlot& slot_out = *dst_slot;
         slot_out.bda_lo = u32(bda);
         slot_out.bda_hi = u32(bda >> 32);
         slot_out.d0 = words[0];
         // Low 8 address bits in 0..7; resolved dword count (non-zero = filled) in 8..31.
         slot_out.d1_tag = (words[1] & 0xFFu) | (resolved_dwords << 8);
         ++ctx.vsharp;
+    }
+}
+
+void FillNestedSrts(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
+                    std::span<u64> out) noexcept {
+    const auto nested = pipeline.ReadyNestedSrts(stage);
+    const size_t count = std::min(nested.size(), out.size());
+    for (size_t i = 0; i < count; ++i) {
+        const auto& ns = nested[i];
+        if (ns.bytes == 0 || ns.root >= 15) {
+            continue;
+        }
+        const VAddr srt1 = RootAddress(ud, ns.root);
+        if (srt1 == 0) {
+            continue;
+        }
+        std::array<u32, 2> ptr_words{};
+        V2BindTables::Snapshot(srt1 + ns.ptr_offset, sizeof(ptr_words), ptr_words);
+        const VAddr srt2 =
+            (u64(ptr_words[0]) | (u64(ptr_words[1] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFull;
+        if (srt2 == 0) {
+            continue;
+        }
+        const u64 bda = ResolveBda(ctx, srt2, ns.bytes);
+        if (bda != 0) {
+            out[i] = bda;
+            ++ctx.roots;
+        }
     }
 }
 
@@ -466,7 +506,7 @@ bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline
                   std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                   Shader::AbiV2::ReadyFlatArgs& out,
                   std::span<Shader::AbiV2::ReadyFlatPullAttr> pull,
-                  bool allow_ce_ring) noexcept {
+                  bool allow_ce_ring, Shader::AbiV2::ReadyFlatExtArgs* ext) noexcept {
     if (!FlatRootsUsable()) {
         return false;
     }
@@ -481,8 +521,16 @@ bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline
     u32 ce_redirects = 0;
     FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda, ce_redirects, allow_ce_ring);
     FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda, ce_redirects, allow_ce_ring);
-    FillVSharp(ctx, pipeline, vertex, vs_ud, out.vs_vsharp);
-    FillVSharp(ctx, pipeline, fragment, ps_ud, out.ps_vsharp);
+    std::span<ReadyFlatBufferSlot> vs_ext;
+    std::span<ReadyFlatBufferSlot> ps_ext;
+    if (ext != nullptr) {
+        vs_ext = ext->vs_vsharp_ext;
+        ps_ext = ext->ps_vsharp_ext;
+        FillNestedSrts(ctx, pipeline, vertex, vs_ud, ext->vs_nested_bda);
+        FillNestedSrts(ctx, pipeline, fragment, ps_ud, ext->ps_nested_bda);
+    }
+    FillVSharp(ctx, pipeline, vertex, vs_ud, out.vs_vsharp, vs_ext);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, out.ps_vsharp, ps_ext);
     FillPullAttrs(ctx, pipeline, vs_ud, pull);
     if (ctx.hits != 0) {
         BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
@@ -516,16 +564,20 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     // memory, where a field-by-field write would flush partial cache lines per root and V#.
     // BB_V2_READY_TYPED_HW grows the row by the pulled-attribute array; a plain row keeps the
     // exact 512-byte record it had.
-    std::array<u8, RowBytesTypedHw> local{};
+    std::array<u8, RowBytesNestedSrt> local{};
     auto& flat = *reinterpret_cast<ReadyFlatArgs*>(local.data());
     std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
-    if (RowBytes() == RowBytesTypedHw) {
+    if (RowBytes() >= RowBytesTypedHw) {
         pull = std::span<Shader::AbiV2::ReadyFlatPullAttr>(
             reinterpret_cast<Shader::AbiV2::ReadyFlatPullAttr*>(
                 local.data() + Shader::AbiV2::ReadyFlatPullAttrRowOffsetSingle),
             Shader::AbiV2::ReadyFlatPullAttrCount);
     }
-    if (!BuildFlatRow(buffer_cache, pipeline, vs_ud, ps_ud, flat, pull)) {
+    Shader::AbiV2::ReadyFlatExtArgs* ext = nullptr;
+    if (RowBytes() == RowBytesNestedSrt) {
+        ext = reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(local.data() + RowBytesTypedHw);
+    }
+    if (!BuildFlatRow(buffer_cache, pipeline, vs_ud, ps_ud, flat, pull, true, ext)) {
         // Nothing to read flat: a zero row BDA leaves every root and V# on the page-table reader,
         // exactly like a row of zeros would, so the carve and the push block can be skipped.
         BbStats::v2_ready_flat_empty.fetch_add(1u, std::memory_order_relaxed);

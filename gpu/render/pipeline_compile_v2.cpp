@@ -138,6 +138,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                      V2Ready::FlatRootsUsable(),
         .bda_const = ShaderV2::ReadyBdaConstWanted(),
         .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
+        .nested_srt = ShaderV2::ReadyNestedSrtWanted() && V2Ready::FlatRootsUsable(),
     };
     const u32 subgroup_size = ShaderV2::EffectiveSubgroupSize(info, code, profile);
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
@@ -232,6 +233,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.ready_cpu_root_mask = generated.ready_cpu_root_mask;
     compiled.ready_const_only_root_mask = generated.ready_const_only_root_mask;
     compiled.ready_root_bytes = generated.ready_root_bytes;
+    compiled.ready_nested_srts = std::move(generated.ready_nested_srts);
     compiled.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
     compiled.ready_force_degamma = generated.ready_force_degamma;
     compiled.ready_scene_mip_bias = generated.ready_scene_mip_bias;
@@ -561,6 +563,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             selection.v2_ready_const_only_root_masks[u32(Shader::SwStage::Vertex)] =
                 vs_module->ready_const_only_root_mask;
             selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
+            selection.v2_ready_nested_srts[u32(Shader::SwStage::Vertex)] =
+                vs_module->ready_nested_srts;
             selection.v2_ready_force_degamma[u32(Shader::SwStage::Vertex)] =
                 vs_module->ready_force_degamma;
             selection.v2_ready_has_images = !vs_module->ready_resources.empty();
@@ -859,6 +863,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             fs_module->ready_const_only_root_mask;
         selection.v2_ready_root_bytes[u32(Shader::SwStage::Vertex)] = vs_module->ready_root_bytes;
         selection.v2_ready_root_bytes[u32(Shader::SwStage::Fragment)] = fs_module->ready_root_bytes;
+        selection.v2_ready_nested_srts[u32(Shader::SwStage::Vertex)] = vs_module->ready_nested_srts;
+        selection.v2_ready_nested_srts[u32(Shader::SwStage::Fragment)] = fs_module->ready_nested_srts;
         selection.v2_ready_force_degamma[u32(Shader::SwStage::Vertex)] =
             vs_module->ready_force_degamma;
         selection.v2_ready_force_degamma[u32(Shader::SwStage::Fragment)] =

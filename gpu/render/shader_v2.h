@@ -317,6 +317,10 @@ enum class ReadyResourceDetail : u8 {
 /// push block (members 12..27) and a push limit of 240 bytes.
 [[nodiscard]] bool ReadyFlatRootsWanted();
 
+/// BB_V2_READY_NESTED_SRT: resolve 2nd-level nested SRTs (ud -> SRT1 -> SRT2 -> V#/CB) and
+/// extra flat V# slots (8..15).
+[[nodiscard]] bool ReadyNestedSrtWanted();
+
 /// BB_V2_READY_LANE_OPS: a Ready module may carry DS_SWIZZLE_B32 and the cache operations, the
 /// two lowered kinds that touch no guest memory, so a fragment program using them keeps the
 /// Ready path instead of falling back to the plain v2/v1 module.
@@ -403,9 +407,11 @@ struct DescriptorBinding {
     u16 usage = 0; ///< GcnV2::Plan::ResourceUsage bits (arrayed, compare, gather-lz)
     u32 sampler_edits = 0; ///< GcnV2::Plan::SamplerEdit bits of the S#
     u8 table_mask = 0; ///< bit i: source[i] is the table pointer's flat SGPR index
+    u8 nested_mask = 0; ///< bit i: dword i is at *(*(ud[source[i]] + ptr_offset[i]) + table_offset[i])
     std::array<u32, 8> source{};
     std::array<u32, 8> immediate{};
     std::array<u32, 8> table_offset{}; ///< byte offset in the table of a table_mask dword
+    std::array<u32, 8> ptr_offset{};   ///< byte offset in SRT1 of SRT2 pointer (nested_mask)
     /// BB_V2_TABLE: dense index of a Buffer among the stage's buffers (the row's entry order).
     u8 table_index = 0;
     /// BB_V2_BINDLESS: a sampled image or sampler the module reads from the set-1 arrays; the
@@ -473,6 +479,12 @@ struct ReadyResourceSlot {
     bool is_depth = false;     ///< True for comparison samplers (UsageCompare)
 };
 
+struct ReadyNestedSrtSpan {
+    u8 root = 0;       ///< user-data SGPR pair (ud[root], ud[root+1]) for SRT1
+    u32 ptr_offset = 0;///< byte offset in SRT1 of the 64-bit SRT2 pointer
+    u32 bytes = 0;     ///< extent in bytes read from SRT2 (<= 4096)
+};
+
 struct Generated {
     bool ok = false;
     std::string reason; ///< refusal class when !ok
@@ -490,6 +502,7 @@ struct Generated {
     u16 ready_cpu_root_mask = 0;
     u16 ready_const_only_root_mask = 0;
     std::array<u32, 16> ready_root_bytes{};
+    std::vector<ReadyNestedSrtSpan> ready_nested_srts;
     /// Bit s: user-data SGPR s feeds a T#, S#, or SRT pointer used by a Ready image/sampler slot.
     u16 ready_sharp_ud_mask = 0;
     bool ready_force_degamma = false;

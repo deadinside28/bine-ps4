@@ -531,9 +531,14 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->motion_param = push.motion_param;
     } else {
         auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuDrawRow*>(data);
-        std::memset(row, 0, sizeof(*row));
-        V2Ready::BuildFlatRow(buffer_cache, pipeline, push.vs_ud, push.ps_ud, row->flat,
-                              row->pull);
+        const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
+        std::memset(row, 0, Shader::AbiV2::ReadyGpuRowBytes(false, nested_srt));
+        Shader::AbiV2::ReadyFlatExtArgs* ext =
+            nested_srt ? reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(
+                             data + Shader::AbiV2::ReadyGpuRowExtOffset(false))
+                       : nullptr;
+        (void)V2Ready::BuildFlatRow(buffer_cache, pipeline, push.vs_ud, push.ps_ud, row->flat,
+                                    row->pull, true, ext);
         row->vs_ud = push.vs_ud;
         row->ps_ud = push.ps_ud;
         row->image_index = push.image_index;
