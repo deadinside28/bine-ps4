@@ -471,6 +471,7 @@ struct HostRowIndices {
     std::array<u16, 16> samplers{};
     bool all_published = true;
     bool has_storage_image = false;
+    bool has_ord8 = false;
 
     HostRowIndices() noexcept {
         images.fill(0xFFFFu);

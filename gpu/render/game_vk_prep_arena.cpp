@@ -64,6 +64,11 @@ bool HostPrepEnabled() noexcept {
     return on;
 }
 
+bool HostPrepV2Enabled() noexcept {
+    static const bool on = HostPrepEnabled() && bb_env_on("BB_GAME_VK_DIRECT_HOST_PREP_V2") != 0;
+    return on;
+}
+
 bool PrepArenaInitialize(const Instance& instance) {
     if (me) {
         return me->available;
