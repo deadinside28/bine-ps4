@@ -976,6 +976,20 @@ bool ReadyIndexPrologueWanted() {
     return on;
 }
 
+bool ReadyIndexOnlyWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && !ReadyVerifyWanted() && bb_env_on("BB_V2_READY_INDEX_ONLY");
+    }();
+    return on;
+}
+
+bool ReadyFlatCacheWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_FLAT_CACHE");
+    }();
+    return on;
+}
+
 bool ReadyFlatRootsWanted() {
     static const bool on = [] {
         if (!ReadyWanted()) {
