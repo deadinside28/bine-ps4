@@ -5,10 +5,12 @@
 // it (dirty flags, the pages watched, when it was used).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <mutex>
 #include <vector>
@@ -58,10 +60,17 @@ public:
     HostImage(HostImage&& bine_other) noexcept;
     HostImage& operator=(HostImage&& bine_other) noexcept;
 
-    void Create(const vk::ImageCreateInfo& bine_createInfo);
+    static constexpr u32 MaxViewFormats = 4;
+
+    void Create(const vk::ImageCreateInfo& bine_createInfo,
+                std::span<const vk::Format> bine_viewFormats = {});
     void Destroy();
     /// Pooled images given back: all (`keep_bytes` 0) or down to `keep_bytes`.
     static void TrimRecycled(vk::DeviceSize bine_keepBytes);
+
+    std::span<const vk::Format> ViewFormats() const noexcept {
+        return {view_formats.data(), view_format_count};
+    }
 
     operator vk::Image() const {
         return image;
@@ -76,12 +85,39 @@ public:
     VmaAllocation allocation{};
     vk::DeviceSize size_bytes{};
     vk::ImageCreateInfo image_ci{};
+    std::array<vk::Format, MaxViewFormats> view_formats{};
+    u32 view_format_count = 0;
     /// The texture cache's images: a destroyed one goes to a pool of recently freed images, and a
     /// new one with the same create info takes it from there (no vkCreateImage, no allocation).
     /// The game frees and allocates the same render targets again (a menu opened: ~25 images,
     /// 106 MiB, 100-130 ms on a GTX 1050 laptop, dedicated allocations being slow on Windows).
     bool recyclable = false;
 };
+
+/// Flags, usage, and compatible view-format list for creating a VideoCore::Image backing.
+struct ImageCreateSetup {
+    vk::ImageCreateFlags create_flags{};
+    vk::ImageUsageFlags usage_flags{};
+    std::array<vk::Format, HostImage::MaxViewFormats> view_formats{};
+    u32 view_format_count = 0;
+
+    std::span<const vk::Format> ViewFormats() const noexcept {
+        return {view_formats.data(), view_format_count};
+    }
+};
+
+/// Computes image usage, create flags, and compatible view format list (`dcc_rt`: BB_IMAGE_DCC_RT).
+ImageCreateSetup ComputeImageCreateSetup(const ImageInfo& info, vk::Format resolved_format,
+                                         bool feedback_loop_supported,
+                                         bool is_2d_view_of_3d_supported,
+                                         bool is_block_texel_view_supported, bool dcc_rt);
+
+/// Computes initial image usage flags for `info` (`dcc_rt`: BB_IMAGE_DCC_RT).
+vk::ImageUsageFlags ComputeImageUsage(const ImageInfo& info, bool feedback_loop_supported,
+                                      bool dcc_rt);
+
+/// True if `view_format` is allowed on `image` without recreating it with unrestricted mutability.
+bool IsViewFormatAllowed(const HostImage& image, vk::Format view_format);
 
 struct Image {
     Image(const Vulkan::Instance& bine_instance, Vulkan::Runtime& bine_runtime,

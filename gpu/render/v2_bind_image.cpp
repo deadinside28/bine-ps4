@@ -1541,7 +1541,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     if ((image.BindingState().force_general || image.BindingState().is_target) &&
                         !image.info.props.is_depth) {
                         if (instance.IsAttachmentFeedbackLoopLayoutSupported() &&
-                            image.BindingState().is_target) {
+                            image.BindingState().is_target &&
+                            runtime.EnsureBackingUsage(
+                                &image, vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
                             ctx.needs_barrier |= runtime.Transit(
                                 &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                                 vk::PipelineStageFlagBits2::eAllGraphics,

@@ -913,8 +913,12 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     const auto& info = image->info;
     ASSERT_MSG(!info.props.is_depth, "only color images change sample counts");
     VideoCore::Image::BackingImage* target;
-    const auto it = std::ranges::find(image->backing_images, num_samples,
-                                      &VideoCore::Image::BackingImage::num_samples);
+    const auto it = std::ranges::find_if(image->backing_images, [&](const auto& b) {
+        return b.num_samples == num_samples &&
+               b.image.image_ci.usage == backing->image.image_ci.usage &&
+               b.image.image_ci.flags == backing->image.image_ci.flags &&
+               std::ranges::equal(b.image.ViewFormats(), backing->image.ViewFormats());
+    });
     if (it != image->backing_images.end()) {
         target = std::addressof(*it);
     } else {
@@ -923,7 +927,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         target = &image->backing_images.emplace_back();
         target->num_samples = num_samples;
         target->image = VideoCore::HostImage{instance.GetDevice(), instance.GetAllocator()};
-        target->image.Create(create_info);
+        target->image.Create(create_info, backing->image.ViewFormats());
         SetObjectName(instance.GetDevice(), target->image.image,
                       "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (backing)",
                       info.size.width, info.size.height, info.size.depth,
@@ -960,6 +964,142 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         target->state.pl_stage = Stages;
     }
     backing = target;
+}
+
+bool Runtime::EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags add_usage,
+                                 bool need_mutable_any) {
+    if (!image || image->replacement || !image->backing || image->info.props.is_depth ||
+        image->info.props.is_block) {
+        return false;
+    }
+    const bool has_usage = (image->usage_flags & add_usage) == add_usage;
+    const bool has_mutable =
+        !need_mutable_any ||
+        ((image->backing->image.image_ci.flags & vk::ImageCreateFlagBits::eMutableFormat) &&
+         image->backing->image.ViewFormats().empty());
+    if (has_usage && has_mutable) {
+        return true;
+    }
+    if (scheduler.InSecondary()) {
+        scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Transfer);
+        return false;
+    }
+    if (VideoCore::Image::tls_shadows != nullptr) {
+        return false;
+    }
+    BeforeImageAccess();
+    auto& backing = image->backing;
+    if (!backing) {
+        return false;
+    }
+    const auto& info = image->info;
+    vk::ImageUsageFlags new_usage = image->usage_flags | add_usage;
+    vk::ImageCreateFlags new_flags = backing->image.image_ci.flags;
+    std::array<vk::Format, VideoCore::HostImage::MaxViewFormats> new_formats{};
+    u32 new_format_count = 0;
+    if (need_mutable_any) {
+        new_flags |=
+            vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage;
+    } else {
+        const auto cur_formats = backing->image.ViewFormats();
+        new_format_count = u32(cur_formats.size());
+        std::copy_n(cur_formats.begin(), new_format_count, new_formats.begin());
+        if (add_usage & vk::ImageUsageFlagBits::eStorage) {
+            const auto is_srgb = [](vk::Format f) {
+                return f == vk::Format::eR8G8B8A8Srgb || f == vk::Format::eB8G8R8A8Srgb ||
+                       f == vk::Format::eR8Srgb || f == vk::Format::eR8G8Srgb;
+            };
+            if (is_srgb(backing->image.image_ci.format) ||
+                std::ranges::any_of(cur_formats, is_srgb)) {
+                new_flags |= vk::ImageCreateFlagBits::eExtendedUsage;
+            }
+        }
+    }
+    if (add_usage & vk::ImageUsageFlagBits::eStorage) {
+        const auto props = instance.GetImageFormatProperties(
+            backing->image.image_ci.format, backing->image.image_ci.imageType,
+            vk::ImageTiling::eOptimal, new_usage, new_flags);
+        if (props.result != vk::Result::eSuccess ||
+            !(props.value.imageFormatProperties.sampleCounts & backing->image.image_ci.samples)) {
+            new_usage &= ~vk::ImageUsageFlagBits::eStorage;
+            if ((new_usage == image->usage_flags) && !need_mutable_any) {
+                return false;
+            }
+        }
+    }
+    const std::span<const vk::Format> target_formats{new_formats.data(), new_format_count};
+    VideoCore::Image::BackingImage* target = nullptr;
+    const auto it = std::ranges::find_if(image->backing_images, [&](const auto& b) {
+        return b.num_samples == backing->num_samples && b.image.image_ci.usage == new_usage &&
+               b.image.image_ci.flags == new_flags &&
+               std::ranges::equal(b.image.ViewFormats(), target_formats);
+    });
+    if (it != image->backing_images.end()) {
+        target = std::addressof(*it);
+    } else {
+        auto create_info = backing->image.image_ci;
+        create_info.usage = new_usage;
+        create_info.flags = new_flags;
+        target = &image->backing_images.emplace_back();
+        target->num_samples = backing->num_samples;
+        target->image = VideoCore::HostImage{instance.GetDevice(), instance.GetAllocator()};
+        target->image.recyclable = backing->image.recyclable;
+        target->image.Create(create_info, target_formats);
+        SetObjectName(instance.GetDevice(), target->image.image,
+                      "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (promoted)",
+                      info.size.width, info.size.height, info.size.depth,
+                      Gcn::NameOf(info.tile_mode), vk::to_string(info.pixel_format),
+                      info.guest_address, info.guest_size, info.resources.layers,
+                      info.resources.levels, backing->num_samples);
+    }
+    const bool has_contents =
+        backing->state.layout != Layout::eUndefined || !backing->subresource_states.empty();
+    if (has_contents) {
+        scheduler.EndRendering();
+        Transit(image, Layout::eTransferSrcOptimal, Stage::eTransfer, AccessBit::eTransferRead);
+        B().image_barriers.push_back({
+            .srcStageMask = Stage::eAllCommands,
+            .srcAccessMask = AccessBit::eMemoryRead | AccessBit::eMemoryWrite,
+            .dstStageMask = Stage::eTransfer,
+            .dstAccessMask = AccessBit::eTransferWrite,
+            .oldLayout = Layout::eUndefined,
+            .newLayout = Layout::eTransferDstOptimal,
+            .image = target->image,
+            .subresourceRange = {image->aspect_mask, 0, info.resources.levels, 0,
+                                 info.resources.layers},
+        });
+        FlushBarriers();
+        const vk::Image src_img = backing->image;
+        const vk::Image dst_img = target->image;
+        boost::container::small_vector<vk::ImageCopy, 16> regions;
+        for (u32 mip = 0; mip < info.resources.levels; ++mip) {
+            regions.push_back({
+                .srcSubresource = {image->aspect_mask, mip, 0, info.resources.layers},
+                .dstSubresource = {image->aspect_mask, mip, 0, info.resources.layers},
+                .extent = {std::max(1u, info.size.width >> mip),
+                           std::max(1u, info.size.height >> mip),
+                           std::max(1u, info.size.depth >> mip)},
+            });
+        }
+        scheduler.RecordCrumb({.name = "Promote image backing"}, [=](vk::CommandBuffer cmdbuf) {
+            cmdbuf.copyImage(src_img, vk::ImageLayout::eTransferSrcOptimal, dst_img,
+                             vk::ImageLayout::eTransferDstOptimal, regions);
+        });
+        target->subresource_states.clear();
+        target->settled = false;
+        target->settled_uniform = false;
+        target->state.layout = Layout::eTransferDstOptimal;
+        target->state.access_mask = AccessBit::eTransferWrite;
+        target->state.pl_stage = Stage::eTransfer;
+    } else if (it != image->backing_images.end()) {
+        target->subresource_states.clear();
+        target->settled = false;
+        target->settled_uniform = false;
+    }
+    image->usage_flags = new_usage;
+    backing = target;
+    VideoCore::BumpImageStateEpoch();
+    return true;
 }
 
 } // namespace Vulkan

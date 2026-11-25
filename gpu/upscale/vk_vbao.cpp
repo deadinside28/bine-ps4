@@ -120,6 +120,9 @@ void Vbao::OnAoPass(VideoCore::ImageId target, VideoCore::ImageId normals_id, bo
     // The half-size path: an RGBA8 target of half the depth's size (rounded up).
     const bool half = ao_format == vk::Format::eR8G8B8A8Unorm;
     const u32 scale = half ? 2 : 1;
+    if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        runtime.EnsureBackingUsage(&ao, vk::ImageUsageFlagBits::eStorage);
+    }
     if ((depth_format != vk::Format::eD32Sfloat && depth_format != vk::Format::eD32SfloatS8Uint) ||
         (ao_format != vk::Format::eR8Unorm && !half) ||
         !(ao.usage_flags & vk::ImageUsageFlagBits::eStorage) ||
@@ -362,6 +365,10 @@ void Vbao::OnDisplayPass(VideoCore::ImageId frame) {
         return;
     }
     auto& color = texture_cache.GetImage(frame);
+    if (color.info.pixel_format == vk::Format::eR8G8B8A8Unorm &&
+        !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage);
+    }
     if (color.info.pixel_format != vk::Format::eR8G8B8A8Unorm ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         return;
