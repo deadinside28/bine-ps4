@@ -24,19 +24,25 @@ inline u32 GameVkIdleFlushDraws(const char* bine_text) noexcept {
     return value > 4096 ? 4096 : u32(value);
 }
 
-/// BB_GAME_VK_IDLE_FLUSH_CAP (default 384; 1..16384; 0 or less: no forced submission). The decode
-/// may not let one tick grow past this: a submission of 384 draws is ~4 ms of GPU work on a
-/// Steam Deck, so `submit -> GpuDone` and the guest's label wake-up stay short even while the GPU
-/// still runs the previous tick (the audit's 384..512 draws / 128..192 dispatches).
-inline u32 GameVkIdleFlushCap(const char* bine_text) noexcept {
+/// BB_GAME_VK_IDLE_FLUSH_CAP (default 384, or 1024 with BB_CPU_DECK_OPT=1; 1..16384; 0 or less:
+/// no forced submission). The decode may not let one tick grow past this: a submission of 384
+/// draws is ~4 ms of GPU work on a Steam Deck, so `submit -> GpuDone` and the guest's label
+/// wake-up stay short even while the GPU still runs the previous tick.
+inline u32 GameVkIdleFlushCap(const char* bine_text, u32 default_cap = 384) noexcept {
     if (bine_text == nullptr || bine_text[0] == '\0') {
-        return 384;
+        return default_cap;
     }
     const long long value = std::strtoll(bine_text, nullptr, 10);
     if (value <= 0) {
         return 0;
     }
     return value > 16384 ? 16384 : u32(value);
+}
+
+/// BB_CPU_DECK_OPT=1: gate `gpu_draining` (`IsFree(tick - 2)`) signal flushes so small
+/// submissions coalesce until `units >= 192` or `since_flush_us >= 1000`.
+inline bool ShouldCoalesceDrainFlush(u32 units, s64 since_flush_us) noexcept {
+    return units < 192 && since_flush_us < 1000;
 }
 
 struct GameVkIdleFlushPolicy {

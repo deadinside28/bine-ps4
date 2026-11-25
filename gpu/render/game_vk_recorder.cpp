@@ -765,7 +765,84 @@ struct GameThreadCtx {
     u64 last_seeded_static_version = 0;
     u64 last_seeded_dynamic_version = 0;
     u64 last_dynamic_hash = 0;
+
+    /// BB_CPU_DECK_OPT=1: per-context non-atomic counters flushed in batches to g_count to
+    /// eliminate cross-core cache-line bouncing on hot per-draw and per-span paths.
+    struct LocalCounters {
+        u32 pending = 0;
+        u64 spans_published = 0;
+        std::array<u64, kCloseReasonCount> close_reasons{};
+        u64 other_non_contig = 0;
+        u64 other_invalid = 0;
+        u64 other_dcb_switch = 0;
+        u64 other_imported_switch = 0;
+        u64 motion_static = 0;
+        u64 motion_dynamic = 0;
+        u64 motion_plain = 0;
+        u64 motion_unknown = 0;
+        u64 draw_base_vertex = 0;
+        u64 draw_base_instance = 0;
+        u64 draw_cache_hits = 0;
+        u64 draw_cache_tag_refresh = 0;
+        u64 draw_cache_misses = 0;
+        u64 draw_cache_miss_wmemo = 0;
+        u64 draw_cache_miss_mat_hash = 0;
+        u64 draw_cache_miss_key = 0;
+        u64 draw_cache_miss_dir_gen = 0;
+        u64 draw_cache_miss_epoch = 0;
+        u64 draw_cache_miss_tag = 0;
+        u64 draw_cache_miss_indirect = 0;
+        u64 draw_cache_miss_self_ver = 0;
+    } local_count{};
+
+    void FlushLocalCounters() noexcept {
+        if (local_count.pending == 0) {
+            return;
+        }
+        const auto flush_one = [](u64& src, std::atomic<u64>& dst) {
+            if (src != 0) {
+                dst.fetch_add(src, std::memory_order_relaxed);
+                src = 0;
+            }
+        };
+        flush_one(local_count.spans_published, g_count.spans_published);
+        for (u32 i = 0; i < kCloseReasonCount; ++i) {
+            flush_one(local_count.close_reasons[i], g_count.close_reasons[i]);
+        }
+        flush_one(local_count.other_non_contig, g_count.other_non_contig);
+        flush_one(local_count.other_invalid, g_count.other_invalid);
+        flush_one(local_count.other_dcb_switch, g_count.other_dcb_switch);
+        flush_one(local_count.other_imported_switch, g_count.other_imported_switch);
+        flush_one(local_count.motion_static, g_count.motion_static);
+        flush_one(local_count.motion_dynamic, g_count.motion_dynamic);
+        flush_one(local_count.motion_plain, g_count.motion_plain);
+        flush_one(local_count.motion_unknown, g_count.motion_unknown);
+        flush_one(local_count.draw_base_vertex, g_count.draw_base_vertex);
+        flush_one(local_count.draw_base_instance, g_count.draw_base_instance);
+        flush_one(local_count.draw_cache_hits, g_count.draw_cache_hits);
+        flush_one(local_count.draw_cache_tag_refresh, g_count.draw_cache_tag_refresh);
+        flush_one(local_count.draw_cache_misses, g_count.draw_cache_misses);
+        flush_one(local_count.draw_cache_miss_wmemo, g_count.draw_cache_miss_wmemo);
+        flush_one(local_count.draw_cache_miss_mat_hash, g_count.draw_cache_miss_mat_hash);
+        flush_one(local_count.draw_cache_miss_key, g_count.draw_cache_miss_key);
+        flush_one(local_count.draw_cache_miss_dir_gen, g_count.draw_cache_miss_dir_gen);
+        flush_one(local_count.draw_cache_miss_epoch, g_count.draw_cache_miss_epoch);
+        flush_one(local_count.draw_cache_miss_tag, g_count.draw_cache_miss_tag);
+        flush_one(local_count.draw_cache_miss_indirect, g_count.draw_cache_miss_indirect);
+        flush_one(local_count.draw_cache_miss_self_ver, g_count.draw_cache_miss_self_ver);
+        local_count.pending = 0;
+    }
 };
+
+#define BB_GVK_INC(ctx, field)                                                                     \
+    do {                                                                                           \
+        if (bb_cpu_deck_opt()) {                                                                   \
+            ++(ctx).local_count.field;                                                             \
+            ++(ctx).local_count.pending;                                                           \
+        } else {                                                                                   \
+            g_count.field.fetch_add(1, std::memory_order_relaxed);                                 \
+        }                                                                                          \
+    } while (0)
 
 u64 FetchWitnessSpec(const Shader::Gcn::FetchShaderData* fetch) noexcept;
 
@@ -1325,7 +1402,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 }
             }
             bucket.spans.push_back(std::move(span));
-            g_count.spans_published.fetch_add(1, std::memory_order_relaxed);
+            BB_GVK_INC(ctx, spans_published);
             if (stamp_bound_mode) {
                 NoteUnboundSpan(span_start_addr, span_dwords);
             }
@@ -1338,13 +1415,16 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
             PushReturned(ctx, {build.cmdbuf, 0});
         }
     }
+    if (ctx.local_count.pending >= 64) {
+        ctx.FlushLocalCounters();
+    }
     ResetBuildState(ctx.build);
     NoteOpenSpan(ctx, false, 0);
 }
 
 void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept {
     if (ctx.build.open && ctx.build.span.draws != 0) {
-        g_count.close_reasons[u32(reason)].fetch_add(1, std::memory_order_relaxed);
+        BB_GVK_INC(ctx, close_reasons[u32(reason)]);
     }
     PublishBuild(ctx);
 }
@@ -1356,16 +1436,16 @@ void CloseSpanOther(GameThreadCtx& ctx, OtherClose what) noexcept {
     if (ctx.build.open && ctx.build.span.draws != 0) {
         switch (what) {
         case OtherClose::NonContig:
-            g_count.other_non_contig.fetch_add(1, std::memory_order_relaxed);
+            BB_GVK_INC(ctx, other_non_contig);
             break;
         case OtherClose::Invalid:
-            g_count.other_invalid.fetch_add(1, std::memory_order_relaxed);
+            BB_GVK_INC(ctx, other_invalid);
             break;
         case OtherClose::DcbSwitch:
-            g_count.other_dcb_switch.fetch_add(1, std::memory_order_relaxed);
+            BB_GVK_INC(ctx, other_dcb_switch);
             break;
         case OtherClose::ImportedSwitch:
-            g_count.other_imported_switch.fetch_add(1, std::memory_order_relaxed);
+            BB_GVK_INC(ctx, other_imported_switch);
             break;
         }
     }
@@ -3540,16 +3620,16 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                : MotionClass::Unknown;
             switch (motion_class) {
             case MotionClass::Static:
-                g_count.motion_static.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, motion_static);
                 break;
             case MotionClass::Dynamic:
-                g_count.motion_dynamic.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, motion_dynamic);
                 break;
             case MotionClass::Plain:
-                g_count.motion_plain.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, motion_plain);
                 break;
             case MotionClass::Unknown:
-                g_count.motion_unknown.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, motion_unknown);
                 break;
             }
             if (motion_class == MotionClass::Unknown) {
@@ -3636,7 +3716,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
 
     if (DrawCacheEnabled() && !GateFilterEnabled()) {
         if (ctx.draw_cache == nullptr) {
-            ctx.draw_cache = std::make_unique<DrawCache>();
+            ctx.draw_cache = std::make_unique<DrawCache>(bb_cpu_deck_opt() != 0);
         }
         const bool opt = DrawCacheOptEnabled();
         const u64 formats_hint =
@@ -3651,16 +3731,16 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         u64 cur_mat_hash = 0;
         if (wmemo == nullptr) {
             if (ReportEnabled()) {
-                g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
-                g_count.draw_cache_miss_wmemo.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, draw_cache_misses);
+                BB_GVK_INC(ctx, draw_cache_miss_wmemo);
             }
         } else if (!ComputeMaterialDescriptorHash(wmemo->fetch_witness, wmemo->vs_witness,
                                                   wmemo->ps_witness, wmemo->hs_witness,
                                                   wmemo->ds_witness, wmemo->gs_witness, vs_ud,
                                                   ps_ud, hs_ud, ds_ud, gs_ud, cur_mat_hash)) {
             if (ReportEnabled()) {
-                g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
-                g_count.draw_cache_miss_mat_hash.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, draw_cache_misses);
+                BB_GVK_INC(ctx, draw_cache_miss_mat_hash);
             }
         } else {
             draw_cache_key_ready = true;
@@ -3677,8 +3757,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             draw_cache_key.self_contained = self_contained;
             draw_cache_key.scene_mip_bias_active = env.scene_mip_bias_active;
 
-            draw_cache_set = DrawCache::SetIndex(draw_cache_key);
-            auto& set = ctx.draw_cache->sets[draw_cache_set];
+            draw_cache_set = DrawCache::SetIndex(draw_cache_key, ctx.draw_cache->num_sets);
+            auto set = ctx.draw_cache->SetAt(draw_cache_set);
+            const u32 num_ways = ctx.draw_cache->num_ways;
             const ResCache::Epoch live_res_epoch = CaptureResEpoch();
             DrawCache::Entry* key_match = nullptr;
             bool saw_pass_mismatch = false;
@@ -3713,14 +3794,14 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             };
 
             if (!opt) {
-                for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                for (u32 w = 0; w < num_ways; ++w) {
                     if (set[w].valid && DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
                         key_match = &set[w];
                         break;
                     }
                 }
             } else {
-                for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                for (u32 w = 0; w < num_ways; ++w) {
                     if (!set[w].valid || !DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
                         continue;
                     }
@@ -3745,12 +3826,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (key_match->directory_generation != live_dir_gen) {
                     valid = false;
                     if (ReportEnabled()) {
-                        g_count.draw_cache_miss_dir_gen.fetch_add(1, std::memory_order_relaxed);
+                        BB_GVK_INC(ctx, draw_cache_miss_dir_gen);
                     }
                 } else if (!(key_match->res_epoch == live_res_epoch)) {
                     valid = false;
                     if (ReportEnabled()) {
-                        g_count.draw_cache_miss_epoch.fetch_add(1, std::memory_order_relaxed);
+                        BB_GVK_INC(ctx, draw_cache_miss_epoch);
                     }
                 } else if (!key_match->res_tags.StillValid()) {
                     if (opt && key_match->pub != nullptr) {
@@ -3785,8 +3866,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 key_match->static_regs_version = stream.static_regs_version;
                             }
                             if (ReportEnabled()) {
-                                g_count.draw_cache_tag_refresh.fetch_add(1,
-                                                                         std::memory_order_relaxed);
+                                BB_GVK_INC(ctx, draw_cache_tag_refresh);
                             }
                         } else {
                             if (registered == WitnessCheck::Match) {
@@ -3801,13 +3881,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             verify_draw = {};
                             valid = false;
                             if (ReportEnabled()) {
-                                g_count.draw_cache_miss_tag.fetch_add(1, std::memory_order_relaxed);
+                                BB_GVK_INC(ctx, draw_cache_miss_tag);
                             }
                         }
                     } else {
                         valid = false;
                         if (ReportEnabled()) {
-                            g_count.draw_cache_miss_tag.fetch_add(1, std::memory_order_relaxed);
+                            BB_GVK_INC(ctx, draw_cache_miss_tag);
                         }
                     }
                 } else if (!opt && self_contained) {
@@ -3815,8 +3895,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         key_match->static_regs_version != stream.static_regs_version) {
                         valid = false;
                         if (ReportEnabled()) {
-                            g_count.draw_cache_miss_self_ver.fetch_add(1,
-                                                                       std::memory_order_relaxed);
+                            BB_GVK_INC(ctx, draw_cache_miss_self_ver);
                         }
                     }
                 } else if (!opt) {
@@ -3825,8 +3904,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                                        stream.known, Gcn::Regs::NumRegs)) {
                         valid = false;
                         if (ReportEnabled()) {
-                            g_count.draw_cache_miss_indirect.fetch_add(1,
-                                                                       std::memory_order_relaxed);
+                            BB_GVK_INC(ctx, draw_cache_miss_indirect);
                         }
                     }
                 }
@@ -3834,15 +3912,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     draw_cache_hit = true;
                     draw_cache_slot = key_match;
                     const u8 old_lru = key_match->lru;
-                    for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                    for (u32 w = 0; w < num_ways; ++w) {
                         if (set[w].lru > old_lru) {
                             --set[w].lru;
                         }
                     }
-                    key_match->lru = DrawCache::kWays - 1;
+                    key_match->lru = u8(num_ways - 1);
                     if (!tag_refresh_hit) {
                         if (ReportEnabled()) {
-                            g_count.draw_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                            BB_GVK_INC(ctx, draw_cache_hits);
                         }
                         pub = key_match->pub;
                         formats = key_match->formats;
@@ -3934,17 +4012,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
                     if (saw_pass_mismatch) {
                         if (self_contained) {
-                            g_count.draw_cache_miss_self_ver.fetch_add(1,
-                                                                       std::memory_order_relaxed);
+                            BB_GVK_INC(ctx, draw_cache_miss_self_ver);
                         } else {
-                            g_count.draw_cache_miss_indirect.fetch_add(1,
-                                                                       std::memory_order_relaxed);
+                            BB_GVK_INC(ctx, draw_cache_miss_indirect);
                         }
                     } else {
-                        g_count.draw_cache_miss_key.fetch_add(1, std::memory_order_relaxed);
+                        BB_GVK_INC(ctx, draw_cache_miss_key);
                     }
                 }
-                for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                for (u32 w = 0; w < num_ways; ++w) {
                     if (!set[w].valid || set[w].lru == 0) {
                         draw_cache_slot = &set[w];
                         break;
@@ -4947,11 +5023,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         draw_cache_key.instanced = stream.shadow.num_instances.NumInstances() > 1;
                         draw_cache_key.self_contained = self_contained;
                         draw_cache_key.scene_mip_bias_active = env.scene_mip_bias_active;
-                        draw_cache_set = DrawCache::SetIndex(draw_cache_key);
+                        draw_cache_set = DrawCache::SetIndex(draw_cache_key, ctx.draw_cache->num_sets);
                     }
-                    auto& set = ctx.draw_cache->sets[draw_cache_set];
+                    auto set = ctx.draw_cache->SetAt(draw_cache_set);
+                    const u32 num_ways = ctx.draw_cache->num_ways;
                     if (draw_cache_slot == nullptr) {
-                        for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                        for (u32 w = 0; w < num_ways; ++w) {
                             if (!set[w].valid || set[w].lru == 0) {
                                 draw_cache_slot = &set[w];
                                 break;
@@ -4982,12 +5059,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     e.dynamic_hash = dynamic_hash;
                     e.dynamic_version = stream.dynamic_version;
                     e.dynamic_serial = stream.serial;
-                    for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                    for (u32 w = 0; w < num_ways; ++w) {
                         if (&set[w] != &e && set[w].lru > old_lru) {
                             --set[w].lru;
                         }
                     }
-                    e.lru = DrawCache::kWays - 1;
+                    e.lru = u8(num_ways - 1);
                     e.valid = true;
                 }
             }
@@ -5005,13 +5082,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             base_vertex_sgpr < s32(eff_vs_ud.size())) {
             first_vertex = eff_vs_ud[base_vertex_sgpr];
             if (first_vertex != 0) {
-                g_count.draw_base_vertex.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, draw_base_vertex);
             }
         }
         if (base_instance_sgpr >= 0 && base_instance_sgpr < s32(eff_vs_ud.size())) {
             first_instance = eff_vs_ud[base_instance_sgpr];
             if (first_instance != 0) {
-                g_count.draw_base_instance.fetch_add(1, std::memory_order_relaxed);
+                BB_GVK_INC(ctx, draw_base_instance);
             }
         }
     }

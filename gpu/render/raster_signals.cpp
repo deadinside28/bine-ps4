@@ -467,6 +467,14 @@ void Rasterizer::SubmitForSignalsNow() {
     const auto since_flush = std::chrono::nanoseconds(
         std::chrono::steady_clock::now().time_since_epoch().count() -
         last_flush_ns.load(std::memory_order_relaxed));
+    if (gpu_draining && bb_cpu_deck_opt()) {
+        const u32 cur_units =
+            (game_vk_idle_units_tick == scheduler.CurrentTick()) ? game_vk_idle_units : 0;
+        const auto since_us = std::chrono::duration_cast<std::chrono::microseconds>(since_flush).count();
+        if (ShouldCoalesceDrainFlush(cur_units, since_us)) {
+            gpu_draining = false;
+        }
+    }
     if (!gpu_idle && !gpu_draining && since_flush < interval) {
         return;
     }

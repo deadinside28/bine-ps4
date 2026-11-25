@@ -308,14 +308,27 @@ void CommandProcessor::EndGraphics(Work& work) {
     }
     if (BbStats::enabled) {
         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
-        if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
-            BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
-                                       std::memory_order_relaxed);
-            BbStats::gpu_sys_us.store(u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec,
-                                      std::memory_order_relaxed);
-            BbStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
-            BbStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
-            BbStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
+        bool sample_rusage = true;
+        if (bb_cpu_deck_opt()) {
+            const u64 now_ns = u64(std::chrono::steady_clock::now().time_since_epoch().count());
+            if (now_ns - last_rusage_ns < 500'000'000ull) {
+                sample_rusage = false;
+            } else {
+                last_rusage_ns = now_ns;
+            }
+        }
+        if (sample_rusage) {
+            if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
+                BbStats::gpu_user_us.store(
+                    u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
+                    std::memory_order_relaxed);
+                BbStats::gpu_sys_us.store(
+                    u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec,
+                    std::memory_order_relaxed);
+                BbStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
+                BbStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
+                BbStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
+            }
         }
     }
     if (work.copy && BbFreeCheck::Enabled()) {
@@ -364,6 +377,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     const auto fast_write = [&](u32 index, const u32* values, u32 count) {
         FastCopyWords(regs.reg_array.data() + index, values, count);
         FastMarkWords(pipe_dirty, gfx_touched, index, count);
+        ++reg_gen;
     };
     const auto apply = [&](const u32* packet, u32 body_words, u32 index, const u32* values,
                            u32 count, bool hints) {
@@ -677,23 +691,27 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                             }
                             regs.reg_array[word] = value;
                             FastMarkWords(pipe_dirty, gfx_touched, word, 1);
+                            ++reg_gen;
                         }
                         if (span.has_index_base &&
                             regs.index_base_address.Address<u64>() != span.final_index_base) {
                             regs.index_base_address.base_addr_hi = u32(span.final_index_base >> 32);
                             regs.index_base_address.base_addr_lo = u32(span.final_index_base);
                             FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtDmaBaseHi, 2);
+                            ++reg_gen;
                         }
                         if (span.has_index_type &&
                             u32(regs.index_buffer_type.index_type) != span.final_index_type) {
                             regs.index_buffer_type.index_type =
                                 Gcn::IndexType(span.final_index_type);
                             FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtDmaIndexType, 1);
+                            ++reg_gen;
                         }
                         if (span.has_num_instances &&
                             regs.num_instances.NumInstances() != span.final_num_instances) {
                             regs.num_instances.num_instances = span.final_num_instances;
                             FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtNumInstances, 1);
+                            ++reg_gen;
                         }
                         if (level.prepared) {
                             // The skipped draws still own their prepared records.
@@ -902,6 +920,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty, &gfx_touched,
                                         rasterizer && rasterizer->GetDrawPreparation().Enabled(),
                                         GuestPacket(level, packet));
+            ++reg_gen;
         }
         // Not before earlier fences either: these may write guest memory.
         if (rasterizer && !Pipelined(op) &&
