@@ -120,6 +120,14 @@ public:
         return pending_game_vk.active;
     }
 
+    /// BB_GAME_VK_DIRECT_OCCLUSION_BATCH: whether an occlusion EVENT_WRITE can be queued into the
+    /// active pending span batch instead of flushing it immediately.
+    [[nodiscard]] bool CanBatchOcclusionEvent() const noexcept;
+
+    /// BB_GAME_VK_DIRECT_OCCLUSION_BATCH: queues an occlusion EVENT_WRITE after the currently
+    /// buffered spans in `pending_game_vk` so it runs in stream order during batch flush.
+    [[nodiscard]] bool EnqueuePendingGameVkOcclusion(VAddr bine_address, u32 bine_pairs);
+
     /// BB_GAME_VK_DIRECT_BATCH: executes the pending run now (a no-op when none is pending, and
     /// on threads that must not record: only the command processor thread mutates the run).
     /// BB_GAME_VK_DIRECT: executes the run of same-pass spans recorded since the last flush.
@@ -1057,7 +1065,13 @@ private:
         /// flush that opens the run's pass writes the value the draws were recorded with.
         std::array<float, 2> jitter_ndc{0.0f, 0.0f};
         bool jitter_scene = false;
+        struct PendingOcclusionEvent {
+            u32 after_span_idx = 0;
+            VAddr address = 0;
+            u32 pairs = 0;
+        };
         std::vector<PendingGameVkSpan> spans{};
+        std::vector<PendingOcclusionEvent> occlusion_events{};
         u32 total_chunks = 0;
     };
     /// Only the command processor thread mutates this run; a game thread's hook sees `active`

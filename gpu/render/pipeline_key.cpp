@@ -50,6 +50,7 @@ extern char** environ;
 #include "gcn/decoder.h"
 #include "bbport_free_check.h"
 #include "render/gcn_to_vk.h"
+#include "render/game_vk_state.h"
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_motion.h"
@@ -292,12 +293,14 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     return stage_info;
 }
 
-u32 PipelineCache::FillColorTargets(const Gcn::Regs& regs, GraphicsPipelineKey& key) {
+u32 PipelineCache::FillColorTargets(const Gcn::Regs& regs, GraphicsPipelineKey& key,
+                                    const bool keep_tmask_zero) {
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     u32 num_bound = 0;
     for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-        if (color_disabled || !regs.color_buffers[cb] || !regs.color_target_mask.GetMask(cb)) {
+        if (color_disabled || !regs.color_buffers[cb] ||
+            (!keep_tmask_zero && !regs.color_target_mask.GetMask(cb))) {
             continue;
         }
         ++num_bound;
@@ -377,12 +380,15 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool keep_tmask_zero =
+        GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
     const auto bound = [&](u32 cb) {
-        return !color_disabled && regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb);
+        return !color_disabled && regs.color_buffers[cb] &&
+               (keep_tmask_zero || regs.color_target_mask.GetMask(cb));
     };
 
     // The color targets the fragment stage is translated for.
-    const u32 num_bound = FillColorTargets(regs, graphics_key);
+    const u32 num_bound = FillColorTargets(regs, graphics_key, keep_tmask_zero);
 
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.

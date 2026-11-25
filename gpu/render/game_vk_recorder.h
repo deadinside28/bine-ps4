@@ -496,6 +496,9 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// (BB_PASS_DB_CTL_FILTER; off). =exp:N: on while experiment bit N (1ull << N) is set, for an A/B
 /// inside one run (BB_EXPERIMENT_CYCLE).
 [[nodiscard]] bool DbCtlFilterEnabled() noexcept;
+/// Whether CB_SHADER_MASK (0xA08F) writes stay inside an open D1 span / pending pass batch
+/// when attachment formats remain compatible (BB_GAME_VK_DIRECT_SMASK_IN_PASS; off by default).
+[[nodiscard]] bool SmaskInPassEnabled() noexcept;
 
 /// Whether a span's recorded pass constant `motion_param` is part of its environment key
 /// (BB_GAME_VK_DIRECT_MOTION_KEY; off by default): a span recorded with a stale UI-edge parameter
@@ -511,6 +514,10 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether D1 captures scene camera constants and pass V2 jitter in ExecuteGameVkSpan
 /// (BB_GAME_VK_DIRECT_UPSCALER; on by default with BB_GAME_VK_DIRECT).
 [[nodiscard]] bool UpscalerEnabled() noexcept;
+/// Whether pending D1 span batches stay open across occlusion EVENT_WRITE (ZPASS_DONE) packets
+/// and interleave OcclusionEvent calls between executeCommands inside the open render pass
+/// (BB_GAME_VK_DIRECT_OCCLUSION_BATCH; off by default).
+[[nodiscard]] bool OcclusionBatchEnabled() noexcept;
 /// Populates one ReadyGpuPrepInput record from `regs` (main vs_ud/ps_ud plus HS/DS/GS aux_ud
 /// according to `regs.stage_enable`), matching the ordinary Ready path's stage mapping.
 void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u32 table_epoch,
