@@ -533,6 +533,10 @@ DescriptorBinding MakeDescriptor(const GcnV2::Plan::Resource& resource, u32 stag
             descriptor.source[i] = source.root;
             descriptor.table_offset[i] = source.offset;
             descriptor.table_mask |= u8(1u << i);
+            if (source.nested_table) {
+                descriptor.ptr_offset[i] = source.ptr_offset;
+                descriptor.nested_mask |= u8(1u << i);
+            }
         } else if (source.kind == GcnV2::Plan::RefKind::UserData) {
             descriptor.source[i] = FlatIndex(source);
         } else {
@@ -937,6 +941,13 @@ bool ReadyBdaConstWanted() {
     return on;
 }
 
+bool ReadyNestedSrtWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_NESTED_SRT") && ReadyFlatRootsWanted();
+    }();
+    return on;
+}
+
 bool ReadyTypedLazyWindowWanted() {
     static const bool on = [] {
         return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_LAZY_WINDOW");
@@ -1256,8 +1267,16 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         return result;
     }
     if (ready != nullptr && !V2Ready::RootSpans(translation.ir, result.ready_root_mask,
-                                              result.ready_root_bytes, result.reason)) {
+                                              result.ready_root_bytes, result.reason,
+                                              &result.ready_nested_srts, ready->nested_srt)) {
         return result;
+    }
+    if (ready != nullptr && ready->nested_srt) {
+        for (const auto& ns : result.ready_nested_srts) {
+            if (ns.root < 15) {
+                result.ready_cpu_root_mask |= u16(1u << ns.root);
+            }
+        }
     }
     if (ready != nullptr && vertex_info != nullptr && !vertex_info->pulled.empty()) {
         // BB_V2_READY_VERTEX_PULL: the module reads each attribute's V# from the fetch
