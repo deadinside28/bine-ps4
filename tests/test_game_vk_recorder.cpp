@@ -3817,6 +3817,70 @@ void TestStaticsExtMasking() {
     GVK::SetDynamicDeviceCaps({});
 }
 
+void TestWitnessExtNoFetch() {
+    GVK::Initialize();
+
+    const u64 vs = 0x10d1b00d00ull;
+    const u64 ps = 0x10d1b00f00ull;
+
+    GVK::ProgramWitness vs_pw;
+    vs_pw.valid = true;
+    GVK::PublishProgramWitness(vs, vs_pw);
+
+    GVK::ProgramWitness ps_pw;
+    ps_pw.valid = true;
+    GVK::PublishProgramWitness(ps, ps_pw);
+
+    // NotePublishPipeline hashes FetchWitnessSpec(nullptr) when a pipeline has no fetch shader.
+    // Simulate that published witness for both ps == 0 and ps != 0.
+    const u64 null_fspec = GVK::NullFetchWitnessSpecForTest();
+    Check(null_fspec != 0, "FetchWitnessSpec(nullptr) is non-zero");
+
+    // Compute what NotePublishPipeline stores in entry->witness for fetch_addr == 0 by enabling
+    // witness_ext temporarily (which matches FetchWitnessSpec(nullptr)), then test both 0 and 1.
+    GVK::SetWitnessExtOverrideForTest(1);
+    u64 expected_depth_only = 0;
+    Check(GVK::TryComputeDrawWitnessForTest(vs, 0, 0, {}, {}, expected_depth_only),
+          "witness_ext=1 computes depth-only (ps=0, fetch=0) witness");
+    u64 expected_color = 0;
+    Check(GVK::TryComputeDrawWitnessForTest(vs, ps, 0, {}, {}, expected_color),
+          "witness_ext=1 computes color (ps!=0, fetch=0) witness");
+
+    // Default (witness_ext=0): fetch_addr == 0 used 0 instead of FetchWitnessSpec(nullptr).
+    GVK::SetWitnessExtOverrideForTest(0);
+    u64 old_depth_only = 0;
+    Check(GVK::TryComputeDrawWitnessForTest(vs, 0, 0, {}, {}, old_depth_only),
+          "witness_ext=0 computes depth-only witness");
+    Check(old_depth_only != expected_depth_only,
+          "witness_ext=0 mismatches FetchWitnessSpec(nullptr) for ps=0, fetch=0");
+    u64 old_color = 0;
+    Check(GVK::TryComputeDrawWitnessForTest(vs, ps, 0, {}, {}, old_color),
+          "witness_ext=0 computes color witness");
+    Check(old_color != expected_color,
+          "witness_ext=0 mismatches FetchWitnessSpec(nullptr) for ps!=0, fetch=0");
+
+    // With fetch_addr != 0, FetchWitness overrides fetch_spec_hash regardless of witness_ext.
+    const u64 fetch_addr = 0x20001000ull;
+    GVK::FetchWitness fw;
+    fw.fetch_spec_hash = 0x123456789abcdef0ull;
+    fw.valid = true;
+    GVK::PublishFetchWitness(fetch_addr, std::move(fw));
+
+    u64 with_fetch_off = 0;
+    u64 with_fetch_on = 0;
+    GVK::SetWitnessExtOverrideForTest(0);
+    Check(GVK::TryComputeDrawWitnessForTest(vs, 0, fetch_addr, {}, {}, with_fetch_off),
+          "witness_ext=0 with fetch_addr!=0 succeeds");
+    GVK::SetWitnessExtOverrideForTest(1);
+    Check(GVK::TryComputeDrawWitnessForTest(vs, 0, fetch_addr, {}, {}, with_fetch_on),
+          "witness_ext=1 with fetch_addr!=0 succeeds");
+    Check(with_fetch_off == with_fetch_on, "fetch_addr!=0 is unaffected by witness_ext");
+
+    GVK::SetWitnessExtOverrideForTest(-1);
+    Check(!GVK::WitnessExtEnabled(), "BB_GAME_VK_DIRECT_WITNESS_EXT defaults to off");
+    GVK::Shutdown();
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -3886,6 +3950,7 @@ int main() {
     TestMultistagePrepInputAndDirectory();
     TestGpuVbIbRangeAndTables();
     TestStaticsExtMasking();
+    TestWitnessExtNoFetch();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

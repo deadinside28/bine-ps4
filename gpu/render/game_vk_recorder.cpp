@@ -738,6 +738,8 @@ struct GameThreadCtx {
     u64 last_dynamic_hash = 0;
 };
 
+u64 FetchWitnessSpec(const Shader::Gcn::FetchShaderData* fetch) noexcept;
+
 namespace {
 
 /// BB_GAME_VK_DIRECT_RES_CACHE (default 1): cache per-thread T#/S# Ready registration results.
@@ -1974,6 +1976,17 @@ bool WitnessEnabled() noexcept {
     return enabled;
 }
 
+std::atomic<int> g_witness_ext_override{-1};
+
+bool WitnessExtEnabledImpl() noexcept {
+    const int ov = g_witness_ext_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_WITNESS_EXT");
+    return enabled;
+}
+
 u64 WitnessMix(u64 hash, u64 value) noexcept {
     hash ^= value + 0x9E3779B97F4A7C15ull + (hash << 6) + (hash >> 2);
     hash *= 0xFF51AFD7ED558CCDull;
@@ -3100,7 +3113,9 @@ WitnessCheck TryComputeDrawWitness(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 hs_pgm_
         !find_stage(ds_pgm_addr, ds_witness) || !find_stage(gs_pgm_addr, gs_witness)) {
         return WitnessCheck::Unresolved;
     }
-    u64 fetch_spec_hash = 0;
+    // NotePublishPipeline hashes FetchWitnessSpec(nullptr) into entry->witness when a pipeline
+    // has no fetch shader; match that seed when fetch_addr == 0 under WITNESS_EXT.
+    u64 fetch_spec_hash = WitnessExtEnabledImpl() ? FetchWitnessSpec(nullptr) : 0;
     std::span<const WitnessAttribute> fetch_attrs{};
     if (fetch_addr != 0) {
         const FetchWitness* const fetch_witness = FindFetchWitness(fetch_addr);
@@ -8133,6 +8148,25 @@ ZeroAbCountersSnapshot TakeZeroAbSnapshot() noexcept {
         g_count.shadow_skipped_submits.exchange(0, std::memory_order_relaxed);
     out.shadow_run_submits = g_count.shadow_run_submits.exchange(0, std::memory_order_relaxed);
     return out;
+}
+
+bool WitnessExtEnabled() noexcept {
+    return WitnessExtEnabledImpl();
+}
+
+void SetWitnessExtOverrideForTest(int mode) noexcept {
+    g_witness_ext_override.store(mode, std::memory_order_relaxed);
+}
+
+u64 NullFetchWitnessSpecForTest() noexcept {
+    return FetchWitnessSpec(nullptr);
+}
+
+bool TryComputeDrawWitnessForTest(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 fetch_addr,
+                                  std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                                  u64& out_witness) noexcept {
+    return TryComputeDrawWitness(vs_pgm_addr, ps_pgm_addr, 0, 0, 0, fetch_addr, vs_ud, ps_ud, {},
+                                 {}, {}, nullptr, out_witness) == WitnessCheck::Match;
 }
 
 } // namespace Vulkan::GameVkDirect
