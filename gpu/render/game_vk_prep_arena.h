@@ -406,6 +406,7 @@ void PrepArenaSetBufferCache(VideoCore::BufferCache* buffer_cache) noexcept;
 void PrepArenaShutdown() noexcept;
 [[nodiscard]] bool PrepArenaAvailable() noexcept;
 [[nodiscard]] bool HostPrepEnabled() noexcept;
+[[nodiscard]] bool HostPrepV2Enabled() noexcept;
 
 /// Multi-producer bump allocation of `count` consecutive slots. False when the ring has no room
 /// for the whole chunk (the caller closes its span and keeps recording later).

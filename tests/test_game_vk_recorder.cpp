@@ -3817,6 +3817,104 @@ void TestStaticsExtMasking() {
     GVK::SetDynamicDeviceCaps({});
 }
 
+void TestHostPrepV2ChunkIsolation() {
+    GVK::PrepChunkPool pool;
+    pool.Initialize();
+    GVK::SpanSlots slots;
+
+    u32 first0 = 0;
+    Check(pool.Reserve(GVK::kPrepChunkSlots, first0), "reserve first chunk");
+    slots.Begin(first0);
+    Check(!slots.NeedsHostPrepSplit(true, 10, 1, 2, vk::DescriptorSet{}),
+          "empty chunk never splits");
+
+    // Fill 5 host_ok draws under snapshot 10.
+    slots.host_ok = true;
+    slots.host_resolve_snapshot = 10;
+    slots.host_inv_epoch = 1;
+    slots.host_table_epoch = 2;
+    for (u32 i = 0; i < 5; ++i) {
+        Check(!slots.NeedsHostPrepSplit(true, 10, 1, 2, vk::DescriptorSet{}),
+              "matching snapshot/epoch does not split");
+        slots.Advance();
+    }
+
+    // Snapshot changes to 11: must split, keeping the 5 draws host_prepped under snapshot 10.
+    Check(slots.NeedsHostPrepSplit(true, 11, 1, 2, vk::DescriptorSet{}),
+          "resolve_snapshot change splits host_ok chunk");
+    {
+        const u32 c0 = slots.first / GVK::kPrepChunkSlots;
+        std::scoped_lock lk{pool.LockFor(c0)};
+        pool.chunks[c0].host_prepped = true;
+        pool.chunks[c0].host_resolve_snapshot = slots.host_resolve_snapshot;
+        pool.chunks[c0].dispatched_invalidation_epoch = slots.host_inv_epoch;
+        pool.chunks[c0].dispatched_table_epoch = slots.host_table_epoch;
+    }
+    pool.Discard(slots.first + slots.used, slots.Tail());
+    GVK::SlotChunk sealed0{};
+    Check(slots.SealTail(sealed0) && sealed0.first_slot == first0 && sealed0.count == 5,
+          "sealed snapshot-10 chunk keeps 5 slots");
+    Check(pool.chunks[first0 / GVK::kPrepChunkSlots].tick.load() == GVK::kRecordingTick,
+          "discarding tail keeps live 5-slot chunk alive");
+    Check(!GVK::PrepChunkPool::NeedsDispatchLocked(
+              pool.chunks[first0 / GVK::kPrepChunkSlots], 2, 1, vk::DescriptorSet{}, 10),
+          "sealed snapshot-10 chunk skips GPU prep");
+
+    // Open chunk 1 under snapshot 11 for 3 host_ok draws.
+    u32 first1 = 0;
+    Check(pool.Reserve(GVK::kPrepChunkSlots, first1) && first1 != first0, "reserve chunk 1");
+    slots.Begin(first1);
+    slots.host_ok = true;
+    slots.host_resolve_snapshot = 11;
+    slots.host_inv_epoch = 1;
+    slots.host_table_epoch = 2;
+    for (u32 i = 0; i < 3; ++i) {
+        slots.Advance();
+    }
+
+    // A single non-host-eligible draw (Pending / multistage / storage) arrives: must split!
+    Check(slots.NeedsHostPrepSplit(false, 0, 0, 0, vk::DescriptorSet{}),
+          "non-eligible draw splits open host_ok chunk");
+    pool.Discard(slots.first + slots.used, slots.Tail());
+    GVK::SlotChunk sealed1{};
+    Check(slots.SealTail(sealed1) && sealed1.first_slot == first1 && sealed1.count == 3,
+          "sealed chunk 1 keeps 3 host_ok slots");
+
+    // Isolate the single non-eligible draw in chunk 2 (host_ok = false).
+    u32 first2 = 0;
+    Check(pool.Reserve(GVK::kPrepChunkSlots, first2), "reserve chunk 2 for non-eligible draw");
+    slots.Begin(first2);
+    slots.host_ok = false;
+    slots.Advance();
+    Check(!slots.NeedsHostPrepSplit(false, 0, 0, 0, vk::DescriptorSet{}),
+          "consecutive non-eligible draw stays in non-host_ok chunk");
+
+    // Next host_eligible draw arrives: must split the non-host_ok chunk immediately!
+    Check(slots.NeedsHostPrepSplit(true, 11, 1, 2, vk::DescriptorSet{}),
+          "host_eligible draw splits non-host_ok chunk");
+    pool.Discard(slots.first + slots.used, slots.Tail());
+    GVK::SlotChunk sealed2{};
+    Check(slots.SealTail(sealed2) && sealed2.first_slot == first2 && sealed2.count == 1,
+          "non-eligible draw is isolated to 1 slot");
+
+    // Verify HostRowIndices keeps all_published = true when has_ord8 is set.
+    GVK::HostRowIndices idx{};
+    idx.has_ord8 = true;
+    Check(idx.all_published && idx.has_ord8,
+          "ordinal >= 8 does not clear all_published on HostRowIndices");
+
+    // Clean up remaining live chunks.
+    pool.Discard(sealed0.first_slot, sealed0.count);
+    pool.Discard(sealed1.first_slot, sealed1.count);
+    pool.Discard(sealed2.first_slot, sealed2.count);
+    Check(pool.chunks[first0 / GVK::kPrepChunkSlots].tick.load() == 0,
+          "chunk 0 freed after discard");
+    Check(pool.chunks[first1 / GVK::kPrepChunkSlots].tick.load() == 0,
+          "chunk 1 freed after discard");
+    Check(pool.chunks[first2 / GVK::kPrepChunkSlots].tick.load() == 0,
+          "chunk 2 freed after discard");
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -3886,6 +3984,7 @@ int main() {
     TestMultistagePrepInputAndDirectory();
     TestGpuVbIbRangeAndTables();
     TestStaticsExtMasking();
+    TestHostPrepV2ChunkIsolation();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;
