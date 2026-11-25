@@ -492,8 +492,23 @@ void CommandProcessor::Run(std::stop_token stop) {
             break;
         }
         // The queues in turn: each one's front submission runs until it is done or waits.
+        static const bool smart_wait = bb_env_on("BB_GPU_WAIT_SMART_SPIN") != 0;
+        constexpr auto SmartSpinWindow = std::chrono::microseconds(40);
+        constexpr auto SmartSleepStep = std::chrono::microseconds(75);
+        const auto smart_sleep = [&](u32 expected_submits) {
+            std::unique_lock lock{submit_mutex};
+            submit_cv.wait_for(lock, stop, SmartSleepStep, [&] {
+                return stop.stop_requested() ||
+                       num_commands.load(std::memory_order_relaxed) != 0 ||
+                       num_submits.load(std::memory_order_relaxed) != expected_submits;
+            });
+        };
         current_queue = -1;
-        while (num_submits || num_commands) {
+        u32 waits_in_round = 0;
+        u32 round_spin = 0;
+        bool round_slept = false;
+        std::chrono::steady_clock::time_point round_wait_since{};
+        while ((num_submits || num_commands) && !stop.stop_requested()) {
             RunCommands();
             current_queue = int((current_queue + 1) % num_mapped_queues);
             Queue& queue = queues[current_queue];
@@ -551,6 +566,9 @@ void CommandProcessor::Run(std::stop_token stop) {
                 BbGnmShadow::WaitSubmission(work->stamp);
             }
             Status status;
+            std::chrono::steady_clock::time_point wait_since{};
+            u32 spin_iters = 0;
+            bool slept = false;
             do {
                 {
                     BB_SECTION(ADecode);
@@ -559,12 +577,56 @@ void CommandProcessor::Run(std::stop_token stop) {
                 if (status != Status::Wait) {
                     break;
                 }
-                _mm_pause(); // the other queues' turn
-            } while (bb_cpu_deck_opt() && num_submits.load(std::memory_order_acquire) == 1 &&
+                if (smart_wait) {
+                    if (!slept) {
+                        if (spin_iters == 0) {
+                            wait_since = std::chrono::steady_clock::now();
+                        }
+                        ++spin_iters;
+                        if ((spin_iters & 31u) != 0 ||
+                            std::chrono::steady_clock::now() - wait_since < SmartSpinWindow) {
+                            _mm_pause();
+                            continue;
+                        }
+                        slept = true;
+                    }
+                    smart_sleep(1);
+                } else {
+                    _mm_pause(); // the other queues' turn
+                }
+            } while ((smart_wait || bb_cpu_deck_opt()) &&
+                     num_submits.load(std::memory_order_acquire) == 1 &&
                      num_commands.load(std::memory_order_acquire) == 0 && !stop.stop_requested());
             if (status == Status::Wait) {
+                if (smart_wait) {
+                    const u32 cur_submits = num_submits.load(std::memory_order_acquire);
+                    if (++waits_in_round >= cur_submits) {
+                        if (!round_slept) {
+                            if (round_spin == 0) {
+                                round_wait_since = std::chrono::steady_clock::now();
+                            }
+                            ++round_spin;
+                            if ((round_spin & 31u) != 0 ||
+                                std::chrono::steady_clock::now() - round_wait_since <
+                                    SmartSpinWindow) {
+                                _mm_pause();
+                                continue;
+                            }
+                            round_slept = true;
+                        }
+                        smart_sleep(cur_submits);
+                        waits_in_round = 0;
+                        if (num_submits.load(std::memory_order_acquire) != cur_submits) {
+                            round_spin = 0;
+                            round_slept = false;
+                        }
+                    }
+                }
                 continue;
             }
+            waits_in_round = 0;
+            round_spin = 0;
+            round_slept = false;
             BbTimeline::Note(BbTimeline::DecodeEnd, u64(current_queue), decoded_total + 1);
             // pop_front frees the Work below: read the stamp for the context that follows this
             // submission before that (reading it after was a use-after-free host fault).

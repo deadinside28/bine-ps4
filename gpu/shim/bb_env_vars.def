@@ -198,6 +198,7 @@ BB_ENV(BB_GPU_LABELS, TUNING, "=1 / 0: GPU-written labels on / off (default off 
 BB_ENV(BB_GPU_LABELS_PORTABLE, TUNING, "=1: portable GPU label writes")
 BB_ENV(BB_GPU_SPIN_US, TUNING, "=N: microseconds the GPU thread spins before sleeping (default 200 with 12+ threads)")
 BB_ENV(BB_GPU_TIMESTAMPS, TUNING, "=0: timestamps written by the CPU instead of the GPU")
+BB_ENV(BB_GPU_WAIT_SMART_SPIN, TUNING, "=1: two-stage WaitRegMem/Wait wait on bb:GpuComm (40 us _mm_pause spin, then 75 us submit_cv.wait_for sleep; default 0)")
 BB_ENV(BB_GPU_WRITES_IN_PLACE, TUNING, "=1: GPU-written buffers in place with write tracking, as before")
 BB_ENV(BB_GPU_WATCHDOG_STACKS, DEBUG, "=1: when the GPU watchdog fires, print every thread's stack (the loader's SIGUSR2 dump), the ordered submission's stage and the owners of submit_mutex and QueueMutex")
 BB_ENV(BB_GPU_WRITE_TWINS, TUNING, "=1: VRAM twins of GPU-written guest pages")

@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (435)
+## Tuning (436)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -246,6 +246,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPU_LABELS_PORTABLE` | =1: portable GPU label writes |
 | `BB_GPU_SPIN_US` | =N: microseconds the GPU thread spins before sleeping (default 200 with 12+ threads) |
 | `BB_GPU_TIMESTAMPS` | =0: timestamps written by the CPU instead of the GPU |
+| `BB_GPU_WAIT_SMART_SPIN` | =1: two-stage WaitRegMem/Wait wait on bb:GpuComm (40 us _mm_pause spin, then 75 us submit_cv.wait_for sleep; default 0) |
 | `BB_GPU_WRITES_IN_PLACE` | =1: GPU-written buffers in place with write tracking, as before |
 | `BB_GPU_WRITE_TWINS` | =1: VRAM twins of GPU-written guest pages |
 | `BB_GPU_WRITE_TWINS_MAX` | =N: pages with at most N GPU-written ranges get twins (default 1024) |
