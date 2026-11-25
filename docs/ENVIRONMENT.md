@@ -1029,7 +1029,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (23)
+## Experimental (24)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1051,6 +1051,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
 | `BB_GAME_VK_DIRECT_SEED_CACHE` | =1: a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B (default: off) |
 | `BB_GAME_VK_DIRECT_SHADOW_SKIP` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 skip BbGnmShadow::ObserveSubmission for GFX submissions where D1 recorded every draw (default: 0) |
+| `BB_GAME_VK_DIRECT_SMASK_IN_PASS` | =1: keep a BB_GAME_VK_DIRECT span and pending pass batch open across CB_SHADER_MASK (0xA08F) writes when attachment formats stay compatible or dynamic rendering unused attachments is supported (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |
 | `BB_GAME_VK_DIRECT_SUBMIT_INTERSECT` | =1: a guest submission closes another GX thread's open span when their address ranges intersect, not only when the span starts inside the submission (default: off) |
 | `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =1: retire a flushed game span's secondary and prep chunks at the tick of the submission that actually carries their commands instead of the CurrentTick() read while recording them (default: off, the old tick) |

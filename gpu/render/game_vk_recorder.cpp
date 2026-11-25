@@ -4152,15 +4152,17 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             const RecordedSpan& span = ctx.build.span;
             const u64 live_source_version =
                 g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
-            const bool tmask_in_pass_unused_ok =
-                g_caps.color_write_mask && TmaskInPassEnabled() &&
+            const bool unused_attachments_ok =
                 g_instance != nullptr && g_instance->HasDynamicRenderingUnusedAttachments() &&
-                formats.num_color_attachments == 0 && effective->color_target_mask.raw == 0 &&
-                span.formats.num_color_attachments > 0 && !span.formats.mixed_depth_samples &&
+                formats.num_color_attachments == 0 && span.formats.num_color_attachments > 0 &&
+                !span.formats.mixed_depth_samples &&
                 formats.depth_format == span.formats.depth_format &&
                 formats.stencil_format == span.formats.stencil_format &&
-                formats.rasterization_samples == span.formats.rasterization_samples;
-            if ((!tmask_in_pass_unused_ok && span.formats_hash != HashRenderingFormats(formats)) ||
+                formats.rasterization_samples == span.formats.rasterization_samples &&
+                ((g_caps.color_write_mask && TmaskInPassEnabled() &&
+                  effective->color_target_mask.raw == 0) ||
+                 (SmaskInPassEnabled() && effective->color_shader_mask.raw == 0));
+            if ((!unused_attachments_ok && span.formats_hash != HashRenderingFormats(formats)) ||
                 span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
                 span.set1 != env.bindless_set || span.set2 != env.ready_set ||
                 (ScaleKeyEnabled() &&
@@ -4783,6 +4785,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     // every target-mask write still splits the span.
     const bool tmask_dynamic = g_caps.color_write_mask && TmaskSpanEnabled();
     const bool tmask_in_pass = g_caps.color_write_mask && TmaskInPassEnabled();
+    const bool smask_in_pass = SmaskInPassEnabled();
     const bool db_ctl_filter = DbCtlFilterEnabled();
     if (op == BbCp::Op::ClearState) {
         CloseSpan(ctx, CloseReason::ClearState);
@@ -4840,13 +4843,14 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         return true;
     }
     if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words,
-                                              tmask_dynamic, db_ctl_filter, tmask_in_pass)) {
+                                              tmask_dynamic, db_ctl_filter, tmask_in_pass,
+                                              smask_in_pass)) {
         if (ctx.build.span.draws != 0) {
             g_count.breaks_op_opcode[u8(op)].fetch_add(1, std::memory_order_relaxed);
             if (op == BbCp::Op::SetContextReg) {
                 const s32 bucket =
                     BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words, tmask_dynamic,
-                                              db_ctl_filter, tmask_in_pass);
+                                              db_ctl_filter, tmask_in_pass, smask_in_pass);
                 if (bucket >= 0 && bucket < 7) {
                     g_count.breaks_pass_bucket[u32(bucket)].fetch_add(1,
                                                                       std::memory_order_relaxed);
@@ -5634,7 +5638,7 @@ void WithHookDirectStream(u64 dcb_ptr, Fn&& fn) noexcept {
             return false;
         }
     }
-    if (reg_word == 0xA08Fu && DbCtlFilterEnabled()) {
+    if (reg_word == 0xA08Fu && (DbCtlFilterEnabled() || SmaskInPassEnabled())) {
         return false;
     }
     return true;
@@ -7664,6 +7668,11 @@ bool TmaskSpanEnabled() noexcept {
 
 bool TmaskInPassEnabled() noexcept {
     static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_TMASK_IN_PASS");
+    return enabled;
+}
+
+bool SmaskInPassEnabled() noexcept {
+    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_SMASK_IN_PASS");
     return enabled;
 }
 

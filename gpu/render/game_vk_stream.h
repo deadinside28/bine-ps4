@@ -88,7 +88,8 @@ inline void CopyPassRangeWords(const Gcn::Regs& regs, u32* dst) noexcept {
 
 /// Whether `expected` holds exactly the pass-range words of `regs`.
 inline bool MatchesPassRangeWords(const Gcn::Regs& regs, const u32* expected,
-                                  bool allow_tmask_in_pass = false) noexcept {
+                                  bool allow_tmask_in_pass = false,
+                                  bool allow_smask_in_pass = false) noexcept {
     if (expected == nullptr) {
         return false;
     }
@@ -97,6 +98,9 @@ inline bool MatchesPassRangeWords(const Gcn::Regs& regs, const u32* expected,
         for (u32 word = range.first; word < range.last; ++word) {
             const u32 exp = expected[slot++];
             if (word == 0xA08E && allow_tmask_in_pass) {
+                continue;
+            }
+            if (word == 0xA08F && allow_smask_in_pass) {
                 continue;
             }
             if (regs.reg_array[word] != exp) {
@@ -424,7 +428,8 @@ inline constexpr u32 kDbRenderControlOpMask = 0x21Cu;
 inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32* body,
                                 u32 body_words, bool allow_dynamic_write_mask = false,
                                 bool db_ctl_filter = false,
-                                bool allow_tmask_in_pass = false) noexcept {
+                                bool allow_tmask_in_pass = false,
+                                bool allow_smask_in_pass = false) noexcept {
     switch (op) {
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
@@ -471,7 +476,7 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
                     continue;
                 }
             }
-            if (word == 0xA08F && db_ctl_filter) {
+            if (word == 0xA08F && (db_ctl_filter || allow_smask_in_pass)) {
                 // The shader output mask is per-draw pipeline state: the continuing secondary
                 // carries it through the draw's own pipeline, never through the pass instance.
                 continue;
@@ -492,7 +497,8 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
 inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const u32* body,
                                      u32 body_words, bool allow_dynamic_write_mask = false,
                                      bool db_ctl_filter = false,
-                                     bool allow_tmask_in_pass = false) noexcept {
+                                     bool allow_tmask_in_pass = false,
+                                     bool allow_smask_in_pass = false) noexcept {
     if (op != BbCp::Op::SetContextReg || body == nullptr || body_words < 1) {
         return -1;
     }
@@ -521,7 +527,7 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
                 continue;
             }
         }
-        if (word == 0xA08F && db_ctl_filter) {
+        if (word == 0xA08F && (db_ctl_filter || allow_smask_in_pass)) {
             continue;
         }
         if (word == 0xA000 || word == 0xA002) {
