@@ -386,6 +386,10 @@ struct RecordedSpan {
     u64 packets_hash = 0;
     u32 first_word = 0;
     u32 last_word = 0;
+    /// CommandProcessor::SubmitGfx submission stamp that claimed this span (0 while unbound).
+    u64 bound_stamp = 0;
+    /// Expected PM4 Type-3 header of the first draw packet in the span (cheap sanity check).
+    u32 expected_first_header = 0;
     /// The frame index this span was published in; a span nobody takes is evicted once it is
     /// several frames old (a stale address would otherwise pin its secondary and prep chunks).
     u64 publish_frame = 0;
@@ -405,7 +409,7 @@ struct RecordedSpan {
 /// GPU thread: consumes the span that starts at `start_addr` when it fits `max_dwords` and its
 /// packet digest still matches `packets` (a ring buffer reuses the address with new content).
 [[nodiscard]] bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
-                               RecordedSpan& out) noexcept;
+                               RecordedSpan& out, u64 submit_stamp = 0) noexcept;
 /// Returns a taken span that was rejected or verified: recycles its secondary and its prep
 /// slots without executing anything.
 void ReleaseUnusedSpan(RecordedSpan& span) noexcept;
@@ -454,7 +458,8 @@ struct SubmitCoverage {
 };
 /// The guest submitted `dwords` from `guest_dcb_addr`: walk the tail and publish what is left.
 /// When `words` is provided and `ShadowSkipEnabled()` is on, also returns draw coverage.
-SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words = nullptr);
+SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words = nullptr,
+                           u64 submit_stamp = 0);
 /// Whether `BB_GAME_VK_DIRECT_SHADOW_SKIP` is enabled (default: false).
 [[nodiscard]] bool ShadowSkipEnabled() noexcept;
 /// Whether `BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT` is enabled (default: false).

@@ -498,6 +498,50 @@ struct GpuWrittenPageTable {
 GpuWrittenPageTable g_gpu_vb_table;
 GpuWrittenPageTable g_gpu_ib_table;
 std::unique_ptr<std::array<SpanBucket, kSpanStripes>> g_spans;
+
+constexpr u32 kUnboundPageStripes = 256;
+struct UnboundEntry {
+    u64 start_addr = 0;
+    u32 dwords = 0;
+};
+struct UnboundStripe {
+    std::mutex mutex;
+    std::vector<UnboundEntry> entries;
+};
+std::unique_ptr<std::array<UnboundStripe, kUnboundPageStripes>> g_unbound_pages;
+
+inline UnboundStripe& UnboundStripeOf(u64 page) noexcept {
+    return (*g_unbound_pages)[u32(page) & (kUnboundPageStripes - 1)];
+}
+
+void NoteUnboundSpan(u64 start_addr, u32 dwords) noexcept {
+    if (g_unbound_pages == nullptr || start_addr == 0 || dwords == 0) {
+        return;
+    }
+    UnboundStripe& stripe = UnboundStripeOf(start_addr >> 16);
+    std::scoped_lock lock{stripe.mutex};
+    for (UnboundEntry& e : stripe.entries) {
+        if (e.start_addr == start_addr) {
+            e.dwords = dwords;
+            return;
+        }
+    }
+    stripe.entries.push_back(UnboundEntry{start_addr, dwords});
+}
+
+void RemoveUnboundSpan(u64 start_addr) noexcept {
+    if (g_unbound_pages == nullptr || start_addr == 0) {
+        return;
+    }
+    UnboundStripe& stripe = UnboundStripeOf(start_addr >> 16);
+    std::scoped_lock lock{stripe.mutex};
+    for (auto it = stripe.entries.begin(); it != stripe.entries.end(); ++it) {
+        if (it->start_addr == start_addr) {
+            stripe.entries.erase(it);
+            return;
+        }
+    }
+}
 /// Counts display-pass boundaries; a published span names the frame it was recorded in so a span
 /// nobody takes can be evicted instead of pinning its secondary and prep chunks forever.
 std::atomic<u64> g_frame_index{0};
@@ -638,6 +682,13 @@ struct GameThreadCtx {
     /// Report sums them across the registry.
     u64 observed_draws = 0;
     u64 recorded_draws = 0;
+    /// Per-thread HookDirect counters (owner-thread only, flushed in batches to avoid shared
+    /// atomic contention on hot state setters).
+    u64 hd_covered_bytes = 0;
+    u64 hd_gap_bytes = 0;
+    u64 hd_gap_packets = 0;
+    u64 hd_direct_draws = 0;
+    u64 hd_fallback_draws = 0;
 
     /// BB_GAME_VK_DIRECT_SEED_CACHE: the last template-seeded register file Path B built.
     /// `version` is the stream's seed_version at the time: while it is unchanged the seed, the
@@ -817,6 +868,69 @@ std::vector<std::shared_ptr<GameThreadCtx>> g_registry;
 
 SpanBucket& BucketOf(u64 start_addr) noexcept {
     return (*g_spans)[u32(start_addr >> 2) & (kSpanStripes - 1)];
+}
+
+void FlushHookDirectThreadCounters(GameThreadCtx& ctx) noexcept {
+    if (ctx.hd_covered_bytes == 0 && ctx.hd_gap_bytes == 0 && ctx.hd_gap_packets == 0 &&
+        ctx.hd_direct_draws == 0 && ctx.hd_fallback_draws == 0) {
+        return;
+    }
+    AddHookDirectBatchStats(ctx.hd_covered_bytes, ctx.hd_gap_bytes, ctx.hd_gap_packets,
+                            ctx.hd_direct_draws, ctx.hd_fallback_draws);
+    ctx.hd_covered_bytes = 0;
+    ctx.hd_gap_bytes = 0;
+    ctx.hd_gap_packets = 0;
+    ctx.hd_direct_draws = 0;
+    ctx.hd_fallback_draws = 0;
+}
+
+void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexcept {
+    if (submit_stamp == 0 || guest_dcb_addr == 0 || dwords == 0 || g_spans == nullptr ||
+        g_unbound_pages == nullptr) {
+        return;
+    }
+    const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
+    const u64 first_page = guest_dcb_addr >> 16;
+    const u64 last_page = (end_addr - 1) >> 16;
+    if (last_page - first_page > 64) {
+        for (SpanBucket& bucket : *g_spans) {
+            std::scoped_lock lock{bucket.mutex};
+            for (RecordedSpan& s : bucket.spans) {
+                if (s.bound_stamp == 0 && s.packets_hash == 0 && s.start_addr >= guest_dcb_addr &&
+                    s.start_addr + u64(s.dwords) * 4 <= end_addr) {
+                    s.bound_stamp = submit_stamp;
+                    RemoveUnboundSpan(s.start_addr);
+                }
+            }
+        }
+        return;
+    }
+    static thread_local std::vector<UnboundEntry> matched;
+    matched.clear();
+    for (u64 page = first_page; page <= last_page; ++page) {
+        UnboundStripe& stripe = UnboundStripeOf(page);
+        std::scoped_lock lock{stripe.mutex};
+        for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
+            if (it->start_addr >= guest_dcb_addr &&
+                it->start_addr + u64(it->dwords) * 4 <= end_addr) {
+                matched.push_back(*it);
+                it = stripe.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const UnboundEntry& e : matched) {
+        SpanBucket& bucket = BucketOf(e.start_addr);
+        std::scoped_lock lock{bucket.mutex};
+        for (RecordedSpan& s : bucket.spans) {
+            if (s.bound_stamp == 0 && s.packets_hash == 0 && s.start_addr == e.start_addr &&
+                s.dwords == e.dwords) {
+                s.bound_stamp = submit_stamp;
+                break;
+            }
+        }
+    }
 }
 
 /// GPU thread (or a game thread evicting an old span): gives a secondary back to its owner.
@@ -1069,21 +1183,23 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         build.delta.Finalize(span.final_regs_delta, span.has_index_base, span.final_index_base,
                              span.has_index_type, span.final_index_type,
                              span.has_num_instances, span.final_num_instances,
-                             span.has_target_hint_reg, DeltaFastEnabled());
+                             span.has_target_hint_reg, DeltaFastEnabled() || HookDirectOn());
         span.secondary_cmdbuf = build.cmdbuf;
         span.owner = &ctx;
         span.publish_frame = g_frame_index.load(std::memory_order_acquire);
-        // The digest was folded while the packets were walked; the publication never touches the
-        // guest words again (they may already belong to another frame).
-        if (HookDirectOn() && span.dwords > 0 && build.committed_hash == 0) {
-            const u32* const words = reinterpret_cast<const u32*>(span.start_addr);
-            span.first_word = words[0];
-            span.last_word = words[span.dwords - 1];
-            span.packets_hash = HashPacketDwords(words, span.dwords);
+        // The digest was folded while the packets were walked; under HOOK_DIRECT=1, spans are
+        // bound to work->stamp in OnSubmitGfx without touching guest words or hashing packets.
+        const bool stamp_bound_mode = HookDirectOn() && build.committed_hash == 0;
+        if (stamp_bound_mode) {
+            span.first_word = 0;
+            span.last_word = 0;
+            span.packets_hash = 0;
+            span.bound_stamp = 0;
         } else {
             span.first_word = build.committed_first_word;
             span.last_word = build.committed_last_word;
             span.packets_hash = build.committed_hash;
+            span.bound_stamp = 0;
         }
         // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
         // dispatch them ahead of the next pass instead of inside the batch flush.
@@ -1098,49 +1214,57 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                                span.set2);
         }
 
-        SpanBucket& bucket = BucketOf(span.start_addr);
-        std::scoped_lock lock{bucket.mutex};
-        for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
-            // Only the same packets replace a span. The same address with other content is a
-            // ring buffer the game already rewrote: the stale span stays until it is evicted,
-            // and TryTakeSpan's digest check never mistakes it for the live one.
-            if (it->start_addr != span.start_addr || it->dwords != span.dwords ||
-                it->packets_hash != span.packets_hash) {
-                ++it;
-                continue;
+        const u64 span_start_addr = span.start_addr;
+        const u32 span_dwords = span.dwords;
+        {
+            SpanBucket& bucket = BucketOf(span_start_addr);
+            std::scoped_lock lock{bucket.mutex};
+            for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
+                const bool same_unbound =
+                    stamp_bound_mode && it->bound_stamp == 0 && it->start_addr == span_start_addr;
+                const bool same_hashed =
+                    !stamp_bound_mode && it->start_addr == span_start_addr &&
+                    it->dwords == span_dwords && it->packets_hash == span.packets_hash;
+                if (!same_unbound && !same_hashed) {
+                    ++it;
+                    continue;
+                }
+                if (ReportEnabled()) {
+                    NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+                }
+                RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
+                for (const SlotChunk& chunk : it->slot_chunks) {
+                    DiscardChunk(chunk.first_slot, chunk.count);
+                }
+                it = bucket.spans.erase(it);
+                g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
             }
-            if (ReportEnabled()) {
-                NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            if (bucket.spans.size() >= kSpansPerStripe) {
+                RecordedSpan& old = bucket.spans.front();
+                if (ReportEnabled()) {
+                    NoteZeroAbSpanFate(old.draw_addrs, ZeroAbInlineReason::ExecEvicted);
+                }
+                if (old.bound_stamp == 0 && old.packets_hash == 0) {
+                    RemoveUnboundSpan(old.start_addr);
+                }
+                RecycleSecondary(old.owner, old.secondary_cmdbuf, 0);
+                for (const SlotChunk& chunk : old.slot_chunks) {
+                    DiscardChunk(chunk.first_slot, chunk.count);
+                }
+                bucket.spans.erase(bucket.spans.begin());
+                g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
             }
-            if (ReportEnabled()) {
-                NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            if (ShadowSkipEnabled() && !VerifyMode()) {
+                for (const u64 addr : span.draw_addrs) {
+                    NoteRecordedDraw(addr);
+                }
             }
-            RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
-            for (const SlotChunk& chunk : it->slot_chunks) {
-                DiscardChunk(chunk.first_slot, chunk.count);
+            bucket.spans.push_back(std::move(span));
+            g_count.spans_published.fetch_add(1, std::memory_order_relaxed);
+            if (stamp_bound_mode) {
+                NoteUnboundSpan(span_start_addr, span_dwords);
             }
-            it = bucket.spans.erase(it);
-            g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
         }
-        if (bucket.spans.size() >= kSpansPerStripe) {
-            RecordedSpan& old = bucket.spans.front();
-            if (ReportEnabled()) {
-                NoteZeroAbSpanFate(old.draw_addrs, ZeroAbInlineReason::ExecEvicted);
-            }
-            RecycleSecondary(old.owner, old.secondary_cmdbuf, 0);
-            for (const SlotChunk& chunk : old.slot_chunks) {
-                DiscardChunk(chunk.first_slot, chunk.count);
-            }
-            bucket.spans.erase(bucket.spans.begin());
-            g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (ShadowSkipEnabled() && !VerifyMode()) {
-            for (const u64 addr : span.draw_addrs) {
-                NoteRecordedDraw(addr);
-            }
-        }
-        bucket.spans.push_back(std::move(span));
-        g_count.spans_published.fetch_add(1, std::memory_order_relaxed);
     } else {
         // Nothing drawable: give every chunk (the full ones and the part-filled last one) back.
         ReleaseBuildChunks(build);
@@ -4042,6 +4166,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             if (!BeginSpan(ctx, *pub, formats, env, packet_addr, *effective)) {
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }
+            ctx.build.span.expected_first_header =
+                (3u << 30) | (((body_words - 1u) & 0x3FFFu) << 16) | (u32(op) << 8);
         }
 
         if (!ReserveSlot(ctx, slot)) {
@@ -4933,6 +5059,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
         return;
     }
     g_spans = std::make_unique<std::array<SpanBucket, kSpanStripes>>();
+    g_unbound_pages = std::make_unique<std::array<UnboundStripe, kUnboundPageStripes>>();
     g_frame_index.store(0, std::memory_order_relaxed);
     Initialize();
     g_instance = &instance;
@@ -4954,6 +5081,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     g_caps.occlusion_query_precise = instance.IsOcclusionQueryPrecise();
     if (!PrepArenaInitialize(instance)) {
         Shutdown();
+        g_unbound_pages.reset();
         g_spans.reset();
         return;
     }
@@ -5012,12 +5140,14 @@ void RecorderShutdown() noexcept {
         ctx->build = {};
         // The return/free lists only hold command buffers of this pool; destroying the pool
         // frees them, and the context goes away with the registry entry just below.
+        FlushHookDirectThreadCounters(*ctx);
         ctx->owned.clear();
         ctx->pool.reset();
     }
     doomed.clear();
     Shutdown();
     PrepArenaShutdown();
+    g_unbound_pages.reset();
     g_spans.reset();
     g_instance = nullptr;
     g_scheduler = nullptr;
@@ -5026,7 +5156,7 @@ void RecorderShutdown() noexcept {
 }
 
 bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
-                 RecordedSpan& out) noexcept {
+                 RecordedSpan& out, u64 submit_stamp) noexcept {
     if (!g_initialized.load(std::memory_order_acquire) || g_spans == nullptr) {
         return false;
     }
@@ -5042,9 +5172,17 @@ bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
             ++g_count.spans_rejected_state;
             continue;
         }
-        if (packets != nullptr &&
-            (packets[0] != span.first_word || packets[span.dwords - 1] != span.last_word ||
-             HashPacketDwords(packets, span.dwords) != span.packets_hash)) {
+        if (span.packets_hash == 0) {
+            if (submit_stamp == 0 || span.bound_stamp != submit_stamp) {
+                continue;
+            }
+            if (packets != nullptr && span.expected_first_header != 0 &&
+                packets[0] != span.expected_first_header) {
+                continue;
+            }
+        } else if (packets != nullptr &&
+                   (packets[0] != span.first_word || packets[span.dwords - 1] != span.last_word ||
+                    HashPacketDwords(packets, span.dwords) != span.packets_hash)) {
             // The ring buffer reuses this address with other packets: this span is another
             // frame's draw, not the one the command processor is about to walk.
             continue;
@@ -5129,6 +5267,9 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
             }
             if (ReportEnabled()) {
                 NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            }
+            if (it->bound_stamp == 0 && it->packets_hash == 0) {
+                RemoveUnboundSpan(it->start_addr);
             }
             RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
             for (const SlotChunk& chunk : it->slot_chunks) {
@@ -5481,7 +5622,7 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
         }
         s_fast->walk_cursor = cmdptr + packet_bytes;
         s_fast->last_hook_id = hook_id;
-        NoteHookDirectCoveredBytes(packet_bytes);
+        ctx->hd_covered_bytes += packet_bytes;
         return;
     }
 
@@ -5493,7 +5634,8 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
     DcbStream& s = PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
     if (s.walk_cursor != cmdptr) {
         if (s.walk_cursor != 0 && cmdptr > s.walk_cursor) {
-            NoteHookDirectGapBytes(cmdptr - s.walk_cursor, 1);
+            ctx->hd_gap_bytes += (cmdptr - s.walk_cursor);
+            ctx->hd_gap_packets += 1;
         }
         WalkTo(*ctx, cmdptr);
     }
@@ -5513,7 +5655,10 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
     }
     s.walk_cursor = cmdptr + packet_bytes;
     s.last_hook_id = hook_id;
-    NoteHookDirectCoveredBytes(packet_bytes);
+    ctx->hd_covered_bytes += packet_bytes;
+    if (ctx->hd_covered_bytes >= 65536) {
+        FlushHookDirectThreadCounters(*ctx);
+    }
 }
 
 } // namespace
@@ -5892,21 +6037,27 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
             // preceding gap now and let the next chunk's WalkTo decode the rolled-over draw.
             if (s.walk_cursor != cmdptr) {
                 if (s.walk_cursor != 0 && cmdptr > s.walk_cursor) {
-                    NoteHookDirectGapBytes(cmdptr - s.walk_cursor, 1);
+                    ctx->hd_gap_bytes += (cmdptr - s.walk_cursor);
+                    ctx->hd_gap_packets += 1;
                 }
                 WalkTo(*ctx, cmdptr);
             }
-            NoteHookDirectDraw(false);
+            ctx->hd_fallback_draws += 1;
             return;
         }
         const bool exact = (s.walk_cursor == cmdptr);
         if (!exact) {
             if (s.walk_cursor != 0 && cmdptr > s.walk_cursor) {
-                NoteHookDirectGapBytes(cmdptr - s.walk_cursor, 1);
+                ctx->hd_gap_bytes += (cmdptr - s.walk_cursor);
+                ctx->hd_gap_packets += 1;
             }
             WalkTo(*ctx, cmdptr);
         }
-        NoteHookDirectDraw(exact);
+        if (exact) {
+            ctx->hd_direct_draws += 1;
+        } else {
+            ctx->hd_fallback_draws += 1;
+        }
         ++ctx->observed_draws;
         s.shadow.num_indices = index_count;
         s.MarkKnown(BbCp::Reg::VgtNumIndices, 1, &s.written_snapshot_words);
@@ -5921,7 +6072,7 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
         if (s.predicated) {
             CloseSpan(*ctx, CloseReason::DrawReject);
             s.walk_cursor = cmdptr + draw_bytes;
-            NoteHookDirectCoveredBytes(draw_bytes);
+            ctx->hd_covered_bytes += draw_bytes;
             return;
         }
         if (ctx->build.open &&
@@ -5946,7 +6097,11 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
             ctx->build.committed_dwords = ctx->build.pending_dwords;
         }
         s.walk_cursor = cmdptr + draw_bytes;
-        NoteHookDirectCoveredBytes(draw_bytes);
+        ctx->hd_covered_bytes += draw_bytes;
+        if (ctx->hd_direct_draws + ctx->hd_fallback_draws >= 64 ||
+            ctx->hd_covered_bytes >= 65536) {
+            FlushHookDirectThreadCounters(*ctx);
+        }
         return;
     }
     WalkTo(*ctx, cmdptr);
@@ -6054,7 +6209,7 @@ void CloseAddrSpan(const u32* cmdbuf) {
     CloseSpan(*ctx, CloseReason::CloseHook);
 }
 
-SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words) {
+SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64 submit_stamp) {
     SubmitCoverage cov{};
     GameThreadCtx* ctx = CtxForThread();
     if (ctx == nullptr) {
@@ -6237,6 +6392,9 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words) {
                 (void)ConsumeRecordedDraw(addr);
             }
         }
+    }
+    if (HookDirectOn() && submit_stamp != 0) {
+        BindSpansForSubmit(guest_dcb_addr, dwords, submit_stamp);
     }
     return cov;
 }
