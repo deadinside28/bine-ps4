@@ -65,7 +65,7 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
     // the work recorded so far.
     struct Old {
         std::vector<MirrorView> views;
-        vk::UniqueImageView view, storage_view, depth_view;
+        vk::UniqueImageView view, storage_view, encode_view, depth_view;
         VideoCore::HostImage image, depth_image;
     };
     auto old = std::make_shared<Old>();
@@ -73,6 +73,7 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
         old->views = std::move(ui_views);
         old->view = std::move(ui_view);
         old->storage_view = std::move(ui_storage_view);
+        old->encode_view = std::move(ui_encode_view);
         old->image = std::move(ui_image);
     }
     if (new_depth) {
@@ -104,6 +105,15 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
             .initialLayout = vk::ImageLayout::eUndefined,
         });
         ui_format = color;
+        const auto props = instance.GetPhysicalDevice().getFormatProperties(color);
+        if (props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage) {
+            ui_encode_view = Check(device.createImageViewUnique({
+                .image = vk::Image(ui_image),
+                .viewType = vk::ImageViewType::e2D,
+                .format = color,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            }));
+        }
     }
     if (new_depth) {
         ui_depth_image = VideoCore::HostImage(device, allocator);
@@ -160,10 +170,12 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
                 vk::Offset3D{s32(ui_width), s32(ui_height), 1}},
         };
     }
+    static const bool lean = bb_env_on("BB_FSR4_LEAN");
+    const bool skip_clear = lean && source && ui_depth_format == vk::Format::eD32Sfloat;
     // bbport: recorded on the recording thread (direct recording here waited for it to finish
     // everything queued, every frame).
-    scheduler.Record([depth = vk::Image(ui_depth_image), range, source,
-                      region](vk::CommandBuffer cmd) {
+    scheduler.Record([depth = vk::Image(ui_depth_image), range, source, region,
+                      skip_clear](vk::CommandBuffer cmd) {
         vk::ImageMemoryBarrier2 barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
@@ -174,13 +186,17 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
             .image = depth, .subresourceRange = range,
         };
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
-        cmd.clearDepthStencilImage(depth, vk::ImageLayout::eTransferDstOptimal,
-                                   {.depth = 1.0f, .stencil = 0}, range);
+        if (!skip_clear) {
+            cmd.clearDepthStencilImage(depth, vk::ImageLayout::eTransferDstOptimal,
+                                       {.depth = 1.0f, .stencil = 0}, range);
+        }
         if (source) {
-            barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
-            barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-            barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+            if (!skip_clear) {
+                barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+                barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+                barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+            }
             cmd.blitImage(source, vk::ImageLayout::eTransferSrcOptimal, depth,
                           vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
         }
