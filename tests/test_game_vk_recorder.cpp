@@ -21,6 +21,7 @@
 #include "gcn/regs.h"
 #include "render/game_vk_caches.h"
 #include "render/game_vk_directory.h"
+#include "render/game_vk_hook_direct.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_state.h"
@@ -4198,6 +4199,55 @@ void TestHostPrepMultiAuxIndicesAndOffsets() {
           "multistage nested_srt row bytes include ReadyFlatExtArgs");
 }
 
+void TestMixedHooksGapDrawAndRewind() {
+    GVK::DcbStream ref{};
+    ref.shadow.SetDefaults();
+    GVK::HookDirectStream hd{};
+    std::array<u32, 32> dcb{};
+    const u64 begin = reinterpret_cast<u64>(dcb.data());
+    const u64 end = begin + dcb.size() * 4;
+    ref.walk_begin = begin;
+    ref.walk_end = end;
+    ref.walk_cursor = begin;
+
+    // 1. Hooked SetContextReg at offset 0 (3 dwords): 0xA00D = 0x00020002
+    dcb[0] = 0xC0016900u; // SetContextReg, 2 body dwords
+    dcb[1] = 0xA00Du - 0xA000u;
+    dcb[2] = 0x00020002u;
+    GVK::HookDirectWriteReg(hd, begin, end, begin, 12u, 0xA00Du, 0x00020002u, &ref, 1);
+    ref.shadow.reg_array[0xA00Du] = 0x00020002u;
+    ref.MarkKnown(0xA00Du, 1);
+
+    // 2. Unhooked gap SetContextReg at offset 3 (3 dwords): 0xA08Eu = 0x0000000Fu
+    //    plus unhooked DrawIndexAuto at offset 6 (3 dwords)
+    dcb[3] = 0xC0016900u;
+    dcb[4] = 0xA08Eu - 0xA000u;
+    dcb[5] = 0x0000000Fu;
+    dcb[6] = 0xC0012D00u; // DrawIndexAuto, 2 body dwords
+    dcb[7] = 24u;
+    dcb[8] = 2u;
+    ref.shadow.reg_array[0xA08Eu] = 0x0000000Fu;
+    ref.MarkKnown(0xA08Eu, 1);
+    ref.shadow.reg_array[BbCp::Reg::VgtNumIndices] = 24u;
+    ref.shadow.reg_array[BbCp::Reg::VgtDrawInitiator] = 2u;
+    ref.MarkKnown(BbCp::Reg::VgtNumIndices, 1);
+    ref.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1);
+
+    const u64 after_draw = begin + 9u * 4u;
+    ref.walk_cursor = after_draw;
+    Check(GVK::VerifyHookDirectAgainstStream(hd, ref, begin, end, after_draw, true),
+          "mixed hook + unhooked DrawIndexAuto gap verifies with 0 mismatches");
+    Check(hd.expected_next_cmdptr == after_draw, "cursor tracks after gap + draw");
+
+    // 3. Buffer rewind (cmdptr < expected_next_cmdptr) with stale earlier packet at offset 0
+    dcb[2] = 0x00400040u;
+    const u64 rewind_ptr = begin + 3u * 4u;
+    ref.walk_cursor = rewind_ptr;
+    Check(GVK::VerifyHookDirectAgainstStream(hd, ref, begin, end, rewind_ptr, false),
+          "rewind does not re-walk stale [begin, rewind_ptr) packets");
+    Check(hd.expected_next_cmdptr == rewind_ptr, "rewind sets expected_next_cmdptr = rewind_ptr");
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -4272,6 +4322,7 @@ int main() {
     TestWitnessExtNoFetch();
     TestHostPrepV2ChunkIsolation();
     TestHostPrepMultiAuxIndicesAndOffsets();
+    TestMixedHooksGapDrawAndRewind();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;
