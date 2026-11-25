@@ -630,8 +630,15 @@ bool SyncHookDirectTo(HookDirectStream& hd, const DcbStream* ref_stream, u64 beg
     }
     if ((beginptr != 0 && hd.walk_begin != beginptr) || hd.expected_next_cmdptr == 0 ||
         cmdptr < hd.expected_next_cmdptr) {
+        const bool chunk_reset =
+            (beginptr != 0 && hd.walk_begin != beginptr) || hd.expected_next_cmdptr == 0;
         hd.walk_begin = beginptr;
         hd.walk_end = endptr;
+        if (chunk_reset && beginptr != 0 && cmdptr > beginptr) {
+            // Walk any prefix packets in the new chunk before `cmdptr` so HookDirect does not
+            // drop writes emitted between chunk start and the first observed hook/draw.
+            WalkPm4Gap(hd, beginptr, cmdptr);
+        }
         hd.expected_next_cmdptr = cmdptr;
         return false;
     }
