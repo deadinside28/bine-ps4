@@ -943,7 +943,7 @@ bool ReadyBdaConstWanted() {
 
 bool ReadyNestedSrtWanted() {
     static const bool on = [] {
-        return ReadyWanted() && bb_env_on("BB_V2_READY_NESTED_SRT") && ReadyFlatRootsWanted();
+        return ReadyWanted() && !bb_env_off("BB_V2_READY_NESTED_SRT") && ReadyFlatRootsWanted();
     }();
     return on;
 }

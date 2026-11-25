@@ -423,10 +423,12 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
     return enabled;
 }
 
+[[nodiscard]] bool Enabled() noexcept;
+
 /// Whether D1 allows zero-attachment passes when inactive depth/stencil formats are masked out
-/// (BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT; default: false).
+/// (BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT; default: on with BB_GAME_VK_DIRECT).
 [[nodiscard]] inline bool DepthOnlyFmtEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT");
     return enabled;
 }
 
@@ -445,14 +447,13 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
 /// Whether dynamic/unused register bits are masked in SnapshotMatchesWrittenStatics (and
 /// PA_CL_CLIP_CNTL in HashModuleInputs) and failed HW VB resolution falls back per-draw to the
 /// pulled CatalogTwin (BB_GAME_VK_DIRECT_STATICS_MASK; off by default).
-[[nodiscard]] bool Enabled() noexcept;
 [[nodiscard]] inline bool StaticsMaskEnabled() noexcept {
     // Default on with BB_GAME_VK_DIRECT (24.11 combined check); =0 restores the full compare.
     static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_STATICS_MASK");
     return enabled;
 }
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_STATICS_EXT");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_STATICS_EXT");
     return enabled;
 }
 
