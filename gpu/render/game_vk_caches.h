@@ -18,8 +18,10 @@ namespace Vulkan::GameVkDirect {
 /// Keyed by sharp dwords + specialization key + usage/flags, validated against the table/
 /// invalidation/bindless epochs and (for tagged render-target images) that image's write generation.
 struct ResCache {
-    static constexpr u32 kImageSlots = 1024;
-    static constexpr u32 kSamplerSlots = 256;
+    static constexpr u32 kImageSets = 1024;
+    static constexpr u32 kImageWays = 2;
+    static constexpr u32 kSamplerSets = 256;
+    static constexpr u32 kSamplerWays = 2;
     static constexpr u32 kMaxImageTag = 1u << 16;
 
     struct Epoch {
@@ -33,7 +35,7 @@ struct ResCache {
     struct ImageKey {
         std::array<u32, 8> dwords{};
         u32 spec_key = 0;
-        u8 usage = 0;
+        u16 usage = 0;
         u8 bindless_kind = 0;
         bool force_degamma = false;
 
@@ -51,6 +53,7 @@ struct ResCache {
         u64 required_seq = 0;
         u32 image_tag = 0;
         u16 table_slot = 0xFFFFu;
+        u8 lru = 0;
         bool valid = false;
         bool is_null = false;
     };
@@ -59,7 +62,7 @@ struct ResCache {
         std::array<u32, 4> raw4{};
         u32 spec_key = 0;
         u32 sampler_edits = 0;
-        u8 usage = 0;
+        u16 usage = 0;
         bool apply_scene_mip_bias = false;
 
         bool operator==(const SamplerKey& o) const noexcept {
@@ -74,84 +77,97 @@ struct ResCache {
         Epoch epoch{};
         u64 required_seq = 0;
         u16 table_slot = 0xFFFFu;
+        u8 lru = 0;
         bool valid = false;
     };
 
-    std::array<ImageEntry, kImageSlots> images{};
-    std::array<SamplerEntry, kSamplerSlots> samplers{};
+    std::array<std::array<ImageEntry, kImageWays>, kImageSets> images{};
+    std::array<std::array<SamplerEntry, kSamplerWays>, kSamplerSets> samplers{};
 
     static u64 Mix64(u64 h, u64 v) noexcept {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         return h;
     }
 
-    static u32 ImageSlot(const ImageKey& key) noexcept {
+    static u32 ImageSet(const ImageKey& key) noexcept {
         u64 h = 0xcbf29ce484222325ull;
         for (const u32 w : key.dwords) {
             h = Mix64(h, w);
         }
-        h = Mix64(h, u64(key.usage) | (u64(key.force_degamma ? 1u : 0u) << 8));
-        return u32(h ^ (h >> 32)) & (kImageSlots - 1u);
+        h = Mix64(h, u64(key.usage) | (u64(key.force_degamma ? 1u : 0u) << 16));
+        return u32(h ^ (h >> 32)) & (kImageSets - 1u);
     }
 
-    static u32 SamplerSlot(const SamplerKey& key) noexcept {
+    static u32 SamplerSet(const SamplerKey& key) noexcept {
         u64 h = 0xcbf29ce484222325ull;
         for (const u32 w : key.raw4) {
             h = Mix64(h, w);
         }
         h = Mix64(h, u64(key.sampler_edits) | (u64(key.usage) << 32) |
-                         (u64(key.apply_scene_mip_bias ? 1u : 0u) << 40));
-        return u32(h ^ (h >> 32)) & (kSamplerSlots - 1u);
+                         (u64(key.apply_scene_mip_bias ? 1u : 0u) << 48));
+        return u32(h ^ (h >> 32)) & (kSamplerSets - 1u);
     }
 
     [[nodiscard]] bool LookupImage(const ImageKey& key, const Epoch& current_epoch,
                                    u64& out_required_seq, bool& out_is_null,
                                    u32* out_image_tag = nullptr,
                                    u64* out_image_gen = nullptr,
-                                   u16* out_table_slot = nullptr) const noexcept {
-        const ImageEntry& entry = images[ImageSlot(key)];
-        if (!entry.valid || !(entry.epoch == current_epoch) || !(entry.key == key)) {
-            return false;
-        }
-        if (entry.image_tag != 0) {
-            if (entry.image_tag > kMaxImageTag ||
-                BbResources::ReadyValues::ImageWriteGen(entry.image_tag) != entry.image_gen) {
-                return false;
+                                   u16* out_table_slot = nullptr) noexcept {
+        auto& set = images[ImageSet(key)];
+        for (u32 w = 0; w < kImageWays; ++w) {
+            ImageEntry& entry = set[w];
+            if (!entry.valid || !(entry.epoch == current_epoch) || !(entry.key == key)) {
+                continue;
             }
+            if (entry.image_tag != 0) {
+                if (entry.image_tag > kMaxImageTag ||
+                    BbResources::ReadyValues::ImageWriteGen(entry.image_tag) != entry.image_gen) {
+                    continue;
+                }
+            }
+            entry.lru = 1;
+            set[1u - w].lru = 0;
+            out_required_seq = entry.required_seq;
+            out_is_null = entry.is_null;
+            if (out_image_tag != nullptr) {
+                *out_image_tag = entry.image_tag;
+            }
+            if (out_image_gen != nullptr) {
+                *out_image_gen = entry.image_gen;
+            }
+            if (out_table_slot != nullptr) {
+                *out_table_slot = entry.table_slot;
+            }
+            return true;
         }
-        out_required_seq = entry.required_seq;
-        out_is_null = entry.is_null;
-        if (out_image_tag != nullptr) {
-            *out_image_tag = entry.image_tag;
-        }
-        if (out_image_gen != nullptr) {
-            *out_image_gen = entry.image_gen;
-        }
-        if (out_table_slot != nullptr) {
-            *out_table_slot = entry.table_slot;
-        }
-        return true;
+        return false;
     }
 
     [[nodiscard]] bool LookupImageSpec(const ImageKey& key, const Epoch& current_epoch,
                                        u32& out_spec_key, u8& out_bindless_kind,
-                                       bool& out_is_null) const noexcept {
-        const ImageEntry& entry = images[ImageSlot(key)];
-        if (!entry.valid || !(entry.epoch == current_epoch) ||
-            entry.key.usage != key.usage || entry.key.force_degamma != key.force_degamma ||
-            entry.key.dwords != key.dwords) {
-            return false;
-        }
-        if (entry.image_tag != 0) {
-            if (entry.image_tag > kMaxImageTag ||
-                BbResources::ReadyValues::ImageWriteGen(entry.image_tag) != entry.image_gen) {
-                return false;
+                                       bool& out_is_null) noexcept {
+        auto& set = images[ImageSet(key)];
+        for (u32 w = 0; w < kImageWays; ++w) {
+            ImageEntry& entry = set[w];
+            if (!entry.valid || !(entry.epoch == current_epoch) ||
+                entry.key.usage != key.usage || entry.key.force_degamma != key.force_degamma ||
+                entry.key.dwords != key.dwords) {
+                continue;
             }
+            if (entry.image_tag != 0) {
+                if (entry.image_tag > kMaxImageTag ||
+                    BbResources::ReadyValues::ImageWriteGen(entry.image_tag) != entry.image_gen) {
+                    continue;
+                }
+            }
+            entry.lru = 1;
+            set[1u - w].lru = 0;
+            out_spec_key = entry.key.spec_key;
+            out_bindless_kind = entry.key.bindless_kind;
+            out_is_null = entry.is_null;
+            return true;
         }
-        out_spec_key = entry.key.spec_key;
-        out_bindless_kind = entry.key.bindless_kind;
-        out_is_null = entry.is_null;
-        return true;
+        return false;
     }
 
     void StoreImage(const ImageKey& key, const Epoch& epoch, u32 image_tag, u64 image_gen,
@@ -159,7 +175,15 @@ struct ResCache {
         if (image_tag > kMaxImageTag) {
             return;
         }
-        ImageEntry& entry = images[ImageSlot(key)];
+        auto& set = images[ImageSet(key)];
+        u32 target = (!set[0].valid || set[0].lru == 0) ? 0u : 1u;
+        for (u32 w = 0; w < kImageWays; ++w) {
+            if (set[w].valid && set[w].key == key) {
+                target = w;
+                break;
+            }
+        }
+        ImageEntry& entry = set[target];
         entry.key = key;
         entry.epoch = epoch;
         entry.image_tag = image_tag;
@@ -167,43 +191,67 @@ struct ResCache {
         entry.required_seq = required_seq;
         entry.table_slot = table_slot;
         entry.is_null = is_null;
+        entry.lru = 1;
+        set[1u - target].lru = 0;
         entry.valid = true;
     }
 
     [[nodiscard]] bool LookupSampler(const SamplerKey& key, const Epoch& current_epoch,
                                      u64& out_required_seq,
-                                     u16* out_table_slot = nullptr) const noexcept {
-        const SamplerEntry& entry = samplers[SamplerSlot(key)];
-        if (!entry.valid || !(entry.epoch == current_epoch) || !(entry.key == key)) {
-            return false;
+                                     u16* out_table_slot = nullptr) noexcept {
+        auto& set = samplers[SamplerSet(key)];
+        for (u32 w = 0; w < kSamplerWays; ++w) {
+            SamplerEntry& entry = set[w];
+            if (!entry.valid || !(entry.epoch == current_epoch) || !(entry.key == key)) {
+                continue;
+            }
+            entry.lru = 1;
+            set[1u - w].lru = 0;
+            out_required_seq = entry.required_seq;
+            if (out_table_slot != nullptr) {
+                *out_table_slot = entry.table_slot;
+            }
+            return true;
         }
-        out_required_seq = entry.required_seq;
-        if (out_table_slot != nullptr) {
-            *out_table_slot = entry.table_slot;
-        }
-        return true;
+        return false;
     }
 
     [[nodiscard]] bool LookupSamplerSpec(const SamplerKey& key, const Epoch& current_epoch,
-                                         u32& out_spec_key) const noexcept {
-        const SamplerEntry& entry = samplers[SamplerSlot(key)];
-        if (!entry.valid || !(entry.epoch == current_epoch) ||
-            entry.key.sampler_edits != key.sampler_edits || entry.key.usage != key.usage ||
-            entry.key.apply_scene_mip_bias != key.apply_scene_mip_bias ||
-            entry.key.raw4 != key.raw4) {
-            return false;
+                                         u32& out_spec_key) noexcept {
+        auto& set = samplers[SamplerSet(key)];
+        for (u32 w = 0; w < kSamplerWays; ++w) {
+            SamplerEntry& entry = set[w];
+            if (!entry.valid || !(entry.epoch == current_epoch) ||
+                entry.key.sampler_edits != key.sampler_edits || entry.key.usage != key.usage ||
+                entry.key.apply_scene_mip_bias != key.apply_scene_mip_bias ||
+                entry.key.raw4 != key.raw4) {
+                continue;
+            }
+            entry.lru = 1;
+            set[1u - w].lru = 0;
+            out_spec_key = entry.key.spec_key;
+            return true;
         }
-        out_spec_key = entry.key.spec_key;
-        return true;
+        return false;
     }
 
     void StoreSampler(const SamplerKey& key, const Epoch& epoch, u64 required_seq,
                       u16 table_slot = 0xFFFFu) noexcept {
-        SamplerEntry& entry = samplers[SamplerSlot(key)];
+        auto& set = samplers[SamplerSet(key)];
+        u32 target = (!set[0].valid || set[0].lru == 0) ? 0u : 1u;
+        for (u32 w = 0; w < kSamplerWays; ++w) {
+            if (set[w].valid && set[w].key == key) {
+                target = w;
+                break;
+            }
+        }
+        SamplerEntry& entry = set[target];
         entry.key = key;
         entry.epoch = epoch;
         entry.required_seq = required_seq;
         entry.table_slot = table_slot;
+        entry.lru = 1;
+        set[1u - target].lru = 0;
         entry.valid = true;
     }
 };
@@ -334,7 +382,7 @@ struct PipeMemo {
 /// Tagged render-target image dependencies recorded during RegisterDrawReadyResources.
 /// If any tracked tag's ImageWriteGen advances, a cached draw entry must re-register.
 struct DrawResTags {
-    static constexpr u32 kMaxTags = 8;
+    static constexpr u32 kMaxTags = 16;
     std::array<u32, kMaxTags> tags{};
     std::array<u64, kMaxTags> gens{};
     u8 count = 0;
@@ -379,8 +427,8 @@ struct DrawResTags {
 /// DrawCache can compute `material_hash` before probing its 2048-entry table without calling
 /// FindProgramWitness / FindFetchWitness on every draw.
 struct WitnessMemo {
-    static constexpr u32 kSets = 256;
-    static constexpr u32 kWays = 2;
+    static constexpr u32 kSets = 512;
+    static constexpr u32 kWays = 4;
 
     struct Entry {
         bool valid = false;
@@ -416,8 +464,13 @@ struct WitnessMemo {
             Entry& e = set[w];
             if (e.valid && e.directory_generation == dir_gen && e.vs == vs && e.ps == ps &&
                 e.hs == hs && e.ds == ds && e.gs == gs && e.fetch_addr == fetch_addr) {
-                e.lru = 1;
-                set[1u - w].lru = 0;
+                const u8 old_lru = e.lru;
+                for (u32 i = 0; i < kWays; ++i) {
+                    if (set[i].lru > old_lru) {
+                        --set[i].lru;
+                    }
+                }
+                e.lru = kWays - 1;
                 return &e;
             }
         }
@@ -429,23 +482,26 @@ struct WitnessMemo {
                const ProgramWitness* hs_w, const ProgramWitness* ds_w,
                const ProgramWitness* gs_w, const FetchWitness* fetch_w) noexcept {
         auto& set = sets[SetIndex(vs, ps, hs, ds, gs, fetch_addr)];
+        u32 target = 0;
+        bool found = false;
         for (u32 w = 0; w < kWays; ++w) {
             if (set[w].valid && set[w].vs == vs && set[w].ps == ps && set[w].hs == hs &&
                 set[w].ds == ds && set[w].gs == gs && set[w].fetch_addr == fetch_addr) {
-                set[w].directory_generation = dir_gen;
-                set[w].vs_witness = vs_w;
-                set[w].ps_witness = ps_w;
-                set[w].hs_witness = hs_w;
-                set[w].ds_witness = ds_w;
-                set[w].gs_witness = gs_w;
-                set[w].fetch_witness = fetch_w;
-                set[w].lru = 1;
-                set[1u - w].lru = 0;
-                return;
+                target = w;
+                found = true;
+                break;
             }
         }
-        const u32 victim = (!set[0].valid || set[0].lru == 0) ? 0u : 1u;
-        Entry& e = set[victim];
+        if (!found) {
+            for (u32 w = 0; w < kWays; ++w) {
+                if (!set[w].valid || set[w].lru == 0) {
+                    target = w;
+                    break;
+                }
+            }
+        }
+        Entry& e = set[target];
+        const u8 old_lru = e.valid ? e.lru : 0;
         e.directory_generation = dir_gen;
         e.vs = vs;
         e.ps = ps;
@@ -459,8 +515,12 @@ struct WitnessMemo {
         e.ds_witness = ds_w;
         e.gs_witness = gs_w;
         e.fetch_witness = fetch_w;
-        e.lru = 1;
-        set[1u - victim].lru = 0;
+        for (u32 i = 0; i < kWays; ++i) {
+            if (i != target && set[i].lru > old_lru) {
+                --set[i].lru;
+            }
+        }
+        e.lru = kWays - 1;
         e.valid = true;
     }
 };
@@ -469,13 +529,21 @@ struct WitnessMemo {
 struct HostRowIndices {
     std::array<u16, 16> images{};
     std::array<u16, 16> samplers{};
-    bool all_published = true;
+    bool has_pending = false;
+    bool ordinal_overflow = false;
     bool has_storage_image = false;
-    bool has_ord8 = false;
 
     HostRowIndices() noexcept {
         images.fill(0xFFFFu);
         samplers.fill(0xFFFFu);
+    }
+
+    [[nodiscard]] bool CanHostPrep(bool allow_ord8 = false) const noexcept {
+        return !has_pending && !has_storage_image && (allow_ord8 || !ordinal_overflow);
+    }
+
+    [[nodiscard]] bool CanCacheInDrawCache() const noexcept {
+        return !has_pending;
     }
 };
 
@@ -488,8 +556,8 @@ struct HostRowIndices {
 /// instead of a monotonic version counter, so entries survive across chunks, submissions, and
 /// temporary static register toggles.
 struct DrawCache {
-    static constexpr u32 kSets = 512;
-    static constexpr u32 kWays = 4;
+    static constexpr u32 kSets = 1024;
+    static constexpr u32 kWays = 8;
 
     struct Key {
         u64 vs = 0;

@@ -155,12 +155,16 @@ struct Counters {
     /// resources were not admitted for this draw, so the old path takes the non-Ready twin).
     std::atomic<u64> gate_admit{0};
     std::atomic<u64> draw_cache_hits{0};
+    std::atomic<u64> draw_cache_tag_refresh{0};
     std::atomic<u64> draw_cache_misses{0};
+    std::atomic<u64> draw_cache_miss_wmemo{0};
+    std::atomic<u64> draw_cache_miss_mat_hash{0};
     std::atomic<u64> draw_cache_miss_key{0};
     std::atomic<u64> draw_cache_miss_dir_gen{0};
     std::atomic<u64> draw_cache_miss_epoch{0};
     std::atomic<u64> draw_cache_miss_tag{0};
     std::atomic<u64> draw_cache_miss_indirect{0};
+    std::atomic<u64> draw_cache_miss_self_ver{0};
     std::atomic<u64> gate_unready{0};
     /// Draws with a nonzero base vertex/base instance read from the fetch shader's user-data
     /// SGPRs (the class the ordinary path's GetDrawOffsets passes as firstVertex/firstInstance).
@@ -298,12 +302,16 @@ struct Counters {
         gate_unbacked.store(0, std::memory_order_relaxed);
         gate_admit.store(0, std::memory_order_relaxed);
         draw_cache_hits.store(0, std::memory_order_relaxed);
+        draw_cache_tag_refresh.store(0, std::memory_order_relaxed);
         draw_cache_misses.store(0, std::memory_order_relaxed);
+        draw_cache_miss_wmemo.store(0, std::memory_order_relaxed);
+        draw_cache_miss_mat_hash.store(0, std::memory_order_relaxed);
         draw_cache_miss_key.store(0, std::memory_order_relaxed);
         draw_cache_miss_dir_gen.store(0, std::memory_order_relaxed);
         draw_cache_miss_epoch.store(0, std::memory_order_relaxed);
         draw_cache_miss_tag.store(0, std::memory_order_relaxed);
         draw_cache_miss_indirect.store(0, std::memory_order_relaxed);
+        draw_cache_miss_self_ver.store(0, std::memory_order_relaxed);
         gate_unready.store(0, std::memory_order_relaxed);
         draw_base_vertex.store(0, std::memory_order_relaxed);
         draw_base_instance.store(0, std::memory_order_relaxed);
@@ -729,7 +737,7 @@ struct GameThreadCtx {
     } index_cache;
 
     HwVbCache vb_cache{};
-    ResCache res_cache{};
+    std::unique_ptr<ResCache> res_cache{};
     PipeMemo pipe_memo{};
     std::unique_ptr<DrawCache> draw_cache{};
     const PublishedPipeline* last_seeded_pub = nullptr;
@@ -770,6 +778,13 @@ bool SeedCacheEnabled() noexcept {
 /// reusing Path A/B lookup, witness check, Ready resource registration, and dynamic state hash.
 bool DrawCacheEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DRAW_CACHE");
+    return on;
+}
+/// BB_GAME_VK_DIRECT_DRAW_CACHE_OPT (off): optimize DrawCache/ResCache hit rate and HostPrep
+/// row zeroing (ordinal_overflow caching, multi-pass lookup, self_contained validation across
+/// stream.serial, tag_refresh fast-path, larger heap caches, partial row zeroing).
+bool DrawCacheOptEnabled() noexcept {
+    static const bool on = DrawCacheEnabled() && bb_env_on("BB_GAME_VK_DIRECT_DRAW_CACHE_OPT");
     return on;
 }
 /// BB_GAME_VK_DIRECT_DYN_DIFF (off): emit only changed dynamic-state groups inside each secondary.
@@ -2652,7 +2667,6 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                        u32 image_base = 0) noexcept {
     if (host_indices != nullptr && witness.has_storage_image) {
         host_indices->has_storage_image = true;
-        host_indices->all_published = false;
     }
     const ResCache::Epoch res_epoch = res_cache != nullptr ? CaptureResEpoch() : ResCache::Epoch{};
     for (std::size_t idx = 0; idx < witness.ready_resources.size(); ++idx) {
@@ -2690,14 +2704,14 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                                       (u64(resource.bindless_kind) << 32));
                     }
                     if (host_indices != nullptr) {
+                        if (!cached_null && cached_slot == Shader::AbiV2::ReadyNoIndex) {
+                            host_indices->has_pending = true;
+                        }
                         if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                            if (!cached_null && cached_slot == Shader::AbiV2::ReadyNoIndex) {
-                                host_indices->all_published = false;
-                            }
                             host_indices->images[image_base + resource.ordinal] =
                                 cached_null ? Shader::AbiV2::ReadyNoIndex : cached_slot;
                         } else {
-                            host_indices->has_ord8 = true;
+                            host_indices->ordinal_overflow = true;
                         }
                     }
                     continue;
@@ -2718,7 +2732,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                         host_indices->images[image_base + resource.ordinal] =
                             Shader::AbiV2::ReadyNoIndex;
                     } else {
-                        host_indices->has_ord8 = true;
+                        host_indices->ordinal_overflow = true;
                     }
                 }
                 continue;
@@ -2744,13 +2758,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                           lookup.value.memo.required_seq, false, memo_slot);
                 }
                 if (host_indices != nullptr) {
+                    if (memo_slot == Shader::AbiV2::ReadyNoIndex) {
+                        host_indices->has_pending = true;
+                    }
                     if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                        if (memo_slot == Shader::AbiV2::ReadyNoIndex) {
-                            host_indices->all_published = false;
-                        }
                         host_indices->images[image_base + resource.ordinal] = memo_slot;
                     } else {
-                        host_indices->has_ord8 = true;
+                        host_indices->ordinal_overflow = true;
                     }
                 }
                 if (out_tags != nullptr && lookup.value.memo.image_tag != 0) {
@@ -2791,13 +2805,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                       result.required_seq, false, result.table_slot);
             }
             if (host_indices != nullptr) {
+                if (result.table_slot == Shader::AbiV2::ReadyNoIndex) {
+                    host_indices->has_pending = true;
+                }
                 if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                    if (result.table_slot == Shader::AbiV2::ReadyNoIndex) {
-                        host_indices->all_published = false;
-                    }
                     host_indices->images[image_base + resource.ordinal] = result.table_slot;
                 } else {
-                    host_indices->has_ord8 = true;
+                    host_indices->ordinal_overflow = true;
                 }
             }
             if (out_tags != nullptr && result.image_tag != 0) {
@@ -2824,13 +2838,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                               u64(expected_spec_key) |
                                                   (u64(resource.sampler_edits) << 32));
                     if (host_indices != nullptr) {
+                        if (cached_slot == Shader::AbiV2::ReadyNoIndex) {
+                            host_indices->has_pending = true;
+                        }
                         if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                            if (cached_slot == Shader::AbiV2::ReadyNoIndex) {
-                                host_indices->all_published = false;
-                            }
                             host_indices->samplers[image_base + resource.ordinal] = cached_slot;
                         } else {
-                            host_indices->has_ord8 = true;
+                            host_indices->ordinal_overflow = true;
                         }
                     }
                     continue;
@@ -2915,13 +2929,13 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                                                           : Shader::AbiV2::ReadyNoIndex);
             }
             if (host_indices != nullptr) {
+                if (!sampler_published) {
+                    host_indices->has_pending = true;
+                }
                 if (resource.ordinal < 8u && image_base + resource.ordinal < 16u) {
-                    if (!sampler_published) {
-                        host_indices->all_published = false;
-                    }
                     host_indices->samplers[image_base + resource.ordinal] = sampler_slot;
                 } else {
-                    host_indices->has_ord8 = true;
+                    host_indices->ordinal_overflow = true;
                 }
             }
             ++samplers;
@@ -2944,7 +2958,7 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
                                         HostRowIndices* host_indices = nullptr) noexcept {
     if (!WitnessEnabled() || entry.pipeline == nullptr) {
         if (host_indices != nullptr && !WitnessEnabled()) {
-            host_indices->all_published = false;
+            host_indices->has_pending = true;
         }
         return WitnessCheck::Match;
     }
@@ -3360,7 +3374,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         return reject_fate(ZeroAbInlineReason::RecIndex);
     }
 
-    ResCache* const res_cache = ResCacheEnabled() ? &ctx.res_cache : nullptr;
+    if (ResCacheEnabled() && ctx.res_cache == nullptr) {
+        ctx.res_cache = std::make_unique<ResCache>();
+    }
+    ResCache* const res_cache = ctx.res_cache.get();
     const std::span<const u32> vs_ud = progs.vertex_prog->user_data;
     const std::span<const u32> ps_ud = progs.ps_prog->user_data;
     const std::span<const u32> hs_ud =
@@ -3467,6 +3484,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     u64 draw_ready_req_seq = 0;
     VerifyDraw verify_draw{};
     HostRowIndices host_indices{};
+    const HostRowIndices* active_host_indices = &host_indices;
+    DrawResTags draw_res_tags{};
     bool draw_cache_hit = false;
     bool draw_cache_key_ready = false;
     DrawCache::Key draw_cache_key{};
@@ -3491,6 +3510,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         if (ctx.draw_cache == nullptr) {
             ctx.draw_cache = std::make_unique<DrawCache>();
         }
+        const bool opt = DrawCacheOptEnabled();
         const u64 formats_hint =
             self_contained
                 ? 0ull
@@ -3501,11 +3521,20 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         const WitnessMemo::Entry* const wmemo =
             ctx.draw_cache->witness_memo.Lookup(vs, ps, hs, ds, gs, fetch_addr, live_dir_gen);
         u64 cur_mat_hash = 0;
-        if (wmemo != nullptr &&
-            ComputeMaterialDescriptorHash(wmemo->fetch_witness, wmemo->vs_witness,
-                                          wmemo->ps_witness, wmemo->hs_witness,
-                                          wmemo->ds_witness, wmemo->gs_witness, vs_ud, ps_ud,
-                                          hs_ud, ds_ud, gs_ud, cur_mat_hash)) {
+        if (wmemo == nullptr) {
+            if (ReportEnabled()) {
+                g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
+                g_count.draw_cache_miss_wmemo.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (!ComputeMaterialDescriptorHash(wmemo->fetch_witness, wmemo->vs_witness,
+                                                  wmemo->ps_witness, wmemo->hs_witness,
+                                                  wmemo->ds_witness, wmemo->gs_witness, vs_ud,
+                                                  ps_ud, hs_ud, ds_ud, gs_ud, cur_mat_hash)) {
+            if (ReportEnabled()) {
+                g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
+                g_count.draw_cache_miss_mat_hash.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
             draw_cache_key_ready = true;
             draw_cache_key.vs = vs;
             draw_cache_key.ps = ps;
@@ -3524,14 +3553,67 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             auto& set = ctx.draw_cache->sets[draw_cache_set];
             const ResCache::Epoch live_res_epoch = CaptureResEpoch();
             DrawCache::Entry* key_match = nullptr;
-            for (u32 w = 0; w < DrawCache::kWays; ++w) {
-                if (set[w].valid && DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
-                    key_match = &set[w];
-                    break;
+            bool saw_pass_mismatch = false;
+            bool self_formats_checked = false;
+            bool self_formats_valid = false;
+            u64 self_formats_hash = 0;
+            const auto self_entry_matches = [&](const DrawCache::Entry& e) -> bool {
+                if (e.stream_serial == stream.serial &&
+                    e.static_regs_version == stream.static_regs_version) {
+                    return true;
+                }
+                if (!opt || e.pub == nullptr) {
+                    return false;
+                }
+                if (!SnapshotMatchesWrittenStatics(e.pub->snapshot, stream.shadow, stream.known,
+                                                   Gcn::Regs::NumRegs)) {
+                    return false;
+                }
+                if (!self_formats_checked) {
+                    self_formats_checked = true;
+                    PipelineRenderingFormats tmp_fmts{};
+                    bool tmp_invalid = false;
+                    if (g_instance != nullptr &&
+                        BuildFormatsFromRegs(*g_instance, stream.shadow, tmp_fmts, &tmp_invalid,
+                                             motion_draw) &&
+                        !tmp_invalid) {
+                        self_formats_valid = true;
+                        self_formats_hash = HashRenderingFormats(tmp_fmts);
+                    }
+                }
+                return self_formats_valid && e.pub->formats_hash == self_formats_hash;
+            };
+
+            if (!opt) {
+                for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                    if (set[w].valid && DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
+                        key_match = &set[w];
+                        break;
+                    }
+                }
+            } else {
+                for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                    if (!set[w].valid || !DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
+                        continue;
+                    }
+                    const bool pass_ok =
+                        self_contained
+                            ? self_entry_matches(set[w])
+                            : (set[w].pub != nullptr &&
+                               (formats_hint == 0 || set[w].pub->formats_hash == formats_hint) &&
+                               SnapshotMatchesWrittenStatics(set[w].pub->snapshot, stream.shadow,
+                                                             stream.known, Gcn::Regs::NumRegs));
+                    if (pass_ok) {
+                        key_match = &set[w];
+                        break;
+                    }
+                    saw_pass_mismatch = true;
                 }
             }
+
             if (key_match != nullptr) {
                 bool valid = true;
+                bool tag_refresh_hit = false;
                 if (key_match->directory_generation != live_dir_gen) {
                     valid = false;
                     if (ReportEnabled()) {
@@ -3543,19 +3625,73 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         g_count.draw_cache_miss_epoch.fetch_add(1, std::memory_order_relaxed);
                     }
                 } else if (!key_match->res_tags.StillValid()) {
-                    valid = false;
-                    if (ReportEnabled()) {
-                        g_count.draw_cache_miss_tag.fetch_add(1, std::memory_order_relaxed);
+                    if (opt && key_match->pub != nullptr) {
+                        pub = key_match->pub;
+                        formats = key_match->formats;
+                        effective_motion_class = MotionClass(key_match->effective_motion_class);
+                        WitnessCheck registered = WitnessCheck::Unresolved;
+                        {
+                            const RecordProfScope bine_reg{ctx, RecordProf::RegisterRes};
+                            registered = RegisterDrawReadyResources(
+                                *pub, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud, draw_ready_req_seq,
+                                VerifyMode() ? &verify_draw : nullptr, res_cache, &draw_res_tags,
+                                HostPrepEnabled() ? &host_indices : nullptr);
+                        }
+                        const bool can_cache_refresh =
+                            registered == WitnessCheck::Match && !draw_res_tags.overflow &&
+                            (!HostPrepEnabled() || host_indices.CanCacheInDrawCache());
+                        if (can_cache_refresh) {
+                            tag_refresh_hit = true;
+                            key_match->res_tags = draw_res_tags;
+                            key_match->draw_ready_req_seq = draw_ready_req_seq;
+                            if (HostPrepEnabled()) {
+                                key_match->host_indices = host_indices;
+                            }
+                            if (VerifyMode()) {
+                                key_match->verify_images = verify_draw.images;
+                                key_match->verify_samplers = verify_draw.samplers;
+                                key_match->verify_res_key_hash = verify_draw.res_key_hash;
+                            }
+                            if (self_contained) {
+                                key_match->stream_serial = stream.serial;
+                                key_match->static_regs_version = stream.static_regs_version;
+                            }
+                            if (ReportEnabled()) {
+                                g_count.draw_cache_tag_refresh.fetch_add(1,
+                                                                         std::memory_order_relaxed);
+                            }
+                        } else {
+                            if (registered == WitnessCheck::Match) {
+                                key_match->valid = false;
+                            }
+                            pub = nullptr;
+                            formats = {};
+                            effective_motion_class = motion_class;
+                            draw_ready_req_seq = 0;
+                            host_indices = {};
+                            draw_res_tags = {};
+                            verify_draw = {};
+                            valid = false;
+                            if (ReportEnabled()) {
+                                g_count.draw_cache_miss_tag.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    } else {
+                        valid = false;
+                        if (ReportEnabled()) {
+                            g_count.draw_cache_miss_tag.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
-                } else if (self_contained) {
+                } else if (!opt && self_contained) {
                     if (key_match->stream_serial != stream.serial ||
                         key_match->static_regs_version != stream.static_regs_version) {
                         valid = false;
                         if (ReportEnabled()) {
-                            g_count.draw_cache_miss_key.fetch_add(1, std::memory_order_relaxed);
+                            g_count.draw_cache_miss_self_ver.fetch_add(1,
+                                                                       std::memory_order_relaxed);
                         }
                     }
-                } else {
+                } else if (!opt) {
                     if ((formats_hint != 0 && key_match->pub->formats_hash != formats_hint) ||
                         !SnapshotMatchesWrittenStatics(key_match->pub->snapshot, stream.shadow,
                                                        stream.known, Gcn::Regs::NumRegs)) {
@@ -3569,113 +3705,127 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (valid) {
                     draw_cache_hit = true;
                     draw_cache_slot = key_match;
+                    const u8 old_lru = key_match->lru;
                     for (u32 w = 0; w < DrawCache::kWays; ++w) {
-                        if (set[w].lru > key_match->lru) {
+                        if (set[w].lru > old_lru) {
                             --set[w].lru;
                         }
                     }
                     key_match->lru = DrawCache::kWays - 1;
-                if (ReportEnabled()) {
-                    g_count.draw_cache_hits.fetch_add(1, std::memory_order_relaxed);
-                }
-                pub = key_match->pub;
-                formats = key_match->formats;
-                effective_motion_class = MotionClass(key_match->effective_motion_class);
-                draw_ready_req_seq = key_match->draw_ready_req_seq;
-                if (HostPrepEnabled()) {
-                    host_indices = key_match->host_indices;
-                }
-                if (VerifyMode()) {
-                    verify_draw.images = key_match->verify_images;
-                    verify_draw.samplers = key_match->verify_samplers;
-                    verify_draw.res_key_hash = key_match->verify_res_key_hash;
-                }
-                if (self_contained) {
-                    effective = &stream.shadow;
-                } else {
-                    Gcn::Regs& seeded = *ctx.effective_regs;
-                    if (ctx.last_seeded_pub == pub && ctx.last_seeded_serial == stream.serial &&
-                        ctx.last_seeded_static_version == stream.static_regs_version) {
-                        if (ctx.last_seeded_dynamic_version != stream.dynamic_version) {
+                    if (!tag_refresh_hit) {
+                        if (ReportEnabled()) {
+                            g_count.draw_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        pub = key_match->pub;
+                        formats = key_match->formats;
+                        effective_motion_class = MotionClass(key_match->effective_motion_class);
+                        draw_ready_req_seq = key_match->draw_ready_req_seq;
+                        if (HostPrepEnabled()) {
+                            active_host_indices = &key_match->host_indices;
+                        }
+                        if (VerifyMode()) {
+                            verify_draw.images = key_match->verify_images;
+                            verify_draw.samplers = key_match->verify_samplers;
+                            verify_draw.res_key_hash = key_match->verify_res_key_hash;
+                        }
+                        if (opt && self_contained) {
+                            key_match->stream_serial = stream.serial;
+                            key_match->static_regs_version = stream.static_regs_version;
+                        }
+                    }
+                    if (self_contained) {
+                        effective = &stream.shadow;
+                    } else {
+                        Gcn::Regs& seeded = *ctx.effective_regs;
+                        if (ctx.last_seeded_pub == pub && ctx.last_seeded_serial == stream.serial &&
+                            ctx.last_seeded_static_version == stream.static_regs_version) {
+                            if (ctx.last_seeded_dynamic_version != stream.dynamic_version) {
+                                if (stream.clear_state_seen) {
+                                    std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
+                                } else {
+                                    for (const u32 word : stream.written_snapshot_words) {
+                                        if (word < Gcn::Regs::NumRegs) {
+                                            seeded.reg_array[word] = stream.shadow.reg_array[word];
+                                        }
+                                    }
+                                }
+                                ctx.last_seeded_dynamic_version = stream.dynamic_version;
+                                ctx.last_dynamic_hash = HashDynamicBaseState(seeded);
+                            }
+                            seed_cache_hit = true;
+                            seed_dynamic_hash = ctx.last_dynamic_hash;
+                        } else {
+                            ctx.last_seeded_pub = nullptr;
                             if (stream.clear_state_seen) {
                                 std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
                             } else {
+                                ApplyRegSnapshot(pub->snapshot, seeded);
                                 for (const u32 word : stream.written_snapshot_words) {
                                     if (word < Gcn::Regs::NumRegs) {
                                         seeded.reg_array[word] = stream.shadow.reg_array[word];
                                     }
                                 }
                             }
+                            ctx.last_seeded_pub = pub;
+                            ctx.last_seeded_serial = stream.serial;
+                            ctx.last_seeded_static_version = stream.static_regs_version;
                             ctx.last_seeded_dynamic_version = stream.dynamic_version;
-                            ctx.last_dynamic_hash = HashDynamicBaseState(seeded);
-                        }
-                        seed_cache_hit = true;
-                        seed_dynamic_hash = ctx.last_dynamic_hash;
-                    } else {
-                        ctx.last_seeded_pub = nullptr;
-                        if (stream.clear_state_seen) {
-                            std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
-                        } else {
-                            ApplyRegSnapshot(pub->snapshot, seeded);
-                            for (const u32 word : stream.written_snapshot_words) {
-                                if (word < Gcn::Regs::NumRegs) {
-                                    seeded.reg_array[word] = stream.shadow.reg_array[word];
-                                }
+                            if (key_match->dynamic_serial == stream.serial &&
+                                key_match->dynamic_version == stream.dynamic_version) {
+                                seed_cache_hit = true;
+                                seed_dynamic_hash = key_match->dynamic_hash;
+                                ctx.last_dynamic_hash = key_match->dynamic_hash;
                             }
                         }
-                        ctx.last_seeded_pub = pub;
-                        ctx.last_seeded_serial = stream.serial;
-                        ctx.last_seeded_static_version = stream.static_regs_version;
-                        ctx.last_seeded_dynamic_version = stream.dynamic_version;
-                        if (key_match->dynamic_serial == stream.serial &&
-                            key_match->dynamic_version == stream.dynamic_version) {
-                            seed_cache_hit = true;
-                            seed_dynamic_hash = key_match->dynamic_hash;
-                            ctx.last_dynamic_hash = key_match->dynamic_hash;
+                        apply_draw_regs_to(seeded);
+                        if (ZeroIndexEnabled() && seeded.num_indices == 0 && ctx.build.open &&
+                            ctx.build.span.draws != 0) {
+                            RecordedSpan& span = ctx.build.span;
+                            span.dwords =
+                                u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
+                            span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
+                            return true;
                         }
+                        if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
+                                         seeded.num_indices == 0)) ||
+                            (!indexed && seeded.num_indices == 0)) {
+                            g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
+                            ReportDrawReject("index", "slice", stream, pub, 0);
+                            return reject_fate(ZeroAbInlineReason::RecIndex);
+                        }
+                        effective = &seeded;
                     }
-                    apply_draw_regs_to(seeded);
-                    if (ZeroIndexEnabled() && seeded.num_indices == 0 && ctx.build.open &&
-                        ctx.build.span.draws != 0) {
-                        RecordedSpan& span = ctx.build.span;
-                        span.dwords =
-                            u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
-                        span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
-                        return true;
+                } else {
+                    draw_cache_slot = key_match;
+                    if (ReportEnabled()) {
+                        g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
                     }
-                    if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
-                                     seeded.num_indices == 0)) ||
-                        (!indexed && seeded.num_indices == 0)) {
-                        g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-                        ReportDrawReject("index", "slice", stream, pub, 0);
-                        return reject_fate(ZeroAbInlineReason::RecIndex);
-                    }
-                    effective = &seeded;
                 }
             } else {
-                draw_cache_slot = key_match;
                 if (ReportEnabled()) {
                     g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
+                    if (saw_pass_mismatch) {
+                        if (self_contained) {
+                            g_count.draw_cache_miss_self_ver.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+                        } else {
+                            g_count.draw_cache_miss_indirect.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+                        }
+                    } else {
+                        g_count.draw_cache_miss_key.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                for (u32 w = 0; w < DrawCache::kWays; ++w) {
+                    if (!set[w].valid || set[w].lru == 0) {
+                        draw_cache_slot = &set[w];
+                        break;
+                    }
+                }
+                if (draw_cache_slot == nullptr) {
+                    draw_cache_slot = &set[0];
                 }
             }
-        } else {
-            if (ReportEnabled()) {
-                g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
-                g_count.draw_cache_miss_key.fetch_add(1, std::memory_order_relaxed);
-            }
-            for (u32 w = 0; w < DrawCache::kWays; ++w) {
-                if (!set[w].valid || set[w].lru == 0) {
-                    draw_cache_slot = &set[w];
-                    break;
-                }
-            }
-            if (draw_cache_slot == nullptr) {
-                draw_cache_slot = &set[0];
-            }
-        }
-        } else if (ReportEnabled()) {
-            g_count.draw_cache_misses.fetch_add(1, std::memory_order_relaxed);
-            g_count.draw_cache_miss_key.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -4095,7 +4245,6 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     // prep lookup is by value, so a draw whose sharp was never published reads NoIndex (null
     // descriptors). A failed registration falls back to the old path, which registers and draws
     // with its own admission answer; registering the image here is the Step B half D1 never had.
-    DrawResTags draw_res_tags{};
     if (!draw_cache_hit) {
         const RecordProfScope bine_reg{ctx, RecordProf::RegisterRes};
         if (const WitnessCheck registered = RegisterDrawReadyResources(
@@ -4304,10 +4453,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         return reject_fate(ZeroAbInlineReason::RecOther);
     }
     const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
-    const bool host_ord8_fail = !HostPrepV2Enabled() && host_indices.has_ord8;
-    const bool host_eligible = HostPrepEnabled() && !pub->multistage && g_buffer_cache != nullptr &&
-                               !host_indices.has_storage_image && host_indices.all_published &&
-                               !host_ord8_fail && draw_pipeline != nullptr;
+    const bool host_ord8_fail = !HostPrepV2Enabled() && active_host_indices->ordinal_overflow;
+    const bool host_eligible =
+        HostPrepEnabled() && !pub->multistage && g_buffer_cache != nullptr &&
+        active_host_indices->CanHostPrep(HostPrepV2Enabled()) && draw_pipeline != nullptr;
     const u64 cur_snapshot = host_eligible ? V2Ready::ResolveSnapshot(*g_buffer_cache) : 0;
     const u64 cur_inv = host_eligible ? V2Ready::InvalidationEpoch() : 0;
     if (HostPrepV2Enabled() && !ShaderV2::ReadyGpuFlatPrepVerify() &&
@@ -4346,22 +4495,43 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             Shader::AbiV2::ReadyGpuDrawRow* const dst_row =
                 verify_prep ? VerifyRowPtr(slot) : RowPtr(slot);
             if (host_eligible && dst_row != nullptr) {
-                std::memset(dst_row, 0, sizeof(*dst_row));
+                const bool typed_hw = ShaderV2::ReadyTypedHwWanted();
                 std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
-                if (ShaderV2::ReadyTypedHwWanted()) {
+                if (typed_hw) {
                     pull = dst_row->pull;
                 }
-                (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
-                                            dst_row->flat, pull, false);
-                std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), dst_row->vs_ud.size()),
-                            dst_row->vs_ud.begin());
-                std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst_row->ps_ud.size()),
-                            dst_row->ps_ud.begin());
+                if (DrawCacheOptEnabled()) {
+                    if (typed_hw || verify_prep) {
+                        dst_row->pull.fill({});
+                    }
+                    (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
+                                                dst_row->flat, pull, false);
+                    const std::size_t n_vs = std::min(vs_ud.size(), dst_row->vs_ud.size());
+                    std::copy_n(vs_ud.begin(), n_vs, dst_row->vs_ud.begin());
+                    if (n_vs < dst_row->vs_ud.size()) {
+                        std::fill(dst_row->vs_ud.begin() + n_vs, dst_row->vs_ud.end(), 0u);
+                    }
+                    const std::size_t n_ps = std::min(ps_ud.size(), dst_row->ps_ud.size());
+                    std::copy_n(ps_ud.begin(), n_ps, dst_row->ps_ud.begin());
+                    if (n_ps < dst_row->ps_ud.size()) {
+                        std::fill(dst_row->ps_ud.begin() + n_ps, dst_row->ps_ud.end(), 0u);
+                    }
+                    dst_row->motion_param = 0;
+                } else {
+                    std::memset(dst_row, 0, sizeof(*dst_row));
+                    (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
+                                                dst_row->flat, pull, false);
+                    std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), dst_row->vs_ud.size()),
+                                dst_row->vs_ud.begin());
+                    std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst_row->ps_ud.size()),
+                                dst_row->ps_ud.begin());
+                }
                 for (u32 i = 0; i < dst_row->image_index.size(); ++i) {
-                    dst_row->image_index[i] = u32(host_indices.images[i * 2]) |
-                                              (u32(host_indices.images[i * 2 + 1]) << 16);
-                    dst_row->sampler_index[i] = u32(host_indices.samplers[i * 2]) |
-                                                (u32(host_indices.samplers[i * 2 + 1]) << 16);
+                    dst_row->image_index[i] = u32(active_host_indices->images[i * 2]) |
+                                              (u32(active_host_indices->images[i * 2 + 1]) << 16);
+                    dst_row->sampler_index[i] =
+                        u32(active_host_indices->samplers[i * 2]) |
+                        (u32(active_host_indices->samplers[i * 2 + 1]) << 16);
                 }
                 if (verify_prep) {
                     const u64 ref_bda =
@@ -4385,9 +4555,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             } else {
                 if (pub->multistage) {
                     g_count.hp_fail_multi.fetch_add(1, std::memory_order_relaxed);
-                } else if (host_indices.has_storage_image) {
+                } else if (active_host_indices->has_storage_image) {
                     g_count.hp_fail_storage.fetch_add(1, std::memory_order_relaxed);
-                } else if (!host_indices.all_published) {
+                } else if (active_host_indices->has_pending) {
                     g_count.hp_fail_pending.fetch_add(1, std::memory_order_relaxed);
                 } else if (host_ord8_fail) {
                     g_count.hp_fail_ord8.fetch_add(1, std::memory_order_relaxed);
@@ -4480,9 +4650,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 seed_generation != 0 ? seed_generation : DirectoryGeneration();
             ctx.draw_cache->witness_memo.Store(vs, ps, hs, ds, gs, fetch_addr, store_dir_gen,
                                                vs_w, ps_w, hs_w, ds_w, gs_w, fetch_w);
-            if (!draw_res_tags.overflow &&
-                (!HostPrepEnabled() || host_indices.has_storage_image ||
-                 host_indices.all_published)) {
+            const bool host_cache_ok =
+                !HostPrepEnabled() ||
+                (DrawCacheOptEnabled() ? active_host_indices->CanCacheInDrawCache()
+                                       : (active_host_indices->has_storage_image ||
+                                          active_host_indices->CanHostPrep(HostPrepV2Enabled())));
+            if (!draw_res_tags.overflow && host_cache_ok) {
                 u64 mat_hash = draw_cache_key.material_hash;
                 if (draw_cache_key_ready ||
                     ComputeMaterialDescriptorHash(fetch_w, vs_w, ps_w, hs_w, ds_w, gs_w, vs_ud,
@@ -4515,6 +4688,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         }
                     }
                     DrawCache::Entry& e = *draw_cache_slot;
+                    const u8 old_lru = e.valid ? e.lru : 0;
                     e.key = draw_cache_key;
                     e.effective_motion_class = u8(effective_motion_class);
                     e.stream_serial = stream.serial;
@@ -4535,7 +4709,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     e.dynamic_version = stream.dynamic_version;
                     e.dynamic_serial = stream.serial;
                     for (u32 w = 0; w < DrawCache::kWays; ++w) {
-                        if (&set[w] != &e && set[w].lru > 0) {
+                        if (&set[w] != &e && set[w].lru > old_lru) {
                             --set[w].lru;
                         }
                     }
@@ -7309,15 +7483,20 @@ void Report() noexcept {
                     (unsigned long long)g_count.vfetch_twin_draws.exchange(0));
     }
     if (DrawCacheEnabled()) {
-        std::printf("Game VK direct DrawCache: %llu hits, %llu misses "
-                    "(key %llu, dir_gen %llu, epoch %llu, tag %llu, indirect %llu)\n",
+        std::printf("Game VK direct DrawCache: %llu hits, %llu tag_refresh, %llu misses "
+                    "(wmemo %llu, mat_hash %llu, key %llu, dir_gen %llu, epoch %llu, "
+                    "tag_full %llu, indirect %llu, self_ver %llu)\n",
                     (unsigned long long)g_count.draw_cache_hits.exchange(0),
+                    (unsigned long long)g_count.draw_cache_tag_refresh.exchange(0),
                     (unsigned long long)g_count.draw_cache_misses.exchange(0),
+                    (unsigned long long)g_count.draw_cache_miss_wmemo.exchange(0),
+                    (unsigned long long)g_count.draw_cache_miss_mat_hash.exchange(0),
                     (unsigned long long)g_count.draw_cache_miss_key.exchange(0),
                     (unsigned long long)g_count.draw_cache_miss_dir_gen.exchange(0),
                     (unsigned long long)g_count.draw_cache_miss_epoch.exchange(0),
                     (unsigned long long)g_count.draw_cache_miss_tag.exchange(0),
-                    (unsigned long long)g_count.draw_cache_miss_indirect.exchange(0));
+                    (unsigned long long)g_count.draw_cache_miss_indirect.exchange(0),
+                    (unsigned long long)g_count.draw_cache_miss_self_ver.exchange(0));
     }
     if (VerifyMode()) {
         std::printf("Game VK direct verify pipeline: %llu checked, %llu mismatch, %llu recorded "
