@@ -311,6 +311,15 @@ enum class ReadyResourceDetail : u8 {
 /// recomputing the row and loading the epoch per image sample.
 [[nodiscard]] bool ReadyIndexPrologueWanted();
 
+/// BB_V2_READY_INDEX_ONLY (with BB_V2_READY_TSHARP_INDEX, off in verify): for ordinals below
+/// ReadyIndexPerStage, a missing/stale CPU index returns 0 (bindless null) without the 8-way
+/// hash lookup. Ordinals >= ReadyIndexPerStage keep the hash lookup.
+[[nodiscard]] bool ReadyIndexOnlyWanted();
+
+/// BB_V2_READY_FLAT_CACHE (with BB_V2_READY_FLAT_ROOTS): cache ReadyFlatBufferBda and buffer
+/// size within each straight-line block and hoist the zero-page OpSelect out of load_flat.
+[[nodiscard]] bool ReadyFlatCacheWanted();
+
 /// BB_V2_READY_FLAT_ROOTS: the draw's root SRTs and its dense V# slots are resolved on the CPU
 /// into ReadyFlatArgs device addresses and pushed as one BDA (members 28..29); a module reads a
 /// root word or a typed element straight from that address, with no page walk. Needs the index

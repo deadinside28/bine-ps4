@@ -605,6 +605,23 @@ void TestReadyFormattedLoads() {
             // keeps its own element guard); the check is that the variant is valid SPIR-V.
             Expect(Validate(direct_words), "flat-only module validates for Vulkan 1.1");
         }
+        // BB_V2_READY_FLAT_CACHE: caches ReadyFlatBufferBda / buffer size per straight-line block
+        // and hoists the zero-page OpSelect out of load_flat's chunk loop.
+        {
+            Spirv::ReadyInfo cached = direct;
+            cached.flat_cache = true;
+            std::vector<u32> cached_words;
+            Spirv::Error cached_error;
+            const bool cached_ok = Generate(insts, Spirv::Stage::Vertex, cached_words,
+                                            cached_error, nullptr, nullptr, 64, nullptr, nullptr,
+                                            false, nullptr, nullptr, nullptr, false, nullptr,
+                                            nullptr, false, 0, &cached);
+            Expect(cached_ok, "flat-cache module generates: " + cached_error.reason + " " +
+                                  cached_error.detail);
+            if (cached_ok) {
+                Expect(Validate(cached_words), "flat-cache module validates for Vulkan 1.1");
+            }
+        }
         // BB_V2_READY_TYPED_LAZY_WINDOW: the window decode moves behind the page-table arm,
         // which adds four Function variables and keeps the module valid.
         Spirv::ReadyInfo lazy = flat_wide;
@@ -1679,12 +1696,37 @@ void TestReadyModules() {
                        "lazy sharp: the shared-sharp module validates");
             }
             // BB_V2_READY_INDEX_PROLOGUE: with flat roots the picker takes the control epoch
-            // from the entry block instead of loading it per sample. The module must validate
-            // (a declaration/call parameter mismatch is exactly what spirv-val checks here).
+            // and batched uvec4 indices from the entry block, and drops Coherent on ready_control
+            // outside verify.
             {
+                const auto has_coherent = [&](const std::vector<u32>& spv, const char* var_name) {
+                    u32 var_id = 0;
+                    for (const auto& op : FindOps(spv, spv::Op::OpName)) {
+                        if (std::strcmp(reinterpret_cast<const char*>(op.operands + 1),
+                                        var_name) == 0) {
+                            var_id = op.operands[0];
+                            break;
+                        }
+                    }
+                    if (var_id == 0) {
+                        return false;
+                    }
+                    for (const auto& op : FindOps(spv, spv::Op::OpDecorate)) {
+                        if (op.operands[0] == var_id &&
+                            op.operands[1] == u32(spv::Decoration::Coherent)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                Expect(has_coherent(words, "ready_control"),
+                       "baseline ready_control keeps Coherent when index_prologue=0");
+
                 Spirv::ReadyInfo prologue = mode;
                 prologue.flat_roots = true;
                 prologue.index_prologue = true;
+                prologue.gpu_flat_prep = true;
+                prologue.uniform_flat = true;
                 std::vector<u32> prologue_words;
                 Spirv::Error prologue_error;
                 const bool prologue_ok =
@@ -1695,6 +1737,48 @@ void TestReadyModules() {
                                         prologue_error.reason + " " + prologue_error.detail);
                 if (prologue_ok) {
                     Expect(Validate(prologue_words), "Ready index prologue module validates");
+                    Expect(!has_coherent(prologue_words, "ready_control"),
+                           "index_prologue drops Coherent on ready_control outside verify");
+                }
+            }
+            // BB_V2_READY_INDEX_ONLY: omits ready_lookup_image / ready_lookup_sampler when all
+            // ordinals < ReadyIndexPerStage (and keeps them in verify mode).
+            {
+                Spirv::ReadyInfo idx_only = mode;
+                idx_only.flat_roots = true;
+                idx_only.index_prologue = true;
+                idx_only.gpu_flat_prep = true;
+                idx_only.uniform_flat = true;
+                idx_only.index_only = true;
+                std::vector<u32> idx_only_words;
+                Spirv::Error idx_only_error;
+                const bool idx_only_ok =
+                    Generate(indexed, Spirv::Stage::Fragment, idx_only_words, idx_only_error,
+                             nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                             nullptr, false, nullptr, nullptr, false, 0, &idx_only);
+                Expect(idx_only_ok, "Ready index_only module generates: " +
+                                        idx_only_error.reason + " " + idx_only_error.detail);
+                if (idx_only_ok) {
+                    Expect(Validate(idx_only_words), "Ready index_only module validates");
+                    ExpectEq(FunctionIdByName(idx_only_words, "ready_lookup_image"), 0u,
+                             "index_only omits ready_lookup_image for ordinal < 8");
+                    ExpectEq(FunctionIdByName(idx_only_words, "ready_lookup_sampler"), 0u,
+                             "index_only omits ready_lookup_sampler for ordinal < 8");
+                }
+
+                Spirv::ReadyInfo idx_only_verify = idx_only;
+                idx_only_verify.verify = true;
+                std::vector<u32> verify_words;
+                Spirv::Error verify_error;
+                const bool verify_ok =
+                    Generate(indexed, Spirv::Stage::Fragment, verify_words, verify_error,
+                             nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                             nullptr, false, nullptr, nullptr, false, 0, &idx_only_verify);
+                Expect(verify_ok, "Ready index_only+verify module generates");
+                if (verify_ok) {
+                    Expect(Validate(verify_words), "Ready index_only+verify module validates");
+                    Expect(FunctionIdByName(verify_words, "ready_lookup_image") != 0,
+                           "verify keeps ready_lookup_image even when index_only=1");
                 }
             }
             // The IR's uniformity flags are advisory inputs to the emitter. GCN scalar registers
