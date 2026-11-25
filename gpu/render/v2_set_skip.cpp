@@ -1070,7 +1070,9 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
                     bool barrier = false;
                     if ((image.BindingState().force_general || image.BindingState().is_target) && !depth) {
                         if (instance.IsAttachmentFeedbackLoopLayoutSupported() &&
-                            image.BindingState().is_target) {
+                            image.BindingState().is_target &&
+                            runtime.EnsureBackingUsage(
+                                &image, vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
                             barrier = runtime.Transit(
                                 &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                                 vk::PipelineStageFlagBits2::eAllGraphics,
