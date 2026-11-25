@@ -518,6 +518,15 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// and interleave OcclusionEvent calls between executeCommands inside the open render pass
 /// (BB_GAME_VK_DIRECT_OCCLUSION_BATCH; off by default).
 [[nodiscard]] bool OcclusionBatchEnabled() noexcept;
+/// Whether `BB_GAME_VK_DIRECT_WITNESS_EXT` is enabled (default: false).
+[[nodiscard]] bool WitnessExtEnabled() noexcept;
+/// Unit-test helpers for `BB_GAME_VK_DIRECT_WITNESS_EXT`.
+void SetWitnessExtOverrideForTest(int mode) noexcept;
+[[nodiscard]] u64 NullFetchWitnessSpecForTest() noexcept;
+[[nodiscard]] bool TryComputeDrawWitnessForTest(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 fetch_addr,
+                                                std::span<const u32> vs_ud,
+                                                std::span<const u32> ps_ud,
+                                                u64& out_witness) noexcept;
 /// Populates one ReadyGpuPrepInput record from `regs` (main vs_ud/ps_ud plus HS/DS/GS aux_ud
 /// according to `regs.stage_enable`), matching the ordinary Ready path's stage mapping.
 void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u32 table_epoch,
