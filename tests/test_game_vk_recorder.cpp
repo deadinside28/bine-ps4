@@ -2239,8 +2239,123 @@ void TestGranularSeedAndDrawCache() {
     GVK::DrawResTags tags;
     tags.Add(0, 1);
     Check(tags.count == 0 && tags.StillValid(), "tag 0 is ignored and always valid");
-    tags.Add(GVK::ResCache::kMaxImageTag + 1, 1);
-    Check(tags.overflow && !tags.StillValid(), "out-of-range image tag marks overflow");
+    for (u32 i = 1; i <= GVK::DrawResTags::kMaxTags; ++i) {
+        tags.Add(i, 1);
+    }
+    Check(!tags.overflow && tags.count == GVK::DrawResTags::kMaxTags,
+          "DrawResTags holds up to kMaxTags (16) without overflow");
+    tags.Add(GVK::DrawResTags::kMaxTags + 1, 1);
+    Check(tags.overflow && !tags.StillValid(), "17th image tag marks overflow");
+
+    GVK::DrawResTags range_tags;
+    range_tags.Add(GVK::ResCache::kMaxImageTag + 1, 1);
+    Check(range_tags.overflow && !range_tags.StillValid(),
+          "out-of-range image tag marks overflow");
+
+    GVK::HostRowIndices hi;
+    Check(hi.CanHostPrep() && hi.CanCacheInDrawCache(),
+          "fresh HostRowIndices allows HostPrep and DrawCache");
+    hi.ordinal_overflow = true;
+    Check(!hi.CanHostPrep() && hi.CanCacheInDrawCache(),
+          "ordinal_overflow blocks HostPrep but allows DrawCache");
+    hi.ordinal_overflow = false;
+    hi.has_storage_image = true;
+    Check(!hi.CanHostPrep() && hi.CanCacheInDrawCache(),
+          "has_storage_image blocks HostPrep but allows DrawCache");
+    hi.has_pending = true;
+    Check(!hi.CanHostPrep() && !hi.CanCacheInDrawCache(),
+          "has_pending blocks both HostPrep and DrawCache");
+}
+
+void TestDrawCacheOptAndTwoWayResCache() {
+    // 1. ResCache 2-way: find two image keys and two sampler keys that map to the same set.
+    auto res_cache = std::make_unique<GVK::ResCache>();
+    const GVK::ResCache::Epoch epoch{1, 1, 1};
+    GVK::ResCache::ImageKey ik0{{1, 2, 3, 4, 5, 6, 7, 8}, 0x100, 1, 0, false};
+    const u32 target_iset = GVK::ResCache::ImageSet(ik0);
+    GVK::ResCache::ImageKey ik1 = ik0;
+    for (u32 x = 2; x < 100000; ++x) {
+        ik1.dwords[0] = x;
+        if (GVK::ResCache::ImageSet(ik1) == target_iset) {
+            break;
+        }
+    }
+    GVK::ResCache::ImageKey ik2 = ik0;
+    for (u32 x = ik1.dwords[0] + 1; x < 200000; ++x) {
+        ik2.dwords[0] = x;
+        if (GVK::ResCache::ImageSet(ik2) == target_iset) {
+            break;
+        }
+    }
+    Check(GVK::ResCache::ImageSet(ik1) == target_iset &&
+              GVK::ResCache::ImageSet(ik2) == target_iset,
+          "found colliding ResCache image keys for 2-way test");
+    res_cache->StoreImage(ik0, epoch, 0, 0, 10, false, 1);
+    res_cache->StoreImage(ik1, epoch, 0, 0, 20, false, 2);
+    u64 seq = 0;
+    bool is_null = true;
+    Check(res_cache->LookupImage(ik0, epoch, seq, is_null) && seq == 10,
+          "2-way ResCache retains first colliding image");
+    Check(res_cache->LookupImage(ik1, epoch, seq, is_null) && seq == 20,
+          "2-way ResCache retains second colliding image");
+    // Touch ik0 so ik1 becomes LRU, then store ik2 -> ik1 evicted, ik0 and ik2 remain.
+    (void)res_cache->LookupImage(ik0, epoch, seq, is_null);
+    res_cache->StoreImage(ik2, epoch, 0, 0, 30, false, 3);
+    Check(res_cache->LookupImage(ik0, epoch, seq, is_null) && seq == 10,
+          "2-way ResCache keeps MRU image on 3rd store");
+    Check(!res_cache->LookupImage(ik1, epoch, seq, is_null),
+          "2-way ResCache evicts LRU image on 3rd store");
+    Check(res_cache->LookupImage(ik2, epoch, seq, is_null) && seq == 30,
+          "2-way ResCache stores 3rd image");
+
+    GVK::ResCache::SamplerKey sk0{{1, 2, 3, 4}, 0x200, 0, 1, false};
+    const u32 target_sset = GVK::ResCache::SamplerSet(sk0);
+    GVK::ResCache::SamplerKey sk1 = sk0;
+    for (u32 x = 2; x < 100000; ++x) {
+        sk1.raw4[0] = x;
+        if (GVK::ResCache::SamplerSet(sk1) == target_sset) {
+            break;
+        }
+    }
+    Check(GVK::ResCache::SamplerSet(sk1) == target_sset,
+          "found colliding ResCache sampler keys for 2-way test");
+    res_cache->StoreSampler(sk0, epoch, 11, 4);
+    res_cache->StoreSampler(sk1, epoch, 22, 5);
+    Check(res_cache->LookupSampler(sk0, epoch, seq) && seq == 11,
+          "2-way ResCache retains first colliding sampler");
+    Check(res_cache->LookupSampler(sk1, epoch, seq) && seq == 22,
+          "2-way ResCache retains second colliding sampler");
+
+    // 2. WitnessMemo 512x4 and DrawCache 1024x8 dimensions & multi-pass storage.
+    Check(GVK::WitnessMemo::kSets == 512 && GVK::WitnessMemo::kWays == 4,
+          "WitnessMemo is 512x4");
+    Check(GVK::DrawCache::kSets == 1024 && GVK::DrawCache::kWays == 8,
+          "DrawCache is 1024x8");
+    auto draw_cache = std::make_unique<GVK::DrawCache>();
+    GVK::PublishedPipeline pub_a{};
+    pub_a.formats_hash = 0xAAAA;
+    GVK::PublishedPipeline pub_b{};
+    pub_b.formats_hash = 0xBBBB;
+    GVK::DrawCache::Key dk{};
+    dk.vs = 0x1000;
+    dk.ps = 0x2000;
+    dk.material_hash = 0x5555;
+    auto& dset = draw_cache->sets[GVK::DrawCache::SetIndex(dk)];
+    dset[0].valid = true;
+    dset[0].key = dk;
+    dset[0].pub = &pub_a;
+    dset[1].valid = true;
+    dset[1].key = dk;
+    dset[1].pub = &pub_b;
+    const GVK::PublishedPipeline* found_b = nullptr;
+    for (u32 w = 0; w < GVK::DrawCache::kWays; ++w) {
+        if (dset[w].valid && GVK::DrawCache::KeysEqual(dset[w].key, dk) &&
+            dset[w].pub->formats_hash == 0xBBBB) {
+            found_b = dset[w].pub;
+            break;
+        }
+    }
+    Check(found_b == &pub_b, "DrawCache set can hold multiple passes with same key");
 }
 
 /// The streaming digest the recorder folds in while it walks: an overwrite of the ring buffer
@@ -3848,6 +3963,7 @@ int main() {
     TestSpanDeltaTrackerFastFinalize();
     TestDcbStreamSeedVersion();
     TestGranularSeedAndDrawCache();
+    TestDrawCacheOptAndTwoWayResCache();
     TestTargetHintFlagTracking();
     TestDcbStreamsInterleave();
     TestPacketClassification();
