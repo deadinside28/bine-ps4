@@ -118,12 +118,15 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(flat_only && FlatRootsUsable()) << 31) |
                       (u64(ShaderV2::ReadyBdaConstWanted()) << 32) |
                       (u64(ShaderV2::ReadyTypedLazyWindowWanted()) << 33) |
-                      (u64(GpuFlatPrepUsable() && ShaderV2::ReadyMotionParamFromRowWanted()) << 34);
+                      (u64(GpuFlatPrepUsable() && ShaderV2::ReadyMotionParamFromRowWanted()) << 34) |
+                      (u64(ShaderV2::ReadyNestedSrtWanted() && FlatRootsUsable()) << 35);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 
 bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
-               std::array<u32, 16>& bytes, std::string& reason) {
+               std::array<u32, 16>& bytes, std::string& reason,
+               std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans,
+               bool allow_nested) {
     using namespace GcnV2::Ir;
     const auto def = [&](u32 value) -> const Inst* {
         if (value == NoValue || value >= program.values.size()) return nullptr;
@@ -147,8 +150,33 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
         const auto var = VariableOf(info.var);
         return var.kind == VarKind::Sgpr ? var.index : ~0u;
     };
+    const auto level1_load = [&](u32 value, u32& out_root, u32& out_offset) -> bool {
+        const auto* inst = def(strip(value));
+        if (!inst || inst->op != Op::ScalarLoad || inst->imm >= program.mem.size()) return false;
+        const auto& m = program.mem[inst->imm];
+        if (m.kind != MemKind::ScalarLoad || m.resource_arg != NoArg ||
+            m.address_arg == NoArg || m.address_arg >= inst->args.size()) return false;
+        const auto* ptr = def(strip(inst->args[m.address_arg]));
+        if (!ptr || ptr->op != Op::Make64 || ptr->args.size() != 2) return false;
+        const u32 r = sgpr(ptr->args[0]);
+        if (r >= 15 || sgpr(ptr->args[1]) != r + 1) return false;
+        u64 off = u64(m.offset) + 4ull * u64(m.word);
+        if ((m.flags & MemImmOffset) == 0) {
+            if (m.offset_arg == NoArg || m.offset_arg >= inst->args.size()) return false;
+            const auto* o = def(strip(inst->args[m.offset_arg]));
+            if (!o || o->op != Op::Const) return false;
+            off += o->imm;
+        }
+        if (off + 4ull > 4096ull) return false;
+        out_root = r;
+        out_offset = u32(off);
+        return true;
+    };
     mask = 0;
     bytes.fill(0);
+    if (nested_spans != nullptr) {
+        nested_spans->clear();
+    }
     for (const auto& block : program.blocks) for (const auto& inst : block.insts) {
         if (!IsMemoryOp(inst.op) || inst.imm >= program.mem.size()) continue;
         const auto& mem = program.mem[inst.imm];
@@ -157,8 +185,6 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
         if (mem.address_arg == NoArg || mem.address_arg >= inst.args.size()) return reject();
         const auto* pointer = def(strip(inst.args[mem.address_arg]));
         if (!pointer || pointer->op != Op::Make64 || pointer->args.size() != 2) return reject();
-        const u32 root = sgpr(pointer->args[0]);
-        if (root >= 15 || sgpr(pointer->args[1]) != root + 1) return reject();
         u64 extent = u64(mem.offset) + u64(mem.words) * 4;
         if (mem.offset_arg != NoArg) {
             const auto* offset = def(strip(inst.args[mem.offset_arg]));
@@ -166,8 +192,38 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
             extent += offset->imm;
         }
         if (extent > 4096) return reject();
-        mask |= u16(1u << root);
-        bytes[root] = std::max(bytes[root], u32(extent));
+        const u32 root = sgpr(pointer->args[0]);
+        if (root < 15 && sgpr(pointer->args[1]) == root + 1) {
+            mask |= u16(1u << root);
+            bytes[root] = std::max(bytes[root], u32(extent));
+            continue;
+        }
+        u32 r0 = 0, off0 = 0, r1 = 0, off1 = 0;
+        if (allow_nested && nested_spans != nullptr &&
+            level1_load(pointer->args[0], r0, off0) &&
+            level1_load(pointer->args[1], r1, off1) &&
+            r0 == r1 && off1 == off0 + 4u && off0 + 8u <= 4096u) {
+            mask |= u16(1u << r0);
+            bytes[r0] = std::max(bytes[r0], off0 + 8u);
+            auto it = std::find_if(nested_spans->begin(), nested_spans->end(),
+                                   [&](const ShaderV2::ReadyNestedSrtSpan& s) {
+                                       return s.root == r0 && s.ptr_offset == off0;
+                                   });
+            if (it == nested_spans->end()) {
+                if (nested_spans->size() >= 8) {
+                    return reject();
+                }
+                nested_spans->push_back(ShaderV2::ReadyNestedSrtSpan{
+                    .root = u8(r0),
+                    .ptr_offset = off0,
+                    .bytes = u32(extent),
+                });
+            } else {
+                it->bytes = std::max(it->bytes, u32(extent));
+            }
+            continue;
+        }
+        return reject();
     }
     return true;
 }

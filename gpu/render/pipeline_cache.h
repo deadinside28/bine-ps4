@@ -116,6 +116,7 @@ struct V2ProgramModule {
     u16 ready_cpu_root_mask = 0;
     u16 ready_const_only_root_mask = 0;
     std::array<u32, 16> ready_root_bytes{};
+    std::vector<ShaderV2::ReadyNestedSrtSpan> ready_nested_srts;
     u16 ready_sharp_ud_mask = 0;
     bool ready_force_degamma = false;
     bool ready_scene_mip_bias = false;
@@ -158,6 +159,7 @@ struct PipelineSelection {
     std::array<u16, MaxShaderStages> v2_ready_cpu_root_masks{};
     std::array<u16, MaxShaderStages> v2_ready_const_only_root_masks{};
     std::array<std::array<u32, 16>, MaxShaderStages> v2_ready_root_bytes{};
+    std::array<std::vector<ShaderV2::ReadyNestedSrtSpan>, MaxShaderStages> v2_ready_nested_srts{};
     /// BB_V2_READY_TSHARP_INDEX: the stage's software-degamma flag, as baked into the module's
     /// image spec keys; the record path reproduces that key from the draw's T#.
     std::array<bool, MaxShaderStages> v2_ready_force_degamma{};

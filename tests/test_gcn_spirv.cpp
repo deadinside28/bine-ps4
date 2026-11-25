@@ -27,6 +27,8 @@
 #include "gcn/sharps.h"
 #include "games/game_profile.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
+#include "render/v2_ready_gate.h"
 #include "bbgpu/shaders/ready_flat_prep_comp.h"
 // RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
 // the project's own TUs do not use -Wclass-memaccess, only this -Werror test does.
@@ -7102,6 +7104,7 @@ int main() {
     TestReadyRectQuad();
     TestReadyMultiStageTess();
     TestReadyMultiStageGs();
+    TestReadyNestedSrt();
     TestReadyGpuFlatPrep();
     TestMultiWordScalarLoad();
     TestProgramNameSource();

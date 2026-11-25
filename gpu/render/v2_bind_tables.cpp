@@ -133,7 +133,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     // offsets 0,4,..,28): one mapped-range check and one copy, instead of a word loop per draw.
     const u32 count = std::min<u32>(binding.dwords, 8);
     const u32 full_mask = (1u << count) - 1;
-    if (count != 0 && (binding.table_mask & full_mask) == full_mask) {
+    if (count != 0 && binding.nested_mask == 0 && (binding.table_mask & full_mask) == full_mask) {
         const u32 base = binding.table_offset[0];
         // Stage A snapshotted this root before the constant engine could replace it: no guest
         // read and no mapped-range check (the live words may already be the next draw's).
@@ -191,7 +191,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     u32 first = ~0u;
     u32 last = 0;
     for (u32 i = 0; i < binding.dwords && i < 8; ++i) {
-        if ((binding.table_mask & (1u << i)) == 0) {
+        if ((binding.table_mask & (1u << i)) == 0 || (binding.nested_mask & (1u << i)) != 0) {
             continue;
         }
         if (StagedWord(staged, binding.source[i], binding.table_offset[i]) != nullptr) {
@@ -223,6 +223,44 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     }
     for (u32 i = 0; i < binding.dwords && i < 8; ++i) {
         if ((binding.table_mask & (1u << i)) != 0) {
+            if ((binding.nested_mask & (1u << i)) != 0) {
+                const u32 root = binding.source[i];
+                if (root + 1 >= flat.size()) {
+                    readable = false;
+                    continue;
+                }
+                u64 srt2 = 0;
+                bool have_staged = false;
+                if (const u8* w0 = StagedWord(staged, root, binding.ptr_offset[i])) {
+                    if (const u8* w1 = StagedWord(staged, root, binding.ptr_offset[i] + 4u)) {
+                        u32 lo = 0, hi = 0;
+                        std::memcpy(&lo, w0, sizeof(u32));
+                        std::memcpy(&hi, w1, sizeof(u32));
+                        srt2 = (u64(lo) | (u64(hi) << 32)) & address_mask;
+                        have_staged = true;
+                    }
+                }
+                if (!have_staged) {
+                    const VAddr srt1 = (u64(flat[root]) | (u64(flat[root + 1]) << 32)) & address_mask;
+                    const u64 ptr_addr = srt1 + binding.ptr_offset[i];
+                    if (srt1 == 0 || ptr_addr < srt1 || !IsMappedFast(ptr_addr, 8)) {
+                        NoteUnreadable(ptr_addr, 8);
+                        readable = false;
+                        continue;
+                    }
+                    std::array<u32, 2> ptr_words{};
+                    std::memcpy(ptr_words.data(), reinterpret_cast<const void*>(ptr_addr), 8);
+                    srt2 = (u64(ptr_words[0]) | (u64(ptr_words[1]) << 32)) & address_mask;
+                }
+                const u64 word_addr = srt2 + binding.table_offset[i];
+                if (srt2 == 0 || word_addr < srt2 || !IsMappedFast(word_addr, sizeof(u32))) {
+                    NoteUnreadable(word_addr, sizeof(u32));
+                    readable = false;
+                    continue;
+                }
+                std::memcpy(&dwords[i], reinterpret_cast<const void*>(word_addr), sizeof(u32));
+                continue;
+            }
             if (const u8* word = StagedWord(staged, binding.source[i], binding.table_offset[i])) {
                 std::memcpy(&dwords[i], word, sizeof(u32));
                 continue;

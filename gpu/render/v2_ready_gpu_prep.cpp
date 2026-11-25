@@ -97,8 +97,8 @@ constexpr u32 DeviceRowsSingle = GpuPrepDeviceSingleCapacity;
 constexpr u32 DeviceRowsMulti = GpuPrepDeviceMultiCapacity;
 constexpr u32 HostRowsSingle = GpuPrepHostSingleCapacity;
 constexpr u32 HostRowsMulti = GpuPrepHostMultiCapacity;
-static_assert(u64(DeviceRowsSingle) * sizeof(ReadyGpuDrawRow) +
-                  u64(DeviceRowsMulti) * sizeof(ReadyGpuMultiDrawRow) <=
+static_assert(u64(DeviceRowsSingle) * ReadyGpuRowBytes(false, true) +
+                  u64(DeviceRowsMulti) * ReadyGpuRowBytes(true, true) <=
               (64ull << 20));
 
 /// One front-to-back ring: a slot is only reused when the submission that read it finished. The
@@ -206,9 +206,11 @@ bool BuildPlan(const Pipeline& pipeline, ReadyGpuPrepPlan& plan) {
     plan.version = Shader::AbiV2::ReadyGpuPrepPlanVersion;
     const bool multistage = pipeline.IsMultiStageReady();
     const bool typed_hw = ShaderV2::ReadyTypedHwWanted() && FlatRootsUsable() && !multistage;
+    const bool nested_srt = ShaderV2::ReadyNestedSrtWanted() && FlatRootsUsable();
     plan.flags = (multistage ? Shader::AbiV2::ReadyGpuPrepPlanMultistage : 0u) |
-                 (typed_hw ? Shader::AbiV2::ReadyGpuPrepPlanTypedHw : 0u);
-    plan.row_stride = ReadyGpuRowBytes(multistage);
+                 (typed_hw ? Shader::AbiV2::ReadyGpuPrepPlanTypedHw : 0u) |
+                 (nested_srt ? Shader::AbiV2::ReadyGpuPrepPlanNestedSrt : 0u);
+    plan.row_stride = ReadyGpuRowBytes(multistage, nested_srt);
     if (typed_hw && !multistage && pipeline.VertexPulled() && !pipeline.IsCompute()) {
         // BB_V2_READY_TYPED_HW: the pulled attributes' V# locations are per pipeline; the prep
         // shader reads their words from the draw's user data once and stores the resolved base.
@@ -249,16 +251,53 @@ bool BuildPlan(const Pipeline& pipeline, ReadyGpuPrepPlan& plan) {
         const bool force_degamma = pipeline.ReadyForceDegamma(sw);
         u32 image_ordinal = 0;
         u32 sampler_ordinal = 0;
+        const int ext_idx =
+            sw == u32(Shader::SwStage::Vertex)
+                ? 0
+                : (sw == u32(Shader::SwStage::Fragment) ? 1 : -1);
+        const auto fill_nested = [](const ShaderV2::DescriptorBinding& d,
+                                    Shader::AbiV2::ReadyGpuPrepNestedDesc& out) {
+            out.nested_mask = d.nested_mask;
+            for (u32 i = 0; i < Shader::AbiV2::ReadyGpuPrepResolveWords; ++i) {
+                out.ptr_offset[i] = d.ptr_offset[i];
+            }
+        };
+        if (nested_srt && ext_idx >= 0) {
+            auto& ext = plan.ext[ext_idx];
+            const auto ns = pipeline.ReadyNestedSrts(sw);
+            ext.nested_srt_count =
+                u32(std::min<size_t>(ns.size(), ext.nested_srt.size()));
+            for (u32 i = 0; i < ext.nested_srt_count; ++i) {
+                ext.nested_srt[i] = Shader::AbiV2::ReadyGpuPrepNestedSrtEntry{
+                    .root = ns[i].root,
+                    .ptr_offset = ns[i].ptr_offset,
+                    .bytes = ns[i].bytes,
+                };
+            }
+        }
         for (const auto& descriptor : pipeline.V2Descriptors(sw)) {
             using ShaderV2::DescriptorKind;
             if (descriptor.kind == DescriptorKind::StorageBuffer) {
-                if (stage.vsharp_count >= stage.vsharp.size() ||
-                    descriptor.table_index >= Shader::AbiV2::ReadyFlatVSharpSlots) {
-                    continue;
+                if (descriptor.table_index < Shader::AbiV2::ReadyFlatVSharpSlots) {
+                    if (stage.vsharp_count >= stage.vsharp.size()) {
+                        continue;
+                    }
+                    auto& slot = stage.vsharp[stage.vsharp_count++];
+                    slot.slot = descriptor.table_index;
+                    FillResolve(descriptor, slot.resolve);
+                    if (nested_srt && ext_idx >= 0) {
+                        fill_nested(descriptor, plan.ext[ext_idx].vsharp_nested[slot.slot]);
+                    }
+                } else if (nested_srt && ext_idx >= 0 &&
+                           descriptor.table_index < Shader::AbiV2::ReadyFlatTotalVSharpSlots) {
+                    auto& ext = plan.ext[ext_idx];
+                    if (ext.vsharp_ext_count < ext.vsharp_ext.size()) {
+                        auto& slot = ext.vsharp_ext[ext.vsharp_ext_count++];
+                        slot.slot = descriptor.table_index;
+                        FillResolve(descriptor, slot.resolve);
+                        fill_nested(descriptor, ext.vsharp_nested[slot.slot]);
+                    }
                 }
-                auto& slot = stage.vsharp[stage.vsharp_count++];
-                slot.slot = descriptor.table_index;
-                FillResolve(descriptor, slot.resolve);
                 continue;
             }
             const bool image = descriptor.kind == DescriptorKind::SampledImage ||
@@ -276,6 +315,11 @@ bool BuildPlan(const Pipeline& pipeline, ReadyGpuPrepPlan& plan) {
             auto& slot = slots[count++];
             slot.ordinal = ordinal;
             FillResolve(descriptor, slot.resolve);
+            if (nested_srt && ext_idx >= 0) {
+                auto& ext = plan.ext[ext_idx];
+                fill_nested(descriptor, image ? ext.image_nested[ordinal]
+                                              : ext.sampler_nested[ordinal]);
+            }
             // The module's specialization key is fixed at compile time; resolving the first
             // draw's live T#/S# here used to freeze a null or unresolved key into the immutable
             // plan for every later draw of the pipeline.
@@ -378,14 +422,19 @@ bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
         VideoCore::MemoryType::HostCached, "v2 gpu prep verify");
     MakeRing(created->inputs, instance, InputCount, sizeof(ReadyGpuPrepInput),
              VideoCore::MemoryType::HostCached, "v2 gpu prep inputs");
-    MakeRing(created->device_single, instance, DeviceRowsSingle, sizeof(ReadyGpuDrawRow),
-             VideoCore::MemoryType::DeviceLocal, "v2 gpu prep rows");
-    MakeRing(created->device_multi, instance, DeviceRowsMulti, sizeof(ReadyGpuMultiDrawRow),
-             VideoCore::MemoryType::DeviceLocal, "v2 gpu prep multi rows");
-    MakeRing(created->host_single, instance, HostRowsSingle, sizeof(ReadyGpuDrawRow),
-             VideoCore::MemoryType::Stream, "v2 gpu prep host rows");
-    MakeRing(created->host_multi, instance, HostRowsMulti, sizeof(ReadyGpuMultiDrawRow),
-             VideoCore::MemoryType::Stream, "v2 gpu prep multi host rows");
+    const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
+    MakeRing(created->device_single, instance, DeviceRowsSingle,
+             ReadyGpuRowBytes(false, nested_srt), VideoCore::MemoryType::DeviceLocal,
+             "v2 gpu prep rows");
+    MakeRing(created->device_multi, instance, DeviceRowsMulti,
+             ReadyGpuRowBytes(true, nested_srt), VideoCore::MemoryType::DeviceLocal,
+             "v2 gpu prep multi rows");
+    MakeRing(created->host_single, instance, HostRowsSingle,
+             ReadyGpuRowBytes(false, nested_srt), VideoCore::MemoryType::Stream,
+             "v2 gpu prep host rows");
+    MakeRing(created->host_multi, instance, HostRowsMulti,
+             ReadyGpuRowBytes(true, nested_srt), VideoCore::MemoryType::Stream,
+             "v2 gpu prep multi host rows");
     if (!created->plans->Valid() || !created->control->Valid() || !created->inputs.Valid() ||
         !created->device_single.Valid() || !created->device_multi.Valid() ||
         !created->host_single.Valid() || !created->host_multi.Valid()) {
@@ -1020,7 +1069,7 @@ void GpuPrepFlushHostRow(u32 row_id, bool multistage) {
 }
 
 u64 GpuPrepRowBda(u64 rows_base, u32 row_id, bool multistage) noexcept {
-    return rows_base + u64(row_id) * ReadyGpuRowBytes(multistage);
+    return rows_base + u64(row_id) * ReadyGpuRowBytes(multistage, ShaderV2::ReadyNestedSrtWanted());
 }
 
 void GpuPrepNoteImageDeleted() noexcept {
