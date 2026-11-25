@@ -42,6 +42,8 @@ public:
         float frame_ms, near_plane, far_plane, vertical_fov;
         float sharpness;
         bool sharpen, reset, auto_exposure;
+        bool skip_rcas = false; ///< caller runs RCAS on MlsrOutputView()
+        bool lean = false;      ///< merge barriers between consecutive border clears
     };
 
     /// Records FSR 4 into `frame.cmdbuf`; the output stays in General. False when FSR 4
@@ -63,6 +65,8 @@ public:
     [[nodiscard]] bool Fatal() const noexcept;
     /// AMD's FSR DLLs (upscaler fsr_amd) were found and loaded.
     [[nodiscard]] bool AmdAvailable() const noexcept;
+    /// FSR 4.1.1 MLSR output view (RGBA16F) before RCAS, or null.
+    [[nodiscard]] vk::ImageView MlsrOutputView() const noexcept;
 
 private:
     struct Impl;

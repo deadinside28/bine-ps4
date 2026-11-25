@@ -58,6 +58,8 @@ struct Frame {
     float pre_exposure = 1.0f;
     float sharpness = 0.0f; ///< 0..1
     bool sharpen = false;
+    bool skip_rcas = false; ///< caller runs RCAS on MlsrOutputView()
+    bool lean = false;      ///< merge barriers between consecutive border clears
     bool reset = false;
     bool auto_exposure = true;
     /// 0..kFramesInFlight-1 chosen by the caller in submission order (the replay's constant ring
@@ -86,6 +88,8 @@ public:
     [[nodiscard]] std::string Describe() const;
     /// The model's name ("INT8 (RDNA2)"), static.
     [[nodiscard]] const char* ModelName() const;
+    /// MLSR output view (RGBA16F) before RCAS, for fused RCAS+encode when skip_rcas is set.
+    [[nodiscard]] VkImageView MlsrOutputView() const noexcept;
 
 private:
     struct Impl;

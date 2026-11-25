@@ -257,7 +257,8 @@ private:
                     bool hdr);
     /// Records FSR 4 into output_image; on a permanent failure FSR 3 takes over.
     bool RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image color, Fsr4Upscaler::Image depth,
-                    u32 w, u32 h, u32 ow, u32 oh, float frame_ms);
+                    u32 w, u32 h, u32 ow, u32 oh, float frame_ms, bool skip_rcas = false,
+                    bool lean = false);
     void RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth);
     /// Sharpness above 1 for FSR 3/4 (their RCAS stops at 1): one more RCAS pass over the target
     /// (output_image, or the 8-bit UI image with ldr) in General layout after the upscaler.
@@ -409,6 +410,8 @@ private:
     vk::UniqueDescriptorSetLayout fsr4_encode_desc_layout;
     vk::UniquePipelineLayout fsr4_encode_pipeline_layout;
     vk::UniquePipeline fsr4_encode_pipeline;
+    vk::UniquePipeline fsr4_encode_to_ui_pipeline;
+    vk::UniqueImageView ui_encode_view;
     vk::UniqueSampler fsr4_linear_sampler;
     vk::UniqueDescriptorSetLayout fsr4_reactive_desc_layout;
     vk::UniquePipelineLayout fsr4_reactive_pipeline_layout;
