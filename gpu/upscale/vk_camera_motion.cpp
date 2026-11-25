@@ -591,6 +591,9 @@ void CameraMotion::Overlay(VideoCore::ImageId frame) {
     auto& depth = texture_cache.GetImage(depth_id);
     auto& color = texture_cache.GetImage(frame);
     const auto depth_format = depth.info.pixel_format;
+    if (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage);
+    }
     if ((depth_format != vk::Format::eD32Sfloat && depth_format != vk::Format::eD32SfloatS8Uint) ||
         color.info.pixel_format != vk::Format::eR8G8B8A8Unorm ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eStorage) ||

@@ -379,8 +379,14 @@ void TemporalUpscaler::OnSceneComposite() {
                                 : std::array<u32, 2>{color.info.size.width, color.info.size.height};
     const u32 w = reduced ? scene_targets.Size().width : scene[0];
     const u32 h = reduced ? scene_targets.Size().height : scene[1];
-    if (w != width || h != height || !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+    if (w != width || h != height) {
         return;
+    }
+    if (!reduced && !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage);
+        if (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+            return;
+        }
     }
     scheduler.EndRendering();
     if (reduced) {

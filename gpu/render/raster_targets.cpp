@@ -890,6 +890,11 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             V2Ready::NoteWrittenTarget(image_id);
         }
         runtime.SetBackingSamples(bine_image, bine_key.color_samples[bine_cb]);
+        if (!bine_reduced && bine_image->BindingState().is_bound &&
+            instance.IsAttachmentFeedbackLoopLayoutSupported()) {
+            runtime.EnsureBackingUsage(bine_image,
+                                       vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT);
+        }
         const auto& bine_view = texture_cache.FindRenderTarget(image_id, desc);
         const u32 bine_slice = bine_view.info.range.base.layer;
         const u32 bine_mip = bine_view.info.range.base.level;
@@ -922,11 +927,13 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             ASSERT_MSG(!bine_image->BindingState().force_general,
                        "Having image both as storage and render target is unsupported");
             runtime.FlushBarriers();
+            const bool fb_supported =
+                instance.IsAttachmentFeedbackLoopLayoutSupported() &&
+                bool(bine_image->usage_flags & vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT);
             bine_needsBarrier |= runtime.Transit(
                 bine_image,
-                instance.IsAttachmentFeedbackLoopLayoutSupported()
-                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-                    : vk::ImageLayout::eGeneral,
+                fb_supported ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                             : vk::ImageLayout::eGeneral,
                 vk::PipelineStageFlagBits2::eColorAttachmentOutput, bine_colorAccess);
             bine_attachmentFeedbackLoop = true;
         } else {

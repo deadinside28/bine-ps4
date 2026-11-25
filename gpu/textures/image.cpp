@@ -28,23 +28,10 @@ namespace VideoCore {
 namespace {
 
 /// Every image can be copied, sampled and (but compressed ones) rendered to; color images and
-/// compressed ones (through uncompressed views) are storage images too, so a compute clear never
-/// needs a new image.
-vk::ImageUsageFlags UsageOf(const Vulkan::Instance& instance, const ImageInfo& info) {
-    vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferSrc |
-                                vk::ImageUsageFlagBits::eTransferDst |
-                                vk::ImageUsageFlagBits::eSampled;
-    if (info.props.is_block) {
-        return usage | vk::ImageUsageFlagBits::eStorage;
-    }
-    if (info.props.is_depth) {
-        return usage | vk::ImageUsageFlagBits::eDepthStencilAttachment;
-    }
-    usage |= vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage;
-    if (instance.IsAttachmentFeedbackLoopLayoutSupported()) {
-        usage |= vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
-    }
-    return usage;
+/// compressed ones (through uncompressed views) are storage images too unless BB_IMAGE_DCC_RT=1
+/// defers storage/feedback-loop usage on color targets to preserve DCC.
+vk::ImageUsageFlags UsageOf(const Vulkan::Instance& instance, const ImageInfo& info, bool dcc_rt) {
+    return ComputeImageUsage(info, instance.IsAttachmentFeedbackLoopLayoutSupported(), dcc_rt);
 }
 
 /// The format features those usages need (storage left out: it is always asked for and would
@@ -117,6 +104,8 @@ struct Recycled {
     VmaAllocation allocation;
     vk::Image image;
     vk::ImageCreateInfo ci;
+    std::array<vk::Format, HostImage::MaxViewFormats> view_formats{};
+    u32 view_format_count = 0;
     vk::DeviceSize size;
     std::chrono::steady_clock::time_point freed;
 };
@@ -140,11 +129,13 @@ std::chrono::seconds RecycleAge() {
     }();
     return age;
 }
-bool SameImage(const vk::ImageCreateInfo& a, const vk::ImageCreateInfo& b) {
+bool SameImage(const vk::ImageCreateInfo& a, std::span<const vk::Format> a_fmts,
+               const vk::ImageCreateInfo& b, std::span<const vk::Format> b_fmts) {
     return !a.pNext && !b.pNext && a.flags == b.flags && a.imageType == b.imageType &&
            a.format == b.format && a.extent == b.extent && a.mipLevels == b.mipLevels &&
            a.arrayLayers == b.arrayLayers && a.samples == b.samples && a.tiling == b.tiling &&
-           a.usage == b.usage && a.sharingMode == b.sharingMode;
+           a.usage == b.usage && a.sharingMode == b.sharingMode &&
+           a_fmts.size() == b_fmts.size() && std::ranges::equal(a_fmts, b_fmts);
 }
 /// The oldest (or expired) entries destroyed until at most `keep` bytes stay; under the mutex.
 void TrimLocked(vk::DeviceSize keep) {
@@ -178,6 +169,8 @@ HostImage::HostImage(HostImage&& other) noexcept
     : device{other.device}, allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
       allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
       image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{other.image_ci},
+      view_formats{other.view_formats},
+      view_format_count{std::exchange(other.view_format_count, 0)},
       size_bytes{std::exchange(other.size_bytes, 0)}, recyclable{other.recyclable} {}
 
 HostImage& HostImage::operator=(HostImage&& other) noexcept {
@@ -188,20 +181,29 @@ HostImage& HostImage::operator=(HostImage&& other) noexcept {
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
         image = std::exchange(other.image, VK_NULL_HANDLE);
         image_ci = other.image_ci;
+        view_formats = other.view_formats;
+        view_format_count = std::exchange(other.view_format_count, 0);
         size_bytes = std::exchange(other.size_bytes, 0);
         recyclable = other.recyclable;
     }
     return *this;
 }
 
-void HostImage::Create(const vk::ImageCreateInfo& create_info) {
+void HostImage::Create(const vk::ImageCreateInfo& create_info,
+                       std::span<const vk::Format> bine_viewFormats) {
     ASSERT(!image);
     image_ci = create_info;
+    image_ci.pNext = nullptr;
+    view_formats.fill(vk::Format::eUndefined);
+    view_format_count = u32(std::min<size_t>(view_formats.size(), bine_viewFormats.size()));
+    std::copy_n(bine_viewFormats.begin(), view_format_count, view_formats.begin());
     if (recyclable && RecycleCap() != 0) {
         std::scoped_lock lock{recycle_mutex};
         for (size_t i = recycled.size(); i-- > 0;) {
             auto& r = recycled[i];
-            if (r.allocator == allocator && SameImage(r.ci, image_ci)) {
+            if (r.allocator == allocator &&
+                SameImage(r.ci, {r.view_formats.data(), r.view_format_count}, image_ci,
+                          ViewFormats())) {
                 allocation = r.allocation;
                 image = r.image;
                 size_bytes = r.size;
@@ -217,17 +219,24 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
             }
         }
     }
+    vk::ImageCreateInfo local_ci = image_ci;
+    vk::ImageFormatListCreateInfo format_list{};
+    if (view_format_count > 0) {
+        format_list.viewFormatCount = view_format_count;
+        format_list.pViewFormats = view_formats.data();
+        local_ci.pNext = &format_list;
+    }
     // A spare made ahead on the spare thread (image_spares.h): no create or bind on this one.
-    if (recyclable && device && ImageSpares::Take(allocator, image_ci, image, allocation, size_bytes)) {
+    if (recyclable && device && ImageSpares::Take(allocator, local_ci, image, allocation, size_bytes)) {
         return;
     }
     const VmaAllocationCreateFlags dedicated =
-        ImageSpares::MemoryFlags(device, image_ci) & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        ImageSpares::MemoryFlags(device, local_ci) & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     const VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | dedicated,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
     };
-    const VkImageCreateInfo vk_create_info = image_ci;
+    const VkImageCreateInfo vk_create_info = local_ci;
     VkImage handle{};
     VmaAllocationInfo alloc_info{};
     BbStats::VkMemTimer timer{BbStats::t_vk_alloc, BbStats::n_vk_alloc};
@@ -241,7 +250,7 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
     if (!device) {
         result = vmaCreateImage(allocator, &vk_create_info, &alloc_ci, &handle, &allocation, &alloc_info);
     } else {
-        result = VkResult(device.createImage(&image_ci, nullptr, reinterpret_cast<vk::Image*>(&handle)));
+        result = VkResult(device.createImage(&local_ci, nullptr, reinterpret_cast<vk::Image*>(&handle)));
     }
     const bool split = bool(device);
     const auto t1 = split_now();
@@ -278,7 +287,7 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
     BbStats::image_new_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
     if (recyclable && device) {
-        ImageSpares::NoteMade(image_ci, size_bytes); // its shape gets spares from now on
+        ImageSpares::NoteMade(local_ci, size_bytes); // its shape gets spares from now on
     }
 }
 
@@ -299,8 +308,8 @@ void HostImage::Destroy() {
     }
     if (recyclable && RecycleCap() != 0 && size_bytes <= RecycleCap()) {
         std::scoped_lock lock{recycle_mutex};
-        recycled.push_back({allocator, allocation, image, image_ci, size_bytes,
-                            std::chrono::steady_clock::now()});
+        recycled.push_back({allocator, allocation, image, image_ci, view_formats,
+                            view_format_count, size_bytes, std::chrono::steady_clock::now()});
         recycled_bytes += size_bytes;
         TrimLocked(RecycleCap());
         image = vk::Image{};
@@ -314,6 +323,79 @@ void HostImage::Destroy() {
     allocation = {};
 }
 
+vk::ImageUsageFlags ComputeImageUsage(const ImageInfo& info, bool feedback_loop_supported,
+                                      bool dcc_rt) {
+    vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferSrc |
+                                vk::ImageUsageFlagBits::eTransferDst |
+                                vk::ImageUsageFlagBits::eSampled;
+    if (info.props.is_block) {
+        return usage | vk::ImageUsageFlagBits::eStorage;
+    }
+    if (info.props.is_depth) {
+        return usage | vk::ImageUsageFlagBits::eDepthStencilAttachment;
+    }
+    usage |= vk::ImageUsageFlagBits::eColorAttachment;
+    if (!dcc_rt) {
+        usage |= vk::ImageUsageFlagBits::eStorage;
+        if (feedback_loop_supported) {
+            usage |= vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
+        }
+    }
+    return usage;
+}
+
+ImageCreateSetup ComputeImageCreateSetup(const ImageInfo& info, vk::Format resolved_format,
+                                         bool feedback_loop_supported,
+                                         bool is_2d_view_of_3d_supported,
+                                         bool is_block_texel_view_supported, bool dcc_rt) {
+    ImageCreateSetup setup{};
+    setup.usage_flags = ComputeImageUsage(info, feedback_loop_supported, dcc_rt);
+    if (info.props.is_volume) {
+        setup.create_flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
+        if (is_2d_view_of_3d_supported) {
+            setup.create_flags |= vk::ImageCreateFlagBits::e2DViewCompatibleEXT;
+        }
+    }
+    if (info.props.is_block && is_block_texel_view_supported) {
+        setup.create_flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
+    }
+    if (!dcc_rt || info.props.is_block || info.props.is_depth) {
+        setup.create_flags |=
+            vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage;
+        return setup;
+    }
+    // Color images under BB_IMAGE_DCC_RT=1: only list UNORM/SRGB pairs that preserve DCC;
+    // single-format targets omit eMutableFormat and eExtendedUsage altogether.
+    if (resolved_format == vk::Format::eR8G8B8A8Unorm ||
+        resolved_format == vk::Format::eR8G8B8A8Srgb) {
+        setup.view_formats[0] = vk::Format::eR8G8B8A8Unorm;
+        setup.view_formats[1] = vk::Format::eR8G8B8A8Srgb;
+        setup.view_format_count = 2;
+        setup.create_flags |= vk::ImageCreateFlagBits::eMutableFormat;
+    } else if (resolved_format == vk::Format::eB8G8R8A8Unorm ||
+               resolved_format == vk::Format::eB8G8R8A8Srgb) {
+        setup.view_formats[0] = vk::Format::eB8G8R8A8Unorm;
+        setup.view_formats[1] = vk::Format::eB8G8R8A8Srgb;
+        setup.view_format_count = 2;
+        setup.create_flags |= vk::ImageCreateFlagBits::eMutableFormat;
+    }
+    return setup;
+}
+
+bool IsViewFormatAllowed(const HostImage& image, vk::Format view_format) {
+    if (view_format == image.image_ci.format) {
+        return true;
+    }
+    if (!(image.image_ci.flags & vk::ImageCreateFlagBits::eMutableFormat)) {
+        return false;
+    }
+    const auto formats = image.ViewFormats();
+    if (formats.empty()) {
+        return true;
+    }
+    return std::ranges::find(formats, view_format) != formats.end();
+}
+
 Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
              Common::SlotVector<ImageView>& slot_image_views_, const ImageInfo& info_)
     : guest_begin{info_.guest_address}, guest_end{info_.guest_address + info_.guest_size},
@@ -325,18 +407,8 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     image_uid = next_uid.Next();
     ASSERT(info.resources.levels <= Content().mip_hashes.size());
 
-    vk::ImageCreateFlags create_flags =
-        vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage;
-    if (info.props.is_volume) {
-        create_flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
-        if (instance.Is2dViewOf3dSupported()) {
-            create_flags |= vk::ImageCreateFlagBits::e2DViewCompatibleEXT;
-        }
-    }
-    if (info.props.is_block && instance.IsBlockTexelViewSupported()) {
-        create_flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
-    }
-    usage_flags = UsageOf(instance, info);
+    static const bool dcc_rt = bb_env_on("BB_IMAGE_DCC_RT");
+    usage_flags = UsageOf(instance, info, dcc_rt);
     format_features = FeaturesOf(usage_flags);
     if (info.props.is_depth) {
         aspect_mask = vk::ImageAspectFlagBits::eDepth;
@@ -346,6 +418,10 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     }
 
     const vk::Format format = instance.GetSupportedFormat(info.pixel_format, format_features);
+    const ImageCreateSetup setup = ComputeImageCreateSetup(
+        info, format, instance.IsAttachmentFeedbackLoopLayoutSupported(),
+        instance.Is2dViewOf3dSupported(), instance.IsBlockTexelViewSupported(), dcc_rt);
+    const vk::ImageCreateFlags create_flags = setup.create_flags;
     const vk::ImageType vk_type = VulkanType(info.type);
     const auto query = [&] {
         return instance.GetImageFormatProperties(format, vk_type, vk::ImageTiling::eOptimal,
@@ -391,7 +467,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         .tiling = vk::ImageTiling::eOptimal,
         .usage = usage_flags,
         .initialLayout = vk::ImageLayout::eUndefined,
-    });
+    }, setup.ViewFormats());
     Vulkan::SetObjectName(instance.GetDevice(), GetImage(), "image {}x{}x{} {} {} {:#x}+{:#x} L{} M{} S{}",
                           info.size.width, info.size.height, info.size.depth,
                           Gcn::NameOf(info.tile_mode), vk::to_string(info.pixel_format),
@@ -409,6 +485,25 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
     if (ensure_guest_samples && !replacement &&
         (backing->num_samples > 1) != (info.num_samples > 1)) {
         runtime->SetBackingSamples(this, info.num_samples);
+    }
+    ImageViewInfo effective_info = view_info;
+    if (!replacement && !info.props.is_depth && !info.props.is_block) {
+        const vk::ImageUsageFlags need_usage =
+            (view_info.is_storage && !(usage_flags & vk::ImageUsageFlagBits::eStorage))
+                ? vk::ImageUsageFlagBits::eStorage
+                : vk::ImageUsageFlags{};
+        const vk::Format view_format =
+            runtime->GetInstance().GetSupportedFormat(view_info.format, format_features);
+        const bool need_mutable_any = !IsViewFormatAllowed(backing->image, view_format);
+        if ((need_usage || need_mutable_any) &&
+            !runtime->EnsureBackingUsage(this, need_usage, need_mutable_any)) {
+            if (need_usage && !(usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+                effective_info.is_storage = false;
+            }
+            if (need_mutable_any && !IsViewFormatAllowed(backing->image, view_format)) {
+                effective_info.format = backing->image.image_ci.format;
+            }
+        }
     }
     if (replacement) {
         // The view of the host image: the guest's level/layer range clamped to the replacement's
@@ -444,15 +539,15 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
     }
     auto& infos = backing->image_view_infos;
     auto& ids = backing->image_view_ids;
-    if (backing->last_view < infos.size() && infos[backing->last_view] == view_info) {
+    if (backing->last_view < infos.size() && infos[backing->last_view] == effective_info) {
         return (*slot_image_views)[ids[backing->last_view]];
     }
-    if (const auto it = std::ranges::find(infos, view_info); it != infos.end()) {
+    if (const auto it = std::ranges::find(infos, effective_info); it != infos.end()) {
         backing->last_view = u32(it - infos.begin());
         return (*slot_image_views)[ids[backing->last_view]];
     }
-    const ImageViewId id = slot_image_views->insert(runtime->GetInstance(), view_info, *this);
-    infos.push_back(view_info);
+    const ImageViewId id = slot_image_views->insert(runtime->GetInstance(), effective_info, *this);
+    infos.push_back(effective_info);
     ids.push_back(id);
     return (*slot_image_views)[id];
 }
