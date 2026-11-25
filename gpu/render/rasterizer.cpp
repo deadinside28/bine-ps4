@@ -1029,7 +1029,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         const bool no_live_depth =
             ds.has_depth == 0 && ds.has_stencil == 0 && !regs.depth_control.depth_enable &&
             !regs.depth_control.stencil_enable && !regs.depth_control.depth_bounds_enable;
-        bool color_match = no_live_depth && live_formats.num_color_attachments > 0 &&
+        const bool allow_empty = GameVkDirect::DepthOnlyFmtEnabled();
+        bool color_match = no_live_depth &&
+                           (allow_empty || live_formats.num_color_attachments > 0) &&
                            live_formats.num_color_attachments ==
                                key_formats.num_color_attachments &&
                            live_formats.rasterization_samples ==

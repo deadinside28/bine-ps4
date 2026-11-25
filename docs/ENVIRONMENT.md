@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (427)
+## Tuning (428)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -202,6 +202,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_BATCH` | =1: batch consecutive same-pass BB_GAME_VK_DIRECT spans into one compute prep dispatch and one vkCmdExecuteCommands call (set to 0 to execute each span individually) |
 | `BB_GAME_VK_DIRECT_DELTA_FAST` | =1: finalize a span's register delta with reusable dense stamp arrays and an in-place sort instead of a vector copy and std::stable_sort (default: off) |
 | `BB_GAME_VK_DIRECT_DEPTH_MASK` | =0: do not mask inactive depth/stencil formats in BB_GAME_VK_DIRECT secondaries (default: on) |
+| `BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT` | =1 (default 0): allow D1 secondary recording and execution when num_color_attachments == 0 and inactive depth/stencil formats are masked to VK_FORMAT_UNDEFINED (e.g. ps == 0 with depth_enable == 0 && stencil_enable == 0) |
 | `BB_GAME_VK_DIRECT_DYN_DIFF` | =1: emit only changed dynamic-state groups inside each BB_GAME_VK_DIRECT secondary command buffer (first draw in a secondary emits all dynamic state; default: off) |
 | `BB_GAME_VK_DIRECT_EARLY_REJECT` | =0 (default 1): reject zero-index and motion_dynamic draws before program fetch/format/pipeline lookups (default: on) |
 | `BB_GAME_VK_DIRECT_GPU_VB_IB` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 use exact byte ranges instead of 64 KiB BlockShift blocks for HasGpuWrittenInRange, switch GPU-written VBs per-VA (not sticky per-pipeline) to pulled CatalogTwin, and bind GPU-written IBs from GpuMemory mirrors with a compute-to-index barrier |

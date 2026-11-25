@@ -4087,11 +4087,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     // Path B's variant hints still match the published pipeline. The omission is legal only under
     // VK_EXT_dynamic_rendering_unused_attachments (VUIDs 08914/08915); without the extension the
     // inheritance keeps the key's formats.
+    const vk::SampleCountFlagBits pre_mask_samples = formats.rasterization_samples;
     if (g_instance != nullptr && g_instance->HasDynamicRenderingUnusedAttachments()) {
         MaskGameVkDepthFormats(*effective, formats);
     }
     if (formats.num_color_attachments == 0 && formats.depth_format == vk::Format::eUndefined &&
-        formats.stencil_format == vk::Format::eUndefined) {
+        formats.stencil_format == vk::Format::eUndefined &&
+        !AllowAllMaskedDepthFormats(pre_mask_samples, formats)) {
         g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
         g_count.pipe_fmt_mismatch.fetch_add(1, std::memory_order_relaxed);
         ReportDrawReject("pipe_fmt_mismatch", "all_masked", stream, pub);
