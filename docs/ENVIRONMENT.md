@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (422)
+## Tuning (423)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -511,6 +511,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |
 | `BB_V2_STAGEA_SKIP` | =0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers |
 | `BB_V2_STAGEA_TABLES` | =0 (default 1): disable snapshotting the v2 SRT root tables on stage A (GPU-side tables into the constant ring, CPU-only tables into the packet) instead of noting them as pending reads |
+| `BB_V2_STRUCTURED_EXEC` | =1 (default 0, with BB_SHADER_V2=on): lift canonical divergent GCN if, if/else, and early-kill EXEC patterns into structured per-lane SPIR-V control flow (OpSelectionMerge / OpDemoteToHelperInvocationEXT) |
 | `BB_V2_SYNC_LIVE_ROOTS` | =0 (default 1): disable resolving a v2 SRT table root from live guest memory on stage B when no constant-RAM dump can run between the draw's stage A and its bind (without the draw pipeline); the root then keeps its snapshot and pending-read note as before |
 | `BB_V2_TABLE_DRAW_ID` | =0 (with BB_V2_TABLE=1, default 1): a table vertex module adds gl_DrawID to the pushed row and hands it to the fragment stage as a flat varying, so a run of consecutive rows needs one push constant and merges into one multi-draw (indirect draws and rect/quad lists keep the pushed row) |
 | `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
@@ -546,7 +547,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (417)
+## Diagnostics (418)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -922,6 +923,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_V2_CLIP_EMULATION` | =0 / 1 (diagnostic): force the emulated clip-distance varying on or off; off keeps the host's built-in clip/cull-distance interface instead (a host without that built-in rejects those modules). Empty: no override |
 | `BB_V2_COST` | =1: the recording thread's own time in the v2 draw's prepare, binder, plan resources (buffers, tables, images), flat record and the push/descriptor writes, without BB_SECTIONS' per-section atomics (printed every 5 s) |
 | `BB_V2_DEFER_STATS` | =1: count divergent blocks by whether lane selects can be deferred, an EXEC write prevents it, or a cross-lane operation needs the current values |
+| `BB_V2_EXEC_LIFT_STATS` | =1 (default 0, with BB_V2_STRUCTURED_EXEC=1): print structured EXEC lift and rejection counters at exit |
 | `BB_V2_FLAT_STATS` | =1: how each v2 stage's flat user-data record reached stage B (the stage-A constant-ring copy, or the stream fallback) and why the ring copy was missing (printed every 5 s) |
 | `BB_V2_INTERP` | =khr / khr-host / amd (diagnostic): force the fragment interpolation interface: KHR barycentrics with the hand-written per-vertex interpolation (khr, the emulated Turing profile), KHR barycentrics with the host interpolating (khr-host), or AMD explicit vertex parameters (amd). Empty: no override |
 | `BB_V2_MATERIAL_TRACE` | =1 (with BB_V2_COST=1): count the distinct material identities among the material memo's misses, the entries found but invalidated, and the distinct bindless release epochs, to tell a varied scene or a wiped cache from a key that still changes per draw |

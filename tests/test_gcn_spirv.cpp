@@ -42,12 +42,14 @@
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/exec.h"
+#include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
+#include "shader/v2/ir/dump.h"
 #include "shader/v2/ir/local_predicate.h"
 #include "shader/v2/pipeline.h"
 #include "render/pipeline_store.h"
@@ -6459,6 +6461,285 @@ void TestLocalPredicate() {
     }
 }
 
+void TestStructuredExec() {
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const auto make_branch = [](const char* name, s16 simm16) {
+        GcnInst br = Make(name, Encoding::SOPP, InstCategory::FlowControl);
+        br.control.sopp.simm = static_cast<u16>(simm16);
+        br.length = 4;
+        return br;
+    };
+    const auto make_saveexec = [](u32 s_save, OperandField src_field, u32 src_code) {
+        GcnInst inst = Make("S_AND_SAVEEXEC_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(inst, 0, src_field, src_code, ScalarType::Uint64);
+        Dst(inst, 0, OperandField::ScalarGPR, s_save, ScalarType::Uint64);
+        return inst;
+    };
+    const auto make_or_exec = [](u32 s_save) {
+        GcnInst inst = Make("S_OR_B64", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(inst, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Src(inst, 1, OperandField::ScalarGPR, s_save, ScalarType::Uint64);
+        Dst(inst, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        return inst;
+    };
+    const auto make_xor_exec = [](u32 s_save) {
+        GcnInst inst = Make("S_XOR_B64", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(inst, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        Src(inst, 1, OperandField::ScalarGPR, s_save, ScalarType::Uint64);
+        Dst(inst, 0, OperandField::ExecLo, 0, ScalarType::Uint64);
+        return inst;
+    };
+    const auto make_exp = [](u32 target, u32 en, u32 vm) {
+        GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+        exp.control.exp.target = target;
+        exp.control.exp.en = en;
+        exp.control.exp.done = 1;
+        exp.control.exp.vm = vm;
+        Src(exp, 0, OperandField::VectorGPR, 2);
+        Src(exp, 1, OperandField::VectorGPR, 2);
+        Src(exp, 2, OperandField::VectorGPR, 2);
+        Src(exp, 3, OperandField::VectorGPR, 2);
+        return exp;
+    };
+
+    const auto check = [&](std::vector<GcnInst> insts, bool expect_wave64,
+                           u32 expect_if, u32 expect_if_else, u32 expect_demote,
+                           bool expect_demote_op, std::string_view label) -> Cfg::ExecLiftStats {
+        for (GcnInst& inst : insts) {
+            if (inst.length == 0) {
+                inst.length = 4;
+            }
+        }
+        Cfg::Program cfg;
+        Cfg::BuildError cfg_error;
+        Expect(Cfg::Build(insts, cfg, &cfg_error),
+               std::string(label) + ": Cfg::Build: " + cfg_error.message);
+        Cfg::AnalyzeExec(insts, cfg);
+        Cfg::Dominators dominators;
+        Expect(Cfg::ComputeDominators(cfg, dominators),
+               std::string(label) + ": ComputeDominators");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dominators, loops), std::string(label) + ": FindLoops");
+        Cfg::Tree tree;
+        Expect(Cfg::Structure(cfg, dominators, loops, tree), std::string(label) + ": Structure");
+        Cfg::ExecLiftInfo exec_lifts;
+        Cfg::ExecLiftStats stats;
+        Cfg::LiftStructuredExec(insts, cfg, dominators, loops, tree, exec_lifts, &stats);
+        ExpectEq(stats.if_lifted, expect_if, std::string(label) + ": if_lifted");
+        ExpectEq(stats.if_else_lifted, expect_if_else, std::string(label) + ": if_else_lifted");
+        ExpectEq(stats.demote_lifted, expect_demote, std::string(label) + ": demote_lifted");
+
+        Ir::Program ir;
+        Ir::BuildError ir_error;
+        Expect(Ir::BuildIr(insts, cfg, dominators, tree, ir, &ir_error, &exec_lifts),
+               std::string(label) + ": BuildIr: " + ir_error.message);
+        Ir::EliminateLocalBallots(ir);
+        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const bool req_w64 = GcnV2::RequiresWave64(ir, plan, Spirv::Stage::Fragment);
+        ExpectEq(req_w64 ? 1 : 0, expect_wave64 ? 1 : 0,
+                 std::string(label) + ": RequiresWave64");
+
+        for (const u32 sg_size : {64u, 32u}) {
+            std::vector<u32> words;
+            Spirv::Error error;
+            const bool ok =
+                Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                                &error, nullptr, sg_size);
+            Expect(ok, std::string(label) + " sg=" + std::to_string(sg_size) + ": SPIR-V ok (" +
+                           error.reason + ")");
+            if (ok) {
+                Expect(Validate(words),
+                       std::string(label) + " sg=" + std::to_string(sg_size) + ": spirv-val");
+                const int demotes = CountOpcode(words, spv::Op::OpDemoteToHelperInvocationEXT);
+                if (expect_demote_op) {
+                    Expect(demotes > 0, std::string(label) + " sg=" + std::to_string(sg_size) +
+                                            ": has OpDemoteToHelperInvocationEXT");
+                }
+            }
+        }
+        return stats;
+    };
+
+    // 1. Canonical divergent if (cond) { then }.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst vadd = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(vadd, 0, OperandField::VectorGPR, 0);
+        Src(vadd, 1, OperandField::VectorGPR, 1);
+        Dst(vadd, 0, OperandField::VectorGPR, 2);
+
+        // [0] cmp, [1] saveexec, [2] cbranch_execz +1 (to [4]), [3] vadd, [4] or_exec, [5] exp, [6] end
+        check({cmp, make_saveexec(4, OperandField::VccLo, 0), make_branch("S_CBRANCH_EXECZ", 1),
+               vadd, make_or_exec(4), make_exp(0, 0xF, 1), end},
+              /*expect_wave64=*/false, 1, 0, 0, false, "structured_exec if");
+    }
+
+    // 2. Canonical divergent if (cond) { then } else { else_ }.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst vadd = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(vadd, 0, OperandField::VectorGPR, 0);
+        Src(vadd, 1, OperandField::VectorGPR, 1);
+        Dst(vadd, 0, OperandField::VectorGPR, 2);
+
+        GcnInst vsub = Make("V_SUB_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(vsub, 0, OperandField::VectorGPR, 0);
+        Src(vsub, 1, OperandField::VectorGPR, 1);
+        Dst(vsub, 0, OperandField::VectorGPR, 2);
+
+        // [0] cmp, [1] saveexec, [2] cbranch_execz +2 (to [5]=else_hdr),
+        // [3] vadd, [4] s_branch +3 (to [8]=merge),
+        // [5] xor_exec, [6] cbranch_execz +1 (to [8]=merge),
+        // [7] vsub, [8] or_exec, [9] exp, [10] end
+        check({cmp, make_saveexec(4, OperandField::VccLo, 0), make_branch("S_CBRANCH_EXECZ", 2),
+               vadd, make_branch("S_BRANCH", 3), make_xor_exec(4),
+               make_branch("S_CBRANCH_EXECZ", 1), vsub, make_or_exec(4), make_exp(0, 0xF, 1), end},
+              /*expect_wave64=*/false, 0, 1, 0, false, "structured_exec if/else");
+    }
+
+    // 3. Nested if/else inside if.
+    {
+        GcnInst cmp1 = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp1, 0, OperandField::VectorGPR, 0);
+        Src(cmp1, 1, OperandField::VectorGPR, 1);
+        Dst(cmp1, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst cmp2 = Make("V_CMP_GT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp2, 0, OperandField::VectorGPR, 0);
+        Src(cmp2, 1, OperandField::VectorGPR, 3);
+        Dst(cmp2, 0, OperandField::ScalarGPR, 2, ScalarType::Uint64);
+
+        GcnInst vadd = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(vadd, 0, OperandField::VectorGPR, 0);
+        Src(vadd, 1, OperandField::VectorGPR, 1);
+        Dst(vadd, 0, OperandField::VectorGPR, 2);
+
+        GcnInst vsub = Make("V_SUB_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(vsub, 0, OperandField::VectorGPR, 0);
+        Src(vsub, 1, OperandField::VectorGPR, 1);
+        Dst(vsub, 0, OperandField::VectorGPR, 2);
+
+        // [0] cmp1, [1] saveexec s4, [2] cbranch_execz +9 (to [12]),
+        // [3] cmp2, [4] saveexec s6, [5] cbranch_execz +2 (to [8]),
+        // [6] vadd, [7] s_branch +3 (to [11]),
+        // [8] xor_exec s6, [9] cbranch_execz +1 (to [11]),
+        // [10] vsub, [11] or_exec s6, [12] or_exec s4, [13] exp, [14] end
+        check({cmp1, make_saveexec(4, OperandField::VccLo, 0), make_branch("S_CBRANCH_EXECZ", 9),
+               cmp2, make_saveexec(6, OperandField::ScalarGPR, 2), make_branch("S_CBRANCH_EXECZ", 2),
+               vadd, make_branch("S_BRANCH", 3), make_xor_exec(6),
+               make_branch("S_CBRANCH_EXECZ", 1), vsub, make_or_exec(6), make_or_exec(4),
+               make_exp(0, 0xF, 1), end},
+              /*expect_wave64=*/false, 1, 1, 0, false, "structured_exec nested if/else");
+    }
+
+    // 4. Early discard / Demote (B1c): V_CMPX_LT_F32 + S_CBRANCH_EXECZ kill_block.
+    {
+        GcnInst cmpx = Make("V_CMPX_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmpx, 0, OperandField::VectorGPR, 0);
+        Src(cmpx, 1, OperandField::VectorGPR, 1);
+
+        // [0] cmpx, [1] cbranch_execz +2 (to [4]=kill), [2] exp mrt0, [3] end,
+        // [4] exp null, [5] end
+        check({cmpx, make_branch("S_CBRANCH_EXECZ", 2), make_exp(0, 0xF, 1), end,
+               make_exp(9, 0x0, 1), end},
+              /*expect_wave64=*/false, 0, 0, 1, true, "structured_exec early demote");
+    }
+
+    // 5. Negative: live-out SGPR inside then -> rejected.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst smov = Make("S_MOV_B32", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(smov, 0, OperandField::SignedConstIntPos, 129);
+        Dst(smov, 0, OperandField::ScalarGPR, 10);
+
+        GcnInst sadd = Make("S_ADD_I32", Encoding::SOP2, InstCategory::ScalarALU);
+        Src(sadd, 0, OperandField::ScalarGPR, 10);
+        Src(sadd, 1, OperandField::SignedConstIntPos, 129);
+        Dst(sadd, 0, OperandField::ScalarGPR, 11);
+
+        const auto stats = check(
+            {cmp, make_saveexec(4, OperandField::VccLo, 0), make_branch("S_CBRANCH_EXECZ", 1),
+             smov, make_or_exec(4), sadd, make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/true, 0, 0, 0, false, "structured_exec neg live-out SGPR");
+        ExpectEq(stats.rejected_live_out_sgpr, 1u, "neg live-out SGPR reason");
+    }
+
+    // 6. Negative: V_READFIRSTLANE_B32 inside then -> rejected.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst rfl = Make("V_READFIRSTLANE_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(rfl, 0, OperandField::VectorGPR, 0);
+        Dst(rfl, 0, OperandField::ScalarGPR, 10);
+
+        const auto stats = check(
+            {cmp, make_saveexec(4, OperandField::VccLo, 0), make_branch("S_CBRANCH_EXECZ", 1),
+             rfl, make_or_exec(4), make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/true, 0, 0, 0, false, "structured_exec neg V_READFIRSTLANE");
+        ExpectEq(stats.rejected_cross_lane, 1u, "neg V_READFIRSTLANE reason");
+    }
+
+    // 7. Negative: V_ADD_I32 (carry) inside then -> rejected.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst add = Make("V_ADD_I32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(add, 0, OperandField::VectorGPR, 0);
+        Src(add, 1, OperandField::VectorGPR, 1);
+        Dst(add, 0, OperandField::VectorGPR, 2);
+        Dst(add, 1, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        const auto stats = check(
+            {cmp, make_saveexec(4, OperandField::VccLo, 0), make_branch("S_CBRANCH_EXECZ", 1),
+             add, make_or_exec(4), make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/true, 0, 0, 0, false, "structured_exec neg V_ADD_I32 carry");
+        ExpectEq(stats.rejected_cross_lane, 1u, "neg V_ADD_I32 carry reason");
+    }
+
+    // 8. Negative: S_WQM_B64 + implicit-LOD IMAGE_SAMPLE inside then -> rejected.
+    {
+        GcnInst cmp = Make("V_CMP_LT_F32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::VectorGPR, 1);
+        Dst(cmp, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+
+        GcnInst wqm = Make("S_WQM_B64", Encoding::SOP1, InstCategory::ScalarALU);
+        Src(wqm, 0, OperandField::ScalarGPR, 6, ScalarType::Uint64);
+        Dst(wqm, 0, OperandField::ScalarGPR, 8, ScalarType::Uint64);
+
+        GcnInst sample = Make("IMAGE_SAMPLE", Encoding::MIMG, InstCategory::VectorMemory);
+        sample.control.mimg.dmask = 0xF;
+        Src(sample, 0, OperandField::VectorGPR, 0);
+        Src(sample, 2, OperandField::ScalarGPR, 1);
+        Src(sample, 3, OperandField::ScalarGPR, 3);
+        Dst(sample, 0, OperandField::VectorGPR, 2);
+
+        const auto stats = check(
+            {cmp, make_saveexec(20, OperandField::VccLo, 0), make_branch("S_CBRANCH_EXECZ", 2),
+             wqm, sample, make_or_exec(20), make_exp(0, 0xF, 1), end},
+            /*expect_wave64=*/true, 0, 0, 0, false, "structured_exec neg S_WQM+IMAGE_SAMPLE");
+        ExpectEq(stats.rejected_wqm_sample, 1u, "neg S_WQM+IMAGE_SAMPLE reason");
+    }
+}
+
 void TestFrontEndCacheAndTranslateOptions() {
     constexpr u32 EndPgm = 0xBF810000u;
     constexpr u32 CvtU32F32 = 7; // VOP1
@@ -6899,6 +7180,7 @@ int main() {
     TestGrassTrampleAsset();
     TestAutoWave32();
     TestLocalPredicate();
+    TestStructuredExec();
     TestFrontEndCacheAndTranslateOptions();
     TestDeterministicOutput();
     if (failures == 0) {
