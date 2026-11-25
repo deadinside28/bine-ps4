@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (423)
+## Tuning (424)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -216,6 +216,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_RANGE_FAST` | =1: ObserveDcbRange's repeated-call fast path runs without the context lock; streams are owner-thread state and a submission only closes the build (default: off) |
 | `BB_GAME_VK_DIRECT_RES_CACHE` | =0 (default 1): cache per-GX-thread T#/S# Ready registration results keyed by sharp words, spec key, memo stamp and target write generation (default: on) |
 | `BB_GAME_VK_DIRECT_SCALE_KEY` | =0 (default 1): resolve each recorded draw's effective target_scale and scene_size from its render targets and published UI redirect so UI/scene transitions do not bake a stale scale (default: on; =0 restores raw PassEnv) |
+| `BB_GAME_VK_DIRECT_STATICS_EXT` | =1 (default 0): move depth clip enable, depth clip negative-one-to-one, and depth clamp enable to VK_EXT_extended_dynamic_state3 dynamic state when supported, and mask non-pipeline fields in CB_COLOR_CONTROL, CB_COLOR_ATTRIB, and DB_Z_INFO/DB_STENCIL_INFO |
 | `BB_GAME_VK_DIRECT_STATICS_MASK` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 mask dynamic/unused bits in SnapshotMatchesWrittenStatics (and PA_CL_CLIP_CNTL in HashModuleInputs) to match HashStatics/pipeline state, and fall back per-draw to the pulled CatalogTwin on ResolveHwVertexBuffers failure |
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
 | `BB_GAME_VK_DIRECT_UPSCALER` | =0 (default 1 with BB_GAME_VK_DIRECT): capture Bloodborne's 864-byte scene camera constants and compute pass V2 jitter in ExecuteGameVkSpan so temporal upscalers (FSR 3.1 / FSR 4) run in D1 |

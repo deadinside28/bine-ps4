@@ -15,6 +15,7 @@
 #include "common/serdes.h"
 #include "games/game_profile.h"
 #include "render/gcn_to_vk.h"
+#include "render/game_vk_state.h"
 #include "render/pipeline.h"
 #include "render/pipeline_common.h"
 #include "render/pipeline_rendering_formats.h"
@@ -61,6 +62,17 @@ boost::container::static_vector<vk::DynamicState, 32> DynamicStates(const Instan
     }
     if (instance.IsDynamicColorWriteMaskSupported()) {
         states.push_back(State::eColorWriteMaskEXT);
+    }
+    if (GameVkDirect::StaticsExtEnabled()) {
+        if (instance.IsDynamicDepthClipEnableSupported()) {
+            states.push_back(State::eDepthClipEnableEXT);
+        }
+        if (instance.IsDynamicDepthClipNegativeOneToOneSupported()) {
+            states.push_back(State::eDepthClipNegativeOneToOneEXT);
+        }
+        if (instance.IsDynamicDepthClampEnableSupported()) {
+            states.push_back(State::eDepthClampEnableEXT);
+        }
     }
     if (instance.IsVertexInputDynamicState()) {
         states.push_back(State::eVertexInputEXT);

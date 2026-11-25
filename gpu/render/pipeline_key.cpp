@@ -53,6 +53,7 @@ extern char** environ;
 #include "render/game_vk_state.h"
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"
+#include "render/game_vk_state.h"
 #include "render/pipeline_motion.h"
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
@@ -295,6 +296,10 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
 
 u32 PipelineCache::FillColorTargets(const Gcn::Regs& regs, GraphicsPipelineKey& key,
                                     const bool keep_tmask_zero) {
+    if (GameVkDirect::StaticsExtEnabled() &&
+        (regs.ps_program.Address<u64>() == 0 || regs.color_shader_mask.raw == 0)) {
+        return 0;
+    }
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     u32 num_bound = 0;
@@ -365,9 +370,18 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     } else {
         graphics_key.z_format = Gcn::DepthBuffer::ZFormat::Invalid;
     }
-    graphics_key.depth_clamp_enable = !regs.depth_render_override.disable_viewport_clamp;
-    graphics_key.depth_clip_enable = regs.clipper_control.ZclipEnable();
-    graphics_key.clip_space = regs.clipper_control.clip_space;
+    const bool ext = GameVkDirect::StaticsExtEnabled();
+    graphics_key.depth_clamp_enable =
+        (ext && instance.IsDynamicDepthClampEnableSupported())
+            ? false
+            : !regs.depth_render_override.disable_viewport_clamp;
+    graphics_key.depth_clip_enable =
+        (ext && instance.IsDynamicDepthClipEnableSupported()) ? false
+                                                              : regs.clipper_control.ZclipEnable();
+    graphics_key.clip_space =
+        (ext && instance.IsDynamicDepthClipNegativeOneToOneSupported())
+            ? Gcn::ClipSpace::ZeroToW
+            : regs.clipper_control.clip_space;
     graphics_key.provoking_vtx_last = regs.polygon_control.provoking_vtx_last;
     graphics_key.prim_type = regs.primitive_type;
     graphics_key.polygon_mode = regs.polygon_control.PolyMode();
@@ -376,7 +390,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     graphics_key.logic_op = regs.color_control.rop3;
     graphics_key.depth_samples = db_enabled ? db.NumSamples() : 1;
     graphics_key.num_samples = graphics_key.depth_samples;
-    graphics_key.cb_shader_mask = regs.color_shader_mask;
+    graphics_key.cb_shader_mask =
+        (ext && regs.ps_program.Address<u64>() == 0) ? Gcn::ColorBufferMask{0}
+                                                     : regs.color_shader_mask;
 
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;

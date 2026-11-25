@@ -87,7 +87,11 @@ inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
 /// motion eligibility. Words outside static pipeline state (purely dynamic state like cull, depth
 /// control, stencil ref, viewport/scissor, depth bounds, blend constants) return 0 so changing them
 /// does not invalidate static seed/draw caches.
-[[nodiscard]] constexpr u32 StaticSeedWordMask(u32 word, bool mask_statics = true) noexcept {
+[[nodiscard]] constexpr u32 StaticSeedWordMask(u32 word, bool mask_statics = true,
+                                             bool statics_ext = false,
+                                             bool dyn_clip_space = false,
+                                             bool dyn_depth_clip = false,
+                                             bool dyn_depth_clamp = false) noexcept {
     if (!InSnapshotRanges(word)) {
         return 0u;
     }
@@ -95,13 +99,32 @@ inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
     case 0xA205: // PA_SU_SC_MODE_CNTL: PolyMode (bits 3..7) + provoking_vtx_last (bit 19)
         return mask_statics ? 0x000800F8u : ~0u;
     case 0xA204: // PA_CL_CLIP_CNTL: user_clip_plane_enable (0..5), clip_disable (16), clip_space (19), ZclipEnable (26..27)
+        if (statics_ext) {
+            u32 mask = 0x0000003Fu;
+            if (!dyn_clip_space) {
+                mask |= 0x00080000u;
+            }
+            if (!dyn_depth_clip) {
+                mask |= 0x0C000000u;
+            }
+            return mask;
+        }
         return mask_statics ? 0x0C09003Fu : ~0u;
     case 0xA003: // DB_RENDER_OVERRIDE: disable_viewport_clamp (bit 17)
+        if (statics_ext) {
+            return dyn_depth_clamp ? 0u : 0x00020000u;
+        }
         return mask_statics ? 0x00020000u : ~0u;
     case 0xA202: // CB_COLOR_CONTROL: degamma_enable (3), mode (4..6), rop3 (16..23)
+        if (statics_ext) {
+            return 0x00FF0070u;
+        }
         return mask_statics ? 0x00FF0078u : ~0u;
     case 0xA2D6: // VGT_LS_HS_CONFIG: num_patches + hs_input_cp + hs_output_cp (bits 0..19)
         return mask_statics ? 0x000FFFFFu : ~0u;
+    case 0xA010: // DB_Z_INFO: format (0..1) + num_samples (2..3)
+    case 0xA011: // DB_STENCIL_INFO: format (0..3)
+        return statics_ext ? 0x0000000Fu : ~0u;
     case 0xA2D5: // VGT_SHADER_STAGES_EN
     case 0xC242: // VGT_PRIMITIVE_TYPE
     case 0xA203: // DB_SHADER_CONTROL
@@ -114,8 +137,6 @@ inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
     case 0xA2A8: // VGT_INSTANCE_STEP_RATE_0
     case 0xA2A9: // VGT_INSTANCE_STEP_RATE_1
     case 0xA2F8: // PA_SC_AA_CONFIG
-    case 0xA010: // DB_Z_INFO
-    case 0xA011: // DB_STENCIL_INFO
     case 0xA012: // DB_Z_READ_BASE
     case 0xA013: // DB_STENCIL_READ_BASE
         return ~0u;
@@ -129,6 +150,9 @@ inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
     }
     if (word >= 0xA318 && word < 0xA390) { // CB_COLOR0..7: base (+0), info (+4), attrib (+5)
         const u32 off = (word - 0xA318) % 15;
+        if (off == 5 && statics_ext) {
+            return 0x0001F000u; // num_samples_log2 (12..14) + num_fragments_log2 (15..16)
+        }
         return (off == 0 || off == 4 || off == 5) ? ~0u : 0u;
     }
     return 0u;
@@ -186,18 +210,21 @@ enum class StaticsMismatchKind : u32 {
 [[nodiscard]] const char* StaticsMismatchName(StaticsMismatchKind kind) noexcept;
 
 [[nodiscard]] inline bool StaticsMaskEnabled() noexcept;
+[[nodiscard]] inline bool StaticsExtEnabled() noexcept;
 
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same
 /// pipeline is used with different targets), and HashStatics uses them only through `bound`.
 [[nodiscard]] bool SnapshotMatchesWrittenStatics(
     const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, std::span<const u64> written,
-    u32 written_words, bool mask_statics = StaticsMaskEnabled()) noexcept;
+    u32 written_words, bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept;
 
 /// Diagnostic version of SnapshotMatchesWrittenStatics: returns the first mismatch reason.
 [[nodiscard]] StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(
     const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, std::span<const u64> written,
-    u32 written_words, bool mask_statics = StaticsMaskEnabled()) noexcept;
+    u32 written_words, bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept;
 
 /// A fixed-function pipeline state hash over the fields GraphicsPipelineKey takes from the
 /// registers (the attachment formats/samples, blend, logic op, primitive assembly, clip and
@@ -207,14 +234,16 @@ enum class StaticsMismatchKind : u32 {
 /// consuming side.
 [[nodiscard]] u64 HashGamePipelineStaticState(
     const Gcn::Regs& regs, u32 prim_topology,
-    bool mask_statics = StaticsMaskEnabled()) noexcept;
+    bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept;
 
 /// The same hash without the parts derived from colour/depth attachment formats: a sliced DCB
 /// that never wrote a CB_COLOR* / DB_* register still names the shader pair and the remaining
 /// static state, and the (vs, ps) template may supply the formats.
 [[nodiscard]] u64 HashGamePipelineStaticStateNoFormats(
     const Gcn::Regs& regs, u32 prim_topology,
-    bool mask_statics = StaticsMaskEnabled()) noexcept;
+    bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept;
 
 /// The draw state the v2 stage modules bake in that the fixed-function key alone does not name:
 /// the fragment stage's interpolant registers (SPI_PS_INPUT_ENA/ADDR/CNTL, SPI_PS_IN_CONTROL,
@@ -225,7 +254,8 @@ enum class StaticsMismatchKind : u32 {
 /// directory entry published for one must not serve the other. Folded into HashStatics, so the
 /// exact key, the span check and the seed hash all see it. A pure function of the register file.
 [[nodiscard]] u64 HashModuleInputs(const Gcn::Regs& regs,
-                                   bool mask_statics = StaticsMaskEnabled()) noexcept;
+                                   bool mask_statics = StaticsMaskEnabled(),
+                                   bool statics_ext = StaticsExtEnabled()) noexcept;
 
 /// Render-target and depth/stencil target identity: attachment base addresses and extents
 /// CB_TARGET_MASK/CB_SHADER_MASK select, depth/stencil addresses, the screen scissor and the
@@ -402,6 +432,10 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
     static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_STATICS_MASK");
     return enabled;
 }
+[[nodiscard]] inline bool StaticsExtEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_STATICS_EXT");
+    return enabled;
+}
 
 /// Whether the draw's registers bind a depth or stencil attachment the GPU may read or write:
 /// the pass instance then needs the target, and its key formats must stay in the inheritance.
@@ -455,8 +489,15 @@ struct DynamicDeviceCaps {
     bool patch_list_restart = false;
     bool inherited_queries = false;
     bool occlusion_query_precise = false;
+    bool dynamic_depth_clip_enable = false;
+    bool dynamic_depth_clip_negative_one_to_one = false;
+    bool dynamic_depth_clamp_enable = false;
+    bool depth_clip_enable = false;
 };
-static_assert(sizeof(DynamicDeviceCaps) == 20, "no padding bytes in DynamicDeviceCaps");
+static_assert(sizeof(DynamicDeviceCaps) == 24, "no padding bytes in DynamicDeviceCaps");
+
+void SetDynamicDeviceCaps(const DynamicDeviceCaps& caps) noexcept;
+[[nodiscard]] const DynamicDeviceCaps& GetDynamicDeviceCaps() noexcept;
 
 void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
                       const float target_scale[2], const DynamicDeviceCaps& caps,
@@ -509,6 +550,9 @@ struct EmittedDynamicState {
     bool rasterizer_discard = false;
     vk::CullModeFlags cull_mode = vk::CullModeFlagBits::eNone;
     vk::FrontFace front_face = vk::FrontFace::eCounterClockwise;
+    bool depth_clip_enable = false;
+    bool depth_clip_negative_one_to_one = false;
+    bool depth_clamp_enable = false;
 
     bool has_write_masks = false;
     std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> write_masks{};

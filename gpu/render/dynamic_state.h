@@ -65,6 +65,15 @@ public:
     template <typename Emit>
     void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
                     bool feedback_loop_supported, Emit&& emit) {
+        CommitWith(depth_bounds_supported, color_write_mask_supported, feedback_loop_supported,
+                   false, false, false, std::forward<Emit>(emit));
+    }
+
+    template <typename Emit>
+    void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
+                    bool feedback_loop_supported, bool depth_clip_enable_supported,
+                    bool depth_clip_neg_one_to_one_supported, bool depth_clamp_enable_supported,
+                    Emit&& emit) {
         using Face = vk::StencilFaceFlagBits;
         const u32 pending = dirty & ~Deferred();
         if (pending == 0) {
@@ -172,6 +181,17 @@ public:
                                                        : vk::ImageAspectFlagBits::eNone);
             });
         }
+        if (changed(DepthClipEnableBit) && depth_clip_enable_supported) {
+            emit([v = depth_clip_enable](vk::CommandBuffer c) { c.setDepthClipEnableEXT(v); });
+        }
+        if (changed(DepthClipNegativeOneToOneBit) && depth_clip_neg_one_to_one_supported) {
+            emit([v = depth_clip_negative_one_to_one](vk::CommandBuffer c) {
+                c.setDepthClipNegativeOneToOneEXT(v);
+            });
+        }
+        if (changed(DepthClampEnableBit) && depth_clamp_enable_supported) {
+            emit([v = depth_clamp_enable](vk::CommandBuffer c) { c.setDepthClampEnableEXT(v); });
+        }
         dirty &= ~pending;
     }
 
@@ -251,6 +271,15 @@ public:
     void SetAttachmentFeedbackLoopEnabled(bool v) {
         Update(feedback_loop, v, FeedbackLoopBit);
     }
+    void SetDepthClipEnabled(bool v) {
+        Update(depth_clip_enable, v, DepthClipEnableBit);
+    }
+    void SetDepthClipNegativeOneToOne(bool v) {
+        Update(depth_clip_negative_one_to_one, v, DepthClipNegativeOneToOneBit);
+    }
+    void SetDepthClampEnabled(bool v) {
+        Update(depth_clamp_enable, v, DepthClampEnableBit);
+    }
 
 private:
     enum Bit : u32 {
@@ -280,8 +309,11 @@ private:
         ColorWriteMasksBit = 1u << 23,
         LineWidthBit = 1u << 24,
         FeedbackLoopBit = 1u << 25,
+        DepthClipEnableBit = 1u << 26,
+        DepthClipNegativeOneToOneBit = 1u << 27,
+        DepthClampEnableBit = 1u << 28,
     };
-    static constexpr u32 AllBits = (1u << 26) - 1;
+    static constexpr u32 AllBits = (1u << 29) - 1;
     static constexpr u32 StencilParameters = StencilFrontOpsBit | StencilBackOpsBit |
                                              StencilFrontRefBit | StencilBackRefBit |
                                              StencilFrontWriteBit | StencilBackWriteBit |
@@ -389,6 +421,9 @@ private:
     ColorWriteMasks color_write_masks{};
     float line_width = 0.0f;
     bool feedback_loop = false;
+    bool depth_clip_enable = false;
+    bool depth_clip_negative_one_to_one = false;
+    bool depth_clamp_enable = false;
 };
 
 } // namespace Vulkan
