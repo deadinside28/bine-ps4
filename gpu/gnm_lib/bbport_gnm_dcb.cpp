@@ -244,37 +244,6 @@ void ObserveSyncCore(DcbMethod method, u64 rdi) {
     if (Vulkan::GameVkDirect::Enabled()) {
         Vulkan::GameVkDirect::CloseDcbSpan(rdi);
     }
-    if (Vulkan::GameVkDirect::HookDirectEnabled()) {
-        u32 bytes = 0;
-        u32 hook_id = 0;
-        switch (method) {
-        case kTriggerEvent:
-            bytes = 8u;
-            hook_id = 0x1075DA0u;
-            break;
-        case kFlushShaderCachesAndWait:
-            bytes = 28u;
-            hook_id = 0x1075E10u;
-            break;
-        case kWriteAtEndOfPipe:
-            bytes = 24u;
-            hook_id = 0x10778F0u;
-            break;
-        case kWaitOnAddress:
-            bytes = 28u;
-            hook_id = 0x1077B30u;
-            break;
-        case kDmaData:
-            bytes = 28u;
-            hook_id = 0x1073E60u;
-            break;
-        default:
-            break;
-        }
-        if (bytes != 0) {
-            Vulkan::GameVkDirect::ObserveHookAdvanceRaw(rdi, bytes, hook_id);
-        }
-    }
     g_sync_calls.fetch_add(1, std::memory_order_relaxed);
     FinishSample(sampled, start);
 }
@@ -647,7 +616,7 @@ void ObserveSetLibOnlyCore(u64 rdi) {
     u64 endptr = 0;
     u64 cmdptr = 0;
     const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
-    if (have_dcb && Vulkan::GameVkDirect::Enabled() && !Vulkan::GameVkDirect::HookDirectOn()) {
+    if (have_dcb && Vulkan::GameVkDirect::Enabled()) {
         Vulkan::GameVkDirect::ObserveDcbRange(rdi, beginptr, endptr, cmdptr);
     }
     if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
@@ -1134,7 +1103,7 @@ void ObserveSetUserDataRegion(u32, const Core::GuestRegisterSnapshot& r) {
     if (Vulkan::GameVkDirect::HookDirectEnabled()) {
         const u32 count = u32(r.r8);
         Vulkan::GameVkDirect::ObserveHookSetUserData(
-            r.rdi, (4u + count) * 4u, u32(r.rsi), u32(r.rdx), count,
+            r.rdi, 0u, u32(r.rsi), u32(r.rdx), count,
             reinterpret_cast<const u32*>(r.rcx), 0x10764A0u);
     }
 }
@@ -1143,7 +1112,7 @@ void __attribute__((sysv_abi)) ObserveSetUserDataRegionFast(u64, const Core::Fas
     if (Vulkan::GameVkDirect::HookDirectEnabled()) {
         const u32 count = u32(a->r8);
         Vulkan::GameVkDirect::ObserveHookSetUserData(
-            a->rdi, (4u + count) * 4u, u32(a->rsi), u32(a->rdx), count,
+            a->rdi, 0u, u32(a->rsi), u32(a->rdx), count,
             reinterpret_cast<const u32*>(a->rcx), 0x10764A0u);
     }
 }

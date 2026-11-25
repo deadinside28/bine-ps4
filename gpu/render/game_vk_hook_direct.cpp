@@ -603,7 +603,10 @@ void ResetHookDirectFromStream(HookDirectStream& hd, const DcbStream& ref_stream
     hd.initialized = true;
     hd.walk_begin = beginptr;
     hd.walk_end = endptr;
-    hd.expected_next_cmdptr = (beginptr != 0 && beginptr <= cmdptr) ? beginptr : cmdptr;
+    hd.expected_next_cmdptr =
+        ref_stream.walk_cursor != 0
+            ? ref_stream.walk_cursor
+            : ((beginptr != 0 && beginptr <= cmdptr) ? beginptr : cmdptr);
     hd.delta.Clear();
 }
 
@@ -629,11 +632,7 @@ bool SyncHookDirectTo(HookDirectStream& hd, const DcbStream* ref_stream, u64 beg
         cmdptr < hd.expected_next_cmdptr) {
         hd.walk_begin = beginptr;
         hd.walk_end = endptr;
-        hd.expected_next_cmdptr = (beginptr != 0 && beginptr <= cmdptr) ? beginptr : cmdptr;
-        if (cmdptr > hd.expected_next_cmdptr) {
-            WalkPm4Gap(hd, hd.expected_next_cmdptr, cmdptr);
-            hd.expected_next_cmdptr = cmdptr;
-        }
+        hd.expected_next_cmdptr = cmdptr;
         return false;
     }
     if (endptr > hd.walk_end) {
@@ -786,12 +785,13 @@ u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* targ
     }
     constexpr u32 kColorBase = 0xA318u;
     constexpr u32 kColorStride = 15u;
-    if (target == nullptr || target[0] == 0) {
+    const u32 kBytes = RenderTargetPacketBytes(target, sdk);
+    if (kBytes == 12u) {
         const u32 zero = 0u;
         WriteRegWordBatchView(dst, kColorBase + slot * kColorStride + 4u, 1, &zero, true);
         return 12u;
     }
-    if (sdk != 0 && sdk < 0x04000000u) {
+    if (kBytes == 60u) {
         WriteRegWordBatchView(dst, kColorBase + slot * kColorStride, 11u, target, true);
         return 60u;
     }
@@ -978,8 +978,7 @@ void HookDirectSetViewport(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 c
 void HookDirectSetRenderTarget(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                                u32 slot, const u32* target, u32 sdk,
                                const DcbStream* ref_stream) noexcept {
-    const u32 kBytes =
-        (target == nullptr || target[0] == 0) ? 12u : ((sdk != 0 && sdk < 0x04000000u) ? 60u : 0u);
+    const u32 kBytes = RenderTargetPacketBytes(target, sdk);
     if (kBytes == 0u ||
         !CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x10738B0u)) {
         if (kBytes == 0u) {
