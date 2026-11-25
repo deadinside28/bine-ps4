@@ -2342,7 +2342,7 @@ void TestDrawCacheOptAndTwoWayResCache() {
     dk.vs = 0x1000;
     dk.ps = 0x2000;
     dk.material_hash = 0x5555;
-    auto& dset = draw_cache->sets[GVK::DrawCache::SetIndex(dk)];
+    auto dset = draw_cache->SetAt(GVK::DrawCache::SetIndex(dk));
     dset[0].valid = true;
     dset[0].key = dk;
     dset[0].pub = &pub_a;
@@ -2577,6 +2577,74 @@ void TestPrepPoolPreDispatchLifetime() {
 /// BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT's slot-list ring: segments fill linearly, advance only
 /// when the next segment is retired, refuse while every segment is still in flight, and recover
 /// once the completion frontier covers the segment about to be rewritten.
+void TestCpuDeckOptPack() {
+    // 1. Compact DrawCache (256x4): SetIndex masking & LRU eviction.
+    {
+        auto compact = std::make_unique<GVK::DrawCache>(true);
+        Check(compact->num_sets == GVK::DrawCache::kCompactSets &&
+                  compact->num_ways == GVK::DrawCache::kCompactWays,
+              "compact DrawCache is 256x4");
+        Check(compact->entries.size() == 256u * 4u, "compact DrawCache allocates 1024 entries");
+        GVK::DrawCache::Key k{};
+        k.vs = 0x1000;
+        k.ps = 0x2000;
+        k.material_hash = 0xDEAD;
+        const u32 set_idx = GVK::DrawCache::SetIndex(k, compact->num_sets);
+        Check(set_idx < GVK::DrawCache::kCompactSets, "compact SetIndex masked to < 256");
+        auto set = compact->SetAt(set_idx);
+        Check(set.size() == 4, "compact SetAt returns 4 ways");
+    }
+    // 2. Compute SH SetShReg (sh_off >= 0x200) does not break span when allow_compute_sh_in_pass=true,
+    //    while DispatchDirect still breaks span.
+    {
+        GVK::DcbStream stream{};
+        const std::array<u32, 2> compute_sh_body{0x200u, 0x12345678u};
+        Check(GVK::BreaksSpanForStream(stream, BbCp::Op::SetShReg, compute_sh_body.data(),
+                                       u32(compute_sh_body.size()), false, false, false, false,
+                                       false),
+              "default: compute SetShReg >= 0x200 breaks span");
+        Check(!GVK::BreaksSpanForStream(stream, BbCp::Op::SetShReg, compute_sh_body.data(),
+                                        u32(compute_sh_body.size()), false, false, false, false,
+                                        true),
+              "cpu_deck_opt: compute SetShReg >= 0x200 keeps span open");
+        const std::array<u32, 3> dispatch_body{1u, 1u, 1u};
+        Check(GVK::BreaksSpanForStream(stream, BbCp::Op::DispatchDirect, dispatch_body.data(),
+                                       u32(dispatch_body.size()), false, false, false, false,
+                                       true),
+              "cpu_deck_opt: DispatchDirect still breaks span");
+    }
+    // 3. Lock-free host_prepped seqlock check.
+    {
+        GVK::PrepChunkPool::Chunk slot{};
+        const vk::DescriptorSet ds{};
+        slot.tick.store(GVK::kRecordingTick, std::memory_order_relaxed);
+        slot.dispatched_table_epoch = 7;
+        slot.dispatched_invalidation_epoch = 11;
+        slot.dispatched_ready_set = ds;
+        slot.host_resolve_snapshot = 42;
+        slot.host_prepped.store(true, std::memory_order_relaxed);
+        slot.host_prep_seq.store(2, std::memory_order_relaxed);
+
+        Check(GVK::PrepChunkPool::TryMatchHostPreppedLockFree(slot, 7, 11, ds, 42),
+              "lock-free host_prepped matches when seq even & epochs match");
+        Check(!GVK::PrepChunkPool::TryMatchHostPreppedLockFree(slot, 8, 11, ds, 42),
+              "lock-free host_prepped rejects mismatched table_epoch");
+        Check(!GVK::PrepChunkPool::TryMatchHostPreppedLockFree(slot, 7, 11, ds, 43),
+              "lock-free host_prepped rejects mismatched resolve_snapshot");
+        slot.host_prep_seq.store(3, std::memory_order_relaxed);
+        Check(!GVK::PrepChunkPool::TryMatchHostPreppedLockFree(slot, 7, 11, ds, 42),
+              "lock-free host_prepped rejects odd seqlock");
+        slot.host_prep_seq.store(4, std::memory_order_relaxed);
+        slot.host_prepped.store(false, std::memory_order_relaxed);
+        Check(!GVK::PrepChunkPool::TryMatchHostPreppedLockFree(slot, 7, 11, ds, 42),
+              "lock-free host_prepped rejects host_prepped=false");
+        slot.host_prepped.store(true, std::memory_order_relaxed);
+        slot.tick.store(5, std::memory_order_relaxed);
+        Check(!GVK::PrepChunkPool::TryMatchHostPreppedLockFree(slot, 7, 11, ds, 42),
+              "lock-free host_prepped rejects non-recording tick");
+    }
+}
+
 void TestSlotListSegmentRing() {
     GVK::SlotListRing ring;
     u32 first = ~0u;
@@ -4298,6 +4366,7 @@ int main() {
     TestPrepChunkPoolActiveRetire();
     TestPrepPoolPreDispatchLifetime();
     TestSlotListSegmentRing();
+    TestCpuDeckOptPack();
     TestIndexRangeTracking();
     TestDrawIndexOffset2();
     TestSpanIndexRangeBytes();

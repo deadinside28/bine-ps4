@@ -23,7 +23,7 @@ bool GameVkIdleFlushCounts() noexcept {
 GameVkIdleFlushPolicy GameVkIdleFlushConfig() noexcept {
     static const GameVkIdleFlushPolicy policy{
         GameVkIdleFlushDraws(bb_env("BB_GAME_VK_IDLE_FLUSH_DRAWS")),
-        GameVkIdleFlushCap(bb_env("BB_GAME_VK_IDLE_FLUSH_CAP"))};
+        GameVkIdleFlushCap(bb_env("BB_GAME_VK_IDLE_FLUSH_CAP"), bb_cpu_deck_opt() ? 1024 : 384)};
     return policy;
 }
 

@@ -83,6 +83,15 @@ int main() {
         Expect(!policy.Forced(1'000'000, true), "cap 0: never forced");
         Expect(policy.Due(96, true), "cap 0: the idle gate still works");
     }
+    {
+        // BB_CPU_DECK_OPT=1: cap defaults to 1024 and drain flushes coalesce below 192 units & 1 ms.
+        Expect(GameVkIdleFlushCap(nullptr, 1024) == 1024, "compact/deck opt default cap: 1024");
+        Expect(GameVkIdleFlushCap("512", 1024) == 512, "explicit cap overrides 1024 default");
+        Expect(Vulkan::ShouldCoalesceDrainFlush(0, 0), "coalesce at 0 units, 0 us");
+        Expect(Vulkan::ShouldCoalesceDrainFlush(191, 999), "coalesce at 191 units, 999 us");
+        Expect(!Vulkan::ShouldCoalesceDrainFlush(192, 0), "flush at 192 units");
+        Expect(!Vulkan::ShouldCoalesceDrainFlush(0, 1000), "flush at 1000 us");
+    }
     if (failures != 0) {
         std::printf("%d game vk idle flush checks failed\n", failures);
         return 1;

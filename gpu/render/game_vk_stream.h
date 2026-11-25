@@ -19,6 +19,7 @@
 #include "gcn/regs.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_state.h"
+#include "shim/bb_env.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan::GameVkDirect {
@@ -429,7 +430,8 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
                                 u32 body_words, bool allow_dynamic_write_mask = false,
                                 bool db_ctl_filter = false,
                                 bool allow_tmask_in_pass = false,
-                                bool allow_smask_in_pass = false) noexcept {
+                                bool allow_smask_in_pass = false,
+                                bool allow_compute_sh_in_pass = (bb_cpu_deck_opt() != 0)) noexcept {
     switch (op) {
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
@@ -440,7 +442,7 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
         }
         const u32 sh_off = body[0] & 0xFFFF;
         const u32 count = body_words - 1;
-        if (op == BbCp::Op::SetShReg &&
+        if (!allow_compute_sh_in_pass && op == BbCp::Op::SetShReg &&
             (sh_off >= 0x200 || sh_off + count > 0x200)) {
             // COMPUTE_* starts at SH offset 0x200: the graphics registers a span may inherit end
             // there, and a write reaching past the boundary carries compute state.

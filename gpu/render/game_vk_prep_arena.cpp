@@ -367,11 +367,15 @@ void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoc
     if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick) {
         return;
     }
+    const u32 s = slot.host_prep_seq.load(std::memory_order_relaxed);
+    slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     slot.dispatched_table_epoch = table_epoch;
     slot.dispatched_invalidation_epoch = invalidation_epoch;
     slot.dispatched_ready_set = ready_set;
     slot.host_resolve_snapshot = resolve_snapshot;
-    slot.host_prepped = true;
+    slot.host_prepped.store(true, std::memory_order_relaxed);
+    slot.host_prep_seq.store(s + 2, std::memory_order_release);
     me->stat_chunks_marked.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -417,7 +421,7 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
     }
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
-    if (me->pool.chunks[c].host_prepped) {
+    if (me->pool.chunks[c].host_prepped.load(std::memory_order_relaxed)) {
         if (multistage) {
             if (auto* mrow = MultiRowPtr(row_id); mrow != nullptr) {
                 mrow->motion_param = motion_param;
@@ -447,7 +451,7 @@ void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept {
     }
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
-    me->pool.chunks[c].host_prepped = false;
+    me->pool.chunks[c].host_prepped.store(false, std::memory_order_release);
     me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
 }
 
@@ -738,6 +742,8 @@ void EnqueuePreDispatch(std::span<const SlotChunk> chunks, u64 table_epoch,
             PendingPrepChunk{chunk, me->pool.chunks[c].gen.load(std::memory_order_acquire),
                              table_epoch, invalidation_epoch, ready_set});
     }
+    me->pool.pending_predispatch_count.store(u32(me->pool.pending_predispatch.size()),
+                                             std::memory_order_release);
 }
 
 bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
@@ -752,6 +758,7 @@ bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
         (HostPrepEnabled() && me->buffer_cache != nullptr)
             ? V2Ready::ResolveSnapshot(*me->buffer_cache)
             : 0;
+    const bool lock_free = bb_cpu_deck_opt() != 0;
     for (const SlotChunk& chunk : chunks) {
         if (chunk.count == 0) {
             continue;
@@ -760,6 +767,12 @@ bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
             return false;
         }
         const u32 c = chunk.first_slot / kPrepChunkSlots;
+        if (lock_free &&
+            PrepChunkPool::TryMatchHostPreppedLockFree(me->pool.chunks[c], table_epoch,
+                                                      invalidation_epoch, ready_set,
+                                                      resolve_snapshot)) {
+            continue;
+        }
         // The dispatch hint is written by PreDispatchReadyChunks under this same lock: reading
         // tick/dispatched_* together cannot see a half-marked or half-cleared chunk.
         std::scoped_lock lk{me->pool.LockFor(c)};
@@ -795,12 +808,41 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             ready_set = V2Ready::Set();
         }
     }
+    const u64 resolve_snapshot =
+        (HostPrepEnabled() && me->buffer_cache != nullptr)
+            ? V2Ready::ResolveSnapshot(*me->buffer_cache)
+            : 0;
+    const bool lock_free = bb_cpu_deck_opt() != 0;
+    if (lock_free && me->pool.pending_predispatch_count.load(std::memory_order_acquire) == 0) {
+        bool all_host_prepped = true;
+        u32 host_prepped_chunks = 0;
+        for (const SlotChunk& chunk : required_chunks) {
+            if (chunk.count == 0) {
+                continue;
+            }
+            if (chunk.first_slot >= kPrepCapacity ||
+                !PrepChunkPool::TryMatchHostPreppedLockFree(
+                    me->pool.chunks[chunk.first_slot / kPrepChunkSlots], table_epoch,
+                    invalidation_epoch, ready_set, resolve_snapshot)) {
+                all_host_prepped = false;
+                break;
+            }
+            ++host_prepped_chunks;
+        }
+        if (all_host_prepped) {
+            if (host_prepped_chunks != 0) {
+                me->stat_chunks_skipped.fetch_add(host_prepped_chunks, std::memory_order_relaxed);
+            }
+            return result;
+        }
+    }
     std::vector<PendingPrepChunk> queued;
     {
         // The queue is taken under its own lock and the lock is dropped before any chunk stripe
         // is touched: predispatch_mutex and chunk_locks are never held together.
         std::scoped_lock lock{me->pool.predispatch_mutex};
         queued.swap(me->pool.pending_predispatch);
+        me->pool.pending_predispatch_count.store(0, std::memory_order_release);
     }
     struct Target {
         u32 c = 0;
@@ -846,10 +888,6 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
     std::vector<SlotChunk> exact;
     exact.reserve(targets.size());
     const u64 tick = scheduler.CurrentTick();
-    const u64 resolve_snapshot =
-        (HostPrepEnabled() && me->buffer_cache != nullptr)
-            ? V2Ready::ResolveSnapshot(*me->buffer_cache)
-            : 0;
     for (std::size_t i = 0; i < targets.size();) {
         // One stripe per chunk for the whole group: validate, mark and collect under one lock.
         std::size_t j = i;
@@ -857,6 +895,14 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             ++j;
         }
         const u32 c = targets[i].c;
+        if (lock_free &&
+            PrepChunkPool::TryMatchHostPreppedLockFree(me->pool.chunks[c], table_epoch,
+                                                      invalidation_epoch, ready_set,
+                                                      resolve_snapshot)) {
+            me->stat_chunks_skipped.fetch_add(1, std::memory_order_relaxed);
+            i = j;
+            continue;
+        }
         std::scoped_lock lk{me->pool.LockFor(c)};
         PrepChunkPool::Chunk& slot = me->pool.chunks[c];
         // A chunk recycled for another recording (or submitted since it was queued) makes every
@@ -865,14 +911,15 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick ||
             !PrepChunkPool::NeedsDispatchLocked(slot, table_epoch, invalidation_epoch,
                                                 ready_set, resolve_snapshot)) {
-            if (slot.tick.load(std::memory_order_relaxed) == kRecordingTick && slot.host_prepped) {
+            if (slot.tick.load(std::memory_order_relaxed) == kRecordingTick &&
+                slot.host_prepped.load(std::memory_order_relaxed)) {
                 me->stat_chunks_skipped.fetch_add(1, std::memory_order_relaxed);
             }
             i = j;
             continue;
         }
         if (HostPrepEnabled()) {
-            if (!slot.host_prepped) {
+            if (!slot.host_prepped.load(std::memory_order_relaxed)) {
                 me->stat_not_host_prepped.fetch_add(1, std::memory_order_relaxed);
             } else {
                 if (slot.dispatched_table_epoch != table_epoch) {
@@ -911,10 +958,14 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         // The hint never shrinks: an earlier tick of a later wave keeps the older, later tick.
         const u64 mark_tick = tick != 0 ? tick : 1;
         const u64 existing = slot.dispatched_tick.load(std::memory_order_relaxed);
+        const u32 s = slot.host_prep_seq.load(std::memory_order_relaxed);
+        slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acq_rel);
+        slot.host_prepped.store(false, std::memory_order_relaxed);
         slot.dispatched_table_epoch = table_epoch;
         slot.dispatched_invalidation_epoch = invalidation_epoch;
         slot.dispatched_ready_set = ready_set;
-        slot.host_prepped = false;
+        slot.host_prep_seq.store(s + 2, std::memory_order_release);
         slot.dispatched_tick.store(std::max(mark_tick, existing), std::memory_order_release);
         ++result.chunks;
         i = j;

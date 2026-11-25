@@ -571,6 +571,8 @@ struct HostRowIndices {
 struct DrawCache {
     static constexpr u32 kSets = 1024;
     static constexpr u32 kWays = 8;
+    static constexpr u32 kCompactSets = 256;
+    static constexpr u32 kCompactWays = 4;
 
     struct Key {
         u64 vs = 0;
@@ -610,14 +612,24 @@ struct DrawCache {
     };
 
     WitnessMemo witness_memo{};
-    std::array<std::array<Entry, kWays>, kSets> sets{};
+    u32 num_sets = kSets;
+    u32 num_ways = kWays;
+    std::vector<Entry> entries{};
 
-    static u32 SetIndex(const Key& key) noexcept {
+    explicit DrawCache(bool compact = false)
+        : num_sets(compact ? kCompactSets : kSets), num_ways(compact ? kCompactWays : kWays),
+          entries(std::size_t(num_sets) * num_ways) {}
+
+    [[nodiscard]] std::span<Entry> SetAt(u32 set) noexcept {
+        return {entries.data() + std::size_t(set) * num_ways, num_ways};
+    }
+
+    static u32 SetIndex(const Key& key, u32 sets_count = kSets) noexcept {
         u64 h = ResCache::Mix64(key.vs, key.ps);
         h = ResCache::Mix64(h, key.hs ^ key.ds ^ key.gs);
         h = ResCache::Mix64(h, key.fetch_addr);
         h = ResCache::Mix64(h, key.material_hash);
-        return u32(h ^ (h >> 32)) & (kSets - 1u);
+        return u32(h ^ (h >> 32)) & (sets_count - 1u);
     }
 
     static bool KeysEqual(const Key& a, const Key& b) noexcept {
