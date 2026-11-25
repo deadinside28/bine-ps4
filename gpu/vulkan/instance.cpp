@@ -517,8 +517,13 @@ void Instance::CreateDevice() {
     }
     ext.depth_range_unrestricted = bine_enable(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     ext.dynamic_state_3 = bine_enable(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
-    dynamic_color_write_mask = bine_query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
-                                   .extendedDynamicState3ColorWriteMask;
+    const auto& bine_dyn3_feats =
+        bine_query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
+    dynamic_color_write_mask = bine_dyn3_feats.extendedDynamicState3ColorWriteMask;
+    dynamic_depth_clip_enable = bine_dyn3_feats.extendedDynamicState3DepthClipEnable;
+    dynamic_depth_clip_negative_one_to_one =
+        bine_dyn3_feats.extendedDynamicState3DepthClipNegativeOneToOne;
+    dynamic_depth_clamp_enable = bine_dyn3_feats.extendedDynamicState3DepthClampEnable;
     ext.dynamic_rendering_unused_attachments =
         bine_query.get<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
             .dynamicRenderingUnusedAttachments &&
@@ -750,7 +755,10 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceCustomBorderColorFeaturesEXT bine_border{
         .customBorderColors = true, .customBorderColorWithoutFormat = true};
     vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT bine_dynamic3{
-        .extendedDynamicState3ColorWriteMask = dynamic_color_write_mask};
+        .extendedDynamicState3DepthClampEnable = dynamic_depth_clamp_enable,
+        .extendedDynamicState3ColorWriteMask = dynamic_color_write_mask,
+        .extendedDynamicState3DepthClipEnable = dynamic_depth_clip_enable,
+        .extendedDynamicState3DepthClipNegativeOneToOne = dynamic_depth_clip_negative_one_to_one};
     vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT bine_unusedAttachments{
         .dynamicRenderingUnusedAttachments = true};
     vk::PhysicalDeviceDepthClipControlFeaturesEXT bine_clipControl{.depthClipControl = true};
@@ -932,6 +940,15 @@ void Instance::CreateDevice() {
     bine_require(ext.dynamic_state_3,
             reinterpret_cast<const void*>(bine_dispatch.vkCmdSetColorWriteMaskEXT),
             VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    if (!ext.dynamic_state_3 || !bine_dispatch.vkCmdSetDepthClipEnableEXT) {
+        dynamic_depth_clip_enable = false;
+    }
+    if (!ext.dynamic_state_3 || !bine_dispatch.vkCmdSetDepthClipNegativeOneToOneEXT) {
+        dynamic_depth_clip_negative_one_to_one = false;
+    }
+    if (!ext.dynamic_state_3 || !bine_dispatch.vkCmdSetDepthClampEnableEXT) {
+        dynamic_depth_clamp_enable = false;
+    }
     bine_require(ext.memory_fd, reinterpret_cast<const void*>(bine_dispatch.vkGetMemoryFdKHR),
             VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     ext.dma_buf = ext.dma_buf && ext.memory_fd;

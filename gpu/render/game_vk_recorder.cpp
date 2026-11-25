@@ -1342,7 +1342,10 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
             const u32 word = first + i;
             if (InSnapshotRanges(word) && stream.shadow.reg_array[word] != values[i]) {
                 seed_changed = true;
-                const u32 smask = StaticSeedWordMask(word, mask_statics);
+                const u32 smask = StaticSeedWordMask(
+                    word, mask_statics, StaticsExtEnabled(),
+                    g_caps.dynamic_depth_clip_negative_one_to_one,
+                    g_caps.dynamic_depth_clip_enable, g_caps.dynamic_depth_clamp_enable);
                 if (smask != 0 &&
                     ((stream.shadow.reg_array[word] & smask) != (values[i] & smask))) {
                     static_reg_changed = true;
@@ -5121,6 +5124,12 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     g_caps.inherited_queries =
         InheritedQueriesEnabled() && instance.IsInheritedQueriesSupported();
     g_caps.occlusion_query_precise = instance.IsOcclusionQueryPrecise();
+    g_caps.dynamic_depth_clip_enable = instance.IsDynamicDepthClipEnableSupported();
+    g_caps.dynamic_depth_clip_negative_one_to_one =
+        instance.IsDynamicDepthClipNegativeOneToOneSupported();
+    g_caps.dynamic_depth_clamp_enable = instance.IsDynamicDepthClampEnableSupported();
+    g_caps.depth_clip_enable = instance.IsDepthClipEnableSupported();
+    SetDynamicDeviceCaps(g_caps);
     if (!PrepArenaInitialize(instance)) {
         Shutdown();
         g_unbound_pages.reset();
@@ -5191,6 +5200,7 @@ void RecorderShutdown() noexcept {
     PrepArenaShutdown();
     g_unbound_pages.reset();
     g_spans.reset();
+    SetDynamicDeviceCaps({});
     g_instance = nullptr;
     g_scheduler = nullptr;
     g_gpu_memory = nullptr;

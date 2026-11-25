@@ -12,6 +12,7 @@
 // comparison and reported as such.
 
 #include "render/ready_key_shadow.h"
+#include "render/game_vk_state.h"
 
 #include <algorithm>
 #include <array>
@@ -455,9 +456,15 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     const auto depth_override = FromWord<Gcn::DepthRenderOverride>(draw.depth_render_override);
     const auto clipper = FromWord<Gcn::ClipperControl>(draw.raster[0]);
     const auto polygon = FromWord<Gcn::PolygonControl>(draw.raster[1]);
-    out.key.depth_clamp_enable = !depth_override.disable_viewport_clamp;
-    out.key.depth_clip_enable = clipper.ZclipEnable();
-    out.key.clip_space = clipper.clip_space;
+    const bool ext = GameVkDirect::StaticsExtEnabled();
+    const auto& caps = GameVkDirect::GetDynamicDeviceCaps();
+    out.key.depth_clamp_enable =
+        (ext && caps.dynamic_depth_clamp_enable) ? false : !depth_override.disable_viewport_clamp;
+    out.key.depth_clip_enable =
+        (ext && caps.dynamic_depth_clip_enable) ? false : clipper.ZclipEnable();
+    out.key.clip_space =
+        (ext && caps.dynamic_depth_clip_negative_one_to_one) ? Gcn::ClipSpace::ZeroToW
+                                                             : clipper.clip_space;
     out.key.provoking_vtx_last = polygon.provoking_vtx_last;
     out.key.polygon_mode = polygon.PolyMode();
     out.key.prim_type = Gcn::PrimitiveType(draw.primitive);
@@ -466,7 +473,9 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
 
     const auto color_control = FromWord<Gcn::ColorControl>(draw.color_control);
     out.key.logic_op = color_control.rop3;
-    out.key.cb_shader_mask = Gcn::ColorBufferMask{draw.shader_mask};
+    out.key.cb_shader_mask =
+        (ext && draw.ps_pgm == 0) ? Gcn::ColorBufferMask{0}
+                                  : Gcn::ColorBufferMask{draw.shader_mask};
     out.known |= KfLogicOp | KfCbShaderMask;
 
     const auto export_format = FromWord<Gcn::ColorExportFormat>(draw.color_export_format);
@@ -482,7 +491,9 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
 
     // PipelineCache::FillColorTargets: the formats and the min/max self-scale of every bound
     // target, before the fragment stage's exports decide which ones are kept.
-    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+    const bool no_color_exports =
+        ext && (draw.ps_pgm == 0 || draw.shader_mask == 0);
+    for (u32 cb = 0; !no_color_exports && cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
         if (!bound(cb)) {
             continue;
         }
