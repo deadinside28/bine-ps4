@@ -435,9 +435,14 @@ void TemporalUpscaler::Run() {
     const u32 w = reduced ? scene_targets.Size().width : ow;
     const u32 h = reduced ? scene_targets.Size().height : oh;
     if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
-        depth.info.size.width != ow || depth.info.size.height != oh ||
-        !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        depth.info.size.width != ow || depth.info.size.height != oh) {
         return;
+    }
+    if (!reduced && !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage);
+        if (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+            return;
+        }
     }
     if (!EnsureResources(w, h, ow, oh, true)) {
         failed = true;

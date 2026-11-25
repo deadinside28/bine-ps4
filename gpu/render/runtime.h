@@ -105,6 +105,11 @@ public:
     /// contents over when `copy_backing`.
     void SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing = true);
 
+    /// Promotes `image`'s backing to include `add_usage` and/or unrestricted `eMutableFormat |
+    /// eExtendedUsage`, copying existing contents if needed. Returns false if deferred/aborted.
+    bool EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags add_usage,
+                            bool need_mutable_any = false);
+
     /// Records an access of [offset, offset + size) of `buffer` by commands just recorded.
     void AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
                       vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);

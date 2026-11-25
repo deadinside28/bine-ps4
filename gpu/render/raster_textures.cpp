@@ -73,7 +73,9 @@ bool Rasterizer::TransitSampled(VideoCore::Image& bine_image,
     // loop): the whole image in the general or feedback loop layout. Depth images are never
     // storage, and a feedback loop makes no sense for them.
     if ((bine_binding.force_general || bine_binding.is_target) && !bine_image.info.props.is_depth) {
-        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && bine_image.BindingState().is_target) {
+        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && bine_image.BindingState().is_target &&
+            runtime.EnsureBackingUsage(&bine_image,
+                                       vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
             return runtime.Transit(&bine_image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                                    vk::PipelineStageFlagBits2::eAllGraphics,
                                    vk::AccessFlagBits2::eShaderRead);
