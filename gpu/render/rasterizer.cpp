@@ -807,9 +807,11 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                  : true) &&
             pending_game_vk.table_epoch == V2Ready::PublishedEpoch() &&
             (key.mrt_mask == pending_game_vk.mrt_mask ||
-             (GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported() &&
-              instance.HasDynamicRenderingUnusedAttachments() && key.mrt_mask == 0 &&
-              regs.color_target_mask.raw == 0 && pending_game_vk.mrt_mask != 0)) &&
+             (instance.HasDynamicRenderingUnusedAttachments() && key.mrt_mask == 0 &&
+              pending_game_vk.mrt_mask != 0 &&
+              ((GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported() &&
+                regs.color_target_mask.raw == 0) ||
+               (GameVkDirect::SmaskInPassEnabled() && regs.color_shader_mask.raw == 0)))) &&
             key.num_samples == pending_game_vk.num_samples &&
             key.motion_vectors == pending_game_vk.motion_vectors &&
             key.color_samples == pending_game_vk.color_samples &&
@@ -824,7 +826,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                 pending_game_vk.inf_taa_redirect &&
             GameVkDirect::MatchesPassRangeWords(
                 regs, pending_game_vk.pass_regs.data(),
-                GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported());
+                GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported(),
+                GameVkDirect::SmaskInPassEnabled());
         if (joins && upscaler->Enabled() && !span.upscaler_draws.empty()) {
             // The batch's pass was begun before this span's draws would reach the upscaler (its
             // UI phase is entered per frame). A draw that starts that phase, or that would
