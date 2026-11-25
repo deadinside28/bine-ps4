@@ -464,6 +464,25 @@ void NoteHookDirectDraw(bool direct) noexcept {
     }
 }
 
+void AddHookDirectBatchStats(u64 covered_bytes, u64 gap_bytes, u64 gap_packets,
+                             u64 direct_draws, u64 fallback_draws) noexcept {
+    if (covered_bytes != 0) {
+        g_hd_covered_bytes.fetch_add(covered_bytes, std::memory_order_relaxed);
+    }
+    if (gap_bytes != 0) {
+        g_hd_gap_bytes.fetch_add(gap_bytes, std::memory_order_relaxed);
+    }
+    if (gap_packets != 0) {
+        g_hd_gap_packets.fetch_add(gap_packets, std::memory_order_relaxed);
+    }
+    if (direct_draws != 0) {
+        g_hd_direct_draws.fetch_add(direct_draws, std::memory_order_relaxed);
+    }
+    if (fallback_draws != 0) {
+        g_hd_fallback_draws.fetch_add(fallback_draws, std::memory_order_relaxed);
+    }
+}
+
 HookDirectStats GetHookDirectStats() noexcept {
     return {
         g_hd_direct_draws.load(std::memory_order_relaxed),

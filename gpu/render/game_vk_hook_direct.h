@@ -26,6 +26,8 @@ enum class HookDirectMode : u8 { Off, On, Verify };
 void NoteHookDirectCoveredBytes(u64 bytes) noexcept;
 void NoteHookDirectGapBytes(u64 bytes, u32 packets) noexcept;
 void NoteHookDirectDraw(bool direct) noexcept;
+void AddHookDirectBatchStats(u64 covered_bytes, u64 gap_bytes, u64 gap_packets,
+                             u64 direct_draws, u64 fallback_draws) noexcept;
 
 /// Process-wide R2 coverage & verify statistics, reported by GameVkDirect::Report().
 struct HookDirectStats {

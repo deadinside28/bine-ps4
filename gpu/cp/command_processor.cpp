@@ -807,7 +807,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             // walk and publish the tail of what it submitted.
             const BbCpSubmitProfile::Scope prof_direct{BbCpSubmitProfile::Direct};
             direct_cov = Vulkan::GameVkDirect::OnSubmitGfx(
-                guest_dcb_addr, static_cast<u32>(dcb.size()), dcb.data());
+                guest_dcb_addr, static_cast<u32>(dcb.size()), dcb.data(), work->stamp);
         }
         if (!on_demand_admit) {
             const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};
