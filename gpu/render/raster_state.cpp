@@ -13,6 +13,7 @@
 #include <unordered_map>
 
 #include "render/raster_internal.h"
+#include "render/game_vk_state.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"
 
@@ -228,9 +229,13 @@ void Rasterizer::UpdateDynamicStateWithoutMasks(const bool is_indexed,
 }
 
 void Rasterizer::CommitDynamicState() const {
+    const bool ext = GameVkDirect::StaticsExtEnabled();
     scheduler.GetDynamicState().CommitWith(
         instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
         instance.IsAttachmentFeedbackLoopLayoutSupported(),
+        ext && instance.IsDynamicDepthClipEnableSupported(),
+        ext && instance.IsDynamicDepthClipNegativeOneToOneSupported(),
+        ext && instance.IsDynamicDepthClampEnableSupported(),
         [&](auto&& command) { scheduler.Record(std::move(command)); });
 }
 
@@ -485,7 +490,18 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
 }
 
 void Rasterizer::UpdateRasterizationState() const {
-    scheduler.GetDynamicState().SetLineWidth(Regs().line_control.Width());
+    const auto& regs = Regs();
+    auto& dynamic_state = scheduler.GetDynamicState();
+    dynamic_state.SetLineWidth(regs.line_control.Width());
+    if (GameVkDirect::StaticsExtEnabled()) {
+        const bool depth_clip = regs.clipper_control.ZclipEnable();
+        dynamic_state.SetDepthClipEnabled(depth_clip);
+        dynamic_state.SetDepthClipNegativeOneToOne(
+            regs.clipper_control.clip_space == Gcn::ClipSpace::MinusWToW);
+        dynamic_state.SetDepthClampEnabled(
+            !regs.depth_render_override.disable_viewport_clamp &&
+            (!depth_clip || instance.IsDepthClipEnableSupported()));
+    }
 }
 
 namespace {
