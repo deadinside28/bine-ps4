@@ -117,7 +117,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (422)
+## Tuning (423)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -511,6 +511,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |
 | `BB_V2_STAGEA_SKIP` | =0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers |
 | `BB_V2_STAGEA_TABLES` | =0 (default 1): disable snapshotting the v2 SRT root tables on stage A (GPU-side tables into the constant ring, CPU-only tables into the packet) instead of noting them as pending reads |
+| `BB_V2_STRUCTURED_EXEC` | =1 (default 0, with BB_SHADER_V2=on): lift canonical divergent GCN if, if/else, and early-kill EXEC patterns into structured per-lane SPIR-V control flow (OpSelectionMerge / OpDemoteToHelperInvocationEXT) |
 | `BB_V2_SYNC_LIVE_ROOTS` | =0 (default 1): disable resolving a v2 SRT table root from live guest memory on stage B when no constant-RAM dump can run between the draw's stage A and its bind (without the draw pipeline); the root then keeps its snapshot and pending-read note as before |
 | `BB_V2_TABLE_DRAW_ID` | =0 (with BB_V2_TABLE=1, default 1): a table vertex module adds gl_DrawID to the pushed row and hands it to the fragment stage as a flat varying, so a run of consecutive rows needs one push constant and merges into one multi-draw (indirect draws and rect/quad lists keep the pushed row) |
 | `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
