@@ -1228,15 +1228,15 @@ bool DrawStateKnown(std::span<const u64> known, u32 known_words, bool indexed) n
     return true;
 }
 
-void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
-                      const float target_scale[2], const DynamicDeviceCaps& caps,
-                      const vk::ColorComponentFlags* write_masks,
-                      bool emit_empty_vertex_input) noexcept {
+namespace {
+
+u32 ComputeViewportsAndScissors(const Gcn::Regs& regs, const float target_scale[2],
+                                const DynamicDeviceCaps& caps,
+                                std::array<vk::Viewport, Gcn::NUM_VIEWPORTS>& viewports,
+                                std::array<vk::Rect2D, Gcn::NUM_VIEWPORTS>& scissors) noexcept {
     const Gcn::Scissor combined = CombinedScissor(regs);
     const auto& ctl = regs.viewport_control;
     const bool scaled = target_scale[0] != 1.0f || target_scale[1] != 1.0f;
-    std::array<vk::Viewport, Gcn::NUM_VIEWPORTS> viewports{};
-    std::array<vk::Rect2D, Gcn::NUM_VIEWPORTS> scissors{};
     u32 count = 0;
     for (u32 i = 0; i < Gcn::NUM_VIEWPORTS; ++i) {
         const auto& vp = regs.viewports[i];
@@ -1292,6 +1292,18 @@ void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
         scissors[0] = vk::Rect2D{.offset = {0, 0}, .extent = {1, 1}};
         count = 1;
     }
+    return count;
+}
+
+} // namespace
+
+void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
+                      const float target_scale[2], const DynamicDeviceCaps& caps,
+                      const vk::ColorComponentFlags* write_masks,
+                      bool emit_empty_vertex_input) noexcept {
+    std::array<vk::Viewport, Gcn::NUM_VIEWPORTS> viewports{};
+    std::array<vk::Rect2D, Gcn::NUM_VIEWPORTS> scissors{};
+    const u32 count = ComputeViewportsAndScissors(regs, target_scale, caps, viewports, scissors);
     cmd.setViewportWithCount(count, viewports.data());
     cmd.setScissorWithCount(count, scissors.data());
 
@@ -1362,6 +1374,202 @@ void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
         // pipeline bind and the draw (VUID-vkCmdDraw-None-04914 / -Input-07939).
         cmd.setVertexInputEXT({}, {});
     }
+}
+
+void EmitDynamicStateDiff(vk::CommandBuffer cmd, const Gcn::Regs& regs,
+                          const float target_scale[2], const DynamicDeviceCaps& caps,
+                          const vk::ColorComponentFlags* write_masks,
+                          bool emit_empty_vertex_input, EmittedDynamicState& state) noexcept {
+    const bool valid = state.valid;
+
+    std::array<vk::Viewport, Gcn::NUM_VIEWPORTS> viewports{};
+    std::array<vk::Rect2D, Gcn::NUM_VIEWPORTS> scissors{};
+    const u32 count = ComputeViewportsAndScissors(regs, target_scale, caps, viewports, scissors);
+    if (!valid || state.viewport_count != count ||
+        std::memcmp(state.viewports.data(), viewports.data(), count * sizeof(vk::Viewport)) != 0) {
+        cmd.setViewportWithCount(count, viewports.data());
+        state.viewport_count = count;
+        std::memcpy(state.viewports.data(), viewports.data(), count * sizeof(vk::Viewport));
+    }
+    if (!valid || state.scissor_count != count ||
+        std::memcmp(state.scissors.data(), scissors.data(), count * sizeof(vk::Rect2D)) != 0) {
+        cmd.setScissorWithCount(count, scissors.data());
+        state.scissor_count = count;
+        std::memcpy(state.scissors.data(), scissors.data(), count * sizeof(vk::Rect2D));
+    }
+
+    const auto& depth = regs.depth_control;
+    const bool depth_test = depth.depth_enable && regs.depth_buffer.DepthValid();
+    const bool depth_write =
+        depth_test && depth.depth_write_enable && !regs.depth_render_control.depth_clear_enable;
+    const vk::CompareOp depth_compare_op = GcnToVk::CompareOp(depth.depth_func);
+    if (!valid || depth_test != state.depth_test) {
+        cmd.setDepthTestEnable(depth_test);
+        state.depth_test = depth_test;
+    }
+    if (!valid || depth_write != state.depth_write) {
+        cmd.setDepthWriteEnable(depth_write);
+        state.depth_write = depth_write;
+    }
+    if (!valid || (depth_test && depth_compare_op != state.depth_compare_op)) {
+        cmd.setDepthCompareOp(depth_compare_op);
+        state.depth_compare_op = depth_compare_op;
+    }
+
+    if (caps.depth_bounds) {
+        const bool depth_bounds_test = depth.depth_bounds_enable;
+        if (!valid || depth_bounds_test != state.depth_bounds_test) {
+            cmd.setDepthBoundsTestEnable(depth_bounds_test);
+            state.depth_bounds_test = depth_bounds_test;
+        }
+        if (depth_bounds_test) {
+            const float min_b = regs.depth_bounds_min;
+            const float max_b = regs.depth_bounds_max;
+            if (!state.has_depth_bounds_values ||
+                std::bit_cast<u32>(min_b) != std::bit_cast<u32>(state.depth_bounds_min) ||
+                std::bit_cast<u32>(max_b) != std::bit_cast<u32>(state.depth_bounds_max)) {
+                cmd.setDepthBounds(min_b, max_b);
+                state.depth_bounds_min = min_b;
+                state.depth_bounds_max = max_b;
+                state.has_depth_bounds_values = true;
+            }
+        }
+    }
+
+    const bool depth_bias = regs.polygon_control.NeedsBias();
+    if (!valid || depth_bias != state.depth_bias_enable) {
+        cmd.setDepthBiasEnable(depth_bias);
+        state.depth_bias_enable = depth_bias;
+    }
+    if (depth_bias) {
+        const auto& offset = regs.poly_offset;
+        const bool front = regs.polygon_control.enable_polygon_offset_front;
+        const float bias_const = front ? offset.front_offset : offset.back_offset;
+        const float bias_clamp = offset.depth_bias;
+        const float bias_slope = (front ? offset.front_scale : offset.back_scale) / 16.f;
+        if (!state.has_depth_bias_values ||
+            std::bit_cast<u32>(bias_const) != std::bit_cast<u32>(state.depth_bias_constant) ||
+            std::bit_cast<u32>(bias_clamp) != std::bit_cast<u32>(state.depth_bias_clamp) ||
+            std::bit_cast<u32>(bias_slope) != std::bit_cast<u32>(state.depth_bias_slope)) {
+            cmd.setDepthBias(bias_const, bias_clamp, bias_slope);
+            state.depth_bias_constant = bias_const;
+            state.depth_bias_clamp = bias_clamp;
+            state.depth_bias_slope = bias_slope;
+            state.has_depth_bias_values = true;
+        }
+    }
+
+    const bool stencil_test = depth.stencil_enable && regs.depth_buffer.StencilValid();
+    if (!valid || stencil_test != state.stencil_test) {
+        cmd.setStencilTestEnable(stencil_test);
+        state.stencil_test = stencil_test;
+    }
+    if (stencil_test) {
+        const auto& sc = regs.stencil_control;
+        const bool two_sided = depth.backface_enable;
+        const auto emit_face = [&](u32 idx, const Gcn::StencilRefMask& ref, Gcn::StencilFunc fail_fn,
+                                   Gcn::StencilFunc zpass_fn, Gcn::StencilFunc zfail_fn,
+                                   Gcn::CompareFunc cmp_fn, vk::StencilFaceFlagBits face_flag) {
+            auto& cached = state.stencil_faces[idx];
+            const vk::StencilOp fail = GcnToVk::StencilOp(fail_fn);
+            const vk::StencilOp zpass = GcnToVk::StencilOp(zpass_fn);
+            const vk::StencilOp zfail = GcnToVk::StencilOp(zfail_fn);
+            const vk::CompareOp cmp = GcnToVk::CompareOp(cmp_fn);
+            if (!state.has_stencil_values || fail != cached.fail || zpass != cached.zpass ||
+                zfail != cached.zfail || cmp != cached.compare) {
+                cmd.setStencilOp(face_flag, fail, zpass, zfail, cmp);
+                cached.fail = fail;
+                cached.zpass = zpass;
+                cached.zfail = zfail;
+                cached.compare = cmp;
+            }
+            const bool op = UsesOpValue(fail_fn, zpass_fn, zfail_fn);
+            const u32 ref_val = StencilReference(op, cmp_fn, ref);
+            if (!state.has_stencil_values || ref_val != cached.reference) {
+                cmd.setStencilReference(face_flag, ref_val);
+                cached.reference = ref_val;
+            }
+            const u32 write_mask =
+                regs.depth_render_control.stencil_clear_enable ? 0u : ref.stencil_write_mask;
+            if (!state.has_stencil_values || write_mask != cached.write_mask) {
+                cmd.setStencilWriteMask(face_flag, write_mask);
+                cached.write_mask = write_mask;
+            }
+            const u32 cmp_mask = ref.stencil_mask;
+            if (!state.has_stencil_values || cmp_mask != cached.compare_mask) {
+                cmd.setStencilCompareMask(face_flag, cmp_mask);
+                cached.compare_mask = cmp_mask;
+            }
+        };
+        emit_face(0, regs.stencil_ref_front, sc.stencil_fail_front, sc.stencil_zpass_front,
+                  sc.stencil_zfail_front, depth.stencil_ref_func, vk::StencilFaceFlagBits::eFront);
+        emit_face(1, two_sided ? regs.stencil_ref_back : regs.stencil_ref_front,
+                  two_sided ? sc.stencil_fail_back : sc.stencil_fail_front,
+                  two_sided ? sc.stencil_zpass_back : sc.stencil_zpass_front,
+                  two_sided ? sc.stencil_zfail_back : sc.stencil_zfail_front,
+                  two_sided ? depth.stencil_bf_func : depth.stencil_ref_func,
+                  vk::StencilFaceFlagBits::eBack);
+        state.has_stencil_values = true;
+    }
+
+    if (!valid || std::memcmp(state.blend_constants.data(), &regs.blend_constants[0],
+                              sizeof(state.blend_constants)) != 0) {
+        cmd.setBlendConstants(&regs.blend_constants[0]);
+        std::memcpy(state.blend_constants.data(), &regs.blend_constants[0],
+                    sizeof(state.blend_constants));
+    }
+
+    const float lw = regs.line_control.Width();
+    if (!valid || std::bit_cast<u32>(lw) != std::bit_cast<u32>(state.line_width)) {
+        cmd.setLineWidth(lw);
+        state.line_width = lw;
+    }
+
+    const auto type = regs.primitive_type;
+    const bool restart = (regs.enable_primitive_restart & 1) != 0 &&
+                         (caps.list_restart || !IsListTopology(type)) &&
+                         (caps.patch_list_restart || !IsPatchListTopology(type));
+    if (!valid || restart != state.primitive_restart) {
+        cmd.setPrimitiveRestartEnable(restart);
+        state.primitive_restart = restart;
+    }
+
+    const bool discard = regs.clipper_control.dx_rasterization_kill;
+    if (!valid || discard != state.rasterizer_discard) {
+        cmd.setRasterizerDiscardEnable(discard);
+        state.rasterizer_discard = discard;
+    }
+
+    const vk::CullModeFlags cull = GcnToVk::IsPrimitiveCulled(type)
+                                       ? GcnToVk::CullMode(regs.polygon_control.CullingMode())
+                                       : vk::CullModeFlagBits::eNone;
+    if (!valid || cull != state.cull_mode) {
+        cmd.setCullMode(cull);
+        state.cull_mode = cull;
+    }
+
+    const vk::FrontFace front_face = GcnToVk::FrontFace(regs.polygon_control.front_face);
+    if (!valid || front_face != state.front_face) {
+        cmd.setFrontFace(front_face);
+        state.front_face = front_face;
+    }
+
+    if (caps.color_write_mask && write_masks != nullptr) {
+        if (!valid || !state.has_write_masks ||
+            std::memcmp(state.write_masks.data(), write_masks, sizeof(state.write_masks)) != 0) {
+            cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, write_masks);
+            std::memcpy(state.write_masks.data(), write_masks, sizeof(state.write_masks));
+            state.has_write_masks = true;
+        }
+    }
+
+    if (caps.dynamic_vertex_input && emit_empty_vertex_input &&
+        state.vertex_input_mode != EmittedDynamicState::VertexInputMode::Empty) {
+        cmd.setVertexInputEXT({}, {});
+        state.vertex_input_mode = EmittedDynamicState::VertexInputMode::Empty;
+    }
+
+    state.valid = true;
 }
 
 bool BuildHwVertexInput(std::span<const WitnessAttribute> attributes,
