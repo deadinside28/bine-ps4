@@ -105,6 +105,16 @@ void ApplyHookSetNumInstances(HookDirectStateView& dst, u32 count) noexcept;
 void ApplyHookSetViewport(HookDirectStateView& dst, u32 vp_id, u32 dmin_bits, u32 dmax_bits,
                           const u32* scale, const u32* offset) noexcept;
 /// Returns packet_bytes (0 if variable/unknown SDK and caller should leave cursor for WalkTo).
+[[nodiscard]] inline u32 RenderTargetPacketBytes(const u32* target, u32 sdk) noexcept {
+    if (target == nullptr) {
+        return 12u;
+    }
+    if (sdk != 0 && sdk < 0x04000000u) {
+        return target[0] == 0 ? 12u : 60u;
+    }
+    return 0u;
+}
+
 u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* target,
                              u32 sdk) noexcept;
 u32 ApplyHookSetDepthRenderTarget(HookDirectStateView& dst, const u32* target) noexcept;

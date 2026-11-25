@@ -243,10 +243,15 @@ void TestRenderAndDepthTargets() {
               "non-null RT reg matches");
     }
 
-    // 3. Unknown/SDK4 non-null RT falls back safely (expected_next_cmdptr == cursor)
+    // 3. Unknown/SDK4 non-null RT (including base256 == 0) falls back safely
     cursor = hd.expected_next_cmdptr;
     HookDirectSetRenderTarget(hd, begin, end, cursor, 0u, rt.data(), 0x04008061u, &ref);
     Check(hd.expected_next_cmdptr == cursor, "SDK4 RT leaves cursor for gap-fallback");
+    std::array<u32, 16> rt_zero_base{};
+    rt_zero_base[4] = 0x00008004u;
+    HookDirectSetRenderTarget(hd, begin, end, cursor, 0u, rt_zero_base.data(), 0x04008061u, &ref);
+    Check(hd.expected_next_cmdptr == cursor,
+          "SDK4 non-null RT with base256==0 leaves cursor for gap-fallback");
 
     // 4. Null depth target: 24 bytes, clears DB_Z_INFO/DB_STENCIL_INFO
     HookDirectSetDepthRenderTarget(hd, begin, end, cursor, nullptr, &ref);
@@ -272,12 +277,68 @@ void TestRenderAndDepthTargets() {
           "present depth RT regs match");
 }
 
+void TestResetCursorAndMixedGapSync() {
+    ResetHookDirectCountersForTest();
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    HookDirectStream hd{};
+    std::array<u32, 64> dcb_buf{};
+    const u64 begin = reinterpret_cast<u64>(dcb_buf.data());
+    const u64 end = begin + dcb_buf.size() * 4;
+
+    // Packet 0 at offset 0 (3 dwords): SetContextReg 0xA00D = 0x00020002 (2x2 scissor)
+    dcb_buf[0] = MakeType3(BbCp::Op::SetContextReg, 2);
+    dcb_buf[1] = 0xA00Du - BbCp::Bank::Context;
+    dcb_buf[2] = 0x00020002u;
+    ApplyPm4Ref(ref, &dcb_buf[0], 2);
+
+    // Packet 1 at offset 3 (3 dwords): SetContextReg 0xA00D = 0x00400040 (64x64 scissor)
+    dcb_buf[3] = MakeType3(BbCp::Op::SetContextReg, 2);
+    dcb_buf[4] = 0xA00Du - BbCp::Bank::Context;
+    dcb_buf[5] = 0x00400040u;
+
+    // Simulate ref already walked to offset 6 (cmdptr_mid) with 0x00400040
+    const u64 cmdptr_mid = begin + 6u * 4u;
+    ApplyPm4Ref(ref, &dcb_buf[3], 2);
+    ref.walk_begin = begin;
+    ref.walk_end = end;
+    ref.walk_cursor = cmdptr_mid;
+
+    // ResetHookDirectFromStream must set expected_next_cmdptr = ref.walk_cursor (cmdptr_mid),
+    // NOT beginptr; otherwise a subsequent hook at cmdptr_mid would re-walk [begin, cmdptr_mid).
+    ResetHookDirectFromStream(hd, ref, begin, end, cmdptr_mid);
+    Check(hd.expected_next_cmdptr == cmdptr_mid,
+          "ResetHookDirectFromStream preserves ref.walk_cursor");
+
+    // Now overwrite offset 0..2 with an unhooked gap packet (0xA082 = 0x00400040) after cmdptr_mid
+    // and place a hooked SetContextReg at offset 6 (3 dwords): 0xA08E = 0xF.
+    dcb_buf[6] = MakeType3(BbCp::Op::SetContextReg, 2);
+    dcb_buf[7] = 0xA08Eu - BbCp::Bank::Context;
+    dcb_buf[8] = 0x0000000Fu;
+    // Also place an unhooked DrawIndexAuto at offset 9 (3 dwords) as a gap before offset 12
+    dcb_buf[9] = MakeType3(BbCp::Op::DrawIndexAuto, 2);
+    dcb_buf[10] = 36u;
+    dcb_buf[11] = 2u;
+
+    HookDirectWriteReg(hd, begin, end, cmdptr_mid, 12u, 0xA08Eu, 0xFu, &ref, 1);
+    ApplyPm4Ref(ref, &dcb_buf[6], 2);
+    ApplyPm4Ref(ref, &dcb_buf[9], 2);
+    ref.MarkKnown(BbCp::Reg::VgtNumIndices, 1);
+    ref.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1);
+
+    const u64 cmdptr_after_draw = begin + 12u * 4u;
+    ref.walk_cursor = cmdptr_after_draw;
+    const bool ok = VerifyHookDirectAgainstStream(hd, ref, begin, end, cmdptr_after_draw, true);
+    Check(ok, "mixed hook + unhooked DrawIndexAuto gap verifies with 0 mismatches");
+}
+
 } // namespace
 
 int main() {
     TestDirectSettersAndVersions();
     TestGapFallbackAndVerify();
     TestRenderAndDepthTargets();
+    TestResetCursorAndMixedGapSync();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }
