@@ -4152,7 +4152,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             const RecordedSpan& span = ctx.build.span;
             const u64 live_source_version =
                 g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
-            if (span.formats_hash != HashRenderingFormats(formats) ||
+            const bool tmask_in_pass_unused_ok =
+                g_caps.color_write_mask && TmaskInPassEnabled() &&
+                g_instance != nullptr && g_instance->HasDynamicRenderingUnusedAttachments() &&
+                formats.num_color_attachments == 0 && effective->color_target_mask.raw == 0 &&
+                span.formats.num_color_attachments > 0 && !span.formats.mixed_depth_samples &&
+                formats.depth_format == span.formats.depth_format &&
+                formats.stencil_format == span.formats.stencil_format &&
+                formats.rasterization_samples == span.formats.rasterization_samples;
+            if ((!tmask_in_pass_unused_ok && span.formats_hash != HashRenderingFormats(formats)) ||
                 span.table_epoch != env.table_epoch || span.table_masks != env.table_masks ||
                 span.set1 != env.bindless_set || span.set2 != env.ready_set ||
                 (ScaleKeyEnabled() &&
@@ -4774,6 +4782,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
     // every target-mask write still splits the span.
     const bool tmask_dynamic = g_caps.color_write_mask && TmaskSpanEnabled();
+    const bool tmask_in_pass = g_caps.color_write_mask && TmaskInPassEnabled();
     const bool db_ctl_filter = DbCtlFilterEnabled();
     if (op == BbCp::Op::ClearState) {
         CloseSpan(ctx, CloseReason::ClearState);
@@ -4831,13 +4840,13 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         return true;
     }
     if (ctx.build.open && BreaksSpanForStream(stream, op, packet + 1, body_words,
-                                              tmask_dynamic, db_ctl_filter)) {
+                                              tmask_dynamic, db_ctl_filter, tmask_in_pass)) {
         if (ctx.build.span.draws != 0) {
             g_count.breaks_op_opcode[u8(op)].fetch_add(1, std::memory_order_relaxed);
             if (op == BbCp::Op::SetContextReg) {
                 const s32 bucket =
                     BreaksSpanPassRangeBucket(stream, op, packet + 1, body_words, tmask_dynamic,
-                                              db_ctl_filter);
+                                              db_ctl_filter, tmask_in_pass);
                 if (bucket >= 0 && bucket < 7) {
                     g_count.breaks_pass_bucket[u32(bucket)].fetch_add(1,
                                                                       std::memory_order_relaxed);
@@ -5115,6 +5124,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     g_caps.depth_range_unrestricted = instance.IsDepthRangeUnrestrictedSupported();
     g_caps.depth_bounds = instance.IsDepthBoundsSupported();
     g_caps.color_write_mask = instance.IsDynamicColorWriteMaskSupported();
+    SetTmaskInPassSupported(g_caps.color_write_mask);
     g_caps.dynamic_vertex_input = instance.IsVertexInputDynamicState();
     g_caps.list_restart = instance.IsListRestartSupported();
     g_caps.patch_list_restart = instance.IsPatchListRestartSupported();
@@ -7649,6 +7659,11 @@ bool MixedPassEnabled() noexcept {
 
 bool TmaskSpanEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_TMASK_SPAN");
+    return enabled;
+}
+
+bool TmaskInPassEnabled() noexcept {
+    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_TMASK_IN_PASS");
     return enabled;
 }
 
