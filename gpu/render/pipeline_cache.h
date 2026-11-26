@@ -155,6 +155,7 @@ struct PipelineSelection {
     /// BB_V2_TABLE_DRAW_ID: both table modules add gl_DrawID to the pushed row.
     bool v2_table_draw_id = false;
     std::array<u64, MaxShaderStages> v2_ready_stage_states{};
+    std::array<u64, MaxShaderStages> v2_ready_module_stage_states{};
     std::array<u64, MaxShaderStages> v2_ready_gate_states{};
     std::array<u16, MaxShaderStages> v2_ready_root_masks{};
     std::array<u16, MaxShaderStages> v2_ready_cpu_root_masks{};
@@ -230,6 +231,7 @@ public:
     [[nodiscard]] const GplManager* Gpl() const noexcept {
         return gpl_manager.get();
     }
+    void DrainGplRetired(u64 current_frame);
 
     /// bb-probe --shader-stats: opens the cache directory and creates its pipelines (WarmUp), no
     /// recipe import. The caller sets BB_PRELOAD_BACKGROUND=0 so WarmUp creates the graphics
