@@ -69,7 +69,6 @@ extern char** environ;
 #include "render/vk_draw_prep.h"
 #include "shader/info.h"
 #include "shader/runtime_info.h"
-#include "shader/spirv_opt.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
 #include "upscale/motion_history.h"

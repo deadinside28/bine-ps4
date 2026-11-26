@@ -11,7 +11,6 @@
 #include "render/shader_rebuild.h"
 #include "render/shader_recipes_v2.h"
 #include "render/v2_jitter_shader.h"
-#include "shader/spirv_opt.h"
 #include "shim/bb_env.h"
 
 #include <algorithm>

@@ -27,6 +27,7 @@
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
 #include "shader/profile.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
@@ -140,9 +141,9 @@ u32 ComputeEntryUserDataMask(const GcnV2::FrontEnd& front) noexcept {
     u32 ud_mask = 0;
     for (const auto& val : front.ir.values) {
         if (val.kind == GcnV2::Ir::ValueKind::Entry && val.var != GcnV2::Ir::NoVar) {
-            const auto vr = GcnV2::Ir::VariableOf(val.var);
-            if (vr.kind == GcnV2::Ir::VarKind::Sgpr && vr.index < 16u) {
-                ud_mask |= 1u << vr.index;
+            const u16 v = u16(val.var);
+            if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
+                ud_mask |= 1u << GcnV2::Ir::GcnReg::SgprIndex(v);
             }
         }
     }

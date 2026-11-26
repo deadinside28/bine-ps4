@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include "common/polyfill_thread.h"
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <chrono>
@@ -48,6 +49,7 @@
 #include "render/driver_pcache.h"
 #include "render/v2_vsharp_inplace.h"
 #include "games/game_profile.h"
+#include "shader/v2/host.h"
 
 extern "C" {
 void bbgpu_read_sample_start(); // memory/read_sample.cpp (Linux; BB_READ_SAMPLE)
@@ -69,6 +71,21 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
 void runtime_memory_set_note_write_hook(RuntimeGpuRange note);
 void runtime_memory_set_cpu_write_hook(RuntimeGpuRange hook);
 void runtime_memory_set_host_only_allocations(uint64_t mask);
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak)) int runtime_mods_count(void);
+__attribute__((weak)) const char* runtime_mods_root(void);
+__attribute__((weak)) int runtime_mods_enabled(int index);
+__attribute__((weak)) int runtime_mods_usable(int index);
+__attribute__((weak)) int runtime_mods_locked(int index);
+__attribute__((weak)) const char* runtime_mods_folder(int index);
+#else
+int runtime_mods_count(void);
+const char* runtime_mods_root(void);
+int runtime_mods_enabled(int index);
+int runtime_mods_usable(int index);
+int runtime_mods_locked(int index);
+const char* runtime_mods_folder(int index);
+#endif
 }
 
 Frontend::WindowSDL* g_window = nullptr;
@@ -303,7 +320,45 @@ static void StartProfileWriter() {
 }
 #endif
 
+static void RegisterShaderHostCallbacks() {
+    GcnV2::ShaderHostCallbacks callbacks{};
+    callbacks.defer_lane_select = []() -> bool { return Game::V2DeferLaneSelect(); };
+    callbacks.lane_regions = []() -> bool { return Game::V2LaneRegions(); };
+    callbacks.access_words = []() -> bool { return Game::V2AccessWords(); };
+    callbacks.export_f16_direct = []() -> bool { return Game::V2ExportF16Direct(); };
+    callbacks.enumerate_mod_folders = [](std::vector<std::string>& folders) -> bool {
+        if (runtime_mods_count == nullptr || runtime_mods_root == nullptr ||
+            runtime_mods_enabled == nullptr || runtime_mods_folder == nullptr) {
+            return false;
+        }
+        const int count = runtime_mods_count();
+        for (int i = 0; i < count; ++i) {
+            const bool locked = runtime_mods_locked != nullptr && runtime_mods_locked(i) != 0;
+            if (!locked && (runtime_mods_usable ? !runtime_mods_usable(i)
+                                                : !runtime_mods_enabled(i))) {
+                continue;
+            }
+            const char* folder = runtime_mods_folder(i);
+            if (folder != nullptr) {
+                folders.push_back((std::filesystem::path{runtime_mods_root()} / folder).string());
+            }
+        }
+        return true;
+    };
+    callbacks.resolve_shader_alias = [](std::string_view alias, std::string_view stage,
+                                        u64& hash) -> bool {
+        return Game::ResolveShaderAlias(alias, stage, hash);
+    };
+    GcnV2::SetShaderHostCallbacks(callbacks);
+}
+
+static const bool g_shader_host_callbacks_registered = [] {
+    RegisterShaderHostCallbacks();
+    return true;
+}();
+
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
+    RegisterShaderHostCallbacks();
     BbSettings::Load();
     BbAffinity::Start();
     // The user folder is part of the game profile search (profiles/<game>.toml): set it before

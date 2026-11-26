@@ -24,6 +24,8 @@
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/decode.h"
+#include "shader/v2/decode/gcn_cfg_adapter.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/plan/plan.h"
 
@@ -62,11 +64,12 @@ struct FrontEnd {
     if (!GcnV2::DecodeProgram(bytes, out.insts, &decode_error)) {
         return false;
     }
+    const auto flow_insts = GcnV2::BuildGcnFlowInsts(out.insts);
     GcnV2::Cfg::BuildError cfg_error;
-    if (!GcnV2::Cfg::Build(out.insts, out.cfg, &cfg_error)) {
+    if (!GcnV2::Cfg::Build(flow_insts, out.cfg, &cfg_error)) {
         return false;
     }
-    GcnV2::Cfg::AnalyzeExec(out.insts, out.cfg);
+    GcnV2::Cfg::AnalyzeExec(flow_insts, out.cfg);
     GcnV2::Cfg::DomError dom_error;
     if (!GcnV2::Cfg::ComputeDominators(out.cfg, out.dominators, &dom_error)) {
         return false;
@@ -220,9 +223,10 @@ void CollectUserDataMask(const GcnV2::Ir::Program& program, Shader::Info& info) 
         if (entry.kind != GcnV2::Ir::ValueKind::Entry || entry.var == GcnV2::Ir::NoVar) {
             return;
         }
-        const GcnV2::Ir::VarRef var = GcnV2::Ir::VariableOf(entry.var);
-        if (var.kind == GcnV2::Ir::VarKind::Sgpr && var.index < Shader::NUM_USER_DATA_REGS) {
-            info.ud_mask.Set(Shader::IR::ScalarReg(var.index));
+        const u16 v = u16(entry.var);
+        if (GcnV2::Ir::GcnReg::IsSgpr(v) &&
+            GcnV2::Ir::GcnReg::SgprIndex(v) < Shader::NUM_USER_DATA_REGS) {
+            info.ud_mask.Set(Shader::IR::ScalarReg(GcnV2::Ir::GcnReg::SgprIndex(v)));
         }
     };
     for (const GcnV2::Ir::Block& block : program.blocks) {

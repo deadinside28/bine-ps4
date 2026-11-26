@@ -35,7 +35,6 @@
 #include "render/scheduler.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
-#include "shader/spirv_opt.h"
 #include "shim/bb_env.h"
 #include "vulkan/instance.h"
 
@@ -170,8 +169,8 @@ void WriteRow(const char* label, const Stage& stage, const char* executable, u32
     for (const auto& statistic : statistics) {
         all += fmt::format("{}={}|", statistic.name ? statistic.name : "", StatValue(statistic));
     }
-    const bool opt = Shader::SpirvOpt::Enabled();
-    const bool module_opt = Shader::SpirvOpt::WasOptimized(stage.program, stage.permutation);
+    const bool opt = false;
+    const bool module_opt = false;
     const GcnOriginal* gcn = FindGcn(stage);
     csv << CsvSafe(label ? label : "") << ',' << (opt ? 1 : 0) << ',' << (module_opt ? 1 : 0)
         << ',' << StageName(stage.sw_stage)
@@ -531,35 +530,28 @@ int Run(const char* cache_dir, const char* out_csv) {
                                                                                          : "0",
            1);
 
-    if (bb_env_on("BB_SHADER_OPT") && !Shader::SpirvOpt::Enabled()) {
-        return fail("BB_SHADER_OPT=1 but this build has no SPIRV-Tools (see shell.nix and CMake)");
+    if (bb_env_on("BB_SHADER_OPT")) {
+        return fail("BB_SHADER_OPT is no longer supported");
     }
-    const bool optimize = Shader::SpirvOpt::Enabled();
-    if (optimize || cached_binary_version != Vulkan::PipelineStore::CurrentShaderBinaryVersion()) {
+    if (cached_binary_version != Vulkan::PipelineStore::CurrentShaderBinaryVersion()) {
         if (CountExtension(temp, ".in") == 0) {
             return fail("the cache has an older version and no .in records to rebuild it");
         }
-        std::printf("Shader stats: rebuilding the copy (%s)\n",
-                    optimize ? "SPIRV-Tools -O" : "an older cache version");
+        std::printf("Shader stats: rebuilding the copy (an older cache version)\n");
         int rebuilt = 0;
 #ifndef _WIN32
-        if (optimize) {
-            rebuilt = BbShaderRebuild::RebuildOne(temp);
-        } else {
-            // An older cache: the translator runs in a child, as at the game's start (a compiler
-            // assertion ends only it). The optimized run stays here: its counters and failure
-            // list are the report.
-            const pid_t child = fork();
-            if (child == 0) {
-                std::fflush(nullptr);
-                _exit(BbShaderRebuild::RebuildOne(temp));
-            }
-            int status = 0;
-            if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
-                return fail("the translator child process failed");
-            }
-            rebuilt = WEXITSTATUS(status);
+        // An older cache: the translator runs in a child, as at the game's start (a compiler
+        // assertion ends only it).
+        const pid_t child = fork();
+        if (child == 0) {
+            std::fflush(nullptr);
+            _exit(BbShaderRebuild::RebuildOne(temp));
         }
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
+            return fail("the translator child process failed");
+        }
+        rebuilt = WEXITSTATUS(status);
 #else
         rebuilt = BbShaderRebuild::RebuildOne(temp);
 #endif
@@ -577,19 +569,8 @@ int Run(const char* cache_dir, const char* out_csv) {
         header = ReadAll(temp / "profile.bin");
     }
 
-    const auto failures = Shader::SpirvOpt::Failures();
     const fs::path invalid_path = std::string{out_csv} + ".invalid.txt";
-    if (failures.empty()) {
-        fs::remove(invalid_path, ec);
-    } else {
-        std::ofstream sidecar{invalid_path, std::ios::trunc};
-        for (const auto& failure : failures) {
-            sidecar << fmt::format("{:#018x} {:#018x} {}\n", failure.program,
-                                   failure.permutation, CsvSafe(failure.reason));
-        }
-        std::printf("Shader stats: %zu modules kept as the translator made them -> %s\n",
-                    failures.size(), invalid_path.string().c_str());
-    }
+    fs::remove(invalid_path, ec);
 
     if (header.size() != HeaderSize) {
         return fail("profile.bin is unreadable after the rebuild");
@@ -620,9 +601,8 @@ int Run(const char* cache_dir, const char* out_csv) {
     const char* gpu = bb_env("BB_GPU_ID");
     const s32 device_index = gpu && *gpu ? s32(std::strtol(gpu, nullptr, 10)) : -1;
     Vulkan::Instance instance{device_index, false};
-    std::printf("Shader stats: %s, cache %s, opt %s\n",
-                instance.GetProperties().deviceName.data(), input.string().c_str(),
-                Shader::SpirvOpt::Enabled() ? "on" : "off");
+    std::printf("Shader stats: %s, cache %s, opt off\n",
+                instance.GetProperties().deviceName.data(), input.string().c_str());
     BbCp::CommandProcessor liverpool;
     Vulkan::Scheduler scheduler{instance, false};
     Vulkan::PipelineCache pipeline_cache{instance, scheduler, &liverpool,
@@ -633,13 +613,7 @@ int Run(const char* cache_dir, const char* out_csv) {
     pipeline_cache.PreloadForStats();
     pipeline_cache.Sync();
 
-    const auto opt = Shader::SpirvOpt::GetCounters();
-    std::printf("Shader stats: %llu rows, SPIRV-Tools %llu optimized, %llu failed, %llu invalid, "
-                "%.1f ms total, %.2f ms/module\n",
-                (unsigned long long)RowsWritten(), (unsigned long long)opt.optimized,
-                (unsigned long long)opt.failed, (unsigned long long)opt.invalid,
-                double(opt.nanoseconds) / 1e6,
-                opt.optimized ? double(opt.nanoseconds) / 1e6 / double(opt.optimized) : 0.0);
+    std::printf("Shader stats: %llu rows\n", (unsigned long long)RowsWritten());
     const bool ok = ok_rows.load(std::memory_order_relaxed) > 0 &&
                     !csv_failed.load(std::memory_order_relaxed);
     if (!ok) {

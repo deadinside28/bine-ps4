@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "render/v2_bind_image.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
@@ -996,7 +997,7 @@ void TestSwizzle() {
             const auto args = program.Args(inst);
             Expect(!args.empty(), "swizzle: the permuted value is an argument");
             if (!args.empty()) {
-                ExpectEq(program.Value(args[0]).var, VariableId(VarKind::Vgpr, 4),
+                ExpectEq(program.Value(args[0]).var, GcnReg::Vgpr(4),
                          "swizzle: the permuted value comes from VADDR (src[0])");
             }
         }

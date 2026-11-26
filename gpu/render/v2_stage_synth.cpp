@@ -12,6 +12,7 @@
 #include "render/shader_v2.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/mem.h"
 #include "shader/v2/ir/op.h"
 #include "shader/v2/plan/wave32.h"
@@ -113,9 +114,9 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ir::Program& ir) {
     for (u32 vid = 0; vid < ir.values.size(); ++vid) {
         const auto& val = ir.values[vid];
         if (val.kind == GcnV2::Ir::ValueKind::Entry && val.var != GcnV2::Ir::NoVar) {
-            const auto vr = GcnV2::Ir::VariableOf(val.var);
-            if (vr.kind == GcnV2::Ir::VarKind::Vgpr) {
-                value_to_entry_vgpr.emplace(vid, vr.index);
+            const u16 v = u16(val.var);
+            if (GcnV2::Ir::GcnReg::IsVgpr(v)) {
+                value_to_entry_vgpr.emplace(vid, GcnV2::Ir::GcnReg::VgprIndex(v));
             }
         }
     }
@@ -485,9 +486,9 @@ GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(const GcnV2::FrontEnd& 
         if (val.kind != GcnV2::Ir::ValueKind::Entry || val.var == GcnV2::Ir::NoVar) {
             continue;
         }
-        const auto vr = GcnV2::Ir::VariableOf(val.var);
-        if (vr.kind == GcnV2::Ir::VarKind::Sgpr && vr.index < 16u) {
-            max_ud = std::max(max_ud, vr.index + 1u);
+        const u16 v = u16(val.var);
+        if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
+            max_ud = std::max(max_ud, u32(GcnV2::Ir::GcnReg::SgprIndex(v)) + 1u);
         }
     }
     out.user_data_dwords = max_ud;
@@ -554,9 +555,9 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     u32 ud_mask = 0;
     for (const auto& val : front.ir.values) {
         if (val.kind == GcnV2::Ir::ValueKind::Entry && val.var != GcnV2::Ir::NoVar) {
-            const auto vr = GcnV2::Ir::VariableOf(val.var);
-            if (vr.kind == GcnV2::Ir::VarKind::Sgpr && vr.index < 16u) {
-                ud_mask |= 1u << vr.index;
+            const u16 v = u16(val.var);
+            if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
+                ud_mask |= 1u << GcnV2::Ir::GcnReg::SgprIndex(v);
             }
         }
     }
