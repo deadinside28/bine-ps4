@@ -28,6 +28,7 @@
 #include "games/game_profile.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "render/v2_ready_gate.h"
 #include "bbgpu/shaders/ready_flat_prep_comp.h"
 // RuntimeInfo::Initialize memsets a struct with non-trivial members (stage unions with NSDMIs);
@@ -3790,7 +3791,7 @@ void TestSplitComputeWave() {
     // A future lowering must not silently use a varying predicate as scalar wave control.
     bool changed = false;
     for (auto& value : ir.values) {
-        if (value.kind == Ir::ValueKind::Inst && value.var == Ir::VariableId(Ir::VarKind::Scc, 0)) {
+        if (value.kind == Ir::ValueKind::Inst && value.var == Ir::GcnReg::Scc()) {
             value.uniform = false;
             changed = true;
         }
