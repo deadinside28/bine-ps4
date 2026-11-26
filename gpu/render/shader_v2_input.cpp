@@ -71,18 +71,6 @@ u32 FloatModeFlags(const GcnV2::Spirv::FloatModes& in) {
     return packed;
 }
 
-void UnpackFloatModeFlags(u32 packed, GcnV2::Spirv::FloatModes& out) {
-    bool* fields[] = {
-        &out.denorm_flush32,     &out.denorm_flush16,      &out.denorm_flush64,
-        &out.denorm_preserve16,  &out.denorm_preserve64,   &out.round_to_zero32,
-        &out.round_to_zero16,    &out.round_to_zero64,     &out.signed_zero_inf_nan16,
-        &out.signed_zero_inf_nan32, &out.signed_zero_inf_nan64,
-    };
-    for (size_t i = 0; i < std::size(fields); ++i) {
-        *fields[i] = (packed & (1u << i)) != 0;
-    }
-}
-
 void WriteImages(Serialization::Writer& writer,
                  const std::vector<GcnV2::Spirv::ImageSpecialization>& images) {
     writer.Write(u32(images.size()));
@@ -343,6 +331,61 @@ void ReadFragment(Serialization::Reader& reader, GcnV2::Spirv::FragmentStageInfo
 }
 
 } // namespace
+
+u32 PackFloatModeFlags(const GcnV2::Spirv::FloatModes& in) {
+    return FloatModeFlags(in);
+}
+
+void UnpackFloatModeFlags(u32 packed, GcnV2::Spirv::FloatModes& out) {
+    // Call the anonymous-namespace helper via a lambda or directly? Wait: both have the same name!
+    // Unpack directly:
+    bool* fields[] = {
+        &out.denorm_flush32,     &out.denorm_flush16,      &out.denorm_flush64,
+        &out.denorm_preserve16,  &out.denorm_preserve64,   &out.round_to_zero32,
+        &out.round_to_zero16,    &out.round_to_zero64,     &out.signed_zero_inf_nan16,
+        &out.signed_zero_inf_nan32, &out.signed_zero_inf_nan64,
+    };
+    for (size_t i = 0; i < std::size(fields); ++i) {
+        *fields[i] = (packed & (1u << i)) != 0;
+    }
+}
+
+void WriteImageSpecializations(Serialization::Writer& writer,
+                               const std::vector<GcnV2::Spirv::ImageSpecialization>& images) {
+    WriteImages(writer, images);
+}
+
+void ReadImageSpecializations(Serialization::Reader& reader,
+                              std::vector<GcnV2::Spirv::ImageSpecialization>& out) {
+    ReadImages(reader, out);
+}
+
+void WriteSamplerSpecializations(Serialization::Writer& writer,
+                                 const std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers) {
+    WriteSamplers(writer, samplers);
+}
+
+void ReadSamplerSpecializations(Serialization::Reader& reader,
+                                std::vector<GcnV2::Spirv::SamplerSpecialization>& out) {
+    ReadSamplers(reader, out);
+}
+
+void WriteVertexStageInfo(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageInfo& in) {
+    WriteVertex(writer, in);
+}
+
+void ReadVertexStageInfo(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& out) {
+    ReadVertex(reader, out);
+}
+
+void WriteFragmentStageInfo(Serialization::Writer& writer,
+                            const GcnV2::Spirv::FragmentStageInfo& in) {
+    WriteFragment(writer, in);
+}
+
+void ReadFragmentStageInfo(Serialization::Reader& reader, GcnV2::Spirv::FragmentStageInfo& out) {
+    ReadFragment(reader, out);
+}
 
 std::vector<u8> SerializeV2Input(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                                  const GcnV2::Spirv::VertexStageInfo* vertex,

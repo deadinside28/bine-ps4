@@ -38,6 +38,9 @@ extern char** environ;
 #include "common/hash.h"
 #include "common/scope_exit.h"
 #include "render/compile_log.h"
+#include "render/pipeline_gpl.h"
+#include "render/shader_scanner.h"
+#include "render/v2_ready.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
 #include "common/serdes.h"
@@ -266,11 +269,17 @@ PipelineCache::PipelineCache(const Instance& bine_instance, Scheduler& bine_sche
     if (DriverPcache::Enabled()) {
         driver_pcache = std::make_unique<DriverPcache::Saver>(instance, *pipeline_cache);
     }
+    if (GplManager::IsEnabledByEnv() && instance.IsGraphicsPipelineLibrarySupported()) {
+        gpl_manager = std::make_unique<GplManager>(instance);
+    }
 }
 
 std::atomic<u64> PipelineCache::fetch_shader_skips{0};
 
 PipelineCache::~PipelineCache() {
+    if (gpl_manager) {
+        gpl_manager->Shutdown();
+    }
     if (preload_compiler) {
         preload_compiler->Discard(); // a closing game does not wait for the rest
     }
@@ -279,6 +288,26 @@ PipelineCache::~PipelineCache() {
                     static_cast<unsigned long long>(bine_skips));
     }
     ShaderV2::PrintAutoWave32Summary("destroy");
+}
+
+void PipelineCache::RunStartupGplPrecompile() {
+    if (!GplManager::IsEnabledByEnv() || !gpl_manager || !gpl_manager->IsSupported() ||
+        !V2Ready::Available()) {
+        return;
+    }
+    ShaderV2::PrecompileOptions opts{};
+    opts.profile = &profile;
+    opts.gpl_manager = gpl_manager.get();
+    opts.device = instance.GetDevice();
+    opts.ready_layout = V2Ready::PipelineLayout();
+    opts.pipeline_cache = *pipeline_cache;
+    const ShaderV2::PrecompileStats stats = ShaderV2::ShaderScanner::RunStartupPrecompile(opts);
+    if (stats.ran) {
+        gpl_scan_fingerprint = stats.game_scan_fingerprint;
+        if (driver_pcache) {
+            driver_pcache->SaveNow();
+        }
+    }
 }
 
 bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& bine_workerSel) {
