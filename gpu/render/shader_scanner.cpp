@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/logging/log.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/shader_scan.h"
@@ -150,8 +151,7 @@ u32 ComputeEntryUserDataMask(const GcnV2::FrontEnd& front) noexcept {
 
 bool CompileGplStageLibrary(const PrecompileOptions& opts, u64 pgm_hash,
                             GcnV2::Spirv::Stage stage, u64 stage_state_hash, u32 subgroup_size,
-                            const GcnV2::Spirv::VertexStageInfo* vertex_info,
-                            const GcnV2::Spirv::FragmentStageInfo* fragment_info,
+                            bool sample_shading_enable,
                             const std::array<u32, Shader::AbiV2::SpecConstantCount>* spec_values,
                             std::span<const u32> spirv) {
     if (opts.gpl_manager == nullptr || !opts.gpl_manager->IsSupported() || !opts.device ||
@@ -192,9 +192,7 @@ bool CompileGplStageLibrary(const PrecompileOptions& opts, u64 pgm_hash,
         .color_spec_hash = GplManager::HashColorSpecConstants(active_specs),
         .layout = opts.ready_layout,
         .rasterization_samples = vk::SampleCountFlagBits::e1,
-        .sample_shading_enable =
-            fragment_info != nullptr &&
-            (fragment_info->persp_sample || fragment_info->linear_sample),
+        .sample_shading_enable = sample_shading_enable,
         .has_spec_constants = true,
     };
     const GplFragmentShaderDesc desc{
@@ -203,6 +201,29 @@ bool CompileGplStageLibrary(const PrecompileOptions& opts, u64 pgm_hash,
         .spec_values = active_specs,
     };
     return bool(opts.gpl_manager->GetOrCreateFragmentShader(key, desc, opts.pipeline_cache));
+}
+
+bool StopRequested(const PrecompileOptions& opts) noexcept {
+    return opts.stop_requested != nullptr &&
+           opts.stop_requested->load(std::memory_order_acquire);
+}
+
+GplSpirvCacheEntry MakeSpirvCacheEntry(
+    u8 stage, u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size, bool sample_shading_enable,
+    const std::array<u32, Shader::AbiV2::SpecConstantCount>* spec_values,
+    std::span<const u32> spirv) {
+    GplSpirvCacheEntry entry{};
+    entry.stage = stage;
+    entry.sample_shading_enable = sample_shading_enable;
+    entry.has_spec_constants = spec_values != nullptr;
+    entry.pgm_hash = pgm_hash;
+    entry.stage_state_hash = stage_state_hash;
+    entry.subgroup_size = subgroup_size;
+    if (spec_values != nullptr) {
+        entry.spec_values = *spec_values;
+    }
+    entry.spirv.assign(spirv.begin(), spirv.end());
+    return entry;
 }
 
 } // namespace
@@ -262,14 +283,150 @@ u32 ShaderScanner::WorkerThreadCount() {
     return std::clamp(def, 1u, 12u);
 }
 
+bool ShaderScanner::HasValidWarmCache(const PrecompileOptions& options) {
+    if (!options.use_spirv_cache) {
+        return false;
+    }
+    const std::filesystem::path game_dir =
+        options.game_dir.empty() ? ResolveGameDirectory() : options.game_dir;
+    std::error_code ec;
+    if (game_dir.empty() || !std::filesystem::is_directory(game_dir, ec)) {
+        return false;
+    }
+    const u64 game_dir_stamp = ComputeGameDirStamp(game_dir);
+    const Shader::Profile fallback_profile{};
+    const Shader::Profile& profile =
+        options.profile != nullptr ? *options.profile : fallback_profile;
+    const GcnV2::Spirv::ReadyInfo ready_info = MakeCanonicalReadyInfo(profile);
+    const GplStateCacheKey cache_key =
+        MakeDefaultGplStateCacheKey(ready_info, &profile, game_dir_stamp);
+    const std::filesystem::path spirv_cache_path = options.gpl_spirv_cache_path.empty()
+                                                       ? GplSpirvCache::DefaultPath()
+                                                       : options.gpl_spirv_cache_path;
+    return GplSpirvCache::IsHeaderValid(spirv_cache_path, cache_key);
+}
+
 PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& options) {
     PrecompileStats stats{};
     const auto t_start = std::chrono::steady_clock::now();
+
+    if (StopRequested(options)) {
+        stats.stopped = true;
+        return stats;
+    }
 
     std::filesystem::path game_dir =
         options.game_dir.empty() ? ResolveGameDirectory() : options.game_dir;
     std::error_code ec;
     if (game_dir.empty() || !std::filesystem::is_directory(game_dir, ec)) {
+        return stats;
+    }
+
+    const u64 game_dir_stamp = ComputeGameDirStamp(game_dir);
+    stats.game_scan_fingerprint = game_dir_stamp;
+
+    const Shader::Profile fallback_profile{};
+    const Shader::Profile& profile =
+        options.profile != nullptr ? *options.profile : fallback_profile;
+    const GcnV2::Spirv::ReadyInfo ready_info = MakeCanonicalReadyInfo(profile);
+    const GplStateCacheKey cache_key =
+        MakeDefaultGplStateCacheKey(ready_info, &profile, game_dir_stamp);
+
+    // Load previously observed per-stage states from gpl_states.bin.
+    std::unordered_map<u64, std::vector<GplStageStateEntry>> extra_by_program;
+    if (options.load_gpl_states) {
+        const std::filesystem::path states_path =
+            options.gpl_states_path.empty() ? GplStateCache::DefaultPath() : options.gpl_states_path;
+        if (GplStateCache::Global().Load(states_path, cache_key)) {
+            auto loaded = GplStateCache::Global().AllEntries();
+            stats.gpl_states_loaded = loaded.size();
+            for (auto& entry : loaded) {
+                extra_by_program[entry.pgm_hash].push_back(std::move(entry));
+            }
+        }
+    }
+
+    const u32 max_programs =
+        options.max_programs != 0 ? options.max_programs : ReadPrecompileMaxEnv();
+    const std::filesystem::path spirv_cache_path = options.gpl_spirv_cache_path.empty()
+                                                       ? GplSpirvCache::DefaultPath()
+                                                       : options.gpl_spirv_cache_path;
+
+    // Warm start: load precompiled SPIR-V from gpl_spirv_cache.bin without ScanGame/V2FrontEnd.
+    std::vector<GplSpirvCacheEntry> cached_spirv;
+    if (options.use_spirv_cache && max_programs == 0 &&
+        GplSpirvCache::Load(spirv_cache_path, cache_key, cached_spirv)) {
+        stats.ran = true;
+        stats.cache_hit = true;
+        stats.spirv_cache_loaded = cached_spirv.size();
+
+        if (!cached_spirv.empty() && options.compile_spirv) {
+            const u32 num_threads = std::min<u32>(
+                options.num_threads != 0 ? options.num_threads : WorkerThreadCount(),
+                static_cast<u32>(cached_spirv.size()));
+            std::atomic<size_t> next_index{0};
+            std::atomic<u64> pre_raster_compiled{0};
+            std::atomic<u64> fragment_shader_compiled{0};
+            std::atomic<bool> stopped{false};
+
+            auto warm_worker = [&] {
+                for (;;) {
+                    if (StopRequested(options)) {
+                        stopped.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= cached_spirv.size()) {
+                        break;
+                    }
+                    const GplSpirvCacheEntry& e = cached_spirv[idx];
+                    const auto stage = (e.stage == GplSpirvCacheEntry::StageVertex)
+                                           ? GcnV2::Spirv::Stage::Vertex
+                                           : GcnV2::Spirv::Stage::Fragment;
+                    const auto* spec_ptr = e.has_spec_constants ? &e.spec_values : nullptr;
+                    if (CompileGplStageLibrary(options, e.pgm_hash, stage, e.stage_state_hash,
+                                               e.subgroup_size, e.sample_shading_enable, spec_ptr,
+                                               e.spirv)) {
+                        if (stage == GcnV2::Spirv::Stage::Vertex) {
+                            pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            fragment_shader_compiled.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            };
+
+            std::vector<std::thread> pool;
+            pool.reserve(num_threads > 0 ? num_threads - 1 : 0);
+            for (u32 t = 1; t < num_threads; ++t) {
+                pool.emplace_back(warm_worker);
+            }
+            warm_worker();
+            for (auto& t : pool) {
+                t.join();
+            }
+
+            stats.pre_raster_compiled = pre_raster_compiled.load(std::memory_order_relaxed);
+            stats.fragment_shader_compiled =
+                fragment_shader_compiled.load(std::memory_order_relaxed);
+            stats.stopped = stopped.load(std::memory_order_relaxed);
+        }
+
+        stats.wall_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
+                .count();
+        LOG_INFO(Render,
+                 "ShaderScanner: cache_hit=1, loaded {} entries from gpl_spirv_cache.bin "
+                 "(VS PreRaster: {}, PS Fragment: {}), gpl_states.bin loaded {} in {:.1f} ms",
+                 stats.spirv_cache_loaded, stats.pre_raster_compiled,
+                 stats.fragment_shader_compiled, stats.gpl_states_loaded, stats.wall_ms);
+        std::printf(
+            "ShaderScanner: cache_hit=1, loaded %llu entries from gpl_spirv_cache.bin "
+            "(VS PreRaster: %llu, PS Fragment: %llu), gpl_states.bin loaded %llu in %.1f ms\n",
+            static_cast<unsigned long long>(stats.spirv_cache_loaded),
+            static_cast<unsigned long long>(stats.pre_raster_compiled),
+            static_cast<unsigned long long>(stats.fragment_shader_compiled),
+            static_cast<unsigned long long>(stats.gpl_states_loaded), stats.wall_ms);
         return stats;
     }
 
@@ -281,42 +438,19 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     }
 
     stats.ran = true;
-    stats.game_scan_fingerprint = collector.fingerprint.load(std::memory_order_relaxed);
 
     // Deterministic ordering and optional BB_SHADER_PRECOMPILE_MAX cap.
     std::sort(collector.programs.begin(), collector.programs.end(),
               [](const ScannedProgram& a, const ScannedProgram& b) {
                   return a.hash < b.hash;
               });
-    const u32 max_programs =
-        options.max_programs != 0 ? options.max_programs : ReadPrecompileMaxEnv();
     if (max_programs != 0 && collector.programs.size() > max_programs) {
         collector.programs.resize(max_programs);
     }
     stats.programs_scanned = collector.programs.size();
 
-    const Shader::Profile fallback_profile{};
-    const Shader::Profile& profile =
-        options.profile != nullptr ? *options.profile : fallback_profile;
-    const GcnV2::Spirv::ReadyInfo ready_info = MakeCanonicalReadyInfo(profile);
-
-    // Load previously observed per-stage states from gpl_states.bin.
-    std::unordered_map<u64, std::vector<GplStageStateEntry>> extra_by_program;
-    if (options.load_gpl_states) {
-        const std::filesystem::path states_path =
-            options.gpl_states_path.empty() ? GplStateCache::DefaultPath() : options.gpl_states_path;
-        const GplStateCacheKey cache_key = MakeDefaultGplStateCacheKey(
-            ready_info, &profile, stats.game_scan_fingerprint);
-        if (GplStateCache::Global().Load(states_path, cache_key)) {
-            auto loaded = GplStateCache::Global().AllEntries();
-            stats.gpl_states_loaded = loaded.size();
-            for (auto& entry : loaded) {
-                extra_by_program[entry.pgm_hash].push_back(std::move(entry));
-            }
-        }
-    }
-
-    if (collector.programs.empty()) {
+    if (collector.programs.empty() || StopRequested(options)) {
+        stats.stopped = StopRequested(options);
         stats.wall_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
                 .count();
@@ -336,10 +470,21 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     std::atomic<u64> compute_compiled{0};
     std::atomic<u64> gpl_states_compiled{0};
     std::atomic<u64> failed_programs{0};
+    std::atomic<bool> stopped{false};
+    std::mutex spirv_collect_mutex;
+    std::vector<GplSpirvCacheEntry> collected_spirv;
 
     auto worker = [&] {
-        for (size_t idx; (idx = next_index.fetch_add(1, std::memory_order_relaxed)) <
-                         collector.programs.size();) {
+        std::vector<GplSpirvCacheEntry> local_spirv;
+        for (;;) {
+            if (StopRequested(options)) {
+                stopped.store(true, std::memory_order_relaxed);
+                break;
+            }
+            const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= collector.programs.size()) {
+                break;
+            }
             const ScannedProgram& prog = collector.programs[idx];
             auto cached =
                 V2FrontEndCache::Global().GetOrBuild(prog.hash, prog.stage, 0u, prog.code);
@@ -367,17 +512,28 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     if (prog.stage == GcnV2::Spirv::Stage::Vertex && res.vertex_info.has_value()) {
                         const u64 sh = VertexStageHash(*res.vertex_info);
                         if (CompileGplStageLibrary(options, prog.hash, prog.stage, sh,
-                                                   res.subgroup_size, &*res.vertex_info, nullptr,
-                                                   nullptr, res.spirv)) {
+                                                   res.subgroup_size, false, nullptr, res.spirv)) {
                             pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
+                            if (options.use_spirv_cache) {
+                                local_spirv.push_back(MakeSpirvCacheEntry(
+                                    GplSpirvCacheEntry::StageVertex, prog.hash, sh,
+                                    res.subgroup_size, false, nullptr, res.spirv));
+                            }
                         }
                     } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
                                res.fragment_info.has_value()) {
                         const u64 sh = FragmentStageHash(*res.fragment_info);
+                        const bool sample_shading =
+                            res.fragment_info->persp_sample || res.fragment_info->linear_sample;
                         if (CompileGplStageLibrary(options, prog.hash, prog.stage, sh,
-                                                   res.subgroup_size, nullptr,
-                                                   &*res.fragment_info, nullptr, res.spirv)) {
+                                                   res.subgroup_size, sample_shading, nullptr,
+                                                   res.spirv)) {
                             fragment_shader_compiled.fetch_add(1, std::memory_order_relaxed);
+                            if (options.use_spirv_cache) {
+                                local_spirv.push_back(MakeSpirvCacheEntry(
+                                    GplSpirvCacheEntry::StageFragment, prog.hash, sh,
+                                    res.subgroup_size, sample_shading, nullptr, res.spirv));
+                            }
                         }
                     } else if (prog.stage == GcnV2::Spirv::Stage::Compute) {
                         compute_compiled.fetch_add(1, std::memory_order_relaxed);
@@ -390,6 +546,10 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             if (extra_it != extra_by_program.end()) {
                 const u32 ud_mask = ComputeEntryUserDataMask(*cached->front);
                 for (const GplStageStateEntry& entry : extra_it->second) {
+                    if (StopRequested(options)) {
+                        stopped.store(true, std::memory_order_relaxed);
+                        break;
+                    }
                     if (entry.hw_stage != static_cast<u8>(prog.orb_type) &&
                         entry.sw_stage != static_cast<u8>(SwStageOf(prog.stage))) {
                         continue;
@@ -427,22 +587,34 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     if (tr.ok && !tr.spirv.empty()) {
                         gpl_states_compiled.fetch_add(1, std::memory_order_relaxed);
                         if (prog.stage == GcnV2::Spirv::Stage::Vertex && entry.has_vertex) {
-                            if (CompileGplStageLibrary(
-                                    options, prog.hash, prog.stage, entry.stage_state_hash,
-                                    entry.subgroup_size, &entry.vertex, nullptr, nullptr,
-                                    tr.spirv)) {
+                            if (CompileGplStageLibrary(options, prog.hash, prog.stage,
+                                                       entry.stage_state_hash, entry.subgroup_size,
+                                                       false, nullptr, tr.spirv)) {
                                 pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
+                                if (options.use_spirv_cache) {
+                                    local_spirv.push_back(MakeSpirvCacheEntry(
+                                        GplSpirvCacheEntry::StageVertex, prog.hash,
+                                        entry.stage_state_hash, entry.subgroup_size, false, nullptr,
+                                        tr.spirv));
+                                }
                             }
                         } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
                                    entry.has_fragment) {
                             const auto* spec_ptr = entry.has_color_spec_constants
                                                        ? &entry.color_spec_constants
                                                        : nullptr;
-                            if (CompileGplStageLibrary(
-                                    options, prog.hash, prog.stage, entry.stage_state_hash,
-                                    entry.subgroup_size, nullptr, &entry.fragment, spec_ptr,
-                                    tr.spirv)) {
+                            const bool sample_shading =
+                                entry.fragment.persp_sample || entry.fragment.linear_sample;
+                            if (CompileGplStageLibrary(options, prog.hash, prog.stage,
+                                                       entry.stage_state_hash, entry.subgroup_size,
+                                                       sample_shading, spec_ptr, tr.spirv)) {
                                 fragment_shader_compiled.fetch_add(1, std::memory_order_relaxed);
+                                if (options.use_spirv_cache) {
+                                    local_spirv.push_back(MakeSpirvCacheEntry(
+                                        GplSpirvCacheEntry::StageFragment, prog.hash,
+                                        entry.stage_state_hash, entry.subgroup_size, sample_shading,
+                                        spec_ptr, tr.spirv));
+                                }
                             }
                         } else if (prog.stage == GcnV2::Spirv::Stage::Compute) {
                             compute_compiled.fetch_add(1, std::memory_order_relaxed);
@@ -450,6 +622,12 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     }
                 }
             }
+        }
+        if (!local_spirv.empty()) {
+            std::lock_guard lock{spirv_collect_mutex};
+            collected_spirv.insert(collected_spirv.end(),
+                                   std::make_move_iterator(local_spirv.begin()),
+                                   std::make_move_iterator(local_spirv.end()));
         }
     };
 
@@ -471,21 +649,31 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     stats.compute_compiled = compute_compiled.load(std::memory_order_relaxed);
     stats.gpl_states_compiled = gpl_states_compiled.load(std::memory_order_relaxed);
     stats.failed_programs = failed_programs.load(std::memory_order_relaxed);
+    stats.stopped = stopped.load(std::memory_order_relaxed);
+
+    u64 spirv_saved = 0;
+    if (!stats.stopped && options.use_spirv_cache && max_programs == 0 &&
+        !collected_spirv.empty()) {
+        if (GplSpirvCache::Save(spirv_cache_path, cache_key, collected_spirv)) {
+            spirv_saved = collected_spirv.size();
+        }
+    }
+
     stats.wall_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
             .count();
 
     LOG_INFO(Render,
-             "ShaderScanner: {} programs scanned, {} FrontEnd warmed ({} Ready-eligible), "
+             "ShaderScanner: cache_hit=0, {} programs scanned, {} FrontEnd warmed ({} Ready-eligible), "
              "{} SPIR-V compiled (VS PreRaster: {}, PS Fragment: {}, CS: {}), "
-             "gpl_states.bin loaded {} (compiled {}) in {:.1f} ms",
+             "gpl_states.bin loaded {} (compiled {}), gpl_spirv_cache saved {} in {:.1f} ms{}",
              stats.programs_scanned, stats.frontend_warmed, stats.ready_eligible,
              stats.spirv_compiled, stats.pre_raster_compiled, stats.fragment_shader_compiled,
              stats.compute_compiled, stats.gpl_states_loaded, stats.gpl_states_compiled,
-             stats.wall_ms);
-    std::printf("ShaderScanner: %zu programs scanned, %llu FrontEnd warmed (%llu Ready-eligible), "
+             spirv_saved, stats.wall_ms, stats.stopped ? " [stopped]" : "");
+    std::printf("ShaderScanner: cache_hit=0, %zu programs scanned, %llu FrontEnd warmed (%llu Ready-eligible), "
                 "%llu SPIR-V compiled (VS PreRaster: %llu, PS Fragment: %llu, CS: %llu), "
-                "gpl_states.bin loaded %llu (compiled %llu) in %.1f ms\n",
+                "gpl_states.bin loaded %llu (compiled %llu), gpl_spirv_cache saved %llu in %.1f ms%s\n",
                 stats.programs_scanned, static_cast<unsigned long long>(stats.frontend_warmed),
                 static_cast<unsigned long long>(stats.ready_eligible),
                 static_cast<unsigned long long>(stats.spirv_compiled),
@@ -493,7 +681,9 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 static_cast<unsigned long long>(stats.fragment_shader_compiled),
                 static_cast<unsigned long long>(stats.compute_compiled),
                 static_cast<unsigned long long>(stats.gpl_states_loaded),
-                static_cast<unsigned long long>(stats.gpl_states_compiled), stats.wall_ms);
+                static_cast<unsigned long long>(stats.gpl_states_compiled),
+                static_cast<unsigned long long>(spirv_saved), stats.wall_ms,
+                stats.stopped ? " [stopped]" : "");
 
     return stats;
 }

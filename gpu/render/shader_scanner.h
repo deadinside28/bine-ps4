@@ -7,6 +7,7 @@
 // PreRaster (VS) / FragmentShader (PS) GPL libraries and CS SPIR-V modules into driver.pcache.
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 
 #include "common/types.h"
@@ -27,6 +28,10 @@ struct PrecompileOptions {
     std::filesystem::path game_dir;
     /// Path to `gpl_states.bin`. If empty, uses GplStateCache::DefaultPath().
     std::filesystem::path gpl_states_path;
+    /// Path to `gpl_spirv_cache.bin`. If empty, uses GplSpirvCache::DefaultPath().
+    std::filesystem::path gpl_spirv_cache_path;
+    /// Optional cooperative cancellation flag checked on every loop iteration.
+    std::atomic<bool>* stop_requested = nullptr;
     /// Target GPU shader profile (required for StageInfo synthesis and ReadyInfo).
     const Shader::Profile* profile = nullptr;
     /// Optional GPL manager. When non-null and supported, VS/PS GPL libraries are compiled.
@@ -43,14 +48,19 @@ struct PrecompileOptions {
     bool compile_spirv = true;
     /// When true, loads `gpl_states.bin` and compiles any additional observed stage states.
     bool load_gpl_states = true;
+    /// When true, uses `gpl_spirv_cache.bin` for fast warm starts and saves it on cold starts.
+    bool use_spirv_cache = true;
 };
 
 struct PrecompileStats {
     bool ran = false;
+    bool cache_hit = false;
+    bool stopped = false;
     u64 programs_scanned = 0;
     u64 frontend_warmed = 0;
     u64 ready_eligible = 0;
     u64 spirv_compiled = 0;
+    u64 spirv_cache_loaded = 0;
     u64 pre_raster_compiled = 0;
     u64 fragment_shader_compiled = 0;
     u64 compute_compiled = 0;
@@ -70,6 +80,9 @@ public:
 
     /// Worker thread count from BB_IMPORT_THREADS, defaulting to clamp(hw_concurrency - 1, 1, 12).
     [[nodiscard]] static u32 WorkerThreadCount();
+
+    /// Fast O(1) check whether a valid `gpl_spirv_cache.bin` exists for `options`.
+    [[nodiscard]] static bool HasValidWarmCache(const PrecompileOptions& options);
 
     /// Runs the full startup scan, V2FrontEndCache warmup, canonical + gpl_states.bin
     /// StageInfo compilation, and GPL library precompilation.

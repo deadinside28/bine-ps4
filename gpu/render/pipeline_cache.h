@@ -15,12 +15,14 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -610,7 +612,14 @@ private:
     std::unique_ptr<DriverPcache::Saver> driver_pcache;
     std::unique_ptr<GplManager> gpl_manager;
     u64 gpl_scan_fingerprint = 0;
+    std::atomic<bool> gpl_precompile_stop{false};
+    std::jthread gpl_precompile_thread;
+    std::mutex gpl_flusher_mutex;
+    std::condition_variable_any gpl_flusher_wake;
+    std::jthread gpl_flusher_thread;
     void RunStartupGplPrecompile();
+    void StartGplStateFlusher();
+    void StopGplBackgroundTasks();
     Shader::Profile profile{};
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     std::function<void(VAddr, u64)> program_memory_sync;
