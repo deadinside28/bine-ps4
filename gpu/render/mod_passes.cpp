@@ -29,12 +29,18 @@
 #endif
 
 extern "C" {
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak)) int runtime_mods_count(void);
 __attribute__((weak)) const char* runtime_mods_root(void);
 __attribute__((weak)) int runtime_mods_enabled(int index);
 __attribute__((weak)) int runtime_mods_usable(int index);
 __attribute__((weak)) const char* runtime_mods_folder(int index);
+#else
+int runtime_mods_count(void);
+const char* runtime_mods_root(void);
+int runtime_mods_enabled(int index);
+int runtime_mods_usable(int index);
+const char* runtime_mods_folder(int index);
 #endif
 }
 

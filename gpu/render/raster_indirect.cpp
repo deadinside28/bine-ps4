@@ -704,7 +704,7 @@ void Rasterizer::PrepareSpanDynamicMotion(const GameVkDirect::RecordedSpan& span
         }
         u32 motion_param = 0;
         if (moving) {
-            Motion::VertexRange range{dyn.first_vertex, dyn.count};
+            Motion::VertexRange range{u32(dyn.first_vertex), dyn.count};
             u64 topology = 0;
             if (dyn.index_addr != 0 && dyn.index_size != 0) {
                 range = {};

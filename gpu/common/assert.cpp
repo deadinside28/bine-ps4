@@ -11,10 +11,15 @@
 
 // bb-probe (probe.c): set while the port restarts itself through run.sh. The device fd is closed
 // before exec; Vulkan calls failing then are not errors: this thread waits for the exec instead.
+#if defined(__GNUC__) && !defined(_WIN32)
 extern "C" __attribute__((weak)) volatile int runtime_restarting; // absent in the tests
 // bb-probe (probe.c): BB_FAULT_WAIT=1 keeps the process alive for a debugger (tools/debug_attach.sh;
 // PR #165 by AndiMajore).
 extern "C" __attribute__((weak)) void bb_fault_wait(const char* what);
+#else
+extern "C" volatile int runtime_restarting;
+extern "C" void bb_fault_wait(const char* what);
+#endif
 
 bool g_bb_assert_throws = false;
 

@@ -4,7 +4,11 @@
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 
 #include <sys/mman.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -88,10 +92,18 @@ std::atomic<u64> g_mapping_generation{0};
         if (slot == page + 1) {
             continue;
         }
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(page * kPage), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+            return false;
+        }
+#else
         unsigned char vec = 0;
         if (::mincore(reinterpret_cast<void*>(page * kPage), kPage, &vec) != 0) {
             return false;
         }
+#endif
         slot = page + 1;
     }
     return true;

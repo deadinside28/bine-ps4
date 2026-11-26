@@ -380,6 +380,9 @@ int mprotect(void* address, size_t size, int prot) {
                     return -1;
                 }
             }
+            if (prot & PROT_EXEC) {
+                FlushInstructionCache(GetCurrentProcess(), address, size);
+            }
             return 0;
         }
     }
@@ -411,6 +414,9 @@ int mprotect(void* address, size_t size, int prot) {
             }
         }
         at = next;
+    }
+    if (prot & PROT_EXEC) {
+        FlushInstructionCache(GetCurrentProcess(), address, size);
     }
     return 0;
 }

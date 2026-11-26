@@ -8,7 +8,11 @@
  * an import is resolved (the constructors run inside dlopen).  Registration happens at load,
  * before the guest runs, so the table is guarded only against two loaders, not hot paths. */
 #define _GNU_SOURCE
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,12 +78,21 @@ static void dev_load_modules(void) {
     char *copy = strdup(list);
     if (!copy) return;
     char *save = NULL;
+#ifdef _WIN32
+    for (char *path = strtok_r(copy, ";", &save); path; path = strtok_r(NULL, ";", &save)) {
+        if (LoadLibraryA(path))
+            printf("Dev module: loaded %s\n", path);
+        else
+            printf("Dev module: %s: error %lu\n", path, (unsigned long)GetLastError());
+    }
+#else
     for (char *path = strtok_r(copy, ":", &save); path; path = strtok_r(NULL, ":", &save)) {
         if (dlopen(path, RTLD_NOW | RTLD_LOCAL))
             printf("Dev module: loaded %s\n", path);
         else
             printf("Dev module: %s: %s\n", path, dlerror());
     }
+#endif
     free(copy);
 }
 

@@ -94,7 +94,7 @@ bool g_hooked[kMaxImplementations]{};
 std::uint32_t g_matched_sdk[kMaxImplementations]{};
 CoverageStats g_last_coverage{0, std::uint32_t(kNeededCount), 0, 0, 0, 0, 0, 0};
 
-void Dispatch(std::uint64_t tag, const Core::GuestRegisterSnapshot* registers) {
+void __attribute__((sysv_abi)) Dispatch(std::uint64_t tag, const Core::GuestRegisterSnapshot* registers) {
     if (tag >= g_implementation_count) {
         return;
     }

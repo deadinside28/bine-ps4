@@ -10,6 +10,7 @@
 #include <mutex>
 
 #include <x86intrin.h>
+#include <pthread.h>
 
 #include "bblayer_write_traps.h"
 #include "memory/chunk_epoch.h"
