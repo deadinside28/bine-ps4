@@ -5,7 +5,7 @@
 #include <cstring>
 #include <span>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/v2/decode/decode.h"
 
 namespace GcnV2 {

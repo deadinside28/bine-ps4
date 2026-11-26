@@ -3,100 +3,74 @@
 #include "shader/v2/ir/build.h"
 
 #include <utility>
+#include <vector>
 
-#include "shader/v2/cfg/exec.h"
-#include "shader/v2/cfg/exec_lift.h"
-#include "shader/v2/cfg/loops.h"
 #include "shader/v2/decode/gcn_cfg_adapter.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/defs.h"
-#include "shader/v2/ir/dominance.h"
 #include "shader/v2/ir/emitter.h"
-#include "shader/v2/ir/phi.h"
 
 namespace GcnV2::Ir {
 
-bool BuildIr(std::span<const GcnV2::Inst> insts, const Cfg::Program& cfg,
-             const Cfg::Dominators& dominators, const Cfg::Tree& tree, Program& out,
-             BuildError* error, const Cfg::ExecLiftInfo* exec_lifts) {
-    out = Program{&GcnRegisterModel()};
-    out.machine_instructions = insts.size();
-    std::vector<u32> order;
-    bool fallback = false;
-    CollectBlockOrder(cfg, tree, order, &fallback);
-    out.order_fallback = fallback;
-    out.block_of_cfg.assign(cfg.blocks.size(), NoBlock);
-    for (u32 i = 0; i < order.size(); ++i) {
-        const u32 cfg_block = order[i];
-        if (cfg_block >= cfg.blocks.size()) {
-            if (error != nullptr) {
-                error->message = "structured tree names a block outside the CFG";
-            }
-            return false;
+bool BuildIr(std::span<const GcnV2::Inst> insts, const Ps4Abi::CfgState& cfg,
+             Ps4Abi::IrProgram& out, BuildError* error, bool has_exec_lifts) {
+    if (!out.Valid()) {
+        out.Reset(&GcnAbiRegisterModel());
+    }
+    BineShaderIrStats delta{};
+    delta.machine_instructions = insts.size();
+    out.AddStats(delta);
+
+    std::string prep_err;
+    if (!out.PrepareBlocks(cfg, &prep_err)) {
+        if (error != nullptr) {
+            error->message = std::move(prep_err);
         }
-        Block block;
-        block.cfg_block = cfg_block;
-        block.order = i;
-        block.begin_pc = cfg.blocks[cfg_block].begin_pc;
-        block.end_pc = cfg.blocks[cfg_block].end_pc;
-        block.divergent = cfg.blocks[cfg_block].divergent;
-        block.cond = cfg.blocks[cfg_block].cond;
-        block.succ = cfg.blocks[cfg_block].succ;
-        out.block_of_cfg[cfg_block] = i;
-        out.blocks.push_back(std::move(block));
+        return false;
     }
 
     std::vector<std::vector<u32>> def_blocks;
-    CollectDefinitionBlocks(insts, cfg, def_blocks,
-                            exec_lifts != nullptr ? exec_lifts->skip_inst : std::span<const u8>{},
-                            exec_lifts != nullptr ? exec_lifts->demote_inst : std::span<const u8>{});
-    std::vector<std::vector<u32>> frontier;
-    ComputeDominanceFrontier(cfg, dominators, frontier);
-    InsertPhis(cfg, out, def_blocks, frontier);
+    CollectDefinitionBlocks(insts, cfg, def_blocks, has_exec_lifts);
+    out.InsertPhis(cfg, def_blocks);
 
-    Emitter emitter{insts, cfg, dominators, out, exec_lifts};
+    Emitter emitter{insts, cfg, out, has_exec_lifts};
     emitter.Run();
     return true;
 }
 
-bool BuildFromInstructions(std::span<const GcnV2::Inst> insts, Program& out,
+bool BuildFromInstructions(std::span<const GcnV2::Inst> insts, Ps4Abi::IrProgram& out,
                            BuildError* error) {
     const auto flow_insts = BuildGcnFlowInsts(insts);
-    Cfg::Program cfg;
-    Cfg::BuildError cfg_error;
-    if (!Cfg::Build(flow_insts, cfg, &cfg_error)) {
+    Ps4Abi::CfgState cfg;
+    std::string err_msg;
+    u32 err_pc = 0;
+    if (!cfg.Build(flow_insts, &err_msg, &err_pc)) {
         if (error != nullptr) {
-            error->pc = cfg_error.pc;
-            error->message = "CFG: " + cfg_error.message;
+            error->pc = err_pc;
+            error->message = "CFG: " + err_msg;
         }
         return false;
     }
-    Cfg::AnalyzeExec(flow_insts, cfg);
-    Cfg::Dominators dominators;
-    Cfg::DomError dom_error;
-    if (!Cfg::ComputeDominators(cfg, dominators, &dom_error)) {
+    cfg.AnalyzeExec(flow_insts);
+    if (!cfg.ComputeDominators(&err_msg)) {
         if (error != nullptr) {
-            error->message = "dominators: " + dom_error.message;
+            error->message = "dominators: " + err_msg;
         }
         return false;
     }
-    Cfg::LoopInfo loops;
-    Cfg::LoopError loop_error;
-    if (!Cfg::FindLoops(cfg, dominators, loops, &loop_error)) {
+    if (!cfg.FindLoops(&err_msg)) {
         if (error != nullptr) {
-            error->message = "loops: " + loop_error.message;
+            error->message = "loops: " + err_msg;
         }
         return false;
     }
-    Cfg::Tree tree;
-    Cfg::StructureError structure_error;
-    if (!Cfg::Structure(cfg, dominators, loops, tree, &structure_error)) {
+    if (!cfg.Structure(&err_msg)) {
         if (error != nullptr) {
-            error->message = "structure: " + structure_error.message;
+            error->message = "structure: " + err_msg;
         }
         return false;
     }
-    return BuildIr(insts, cfg, dominators, tree, out, error);
+    return BuildIr(insts, cfg, out, error, false);
 }
 
 } // namespace GcnV2::Ir

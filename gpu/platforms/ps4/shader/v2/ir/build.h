@@ -1,23 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport translator v2, step 3: decoded GCN -> CFG -> structured tree -> SSA IR. `BuildIr`
-// takes the products of step 2 (no recomputation, so a corpus run can reuse them);
-// `BuildFromInstructions` is the convenience pipeline used by tests and small tools.
 #pragma once
 
 #include <span>
 #include <string>
-#include <vector>
 
-#include "shader/v2/cfg/cfg.h"
-#include "shader/v2/cfg/dominators.h"
-#include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/isa.h"
-#include "shader/v2/ir/program.h"
-
-namespace GcnV2::Cfg {
-struct ExecLiftInfo;
-}
+#include "shader/v2/ps4_core_proxy.h"
 
 namespace GcnV2::Ir {
 
@@ -26,16 +15,13 @@ struct BuildError {
     std::string message;
 };
 
-/// Builds SSA over the given CFG/dominance/structured tree. Unknown ALU opcodes and memory
-/// nodes do not fail the build: they become Opaque nodes and are counted in Program.
-[[nodiscard]] bool BuildIr(std::span<const GcnV2::Inst> insts, const Cfg::Program& cfg,
-                           const Cfg::Dominators& dominators, const Cfg::Tree& tree,
-                           Program& out, BuildError* error = nullptr,
-                           const Cfg::ExecLiftInfo* exec_lifts = nullptr);
+/// Builds SSA over the given CFG/dominance/structured tree (`Ps4Abi::CfgState`) into `out`.
+[[nodiscard]] bool BuildIr(std::span<const GcnV2::Inst> insts, const Ps4Abi::CfgState& cfg,
+                           Ps4Abi::IrProgram& out, BuildError* error = nullptr,
+                           bool has_exec_lifts = false);
 
-/// Decode is done by the caller; this builds CFG, dominators, loops, EXEC analysis, the
-/// structured tree and then the IR. Used by tests and by the synthetic-ALU checks.
-[[nodiscard]] bool BuildFromInstructions(std::span<const GcnV2::Inst> insts, Program& out,
-                                         BuildError* error = nullptr);
+/// Convenience pipeline for decoded GCN instructions.
+[[nodiscard]] bool BuildFromInstructions(std::span<const GcnV2::Inst> insts,
+                                         Ps4Abi::IrProgram& out, BuildError* error = nullptr);
 
 } // namespace GcnV2::Ir

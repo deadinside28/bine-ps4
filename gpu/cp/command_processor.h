@@ -25,9 +25,7 @@
 #include <thread>
 #include <vector>
 
-#include "common/slot_vector.h"
-#include "platform/ps4_core_api.h"
-#include "common/unique_function.h"
+#include "platform/ps4_common.h"
 #include "cp/cp_packets.h"
 #include "platform/gnm/gnm.h"
 #include "gcn/regs_targets.h"
@@ -131,7 +129,7 @@ public:
         std::array<u32, SplitBufferDwords> split_packet; ///< a packet split by the ring's end
         u32 split_dwords;
     };
-    Common::SlotVector<AscQueueInfo> asc_queues{};
+    BinePs4::SlotVector<AscQueueInfo> asc_queues{};
 
     /// The register-writing packets' effect on `regs` (shared with the draw preparation workers,
     /// which replay the stream): the blocks written go to `dirty`, the packet into `checksum`
@@ -286,7 +284,7 @@ private:
     void SignalGpuIdle(u64 generation);
     size_t QueueSize(u32 queue);
     /// Hands `command` to the GPU thread (submit_mutex; wakes it when it sleeps).
-    void Enqueue(Common::UniqueFunction<void>&& command) {
+    void Enqueue(BinePs4::UniqueFunction<void()>&& command) {
         std::scoped_lock guard{submit_mutex};
         commands.emplace_back(std::move(command));
         ++num_commands;
@@ -372,8 +370,8 @@ private:
     std::mutex submission_order;
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
-    std::deque<Common::UniqueFunction<void>> commands;
-    std::deque<Common::UniqueFunction<void>> light_commands; ///< SendLightCommand (submit_mutex)
+    std::deque<BinePs4::UniqueFunction<void()>> commands;
+    std::deque<BinePs4::UniqueFunction<void()>> light_commands; ///< SendLightCommand (submit_mutex)
     std::atomic<u32> num_commands{0};
     std::atomic<u32> num_submits{0};
     std::atomic<bool> submit_done{false};

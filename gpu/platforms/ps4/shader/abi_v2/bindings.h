@@ -6,7 +6,7 @@
 // vertex module with Plan resources cannot alias a mixed pair's old stage or the other v2 stage.
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/resource.h"
 
 namespace Shader::AbiV2 {

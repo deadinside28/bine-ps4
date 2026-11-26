@@ -8,13 +8,6 @@
 #include <cstdint>
 #include <functional>
 
-namespace BbLayer {
-struct MemorySource;
-}
-namespace Core {
-class MemoryManager;
-}
-
 namespace BbGnmConsts {
 
 enum class Mode : std::uint8_t {
@@ -42,7 +35,7 @@ enum class RejectReason : std::uint8_t {
 };
 
 struct DirectSlice {
-    const BbLayer::MemorySource* source = nullptr;
+    const void* source = nullptr;
     std::uint64_t offset = 0;
     std::uint32_t ring_id = 0; ///< non-zero, != ~0u tag for V2SetSkip
     bool from_trapped = false; ///< true: static AssetObject under ChunkEpoch::Trapped
@@ -110,10 +103,10 @@ DirectSlice ResolveChunkOnly(std::uint64_t address, std::uint32_t size,
 
 /// Shadow mode (=shadow): high bit set on returned id so it never collides with SubmConsts ids.
 inline constexpr std::uint64_t ShadowIdBit = std::uint64_t{1} << 63;
-std::uint64_t CaptureShadow(Core::MemoryManager& memory, std::uint64_t address, std::uint32_t size,
-                            bool direct_approved, const std::uint8_t** out_bytes);
+std::uint64_t CaptureShadow(std::uint64_t address, std::uint32_t size, bool direct_approved,
+                            const std::uint8_t** out_bytes);
 void DiscardShadow(std::uint64_t id);
-void OnShadowBind(Core::MemoryManager& memory, std::uint64_t id, std::uint64_t tick,
+void OnShadowBind(std::uint64_t id, std::uint64_t tick,
                   const std::function<void(std::function<void()>)>& signal_after_gpu);
 
 /// Snapshot of counters and periodic report line (called from BbGnmObjects::Report and shadow).

@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <vector>
 
-#include "shader/v2/ir/program.h"
+#include "shader/v2/ps4_core_proxy.h"
 
 namespace GcnV2::Plan {
 
@@ -72,18 +72,17 @@ struct Origin {
 /// cycles by treating a value already on the current path as non-linear.
 class Tracer {
 public:
-    explicit Tracer(const Ir::Program& program)
-        : program{program}, memo(program.values.size()), state(program.values.size(), 0),
-          predecessors(program.blocks.size()) {
+    explicit Tracer(const Ps4Abi::IrProgram& program)
+        : program{program}, memo(program.ValueCount()), state(program.ValueCount(), 0),
+          predecessors(program.BlockCount()) {
         // Phi incoming slots exist for every CFG block; only real predecessors carry a value.
         // FinishPhis fills the other slots with a shared Undef, which must not be traced.
-        for (const Ir::Block& block : program.blocks) {
-            for (const Cfg::Edge& edge : block.succ) {
-                if (edge.target >= program.block_of_cfg.size()) {
-                    continue;
-                }
-                const u32 target = program.block_of_cfg[edge.target];
-                if (target == Ir::NoBlock || target >= predecessors.size()) {
+        const u32 block_count = program.BlockCount();
+        for (u32 b = 0; b < block_count; ++b) {
+            const Ps4Abi::IrBlockInfo block = program.Block(b);
+            for (const u32 cfg_target : program.BlockSuccs(b)) {
+                const u32 target = program.BlockOfCfg(cfg_target);
+                if (target == Ps4Abi::NoBlock || target >= predecessors.size()) {
                     continue;
                 }
                 std::vector<u32>& list = predecessors[target];
@@ -110,7 +109,7 @@ private:
     [[nodiscard]] Origin Combine(const Origin& first, const Origin& next, bool& ok) const;
     [[nodiscard]] static Origin Dynamic(DynamicReason reason);
 
-    const Ir::Program& program;
+    const Ps4Abi::IrProgram& program;
     std::vector<Origin> memo;
     std::vector<u8> state; ///< 0 unseen, 1 on the current path, 2 done
     std::vector<std::vector<u32>> predecessors; ///< per IR block, CFG block ids

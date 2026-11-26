@@ -6,6 +6,7 @@
 // made one (buffer renaming) and the BufferCache range otherwise. This binder reproduces that
 // choice and reports the sub-alignment bytes through PushData::buf_offsets where the old stage
 // cannot collide with them.
+#include "common/alignment.h"
 #include "gnm_lib/bbport_gnm_consts.h"
 #include "render/raster_internal.h"
 
@@ -238,7 +239,7 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // BB_GNM_DIRECT_CONSTS=shadow: check the dry-run classification with the copy, as the old
     // binder does (raster_bind_stage.cpp); without it the v2 path checked nothing.
     if (ring != nullptr && (ring->shadow & BbGnmConsts::ShadowIdBit) != 0) {
-        BbGnmConsts::OnShadowBind(*memory, ring->shadow, scheduler.CurrentTick(),
+        BbGnmConsts::OnShadowBind(ring->shadow, scheduler.CurrentTick(),
                                   [this](std::function<void()> check) {
                                       SignalAfterGpu(std::move(check));
                                   });

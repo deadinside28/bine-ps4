@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -18,15 +20,8 @@
 #include "shader/srt_walker.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
-#include "shader/v2/cfg/cfg.h"
-#include "shader/v2/cfg/dominators.h"
-#include "shader/v2/cfg/exec.h"
-#include "shader/v2/cfg/loops.h"
-#include "shader/v2/cfg/structure.h"
-#include "shader/v2/decode/decode.h"
-#include "shader/v2/decode/gcn_cfg_adapter.h"
 #include "shader/v2/decode/gcn_register_model.h"
-#include "shader/v2/ir/build.h"
+#include "shader/v2/pipeline.h"
 #include "shader/v2/plan/plan.h"
 
 #ifdef ARCH_X86_64
@@ -37,74 +32,36 @@ namespace Vulkan {
 
 namespace {
 
-using GcnV2::Ir::MemFlags;
-using GcnV2::Ir::MemInfo;
-using GcnV2::Ir::MemKind;
-using GcnV2::Ir::Op;
+using GcnV2::Ir::GcnReg;
+using GcnV2::Ps4Abi::InstInfo;
+using GcnV2::Ps4Abi::IrProgram;
+using GcnV2::Ps4Abi::MemFlags;
+using GcnV2::Ps4Abi::MemInfo;
+using GcnV2::Ps4Abi::MemKind;
+using GcnV2::Ps4Abi::NoArg;
+using GcnV2::Ps4Abi::NoBlock;
+using GcnV2::Ps4Abi::NoValue;
+using GcnV2::Ps4Abi::NoVar;
+using GcnV2::Ps4Abi::Op;
+using GcnV2::Ps4Abi::ValueInfo;
+using GcnV2::Ps4Abi::ValueKind;
 using GcnV2::Plan::RefKind;
 using Shader::IR::Attribute;
-
-/// The whole v2 front end of one program, as the stage info needs it: the decoded instructions
-/// (for S_SWAPPC_B64, which the IR does not carry), the IR and the resource plan. This is the
-/// same sequence GcnV2::Translate runs before SPIR-V (shader/v2/pipeline.cpp BuildFrontEnd), so
-/// the slots the Info names are the slots and flat locations the plan derives.
-struct FrontEnd {
-    std::vector<GcnV2::Inst> insts;
-    GcnV2::Cfg::Program cfg;
-    GcnV2::Cfg::Dominators dominators;
-    GcnV2::Cfg::Tree tree;
-    GcnV2::Ir::Program ir;
-    GcnV2::Plan::Plan plan;
-};
-
-[[nodiscard]] bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
-    const std::span<const u8> bytes{reinterpret_cast<const u8*>(code.data()),
-                                    code.size() * sizeof(u32)};
-    GcnV2::DecodeError decode_error;
-    if (!GcnV2::DecodeProgram(bytes, out.insts, &decode_error)) {
-        return false;
-    }
-    const auto flow_insts = GcnV2::BuildGcnFlowInsts(out.insts);
-    GcnV2::Cfg::BuildError cfg_error;
-    if (!GcnV2::Cfg::Build(flow_insts, out.cfg, &cfg_error)) {
-        return false;
-    }
-    GcnV2::Cfg::AnalyzeExec(flow_insts, out.cfg);
-    GcnV2::Cfg::DomError dom_error;
-    if (!GcnV2::Cfg::ComputeDominators(out.cfg, out.dominators, &dom_error)) {
-        return false;
-    }
-    GcnV2::Cfg::LoopInfo loops;
-    GcnV2::Cfg::LoopError loop_error;
-    if (!GcnV2::Cfg::FindLoops(out.cfg, out.dominators, loops, &loop_error)) {
-        return false;
-    }
-    GcnV2::Cfg::StructureError structure_error;
-    if (!GcnV2::Cfg::Structure(out.cfg, out.dominators, loops, out.tree, &structure_error)) {
-        return false;
-    }
-    GcnV2::Ir::BuildError ir_error;
-    if (!GcnV2::Ir::BuildIr(out.insts, out.cfg, out.dominators, out.tree, out.ir, &ir_error)) {
-        return false;
-    }
-    out.plan = GcnV2::Plan::BuildPlan(out.ir);
-    return true;
-}
 
 [[nodiscard]] bool IsVertexClass(Shader::HwStage stage) noexcept {
     return stage == Shader::HwStage::Vertex || stage == Shader::HwStage::Export ||
            stage == Shader::HwStage::Local;
 }
 
-[[nodiscard]] const GcnV2::Ir::Inst* InstOf(const GcnV2::Ir::Program& program, u32 value) {
-    if (value == GcnV2::Ir::NoValue || value >= program.values.size()) {
-        return nullptr;
+[[nodiscard]] std::optional<InstInfo> InstOf(const IrProgram& program, u32 value) {
+    if (value == NoValue || value >= program.ValueCount()) {
+        return std::nullopt;
     }
-    const GcnV2::Ir::ValueInfo& info = program.Value(value);
-    if (info.kind != GcnV2::Ir::ValueKind::Inst || info.block == GcnV2::Ir::NoBlock) {
-        return nullptr;
+    const ValueInfo info = program.Value(value);
+    if (info.kind != ValueKind::Inst || info.block == NoBlock) {
+        return std::nullopt;
     }
-    return &program.blocks[info.block].insts[info.index];
+    return program.Inst(info.block, info.index);
 }
 
 /// The V#/T#/S# dwords that live in a constant table (a user-data pointer, S_LOAD). `GetSharp`
@@ -214,29 +171,33 @@ template <typename Sharp>
 /// S_SWAPPC_B64 fetch pointer uses is not part of the IR, so it is not counted: the same set v1's
 /// UserDataMask gets (the prologue's whole copy there is an artifact of the old backend's
 /// GetUserData form; v2 packs only what the module reads into PushData::ud_regs).
-void CollectUserDataMask(const GcnV2::Ir::Program& program, Shader::Info& info) {
-    const auto note = [&program, &info](u32 value) {
-        if (value == GcnV2::Ir::NoValue || value >= program.values.size()) {
+void CollectUserDataMask(const IrProgram& program, Shader::Info& info) {
+    const u32 value_count = program.ValueCount();
+    const auto note = [&program, &info, value_count](u32 value) {
+        if (value == NoValue || value >= value_count) {
             return;
         }
-        const GcnV2::Ir::ValueInfo& entry = program.Value(value);
-        if (entry.kind != GcnV2::Ir::ValueKind::Entry || entry.var == GcnV2::Ir::NoVar) {
+        const ValueInfo entry = program.Value(value);
+        if (entry.kind != ValueKind::Entry || entry.var == NoVar) {
             return;
         }
         const u16 v = u16(entry.var);
-        if (GcnV2::Ir::GcnReg::IsSgpr(v) &&
-            GcnV2::Ir::GcnReg::SgprIndex(v) < Shader::NUM_USER_DATA_REGS) {
-            info.ud_mask.Set(Shader::IR::ScalarReg(GcnV2::Ir::GcnReg::SgprIndex(v)));
+        if (GcnReg::IsSgpr(v) && GcnReg::SgprIndex(v) < Shader::NUM_USER_DATA_REGS) {
+            info.ud_mask.Set(Shader::IR::ScalarReg(GcnReg::SgprIndex(v)));
         }
     };
-    for (const GcnV2::Ir::Block& block : program.blocks) {
-        for (const GcnV2::Ir::Inst& inst : block.insts) {
-            for (const u32 arg : inst.args) {
+    const u32 block_count = program.BlockCount();
+    for (u32 bi = 0; bi < block_count; ++bi) {
+        const auto blk = program.Block(bi);
+        for (u32 ii = 0; ii < blk.inst_count; ++ii) {
+            const InstInfo inst = program.Inst(bi, ii);
+            for (const u32 arg : program.Args(inst)) {
                 note(arg);
             }
         }
-        for (const GcnV2::Ir::Phi& phi : block.phis) {
-            for (const u32 incoming : phi.incoming) {
+        for (u32 pi = 0; pi < blk.phi_count; ++pi) {
+            const auto phi = program.Phi(bi, pi);
+            for (const u32 incoming : program.Incoming(phi)) {
                 note(incoming);
             }
         }
@@ -399,11 +360,13 @@ void NoteExport(const MemInfo& mem, const Shader::RuntimeInfo& runtime, Shader::
 /// The fragment program's inputs: the VINTRP slots it reads (with the qualifier their barycentric
 /// or flat MOV source stands for, exactly as frontend/translate/vector_interpolation.cpp records
 /// them) and the prologue attributes SPI_PS_INPUT_ADDR/ENA allocate for the draw's registers.
-void CollectFragmentInputs(const GcnV2::Ir::Program& program,
+void CollectFragmentInputs(const IrProgram& program,
                            const Shader::RuntimeInfo& runtime, const Shader::Profile& profile,
                            Shader::Info& info) {
     const Shader::HwFragmentRuntimeInfo& fs = runtime.hw.fs;
-    for (const MemInfo& mem : program.mem) {
+    const u32 mem_count = program.MemCount();
+    for (u32 mid = 0; mid < mem_count; ++mid) {
+        const MemInfo mem = program.Mem(mid);
         if (mem.kind != MemKind::Interp || mem.attr >= Shader::IR::NumParams) {
             continue;
         }
@@ -515,14 +478,20 @@ void CollectComputeInputs(const Shader::RuntimeInfo& runtime, Shader::Info& info
 /// opcode mapping mirror shader/ir/passes/shader_info_collection_pass.cpp; the v2-only parts
 /// (a descriptor read the plan could not trace, DS_SWIZZLE's quad/shuffle modes) map to the same
 /// flags the old backend would need for them.
-void CollectFeatures(const GcnV2::Ir::Program& program, const GcnV2::Plan::Plan& plan,
+void CollectFeatures(const IrProgram& program, const GcnV2::Plan::Plan& plan,
                      Shader::Info& info) {
-    for (const GcnV2::Ir::ValueInfo& value : program.values) {
-        info.uses_fp16 |= value.type == GcnV2::Ir::Type::F16;
-        info.uses_fp64 |= value.type == GcnV2::Ir::Type::F64;
+    const u32 value_count = program.ValueCount();
+    for (u32 vid = 0; vid < value_count; ++vid) {
+        const ValueInfo value = program.Value(vid);
+        info.uses_fp16 |= value.type == GcnV2::Ps4Abi::Type::F16;
+        info.uses_fp64 |= value.type == GcnV2::Ps4Abi::Type::F64;
     }
-    for (const GcnV2::Ir::Block& block : program.blocks) {
-        for (const GcnV2::Ir::Inst& inst : block.insts) {
+    const u32 block_count = program.BlockCount();
+    const u32 mem_count = program.MemCount();
+    for (u32 bi = 0; bi < block_count; ++bi) {
+        const u32 inst_count = program.Block(bi).inst_count;
+        for (u32 ii = 0; ii < inst_count; ++ii) {
+            const InstInfo inst = program.Inst(bi, ii);
             switch (inst.op) {
             case Op::Ballot:
                 info.uses_group_ballot = true;
@@ -551,10 +520,10 @@ void CollectFeatures(const GcnV2::Ir::Program& program, const GcnV2::Plan::Plan&
             case Op::SharedAtomic:
             case Op::DataAppend:
             case Op::DataConsume: {
-                if (inst.imm >= program.mem.size()) {
+                if (inst.imm >= mem_count) {
                     break;
                 }
-                const MemInfo& mem = program.mem[inst.imm];
+                const MemInfo mem = program.Mem(inst.imm);
                 switch (mem.kind) {
                 case MemKind::Clock:
                     info.uses_shader_clock = true;
@@ -578,7 +547,7 @@ void CollectFeatures(const GcnV2::Ir::Program& program, const GcnV2::Plan::Plan&
                     const bool traced =
                         inst.imm < plan.node_slots.size() &&
                         plan.node_slots[inst.imm] != GcnV2::Plan::NoSlot;
-                    if (mem.resource_arg == GcnV2::Ir::NoArg && !traced &&
+                    if (mem.resource_arg == NoArg && !traced &&
                         mem.kind != MemKind::Clock) {
                         info.uses_dma = true;
                     }
@@ -667,40 +636,46 @@ void CollectResources(const GcnV2::Plan::Plan& plan, TableReads& tables, Shader:
 /// the v2 emitter's TessFindConstants walk the same way). v1 records it as
 /// `tess_consts_ptr_base`/`tess_consts_dword_offset`; `Info::ReadTessConstantBuffer` reads the
 /// V# through them.
-void FindTessConstants(const GcnV2::Ir::Program& program, const GcnV2::Plan::Plan& plan,
+void FindTessConstants(const IrProgram& program, const GcnV2::Plan::Plan& plan,
                        Shader::Info& info) {
     const auto is_shared = [](Op op) {
         return op == Op::SharedLoad || op == Op::SharedStore || op == Op::SharedAtomic;
     };
-    const GcnV2::Ir::Inst* found = nullptr;
+    std::optional<InstInfo> found;
     std::unordered_set<u32> visited;
     std::vector<u32> work;
-    for (const GcnV2::Ir::Block& block : program.blocks) {
-        for (const GcnV2::Ir::Inst& inst : block.insts) {
+    const u32 block_count = program.BlockCount();
+    const u32 mem_count = program.MemCount();
+    for (u32 bi = 0; bi < block_count; ++bi) {
+        const u32 inst_count = program.Block(bi).inst_count;
+        for (u32 ii = 0; ii < inst_count; ++ii) {
+            const InstInfo inst = program.Inst(bi, ii);
             if (!is_shared(inst.op)) {
                 continue;
             }
-            work.assign(inst.args.begin(), inst.args.end());
+            const auto args = program.Args(inst);
+            work.assign(args.begin(), args.end());
             while (!work.empty()) {
                 const u32 value = work.back();
                 work.pop_back();
-                if (value == GcnV2::Ir::NoValue || !visited.insert(value).second) {
+                if (value == NoValue || !visited.insert(value).second) {
                     continue;
                 }
-                const GcnV2::Ir::Inst* const inst_at = InstOf(program, value);
-                if (inst_at == nullptr) {
+                const auto inst_at = InstOf(program, value);
+                if (!inst_at.has_value()) {
                     continue;
                 }
-                if (inst_at->op == Op::ScalarLoad && inst_at->imm < program.mem.size() &&
-                    program.mem[inst_at->imm].resource_arg != GcnV2::Ir::NoArg) {
+                if (inst_at->op == Op::ScalarLoad && inst_at->imm < mem_count &&
+                    program.Mem(inst_at->imm).resource_arg != NoArg) {
                     found = inst_at;
                     continue;
                 }
-                work.insert(work.end(), inst_at->args.begin(), inst_at->args.end());
+                const auto sub_args = program.Args(*inst_at);
+                work.insert(work.end(), sub_args.begin(), sub_args.end());
             }
         }
     }
-    if (found == nullptr) {
+    if (!found.has_value()) {
         return;
     }
     const u32 slot = found->imm < plan.node_slots.size() ? plan.node_slots[found->imm]
@@ -730,8 +705,10 @@ void FindTessConstants(const GcnV2::Ir::Program& program, const GcnV2::Plan::Pla
 /// Whether a vertex-class program reads the ES/GS ring: MUBUF loads with both coherence bits, the
 /// copy shader's signature (the v2 geometry stage classifies its own ring reads the same way,
 /// shader/v2/spirv/spirv.h Stage::Geometry).
-[[nodiscard]] bool ReadsGsVsRing(const GcnV2::Ir::Program& program) {
-    for (const MemInfo& mem : program.mem) {
+[[nodiscard]] bool ReadsGsVsRing(const IrProgram& program) {
+    const u32 mem_count = program.MemCount();
+    for (u32 mid = 0; mid < mem_count; ++mid) {
+        const MemInfo mem = program.Mem(mid);
         if (mem.kind == MemKind::BufferLoad && (mem.flags & MemFlags::MemGlc) != 0 &&
             (mem.flags & MemFlags::MemSlc) != 0) {
             return true;
@@ -749,26 +726,21 @@ bool PopulateInfoFromV2(Shader::Info& info, std::span<const u32> code,
     info.sw_stage = runtime_info.sw_stage;
     info.pgm_base = reinterpret_cast<VAddr>(code.data());
 
-    FrontEnd front;
-    if (!BuildFrontEnd(code, front)) {
+    const auto front_ptr = GcnV2::AcquireFrontEnd(code);
+    if (!front_ptr || !front_ptr->ok) {
         // The contract of TranslateProgram's callers: the program cannot be translated, the draw
         // is skipped (the old path's fatal decode/IR failures).
         info.translation_failed = true;
         return false;
     }
+    const GcnV2::FrontEnd& front = *front_ptr;
 
     // The fetch shader: S_SWAPPC_B64 calls it and the IR does not carry the call (v1's
-    // EmitFetch consumes it during translation). The scan is on the decoded instruction stream,
-    // as pipeline_programs.cpp's ProgramDecodes does for a vertex class program.
-    if (IsVertexClass(info.hw_stage)) {
-        for (const GcnV2::Inst& inst : front.insts) {
-            if (std::strcmp(inst.name, "S_SWAPPC_B64") == 0) {
-                info.has_fetch_shader = true;
-                info.fetch_shader_sgpr_base = inst.src[0].code;
-                break;
-            }
-        }
-        if (info.has_fetch_shader && !Shader::Gcn::ParseFetchShader(info).has_value()) {
+    // EmitFetch consumes it during translation).
+    if (IsVertexClass(info.hw_stage) && front.has_fetch_shader) {
+        info.has_fetch_shader = true;
+        info.fetch_shader_sgpr_base = front.fetch_sgpr_base;
+        if (!Shader::Gcn::ParseFetchShader(info).has_value()) {
             // The same contract as TranslateProgram: the stage cannot have its vertex inputs, so
             // the draw is skipped; the metadata below is still collected because callers may
             // look at the program's other fields while reporting the skip.
@@ -777,12 +749,16 @@ bool PopulateInfoFromV2(Shader::Info& info, std::span<const u32> code,
     }
 
     CollectUserDataMask(front.ir, info);
-    for (const GcnV2::Ir::Block& block : front.ir.blocks) {
-        for (const GcnV2::Ir::Inst& inst : block.insts) {
-            if (inst.op != Op::Export || inst.imm >= front.ir.mem.size()) {
+    const u32 block_count = front.ir.BlockCount();
+    const u32 mem_count = front.ir.MemCount();
+    for (u32 bi = 0; bi < block_count; ++bi) {
+        const u32 inst_count = front.ir.Block(bi).inst_count;
+        for (u32 ii = 0; ii < inst_count; ++ii) {
+            const InstInfo inst = front.ir.Inst(bi, ii);
+            if (inst.op != Op::Export || inst.imm >= mem_count) {
                 continue;
             }
-            const MemInfo& mem = front.ir.mem[inst.imm];
+            const MemInfo mem = front.ir.Mem(inst.imm);
             NoteExport(mem, runtime_info, info);
             if (info.hw_stage == Shader::HwStage::Fragment &&
                 (mem.flags & MemFlags::MemVm) != 0) {

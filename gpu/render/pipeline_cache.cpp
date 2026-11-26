@@ -349,9 +349,12 @@ void PipelineCache::RunStartupGplPrecompile() {
     opts.game_dir = game_dir;
     opts.profile = &profile;
     opts.gpl_manager = gpl_manager.get();
-    opts.device = instance.GetDevice();
-    opts.ready_layout = V2Ready::PipelineLayout();
-    opts.pipeline_cache = *pipeline_cache;
+    opts.device_handle =
+        static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance.GetDevice())));
+    opts.ready_layout_handle =
+        static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkPipelineLayout>(V2Ready::PipelineLayout())));
+    opts.pipeline_cache_handle =
+        static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkPipelineCache>(*pipeline_cache)));
 
     const bool force_sync = bb_env_on("BB_SHADER_PRECOMPILE_SYNC");
     const bool warm_hit = ShaderV2::ShaderScanner::HasValidWarmCache(opts);

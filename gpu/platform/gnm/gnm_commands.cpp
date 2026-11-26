@@ -12,7 +12,7 @@
 #include "gnm_lib/bbport_gnm_build_census.h"
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"
-#include "render/game_vk_recorder.h"
+#include "platform/ps4_host_bridge.h"
 #include "platform/errors.h"
 #include "platform/gnm/gnm.h"
 #include "platform/gnm/gnm_init_state.h"
@@ -52,8 +52,8 @@ constexpr bool Predicated(u32 flags) {
 /// recorder walks the packets written since its cursor up to it. The run stays inside the open
 /// span (a shader or a marker is not what a continuing secondary may not change).
 void AnnounceRun(const u32* cmdbuf) {
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::ObserveRunAnchor(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_run_anchor(cmdbuf);
     }
 }
 
@@ -85,8 +85,8 @@ u32 HwInit(u32* cmdbuf, u32 size, std::span<const u32> state) {
     if (size < InitState::HwInitWords) {
         return 0;
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = std::copy(InitState::ClearAndSync.begin(), InitState::ClearAndSync.end(), cmdbuf);
     at = std::copy(state.begin(), state.end(), at);
@@ -139,8 +139,8 @@ s32 PS4_SYSV_ABI sceGnmDispatchDirect(u32* cmdbuf, u32 size, u32 threads_x, u32 
     if (BbGnmLib::Enabled()) {
         BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::Dispatch, cmdbuf);
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DispatchDirect, true, Predicated(flags), threads_x, threads_y,
                    threads_z, (flags & 0x18) + 1); // + ordered append mode
@@ -155,8 +155,8 @@ s32 PS4_SYSV_ABI sceGnmDispatchIndirect(u32* cmdbuf, u32 size, u32 data_offset, 
     if (BbGnmLib::Enabled()) {
         BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DispatchIndirect, cmdbuf);
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DispatchIndirect, true, Predicated(flags), data_offset,
                    (flags & 0x18) + 1);
@@ -169,8 +169,8 @@ s32 PS4_SYSV_ABI sceGnmDispatchIndirectOnMec(u32* cmdbuf, u32 size, u64 args, u3
         return BbErr::Fail;
     }
     // DISPATCH_INDIRECT with the arguments' address in the packet (compute rings), then a NOP.
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     Emit(cmdbuf, Op::DispatchIndirect, true, modifier & 1, u32(args), u32(args >> 32),
          (modifier & 0x18) | 1);
@@ -183,8 +183,8 @@ u32 PS4_SYSV_ABI sceGnmDispatchInitDefaultHardwareState(u32* cmdbuf, u32 size) {
     if (size < InitState::HwInitWords) {
         return 0;
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = EmitShCompute(cmdbuf, 0x216, 0xFFFFFFFFu); // COMPUTE_STATIC_THREAD_MGMT_SE0
     at = EmitShCompute(at, 0x217, 0xFFFFFFFFu);          // COMPUTE_STATIC_THREAD_MGMT_SE1
@@ -206,8 +206,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
     if (BbGnmBuildCensus::Enabled()) {
         BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::ObserveImportedDraw(cmdbuf,
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_imported_draw(cmdbuf,
                                                   u32(BbGnmDcb::ImportedOp::DrawIndex), index_count,
                                                   index_addr, flags);
     }
@@ -228,8 +228,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32
     if (BbGnmBuildCensus::Enabled()) {
         BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::ObserveImportedDraw(cmdbuf,
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_imported_draw(cmdbuf,
                                                   u32(BbGnmDcb::ImportedOp::DrawIndexAuto),
                                                   index_count, 0, flags);
     }
@@ -248,8 +248,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirect(u32* cmdbuf, u32 size, u32 data_offset,
     if (BbGnmLib::Enabled()) {
         BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndexIndirect, cmdbuf);
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndexIndirect, false, Predicated(flags), data_offset,
                    UserDataSlot(shader_stage, vertex_sgpr_offset),
@@ -270,8 +270,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirectCountMulti(u32* cmdbuf, u32 size, u32 da
         !MultiDrawStage(shader_stage)) {
         return -1;
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     EmitPadding(cmdbuf, 2);
     u32* at = Emit(cmdbuf + 3, Op::DrawIndexIndirectCountMulti, false, Predicated(flags),
@@ -290,8 +290,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirectMulti(u32* cmdbuf, u32 size, u32 data_of
         !MultiDrawStage(shader_stage)) {
         return -1;
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndexIndirectMulti, false, Predicated(flags), data_offset,
                    UserDataSlot(shader_stage, vertex_sgpr_offset),
@@ -312,8 +312,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, 
     if (BbGnmBuildCensus::Enabled()) {
         BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::ObserveImportedDraw(cmdbuf,
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_imported_draw(cmdbuf,
                                                   u32(BbGnmDcb::ImportedOp::DrawIndexOffset),
                                                   index_count, 0, flags);
     }
@@ -332,8 +332,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 
     if (BbGnmLib::Enabled()) {
         BbGnmDcb::NoteImported(BbGnmDcb::ImportedOp::DrawIndirect, cmdbuf);
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndirect, false, Predicated(flags), data_offset,
                    UserDataSlot(shader_stage, vertex_sgpr_offset),
@@ -351,8 +351,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset,
     }
     // Six body dwords, as DRAW_INDEX_INDIRECT_MULTI. (shadPS4's writer gave the header four,
     // which made the command processor read the stride as the next packet's header.)
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = Emit(cmdbuf, Op::DrawIndirectMulti, false, Predicated(flags), data_offset,
                    UserDataSlot(shader_stage, vertex_sgpr_offset),
@@ -379,8 +379,8 @@ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState(u32* cmdbuf, u32 size) {
     if (size != InitState::ContextWords) {
         return 0;
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = std::copy(InitState::Context.begin(), InitState::Context.end(), cmdbuf);
     PadTo(at, cmdbuf + InitState::ContextWords);
@@ -391,8 +391,8 @@ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState400(u32* cmdbuf, u32 size) {
     if (size != InitState::Context400Words) {
         return 0;
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = std::copy(InitState::Context400.begin(), InitState::Context400.end(), cmdbuf);
     PadTo(at, cmdbuf + InitState::Context400Words);
@@ -462,8 +462,8 @@ s32 PS4_SYSV_ABI sceGnmInsertWaitFlipDone(u32* cmdbuf, u32 size, s32 vo_handle, 
     if (size != 7) {
         return -1;
     }
-    if (Vulkan::GameVkDirect::Enabled()) {
-        Vulkan::GameVkDirect::CloseAddrSpan(cmdbuf);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     // Waits until the display buffer's label (written 1 at the flip request) is back to 0.
     uintptr_t labels = 0;

@@ -3,7 +3,7 @@
 // bbport Windows: the POSIX calls of the compatibility headers in include/ (sys/mman.h, dlfcn.h,
 // sys/resource.h, sys/uio.h, execinfo.h) over the Win32 API. Only what the GPU library uses.
 #include <windows.h>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <timeapi.h>
 
 #include <algorithm>

@@ -25,25 +25,15 @@
 
 #include "bbport_ce_stats.h"
 #include "bbport_free_check.h"
-#include "bbport_threads.h"
 #include "cp_submit_profile.h"
-#include "bbport_timeline.h"
-#include "bbport_toggles.h"
 #include "bbport_write_log.h"
-#include "common/polyfill_thread.h"
-#include "common/thread.h"
+#include "platform/ps4_common.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "gnm_lib/bbport_gnm_verify.h"
-#include "render/game_vk_idle_flush.h"
-#include "render/game_vk_recorder.h"
-#include "render/vk_breadcrumbs.h"
-#include "render/vk_submit_sync.h"
-#include "core/emulator_settings.h"
-#include "bbport_sections.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
@@ -53,11 +43,8 @@
 #include "cp/cp_tasks.h"
 #include "cp/pm4_selftest.h"
 #include "platform/interrupts.h"
+#include "platform/ps4_host_bridge.h"
 #include "platform/videoout/videoout.h"
-#include "render/vk_draw_pipe.h"
-#include "render/vk_draw_prep.h"
-#include "buffers/buffer_cache.h"
-#include "render/rasterizer.h"
 
 namespace BbCp {
 
@@ -66,7 +53,28 @@ std::array<u8, 48 * 1024> CommandProcessor::constant_ram;
 
 namespace {
 
-using Vulkan::DrawPipe;
+std::atomic<u64> g_guest_submit_seq{0};
+
+constexpr u32 kReasonSubmissionEnd = 259u;
+
+bool ConsumeRecordedDrawShadowBridge(std::uint64_t packet_addr) noexcept {
+    const auto* gvd = BinePs4::GameVk();
+    return gvd && gvd->consume_recorded_draw_for_shadow &&
+           gvd->consume_recorded_draw_for_shadow(0, 0, packet_addr, nullptr, 0) != 0;
+}
+
+template <typename Fn>
+void SignalAfterGpuBridge(Vulkan::Rasterizer* rast, Fn&& fn) {
+    if (!rast) return;
+    using Decayed = std::decay_t<Fn>;
+    auto* heap = new Decayed(std::forward<Fn>(fn));
+    BinePs4::Render()->rasterizer_signal_after_gpu(
+        rast,
+        +[](void* ctx) { (*static_cast<Decayed*>(ctx))(); },
+        heap,
+        +[](void* ctx) { delete static_cast<Decayed*>(ctx); },
+        0, 0, 0);
+}
 
 constexpr u32 ComputeShOffset = 0x200; ///< COMPUTE_* in the SH bank
 constexpr u32 ComputeWords = sizeof(ComputeProgram) / 4;
@@ -199,7 +207,7 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
 // ---- Thread ----------------------------------------------------------------------------------
 
 CommandProcessor::CommandProcessor()
-    : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+    : guest_markers_enabled{BinePs4::IsVkGuestMarkersEnabled()} {
     thread = std::jthread{[this](std::stop_token stop) { Run(stop); }};
     if (!bb_env_off("BB_STALL_REPORT")) {
         stall_watch = std::jthread{[this](std::stop_token stop) { StallWatch(stop); }};
@@ -241,7 +249,7 @@ bool CommandProcessor::IsGpuIdle() const {
 
 void CommandProcessor::RunCommands() {
     while (num_commands) {
-        Common::UniqueFunction<void> command;
+        BinePs4::UniqueFunction<void()> command;
         {
             // Light commands (SendLightCommand) only queue ordered work: no drain.
             std::scoped_lock lock{submit_mutex};
@@ -256,7 +264,7 @@ void CommandProcessor::RunCommands() {
             // recorded same-pass spans is GPU work ordered before it, so it executes first. The
             // call is a single bool check when nothing is pending.
             if (rasterizer) {
-                rasterizer->FlushPendingGameVkSpans();
+                BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
             }
             command();
             continue;
@@ -264,7 +272,7 @@ void CommandProcessor::RunCommands() {
         // Commands touch the caches and record into the scheduler: the draw recording thread
         // must be idle, for each one (one arriving between two checks ran beside it before).
         if (rasterizer) {
-            rasterizer->DrainDrawPipe(DrawPipe::ReasonCommands);
+            BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, 257u /* ReasonCommands */);
         }
         {
             std::scoped_lock lock{submit_mutex};
@@ -283,25 +291,26 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
     const auto has_work = [this] { return num_commands || num_submits || submit_done; };
     // Fences (and GPU idle) wait for work not submitted yet; it goes out once
     // this thread has had nothing to do for BB_HONEST_IDLE_US (0.2 ms): the guest may be waiting.
-    if (rasterizer && (rasterizer->HasUnsubmittedSignals() || !rasterizer->DrawPipeIdle())) {
+    if (rasterizer && (BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0 ||
+                       BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0)) {
         static const auto idle_wait = std::chrono::microseconds([] {
             const char* env = bb_env("BB_HONEST_IDLE_US");
             return env ? std::strtoll(env, nullptr, 10) : 200ll;
         }());
         std::unique_lock lock{submit_mutex};
-        if (!Common::WaitFor(submit_cv, lock, idle_wait, has_work)) {
+        if (!BinePs4::WaitFor(submit_cv, lock, idle_wait, has_work)) {
             lock.unlock();
-            if (rasterizer->PipeSignals()) {
+            if (BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
                 // The recording thread submits once it gets there (waiting for it to run dry,
                 // tens of ms in heavy scenes, held up the guest's next submission).
-                rasterizer->RequestSignalFlush();
+                BinePs4::Render()->rasterizer_request_signal_flush(rasterizer);
             } else {
-                rasterizer->Flush();
+                BinePs4::Render()->rasterizer_flush(rasterizer);
             }
         }
     }
     const auto idle_start = std::chrono::steady_clock::now();
-    BbTimeline::Note(BbTimeline::DecoderIdleBegin);
+    BinePs4::Timeline::Note(BinePs4::Timeline::DecoderIdleBegin);
     // A frame comes in ~20 submissions: waking from the condition variable for each took tens of
     // microseconds. Spin first, with cores to spare (BB_GPU_SPIN_US, default 200 with 12+
     // hardware threads, else 0).
@@ -309,7 +318,7 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
         if (const char* env = bb_env("BB_GPU_SPIN_US")) {
             return std::max(0, std::atoi(env));
         }
-        return BbThreads::Available() >= 12 ? 200 : 0;
+        return (BinePs4::Telemetry() && BinePs4::Telemetry()->threads_available ? BinePs4::Telemetry()->threads_available() : 8u) >= 12 ? 200 : 0;
     }());
     if (spin_time.count() > 0) {
         const auto spin_until = idle_start + spin_time;
@@ -322,17 +331,18 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
     }
     {
         std::unique_lock lock{submit_mutex};
-        Common::CondvarWait(submit_cv, lock, stop, has_work);
+        BinePs4::CondvarWait(submit_cv, lock, stop, has_work);
     }
-    BbStats::gpu_idle_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           std::chrono::steady_clock::now() - idle_start)
-                                           .count()),
-                                   std::memory_order_relaxed);
-    BbTimeline::Note(BbTimeline::DecoderIdleEnd);
+    BinePs4::Stats::Add(
+        BINE_STAT_GPU_IDLE_NS,
+        u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - idle_start)
+                .count()));
+    BinePs4::Timeline::Note(BinePs4::Timeline::DecoderIdleEnd);
 }
 
 void CommandProcessor::StallWatch(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:StallWatch");
+    BinePs4::SetCurrentThreadName("bb:StallWatch");
     using Clock = std::chrono::steady_clock;
     constexpr auto Limit = std::chrono::seconds(5);
     u64 last_submitted = ~0ull, last_decoded = ~0ull;
@@ -383,8 +393,8 @@ void CommandProcessor::ReportStall(const char* why) {
     for (u32 q = 0; q < num_mapped_queues && q < NumTotalQueues; ++q) {
         Queue& queue = queues[q];
         std::scoped_lock lock{queue.mutex};
-        if (q != GfxQueueId && asc_queues.is_allocated(Common::SlotId{q - 1})) {
-            const auto& ring = asc_queues[Common::SlotId{q - 1}];
+        if (q != GfxQueueId && asc_queues.is_allocated(BinePs4::SlotId{q - 1})) {
+            const auto& ring = asc_queues[BinePs4::SlotId{q - 1}];
             u32 read = 0;
             const bool readable = Diagnostics::ReadGuest(ring.rptr, &read, sizeof(read));
             out += fmt::format("  compute queue {} (pipe {}): ring {:#x}, {} dwords, read pointer "
@@ -419,7 +429,10 @@ void CommandProcessor::ReportStall(const char* why) {
                            work.waiting_at ? " (waiting)" : "");
     }
     if (rasterizer) {
-        out += rasterizer->DescribeSignals();
+        char buf[2048];
+        buf[0] = '\0';
+        BinePs4::Render()->rasterizer_describe_signals(rasterizer, buf, sizeof(buf));
+        out += buf;
     }
     out += "  last labels written for the guest (oldest first):\n";
     out += Diagnostics::RecentLabels(40);
@@ -434,11 +447,11 @@ void CommandProcessor::ReportStall(const char* why) {
     std::fputs(out.c_str(), stdout);
     std::fflush(stdout);
     // BB_SUBMIT_SYNC_LOG: the queue's waits and the signals submitted for them.
-    Vulkan::SubmitSync::Report(why);
+    BinePs4::Render()->submit_sync_report(why);
     if (bb_env_on("BB_BREADCRUMBS_STALL")) {
         // The stall may be the guest's own (loading, a lock); this shows the last recorded command
         // the GPU marker has not finished (which may not be submitted yet).
-        Vulkan::Breadcrumbs::ReportUnfinished(why);
+        BinePs4::Render()->breadcrumbs_report_unfinished();
     }
     Diagnostics::DumpRolledBackLabels(40);
     std::fflush(stderr);
@@ -469,11 +482,11 @@ void CommandProcessor::ReportStall(const char* why) {
 }
 
 void CommandProcessor::Run(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:GpuComm");
-    BbThreads::MakeCritical();
-    BbSections::command_thread = true;
+    BinePs4::SetCurrentThreadName("bb:GpuComm");
+    if (const auto* t = BinePs4::Telemetry(); t && t->threads_make_critical) t->threads_make_critical();
+    if (const auto* t = BinePs4::Telemetry(); t && t->sections_set_command_thread) t->sections_set_command_thread(1);
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
-        BbStats::gpu_thread_clock.store(int(clock));
+        BinePs4::Stats::StoreI32(BINE_STAT_GPU_THREAD_CLOCK, int(clock));
     }
     thread_id = std::this_thread::get_id();
     thread_tid = u32(gettid());
@@ -482,7 +495,8 @@ void CommandProcessor::Run(std::stop_token stop) {
     // admission and the wait must come before the Ready publication. Pure env (no capture state):
     // with the capture off the wait is a no-op, so the order is unchanged for every other run.
     const bool record_admission =
-        BbGnmReady::RecordAdmissionWanted() && !Vulkan::GameVkDirect::OnDemandAdmitEnabled();
+        BbGnmReady::RecordAdmissionWanted() &&
+        (BinePs4::GameVk()->on_demand_admit_enabled() == 0);
 
     while (!stop.stop_requested()) {
         WaitForWork(stop);
@@ -546,17 +560,17 @@ void CommandProcessor::Run(std::stop_token stop) {
                 // Ready publication) come before its first packet in the recorded stream.
                 BbGnmShadow::SetPortTaskContext(work->stamp, 0);
                 if (rasterizer) {
-                    rasterizer->ProcessDeadImagesInOrder(); // freed before this was submitted
-                    rasterizer->NewGuestWorkInOrder();
-                    rasterizer->PublishReadySubmissionInOrder();
+                    BinePs4::Render()->rasterizer_process_dead_images_in_order(rasterizer); // freed before this was submitted
+                    BinePs4::Render()->rasterizer_new_guest_work_in_order(rasterizer);
+                    BinePs4::Render()->rasterizer_publish_ready_submission_in_order(rasterizer);
                 }
-                if (work->stamp > BbStats::started_submit_stamp.load(std::memory_order_relaxed)) {
-                    BbStats::started_submit_stamp.store(work->stamp, std::memory_order_release);
+                if (work->stamp > BinePs4::Stats::LoadU64(BINE_STAT_STARTED_SUBMIT_STAMP)) {
+                    BinePs4::Stats::StoreU64(BINE_STAT_STARTED_SUBMIT_STAMP, work->stamp);
                 }
             }
             if (work != last_decoded) {
                 last_decoded = work;
-                BbTimeline::Note(BbTimeline::DecodeBegin, u64(current_queue), decoded_total);
+                BinePs4::Timeline::Note(BinePs4::Timeline::DecodeBegin, u64(current_queue), decoded_total);
             }
             if (current_queue == GfxQueueId && !record_admission && !work->shadow_skipped) {
                 // The capture's records are published by the fold; the decode reads them at the
@@ -569,7 +583,7 @@ void CommandProcessor::Run(std::stop_token stop) {
             bool slept = false;
             do {
                 {
-                    BB_SECTION(ADecode);
+                    BINE_PS4_SECTION(ADecode);
                     status = current_queue == GfxQueueId ? RunGraphics(*work) : RunCompute(*work);
                 }
                 if (status != Status::Wait) {
@@ -625,7 +639,7 @@ void CommandProcessor::Run(std::stop_token stop) {
             waits_in_round = 0;
             round_spin = 0;
             round_slept = false;
-            BbTimeline::Note(BbTimeline::DecodeEnd, u64(current_queue), decoded_total + 1);
+            BinePs4::Timeline::Note(BinePs4::Timeline::DecodeEnd, u64(current_queue), decoded_total + 1);
             // pop_front frees the Work below: read the stamp for the context that follows this
             // submission before that (reading it after was a use-after-free host fault).
             const u64 after_stamp = work->stamp + 1;
@@ -653,26 +667,28 @@ void CommandProcessor::Run(std::stop_token stop) {
 
 void CommandProcessor::AfterBatch() {
     if (submit_done) {
-        if (rasterizer && rasterizer->PipeSignals()) {
+        if (rasterizer && BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
             // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
             // frame (this thread decodes the next one meanwhile).
-            const u64 started = BbStats::started_submit_stamp.load(std::memory_order_acquire);
-            rasterizer->RunInOrder(
-                [](Vulkan::Rasterizer& r, const u8* data) {
+            const u64 started = BinePs4::Stats::LoadU64(BINE_STAT_STARTED_SUBMIT_STAMP);
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer,
+                +[](void* r, const uint8_t* data) {
                     u64 started_stamp;
                     std::memcpy(&started_stamp, data, sizeof(started_stamp));
-                    r.OnSubmit(started_stamp);
-                    r.Flush();
+                    (void)started_stamp;
+                    BinePs4::Render()->rasterizer_on_submit(r);
+                    BinePs4::Render()->rasterizer_flush(r);
                     // BB_EXP_FINISH_FRAMES=1 (experiment): the GPU finishes each frame before the next.
                     static const bool finish = bb_env("BB_EXP_FINISH_FRAMES") != nullptr;
                     if (finish) {
-                        r.Finish();
+                        BinePs4::Render()->rasterizer_finish(r);
                     }
                 },
-                &started, sizeof(started));
+                &started, sizeof(started), 0, 0);
         } else if (rasterizer) {
-            rasterizer->OnSubmit(BbStats::started_submit_stamp.load(std::memory_order_acquire));
-            rasterizer->Flush();
+            BinePs4::Render()->rasterizer_on_submit(rasterizer);
+            BinePs4::Render()->rasterizer_flush(rasterizer);
         }
         submit_done = false;
     }
@@ -681,9 +697,10 @@ void CommandProcessor::AfterBatch() {
     // The guest takes GPU idle (sceGnmSubmitDone) as its work being done and frees the objects
     // that hold its fence labels: they must be written before, by the draw recording thread and
     // the fences it deferred. (BB_PIPE_SIGNALS: that thread does both in order, below.)
-    const bool pipe_signals = rasterizer && rasterizer->PipeSignals();
+    const bool pipe_signals =
+        rasterizer && BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0;
     if (rasterizer && !pipe_signals) {
-        rasterizer->DrainDrawPipe(DrawPipe::ReasonSubmissionEnd);
+        BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, kReasonSubmissionEnd);
     }
     // GPU idle only if nothing was submitted meanwhile: the drain and the deferred fences take
     // milliseconds, and a submission plus sceGnmSubmitDone in that time would release the lock for
@@ -706,22 +723,24 @@ void CommandProcessor::AfterBatch() {
                 CommandProcessor* self;
                 u64 generation;
             } const signal{this, generation};
-            rasterizer->RunInOrder(
-                [](Vulkan::Rasterizer& r, const u8* data) {
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer,
+                +[](void* r, const uint8_t* data) {
                     IdleSignal idle;
                     std::memcpy(&idle, data, sizeof(idle));
-                    r.SignalAfterGpu([idle] { idle.self->SignalGpuIdle(idle.generation); });
-                    r.SubmitForSignals(); // at once if the GPU has run dry
+                    SignalAfterGpuBridge(static_cast<Vulkan::Rasterizer*>(r),
+                                         [idle] { idle.self->SignalGpuIdle(idle.generation); });
+                    BinePs4::Render()->rasterizer_submit_for_signals(r);
                 },
-                &signal, sizeof(signal), BbToggle::PipelinedTasks, false);
+                &signal, sizeof(signal), BinePs4::Toggle::PipelinedTasks, 0);
             return;
         }
-        rasterizer->SignalAfterGpu([this, generation] { SignalGpuIdle(generation); });
-        if (Vulkan::GameVkIdleFlushEnabled() && Vulkan::GameVkDirect::Enabled()) {
+        SignalAfterGpuBridge(rasterizer, [this, generation] { SignalGpuIdle(generation); });
+        if (BinePs4::GameVk()->idle_flush_enabled() != 0 && BinePs4::GameVk()->enabled() != 0) {
             // BB_GAME_VK_IDLE_FLUSH: the D1 counterpart of the pipe-signals branch above. Without
             // it the signals wait for BB_HONEST_IDLE_US (200 us) of an idle command thread while
             // the GPU already has nothing to run. D1 only: a direct run off keeps the old path.
-            rasterizer->SubmitForSignals(); // at once if the GPU has run dry
+            BinePs4::Render()->rasterizer_submit_for_signals(rasterizer); // at once if the GPU has run dry
         }
         return;
     }
@@ -755,23 +774,26 @@ void CommandProcessor::SignalDecodedFrames() {
         return;
     }
     // Everything of the frame recorded, then submitted: finished once the GPU has executed it.
-    if (rasterizer->PipeSignals()) {
-        rasterizer->RunInOrder(
-            [](Vulkan::Rasterizer& r, const u8* data) {
+    if (BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
+        BinePs4::Render()->rasterizer_run_in_order(
+            rasterizer,
+            +[](void* r, const uint8_t* data) {
                 u64 retired;
                 std::memcpy(&retired, data, sizeof(retired));
-                BbTimeline::Note(BbTimeline::PipeTask, 7, r.CurrentTick());
-                r.NoteFrameEndTask(retired);
-                r.SignalAfterGpu([retired] { BbGnm::NoteFramesRetired(retired); });
-                r.Flush();
+                BinePs4::Timeline::Note(BinePs4::Timeline::PipeTask, 7,
+                                        BinePs4::Render()->rasterizer_current_tick(r));
+                BinePs4::Render()->rasterizer_note_frame_end_task(r, retired);
+                SignalAfterGpuBridge(static_cast<Vulkan::Rasterizer*>(r),
+                                     [retired] { BbGnm::NoteFramesRetired(retired); });
+                BinePs4::Render()->rasterizer_flush(r);
             },
-            &frame, sizeof(frame), BbToggle::PipelinedTasks, false);
+            &frame, sizeof(frame), BinePs4::Toggle::PipelinedTasks, 0);
         return;
     }
-    rasterizer->DrainDrawPipe(DrawPipe::ReasonSubmissionEnd);
-    rasterizer->NoteFrameEndTask(frame);
-    rasterizer->SignalAfterGpu([frame] { BbGnm::NoteFramesRetired(frame); });
-    rasterizer->Flush();
+    BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, kReasonSubmissionEnd);
+    BinePs4::Render()->rasterizer_note_frame_end_task(rasterizer, frame);
+    SignalAfterGpuBridge(rasterizer, [frame] { BbGnm::NoteFramesRetired(frame); });
+    BinePs4::Render()->rasterizer_flush(rasterizer);
 }
 
 void CommandProcessor::SignalGpuIdle(u64 generation) {
@@ -807,7 +829,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
     std::shared_ptr<SubmittedCopy> copy;
     {
         const BbCpSubmitProfile::Scope prof_copy{BbCpSubmitProfile::Copy};
-        if (force_copy || EmulatorSettings.IsCopyGpuBuffers()) {
+        if (force_copy || BinePs4::IsCopyGpuBuffers()) {
             copy = std::make_shared<SubmittedCopy>();
             copy->data.resize(dcb.size() + ccb.size());
             std::memcpy(copy->data.data(), dcb.data(), dcb.size_bytes());
@@ -828,7 +850,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         if (copy) {
             Diagnostics::InspectSubmittedCopy(*copy);
             Diagnostics::RepairSubmittedCopy(
-                *copy, BbStats::guest_submit_stamp.load(std::memory_order_relaxed) + 1);
+                *copy, g_guest_submit_seq.load(std::memory_order_relaxed) + 1);
             Diagnostics::RememberSubmittedCopy(copy);
             work->copy = std::move(copy);
         }
@@ -836,9 +858,11 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
     work->dcb = dcb;
     work->ccb = ccb;
     // The draw preparation workers' copy is made before the queue lock, which this thread needs.
-    auto* draw_prep = rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
     BbCpSubmitProfile::Scope prof_prep{BbCpSubmitProfile::DrawPrep};
-    auto prepared = draw_prep ? draw_prep->Build(dcb) : nullptr;
+    void* prepared =
+        rasterizer ? BinePs4::Render()->draw_prep_build(rasterizer, dcb.data(),
+                                                        static_cast<u32>(dcb.size()))
+                   : nullptr;
     prof_prep.End();
     {
         // Numbering, the BB_GAME_ASYNC scan and enqueueing keep the three orders the same.
@@ -849,8 +873,9 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         if (!order_lock.owns_lock()) {
             order_lock.lock();
         }
-        work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
-        const bool on_demand_admit = Vulkan::GameVkDirect::OnDemandAdmitEnabled();
+        work->stamp = g_guest_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        BinePs4::Stats::StoreU64(BINE_STAT_GUEST_SUBMIT_STAMP, work->stamp);
+        const bool on_demand_admit = BinePs4::GameVk()->on_demand_admit_enabled() != 0;
         // Once: BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1 hand the fold the
         // record admission's callbacks. Installed before the submission that first uses them.
         static const bool fold_installed = [on_demand_admit] {
@@ -867,13 +892,15 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             BbGameAsync::ObserveSubmission(
                 dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
         }
-        Vulkan::GameVkDirect::SubmitCoverage direct_cov{};
-        if (Vulkan::GameVkDirect::Enabled()) {
+        const bool gvd_enabled = BinePs4::GameVk()->enabled() != 0;
+        bool gvd_all_covered = false;
+        if (gvd_enabled) {
             // BB_GAME_VK_DIRECT: the game's DCB writers may have stopped before the buffer's end;
             // walk and publish the tail of what it submitted.
             const BbCpSubmitProfile::Scope prof_direct{BbCpSubmitProfile::Direct};
-            direct_cov = Vulkan::GameVkDirect::OnSubmitGfx(
-                guest_dcb_addr, static_cast<u32>(dcb.size()), dcb.data(), work->stamp);
+            gvd_all_covered =
+                BinePs4::GameVk()->on_submit_gfx(guest_dcb_addr, dcb.data(),
+                                                 static_cast<u32>(dcb.size())) != 0;
         }
         if (!on_demand_admit) {
             const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};
@@ -883,22 +910,18 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
         // previous submission left, in this same submission order. With the async flag only the
         // job is queued here; the command processor's copy keeps the words alive for the worker.
-        const bool skip_shadow = on_demand_admit ||
-                                 (Vulkan::GameVkDirect::Enabled() &&
-                                  Vulkan::GameVkDirect::ShadowSkipEnabled() &&
-                                  !Vulkan::GameVkDirect::VerifyMode() &&
-                                  direct_cov.all_covered);
+        const bool gvd_shadow_skip = gvd_enabled &&
+                                     BinePs4::GameVk()->shadow_skip_enabled() != 0 &&
+                                     BinePs4::GameVk()->verify_mode() == 0;
+        const bool skip_shadow = on_demand_admit || (gvd_shadow_skip && gvd_all_covered);
         work->shadow_skipped = skip_shadow;
-        if (Vulkan::GameVkDirect::ReportEnabled()) {
-            Vulkan::GameVkDirect::NoteShadowSubmit(skip_shadow);
+        if (BinePs4::GameVk()->report_enabled() != 0) {
+            BinePs4::GameVk()->note_shadow_submit(skip_shadow ? 1ull : 0ull, 0ull);
         }
         if (!skip_shadow) {
             const BbCpSubmitProfile::Scope prof_shadow{BbCpSubmitProfile::Shadow};
             const BbGnmShadow::SkipDrawFn skip_fn =
-                (Vulkan::GameVkDirect::Enabled() && Vulkan::GameVkDirect::ShadowSkipEnabled() &&
-                 !Vulkan::GameVkDirect::VerifyMode())
-                    ? &Vulkan::GameVkDirect::ConsumeRecordedDrawForShadow
-                    : nullptr;
+                gvd_shadow_skip ? &ConsumeRecordedDrawShadowBridge : nullptr;
             BbGnmShadow::ObserveSubmission(
                 dcb.data(), static_cast<std::uint32_t>(dcb.size()),
                 guest_dcb_addr, work->stamp, &BbGnmReady::HasPublishedDraw, work->copy, skip_fn);
@@ -906,9 +929,9 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         std::scoped_lock lock{queue.mutex};
         {
             const BbCpSubmitProfile::Scope prof_queue{BbCpSubmitProfile::Queue};
-            if (draw_prep) {
+            if (prepared != nullptr) {
                 work->seq = gfx_submit_seq++;
-                draw_prep->Enqueue(work->seq, std::move(prepared));
+                BinePs4::Render()->draw_prep_enqueue(rasterizer, work->seq, prepared);
             }
             BbFreeCheck::NoteSubmit(work->seq, work->copy ? work->copy->guest_dcb : dcb.data(),
                                     dcb.size_bytes());
@@ -920,7 +943,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         std::scoped_lock lock{submit_mutex};
         ++num_submits;
         ++submissions_total;
-        BbTimeline::Note(BbTimeline::GuestSubmit, 0, submissions_total);
+        BinePs4::Timeline::Note(BinePs4::Timeline::GuestSubmit, 0, submissions_total);
         work_retired = false;
         submit_cv.notify_one();
         prof_total.End(); // the window's Total includes the queue push and the notify above
@@ -930,12 +953,12 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
 }
 
 void CommandProcessor::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
-    static_assert(NumTotalQueues <= BbStats::AscCensusQueues);
+    static_assert(NumTotalQueues <= 64);
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "bad compute queue {}", gnm_vqid);
-    BbStats::asc_submits.fetch_add(1, std::memory_order_relaxed);
+    BinePs4::Stats::Add(BINE_STAT_ASC_SUBMITS, 1);
     static const bool census = bb_env_on("BB_CP_CENSUS");
-    if (census && gnm_vqid < BbStats::AscCensusQueues) {
-        BbStats::asc_queue_submits[gnm_vqid].fetch_add(1, std::memory_order_relaxed);
+    if (census && gnm_vqid < 64) {
+        BinePs4::Stats::Add(BINE_STAT_ASC_QUEUE_SUBMITS, 1, gnm_vqid);
     }
     Queue& queue = queues[gnm_vqid];
     auto work = std::make_unique<Work>();
@@ -943,7 +966,8 @@ void CommandProcessor::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     work->dcb = acb;
     {
         std::scoped_lock lock{queue.mutex};
-        work->stamp = BbStats::guest_submit_stamp.fetch_add(1, std::memory_order_acq_rel) + 1;
+        work->stamp = g_guest_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        BinePs4::Stats::StoreU64(BINE_STAT_GUEST_SUBMIT_STAMP, work->stamp);
         queue.works.push_back(std::move(work));
     }
     std::scoped_lock lock{submit_mutex};

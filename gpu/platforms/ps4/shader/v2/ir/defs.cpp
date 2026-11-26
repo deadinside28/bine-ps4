@@ -39,7 +39,7 @@ bool Is64BitType(ScalarType type) {
 }
 
 void AddVar(std::vector<u32>& out, u16 var) {
-    if (var == kInvalidVar) {
+    if (var == GcnReg::InvalidVar) {
         return;
     }
     if (std::find(out.begin(), out.end(), u32(var)) == out.end()) {
@@ -301,21 +301,23 @@ bool WritesScc(const GcnV2::Inst& inst) {
     return false;
 }
 
-void CollectDefinitionBlocks(std::span<const GcnV2::Inst> insts, const Cfg::Program& cfg,
-                             std::vector<std::vector<u32>>& def_blocks,
-                             std::span<const u8> skip_inst,
-                             std::span<const u8> demote_inst) {
+void CollectDefinitionBlocks(std::span<const GcnV2::Inst> insts, const Ps4Abi::CfgState& cfg,
+                             std::vector<std::vector<u32>>& def_blocks, bool has_exec_lifts) {
     def_blocks.assign(GcnReg::TotalVars, {});
     std::vector<u32> writes;
-    for (u32 b = 0; b < cfg.blocks.size(); ++b) {
+    const u32 block_count = cfg.BlockCount();
+    for (u32 b = 0; b < block_count; ++b) {
         if (!cfg.IsReachable(b)) {
             continue;
         }
-        const Cfg::Block& block = cfg.blocks[b];
+        const Ps4Abi::CfgBlockInfo block = cfg.BlockInfo(b);
         for (u32 i = block.begin_index; i <= block.end_index && i < insts.size(); ++i) {
-            if ((i < skip_inst.size() && skip_inst[i] != 0) ||
-                (i < demote_inst.size() && demote_inst[i] != 0)) {
-                continue;
+            if (has_exec_lifts) {
+                bool is_br = false, skip = false, demote = false, lh = false;
+                cfg.QueryExecLift(b, i, is_br, skip, demote, lh);
+                if (skip || demote) {
+                    continue;
+                }
             }
             writes.clear();
             CollectWrites(insts[i], writes);

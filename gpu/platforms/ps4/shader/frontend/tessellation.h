@@ -4,7 +4,7 @@
 // and domain shaders (sizes and offsets of the control point and patch regions in LDS).
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace Shader {
 

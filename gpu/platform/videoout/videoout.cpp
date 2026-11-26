@@ -1,24 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cstring>
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 #include <memory>
 #include <utility>
 
-#include "common/thread.h"
 #include "bbport_frame_rate.h"
-#include "common/elf_info.h"
-#include "core/emulator_settings.h"
-#include "core/libraries/libs.h"
 #include "platform/errors.h"
 #include "platform/interrupts.h"
 #include "platform/kernel/event_queue.h"
 #include "platform/videoout/display.h"
-#include "render/vk_low_latency.h"
+#include "platform/ps4_host_bridge.h"
 #include "platform/videoout/videoout.h"
-#include "render/presenter.h"
-
-extern std::unique_ptr<Vulkan::Presenter> presenter;
 
 namespace BbVideoOut {
 
@@ -175,7 +168,7 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 index, s32 flip_mode, s64
     if (flip_mode != 1) {
         LOG_WARNING(Lib_VideoOut, "flip mode {}", flip_mode);
     }
-    Vulkan::LowLatency::Get().GameFrameEnd(); // the game's thread: its frame is handed over
+    BinePs4::Render()->low_latency_game_frame_end(); // the game's thread: its frame is handed over
     return display->SubmitFlip(port, index, flip_arg) ? BbErr::Ok : ErrorFlipQueueFull;
 }
 
@@ -300,7 +293,7 @@ struct DeviceCapabilityInfo {
 s32 PS4_SYSV_ABI sceVideoOutGetDeviceCapabilityInfo(s32, DeviceCapabilityInfo* info) {
     // HDR when both the display and the game support it.
     info->capability =
-        presenter->IsHDRSupported() && Common::ElfInfo::Instance().GetPSFAttributes().support_hdr
+        (BinePs4::Render()->presenter_is_hdr_supported() != 0) && BinePs4::GetPsfSupportHdr()
             ? CapabilityBt2020Pq
             : 0;
     return BbErr::Ok;
@@ -326,7 +319,7 @@ s32 PS4_SYSV_ABI sceVideoOutAdjustColor(s32 handle, const ColorSettings* setting
     if (!display->GetPort(handle)) {
         return ErrorInvalidHandle;
     }
-    presenter->SetGamma(settings->gamma);
+    BinePs4::Render()->presenter_set_gamma(settings->gamma);
     return BbErr::Ok;
 }
 
@@ -361,7 +354,7 @@ s32 PS4_SYSV_ABI sceVideoOutConfigureOutputMode_(s32 handle, u32 reserved, const
         port->is_hdr = false;
         return BbErr::Ok;
     case ColorimetryBt2020Pq:
-        if (Common::ElfInfo::Instance().GetPSFAttributes().support_hdr) {
+        if (BinePs4::GetPsfSupportHdr()) {
             port->is_hdr = true;
         }
         return BbErr::Ok;
@@ -401,7 +394,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32, s64 flip_arg, void**) 
             const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
             while (__atomic_load_n(&port->buffer_labels[buf_id], __ATOMIC_ACQUIRE) != 1 &&
                    std::chrono::steady_clock::now() < until) {
-                Common::AccurateSleep(std::chrono::microseconds(100), nullptr, false);
+                BinePs4::AccurateSleep(std::chrono::microseconds(100), nullptr, false);
             }
             if (port->buffer_labels[buf_id] != 1) {
                 static std::atomic<u32> told{0};
@@ -414,13 +407,13 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32, s64 flip_arg, void**) 
         const bool queued = display->SubmitFlip(port, s32(buf_id), flip_arg, true);
         ASSERT_MSG(queued, "end-of-pipe flip refused");
     });
-    Vulkan::LowLatency::Get().GameFrameEnd(); // the game's thread: its frame is handed over
+    BinePs4::Render()->low_latency_game_frame_end(); // the game's thread: its frame is handed over
     return BbErr::Ok;
 }
 
-void RegisterLib(Core::Loader::SymbolsResolver* sym) {
-    display = std::make_unique<Display>(EmulatorSettings.GetInternalScreenWidth(),
-                                        EmulatorSettings.GetInternalScreenHeight());
+void RegisterLib(BinePs4::SymbolsResolver* sym) {
+    display = std::make_unique<Display>(BinePs4::GetInternalScreenWidth(),
+                                        BinePs4::GetInternalScreenHeight());
     const auto fn = [](auto* function) { return reinterpret_cast<u64>(function); };
     const std::pair<const char*, u64> exports[] = {
         {"SbU3dwp80lQ", fn(sceVideoOutGetFlipStatus)},
@@ -455,8 +448,7 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
         {"IOdgHlCGU-k", fn(sceVideoOutSubmitChangeBufferAttribute)},
     };
     for (const auto& [nid, address] : exports) {
-        sym->AddSymbol(nid, "libSceVideoOut", "libSceVideoOut", Core::Loader::SymbolType::Function,
-                       address);
+        sym->AddSymbol(nid, "libSceVideoOut", "libSceVideoOut", 0u, address);
     }
 }
 

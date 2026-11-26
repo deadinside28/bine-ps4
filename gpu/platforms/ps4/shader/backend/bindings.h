@@ -4,7 +4,7 @@
 // out one after the other.
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/resource.h"
 
 namespace Shader::Backend {

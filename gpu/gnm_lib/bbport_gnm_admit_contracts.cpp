@@ -19,14 +19,11 @@
 
 #include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
-#include "memory/chunk_epoch.h"
-#include "render/shader_v2.h"
-#include "render/v2_ready.h"
+#include "platform/ps4_core_api.h"
+#include "platform/ps4_host_bridge.h"
 #include "resources/ready_image_values.h"
 #include "resources/ready_sampler_values.h"
 #include "shader/v2/plan/plan.h"
-#include "platform/ps4_core_api.h"
-#include "shim/bine_host_bridge.h"
 
 namespace BbGnmAdmitContracts {
 
@@ -51,7 +48,7 @@ std::atomic<int> g_test_override{-1};
 template <typename F>
 bool Guarded(F&& body) noexcept {
     sigjmp_buf recover;
-    sigjmp_buf** const slot = BineHost::FaultRecoverSlot();
+    sigjmp_buf** const slot = BinePs4::Host::FaultRecoverSlot();
     sigjmp_buf* const saved = *slot;
     if (sigsetjmp(recover, 0) != 0) {
         *slot = saved;
@@ -74,8 +71,8 @@ std::atomic<u64> g_mapping_generation{0};
     if (bytes == 0) {
         return true;
     }
-    if (address < 0x10000 || address >= BbMem::ChunkEpoch::Limit ||
-        bytes > BbMem::ChunkEpoch::Limit - address) {
+    if (address < 0x10000 || address >= BinePs4::ChunkEpoch::Limit ||
+        bytes > BinePs4::ChunkEpoch::Limit - address) {
         return false;
     }
     const u64 first = address / kPage;
@@ -294,7 +291,7 @@ void ClearCbTable() noexcept {
 // can name (2^40 bytes => 2^28 pages => 32 MiB of lazily faulted bitmap). Exact: there is no
 // eviction and no overflow, so a tainted page can never be forgotten. Bits are only ever set
 // (until a unit test resets them). If the bitmap cannot be mapped every query answers "tainted".
-constexpr u64 kTaintPageCount = BbMem::ChunkEpoch::Limit >> 12;
+constexpr u64 kTaintPageCount = BinePs4::ChunkEpoch::Limit >> 12;
 constexpr u64 kTaintWords = kTaintPageCount / 64;
 constexpr u64 kMaxTaintQueryWords = u64{1} << 16;
 
@@ -337,11 +334,11 @@ void MarkGpuTaint(u64 address, u64 bytes) noexcept {
         return false;
     }
     const std::atomic<u64>* const bits = TaintBits();
-    if (bits == nullptr || address >= BbMem::ChunkEpoch::Limit) {
+    if (bits == nullptr || address >= BinePs4::ChunkEpoch::Limit) {
         return true;
     }
-    if (size > BbMem::ChunkEpoch::Limit - address) {
-        size = BbMem::ChunkEpoch::Limit - address;
+    if (size > BinePs4::ChunkEpoch::Limit - address) {
+        size = BinePs4::ChunkEpoch::Limit - address;
     }
     const u64 first_page = address >> 12;
     const u64 last_page = (address + size - 1) >> 12;
@@ -447,7 +444,7 @@ bool WalkCcbRange(CcbWalk& walk, const u32* begin, const u32* end, int depth) no
                 // Past the pending list: taint right away. Tainting is monotone and only ever
                 // makes admission more conservative, so doing it for a walk that later fails to
                 // parse costs nothing but a refused draw.
-                (void)Vulkan::V2Ready::NoteCeDump(dst_va, dump_bytes);
+                BinePs4::Ready()->note_ce_dump(dst_va, nullptr, dump_bytes);
                 g_ccb_dumps_noted.fetch_add(1, std::memory_order_relaxed);
             }
             break;
@@ -605,7 +602,7 @@ void NoteCbAllocSliceImpl(u64 address, u32 bytes) noexcept {
     const u64 begin = address & kAddrMask;
     const u32 len_dw = bytes >> 2;
     if ((begin & 3u) != 0 || begin < 0x10000 || len_dw == 0 || len_dw > 0x3FFFFu ||
-        begin >= BbMem::ChunkEpoch::Limit || u64(len_dw) * 4 > BbMem::ChunkEpoch::Limit - begin) {
+        begin >= BinePs4::ChunkEpoch::Limit || u64(len_dw) * 4 > BinePs4::ChunkEpoch::Limit - begin) {
         return;
     }
     const u64 end = begin + u64(len_dw) * 4;
@@ -625,11 +622,11 @@ void NoteGpuCommandWriteImpl(u64 address, u64 bytes) noexcept {
         return;
     }
     const u64 begin = address & kAddrMask;
-    if (begin >= BbMem::ChunkEpoch::Limit) {
+    if (begin >= BinePs4::ChunkEpoch::Limit) {
         // Not an address the memory layer names; nothing one-shot can overlap it either.
         return;
     }
-    MarkGpuTaint(begin, std::min<u64>(bytes, BbMem::ChunkEpoch::Limit - begin));
+    MarkGpuTaint(begin, std::min<u64>(bytes, BinePs4::ChunkEpoch::Limit - begin));
 }
 
 bool IsOneShotCbRangeImpl(u64 dcb_lo, u64 dcb_hi, u64 ib_lo, u64 ib_hi, u64 address,
@@ -638,7 +635,7 @@ bool IsOneShotCbRangeImpl(u64 dcb_lo, u64 dcb_hi, u64 ib_lo, u64 ib_hi, u64 addr
         return false;
     }
     address &= kAddrMask;
-    if (address >= BbMem::ChunkEpoch::Limit || size > BbMem::ChunkEpoch::Limit - address) {
+    if (address >= BinePs4::ChunkEpoch::Limit || size > BinePs4::ChunkEpoch::Limit - address) {
         return false;
     }
     const bool in_dcb = dcb_hi > dcb_lo && address >= dcb_lo && size <= dcb_hi - address;
@@ -649,7 +646,7 @@ bool IsOneShotCbRangeImpl(u64 dcb_lo, u64 dcb_hi, u64 ib_lo, u64 ib_hi, u64 addr
     if (HasGpuTaint(address, size)) {
         return false;
     }
-    if (Vulkan::V2Ready::TouchesCeRange(address, size)) {
+    if (BinePs4::Ready()->touches_ce_range(address, size) != 0) {
         return false;
     }
     return true;
@@ -726,7 +723,7 @@ bool OneShotRangesClean(const OneShotRanges& ranges) noexcept {
     for (u32 i = 0; i < ranges.count; ++i) {
         const u64 begin = OneShotRanges::Begin(ranges.packed[i]);
         const u64 size = OneShotRanges::Size(ranges.packed[i]);
-        if (HasGpuTaint(begin, size) || Vulkan::V2Ready::TouchesCeRange(begin, size)) {
+        if (HasGpuTaint(begin, size) || BinePs4::Ready()->touches_ce_range(begin, size) != 0) {
             return false;
         }
     }
@@ -778,7 +775,7 @@ bool ObservePairedCcb(std::span<const u32> ccb) noexcept {
     st.ce_dst_base = walk.ce_dst_base;
     st.base_known = walk.base_known;
     for (u32 i = 0; i < walk.dump_count; ++i) {
-        (void)Vulkan::V2Ready::NoteCeDump(walk.dumps[i].va, walk.dumps[i].bytes);
+        BinePs4::Ready()->note_ce_dump(walk.dumps[i].va, nullptr, walk.dumps[i].bytes);
     }
     g_ccb_dumps_noted.fetch_add(walk.dump_count, std::memory_order_relaxed);
     return true;
@@ -810,16 +807,16 @@ void PrewarmImageWords(const std::array<u32, 8>& words) noexcept {
     constexpr u16 kSampleUsage = static_cast<u16>(GcnV2::Plan::UsageSample);
     u32 spec0 = 0;
     u8 kind0 = 0;
-    bool null0 = false;
-    const bool ok0 =
-        Vulkan::ShaderV2::MatchReadyImageSlot(std::span<const u32, 8>{words}, kSampleUsage, false,
-                                              spec0, kind0, null0);
+    int32_t null0_i = 0;
+    const bool ok0 = BinePs4::Ready()->match_ready_image_slot(
+                         words.data(), kSampleUsage, 0, &spec0, &kind0, &null0_i, nullptr, 0) != 0;
+    const bool null0 = (null0_i != 0);
     u32 spec1 = 0;
     u8 kind1 = 0;
-    bool null1 = false;
-    const bool ok1 =
-        Vulkan::ShaderV2::MatchReadyImageSlot(std::span<const u32, 8>{words}, kSampleUsage, true,
-                                              spec1, kind1, null1);
+    int32_t null1_i = 0;
+    const bool ok1 = BinePs4::Ready()->match_ready_image_slot(
+                         words.data(), kSampleUsage, 1, &spec1, &kind1, &null1_i, nullptr, 0) != 0;
+    const bool null1 = (null1_i != 0);
     u64 expected = slot.seq.load(std::memory_order_relaxed) & ~1ull;
     if (!slot.seq.compare_exchange_strong(expected, expected + 1ull, std::memory_order_acq_rel,
                                           std::memory_order_relaxed)) {
@@ -848,9 +845,10 @@ void PrewarmSamplerWords(const std::array<u32, 4>& words) noexcept {
     }
     constexpr u16 kSampleUsage = static_cast<u16>(GcnV2::Plan::UsageSample);
     u32 spec = 0;
-    bool is_null = false;
-    const bool ok = Vulkan::ShaderV2::MatchReadySamplerSlot(std::span<const u32, 4>{words},
-                                                            kSampleUsage, 0u, spec, is_null);
+    int32_t null_i = 0;
+    const bool ok = BinePs4::Ready()->match_ready_sampler_slot(
+                        words.data(), kSampleUsage, 0u, &spec, &null_i, 0) != 0;
+    const bool is_null = (null_i != 0);
     u64 expected = slot.seq.load(std::memory_order_relaxed) & ~1ull;
     if (!slot.seq.compare_exchange_strong(expected, expected + 1ull, std::memory_order_acq_rel,
                                           std::memory_order_relaxed)) {

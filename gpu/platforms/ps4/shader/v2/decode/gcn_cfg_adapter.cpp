@@ -3,6 +3,7 @@
 #include "shader/v2/decode/gcn_cfg_adapter.h"
 
 #include <algorithm>
+#include <array>
 #include <string_view>
 
 #include "shader/v2/decode/gcn_register_model.h"
@@ -11,6 +12,24 @@
 namespace GcnV2 {
 
 namespace {
+
+inline constexpr uint32_t kMaxUniformRegs = 252;
+inline constexpr uint32_t kCarryBit = 252;
+inline constexpr uint32_t kCondBit = 253;
+inline constexpr uint32_t kAuxBit = 254;
+inline constexpr uint32_t kNumMaskBits = 255;
+
+void SetMaskBit(uint64_t (&words)[4], uint32_t bit) {
+    if (bit < kNumMaskBits) {
+        words[bit >> 6] |= uint64_t{1} << (bit & 63u);
+    }
+}
+
+struct FlowOperandTmp {
+    BineCfgFlowOpKind kind = BINE_CFG_OP_NONE;
+    uint16_t reg = 0;
+    bool is_pair = false;
+};
 
 bool Is(const Inst& inst, std::string_view name) {
     return (inst.name ? std::string_view{inst.name} : std::string_view{}) == name;
@@ -110,18 +129,18 @@ bool WritesNonVgpr(const Inst& inst) {
 /// PS4 compiler emits for position-independent jumps. NoBlock when the pattern does not match.
 u32 SetPcTarget(std::span<const Inst> insts, std::span<const u32> pc_of, u32 index) {
     if (index < 3) {
-        return Cfg::NoBlock;
+        return BINE_SHADER_NO_BLOCK;
     }
     const Inst& getpc = insts[index - 3];
     const Inst& arith = insts[index - 2];
     const Inst& setpc = insts[index];
     if (!Is(getpc, "S_GETPC_B64") || !Is(setpc, "S_SETPC_B64") ||
         (!Is(arith, "S_ADD_U32") && !Is(arith, "S_SUB_U32"))) {
-        return Cfg::NoBlock;
+        return BINE_SHADER_NO_BLOCK;
     }
     if (getpc.dst_count == 0 || arith.dst_count == 0 || setpc.src_count == 0 ||
         arith.src_count < 2) {
-        return Cfg::NoBlock;
+        return BINE_SHADER_NO_BLOCK;
     }
     if (getpc.dst[0].field != OperandField::ScalarGPR ||
         arith.dst[0].field != OperandField::ScalarGPR ||
@@ -130,7 +149,7 @@ u32 SetPcTarget(std::span<const Inst> insts, std::span<const u32> pc_of, u32 ind
         getpc.dst[0].code != setpc.src[0].code || arith.dst[0].code != setpc.src[0].code ||
         arith.src[0].code != getpc.dst[0].code ||
         arith.src[1].field != OperandField::LiteralConst) {
-        return Cfg::NoBlock;
+        return BINE_SHADER_NO_BLOCK;
     }
     // The literal is a signed 32-bit offset; s64(u32) would turn -16 into 4294967280.
     const s64 literal = s64(s32(arith.src[1].code));
@@ -139,105 +158,105 @@ u32 SetPcTarget(std::span<const Inst> insts, std::span<const u32> pc_of, u32 ind
     return u32((base + offset) & ~s64(3));
 }
 
-Cfg::FlowOperand TranslateOperand(const InstOperand& op) {
-    Cfg::FlowOperand out;
+FlowOperandTmp TranslateOperand(const InstOperand& op) {
+    FlowOperandTmp out;
     if (IsAllOnes(op)) {
-        out.kind = Cfg::FlowOpKind::AllOnes;
+        out.kind = BINE_CFG_OP_ALL_ONES;
         return out;
     }
     switch (op.field) {
     case OperandField::Undefined:
-        out.kind = Cfg::FlowOpKind::None;
+        out.kind = BINE_CFG_OP_NONE;
         break;
     case OperandField::ScalarGPR:
-        out.kind = Cfg::FlowOpKind::UniformReg;
+        out.kind = BINE_CFG_OP_UNIFORM_REG;
         out.reg = u16(op.code);
         out.is_pair = Is64BitType(op.type);
         break;
     case OperandField::VectorGPR:
-        out.kind = Cfg::FlowOpKind::VectorReg;
+        out.kind = BINE_CFG_OP_VECTOR_REG;
         out.reg = u16(op.code);
         out.is_pair = Is64BitType(op.type);
         break;
     case OperandField::ExecLo:
     case OperandField::ExecHi:
-        out.kind = Cfg::FlowOpKind::Exec;
+        out.kind = BINE_CFG_OP_EXEC;
         break;
     case OperandField::VccLo:
     case OperandField::VccHi:
-        out.kind = Cfg::FlowOpKind::Carry;
+        out.kind = BINE_CFG_OP_CARRY;
         break;
     case OperandField::Scc:
-        out.kind = Cfg::FlowOpKind::Cond;
+        out.kind = BINE_CFG_OP_COND;
         break;
     case OperandField::M0:
-        out.kind = Cfg::FlowOpKind::Aux;
+        out.kind = BINE_CFG_OP_AUX;
         break;
     default:
-        out.kind = Cfg::FlowOpKind::Other;
+        out.kind = BINE_CFG_OP_OTHER;
         break;
     }
     return out;
 }
 
-void AddOperandUse(const Inst& inst, const InstOperand& op, Cfg::ScalarRegMask& uses) {
+void AddOperandUse(const Inst& inst, const InstOperand& op, uint64_t (&uses)[4]) {
     switch (op.field) {
     case OperandField::ScalarGPR: {
         if (IsMemoryOrResourceOp(inst)) {
             // Resource descriptors (T#/V#/S#) span up to 8 SGPRs; mark conservatively.
             const u32 end = std::min(op.code + 8u, u32(Ir::GcnReg::SgprCount));
             for (u32 r = op.code; r < end; ++r) {
-                uses.Set(r);
+                SetMaskBit(uses, r);
             }
         } else if (op.code < Ir::GcnReg::SgprCount) {
-            uses.Set(op.code);
+            SetMaskBit(uses, op.code);
             if (Is64BitType(op.type) && op.code + 1 < Ir::GcnReg::SgprCount) {
-                uses.Set(op.code + 1);
+                SetMaskBit(uses, op.code + 1);
             }
         }
         break;
     }
     case OperandField::VccLo:
     case OperandField::VccHi:
-        uses.Set(Cfg::ScalarRegMask::kCarryBit);
+        SetMaskBit(uses, kCarryBit);
         break;
     case OperandField::Scc:
-        uses.Set(Cfg::ScalarRegMask::kCondBit);
+        SetMaskBit(uses, kCondBit);
         break;
     case OperandField::M0:
-        uses.Set(Cfg::ScalarRegMask::kAuxBit);
+        SetMaskBit(uses, kAuxBit);
         break;
     default:
         break;
     }
 }
 
-void AddOperandDef(const Inst& inst, const InstOperand& dst, Cfg::ScalarRegMask& defs) {
+void AddOperandDef(const Inst& inst, const InstOperand& dst, uint64_t (&defs)[4]) {
     switch (dst.field) {
     case OperandField::ScalarGPR: {
         if (Ir::MemoryHasDestination(inst)) {
             const u32 words = Ir::MemoryWordCount(inst);
             const u32 end = std::min(dst.code + words, u32(Ir::GcnReg::SgprCount));
             for (u32 r = dst.code; r < end; ++r) {
-                defs.Set(r);
+                SetMaskBit(defs, r);
             }
         } else if (dst.code < Ir::GcnReg::SgprCount) {
-            defs.Set(dst.code);
+            SetMaskBit(defs, dst.code);
             if (Is64BitType(dst.type) && dst.code + 1 < Ir::GcnReg::SgprCount) {
-                defs.Set(dst.code + 1);
+                SetMaskBit(defs, dst.code + 1);
             }
         }
         break;
     }
     case OperandField::VccLo:
     case OperandField::VccHi:
-        defs.Set(Cfg::ScalarRegMask::kCarryBit);
+        SetMaskBit(defs, kCarryBit);
         break;
     case OperandField::Scc:
-        defs.Set(Cfg::ScalarRegMask::kCondBit);
+        SetMaskBit(defs, kCondBit);
         break;
     case OperandField::M0:
-        defs.Set(Cfg::ScalarRegMask::kAuxBit);
+        SetMaskBit(defs, kAuxBit);
         break;
     default:
         break;
@@ -246,49 +265,55 @@ void AddOperandDef(const Inst& inst, const InstOperand& dst, Cfg::ScalarRegMask&
 
 } // namespace
 
-std::vector<Cfg::FlowInst> BuildGcnFlowInsts(std::span<const Inst> insts) {
-    std::vector<Cfg::FlowInst> out;
-    out.resize(insts.size());
+std::vector<BineCfgFlowInst> BuildGcnFlowInsts(std::span<const Inst> insts) {
+    std::vector<BineCfgFlowInst> out(insts.size());
 
     std::vector<u32> pc_of(insts.size() + 1, 0);
     u32 pc = 0;
     for (u32 i = 0; i < insts.size(); ++i) {
         pc_of[i] = pc;
         const Inst& inst = insts[i];
-        Cfg::FlowInst& f = out[i];
+        BineCfgFlowInst& f = out[i];
         f.length = inst.length;
+        f.branch_target = BINE_SHADER_NO_BLOCK;
+        f.kind = BINE_CFG_FLOW_NORMAL;
+        f.branch_cond = BINE_CFG_BRANCH_NONE;
+        f.exec_op = BINE_CFG_EXEC_NONE;
+        f.vec_dsts[0] = 0xFFFFu;
+        f.vec_dsts[1] = 0xFFFFu;
+        for (size_t k = 0; k < 4; ++k) f.vec_srcs[k] = 0xFFFFu;
 
         const std::string_view name = inst.name ? inst.name : "";
         if (name == "S_BRANCH") {
-            f.kind = Cfg::FlowKind::Branch;
-            f.branch_cond = Cfg::BranchCond::None;
+            f.kind = BINE_CFG_FLOW_BRANCH;
+            f.branch_cond = BINE_CFG_BRANCH_NONE;
             f.branch_target = u32(BranchTarget(inst, pc));
         } else if (name == "S_CBRANCH_SCC0" || name == "S_CBRANCH_SCC1" ||
                    name == "S_CBRANCH_VCCZ" || name == "S_CBRANCH_VCCNZ" ||
                    name == "S_CBRANCH_EXECZ" || name == "S_CBRANCH_EXECNZ") {
-            f.kind = Cfg::FlowKind::CondBranch;
-            f.branch_cond = name == "S_CBRANCH_SCC0"    ? Cfg::BranchCond::CondZero
-                            : name == "S_CBRANCH_SCC1"  ? Cfg::BranchCond::CondNonZero
-                            : name == "S_CBRANCH_VCCZ"  ? Cfg::BranchCond::CarryZero
-                            : name == "S_CBRANCH_VCCNZ" ? Cfg::BranchCond::CarryNonZero
-                            : name == "S_CBRANCH_EXECZ" ? Cfg::BranchCond::ExecZero
-                                                        : Cfg::BranchCond::ExecNonZero;
+            f.kind = BINE_CFG_FLOW_COND_BRANCH;
+            f.branch_cond = uint8_t(name == "S_CBRANCH_SCC0"    ? BINE_CFG_BRANCH_COND_ZERO
+                                    : name == "S_CBRANCH_SCC1"  ? BINE_CFG_BRANCH_COND_NONZERO
+                                    : name == "S_CBRANCH_VCCZ"  ? BINE_CFG_BRANCH_CARRY_ZERO
+                                    : name == "S_CBRANCH_VCCNZ" ? BINE_CFG_BRANCH_CARRY_NONZERO
+                                    : name == "S_CBRANCH_EXECZ" ? BINE_CFG_BRANCH_EXEC_ZERO
+                                                                : BINE_CFG_BRANCH_EXEC_NONZERO);
             f.branch_target = u32(BranchTarget(inst, pc));
         } else if (name == "S_SETPC_B64") {
-            f.kind = Cfg::FlowKind::IndirectJump;
-            f.branch_cond = Cfg::BranchCond::Indirect;
+            f.kind = BINE_CFG_FLOW_INDIRECT_JUMP;
+            f.branch_cond = BINE_CFG_BRANCH_INDIRECT;
             f.branch_target = SetPcTarget(insts, pc_of, i);
         } else if (name == "S_SWAPPC_B64") {
-            f.kind = Cfg::FlowKind::IndirectCall;
-            f.branch_cond = Cfg::BranchCond::Indirect;
+            f.kind = BINE_CFG_FLOW_INDIRECT_CALL;
+            f.branch_cond = BINE_CFG_BRANCH_INDIRECT;
         } else if (name == "S_GETPC_B64") {
-            f.kind = Cfg::FlowKind::GetPc;
+            f.kind = BINE_CFG_FLOW_GET_PC;
         } else if (name == "S_ENDPGM") {
-            f.kind = Cfg::FlowKind::EndProgram;
-            f.branch_cond = Cfg::BranchCond::End;
+            f.kind = BINE_CFG_FLOW_END_PROGRAM;
+            f.branch_cond = BINE_CFG_BRANCH_END;
         } else if (name == "S_CBRANCH_I_FORK" || name == "S_CBRANCH_G_FORK" ||
                    name == "S_CBRANCH_JOIN") {
-            f.kind = Cfg::FlowKind::UnsupportedFork;
+            f.kind = BINE_CFG_FLOW_UNSUPPORTED_FORK;
         }
 
         const bool writes_exec_dst0 =
@@ -302,39 +327,46 @@ std::vector<Cfg::FlowInst> BuildGcnFlowInsts(std::span<const Inst> insts) {
             }
         }
         if (IsCmpx(inst)) {
-            f.exec_op = Cfg::ExecOpKind::CompareWrite;
+            f.exec_op = BINE_CFG_EXEC_COMPARE_WRITE;
         } else if (name == "S_AND_SAVEEXEC_B64") {
-            f.exec_op = Cfg::ExecOpKind::SaveAndMask;
+            f.exec_op = BINE_CFG_EXEC_SAVE_AND_MASK;
         } else if (IsSaveExec(inst)) {
-            f.exec_op = Cfg::ExecOpKind::SaveOther;
+            f.exec_op = BINE_CFG_EXEC_SAVE_OTHER;
         } else if (writes_exec_dst0 && name == "S_MOV_B64") {
-            f.exec_op = Cfg::ExecOpKind::MovRestore;
+            f.exec_op = BINE_CFG_EXEC_MOV_RESTORE;
         } else if (writes_exec_dst0 && name == "S_OR_B64") {
-            f.exec_op = Cfg::ExecOpKind::OrRestore;
+            f.exec_op = BINE_CFG_EXEC_OR_RESTORE;
         } else if (writes_exec_dst0 && name == "S_XOR_B64") {
-            f.exec_op = Cfg::ExecOpKind::XorFlip;
+            f.exec_op = BINE_CFG_EXEC_XOR_FLIP;
         } else if (writes_exec_dst0 && name == "S_AND_B64") {
-            f.exec_op = Cfg::ExecOpKind::AndMask;
+            f.exec_op = BINE_CFG_EXEC_AND_MASK;
         } else if (writes_exec_dst0 && name == "S_ANDN2_B64") {
-            f.exec_op = Cfg::ExecOpKind::AndNotMask;
+            f.exec_op = BINE_CFG_EXEC_AND_NOT_MASK;
         } else if (writes_exec_dst0 || writes_exec_any_decoded) {
-            f.exec_op = Cfg::ExecOpKind::OtherWrite;
+            f.exec_op = BINE_CFG_EXEC_OTHER_WRITE;
         }
 
         if (inst.dst_count != 0) {
-            f.dst = TranslateOperand(inst.dst[0]);
+            const FlowOperandTmp d = TranslateOperand(inst.dst[0]);
+            f.dst_kind = uint8_t(d.kind);
+            f.dst_reg = d.reg;
+            f.dst_is_pair = d.is_pair ? 1u : 0u;
         }
-        f.is_uniform_mov =
-            (name == "S_MOV_B64") && f.dst.kind == Cfg::FlowOpKind::UniformReg;
+        if (name == "S_MOV_B64" && f.dst_kind == BINE_CFG_OP_UNIFORM_REG) {
+            f.flags |= BINE_CFG_FLOW_FLAG_UNIFORM_MOV;
+        }
 
-        const u32 nsrc = std::min<u32>(inst.src_count, u32(f.srcs.size()));
+        const u32 nsrc = std::min<u32>(inst.src_count, 4u);
         f.src_count = u8(nsrc);
         for (u32 s = 0; s < nsrc; ++s) {
-            f.srcs[s] = TranslateOperand(inst.src[s]);
+            const FlowOperandTmp src = TranslateOperand(inst.src[s]);
+            f.src_kind[s] = uint8_t(src.kind);
+            f.src_reg[s] = src.reg;
+            f.src_is_pair[s] = src.is_pair ? 1u : 0u;
             AddOperandUse(inst, inst.src[s], f.scalar_uses);
             if (inst.src[s].field == OperandField::ExecLo ||
                 inst.src[s].field == OperandField::ExecHi) {
-                f.reads_raw_exec = true;
+                f.flags |= BINE_CFG_FLOW_FLAG_READS_RAW_EXEC;
             }
             if (inst.src[s].field == OperandField::VectorGPR) {
                 f.vec_srcs[s] = u16(inst.src[s].code);
@@ -352,34 +384,54 @@ std::vector<Cfg::FlowInst> BuildGcnFlowInsts(std::span<const Inst> insts) {
         if (name == "S_CBRANCH_SCC0" || name == "S_CBRANCH_SCC1" ||
             name.starts_with("S_ADDC_") || name.starts_with("S_SUBB_") ||
             name.starts_with("S_CSELECT_")) {
-            f.scalar_uses.Set(Cfg::ScalarRegMask::kCondBit);
+            SetMaskBit(f.scalar_uses, kCondBit);
         }
         if (name == "S_CBRANCH_VCCZ" || name == "S_CBRANCH_VCCNZ" ||
             name.starts_with("V_ADDC_") || name.starts_with("V_SUBB_") ||
             name.starts_with("V_SUBBREV_") || name.starts_with("V_CNDMASK_")) {
-            f.scalar_uses.Set(Cfg::ScalarRegMask::kCarryBit);
+            SetMaskBit(f.scalar_uses, kCarryBit);
         }
         if (inst.encoding == Encoding::DS) {
-            f.scalar_uses.Set(Cfg::ScalarRegMask::kAuxBit);
+            SetMaskBit(f.scalar_uses, kAuxBit);
         }
         if (Ir::WritesScc(inst) || IsSaveExec(inst)) {
-            f.scalar_defs.Set(Cfg::ScalarRegMask::kCondBit);
+            SetMaskBit(f.scalar_defs, kCondBit);
         }
 
-        f.is_nop_or_wait = name.starts_with("S_NOP") || name.starts_with("S_WAITCNT");
-        f.is_forbidden_cross_lane = IsForbiddenCrossLane(inst);
-        f.is_wqm = name.starts_with("S_WQM");
-        f.is_implicit_lod_sample = IsImplicitLodSample(inst);
-        f.writes_non_vector = WritesNonVgpr(inst);
-        f.is_export = inst.encoding == Encoding::EXP;
-        f.is_fragment_export = f.is_export && inst.control.exp.target <= 9;
-        f.is_null_export = f.is_export && inst.control.exp.en == 0;
-        f.is_memory_or_resource = IsMemoryOrResourceOp(inst);
-        f.reads_active_mask_count =
-            name.starts_with("S_BCNT1") || name.starts_with("S_FF1");
+        if (name.starts_with("S_NOP") || name.starts_with("S_WAITCNT")) {
+            f.flags |= BINE_CFG_FLOW_FLAG_NOP_OR_WAIT;
+        }
+        if (IsForbiddenCrossLane(inst)) {
+            f.flags |= BINE_CFG_FLOW_FLAG_FORBIDDEN_CROSS_LANE;
+        }
+        if (name.starts_with("S_WQM")) {
+            f.flags |= BINE_CFG_FLOW_FLAG_WQM;
+        }
+        if (IsImplicitLodSample(inst)) {
+            f.flags |= BINE_CFG_FLOW_FLAG_IMPLICIT_LOD_SAMPLE;
+        }
+        if (WritesNonVgpr(inst)) {
+            f.flags |= BINE_CFG_FLOW_FLAG_WRITES_NON_VECTOR;
+        }
+        if (inst.encoding == Encoding::EXP) {
+            f.flags |= BINE_CFG_FLOW_FLAG_EXPORT;
+            if (inst.control.exp.target <= 9) {
+                f.flags |= BINE_CFG_FLOW_FLAG_FRAGMENT_EXPORT;
+            }
+            if (inst.control.exp.en == 0) {
+                f.flags |= BINE_CFG_FLOW_FLAG_NULL_EXPORT;
+            }
+        }
+        if (IsMemoryOrResourceOp(inst)) {
+            f.flags |= BINE_CFG_FLOW_FLAG_MEMORY_OR_RESOURCE;
+        }
+        if (name.starts_with("S_BCNT1") || name.starts_with("S_FF1")) {
+            f.flags |= BINE_CFG_FLOW_FLAG_READS_ACTIVE_MASK_CNT;
+        }
 
         pc += inst.length;
     }
+    (void)kMaxUniformRegs;
     return out;
 }
 

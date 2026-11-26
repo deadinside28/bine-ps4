@@ -11,7 +11,7 @@
 
 #include <boost/container/small_vector.hpp>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/xmacro.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/backend/bindings.h"

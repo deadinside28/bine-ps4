@@ -18,8 +18,7 @@ namespace {
 constexpr u32 SubgroupScope = 3; // SPIR-V Scope::Subgroup
 
 const std::string_view MemName(const Ir::Program& program, const Ir::MemInfo& mem) {
-    return mem.name < program.mem_names.size() ? program.mem_names[mem.name]
-                                               : std::string_view("?");
+    return program.MemName(mem.name);
 }
 
 } // namespace

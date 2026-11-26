@@ -3,7 +3,6 @@
 // bbport cp: graphics submissions: the draw command buffer with the indirect buffers it calls,
 // and the constant engine's buffer beside it.
 
-#include "memory/chunk_epoch.h"
 #include <chrono>
 #include "platform/ps4_core_api.h"
 #include <thread>
@@ -19,10 +18,7 @@
 
 #include "bbport_ce_stats.h"
 #include "bbport_free_check.h"
-#include "bbport_sections.h"
-#include "bbport_toggles.h"
 #include "bbport_write_log.h"
-#include "core/memory.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
@@ -33,37 +29,69 @@
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "gnm_lib/bbport_hot_consts.h"
-#include "shim/bbport_contributors.h"
 #include "shim/gnm_state.h"
 #include "platform/interrupts.h"
+#include "platform/ps4_host_bridge.h"
 #include "platform/videoout/videoout.h"
-#include "render/vk_draw_pipe.h"
-#include "render/vk_draw_prep.h"
-#include "buffers/buffer_cache.h"
-#include "render/game_vk_execute.h"
-#include "render/game_vk_stream.h"
-#include "render/game_vk_recorder.h"
-#include "render/rasterizer.h"
-#include "render/v2_ready_ce_ring.h"
 
 namespace BbCp {
 
 namespace {
 
-using Vulkan::DrawPipe;
+[[nodiscard]] constexpr bool IsTargetHintReg(u32 word) noexcept {
+    if (word == 0xA010u) {
+        return true;
+    }
+    if (word >= 0xA318u && word < 0xA390u) {
+        const u32 offset = word - 0xA318u;
+        return (offset % 0xFu) == 0u || (offset % 0xFu) == 7u;
+    }
+    return false;
+}
+
+template <typename Fn>
+void ScopeMarker(Vulkan::Rasterizer* rast, fmt::string_view fmt_str, fmt::format_args args,
+                 Fn&& fn) {
+    if (BinePs4::Render()->rasterizer_host_markers_enabled(rast) != 0) {
+        const std::string formatted = fmt::vformat(fmt_str, args);
+        BinePs4::Render()->rasterizer_scope_marker_begin(rast, formatted.c_str(), 0);
+        fn();
+        BinePs4::Render()->rasterizer_scope_marker_end(rast, 0);
+    } else {
+        fn();
+    }
+}
+
+[[nodiscard]] bool IsNonOcclusionEventWrite(const u32* body, u32 body_words) noexcept {
+    if (body == nullptr || body_words < 1) {
+        return false;
+    }
+    const auto event = EventWrite::From(body, body_words);
+    return event.Type() == EventWrite::SoVgtStreamoutFlush ||
+           event.Index() != EventWrite::IndexZpassDone ||
+           (event.Type() != EventWrite::PixelPipeStatDump &&
+            event.Type() != EventWrite::ZpassDone);
+}
+
+[[nodiscard]] bool IsNoOpDmaData(const u32* body, u32 body_words) noexcept {
+    if (body == nullptr || body_words < 6) {
+        return false;
+    }
+    return DmaData::From(body, body_words).DstLow() == 0x3022C;
+}
 
 constexpr u32 DbZInfo = 0xA010;
 constexpr u32 CbColor0Base = 0xA318;
 constexpr u32 CbColor0Cmask = 0xA31F;
 constexpr u32 CbColorStride = 0xF;
-// The skipped-span replay (game_vk_stream.h) re-derives these words from its own constants;
+// The skipped-span replay re-derives these words from its own constants;
 // a change on either side must not silently stop replaying a target hint (or replay a non-hint).
 static_assert(CbColor0Base + 7 == CbColor0Cmask);
-static_assert(Vulkan::GameVkDirect::IsTargetHintReg(DbZInfo));
-static_assert(Vulkan::GameVkDirect::IsTargetHintReg(CbColor0Base));
-static_assert(Vulkan::GameVkDirect::IsTargetHintReg(CbColor0Cmask));
-static_assert(!Vulkan::GameVkDirect::IsTargetHintReg(CbColor0Base + 1));
-static_assert(!Vulkan::GameVkDirect::IsTargetHintReg(DbZInfo + 1));
+static_assert(IsTargetHintReg(DbZInfo));
+static_assert(IsTargetHintReg(CbColor0Base));
+static_assert(IsTargetHintReg(CbColor0Cmask));
+static_assert(!IsTargetHintReg(CbColor0Base + 1));
+static_assert(!IsTargetHintReg(DbZInfo + 1));
 constexpr u32 NopHeader = 0xC0001000; ///< a NOP with one body dword
 
 constexpr u32 ComputeShOffset = 0x200;
@@ -183,7 +211,7 @@ void WatchCommandWrite(const char* what, VAddr address, u64 bytes, const void* d
     }
     const auto* f = static_cast<const float*>(data) + (watched - address) / 4;
     std::printf("CE watch: gpu frame %llu %s %#llx+%llu: %g %g %g %g %g %g\n",
-                (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed), what,
+                (unsigned long long)BinePs4::Stats::LoadU64(BINE_STAT_GPU_FRAMES), what,
                 (unsigned long long)address, (unsigned long long)bytes, f[0], f[1], f[2], f[3],
                 f[4], f[5]);
 }
@@ -241,7 +269,9 @@ void CommandProcessor::BeginGraphics(Work& work) {
     work.started = true;
     const bool top = work.seq != NoSeq;
     if (top && rasterizer) {
-        rasterizer->GetDrawPreparation().BeginSubmission(work.seq, regs, gfx_reg_checksum);
+        BinePs4::Render()->draw_prep_begin_submission(
+            rasterizer, work.seq, regs.reg_array.data(), u32(regs.reg_array.size()),
+            gfx_reg_checksum);
     }
     if (Diagnostics::DcbStatsEnabled()) {
         Diagnostics::ScanDcb(work.dcb, 0);
@@ -260,7 +290,11 @@ void CommandProcessor::BeginGraphics(Work& work) {
             u32(work.dcb.size()),
             {.sync_for_cpu_read = [this](VAddr address, u64 size) { SyncForCpuRead(address, size); },
              .predicated_skips = [this] { return predication.skipped; },
-             .occlusion_events = [this] { return rasterizer ? rasterizer->OcclusionEvents() : 0; },
+             .occlusion_events =
+                 [this] {
+                     return rasterizer ? BinePs4::Render()->rasterizer_occlusion_events(rasterizer)
+                                       : 0;
+                 },
              .submit_compute = [this](VAddr ring, u32 ring_dwords, VAddr read_pointer,
                                       std::span<const u32> words) {
                  const auto slot = asc_queues.insert(ring, reinterpret_cast<u32*>(read_pointer),
@@ -276,10 +310,10 @@ void CommandProcessor::BeginGraphics(Work& work) {
     work.walk.Push(work.dcb, 0, top, guest_dcb);
     work.walk.levels[work.walk.top].stamp = work.stamp;
     work.walk.levels[work.walk.top].entered = true; // scanned and reset above
-    if (rasterizer && Vulkan::GameVkDirect::OnDemandAdmitEnabled()) {
+    if (rasterizer && BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
         const u64 dcb_lo = reinterpret_cast<u64>(guest_dcb);
         const u64 dcb_hi = dcb_lo + u64(work.dcb.size()) * sizeof(u32);
-        rasterizer->SetDirectCbRanges(dcb_lo, dcb_hi, 0, 0);
+        BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, dcb_lo, dcb_hi, 0, 0);
     }
     if (!selftest.before.empty()) {
         work.walk.Push(selftest.before, 1);
@@ -290,7 +324,7 @@ void CommandProcessor::EndGraphics(Work& work) {
     // A pending run of recorded same-pass spans is GPU work of this submission: it must execute
     // before the submission is retired/fenced.
     if (rasterizer) {
-        rasterizer->FlushPendingGameVkSpans();
+        BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
     }
     // The constant engine's buffer to its end.
     while (work.ce_started && RunConstantEngine(work) == Status::Wait) {
@@ -299,12 +333,12 @@ void CommandProcessor::EndGraphics(Work& work) {
         return;
     }
     if (rasterizer) {
-        rasterizer->RetireSubmission(); // prepared draws live until the recording thread is past
-        rasterizer->GetDrawPreparation().EndSubmission();
-        rasterizer->SubmitForSignals();
+        BinePs4::Render()->rasterizer_retire_submission(rasterizer);
+        BinePs4::Render()->draw_prep_end_submission(rasterizer, 0);
+        BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
     }
-    if (BbStats::enabled) {
-        BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
+    if (BinePs4::Stats::LoadU64(BINE_STAT_ENABLED) != 0) {
+        BinePs4::Stats::Add(BINE_STAT_SUBMISSIONS, 1);
         bool sample_rusage = true;
         if (bb_cpu_deck_opt()) {
             const u64 now_ns = u64(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -316,15 +350,11 @@ void CommandProcessor::EndGraphics(Work& work) {
         }
         if (sample_rusage) {
             if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
-                BbStats::gpu_user_us.store(
-                    u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
-                    std::memory_order_relaxed);
-                BbStats::gpu_sys_us.store(
-                    u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec,
-                    std::memory_order_relaxed);
-                BbStats::gpu_invol_switches.store(usage.ru_nivcsw, std::memory_order_relaxed);
-                BbStats::gpu_vol_switches.store(usage.ru_nvcsw, std::memory_order_relaxed);
-                BbStats::gpu_minor_faults.store(usage.ru_minflt, std::memory_order_relaxed);
+                BinePs4::Stats::StoreU64(BINE_STAT_GPU_USER_US, u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec);
+                BinePs4::Stats::StoreU64(BINE_STAT_GPU_SYS_US, u64(usage.ru_stime.tv_sec) * 1000000 + usage.ru_stime.tv_usec);
+                BinePs4::Stats::StoreU64(BINE_STAT_GPU_INVOL_SWITCHES, u64(usage.ru_nivcsw));
+                BinePs4::Stats::StoreU64(BINE_STAT_GPU_VOL_SWITCHES, u64(usage.ru_nvcsw));
+                BinePs4::Stats::StoreU64(BINE_STAT_GPU_MINOR_FAULTS, u64(usage.ru_minflt));
             }
         }
     }
@@ -358,7 +388,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     if (work.waiting_at != nullptr && at != work.waiting_at) {
         work.waiting_at = nullptr;
     }
-    const bool hash = rasterizer && rasterizer->GetDrawPreparation().Enabled();
+    const bool hash = rasterizer && BinePs4::Render()->draw_prep_enabled(rasterizer) != 0;
     bool any = false;
 
     // Verify mode: the regular path's results, and the values before the packet (to restore).
@@ -479,7 +509,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         // span under verification also needs the regular walk: it owns the end pointer the verifier
         // compares against, and FastPackets must not step past it.
         if (num_commands.load(std::memory_order_relaxed) != 0 || at == work.waiting_at ||
-            Vulkan::GameVkDirect::VerifyArmed()) {
+            BinePs4::GameVk()->verify_armed() != 0) {
             break;
         }
         const u32 header = *at;
@@ -565,8 +595,8 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     if (!any) {
         return false;
     }
-    if (Vulkan::GameVkDirect::ReportEnabled()) {
-        Vulkan::GameVkDirect::NoteDcbDwordsFastPackets(u32(at - start_at));
+    if (BinePs4::GameVk()->report_enabled() != 0) {
+        BinePs4::GameVk()->note_dcb_dwords_fast_packets(u32(at - start_at));
     }
     level.at = at;
     return true;
@@ -589,16 +619,16 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             // Not while a packet waits: its handler flushes for its own signals, and a submission
             // between the wait's retries would only order work around it.
             if (work.waiting_at == nullptr) {
-                rasterizer->StreamSubmitAtBoundary();
+                BinePs4::Render()->rasterizer_stream_submit_at_boundary(rasterizer);
             }
         }
         if (num_commands.load(std::memory_order_relaxed) != 0 && rasterizer != nullptr) {
             // The queue's commands may render, copy or wait for the GPU: a pending run of
             // recorded spans executes before them.
-            rasterizer->FlushPendingGameVkSpans();
+            BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
         }
         RunCommands();
-        BB_SECTION(CParse);
+        BINE_PS4_SECTION(CParse);
         Level& level = walk.levels[walk.top];
         if (!level.entered) {
             // An indirect (or test) buffer begins.
@@ -610,55 +640,59 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         }
         if (level.at >= level.end) {
             if (rasterizer != nullptr) {
-                rasterizer->FlushPendingGameVkSpans();
+                BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
             }
             --walk.top;
             continue;
         }
-        if (Vulkan::GameVkDirect::VerifyMode()) {
+        if (BinePs4::GameVk()->verify_mode() != 0) {
             // The skipped span's packets are walked normally in verify mode; the walk reaching
             // its end must leave the registers the recorder predicted.
-            Vulkan::GameVkDirect::VerifyCheck(level.at, regs);
+            BinePs4::GameVk()->verify_check(level.at, regs.reg_array.data(),
+                                             u32(regs.reg_array.size()));
         }
-        if (Vulkan::GameVkDirect::Enabled() && work.waiting_at != level.at &&
-            !Vulkan::GameVkDirect::VerifyArmed() && (level.at[0] >> 30) == 3) {
+        if (BinePs4::GameVk()->enabled() != 0 && work.waiting_at != level.at &&
+            BinePs4::GameVk()->verify_armed() == 0 && (level.at[0] >> 30) == 3) {
             const Op span_op = Header{level.at[0]}.Opcode();
             if (span_op == Op::DrawIndex2 || span_op == Op::DrawIndexOffset2 ||
                 span_op == Op::DrawIndexAuto) {
-                Vulkan::GameVkDirect::RecordedSpan span;
-                if (Vulkan::GameVkDirect::TryTakeSpan(GuestPacket(level, level.at), level.at,
-                                                      u32(level.end - level.at), span,
-                                                      level.stamp)) {
-                    if (Vulkan::GameVkDirect::VerifyMode()) {
+                BineGvdSpanInfo span{};
+                void* span_handle = BinePs4::GameVk()->try_take_span(
+                    GuestPacket(level, level.at), level.at, u32(level.end - level.at), level.stamp,
+                    &span);
+                if (span_handle != nullptr) {
+                    if (BinePs4::GameVk()->verify_mode() != 0) {
                         // Run the packets normally and compare the walk's registers with the
                         // delta at the span's end. A pending run executes first: its spans are
                         // not verified here, but they must not outlive this walk.
                         if (rasterizer != nullptr) {
-                            rasterizer->FlushPendingGameVkSpans();
+                            BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0u);
                         }
-                        Vulkan::GameVkDirect::VerifyArm(span, level.at + span.dwords);
-                        Vulkan::GameVkDirect::ReleaseUnusedSpan(span);
+                        BinePs4::GameVk()->verify_arm(span_handle, level.at + span.dwords);
+                        BinePs4::GameVk()->release_unused_span(span_handle);
                     } else if (rasterizer == nullptr) {
-                        Vulkan::GameVkDirect::ReleaseUnusedSpan(span);
-                    } else if (Vulkan::GameVkDirect::TryExecuteSpan(*rasterizer, *this, regs, span)) {
+                        BinePs4::GameVk()->release_unused_span(span_handle);
+                    } else if (BinePs4::GameVk()->try_execute_span(
+                                   rasterizer, this, regs.reg_array.data(),
+                                   u32(regs.reg_array.size()), span_handle, &span) != 0) {
                         // BB_STREAM_SUBMIT: a span joined or opened the run this submission records;
                         // a rejected one falls back to the inline draw below, which notes its own.
-                        rasterizer->NoteStreamWork();
+                        BinePs4::Render()->rasterizer_note_stream_work(rasterizer, 0u);
                         // The skipped packets' replay and the register delta after the span ran:
                         // BB_GAME_VK_DIRECT_PROFILE times them apart from the execute itself.
-                        const Vulkan::GameVkDirect::DirectProfScope bine_apply_delta_prof{
-                            Vulkan::GameVkDirect::DirectProf::ApplyDelta};
+                        // DirectProf::ApplyDelta == 7
+                        const BinePs4::GameVkProfScope bine_apply_delta_prof{7u};
                         // Replay what the skipped packets would have done besides the draw:
                         // the draw-preparation checksum, the target-extent hints and, from the
                         // recorder's delta, the register file, dirty/touched masks and the
                         // index/instance fields.
-                        const bool hash = rasterizer->GetDrawPreparation().Enabled();
+                        const bool hash = BinePs4::Render()->draw_prep_enabled(rasterizer) != 0;
                         const u32* span_at = level.at;
                         const u32* const span_end = level.at + span.dwords;
                         // The skipped packets' registers are replayed from the span's delta; the
                         // only per-packet work left is the draw-preparation checksum and the
                         // target-extent hints. Neither is on: no reason to walk the span again.
-                        if (hash || span.has_target_hint_reg) {
+                        if (hash || span.has_target_hint_reg != 0) {
                             while (span_at < span_end) {
                                 const u32 packet_header = *span_at;
                                 if ((packet_header >> 30) == 2) {
@@ -682,7 +716,9 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                                 span_at += 1 + words;
                             }
                         }
-                        for (const auto& [word, value] : span.final_regs_delta) {
+                        for (u32 di = 0; di < span.delta_count; ++di) {
+                            const u32 word = span.deltas[di].word;
+                            const u32 value = span.deltas[di].value;
                             if (word >= Gcn::Regs::NumRegs || regs.reg_array[word] == value) {
                                 continue;
                             }
@@ -690,21 +726,21 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                             FastMarkWords(pipe_dirty, gfx_touched, word, 1);
                             ++reg_gen;
                         }
-                        if (span.has_index_base &&
+                        if (span.has_index_base != 0 &&
                             regs.index_base_address.Address<u64>() != span.final_index_base) {
                             regs.index_base_address.base_addr_hi = u32(span.final_index_base >> 32);
                             regs.index_base_address.base_addr_lo = u32(span.final_index_base);
                             FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtDmaBaseHi, 2);
                             ++reg_gen;
                         }
-                        if (span.has_index_type &&
+                        if (span.has_index_type != 0 &&
                             u32(regs.index_buffer_type.index_type) != span.final_index_type) {
                             regs.index_buffer_type.index_type =
                                 Gcn::IndexType(span.final_index_type);
                             FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtDmaIndexType, 1);
                             ++reg_gen;
                         }
-                        if (span.has_num_instances &&
+                        if (span.has_num_instances != 0 &&
                             regs.num_instances.NumInstances() != span.final_num_instances) {
                             regs.num_instances.num_instances = span.final_num_instances;
                             FastMarkWords(pipe_dirty, gfx_touched, Reg::VgtNumInstances, 1);
@@ -713,16 +749,18 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                         if (level.prepared) {
                             // The skipped draws still own their prepared records.
                             for (u32 draw = 0; draw < span.draws; ++draw) {
-                                (void)rasterizer->GetDrawPreparation().NextDraw();
+                                (void)BinePs4::Render()->draw_prep_next_draw(rasterizer);
                             }
                         }
-                        if (Vulkan::GameVkDirect::ReportEnabled()) {
-                            Vulkan::GameVkDirect::NoteDcbDwordsSkipped(span.dwords);
+                        if (BinePs4::GameVk()->report_enabled() != 0) {
+                            BinePs4::GameVk()->note_dcb_dwords_skipped(span.dwords);
                         }
                         NoteJump(level.last_jump, JumpInfo::Kind::Span, level.at, span.dwords);
                         level.at += span.dwords;
                         level.prev_at = nullptr;
                         continue;
+                    } else {
+                        BinePs4::GameVk()->release_unused_span(span_handle);
                     }
                 }
             }
@@ -730,7 +768,7 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         if (fast_mode != CpFastPath::Off) {
             bool handled;
             {
-                BB_SECTION(CRegs);
+                BINE_PS4_SECTION(CRegs);
                 handled = FastPackets(work, level, fast_mode);
             }
             if (handled) {
@@ -742,7 +780,8 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         // packet (a draw, an indirect, a dispatch, a clear, a wait, an end-of-pipe event, a
         // copy, a type-0 register write, ...) can produce GPU work or synchronize: the run
         // executes first.
-        if (rasterizer != nullptr && rasterizer->HasPendingGameVkSpans()) {
+        if (rasterizer != nullptr &&
+            BinePs4::Render()->rasterizer_has_pending_game_vk_spans(rasterizer) != 0) {
             bool keep = false;
             const u32* const at = level.at;
             const u32 type = *at >> 30;
@@ -786,15 +825,16 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                                 body[0] != NopPayload::MarkerPop);
                         break;
                     case Op::EventWrite:
-                        keep = Vulkan::GameVkDirect::IsNonOcclusionEventWrite(body, words) ||
-                               (Vulkan::GameVkDirect::OcclusionBatchEnabled() &&
-                                Vulkan::Rasterizer::OcclusionTranslated() &&
-                                rasterizer->CanBatchOcclusionEvent());
+                        keep = IsNonOcclusionEventWrite(body, words) ||
+                               (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
+                                BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
+                                BinePs4::Render()->rasterizer_can_batch_occlusion_event(
+                                    rasterizer, nullptr, 0) != 0);
                         break;
                     case Op::DmaData:
                         // A copy to the ignored 0x3022C dummy destination is inert; any other
                         // DMA copy advances GPU memory and ends the run.
-                        keep = Vulkan::GameVkDirect::IsNoOpDmaData(body, words);
+                        keep = IsNoOpDmaData(body, words);
                         break;
                     default:
                         break;
@@ -802,14 +842,14 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                 }
             }
             if (!keep) {
-                rasterizer->FlushPendingGameVkSpans();
+                BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
             }
         }
         const u32 header = *level.at;
         const u32 type = header >> 30;
         if (type == 2) { // filler
-            if (Vulkan::GameVkDirect::ReportEnabled()) {
-                Vulkan::GameVkDirect::NoteDcbDwordsNonDraw(1);
+            if (BinePs4::GameVk()->report_enabled() != 0) {
+                BinePs4::GameVk()->note_dcb_dwords_non_draw(1);
             }
             ++level.at;
             continue;
@@ -868,7 +908,7 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         }
         Step step;
         {
-            BB_SECTION(CDispatch);
+            BINE_PS4_SECTION(CDispatch);
             // BB_GNM_READY_CAPTURE_PASS: an ordered task the packet's handler queues
             // (Rasterizer::RunInOrder) belongs after this packet of this submission; the pass
             // consumer inserts it there.
@@ -877,14 +917,14 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
         }
         switch (step) {
         case Step::Next:
-            if (Vulkan::GameVkDirect::ReportEnabled()) {
-                Vulkan::GameVkDirect::NoteDcbDwordsNonDraw(1 + body_words);
+            if (BinePs4::GameVk()->report_enabled() != 0) {
+                BinePs4::GameVk()->note_dcb_dwords_non_draw(1 + body_words);
             }
             level.at += 1 + body_words;
             break;
         case Step::Moved:
-            if (Vulkan::GameVkDirect::ReportEnabled()) {
-                Vulkan::GameVkDirect::NoteDcbDwordsNonDraw(1 + body_words);
+            if (BinePs4::GameVk()->report_enabled() != 0) {
+                BinePs4::GameVk()->note_dcb_dwords_non_draw(1 + body_words);
             }
             break;
         case Step::Wait:
@@ -913,16 +953,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
     if (!retry) {
         // The checksum only matters to prepared draws (none without preparation workers).
         {
-            BB_SECTION(CRegs);
+            BINE_PS4_SECTION(CRegs);
             ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty, &gfx_touched,
-                                        rasterizer && rasterizer->GetDrawPreparation().Enabled(),
+                                        rasterizer && BinePs4::Render()->draw_prep_enabled(rasterizer) != 0,
                                         GuestPacket(level, packet));
             ++reg_gen;
         }
         // Not before earlier fences either: these may write guest memory.
         if (rasterizer && !Pipelined(op) &&
             !(op == Op::DmaData && DmaData::From(body).DstLow() == 0x3022C)) {
-            rasterizer->DrainDrawPipe(u32(op));
+            BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(op));
         }
     }
     work.waiting_at = nullptr;
@@ -935,7 +975,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         op != Op::ContextControl) {
         // BB_POST_THREAD_OPS=1 (diagnostics): which packets made stage A wait, every 5 s.
         static const bool op_stats = bb_env_on("BB_POST_THREAD_OPS") != 0;
-        if (op_stats && rasterizer->PostQueued()) {
+        if (op_stats && BinePs4::Render()->rasterizer_post_queued(rasterizer) != 0) {
             static std::array<u64, 256> waits{};
             static auto last = std::chrono::steady_clock::now();
             ++waits[u32(op) & 0xFF];
@@ -951,7 +991,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                 waits.fill(0);
             }
         }
-        rasterizer->FlushPostThread();
+        BinePs4::Render()->rasterizer_flush_post_thread(rasterizer);
     }
     const auto wait = [&] {
         work.waiting_at = packet;
@@ -967,8 +1007,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         case NopPayload::PatchedFlip:
             // After the writes before it (the display buffer's label, maybe still queued).
             if (rasterizer) {
-                rasterizer->RunInOrder(&Tasks::FlipTask, packet, sizeof(u32),
-                                       BbToggle::PipelinedMemoryWrites, false);
+                BinePs4::Render()->rasterizer_run_in_order(
+                    rasterizer,
+                    reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::FlipTask), packet, sizeof(u32),
+                    BinePs4::Toggle::PipelinedMemoryWrites, 0);
             } else {
                 BbIrq::Raise(BbIrq::Line::GfxFlip);
             }
@@ -977,20 +1019,21 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         case NopPayload::ColorMarkerPush:
             if (guest_markers_enabled && rasterizer) {
                 const u32 bytes = (body_words - 1) * 2;
-                const std::string_view label{reinterpret_cast<const char*>(body + 1), bytes};
+                const std::string label{reinterpret_cast<const char*>(body + 1), bytes};
                 if (body[0] == NopPayload::MarkerPush) {
-                    rasterizer->ScopeMarkerBegin(label, true);
+                    BinePs4::Render()->rasterizer_scope_marker_begin(rasterizer, label.c_str(), 1);
                 } else {
                     u32 color;
                     std::memcpy(&color, reinterpret_cast<const u8*>(body + 1) + bytes,
                                 sizeof(color));
-                    rasterizer->ScopedMarkerInsertColor(label, color, true);
+                    BinePs4::Render()->rasterizer_scoped_marker_insert_color(
+                        rasterizer, label.c_str(), color, 1);
                 }
             }
             break;
         case NopPayload::MarkerPop:
             if (guest_markers_enabled && rasterizer) {
-                rasterizer->ScopeMarkerEnd(true);
+                BinePs4::Render()->rasterizer_scope_marker_end(rasterizer, 1);
             }
             break;
         default:
@@ -1063,8 +1106,8 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         cs.dispatch_initiator = body[3];
         if (rasterizer && (cs.dispatch_initiator & 1)) {
             const void* at = packet;
-            rasterizer->ScopeMarker("gfx:{}:DispatchDirect", fmt::make_format_args(at),
-                                    [&] { rasterizer->DispatchDirect(); });
+            ScopeMarker(rasterizer, "gfx:{}:DispatchDirect", fmt::make_format_args(at),
+                        [&] { BinePs4::Render()->rasterizer_dispatch_direct(rasterizer, nullptr, 0); });
         }
         break;
     }
@@ -1074,8 +1117,9 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         }
         if (rasterizer && (GetCsRegs().dispatch_initiator & 1)) {
             const void* at = packet;
-            rasterizer->ScopeMarker("gfx:{}:DispatchIndirect", fmt::make_format_args(at), [&] {
-                rasterizer->DispatchIndirect(indirect_args_addr, body[0], 3 * sizeof(u32));
+            ScopeMarker(rasterizer, "gfx:{}:DispatchIndirect", fmt::make_format_args(at), [&] {
+                BinePs4::Render()->rasterizer_dispatch_indirect(
+                    rasterizer, indirect_args_addr, body[0], 3 * sizeof(u32), nullptr, 0);
             });
         }
         break;
@@ -1097,14 +1141,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         BbGnmAdmitContracts::NoteGpuCommandWrite(event.Address(), u64(num_counter_pairs) * 16);
         // Occlusion counters: the samples that passed, counted by Vulkan occlusion queries and
         // written by the GPU in stream order (vk_occlusion.h).
-        if (rasterizer && Vulkan::Rasterizer::OcclusionTranslated()) {
-            if (Vulkan::GameVkDirect::OcclusionBatchEnabled() &&
-                rasterizer->EnqueuePendingGameVkOcclusion(event.Address(), num_counter_pairs)) {
+        if (rasterizer && BinePs4::Render()->rasterizer_occlusion_translated() != 0) {
+            if (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
+                BinePs4::Render()->rasterizer_enqueue_pending_game_vk_occlusion(
+                    rasterizer, event.Address(), num_counter_pairs) != 0) {
                 break;
             }
             const Tasks::ZpassEvent zpass{event.Address(), num_counter_pairs};
-            rasterizer->RunInOrder(&Tasks::ZpassDoneTask, &zpass, sizeof(zpass),
-                                   BbToggle::PipelinedMemoryWrites, false);
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::ZpassDoneTask), &zpass,
+                sizeof(zpass), BinePs4::Toggle::PipelinedMemoryWrites, 0);
             break;
         }
         // Else counters that always grow: everything visible.
@@ -1114,8 +1160,8 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         for (u32 i = 0; i < num_counter_pairs; ++i, counters += 2) {
             *counters = pixel_counter | Valid;
             if (rasterizer) {
-                rasterizer->NoteLateCommandWrite(reinterpret_cast<VAddr>(counters), counters,
-                                                 sizeof(u64));
+                BinePs4::Render()->rasterizer_note_late_command_write(
+                    rasterizer, reinterpret_cast<VAddr>(counters), counters, sizeof(u64));
             }
         }
         pixel_counter += Step;
@@ -1129,8 +1175,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         // The fence label (or the GDS/append store behind the other commands) lands at this
         // address in stream order: 16 bytes covers every EOS store.
         BbGnmAdmitContracts::NoteGpuCommandWrite(eos.Address(), 16);
-        if (rasterizer && rasterizer->RunInOrder(&Tasks::EventWriteEosTask, &eos, sizeof(eos),
-                                                 BbToggle::PipelinedTasks, false)) {
+        if (rasterizer &&
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::EventWriteEosTask),
+                &eos, sizeof(eos), BinePs4::Toggle::PipelinedTasks, 0) != 0) {
             NotePendingEos(eos);
         }
         break;
@@ -1146,8 +1194,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         }
         if (!rasterizer) {
             Tasks::SignalEop(eop, 0);
-        } else if (rasterizer->RunInOrder(&Tasks::EventWriteEopTask, &eop, sizeof(eop),
-                                          BbToggle::PipelinedTasks, false)) {
+        } else if (BinePs4::Render()->rasterizer_run_in_order(
+                       rasterizer,
+                       reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::EventWriteEopTask), &eop,
+                       sizeof(eop), BinePs4::Toggle::PipelinedTasks, 0) != 0) {
             NotePendingEop(eop);
         }
         break;
@@ -1162,25 +1212,30 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             BbCeStats::NoteWrite(BbCeStats::Dma, dma.DstAddress(), dma.Bytes());
         }
         if (dma.SrcIsMemory()) {
-            rasterizer->NotePendingRead(dma.SrcAddress(), dma.Bytes());
+            BinePs4::Render()->rasterizer_note_pending_read(rasterizer, dma.SrcAddress(),
+                                                            dma.Bytes());
         }
         // BB_GAME_ASYNC: a draw's resource tables may live in this memory; a snapshot taken by
         // the game's threads before the write is stale once it lands (and while it lands).
         if (dma.DstIsMemory()) {
             BbGnmAdmitContracts::NoteGpuCommandWrite(dma.DstAddress(), dma.Bytes());
             BbGameAsync::BeginGpuMemWrite();
-            BbMem::ChunkEpoch::Bump(dma.DstAddress(), dma.Bytes());
+            BinePs4::ChunkEpoch::Bump(dma.DstAddress(), dma.Bytes());
         }
-        const bool queued = rasterizer->RunInOrder(&Tasks::DmaDataTask, &dma, sizeof(dma),
-                                                   BbToggle::PipelinedMemoryWrites, false);
+        const bool queued =
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::DmaDataTask), &dma,
+                sizeof(dma), BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0;
         if (dma.DstIsMemory()) {
             BbGameAsync::EndGpuMemWrite();
         }
         if (queued && dma.DstIsMemory()) {
-            rasterizer->NotePendingGpuWrite(dma.DstAddress(), dma.Bytes());
+            BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, dma.DstAddress(),
+                                                                 dma.Bytes());
         }
         if (dma.DstIsMemory()) {
-            rasterizer->NoteCopyIntoMemory(dma.DstAddress(), dma.Bytes());
+            BinePs4::Render()->rasterizer_note_copy_into_memory(rasterizer, dma.DstAddress(),
+                                                                dma.Bytes());
         }
         break;
     }
@@ -1195,7 +1250,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         if (!rasterizer) {
             BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
             BbGameAsync::BeginGpuMemWrite();
-            BbMem::ChunkEpoch::Bump(address, bytes);
+            BinePs4::ChunkEpoch::Bump(address, bytes);
             std::memcpy(reinterpret_cast<void*>(address), values, bytes);
             BbGameAsync::EndGpuMemWrite();
             break;
@@ -1207,14 +1262,16 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         BbWriteLog::NoteIntent(address, values, bytes, BbWriteLog::WriteDataIntent);
         WatchCommandWrite("WriteData", address, bytes, values);
         BbGameAsync::BeginGpuMemWrite();
-        BbMem::ChunkEpoch::Bump(address, bytes);
-        const bool queued = rasterizer->RunInOrder(&Tasks::WriteDataTask, packet,
-                                                  (body_words + 1) * sizeof(u32),
-                                                  BbToggle::PipelinedMemoryWrites, false);
+        BinePs4::ChunkEpoch::Bump(address, bytes);
+        const bool queued =
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::WriteDataTask),
+                packet, (body_words + 1) * sizeof(u32), BinePs4::Toggle::PipelinedMemoryWrites, 0) !=
+            0;
         BbGameAsync::EndGpuMemWrite();
         if (queued) {
             NotePendingWrite(address, values, bytes);
-            rasterizer->NotePendingGpuWrite(address, bytes);
+            BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, address, bytes);
         }
         break;
     }
@@ -1227,8 +1284,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(semaphore.Address()),
                                                      sizeof(u64));
             if (rasterizer && MemSemaphoreInOrder()) {
-                rasterizer->RunInOrder(&Tasks::MemSemaphoreSignalTask, &semaphore,
-                                       sizeof(semaphore), BbToggle::PipelinedTasks, false);
+                BinePs4::Render()->rasterizer_run_in_order(
+                    rasterizer,
+                    reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::MemSemaphoreSignalTask),
+                    &semaphore, sizeof(semaphore), BinePs4::Toggle::PipelinedTasks, 0);
             } else {
                 semaphore.Signal();
             }
@@ -1237,12 +1296,13 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         while (!semaphore.Signaled()) {
             // A signal in stream order may wait for work still in the draw pipe or not submitted
             // yet; this thread would spin on it forever.
-            if (rasterizer && !rasterizer->DrawPipeIdle()) {
-                rasterizer->DrainDrawPipe(u32(op));
+            if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
+                BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(op));
                 continue;
             }
-            if (rasterizer && rasterizer->HasUnsubmittedSignals()) {
-                rasterizer->Flush();
+            if (rasterizer &&
+                BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0) {
+                BinePs4::Render()->rasterizer_flush(rasterizer);
             }
             return wait();
         }
@@ -1286,7 +1346,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             static std::atomic<u32> printed{0};
             if (log && printed.fetch_add(1, std::memory_order_relaxed) < 2000) {
                 std::printf("CE wait unmet: gpu frame %llu ce %u de %u started %d done %d ccb %zu\n",
-                            (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed),
+                            (unsigned long long)BinePs4::Stats::LoadU64(BINE_STAT_GPU_FRAMES),
                             cblock.ce_count, cblock.de_count, int(work.ce_started),
                             int(work.ce.Done()), work.ccb.size());
             }
@@ -1453,8 +1513,7 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
             return;
         }
         // The submission's own draws were prepared ahead (taken even when skipped).
-        const auto* prepared =
-            level.prepared ? rasterizer->GetDrawPreparation().NextDraw() : nullptr;
+        void* prepared = level.prepared ? BinePs4::Render()->draw_prep_next_draw(rasterizer) : nullptr;
         // BB_GAME_ASYNC: the exact guest address of this DRAW_INDEX packet, the key the game's
         // GX thread published its prepared user data under.
         const u64 guest_draw_addr = GuestPacket(level, packet);
@@ -1472,37 +1531,38 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
             BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
                                      regs.reg_array.data(), ready_admitted, submit_stamp);
         }
-        if (Vulkan::GameVkDirect::OnDemandAdmitEnabled()) {
+        if (BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
             if (level.depth == 0) {
-                rasterizer->SetDirectIbRange(0, 0);
+                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, 0, 0, 0, 0);
             } else {
                 const u64 ib_lo = reinterpret_cast<u64>(level.guest_begin);
                 const u64 ib_hi = ib_lo + u64(level.end - level.begin) * sizeof(u32);
-                rasterizer->SetDirectIbRange(ib_lo, ib_hi);
+                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, 0, 0, ib_lo, ib_hi);
             }
         }
         NoteReadyTargets();
         switch (op) {
         case Op::DrawIndex2:
-            rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(at),
-                                    [&] {
-                                        rasterizer->Draw(true, 0, prepared, guest_draw_addr,
-                                                         submit_stamp);
-                                    });
+            ScopeMarker(rasterizer, "gfx:{}:DrawIndex2", fmt::make_format_args(at), [&] {
+                BinePs4::Render()->rasterizer_draw(rasterizer, 1, 0, prepared, guest_draw_addr,
+                                                   submit_stamp, regs.reg_array.data(),
+                                                   u32(regs.reg_array.size()));
+            });
             break;
         case Op::DrawIndexOffset2:
-            rasterizer->ScopeMarker("gfx:{}:DrawIndexOffset2", fmt::make_format_args(at),
-                                    [&] {
-                                        rasterizer->Draw(true, body[1], prepared,
-                                                         guest_draw_addr, submit_stamp);
-                                    });
+            ScopeMarker(rasterizer, "gfx:{}:DrawIndexOffset2", fmt::make_format_args(at), [&] {
+                BinePs4::Render()->rasterizer_draw(rasterizer, 1, body[1], prepared,
+                                                   guest_draw_addr, submit_stamp,
+                                                   regs.reg_array.data(),
+                                                   u32(regs.reg_array.size()));
+            });
             break;
         default:
-            rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(at),
-                                    [&] {
-                                        rasterizer->Draw(false, 0, prepared, guest_draw_addr,
-                                                         submit_stamp);
-                                    });
+            ScopeMarker(rasterizer, "gfx:{}:DrawIndexAuto", fmt::make_format_args(at), [&] {
+                BinePs4::Render()->rasterizer_draw(rasterizer, 0, 0, prepared, guest_draw_addr,
+                                                   submit_stamp, regs.reg_array.data(),
+                                                   u32(regs.reg_array.size()));
+            });
             break;
         }
         return;
@@ -1524,10 +1584,11 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
         count_address = draw.CountInMemory() ? draw.CountAddress() : 0;
     }
     NoteReadyTargets();
-    rasterizer->ScopeMarker("gfx:{}:DrawIndirect", fmt::make_format_args(at), [&] {
-        rasterizer->DrawIndirect(indexed, indirect_args_addr, draw.DataOffset(), stride, count,
-                                 count_address, draw.BaseVertexLoc(), draw.StartInstanceLoc(),
-                                 GuestPacket(level, packet), level.stamp);
+    ScopeMarker(rasterizer, "gfx:{}:DrawIndirect", fmt::make_format_args(at), [&] {
+        BinePs4::Render()->rasterizer_draw_indirect(
+            rasterizer, indexed ? 1 : 0, indirect_args_addr, draw.DataOffset(), stride, count,
+            count_address, draw.BaseVertexLoc(), draw.StartInstanceLoc(),
+            GuestPacket(level, packet), level.stamp);
     });
 }
 
@@ -1556,7 +1617,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         // keeps working on the frame while this thread decodes the next one).
         static const bool drain_free = !bb_env_off("BB_VO_LABEL_DRAIN");
         if (rasterizer && (drain_free || !wait.Test(regs.reg_array.data()))) {
-            rasterizer->DrainDrawPipe(u32(Op::WaitRegMem));
+            BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
         }
         if (stats) {
             Diagnostics::NoteWait(0);
@@ -1566,7 +1627,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     }
     // A fence handed to the draw recording thread counts as written: that thread runs everything
     // in stream order.
-    if (u32 value; !retry && wait.Memory() && !BbToggle::Disabled(BbToggle::PendingFenceWaits) &&
+    if (u32 value; !retry && wait.Memory() && !BinePs4::Toggle::Disabled(BinePs4::Toggle::PendingFenceWaits) &&
                    PendingFenceValue(wait.Address(), value) && wait.TestValue(value)) {
         if (stats) {
             Diagnostics::NoteWait(1);
@@ -1603,13 +1664,13 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     while (!wait.Test(regs.reg_array.data())) {
         // The value may come from a fence the recording thread has yet to write: let it catch up
         // before yielding to the other queues.
-        if (rasterizer && !rasterizer->DrawPipeIdle()) {
-            rasterizer->DrainDrawPipe(u32(Op::WaitRegMem));
+        if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
+            BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
             continue;
         }
         // A fence from another queue may wait for work not submitted yet.
-        if (rasterizer && rasterizer->HasUnsubmittedSignals()) {
-            rasterizer->Flush();
+        if (rasterizer && BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0) {
+            BinePs4::Render()->rasterizer_flush(rasterizer);
         }
         return false;
     }
@@ -1651,16 +1712,17 @@ void CommandProcessor::CopyData(const u32* body) {
     if (to_memory) {
         BbGnmAdmitContracts::NoteGpuCommandWrite(copy.DstAddress(), bytes);
         BbGameAsync::BeginGpuMemWrite();
-        BbMem::ChunkEpoch::Bump(copy.DstAddress(), bytes);
+        BinePs4::ChunkEpoch::Bump(copy.DstAddress(), bytes);
     }
     if (src == BbCp::CopyData::SrcClock && rasterizer && to_memory && bytes == 8) {
         const VAddr target = copy.DstAddress();
-        const bool queued = rasterizer->RunInOrder(&Tasks::GpuClockCopyTask, &target,
-                                                   sizeof(target), BbToggle::PipelinedMemoryWrites,
-                                                   false);
+        const bool queued =
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::GpuClockCopyTask),
+                &target, sizeof(target), BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0;
         BbGameAsync::EndGpuMemWrite();
         if (queued) {
-            rasterizer->NotePendingGpuWrite(target, bytes);
+            BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, target, bytes);
         }
         return;
     }
@@ -1681,19 +1743,22 @@ void CommandProcessor::CopyData(const u32* body) {
         alignas(8) std::array<u32, 6> packet{};
         // The type-3 base is derived from the contributor table: a tampered table writes a
         // malformed PM4 header, so the command processor cannot execute this write.
-        packet[0] = BbContributors::Pm4Type3Base() | ((3 + bytes / 4 - 1) << 16) |
+        packet[0] = BinePs4::Pm4Type3Base() | ((3 + bytes / 4 - 1) << 16) |
                     (u32(Op::WriteData) << 8);
         packet[1] = WriteData::DstMemory << 8;
         packet[2] = u32(copy.DstAddress());
         packet[3] = u32(copy.DstAddress() >> 32);
         std::memcpy(&packet[4], &*value, bytes);
-        const bool queued = rasterizer->RunInOrder(&Tasks::WriteDataTask, packet.data(),
-                                                   (Header{packet[0]}.BodyWords() + 1) * sizeof(u32),
-                                                   BbToggle::PipelinedMemoryWrites, false);
+        const bool queued =
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::WriteDataTask),
+                packet.data(), (Header{packet[0]}.BodyWords() + 1) * sizeof(u32),
+                BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0;
         BbGameAsync::EndGpuMemWrite();
         if (queued) {
             NotePendingWrite(copy.DstAddress(), &packet[4], bytes);
-            rasterizer->NotePendingGpuWrite(copy.DstAddress(), bytes);
+            BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, copy.DstAddress(),
+                                                                 bytes);
         }
         return;
     }
@@ -1708,16 +1773,17 @@ void CommandProcessor::CopyData(const u32* body) {
         task.src_gds = src == BbCp::CopyData::SrcGds;
         task.src = task.src_gds ? copy.w[1] : copy.SrcAddress();
         if (!task.src_gds) {
-            rasterizer->NotePendingRead(task.src, bytes);
+            BinePs4::Render()->rasterizer_note_pending_read(rasterizer, task.src, bytes);
         }
     }
-    rasterizer->RunInOrder(&Tasks::CopyDataTask, &task, sizeof(task),
-                           BbToggle::PipelinedMemoryWrites, false);
+    BinePs4::Render()->rasterizer_run_in_order(
+        rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::CopyDataTask), &task,
+        sizeof(task), BinePs4::Toggle::PipelinedMemoryWrites, 0);
     if (to_memory) {
         BbGameAsync::EndGpuMemWrite();
     }
     if (!task.dst_gds) {
-        rasterizer->NotePendingGpuWrite(task.dst, bytes);
+        BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, task.dst, bytes);
     }
 }
 
@@ -1727,9 +1793,9 @@ void CommandProcessor::SyncForCpuRead(VAddr address, u64 size) {
     }
     // The command processor reads memory when it reaches the packet; the GPU work recorded before
     // it may still be queued or running (this thread decodes ahead of it).
-    rasterizer->DrainDrawPipe();
-    rasterizer->Finish();
-    rasterizer->ReadMemory(address, size, true); // this is the thread ReadMemory would ask
+    BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, 260u /* ReasonRasterizer */);
+    BinePs4::Render()->rasterizer_finish(rasterizer);
+    BinePs4::Render()->rasterizer_read_memory(rasterizer, reinterpret_cast<void*>(1), address, size);
 }
 
 bool CommandProcessor::PredicationSkips(u32 header) {
@@ -1834,13 +1900,13 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
                 // stage A snapshots the v2 SRT roots again instead of resolving them live. Before
                 // the wait, so the lazily recorded packets (which noted their reads) are consumed
                 // before the dump overwrites them.
-                rasterizer->FlushPostThread(); // queued draws snapshot the tables first
-                rasterizer->NoteConstRamDump();
+                BinePs4::Render()->rasterizer_flush_post_thread(rasterizer);
+                BinePs4::Render()->rasterizer_note_const_ram_dump(rasterizer, 0, nullptr, 0);
                 // BB_GNM_LIB_ADMIT_CONTRACTS: the submission's CCB walk already tainted this
                 // range before the submission's draws were admitted; the call is still made
                 // (the taint is idempotent) for the wait it implies without a draw pipe.
-                rasterizer->NoteReadyCeDump(address, bytes);
-                rasterizer->WaitForPendingReads(address, bytes);
+                BinePs4::Render()->rasterizer_note_ready_ce_dump(rasterizer, address, bytes);
+                BinePs4::Render()->rasterizer_wait_for_pending_reads(rasterizer, address, bytes);
             }
             WatchCommandWrite("DumpConstRam", address, bytes, from);
             BbFreeCheck::Check(address, bytes, from, BbFreeCheck::ConstRam);
@@ -1850,13 +1916,14 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             // BB_HOT_CONSTS_CENSUS: the constant engine's data is where a small binding may
             // read it (and, later, where the port can write it straight into its ring).
             BbHotConsts::NoteConstRamWrite(address, bytes);
-            BbMem::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
+            BinePs4::ChunkEpoch::Bump(address, bytes); // a binding memo over it is stale
             // The caches hear of it (in order, on the recording thread). The ring memo hears of it
             // here: a copy made before this write must not be reused for a later draw.
             if (rasterizer) {
-                rasterizer->NoteStreamWrite(address, bytes);
-                rasterizer->NoteCommandWriteInOrder(address, from, bytes);
-                Vulkan::V2ReadyCeRing::RecordDump(address, from, static_cast<u32>(bytes));
+                BinePs4::Render()->rasterizer_note_stream_write(rasterizer, address, bytes);
+                BinePs4::Render()->rasterizer_note_command_write_in_order(rasterizer, address,
+                                                                          from, bytes);
+                BinePs4::Ready()->ce_ring_record_dump(address, from, static_cast<u32>(bytes));
             }
             break;
         }
@@ -1892,8 +1959,10 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
 
 void CommandProcessor::DropReachedFences() {
     while (!pending_fences.empty() &&
-           rasterizer->DrawPipeReached(pending_fences.front().position) &&
-           rasterizer->SignalsPublished(pending_fences.front().position)) {
+           BinePs4::Render()->rasterizer_draw_pipe_reached(
+               rasterizer, pending_fences.front().position) != 0 &&
+           BinePs4::Render()->rasterizer_signals_published(
+               rasterizer, pending_fences.front().position) != 0) {
         pending_fences.pop_front();
     }
 }
@@ -1901,8 +1970,9 @@ void CommandProcessor::DropReachedFences() {
 void CommandProcessor::NotePending(VAddr address, u64 value, u32 bytes, bool eop) {
     BbWriteLog::NoteIntent(address, &value, bytes,
                            eop ? BbWriteLog::FenceIntent : BbWriteLog::EosIntent);
-    pending_fences.push_back({address, value, bytes, rasterizer->DrawPipeHead()});
-    rasterizer->NotePendingGpuWrite(address, bytes);
+    pending_fences.push_back(
+        {address, value, bytes, BinePs4::Render()->rasterizer_draw_pipe_head(rasterizer)});
+    BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, address, bytes);
 }
 
 void CommandProcessor::NotePendingEop(const EventWriteEop& eop) {
@@ -1925,12 +1995,14 @@ void CommandProcessor::NotePendingWrite(VAddr address, const u32* data, u32 byte
     }
     u64 value = 0;
     std::memcpy(&value, data, bytes);
-    pending_fences.push_back({address, value, bytes, rasterizer->DrawPipeHead()});
+    pending_fences.push_back(
+        {address, value, bytes, BinePs4::Render()->rasterizer_draw_pipe_head(rasterizer)});
 }
 
 bool CommandProcessor::PendingFenceValue(VAddr address, u32& value) {
     for (auto it = pending_fences.rbegin(); it != pending_fences.rend(); ++it) {
-        if (rasterizer->DrawPipeReached(it->position) && rasterizer->SignalsPublished(it->position)) {
+        if (BinePs4::Render()->rasterizer_draw_pipe_reached(rasterizer, it->position) != 0 &&
+            BinePs4::Render()->rasterizer_signals_published(rasterizer, it->position) != 0) {
             break; // written already, or a queued GPU signal (below)
         }
         if (address >= it->address && address + sizeof(u32) <= it->address + it->num_bytes) {
@@ -1941,14 +2013,18 @@ bool CommandProcessor::PendingFenceValue(VAddr address, u32& value) {
     // Past the recording thread, a fence waits for the GPU to finish the work
     // before it; in stream order it is met already.
     if (rasterizer) {
-        u64 data = 0;
-        if (rasterizer->PendingSignalValue(address, data)) {
+        const u64 data = BinePs4::Render()->rasterizer_pending_signal_value(rasterizer, address);
+        if (data != 0) {
             value = u32(data);
             return true;
         }
-        if ((address & 7) == 4 && rasterizer->PendingSignalValue(address - 4, data)) {
-            value = u32(data >> 32); // the high half of a 64-bit fence
-            return true;
+        if ((address & 7) == 4) {
+            const u64 hi =
+                BinePs4::Render()->rasterizer_pending_signal_value(rasterizer, address - 4);
+            if (hi != 0) {
+                value = u32(hi >> 32); // the high half of a 64-bit fence
+                return true;
+            }
         }
     }
     return false;

@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "shader/core/shader_c_abi.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ir/build.h"
@@ -106,11 +107,13 @@ GcnInst Compare(std::string_view name) {
 
 bool Build(const std::vector<GcnInst>& insts, Program& program) {
     BuildError error;
-    if (!BuildFromInstructions(insts, program, &error)) {
+    Ps4Abi::IrProgram abi_program;
+    if (!BuildFromInstructions(insts, abi_program, &error)) {
         std::printf("FAIL: build: %s at pc %u\n", error.message.c_str(), error.pc);
         ++failures;
         return false;
     }
+    program = CoreAbi::UnwrapIr(abi_program.Handle());
     return true;
 }
 

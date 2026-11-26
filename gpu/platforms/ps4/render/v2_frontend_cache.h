@@ -13,11 +13,19 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/types.h"
-#include "render/shader_v2.h"
+#include "platform/ps4_core_api.h"
 #include "shader/v2/pipeline.h"
 
 namespace Vulkan::ShaderV2 {
+
+#ifndef BINE_READY_NESTED_SRT_SPAN_DEFINED
+#define BINE_READY_NESTED_SRT_SPAN_DEFINED
+struct ReadyNestedSrtSpan {
+    u8 root = 0;        ///< user-data SGPR pair (ud[root], ud[root+1]) for SRT1
+    u32 ptr_offset = 0; ///< byte offset in SRT1 of the 64-bit SRT2 pointer
+    u32 bytes = 0;      ///< extent in bytes read from SRT2 (<= 4096)
+};
+#endif
 
 /// Stage-keyed cached output of the v2 front-end phase (decode, CFG, dominators, structured tree,
 /// SSA IR, resource plan, RootSpans, and Wave32 eligibility). Shared between startup precompilation

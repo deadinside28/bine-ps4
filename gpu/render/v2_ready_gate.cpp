@@ -14,6 +14,7 @@
 #include "common/hash.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/program.h"
+#include "shader/v2/plan/ready_root_spans.h"
 
 namespace Vulkan::V2Ready {
 bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
@@ -230,5 +231,26 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
         return reject();
     }
     return true;
+}
+
+bool RootSpans(const GcnV2::Ps4Abi::IrProgram& program, u16& mask,
+               std::array<u32, 16>& bytes, std::string& reason,
+               std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans,
+               bool allow_nested) {
+    std::vector<GcnV2::Plan::ReadyNestedSrtSpanRaw> raw_nested;
+    const bool ok = GcnV2::Plan::AnalyzeReadyRootSpans(
+        program, mask, bytes, reason, nested_spans ? &raw_nested : nullptr, allow_nested);
+    if (nested_spans != nullptr) {
+        nested_spans->clear();
+        nested_spans->reserve(raw_nested.size());
+        for (const auto& s : raw_nested) {
+            nested_spans->push_back(ShaderV2::ReadyNestedSrtSpan{
+                .root = s.root,
+                .ptr_offset = s.ptr_offset,
+                .bytes = s.bytes,
+            });
+        }
+    }
+    return ok;
 }
 }

@@ -40,6 +40,12 @@ constexpr BineRuntimeServices MakeDefaultRuntimeServices() {
     svc.abi_version = BINE_FRONTEND_ABI_VERSION;
     return svc;
 }
+constexpr BineFrontendUiHooks MakeDefaultFrontendUiHooks() {
+    BineFrontendUiHooks hooks{};
+    hooks.struct_size = static_cast<uint32_t>(sizeof(hooks));
+    hooks.abi_version = BINE_FRONTEND_ABI_VERSION;
+    return hooks;
+}
 } // namespace
 
 // Constant-initialized so pre-main Register* calls from bbgpu.cpp are never clobbered by TU init order.
@@ -47,6 +53,7 @@ constinit BineGuestMemoryOps g_default_guest_memory = MakeDefaultGuestMemory();
 constinit BineModHostOps g_default_mod_host = MakeDefaultModHost();
 constinit BineGameHints g_default_game_hints = MakeDefaultGameHints();
 constinit BineRuntimeServices g_default_runtime_services = MakeDefaultRuntimeServices();
+constinit BineFrontendUiHooks g_default_frontend_hooks = MakeDefaultFrontendUiHooks();
 
 constinit std::atomic<const BineGuestMemoryOps*> g_guest_memory{&g_default_guest_memory};
 constinit std::atomic<const BineModHostOps*> g_mod_host{&g_default_mod_host};
@@ -54,6 +61,7 @@ constinit std::atomic<const BineGameHints*> g_game_hints{&g_default_game_hints};
 constinit std::atomic<const BineRuntimeServices*> g_runtime_services{&g_default_runtime_services};
 constinit std::atomic<const BineCoreApi*> g_core_api{nullptr};
 constinit std::atomic<GameProfileSelectFn> g_profile_select{nullptr};
+constinit std::atomic<const BineFrontendUiHooks*> g_frontend_hooks{&g_default_frontend_hooks};
 
 constinit thread_local sigjmp_buf* g_fallback_fault_recover = nullptr;
 
@@ -121,8 +129,124 @@ void RegisterCoreApi(const BineCoreApi* api) noexcept {
     detail::g_core_api.store(api, std::memory_order_release);
 }
 
+namespace {
+int StandaloneShouldLog(void*, uint32_t) { return 0; }
+void StandaloneLogWrite(void*, uint32_t, const char*, const char*, uint32_t, const char*) {}
+void StandaloneLogMessage(uint32_t, const char*, const char*, uint32_t, const char*) {}
+const char* StandaloneEnvStr(void*, const char*) { return ""; }
+int StandaloneEnvBool(void*, const char*, int default_value) { return default_value; }
+int64_t StandaloneEnvInt(void*, const char*, int64_t fallback) { return fallback; }
+double StandaloneEnvFloat(void*, const char*, double fallback) { return fallback; }
+int StandaloneEnvExpBit(void*, uint64_t) { return 0; }
+int StandaloneEnvVarKind(void*, const char*) { return BINE_ENV_VAR_UNKNOWN; }
+void StandaloneEnvApplyPresets(void*) {}
+int StandaloneGetEnvBool(const char*, int default_value) { return default_value; }
+int64_t StandaloneGetEnvInt(const char*, int64_t fallback) { return fallback; }
+const char* StandaloneGetEnvStr(const char*) { return ""; }
+int StandaloneExperimentBit(uint64_t) { return 0; }
+int StandaloneSetGameHints(const BineGameHints* h) {
+    RegisterGameHints(h);
+    return 0;
+}
+int StandaloneRegisterGuestMemory(const BineGuestMemoryOps* m) {
+    RegisterGuestMemory(m);
+    return 0;
+}
+int StandaloneRegisterModHost(const BineModHostOps* m) {
+    RegisterModHost(m);
+    return 0;
+}
+int StandaloneNotifyTrophy(int32_t, const char*, const char*) { return 0; }
+int StandaloneRegisterDevHost(const void*) { return 0; }
+
+const BineCoreApi* BuildStandaloneCoreApi(const BineShaderCoreApi* shader_core_api) {
+    static const BineLogSink log_sink = [] {
+        BineLogSink s{};
+        bine_log_sink_init(&s);
+        s.should_log = StandaloneShouldLog;
+        s.write = StandaloneLogWrite;
+        return s;
+    }();
+    static const BineEnvOps env_ops = [] {
+        BineEnvOps e{};
+        bine_env_ops_init(&e);
+        e.get_str = StandaloneEnvStr;
+        e.get_bool = StandaloneEnvBool;
+        e.get_int = StandaloneEnvInt;
+        e.get_float = StandaloneEnvFloat;
+        e.experiment_bit = StandaloneEnvExpBit;
+        e.env_var_kind = StandaloneEnvVarKind;
+        e.apply_presets = StandaloneEnvApplyPresets;
+        return e;
+    }();
+    static const BineCommandSink cmd_sink = [] {
+        BineCommandSink c{};
+        c.struct_size = static_cast<uint32_t>(sizeof(c));
+        c.abi_version = BINE_FRONTEND_ABI_VERSION;
+        return c;
+    }();
+    static const BineHostSystemOps sys_ops = [] {
+        BineHostSystemOps s{};
+        s.struct_size = static_cast<uint32_t>(sizeof(s));
+        s.abi_version = BINE_FRONTEND_ABI_VERSION;
+        return s;
+    }();
+    static BineCoreApi api = [&] {
+        BineCoreApi a{};
+        a.struct_size = static_cast<uint32_t>(sizeof(a));
+        a.abi_version = BINE_FRONTEND_ABI_VERSION;
+        a.log_sink = &log_sink;
+        a.env_ops = &env_ops;
+        a.log_message = StandaloneLogMessage;
+        a.get_env_bool = StandaloneGetEnvBool;
+        a.get_env_int = StandaloneGetEnvInt;
+        a.get_env_str = StandaloneGetEnvStr;
+        a.experiment_bit = StandaloneExperimentBit;
+        a.set_game_hints = StandaloneSetGameHints;
+        a.register_guest_memory = StandaloneRegisterGuestMemory;
+        a.register_mod_host = StandaloneRegisterModHost;
+        a.notify_trophy = StandaloneNotifyTrophy;
+        a.register_dev_host = StandaloneRegisterDevHost;
+        a.command_sink = &cmd_sink;
+        a.system_ops = &sys_ops;
+        a.spirv_header_magic = 0x07230203u;
+        a.pm4_type3_base = 0xC0000000u;
+        a.register_frontend_hooks = RegisterFrontendUiHooks;
+        return a;
+    }();
+    if (shader_core_api) {
+        api.shader_core_api = shader_core_api;
+    }
+    return &api;
+}
+} // namespace
+
+const BineCoreApi* EnsureStandaloneCoreApi(const BineShaderCoreApi* shader_core_api) noexcept {
+    if (const BineCoreApi* existing = CoreApi()) {
+        return existing;
+    }
+    const BineCoreApi* api = BuildStandaloneCoreApi(shader_core_api);
+    RegisterCoreApi(api);
+    return api;
+}
+
 void RegisterGameProfileSelector(GameProfileSelectFn fn) noexcept {
     detail::g_profile_select.store(fn, std::memory_order_release);
+}
+
+int RegisterFrontendUiHooks(const BineFrontendUiHooks* hooks) noexcept {
+    if (!hooks) return -1;
+    if (hooks->struct_size >= sizeof(BineFrontendUiHooks)) {
+        detail::g_default_frontend_hooks = *hooks;
+    } else {
+        BineFrontendUiHooks copy = detail::g_default_frontend_hooks;
+        const size_t n = hooks->struct_size < sizeof(copy) ? hooks->struct_size : sizeof(copy);
+        std::memcpy(&copy, hooks, n);
+        copy.struct_size = static_cast<uint32_t>(sizeof(copy));
+        detail::g_default_frontend_hooks = copy;
+    }
+    detail::g_frontend_hooks.store(&detail::g_default_frontend_hooks, std::memory_order_release);
+    return 0;
 }
 
 } // namespace BineHost

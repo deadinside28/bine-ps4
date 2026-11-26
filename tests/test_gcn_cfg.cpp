@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "shader/core/shader_c_abi.h"
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/exec.h"
@@ -91,7 +92,7 @@ struct Result {
 };
 
 bool Analyze(const std::vector<Inst>& insts, Result& result) {
-    const auto flow_insts = BuildGcnFlowInsts(insts);
+    const auto flow_insts = CoreAbi::ToCfgFlowInsts(BuildGcnFlowInsts(insts));
     Cfg::BuildError build_error;
     if (!Build(flow_insts, result.program, &build_error)) {
         std::printf("FAIL: build at %u: %s\n", build_error.pc, build_error.message.c_str());
@@ -277,7 +278,7 @@ void TestSetPcPattern() {
 
 void TestUnresolvedSetPc() {
     const std::vector<Inst> insts{Make("S_SETPC_B64")};
-    const auto flow_insts = BuildGcnFlowInsts(insts);
+    const auto flow_insts = CoreAbi::ToCfgFlowInsts(BuildGcnFlowInsts(insts));
     Cfg::Program program;
     Cfg::BuildError error;
     Expect(!Build(flow_insts, program, &error), "an unresolved setpc is a build error");

@@ -13,7 +13,6 @@
 #include "common/logging/log.h"
 #include "sdl_window.h"
 #include "bbport_cursor.h"
-#include "bbport_frame_rate.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
 #include "render/shader_v2.h"
@@ -356,7 +355,7 @@ bool WindowSDL::PollEvents() {
         }
         // F3: the frame rate limit 30 on and off (the cinematic of Laurence hangs above 30 FPS).
         if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F3) {
-            BbFrameRate::SetLimit(BbFrameRate::Limit() == 30 ? 0 : 30);
+            BineHost::FrameRateSetLimit(BineHost::FrameRateLimit() == 30 ? 0 : 30);
             continue;
         }
         if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F1 &&

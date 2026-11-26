@@ -9,6 +9,7 @@
 #include "cp/command_processor.h"
 #include "gcn/regs.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "bine/frontend.h"
 #include "render/pipeline_store.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
@@ -23,6 +24,39 @@
 
 namespace Vulkan {
 namespace {
+
+[[nodiscard]] BineReadyDescriptorBinding ToBineDescriptor(
+    const ShaderV2::DescriptorBinding& d) noexcept {
+    BineReadyDescriptorBinding out{};
+    out.kind = static_cast<uint8_t>(d.kind);
+    out.dwords = d.dwords;
+    out.usage = d.usage;
+    out.slot = 0;
+    out.binding = d.binding;
+    out.table_mask = d.table_mask;
+    out.nested_mask = d.nested_mask;
+    out.sampler_edits = d.sampler_edits;
+    for (size_t i = 0; i < 8; ++i) {
+        out.source[i] = d.source[i];
+        out.table_offset[i] = d.table_offset[i];
+        out.ptr_offset[i] = d.ptr_offset[i];
+        out.immediate[i] = d.immediate[i];
+    }
+    out.apply_scene_mip_bias = d.apply_scene_mip_bias ? 1u : 0u;
+    return out;
+}
+
+[[nodiscard]] BineReadyResourceSlot ToBineResourceSlot(
+    const ShaderV2::ReadyResourceSlot& s) noexcept {
+    BineReadyResourceSlot out{};
+    out.binding = ToBineDescriptor(s.binding);
+    out.plan_slot = s.plan_slot;
+    out.ordinal = s.ordinal;
+    out.expected_spec_key = s.expected_spec_key;
+    out.bindless_kind = s.bindless_kind;
+    out.is_depth = s.is_depth ? 1u : 0u;
+    return out;
+}
 ShaderV2::ReadyRefusal RefusalFromText(std::string_view text) noexcept {
     if (text.starts_with("ready_mode")) return ShaderV2::ReadyRefusal::ReadyMode;
     if (text.starts_with("ready_resource")) return ShaderV2::ReadyRefusal::ReadyResource;
@@ -183,13 +217,18 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         // The motion variant of a vertex program names the V#s whose size says whether a draw of
         // it wants object motion (the admission resolves them from the draw's user data).
         const bool motion_variant = vertex != nullptr && vertex->motion_vectors;
-        std::vector<ShaderV2::DescriptorBinding> vertex_sharps;
+        std::vector<BineReadyDescriptorBinding> vertex_sharps;
         if (motion_variant && info.sw_stage == Shader::SwStage::Vertex) {
             for (const auto& descriptor : module->descriptors) {
                 if (descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer) {
-                    vertex_sharps.push_back(descriptor);
+                    vertex_sharps.push_back(ToBineDescriptor(descriptor));
                 }
             }
+        }
+        std::vector<BineReadyResourceSlot> abi_resources;
+        abi_resources.reserve(module->ready_resources.size());
+        for (const auto& r : module->ready_resources) {
+            abi_resources.push_back(ToBineResourceSlot(r));
         }
         const bool published_new = BbGnmReady::PublishReadyStage({
             .pgm_addr = publish_addr,
@@ -214,7 +253,7 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
                           : 0u),
             .mrt_mask = eff_mrt,
             .fetch = fetch,
-            .resources = module->ready_resources,
+            .resources = abi_resources,
             .vertex_sharps = vertex_sharps,
             .vertex_sharps_known = motion_variant && info.sw_stage == Shader::SwStage::Vertex,
         });

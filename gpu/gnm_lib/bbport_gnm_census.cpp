@@ -4,7 +4,6 @@
 
 #include "gcn/formats.h"
 #include "platform/ps4_core_api.h"
-#include "shim/bbport_toggles.h"
 
 #include <algorithm>
 #include <array>
@@ -22,8 +21,6 @@
 #include <x86intrin.h>
 #endif
 #endif
-
-extern "C" std::uint64_t runtime_tsc_frequency(void);
 
 namespace BbGnmCensus {
 namespace {
@@ -139,7 +136,7 @@ std::atomic<u32>* LeafIfPresent(u64 page) {
 }
 
 u32 Frame() {
-    return BbStats::frame_number.load(std::memory_order_relaxed);
+    return u32(BinePs4::Stats::LoadU64(BINE_STAT_FRAME_NUMBER));
 }
 
 void MapObject(u32 index, u64 address, u64 size) {
@@ -451,10 +448,10 @@ void Report() {
     static std::atomic<u64> last_bytes[SourceCount];
     static u64 tsc_hz = 0;
     if (!tsc_hz) {
-        tsc_hz = std::max<u64>(1, runtime_tsc_frequency());
+        tsc_hz = std::max<u64>(1, BinePs4::Host::TscFrequency());
     }
     const u32 frame = Frame();
-    const u64 draws = BbStats::draws.load(std::memory_order_relaxed);
+    const u64 draws = BinePs4::Stats::LoadU64(BINE_STAT_DRAWS);
     const u32 objects = std::min<u32>(g_object_count.load(std::memory_order_relaxed), kMaxObjects);
     std::array<u64, ClassCount> count{};
     std::array<u64, ClassCount> bytes{};

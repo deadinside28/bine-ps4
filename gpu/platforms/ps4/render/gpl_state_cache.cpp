@@ -10,13 +10,10 @@
 
 #include <xxhash.h>
 
-#include "common/elf_info.h"
-#include "common/io_file.h"
-#include "common/logging/log.h"
-#include "common/path_util.h"
-#include "common/serdes.h"
-#include "render/pipeline_store.h"
-#include "render/shader_v2_input.h"
+#include "platform/ps4_common.h"
+#include "platform/ps4_host_bridge.h"
+#include "platform/ps4_serdes.h"
+#include "render/stage_info_serdes.h"
 #include "shader/profile.h"
 
 #ifdef _WIN32
@@ -28,6 +25,7 @@
 namespace Vulkan::ShaderV2 {
 
 namespace {
+
 
 constexpr u32 GplStatesMagic = 0x534C5047u; // "GPLS"
 constexpr u32 GplStatesFormatVersion = 1u;
@@ -58,9 +56,9 @@ void WriteComputeInfo(Serialization::Writer& writer, const GcnV2::Spirv::Compute
     writer.Write(tgid_bits);
     writer.Write(in.user_data_dwords);
     writer.Write(in.lds_size);
-    writer.Write(PipelineStore::PackFloatModeFlags(in.float_modes));
-    PipelineStore::WriteImageSpecializations(writer, in.images);
-    PipelineStore::WriteSamplerSpecializations(writer, in.samplers);
+    writer.Write(BinePs4::StageInfoSerdes::PackFloatModeFlags(in.float_modes));
+    BinePs4::StageInfoSerdes::WriteImageSpecializations(writer, in.images);
+    BinePs4::StageInfoSerdes::WriteSamplerSpecializations(writer, in.samplers);
     writer.Write(in.paged_buffer_mask);
     writer.Write(in.sparse_page_shift);
     writer.Write(in.bda_pagetable_binding);
@@ -80,9 +78,9 @@ void ReadComputeInfo(Serialization::Reader& reader, GcnV2::Spirv::ComputeInfo& o
     reader.Read(out.lds_size);
     u32 float_flags = 0;
     reader.Read(float_flags);
-    PipelineStore::UnpackFloatModeFlags(float_flags, out.float_modes);
-    PipelineStore::ReadImageSpecializations(reader, out.images);
-    PipelineStore::ReadSamplerSpecializations(reader, out.samplers);
+    BinePs4::StageInfoSerdes::UnpackFloatModeFlags(float_flags, out.float_modes);
+    BinePs4::StageInfoSerdes::ReadImageSpecializations(reader, out.images);
+    BinePs4::StageInfoSerdes::ReadSamplerSpecializations(reader, out.samplers);
     reader.Read(out.paged_buffer_mask);
     reader.Read(out.sparse_page_shift);
     reader.Read(out.bda_pagetable_binding);
@@ -102,12 +100,12 @@ void WriteEntry(Serialization::Writer& writer, const GplStageStateEntry& entry) 
     writer.Write(kind_flags);
     writer.Write(entry.subgroup_size);
     writer.Write(entry.stage_state_hash);
-    writer.Write(PipelineStore::PackFloatModeFlags(entry.float_modes));
+    writer.Write(BinePs4::StageInfoSerdes::PackFloatModeFlags(entry.float_modes));
     if (entry.has_vertex) {
-        PipelineStore::WriteVertexStageInfo(writer, entry.vertex);
+        BinePs4::StageInfoSerdes::WriteVertexStageInfo(writer, entry.vertex);
     }
     if (entry.has_fragment) {
-        PipelineStore::WriteFragmentStageInfo(writer, entry.fragment);
+        BinePs4::StageInfoSerdes::WriteFragmentStageInfo(writer, entry.fragment);
     }
     if (entry.has_compute) {
         WriteComputeInfo(writer, entry.compute);
@@ -129,16 +127,16 @@ void ReadEntry(Serialization::Reader& reader, GplStageStateEntry& out) {
     reader.Read(out.subgroup_size);
     reader.Read(out.stage_state_hash);
     reader.Read(float_flags);
-    PipelineStore::UnpackFloatModeFlags(float_flags, out.float_modes);
+    BinePs4::StageInfoSerdes::UnpackFloatModeFlags(float_flags, out.float_modes);
     out.has_vertex = (kind_flags & 1u) != 0;
     out.has_fragment = (kind_flags & 2u) != 0;
     out.has_compute = (kind_flags & 4u) != 0;
     out.has_color_spec_constants = (kind_flags & 8u) != 0;
     if (out.has_vertex) {
-        PipelineStore::ReadVertexStageInfo(reader, out.vertex);
+        BinePs4::StageInfoSerdes::ReadVertexStageInfo(reader, out.vertex);
     }
     if (out.has_fragment) {
-        PipelineStore::ReadFragmentStageInfo(reader, out.fragment);
+        BinePs4::StageInfoSerdes::ReadFragmentStageInfo(reader, out.fragment);
     }
     if (out.has_compute) {
         ReadComputeInfo(reader, out.compute);
@@ -255,8 +253,9 @@ GplStateCacheKey MakeDefaultGplStateCacheKey(const GcnV2::Spirv::ReadyInfo& read
                                              const Shader::Profile* profile,
                                              u64 game_scan_fingerprint) noexcept {
     return GplStateCacheKey{
-        .v2_module_version = PipelineStore::ShaderV2ModuleVersion,
-        .translator_hash = PipelineStore::ShaderV2TranslatorHash(),
+        .v2_module_version = BinePs4::Ready()->v2_module_version(),
+        .reserved = 0,
+        .translator_hash = BinePs4::Ready()->v2_translator_hash(),
         .ready_flags = ComputeGplStateReadyFlags(ready, profile),
         .game_scan_fingerprint = game_scan_fingerprint,
     };
@@ -268,8 +267,8 @@ GplStateCache& GplStateCache::Global() {
 }
 
 std::filesystem::path GplStateCache::DefaultPath() {
-    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
-           std::filesystem::path{Common::ElfInfo::Instance().GameSerial()} / "gpl_states.bin";
+    return std::filesystem::path{BinePs4::GetUserCacheDir()} /
+           std::filesystem::path{BinePs4::GetGameSerial()} / "gpl_states.bin";
 }
 
 size_t GplStateCache::DedupKeyHash::operator()(const DedupKey& k) const noexcept {
@@ -305,7 +304,7 @@ bool GplStateCache::Load(const std::filesystem::path& path, const GplStateCacheK
         return false;
     }
 
-    const Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read};
+    const BinePs4::FS::IOFile file{path, BinePs4::FS::FileAccessMode::Read};
     if (!file.IsOpen()) {
         return false;
     }
@@ -412,7 +411,7 @@ bool GplStateCache::Save(const std::filesystem::path& path, const GplStateCacheK
         fmt::format("{}.tmp.{}", path.string(), pid)};
 
     {
-        Common::FS::IOFile file{tmp_path, Common::FS::FileAccessMode::Write};
+        BinePs4::FS::IOFile file{tmp_path, BinePs4::FS::FileAccessMode::Write};
         if (!file.IsOpen()) {
             LOG_WARNING(Render, "gpl_states.bin: failed to open {} for write",
                         tmp_path.string());

@@ -5,6 +5,7 @@
 // that each group needs one source and one destination buffer, and each group is one dispatch
 // of buffer_multi_copy.comp (or vkCmdCopyBuffer for a few copies).
 #include <algorithm>
+#include "common/alignment.h"
 #include "shim/bb_env.h"
 #include <chrono>
 #include <cstdio>

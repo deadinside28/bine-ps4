@@ -11,13 +11,24 @@ void runtime_memory_note_write(uintptr_t address, uint64_t size) { (void)address
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
 void runtime_memory_prepare_cpu_write(uintptr_t address, uint64_t size) { (void)address; (void)size; }
 /* The census lives in libbbgpu, which this test does not link. */
-int bbgpu_coherence_census;
-void bbgpu_coherence_note_write(uintptr_t address, uint64_t size, int source) {
+static int bbgpu_coherence_census;
+static void bbgpu_coherence_note_write(uint64_t address, uint64_t size, int source) {
     (void)address; (void)size; (void)source;
 }
-int bbgpu_writer_census;
-void bbgpu_writer_note_write(uintptr_t address, uint64_t size, int source, uintptr_t caller) {
+static int bbgpu_writer_census;
+static void bbgpu_writer_note_write(uint64_t address, uint64_t size, int source, uint64_t caller) {
     (void)address; (void)size; (void)source; (void)caller;
+}
+const BineGpuHostApi *BineGetGpuHostApi(void) {
+    static const BineGpuHostApi api = {
+        .struct_size = (uint32_t)sizeof(BineGpuHostApi),
+        .abi_version = BINE_FRONTEND_ABI_VERSION,
+        .coherence_census = &bbgpu_coherence_census,
+        .writer_census = &bbgpu_writer_census,
+        .coherence_note_write = bbgpu_coherence_note_write,
+        .writer_note_write = bbgpu_writer_note_write,
+    };
+    return &api;
 }
 uintptr_t runtime_lookup(const RuntimeExport *table,size_t n,const char *name) {
     for (size_t i=0;i<n;++i) if (!strcmp(table[i].name,name)) return (uintptr_t)table[i].function;

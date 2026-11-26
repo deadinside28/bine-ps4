@@ -598,7 +598,7 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
         return;
     }
     if (name == "V_NOP") {
-        program.AddVoid(*block, Op::Nop, {}, 0, 0, current_pc);
+        program.AddVoid(block_index, Op::Nop, {}, 0, 0, current_pc);
         return;
     }
 

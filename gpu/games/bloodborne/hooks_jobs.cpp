@@ -6,7 +6,6 @@
 
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
 #include "bbport_fx_init_clear.h"
@@ -64,12 +63,12 @@ void JobProbeObject(const char* name, u64 address) {
 }
 
 void JobProbeRangeHeap(u64 heap) {
-    if (!heap || !runtime_memory_is_mapped(heap, 0xe0)) return;
+    if (!heap || !BinePs4::Host::IsMapped(heap, 0xe0)) return;
     const u64 sentinel = heap + 0x68;
     u64 node = JobProbeWord(heap + 0x88), free_bytes = 0, largest = 0;
     unsigned blocks = 0;
     for (; node && node != sentinel && blocks < 8192; ++blocks) {
-        if (!runtime_memory_is_mapped(node, 0x30)) return;
+        if (!BinePs4::Host::IsMapped(node, 0x30)) return;
         const u64 begin = JobProbeWord(node + 8);
         const u64 end = JobProbeWord(JobProbeWord(node + 0x18) + 8);
         if (end < begin || end - begin > (1ull << 36)) return;
@@ -120,7 +119,6 @@ void PS4_SYSV_ABI JobAllocationFailure(u64 tag, const Core::GuestRegisterSnapsho
 // gets the port's direct memory past the game's size instead (runtime_extra_direct_map,
 // BB_DMEM_EXTRA_MB): right after the allocation, its result and the size the range heap is
 // set up with are replaced. BB_RENDER_RESOURCE_CACHE_MB=160: the game's cache as it is.
-extern "C" int runtime_extra_direct_map(uint64_t size, uint64_t alignment, void** out);
 void PS4_SYSV_ABI ResourceCacheBacking(u64, const Core::GuestRegisterSnapshot* r) {
     constexpr u64 native_bytes = 160ull << 20;
     if ((JobProbeWord(r->r14 + 0x54) & 0xffffffffu) != native_bytes || !r->rax) return;
@@ -131,7 +129,8 @@ void PS4_SYSV_ABI ResourceCacheBacking(u64, const Core::GuestRegisterSnapshot* r
     }();
     if (bytes == native_bytes) return;
     void* block = nullptr;
-    if (const int error = runtime_extra_direct_map(bytes, 64ull << 10, &block); error || !block) {
+    if (const int error = BinePs4::Host::ExtraDirectMap(bytes, 64ull << 10, &block);
+        error || !block) {
         std::printf("Render resource cache: no port memory for %u MiB (error %#x): the game's "
                     "160 MiB\n", bytes >> 20, unsigned(error));
         return;
@@ -161,7 +160,7 @@ void PS4_SYSV_ABI JobSlotFix(u64 runner, u64 queue, std::uint32_t result,
         const u64 job = *reinterpret_cast<const u64*>(runner + 0x118);
         const u64 resource = job ? *reinterpret_cast<const u64*>(job + 0x40) : 0;
         std::uint32_t state = 0;
-        if (resource && runtime_memory_is_mapped(resource + 0x38, sizeof(state))) {
+        if (resource && BinePs4::Host::IsMapped(resource + 0x38, sizeof(state))) {
             std::memcpy(&state, reinterpret_cast<const void*>(resource + 0x38), sizeof(state));
         }
         std::printf("Guest hooks: a failed render job gave its slot back (%llu so far); "

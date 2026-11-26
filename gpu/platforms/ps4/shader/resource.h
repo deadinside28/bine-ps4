@@ -13,10 +13,8 @@
 
 #include <boost/container/static_vector.hpp>
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
-#include "common/assert.h"
-#include "common/types.h"
 #include "gcn/sharps.h"
 #include "gcn/xmacro.h"
 #include "shader/ir/type.h"

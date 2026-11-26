@@ -12,7 +12,9 @@
 #include "runtime.h"
 #include "runtime_mods.h"
 #include "runtime_trophy.h"
-#include "gpu/bbgpu.h"
+#include "runtime_gpu_host.h"
+extern uint64_t bb_verify_contributors_table(int print_table);
+extern const void *const bb_contributors_table_anchor;
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -67,7 +69,8 @@ static int name_has(const char *entry, size_t length, const char *part) {
 static void print_environment(void) {
     /* BB_V2_READY=full expands into its switches here, before the list is read: the run's log
      * then shows the whole set, and the explicitly set overrides next to it. */
-    bbgpu_apply_ready_preset();
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    if (gpu && gpu->apply_ready_preset) gpu->apply_ready_preset();
 #ifdef _WIN32
     char **env = _environ;
 #else
@@ -79,7 +82,7 @@ static void print_environment(void) {
         const char *entry = *env, *eq = strchr(entry, '=');
         if (strncmp(entry, "BB_", 3) || !eq) continue;
         const size_t length = (size_t)(eq - entry);
-        const int kind = bbgpu_env_var_kind(entry, length);
+        const int kind = (gpu && gpu->env_var_kind) ? gpu->env_var_kind(entry, length) : -1;
         if (kind < 0) {
             printf("Environment: %.*s is not a bbport variable (a typo? docs/ENVIRONMENT.md)\n",
                    (int)length, entry);
@@ -258,10 +261,13 @@ static void fault(int sig, siginfo_t *info, void *context) {
     /* BB_WRITE_TRAP: a store into the watched guest range, made writable for one instruction. */
     { int runtime_write_trap_fault(int, siginfo_t *, void *);
       if (runtime_write_trap_fault(sig, info, context)) return; }
+    const BineGpuHostApi *gpu = runtime_gpu_host();
     /* SSE4a on a CPU without it: the instruction is emulated and RIP moved past it. */
-    if (sig == SIGILL && bbgpu_handle_illegal_instruction(context)) return;
+    if (sig == SIGILL && gpu && gpu->handle_illegal_instruction &&
+        gpu->handle_illegal_instruction(context)) return;
     /* GPU page tracking (write-protected guest pages) is resolved first. */
-    if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) {
+    if (gpu_enabled && sig == SIGSEGV && gpu && gpu->handle_fault &&
+        gpu->handle_fault(context, info->si_addr)) {
         runtime_memory_note_sigsegv(); /* counted in the runtime report: what the libc pre-write avoids */
         return;
     }
@@ -324,7 +330,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
         { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
     }
     { void runtime_re_watch_report(void); runtime_re_watch_report(); }
-    if (gpu_enabled) bbgpu_dump_guest_writes(context);
+    if (gpu_enabled && gpu && gpu->dump_guest_writes) gpu->dump_guest_writes(context);
     /* Outside the image and any shared object (generated code, a freed mapping): the mapping
      * from /proc/self/maps, and the thread. */
     if (rip - (uintptr_t)image >= 0x10000000 && !(dladdr((void *)rip, &where) && where.dli_fname)) {
@@ -484,8 +490,9 @@ static void *emulation_stats_thread(void *unused) {
     const int f16c = bb_env_on("BB_FORCE_F16C_EMU");
     for (;;) {
         sleep(5);
-        if (sse4a) bbgpu_sse4a_report();
-        if (f16c) bbgpu_f16c_report();
+        const BineGpuHostApi *gpu = runtime_gpu_host();
+        if (sse4a && gpu && gpu->sse4a_report) gpu->sse4a_report();
+        if (f16c && gpu && gpu->f16c_report) gpu->f16c_report();
     }
     return NULL;
 }
@@ -709,36 +716,36 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: %s --export-shader-recipes <cache_dir> <game_dir> <out_recipes_bin>\n", argv[0]);
             return 1;
         }
-        return bbgpu_export_shader_recipes(argv[2], argv[3], argv[4]);
+        return runtime_gpu_host()->export_shader_recipes(argv[2], argv[3], argv[4]);
     }
     if (!strcmp(argv[1], "--filter-shader-recipes")) {
         if (argc != 5) {
             fprintf(stderr, "Usage: %s --filter-shader-recipes <cache_dir> <recipes_bin> <out_recipes_bin>\n", argv[0]);
             return 1;
         }
-        return bbgpu_filter_shader_recipes(argv[2], argv[3], argv[4]);
+        return runtime_gpu_host()->filter_shader_recipes(argv[2], argv[3], argv[4]);
     }
     if (!strcmp(argv[1], "--import-shaders")) {
         if (argc != 7) {
             fprintf(stderr, "Usage: %s --import-shaders <cache_dir> <recipes_bin> <game_dir> <motion_params_hex> <motion_positions_hex>\n", argv[0]);
             return 1;
         }
-        return bbgpu_import_shader_recipes(argv[2], argv[3], argv[4], strtoull(argv[5], NULL, 16),
-                                           strtoull(argv[6], NULL, 16));
+        return runtime_gpu_host()->import_shader_recipes(argv[2], argv[3], argv[4], strtoull(argv[5], NULL, 16),
+                                                         strtoull(argv[6], NULL, 16));
     }
     if (!strcmp(argv[1], "--rebuild-shader-cache")) {
         if (argc != 3) {
             fprintf(stderr, "Usage: %s --rebuild-shader-cache <cache_dir>\n", argv[0]);
             return 1;
         }
-        return bbgpu_rebuild_shader_cache(argv[2]);
+        return runtime_gpu_host()->rebuild_shader_cache(argv[2]);
     }
     if (!strcmp(argv[1], "--merge-shader-metas")) {
         if (argc != 9) {
             fprintf(stderr, "Usage: %s --merge-shader-metas <cache_dir> <base_recipes_bin> <game_dir> <meta_dir> <out_merged_bin> <work_dir> <threads>\n", argv[0]);
             return 1;
         }
-        return bbgpu_merge_shader_metas(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
+        return runtime_gpu_host()->merge_shader_metas(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
     }
 #ifndef _WIN32
     if (!strcmp(argv[1], "--predict-shaders-test")) {
@@ -746,35 +753,35 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: %s --predict-shaders-test <cache_dir> <game_dir> <recipes_bin> <dump_dir> <limit>\n", argv[0]);
             return 1;
         }
-        return bbgpu_predict_shaders_test(argv[2], argv[3], argv[4], argv[5], atoi(argv[6]));
+        return runtime_gpu_host()->predict_shaders_test(argv[2], argv[3], argv[4], argv[5], atoi(argv[6]));
     }
     if (!strcmp(argv[1], "--merge-shader-packs")) {
         if (argc != 9) {
             fprintf(stderr, "Usage: %s --merge-shader-packs <cache_dir> <base_recipes_bin> <theirs_recipes_bin> <game_dir> <out_merged_bin> <work_dir> <threads>\n", argv[0]);
             return 1;
         }
-        return bbgpu_merge_shader_packs(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
+        return runtime_gpu_host()->merge_shader_packs(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
     }
     if (!strcmp(argv[1], "--meta-reconstruct-test")) {
         if (argc != 5) {
             fprintf(stderr, "Usage: %s --meta-reconstruct-test <cache_dir> <game_dir> <recipes_bin>\n", argv[0]);
             return 1;
         }
-        return bbgpu_meta_reconstruct_test(argv[2], argv[3], argv[4]);
+        return runtime_gpu_host()->meta_reconstruct_test(argv[2], argv[3], argv[4]);
     }
     if (!strcmp(argv[1], "--spec-census")) {
         if (argc != 3) {
             fprintf(stderr, "Usage: %s --spec-census <cache_dir>\n", argv[0]);
             return 1;
         }
-        return bbgpu_spec_census(argv[2]);
+        return runtime_gpu_host()->spec_census(argv[2]);
     }
     if (!strcmp(argv[1], "--scan-shaders")) {
         if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "--out"))) {
             fprintf(stderr, "Usage: %s --scan-shaders <game_dir> [--out <out_path>]\n", argv[0]);
             return 1;
         }
-        return bbgpu_scan_shaders(argv[2], argc == 5 ? argv[4] : NULL);
+        return runtime_gpu_host()->scan_shaders(argv[2], argc == 5 ? argv[4] : NULL);
     }
     if (!strcmp(argv[1], "--precompile")) {
         if (argc != 3 && argc != 4) {
@@ -791,14 +798,14 @@ int main(int argc, char **argv) {
             snprintf(cache, sizeof(cache), "%s/cache/%s", user && *user ? user : "user", serial);
         }
         const char *pack = getenv("BB_SHADER_RECIPES");
-        return bbgpu_precompile(cache, pack && *pack ? pack : NULL, argv[2]);
+        return runtime_gpu_host()->precompile(cache, pack && *pack ? pack : NULL, argv[2]);
     }
     if (!strcmp(argv[1], "--shader-stats")) {
         if (argc != 4) {
             fprintf(stderr, "Usage: %s --shader-stats <cache_dir> <recipes_bin>\n", argv[0]);
             return 1;
         }
-        return bbgpu_shader_stats(argv[2], argv[3]);
+        return runtime_gpu_host()->shader_stats(argv[2], argv[3]);
     }
 #endif
     if (argv[1][0] == '-') {
@@ -809,7 +816,7 @@ int main(int argc, char **argv) {
     check_cpu();
     /* Before the guest's memory exists: the recorded shader inputs are mapped back at their
      * addresses to translate them again for this build (render/shader_rebuild.h). */
-    bbgpu_rebuild_shader_caches();
+    runtime_gpu_host()->rebuild_shader_caches();
     runtime_memory_reserve();
     int cpu_only = 0, strict_imports = 0;
     unsigned timeout_seconds = 10;
@@ -848,7 +855,7 @@ int main(int argc, char **argv) {
         trophy_store_configure(serial);
         runtime_mods_configure(user_dir ? user_dir : "user",serial);
     }
-    bbgpu_register_kernel();
+    runtime_gpu_host()->register_kernel();
     page_size = (size_t)sysconf(_SC_PAGESIZE);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
@@ -975,10 +982,10 @@ int main(int argc, char **argv) {
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
-        BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
+        BineGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
-        if (bbgpu_init(&gpu)) fail("GPU initialization failed");
-        printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
+        if (runtime_gpu_host()->init(&gpu)) fail("GPU initialization failed");
+        printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,runtime_gpu_host()->symbol_count());
     }
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
     unsigned char *data_traps = allocate((import_count + 1) * page_size);
@@ -1025,10 +1032,10 @@ int main(int argc, char **argv) {
     if (!cpu_only) {
         /* The executable ranges and SDK version go to the libGnm signature matcher: it finds the
          * game's statically linked libGnm by bytes instead of a build's fixed offsets. */
-        BbGpuImageRange *code_ranges = malloc(ns * sizeof(*code_ranges));
+        BineGpuImageRange *code_ranges = malloc(ns * sizeof(*code_ranges));
         uint64_t range_count = 0, image_sdk = 0;
         if (procparam) memcpy(&image_sdk, image+procparam+16, 8);
-        bbgpu_gnm_imports(&names[0][0], 128, import_count);
+        runtime_gpu_host()->gnm_imports(&names[0][0], 128, import_count);
         if (code_ranges) {
             for (uint64_t i = 0; i < ns; ++i) {
                 if (!(segments[i].flags & 1)) continue;
@@ -1036,14 +1043,14 @@ int main(int argc, char **argv) {
                 code_ranges[range_count].size = segments[i].size;
                 ++range_count;
             }
-            bbgpu_patch_image_ranges(image, size, code_ranges, range_count, (uint32_t)image_sdk);
+            runtime_gpu_host()->patch_image_ranges(image, size, code_ranges, range_count, (uint32_t)image_sdk);
             free(code_ranges);
         } else {
-            bbgpu_patch_image(image, size);
+            runtime_gpu_host()->patch_image(image, size);
         }
         /* CPU without SSE4a (or BB_FORCE_SSE4A_EMU=1 on AMD): SSE4a sites become trampolines. */
         for (uint64_t i = 0; i < ns; ++i)
-            if (segments[i].flags & 1) bbgpu_patch_sse4a(image + segments[i].address, segments[i].size);
+            if (segments[i].flags & 1) runtime_gpu_host()->patch_sse4a(image + segments[i].address, segments[i].size);
     }
     /* F16C is fatal only for a game whose executable code actually uses it. This is CPU-only
      * emulation, so it also runs with --cpu-only (no GPU). On a CPU without F16C (or with
@@ -1054,8 +1061,8 @@ int main(int argc, char **argv) {
         for (uint64_t i = 0; i < ns; ++i) {
             if (!(segments[i].flags & 1)) continue;
             uint64_t installed = 0, unhookable = 0;
-            f16c_sites += bbgpu_patch_f16c(image + segments[i].address, segments[i].size,
-                                           &installed, &unhookable);
+            f16c_sites += runtime_gpu_host()->patch_f16c(image + segments[i].address, segments[i].size,
+                                                         &installed, &unhookable);
             f16c_installed += installed;
             f16c_unhookable += unhookable;
         }

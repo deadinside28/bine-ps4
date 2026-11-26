@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <chrono>
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#include "common/thread.h"
 #include "platform/avplayer/player.h"
 
 namespace BbAvPlayer {
@@ -164,7 +163,7 @@ void Player::Post(Event event) {
 }
 
 void Player::ControllerThread(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:AvControl");
+    BinePs4::SetCurrentThreadName("bb:AvControl");
     while (!stop.stop_requested()) {
         Event event;
         {
