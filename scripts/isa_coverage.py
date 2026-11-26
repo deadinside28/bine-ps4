@@ -135,8 +135,10 @@ def extract_v2_supported(repo_root: Path) -> set[str]:
         if _is_vopc_supported(name):
             supported.add(name)
 
-    # Flow control (SOPP + indirect SOP1 jumps) from cfg/build.cpp and ir/translate.cpp.
-    cfg_names = _extract_name_comparisons(v2_root / "cfg/build.cpp")
+    # Flow control (SOPP + indirect SOP1 jumps) from decode/gcn_cfg_adapter.cpp and ir/translate.cpp.
+    cfg_names = _extract_name_comparisons(v2_root / "decode/gcn_cfg_adapter.cpp") | _extract_name_comparisons(
+        v2_root / "cfg/build.cpp"
+    )
     for rejected in ("S_CBRANCH_I_FORK", "S_CBRANCH_G_FORK", "S_CBRANCH_JOIN"):
         cfg_names.discard(rejected)
     supported.update(cfg_names & decodable)
