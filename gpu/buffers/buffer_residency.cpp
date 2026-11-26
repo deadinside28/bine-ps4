@@ -99,81 +99,81 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
 
     if (vram_blocks != 0) {
-        // bbport: the slots of blocks that left VRAM first, block by block. A request of several
-        // blocks only ever took new space, and the free slots piled up while new 64 MiB chunks
-        // were allocated.
-        const auto into_slots = [&](const auto& ranges) {
-            std::remove_cvref_t<decltype(ranges)> rest;
-            for (const auto& range : ranges) {
-                u64 block = range.start;
-                for (; block < range.end && free_slot_count != 0; ++block) {
-                    const auto [memory, memory_offset] = AllocateResidency(block_size);
-                    auto* last = binds.empty() ? nullptr : &binds.back();
-                    if (last && last->end == block && last->memory == memory &&
-                        last->offset + ((block - last->start) << block_shift) == memory_offset) {
-                        last->end = block + 1;
-                    } else {
-                        binds.push_back({block, block + 1, memory, memory_offset});
-                    }
-                    --vram_blocks;
+        // bbport: reuse freed slots from existing chunks one block at a time before taking a new run.
+        IntervalList overflow;
+        for (const auto& range : bind_ranges) {
+            u64 blk = range.start;
+            while (blk < range.end && free_slot_count != 0) {
+                const auto [mem, mem_off] = AllocateResidency(block_size);
+                const bool merges_prev =
+                    !binds.empty() && binds.back().end == blk && binds.back().memory == mem &&
+                    binds.back().offset + ((blk - binds.back().start) << block_shift) == mem_off;
+                if (merges_prev) {
+                    binds.back().end = blk + 1;
+                } else {
+                    binds.push_back(ResidentBind{blk, blk + 1, mem, mem_off});
                 }
-                if (block < range.end) {
-                    rest.Add({block, range.end});
-                }
+                --vram_blocks;
+                ++blk;
             }
-            return rest;
-        };
-        auto rest_ranges = into_slots(bind_ranges);
+            if (blk < range.end) {
+                overflow.Add({blk, range.end});
+            }
+        }
         if (vram_blocks != 0) {
-            auto [memory, memory_offset] = AllocateResidency(vram_blocks << block_shift);
-            for (const auto& range : rest_ranges) {
-                binds.push_back({range.start, range.end, memory, memory_offset});
-                memory_offset += (range.end - range.start) << block_shift;
+            auto [mem, mem_off] = AllocateResidency(vram_blocks << block_shift);
+            for (const auto& range : overflow) {
+                binds.push_back(ResidentBind{range.start, range.end, mem, mem_off});
+                mem_off += (range.end - range.start) << block_shift;
             }
         }
     }
 
     u64 total_blocks = 0;
-    for (const auto& bind : binds) {
-        total_blocks += bind.end - bind.start;
+    for (const auto& b : binds) {
+        total_blocks += b.end - b.start;
     }
-    boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
         staging_pool.Request(total_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
+    auto* bda_cursor = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     ArenaBinds* arena_binds = BindsForArena(arena);
-    auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
-    u64 offset = staging.offset;
-    for (const auto& bind : binds) {
+    boost::container::small_vector<vk::BufferCopy, 8> copies;
+    const u64 pt_base_block = Shader::PageTableBase >> block_shift;
+    const u64 pt_end = Shader::PageTableBase + Shader::PageTableSpan;
+    u64 src_off = staging.offset;
+    for (const auto& b : binds) {
         Backing backing;
-        backing.start = bind.start;
-        backing.end = bind.end;
-        backing.memory = bind.memory;
-        backing.offset = bind.offset >> block_shift;
+        backing.start = b.start;
+        backing.end = b.end;
+        backing.memory = b.memory;
+        backing.offset = b.offset >> block_shift;
         resident_ranges.Add(backing);
 
-        const auto& sparse = arena_binds->binds.emplace_back(vk::SparseMemoryBind{
-            .resourceOffset = (bind.start << block_shift) - arena->cpu_addr,
-            .size = (bind.end - bind.start) << block_shift,
-            .memory = bind.memory,
-            .memoryOffset = bind.offset,
-        });
-        for (u64 block = 0; block < sparse.size; block += block_size) {
-            *(bda_addrs++) = arena->BufferDeviceAddress() + sparse.resourceOffset + block;
+        const vk::SparseMemoryBind entry{
+            .resourceOffset = (b.start << block_shift) - arena->cpu_addr,
+            .size = (b.end - b.start) << block_shift,
+            .memory = b.memory,
+            .memoryOffset = b.offset,
+        };
+        arena_binds->binds.push_back(entry);
+        for (u64 rel = 0; rel < entry.size; rel += block_size) {
+            *bda_cursor++ = arena->BufferDeviceAddress() + entry.resourceOffset + rel;
         }
-        const u64 copy_size = (bind.end - bind.start) * sizeof(vk::DeviceAddress);
-        // Only inside the page table's window (Shader::PageTableBase): the arena holds no other.
-        if ((bind.start << block_shift) >= Shader::PageTableBase &&
-            (bind.end << block_shift) <= Shader::PageTableBase + Shader::PageTableSpan) {
-            copies.emplace_back(offset, (bind.start - (Shader::PageTableBase >> block_shift)) * sizeof(vk::DeviceAddress), copy_size);
+
+        const u64 copy_bytes = (b.end - b.start) * sizeof(vk::DeviceAddress);
+        const u64 guest_lo = b.start << block_shift;
+        const u64 guest_hi = b.end << block_shift;
+        if (guest_lo >= Shader::PageTableBase && guest_hi <= pt_end) {
+            copies.push_back(vk::BufferCopy{
+                .srcOffset = src_off,
+                .dstOffset = (b.start - pt_base_block) * sizeof(vk::DeviceAddress),
+                .size = copy_bytes,
+            });
         }
-        offset += copy_size;
+        src_off += copy_bytes;
     }
 
     staging.Flush();
-    // With the layer's memory module the page table is the module's (LayerWriteEntries): arena
-    // blocks written into it (bindings not whole in one import of lazy guest memory) sent paged
-    // reads to VRAM copies, stale ones, and once the arena let the blocks go, to unbound memory
-    // (GPUVM faults, a GPU hang in a full-screen pass, 2026-10-23).
     if (!LayerMode()) {
         runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
         Vulkan::GameVkDirect::NotePrepTransferDirty();
@@ -208,71 +208,65 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     // bbport: VRAM full (a 4 GB card: "ErrorOutOfDeviceMemory", the game stopped): the block
     // comes from system memory the GPU reads over the bus, as a PC game's data spills there.
     // Slower, not fatal. BB_RESIDENCY_VRAM_LIMIT_MB=N (tests): VRAM "full" after N MiB of blocks.
-    const auto allocate = [this](u64 size) {
-        static const u64 test_limit = [] {
+    static const std::atomic<u64> vram_counter_unused{0};
+    const auto try_alloc_memory = [this](u64 alloc_bytes) -> vk::DeviceMemory {
+        static const u64 test_cap = [] {
             const char* env = bb_env("BB_RESIDENCY_VRAM_LIMIT_MB");
-            return env ? std::strtoull(env, nullptr, 10) << 20 : 0;
+            return env ? (std::strtoull(env, nullptr, 10) << 20) : 0ull;
         }();
-        static std::atomic<u64> vram_bytes{0};
-        const auto device = instance.GetDevice();
-        vk::Result result = vk::Result::eErrorOutOfDeviceMemory;
-        vk::DeviceMemory memory{};
-        // FixedArena: no VRAM in the arena (system memory, as the guest chunks it is bound with).
-        // Out of memory here too returns none (AllocateResidency waits and tries again):
-        // Vulkan::Check stopped the game (#173: "Check: ErrorOutOfDeviceMemory"; PR #206).
+        static std::atomic<u64> vram_allocated{0};
+        const vk::Device dev = instance.GetDevice();
+        const auto alloc_by_type = [dev](u64 bytes_to_alloc, u32 type_index) {
+            vk::MemoryAllocateInfo ai{};
+            ai.allocationSize = bytes_to_alloc;
+            ai.memoryTypeIndex = type_index;
+            return dev.allocateMemory(ai);
+        };
+        const auto record_and_return = [alloc_bytes](vk::DeviceMemory mem) {
+            BbStats::device_alloc_bytes.fetch_add(alloc_bytes, std::memory_order_relaxed);
+            BbStats::residency_alloc_bytes.fetch_add(alloc_bytes, std::memory_order_relaxed);
+            return mem;
+        };
+
         if (FixedArena() && arena_fallback_type_index) {
-            auto host = device.allocateMemory(
-                {.allocationSize = size, .memoryTypeIndex = *arena_fallback_type_index});
-            if (host.result != vk::Result::eSuccess) {
-                return vk::DeviceMemory{};
-            }
-            memory = host.value;
-            BbStats::device_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-            BbStats::residency_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-            return memory;
+            const auto host_res = alloc_by_type(alloc_bytes, *arena_fallback_type_index);
+            return host_res.result == vk::Result::eSuccess ? record_and_return(host_res.value)
+                                                           : vk::DeviceMemory{};
         }
-        if (!test_limit || vram_bytes.load(std::memory_order_relaxed) + size <= test_limit) {
-            auto vram = device.allocateMemory({.allocationSize = size,
-                                               .memoryTypeIndex = arena_memory_type_index});
-            result = vram.result;
-            memory = vram.value;
+
+        vk::Result res = vk::Result::eErrorOutOfDeviceMemory;
+        vk::DeviceMemory mem{};
+        if (!test_cap || vram_allocated.load(std::memory_order_relaxed) + alloc_bytes <= test_cap) {
+            const auto vram_res = alloc_by_type(alloc_bytes, arena_memory_type_index);
+            res = vram_res.result;
+            mem = vram_res.value;
         }
-        if (result == vk::Result::eSuccess) {
-            vram_bytes.fetch_add(size, std::memory_order_relaxed);
-        } else if ((result == vk::Result::eErrorOutOfDeviceMemory ||
-                    result == vk::Result::eErrorOutOfHostMemory) &&
-                   arena_fallback_type_index) {
-            static std::atomic<bool> reported{false};
-            if (!reported.exchange(true)) {
+        if (res == vk::Result::eSuccess) {
+            vram_allocated.fetch_add(alloc_bytes, std::memory_order_relaxed);
+            return record_and_return(mem);
+        }
+        const bool oom = (res == vk::Result::eErrorOutOfDeviceMemory ||
+                          res == vk::Result::eErrorOutOfHostMemory);
+        if (oom && arena_fallback_type_index) {
+            static std::atomic<bool> spilled_logged{false};
+            if (!spilled_logged.exchange(true)) {
                 std::printf("Guest memory: VRAM is full (%s): further copies of the game's memory "
                             "go to system memory (slower)\n",
-                            vk::to_string(result).c_str());
+                            vk::to_string(res).c_str());
             }
-            auto host = device.allocateMemory(
-                {.allocationSize = size, .memoryTypeIndex = *arena_fallback_type_index});
-            if (host.result != vk::Result::eSuccess) {
-                return vk::DeviceMemory{};
-            }
-            memory = host.value;
-        } else {
-            // No system-memory type for the arena (NVIDIA's sparse buffers take VRAM only):
-            // AllocateResidency tries a smaller block and the other memory types.
-            return vk::DeviceMemory{};
+            const auto host_res = alloc_by_type(alloc_bytes, *arena_fallback_type_index);
+            return host_res.result == vk::Result::eSuccess ? record_and_return(host_res.value)
+                                                           : vk::DeviceMemory{};
         }
-        BbStats::device_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-        BbStats::residency_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-        return memory;
+        return vk::DeviceMemory{};
     };
+    (void)vram_counter_unused;
     if (residency_used + bytes > residency_size) {
         u64 size = std::max(bytes, ResidencyBlock);
         vk::DeviceMemory memory =
             size == ResidencyBlock && spare_residency.valid() ? spare_residency.get() : vk::DeviceMemory{};
-        // bbport: VRAM full and no system memory to spill to (NVIDIA's sparse buffers take VRAM
-        // only; RTX 3050 4 GB: "Failed to allocate 64 MiB for guest memory copies", the game
-        // stopped): the texture collector evicts by submissions again for a while, and this
-        // request gets just its size, then any other memory type the arena can be bound to.
         if (!memory) {
-            memory = allocate(size);
+            memory = try_alloc_memory(size);
         }
         if (!memory) {
             TextureCache::NoteVramShort();
@@ -282,37 +276,36 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
                             (unsigned long long)(size >> 20));
             }
             size = bytes;
-            memory = allocate(size);
+            memory = try_alloc_memory(size);
         }
-        // Just the request's size, then any other memory type the arena can be bound to.
-        const auto other_types = [&] {
-            const auto& types = instance.GetMemoryProperties();
-            vk::DeviceMemory any{};
-            for (u32 i = 0; !any && i < types.memoryTypeCount; ++i) {
-                if (((arena_memory_type_bits >> i) & 1) && i != arena_memory_type_index) {
-                    auto other = instance.GetDevice().allocateMemory({.allocationSize = size, .memoryTypeIndex = i});
-                    if (other.result == vk::Result::eSuccess) {
-                        any = other.value;
-                        BbStats::device_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-                        BbStats::residency_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-                    }
+        const auto alloc_other_type = [&] {
+            const auto& mem_props = instance.GetMemoryProperties();
+            for (u32 idx = 0; idx < mem_props.memoryTypeCount; ++idx) {
+                if (((arena_memory_type_bits >> idx) & 1u) == 0u ||
+                    idx == arena_memory_type_index) {
+                    continue;
+                }
+                vk::MemoryAllocateInfo alt_ai{};
+                alt_ai.allocationSize = size;
+                alt_ai.memoryTypeIndex = idx;
+                const auto alt_res = instance.GetDevice().allocateMemory(alt_ai);
+                if (alt_res.result == vk::Result::eSuccess) {
+                    BbStats::device_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
+                    BbStats::residency_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
+                    return alt_res.value;
                 }
             }
-            return any;
+            return vk::DeviceMemory{};
         };
         if (!memory) {
-            memory = other_types();
+            memory = alloc_other_type();
         }
         if (!memory) {
-            // Still full (#163, #173: 4 GB cards on area loads; PR #206): the images the
-            // collector evicted are destroyed only once the GPU is past them (DeleteImage), so
-            // their VRAM was still taken. Wait for the submitted work (not the one being
-            // recorded), run those deletions, try again.
             scheduler.WaitSubmittedWork();
             scheduler.PopPendingOperations();
-            memory = allocate(size);
+            memory = try_alloc_memory(size);
             if (!memory) {
-                memory = other_types();
+                memory = alloc_other_type();
             }
             static std::atomic<u32> waited{0};
             if (memory && waited.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -331,7 +324,7 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     residency_used += bytes;
     residency_chunks[static_cast<VkDeviceMemory>(residency_memory)].used += bytes;
     if (!spare_residency.valid() && residency_used * 2 >= residency_size) {
-        spare_residency = std::async(std::launch::async, allocate, ResidencyBlock);
+        spare_residency = std::async(std::launch::async, try_alloc_memory, ResidencyBlock);
     }
     NoteResidencyUnused();
     return {residency_memory, offset};
