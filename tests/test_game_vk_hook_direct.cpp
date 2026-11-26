@@ -368,6 +368,29 @@ void TestChunkRolloverSync() {
           "rollover sync walks prefix PS user_data[1] in new chunk");
 }
 
+void TestResetOnSubmitClearsKnownAndExpectedNext() {
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    HookDirectStream hd{};
+    std::array<u32, 32> dcb_buf{};
+    const u64 b = reinterpret_cast<u64>(dcb_buf.data());
+    const u64 e = b + dcb_buf.size() * 4;
+
+    HookDirectWriteReg(hd, b, e, b, 12u, 0xC24Du, 1u, &ref, 1);
+    Check(hd.Has(0xC24Du) && hd.expected_next_cmdptr == b + 12u,
+          "hook set 0xC24D and advanced expected_next_cmdptr");
+
+    // Simulate OnSubmitGfx / ResolveAddrStream resetting ref's walk state and known bits.
+    ref.walk_begin = 0;
+    ref.walk_end = 0;
+    ref.walk_cursor = 0;
+    ref.known.fill(0);
+    ref.written_snapshot_words.clear();
+    ResetHookDirectFromStream(hd, ref, 0, 0, 0);
+    Check(!hd.Has(0xC24Du) && hd.expected_next_cmdptr == 0 && hd.walk_begin == 0,
+          "ResetHookDirectFromStream clears known bits and expected_next_cmdptr on submit reset");
+}
+
 } // namespace
 
 int main() {
@@ -376,6 +399,7 @@ int main() {
     TestRenderAndDepthTargets();
     TestResetCursorAndMixedGapSync();
     TestChunkRolloverSync();
+    TestResetOnSubmitClearsKnownAndExpectedNext();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }
