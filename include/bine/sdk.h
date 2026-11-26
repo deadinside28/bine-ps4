@@ -1,5 +1,5 @@
-/* SPDX-FileCopyrightText: Copyright 2026 bbport contributors
- * SPDX-License-Identifier: GPL-2.0-or-later
+/* SPDX-FileCopyrightText: Copyright 2026 bine contributors
+ * SPDX-License-Identifier: 0BSD
  *
  * bine-sdk: one include for contributors and mod authors.
  *
@@ -11,18 +11,8 @@
 #ifndef BINE_SDK_H
 #define BINE_SDK_H
 
-/* In a checkout the version header lives in src/; a packaged SDK ships a copy next to this file. */
-#if defined(__has_include)
-#if __has_include("mod_api.h")
 #include "mod_api.h"
-#else
-#include "../../src/mod_api.h"
-#endif
-#else
-#include "../../src/mod_api.h"
-#endif
-
 #include "dev_inspector.h"
 #include "dev_module.h"
 
-#endif
+#endif /* BINE_SDK_H */
