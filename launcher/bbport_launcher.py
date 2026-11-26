@@ -15,10 +15,11 @@ from bbport_launcher_content import ContentPages
 from bbport_launcher_log import LogPage
 from bbport_launcher_trophies import TrophiesPage
 from bbport_launcher_upscalers import UpscalerFiles
+from bbport_pc_games_page import PcGamesPage
 
 
 # The window's pages and lists live in the bbport_launcher_*.py modules (mixins).
-class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles,
+class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGamesPage,
                      Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Bloodborne")
@@ -43,6 +44,8 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles,
         pages = [(section["id"], schema_text(section["title"]), SECTION_ICONS[section["id"]], page,
                   schema_text(section.get("description", {})))
                  for section, page in zip(LINUX_SECTIONS, self.build_settings_page())]
+        pages.append(("pc_games", tr("ПК-игры"), "applications-games-symbolic", self.build_pc_games_page(),
+                      tr("Профили универсального Vulkan-слоя для ПК-игр (~/.config/bine/games)")))
         pages.append(("trophies", tr("Трофеи"), "starred-symbolic", self.build_trophies_page(), ""))
         pages.append(("log", tr("Журнал"), "utilities-terminal-symbolic", self.build_log_page(), ""))
         for name, title, icon, page, description in pages:
