@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bine/dev_module.h"
 #include "runtime.h"
 
 #define DEV_MAX_EXPORTS 512
@@ -72,6 +73,29 @@ void bine_dev_log_stub(const char *module, const char *symbol) {
     printf("Dev stub: %s::%s called\n", module, symbol);
 }
 
+static void dev_call_entry(void *handle, const char *path) {
+    union {
+        void *obj;
+        BineDevModuleEntryFn fn;
+    } entry;
+#ifdef _WIN32
+    entry.fn = (BineDevModuleEntryFn)GetProcAddress((HMODULE)handle, BINE_DEV_MODULE_ENTRY_SYMBOL);
+#else
+    entry.obj = dlsym(handle, BINE_DEV_MODULE_ENTRY_SYMBOL);
+#endif
+    if (!entry.fn) return;
+    BineDevHostApi host = {
+        (uint32_t)sizeof(BineDevHostApi),
+        BINE_DEV_MODULE_ABI_VERSION,
+        bine_dev_register_module,
+        bine_dev_register_export,
+        bine_dev_log_stub,
+    };
+    int rc = entry.fn(&host);
+    if (rc != 0)
+        printf("Dev module: %s: %s returned %d\n", path, BINE_DEV_MODULE_ENTRY_SYMBOL, rc);
+}
+
 static void dev_load_modules(void) {
     const char *list = getenv("BB_DEV_MODULES");
     if (!list || !*list) return;
@@ -80,17 +104,23 @@ static void dev_load_modules(void) {
     char *save = NULL;
 #ifdef _WIN32
     for (char *path = strtok_r(copy, ";", &save); path; path = strtok_r(NULL, ";", &save)) {
-        if (LoadLibraryA(path))
+        HMODULE mod = LoadLibraryA(path);
+        if (mod) {
             printf("Dev module: loaded %s\n", path);
-        else
+            dev_call_entry((void *)mod, path);
+        } else {
             printf("Dev module: %s: error %lu\n", path, (unsigned long)GetLastError());
+        }
     }
 #else
     for (char *path = strtok_r(copy, ":", &save); path; path = strtok_r(NULL, ":", &save)) {
-        if (dlopen(path, RTLD_NOW | RTLD_LOCAL))
+        void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (handle) {
             printf("Dev module: loaded %s\n", path);
-        else
+            dev_call_entry(handle, path);
+        } else {
             printf("Dev module: %s: %s\n", path, dlerror());
+        }
     }
 #endif
     free(copy);

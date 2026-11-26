@@ -12,7 +12,7 @@
  * tells this module not to apply those a second time. */
 #define _GNU_SOURCE
 #include "runtime_mods.h"
-#include "mod_api.h"
+#include "bine/mod_api.h"
 #include "runtime_hks.h"
 #include "../gpu/shim/bb_env.h"
 #include <ctype.h>

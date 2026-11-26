@@ -125,7 +125,7 @@ float weight = t * t * (3.0 - 2.0 * t);
 
 ## The `grass-trample` example (Step 2)
 
-[`tests/mods/grass-trample`](../../tests/mods/grass-trample) combines a wind sway by `time` and
+[`tests/mods/grass-trample`](https://github.com/deadinside28/bine/tree/main/tests/mods/grass-trample) combines a wind sway by `time` and
 `vertex_pos` with a trampled ring around the scene camera:
 
 - `mod_params[0]` is `(x, y, z, radius)`, the live centre (the Lua script keeps it a few metres

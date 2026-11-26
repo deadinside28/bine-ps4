@@ -215,7 +215,7 @@ class ModInstallTests(unittest.TestCase):
     def test_reserved_id_and_api_constants(self):
         with self.assertRaisesRegex(mod_install.PackageError, 'writes in the mods folder'):
             self.install(self.package('reserved', 'enabled.toml'), check_only=True)
-        header = (ROOT / 'src/mod_api.h').read_text(encoding='utf-8')
+        header = (ROOT / 'include/bine/mod_api.h').read_text(encoding='utf-8')
         version = int(re.search(r'BINE_MOD_API_VERSION (\d+)', header).group(1))
         minimum = int(re.search(r'BINE_MOD_API_MIN (\d+)', header).group(1))
         self.assertEqual((mod_install.API_VERSION, mod_install.API_MIN), (version, minimum))
