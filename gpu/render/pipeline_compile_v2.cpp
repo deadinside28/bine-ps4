@@ -405,6 +405,7 @@ void PipelineCache::BindV2PairResult(PipelineSelection& selection, const V2Progr
     u32 stages = 0;
     if (vs_module != nullptr) {
         BindV2StageModule(selection, kVs, *vs_module, vs_key, old_hashes[kVs], ready_pair, true);
+        selection.v2_ready_module_stage_states[kVs] = vs_module->stage_state;
         stages |= 1u << kVs;
         if (vs_module->uses_flat_ud) {
             stages |= Shader::AbiV2::FlatStageBit(kVs);
@@ -412,6 +413,7 @@ void PipelineCache::BindV2PairResult(PipelineSelection& selection, const V2Progr
     }
     if (fs_module != nullptr) {
         BindV2StageModule(selection, kFs, *fs_module, fs_key, old_hashes[kFs], ready_pair, true);
+        selection.v2_ready_module_stage_states[kFs] = fs_module->stage_state;
         stages |= 1u << kFs;
         if (fs_module->uses_flat_ud) {
             stages |= Shader::AbiV2::FlatStageBit(kFs);

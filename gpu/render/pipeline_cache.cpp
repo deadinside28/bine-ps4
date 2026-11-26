@@ -290,6 +290,12 @@ PipelineCache::~PipelineCache() {
     ShaderV2::PrintAutoWave32Summary("destroy");
 }
 
+void PipelineCache::DrainGplRetired(u64 current_frame) {
+    if (gpl_manager) {
+        gpl_manager->DrainRetired(current_frame);
+    }
+}
+
 void PipelineCache::RunStartupGplPrecompile() {
     if (!GplManager::IsEnabledByEnv() || !gpl_manager || !gpl_manager->IsSupported() ||
         !V2Ready::Available()) {

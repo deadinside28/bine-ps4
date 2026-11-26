@@ -374,6 +374,7 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
 void Rasterizer::NoteFrameStart() {
     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
     BbMem::WriterCensus::OnFrame(frame);
+    pipeline_cache.DrainGplRetired(frame);
     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread
     // starts a frame — the lag that decides whether guest memory can be read in place.
     static const bool stats = bb_env_on("BB_BUFFER_STATS");
