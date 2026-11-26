@@ -1,0 +1,2245 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "shim/bb_env.h"
+#include "shim/bbport_contributors.h"
+
+#include "shader/v2/spirv/ps4_spirv_emitter.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "shader/abi_v2/bindings.h"
+#include "shader/abi_v2/bindless.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
+#include "shader/abi_v2/spec_constants.h"
+#include "shader/runtime_info.h"
+#include "shader/v2/decode/gcn_register_model.h"
+#include "shader/v2/plan/motion_plan.h"
+#include "shader/v2/plan/plan.h"
+#include "shader/v2/plan/upscale_hints.h"
+#include "shader/v2/spirv/spirv.h"
+#include "shader/v2/spirv/spirv_aux.h"
+#include "shader/v2/spirv/spirv_backend.h"
+
+namespace GcnV2::Spirv {
+
+namespace {
+
+[[nodiscard]] Core::ShaderStage ToCoreStage(Stage stage) noexcept {
+    switch (stage) {
+    case Stage::Vertex:
+    case Stage::Export:
+    case Stage::Local:
+        return Core::ShaderStage::Vertex;
+    case Stage::Fragment:
+        return Core::ShaderStage::Fragment;
+    case Stage::Compute:
+        return Core::ShaderStage::Compute;
+    case Stage::Geometry:
+        return Core::ShaderStage::Geometry;
+    case Stage::Hull:
+        return Core::ShaderStage::TessControl;
+    case Stage::Domain:
+        return Core::ShaderStage::TessEval;
+    }
+    return Core::ShaderStage::Fragment;
+}
+
+[[nodiscard]] const char* StageTagPs4(Stage stage) noexcept {
+    switch (stage) {
+    case Stage::Vertex: return "VS";
+    case Stage::Fragment: return "PS";
+    case Stage::Compute: return "CS";
+    case Stage::Export: return "ES";
+    case Stage::Local: return "LS";
+    case Stage::Geometry: return "GS";
+    case Stage::Hull: return "HS";
+    case Stage::Domain: return "DS";
+    }
+    return "??";
+}
+
+[[nodiscard]] Core::ResourceKind ToCoreResourceKind(Plan::ResourceKind kind) noexcept {
+    switch (kind) {
+    case Plan::ResourceKind::Buffer: return Core::ResourceKind::Buffer;
+    case Plan::ResourceKind::Image: return Core::ResourceKind::Image;
+    case Plan::ResourceKind::Sampler: return Core::ResourceKind::Sampler;
+    case Plan::ResourceKind::Constant: return Core::ResourceKind::Constant;
+    case Plan::ResourceKind::Shared: return Core::ResourceKind::Shared;
+    case Plan::ResourceKind::Gds: return Core::ResourceKind::Gds;
+    }
+    return Core::ResourceKind::Buffer;
+}
+
+[[nodiscard]] Core::ComponentSwizzle ToCoreSwizzle(Gcn::CompSwizzle swizzle) noexcept {
+    switch (swizzle) {
+    case Gcn::CompSwizzle::Zero: return Core::ComponentSwizzle::Zero;
+    case Gcn::CompSwizzle::One: return Core::ComponentSwizzle::One;
+    case Gcn::CompSwizzle::Red: return Core::ComponentSwizzle::Red;
+    case Gcn::CompSwizzle::Green: return Core::ComponentSwizzle::Green;
+    case Gcn::CompSwizzle::Blue: return Core::ComponentSwizzle::Blue;
+    case Gcn::CompSwizzle::Alpha: return Core::ComponentSwizzle::Alpha;
+    default: return Core::ComponentSwizzle::Zero;
+    }
+}
+
+[[nodiscard]] Core::NumericClass ToCoreNumericClass(Gcn::NumberFormat fmt) noexcept {
+    switch (fmt) {
+    case Gcn::NumberFormat::Uint:
+        return Core::NumericClass::Uint;
+    case Gcn::NumberFormat::Sint:
+        return Core::NumericClass::Sint;
+    default:
+        return Core::NumericClass::Float;
+    }
+}
+
+[[nodiscard]] Core::ImageDim ToCoreImageDim(ImageDim dim) noexcept {
+    switch (dim) {
+    case ImageDim::Dim1D: return Core::ImageDim::Dim1D;
+    case ImageDim::Dim2D: return Core::ImageDim::Dim2D;
+    case ImageDim::Dim3D: return Core::ImageDim::Dim3D;
+    }
+    return Core::ImageDim::Dim2D;
+}
+
+[[nodiscard]] Core::SampleClass ToCoreSampleClass(ImageSampleClass cls) noexcept {
+    switch (cls) {
+    case ImageSampleClass::Float: return Core::SampleClass::Float;
+    case ImageSampleClass::UInt: return Core::SampleClass::UInt;
+    case ImageSampleClass::SInt: return Core::SampleClass::SInt;
+    }
+    return Core::SampleClass::Float;
+}
+
+[[nodiscard]] Core::ImageFormatClass ToCoreImageFormatClass(ImageFormatClass fmt) noexcept {
+    switch (fmt) {
+    case ImageFormatClass::Unknown: return Core::ImageFormatClass::Unknown;
+    case ImageFormatClass::R32Uint: return Core::ImageFormatClass::R32Uint;
+    case ImageFormatClass::R32Sint: return Core::ImageFormatClass::R32Sint;
+    case ImageFormatClass::R32Float: return Core::ImageFormatClass::R32Float;
+    }
+    return Core::ImageFormatClass::Unknown;
+}
+
+[[nodiscard]] Core::ExportOutputKind ToCoreExportOutput(ExportOutput kind) noexcept {
+    switch (kind) {
+    case ExportOutput::None: return Core::ExportOutputKind::None;
+    case ExportOutput::PointSize: return Core::ExportOutputKind::PointSize;
+    case ExportOutput::Layer: return Core::ExportOutputKind::Layer;
+    case ExportOutput::ViewportIndex: return Core::ExportOutputKind::ViewportIndex;
+    case ExportOutput::ClipDistance: return Core::ExportOutputKind::ClipDistance;
+    case ExportOutput::CullDistance: return Core::ExportOutputKind::CullDistance;
+    }
+    return Core::ExportOutputKind::None;
+}
+
+[[nodiscard]] Core::BindlessImageClass ToCoreBindlessClass(
+    ::Shader::AbiV2::BindlessImageKind kind) noexcept {
+    return Core::BindlessImageClass(u32(kind));
+}
+
+[[nodiscard]] Core::CanonicalStageHints ToCoreHints(Plan::VsRole vs_role,
+                                                    const Plan::UpscaleHints* upscale) noexcept {
+    Core::CanonicalStageHints out{};
+    const auto map_role = [](Plan::VsRole r) {
+        switch (r) {
+        case Plan::VsRole::Scene3D: return Core::VsRoleHint::Scene3D;
+        case Plan::VsRole::Skybox: return Core::VsRoleHint::Skybox;
+        case Plan::VsRole::FullscreenPass: return Core::VsRoleHint::FullscreenPass;
+        case Plan::VsRole::Ui2D: return Core::VsRoleHint::Ui2D;
+        case Plan::VsRole::Unknown:
+        default: return Core::VsRoleHint::Unknown;
+        }
+    };
+    out.vs_role = map_role(vs_role);
+    if (upscale != nullptr) {
+        if (vs_role == Plan::VsRole::Unknown) {
+            out.vs_role = map_role(upscale->vs_role);
+        }
+        switch (upscale->ps_class) {
+        case Plan::PsMaterialClass::AlphaTest:
+            out.ps_class = Core::PsMaterialHint::AlphaTest;
+            break;
+        case Plan::PsMaterialClass::TranslucentOrRefractive:
+            out.ps_class = Core::PsMaterialHint::TranslucentOrRefractive;
+            break;
+        case Plan::PsMaterialClass::Opaque:
+        default:
+            out.ps_class = Core::PsMaterialHint::Opaque;
+            break;
+        }
+        out.screen_sampling = upscale->screen_sampling != 0;
+        out.surface_uv_mask = upscale->surface_uv_mask;
+        out.sampler_surface_mask = upscale->sampler_surface_mask;
+    }
+    return out;
+}
+
+void FillFloatControls(const FloatModes* modes, Core::FloatControlsDesc& out) noexcept {
+    if (modes == nullptr) {
+        return;
+    }
+    out.denorm_flush32 = modes->denorm_flush32;
+    out.denorm_flush16 = modes->denorm_flush16;
+    out.denorm_flush64 = modes->denorm_flush64;
+    out.denorm_preserve16 = modes->denorm_preserve16;
+    out.denorm_preserve64 = modes->denorm_preserve64;
+    out.round_to_zero32 = modes->round_to_zero32;
+    out.round_to_zero16 = modes->round_to_zero16;
+    out.round_to_zero64 = modes->round_to_zero64;
+    out.signed_zero_inf_nan16 = modes->signed_zero_inf_nan16;
+    out.signed_zero_inf_nan32 = modes->signed_zero_inf_nan32;
+    out.signed_zero_inf_nan64 = modes->signed_zero_inf_nan64;
+}
+
+[[nodiscard]] bool BarycentricAt(const FragmentStageInfo& fs, u32 vgpr, BaryKind& kind,
+                                 u32& component, u32& first) noexcept {
+    u32 at = 0;
+    const auto pair = [&](bool allocated, BaryKind name) {
+        if (!allocated) {
+            return false;
+        }
+        if (vgpr == at || vgpr == at + 1) {
+            kind = name;
+            component = vgpr - at;
+            first = at;
+            return true;
+        }
+        at += 2;
+        return false;
+    };
+    if (pair(fs.persp_sample, BaryKind::SmoothSample) ||
+        pair(fs.persp_center, BaryKind::Smooth) ||
+        pair(fs.persp_centroid, BaryKind::SmoothCentroid)) {
+        return true;
+    }
+    if (fs.persp_pull_model) {
+        if (vgpr >= at && vgpr < at + 3) {
+            kind = BaryKind::PullModel;
+            component = vgpr - at;
+            first = at;
+            return true;
+        }
+        at += 3;
+    }
+    if (pair(fs.linear_sample, BaryKind::NoPerspSample) ||
+        pair(fs.linear_center, BaryKind::NoPersp) ||
+        pair(fs.linear_centroid, BaryKind::NoPerspCentroid)) {
+        return true;
+    }
+    if (fs.line_stipple && vgpr == at) {
+        kind = BaryKind::LineStipple;
+        component = 0;
+        first = at;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] u32 BarycentricVgprCount(const FragmentStageInfo& fs) noexcept {
+    u32 count = 0;
+    count += fs.persp_sample ? 2u : 0u;
+    count += fs.persp_center ? 2u : 0u;
+    count += fs.persp_centroid ? 2u : 0u;
+    count += fs.persp_pull_model ? 3u : 0u;
+    count += fs.linear_sample ? 2u : 0u;
+    count += fs.linear_center ? 2u : 0u;
+    count += fs.linear_centroid ? 2u : 0u;
+    count += fs.line_stipple ? 1u : 0u;
+    return count;
+}
+
+[[nodiscard]] spv::BuiltIn AmdBuiltin(BaryKind kind) noexcept {
+    switch (kind) {
+    case BaryKind::Smooth: return spv::BuiltIn::BaryCoordSmoothAMD;
+    case BaryKind::SmoothCentroid: return spv::BuiltIn::BaryCoordSmoothCentroidAMD;
+    case BaryKind::SmoothSample: return spv::BuiltIn::BaryCoordSmoothSampleAMD;
+    case BaryKind::NoPersp: return spv::BuiltIn::BaryCoordNoPerspAMD;
+    case BaryKind::NoPerspCentroid: return spv::BuiltIn::BaryCoordNoPerspCentroidAMD;
+    case BaryKind::NoPerspSample: return spv::BuiltIn::BaryCoordNoPerspSampleAMD;
+    case BaryKind::PullModel: return spv::BuiltIn::BaryCoordPullModelAMD;
+    case BaryKind::LineStipple: break;
+    }
+    return spv::BuiltIn::BaryCoordSmoothAMD;
+}
+
+void QualifierOf(BaryKind kind, Core::InterpMode& mode, Core::InterpLocation& loc) noexcept {
+    switch (kind) {
+    case BaryKind::Smooth:
+    case BaryKind::PullModel:
+        mode = Core::InterpMode::Smooth;
+        loc = Core::InterpLocation::None;
+        break;
+    case BaryKind::SmoothCentroid:
+        mode = Core::InterpMode::Smooth;
+        loc = Core::InterpLocation::Centroid;
+        break;
+    case BaryKind::SmoothSample:
+        mode = Core::InterpMode::Smooth;
+        loc = Core::InterpLocation::Sample;
+        break;
+    case BaryKind::NoPersp:
+        mode = Core::InterpMode::NoPerspective;
+        loc = Core::InterpLocation::None;
+        break;
+    case BaryKind::NoPerspCentroid:
+        mode = Core::InterpMode::NoPerspective;
+        loc = Core::InterpLocation::Centroid;
+        break;
+    case BaryKind::NoPerspSample:
+        mode = Core::InterpMode::NoPerspective;
+        loc = Core::InterpLocation::Sample;
+        break;
+    case BaryKind::LineStipple:
+        mode = Core::InterpMode::Smooth;
+        loc = Core::InterpLocation::None;
+        break;
+    }
+}
+
+bool LocalConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 depth = 0,
+                       bool zero_v1 = false) {
+    if (depth > 16 || value == Ir::NoValue || value >= program.values.size()) {
+        return false;
+    }
+    const Ir::ValueInfo& info = program.Value(value);
+    if (info.kind == Ir::ValueKind::Entry && zero_v1 && info.type == Ir::Type::B32 &&
+        info.var != Ir::NoVar) {
+        const u16 var_id = u16(info.var);
+        if (Ir::GcnReg::IsVgpr(var_id) && Ir::GcnReg::VgprIndex(var_id) == 1) {
+            bits = 0;
+            return true;
+        }
+    }
+    if (info.kind != Ir::ValueKind::Inst || info.block == Ir::NoBlock) {
+        return false;
+    }
+    const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    if (inst.op == Ir::Op::Const) {
+        bits = inst.imm;
+        return true;
+    }
+    const auto args = program.Args(inst);
+    if (inst.op == Ir::Op::IAdd || inst.op == Ir::Op::ISub || inst.op == Ir::Op::IMul ||
+        inst.op == Ir::Op::And || inst.op == Ir::Op::Or || inst.op == Ir::Op::Shl) {
+        if (args.size() < 2) {
+            return false;
+        }
+        u32 left = 0;
+        u32 right = 0;
+        if (!LocalConstantBits(program, args[0], left, depth + 1, zero_v1) ||
+            !LocalConstantBits(program, args[1], right, depth + 1, zero_v1)) {
+            return false;
+        }
+        if (inst.op == Ir::Op::And) {
+            bits = left & right;
+        } else if (inst.op == Ir::Op::Or) {
+            bits = left | right;
+        } else if (inst.op == Ir::Op::IAdd) {
+            bits = left + right;
+        } else if (inst.op == Ir::Op::ISub) {
+            bits = left - right;
+        } else if (inst.op == Ir::Op::IMul) {
+            bits = left * right;
+        } else {
+            bits = right >= 32 ? 0 : left << right;
+        }
+        return true;
+    }
+    if ((inst.op != Ir::Op::Copy && inst.op != Ir::Op::Bitcast) || args.empty()) {
+        return false;
+    }
+    return LocalConstantBits(program, args[0], bits, depth + 1, zero_v1);
+}
+
+[[nodiscard]] std::string MemName(const Ir::Program& program, const Ir::MemInfo& mem) {
+    return mem.name < program.mem_names.size() ? std::string(program.mem_names[mem.name])
+                                               : std::string("?");
+}
+
+[[nodiscard]] bool AccessWordsEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_V2_ACCESS_WORDS") != 0;
+    return enabled;
+}
+
+std::vector<Core::ResourceBindingDesc> ConvertResources(
+    const Plan::Plan& plan, Stage stage, const ComputeInfo* compute,
+    const std::vector<ImageSpecialization>* images_specs,
+    const std::vector<SamplerSpecialization>* sampler_specs, bool bindless_all,
+    const ReadyInfo* ready, const Plan::UpscaleHints* upscale, const BindlessInfo* bindless) {
+    const u32 binding_slot = BindingSlot(stage);
+    const bool vertex_table = stage == Stage::Vertex || stage == Stage::Export ||
+                              stage == Stage::Local;
+    const bool fragment_class = stage == Stage::Fragment;
+    const u32 stage_table_base = ::Shader::AbiV2::TableStageBase(vertex_table);
+
+    std::vector<u8> paged_slots(plan.resources.size(), 0);
+    if (compute != nullptr && compute->paged_buffer_mask != 0) {
+        u32 ordinal = 0;
+        for (const auto& r : plan.resources) {
+            if (r.kind == Plan::ResourceKind::Buffer) {
+                if (ordinal < 64 && ((compute->paged_buffer_mask >> ordinal) & 1ull) != 0) {
+                    paged_slots[r.slot] = 1;
+                }
+                ++ordinal;
+            }
+        }
+    }
+
+    std::vector<Core::ResourceBindingDesc> out;
+    out.reserve(plan.resources.size());
+    u32 buffer_ordinal = 0;
+    u32 image_ordinal = 0;
+    u32 sampler_ordinal = 0;
+
+    for (const Plan::Resource& res : plan.resources) {
+        Core::ResourceBindingDesc desc{};
+        desc.slot = res.slot;
+        desc.kind = ToCoreResourceKind(res.kind);
+        desc.usage_mask = res.usage;
+        desc.binding = ::Shader::AbiV2::ResourceBindingForSlot(binding_slot, res.slot);
+        desc.descriptor_set = 0;
+
+        if (res.kind == Plan::ResourceKind::Buffer) {
+            desc.buffer_ordinal = buffer_ordinal;
+            desc.table_buffer_index = stage_table_base + buffer_ordinal;
+            if (res.source_count >= 2 && res.sources[1].kind == Plan::RefKind::Immediate) {
+                desc.buffer_stride = (u32(res.sources[1].value) >> 16) & 0x3FFFu;
+            }
+            desc.is_paged = res.slot < paged_slots.size() && paged_slots[res.slot] != 0;
+            ++buffer_ordinal;
+        } else if (res.kind == Plan::ResourceKind::Image) {
+            const ImageSpecialization* spec = FindImageSpecialization(images_specs, res.slot);
+            if (spec != nullptr) {
+                desc.dim = ToCoreImageDim(spec->dim);
+                desc.arrayed = spec->arrayed;
+                desc.cube_coords = spec->cube;
+                desc.sample_class = ToCoreSampleClass(spec->sample);
+                desc.storage_format = ToCoreImageFormatClass(spec->format);
+                desc.is_srgb = spec->is_srgb;
+                desc.num_conversion = ToCoreNumberConversion(spec->num_conversion);
+                desc.storage_swizzle = spec->storage_swizzle;
+            } else {
+                desc.dim = Core::ImageDim::Dim2D;
+                desc.arrayed = (res.usage & Plan::UsageArray) != 0;
+                desc.sample_class = Core::SampleClass::Float;
+                desc.storage_format = Core::ImageFormatClass::Unknown;
+            }
+            desc.bindless_class = ToCoreBindlessClass(BindlessImageKindOf(res, spec));
+            desc.bindless_eligible =
+                (bindless != nullptr && ImageBindlessEligible(res, spec, bindless_all)) ||
+                (ready != nullptr && ready->allow_images &&
+                 ImageBindlessEligible(res, spec, true));
+            ++image_ordinal;
+        } else if (res.kind == Plan::ResourceKind::Sampler) {
+            const SamplerSpecialization* sspec =
+                FindSamplerSpecialization(sampler_specs, res.slot);
+            if (sspec != nullptr) {
+                desc.force_unnormalized = sspec->force_unnormalized;
+                desc.force_degamma = sspec->force_degamma;
+            }
+            if (ready != nullptr && ready->scene_mip_bias) {
+                desc.apply_scene_mip_bias = ResourceAppliesSceneMipBias(
+                    res, true, fragment_class, upscale, ready->smart_mip_bias);
+            }
+            ++sampler_ordinal;
+        }
+        out.push_back(desc);
+    }
+    return out;
+}
+
+Core::StageInterfaceDesc BuildStageInterface(
+    const Ir::Program& program, Stage stage, u64 program_hash, const VertexExportMap* exports,
+    u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
+    const TessellationInfo* tess, u32 user_data_binding, u32 user_data_mask,
+    bool user_data_vertex, bool buffer_offsets, const VertexStageInfo* vertex,
+    const FragmentStageInfo* fragment, const FloatModes* float_modes,
+    const BindlessInfo* bindless, bool table, bool table_draw_id, const ReadyInfo* ready,
+    Plan::VsRole vs_role, const Plan::UpscaleHints* upscale, std::string& interp_error_reason,
+    std::string& interp_error_detail) {
+    Core::StageInterfaceDesc desc{};
+    desc.stage = ToCoreStage(stage);
+    desc.subgroup_size = subgroup_size;
+    desc.program_hash = program_hash;
+    desc.program_label_prefix = "GCN";
+    desc.stage_tag = StageTagPs4(stage);
+
+    const u32 binding_slot = BindingSlot(stage);
+    desc.stage_binding_slot = binding_slot;
+    desc.resource_binding_base = ::Shader::AbiV2::ResourceBindingBase(binding_slot);
+    desc.constant_table_binding_base = ::Shader::AbiV2::ConstantTableBindingForSlot(binding_slot, 0);
+    desc.buffer_offset_descending = binding_slot == ::Shader::AbiV2::StageSlotVertex;
+    switch (binding_slot) {
+    case ::Shader::AbiV2::StageSlotVertex:
+        desc.buffer_offset_base = ::Shader::NUM_BUFFERS - 1;
+        break;
+    case ::Shader::AbiV2::StageSlotTessellationControl:
+        desc.buffer_offset_base = 1 * ::Shader::AbiV2::MultistageBufferOffsetSlice;
+        break;
+    case ::Shader::AbiV2::StageSlotTessellationEval:
+        desc.buffer_offset_base = 2 * ::Shader::AbiV2::MultistageBufferOffsetSlice;
+        break;
+    case ::Shader::AbiV2::StageSlotGeometry:
+        desc.buffer_offset_base = 3 * ::Shader::AbiV2::MultistageBufferOffsetSlice;
+        break;
+    default:
+        desc.buffer_offset_base = 0;
+        break;
+    }
+
+    desc.user_data_binding = user_data_binding;
+    desc.user_data_mask = user_data_mask;
+    desc.user_data_reg_count = ::Shader::NUM_USER_DATA_REGS;
+    desc.user_data_vertex = user_data_vertex;
+    desc.buffer_offsets = buffer_offsets && (ready == nullptr);
+    for (const Ir::MemInfo& mem : program.mem) {
+        if (mem.kind == Ir::MemKind::Swizzle) {
+            ++desc.swizzle_nodes;
+        }
+    }
+    desc.export_null_target = 9;
+    desc.export_pos0_target = 12;
+    desc.export_first_param_target = 32;
+    desc.num_color_exports = 8;
+
+    if (exports != nullptr) {
+        desc.has_position_export_map = true;
+        for (u32 p = 0; p < 3; ++p) {
+            for (u32 c = 0; c < 4; ++c) {
+                desc.position_exports[p][c].output =
+                    ToCoreExportOutput(exports->position[p][c].output);
+                desc.position_exports[p][c].index = exports->position[p][c].index;
+            }
+        }
+    }
+
+    if (stage == Stage::Fragment) {
+        desc.color_export_spec_count = ::Shader::AbiV2::SpecConstantCount;
+        desc.color_swizzle_spec_base = ::Shader::AbiV2::ColorSwizzleBase;
+        desc.color_format_spec_base = ::Shader::AbiV2::ColorExportFormatBase;
+        desc.color_conv_spec_base = ::Shader::AbiV2::ColorConversionBase;
+        desc.color_self_scale_spec_base = ::Shader::AbiV2::ColorSelfScaleBase;
+    }
+
+    // Bindless descriptor layout
+    const bool bindless_all = fragment != nullptr && fragment->bindless_all;
+    if (bindless != nullptr || (ready != nullptr && ready->allow_images)) {
+        desc.bindless.enabled = bindless != nullptr;
+        desc.bindless.all_kinds = bindless_all || (ready != nullptr && ready->allow_images);
+        desc.bindless.set = ::Shader::AbiV2::BindlessSet;
+        desc.bindless.sampler_binding = ::Shader::AbiV2::BindlessSamplerBinding;
+        desc.bindless.sampler_capacity = ::Shader::AbiV2::BindlessSamplerCapacity;
+        desc.bindless.push_offset = ::Shader::AbiV2::BindlessPushOffset;
+        desc.bindless.sampler_push_offset = ::Shader::AbiV2::BindlessSamplerOffset;
+        desc.bindless.max_stage_images = ::Shader::AbiV2::BindlessMaxStageImages;
+        desc.bindless.max_stage_samplers = ::Shader::AbiV2::BindlessMaxStageSamplers;
+        if (bindless != nullptr) {
+            desc.bindless.image_count = bindless->image_count;
+            desc.bindless.sampler_count = bindless->sampler_count;
+        }
+        for (u32 k = 0; k < ::Shader::AbiV2::BindlessImageKindCount; ++k) {
+            desc.bindless.image_bindings[k] = ::Shader::AbiV2::BindlessImageBinding(
+                ::Shader::AbiV2::BindlessImageKind(k));
+            desc.bindless.image_capacities[k] = ::Shader::AbiV2::BindlessImageCapacity[k];
+        }
+    }
+
+    // Table descriptor layout
+    const bool vertex_table = stage == Stage::Vertex || stage == Stage::Export ||
+                              stage == Stage::Local;
+    desc.table.enabled = table;
+    desc.table.draw_id = table && table_draw_id;
+    desc.table.set = ::Shader::AbiV2::TableSet;
+    desc.table.binding = ::Shader::AbiV2::TableBinding;
+    desc.table.row_location = ::Shader::AbiV2::TableRowLocation;
+    desc.table.row_dwords = ::Shader::AbiV2::TableRowDwords;
+    desc.table.push_dwords = ::Shader::AbiV2::TablePushDwords;
+    desc.table.entry_dwords = ::Shader::AbiV2::TableEntryDwords;
+    desc.table.stage_base_entry = ::Shader::AbiV2::TableStageBase(vertex_table);
+    desc.table.flat_entry_index = ::Shader::AbiV2::TableFlatEntry(vertex_table);
+    desc.table.stage_buffer_cap = ::Shader::AbiV2::TableStageBuffers;
+    desc.table.total_buffers = ::Shader::AbiV2::TableBuffers;
+
+    // Float controls
+    FillFloatControls(float_modes, desc.float_controls);
+    if (float_modes == nullptr && compute != nullptr) {
+        FillFloatControls(&compute->float_modes, desc.float_controls);
+    }
+
+    if (compute != nullptr) {
+        desc.local_size = compute->num_thread;
+        desc.shared_memory_bytes = compute->lds_size;
+    }
+
+    if (tess != nullptr) {
+        desc.tess_input_control_points = tess->input_control_points;
+        desc.tess_output_control_points = tess->output_control_points;
+        const bool passthrough =
+            tess->output_control_points == 1 && tess->constants.hs_output_base == 0 &&
+            tess->constants.ls_stride == tess->constants.hs_cp_stride;
+        desc.tess_patch_size =
+            passthrough ? tess->input_control_points : tess->output_control_points;
+        const u32 in_stride =
+            stage == Stage::Hull ? tess->constants.ls_stride : tess->constants.hs_cp_stride;
+        desc.tess_input_attributes = (in_stride + 15u) / 16u;
+        desc.tess_output_attributes = (tess->constants.hs_cp_stride + 15u) / 16u;
+        switch (tess->primitive) {
+        case ::Gcn::TessellationType::Isoline:
+            desc.tess_primitive = Core::TessPrimitive::Isoline;
+            break;
+        case ::Gcn::TessellationType::Quad:
+            desc.tess_primitive = Core::TessPrimitive::Quad;
+            break;
+        case ::Gcn::TessellationType::Triangle:
+        default:
+            desc.tess_primitive = Core::TessPrimitive::Triangle;
+            break;
+        }
+        switch (tess->partitioning) {
+        case ::Gcn::TessellationPartitioning::FracOdd:
+            desc.tess_spacing = Core::TessSpacing::FractionalOdd;
+            break;
+        case ::Gcn::TessellationPartitioning::FracEven:
+            desc.tess_spacing = Core::TessSpacing::FractionalEven;
+            break;
+        case ::Gcn::TessellationPartitioning::Integer:
+        case ::Gcn::TessellationPartitioning::Pow2:
+        default:
+            desc.tess_spacing = Core::TessSpacing::Equal;
+            break;
+        }
+        desc.tess_winding = tess->topology == ::Gcn::TessellationTopology::TriangleCw
+                                ? Core::TessWinding::Cw
+                                : Core::TessWinding::Ccw;
+    }
+
+    if (geometry != nullptr) {
+        switch (geometry->in_primitive) {
+        case GeometryInputPrimitive::Points:
+            desc.geom_in_primitive = Core::GeomInputPrim::Points;
+            break;
+        case GeometryInputPrimitive::Lines:
+            desc.geom_in_primitive = Core::GeomInputPrim::Lines;
+            break;
+        case GeometryInputPrimitive::LinesAdjacency:
+            desc.geom_in_primitive = Core::GeomInputPrim::LinesAdjacency;
+            break;
+        case GeometryInputPrimitive::Triangles:
+            desc.geom_in_primitive = Core::GeomInputPrim::Triangles;
+            break;
+        case GeometryInputPrimitive::TrianglesAdjacency:
+            desc.geom_in_primitive = Core::GeomInputPrim::TrianglesAdjacency;
+            break;
+        }
+        switch (geometry->out_primitive) {
+        case GeometryOutputPrimitive::Points:
+            desc.geom_out_primitive = Core::GeomOutputPrim::Points;
+            break;
+        case GeometryOutputPrimitive::LineStrip:
+            desc.geom_out_primitive = Core::GeomOutputPrim::LineStrip;
+            break;
+        case GeometryOutputPrimitive::TriangleStrip:
+            desc.geom_out_primitive = Core::GeomOutputPrim::TriangleStrip;
+            break;
+        }
+        desc.geom_output_vertices = geometry->output_vertices;
+        desc.geom_invocations = geometry->invocations;
+    }
+
+    if (vertex != nullptr) {
+        desc.clip_distance_emulation = vertex->clip_distance_emulation;
+        desc.depth_negative_one_to_one = vertex->depth_negative_one_to_one;
+        desc.clip_disabled = vertex->clip_disabled;
+        desc.subtract_base_vertex = vertex->subtract_base_vertex;
+        desc.subtract_base_instance = vertex->subtract_base_instance;
+        desc.max_viewport_width = vertex->max_viewport_width;
+        desc.max_viewport_height = vertex->max_viewport_height;
+        desc.user_clip_plane_mask = vertex->user_clip_plane_mask;
+        desc.user_clip_planes = vertex->user_clip_planes;
+        desc.motion_vectors = vertex->motion_vectors;
+        desc.motion_params_address =
+            vertex->motion_params_address != 0 ? vertex->motion_params_address
+                                               : ::Shader::MotionVectors::params_address;
+        desc.motion_positions_address =
+            vertex->motion_positions_address != 0 ? vertex->motion_positions_address
+                                                  : ::Shader::MotionVectors::positions_address;
+        desc.motion_current_location = ::Shader::MotionVectors::CurrentLocation;
+        desc.motion_previous_location = ::Shader::MotionVectors::PreviousLocation;
+        desc.motion_output_location = ::Shader::MotionVectors::Output;
+        desc.motion_flag_store = ::Shader::MotionVectors::FlagStore;
+        desc.motion_flag_load = ::Shader::MotionVectors::FlagLoad;
+        desc.motion_flag_instance_table = ::Shader::MotionVectors::FlagInstanceTable;
+        desc.motion_table_offset = u32(::Shader::MotionVectors::TableOffset);
+        const auto hints = ToCoreHints(vs_role, upscale);
+        const bool is_scene_vs = stage == Stage::Vertex && vertex->scene_jitter &&
+                                 vertex->scene_jitter_address != 0 && !vertex->clip_disabled &&
+                                 (hints.vs_role == Core::VsRoleHint::Scene3D ||
+                                  hints.vs_role == Core::VsRoleHint::Skybox);
+        desc.scene_jitter = is_scene_vs;
+        desc.scene_jitter_address = vertex->scene_jitter_address;
+        desc.ui_edge_stretch = !vertex->motion_vectors;
+
+        if (vertex->pulled.empty()) {
+            desc.inputs.reserve(vertex->attributes.size());
+            for (const VertexInputAttribute& attr : vertex->attributes) {
+                Core::StageInputAttr sa{};
+                sa.location = attr.location;
+                sa.numeric_class = ToCoreNumericClass(attr.number_format);
+                sa.num_conversion = ToCoreNumberConversion(attr.number_conversion);
+                for (u32 c = 0; c < 4; ++c) {
+                    sa.swizzle[c] = ToCoreSwizzle(attr.swizzle.array[c]);
+                    sa.component_entry_vars[c] = Ir::GcnReg::Vgpr(attr.dest_vgpr + c);
+                }
+                desc.inputs.push_back(sa);
+            }
+        }
+    }
+
+    if (fragment != nullptr) {
+        desc.dual_source_blending = fragment->dual_source_blending;
+        desc.clip_distance_emulation = fragment->clip_distance_emulation;
+        desc.front_face_all_bits = fragment->front_face_all_bits;
+        desc.num_samples = fragment->num_samples;
+        desc.manual_interpolation = fragment->manual_interpolation;
+        desc.motion_vectors = fragment->motion_vectors;
+        desc.motion_current_location = ::Shader::MotionVectors::CurrentLocation;
+        desc.motion_previous_location = ::Shader::MotionVectors::PreviousLocation;
+        desc.motion_output_location = ::Shader::MotionVectors::Output;
+        switch (fragment->barycentrics) {
+        case BarycentricMode::Amd:
+            desc.barycentrics = Core::BarycentricExt::Amd;
+            break;
+        case BarycentricMode::Khr:
+            desc.barycentrics = Core::BarycentricExt::Khr;
+            break;
+        case BarycentricMode::None:
+        default:
+            desc.barycentrics = Core::BarycentricExt::None;
+            break;
+        }
+        const u32 count = std::min<u32>(fragment->num_inputs, 32u);
+        desc.inputs.resize(count);
+        for (u32 i = 0; i < count; ++i) {
+            const FragmentInput& fi = fragment->inputs[i];
+            Core::StageInputAttr& sa = desc.inputs[i];
+            sa.location = fi.location;
+            sa.default_value_kind = fi.default_value;
+            sa.is_default = fi.is_default;
+            sa.is_flat = fi.is_flat;
+            sa.is_passthrough = fi.is_passthrough;
+        }
+        // Derive interp_mode / interp_loc from VINTRP instructions and barycentric prologue slots
+        if (stage == Stage::Fragment) {
+            for (const Ir::MemInfo& mem : program.mem) {
+                if (mem.kind != Ir::MemKind::Interp) {
+                    continue;
+                }
+                if (mem.attr >= 32) {
+                    interp_error_reason = "interp_attr";
+                    interp_error_detail = std::to_string(mem.attr);
+                    break;
+                }
+                if (mem.attr >= fragment->num_inputs) {
+                    interp_error_reason = "interp_slot";
+                    interp_error_detail = std::to_string(mem.attr);
+                    break;
+                }
+                const FragmentInput& fi = fragment->inputs[mem.attr];
+                if (mem.interp_mode == 2) {
+                    if (fi.is_default) {
+                        interp_error_reason = "interp_default_mov";
+                        interp_error_detail = std::to_string(mem.attr);
+                        break;
+                    }
+                    if (!fi.is_flat && !fragment->manual_interpolation) {
+                        interp_error_reason = "interp_pervertex";
+                        interp_error_detail = std::to_string(mem.attr);
+                        break;
+                    }
+                    if (fi.is_flat) {
+                        desc.inputs[mem.attr].interp_mode = Core::InterpMode::Flat;
+                        desc.inputs[mem.attr].interp_loc = Core::InterpLocation::None;
+                    }
+                    continue;
+                }
+                if (mem.interp_mode != 1 || (!fi.is_default && fi.is_flat)) {
+                    continue;
+                }
+                BaryKind kind{};
+                u32 comp = 0;
+                u32 first = 0;
+                if (!BarycentricAt(*fragment, mem.interp_source, kind, comp, first)) {
+                    interp_error_reason = "interp_source";
+                    interp_error_detail = std::to_string(mem.interp_source);
+                    break;
+                }
+                QualifierOf(kind, desc.inputs[mem.attr].interp_mode,
+                            desc.inputs[mem.attr].interp_loc);
+            }
+        }
+    }
+
+    return desc;
+}
+
+} // namespace
+
+const char* StageName(Stage stage) noexcept {
+    switch (stage) {
+    case Stage::Vertex: return "vs";
+    case Stage::Fragment: return "ps";
+    case Stage::Compute: return "cs";
+    case Stage::Export: return "es";
+    case Stage::Local: return "ls";
+    case Stage::Geometry: return "gs";
+    case Stage::Hull: return "hs";
+    case Stage::Domain: return "ds";
+    }
+    return "?";
+}
+
+Core::NumberConversion ToCoreNumberConversion(Gcn::NumberConversion conv) noexcept {
+    switch (conv) {
+    case Gcn::NumberConversion::None: return Core::NumberConversion::None;
+    case Gcn::NumberConversion::UintToUscaled: return Core::NumberConversion::UintToUscaled;
+    case Gcn::NumberConversion::SintToSscaled: return Core::NumberConversion::SintToSscaled;
+    case Gcn::NumberConversion::UnormToUbnorm: return Core::NumberConversion::UnormToUbnorm;
+    case Gcn::NumberConversion::Sint8ToSnormNz: return Core::NumberConversion::Sint8ToSnormNz;
+    case Gcn::NumberConversion::Sint16ToSnormNz: return Core::NumberConversion::Sint16ToSnormNz;
+    case Gcn::NumberConversion::Uint32ToUnorm: return Core::NumberConversion::Uint32ToUnorm;
+    case Gcn::NumberConversion::SrgbToNorm: return Core::NumberConversion::SrgbToNorm;
+    }
+    return Core::NumberConversion::None;
+}
+
+Ps4SpirvContext::Ps4SpirvContext(
+    const Ir::Program& program, const Cfg::Program& cfg, const Cfg::Dominators& dominators,
+    const Cfg::Tree& tree, const Plan::Plan& plan, Stage stage, const VertexExportMap* exports,
+    u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
+    const TessellationInfo* tess, const VertexStageInfo* vertex,
+    const FragmentStageInfo* fragment, const Inject::Program* injection,
+    const BindlessInfo* bindless, bool bindless_all, bool table, bool table_draw_id,
+    const ReadyInfo* ready, const Plan::UpscaleHints* upscale)
+    : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
+      stage_{stage}, exports_{exports},
+      subgroup_size_{subgroup_size}, compute_{compute},
+      geometry_{geometry}, tess_{tess}, vertex_{vertex}, fragment_{fragment},
+      injection_{injection}, bindless_{bindless}, bindless_all_{bindless_all}, table_{table},
+      table_draw_id_{table_draw_id && table}, ready_{ready}, upscale_{upscale} {
+    image_specs_.assign(plan.resources.size(), nullptr);
+    const std::vector<ImageSpecialization>* images =
+        vertex_ != nullptr     ? &vertex_->images
+        : fragment_ != nullptr ? &fragment_->images
+        : compute_ != nullptr  ? &compute_->images
+                               : nullptr;
+    if (images != nullptr) {
+        for (const auto& spec : *images) {
+            if (spec.slot < image_specs_.size()) {
+                image_specs_[spec.slot] = &spec;
+            }
+        }
+    }
+    paged_slots_.assign(plan.resources.size(), 0);
+    if (compute_ != nullptr && compute_->paged_buffer_mask != 0) {
+        u32 ordinal = 0;
+        for (const Plan::Resource& resource : plan.resources) {
+            if (resource.kind == Plan::ResourceKind::Buffer) {
+                if (ordinal < 64 && ((compute_->paged_buffer_mask >> ordinal) & 1ull) != 0) {
+                    paged_slots_[resource.slot] = 1;
+                }
+                ++ordinal;
+            }
+        }
+    }
+}
+
+bool Ps4SpirvContext::CheckPreconditions(Spirv::Builder& builder) {
+    Bind(builder);
+    if (ready_ != nullptr && !CheckReady()) {
+        return false;
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::RequiresPhysicalStorageBuffer() const noexcept {
+    return ready_ != nullptr;
+}
+
+bool Ps4SpirvContext::RequiresInlineLoopControl() const noexcept {
+    return ready_ != nullptr &&
+           (!ready_->flat_only || ready_->verify || (ready_->allow_images && !ready_->index_only));
+}
+
+bool Ps4SpirvContext::CheckProgramSupported(Spirv::Builder& builder) {
+    Bind(builder);
+    if ((stage_ == Stage::Hull || stage_ == Stage::Domain) && tess_ == nullptr) {
+        return Fail("tess_state", "missing tessellation state");
+    }
+    if (stage_ == Stage::Geometry && geometry_ == nullptr) {
+        return Fail("geometry_state", "missing geometry state");
+    }
+    if (stage_ == Stage::Compute && compute_ == nullptr) {
+        return Fail("compute_info", "missing COMPUTE_* register state");
+    }
+    if (bindless_ != nullptr) {
+        u32 images = 0;
+        u32 samplers = 0;
+        std::array<Sirit::Id, ::Shader::AbiV2::BindlessImageKindCount> first_image_type{};
+        for (const auto& resource : plan_.resources) {
+            if (resource.kind == Plan::ResourceKind::Image) {
+                ++images;
+                if (!ImageBindlessEligible(resource, ImageSpec(resource.slot), bindless_all_)) {
+                    continue;
+                }
+                const auto kind = BindlessImageKindOf(resource, ImageSpec(resource.slot));
+                const Sirit::Id type = ImageType(resource);
+                Sirit::Id& first = first_image_type[u32(kind)];
+                if (first.value == 0) {
+                    first = type;
+                } else if (type.value != first.value) {
+                    return Fail("bindless_type", "image types differ within one array");
+                }
+            } else if (resource.kind == Plan::ResourceKind::Sampler) {
+                ++samplers;
+            }
+        }
+        if (images != bindless_->image_count || samplers != bindless_->sampler_count) {
+            return Fail("bindless_count", "plan counts differ");
+        }
+    } else if (ready_ != nullptr && ready_->allow_images) {
+        std::array<Sirit::Id, ::Shader::AbiV2::BindlessImageKindCount> first_image_type{};
+        for (const auto& resource : plan_.resources) {
+            if (resource.kind != Plan::ResourceKind::Image) {
+                continue;
+            }
+            if (IsStorageImageUsage(resource) ||
+                !ImageBindlessEligible(resource, ImageSpec(resource.slot), true)) {
+                return Fail("ready_resource", "t#-bindless");
+            }
+            const auto kind = BindlessImageKindOf(resource, ImageSpec(resource.slot));
+            const Sirit::Id type = ImageType(resource);
+            Sirit::Id& first = first_image_type[u32(kind)];
+            if (first.value == 0) {
+                first = type;
+            } else if (type.value != first.value) {
+                return Fail("ready_image_type", "image types differ within one array");
+            }
+        }
+    }
+    return true;
+}
+
+void Ps4SpirvContext::PrepareModule(Spirv::Builder& builder) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        PrepareLazySharpLoads();
+    }
+}
+
+void Ps4SpirvContext::DeclareFunctions(Spirv::Builder& builder) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        DeclareReadyReader();
+        DeclareReadyIndexPick();
+        if (NeedsReadyTyped()) {
+            DeclareReadyTyped();
+        }
+        if (IsVertexClass(stage_) && vertex_ != nullptr && !vertex_->pulled.empty()) {
+            DeclareVertexPull();
+        }
+    } else if (vertex_ != nullptr && !vertex_->pulled.empty()) {
+        // Pulled attributes read through the Ready page table; no other module has one.
+        Fail("vertex_pull_mode", "pulled vertex attributes need a Ready module");
+    }
+}
+
+void Ps4SpirvContext::DeclareEntryLocals(Spirv::Builder& builder) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        DeclareReadyIndexScratch();
+        DeclareReadyWide();
+        DeclareReadyFlat();
+        // DeclareReadyCache also initializes its variables; keep it after every OpVariable.
+        DeclareReadyCache();
+    }
+}
+
+void Ps4SpirvContext::EmitEntryPrologue(Spirv::Builder& builder) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        EmitReadyFlatPrologue();
+    }
+}
+
+bool Ps4SpirvContext::EmitStagePrologue(Spirv::Builder& builder) {
+    Bind(builder);
+    if (stage_ == Stage::Hull && TessPassthrough()) {
+        return EmitHullCopy();
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::IsLoweredStageInst(const Spirv::Builder& /*builder*/, const Ir::Inst& inst,
+                                           const Ir::MemInfo& mem) const {
+    return IsLoweredStageInstImpl(inst, mem);
+}
+
+bool Ps4SpirvContext::CheckMemorySupported(Spirv::Builder& builder, const Ir::Inst& inst,
+                                           const Ir::MemInfo& mem, bool& handled) {
+    Bind(builder);
+    handled = false;
+    const u32 slot = MemSlot(inst);
+    switch (mem.kind) {
+    case Ir::MemKind::BufferLoad:
+    case Ir::MemKind::BufferStore: {
+        if ((mem.flags & (Ir::MemLds | Ir::MemTfe)) != 0) {
+            return true; // Core will report the detailed lds/tfe refusal.
+        }
+        if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+            handled = true;
+            if (ready_ != nullptr && ready_->allow_formatted &&
+                (mem.flags & Ir::MemTyped) == 0 && mem.kind == Ir::MemKind::BufferLoad) {
+                if (mem.words < 1 || mem.words > 4) {
+                    return Fail("buffer_form",
+                                "formatted load with " + std::to_string(mem.words) + " words");
+                }
+                return true;
+            }
+            Plan::BufferFormat format;
+            std::string detail;
+            if (!FormatOfMem(inst, mem, format, detail)) {
+                return Fail("buffer_form", detail);
+            }
+            if (!Plan::FormatSupported(format)) {
+                detail = "dfmt=" + std::to_string(format.raw_dfmt) + " nfmt=" +
+                         std::to_string(format.raw_nfmt) + " is not lowered";
+                return Fail("buffer_form", detail);
+            }
+            return true;
+        }
+        if (stage_ == Stage::Compute && slot != Plan::NoSlot &&
+            slot < paged_slots_.size() && paged_slots_[slot] != 0) {
+            if (mem.size == 1 || mem.size == 2) {
+                handled = true;
+                return Fail("paged_subdword", std::to_string(mem.size));
+            }
+        }
+        return true;
+    }
+    case Ir::MemKind::SharedLoad:
+    case Ir::MemKind::SharedStore: {
+        if (mem.space != Ir::MemSpace::Shared || (mem.flags & Ir::MemGds) != 0) {
+            handled = true;
+            return Fail("shared_or_atomic", MemName(program_, mem));
+        }
+        if (stage_ == Stage::Local && mem.kind == Ir::MemKind::SharedStore) {
+            handled = true;
+            if (mem.size != 4 && mem.size != 8) {
+                return Fail("shared_or_atomic", MemName(program_, mem) + " local store size");
+            }
+            return true;
+        }
+        if (stage_ == Stage::Hull || stage_ == Stage::Domain) {
+            handled = true;
+            if (mem.size != 4 && mem.size != 8) {
+                return Fail("tess_size", MemName(program_, mem));
+            }
+            return true;
+        }
+        return true;
+    }
+    case Ir::MemKind::ImageSample:
+    case Ir::MemKind::ImageGather: {
+        if (inst.imm < plan_.node_sampler_slots.size() &&
+            plan_.node_sampler_slots[inst.imm] == Plan::NoSlot) {
+            handled = true;
+            const Plan::DynamicReason reason =
+                inst.imm < plan_.node_sampler_reasons.size()
+                    ? plan_.node_sampler_reasons[inst.imm]
+                    : Plan::DynamicReason::Missing;
+            return Fail("dynamic_resource",
+                        std::string("sampler:") + Plan::DynamicReasonName(reason));
+        }
+        return true;
+    }
+    default:
+        return true;
+    }
+}
+
+bool Ps4SpirvContext::TryMaterializeEntryVar(Spirv::Builder& builder, u32 entry_id, u32 var,
+                                             Ir::Type type, Sirit::Id& out_id) {
+    Bind(builder);
+    if (var == Ir::NoVar) {
+        return false;
+    }
+    const u16 var_id = u16(var);
+    const Sirit::Id spv_type = TypeOf(type);
+    if (Ir::GcnReg::IsSgpr(var_id)) {
+        const u16 sgpr_idx = Ir::GcnReg::SgprIndex(var_id);
+        if (type != Ir::Type::B32) {
+            out_id = Undef(spv_type);
+            return true;
+        }
+        if (IsVertexClass(stage_) && vertex_ != nullptr) {
+            if (sgpr_idx == vertex_->base_vertex_sgpr) {
+                out_id = VertexBuiltin(spv::BuiltIn::BaseVertex);
+                return true;
+            }
+            if (sgpr_idx == vertex_->base_instance_sgpr) {
+                out_id = VertexBuiltin(spv::BuiltIn::BaseInstance);
+                return true;
+            }
+        }
+        if (stage_ == Stage::Compute && compute_ != nullptr &&
+            sgpr_idx >= compute_->user_data_dwords) {
+            u32 ordinal = u32(sgpr_idx) - compute_->user_data_dwords;
+            for (u32 dim = 0; dim < 3; ++dim) {
+                if (!compute_->tgid_enable[dim]) {
+                    continue;
+                }
+                if (ordinal == 0) {
+                    out_id = ComputeBuiltin(spv::BuiltIn::WorkgroupId, dim);
+                    return true;
+                }
+                --ordinal;
+            }
+            out_id = Undef(spv_type);
+            return true;
+        }
+        if (ready_ != nullptr && sgpr_idx >= ::Shader::NUM_USER_DATA_REGS) {
+            // Preserve the existing Ready check: if unused outside Copy/Bitcast, return 0.
+            if (!b_->EntryReachesLiveInst(entry_id)) {
+                out_id = ConstU32(0);
+                return true;
+            }
+        }
+        out_id = UserDataWord(sgpr_idx);
+        return true;
+    }
+    if (!Ir::GcnReg::IsVgpr(var_id)) {
+        return false;
+    }
+    const u16 vgpr_idx = Ir::GcnReg::VgprIndex(var_id);
+    if (type != Ir::Type::B32) {
+        out_id = Undef(spv_type);
+        return true;
+    }
+    if (stage_ == Stage::Compute) {
+        out_id = vgpr_idx < 3 ? ComputeBuiltin(spv::BuiltIn::LocalInvocationId, vgpr_idx)
+                              : Undef(spv_type);
+        return true;
+    }
+    if (stage_ == Stage::Geometry) {
+        u32 max_vgpr = 0;
+        switch (geometry_->in_primitive) {
+        case GeometryInputPrimitive::Points: max_vgpr = 0; break;
+        case GeometryInputPrimitive::Lines: max_vgpr = 1; break;
+        case GeometryInputPrimitive::LinesAdjacency: max_vgpr = 4; break;
+        case GeometryInputPrimitive::Triangles: max_vgpr = 3; break;
+        case GeometryInputPrimitive::TrianglesAdjacency: max_vgpr = 6; break;
+        }
+        if (vgpr_idx == 2) {
+            out_id = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
+        } else if (vgpr_idx <= max_vgpr) {
+            out_id = ConstU32(vgpr_idx < 2 ? vgpr_idx : vgpr_idx - 1);
+        } else {
+            out_id = Undef(spv_type);
+        }
+        return true;
+    }
+    if (stage_ == Stage::Hull) {
+        switch (vgpr_idx) {
+        case 0:
+            out_id = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
+            return true;
+        case 1:
+            out_id = TessPassthrough()
+                         ? ConstU32(0)
+                         : module_.OpShiftLeftLogical(
+                               T(Basic::U32), module_.OpLoad(T(Basic::U32), TessInvocationIdVar()),
+                               ConstU32(8));
+            return true;
+        default:
+            out_id = Undef(spv_type);
+            return true;
+        }
+    }
+    if (stage_ == Stage::Domain) {
+        switch (vgpr_idx) {
+        case 0:
+        case 1: {
+            const Sirit::Id pointer = module_.OpAccessChain(
+                Ptr(spv::StorageClass::Input, T(Basic::F32)), TessCoordVar(), ConstU32(vgpr_idx));
+            out_id = module_.OpBitcast(T(Basic::U32), module_.OpLoad(T(Basic::F32), pointer));
+            return true;
+        }
+        case 2:
+            out_id = ConstU32(0);
+            return true;
+        case 3:
+            out_id = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
+            return true;
+        default:
+            out_id = Undef(spv_type);
+            return true;
+        }
+    }
+    if (stage_ == Stage::Fragment) {
+        out_id = FragmentInputValue(vgpr_idx);
+        return true;
+    }
+    if (!IsVertexClass(stage_)) {
+        out_id = Undef(spv_type);
+        return true;
+    }
+    if (vertex_ != nullptr) {
+        out_id = VertexInputValuePs4(vgpr_idx);
+        return true;
+    }
+    return false;
+}
+
+bool Ps4SpirvContext::TryEmitLazyValue(Spirv::Builder& builder, u32 value_id) {
+    Bind(builder);
+    if (ready_ == nullptr || !ready_->lazy_sharp || value_id >= lazy_sharp_state_.size()) {
+        return false;
+    }
+    if (lazy_sharp_state_[value_id] == 1) {
+        EmitLazySharpValue(value_id);
+        return true;
+    }
+    return false;
+}
+
+bool Ps4SpirvContext::TryEmitScalarLoad(Spirv::Builder& builder, const Ir::Inst& inst,
+                                        const Ir::MemInfo& mem, bool& handled) {
+    Bind(builder);
+    handled = false;
+    if (!lazy_sharp_state_.empty()) {
+        for (const u32 id : MemResults(inst.imm)) {
+            if (id != Ir::NoValue && id < lazy_sharp_state_.size() &&
+                (lazy_sharp_state_[id] == 1 || lazy_sharp_state_[id] == 3) && !ValueReady(id)) {
+                handled = true;
+                return true;
+            }
+        }
+    }
+    if (ready_ == nullptr || !ready_->ReadsRealData()) {
+        return true;
+    }
+    Sirit::Id address = ConstU32(mem.offset);
+    if (mem.offset_arg != Ir::NoArg) {
+        address = AddU32(address, AsU32(Value(program_.Args(inst)[mem.offset_arg])));
+    }
+    if (const Sirit::Id offset = b_->NodeBufferOffset(inst); offset.value != 0) {
+        address = AddU32(address, offset);
+    }
+    const std::vector<u32> results = MemResults(inst.imm);
+    if (ready_->srt_direct && mem.words >= 2) {
+        const auto wide = ReadySrtWords(inst, mem, address, mem.words, ready_->uniform_reads);
+        if (wide[0].value != 0) {
+            for (u32 word = 0; word < mem.words; ++word) {
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], wide[word], T(Basic::U32));
+                }
+            }
+            handled = true;
+            return true;
+        }
+    }
+    if (ready_->flat_roots && mem.words >= 2 && mem.words <= 16 && mem.resource_arg != Ir::NoArg) {
+        const auto wide = ReadyFlatBufferWords(inst, mem, address, mem.words,
+                                               mem.kind == Ir::MemKind::ScalarLoad);
+        if (wide[0].value != 0) {
+            for (u32 word = 0; word < mem.words; ++word) {
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], wide[word], T(Basic::U32));
+                }
+            }
+            handled = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitBufferLoad(Spirv::Builder& builder, const Ir::Inst& inst,
+                                        const Ir::MemInfo& mem, bool& handled) {
+    Bind(builder);
+    handled = false;
+    if (const u32 slot = MemSlot(inst); slot != Plan::NoSlot && slot < paged_slots_.size() &&
+                                         paged_slots_[slot] != 0) {
+        if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) == 0 &&
+            (mem.size == 1 || mem.size == 2)) {
+            handled = true;
+            return Fail("paged_subdword", std::to_string(mem.size));
+        }
+    }
+    if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+        handled = true;
+        if (ready_ != nullptr && ready_->allow_formatted && (mem.flags & Ir::MemTyped) == 0) {
+            return EmitReadyFormattedLoad(inst, mem);
+        }
+        Plan::BufferFormat format;
+        std::string detail;
+        if (!FormatOfMem(inst, mem, format, detail)) {
+            return Fail("buffer_form", detail);
+        }
+        return EmitFormattedBufferLoad(inst, mem, format);
+    }
+    if (stage_ == Stage::Geometry &&
+        (mem.flags & (Ir::MemGlc | Ir::MemSlc)) == (Ir::MemGlc | Ir::MemSlc)) {
+        handled = true;
+        return EmitGeometryLoad(inst, mem);
+    }
+    if (ready_ != nullptr && (mem.size == 1 || mem.size == 2)) {
+        handled = true;
+        const u32 bits = u32(mem.size) * 8;
+        const Sirit::Id address = BufferAddress(inst, mem);
+        const Sirit::Id raw = ReadyLoad(inst, mem, address, mem.size);
+        Sirit::Id value{};
+        if ((mem.flags & Ir::MemSigned) != 0) {
+            value = module_.OpBitcast(
+                T(Basic::U32),
+                module_.OpBitFieldSExtract(T(Basic::I32), AsI32(raw), ConstU32(0), ConstU32(bits)));
+        } else {
+            value = module_.OpBitFieldUExtract(T(Basic::U32), raw, ConstU32(0), ConstU32(bits));
+        }
+        const std::vector<u32> results = MemResults(inst.imm);
+        if (!results.empty() && results[0] != Ir::NoValue) {
+            SetValue(results[0], value, T(Basic::U32));
+        }
+        return true;
+    }
+    if (ready_ != nullptr && ready_->flat_roots && ready_->ReadsRealData() && mem.size == 4 &&
+        mem.words >= 2 && mem.words <= 4 && mem.resource_arg != Ir::NoArg) {
+        const Sirit::Id address = BufferAddress(inst, mem);
+        const auto wide = ReadyFlatBufferWords(inst, mem, address, mem.words, false);
+        if (wide[0].value != 0) {
+            const std::vector<u32> results = MemResults(inst.imm);
+            for (u32 word = 0; word < mem.words; ++word) {
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], wide[word], T(Basic::U32));
+                }
+            }
+            handled = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitBufferStore(Spirv::Builder& builder, const Ir::Inst& inst,
+                                         const Ir::MemInfo& mem, bool& handled) {
+    Bind(builder);
+    handled = false;
+    const auto args = program_.Args(inst);
+    if (stage_ == Stage::Hull && (mem.flags & (Ir::MemTyped | Ir::MemFormatted)) == 0 &&
+        mem.soffset_arg != Ir::NoArg && TessFactorBuffer(args[mem.soffset_arg])) {
+        handled = true;
+        return EmitHullFactorStore(inst, mem);
+    }
+    if (stage_ == Stage::Hull) {
+        handled = true;
+        return Fail("hull_buffer_store", "store outside the tess factor buffer");
+    }
+    const u32 paged_slot = MemSlot(inst);
+    const bool paged = paged_slot != Plan::NoSlot && paged_slot < paged_slots_.size() &&
+                       paged_slots_[paged_slot] != 0;
+    if (paged) {
+        if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+            Plan::BufferFormat format;
+            std::string detail;
+            if (FormatOfMem(inst, mem, format, detail) &&
+                (format.data_format == Gcn::DataFormat::Format8 ||
+                 format.data_format == Gcn::DataFormat::Format8_8 ||
+                 format.data_format == Gcn::DataFormat::Format16)) {
+                handled = true;
+                return Fail("paged_format", "sub-dword buffer store");
+            }
+        } else if (mem.size == 1 || mem.size == 2) {
+            handled = true;
+            return Fail("paged_subdword", std::to_string(mem.size));
+        }
+    }
+    if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+        handled = true;
+        Plan::BufferFormat format;
+        std::string detail;
+        if (!FormatOfMem(inst, mem, format, detail)) {
+            return Fail("buffer_form", detail);
+        }
+        return EmitFormattedBufferStore(inst, mem, format);
+    }
+    if (stage_ == Stage::Export &&
+        (mem.flags & (Ir::MemGlc | Ir::MemSlc)) == (Ir::MemGlc | Ir::MemSlc)) {
+        handled = true;
+        return EmitRingStore(inst, mem);
+    }
+    if (stage_ == Stage::Geometry &&
+        (mem.flags & (Ir::MemGlc | Ir::MemSlc)) == (Ir::MemGlc | Ir::MemSlc)) {
+        handled = true;
+        return EmitGeometryStore(inst, mem);
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::TryLoadWord(Spirv::Builder& builder, const Ir::Inst& inst,
+                                  const Ir::MemInfo& mem, u32 slot, Sirit::Id byte_address,
+                                  Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        out_id = ReadyLoad(inst, mem, byte_address, 4);
+        return true;
+    }
+    if (slot != Plan::NoSlot && slot < paged_slots_.size() && paged_slots_[slot] != 0) {
+        out_id = PagedLoadWord(inst, slot, byte_address);
+        return true;
+    }
+    return false;
+}
+
+bool Ps4SpirvContext::TryEmitPagedBufferStore(Spirv::Builder& builder, u32 slot,
+                                              Sirit::Id byte_address, Sirit::Id value,
+                                              bool& handled) {
+    Bind(builder);
+    if (slot == Plan::NoSlot || slot >= paged_slots_.size() || paged_slots_[slot] == 0) {
+        handled = false;
+        return true;
+    }
+    handled = true;
+    PagedStoreWord(slot, byte_address, value,
+                   compute_ != nullptr && compute_->is_buffer_copy_shader);
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitBufferStride(Spirv::Builder& builder, const Ir::Inst& inst,
+                                          const Ir::MemInfo& mem, u32 slot, Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        // Ready extracts stride from the runtime V# word 1[29:16].
+        if (mem.resource_arg == Ir::NoArg) {
+            return false;
+        }
+        const auto args = program_.Args(inst);
+        if (mem.resource_arg + 1 >= args.size()) {
+            return false;
+        }
+        const Sirit::Id v1 = AsU32(Value(args[mem.resource_arg + 1]));
+        out_id = module_.OpBitFieldUExtract(T(Basic::U32), v1, ConstU32(16u), ConstU32(14u));
+        return true;
+    }
+    if (slot >= plan_.resources.size()) {
+        return false;
+    }
+    const Plan::Resource& resource = plan_.resources[slot];
+    if (resource.source_count < 2) {
+        Fail("buffer_stride", "resource " + std::to_string(slot) + " has no V# word 1");
+        out_id = ConstU32(0u);
+        return true;
+    }
+    const Plan::DwordSource& source = resource.sources[1];
+    Sirit::Id dword{};
+    if (source.kind == Plan::RefKind::Immediate) {
+        dword = ConstU32(u32(source.value));
+    } else if (source.kind == Plan::RefKind::UserData && source.modified == 0) {
+        const u32 index = source.offset / 4u;
+        const u32 slot_index = source.table ? index : source.root + index;
+        if (source.table) {
+            const Sirit::Id pointer = module_.OpAccessChain(
+                Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), ConstantVar(source.root),
+                ConstU32(0), ConstU32(slot_index));
+            dword = module_.OpLoad(T(Basic::U32), pointer);
+        } else {
+            dword = UserDataWord(slot_index);
+        }
+    } else {
+        Fail("buffer_stride", "resource " + std::to_string(slot) + " has a dynamic V# stride");
+        out_id = ConstU32(0u);
+        return true;
+    }
+    out_id = module_.OpBitFieldUExtract(T(Basic::U32), dword, ConstU32(16u), ConstU32(14u));
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitShared(Spirv::Builder& builder, const Ir::Inst& inst,
+                                    const Ir::MemInfo& mem, bool& handled) {
+    Bind(builder);
+    handled = false;
+    if (stage_ == Stage::Hull || stage_ == Stage::Domain) {
+        handled = true;
+        return EmitTessShared(inst, mem);
+    }
+    if (stage_ == Stage::Local && mem.kind == Ir::MemKind::SharedStore) {
+        handled = true;
+        return EmitLocalStore(inst, mem);
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitDataShareCounter(Spirv::Builder& builder, const Ir::Inst& inst,
+                                              const Ir::MemInfo& mem, bool append,
+                                              bool& handled) {
+    Bind(builder);
+    handled = true;
+    return EmitDataShareCounter(inst, mem, append);
+}
+
+bool Ps4SpirvContext::TryLoadImage(Spirv::Builder& builder, const Ir::Inst& inst,
+                                   const Ir::MemInfo& mem, u32 slot, Sirit::Id image_type,
+                                   Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ == nullptr || !ready_->allow_images) {
+        return false;
+    }
+    out_id = ReadyLoadImage(inst, mem, slot, image_type);
+    return true;
+}
+
+bool Ps4SpirvContext::TryLoadSampler(Spirv::Builder& builder, const Ir::Inst& inst,
+                                     const Ir::MemInfo& mem, u32 slot, Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ == nullptr || !ready_->allow_images) {
+        return false;
+    }
+    out_id = ReadyLoadSampler(inst, mem, slot);
+    return true;
+}
+
+bool Ps4SpirvContext::RequiresNonUniformSampledImage(const Spirv::Builder& /*builder*/,
+                                                     const Ir::Inst& inst,
+                                                     const Ir::MemInfo& mem) const {
+    if (ready_ == nullptr || !ready_->allow_images) {
+        return false;
+    }
+    return !ready_->uniform_index || !ReadySharpUniform(inst, mem, true);
+}
+
+bool Ps4SpirvContext::TryReadMotionParam(Spirv::Builder& builder, Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ != nullptr && ready_->gpu_flat_prep && ready_->motion_param_from_row) {
+        out_id = ReadyRowWord(::Shader::AbiV2::ReadyGpuRowMotionParamOffset(ready_->multistage));
+        return true;
+    }
+    return false;
+}
+
+bool Ps4SpirvContext::TryReadFlatUserData(Spirv::Builder& builder, u32 index, Sirit::Id& out_id) {
+    Bind(builder);
+    return TryEmitFlatWord(builder, index, out_id);
+}
+
+bool Ps4SpirvContext::TryReadPushWord(Spirv::Builder& builder, u32 member, Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        out_id = ReadyPushWord(member);
+        return true;
+    }
+    return false;
+}
+
+bool Ps4SpirvContext::TryGetCustomPushBlock(Spirv::Builder& builder, Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        out_id = ReadyPush();
+        return true;
+    }
+    return false;
+}
+
+bool Ps4SpirvContext::TryEmitExport(Spirv::Builder& builder, const Ir::Block& /*block*/,
+                                    const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                    bool& handled) {
+    Bind(builder);
+    handled = false;
+    (void)inst;
+    (void)mem;
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitImageAtomic(Spirv::Builder& /*builder*/, const Ir::Inst& /*inst*/,
+                                         const Ir::MemInfo& /*mem*/, bool& handled) {
+    handled = false;
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitUserDataWord(Spirv::Builder& builder, u32 index, Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ == nullptr) {
+        return false;
+    }
+    if (index >= 16) {
+        Fail("ready_ud", "user-data register outside the Ready push block");
+        out_id = ConstU32(0);
+        return true;
+    }
+    const bool vertex_ud = IsVertexClass(stage_);
+    if (IsAuxReadyStage()) {
+        if (index < 16 && ready_aux_ud_vars_[index].value != 0) {
+            out_id = module_.OpLoad(T(Basic::U32), ready_aux_ud_vars_[index]);
+            return true;
+        }
+        out_id = ReadyRowWord(
+            ::Shader::AbiV2::ReadyAuxUdOffset(u32(ReadyAuxSlot()), index));
+        return true;
+    }
+    if (ready_->gpu_flat_prep) {
+        const u32 ud_base =
+            vertex_ud ? ::Shader::AbiV2::ReadyGpuRowVsUdOffset(ready_->multistage)
+                      : ::Shader::AbiV2::ReadyGpuRowPsUdOffset(ready_->multistage);
+        out_id = ReadyRowWord(ud_base + index * 4u);
+        return true;
+    }
+    const u32 member = vertex_ud ? 0u : 1u;
+    const Sirit::Id ptr = module_.OpAccessChain(
+        Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), ReadyPush(), ConstU32(member),
+        ConstU32(index));
+    out_id = module_.OpLoad(T(Basic::U32), ptr);
+    return true;
+}
+
+bool Ps4SpirvContext::TryEmitFlatWord(Spirv::Builder& builder, u32 index, Sirit::Id& out_id) {
+    Bind(builder);
+    if (ready_ != nullptr) {
+        return TryEmitUserDataWord(builder, index, out_id);
+    }
+    return false;
+}
+
+// -------------------------------------------------------------------------------------------
+// Ring / Geometry / Local / PS4 Fragment / Vertex Input helpers
+// -------------------------------------------------------------------------------------------
+
+bool Ps4SpirvContext::EmitRingStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    const auto args = program_.Args(inst);
+    for (u32 word = 0; word < mem.data_words; ++word) {
+        const u32 offset = mem.offset + word * 4;
+        if (offset % 4 != 0) {
+            return Fail("export_target", "ES ring offset " + std::to_string(offset));
+        }
+        const Sirit::Id value = Value(args[mem.data_arg + word]);
+        if (offset < 16) {
+            WriteComponent(PositionOutput(), offset / 4, value);
+            continue;
+        }
+        const u32 location = offset / 16 - 1;
+        if (location >= 32) {
+            return Fail("export_target", "ES ring parameter " + std::to_string(location));
+        }
+        const Sirit::Id var = VertexOutput(location);
+        if (var.value == 0) {
+            return false;
+        }
+        WriteComponent(var, (offset / 4) % 4, value);
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::EmitGeometryLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    if ((mem.size != 0 && mem.size != 4) || mem.words != 1) {
+        return Fail("geometry_ring", "load size " + std::to_string(mem.size));
+    }
+    if (mem.offset != 0) {
+        return Fail("geometry_ring", "ring load offset " + std::to_string(mem.offset));
+    }
+    const auto args = program_.Args(inst);
+    u32 soffset = 0;
+    if (mem.soffset_arg == Ir::NoArg || !LocalConstantBits(program_, args[mem.soffset_arg], soffset)) {
+        return Fail("geometry_ring", "ring load without a constant bucket");
+    }
+    const u32 bucket = soffset / 256;
+    u32 vertex_arg = Ir::NoArg;
+    if ((mem.flags & Ir::MemIdxen) != 0) {
+        vertex_arg = mem.index_arg;
+    } else if ((mem.flags & Ir::MemOffen) != 0) {
+        vertex_arg = mem.address_arg;
+    }
+    if (vertex_arg == Ir::NoArg || vertex_arg >= args.size()) {
+        return Fail("geometry_ring", "ring load without a vertex index");
+    }
+    const Sirit::Id vertex =
+        module_.OpShiftRightLogical(T(Basic::U32), AsU32(Value(args[vertex_arg])), ConstU32(2));
+    const u32 component = bucket % 4;
+    Sirit::Id value{};
+    if (bucket < 4) {
+        value = GeometryPosition(vertex, component);
+    } else {
+        const u32 location = bucket / 4 - 1;
+        if (location >= 32) {
+            return Fail("geometry_ring", "ring input parameter " + std::to_string(location));
+        }
+        value = GeometryInputComponent(location, vertex, component);
+    }
+    if (inst.result != Ir::NoValue) {
+        SetValue(inst.result, value, T(Basic::U32));
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::EmitGeometryStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    if (mem.size != 0 && mem.size != 4) {
+        return Fail("geometry_ring", "store size " + std::to_string(mem.size));
+    }
+    const auto args = program_.Args(inst);
+    const u32 component_stride = geometry_->ring_vertices * 4;
+    const u32 output_size = geometry_->output_vertices * geometry_->dwords_per_vertex * 4;
+    for (u32 word = 0; word < mem.data_words; ++word) {
+        const u32 offset = mem.offset + word * 4;
+        const u32 ring_offset =
+            (((offset / component_stride) * component_stride) % output_size) * 16;
+        const GeometryOutput* output = nullptr;
+        for (const GeometryOutput& candidate : geometry_->outputs) {
+            if (candidate.ring_offset == ring_offset) {
+                output = &candidate;
+                break;
+            }
+        }
+        if (output == nullptr) {
+            return Fail("geometry_ring", "ring offset " + std::to_string(ring_offset));
+        }
+        const Sirit::Id value = Value(args[mem.data_arg + word]);
+        if (output->position) {
+            WriteComponent(PositionOutput(), output->component, value);
+        } else {
+            const Sirit::Id var = VertexOutput(output->location);
+            if (var.value == 0) {
+                return false;
+            }
+            WriteComponent(var, output->component, value);
+        }
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::EmitLocalStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    if (mem.kind != Ir::MemKind::SharedStore || mem.data_arg == Ir::NoArg) {
+        return Fail("shared_or_atomic", "local stage memory form");
+    }
+    const auto args = program_.Args(inst);
+    u32 address = 0;
+    const u32 address_value = mem.address_arg != Ir::NoArg ? args[mem.address_arg] : Ir::NoValue;
+    if (!LocalConstantBits(program_, address_value, address, 0, true)) {
+        return Fail("shared_or_atomic", MemName(program_, mem) + " local store address");
+    }
+    const u32 bytes = mem.size != 0 ? mem.size : 4;
+    const u32 element_words = (bytes + 3) / 4;
+    const bool dual = (mem.flags & Ir::MemDual) != 0;
+    const u32 scale = bytes * ((mem.flags & Ir::MemStride) != 0 ? 64u : 1u);
+    u32 data = mem.data_arg;
+    for (u32 lane = 0; lane < (dual ? 2u : 1u); ++lane) {
+        if (data + element_words > args.size()) {
+            return Fail("shared_or_atomic", "local store data operands");
+        }
+        const u32 offset = address + (dual ? u32(lane == 0 ? mem.ds_offset0 : mem.ds_offset1) *
+                                                 scale
+                                           : u32(mem.ds_offset));
+        for (u32 word = 0; word < element_words; ++word) {
+            const u32 component = offset + word * 4;
+            if (component % 4 != 0) {
+                return Fail("shared_or_atomic",
+                            "local store offset " + std::to_string(component));
+            }
+            const u32 location = component / 16;
+            if (location >= 32) {
+                return Fail("export_param", "LS patch attribute " + std::to_string(location));
+            }
+            const Sirit::Id var = VertexOutput(location);
+            if (var.value == 0) {
+                return false;
+            }
+            WriteComponent(var, (component / 4) % 4, Value(args[data + word]));
+        }
+        data += element_words;
+    }
+    return true;
+}
+
+Sirit::Id Ps4SpirvContext::FragmentBarycentricValue(spv::BuiltIn builtin, u32 component) {
+    const bool pull_model = builtin == spv::BuiltIn::BaryCoordPullModelAMD;
+    const u32 width = pull_model ? 3u : 2u;
+    const Sirit::Id var = FragmentBuiltin(builtin, Vec(T(Basic::F32), width));
+    const Sirit::Id pointer = module_.OpAccessChain(
+        Ptr(spv::StorageClass::Input, T(Basic::F32)), var, ConstU32(component));
+    return AsU32(NoteType(module_.OpLoad(T(Basic::F32), pointer), T(Basic::F32)));
+}
+
+Sirit::Id Ps4SpirvContext::FragmentBarycentricKhr(BaryKind kind, u32 component) {
+    if (kind == BaryKind::LineStipple) {
+        return Undef(T(Basic::U32));
+    }
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec3 = Vec(f32, 3);
+    const bool nopersp = kind == BaryKind::NoPersp || kind == BaryKind::NoPerspCentroid ||
+                         kind == BaryKind::NoPerspSample;
+    const Sirit::Id var = FragmentBuiltin(
+        nopersp ? spv::BuiltIn::BaryCoordNoPerspKHR : spv::BuiltIn::BaryCoordKHR, vec3);
+    if (kind == BaryKind::PullModel) {
+        const Sirit::Id inv_w = FragCoordComponent(3u);
+        if (component >= 2) {
+            return AsU32(inv_w);
+        }
+        const Sirit::Id ij = NoteType(
+            module_.OpCompositeExtract(f32, module_.OpLoad(vec3, var), component + 1), f32);
+        return AsU32(NoteType(module_.OpFMul(f32, ij, inv_w), f32));
+    }
+    Sirit::Id value{};
+    if (kind == BaryKind::SmoothCentroid || kind == BaryKind::NoPerspCentroid) {
+        module_.AddCapability(spv::Capability::InterpolationFunction);
+        value = module_.OpInterpolateAtCentroid(vec3, var);
+    } else if (kind == BaryKind::SmoothSample || kind == BaryKind::NoPerspSample) {
+        module_.AddCapability(spv::Capability::InterpolationFunction);
+        const Sirit::Id sample = module_.OpLoad(
+            T(Basic::U32), FragmentBuiltin(spv::BuiltIn::SampleId, T(Basic::U32)));
+        value = module_.OpInterpolateAtSample(vec3, var, sample);
+    } else {
+        value = module_.OpLoad(vec3, var);
+    }
+    return AsU32(NoteType(module_.OpCompositeExtract(f32, value, component + 1), f32));
+}
+
+Sirit::Id Ps4SpirvContext::FragmentInputValue(u32 vgpr) {
+    const Sirit::Id u32_type = T(Basic::U32);
+    if (fragment_ == nullptr) {
+        return Undef(u32_type);
+    }
+    const auto barycentric = [&](BaryKind bary_kind, u32 comp) -> Sirit::Id {
+        switch (fragment_->barycentrics) {
+        case BarycentricMode::Amd:
+            return FragmentBarycentricValue(AmdBuiltin(bary_kind), comp);
+        case BarycentricMode::Khr:
+            return FragmentBarycentricKhr(bary_kind, comp);
+        case BarycentricMode::None:
+            return Undef(u32_type);
+        }
+        return Undef(u32_type);
+    };
+    BaryKind kind{};
+    u32 comp = 0;
+    u32 first = 0;
+    if (BarycentricAt(*fragment_, vgpr, kind, comp, first)) {
+        return barycentric(kind, comp);
+    }
+    u32 at = BarycentricVgprCount(*fragment_);
+    const auto coord = [&](bool allocated, bool enabled, u32 component) -> Sirit::Id {
+        if (!allocated) {
+            return Sirit::Id{};
+        }
+        if (vgpr != at++) {
+            return Sirit::Id{};
+        }
+        if (!enabled) {
+            return ConstU32(0);
+        }
+        if (component == 3) {
+            return AsU32(NoteType(
+                module_.OpFDiv(T(Basic::F32), ConstF32(1.0f), FragCoordComponent(3u)),
+                T(Basic::F32)));
+        }
+        return AsU32(FragCoordComponent(component));
+    };
+    if (const Sirit::Id id = coord(fragment_->pos_x, fragment_->en_pos_x, 0u); id.value != 0)
+        return id;
+    if (const Sirit::Id id = coord(fragment_->pos_y, fragment_->en_pos_y, 1u); id.value != 0)
+        return id;
+    if (const Sirit::Id id = coord(fragment_->pos_z, fragment_->en_pos_z, 2u); id.value != 0)
+        return id;
+    if (const Sirit::Id id = coord(fragment_->pos_w, fragment_->en_pos_w, 3u); id.value != 0)
+        return id;
+
+    if (fragment_->front_face && vgpr == at++) {
+        if (!fragment_->en_front_face) {
+            return ConstU32(0);
+        }
+        const Sirit::Id front = module_.OpLoad(
+            T(Basic::Bool), FragmentBuiltin(spv::BuiltIn::FrontFacing, T(Basic::Bool)));
+        if (fragment_->front_face_all_bits) {
+            return module_.OpSelect(u32_type, front, ConstU32(1), ConstU32(0));
+        }
+        return AsU32(NoteType(
+            module_.OpSelect(T(Basic::F32), front, ConstF32(1.0f), ConstF32(-1.0f)),
+            T(Basic::F32)));
+    }
+    if (fragment_->ancillary && vgpr == at++) {
+        if (!fragment_->en_ancillary) {
+            return ConstU32(0);
+        }
+        const Sirit::Id sample = module_.OpLoad(
+            u32_type, FragmentBuiltin(spv::BuiltIn::SampleId, u32_type));
+        const Sirit::Id layer = module_.OpLoad(
+            u32_type, FragmentBuiltin(spv::BuiltIn::Layer, u32_type));
+        const Sirit::Id sample_bits = module_.OpShiftLeftLogical(
+            u32_type, module_.OpBitwiseAnd(u32_type, sample, ConstU32(0xFu)), ConstU32(8u));
+        const Sirit::Id layer_bits = module_.OpShiftLeftLogical(
+            u32_type, module_.OpBitwiseAnd(u32_type, layer, ConstU32(0x7FFu)), ConstU32(16u));
+        return module_.OpBitwiseOr(u32_type, sample_bits, layer_bits);
+    }
+    if (fragment_->sample_coverage && vgpr == at++) {
+        if (!fragment_->en_sample_coverage) {
+            return ConstU32(0);
+        }
+        const u32 samples = std::clamp<u32>(fragment_->num_samples, 1u, 16u);
+        Sirit::Id coverage = ConstU32(1u);
+        if (samples > 1) {
+            const Sirit::Id mask_type = module_.TypeArray(u32_type, ConstU32(1u));
+            const Sirit::Id var = FragmentBuiltin(spv::BuiltIn::SampleMask, mask_type);
+            const Sirit::Id pointer = module_.OpAccessChain(
+                Ptr(spv::StorageClass::Input, u32_type), var, ConstU32(0u));
+            coverage = module_.OpBitwiseAnd(
+                u32_type, module_.OpLoad(u32_type, pointer), ConstU32((1u << samples) - 1u));
+        }
+        const Sirit::Id helper = module_.OpLoad(
+            T(Basic::Bool), FragmentBuiltin(spv::BuiltIn::HelperInvocation, T(Basic::Bool)));
+        return module_.OpSelect(u32_type, helper, ConstU32(0), coverage);
+    }
+    return Undef(u32_type);
+}
+
+Sirit::Id Ps4SpirvContext::VertexAttributeComponent(const VertexInputAttribute& attribute,
+                                                    u32 component) {
+    Core::StageInputAttr sa{};
+    sa.location = attribute.location;
+    sa.numeric_class = ToCoreNumericClass(attribute.number_format);
+    sa.num_conversion = ToCoreNumberConversion(attribute.number_conversion);
+    return b_->VertexAttributeComponent(sa, component);
+}
+
+Sirit::Id Ps4SpirvContext::VertexInputValuePs4(u32 vgpr) {
+    if (vertex_ != nullptr && !vertex_->pulled.empty() && vertex_pull_fn_.value != 0) {
+        for (u32 i = u32(vertex_->pulled.size()); i-- > 0;) {
+            const auto& a = vertex_->pulled[i];
+            if (vgpr >= a.dest_vgpr && vgpr - a.dest_vgpr < 4) {
+                return PulledVertexComponent(i, vgpr - a.dest_vgpr);
+            }
+        }
+    }
+    for (auto it = vertex_->attributes.rbegin(); it != vertex_->attributes.rend(); ++it) {
+        if (vgpr < it->dest_vgpr || vgpr - it->dest_vgpr >= 4) {
+            continue;
+        }
+        const u32 selector = u32(it->swizzle.array[vgpr - it->dest_vgpr]);
+        if (selector == u32(Gcn::CompSwizzle::Zero)) {
+            return ConstU32(0);
+        }
+        if (selector == u32(Gcn::CompSwizzle::One)) {
+            return ConstU32(0x3F800000u);
+        }
+        if (selector < u32(Gcn::CompSwizzle::Red)) {
+            return ConstU32(0);
+        }
+        return AsU32(VertexAttributeComponent(*it, selector - u32(Gcn::CompSwizzle::Red)));
+    }
+    const Sirit::Id u32_type = T(Basic::U32);
+    switch (vgpr) {
+    case 0: {
+        const Sirit::Id vertex_id = VertexBuiltin(spv::BuiltIn::VertexIndex);
+        if (!vertex_->subtract_base_vertex) {
+            return vertex_id;
+        }
+        return module_.OpISub(u32_type, vertex_id, VertexBuiltin(spv::BuiltIn::BaseVertex));
+    }
+    case 1:
+    case 2: {
+        const u32 ordinal = vgpr - 1;
+        if (vertex_->num_input_vgprs <= ordinal) {
+            return Undef(u32_type);
+        }
+        const u32 step_rate = vgpr == 1 ? vertex_->step_rate_0 : vertex_->step_rate_1;
+        if (step_rate == 0) {
+            return ConstU32(0);
+        }
+        return module_.OpUDiv(u32_type, VertexBuiltin(spv::BuiltIn::InstanceIndex),
+                              ConstU32(step_rate));
+    }
+    case 3: {
+        if (vertex_->num_input_vgprs <= 2) {
+            return Undef(u32_type);
+        }
+        const Sirit::Id instance_id = VertexBuiltin(spv::BuiltIn::InstanceIndex);
+        if (!vertex_->subtract_base_instance) {
+            return instance_id;
+        }
+        return module_.OpISub(u32_type, instance_id, VertexBuiltin(spv::BuiltIn::BaseInstance));
+    }
+    default:
+        return Undef(u32_type);
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Public PS4 entry points: Spirv::Generate & Compatibility Wrappers
+// -------------------------------------------------------------------------------------------
+
+bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
+                        const std::vector<ImageSpecialization>* images_specs, bool all) {
+    if (stage != Stage::Fragment) {
+        return false;
+    }
+    u32 images = 0;
+    u32 eligible_images = 0;
+    u32 samplers = 0;
+    for (const auto& resource : plan.resources) {
+        if (resource.kind == Plan::ResourceKind::Image) {
+            const bool storage = (resource.usage & Plan::UsageStore) != 0;
+            if (storage ||
+                (resource.usage & (Plan::UsageSample | Plan::UsageGather | Plan::UsageLoad)) == 0) {
+                return false;
+            }
+            ++images;
+            if (ImageBindlessEligible(
+                    resource, FindImageSpecialization(images_specs, resource.slot), all)) {
+                ++eligible_images;
+            }
+        } else if (resource.kind == Plan::ResourceKind::Sampler) {
+            ++samplers;
+        }
+    }
+    return eligible_images != 0 && images <= ::Shader::AbiV2::BindlessMaxStageImages &&
+           samplers <= ::Shader::AbiV2::BindlessMaxStageSamplers;
+}
+
+bool TableCompatible(const Plan::Plan& plan, bool allow_writable, bool allow_formatted) {
+    if (allow_writable) {
+        for (const auto& use : plan.dynamic) {
+            if (use.kind == Plan::ResourceKind::Buffer) {
+                return false;
+            }
+        }
+    }
+    u32 buffers = 0;
+    u32 unsupported = 0;
+    if (!allow_writable) {
+        unsupported |= Plan::UsageWrite | Plan::UsageAtomic | Plan::UsageStore;
+    }
+    if (!allow_formatted) {
+        unsupported |= Plan::UsageFormatted;
+    }
+    for (const auto& resource : plan.resources) {
+        if (resource.kind == Plan::ResourceKind::Buffer) {
+            if ((resource.usage & unsupported) != 0) {
+                return false;
+            }
+            if (++buffers > ::Shader::AbiV2::TableStageBuffers) {
+                return false;
+            }
+        } else if (resource.kind == Plan::ResourceKind::Gds ||
+                   resource.kind == Plan::ResourceKind::Shared) {
+            return false;
+        }
+    }
+    return true;
+}
+
+BindlessInfo BindlessInfoFor(const Plan::Plan& plan) {
+    BindlessInfo info{
+        .image_binding = ::Shader::AbiV2::BindlessImageBinding2D,
+        .sampler_binding = ::Shader::AbiV2::BindlessSamplerBinding,
+        .push_offset = ::Shader::AbiV2::BindlessPushOffset,
+    };
+    for (const auto& resource : plan.resources) {
+        if (resource.kind == Plan::ResourceKind::Image) {
+            ++info.image_count;
+        } else if (resource.kind == Plan::ResourceKind::Sampler) {
+            ++info.sampler_count;
+        }
+    }
+    return info;
+}
+
+std::vector<u32> EmitAuxTessShader(AuxTessKind kind, const Shader::HwFragmentRuntimeInfo& fs_info) {
+    std::vector<u32> locations;
+    locations.reserve(fs_info.num_inputs);
+    for (u32 k = 0; k < fs_info.num_inputs; ++k) {
+        if (!fs_info.inputs[k].IsDefault()) {
+            locations.push_back(fs_info.inputs[k].param_index);
+        }
+    }
+    return EmitAuxTessShader(kind, std::span<const u32>(locations));
+}
+
+std::vector<u32> EmitDiscardFragmentShader(const Shader::OutputMaps& outputs) {
+    std::vector<std::pair<u8, u8>> clip_components;
+    for (u8 location = 0; location < 3; ++location) {
+        for (u8 elem = 0; elem < 4; ++elem) {
+            const auto out = outputs[location][elem];
+            if (out >= Shader::Output::ClipDist0 && out <= Shader::Output::ClipDist7) {
+                clip_components.emplace_back(location, elem);
+            }
+        }
+    }
+    return EmitDiscardFragmentShader(std::span<const std::pair<u8, u8>>(clip_components));
+}
+
+bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
+              const Cfg::Dominators& dominators, const Cfg::Tree& tree, const Plan::Plan& plan,
+              Stage stage, std::vector<u32>& out, Error* error, const VertexExportMap* exports,
+              u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
+              const TessellationInfo* tess, u32 user_data_binding, const VertexStageInfo* vertex,
+              const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
+              bool buffer_offsets, const FloatModes* float_modes,
+              const Inject::Program* injection, const BindlessInfo* bindless, bool table,
+              bool table_draw_id, u64 program_hash, const ReadyInfo* ready, Plan::VsRole vs_role,
+              const Plan::UpscaleHints* upscale) {
+    const std::vector<ImageSpecialization>* images_specs =
+        vertex != nullptr     ? &vertex->images
+        : fragment != nullptr ? &fragment->images
+        : compute != nullptr  ? &compute->images
+                              : nullptr;
+    const std::vector<SamplerSpecialization>* sampler_specs =
+        vertex != nullptr     ? &vertex->samplers
+        : fragment != nullptr ? &fragment->samplers
+        : compute != nullptr  ? &compute->samplers
+                              : nullptr;
+    const bool bindless_all = fragment != nullptr && fragment->bindless_all;
+
+    std::string interp_reason;
+    std::string interp_detail;
+    const Core::StageInterfaceDesc stage_interface = BuildStageInterface(
+        program, stage, program_hash, exports, subgroup_size, compute, geometry, tess,
+        user_data_binding, user_data_mask, user_data_vertex, buffer_offsets, vertex, fragment,
+        float_modes, bindless, table, table_draw_id, ready, vs_role, upscale, interp_reason,
+        interp_detail);
+    if (!interp_reason.empty()) {
+        if (error != nullptr) {
+            error->reason = std::move(interp_reason);
+            error->detail = std::move(interp_detail);
+        }
+        return false;
+    }
+
+    const std::vector<Core::ResourceBindingDesc> resources = ConvertResources(
+        plan, stage, compute, images_specs, sampler_specs, bindless_all, ready, upscale, bindless);
+
+    Ps4SpirvContext ps4_ctx{
+        program, cfg, dominators, tree, plan, stage, exports, subgroup_size, compute, geometry,
+        tess, vertex, fragment, injection, bindless, bindless_all, table, table_draw_id, ready,
+        upscale};
+
+    Core::CanonicalStageHints hints = ToCoreHints(vs_role, upscale);
+    Core::BackendOptions options{};
+    options.subgroup_size = stage_interface.subgroup_size;
+    options.spirv_magic = BbContributors::SpirvHeaderMagic();
+    options.allow_image_mods = !bb_env_off("BB_V2_IMAGE_MODS");
+    options.buffer_offsets = buffer_offsets;
+    options.injection = injection;
+    options.upscale = &hints;
+    options.custom_memory_emitter = &ps4_ctx;
+
+    return GenerateNeutral(program, cfg, dominators, tree, resources, plan.node_slots,
+                           plan.node_sampler_slots, stage_interface, options, out, error);
+}
+
+} // namespace GcnV2::Spirv
+
+namespace GcnV2::Plan {
+
+MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan, u32 pos0_export_target) {
+    std::vector<Core::ResourceBindingDesc> resources;
+    resources.reserve(plan.resources.size());
+    for (const Resource& r : plan.resources) {
+        Core::ResourceBindingDesc d{};
+        d.slot = r.slot;
+        switch (r.kind) {
+        case ResourceKind::Buffer: d.kind = Core::ResourceKind::Buffer; break;
+        case ResourceKind::Image: d.kind = Core::ResourceKind::Image; break;
+        case ResourceKind::Sampler: d.kind = Core::ResourceKind::Sampler; break;
+        case ResourceKind::Constant: d.kind = Core::ResourceKind::Constant; break;
+        case ResourceKind::Shared: d.kind = Core::ResourceKind::Shared; break;
+        case ResourceKind::Gds: d.kind = Core::ResourceKind::Gds; break;
+        }
+        d.usage_mask = r.usage;
+        if (r.source_count >= 2 && r.sources[1].kind == RefKind::Immediate) {
+            d.buffer_stride = (u32(r.sources[1].value) >> 16) & 0x3FFFu;
+        }
+        resources.push_back(d);
+    }
+    return AnalyzeMotionPlan(program, resources, plan.node_slots, pos0_export_target);
+}
+
+UpscaleHints AnalyzeUpscale(const Ir::Program& program, const Plan& plan, Spirv::Stage stage,
+                            const Spirv::VertexStageInfo* vertex,
+                            const Spirv::FragmentStageInfo* fragment) {
+    std::vector<Core::ResourceBindingDesc> resources;
+    resources.reserve(plan.resources.size());
+    for (const Resource& r : plan.resources) {
+        Core::ResourceBindingDesc d{};
+        d.slot = r.slot;
+        switch (r.kind) {
+        case ResourceKind::Buffer: d.kind = Core::ResourceKind::Buffer; break;
+        case ResourceKind::Image: d.kind = Core::ResourceKind::Image; break;
+        case ResourceKind::Sampler: d.kind = Core::ResourceKind::Sampler; break;
+        case ResourceKind::Constant: d.kind = Core::ResourceKind::Constant; break;
+        case ResourceKind::Shared: d.kind = Core::ResourceKind::Shared; break;
+        case ResourceKind::Gds: d.kind = Core::ResourceKind::Gds; break;
+        }
+        d.usage_mask = r.usage;
+        resources.push_back(d);
+    }
+    Core::StageInterfaceDesc si{};
+    switch (stage) {
+    case Spirv::Stage::Vertex:
+    case Spirv::Stage::Export:
+    case Spirv::Stage::Local:
+        si.stage = Core::ShaderStage::Vertex;
+        break;
+    case Spirv::Stage::Fragment:
+        si.stage = Core::ShaderStage::Fragment;
+        break;
+    case Spirv::Stage::Compute:
+        si.stage = Core::ShaderStage::Compute;
+        break;
+    case Spirv::Stage::Geometry:
+        si.stage = Core::ShaderStage::Geometry;
+        break;
+    case Spirv::Stage::Hull:
+        si.stage = Core::ShaderStage::TessControl;
+        break;
+    case Spirv::Stage::Domain:
+        si.stage = Core::ShaderStage::TessEval;
+        break;
+    }
+    if (vertex != nullptr) {
+        for (const auto& attr : vertex->attributes) {
+            Core::StageInputAttr sa{};
+            sa.location = attr.location;
+            for (u32 c = 0; c < 4; ++c) {
+                sa.component_entry_vars[c] = Ir::GcnReg::Vgpr(attr.dest_vgpr + c);
+            }
+            si.inputs.push_back(sa);
+        }
+    }
+    if (fragment != nullptr) {
+        u32 at = 0;
+        at += fragment->persp_sample ? 2u : 0u;
+        at += fragment->persp_center ? 2u : 0u;
+        at += fragment->persp_centroid ? 2u : 0u;
+        at += fragment->persp_pull_model ? 3u : 0u;
+        at += fragment->linear_sample ? 2u : 0u;
+        at += fragment->linear_center ? 2u : 0u;
+        at += fragment->linear_centroid ? 2u : 0u;
+        at += fragment->line_stipple ? 1u : 0u;
+        for (u32 c = 0; c < 4; ++c) {
+            const bool has = c == 0 ? fragment->pos_x
+                           : c == 1 ? fragment->pos_y
+                           : c == 2 ? fragment->pos_z
+                                    : fragment->pos_w;
+            if (has) {
+                Core::SystemValueBinding sys{};
+                sys.kind = Core::SystemValueKind::FragCoord;
+                sys.entry_var = Ir::GcnReg::Vgpr(at++);
+                sys.component = u8(c);
+                si.system_inputs.push_back(sys);
+            }
+        }
+    }
+    return AnalyzeUpscale(program, resources, plan.node_slots, plan.node_sampler_slots, si);
+}
+
+} // namespace GcnV2::Plan

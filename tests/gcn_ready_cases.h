@@ -7,6 +7,7 @@
 #include "render/v2_ready_gate.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
+#include "shader/v2/spirv/spirv.h"
 #include "shader/v2/spirv/spirv_aux.h"
 
 void TestReadyCeTracker() {

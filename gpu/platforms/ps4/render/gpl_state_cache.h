@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "render/gpl_cache_key.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
@@ -39,14 +40,6 @@ struct GplStageStateEntry {
     GcnV2::Spirv::FragmentStageInfo fragment{};
     GcnV2::Spirv::ComputeInfo compute{};
     std::array<u32, Shader::AbiV2::SpecConstantCount> color_spec_constants{};
-};
-
-/// Compatibility key validated against the `gpl_states.bin` file header.
-struct GplStateCacheKey {
-    u32 v2_module_version = 0;
-    u64 translator_hash = 0;
-    u64 ready_flags = 0;
-    u64 game_scan_fingerprint = 0; ///< 0 skips fingerprint comparison
 };
 
 /// Computes a fast (< 5 ms) deterministic stamp of `game_dir` from eboot.bin/eboot.elf and
