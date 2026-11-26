@@ -1090,10 +1090,16 @@ bool VerifyHookDirectAgainstStream(HookDirectStream& hd, const DcbStream& ref_st
                 std::fprintf(
                     stderr,
                     "HOOK_DIRECT verify mismatch (%s): reg 0x%04X ref=(%d,0x%08X) "
-                    "hd=(%d,0x%08X) cmdptr=0x%llx last_hook=0x%x@0x%llx\n",
+                    "hd=(%d,0x%08X) cmdptr=0x%llx last_hook=0x%x@0x%llx "
+                    "ref_cur=0x%llx ref_beg=0x%llx ref_lost=%d hd_next=0x%llx hd_beg=0x%llx\n",
                     group, w, ref_known ? 1 : 0, ref_val, hd_known ? 1 : 0, hd_val,
                     static_cast<unsigned long long>(cmdptr), hd.last_hook_id,
-                    static_cast<unsigned long long>(hd.last_hook_cmdptr));
+                    static_cast<unsigned long long>(hd.last_hook_cmdptr),
+                    static_cast<unsigned long long>(ref_stream.walk_cursor),
+                    static_cast<unsigned long long>(ref_stream.walk_begin),
+                    ref_stream.walk_lost ? 1 : 0,
+                    static_cast<unsigned long long>(hd.expected_next_cmdptr),
+                    static_cast<unsigned long long>(hd.walk_begin));
             }
         }
     };

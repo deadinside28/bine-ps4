@@ -1331,7 +1331,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         span.publish_frame = g_frame_index.load(std::memory_order_acquire);
         // The digest was folded while the packets were walked; under HOOK_DIRECT=1, spans are
         // bound to work->stamp in OnSubmitGfx without touching guest words or hashing packets.
-        const bool stamp_bound_mode = HookDirectOn();
+        const bool stamp_bound_mode = HookDirectOn() && build.committed_hash == 0;
         if (stamp_bound_mode) {
             span.first_word = 0;
             span.last_word = 0;
@@ -6163,6 +6163,9 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     ++stream->seed_version;
     ++stream->static_regs_version;
     ++stream->dynamic_version;
+    if (stream->hook_direct) {
+        ResetHookDirectFromStream(*stream->hook_direct, *stream, ptr, ptr, ptr);
+    }
     return stream;
 }
 
@@ -6345,6 +6348,10 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
     u64 endptr = 0;
     u64 cmdptr = 0;
     if (!ReadDcb(dcb_ptr, beginptr, endptr, cmdptr) || cmdptr == 0) {
+        return;
+    }
+    if (ctx->build.open && ctx->build.committed_hash != 0) {
+        ObserveDcbRange(dcb_ptr, beginptr, endptr, cmdptr);
         return;
     }
     // Lock-free fast-path for non-span-breaking state setters on the owner thread.
@@ -6736,7 +6743,8 @@ void ObserveHookAllocate(u64 dcb_ptr, u32 bytes, u32 align_pow2) noexcept {
         if (ctx != nullptr && ReadDcb(dcb_ptr, b, e, c) && c != 0 && e > c) {
             const u64 align = u64(1) << align_pow2;
             const u64 slice = (c + 8 + align - 1) & ~(align - 1);
-            total_bytes = (slice + bytes <= e) ? u32(slice + bytes - c) : 0u;
+            const u64 aligned_bytes = (u64(bytes) + 3u) & ~3ull;
+            total_bytes = (slice + aligned_bytes <= e) ? u32(slice + aligned_bytes - c) : 0u;
         }
         WithHookDirectOn(dcb_ptr, total_bytes, 0x10760C0u, false,
                          [&](HookDirectStateView&, DcbStream&, GameThreadCtx&, u64, u64, u64,
@@ -6751,7 +6759,8 @@ void ObserveHookAllocate(u64 dcb_ptr, u32 bytes, u32 align_pow2) noexcept {
         }
         const u64 align = u64(1) << align_pow2;
         const u64 slice = (c + 8 + align - 1) & ~(align - 1);
-        const u64 total_bytes = (slice + bytes <= e) ? (slice + bytes - c) : 0;
+        const u64 aligned_bytes = (u64(bytes) + 3u) & ~3ull;
+        const u64 total_bytes = (slice + aligned_bytes <= e) ? (slice + aligned_bytes - c) : 0;
         HookDirectAdvanceRaw(hd, b, e, c, u32(total_bytes), &s, 0x10760C0u);
     });
 }
@@ -6880,6 +6889,9 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
     const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
     DcbStream* const s = ResolveAddrStream(*ctx, ptr, false);
     if (s == nullptr) {
+        return;
+    }
+    if (HookDirectOn() && s->walk_begin != 0 && ptr >= s->walk_begin && ptr < s->walk_cursor) {
         return;
     }
     WalkTo(*ctx, ptr);
@@ -7077,6 +7089,9 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
         ++stream->seed_version;
         ++stream->static_regs_version;
         ++stream->dynamic_version;
+        if (stream->hook_direct) {
+            ResetHookDirectFromStream(*stream->hook_direct, *stream, 0, 0, 0);
+        }
     }
     // The next frame's first hooked range must re-arm instead of hitting the fast path.
     ctx->last_range_dcb = 0;
