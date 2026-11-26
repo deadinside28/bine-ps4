@@ -482,6 +482,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // (From its checked job when it has one, the same ranges.)
     if (!ranges_given) {
         copy_writes.clear();
+        copy_ranges[0].clear();
+        copy_ranges[1].clear();
     }
     bool writes_known = false;
     if (buffer_cache.force_writes_in_place && CopyDestinationsPrecise() &&
@@ -614,8 +616,25 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             why = {};
         }
     }
+    static const bool batch_copy_barriers = bb_env_on("BB_COPY_SHADER_BATCH_BARRIER") != 0;
+    const bool can_batch_copy =
+        batch_copy_barriers && copy_shader && writes_known && !copy_ranges[0].empty() &&
+        !skip_barriers && !prelude && ctx.bound_images.empty() && ctx.image_infos.empty();
+    CopyShaderBatch::Range ctl_guest_range{0, 0};
+    if (can_batch_copy && !copy_control.buffer && !cs.buffers.empty()) {
+        const auto ctl_sharp = cs.buffers[0].GetSharp(cs);
+        if (ctl_sharp.base_address != 0) {
+            ctl_guest_range = {ctl_sharp.base_address,
+                               u64(cs_program.dim_x) * ctl_sharp.GetStride()};
+        }
+    }
     if (ctx.needs_barrier && !skip_barriers && !prelude) {
-        runtime.FlushBarriers();
+        const bool batch_copy =
+            can_batch_copy &&
+            runtime.CanBatchCopyShader(copy_writes, copy_ranges[0], ctl_guest_range);
+        if (!batch_copy) {
+            runtime.FlushBarriers();
+        }
     }
 
     // Bound above; the rest of the dispatch must not see them.
@@ -733,8 +752,14 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         ctx.bound_buffers.clear(); // no write marks: the draws after it wait for nothing
     }
     W().paged_writes_known = writes_known;
+    if (can_batch_copy) {
+        runtime.SetCopyShaderBatchRecording(true);
+    }
     ResetBindings(true, ctx);
     W().paged_writes_known = false;
+    if (can_batch_copy) {
+        runtime.NoteCopyShaderBatch(copy_writes, copy_ranges[0], ctl_guest_range);
+    }
     // What it wrote in the game's memory (constants of the draws after it): copied into VRAM
     // here, outside any render pass, and read there instead of over the bus.
     if (writes_known && !skip_barriers) {

@@ -15,6 +15,7 @@
 
 #include "buffers/buffer.h"
 #include "common/types.h"
+#include "render/copy_shader_batch.h"
 #include "textures/image.h"
 #include "textures/types.h"
 #include "vulkan/access_tracker.h"
@@ -196,6 +197,13 @@ public:
     using GuestRanges = std::span<const std::pair<unsigned long long, unsigned long long>>;
     bool TakePreludeGuest(GuestRanges writes, GuestRanges reads,
                           std::span<const PreludeRange> buffers);
+    /// BB_COPY_SHADER_BATCH_BARRIER: true when a native copy shader dispatch is disjoint
+    /// from the active consecutive copy-shader burst and no other barrier/write intervened.
+    [[nodiscard]] bool CanBatchCopyShader(GuestRanges writes, GuestRanges reads,
+                                          CopyShaderBatch::Range ctl_range = {0, 0}) const noexcept;
+    void SetCopyShaderBatchRecording(bool recording) noexcept;
+    void NoteCopyShaderBatch(GuestRanges writes, GuestRanges reads,
+                             CopyShaderBatch::Range ctl_range = {0, 0});
 private:
     struct PreludeWrite {
         const VideoCore::Buffer* buffer;
@@ -232,6 +240,7 @@ public:
         bool unknown_write = false;                ///< a buffer write not known by the game's address
         AccessTracker guest_writes;                ///< binding writes by the game's address
         AccessTracker guest_reads; ///< binding reads by the game's address (BB_PASS_PRELUDE)
+        CopyShaderBatch copy_batch;                ///< consecutive disjoint copy-shader burst
     };
     BarrierStream main_barriers;
     static inline thread_local BarrierStream* tls_barriers = nullptr;
