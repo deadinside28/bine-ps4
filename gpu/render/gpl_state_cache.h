@@ -49,6 +49,10 @@ struct GplStateCacheKey {
     u64 game_scan_fingerprint = 0; ///< 0 skips fingerprint comparison
 };
 
+/// Computes a fast (< 5 ms) deterministic stamp of `game_dir` from eboot.bin/eboot.elf and
+/// top-level directory entry metadata (count, sizes, mtimes) without reading large archives.
+[[nodiscard]] u64 ComputeGameDirStamp(const std::filesystem::path& game_dir);
+
 /// Computes a deterministic Ready-configuration bitmask/hash for `gpl_states.bin` invalidation.
 [[nodiscard]] u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
                                             const Shader::Profile* profile = nullptr) noexcept;
@@ -115,8 +119,10 @@ private:
     [[nodiscard]] static DedupKey MakeDedupKey(const GplStageStateEntry& entry) noexcept;
 
     mutable std::mutex mutex_;
+    mutable std::mutex save_mutex_;
     std::vector<GplStageStateEntry> entries_;
     std::unordered_set<DedupKey, DedupKeyHash> seen_;
+    u64 generation_ = 0;
     bool dirty_ = false;
 };
 

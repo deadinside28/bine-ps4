@@ -5,6 +5,8 @@
 // StageInfo + gpl_states.bin SPIR-V & GplManager compilation).
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -15,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/shader_scan.h"
@@ -315,6 +318,7 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     PrecompileOptions opts{};
     opts.game_dir = game_dir;
     opts.gpl_states_path = states_path;
+    opts.gpl_spirv_cache_path = tmp_dir / "scanner_gpl_spirv_cache.bin";
     opts.profile = &profile;
     if (has_gpl_gpu) {
         opts.gpl_manager = gpl.get();
@@ -324,6 +328,7 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
 
     const PrecompileStats run1 = ShaderScanner::RunStartupPrecompile(opts);
     Expect(run1.ran, "Run1 ran");
+    Expect(!run1.cache_hit, "Run1 is cold start (cache_hit=0)");
     ExpectEq(run1.programs_scanned, 4, "Run1 scanned 4 unique programs");
     ExpectEq(run1.frontend_warmed, 4, "Run1 warmed 4 FrontEnd entries");
     ExpectEq(run1.spirv_compiled, 4, "Run1 compiled 4 SPIR-V modules");
@@ -332,6 +337,9 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     if (has_gpl_gpu) {
         Expect(run1.pre_raster_compiled >= 2, "Run1 compiled >= 2 PreRaster GPL libraries");
         Expect(run1.fragment_shader_compiled >= 1, "Run1 compiled >= 1 FragmentShader GPL library");
+        Expect(std::filesystem::exists(opts.gpl_spirv_cache_path),
+               "Run1 saved gpl_spirv_cache.bin");
+        Expect(ShaderScanner::HasValidWarmCache(opts), "HasValidWarmCache true after Run1");
         std::printf("ShaderScanner GPL GPU test: VS PreRaster=%llu, PS Fragment=%llu (%.1f ms)\n",
                     static_cast<unsigned long long>(run1.pre_raster_compiled),
                     static_cast<unsigned long long>(run1.fragment_shader_compiled), run1.wall_ms);
@@ -367,13 +375,45 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
         }
     }
 
-    // Run 2: warm startup loading gpl_states.bin
+    // Run 2: cold scan loading gpl_states.bin (bypassing gpl_spirv_cache.bin)
     V2FrontEndCache::Global().Clear();
-    const PrecompileStats run2 = ShaderScanner::RunStartupPrecompile(opts);
+    PrecompileOptions run2_opts = opts;
+    run2_opts.use_spirv_cache = false;
+    const PrecompileStats run2 = ShaderScanner::RunStartupPrecompile(run2_opts);
     Expect(run2.ran, "Run2 ran");
     ExpectEq(run2.programs_scanned, 4, "Run2 scanned 4 unique programs");
     ExpectEq(run2.gpl_states_loaded, 1, "Run2 loaded 1 entry from gpl_states.bin");
     ExpectEq(run2.gpl_states_compiled, 1, "Run2 compiled 1 entry from gpl_states.bin");
+
+    // Run 3: warm start from gpl_spirv_cache.bin (no ScanGame, no V2FrontEndCache)
+    if (has_gpl_gpu) {
+        V2FrontEndCache::Global().Clear();
+        const PrecompileStats run3 = ShaderScanner::RunStartupPrecompile(opts);
+        Expect(run3.ran, "Run3 ran");
+        Expect(run3.cache_hit, "Run3 warm cache_hit=1");
+        ExpectEq(run3.programs_scanned, 0, "Run3 skipped ScanGame (programs_scanned == 0)");
+        ExpectEq(run3.frontend_warmed, 0, "Run3 skipped V2FrontEndCache (frontend_warmed == 0)");
+        Expect(run3.spirv_cache_loaded >= 3, "Run3 loaded >= 3 entries from gpl_spirv_cache.bin");
+        Expect(run3.pre_raster_compiled >= 2, "Run3 compiled >= 2 PreRaster from warm cache");
+        Expect(run3.fragment_shader_compiled >= 1,
+               "Run3 compiled >= 1 FragmentShader from warm cache");
+        ExpectEq(run3.gpl_states_loaded, 1, "Run3 still loaded 1 gpl_states.bin entry");
+    }
+
+    // Stop-requested cancellation test
+    {
+        std::atomic<bool> stop_flag{true};
+        PrecompileOptions stop_opts = opts;
+        stop_opts.stop_requested = &stop_flag;
+        const auto t0 = std::chrono::steady_clock::now();
+        const PrecompileStats stopped_stats = ShaderScanner::RunStartupPrecompile(stop_opts);
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        Expect(stopped_stats.stopped, "RunStartupPrecompile honors stop_requested");
+        Expect(!stopped_stats.ran, "Stopped precompile did not run");
+        Expect(elapsed_ms < 100.0, "stop_requested cancellation < 100 ms");
+    }
 
     if (gpl) {
         gpl->Shutdown();
@@ -383,6 +423,82 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     }
     GplStateCache::Global().Clear();
     V2FrontEndCache::Global().Clear();
+}
+
+void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
+    using namespace Vulkan::ShaderV2;
+    const std::filesystem::path stamp_dir = tmp_dir / "stamp_game";
+    std::filesystem::create_directories(stamp_dir);
+    ExpectEq(ComputeGameDirStamp(tmp_dir / "does_not_exist"), 0,
+             "ComputeGameDirStamp returns 0 for missing dir");
+
+    {
+        std::ofstream eboot{stamp_dir / "eboot.bin", std::ios::binary};
+        eboot << "ELF_STUB_1";
+    }
+    const u64 stamp1 = ComputeGameDirStamp(stamp_dir);
+    Expect(stamp1 != 0, "ComputeGameDirStamp non-zero for valid dir");
+    ExpectEq(ComputeGameDirStamp(stamp_dir), stamp1, "ComputeGameDirStamp is deterministic");
+
+    {
+        std::ofstream extra{stamp_dir / "archive.bnd", std::ios::binary};
+        extra << "NEW_ARCHIVE";
+    }
+    const u64 stamp2 = ComputeGameDirStamp(stamp_dir);
+    Expect(stamp2 != stamp1, "ComputeGameDirStamp changes when top-level file added");
+
+    const Shader::Profile profile = MakeTestProfile();
+    const GcnV2::Spirv::ReadyInfo ready = MakeCanonicalReadyInfo(profile);
+    const GplStateCacheKey key = MakeDefaultGplStateCacheKey(ready, &profile, stamp2);
+    const std::filesystem::path spirv_path = tmp_dir / "cache" / "gpl_spirv_cache.bin";
+
+    GplSpirvCacheEntry vs{};
+    vs.stage = GplSpirvCacheEntry::StageVertex;
+    vs.pgm_hash = 0x1111ULL;
+    vs.stage_state_hash = 0x2222ULL;
+    vs.subgroup_size = 64;
+    vs.spirv = {0x07230203u, 0x00010500u, 1u, 2u};
+
+    GplSpirvCacheEntry ps{};
+    ps.stage = GplSpirvCacheEntry::StageFragment;
+    ps.sample_shading_enable = true;
+    ps.has_spec_constants = true;
+    ps.pgm_hash = 0x3333ULL;
+    ps.stage_state_hash = 0x4444ULL;
+    ps.subgroup_size = 32;
+    ps.spec_values = IdentityColorSpecConstants();
+    ps.spec_values[0] = 99u;
+    ps.spirv = {0x07230203u, 0x00010500u, 3u, 4u, 5u};
+
+    // Include a duplicate of vs to test deduplication
+    const std::vector<GplSpirvCacheEntry> to_save{vs, ps, vs};
+    Expect(GplSpirvCache::Save(spirv_path, key, to_save), "GplSpirvCache::Save succeeds");
+    Expect(GplSpirvCache::IsHeaderValid(spirv_path, key), "IsHeaderValid true for matching key");
+
+    std::vector<GplSpirvCacheEntry> loaded;
+    Expect(GplSpirvCache::Load(spirv_path, key, loaded), "GplSpirvCache::Load succeeds");
+    ExpectEq(loaded.size(), 2, "Deduplicated entry count == 2");
+    if (loaded.size() == 2) {
+        ExpectEq(loaded[0].stage, GplSpirvCacheEntry::StageVertex, "Loaded VS stage");
+        ExpectEq(loaded[0].spirv.size(), 4, "Loaded VS spirv size");
+        ExpectEq(loaded[1].stage, GplSpirvCacheEntry::StageFragment, "Loaded PS stage");
+        Expect(loaded[1].sample_shading_enable, "Loaded PS sample_shading_enable");
+        Expect(loaded[1].has_spec_constants && loaded[1].spec_values[0] == 99u,
+               "Loaded PS spec_values preserved");
+    }
+
+    auto bad_stamp = key;
+    bad_stamp.game_scan_fingerprint ^= 1ULL;
+    Expect(!GplSpirvCache::IsHeaderValid(spirv_path, bad_stamp),
+           "IsHeaderValid false on game_dir_stamp mismatch");
+    Expect(!GplSpirvCache::Load(spirv_path, bad_stamp, loaded),
+           "Load fails on game_dir_stamp mismatch");
+    ExpectEq(loaded.size(), 0, "Failed Load clears out_entries");
+
+    auto bad_hash = key;
+    bad_hash.translator_hash ^= 1ULL;
+    Expect(!GplSpirvCache::IsHeaderValid(spirv_path, bad_hash),
+           "IsHeaderValid false on translator_hash mismatch");
 }
 
 } // namespace
@@ -400,6 +516,7 @@ int main() {
     std::filesystem::create_directories(tmp_dir, ec);
 
     TestGplStateCache(tmp_dir);
+    TestGplSpirvCacheAndStamp(tmp_dir);
     TestShaderScanner(tmp_dir);
 
     std::filesystem::remove_all(tmp_dir, ec);

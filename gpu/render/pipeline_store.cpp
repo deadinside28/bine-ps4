@@ -954,6 +954,7 @@ void PipelineCache::WarmUp() {
 }
 
 void PipelineCache::Sync() {
+    StopGplBackgroundTasks();
     if (GplManager::IsEnabledByEnv()) {
         const auto ready_info = ShaderV2::MakeCanonicalReadyInfo(profile);
         ShaderV2::GplStateCache::Global().SaveIfDirty(
