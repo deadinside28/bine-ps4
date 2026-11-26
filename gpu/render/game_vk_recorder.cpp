@@ -8359,6 +8359,31 @@ bool PreDispatchEnabled() noexcept {
     return enabled;
 }
 
+void CollectPublishedPrepChunks(const PrepChunkPool& pool,
+                                std::vector<PendingPrepChunk>& out) noexcept {
+    if (!g_spans || !pool.Initialized()) {
+        return;
+    }
+    for (SpanBucket& bucket : *g_spans) {
+        std::scoped_lock lock{bucket.mutex};
+        for (const RecordedSpan& span : bucket.spans) {
+            if (span.slot_chunks.empty() || !span.dynamic_motion.empty() ||
+                !span.ce_draws.empty()) {
+                continue;
+            }
+            for (const SlotChunk& chunk : span.slot_chunks) {
+                if (chunk.count == 0 || chunk.first_slot >= kPrepCapacity) {
+                    continue;
+                }
+                const u32 c = chunk.first_slot / kPrepChunkSlots;
+                const u32 gen = pool.chunks[c].gen.load(std::memory_order_acquire);
+                out.push_back(PendingPrepChunk{chunk, gen, span.table_epoch,
+                                               span.invalidation_epoch, span.set2});
+            }
+        }
+    }
+}
+
 bool MixedPassEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_MIXED_PASS");
     return enabled;

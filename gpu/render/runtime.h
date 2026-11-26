@@ -211,6 +211,7 @@ private:
     std::vector<std::pair<u64, u64>> prelude_guest_writes; ///< (address, size)
     std::vector<std::pair<u64, u64>> prelude_guest_reads;
     u64 prelude_pass_serial = ~0ull;
+    bool prelude_transfer_dirty = false;
 
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;

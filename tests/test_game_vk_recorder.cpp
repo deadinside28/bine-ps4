@@ -4316,6 +4316,102 @@ void TestMixedHooksGapDrawAndRewind() {
     Check(hd.expected_next_cmdptr == rewind_ptr, "rewind sets expected_next_cmdptr = rewind_ptr");
 }
 
+void TestPrepBarrierNarrowAndLookahead() {
+    // 1. PrepTransferTracker & MakePrepBeforeBarrier (P1: BB_GAME_VK_PREP_BARRIER_NARROW).
+    {
+        GVK::PrepTransferTracker tracker;
+        Check(!tracker.IsDirty(), "tracker starts clean");
+        Check(tracker.Consume(false), "narrow=off always requests transfer barrier");
+        Check(!tracker.Consume(true), "narrow=on skips transfer barrier when clean");
+
+        tracker.Note();
+        Check(tracker.IsDirty(), "Note() sets dirty flag");
+        Check(tracker.Consume(true), "narrow=on requests transfer barrier once when dirty");
+        Check(!tracker.IsDirty(), "Consume(true) clears dirty flag");
+        Check(!tracker.Consume(true), "second Consume(true) skips transfer barrier");
+
+        tracker.Note();
+        tracker.Clear();
+        Check(!tracker.IsDirty(), "Clear() resets dirty flag (e.g. FlushBarriers)");
+        Check(!tracker.Consume(true), "Consume(true) after Clear() skips transfer barrier");
+
+        const vk::MemoryBarrier2 narrow_b = GVK::MakePrepBeforeBarrier(false);
+        Check((narrow_b.srcStageMask & vk::PipelineStageFlagBits2::eTransfer) ==
+                  vk::PipelineStageFlags2{},
+              "narrow before-barrier omits eTransfer");
+        Check((narrow_b.srcStageMask & vk::PipelineStageFlagBits2::eComputeShader) !=
+                  vk::PipelineStageFlags2{},
+              "narrow before-barrier keeps eComputeShader");
+        Check((narrow_b.srcAccessMask & vk::AccessFlagBits2::eTransferWrite) ==
+                  vk::AccessFlags2{},
+              "narrow before-barrier omits eTransferWrite");
+
+        const vk::MemoryBarrier2 full_b = GVK::MakePrepBeforeBarrier(true);
+        Check((full_b.srcStageMask & vk::PipelineStageFlagBits2::eTransfer) !=
+                  vk::PipelineStageFlags2{},
+              "dirty before-barrier includes eTransfer");
+        Check((full_b.srcAccessMask & vk::AccessFlagBits2::eTransferWrite) !=
+                  vk::AccessFlags2{},
+              "dirty before-barrier includes eTransferWrite");
+    }
+
+    // 2. Lookahead chunk collection + PrepChunkPool filtering (P2: BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD).
+    {
+        GVK::PrepChunkPool pool;
+        pool.Initialize();
+        std::vector<GVK::PendingPrepChunk> lookahead;
+        // Without device initialization, CollectPublishedPrepChunks is a safe no-op.
+        GVK::CollectPublishedPrepChunks(pool, lookahead);
+        Check(lookahead.empty(), "CollectPublishedPrepChunks is empty when no spans published");
+
+        u32 first_a = 0;
+        u32 first_b = 0;
+        Check(pool.Reserve(16, first_a) && pool.Reserve(16, first_b), "reserve two chunks");
+        const u32 ca = first_a / GVK::kPrepChunkSlots;
+        const u32 cb = first_b / GVK::kPrepChunkSlots;
+        const vk::DescriptorSet ds{};
+        // Chunk A is validly host-prepped; Chunk B is stale (needs GPU prep dispatch).
+        {
+            std::scoped_lock lk{pool.LockFor(ca)};
+            pool.chunks[ca].dispatched_table_epoch = 5;
+            pool.chunks[ca].dispatched_invalidation_epoch = 2;
+            pool.chunks[ca].dispatched_ready_set = ds;
+            pool.chunks[ca].host_resolve_snapshot = 10;
+            pool.chunks[ca].host_prepped.store(true, std::memory_order_relaxed);
+            pool.chunks[ca].host_prep_seq.store(2, std::memory_order_release);
+        }
+        {
+            std::scoped_lock lk{pool.LockFor(cb)};
+            pool.chunks[cb].dispatched_table_epoch = 4; // stale epoch
+            pool.chunks[cb].dispatched_invalidation_epoch = 2;
+            pool.chunks[cb].dispatched_ready_set = ds;
+            pool.chunks[cb].host_resolve_snapshot = 10;
+            pool.chunks[cb].host_prepped.store(true, std::memory_order_relaxed);
+            pool.chunks[cb].host_prep_seq.store(2, std::memory_order_release);
+        }
+        {
+            std::scoped_lock lk{pool.LockFor(ca)};
+            Check(!GVK::PrepChunkPool::NeedsDispatchLocked(pool.chunks[ca], 5, 2, ds, 10),
+                  "lookahead skips validly host-prepped chunk");
+        }
+        {
+            std::scoped_lock lk{pool.LockFor(cb)};
+            Check(GVK::PrepChunkPool::NeedsDispatchLocked(pool.chunks[cb], 5, 2, ds, 10),
+                  "lookahead selects stale chunk for GPU prep");
+            pool.chunks[cb].host_prepped.store(false, std::memory_order_relaxed);
+            pool.chunks[cb].dispatched_table_epoch = 5;
+            pool.chunks[cb].dispatched_invalidation_epoch = 2;
+            pool.chunks[cb].dispatched_ready_set = ds;
+            pool.chunks[cb].dispatched_tick.store(99, std::memory_order_release);
+            Check(!GVK::PrepChunkPool::NeedsDispatchLocked(pool.chunks[cb], 5, 2, ds, 10),
+                  "after lookahead dispatch, future batch sees chunk as already dispatched");
+        }
+        pool.Discard(first_a, 16);
+        pool.Discard(first_b, 16);
+        pool.RetireUpTo(99);
+    }
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -4392,6 +4488,7 @@ int main() {
     TestHostPrepV2ChunkIsolation();
     TestHostPrepMultiAuxIndicesAndOffsets();
     TestMixedHooksGapDrawAndRewind();
+    TestPrepBarrierNarrowAndLookahead();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;
