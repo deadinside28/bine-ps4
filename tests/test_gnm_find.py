@@ -5,6 +5,7 @@
 import contextlib
 import io
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -15,7 +16,8 @@ sys.path.insert(0, str(ROOT / "tools/re"))
 import gnm_coverage  # noqa: E402
 import gnm_find  # noqa: E402
 
-REFERENCE = pathlib.Path("/home/deadinside/Games/bloodborne/game_files/CUSA03173")
+_REF_ENV = os.environ.get("BINE_BB_REF_DIR", "")
+REFERENCE = pathlib.Path(_REF_ENV) if _REF_ENV else None
 NEEDED = ROOT / "tools/re/gnm_needed.txt"
 
 
@@ -27,7 +29,7 @@ class FindTest(unittest.TestCase):
         self.assertEqual(gnm_find.immediate_bytes(0x20077fac),
                          bytes.fromhex("ac7f0720"))
 
-    @unittest.skipUnless((REFERENCE / "eboot.bin").exists(), "reference eboot not installed")
+    @unittest.skipUnless(REFERENCE is not None and (REFERENCE / "eboot.bin").exists(), "reference eboot not installed")
     def test_self_test_finds_every_needed_function(self):
         entries = gnm_find.needed_entries(NEEDED)
         out = io.StringIO()
