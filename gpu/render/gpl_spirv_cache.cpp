@@ -175,7 +175,7 @@ bool GplSpirvCache::Load(const std::filesystem::path& path, const GplStateCacheK
         if ((rec.stage != GplSpirvCacheEntry::StageFragment &&
              rec.stage != GplSpirvCacheEntry::StageVertex) ||
             rec.spirv_bytes == 0 || (rec.spirv_bytes % sizeof(u32)) != 0 ||
-            rec.spec_count > Shader::AbiV2::SpecConstantCount) {
+            rec.spec_count > GplMaxSpecConstants) {
             LOG_WARNING(Render, "gpl_spirv_cache.bin: invalid record metadata, invalidating");
             out_entries.clear();
             return false;
@@ -223,7 +223,7 @@ bool GplSpirvCache::Save(const std::filesystem::path& path, const GplStateCacheK
         if (seen.insert(MakeSpirvDedupKey(e)).second) {
             unique.push_back(&e);
             const size_t spec_count =
-                e.has_spec_constants ? Shader::AbiV2::SpecConstantCount : 0u;
+                e.has_spec_constants ? GplMaxSpecConstants : 0u;
             total_payload_bytes += sizeof(GplSpirvRecordHeader) +
                                    spec_count * sizeof(u32) +
                                    e.spirv.size() * sizeof(u32);
@@ -243,7 +243,7 @@ bool GplSpirvCache::Save(const std::filesystem::path& path, const GplStateCacheK
 
     size_t offset = sizeof(GplSpirvHeader);
     for (const GplSpirvCacheEntry* e : unique) {
-        const u32 spec_count = e->has_spec_constants ? Shader::AbiV2::SpecConstantCount : 0u;
+        const u32 spec_count = e->has_spec_constants ? GplMaxSpecConstants : 0u;
         const u32 spirv_bytes = static_cast<u32>(e->spirv.size() * sizeof(u32));
         GplSpirvRecordHeader rec{};
         rec.stage = e->stage;

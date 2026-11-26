@@ -227,7 +227,84 @@ GplSpirvCacheEntry MakeSpirvCacheEntry(
     return entry;
 }
 
+class Ps4OrbShdrArchiveScanner final : public GcnV2::Core::IShaderArchiveScanner {
+public:
+    std::string ScannerName() const override {
+        return "ps4-orbshdr-dcx";
+    }
+
+    std::vector<ScannedProgram> ScanDirectory(std::string_view root_dir,
+                                              u32 max_programs) const override {
+        ScanCollector collector;
+        const std::string dir_str{root_dir};
+        if (BbShaderScan::ScanGame(dir_str.c_str(), nullptr, CollectProgramVisitor, &collector) !=
+            0) {
+            return {};
+        }
+        std::sort(collector.programs.begin(), collector.programs.end(),
+                  [](const ::Vulkan::ShaderV2::ScannedProgram& a,
+                     const ::Vulkan::ShaderV2::ScannedProgram& b) {
+                      return a.hash < b.hash;
+                  });
+        if (max_programs != 0 && collector.programs.size() > max_programs) {
+            collector.programs.resize(max_programs);
+        }
+        std::vector<ScannedProgram> out;
+        out.reserve(collector.programs.size());
+        for (auto& p : collector.programs) {
+            GcnV2::Core::ShaderStage core_stage = GcnV2::Core::ShaderStage::Fragment;
+            switch (p.stage) {
+            case GcnV2::Spirv::Stage::Vertex:
+            case GcnV2::Spirv::Stage::Export:
+            case GcnV2::Spirv::Stage::Local:
+                core_stage = GcnV2::Core::ShaderStage::Vertex;
+                break;
+            case GcnV2::Spirv::Stage::Compute:
+                core_stage = GcnV2::Core::ShaderStage::Compute;
+                break;
+            case GcnV2::Spirv::Stage::Geometry:
+                core_stage = GcnV2::Core::ShaderStage::Geometry;
+                break;
+            case GcnV2::Spirv::Stage::Hull:
+                core_stage = GcnV2::Core::ShaderStage::TessControl;
+                break;
+            case GcnV2::Spirv::Stage::Domain:
+                core_stage = GcnV2::Core::ShaderStage::TessEval;
+                break;
+            case GcnV2::Spirv::Stage::Fragment:
+            default:
+                core_stage = GcnV2::Core::ShaderStage::Fragment;
+                break;
+            }
+            out.push_back(ScannedProgram{
+                .hash = p.hash,
+                .stage = core_stage,
+                .platform_stage_id = p.orb_type,
+                .code = std::move(p.code),
+            });
+        }
+        return out;
+    }
+
+    bool ComputeDirectoryFingerprint(std::string_view root_dir,
+                                     u64& out_fingerprint) const override {
+        const std::filesystem::path dir{root_dir};
+        std::error_code ec;
+        if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
+            out_fingerprint = 0;
+            return false;
+        }
+        out_fingerprint = ComputeGameDirStamp(dir);
+        return true;
+    }
+};
+
 } // namespace
+
+const GcnV2::Core::IShaderArchiveScanner& ShaderScanner::Ps4ArchiveScanner() {
+    static const Ps4OrbShdrArchiveScanner instance;
+    return instance;
+}
 
 std::filesystem::path ShaderScanner::ResolveGameDirectory() {
     std::error_code ec;
@@ -294,7 +371,10 @@ bool ShaderScanner::HasValidWarmCache(const PrecompileOptions& options) {
     if (game_dir.empty() || !std::filesystem::is_directory(game_dir, ec)) {
         return false;
     }
-    const u64 game_dir_stamp = ComputeGameDirStamp(game_dir);
+    const GcnV2::Core::IShaderArchiveScanner& scanner =
+        options.archive_scanner != nullptr ? *options.archive_scanner : Ps4ArchiveScanner();
+    u64 game_dir_stamp = 0;
+    (void)scanner.ComputeDirectoryFingerprint(game_dir.string(), game_dir_stamp);
     const Shader::Profile fallback_profile{};
     const Shader::Profile& profile =
         options.profile != nullptr ? *options.profile : fallback_profile;
@@ -323,7 +403,10 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         return stats;
     }
 
-    const u64 game_dir_stamp = ComputeGameDirStamp(game_dir);
+    const GcnV2::Core::IShaderArchiveScanner& scanner =
+        options.archive_scanner != nullptr ? *options.archive_scanner : Ps4ArchiveScanner();
+    u64 game_dir_stamp = 0;
+    (void)scanner.ComputeDirectoryFingerprint(game_dir.string(), game_dir_stamp);
     stats.game_scan_fingerprint = game_dir_stamp;
 
     const Shader::Profile fallback_profile{};
@@ -431,26 +514,69 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         return stats;
     }
 
-    ScanCollector collector;
-    const std::string game_dir_str = game_dir.string();
-    if (BbShaderScan::ScanGame(game_dir_str.c_str(), nullptr, CollectProgramVisitor, &collector) !=
-        0) {
-        return stats;
+    std::vector<ScannedProgram> scanned_programs;
+    if (options.archive_scanner != nullptr) {
+        auto raw_scanned = options.archive_scanner->ScanDirectory(game_dir.string(), max_programs);
+        if (raw_scanned.empty()) {
+            return stats;
+        }
+        scanned_programs.reserve(raw_scanned.size());
+        for (auto& p : raw_scanned) {
+            const auto mapped = MapOrbShdrStage(p.platform_stage_id);
+            GcnV2::Spirv::Stage st = GcnV2::Spirv::Stage::Fragment;
+            if (mapped.has_value()) {
+                st = *mapped;
+            } else {
+                switch (p.stage) {
+                case GcnV2::Core::ShaderStage::Vertex:
+                    st = GcnV2::Spirv::Stage::Vertex;
+                    break;
+                case GcnV2::Core::ShaderStage::Compute:
+                    st = GcnV2::Spirv::Stage::Compute;
+                    break;
+                case GcnV2::Core::ShaderStage::Geometry:
+                    st = GcnV2::Spirv::Stage::Geometry;
+                    break;
+                case GcnV2::Core::ShaderStage::TessControl:
+                    st = GcnV2::Spirv::Stage::Hull;
+                    break;
+                case GcnV2::Core::ShaderStage::TessEval:
+                    st = GcnV2::Spirv::Stage::Domain;
+                    break;
+                case GcnV2::Core::ShaderStage::Fragment:
+                default:
+                    st = GcnV2::Spirv::Stage::Fragment;
+                    break;
+                }
+            }
+            scanned_programs.push_back(ScannedProgram{
+                .hash = p.hash,
+                .orb_type = p.platform_stage_id,
+                .stage = st,
+                .code = std::move(p.code),
+            });
+        }
+    } else {
+        ScanCollector collector;
+        const std::string game_dir_str = game_dir.string();
+        if (BbShaderScan::ScanGame(game_dir_str.c_str(), nullptr, CollectProgramVisitor,
+                                   &collector) != 0) {
+            return stats;
+        }
+        std::sort(collector.programs.begin(), collector.programs.end(),
+                  [](const ScannedProgram& a, const ScannedProgram& b) {
+                      return a.hash < b.hash;
+                  });
+        if (max_programs != 0 && collector.programs.size() > max_programs) {
+            collector.programs.resize(max_programs);
+        }
+        scanned_programs = std::move(collector.programs);
     }
 
     stats.ran = true;
+    stats.programs_scanned = scanned_programs.size();
 
-    // Deterministic ordering and optional BB_SHADER_PRECOMPILE_MAX cap.
-    std::sort(collector.programs.begin(), collector.programs.end(),
-              [](const ScannedProgram& a, const ScannedProgram& b) {
-                  return a.hash < b.hash;
-              });
-    if (max_programs != 0 && collector.programs.size() > max_programs) {
-        collector.programs.resize(max_programs);
-    }
-    stats.programs_scanned = collector.programs.size();
-
-    if (collector.programs.empty() || StopRequested(options)) {
+    if (scanned_programs.empty() || StopRequested(options)) {
         stats.stopped = StopRequested(options);
         stats.wall_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
@@ -460,7 +586,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
 
     const u32 num_threads =
         std::min<u32>(options.num_threads != 0 ? options.num_threads : WorkerThreadCount(),
-                      static_cast<u32>(collector.programs.size()));
+                      static_cast<u32>(scanned_programs.size()));
 
     std::atomic<size_t> next_index{0};
     std::atomic<u64> frontend_warmed{0};
@@ -483,10 +609,10 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 break;
             }
             const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= collector.programs.size()) {
+            if (idx >= scanned_programs.size()) {
                 break;
             }
-            const ScannedProgram& prog = collector.programs[idx];
+            const ScannedProgram& prog = scanned_programs[idx];
             auto cached =
                 V2FrontEndCache::Global().GetOrBuild(prog.hash, prog.stage, 0u, prog.code);
             if (!cached || !cached->front || !cached->front->ok) {
