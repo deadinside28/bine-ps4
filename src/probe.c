@@ -632,43 +632,155 @@ int main(int argc, char **argv) {
     mallopt(M_ARENA_MAX,1);
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
-    if (argc == 2 && (!strcmp(argv[1], "--credits") || !strcmp(argv[1], "--contributors"))) {
+    /* --help and the argument count of every command: a mistyped command used to fall through
+     * to the game path. Based on SrShadowy/bloodborne_pc@49250fe by SrShadowy
+     * (GPL-2.0-or-later). */
+    if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
+        fprintf(stdout, "Usage: %s <boot.bin> [options] | <command> [args...]\n\n"
+                        "Game Execution:\n"
+                        "  %s <boot.bin> [options]\n"
+                        "    --app0 <dir>              Game files directory (e.g. CUSA03173)\n"
+                        "    --user <dir>              User saves and cache directory\n"
+                        "    --content-profile <file>  Content profile binary (content.bin)\n"
+                        "    --patches <file>          Runtime patch binary (patches.bin)\n"
+                        "    --timeout <seconds>       Exit after specified seconds\n"
+                        "    --cpu-only                Run without GPU translation\n"
+                        "    --strict-imports          Abort if any imports are missing\n\n"
+                        "Shader Tools & Recipes:\n"
+                        "  --export-shader-recipes <cache_dir> <game_dir> <out_recipes_bin>\n"
+                        "      Export recorded cache inputs into a portable shader recipe pack\n"
+                        "  --filter-shader-recipes <cache_dir> <recipes_bin> <out_recipes_bin>\n"
+                        "      Filter a shader recipe pack to programs needed by a cache\n"
+                        "  --import-shaders <cache_dir> <recipes_bin> <game_dir> <params_hex> <positions_hex>\n"
+                        "      Precompile shader recipes in background for current GPU\n"
+                        "  --precompile <game_dir> [cache_dir]\n"
+                        "      Translate the game's recipes for this GPU now\n"
+                        "  --rebuild-shader-cache <cache_dir>\n"
+                        "      Recompile cached shaders against current binary version\n"
+                        "  --merge-shader-metas <cache_dir> <base_bin> <game_dir> <meta_dir> <out_bin> <work_dir> <threads>\n"
+                        "      Reconstruct and merge metadata into shader recipes\n"
+                        "  --predict-shaders-test <cache_dir> <game_dir> <recipes_bin> <dump_dir> <limit>\n"
+                        "      Run input prediction benchmark against game shaders\n"
+                        "  --merge-shader-packs <cache_dir> <base_bin> <theirs_bin> <game_dir> <out_bin> <work_dir> <threads>\n"
+                        "      Merge two shader recipe packs into one\n"
+                        "  --meta-reconstruct-test <cache_dir> <game_dir> <recipes_bin>\n"
+                        "      Verify metadata reconstruction against recipes\n"
+                        "  --spec-census <cache_dir>\n"
+                        "      Print specialization census for a shader cache\n"
+                        "  --scan-shaders <game_dir> [--out <out_path>]\n"
+                        "      Scan game files for shader programs\n"
+                        "  --shader-stats <cache_dir> <recipes_bin>\n"
+                        "      Print shader cache and recipe statistics\n"
+                        "  --pad-test [seconds]\n"
+                        "      Run gamepad input test\n"
+                        "  --credits | --contributors\n"
+                        "      Print and verify contributor credits\n"
+                        "  --vulkan-only\n"
+                        "      Quick Vulkan smoke test\n",
+                argv[0], argv[0]);
+        return (argc < 2) ? 1 : 0;
+    }
+
+    if (!strcmp(argv[1], "--credits") || !strcmp(argv[1], "--contributors")) {
+        if (argc != 2) {
+            fprintf(stderr, "Usage: %s %s\n", argv[0], argv[1]);
+            return 1;
+        }
         if (bb_contributors_table_anchor == NULL) {
             fprintf(stderr, "ERROR: contributor table anchor is missing from libbbgpu\n");
             return 2;
         }
         return bb_verify_contributors_table(1) == 0 ? 0 : 2;
     }
-    if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
+    if (!strcmp(argv[1], "--vulkan-only")) {
+        if (argc != 2) {
+            fprintf(stderr, "Usage: %s --vulkan-only\n", argv[0]);
+            return 1;
+        }
+        return vulkan_smoke();
+    }
     /* Also after the game's own arguments: the packaged launcher's --game passes them through. */
     for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--pad-test"))
             return runtime_pad_test(i + 1 < argc ? atoi(argv[i + 1]) : 10);
     /* Shader recipes (gpu/render/shader_rebuild.h): no game here, the guest's addresses stay free. */
-    if (argc == 5 && !strcmp(argv[1], "--export-shader-recipes"))
+    if (!strcmp(argv[1], "--export-shader-recipes")) {
+        if (argc != 5) {
+            fprintf(stderr, "Usage: %s --export-shader-recipes <cache_dir> <game_dir> <out_recipes_bin>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_export_shader_recipes(argv[2], argv[3], argv[4]);
-    if (argc == 5 && !strcmp(argv[1], "--filter-shader-recipes"))
+    }
+    if (!strcmp(argv[1], "--filter-shader-recipes")) {
+        if (argc != 5) {
+            fprintf(stderr, "Usage: %s --filter-shader-recipes <cache_dir> <recipes_bin> <out_recipes_bin>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_filter_shader_recipes(argv[2], argv[3], argv[4]);
-    if (argc == 7 && !strcmp(argv[1], "--import-shaders"))
+    }
+    if (!strcmp(argv[1], "--import-shaders")) {
+        if (argc != 7) {
+            fprintf(stderr, "Usage: %s --import-shaders <cache_dir> <recipes_bin> <game_dir> <motion_params_hex> <motion_positions_hex>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_import_shader_recipes(argv[2], argv[3], argv[4], strtoull(argv[5], NULL, 16),
                                            strtoull(argv[6], NULL, 16));
-    if (argc == 3 && !strcmp(argv[1], "--rebuild-shader-cache"))
+    }
+    if (!strcmp(argv[1], "--rebuild-shader-cache")) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s --rebuild-shader-cache <cache_dir>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_rebuild_shader_cache(argv[2]);
-    if (argc == 9 && !strcmp(argv[1], "--merge-shader-metas"))
+    }
+    if (!strcmp(argv[1], "--merge-shader-metas")) {
+        if (argc != 9) {
+            fprintf(stderr, "Usage: %s --merge-shader-metas <cache_dir> <base_recipes_bin> <game_dir> <meta_dir> <out_merged_bin> <work_dir> <threads>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_merge_shader_metas(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
+    }
 #ifndef _WIN32
-    if (argc == 7 && !strcmp(argv[1], "--predict-shaders-test"))
+    if (!strcmp(argv[1], "--predict-shaders-test")) {
+        if (argc != 7) {
+            fprintf(stderr, "Usage: %s --predict-shaders-test <cache_dir> <game_dir> <recipes_bin> <dump_dir> <limit>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_predict_shaders_test(argv[2], argv[3], argv[4], argv[5], atoi(argv[6]));
-    if (argc == 9 && !strcmp(argv[1], "--merge-shader-packs"))
+    }
+    if (!strcmp(argv[1], "--merge-shader-packs")) {
+        if (argc != 9) {
+            fprintf(stderr, "Usage: %s --merge-shader-packs <cache_dir> <base_recipes_bin> <theirs_recipes_bin> <game_dir> <out_merged_bin> <work_dir> <threads>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_merge_shader_packs(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
-    if (argc == 5 && !strcmp(argv[1], "--meta-reconstruct-test"))
+    }
+    if (!strcmp(argv[1], "--meta-reconstruct-test")) {
+        if (argc != 5) {
+            fprintf(stderr, "Usage: %s --meta-reconstruct-test <cache_dir> <game_dir> <recipes_bin>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_meta_reconstruct_test(argv[2], argv[3], argv[4]);
-    if (argc == 3 && !strcmp(argv[1], "--spec-census"))
+    }
+    if (!strcmp(argv[1], "--spec-census")) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s --spec-census <cache_dir>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_spec_census(argv[2]);
-    if ((argc == 3 || (argc == 5 && !strcmp(argv[3], "--out"))) &&
-        !strcmp(argv[1], "--scan-shaders"))
+    }
+    if (!strcmp(argv[1], "--scan-shaders")) {
+        if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "--out"))) {
+            fprintf(stderr, "Usage: %s --scan-shaders <game_dir> [--out <out_path>]\n", argv[0]);
+            return 1;
+        }
         return bbgpu_scan_shaders(argv[2], argc == 5 ? argv[4] : NULL);
-    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--precompile")) {
+    }
+    if (!strcmp(argv[1], "--precompile")) {
+        if (argc != 3 && argc != 4) {
+            fprintf(stderr, "Usage: %s --precompile <game_dir> [cache_dir]\n", argv[0]);
+            return 1;
+        }
         char cache[4096], serial[16] = "UNKNOWN", sfo[4096];
         const char *user = getenv("BB_GPU_USER_DIR");
         if (argc == 4) {
@@ -681,9 +793,18 @@ int main(int argc, char **argv) {
         const char *pack = getenv("BB_SHADER_RECIPES");
         return bbgpu_precompile(cache, pack && *pack ? pack : NULL, argv[2]);
     }
-    if (argc == 4 && !strcmp(argv[1], "--shader-stats"))
+    if (!strcmp(argv[1], "--shader-stats")) {
+        if (argc != 4) {
+            fprintf(stderr, "Usage: %s --shader-stats <cache_dir> <recipes_bin>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_shader_stats(argv[2], argv[3]);
+    }
 #endif
+    if (argv[1][0] == '-') {
+        fprintf(stderr, "Unknown command: %s (run '%s --help' for usage)\n", argv[1], argv[0]);
+        return 1;
+    }
     print_environment();
     check_cpu();
     /* Before the guest's memory exists: the recorded shader inputs are mapped back at their
@@ -702,10 +823,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--patches") && i+1<argc) patch_file=argv[++i];
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
-    }
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only | --pad-test [seconds] | --credits\n", argv[0]);
-        return 1;
     }
     if (content_profile) {
         FILE *profile=fopen(content_profile,"rb");

@@ -88,6 +88,14 @@ public:
     [[nodiscard]] bool Deferred() const noexcept {
         return deferred;
     }
+    /// Non-blocking check for whether a completed (or synchronous) pipeline has no Vulkan handle
+    /// (rejected by the driver). Returns false while a deferred compile is still in flight.
+    [[nodiscard]] bool IsRejected() const noexcept {
+        if (!compiled.load(std::memory_order_acquire)) {
+            return false;
+        }
+        return !active_handle.load(std::memory_order_acquire) && !pipeline;
+    }
 
     [[nodiscard]] vk::PipelineLayout GetLayout() const noexcept {
         return ready_layout ? ready_layout : *pipeline_layout;

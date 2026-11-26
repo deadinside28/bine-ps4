@@ -2158,7 +2158,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             DynCheck::Enabled() ? scheduler.GetDynamicState().CurrentViewports() : Viewports{};
         if (Breadcrumbs::DrawCrumbsEnabled()) {
             scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+                const vk::Pipeline handle = pipe->Handle();
+                if (!handle) {
+                    return;
+                }
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
                 if (DynCheck::Enabled()) {
                     DynCheck::Draw(cmdbuf, check_viewports, check_scissors, check_vs, check_ps);
                 }
@@ -2171,7 +2175,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         } else {
             scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+                const vk::Pipeline handle = pipe->Handle();
+                if (!handle) {
+                    return;
+                }
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
                 if (DynCheck::Enabled()) {
                     DynCheck::Draw(cmdbuf, check_viewports, check_scissors, check_vs, check_ps);
                 }

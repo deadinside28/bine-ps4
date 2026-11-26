@@ -204,8 +204,10 @@ MotionPossibility MotionPossibleOf(const BbGnmShadow::PassDraw& draw) {
     if (!draw.stage_enable_known) {
         return MotionPossibility::Unknown;
     }
+    const auto upscaler = BbSettings::Get().upscaler.load(std::memory_order_relaxed);
+    const auto frame_generation = BbSettings::Get().frame_generation.load(std::memory_order_relaxed);
     if (Shader::MotionVectors::positions_address == 0 ||
-        BbSettings::IsSpatial(BbSettings::Get().upscaler.load(std::memory_order_relaxed)) ||
+        (BbSettings::IsSpatial(upscaler) && frame_generation == BbSettings::FrameGenOff) ||
         draw.stage_enable != u32(Gcn::ShaderStageEnable::VgtStages::Vs) ||
         ColorTarget(draw, Shader::MotionVectors::Output)) {
         return MotionPossibility::No;
