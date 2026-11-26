@@ -142,7 +142,7 @@ BB_MODS_DIR=/tmp/bine-mods bash run.sh
 
 ## Environment variables
 
-The ones a modder uses most (all are in [ENVIRONMENT.md](../ENVIRONMENT.md)):
+The ones a modder uses most (all are in [ENVIRONMENT.md](https://github.com/deadinside28/bine/blob/main/docs/ENVIRONMENT.md)):
 
 | Variable | Effect |
 |---|---|
@@ -170,4 +170,4 @@ The ones a modder uses most (all are in [ENVIRONMENT.md](../ENVIRONMENT.md)):
 - [Packages and signatures](packages.md)
 - [Frame debugger (F8)](frame-debugger.md)
 - [FAQ](faq.md)
-- [All `BB_*` variables](../ENVIRONMENT.md)
+- [All `BB_*` variables](https://github.com/deadinside28/bine/blob/main/docs/ENVIRONMENT.md)

@@ -47,6 +47,8 @@ std::unordered_map<std::pair<u64, u64>, BineDrawSemanticInfo, PairHash> pairs;
 
 BineDrawSemanticInfo MakeInfo(const PipelinePlans& plans) {
     BineDrawSemanticInfo info{};
+    info.struct_size = static_cast<uint32_t>(sizeof(BineDrawSemanticInfo));
+    info.abi_version = BINE_DEV_INSPECTOR_ABI_VERSION;
     info.vs_hash = plans.vs_hash;
     info.ps_hash = plans.ps_hash;
     if (plans.vs_hints != nullptr) {
@@ -58,9 +60,10 @@ BineDrawSemanticInfo MakeInfo(const PipelinePlans& plans) {
     }
     if (plans.vs_motion != nullptr) {
         info.camera_layout = u8(plans.vs_motion->camera_layout);
-        info.has_bone_palette = plans.vs_motion->has_bone_palette;
-        info.has_instance_matrix = plans.vs_motion->has_instance_matrix;
-        info.has_procedural_vertex_offset = plans.vs_motion->has_procedural_vertex_offset;
+        info.has_bone_palette = plans.vs_motion->has_bone_palette ? 1u : 0u;
+        info.has_instance_matrix = plans.vs_motion->has_instance_matrix ? 1u : 0u;
+        info.has_procedural_vertex_offset =
+            plans.vs_motion->has_procedural_vertex_offset ? 1u : 0u;
     }
     info.num_descriptors = plans.num_descriptors;
     return info;
@@ -149,6 +152,8 @@ bool BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemantic
         }
     }
     *out = {};
+    out->struct_size = static_cast<uint32_t>(sizeof(BineDrawSemanticInfo));
+    out->abi_version = BINE_DEV_INSPECTOR_ABI_VERSION;
     out->vs_hash = vs_hash;
     out->ps_hash = ps_hash;
     return false;

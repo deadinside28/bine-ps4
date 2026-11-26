@@ -15,7 +15,7 @@
 #include "shader/v2/inject.h"
 #include "upscale/v2_camera_tracker.h"
 
-#include "../../src/mod_api.h"
+#include "bine/mod_api.h"
 
 // Lua's headers have no extern "C" guards of their own (lua.h is a C header).
 extern "C" {

@@ -25,7 +25,7 @@ import tempfile
 import tomllib
 import zipfile
 
-# Keep in step with src/mod_api.h.
+# Keep in step with include/bine/mod_api.h.
 API_VERSION = 2
 API_MIN = 1
 
