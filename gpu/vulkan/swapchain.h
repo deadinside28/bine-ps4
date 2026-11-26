@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport vulkan: the window's swapchain: its surface, format (SDR or HDR10 PQ), present mode,
-// images with views, and the semaphores of acquire and present. Recreated on resizes; a
-// minimised (0x0) window keeps the old one until it is back.
+// bine vulkan: window swapchain management, HDR10 switching, and acquire/present sync.
 #pragma once
 
 #include <vector>
@@ -20,89 +18,86 @@ class Instance;
 
 class Swapchain {
 public:
-    Swapchain(const Instance& instance, const Frontend::WindowSDL& window);
+    Swapchain(const Instance& vk_instance, const Frontend::WindowSDL& sdl_window);
     ~Swapchain();
+
     Swapchain(const Swapchain&) = delete;
     Swapchain& operator=(const Swapchain&) = delete;
+    Swapchain(Swapchain&&) = delete;
+    Swapchain& operator=(Swapchain&&) = delete;
 
-    /// A swapchain for the window's size (`width` x `height` when the surface leaves it open).
-    void Recreate(u32 width, u32 height);
-    /// Acquires the next image; false when the swapchain has to be recreated first.
-    bool AcquireNextImage();
-    /// Presents the acquired image; false when the swapchain has to be recreated. `present_id`:
-    /// the frame's ID for the driver (VK_KHR_present_id, low latency), 0 for none; increasing.
-    bool Present(u64 present_id = 0);
+    [[nodiscard]] bool AcquireNextImage();
+    [[nodiscard]] bool Present(u64 present_id = 0);
+    void Recreate(u32 new_width, u32 new_height);
+    void SetHDR(bool enable_hdr);
 
-    /// Switches the images to HDR10 (PQ) or back, when the surface supports it.
-    void SetHDR(bool hdr);
-    bool HasHDR() const {
+    [[nodiscard]] auto GetWidth() const noexcept -> u32 {
+        return width;
+    }
+    [[nodiscard]] auto GetHeight() const noexcept -> u32 {
+        return height;
+    }
+    [[nodiscard]] auto GetImageCount() const noexcept -> u32 {
+        return image_count;
+    }
+    [[nodiscard]] auto GetExtent() const noexcept -> vk::Extent2D {
+        return extent;
+    }
+    [[nodiscard]] auto GetSurfaceFormat() const noexcept -> vk::SurfaceFormatKHR {
+        return sdr_format;
+    }
+    [[nodiscard]] auto Image() const noexcept -> vk::Image {
+        return images[image_index];
+    }
+    [[nodiscard]] auto ImageView() const noexcept -> vk::ImageView {
+        return views[image_index];
+    }
+    [[nodiscard]] auto GetImageAcquiredSemaphore() const noexcept -> vk::Semaphore {
+        return acquired[frame_index];
+    }
+    [[nodiscard]] auto GetPresentReadySemaphore() const noexcept -> vk::Semaphore {
+        return present_ready[image_index];
+    }
+    [[nodiscard]] auto IsPresentable() const noexcept -> bool {
+        return swapchain && !zero_extent;
+    }
+    [[nodiscard]] auto HasHDR() const noexcept -> bool {
         return supports_hdr;
     }
-    bool GetHDR() const {
+    [[nodiscard]] auto GetHDR() const noexcept -> bool {
         return use_hdr;
     }
 
-    bool IsPresentable() const {
-        return swapchain && !zero_extent;
-    }
-    vk::Image Image() const {
-        return images[image_index];
-    }
-    vk::ImageView ImageView() const {
-        return views[image_index];
-    }
-    /// The SDR surface format (frames and passes are made in it; HDR images take A2B10G10R10).
-    vk::SurfaceFormatKHR GetSurfaceFormat() const {
-        return sdr_format;
-    }
-    vk::Extent2D GetExtent() const {
-        return extent;
-    }
-    u32 GetWidth() const {
-        return width;
-    }
-    u32 GetHeight() const {
-        return height;
-    }
-    u32 GetImageCount() const {
-        return image_count;
-    }
-    vk::Semaphore GetImageAcquiredSemaphore() const {
-        return acquired[frame_index];
-    }
-    vk::Semaphore GetPresentReadySemaphore() const {
-        return present_ready[image_index];
-    }
-
 private:
-    void ChooseFormat();
-    void ChoosePresentMode();
-    /// Extent, image count, transform and alpha mode from the surface's capabilities.
-    void QuerySurface();
-    void Create(u32 width, u32 height);
-    /// The views and semaphores (and the swapchain unless it is being retired).
     void DestroyResources();
+    void Create(u32 new_width, u32 new_height);
+    void QuerySurface();
+    void ChoosePresentMode();
+    void ChooseFormat();
 
     const Instance& instance;
-    vk::SurfaceKHR surface;
+    vk::SurfaceKHR surface{};
     vk::SwapchainKHR swapchain{};
-    vk::SurfaceFormatKHR sdr_format{};
-    vk::PresentModeKHR present_mode = vk::PresentModeKHR::eFifo;
-    vk::Extent2D extent{};
-    vk::SurfaceTransformFlagBitsKHR transform = vk::SurfaceTransformFlagBitsKHR::eIdentity;
-    vk::CompositeAlphaFlagBitsKHR composite_alpha = vk::CompositeAlphaFlagBitsKHR::eOpaque;
     std::vector<vk::Image> images;
     std::vector<vk::ImageView> views;
-    std::vector<vk::Semaphore> acquired;      ///< per frame in flight
-    std::vector<vk::Semaphore> present_ready; ///< per image
+    std::vector<vk::Semaphore> acquired;
+    std::vector<vk::Semaphore> present_ready;
+
+    vk::SurfaceFormatKHR sdr_format{};
+    vk::PresentModeKHR present_mode{vk::PresentModeKHR::eFifo};
+    vk::Extent2D extent{};
+    vk::SurfaceTransformFlagBitsKHR transform{vk::SurfaceTransformFlagBitsKHR::eIdentity};
+    vk::CompositeAlphaFlagBitsKHR composite_alpha{vk::CompositeAlphaFlagBitsKHR::eOpaque};
+
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;
     u32 image_index = 0;
     u32 frame_index = 0;
-    bool needs_recreation = true;
-    bool zero_extent = false; ///< the surface was 0x0 (minimised) at the last Create
+
+    bool zero_extent = false;
     bool use_hdr = false;
+    bool needs_recreation = true;
     bool supports_hdr = false;
 };
 

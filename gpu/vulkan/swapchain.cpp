@@ -1,56 +1,69 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "vulkan/swapchain.h"
-#include "shim/bb_env.h"
-#include "render/submit_mutex.h"
-#include "render/vk_low_latency.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <array>
 #include <limits>
+#include <string_view>
 
+#include "bbport_timeline.h"
 #include "core/emulator_settings.h"
+#include "render/submit_mutex.h"
+#include "render/vk_low_latency.h"
 #include "sdl_window.h"
+#include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
-#include "bbport_timeline.h"
 
 namespace Vulkan {
 
 namespace {
 
-/// Rec.2020 with the PQ curve: what HDR games output. Other HDR spaces would need conversions.
-constexpr vk::SurfaceFormatKHR HdrFormat{
-    .format = vk::Format::eA2B10G10R10UnormPack32,
-    .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
+constexpr vk::SurfaceFormatKHR kHdr10PqFormat{
+    vk::Format::eA2B10G10R10UnormPack32,
+    vk::ColorSpaceKHR::eHdr10St2084EXT,
 };
 
-vk::PresentModeKHR RequestedPresentMode() {
-    const auto name = EmulatorSettings.GetPresentMode();
-    if (name == "Fifo") {
-        return vk::PresentModeKHR::eFifo;
+[[nodiscard]] vk::PresentModeKHR ParseRequestedPresentMode() {
+    const std::string_view setting = EmulatorSettings.GetPresentMode();
+    struct ModeEntry {
+        std::string_view name;
+        vk::PresentModeKHR mode;
+    };
+    constexpr std::array<ModeEntry, 4> kModes = {{
+        {"Fifo", vk::PresentModeKHR::eFifo},
+        {"Immediate", vk::PresentModeKHR::eImmediate},
+        {"FifoRelaxed", vk::PresentModeKHR::eFifoRelaxed},
+        {"Mailbox", vk::PresentModeKHR::eMailbox},
+    }};
+    for (const auto& entry : kModes) {
+        if (entry.name == setting) {
+            return entry.mode;
+        }
     }
-    if (name == "Immediate") {
-        return vk::PresentModeKHR::eImmediate;
-    }
-    if (name == "FifoRelaxed") {
-        return vk::PresentModeKHR::eFifoRelaxed;
-    }
-    if (name != "Mailbox") {
-        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, using Mailbox", name);
-    }
+    LOG_ERROR(Render_Vulkan, "Unknown present mode {}, using Mailbox", setting);
     return vk::PresentModeKHR::eMailbox;
+}
+
+[[nodiscard]] vk::ImageView CreateSwapchainView(vk::Device device, vk::Image img, vk::Format fmt) {
+    vk::ImageViewCreateInfo ci{};
+    ci.image = img;
+    ci.viewType = vk::ImageViewType::e2D;
+    ci.format = fmt;
+    ci.subresourceRange = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+    return Check<"create swapchain view">(device.createImageView(ci));
 }
 
 } // namespace
 
-Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window)
-    : instance{instance_}, surface{CreateSurface(instance.GetInstance(), window)} {
+Swapchain::Swapchain(const Instance& vk_instance, const Frontend::WindowSDL& sdl_window)
+    : instance{vk_instance}, surface{CreateSurface(instance.GetInstance(), sdl_window)} {
     ChooseFormat();
     ChoosePresentMode();
-    Create(u32(window.GetWidth()), u32(window.GetHeight()));
+    Create(static_cast<u32>(sdl_window.GetWidth()), static_cast<u32>(sdl_window.GetHeight()));
 }
 
 Swapchain::~Swapchain() {
@@ -63,28 +76,27 @@ Swapchain::~Swapchain() {
 }
 
 void Swapchain::ChooseFormat() {
-    const auto formats =
+    const auto surface_formats =
         Check<"query surface formats">(instance.GetPhysicalDevice().getSurfaceFormatsKHR(surface));
-    supports_hdr = EmulatorSettings.IsHdrAllowed() && std::ranges::contains(formats, HdrFormat);
-    // A single undefined format: the surface takes any.
-    if (formats.size() == 1 && formats[0].format == vk::Format::eUndefined) {
-        sdr_format = {vk::Format::eR8G8B8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear};
+    supports_hdr =
+        EmulatorSettings.IsHdrAllowed() && std::ranges::contains(surface_formats, kHdr10PqFormat);
+
+    if (surface_formats.size() == 1 && surface_formats[0].format == vk::Format::eUndefined) {
+        sdr_format = vk::SurfaceFormatKHR{vk::Format::eR8G8B8A8Unorm,
+                                          vk::ColorSpaceKHR::eSrgbNonlinear};
         return;
     }
-    const auto it = std::ranges::find_if(formats, [](const vk::SurfaceFormatKHR& f) {
-        return f.format == vk::Format::eR8G8B8A8Unorm || f.format == vk::Format::eB8G8R8A8Unorm;
+    const auto match = std::ranges::find_if(surface_formats, [](const vk::SurfaceFormatKHR& sf) {
+        return sf.format == vk::Format::eR8G8B8A8Unorm || sf.format == vk::Format::eB8G8R8A8Unorm;
     });
-    ASSERT_MSG(it != formats.end(), "the surface has no RGBA8 or BGRA8 format");
-    sdr_format = *it;
+    ASSERT_MSG(match != surface_formats.end(), "the surface has no RGBA8 or BGRA8 format");
+    sdr_format = *match;
 }
 
 void Swapchain::ChoosePresentMode() {
-    const auto [result, modes] = instance.GetPhysicalDevice().getSurfacePresentModesKHR(surface);
-    present_mode = RequestedPresentMode();
+    const auto [res, available] = instance.GetPhysicalDevice().getSurfacePresentModesKHR(surface);
+    present_mode = ParseRequestedPresentMode();
 #ifdef _WIN32
-    // NVIDIA on Windows: Mailbox held vkAcquireNextImageKHR ~100 ms whenever the GPU was busy,
-    // then showed three frames at once (GTX 1050 laptop: presents 3 in a row, gaps of 100-160 ms);
-    // FIFO showed every frame as it came at the same frame rate. BB_NVIDIA_MAILBOX=1 keeps Mailbox.
     if (present_mode == vk::PresentModeKHR::eMailbox && instance.GetVendorID() == 0x10DE &&
         !bb_env("BB_NVIDIA_MAILBOX")) {
         std::printf("Swapchain: Mailbox -> FIFO on NVIDIA (Windows: Mailbox shows frames in "
@@ -92,215 +104,207 @@ void Swapchain::ChoosePresentMode() {
         present_mode = vk::PresentModeKHR::eFifo;
     }
 #endif
-    if (result != vk::Result::eSuccess || !std::ranges::contains(modes, present_mode)) {
-        // FIFO is always there. FIFO Relaxed (not on Mesa's Wayland surfaces) falls back to
-        // Mailbox, which also presents a late frame at once instead of locking to half the
-        // refresh rate as FIFO does.
-        const bool mailbox = result == vk::Result::eSuccess &&
-                             present_mode == vk::PresentModeKHR::eFifoRelaxed &&
-                             std::ranges::contains(modes, vk::PresentModeKHR::eMailbox);
-        const auto fallback = mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eFifo;
-        LOG_WARNING(Render_Vulkan, "Present mode {} is not supported, using {}",
-                    vk::to_string(present_mode), vk::to_string(fallback));
-        present_mode = fallback;
+    if (res == vk::Result::eSuccess && std::ranges::contains(available, present_mode)) {
+        return;
     }
+    const bool use_mailbox = (res == vk::Result::eSuccess) &&
+                             (present_mode == vk::PresentModeKHR::eFifoRelaxed) &&
+                             std::ranges::contains(available, vk::PresentModeKHR::eMailbox);
+    const auto chosen_fallback =
+        use_mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eFifo;
+    LOG_WARNING(Render_Vulkan, "Present mode {} is not supported, using {}",
+                vk::to_string(present_mode), vk::to_string(chosen_fallback));
+    present_mode = chosen_fallback;
 }
 
 void Swapchain::QuerySurface() {
     const auto caps = Check<"query surface capabilities">(
         instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface));
-    extent = caps.currentExtent;
-    if (extent.width == std::numeric_limits<u32>::max()) {
-        // The surface takes the swapchain's size.
+    if (caps.currentExtent.width == std::numeric_limits<u32>::max()) {
         extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    } else {
+        extent = caps.currentExtent;
     }
-    // One image more than the minimum: one to draw into while the others are shown.
-    // BB_SWAPCHAIN_IMAGES=N: N images (within the surface's limits).
-    static const u32 wanted_images = [] {
+
+    static const u32 requested_images = [] {
         const char* env = bb_env("BB_SWAPCHAIN_IMAGES");
-        return env ? u32(std::strtoul(env, nullptr, 10)) : 0u;
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
     }();
-    image_count = wanted_images ? std::max(wanted_images, caps.minImageCount) : caps.minImageCount + 1;
-    if (caps.maxImageCount > 0) {
+    image_count = requested_images != 0u ? std::max(requested_images, caps.minImageCount)
+                                         : (caps.minImageCount + 1u);
+    if (caps.maxImageCount > 0u) {
         image_count = std::min(image_count, caps.maxImageCount);
     }
-    transform = caps.supportedTransforms & vk::SurfaceTransformFlagBitsKHR::eIdentity
+
+    transform = (caps.supportedTransforms & vk::SurfaceTransformFlagBitsKHR::eIdentity)
                     ? vk::SurfaceTransformFlagBitsKHR::eIdentity
                     : caps.currentTransform;
-    composite_alpha = caps.supportedCompositeAlpha & vk::CompositeAlphaFlagBitsKHR::eOpaque
+    composite_alpha = (caps.supportedCompositeAlpha & vk::CompositeAlphaFlagBitsKHR::eOpaque)
                           ? vk::CompositeAlphaFlagBitsKHR::eOpaque
                           : vk::CompositeAlphaFlagBitsKHR::eInherit;
 }
 
-void Swapchain::Create(u32 width_, u32 height_) {
-    width = width_;
-    height = height_;
+void Swapchain::Create(u32 new_width, u32 new_height) {
+    width = new_width;
+    height = new_height;
     needs_recreation = false;
 
-    // A minimised window has a 0x0 surface (issue #31) and no swapchain can have that extent:
-    // the old one stays (presents are skipped) until the window is back.
     QuerySurface();
-    zero_extent = extent.width == 0 || extent.height == 0;
+    zero_extent = (extent.width == 0u || extent.height == 0u);
     if (zero_extent) {
         needs_recreation = true;
         return;
     }
 
-    // The old swapchain is retired through oldSwapchain, not destroyed first: NVIDIA's Wayland
-    // WSI keeps a tearing controller per swapchain and rejected a fresh one on the same surface
-    // ("Surface already has a tearing controller", SurfaceLost).
     DestroyResources();
-    const vk::Device device = instance.GetDevice();
-    const std::array families = {instance.GetGraphicsQueueFamilyIndex(),
-                                 instance.GetPresentQueueFamilyIndex()};
-    const bool exclusive = families[0] == families[1];
-    const auto format = use_hdr ? HdrFormat : sdr_format;
-    const vk::SwapchainKHR old = swapchain;
-    // Low latency (NVIDIA Reflex, render/vk_low_latency): the swapchain takes the driver's
-    // latency mode when the device has VK_NV_low_latency2.
-    const vk::SwapchainLatencyCreateInfoNV latency{.latencyModeEnable = true};
-    swapchain = Check<"create swapchain">(device.createSwapchainKHR({
-        .pNext = instance.HasLowLatency() ? &latency : nullptr,
-        .surface = surface,
-        .minImageCount = image_count,
-        .imageFormat = format.format,
-        .imageColorSpace = format.colorSpace,
-        .imageExtent = extent,
-        .imageArrayLayers = 1,
-        .imageUsage = vk::ImageUsageFlagBits::eColorAttachment |
-                      vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
-        .imageSharingMode = exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent,
-        .queueFamilyIndexCount = exclusive ? 1u : 2u,
-        .pQueueFamilyIndices = families.data(),
-        .preTransform = transform,
-        .compositeAlpha = composite_alpha,
-        .presentMode = present_mode,
-        .clipped = true,
-        .oldSwapchain = old,
-    }));
-    if (old) {
-        LowLatency::Get().SwapchainDestroying(old);
-        device.destroySwapchainKHR(old);
+    const vk::Device dev = instance.GetDevice();
+    const std::array queue_families = {instance.GetGraphicsQueueFamilyIndex(),
+                                       instance.GetPresentQueueFamilyIndex()};
+    const bool single_queue = (queue_families[0] == queue_families[1]);
+    const vk::SurfaceFormatKHR active_fmt = use_hdr ? kHdr10PqFormat : sdr_format;
+    const vk::SwapchainKHR retired = swapchain;
+
+    vk::SwapchainLatencyCreateInfoNV nv_latency{};
+    nv_latency.latencyModeEnable = VK_TRUE;
+
+    vk::SwapchainCreateInfoKHR sc_ci{};
+    sc_ci.pNext = instance.HasLowLatency() ? &nv_latency : nullptr;
+    sc_ci.surface = surface;
+    sc_ci.minImageCount = image_count;
+    sc_ci.imageFormat = active_fmt.format;
+    sc_ci.imageColorSpace = active_fmt.colorSpace;
+    sc_ci.imageExtent = extent;
+    sc_ci.imageArrayLayers = 1u;
+    sc_ci.imageUsage = vk::ImageUsageFlagBits::eColorAttachment |
+                       vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+    sc_ci.imageSharingMode =
+        single_queue ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
+    sc_ci.queueFamilyIndexCount = single_queue ? 1u : 2u;
+    sc_ci.pQueueFamilyIndices = queue_families.data();
+    sc_ci.preTransform = transform;
+    sc_ci.compositeAlpha = composite_alpha;
+    sc_ci.presentMode = present_mode;
+    sc_ci.clipped = VK_TRUE;
+    sc_ci.oldSwapchain = retired;
+
+    swapchain = Check<"create swapchain">(dev.createSwapchainKHR(sc_ci));
+    if (retired) {
+        LowLatency::Get().SwapchainDestroying(retired);
+        dev.destroySwapchainKHR(retired);
     }
     LowLatency::Get().SwapchainCreated(swapchain);
 
-    images = Check<"get swapchain images">(device.getSwapchainImagesKHR(swapchain));
-    image_count = u32(images.size());
-    static vk::PresentModeKHR logged_mode{};
-    static u32 logged_images = 0;
-    if (logged_mode != present_mode || logged_images != image_count) {
-        logged_mode = present_mode;
-        logged_images = image_count;
+    images = Check<"get swapchain images">(dev.getSwapchainImagesKHR(swapchain));
+    image_count = static_cast<u32>(images.size());
+
+    static vk::PresentModeKHR last_mode{};
+    static u32 last_count = 0;
+    if (last_mode != present_mode || last_count != image_count) {
+        last_mode = present_mode;
+        last_count = image_count;
         std::printf("Swapchain: %s, %u images, %ux%u\n", vk::to_string(present_mode).c_str(),
                     image_count, extent.width, extent.height);
     }
+
     views.resize(image_count);
     acquired.resize(image_count);
     present_ready.resize(image_count);
-    for (u32 i = 0; i < image_count; ++i) {
-        views[i] = Check<"create swapchain view">(device.createImageView({
-            .image = images[i],
-            .viewType = vk::ImageViewType::e2D,
-            .format = format.format,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        }));
-        acquired[i] = Check<"create swapchain semaphore">(device.createSemaphore({}));
-        present_ready[i] = Check<"create swapchain semaphore">(device.createSemaphore({}));
-        SetObjectName(device, images[i], "swapchain image {}", i);
-        SetObjectName(device, views[i], "swapchain view {}", i);
-        SetObjectName(device, acquired[i], "swapchain acquired {}", i);
-        SetObjectName(device, present_ready[i], "swapchain present ready {}", i);
+    for (u32 idx = 0; idx < image_count; ++idx) {
+        views[idx] = CreateSwapchainView(dev, images[idx], active_fmt.format);
+        acquired[idx] = Check<"create swapchain semaphore">(dev.createSemaphore({}));
+        present_ready[idx] = Check<"create swapchain semaphore">(dev.createSemaphore({}));
+        SetObjectName(dev, images[idx], "swapchain image {}", idx);
+        SetObjectName(dev, views[idx], "swapchain view {}", idx);
+        SetObjectName(dev, acquired[idx], "swapchain acquired {}", idx);
+        SetObjectName(dev, present_ready[idx], "swapchain present ready {}", idx);
     }
     frame_index = 0;
 }
 
 void Swapchain::DestroyResources() {
-    const vk::Device device = instance.GetDevice();
-    // The semaphores and views may still be in use by the last presents.
-    vk::Result idle_result = vk::Result::eSuccess;
+    const vk::Device dev = instance.GetDevice();
+    vk::Result wait_res = vk::Result::eSuccess;
     {
-        // Device-wide wait: externally synchronized with every queue call, including a present
-        // released from submit_mutex by BB_PRESENT_UNLOCKED.
-        SubmitLock bine_queue_lock{QueueMutex(), "swapchain.waitIdle"};
-        idle_result = device.waitIdle();
+        SubmitLock queue_guard{QueueMutex(), "swapchain.waitIdle"};
+        wait_res = dev.waitIdle();
     }
-    if (idle_result != vk::Result::eSuccess) {
+    if (wait_res != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan, "Device idle wait before swapchain changes: {}",
-                    vk::to_string(idle_result));
+                    vk::to_string(wait_res));
     }
-    for (const auto view : views) {
-        device.destroyImageView(view);
+    for (const vk::ImageView view : views) {
+        dev.destroyImageView(view);
     }
-    for (const auto semaphore : acquired) {
-        device.destroySemaphore(semaphore);
+    for (const vk::Semaphore sem : acquired) {
+        dev.destroySemaphore(sem);
     }
-    for (const auto semaphore : present_ready) {
-        device.destroySemaphore(semaphore);
+    for (const vk::Semaphore sem : present_ready) {
+        dev.destroySemaphore(sem);
     }
     views.clear();
     acquired.clear();
     present_ready.clear();
 }
 
-void Swapchain::Recreate(u32 width_, u32 height_) {
-    LOG_DEBUG(Render_Vulkan, "Recreating the swapchain: {}x{}, HDR {}", width_, height_, use_hdr);
-    Create(width_, height_);
+void Swapchain::Recreate(u32 new_width, u32 new_height) {
+    LOG_DEBUG(Render_Vulkan, "Recreating the swapchain: {}x{}, HDR {}", new_width, new_height,
+              use_hdr);
+    Create(new_width, new_height);
 }
 
-void Swapchain::SetHDR(bool hdr) {
-    if (use_hdr == hdr) {
+void Swapchain::SetHDR(bool enable_hdr) {
+    if (use_hdr == enable_hdr) {
         return;
     }
-    use_hdr = hdr;
+    use_hdr = enable_hdr;
     Recreate(width, height);
 }
 
 bool Swapchain::AcquireNextImage() {
-    const vk::Result result = instance.GetDevice().acquireNextImageKHR(
+    const vk::Result res = instance.GetDevice().acquireNextImageKHR(
         swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], VK_NULL_HANDLE,
         &image_index);
-    switch (result) {
-    case vk::Result::eSuccess:
-        break;
-    case vk::Result::eSuboptimalKHR:
-    case vk::Result::eErrorSurfaceLostKHR:
-    case vk::Result::eErrorOutOfDateKHR:
-    case vk::Result::eErrorUnknown:
+    if (res == vk::Result::eSuboptimalKHR || res == vk::Result::eErrorSurfaceLostKHR ||
+        res == vk::Result::eErrorOutOfDateKHR || res == vk::Result::eErrorUnknown) {
         needs_recreation = true;
-        break;
-    default:
-        Check<"acquire a swapchain image">(result);
+    } else if (res != vk::Result::eSuccess) {
+        Check<"acquire a swapchain image">(res);
     }
     return !needs_recreation;
 }
 
 bool Swapchain::Present(u64 present_id) {
-    // The frame's ID (VK_KHR_present_id): the driver pairs the present with the frame's
-    // submissions and markers (low latency). Zero: none (generated and blank frames).
-    const vk::PresentIdKHR id_info{.swapchainCount = 1, .pPresentIds = &present_id};
-    const vk::PresentInfoKHR info{
-        .pNext = present_id != 0 && instance.HasPresentId() && instance.HasLowLatency() ? &id_info
-                                                                                        : nullptr,
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &present_ready[image_index],
-        .swapchainCount = 1,
-        .pSwapchains = &swapchain,
-        .pImageIndices = &image_index,
-    };
-    const auto present_start = BbTimeline::Now();
-    vk::Result result;
+    vk::PresentIdKHR id_ext{};
+    id_ext.swapchainCount = 1u;
+    id_ext.pPresentIds = &present_id;
+
+    const bool attach_id =
+        (present_id != 0ull) && instance.HasPresentId() && instance.HasLowLatency();
+
+    vk::PresentInfoKHR present_ci{};
+    present_ci.pNext = attach_id ? &id_ext : nullptr;
+    present_ci.waitSemaphoreCount = 1u;
+    present_ci.pWaitSemaphores = &present_ready[image_index];
+    present_ci.swapchainCount = 1u;
+    present_ci.pSwapchains = &swapchain;
+    present_ci.pImageIndices = &image_index;
+
+    const auto start_ticks = BbTimeline::Now();
+    vk::Result res = vk::Result::eSuccess;
     {
-        SubmitLock bine_queue_lock{QueueMutex(), "swapchain.present"};
-        result = instance.GetPresentQueue().presentKHR(info);
+        SubmitLock queue_guard{QueueMutex(), "swapchain.present"};
+        res = instance.GetPresentQueue().presentKHR(present_ci);
     }
-    BbTimeline::Note(BbTimeline::Presented, 0, u64(BbTimeline::Now() - present_start));
-    if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+    BbTimeline::Note(BbTimeline::Presented, 0,
+                     static_cast<u64>(BbTimeline::Now() - start_ticks));
+
+    if (res == vk::Result::eErrorOutOfDateKHR || res == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
-        Check<"present">(result);
+        Check<"present">(res);
     }
-    frame_index = (frame_index + 1) % image_count;
+    frame_index = (frame_index + 1u) % image_count;
     return !needs_recreation;
 }
 
