@@ -497,11 +497,63 @@ void RetireUpTo(u64 completed_tick) noexcept;
 /// the GPU tick first (the per-frame boundary); the per-draw call only reads the known tick.
 void RetireCompleted(Scheduler& scheduler, bool refresh = false) noexcept;
 
+/// Pure dirty-state tracker for Transfer -> Compute synchronization before prep-dispatch.
+struct PrepTransferTracker {
+    std::atomic<bool> dirty{false};
+
+    void Note() noexcept {
+        dirty.store(true, std::memory_order_release);
+    }
+
+    void Clear() noexcept {
+        dirty.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool IsDirty() const noexcept {
+        return dirty.load(std::memory_order_acquire);
+    }
+
+    /// Returns whether a Transfer -> Compute barrier is needed and clears the dirty flag.
+    [[nodiscard]] bool Consume(bool narrow_enabled) noexcept {
+        if (!narrow_enabled) {
+            return true;
+        }
+        return dirty.exchange(false, std::memory_order_acq_rel);
+    }
+};
+
+/// Builds the memory barrier emitted before a prep-dispatch (DispatchChunks / DispatchSlotListVk).
+[[nodiscard]] inline vk::MemoryBarrier2 MakePrepBeforeBarrier(bool need_transfer) noexcept {
+    vk::PipelineStageFlags2 src_stage =
+        vk::PipelineStageFlagBits2::eHost | vk::PipelineStageFlagBits2::eComputeShader;
+    vk::AccessFlags2 src_access =
+        vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eShaderStorageWrite;
+    if (need_transfer) {
+        src_stage |= vk::PipelineStageFlagBits2::eTransfer;
+        src_access |= vk::AccessFlagBits2::eTransferWrite;
+    }
+    vk::MemoryBarrier2 barrier{};
+    barrier.srcStageMask = src_stage;
+    barrier.srcAccessMask = src_access;
+    barrier.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+    barrier.dstAccessMask =
+        vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite;
+    return barrier;
+}
+
+[[nodiscard]] bool PrepBarrierNarrowEnabled() noexcept;
+[[nodiscard]] bool PreDispatchLookaheadEnabled() noexcept;
+void NotePrepTransferDirty() noexcept;
+void ClearPrepTransferDirty() noexcept;
+[[nodiscard]] bool PrepTransferDirty() noexcept;
+[[nodiscard]] bool ConsumePrepTransferDirty() noexcept;
+
 /// GPU thread, before the graphics pass opens: uploads each chunk's input records into the
 /// device rows with the shared compute pipeline, in `chunks` order, then emits one compute ->
 /// vertex|fragment shader-write/read barrier.
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
-                    std::span<const SlotChunk> chunks, u64 rows_bda = 0) noexcept;
+                    std::span<const SlotChunk> chunks, u64 rows_bda = 0,
+                    bool need_transfer_barrier = true) noexcept;
 
 /// Whether a pre-dispatch wave is packed into one slot-list dispatch
 /// (BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT; on unless set to 0).

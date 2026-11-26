@@ -486,6 +486,10 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether queued prep chunks are dispatched ahead of an open secondary pass
 /// (BB_GAME_VK_DIRECT_PREDISPATCH; on unless set to 0).
 [[nodiscard]] bool PreDispatchEnabled() noexcept;
+/// Collects slot chunks from already-published spans in the span buckets for lookahead
+/// pre-dispatch (BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD).
+void CollectPublishedPrepChunks(const PrepChunkPool& pool,
+                                std::vector<PendingPrepChunk>& out) noexcept;
 /// Whether one open pass may carry inline draws and executeCommands together
 /// (VK_KHR_maintenance7; BB_GAME_VK_DIRECT_MIXED_PASS; on unless set to 0).
 [[nodiscard]] bool MixedPassEnabled() noexcept;

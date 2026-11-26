@@ -30,6 +30,7 @@
 #include "buffers/buffer_cache_budget.h"
 #include "gnm_lib/bbport_hot_consts.h"
 #include "memory/dirty_tracker.h"
+#include "render/game_vk_prep_arena.h"
 #include "render/pipeline.h"
 #include "render/v2_vsharp_bind.h"
 #include "vulkan/instance.h"
@@ -255,6 +256,7 @@ BufferCache::BufferCache(const Vulkan::Instance& bine_instance, Vulkan::Schedule
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bine_bdaPagetableSize, MemoryType::DeviceLocal, "BDA Page Table Buffer");
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bine_bdaPagetableSize, 0u);
+    Vulkan::GameVkDirect::NotePrepTransferDirty();
 }
 
 BufferCache::~BufferCache() {

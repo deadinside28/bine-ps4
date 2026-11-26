@@ -11,6 +11,7 @@
 #include <vulkan/vulkan_format_traits.hpp>
 
 #include "bbport_toggles.h"
+#include "render/game_vk_prep_arena.h"
 #include "render/gcn_to_vk.h"
 #include "render/settled_census.h"
 #include "render/vk_gpu_profiler.h"
@@ -180,6 +181,9 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size
     }
     B().pending_stages |= stage;
     B().pending_writes |= access & WriteAccesses;
+    if ((access & AccessBit::eTransferWrite) && buffer != nullptr && buffer->CpuAddr() != 0) {
+        GameVkDirect::NotePrepTransferDirty();
+    }
 }
 
 void Runtime::AccessGuestBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
@@ -292,6 +296,14 @@ void Runtime::FlushBarriers() {
             .pImageMemoryBarriers = images.data(),
         });
     });
+    if (tls_barriers == nullptr && memory && (B().pending_writes & AccessBit::eTransferWrite)) {
+        if (!GameVkDirect::PrepTransferDirty()) {
+            prelude_transfer_dirty = false;
+        }
+        if (!prelude_transfer_dirty) {
+            GameVkDirect::ClearPrepTransferDirty();
+        }
+    }
     B().pending_stages = {};
     B().pending_writes = {};
     B().image_barriers.clear();
@@ -505,6 +517,10 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
         scheduler.RecordBeforePass([dst = dst->Handle(), offset, size, value](vk::CommandBuffer cmdbuf) {
             cmdbuf.fillBuffer(dst, offset, size, value);
         })) {
+        if (dst != nullptr && dst->CpuAddr() != 0) {
+            prelude_transfer_dirty = true;
+            GameVkDirect::NotePrepTransferDirty();
+        }
         return;
     }
     scheduler.EndRendering();

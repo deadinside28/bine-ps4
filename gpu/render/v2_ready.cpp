@@ -27,6 +27,7 @@
 #include "common/assert.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/bindless.h"
+#include "render/game_vk_prep_arena.h"
 #include "render/pass_light.h"
 #include "render/pass_record.h"
 #include "render/pass_pool.h"
@@ -1026,6 +1027,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         ReadyPackTableMasks(ctrl.image_set_mask, ctrl.sampler_set_mask), std::memory_order_relaxed);
     runtime.UpdateBuffer(created->control_buffer.get(), 0,
                          std::span<const u8>{reinterpret_cast<const u8*>(&ctrl), sizeof(ctrl)});
+    GameVkDirect::NotePrepTransferDirty();
 
     created->shadow_images.resize(u64(created->image_sets) * ReadyImageWays);
     created->shadow_samplers.resize(u64(created->sampler_sets) * ReadySamplerWays);
@@ -1600,10 +1602,12 @@ bool FlushDirtyTables(bool inside_pass) {
         const vk::DescriptorSet new_set = AllocateReadySetLocked(s, device, new_pool);
         const vk::DescriptorPool old_pool = std::exchange(s.set_pool, new_pool);
         const vk::DescriptorSet old_set = std::exchange(s.set, new_set);
+        bool wrote_table_transfer = false;
         if (new_img) {
             auto old_buf = std::exchange(s.image_table_buffer, std::move(new_img));
             s.retired_tables.push_back({tick, old_pool, old_set, std::move(old_buf)});
             s.runtime->FillBuffer(s.image_table_buffer.get(), 0, image_bytes, 0u);
+            wrote_table_transfer = true;
         } else if (old_set) {
             s.retired_tables.push_back({tick, old_pool, old_set, nullptr});
         }
@@ -1611,6 +1615,10 @@ bool FlushDirtyTables(bool inside_pass) {
             auto old_buf = std::exchange(s.sampler_table_buffer, std::move(new_smp));
             s.retired_tables.push_back({tick, {}, {}, std::move(old_buf)});
             s.runtime->FillBuffer(s.sampler_table_buffer.get(), 0, sampler_bytes, 0u);
+            wrote_table_transfer = true;
+        }
+        if (wrote_table_transfer) {
+            GameVkDirect::NotePrepTransferDirty();
         }
         VideoCore::Buffer* pt_buf = s.buffer_cache->GetBdaPageTableBuffer();
         UpdateSet4Bindings(device, s.set, pt_buf, s.image_table_buffer.get(),
@@ -1624,6 +1632,7 @@ bool FlushDirtyTables(bool inside_pass) {
         s.runtime->FillBuffer(s.image_table_buffer.get(), 0, image_bytes, 0u);
         s.runtime->FillBuffer(s.sampler_table_buffer.get(), 0, sampler_bytes, 0u);
         s.table_needs_zero = false;
+        GameVkDirect::NotePrepTransferDirty();
     }
 
     const auto collect_runs = [](std::vector<u8>& dirty, u32 count,
@@ -1693,6 +1702,7 @@ bool FlushDirtyTables(bool inside_pass) {
             off += bytes;
             staging.Flush();
             s.runtime->CopyBuffer(staging.buffer, s.image_table_buffer.get(), copies);
+            GameVkDirect::NotePrepTransferDirty();
         }
         if (!smp_runs.empty()) {
             std::vector<vk::BufferCopy> copies;
@@ -1707,6 +1717,7 @@ bool FlushDirtyTables(bool inside_pass) {
             }
             staging.Flush();
             s.runtime->CopyBuffer(staging.buffer, s.sampler_table_buffer.get(), copies);
+            GameVkDirect::NotePrepTransferDirty();
         }
     }
 
@@ -1720,6 +1731,7 @@ bool FlushDirtyTables(bool inside_pass) {
             s.control_buffer.get(), offsetof(ReadyControlBuffer, epoch),
             std::span<const u8>{reinterpret_cast<const u8*>(ctrl_header.data()),
                                 sizeof(ctrl_header)});
+        GameVkDirect::NotePrepTransferDirty();
         s.epoch_dirty = false;
         s.mask_dirty = false;
     }
