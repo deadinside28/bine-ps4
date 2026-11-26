@@ -10,16 +10,18 @@
 #include "fsr411.h"
 #include "shim/bb_env.h"
 
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <map>
-#include <string_view>
+#include <bit>
+#include <initializer_list>
 #include <vector>
+#include <string_view>
+#include <map>
+#include <fstream>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cmath>
+#include <array>
+#include <algorithm>
 
 namespace Fsr411 {
 
@@ -99,87 +101,98 @@ constexpr Rules kFp8Emulated = [] {
 constexpr uint32_t kNavi2Tiles[13][2] = {{0, 0},  {64, 1}, {64, 1}, {64, 1}, {64, 1}, {64, 1}, {64, 1},
                                          {64, 1}, {64, 1}, {64, 1}, {64, 1}, {8, 4},  {64, 1}};
 constexpr Rules kNavi2 = FullModel("INT8 (RDNA2)", "navi2/", kNavi2Tiles, {16, 16}, {32, 32}, 4);
+constexpr Rules MakeRules(const char* label, const char* subdir, std::array<uint8_t, 9> active_shifts,
+                        uint32_t align, uint32_t scratch_1080, uint32_t scratch_2160,
+                        uint32_t init_sz, std::initializer_list<PassDesc> list) {
+    Rules out{};
+    out.name = label;
+    out.folder = subdir;
+    out.tensor_shift.fill(kNoTensor);
+    for (size_t i = 0; i < active_shifts.size(); ++i) {
+        out.tensor_shift[i] = active_shifts[i];
+    }
+    out.post_align = align;
+    out.scratch[0] = scratch_1080;
+    out.scratch[1] = scratch_2160;
+    out.initializer_size = init_sz;
+    for (const PassDesc& item : list) {
+        out.passes[out.pass_count++] = item;
+    }
+    return out;
+}
+
+constexpr PassDesc SpdStage() { return {"spd", Kind::Spd, 0, {}}; }
+constexpr PassDesc PreStage(uint32_t tx, uint32_t ty) {
+    return {"prepass", Kind::Prepass, 0, {tx, ty}};
+}
+constexpr PassDesc BorderStage(const char* tag, uint8_t lvl) {
+    return {tag, Kind::Border, lvl, {}};
+}
+constexpr PassDesc ModelStage(const char* tag, uint8_t lvl, uint32_t tx, uint32_t ty) {
+    return {tag, Kind::Model, lvl, {tx, ty}};
+}
+constexpr PassDesc PostStage(uint32_t tx, uint32_t ty) {
+    return {"postpass", Kind::Postpass, 0, {tx, ty}};
+}
+constexpr PassDesc RcasStage() { return {"rcas", Kind::Rcas, 0, {}}; }
+
 /// FSR 4.1.2's small INT8 model (ffxProvider_FSR4Lite_Int8; AMD's driver gives it to the Steam
 /// Deck's and RDNA 3.5 APUs): 12 dispatches, three model passes at 1/2 and 1/4 of the output,
 /// its own weights (27392 bytes). pass1 has two border clears (pass1_postb: the
 /// second, at 1/4). Nine tensors in the size table.
-constexpr Rules kLite = [] {
-    Rules r{"INT8 Lite", "lite/", {}, 0, 4, {1, 0, 1, 2, 2, 1, 0, 0, 0},
-            {25027392u, 99820992u}, 27392};
-    for (uint32_t i = 9; i < r.tensor_shift.size(); ++i) {
-        r.tensor_shift[i] = kNoTensor;
-    }
-    const PassDesc passes[] = {
-        {"spd", Kind::Spd, 0, {}},
-        {"prepass", Kind::Prepass, 0, {16, 16}},
-        {"pass0_post", Kind::Border, 1, {}},
-        {"pass1", Kind::Model, 1, {32, 4}},
-        {"pass1_post", Kind::Border, 1, {}},
-        {"pass1_postb", Kind::Border, 2, {}},
-        {"pass2", Kind::Model, 2, {64, 1}},
-        {"pass2_post", Kind::Border, 2, {}},
-        {"pass3", Kind::Model, 2, {64, 1}},
-        {"pass3_post", Kind::Border, 1, {}},
-        {"postpass", Kind::Postpass, 0, {32, 32}},
-        {"rcas", Kind::Rcas, 0, {}},
-    };
-    for (const PassDesc& p : passes) {
-        r.passes[r.pass_count++] = p;
-    }
-    return r;
-}();
+constexpr Rules kLite = MakeRules(
+    "INT8 Lite", "lite/", {1, 0, 1, 2, 2, 1, 0, 0, 0}, 4, 25027392u, 99820992u, 27392,
+    {
+        SpdStage(),
+        PreStage(16, 16),
+        BorderStage("pass0_post", 1),
+        ModelStage("pass1", 1, 32, 4),
+        BorderStage("pass1_post", 1),
+        BorderStage("pass1_postb", 2),
+        ModelStage("pass2", 2, 64, 1),
+        BorderStage("pass2_post", 2),
+        ModelStage("pass3", 2, 64, 1),
+        BorderStage("pass3_post", 1),
+        PostStage(32, 32),
+        RcasStage(),
+    });
+
+constexpr std::array<uint8_t, 9> kCybomanShifts{1, 0, 1, 1, 2, 2, 2, 3, 3};
+
 /// FSR 4.1.2 Lite Exact (Faster FSR 4 by cyboman): 12 dispatches (pass2 before pass1_postb),
 /// 25 MB / 100 MB scratch, 131072-byte initializer buffer, tensor shifts 1..3.
-constexpr Rules kLiteExact = [] {
-    Rules r{"INT8 Lite Exact (cyboman)", "lite_exact/", {}, 0, 4, {1, 0, 1, 1, 2, 2, 2, 3, 3},
-            {25027392u, 99820992u}, 131072};
-    for (uint32_t i = 9; i < r.tensor_shift.size(); ++i) {
-        r.tensor_shift[i] = kNoTensor;
-    }
-    const PassDesc passes[] = {
-        {"spd", Kind::Spd, 0, {}},
-        {"prepass", Kind::Prepass, 0, {16, 16}},
-        {"pass0_post", Kind::Border, 1, {}},
-        {"pass1", Kind::Model, 1, {32, 4}},
-        {"pass1_post", Kind::Border, 1, {}},
-        {"pass2", Kind::Model, 2, {64, 1}},
-        {"pass1_postb", Kind::Border, 1, {}},
-        {"pass2_post", Kind::Border, 2, {}},
-        {"pass3", Kind::Model, 2, {64, 1}},
-        {"pass3_post", Kind::Border, 1, {}},
-        {"postpass", Kind::Postpass, 0, {32, 32}},
-        {"rcas", Kind::Rcas, 0, {}},
-    };
-    for (const PassDesc& p : passes) {
-        r.passes[r.pass_count++] = p;
-    }
-    return r;
-}();
+constexpr Rules kLiteExact = MakeRules(
+    "INT8 Lite Exact (cyboman)", "lite_exact/", kCybomanShifts, 4, 25027392u, 99820992u, 131072,
+    {
+        SpdStage(),
+        PreStage(16, 16),
+        BorderStage("pass0_post", 1),
+        ModelStage("pass1", 1, 32, 4),
+        BorderStage("pass1_post", 1),
+        ModelStage("pass2", 2, 64, 1),
+        BorderStage("pass1_postb", 1),
+        BorderStage("pass2_post", 2),
+        ModelStage("pass3", 2, 64, 1),
+        BorderStage("pass3_post", 1),
+        PostStage(32, 32),
+        RcasStage(),
+    });
 /// FSR 4.1.2 Lite Lossy (Faster FSR 4 by cyboman): 9 dispatches per frame (pass0_post, pass1_postb,
 /// pass3_post removed; alternating-frame reprojection handled in-shader with expanded scratch),
 /// 131072-byte initializer buffer.
-constexpr Rules kLiteLossy = [] {
-    Rules r{"INT8 Lite Lossy (cyboman)", "lite_lossy/", {}, 0, 4, {1, 0, 1, 1, 2, 2, 2, 3, 3},
-            {33369856u, 133094656u}, 131072};
-    for (uint32_t i = 9; i < r.tensor_shift.size(); ++i) {
-        r.tensor_shift[i] = kNoTensor;
-    }
-    const PassDesc passes[] = {
-        {"spd", Kind::Spd, 0, {}},
-        {"prepass", Kind::Prepass, 0, {16, 16}},
-        {"pass1", Kind::Model, 1, {32, 4}},
-        {"pass1_post", Kind::Border, 1, {}},
-        {"pass2", Kind::Model, 2, {64, 1}},
-        {"pass2_post", Kind::Border, 2, {}},
-        {"pass3", Kind::Model, 2, {64, 1}},
-        {"postpass", Kind::Postpass, 0, {32, 32}},
-        {"rcas", Kind::Rcas, 0, {}},
-    };
-    for (const PassDesc& p : passes) {
-        r.passes[r.pass_count++] = p;
-    }
-    return r;
-}();
+constexpr Rules kLiteLossy = MakeRules(
+    "INT8 Lite Lossy (cyboman)", "lite_lossy/", kCybomanShifts, 4, 33369856u, 133094656u, 131072,
+    {
+        SpdStage(),
+        PreStage(16, 16),
+        ModelStage("pass1", 1, 32, 4),
+        BorderStage("pass1_post", 1),
+        ModelStage("pass2", 2, 64, 1),
+        BorderStage("pass2_post", 2),
+        ModelStage("pass3", 2, 64, 1),
+        PostStage(32, 32),
+        RcasStage(),
+    });
 
 uint32_t CeilDiv(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
@@ -199,25 +212,24 @@ uint32_t BorderThreads(uint32_t w, uint32_t h, uint32_t tier_w, uint32_t tier_h,
     return row + h + h * kx + row * ky;
 }
 
-uint16_t FloatToHalf(float f) {
-    uint32_t x;
-    std::memcpy(&x, &f, 4);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t exp = int32_t((x >> 23) & 0xffu) - 127 + 15;
-    uint32_t mant = x & 0x7fffffu;
-    if (exp <= 0) {
-        return uint16_t(sign);
+uint16_t FloatToHalf(float value) {
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    const uint16_t sign_bit = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+    const int32_t unbiased = static_cast<int32_t>((bits >> 23) & 0xffu) - 127;
+    if (unbiased < -14) {
+        return sign_bit;
     }
-    if (exp >= 31) {
-        return uint16_t(sign | 0x7c00u);
+    if (unbiased > 15) {
+        return static_cast<uint16_t>(sign_bit | 0x7c00u);
     }
-    // Round to nearest even.
-    uint32_t h = sign | (uint32_t(exp) << 10) | (mant >> 13);
-    const uint32_t rest = mant & 0x1fffu;
-    if (rest > 0x1000u || (rest == 0x1000u && (h & 1u))) {
-        ++h;
+    const uint32_t mantissa = bits & 0x7fffffu;
+    const uint32_t biased_half = static_cast<uint32_t>(unbiased + 15);
+    uint32_t encoded = static_cast<uint32_t>(sign_bit) | (biased_half << 10) | (mantissa >> 13);
+    const uint32_t remainder = mantissa & 0x1fffu;
+    if (remainder > 0x1000u || (remainder == 0x1000u && (encoded & 1u) != 0)) {
+        encoded += 1u;
     }
-    return uint16_t(h);
+    return static_cast<uint16_t>(encoded);
 }
 
 bool ReadFile(const std::string& path, std::vector<uint8_t>& data) {
@@ -522,14 +534,18 @@ struct Upscaler::Impl {
     }
 
     bool Allocate(VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory& out) {
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = MemoryType(req.memoryTypeBits, flags);
-        if (ai.memoryTypeIndex == UINT32_MAX) {
+        const uint32_t type_idx = MemoryType(req.memoryTypeBits, flags);
+        if (type_idx == UINT32_MAX) {
             error = "no memory type";
             return false;
         }
-        if (vkAllocateMemory(device, &ai, nullptr, &out) != VK_SUCCESS) {
+        const VkMemoryAllocateInfo alloc_ci{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = nullptr,
+            .allocationSize = req.size,
+            .memoryTypeIndex = type_idx,
+        };
+        if (vkAllocateMemory(device, &alloc_ci, nullptr, &out) != VK_SUCCESS) {
             error = "out of memory";
             return false;
         }
@@ -537,19 +553,26 @@ struct Upscaler::Impl {
     }
 
     bool MakeBuffer(Buf& b, VkDeviceSize size, VkBufferUsageFlags usage, bool host) {
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size = size;
-        ci.usage = usage;
-        if (vkCreateBuffer(device, &ci, nullptr, &b.buffer) != VK_SUCCESS) {
+        const VkBufferCreateInfo buf_ci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = size,
+            .usage = usage,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        };
+        if (vkCreateBuffer(device, &buf_ci, nullptr, &b.buffer) != VK_SUCCESS) {
             error = "buffer creation failed";
             return false;
         }
-        VkMemoryRequirements req;
+        VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device, b.buffer, &req);
-        const VkMemoryPropertyFlags flags =
-            host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        const VkMemoryPropertyFlags mem_flags =
+            host ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                  : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        if (!Allocate(req, flags, b.memory) ||
+        if (!Allocate(req, mem_flags, b.memory) ||
             vkBindBufferMemory(device, b.buffer, b.memory, 0) != VK_SUCCESS) {
             return false;
         }
@@ -562,32 +585,45 @@ struct Upscaler::Impl {
     }
 
     bool MakeImage(Img& img, VkFormat format, uint32_t w, uint32_t h) {
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D;
-        ci.format = format;
-        ci.extent = {w, h, 1};
-        ci.mipLevels = 1;
-        ci.arrayLayers = 1;
-        ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if (vkCreateImage(device, &ci, nullptr, &img.image) != VK_SUCCESS) {
+        const VkImageCreateInfo img_ci{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = format,
+            .extent = VkExtent3D{w, h, 1U},
+            .mipLevels = 1U,
+            .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        if (vkCreateImage(device, &img_ci, nullptr, &img.image) != VK_SUCCESS) {
             error = "image creation failed";
             return false;
         }
-        VkMemoryRequirements req;
+        VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(device, img.image, &req);
         if (!Allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, img.memory) ||
             vkBindImageMemory(device, img.image, img.memory, 0) != VK_SUCCESS) {
             return false;
         }
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = img.image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = format;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(device, &vi, nullptr, &img.view) != VK_SUCCESS) {
+        const VkImageViewCreateInfo view_ci{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .image = img.image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .components = {},
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U},
+        };
+        if (vkCreateImageView(device, &view_ci, nullptr, &img.view) != VK_SUCCESS) {
             error = "image view creation failed";
             return false;
         }
@@ -650,54 +686,81 @@ struct Upscaler::Impl {
             error = path + ": " + error;
             return false;
         }
-        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        std::vector<VkDescriptorSetLayoutBinding> dsl_bindings;
+        dsl_bindings.reserve(p.refl.bindings.size());
         for (const Binding& b : p.refl.bindings) {
-            VkDescriptorSetLayoutBinding lb{};
-            lb.binding = b.binding;
-            lb.descriptorType = b.type;
-            lb.descriptorCount = 1;
-            lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-            if (b.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
-                lb.pImmutableSamplers = &linear_clamp;
-            }
-            bindings.push_back(lb);
+            dsl_bindings.push_back(VkDescriptorSetLayoutBinding{
+                .binding = b.binding,
+                .descriptorType = b.type,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .pImmutableSamplers =
+                    (b.type == VK_DESCRIPTOR_TYPE_SAMPLER) ? &linear_clamp : nullptr,
+            });
         }
-        VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        sci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-        sci.bindingCount = uint32_t(bindings.size());
-        sci.pBindings = bindings.data();
-        VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        lci.setLayoutCount = 1;
-        lci.pSetLayouts = &p.set_layout;
-        VkShaderModuleCreateInfo mci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mci.codeSize = bytes.size();
-        mci.pCode = words.data();
-        VkShaderModule module = VK_NULL_HANDLE;
-        if (vkCreateDescriptorSetLayout(device, &sci, nullptr, &p.set_layout) != VK_SUCCESS ||
-            vkCreatePipelineLayout(device, &lci, nullptr, &p.layout) != VK_SUCCESS ||
-            vkCreateShaderModule(device, &mci, nullptr, &module) != VK_SUCCESS) {
+        const VkDescriptorSetLayoutCreateInfo set_ci{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+            .bindingCount = uint32_t(dsl_bindings.size()),
+            .pBindings = dsl_bindings.data(),
+        };
+        if (vkCreateDescriptorSetLayout(device, &set_ci, nullptr, &p.set_layout) != VK_SUCCESS) {
             error = path + ": layout or module creation failed";
             return false;
         }
-        VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        // Matrix passes as vkd3d-proton runs them (their wave size heuristic: extract.py checks
-        // it is these): wave32, which WMMA is on RDNA, in full subgroups.
-        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave32{
-            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        wave32.requiredSubgroupSize = 32;
-        if (p.refl.matrices) {
-            pci.stage.pNext = &wave32;
-            if (p.refl.local_size[0] % 32 == 0) {
-                pci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-            }
+        const VkPipelineLayoutCreateInfo pipe_layout_ci{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .setLayoutCount = 1,
+            .pSetLayouts = &p.set_layout,
+            .pushConstantRangeCount = 0,
+            .pPushConstantRanges = nullptr,
+        };
+        const VkShaderModuleCreateInfo mod_ci{
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .codeSize = bytes.size(),
+            .pCode = words.data(),
+        };
+        VkShaderModule shader_mod = VK_NULL_HANDLE;
+        if (vkCreatePipelineLayout(device, &pipe_layout_ci, nullptr, &p.layout) != VK_SUCCESS ||
+            vkCreateShaderModule(device, &mod_ci, nullptr, &shader_mod) != VK_SUCCESS) {
+            error = path + ": layout or module creation failed";
+            return false;
         }
-        pci.stage.module = module;
-        pci.stage.pName = p.refl.entry.c_str();
-        pci.layout = p.layout;
-        const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &p.pipeline);
-        vkDestroyShaderModule(device, module, nullptr);
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_ci{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .pNext = nullptr,
+            .requiredSubgroupSize = 32,
+        };
+        const VkPipelineShaderStageCreateFlags stage_flags =
+            (p.refl.matrices && (p.refl.local_size[0] % 32 == 0))
+                ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+                : 0u;
+        const VkComputePipelineCreateInfo pipe_ci{
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .stage =
+                VkPipelineShaderStageCreateInfo{
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .pNext = p.refl.matrices ? &subgroup_ci : nullptr,
+                    .flags = stage_flags,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                    .module = shader_mod,
+                    .pName = p.refl.entry.c_str(),
+                    .pSpecializationInfo = nullptr,
+                },
+            .layout = p.layout,
+            .basePipelineHandle = VK_NULL_HANDLE,
+            .basePipelineIndex = -1,
+        };
+        const VkResult r =
+            vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipe_ci, nullptr, &p.pipeline);
+        vkDestroyShaderModule(device, shader_mod, nullptr);
         if (r != VK_SUCCESS) {
             error = path + ": pipeline creation failed (" + std::to_string(int(r)) + ")";
             return false;
@@ -714,12 +777,27 @@ struct Upscaler::Impl {
         set = wanted;
         out_w = ow;
         out_h = oh;
-        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
-        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        si.maxLod = VK_LOD_CLAMP_NONE;
-        if (vkCreateSampler(device, &si, nullptr, &linear_clamp) != VK_SUCCESS) {
+        const VkSamplerCreateInfo samp_ci{
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .magFilter = VK_FILTER_LINEAR,
+            .minFilter = VK_FILTER_LINEAR,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .mipLodBias = 0.0f,
+            .anisotropyEnable = VK_FALSE,
+            .maxAnisotropy = 1.0f,
+            .compareEnable = VK_FALSE,
+            .compareOp = VK_COMPARE_OP_NEVER,
+            .minLod = 0.0f,
+            .maxLod = VK_LOD_CLAMP_NONE,
+            .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+            .unnormalizedCoordinates = VK_FALSE,
+        };
+        if (vkCreateSampler(device, &samp_ci, nullptr, &linear_clamp) != VK_SUCCESS) {
             error = "sampler creation failed";
             return false;
         }
@@ -782,34 +860,45 @@ struct Upscaler::Impl {
 
     /// First frame after creation: weights, cleared state.
     void Upload(VkCommandBuffer cmd) {
-        std::vector<VkImageMemoryBarrier> to_general;
+        const VkImageSubresourceRange color_sub{VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U};
+        std::vector<VkImageMemoryBarrier> init_barriers;
         for (Img* img : {&recurrent, &history, &reprojected, &mlsr_output, &exposure,
                          &exposure_identity, &spd_atomic, &spd_mip5}) {
-            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = img->image;
-            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            to_general.push_back(b);
+            init_barriers.push_back(VkImageMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = 0,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = img->image,
+                .subresourceRange = color_sub,
+            });
         }
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, uint32_t(to_general.size()), to_general.data());
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                             0, 0, nullptr, 0, nullptr, uint32_t(init_barriers.size()),
+                             init_barriers.data());
         const VkClearColorValue zero{}, one{{1.0f, 1.0f, 1.0f, 1.0f}};
-        for (Img* img : {&recurrent, &history, &reprojected, &mlsr_output, &exposure, &spd_atomic, &spd_mip5}) {
-            vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        for (Img* img :
+             {&recurrent, &history, &reprojected, &mlsr_output, &exposure, &spd_atomic, &spd_mip5}) {
+            vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &color_sub);
         }
-        vkCmdClearColorImage(cmd, exposure_identity.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &range);
+        vkCmdClearColorImage(cmd, exposure_identity.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1,
+                             &color_sub);
         vkCmdFillBuffer(cmd, scratch.buffer, 0, VK_WHOLE_SIZE, 0);
-        const VkBufferCopy copy{0, 0, rules->initializer_size};
-        vkCmdCopyBuffer(cmd, staging.buffer, initializer.buffer, 1, &copy);
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        const VkBufferCopy copy_region{0, 0, rules->initializer_size};
+        vkCmdCopyBuffer(cmd, staging.buffer, initializer.buffer, 1, &copy_region);
+        const VkMemoryBarrier post_upload{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &post_upload, 0, nullptr, 0,
+                             nullptr);
         uploaded = true;
     }
 
@@ -843,22 +932,30 @@ struct Upscaler::Impl {
         // Clear recurrent buffers on scene change to prevent white screen / corruption
         // from stale temporal data from the previous scene.
         if (f.reset) {
-            // Use a full pipeline barrier to avoid WAW hazards if these buffers
-            // were written in the previous frame.
-            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 1, &mb, 0, nullptr, 0, nullptr);
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const VkMemoryBarrier pre_clear{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_clear, 0, nullptr, 0,
+                                 nullptr);
+            const VkImageSubresourceRange color_sub{VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U};
             const VkClearColorValue zero{};
             for (Img* img : {&recurrent, &history, &reprojected}) {
-                vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+                vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1,
+                                     &color_sub);
             }
-            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+            const VkMemoryBarrier post_clear{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &post_clear, 0, nullptr,
+                                 0, nullptr);
             std::printf("FSR 4.1.1: cleared recurrent buffers on reset (scene change)\n");
         }
 
@@ -943,9 +1040,12 @@ struct Upscaler::Impl {
         const Img& exposure_image = f.auto_exposure ? exposure : exposure_identity;
         const Image* const final_output = &f.output;
 
-        VkMemoryBarrier between{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        between.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        between.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        const VkMemoryBarrier between{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
         // Earlier work of the caller on the inputs (render, copies) is the caller's barrier.
         for (uint32_t index = 0; index < rules->pass_count; ++index) {
             const PassDesc& desc = rules->passes[index];
@@ -956,7 +1056,6 @@ struct Upscaler::Impl {
             }
             const Pass& p = passes[index];
             if (desc.kind == Kind::Border && skip_empty_border) {
-                // A _post dispatch whose border region has no cells: nothing to bind or record.
                 const uint32_t level = desc.level;
                 if (!BorderThreads(aw >> level, ah >> level, (tier2160 ? 3840u : 1920u) >> level,
                                    (tier2160 ? 2160u : 1080u) >> level, rules->post_align)) {
@@ -968,95 +1067,168 @@ struct Upscaler::Impl {
             std::vector<VkDescriptorBufferInfo> buffers;
             images.reserve(p.refl.bindings.size());
             buffers.reserve(p.refl.bindings.size());
+            const auto add_image_write = [&](uint32_t binding_slot, VkDescriptorType dtype,
+                                             VkImageView view) {
+                images.push_back(VkDescriptorImageInfo{
+                    .sampler = VK_NULL_HANDLE,
+                    .imageView = view,
+                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                });
+                writes.push_back(VkWriteDescriptorSet{
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstBinding = binding_slot,
+                    .descriptorCount = 1,
+                    .descriptorType = dtype,
+                    .pImageInfo = &images.back(),
+                });
+            };
+            const auto add_buffer_write = [&](uint32_t binding_slot, VkDescriptorType dtype,
+                                              VkBuffer buf, VkDeviceSize offset,
+                                              VkDeviceSize range) {
+                buffers.push_back(VkDescriptorBufferInfo{
+                    .buffer = buf,
+                    .offset = offset,
+                    .range = range,
+                });
+                writes.push_back(VkWriteDescriptorSet{
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstBinding = binding_slot,
+                    .descriptorCount = 1,
+                    .descriptorType = dtype,
+                    .pBufferInfo = &buffers.back(),
+                });
+            };
+            const auto resolve_by_name = [&](const Binding& b) -> bool {
+                const std::string_view n = b.name;
+                if (n == "r_input_color") add_image_write(b.binding, b.type, f.color.view);
+                else if (n == "r_velocity") add_image_write(b.binding, b.type, f.motion.view);
+                else if (n == "r_depth") add_image_write(b.binding, b.type, f.depth.view);
+                else if (n == "r_history_color" || n == "rw_history_color")
+                    add_image_write(b.binding, b.type, history.view);
+                else if (n == "r_reprojected_color" || n == "rw_reprojected_color")
+                    add_image_write(b.binding, b.type, reprojected.view);
+                else if (n == "r_recurrent_0" || n == "rw_recurrent_0")
+                    add_image_write(b.binding, b.type, recurrent.view);
+                else if (n == "r_auto_exposure_texture")
+                    add_image_write(b.binding, b.type, exposure_image.view);
+                else if (n == "rw_auto_exposure_texture")
+                    add_image_write(b.binding, b.type, exposure.view);
+                else if (n == "rw_spd_global_atomic")
+                    add_image_write(b.binding, b.type, spd_atomic.view);
+                else if (n == "rw_autoexp_mip_5")
+                    add_image_write(b.binding, b.type, spd_mip5.view);
+                else if (n == "rw_mlsr_output_color")
+                    add_image_write(b.binding, b.type,
+                                    f.sharpen ? mlsr_output.view : final_output->view);
+                else if (n == "r_rcas_input")
+                    add_image_write(b.binding, b.type, mlsr_output.view);
+                else if (n == "rw_rcas_output")
+                    add_image_write(b.binding, b.type, final_output->view);
+                else if (n == "ScratchBuffer")
+                    add_buffer_write(b.binding, b.type, scratch.buffer, 0, VK_WHOLE_SIZE);
+                else if (n == "InitializerBuffer")
+                    add_buffer_write(b.binding, b.type, initializer.buffer, 0, VK_WHOLE_SIZE);
+                else if (n == "MLSR_Optimized_Constants")
+                    add_buffer_write(b.binding, b.type, ubo.buffer, slot, sizeof(Mlsr));
+                else if (n == "AutoExposureSPDConstants")
+                    add_buffer_write(b.binding, b.type, ubo.buffer, slot + ubo_align, sizeof(Spd));
+                else if (n == "cbRCAS")
+                    add_buffer_write(b.binding, b.type, ubo.buffer, slot + 2 * ubo_align,
+                                     sizeof(Rcas));
+                else if (n == "CsTensorSizes")
+                    add_buffer_write(b.binding, b.type, tensor_ubo.buffer, 0, 272);
+                else
+                    return false;
+                return true;
+            };
+            const auto resolve_stripped = [&](const Binding& b) -> bool {
+                // Stripped DXIL (e.g. cyboman 4.1.2l-exact / 4.1.2l-lossy): bind by slot index.
+                const uint32_t bind = b.binding;
+                switch (b.type) {
+                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                    switch (bind) {
+                    case 0: add_image_write(bind, b.type, history.view); return true;
+                    case 1: add_image_write(bind, b.type, f.motion.view); return true;
+                    case 2: add_image_write(bind, b.type, f.depth.view); return true;
+                    case 3: add_image_write(bind, b.type, f.color.view); return true;
+                    case 4: add_image_write(bind, b.type, recurrent.view); return true;
+                    case 9: add_image_write(bind, b.type, reprojected.view); return true;
+                    case 17: add_image_write(bind, b.type, exposure_image.view); return true;
+                    case 18: add_image_write(bind, b.type, mlsr_output.view); return true;
+                    default:
+                        error = name + ": unknown sampled image binding " + std::to_string(bind);
+                        return false;
+                    }
+                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                    switch (bind) {
+                    case 32: add_image_write(bind, b.type, spd_atomic.view); return true;
+                    case 33:
+                        add_image_write(bind, b.type,
+                                        desc.kind == Kind::Spd ? spd_mip5.view : history.view);
+                        return true;
+                    case 34:
+                        add_image_write(bind, b.type,
+                                        desc.kind == Kind::Spd
+                                            ? exposure.view
+                                            : (f.sharpen ? mlsr_output.view : final_output->view));
+                        return true;
+                    case 35: add_image_write(bind, b.type, reprojected.view); return true;
+                    case 38: add_image_write(bind, b.type, recurrent.view); return true;
+                    case 43: add_image_write(bind, b.type, final_output->view); return true;
+                    default:
+                        error = name + ": unknown storage image binding " + std::to_string(bind);
+                        return false;
+                    }
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                    if (bind == 18) {
+                        add_buffer_write(bind, b.type, initializer.buffer, 0, VK_WHOLE_SIZE);
+                        return true;
+                    }
+                    if (bind == 43) {
+                        add_buffer_write(bind, b.type, scratch.buffer, 0, VK_WHOLE_SIZE);
+                        return true;
+                    }
+                    error = name + ": unknown storage buffer binding " + std::to_string(bind);
+                    return false;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                    if (bind == 64) {
+                        if (desc.kind == Kind::Spd) {
+                            add_buffer_write(bind, b.type, ubo.buffer, slot + ubo_align,
+                                             sizeof(Spd));
+                        } else if (desc.kind == Kind::Rcas) {
+                            add_buffer_write(bind, b.type, ubo.buffer, slot + 2 * ubo_align,
+                                             sizeof(Rcas));
+                        } else {
+                            add_buffer_write(bind, b.type, tensor_ubo.buffer, 0, 272);
+                        }
+                        return true;
+                    }
+                    if (bind == 65) {
+                        add_buffer_write(bind, b.type, ubo.buffer, slot, sizeof(Mlsr));
+                        return true;
+                    }
+                    error = name + ": unknown uniform buffer binding " + std::to_string(bind);
+                    return false;
+                default:
+                    error = name + ": unknown binding " + std::to_string(bind);
+                    return false;
+                }
+            };
             for (const Binding& b : p.refl.bindings) {
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                w.dstBinding = b.binding;
-                w.descriptorCount = 1;
-                w.descriptorType = b.type;
-                const auto image = [&](VkImageView view) {
-                    images.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
-                    w.pImageInfo = &images.back();
-                };
-                const auto buffer = [&](VkBuffer buf, VkDeviceSize offset, VkDeviceSize range) {
-                    buffers.push_back({buf, offset, range});
-                    w.pBufferInfo = &buffers.back();
-                };
-                const std::string& n = b.name;
                 if (b.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
                     continue; // immutable
-                } else if (n == "r_input_color") image(f.color.view);
-                else if (n == "r_velocity") image(f.motion.view);
-                else if (n == "r_depth") image(f.depth.view);
-                else if (n == "r_history_color" || n == "rw_history_color") image(history.view);
-                else if (n == "r_reprojected_color" || n == "rw_reprojected_color") image(reprojected.view);
-                else if (n == "r_recurrent_0" || n == "rw_recurrent_0") image(recurrent.view);
-                else if (n == "r_auto_exposure_texture") image(exposure_image.view);
-                else if (n == "rw_auto_exposure_texture") image(exposure.view);
-                else if (n == "rw_spd_global_atomic") image(spd_atomic.view);
-                else if (n == "rw_autoexp_mip_5") image(spd_mip5.view);
-                else if (n == "rw_mlsr_output_color") image(f.sharpen ? mlsr_output.view : final_output->view);
-                else if (n == "r_rcas_input") image(mlsr_output.view);
-                else if (n == "rw_rcas_output") image(final_output->view);
-                else if (n == "ScratchBuffer") buffer(scratch.buffer, 0, VK_WHOLE_SIZE);
-                else if (n == "InitializerBuffer") buffer(initializer.buffer, 0, VK_WHOLE_SIZE);
-                else if (n == "MLSR_Optimized_Constants") buffer(ubo.buffer, slot, sizeof(Mlsr));
-                else if (n == "AutoExposureSPDConstants") buffer(ubo.buffer, slot + ubo_align, sizeof(Spd));
-                else if (n == "cbRCAS") buffer(ubo.buffer, slot + 2 * ubo_align, sizeof(Rcas));
-                else if (n == "CsTensorSizes") buffer(tensor_ubo.buffer, 0, 272);
-                else if (n.empty() || n == "SSBO") {
-                    // Stripped DXIL (e.g. cyboman 4.1.2l-exact / 4.1.2l-lossy): bind by --class-bindings.
-                    const uint32_t bind = b.binding;
-                    if (b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-                        if (bind == 0) image(history.view);
-                        else if (bind == 1) image(f.motion.view);
-                        else if (bind == 2) image(f.depth.view);
-                        else if (bind == 3) image(f.color.view);
-                        else if (bind == 4) image(recurrent.view);
-                        else if (bind == 9) image(reprojected.view);
-                        else if (bind == 17) image(exposure_image.view);
-                        else if (bind == 18) image(mlsr_output.view);
-                        else {
-                            error = name + ": unknown sampled image binding " + std::to_string(bind);
-                            return false;
-                        }
-                    } else if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-                        if (bind == 32) image(spd_atomic.view);
-                        else if (bind == 33) image(desc.kind == Kind::Spd ? spd_mip5.view : history.view);
-                        else if (bind == 34) image(desc.kind == Kind::Spd ? exposure.view : (f.sharpen ? mlsr_output.view : final_output->view));
-                        else if (bind == 35) image(reprojected.view);
-                        else if (bind == 38) image(recurrent.view);
-                        else if (bind == 43) image(final_output->view);
-                        else {
-                            error = name + ": unknown storage image binding " + std::to_string(bind);
-                            return false;
-                        }
-                    } else if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
-                        if (bind == 18) buffer(initializer.buffer, 0, VK_WHOLE_SIZE);
-                        else if (bind == 43) buffer(scratch.buffer, 0, VK_WHOLE_SIZE);
-                        else {
-                            error = name + ": unknown storage buffer binding " + std::to_string(bind);
-                            return false;
-                        }
-                    } else if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-                        if (bind == 64) {
-                            if (desc.kind == Kind::Spd) buffer(ubo.buffer, slot + ubo_align, sizeof(Spd));
-                            else if (desc.kind == Kind::Rcas) buffer(ubo.buffer, slot + 2 * ubo_align, sizeof(Rcas));
-                            else buffer(tensor_ubo.buffer, 0, 272);
-                        } else if (bind == 65) {
-                            buffer(ubo.buffer, slot, sizeof(Mlsr));
-                        } else {
-                            error = name + ": unknown uniform buffer binding " + std::to_string(bind);
-                            return false;
-                        }
-                    } else {
-                        error = name + ": unknown binding " + std::to_string(bind);
+                }
+                if (resolve_by_name(b)) {
+                    continue;
+                }
+                if (b.name.empty() || b.name == "SSBO") {
+                    if (!resolve_stripped(b)) {
                         return false;
                     }
                 } else {
-                    error = name + ": unknown resource " + n;
+                    error = name + ": unknown resource " + b.name;
                     return false;
                 }
-                writes.push_back(w);
             }
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
             push_descriptors(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, uint32_t(writes.size()),

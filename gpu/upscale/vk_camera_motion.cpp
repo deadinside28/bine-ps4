@@ -18,6 +18,7 @@
 #include "bbgpu/shaders/camera_motion_comp.h"
 #include "bbgpu/shaders/camera_motion_debug_comp.h"
 #include "vulkan/instance.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "upscale/vk_object_motion.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
@@ -38,19 +39,20 @@ struct PushConstants {
     u32 mode;
 };
 
-/// a * b for 3x4 affine matrices (rows [R | t]).
-std::array<float, 12> Multiply(const std::array<float, 12>& a, const std::array<float, 12>& b) {
-    std::array<float, 12> out{};
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            float v = c == 3 ? a[r * 4 + 3] : 0.0f;
-            for (int k = 0; k < 3; ++k) {
-                v += a[r * 4 + k] * b[k * 4 + c];
-            }
-            out[r * 4 + c] = v;
+/// Composes two row-major 3x4 affine transforms (`lhs * rhs`).
+std::array<float, 12> Multiply(const std::array<float, 12>& lhs, const std::array<float, 12>& rhs) {
+    std::array<float, 12> composed{};
+    for (int row = 0; row < 3; ++row) {
+        const float l0 = lhs[row * 4 + 0];
+        const float l1 = lhs[row * 4 + 1];
+        const float l2 = lhs[row * 4 + 2];
+        const float l3 = lhs[row * 4 + 3];
+        for (int col = 0; col < 4; ++col) {
+            const float dot3 = l0 * rhs[col] + l1 * rhs[4 + col] + l2 * rhs[8 + col];
+            composed[row * 4 + col] = (col == 3) ? (dot3 + l3) : dot3;
         }
     }
-    return out;
+    return composed;
 }
 
 using CameraMatrices::InverseAffine;
@@ -66,91 +68,35 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
     // unless BB_UPSCALER=none.
     for_upscaler = !(upscaler && std::strcmp(upscaler, "none") == 0);
     const auto device = instance.GetDevice();
+    const auto make_compute_pair = [&](std::span<const vk::DescriptorSetLayoutBinding> set_bindings,
+                                     std::span<const u32> spv_words,
+                                     vk::UniqueDescriptorSetLayout& out_dsl,
+                                     vk::UniquePipelineLayout& out_pl,
+                                     vk::UniquePipeline& out_pipe) {
+        out_dsl = UpscaleVk::CreatePushComputeSetLayout(device, set_bindings);
+        out_pl = UpscaleVk::CreateComputePushLayout(device, *out_dsl, sizeof(PushConstants));
+        out_pipe = UpscaleVk::CreateComputePipelineFromWords(device, *out_pl, spv_words);
+    };
     if (for_upscaler) {
-        const std::array<vk::DescriptorSetLayoutBinding, 3> motion_bindings = {{
-            {.binding = 0,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .descriptorCount = 1,
-             .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
-             .descriptorCount = 1,
-             .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 2,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .descriptorCount = 1,
-             .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        }};
-        motion_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = static_cast<u32>(motion_bindings.size()),
-            .pBindings = motion_bindings.data(),
-        }));
-        const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                          .offset = 0,
-                                          .size = sizeof(PushConstants)};
-        motion_pipeline_layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1,
-            .pSetLayouts = &*motion_desc_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &range,
-        }));
-        const auto motion_module = CompileSPV(CAMERA_MOTION_COMP, device);
-        motion_pipeline = Check(device.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                              .module = motion_module,
-                              .pName = "main"},
-                    .layout = *motion_pipeline_layout,
-                }));
-        device.destroyShaderModule(motion_module);
+        const std::array<vk::DescriptorSetLayoutBinding, 3> motion_bindings = {
+            UpscaleVk::ComputeBinding(0, vk::DescriptorType::eSampledImage),
+            UpscaleVk::ComputeBinding(1, vk::DescriptorType::eStorageImage),
+            UpscaleVk::ComputeBinding(2, vk::DescriptorType::eSampledImage),
+        };
+        make_compute_pair(motion_bindings, CAMERA_MOTION_COMP, motion_desc_layout,
+                          motion_pipeline_layout, motion_pipeline);
     }
     if (!debug_overlay) {
         return;
     }
-    const std::array<vk::DescriptorSetLayoutBinding, 4> bindings = {{
-        {.binding = 0,
-         .descriptorType = vk::DescriptorType::eSampledImage,
-         .descriptorCount = 1,
-         .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        {.binding = 1,
-         .descriptorType = vk::DescriptorType::eStorageImage,
-         .descriptorCount = 1,
-         .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        {.binding = 2,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .descriptorCount = 1,
-         .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        {.binding = 3,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .descriptorCount = 1,
-         .stageFlags = vk::ShaderStageFlagBits::eCompute},
-    }};
-    desc_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = static_cast<u32>(bindings.size()),
-        .pBindings = bindings.data(),
-    }));
-    const vk::PushConstantRange push_range{
-        .stageFlags = vk::ShaderStageFlagBits::eCompute,
-        .offset = 0,
-        .size = sizeof(PushConstants),
+    const std::array<vk::DescriptorSetLayoutBinding, 4> bindings = {
+        UpscaleVk::ComputeBinding(0, vk::DescriptorType::eSampledImage),
+        UpscaleVk::ComputeBinding(1, vk::DescriptorType::eStorageImage),
+        UpscaleVk::ComputeBinding(2, vk::DescriptorType::eStorageBuffer),
+        UpscaleVk::ComputeBinding(3, vk::DescriptorType::eStorageBuffer),
     };
-    pipeline_layout = Check(device.createPipelineLayoutUnique({
-        .setLayoutCount = 1,
-        .pSetLayouts = &*desc_layout,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &push_range,
-    }));
-    const auto module = CompileSPV(CAMERA_MOTION_DEBUG_COMP, device);
-    overlay_pipeline = Check(device.createComputePipelineUnique(
-        {}, vk::ComputePipelineCreateInfo{
-                .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                          .module = module,
-                          .pName = "main"},
-                .layout = *pipeline_layout,
-            }));
-    device.destroyShaderModule(module);
+    make_compute_pair(bindings, CAMERA_MOTION_DEBUG_COMP, desc_layout, pipeline_layout,
+                      overlay_pipeline);
     for (auto& frame : frames) {
         frame = std::make_unique<VideoCore::Buffer>(instance, 0, 3840ull * 2160 * 4,
                                                     VideoCore::MemoryType::DeviceLocal);
@@ -252,29 +198,20 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
     };
     // bbport: everything the pass reads is captured: it may be recorded on a recording thread
     // while this thread goes on with the next frame's camera.
-    scheduler.RecordCrumb({.name = "camera motion"}, [push, depth_view, motion_view, object_view, width, height,
-                      pipeline = *motion_pipeline,
-                      layout = *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
-        const vk::DescriptorImageInfo depth_info{.imageView = depth_view,
-                                                 .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo motion_info{.imageView = motion_view,
-                                                  .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo object_info{.imageView = object_view,
-                                                  .imageLayout = vk::ImageLayout::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 3> writes = {{
-            {.dstBinding = 0,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &depth_info},
-            {.dstBinding = 1,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
-             .pImageInfo = &motion_info},
-            {.dstBinding = 2,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &object_info},
-        }};
+    scheduler.RecordCrumb({.name = "camera motion"},
+                          [push, depth_view, motion_view, object_view, width, height,
+                           pipeline = *motion_pipeline,
+                           layout = *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
+        const std::array<vk::DescriptorImageInfo, 3> img_descs = {
+            UpscaleVk::DescriptorView(depth_view, vk::ImageLayout::eGeneral),
+            UpscaleVk::DescriptorView(motion_view, vk::ImageLayout::eGeneral),
+            UpscaleVk::DescriptorView(object_view, vk::ImageLayout::eGeneral),
+        };
+        const std::array<vk::WriteDescriptorSet, 3> writes = {
+            UpscaleVk::ImageWrite(0, vk::DescriptorType::eSampledImage, &img_descs[0]),
+            UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &img_descs[1]),
+            UpscaleVk::ImageWrite(2, vk::DescriptorType::eSampledImage, &img_descs[2]),
+        };
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
@@ -499,27 +436,25 @@ void CameraMotion::VerifyUniversalCamera() {
 }
 
 void CameraMotion::OnGBufferPass(VideoCore::ImageId depth, float x_sign, float y_sign) {
-    if (depth == depth_id) {
-        side_pass = false; // the scene's pass again (after a smaller one)
-    } else {
+    if (depth != depth_id) {
         // Another depth target: another G-buffer pass, with its own camera. One smaller than the
         // frame's pass so far is a side view (the sewers' water reflection, 320x200 after the
         // 640x400 scene on the Deck): the scene's depth and camera stay. Taking the last pass
         // gave the upscaler the reflection's camera and depth, and the reactive mask its color.
-        const auto& image = texture_cache.GetImage(depth);
-        const u64 area = u64(image.info.size.width) * image.info.size.height;
-        ++frame_gbuffer_passes;
-        if (depth_id && area < frame_depth_area) {
+        const auto& target = texture_cache.GetImage(depth);
+        const u64 px_area = static_cast<u64>(target.info.size.width) * target.info.size.height;
+        frame_gbuffer_passes += 1u;
+        if (depth_id && px_area < frame_depth_area) {
             side_pass = true;
             return;
         }
         depth_id = depth;
-        frame_depth_area = area;
-        side_pass = false;
+        frame_depth_area = px_area;
         pass_has_camera = false;
         pass_universal = false;
         verify_pass_has = false;
     }
+    side_pass = false;
     gbuffer_x_sign = x_sign;
     gbuffer_y_sign = y_sign;
 }
@@ -534,22 +469,24 @@ void CameraMotion::CommitFrameCamera() {
     // A cut (a cutscene's next shot): the upscaler drops its history on this frame (FSR guides,
     // "Camera jump cuts"). Based on CharlExMachina/pera-bloodborne@b5d7ae51 by Carlos Eduardo
     // Pérez Villanueva (GPL-2.0-or-later).
-    static const std::array<float, 2> cut_at = [] {
-        std::array<float, 2> at{2.0f, 45.0f};
+    static const auto cut_thresholds = [] {
+        std::array<float, 2> limits{2.0f, 45.0f};
         if (const char* env = bb_env("BB_CAMERA_CUT")) {
-            if (std::sscanf(env, "%f,%f", &at[0], &at[1]) < 1 || at[0] <= 0.0f) at = {};
+            if (std::sscanf(env, "%f,%f", &limits[0], &limits[1]) < 1 || limits[0] <= 0.0f) {
+                limits = {};
+            }
         }
-        return at;
+        return limits;
     }();
     cut = false;
-    if (previous.valid && current.valid && cut_at[0] > 0.0f) {
+    if (previous.valid && current.valid && cut_thresholds[0] > 0.0f) {
         const auto step = Motion::MeasureCameraStep(previous.inv_view, current.inv_view);
-        cut = Motion::IsCameraCut(step, cut_at[0], cut_at[1]);
-        static u64 cuts = 0;
-        if (cut && (++cuts <= 3 || (cuts & (cuts - 1)) == 0)) {
+        cut = Motion::IsCameraCut(step, cut_thresholds[0], cut_thresholds[1]);
+        static u64 total_cuts = 0;
+        if (cut && (++total_cuts <= 3 || (total_cuts & (total_cuts - 1)) == 0)) {
             std::printf("Camera motion: camera cut (moved %.2f, turned %.1f degrees), upscaler "
                         "history reset (%llu so far)\n",
-                        step.moved, step.turned, static_cast<unsigned long long>(cuts));
+                        step.moved, step.turned, static_cast<unsigned long long>(total_cuts));
         }
     }
     // The mods SDK follows the scene camera (docs/mods/lua.md): publish the same camera the
@@ -565,17 +502,18 @@ void CameraMotion::CommitFrameCamera() {
         VerifyUniversalCamera();
     }
     // BB_CAMLOG=1 (diagnostics, #325): the camera's yaw from the view matrix, when it changes.
-    static const bool camlog = bb_env("BB_CAMLOG") != nullptr;
-    if (camlog && current.valid) {
+    static const bool camlog_enabled = bb_env("BB_CAMLOG") != nullptr;
+    if (camlog_enabled && current.valid) {
         // The view's third row is the camera's back axis in world space.
-        const float yaw = std::atan2(current.view[8], current.view[10]);
-        static float last = 0.0f;
-        if (yaw != last) {
-            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch())
-                                .count();
-            std::printf("Camlog %lld %.5f\n", (long long)us, yaw);
-            last = yaw;
+        const float current_yaw = std::atan2(current.view[8], current.view[10]);
+        static float cached_yaw = 0.0f;
+        if (current_yaw != cached_yaw) {
+            using Clock = std::chrono::steady_clock;
+            const auto us_since_boot =
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch())
+                    .count();
+            std::printf("Camlog %lld %.5f\n", static_cast<long long>(us_since_boot), current_yaw);
+            cached_yaw = current_yaw;
         }
     }
 }
@@ -633,18 +571,10 @@ void CameraMotion::Overlay(VideoCore::ImageId frame) {
         return;
     }
     const auto device = instance.GetDevice();
-    const auto depth_view = Check(device.createImageView({
-        .image = vk::Image(depth.backing->image),
-        .viewType = vk::ImageViewType::e2D,
-        .format = depth_format,
-        .subresourceRange = {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
-    }));
-    const auto color_view = Check(device.createImageView({
-        .image = vk::Image(color.backing->image),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR8G8B8A8Unorm,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
+    const auto depth_view = UpscaleVk::CreateRawView2D(
+        device, vk::Image(depth.backing->image), depth_format, vk::ImageAspectFlagBits::eDepth);
+    const auto color_view = UpscaleVk::CreateRawView2D(
+        device, vk::Image(color.backing->image), vk::Format::eR8G8B8A8Unorm);
 
     scheduler.EndRendering();
     runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -682,33 +612,19 @@ void CameraMotion::Overlay(VideoCore::ImageId frame) {
                     vk::to_string(depth_format).c_str(), depth.info.size.width,
                     depth.info.size.height, color.info.size.width, color.info.size.height);
     }
-    const vk::DescriptorImageInfo depth_info{.imageView = depth_view,
-                                             .imageLayout = vk::ImageLayout::eGeneral};
-    const vk::DescriptorImageInfo color_info{.imageView = color_view,
-                                             .imageLayout = vk::ImageLayout::eGeneral};
+    const auto depth_info = UpscaleVk::DescriptorView(depth_view, vk::ImageLayout::eGeneral);
+    const auto color_info = UpscaleVk::DescriptorView(color_view, vk::ImageLayout::eGeneral);
     const auto& prev_frame = *frames[frame_index ^ 1];
     const auto& next_frame = *frames[frame_index];
     frame_index ^= 1;
     const vk::DescriptorBufferInfo prev_info{prev_frame.Handle(), 0, prev_frame.SizeBytes()};
     const vk::DescriptorBufferInfo next_info{next_frame.Handle(), 0, next_frame.SizeBytes()};
-    const std::array<vk::WriteDescriptorSet, 4> writes = {{
-        {.dstBinding = 0,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eSampledImage,
-         .pImageInfo = &depth_info},
-        {.dstBinding = 1,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageImage,
-         .pImageInfo = &color_info},
-        {.dstBinding = 2,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .pBufferInfo = &prev_info},
-        {.dstBinding = 3,
-         .descriptorCount = 1,
-         .descriptorType = vk::DescriptorType::eStorageBuffer,
-         .pBufferInfo = &next_info},
-    }};
+    const std::array<vk::WriteDescriptorSet, 4> writes = {
+        UpscaleVk::ImageWrite(0, vk::DescriptorType::eSampledImage, &depth_info),
+        UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &color_info),
+        UpscaleVk::BufferWrite(2, vk::DescriptorType::eStorageBuffer, &prev_info),
+        UpscaleVk::BufferWrite(3, vk::DescriptorType::eStorageBuffer, &next_info),
+    };
     const auto cmdbuf = scheduler.CommandBuffer();
     const Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "motion overlay"};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *overlay_pipeline);
@@ -716,13 +632,10 @@ void CameraMotion::Overlay(VideoCore::ImageId frame) {
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                          &push);
     // The previous frame buffer was written by the last dispatch.
-    const vk::MemoryBarrier2 frame_barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-    };
-    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &frame_barrier});
+    UpscaleVk::BarrierMemory2(
+        cmdbuf, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
+        vk::PipelineStageFlagBits2::eComputeShader,
+        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
     cmdbuf.dispatch((color.info.size.width + 7) / 8, (color.info.size.height + 7) / 8, 1);
 
     scheduler.DeferOperation([device, depth_view, color_view] {
