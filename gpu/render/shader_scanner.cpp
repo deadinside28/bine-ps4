@@ -483,6 +483,17 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
              stats.spirv_compiled, stats.pre_raster_compiled, stats.fragment_shader_compiled,
              stats.compute_compiled, stats.gpl_states_loaded, stats.gpl_states_compiled,
              stats.wall_ms);
+    std::printf("ShaderScanner: %zu programs scanned, %llu FrontEnd warmed (%llu Ready-eligible), "
+                "%llu SPIR-V compiled (VS PreRaster: %llu, PS Fragment: %llu, CS: %llu), "
+                "gpl_states.bin loaded %llu (compiled %llu) in %.1f ms\n",
+                stats.programs_scanned, static_cast<unsigned long long>(stats.frontend_warmed),
+                static_cast<unsigned long long>(stats.ready_eligible),
+                static_cast<unsigned long long>(stats.spirv_compiled),
+                static_cast<unsigned long long>(stats.pre_raster_compiled),
+                static_cast<unsigned long long>(stats.fragment_shader_compiled),
+                static_cast<unsigned long long>(stats.compute_compiled),
+                static_cast<unsigned long long>(stats.gpl_states_loaded),
+                static_cast<unsigned long long>(stats.gpl_states_compiled), stats.wall_ms);
 
     return stats;
 }

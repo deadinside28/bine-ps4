@@ -1670,7 +1670,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
 
     const RecordProfScope bine_vk_prof{ctx, RecordProf::VkRecord};
-    const vk::Pipeline handle = use_pulled_twin ? pub->twin_handle : pub->handle;
+    const vk::Pipeline handle =
+        use_pulled_twin
+            ? (pub->twin_pipeline != nullptr ? pub->twin_pipeline->Handle() : pub->twin_handle)
+            : (pub->pipeline != nullptr ? pub->pipeline->Handle() : pub->handle);
     Shader::AbiV2::ReadyCompactPassPush cur_cpass = ctx.build.last_cpass;
     FillPassTransform(*effective, effective_scale.data(), cur_cpass);
     cur_cpass.motion_param = pub->motion_vectors ? 0u : env.ui_motion_param;

@@ -15,6 +15,7 @@
 #include "render/driver_pcache.h"
 #include "render/game_vk_state.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
 
 namespace Vulkan {
@@ -89,6 +90,7 @@ std::size_t GplFragmentOutputKeyHash::operator()(const GplFragmentOutputKey& key
     MixHash(h, static_cast<u64>(key.depth_format));
     MixHash(h, static_cast<u64>(key.stencil_format));
     MixHash(h, static_cast<u64>(key.rasterization_samples));
+    MixHash(h, key.sample_shading_enable ? 1ULL : 0ULL);
     MixHash(h, key.blend_hash);
     return h;
 }
@@ -146,18 +148,35 @@ vk::PipelineCreateFlags GplManager::LibraryFlags() const noexcept {
 template <typename Key, typename Hash, typename Builder>
 vk::Pipeline GplManager::GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>& shards,
                                          const Key& key, const Hash& hasher,
-                                         std::atomic<u64>& count_stat, Builder&& builder) {
+                                         std::atomic<u64>& count_stat, std::atomic<u64>* hit_stat,
+                                         std::atomic<u64>* miss_stat,
+                                         std::atomic<u64>* bb_hit_stat,
+                                         std::atomic<u64>* bb_miss_stat, Builder&& builder) {
     const std::size_t shard_idx = hasher(key) % NumShards;
     auto& shard = shards[shard_idx];
     {
         std::shared_lock lock(shard.mutex);
         if (const auto it = shard.map.find(key); it != shard.map.end()) {
             hits.fetch_add(1, std::memory_order_relaxed);
+            BbStats::gpl_lib_hits.fetch_add(1, std::memory_order_relaxed);
+            if (hit_stat != nullptr) {
+                hit_stat->fetch_add(1, std::memory_order_relaxed);
+            }
+            if (bb_hit_stat != nullptr) {
+                bb_hit_stat->fetch_add(1, std::memory_order_relaxed);
+            }
             return it->second;
         }
     }
 
     misses.fetch_add(1, std::memory_order_relaxed);
+    BbStats::gpl_lib_misses.fetch_add(1, std::memory_order_relaxed);
+    if (miss_stat != nullptr) {
+        miss_stat->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (bb_miss_stat != nullptr) {
+        bb_miss_stat->fetch_add(1, std::memory_order_relaxed);
+    }
     vk::Pipeline created = builder();
     ASSERT_MSG(created, "GplManager: failed to build GPL library");
 
@@ -173,29 +192,32 @@ vk::Pipeline GplManager::GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>
 
 vk::Pipeline GplManager::GetOrCreateVertexInput(const GplVertexInputKey& key,
                                                 vk::PipelineCache cache) {
-    return GetOrCreateImpl(vi_shards, key, GplVertexInputKeyHash{}, vi_count,
-                           [&] { return BuildVertexInput(key, cache); });
+    return GetOrCreateImpl(vi_shards, key, GplVertexInputKeyHash{}, vi_count, nullptr, nullptr,
+                           nullptr, nullptr, [&] { return BuildVertexInput(key, cache); });
 }
 
 vk::Pipeline GplManager::GetOrCreatePreRaster(const GplPreRasterKey& key,
                                               const GplPreRasterDesc& desc,
                                               vk::PipelineCache cache) {
     return GetOrCreateImpl(pre_raster_shards, key, GplPreRasterKeyHash{}, pre_raster_count,
+                           &pre_raster_hits, &pre_raster_misses, &BbStats::gpl_pre_raster_hits,
+                           &BbStats::gpl_pre_raster_misses,
                            [&] { return BuildPreRaster(key, desc, cache); });
 }
 
 vk::Pipeline GplManager::GetOrCreateFragmentShader(const GplFragmentShaderKey& key,
                                                    const GplFragmentShaderDesc& desc,
                                                    vk::PipelineCache cache) {
-    return GetOrCreateImpl(fs_shards, key, GplFragmentShaderKeyHash{}, fs_count,
+    return GetOrCreateImpl(fs_shards, key, GplFragmentShaderKeyHash{}, fs_count, &fs_hits,
+                           &fs_misses, &BbStats::gpl_fs_hits, &BbStats::gpl_fs_misses,
                            [&] { return BuildFragmentShader(key, desc, cache); });
 }
 
 vk::Pipeline GplManager::GetOrCreateFragmentOutput(const GplFragmentOutputKey& key,
                                                    const GplFragmentOutputDesc& desc,
                                                    vk::PipelineCache cache) {
-    return GetOrCreateImpl(fo_shards, key, GplFragmentOutputKeyHash{}, fo_count,
-                           [&] { return BuildFragmentOutput(key, desc, cache); });
+    return GetOrCreateImpl(fo_shards, key, GplFragmentOutputKeyHash{}, fo_count, nullptr, nullptr,
+                           nullptr, nullptr, [&] { return BuildFragmentOutput(key, desc, cache); });
 }
 
 vk::Pipeline GplManager::BuildVertexInput(const GplVertexInputKey& key,
@@ -458,6 +480,7 @@ vk::Pipeline GplManager::BuildFragmentOutput(const GplFragmentOutputKey& key,
 
     const vk::PipelineMultisampleStateCreateInfo multisample_info{
         .rasterizationSamples = key.rasterization_samples,
+        .sampleShadingEnable = key.sample_shading_enable,
     };
     const vk::PipelineColorBlendStateCreateInfo blend_info{
         .logicOpEnable = desc.logic_op_enable,
@@ -534,14 +557,88 @@ vk::UniquePipeline GplManager::LinkInternal(vk::Pipeline vi, vk::Pipeline pre_ra
 
     if (optimized) {
         optimized_links.fetch_add(1, std::memory_order_relaxed);
+        BbStats::gpl_optimized_links.fetch_add(1, std::memory_order_relaxed);
     } else {
         fast_links.fetch_add(1, std::memory_order_relaxed);
         fast_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+        BbStats::gpl_fast_links.fetch_add(1, std::memory_order_relaxed);
+        BbStats::gpl_fast_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     }
     return std::move(pipe);
 }
 
+void GplManager::EnqueueLtoTask(std::function<void()> task) {
+    std::scoped_lock lock{lto_mutex};
+    if (lto_stopping) {
+        return;
+    }
+    if (!lto_worker.joinable()) {
+        lto_worker = std::thread([this] {
+            for (;;) {
+                std::function<void()> next;
+                {
+                    std::unique_lock lk{lto_mutex};
+                    lto_cv.wait(lk, [&] { return lto_stopping || !lto_queue.empty(); });
+                    if (lto_stopping && lto_queue.empty()) {
+                        return;
+                    }
+                    next = std::move(lto_queue.front());
+                    lto_queue.pop_front();
+                }
+                if (next) {
+                    next();
+                }
+            }
+        });
+    }
+    lto_queue.push_back(std::move(task));
+    lto_cv.notify_one();
+}
+
+void GplManager::RetirePipeline(vk::UniquePipeline pipe, u64 retire_frame) {
+    if (!pipe) {
+        return;
+    }
+    std::scoped_lock lock{retired_mutex};
+    retired_pipelines.emplace_back(retire_frame, std::move(pipe));
+}
+
+void GplManager::DrainRetired(u64 current_frame) {
+    std::vector<vk::UniquePipeline> to_destroy;
+    {
+        std::scoped_lock lock{retired_mutex};
+        if (retired_pipelines.empty()) {
+            return;
+        }
+        size_t keep = 0;
+        for (size_t i = 0; i < retired_pipelines.size(); ++i) {
+            if (retired_pipelines[i].first <= current_frame) {
+                to_destroy.push_back(std::move(retired_pipelines[i].second));
+            } else {
+                if (keep != i) {
+                    retired_pipelines[keep] = std::move(retired_pipelines[i]);
+                }
+                ++keep;
+            }
+        }
+        retired_pipelines.resize(keep);
+    }
+    to_destroy.clear();
+}
+
 void GplManager::Shutdown() {
+    {
+        std::scoped_lock lock{lto_mutex};
+        lto_stopping = true;
+    }
+    lto_cv.notify_all();
+    if (lto_worker.joinable()) {
+        lto_worker.join();
+    }
+    {
+        std::scoped_lock lock{retired_mutex};
+        retired_pipelines.clear();
+    }
     const vk::Device device = instance.GetDevice();
     if (!device) {
         return;
@@ -560,6 +657,10 @@ GplStats GplManager::GetStats() const noexcept {
         .fragment_output_count = fo_count.load(std::memory_order_relaxed),
         .hits = hits.load(std::memory_order_relaxed),
         .misses = misses.load(std::memory_order_relaxed),
+        .pre_raster_hits = pre_raster_hits.load(std::memory_order_relaxed),
+        .pre_raster_misses = pre_raster_misses.load(std::memory_order_relaxed),
+        .fs_hits = fs_hits.load(std::memory_order_relaxed),
+        .fs_misses = fs_misses.load(std::memory_order_relaxed),
         .fast_links = fast_links.load(std::memory_order_relaxed),
         .optimized_links = optimized_links.load(std::memory_order_relaxed),
         .fast_link_total_ns = fast_link_total_ns.load(std::memory_order_relaxed),

@@ -8,9 +8,16 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include <tsl/robin_map.h>
 
@@ -100,6 +107,7 @@ struct GplFragmentOutputKey {
     vk::Format depth_format = vk::Format::eUndefined;
     vk::Format stencil_format = vk::Format::eUndefined;
     vk::SampleCountFlagBits rasterization_samples = vk::SampleCountFlagBits::e1;
+    bool sample_shading_enable = false;
     u64 blend_hash = 0;
 
     bool operator==(const GplFragmentOutputKey&) const = default;
@@ -127,6 +135,10 @@ struct GplStats {
     u64 fragment_output_count = 0;
     u64 hits = 0;
     u64 misses = 0;
+    u64 pre_raster_hits = 0;
+    u64 pre_raster_misses = 0;
+    u64 fs_hits = 0;
+    u64 fs_misses = 0;
     u64 fast_links = 0;
     u64 optimized_links = 0;
     u64 fast_link_total_ns = 0;
@@ -195,6 +207,15 @@ public:
                                                    vk::PipelineLayout layout,
                                                    vk::PipelineCache cache = {});
 
+    /// Enqueues a background LTO task on GplManager's worker thread (only used when BB_GPL_LTO=1).
+    void EnqueueLtoTask(std::function<void()> task);
+
+    /// Defers destruction of a replaced fast-linked VkPipeline until `retire_frame` is reached.
+    void RetirePipeline(vk::UniquePipeline pipe, u64 retire_frame);
+
+    /// Destroys retired pipelines whose `retire_frame <= current_frame`.
+    void DrainRetired(u64 current_frame);
+
     /// Destroys all cached GPL library VkPipelines. Safe to call multiple times.
     void Shutdown();
 
@@ -213,6 +234,8 @@ private:
     template <typename Key, typename Hash, typename Builder>
     vk::Pipeline GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>& shards, const Key& key,
                                  const Hash& hasher, std::atomic<u64>& count_stat,
+                                 std::atomic<u64>* hit_stat, std::atomic<u64>* miss_stat,
+                                 std::atomic<u64>* bb_hit_stat, std::atomic<u64>* bb_miss_stat,
                                  Builder&& builder);
 
     [[nodiscard]] vk::PipelineCreateFlags LibraryFlags() const noexcept;
@@ -248,9 +271,22 @@ private:
     std::atomic<u64> fo_count{0};
     std::atomic<u64> hits{0};
     std::atomic<u64> misses{0};
+    std::atomic<u64> pre_raster_hits{0};
+    std::atomic<u64> pre_raster_misses{0};
+    std::atomic<u64> fs_hits{0};
+    std::atomic<u64> fs_misses{0};
     std::atomic<u64> fast_links{0};
     std::atomic<u64> optimized_links{0};
     std::atomic<u64> fast_link_total_ns{0};
+
+    std::mutex lto_mutex;
+    std::condition_variable lto_cv;
+    std::deque<std::function<void()>> lto_queue;
+    bool lto_stopping = false;
+    std::thread lto_worker;
+
+    std::mutex retired_mutex;
+    std::vector<std::pair<u64, vk::UniquePipeline>> retired_pipelines;
 };
 
 } // namespace Vulkan
