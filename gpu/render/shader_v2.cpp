@@ -26,6 +26,7 @@
 #include "common/hash.h"
 #include "render/bindless.h"
 #include "render/game_vk_directory.h"
+#include "render/v2_frontend_cache.h"
 #include "render/v2_vsharp_bind.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
@@ -1300,7 +1301,12 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     options.table_writable = writable_on;
     options.table_fmt_null = VsharpFmtNullOn();
     options.ready = ready;
-    GcnV2::Translation translation = GcnV2::Translate(code, stage, options);
+    const auto cached_fe =
+        V2FrontEndCache::Global().GetOrBuild(info.pgm_hash, stage, subgroup_size, code);
+    GcnV2::Translation translation =
+        (cached_fe != nullptr && cached_fe->front != nullptr)
+            ? GcnV2::Translate(*cached_fe->front, stage, options)
+            : GcnV2::Translate(code, stage, options);
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
