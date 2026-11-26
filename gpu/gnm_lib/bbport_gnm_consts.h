@@ -110,10 +110,10 @@ DirectSlice ResolveChunkOnly(std::uint64_t address, std::uint32_t size,
 
 /// Shadow mode (=shadow): high bit set on returned id so it never collides with SubmConsts ids.
 inline constexpr std::uint64_t ShadowIdBit = std::uint64_t{1} << 63;
-std::uint64_t CaptureShadow(Core::MemoryManager& memory, std::uint64_t address, std::uint32_t size,
-                            bool direct_approved, const std::uint8_t** out_bytes);
+std::uint64_t CaptureShadow(std::uint64_t address, std::uint32_t size, bool direct_approved,
+                            const std::uint8_t** out_bytes);
 void DiscardShadow(std::uint64_t id);
-void OnShadowBind(Core::MemoryManager& memory, std::uint64_t id, std::uint64_t tick,
+void OnShadowBind(std::uint64_t id, std::uint64_t tick,
                   const std::function<void(std::function<void()>)>& signal_after_gpu);
 
 /// Snapshot of counters and periodic report line (called from BbGnmObjects::Report and shadow).

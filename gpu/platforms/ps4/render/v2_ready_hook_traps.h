@@ -8,7 +8,7 @@
 // the scan's per-draw arm and leaves the trap as the only owner.
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace Vulkan::V2ReadyHookTraps {
 

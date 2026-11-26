@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "core/libraries/kernel/threads.h"
+#include "platform/ps4_common.h"
 #include "platform/avplayer/avplayer.h"
 
 struct AVCodecContext;
@@ -176,7 +176,7 @@ private:
         SharedQueue<GuestBuffer> free_buffers;
         SharedQueue<Frame> frames;
         std::optional<Frame> current; ///< the frame the game holds
-        Libraries::Kernel::Thread decoder;
+        BinePs4::HleThread decoder;
         bool Enabled() const {
             return ffmpeg_index >= 0;
         }
@@ -208,7 +208,7 @@ private:
     Track audio;
     SwsContext* sws = nullptr;
     SwrContext* swr = nullptr;
-    Libraries::Kernel::Thread demuxer;
+    BinePs4::HleThread demuxer;
     std::mutex state_mutex;
     std::atomic<bool> started{false};
     std::atomic<bool> looping{false};

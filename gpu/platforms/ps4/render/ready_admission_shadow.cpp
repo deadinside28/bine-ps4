@@ -14,12 +14,11 @@
 #include <x86intrin.h>
 #endif
 
-#include "common/hash.h"
+#include "platform/ps4_common.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/shader_v2.h"
 #include "resources/ready_draw_admission.h"
 #include "shader/runtime_info.h"
-#include "shim/bb_env.h"
 #include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
 
@@ -180,7 +179,8 @@ u64 DigestOf(const AdmissionVerdict& verdict) {
     u64 digest = 0;
     for (u32 i = 0; i < verdict.admitted_count && i < verdict.admitted.size(); ++i) {
         const BbResources::AdmittedStageView& stage = verdict.admitted[i];
-        digest ^= HashCombine(HashCombine(stage.pgm_hash, stage.stage_state), u64(stage.sw_stage));
+        digest ^= BinePs4::HashCombine(BinePs4::HashCombine(stage.pgm_hash, stage.stage_state),
+                                         u64(stage.sw_stage));
     }
     return digest;
 }

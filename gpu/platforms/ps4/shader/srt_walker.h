@@ -7,7 +7,7 @@
 
 #include <memory>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace Serialization {
 struct Archive;

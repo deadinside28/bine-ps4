@@ -10,7 +10,7 @@
 #include <xbyak/xbyak.h>
 #include <Zydis/Zydis.h>
 
-#include "common/decoder.h"
+#include "platform/ps4_x86_decoder.h"
 
 namespace Core {
 namespace {
@@ -38,9 +38,8 @@ bool FastEntryPrologueSafe(const std::uint8_t* code, std::size_t span) {
     for (int count = 0; count < MaxInstructions && offset < span + Lookahead; ++count) {
         ZydisDecodedInstruction instruction{};
         std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT> operands{};
-        const auto status = Common::Decoder::Instance()->decodeInstruction(
-            instruction, operands.data(), const_cast<std::uint8_t*>(code) + offset,
-            span + Lookahead - offset);
+        const auto status = BinePs4::DecodeX86Instruction(
+            instruction, operands.data(), code + offset, span + Lookahead - offset);
         if (!ZYAN_SUCCESS(status) || instruction.length == 0 ||
             instruction.length > span + Lookahead - offset) {
             // The bounded lookahead may end in the middle of an instruction; the replaced

@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "render/gpl_cache_key.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/v2/pipeline.h"

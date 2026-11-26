@@ -24,7 +24,7 @@
 #include <xbyak/xbyak.h>
 #include <Zydis/Zydis.h>
 
-#include "common/decoder.h"
+#include "platform/ps4_x86_decoder.h"
 
 namespace Core {
 namespace {
@@ -75,8 +75,8 @@ bool WholeAndAbsolute(const std::uint8_t* code, std::size_t size) {
     while (offset < size) {
         ZydisDecodedInstruction instruction{};
         std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT> operands{};
-        const auto status = Common::Decoder::Instance()->decodeInstruction(
-            instruction, operands.data(), const_cast<std::uint8_t*>(code) + offset, size - offset);
+        const auto status = BinePs4::DecodeX86Instruction(
+            instruction, operands.data(), code + offset, size - offset);
         if (!ZYAN_SUCCESS(status) || instruction.length == 0 ||
             instruction.length > size - offset) {
             std::fprintf(stderr, "Guest code hook at %p: not whole instructions\n",

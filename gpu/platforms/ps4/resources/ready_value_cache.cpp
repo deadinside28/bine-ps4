@@ -10,7 +10,7 @@
 #include <x86intrin.h>
 #endif
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/gnm_fold_profile.h"
 
 namespace BbResources::ReadyValues {

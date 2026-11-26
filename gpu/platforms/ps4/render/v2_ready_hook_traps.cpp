@@ -12,7 +12,7 @@
 #include "memory/chunk_epoch.h"
 #include "render/ready_trap_memo.h"
 #include "render/v2_ready_table_traps.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/bine_host_bridge.h"
 
 namespace Vulkan::V2ReadyHookTraps {

@@ -11,7 +11,7 @@
 #include <array>
 #include <cstddef>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/abi_v2/ready.h"
 
 namespace Shader::AbiV2 {

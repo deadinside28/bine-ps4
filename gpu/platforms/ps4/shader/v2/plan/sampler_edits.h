@@ -7,7 +7,7 @@
 
 #include <cstring>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/sharps.h"
 #include "shader/v2/plan/trace.h"
 

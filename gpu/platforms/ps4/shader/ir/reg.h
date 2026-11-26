@@ -9,10 +9,7 @@
 
 #include <fmt/format.h>
 
-#include "common/bit_field.h"
-#include "common/assert.h"
-#include "common/enum.h"
-#include "common/types.h"
+#include "platform/ps4_common.h"
 #include "gcn/formats.h"
 #include "gcn/xmacro.h"
 #include "shader/ir/type.h"
@@ -42,11 +39,11 @@ enum class FloatClassFunc : u32 {
     Negative = NegativeInfinity | NegativeNormal | NegativeDenorm | NegativeZero,
 };
 #undef BB_IR_FLOAT_CLASSES
-DECLARE_ENUM_FLAG_OPERATORS(FloatClassFunc)
+BINE_PS4_ENUM_FLAG_OPERATORS(FloatClassFunc)
 
 /// The flags of image instructions.
-#define BB_IR_TEX_FLAG(bit, name) BitField<bit, 1, u32> name;
-#define BB_IR_TEX_FIELD(bit, width, name) BitField<bit, width, u32> name;
+#define BB_IR_TEX_FLAG(bit, name) BinePs4::BitField<bit, 1, u32> name;
+#define BB_IR_TEX_FIELD(bit, width, name) BinePs4::BitField<bit, width, u32> name;
 union TextureInstInfo {
     BB_X_PLAIN(u32, raw)
     BB_IR_TEX_FLAG(0, is_depth)
@@ -67,8 +64,8 @@ union TextureInstInfo {
 #undef BB_IR_TEX_FIELD
 
 /// The flags of buffer instructions.
-#define BB_IR_BUF_FLAG(bit, type, name) BitField<bit, 1, type> name;
-#define BB_IR_BUF_FIELD(bit, width, type, name) BitField<bit, width, type> name;
+#define BB_IR_BUF_FLAG(bit, type, name) BinePs4::BitField<bit, 1, type> name;
+#define BB_IR_BUF_FIELD(bit, width, type, name) BinePs4::BitField<bit, width, type> name;
 union BufferInstInfo {
     BB_X_PLAIN(u64, raw)
     BB_IR_BUF_FLAG(0, u64, index_enable)

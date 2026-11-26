@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "render/v2_frontend_cache.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/v2/pipeline.h"

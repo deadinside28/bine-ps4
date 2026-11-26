@@ -10,11 +10,8 @@
 
 #include <xxhash.h>
 
-#include "common/elf_info.h"
-#include "common/io_file.h"
-#include "common/logging/log.h"
-#include "common/path_util.h"
-#include "common/serdes.h"
+#include "platform/ps4_common.h"
+#include "platform/ps4_serdes.h"
 #include "render/pipeline_store.h"
 #include "render/shader_v2_input.h"
 #include "shader/profile.h"
@@ -28,6 +25,7 @@
 namespace Vulkan::ShaderV2 {
 
 namespace {
+
 
 constexpr u32 GplStatesMagic = 0x534C5047u; // "GPLS"
 constexpr u32 GplStatesFormatVersion = 1u;
@@ -268,8 +266,8 @@ GplStateCache& GplStateCache::Global() {
 }
 
 std::filesystem::path GplStateCache::DefaultPath() {
-    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
-           std::filesystem::path{Common::ElfInfo::Instance().GameSerial()} / "gpl_states.bin";
+    return std::filesystem::path{BinePs4::GetUserCacheDir()} /
+           std::filesystem::path{BinePs4::GetGameSerial()} / "gpl_states.bin";
 }
 
 size_t GplStateCache::DedupKeyHash::operator()(const DedupKey& k) const noexcept {
@@ -305,7 +303,7 @@ bool GplStateCache::Load(const std::filesystem::path& path, const GplStateCacheK
         return false;
     }
 
-    const Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read};
+    const BinePs4::FS::IOFile file{path, BinePs4::FS::FileAccessMode::Read};
     if (!file.IsOpen()) {
         return false;
     }
@@ -412,7 +410,7 @@ bool GplStateCache::Save(const std::filesystem::path& path, const GplStateCacheK
         fmt::format("{}.tmp.{}", path.string(), pid)};
 
     {
-        Common::FS::IOFile file{tmp_path, Common::FS::FileAccessMode::Write};
+        BinePs4::FS::IOFile file{tmp_path, BinePs4::FS::FileAccessMode::Write};
         if (!file.IsOpen()) {
             LOG_WARNING(Render, "gpl_states.bin: failed to open {} for write",
                         tmp_path.string());

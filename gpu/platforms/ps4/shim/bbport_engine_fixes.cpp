@@ -5,7 +5,7 @@
 // safe for several threads.
 
 #include "bbport_engine_fixes.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #include <algorithm>
 #include <array>

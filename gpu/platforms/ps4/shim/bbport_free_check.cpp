@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_free_check.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #include <algorithm>
 #include <array>

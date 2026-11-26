@@ -1,16 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
-#include "platform/ps4_core_api.h"
+#include "bbport_toggles.h"
+#include "platform/ps4_common.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#include "bbport_toggles.h"
-#include "common/thread.h"
-#include "core/emulator_settings.h"
+#include "platform/ps4_common.h"
 #include "platform/errors.h"
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
@@ -295,7 +294,7 @@ void Display::RunPresenter(std::function<void()> work, bool only_if_idle) {
 }
 
 void Display::PresentThread(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:Present");
+    BinePs4::SetCurrentThreadName("bb:Present");
     while (true) {
         std::function<void()> work;
         {
@@ -392,15 +391,15 @@ void Display::DrawBlankFrame() {
 }
 
 void Display::VblankThread(std::stop_token stop) {
-    const std::chrono::nanoseconds vblank_period(1'000'000'000 / EmulatorSettings.GetVblankFrequency());
-    Common::SetCurrentThreadName("bb:Vblank");
-    Common::AccurateTimer timer{vblank_period};
+    const std::chrono::nanoseconds vblank_period(1'000'000'000 / BinePs4::GetVblankFrequency());
+    BinePs4::SetCurrentThreadName("bb:Vblank");
+    BinePs4::AccurateTimer timer{vblank_period};
 
     // A frame limit (BB_FPS_LIMIT, or the one set while the game runs: BbFrameRate::SetLimit): a
     // flip waits for its slot, one period after the slot before. A late flip moves the slots
     // (BB_PACE_CATCHUP=1: they advance by one period and may lag one behind, so a late frame was
     // followed by an early one: 48 ms then 18 ms at 30 FPS, a saw in the frame time graph).
-    const u32 frame_limit = EmulatorSettings.GetFrameLimit();
+    const u32 frame_limit = BinePs4::GetFrameLimit();
     static const bool catch_up = bb_env_on("BB_PACE_CATCHUP");
     const auto period_now = [&] {
         const int live = BbFrameRate::Limit();
@@ -409,11 +408,11 @@ void Display::VblankThread(std::stop_token stop) {
     };
     auto next_flip = std::chrono::steady_clock::now();
     std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), frame_limit);
+                BinePs4::GetVblankFrequency(), frame_limit);
     // With a frame limit or the uncapped presets a flip is shown as soon as it arrives (and its
     // slot allows), between vblanks, instead of at the next vblank.
     const auto immediate_flips = [&] {
-        return frame_limit != 0 || BbFrameRate::Limit() > 0 || EmulatorSettings.IsUncappedVblank();
+        return frame_limit != 0 || BbFrameRate::Limit() > 0 || BinePs4::IsUncappedVblank();
     };
     const auto flip = [&](const Request& request, std::chrono::steady_clock::time_point now) {
         if (const auto frame_period = period_now(); frame_period.count()) {
@@ -454,8 +453,8 @@ void Display::VblankThread(std::stop_token stop) {
         while (!stop.stop_requested()) {
             {
                 std::unique_lock lock{request_mutex};
-                if (!Common::WaitUntil(request_cv, lock, tick_deadline,
-                                           [this] { return !requests.empty(); })) {
+                if (!BinePs4::WaitUntil(request_cv, lock, tick_deadline,
+                                        [this] { return !requests.empty(); })) {
                     break;
                 }
             }
@@ -463,14 +462,14 @@ void Display::VblankThread(std::stop_token stop) {
                 if (next_flip >= tick_deadline) {
                     break;
                 }
-                Common::SleepUntil(next_flip);
+                BinePs4::SleepUntil(next_flip);
             }
             Request request;
             if (TakeRequest(request)) {
                 flip(request, std::chrono::steady_clock::now());
             }
         }
-        Common::SleepUntil(tick_deadline);
+        BinePs4::SleepUntil(tick_deadline);
     }
 }
 

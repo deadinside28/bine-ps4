@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "bbport_toggles.h"
-#include "common/assert.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/decoder.h"
 #include "memory/chunk_epoch.h"
 #include "shader/frontend/fetch_shader.h"

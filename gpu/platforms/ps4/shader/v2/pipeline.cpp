@@ -11,7 +11,7 @@
 #include <mutex>
 #include <unordered_map>
 
-#include "common/hash.h"
+#include "platform/ps4_common.h"
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/decode/decode.h"
@@ -20,7 +20,6 @@
 #include "shader/v2/ir/build.h"
 #include "shader/v2/ir/integer_interpolation.h"
 #include "shader/v2/ir/local_predicate.h"
-#include "shim/bb_env.h"
 
 namespace GcnV2 {
 
@@ -160,7 +159,7 @@ struct FrontEndKey {
 
 struct FrontEndKeyHash {
     size_t operator()(const FrontEndKey& key) const noexcept {
-        return size_t(HashCombine(key.hash, u64(key.size)));
+        return size_t(BinePs4::HashCombine(key.hash, u64(key.size)));
     }
 };
 

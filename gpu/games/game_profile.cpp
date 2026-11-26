@@ -43,13 +43,13 @@ int IsDynamicWriterBridge(std::uint64_t guest_rip) {
 } // namespace
 
 void Select(const char* serial) {
-    ResetKnowledge();
+    BinePs4::LoadKnowledge(nullptr, nullptr);
     active.store(nullptr, std::memory_order_release);
     active_title_id = serial ? serial : "";
     const char* env = bine_env_get(nullptr, "BB_GAME_PROFILE");
     if (env && std::strcmp(env, "none") == 0) {
         std::printf("Game profile: none (BB_GAME_PROFILE=none): the game runs as an unknown one\n");
-        LoadKnowledge(serial, nullptr);
+        BinePs4::LoadKnowledge(serial, nullptr);
         return;
     }
     const Profile* chosen = nullptr;
@@ -68,7 +68,7 @@ void Select(const char* serial) {
     } else {
         std::printf("Game profile: none for %s: the generic paths only\n", serial ? serial : "?");
     }
-    LoadKnowledge(serial, chosen ? chosen->name : nullptr);
+    BinePs4::LoadKnowledge(serial, chosen ? chosen->name : nullptr);
 }
 
 const Profile* Active() {

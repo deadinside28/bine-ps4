@@ -148,7 +148,7 @@ bool Pipelined(Op op, const u32* body) {
 } // namespace
 
 CommandProcessor::Status CommandProcessor::RunCompute(Work& work) {
-    auto& ring = asc_queues[Common::SlotId{work.queue - 1}];
+    auto& ring = asc_queues[BinePs4::SlotId{work.queue - 1}];
     Walk& walk = work.walk;
     if (!work.started) {
         work.started = true;
@@ -230,7 +230,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
                                                  u32 body_words) {
     const u32* body = packet + 1;
     const Op op = Header{packet[0]}.Opcode();
-    auto& ring = asc_queues[Common::SlotId{work.queue - 1}];
+    auto& ring = asc_queues[BinePs4::SlotId{work.queue - 1}];
     // BB_CP_CENSUS: a packet that returned Wait is tried again; count it once.
     const bool census = CpCensus();
     const bool retry = census && work.waiting_at == packet;

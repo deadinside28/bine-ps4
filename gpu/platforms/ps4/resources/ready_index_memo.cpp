@@ -6,7 +6,7 @@
 #include <memory>
 
 #include "resources/ready_bindless_index.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace Vulkan::V2Ready {
 namespace {

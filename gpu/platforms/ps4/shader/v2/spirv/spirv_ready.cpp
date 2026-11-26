@@ -5,7 +5,7 @@
 #include "shader/profile.h"
 #include "shader/v2/spirv/ps4_spirv_emitter.h"
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #include <string>
 

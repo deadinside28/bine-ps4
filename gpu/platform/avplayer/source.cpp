@@ -13,10 +13,7 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
-#include "common/alignment.h"
-#include "platform/ps4_core_api.h"
-#include "common/thread.h"
-#include "core/memory.h"
+#include "platform/ps4_common.h"
 #include "platform/avplayer/source.h"
 
 extern "C" int runtime_file_translate(const char* guest, char* out, size_t size);
@@ -236,8 +233,8 @@ bool Source::FindStreams() {
         if (codec.codec_type == AVMEDIA_TYPE_VIDEO) {
             info.kind = TrackKind::Video;
             info.details.video.aspect = f32(codec.width) / f32(codec.height);
-            info.details.video.width = Common::AlignUp<u32>(u32(codec.width), 16);
-            info.details.video.height = Common::AlignUp<u32>(u32(codec.height), 16);
+            info.details.video.width = BinePs4::AlignUp<u32>(u32(codec.width), 16);
+            info.details.video.height = BinePs4::AlignUp<u32>(u32(codec.height), 16);
             CopyLanguage(stream, info.details.video.language);
         } else {
             info.kind = TrackKind::Audio;
@@ -337,8 +334,8 @@ bool Source::Start() {
     Rewind();
     duration = DurationMillis();
     if (video.Enabled()) {
-        const u32 pitch = Common::AlignUp<u32>(u32(video.codec->width), 64);
-        const u32 height = Common::AlignUp<u32>(u32(video.codec->height), 16);
+        const u32 pitch = BinePs4::AlignUp<u32>(u32(video.codec->width), 64);
+        const u32 height = BinePs4::AlignUp<u32>(u32(video.codec->height), 16);
         for (u32 i = 0; i < video_buffer_count; ++i) {
             video.free_buffers.Push(GuestBuffer(allocator, 0x100, pitch * height * 3 / 2, true));
         }
@@ -419,7 +416,7 @@ void Source::Resume() {
 }
 
 void Source::DemuxThread(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:AvDemux");
+    BinePs4::SetCurrentThreadName("bb:AvDemux");
     bool read_since_rewind = true; // a file that ends at once does not loop forever
     while (!stop.stop_requested()) {
         // Enough read ahead: about a second of video and a few audio packets.
@@ -458,7 +455,7 @@ void Source::DemuxThread(std::stop_token stop) {
 }
 
 void Source::DecodeThread(std::stop_token stop, Track& track, bool is_video) {
-    Common::SetCurrentThreadName(is_video ? "bb:AvVideoDec" : "bb:AvAudioDec");
+    BinePs4::SetCurrentThreadName(is_video ? "bb:AvVideoDec" : "bb:AvAudioDec");
     FramePtr decoded{av_frame_alloc()};
     // Takes what the decoder has ready: false on an error or once it is drained.
     const auto receive = [&]() -> bool {
@@ -558,14 +555,14 @@ bool Source::ToFrame(Track& track, bool is_video, const AVFrame& decoded) {
             }
             nv12 = converted.get();
         }
-        const u32 pitch = Common::AlignUp<u32>(u32(decoded.width), 64);
-        const u32 height = Common::AlignUp<u32>(u32(decoded.height), 16);
+        const u32 pitch = BinePs4::AlignUp<u32>(u32(decoded.width), 64);
+        const u32 height = BinePs4::AlignUp<u32>(u32(decoded.height), 16);
         CopyNv12(buffer->Data(), buffer->Size(), *nv12, pitch, height);
         // The GPU side may have this memory cached as a texture.
-        Core::Memory::Instance()->InvalidateMemory(reinterpret_cast<VAddr>(buffer->Data()),
-                                                   u64(pitch) * height * 3 / 2);
+        BinePs4::InvalidateGpuMemory(reinterpret_cast<VAddr>(buffer->Data()),
+                                     u64(pitch) * height * 3 / 2);
         auto& details = info.details.video;
-        details.width = Common::AlignUp<u32>(u32(decoded.width), 16);
+        details.width = BinePs4::AlignUp<u32>(u32(decoded.width), 16);
         details.height = height;
         details.aspect = f32(av_q2d(decoded.sample_aspect_ratio));
         details.crop_left = u32(decoded.crop_left);

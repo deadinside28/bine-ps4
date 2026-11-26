@@ -4,7 +4,7 @@
 #include "render/game_vk_idle_flush.h"
 
 #include "render/game_vk_recorder.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace Vulkan {
 

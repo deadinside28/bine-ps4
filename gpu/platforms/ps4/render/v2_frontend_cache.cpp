@@ -5,7 +5,7 @@
 
 #include <algorithm>
 
-#include "common/hash.h"
+#include "platform/ps4_common.h"
 #include "render/v2_ready_gate.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/mem.h"
@@ -101,7 +101,7 @@ std::shared_ptr<const CachedFrontEnd> BuildCachedEntry(u64 code_hash, GcnV2::Spi
 } // namespace
 
 size_t V2FrontEndCache::KeyHash::operator()(const Key& k) const noexcept {
-    const u64 h1 = HashCombine(k.code_hash, u64(k.subgroup_size) | (u64(k.stage) << 32));
+    const u64 h1 = BinePs4::HashCombine(k.code_hash, u64(k.subgroup_size) | (u64(k.stage) << 32));
     return size_t(h1);
 }
 

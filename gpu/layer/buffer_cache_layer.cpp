@@ -11,6 +11,7 @@
 // bindings over all memory) stay right.
 
 #include <algorithm>
+#include "common/alignment.h"
 #include "shim/bb_env.h"
 #include <bit>
 #include <array>

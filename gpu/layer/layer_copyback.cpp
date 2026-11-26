@@ -6,6 +6,7 @@
 // buffer_cache_layer.cpp (2026-10-26); shared helpers in buffer_cache_layer_internal.h.
 #include "memory/chunk_epoch.h"
 #include <algorithm>
+#include "common/alignment.h"
 #include "shim/bb_env.h"
 #include <bit>
 #include <array>

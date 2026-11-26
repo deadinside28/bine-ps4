@@ -6,16 +6,15 @@
 #include <atomic>
 #include <mutex>
 
-#include "common/arch.h"
-#include "common/assert.h"
-#include "common/decoder.h"
-#include "common/logging/log.h"
-#include "common/signal_context.h"
-#include "core/signals.h"
+#include "platform/ps4_common.h"
+#include "platform/ps4_x86_decoder.h"
 #include "shader/srt_walker.h"
 
-#ifdef ARCH_X86_64
+#if defined(__x86_64__) || defined(_M_X64)
 
+#ifndef _WIN32
+#include <ucontext.h>
+#endif
 #include <xbyak/xbyak.h>
 
 namespace Shader {
@@ -39,7 +38,7 @@ WalkerCode& Walkers() {
 /// fault handlers and permanently discarded valid data on later draws using the same walker.
 bool HandleFaultingWalkerLoad(void* bine_context, void* bine_faultAddress) {
     WalkerCode& bine_walkers = Walkers();
-    const u8* const bine_code = static_cast<const u8*>(Common::GetRip(bine_context));
+    const u8* const bine_code = static_cast<const u8*>(BinePs4::GetRip(bine_context));
     const size_t bine_publishedSize = bine_walkers.published_size.load(std::memory_order_acquire);
     if (!bine_publishedSize || bine_code < bine_walkers.start ||
         bine_code >= bine_walkers.start + bine_publishedSize) {
@@ -47,8 +46,8 @@ bool HandleFaultingWalkerLoad(void* bine_context, void* bine_faultAddress) {
     }
     ZydisDecodedInstruction bine_instruction;
     ZydisDecodedOperand bine_operands[ZYDIS_MAX_OPERAND_COUNT];
-    const ZyanStatus bine_status = Common::Decoder::Instance()->decodeInstruction(
-        bine_instruction, bine_operands, const_cast<u8*>(bine_code), 15);
+    const ZyanStatus bine_status = BinePs4::DecodeX86Instruction(
+        bine_instruction, bine_operands, bine_code, 15);
     if (!ZYAN_SUCCESS(bine_status) || bine_instruction.mnemonic != ZYDIS_MNEMONIC_MOV ||
         bine_operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
         bine_operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) {
@@ -82,8 +81,9 @@ Xbyak::CodeGenerator& WalkerBuffer(WalkerCode& bine_walkers) {
         bine_walkers.start = bine_walkers.code.getCurr();
         // After the memory tracking handler.
         constexpr u32 bine_priority = 2;
-        Core::Signals::Instance()->RegisterAccessViolationHandler(HandleFaultingWalkerLoad,
-                                                                  bine_priority);
+        BinePs4::RegisterAccessViolationHandler(+[](void* ctx, void* addr) -> int {
+            return HandleFaultingWalkerLoad(ctx, addr) ? 1 : 0;
+        }, bine_priority);
     }
     return bine_walkers.code;
 }

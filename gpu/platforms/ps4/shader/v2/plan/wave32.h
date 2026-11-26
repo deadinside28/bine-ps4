@@ -6,7 +6,7 @@
 // cross-lane swizzles, GDS wave ops, state-machine CFG fallback, or compute LDS/barriers.
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/spirv/spirv.h"

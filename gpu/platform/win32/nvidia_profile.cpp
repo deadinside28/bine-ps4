@@ -23,7 +23,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbNvidiaProfile {
 

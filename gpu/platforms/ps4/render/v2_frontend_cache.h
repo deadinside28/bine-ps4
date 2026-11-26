@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "render/shader_v2.h"
 #include "shader/v2/pipeline.h"
 

@@ -11,7 +11,11 @@
 #include <string>
 #include <string_view>
 
-#include "games/game_profile.h"
+#include "common/game_profile_file.h"
+
+namespace Game {
+using namespace BineKnowledge;
+}
 
 namespace {
 

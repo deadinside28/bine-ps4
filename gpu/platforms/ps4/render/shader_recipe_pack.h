@@ -4,7 +4,7 @@
 
 #include <filesystem>
 #include <vector>
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbShaderRebuild {
 // Only the envelope has a global version. Input, metadata and pipeline schemas are independent;

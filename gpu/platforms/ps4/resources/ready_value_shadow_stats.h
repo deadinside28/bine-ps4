@@ -7,7 +7,7 @@
 #include <array>
 #include <atomic>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "resources/ready_value_epoch.h"
 
 namespace BbResources::ReadyValues {

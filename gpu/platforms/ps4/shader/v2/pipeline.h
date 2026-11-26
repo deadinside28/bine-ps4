@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/exec.h"
 #include "shader/v2/cfg/loops.h"

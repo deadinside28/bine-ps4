@@ -3,7 +3,7 @@
 #pragma once
 #include <array>
 #include <atomic>
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "bbport_sections.h"
 
 #if defined(_MSC_VER)

@@ -6,7 +6,7 @@
 #include <atomic>
 #include <cstdio>
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbGnmShadow {
 namespace {

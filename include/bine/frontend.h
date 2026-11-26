@@ -353,6 +353,49 @@ BINE_STATIC_ASSERT(offsetof(BineRuntimeServices, process_time_us) == 8u,
 BINE_STATIC_ASSERT(offsetof(BineRuntimeServices, user_data) == 192u,
                    "BineRuntimeServices::user_data must be at offset 192");
 
+typedef void (*BineCoreRegisterDevHostFn)(void);
+typedef int (*BineAccessViolationCallbackFn)(void *ucontext, void *fault_address);
+
+typedef const char *(*BineSysGetStrFn)(void);
+typedef uint32_t (*BineSysGetU32Fn)(void);
+typedef void (*BineSysLoadKnowledgeFn)(const char *serial, const char *profile_name);
+typedef int (*BineSysResolveAliasFn)(const char *alias, const char *stage, uint64_t *out_hash);
+typedef void (*BineSysRegisterAvHandlerFn)(BineAccessViolationCallbackFn fn, uint32_t priority);
+typedef void (*BineSysInvalidateMemFn)(uint64_t address, uint64_t size);
+typedef int (*BineSysWriteMemFn)(uint64_t address, const void *data, uint64_t size);
+typedef int (*BineSysReadMemFn)(uint64_t address, void *data, uint64_t size);
+
+enum {
+    BINE_PSF_FLAG_SUPPORT_HDR       = 1u << 0,
+    BINE_EMU_FLAG_UNCAPPED_VBLANK   = 1u << 0,
+    BINE_EMU_FLAG_VK_GUEST_MARKERS  = 1u << 1,
+    BINE_EMU_FLAG_COPY_GPU_BUFFERS  = 1u << 2,
+};
+
+/* Host system / configuration / memory-backing queries provided to standalone frontends. */
+typedef struct BineHostSystemOps {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    BINE_PTR_FIELD(BineSysGetStrFn, get_user_cache_dir);
+    BINE_PTR_FIELD(BineSysGetStrFn, get_game_serial);
+    BINE_PTR_FIELD(BineSysGetU32Fn, get_psf_flags);
+    BINE_PTR_FIELD(BineSysGetU32Fn, get_vblank_frequency);
+    BINE_PTR_FIELD(BineSysGetU32Fn, get_frame_limit);
+    BINE_PTR_FIELD(BineSysGetU32Fn, get_internal_width);
+    BINE_PTR_FIELD(BineSysGetU32Fn, get_internal_height);
+    BINE_PTR_FIELD(BineSysGetU32Fn, get_emulator_flags);
+    BINE_PTR_FIELD(BineSysLoadKnowledgeFn, load_knowledge);
+    BINE_PTR_FIELD(BineSysResolveAliasFn, resolve_shader_alias);
+    BINE_PTR_FIELD(BineSysRegisterAvHandlerFn, register_av_handler);
+    BINE_PTR_FIELD(BineSysInvalidateMemFn, invalidate_gpu_memory);
+    BINE_PTR_FIELD(BineSysWriteMemFn, try_write_backing);
+    BINE_PTR_FIELD(BineSysReadMemFn, copy_sparse_memory);
+    BINE_PTR_FIELD(BineSysGetStrFn, get_present_mode);
+    BINE_PTR_FIELD(void *, user_data);
+} BineHostSystemOps;
+
+BINE_STATIC_ASSERT(sizeof(BineHostSystemOps) == 136u, "BineHostSystemOps must be 136 bytes");
+
 typedef void (*BineCoreLogMessageFn)(uint32_t level, const char *category, const char *file,
                                      uint32_t line, const char *message);
 typedef int (*BineCoreGetEnvBoolFn)(const char *name, int default_value);
@@ -363,7 +406,7 @@ typedef int (*BineCoreSetGameHintsFn)(const BineGameHints *hints);
 typedef int (*BineCoreRegisterGuestMemoryFn)(const BineGuestMemoryOps *ops);
 typedef int (*BineCoreRegisterModHostFn)(const BineModHostOps *ops);
 typedef int (*BineCoreNotifyTrophyFn)(int32_t trophy_id, const char *title, const char *detail);
-typedef int (*BineCoreRegisterDevHostFn)(const void *dev_host_api);
+typedef int (*BineCoreRegisterDevHostFn2)(const void *dev_host_api);
 
 /* Core API table provided by bine to a frontend module at init(). */
 typedef struct BineCoreApi {
@@ -380,12 +423,13 @@ typedef struct BineCoreApi {
     BINE_PTR_FIELD(BineCoreRegisterGuestMemoryFn, register_guest_memory);
     BINE_PTR_FIELD(BineCoreRegisterModHostFn, register_mod_host);
     BINE_PTR_FIELD(BineCoreNotifyTrophyFn, notify_trophy);
-    BINE_PTR_FIELD(BineCoreRegisterDevHostFn, register_dev_host);
+    BINE_PTR_FIELD(BineCoreRegisterDevHostFn2, register_dev_host);
     BINE_PTR_FIELD(const BineCommandSink *, command_sink);
     BINE_PTR_FIELD(void *, user_data);
+    BINE_PTR_FIELD(const BineHostSystemOps *, system_ops);
 } BineCoreApi;
 
-BINE_STATIC_ASSERT(sizeof(BineCoreApi) == 120u, "BineCoreApi must be 120 bytes");
+BINE_STATIC_ASSERT(sizeof(BineCoreApi) == 128u, "BineCoreApi must be 128 bytes");
 BINE_STATIC_ASSERT(offsetof(BineCoreApi, log_sink) == 8u,
                    "BineCoreApi::log_sink must be at offset 8");
 BINE_STATIC_ASSERT(offsetof(BineCoreApi, set_game_hints) == 64u,
@@ -394,6 +438,8 @@ BINE_STATIC_ASSERT(offsetof(BineCoreApi, command_sink) == 104u,
                    "BineCoreApi::command_sink must be at offset 104");
 BINE_STATIC_ASSERT(offsetof(BineCoreApi, user_data) == 112u,
                    "BineCoreApi::user_data must be at offset 112");
+BINE_STATIC_ASSERT(offsetof(BineCoreApi, system_ops) == 120u,
+                   "BineCoreApi::system_ops must be at offset 120");
 
 /* Image load / execution descriptors passed to BineFrontendModule::load_image / run. */
 typedef struct BineFrontendImageDesc {
@@ -496,6 +542,15 @@ static inline void bine_runtime_services_init(BineRuntimeServices *svc) {
     bine_base_zero(svc, sizeof(*svc));
     svc->struct_size = (uint32_t)sizeof(*svc);
     svc->abi_version = BINE_FRONTEND_ABI_VERSION;
+}
+
+static inline void bine_host_system_ops_init(BineHostSystemOps *ops) {
+    if (ops == NULL) {
+        return;
+    }
+    bine_base_zero(ops, sizeof(*ops));
+    ops->struct_size = (uint32_t)sizeof(*ops);
+    ops->abi_version = BINE_FRONTEND_ABI_VERSION;
 }
 
 static inline void bine_core_api_init(BineCoreApi *api) {

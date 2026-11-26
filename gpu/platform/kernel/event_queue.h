@@ -13,11 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "platform/ps4_core_api.h"
-
-namespace Core::Loader {
-class SymbolsResolver;
-}
+#include "platform/ps4_common.h"
 
 namespace BbKernel {
 
@@ -119,7 +115,7 @@ EventQueue* FindQueue(EqueueHandle handle);
 /// The event's data word (sceKernelGetEventData: for Gnm events, the event type).
 u64 PS4_SYSV_ABI sceKernelGetEventData(const Event* event);
 
-void RegisterEventQueue(Core::Loader::SymbolsResolver* sym);
+void RegisterEventQueue(BinePs4::SymbolsResolver* sym);
 /// Frame stats: per-frame waits of the busiest queues since the last report.
 void ReportEqueueWaits(double frames);
 

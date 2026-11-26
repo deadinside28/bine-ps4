@@ -5,7 +5,7 @@
 // one CSV line per flip.
 
 #include <algorithm>
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -21,7 +21,6 @@
 #include "bbport_heap_sites.h"
 #include "bbport_toggles.h"
 #include "bbport_wait_trace.h"
-#include "core/emulator_settings.h"
 #include "platform/kernel/event_queue.h"
 #include "platform/videoout/frame_stats.h"
 #include "bbport_sections.h"
@@ -56,7 +55,7 @@ extern std::atomic<u32> g_bb_compiles;
 namespace BbVideoOut {
 
 bool FrameStatsEnabled() {
-    static const bool enabled = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
+    static const bool enabled = bb_env_on("BB_FRAME_STATS");
     return enabled;
 }
 
@@ -489,7 +488,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                 "%.1f%% (%.0f/frame, %.0f/frame not needed), copy threads %.1f%%, GPU ticks %.1f%%, "
                 "presenter frames %.1f%%, frames ahead %.1f%%, present calls %.1f%%; "
                 "reduced-size draws %.0f/frame of %.0f in the scene\n",
-                frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
+                frames / window, worst_ms, BinePs4::GetVblankFrequency(), compiles,
                 compile_ns / 1e6, static_cast<unsigned long long>(direct),
                 faults / window, static_cast<long long>(BbStats::hot_pages.load()),
                 us_per_draw, draws_per_frame, span_draws_per_frame, v2_draws_per_frame, v2_share,

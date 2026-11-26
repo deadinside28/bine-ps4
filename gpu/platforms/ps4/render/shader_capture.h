@@ -11,7 +11,7 @@
 #include <span>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/backend/bindings.h"
 #include "shader/info.h"
 #include "shader/runtime_info.h"
