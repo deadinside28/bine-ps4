@@ -11,10 +11,10 @@
 
 #include "common/hash.h"
 #include "common/types.h"
-#include "games/game_profile.h"
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 
 namespace Shader {
 struct Info;
@@ -113,14 +113,14 @@ constexpr u32 ShaderV2ModuleVersion = 42u;
 /// exact module it was built from.
 [[nodiscard]] inline u64 ShaderV2ModuleKey(u64 stage_hash) {
     // Code generation switches that change the emitted module (the variables, else the game
-    // profile: Game::V2DeferLaneSelect, Game::V2LaneRegions). Asked each time: the profile is
-    // chosen at start, a cached answer from before it would name modules wrongly.
-    const u64 codegen = (Game::V2DeferLaneSelect() ? 0x300000000ull : 0) ^
-                        (Game::V2LaneRegions() ? 0x400000000ull : 0) ^
+    // hints: BineHost::V2DeferLaneSelect, BineHost::V2LaneRegions). Asked each time: the profile
+    // is chosen at start, a cached answer from before it would name modules wrongly.
+    const u64 codegen = (BineHost::V2DeferLaneSelect() ? 0x300000000ull : 0) ^
+                        (BineHost::V2LaneRegions() ? 0x400000000ull : 0) ^
                         (ShaderV2::VsharpWritableOn() ? 0x500000000ull : 0) ^
                         (ShaderV2::VsharpFmtNullOn() ? 0x600000000ull : 0) ^
-                        (Game::V2AccessWords() ? 0x800000000ull : 0) ^
-                        (Game::V2ExportF16Direct() ? 0x900000000ull : 0) ^
+                        (BineHost::V2AccessWords() ? 0x800000000ull : 0) ^
+                        (BineHost::V2ExportF16Direct() ? 0x900000000ull : 0) ^
                         (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0 ? 0x1000000000ull : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC") != 0 ? 0x2000000000ull : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0 ? 0x4000000000ull : 0) ^

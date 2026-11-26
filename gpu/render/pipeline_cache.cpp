@@ -49,7 +49,7 @@ extern char** environ;
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "cp/command_processor.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "gcn/decoder.h"
 #include "bbport_free_check.h"
 #include "render/gcn_to_vk.h"
@@ -162,9 +162,9 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
         // The game's buffer copy shader, from its profile (games/).
         .buffer_copy_shader_hash = (Shader::paged_crossing_exclude =
                                         bb_env_off("BB_PAGED_COPY_CROSSING")
-                                            ? Game::BufferCopyShader()
+                                            ? BineHost::BufferCopyShader()
                                             : 0,
-                                    Game::BufferCopyShader()),
+                                    BineHost::BufferCopyShader()),
         // BB_V2_TABLE_DRAW_ID: a table module reads gl_DrawID; without the feature the modules
         // keep the push-constant row.
         .supports_shader_draw_parameters = bine_instance.SupportsShaderDrawParameters(),

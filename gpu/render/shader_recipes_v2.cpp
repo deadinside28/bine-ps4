@@ -6,7 +6,7 @@
 #include "render/shader_rebuild_internal.h"
 #include "render/shader_v2_input.h"
 #include "shim/bb_env.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 
 namespace BbShaderRebuild {
 
@@ -14,7 +14,7 @@ int ExportRecipesV2(const char* cache, const char* game_dir, const char* path) {
     if (!bb_env_on("BB_SHADER_RECIPES_V2")) {
         return -1;
     }
-    Game::Select(fs::path{cache}.filename().string().c_str());
+    BineHost::SelectGameProfile(fs::path{cache}.filename().string().c_str());
     std::error_code ec;
     std::vector<fs::path> inputs;
     for (const auto& entry : fs::directory_iterator{cache, ec}) {

@@ -21,7 +21,7 @@
 #include "bbport_sections.h"
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "bblayer_gpu_memory.h"
 #include "bblayer_write_traps.h"
 #include "common/alignment.h"
@@ -673,7 +673,7 @@ void BufferCache::NoteCpuWrite(VAddr address, u64 guest_rip) {
     constexpr u32 Frames = 3, Window = 60;
     // Guest code the game's profile knows to write per-frame data: what it writes is an upload
     // heap at its first write (others after Frames writes in Window frames).
-    const bool dynamic_writer = Game::IsDynamicWriter(guest_rip);
+    const bool dynamic_writer = BineHost::IsDynamicWriter(guest_rip);
     const u64 block = address >> block_shift;
     const u32 frame = static_cast<u32>(BbStats::frame_number.load(std::memory_order_relaxed));
     std::scoped_lock lk{dynamic_mutex};

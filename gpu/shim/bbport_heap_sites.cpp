@@ -7,7 +7,7 @@
 // what leaks when the guest heap runs out.
 #include "common/types.h"
 #include "shim/bb_env.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "bbport_heap_sites.h"
 
 #include <algorithm>
@@ -223,7 +223,7 @@ void InstallWrappers(bool counters) {
     static const bool wanted = bb_env_on("BB_HEAP_SITES");
     static bool done = false;
     // Bloodborne's libc.prx (its slots at its link address): other games have none here.
-    if ((!wanted && !counters) || done || !Game::Active()) {
+    if ((!wanted && !counters) || done || !BineHost::HasActiveGame()) {
         return;
     }
     auto* slots = reinterpret_cast<u64*>(LibcBase);

@@ -10,8 +10,8 @@
 #include "bbport_guest_code_hooks.h"
 #include "bbport_mod_sig.h"
 #include "common/decoder.h"
+#include "common/game_profile_file.h"
 #include "common/types.h"
-#include "game_profile.h"
 #include "shader/v2/inject.h"
 #include "upscale/v2_camera_tracker.h"
 
@@ -228,22 +228,20 @@ bool ExecutableAt(std::size_t offset) {
 
 /// Resolves a script's target: a name from the active game profile first, then a byte signature.
 bool ResolveTarget(const char* target, std::string& signature, std::string& error) {
-    if (const Game::Profile* profile = Game::Active()) {
-        for (const Game::NamedCode& named : profile->mod_functions) {
-            if (named.name && std::strcmp(named.name, target) == 0) {
-                signature = named.signature ? named.signature : "";
-                if (signature.empty()) {
-                    error = "the game profile's name has no signature";
-                    return false;
-                }
-                return true;
+    for (const BineNamedCodeDesc& named : BineHost::ModFunctions()) {
+        if (named.name && std::strcmp(named.name, target) == 0) {
+            signature = named.signature ? named.signature : "";
+            if (signature.empty()) {
+                error = "the game profile's name has no signature";
+                return false;
             }
+            return true;
         }
     }
     // profiles/<game>.toml's [logic]: a function by a name that survives the game's version.
-    if (const Game::ProfileValue* named =
-            Game::Lookup("logic." + std::string(target));
-        named != nullptr && named->type == Game::ProfileValueType::String) {
+    if (const BineKnowledge::ProfileValue* named =
+            BineKnowledge::Lookup("logic." + std::string(target));
+        named != nullptr && named->type == BineKnowledge::ProfileValueType::String) {
         signature = named->text;
         return true;
     }
@@ -468,43 +466,43 @@ int LuaHook(lua_State* L) {
 
 // State and scripts -------------------------------------------------------------------------------
 
-bool EmptyProfileValue(const Game::ProfileValue& value) {
+bool EmptyProfileValue(const BineKnowledge::ProfileValue& value) {
     switch (value.type) {
-    case Game::ProfileValueType::String:
+    case BineKnowledge::ProfileValueType::String:
         return value.text.empty();
-    case Game::ProfileValueType::Array:
+    case BineKnowledge::ProfileValueType::Array:
         return value.array.empty();
-    case Game::ProfileValueType::Table:
+    case BineKnowledge::ProfileValueType::Table:
         return value.table.empty();
-    case Game::ProfileValueType::None:
+    case BineKnowledge::ProfileValueType::None:
         return true;
     default:
         return false;
     }
 }
 
-void PushProfileValue(lua_State* L, const Game::ProfileValue& value) {
+void PushProfileValue(lua_State* L, const BineKnowledge::ProfileValue& value) {
     switch (value.type) {
-    case Game::ProfileValueType::String:
+    case BineKnowledge::ProfileValueType::String:
         lua_pushlstring(L, value.text.data(), value.text.size());
         break;
-    case Game::ProfileValueType::Integer:
+    case BineKnowledge::ProfileValueType::Integer:
         lua_pushinteger(L, static_cast<lua_Integer>(value.integer));
         break;
-    case Game::ProfileValueType::Float:
+    case BineKnowledge::ProfileValueType::Float:
         lua_pushnumber(L, static_cast<lua_Number>(value.number));
         break;
-    case Game::ProfileValueType::Boolean:
+    case BineKnowledge::ProfileValueType::Boolean:
         lua_pushboolean(L, value.boolean ? 1 : 0);
         break;
-    case Game::ProfileValueType::Array:
+    case BineKnowledge::ProfileValueType::Array:
         lua_createtable(L, static_cast<int>(value.array.size()), 0);
         for (std::size_t i = 0; i < value.array.size(); ++i) {
             PushProfileValue(L, value.array[i]);
             lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
         }
         break;
-    case Game::ProfileValueType::Table:
+    case BineKnowledge::ProfileValueType::Table:
         lua_createtable(L, 0, static_cast<int>(value.table.size()));
         for (const auto& field : value.table) {
             // An empty value is "not found yet": a section reads as if the key were absent.
@@ -515,7 +513,7 @@ void PushProfileValue(lua_State* L, const Game::ProfileValue& value) {
             lua_setfield(L, -2, field.first.c_str());
         }
         break;
-    case Game::ProfileValueType::None:
+    case BineKnowledge::ProfileValueType::None:
         lua_pushnil(L);
         break;
     }
@@ -524,7 +522,7 @@ void PushProfileValue(lua_State* L, const Game::ProfileValue& value) {
 /// profile.get("render.player_vs") -> the value, or nil when the profile does not know it.
 int LuaProfileGet(lua_State* L) {
     const char* key = luaL_checkstring(L, 1);
-    const Game::ProfileValue* value = Game::Lookup(key);
+    const BineKnowledge::ProfileValue* value = BineKnowledge::Lookup(key);
     if (value == nullptr) {
         lua_pushnil(L);
         return 1;

@@ -12,6 +12,7 @@
 #include "render/shader_recipes_v2.h"
 #include "render/v2_jitter_shader.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1278,7 +1279,7 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
                   u64 motion_params, u64 motion_positions) {
     const auto start = std::chrono::steady_clock::now();
     const fs::path dir{cache_dir};
-    if (bb_env_on("BB_SHADER_RECIPES_V2")) Game::Select(dir.filename().string().c_str());
+    if (bb_env_on("BB_SHADER_RECIPES_V2")) BineHost::SelectGameProfile(dir.filename().string().c_str());
     // Where the shipped pack's programs are in the game's own files (ExportRecipes), if listed.
     std::error_code index_ec;
     const std::string pack_path = pack != nullptr ? pack : "";
