@@ -686,7 +686,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     // depend on the draw's vertex buffers (VK_EXT_vertex_input_dynamic_state). A size rule (the
     // scene's, the output's) missed most passes: many set a 16384 scissor.
     static const bool enabled = !bb_env_off("BB_ASYNC_PIPELINES");
-    static const bool sync_depth_only = bb_env_on("BB_SYNC_DEPTH_ONLY_PIPELINES") != 0;
+    static const bool sync_depth_only = !bb_env_off("BB_SYNC_DEPTH_ONLY_PIPELINES");
     if (suppress_ready_ || !enabled || !instance.IsVertexInputDynamicState() || !selection.regs ||
         (selection.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0 ||
         (sync_depth_only && selection.graphics_key.mrt_mask == 0)) {

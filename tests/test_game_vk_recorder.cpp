@@ -1333,8 +1333,8 @@ void TestBreaksSpanNonBreakingOps() {
     const u32 compute_sh[2] = {0x0400, 0x1234};
     Check(GVK::BreaksSpan(BbCp::Op::SetShReg, compute_sh, 2),
           "a compute SH register write breaks a graphics span");
-    Check(stream_breaks(BbCp::Op::SetShReg, compute_sh, 2),
-          "a compute SH register write breaks a continuing graphics span");
+    Check(!stream_breaks(BbCp::Op::SetShReg, compute_sh, 2),
+          "a compute SH register write stays in a continuing graphics span (BB_CPU_DECK_OPT=1)");
     const u32 graphics_sh[2] = {0x0040, 0x1234};
     Check(!GVK::BreaksSpan(BbCp::Op::SetShReg, graphics_sh, 2),
           "a graphics SH register write stays inside the span");
@@ -1343,8 +1343,8 @@ void TestBreaksSpanNonBreakingOps() {
     const u32 boundary_sh[2] = {0x0200, 0x1234};
     Check(GVK::BreaksSpan(BbCp::Op::SetShReg, boundary_sh, 2),
           "the first compute SH word (0x200) breaks a graphics span");
-    Check(stream_breaks(BbCp::Op::SetShReg, boundary_sh, 2),
-          "the first compute SH word (0x200) breaks a continuing graphics span");
+    Check(!stream_breaks(BbCp::Op::SetShReg, boundary_sh, 2),
+          "the first compute SH word (0x200) stays in a continuing graphics span (BB_CPU_DECK_OPT=1)");
     const u32 exact_fit_sh[2] = {0x01FF, 0x1234};
     Check(!GVK::BreaksSpan(BbCp::Op::SetShReg, exact_fit_sh, 2),
           "a graphics SH write ending exactly at 0x200 stays inside the span");
@@ -1353,8 +1353,8 @@ void TestBreaksSpanNonBreakingOps() {
     const u32 crossing_sh[5] = {0x01FE, 1, 2, 3, 4};
     Check(GVK::BreaksSpan(BbCp::Op::SetShReg, crossing_sh, 5),
           "a graphics SH write crossing 0x200 breaks a span");
-    Check(stream_breaks(BbCp::Op::SetShReg, crossing_sh, 5),
-          "a graphics SH write crossing 0x200 breaks a continuing span");
+    Check(!stream_breaks(BbCp::Op::SetShReg, crossing_sh, 5),
+          "a graphics SH write crossing 0x200 stays in a continuing span (BB_CPU_DECK_OPT=1)");
 
     stream.shadow.reg_array[0xA08E] = 0xFF;
     stream.MarkKnown(0xA08E, 1);

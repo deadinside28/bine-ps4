@@ -407,7 +407,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     image_uid = next_uid.Next();
     ASSERT(info.resources.levels <= Content().mip_hashes.size());
 
-    static const bool dcc_rt = bb_env_on("BB_IMAGE_DCC_RT");
+    static const bool dcc_rt = !bb_env_off("BB_IMAGE_DCC_RT");
     usage_flags = UsageOf(instance, info, dcc_rt);
     format_features = FeaturesOf(usage_flags);
     if (info.props.is_depth) {
