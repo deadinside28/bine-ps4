@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/ir/interp.h"
@@ -20,6 +21,15 @@ namespace {
 using namespace GcnV2;
 using namespace GcnV2::Ir;
 using GcnInst = GcnV2::Inst;
+
+struct GcnMachineState {
+    std::array<u32, GcnReg::SgprCount> sgpr{};
+    std::array<std::array<u32, WaveLanes>, GcnReg::VgprCount> vgpr{};
+    u64 vcc = 0;
+    u64 exec = ~u64{0};
+    bool scc = false;
+    u32 m0 = 0;
+};
 
 int failures = 0;
 
@@ -104,7 +114,7 @@ bool Build(const std::vector<GcnInst>& insts, Program& program) {
     return true;
 }
 
-bool Run(const std::vector<GcnInst>& insts, MachineState& state, Program& program) {
+bool Run(const std::vector<GcnInst>& insts, GcnMachineState& state, Program& program) {
     if (!Build(insts, program)) {
         return false;
     }
@@ -113,15 +123,42 @@ bool Run(const std::vector<GcnInst>& insts, MachineState& state, Program& progra
         ++failures;
         return false;
     }
+    Ir::MachineState ir_state{GcnReg::TotalVars, state.exec};
+    for (u16 i = 0; i < GcnReg::SgprCount; ++i) {
+        ir_state.SetUniform(GcnReg::Sgpr(i), state.sgpr[i]);
+    }
+    for (u16 i = 0; i < GcnReg::VgprCount; ++i) {
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            ir_state.SetLane(GcnReg::Vgpr(i), lane, state.vgpr[i][lane]);
+        }
+    }
+    ir_state.SetUniform(GcnReg::Vcc(), state.vcc);
+    ir_state.SetUniform(GcnReg::Scc(), state.scc ? 1u : 0u);
+    ir_state.SetUniform(GcnReg::M0(), state.m0);
+
     Interpreter interp{program};
     std::string error;
-    if (!interp.RunBlock(0, state, &error)) {
+    if (!interp.RunBlock(0, ir_state, &error)) {
         std::printf("FAIL: interpreter: %s\n", error.c_str());
         ++failures;
         return false;
     }
+    for (u16 i = 0; i < GcnReg::SgprCount; ++i) {
+        state.sgpr[i] = u32(ir_state.GetLane(GcnReg::Sgpr(i), 0));
+    }
+    for (u16 i = 0; i < GcnReg::VgprCount; ++i) {
+        for (u32 lane = 0; lane < WaveLanes; ++lane) {
+            state.vgpr[i][lane] = u32(ir_state.GetLane(GcnReg::Vgpr(i), lane));
+        }
+    }
+    state.vcc = ir_state.GetLane(GcnReg::Vcc(), 0);
+    state.exec = ir_state.exec;
+    state.scc = (ir_state.GetLane(GcnReg::Scc(), 0) & 1u) != 0;
+    state.m0 = u32(ir_state.GetLane(GcnReg::M0(), 0));
     return true;
 }
+
+using MachineState = GcnMachineState;
 
 void TestScalar() {
     {
@@ -895,8 +932,8 @@ void TestSsa() {
             if (merge_block != NoBlock) {
                 bool found = false;
                 for (const Phi& phi : program.blocks[merge_block].phis) {
-                    if (VariableOf(phi.var).kind == VarKind::Sgpr &&
-                        VariableOf(phi.var).index == 0) {
+                    if (GcnReg::IsSgpr(u16(phi.var)) &&
+                        GcnReg::SgprIndex(u16(phi.var)) == 0) {
                         found = true;
                         const auto incoming = program.Incoming(phi);
                         ExpectEq(incoming.size(), 4, "phi incoming slots");
@@ -943,8 +980,8 @@ void TestSsa() {
             bool found = false;
             if (merge_block != NoBlock) {
                 for (const Phi& phi : program.blocks[merge_block].phis) {
-                    if (VariableOf(phi.var).kind == VarKind::Vgpr &&
-                        VariableOf(phi.var).index == 5) {
+                    if (GcnReg::IsVgpr(u16(phi.var)) &&
+                        GcnReg::VgprIndex(u16(phi.var)) == 5) {
                         found = true;
                         const auto incoming = program.Incoming(phi);
                         Expect(incoming[1] != NoValue && incoming[2] != NoValue,
@@ -972,12 +1009,12 @@ void TestSsa() {
                 if (value.var == NoVar) {
                     continue;
                 }
-                const VarRef var = VariableOf(value.var);
-                if (var.kind == VarKind::Sgpr && var.index == 2) {
+                const u16 v = u16(value.var);
+                if (GcnReg::IsSgpr(v) && GcnReg::SgprIndex(v) == 2) {
                     saw_sgpr = true;
                     Expect(value.uniform, "SGPR value is uniform");
                 }
-                if (var.kind == VarKind::Vgpr && var.index == 2) {
+                if (GcnReg::IsVgpr(v) && GcnReg::VgprIndex(v) == 2) {
                     saw_vgpr = true;
                     Expect(!value.uniform, "VGPR value is varying");
                 }
@@ -1064,16 +1101,16 @@ void TestArgPoolAndUses() {
         program.blocks[i].order = i;
     }
     const u32 v_entry0 =
-        program.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 0));
+        program.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(0));
     const u32 v_entry1 =
-        program.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 1));
+        program.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(1));
     const u32 v_add =
         program.AddInst(program.blocks[0], Op::IAdd, Type::B32, true, {v_entry0, v_entry1});
     const u32 v_mul =
         program.AddInst(program.blocks[1], Op::IMul, Type::B32, true, {v_add, v_entry0});
 
     Phi phi;
-    phi.var = VariableId(VarKind::Sgpr, 2);
+    phi.var = GcnReg::Sgpr(2);
     phi.type = Type::B32;
     phi.uniform = true;
     phi.result = program.AddValue(Type::B32, true, ValueKind::Phi, phi.var);
@@ -1147,11 +1184,11 @@ void TestArgPoolAndUses() {
         grow.blocks[0].cfg_block = 0;
         grow.blocks[0].order = 0;
         const u32 g0 =
-            grow.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 10));
+            grow.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(10));
         const u32 g1 =
-            grow.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 11));
+            grow.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(11));
         const u32 g2 =
-            grow.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 12));
+            grow.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(12));
         (void)grow.AddInst(grow.blocks[0], Op::IAdd, Type::B32, true, {g0, g1});
         (void)grow.AddInst(grow.blocks[0], Op::IMul, Type::B32, true, {g1, g2});
         GcnV2::Ir::Inst& head = grow.blocks[0].insts[0];
@@ -1177,12 +1214,12 @@ void TestArgPoolAndUses() {
         Phi p0;
         p0.type = Type::B32;
         p0.uniform = true;
-        p0.var = VariableId(VarKind::Sgpr, 13);
+        p0.var = GcnReg::Sgpr(13);
         p0.result = grow.AddValue(Type::B32, true, ValueKind::Phi, p0.var);
         Phi p1;
         p1.type = Type::B32;
         p1.uniform = true;
-        p1.var = VariableId(VarKind::Sgpr, 14);
+        p1.var = GcnReg::Sgpr(14);
         p1.result = grow.AddValue(Type::B32, true, ValueKind::Phi, p1.var);
         grow.SetIncoming(p0, {g0, g1, g2});
         grow.SetIncoming(p1, {g1, g2});
@@ -1212,11 +1249,11 @@ void TestArgPoolAndUses() {
         alias.blocks[0].cfg_block = 0;
         alias.blocks[0].order = 0;
         const u32 a0 =
-            alias.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 20));
+            alias.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(20));
         const u32 a1 =
-            alias.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 21));
+            alias.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(21));
         const u32 a2 =
-            alias.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 22));
+            alias.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(22));
         (void)alias.AddInst(alias.blocks[0], Op::IAdd, Type::B32, true, {a0, a1, a2, a0});
         (void)alias.AddInst(alias.blocks[0], Op::ISub, Type::B32, true, {a1});
         GcnV2::Ir::Inst& src = alias.blocks[0].insts[0];
@@ -1252,12 +1289,12 @@ void TestArgPoolAndUses() {
         Phi qsrc;
         qsrc.type = Type::B32;
         qsrc.uniform = true;
-        qsrc.var = VariableId(VarKind::Sgpr, 23);
+        qsrc.var = GcnReg::Sgpr(23);
         qsrc.result = alias.AddValue(Type::B32, true, ValueKind::Phi, qsrc.var);
         Phi qdst;
         qdst.type = Type::B32;
         qdst.uniform = true;
-        qdst.var = VariableId(VarKind::Sgpr, 24);
+        qdst.var = GcnReg::Sgpr(24);
         qdst.result = alias.AddValue(Type::B32, true, ValueKind::Phi, qdst.var);
         alias.SetIncoming(qsrc, {a0, a1, a2});
         alias.SetIncoming(qdst, {a0});
@@ -1279,13 +1316,13 @@ void TestArgPoolAndUses() {
         shift.blocks[0].cfg_block = 0;
         shift.blocks[0].order = 0;
         const u32 o0 =
-            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 40));
+            shift.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(40));
         const u32 o1 =
-            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 41));
+            shift.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(41));
         const u32 o2 =
-            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 42));
+            shift.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(42));
         const u32 o3 =
-            shift.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 43));
+            shift.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(43));
         (void)shift.AddInst(shift.blocks[0], Op::IAdd, Type::B32, true, {o0, o1, o2, o3});
         (void)shift.AddInst(shift.blocks[0], Op::ISub, Type::B32, true, {o0, o1});
         GcnV2::Ir::Inst& wide = shift.blocks[0].insts[0];
@@ -1303,12 +1340,12 @@ void TestArgPoolAndUses() {
         Phi wide_phi;
         wide_phi.type = Type::B32;
         wide_phi.uniform = true;
-        wide_phi.var = VariableId(VarKind::Sgpr, 44);
+        wide_phi.var = GcnReg::Sgpr(44);
         wide_phi.result = shift.AddValue(Type::B32, true, ValueKind::Phi, wide_phi.var);
         Phi late_phi;
         late_phi.type = Type::B32;
         late_phi.uniform = true;
-        late_phi.var = VariableId(VarKind::Sgpr, 45);
+        late_phi.var = GcnReg::Sgpr(45);
         late_phi.result = shift.AddValue(Type::B32, true, ValueKind::Phi, late_phi.var);
         shift.SetIncoming(wide_phi, {o0, o1, o2, o3});
         late_phi.arg_begin = wide_phi.arg_begin + 2;
@@ -1356,7 +1393,7 @@ void TestArgPoolAndUses() {
         edge.blocks[0].cfg_block = 0;
         edge.blocks[0].order = 0;
         const u32 value =
-            edge.AddValue(Type::B32, true, ValueKind::Entry, VariableId(VarKind::Sgpr, 30));
+            edge.AddValue(Type::B32, true, ValueKind::Entry, GcnReg::Sgpr(30));
         (void)edge.AddInst(edge.blocks[0], Op::IAdd, Type::B32, true,
                            {value, value, NoValue, value + 1000, value});
         const UseIndex edge_uses = BuildUses(edge);
