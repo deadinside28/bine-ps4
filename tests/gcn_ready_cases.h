@@ -621,6 +621,37 @@ void TestReadyFormattedLoads() {
             if (cached_ok) {
                 Expect(Validate(cached_words), "flat-cache module validates for Vulkan 1.1");
             }
+            // BB_V2_READY_SLIM_6MRT: under flat_only, drops the page-table window fallback and
+            // branches in ReadyTypedElement, and uses 32-bit bounds for flat-only buffer reads.
+            Spirv::ReadyInfo slim = cached;
+            slim.slim_6mrt = true;
+            std::vector<u32> slim_words;
+            Spirv::Error slim_error;
+            const bool slim_ok = Generate(insts, Spirv::Stage::Vertex, slim_words, slim_error,
+                                          nullptr, nullptr, 64, nullptr, nullptr, false, nullptr,
+                                          nullptr, nullptr, false, nullptr, nullptr, false, 0,
+                                          &slim);
+            Expect(slim_ok, "slim_6mrt flat-only module generates: " + slim_error.reason + " " +
+                                slim_error.detail);
+            if (slim_ok) {
+                Expect(Validate(slim_words), "slim_6mrt flat-only module validates for Vulkan 1.1");
+                Expect(CountOpcode(slim_words, spv::Op::OpBranchConditional) <
+                           CountOpcode(cached_words, spv::Op::OpBranchConditional),
+                       "slim_6mrt reduces OpBranchConditional count under flat_only");
+            }
+            Spirv::ReadyInfo slim_verify = slim;
+            slim_verify.verify = true;
+            slim_verify.flat_only = false;
+            std::vector<u32> slim_verify_words;
+            Spirv::Error slim_verify_error;
+            const bool slim_verify_ok =
+                Generate(insts, Spirv::Stage::Vertex, slim_verify_words, slim_verify_error,
+                         nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                         false, nullptr, nullptr, false, 0, &slim_verify);
+            Expect(slim_verify_ok, "slim_6mrt verify module generates");
+            if (slim_verify_ok) {
+                Expect(Validate(slim_verify_words), "slim_6mrt verify module validates");
+            }
         }
         // BB_V2_READY_TYPED_LAZY_WINDOW: the window decode moves behind the page-table arm,
         // which adds four Function variables and keeps the module valid.
@@ -1779,6 +1810,25 @@ void TestReadyModules() {
                     Expect(Validate(verify_words), "Ready index_only+verify module validates");
                     Expect(FunctionIdByName(verify_words, "ready_lookup_image") != 0,
                            "verify keeps ready_lookup_image even when index_only=1");
+                }
+                // BB_V2_READY_SLIM_6MRT: inlines branchless uvec4 index extraction when
+                // index_only + index_prologue are active, omitting ready_index_image_* helpers.
+                Spirv::ReadyInfo slim_idx = idx_only;
+                slim_idx.slim_6mrt = true;
+                std::vector<u32> slim_idx_words;
+                Spirv::Error slim_idx_error;
+                const bool slim_idx_ok =
+                    Generate(indexed, Spirv::Stage::Fragment, slim_idx_words, slim_idx_error,
+                             nullptr, nullptr, 64, nullptr, nullptr, false, nullptr, nullptr,
+                             nullptr, false, nullptr, nullptr, false, 0, &slim_idx);
+                Expect(slim_idx_ok, "Ready slim_6mrt index_only module generates: " +
+                                        slim_idx_error.reason + " " + slim_idx_error.detail);
+                if (slim_idx_ok) {
+                    Expect(Validate(slim_idx_words), "Ready slim_6mrt index_only module validates");
+                    ExpectEq(FunctionIdByName(slim_idx_words, "ready_index_image_0"), 0u,
+                             "slim_6mrt inlines ReadyIndexPick and omits ready_index_image_0");
+                    ExpectEq(FunctionIdByName(slim_idx_words, "ready_index_sampler_0"), 0u,
+                             "slim_6mrt inlines ReadyIndexPick and omits ready_index_sampler_0");
                 }
             }
             // The IR's uniformity flags are advisory inputs to the emitter. GCN scalar registers
