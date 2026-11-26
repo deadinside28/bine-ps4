@@ -42,14 +42,14 @@ static void sample_host(PadData *d) {
     motion.last_us=d->timestamp;
     motion.shaking=0;
     SDL_Gamepad *g=current_gamepad();
-    if (!bindings_ready) { load_bindings(); bindings_ready=1; bbgpu_mouse_look_enable(mouse_look); }
+    if (!bindings_ready) { load_bindings(); bindings_ready=1; runtime_gpu_mouse_look_enable(mouse_look); }
     /* The mouse's motion and wheel since the last sample (always taken: none of it piles up while
      * the menu is open); it counts while the window holds the mouse. */
     double mouse_dx=0, mouse_dy=0;
     int wheel_up=0, wheel_down=0;
-    bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
-    const int captured=bbgpu_mouse_captured();
-    if (bbgpu_overlay_captures_input()) { apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
+    runtime_gpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
+    const int captured=runtime_gpu_mouse_captured();
+    if (runtime_gpu_overlay_captures_input()) { apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     mouse_buttons=captured && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     const int pad_only=steam_pad_only(g);
@@ -226,7 +226,7 @@ static uint64_t pad_clock_us(void) {
     static int wall=-1;
     if (wall<0) { const char *e=bb_env("BB_PAD_CLOCK"); wall=e && !strcmp(e,"wall"); }
     if (wall) return now_us();
-    return bbgpu_world_us(); /* each world frame's whole interval (Display::Flip) */
+    return runtime_gpu_world_us(); /* each world frame's whole interval (Display::Flip) */
 }
 static FILE *record_file;
 static uint64_t record_start;
@@ -334,7 +334,7 @@ static void release_overlay_presses(PadData *d) {
 }
 static void sample(PadData *d) {
     sample_host(d);
-    if (bbgpu_overlay_captures_input()) { overlay_had_input=1; return; }
+    if (runtime_gpu_overlay_captures_input()) { overlay_had_input=1; return; }
     record_sample(d);
     read_inject();
     replay_sample(d);
@@ -354,7 +354,7 @@ static void sample(PadData *d) {
         apply_mouse_look(d,injected.mouse[0],injected.mouse[1],d->timestamp,1);
     /* Game modules (a menu pointer's presses). */
     const uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
-    bbgpu_filter_pad(&d->buttons,sticks);
+    runtime_gpu_filter_pad(&d->buttons,sticks);
     release_overlay_presses(d);
     touch_ids(d);
 }

@@ -10,7 +10,7 @@
 #include "runtime.h"
 #include "runtime_env.h"
 #include "runtime_trophy.h"
-#include "gpu/bbgpu.h"
+#include "runtime_gpu_host.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -271,7 +271,9 @@ static ABI int32_t ime_init(const ImeParam *param, const void *extended) {
     utf16_to_utf8(param->title,128,prompt,sizeof(prompt));
     const char *preset=bb_env("BB_IME_TEXT");
     if (preset) { ime_complete(0,preset); return 0; }
-    if (!bbgpu_text_input_begin(initial,prompt[0] ? prompt : "Text")) {
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    if (!gpu || !gpu->text_input_begin ||
+        !gpu->text_input_begin(initial, prompt[0] ? prompt : "Text")) {
         const char *name=bb_env("BB_USER_NAME");
         ime_complete(0,name ? name : initial[0] ? initial : "Hunter");
     } else printf("Runtime: ImeDialog opened: type in the game window, Enter to confirm, Esc to cancel\n");
@@ -280,7 +282,8 @@ static ABI int32_t ime_init(const ImeParam *param, const void *extended) {
 static ABI int32_t ime_status(void) {
     if (ime.running) {
         char text[512];
-        int state=bbgpu_text_input_poll(text,sizeof(text));
+        const BineGpuHostApi *gpu = runtime_gpu_host();
+        int state = (gpu && gpu->text_input_poll) ? gpu->text_input_poll(text, sizeof(text)) : 2;
         if (state) ime_complete(state==1 ? 0 : 1,text);
     }
     return ime.running ? 1 : ime.finished ? 2 : 0; /* Running / Finished / None */
@@ -304,7 +307,10 @@ static ABI int32_t trophy_register(int32_t ctx,int32_t handle,uint64_t options) 
     (void)ctx; (void)handle; (void)options;
     char sce_sys[1024];
     if (runtime_file_host_path("/app0/sce_sys",sce_sys,sizeof(sce_sys))) sce_sys[0]=0;
-    bbgpu_trophy_setup(sce_sys[0] ? sce_sys : NULL,runtime_file_user_dir());
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    if (gpu && gpu->trophy_setup) {
+        gpu->trophy_setup(sce_sys[0] ? sce_sys : NULL, runtime_file_user_dir());
+    }
     return 0;
 }
 static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *platinum) {
@@ -313,7 +319,8 @@ static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *
     /* Local record only (user/trophies.jsonl); a failed write never affects the game. */
     if (trophy_store_append(runtime_file_user_dir(),trophy_store_title_id(),id))
         fprintf(stderr,"Runtime: trophy %d not recorded in " TROPHY_STORE_FILE "\n",id);
-    const int32_t plat=bbgpu_trophy_unlock(id);
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    const int32_t plat = (gpu && gpu->trophy_unlock) ? gpu->trophy_unlock(id) : -1;
     if (platinum) *platinum=plat;
     return 0;
 }
