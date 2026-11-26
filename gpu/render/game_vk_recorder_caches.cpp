@@ -1,0 +1,1360 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/game_vk_recorder_internal.h"
+
+namespace Vulkan::GameVkDirect {
+namespace Detail {
+
+void Counters::Reset() {
+        spans_published.store(0, std::memory_order_relaxed);
+        spans_taken.store(0, std::memory_order_relaxed);
+        spans_executed.store(0, std::memory_order_relaxed);
+        spans_rejected_env.store(0, std::memory_order_relaxed);
+        spans_rejected_pipeline.store(0, std::memory_order_relaxed);
+        spans_rejected_index.store(0, std::memory_order_relaxed);
+        spans_rejected_vfetch.store(0, std::memory_order_relaxed);
+        vfetch_twins_attached.store(0, std::memory_order_relaxed);
+        vfetch_twin_draws.store(0, std::memory_order_relaxed);
+        spans_rejected_limit.store(0, std::memory_order_relaxed);
+        spans_rejected_state.store(0, std::memory_order_relaxed);
+        spans_rejected_execute.store(0, std::memory_order_relaxed);
+        spans_evicted.store(0, std::memory_order_relaxed);
+        verify_checked.store(0, std::memory_order_relaxed);
+        verify_mismatch.store(0, std::memory_order_relaxed);
+        verify_pipeline_checked.store(0, std::memory_order_relaxed);
+        verify_pipeline_mismatch.store(0, std::memory_order_relaxed);
+        verify_pipeline_missing.store(0, std::memory_order_relaxed);
+        env_no_env.store(0, std::memory_order_relaxed);
+        env_jitter.store(0, std::memory_order_relaxed);
+        env_sets.store(0, std::memory_order_relaxed);
+        env_jitter_stale.store(0, std::memory_order_relaxed);
+        pipe_miss.store(0, std::memory_order_relaxed);
+        pipe_ineligible.store(0, std::memory_order_relaxed);
+        pipe_no_plan.store(0, std::memory_order_relaxed);
+        pipe_fmt_mismatch.store(0, std::memory_order_relaxed);
+        pipe_miss_nocand.store(0, std::memory_order_relaxed);
+        pipe_miss_statics.store(0, std::memory_order_relaxed);
+        pipe_miss_fetch_addr.store(0, std::memory_order_relaxed);
+        pipe_miss_seed.store(0, std::memory_order_relaxed);
+        pipe_miss_witness.store(0, std::memory_order_relaxed);
+        for (auto& c : statics_mismatch) {
+            c.store(0, std::memory_order_relaxed);
+        }
+        pipe_miss_motion.store(0, std::memory_order_relaxed);
+        motion_static.store(0, std::memory_order_relaxed);
+        motion_dynamic.store(0, std::memory_order_relaxed);
+        motion_plain.store(0, std::memory_order_relaxed);
+        motion_unknown.store(0, std::memory_order_relaxed);
+        pipe_miss_register.store(0, std::memory_order_relaxed);
+        gate_ce.store(0, std::memory_order_relaxed);
+        gate_unbacked.store(0, std::memory_order_relaxed);
+        gate_admit.store(0, std::memory_order_relaxed);
+        draw_cache_hits.store(0, std::memory_order_relaxed);
+        draw_cache_tag_refresh.store(0, std::memory_order_relaxed);
+        draw_cache_misses.store(0, std::memory_order_relaxed);
+        draw_cache_miss_wmemo.store(0, std::memory_order_relaxed);
+        draw_cache_miss_mat_hash.store(0, std::memory_order_relaxed);
+        draw_cache_miss_key.store(0, std::memory_order_relaxed);
+        draw_cache_miss_dir_gen.store(0, std::memory_order_relaxed);
+        draw_cache_miss_epoch.store(0, std::memory_order_relaxed);
+        draw_cache_miss_tag.store(0, std::memory_order_relaxed);
+        draw_cache_miss_indirect.store(0, std::memory_order_relaxed);
+        draw_cache_miss_self_ver.store(0, std::memory_order_relaxed);
+        gate_unready.store(0, std::memory_order_relaxed);
+        draw_base_vertex.store(0, std::memory_order_relaxed);
+        draw_base_instance.store(0, std::memory_order_relaxed);
+        pipe_miss_ps_zero.store(0, std::memory_order_relaxed);
+        pipe_miss_vs_zero.store(0, std::memory_order_relaxed);
+        pipe_miss_pair_unknown.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& kind : pipe_miss_pair_kind) {
+            kind.store(0, std::memory_order_relaxed);
+        }
+        for (MissPair& pair : pipe_miss_pair) {
+            pair.key.store(0, std::memory_order_relaxed);
+            pair.vs.store(0, std::memory_order_relaxed);
+            pair.ps.store(0, std::memory_order_relaxed);
+            pair.count.store(0, std::memory_order_relaxed);
+        }
+        reject_samples.store(0, std::memory_order_relaxed);
+        exec_hash_static.store(0, std::memory_order_relaxed);
+        exec_hash_dynamic.store(0, std::memory_order_relaxed);
+        exec_mem.store(0, std::memory_order_relaxed);
+        exec_epoch.store(0, std::memory_order_relaxed);
+        exec_ready_seq.store(0, std::memory_order_relaxed);
+        exec_formats.store(0, std::memory_order_relaxed);
+        exec_other.store(0, std::memory_order_relaxed);
+        flush_ready_uncovered.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& reason : close_reasons) {
+            reason.store(0, std::memory_order_relaxed);
+        }
+        other_non_contig.store(0, std::memory_order_relaxed);
+        other_invalid.store(0, std::memory_order_relaxed);
+        other_dcb_switch.store(0, std::memory_order_relaxed);
+        other_imported_switch.store(0, std::memory_order_relaxed);
+        other_ctx_open_at_submit.store(0, std::memory_order_relaxed);
+        other_ctx_closed_at_submit.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& count : in_pass_miss) {
+            count.store(0, std::memory_order_relaxed);
+        }
+        for (std::atomic<u64>& count : breaks_op_opcode) {
+            count.store(0, std::memory_order_relaxed);
+        }
+        for (std::atomic<u64>& count : breaks_pass_bucket) {
+            count.store(0, std::memory_order_relaxed);
+        }
+        breaks_prevented_db_ctl.store(0, std::memory_order_relaxed);
+        breaks_prevented_cb_smask.store(0, std::memory_order_relaxed);
+        batch_flushes.store(0, std::memory_order_relaxed);
+        batched_spans.store(0, std::memory_order_relaxed);
+        batched_chunks.store(0, std::memory_order_relaxed);
+        batched_dispatches.store(0, std::memory_order_relaxed);
+        predispatch_waves.store(0, std::memory_order_relaxed);
+        predispatch_chunks.store(0, std::memory_order_relaxed);
+        predispatch_dispatches.store(0, std::memory_order_relaxed);
+        in_pass_spans.store(0, std::memory_order_relaxed);
+        zero_ab_frames.store(0, std::memory_order_relaxed);
+        zero_ab_span_draws.store(0, std::memory_order_relaxed);
+        zero_ab_inline_draws.store(0, std::memory_order_relaxed);
+        zero_ab_special_filter.store(0, std::memory_order_relaxed);
+        zero_ab_no_a_draws.store(0, std::memory_order_relaxed);
+        dcb_dwords_skipped.store(0, std::memory_order_relaxed);
+        dcb_dwords_fast_packets.store(0, std::memory_order_relaxed);
+        dcb_dwords_non_draw.store(0, std::memory_order_relaxed);
+        shadow_skipped_submits.store(0, std::memory_order_relaxed);
+        shadow_run_submits.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& r : zero_ab_reasons) {
+            r.store(0, std::memory_order_relaxed);
+        }
+        for (std::atomic<u64>& ns : prof_ns) {
+            ns.store(0, std::memory_order_relaxed);
+        }
+        for (std::atomic<u64>& calls : prof_calls) {
+            calls.store(0, std::memory_order_relaxed);
+        }
+}
+
+} // namespace Detail
+
+void GameThreadCtx::FlushLocalCounters() noexcept {
+        using Detail::g_count;
+        using Detail::kCloseReasonCount;
+        if (local_count.pending == 0) {
+            return;
+        }
+        const auto flush_one = [](u64& src, std::atomic<u64>& dst) {
+            if (src != 0) {
+                dst.fetch_add(src, std::memory_order_relaxed);
+                src = 0;
+            }
+        };
+        flush_one(local_count.spans_published, g_count.spans_published);
+        for (u32 i = 0; i < kCloseReasonCount; ++i) {
+            flush_one(local_count.close_reasons[i], g_count.close_reasons[i]);
+        }
+        flush_one(local_count.other_non_contig, g_count.other_non_contig);
+        flush_one(local_count.other_invalid, g_count.other_invalid);
+        flush_one(local_count.other_dcb_switch, g_count.other_dcb_switch);
+        flush_one(local_count.other_imported_switch, g_count.other_imported_switch);
+        flush_one(local_count.motion_static, g_count.motion_static);
+        flush_one(local_count.motion_dynamic, g_count.motion_dynamic);
+        flush_one(local_count.motion_plain, g_count.motion_plain);
+        flush_one(local_count.motion_unknown, g_count.motion_unknown);
+        flush_one(local_count.draw_base_vertex, g_count.draw_base_vertex);
+        flush_one(local_count.draw_base_instance, g_count.draw_base_instance);
+        flush_one(local_count.draw_cache_hits, g_count.draw_cache_hits);
+        flush_one(local_count.draw_cache_tag_refresh, g_count.draw_cache_tag_refresh);
+        flush_one(local_count.draw_cache_misses, g_count.draw_cache_misses);
+        flush_one(local_count.draw_cache_miss_wmemo, g_count.draw_cache_miss_wmemo);
+        flush_one(local_count.draw_cache_miss_mat_hash, g_count.draw_cache_miss_mat_hash);
+        flush_one(local_count.draw_cache_miss_key, g_count.draw_cache_miss_key);
+        flush_one(local_count.draw_cache_miss_dir_gen, g_count.draw_cache_miss_dir_gen);
+        flush_one(local_count.draw_cache_miss_epoch, g_count.draw_cache_miss_epoch);
+        flush_one(local_count.draw_cache_miss_tag, g_count.draw_cache_miss_tag);
+        flush_one(local_count.draw_cache_miss_indirect, g_count.draw_cache_miss_indirect);
+        flush_one(local_count.draw_cache_miss_self_ver, g_count.draw_cache_miss_self_ver);
+        local_count.pending = 0;
+}
+
+namespace Detail {
+
+
+void NoteUnboundSpan(u64 start_addr, u32 dwords) noexcept {
+    if (g_unbound_pages == nullptr || start_addr == 0 || dwords == 0) {
+        return;
+    }
+    UnboundStripe& stripe = UnboundStripeOf(start_addr >> 16);
+    std::scoped_lock lock{stripe.mutex};
+    for (UnboundEntry& e : stripe.entries) {
+        if (e.start_addr == start_addr) {
+            e.dwords = dwords;
+            return;
+        }
+    }
+    stripe.entries.push_back(UnboundEntry{start_addr, dwords});
+}
+
+void RemoveUnboundSpan(u64 start_addr) noexcept {
+    if (g_unbound_pages == nullptr || start_addr == 0) {
+        return;
+    }
+    UnboundStripe& stripe = UnboundStripeOf(start_addr >> 16);
+    std::scoped_lock lock{stripe.mutex};
+    for (auto it = stripe.entries.begin(); it != stripe.entries.end(); ++it) {
+        if (it->start_addr == start_addr) {
+            stripe.entries.erase(it);
+            return;
+        }
+    }
+}
+
+StagePrograms ResolveStagePrograms(const Gcn::Regs& regs) noexcept {
+    StagePrograms out{};
+    using Vgt = Gcn::ShaderStageEnable::VgtStages;
+    switch (regs.stage_enable.raw) {
+    case Vgt::Vs:
+        out.vertex_prog = &regs.vs_program;
+        break;
+    case Vgt::EsGs:
+        out.vertex_prog = &regs.es_program;
+        out.gs_prog = &regs.gs_program;
+        break;
+    case Vgt::LsHs:
+        out.vertex_prog = &regs.ls_program;
+        out.hs_prog = &regs.hs_program;
+        out.ds_prog = &regs.vs_program;
+        break;
+    case Vgt::LsHsEsGs:
+        out.vertex_prog = &regs.ls_program;
+        out.hs_prog = &regs.hs_program;
+        out.ds_prog = &regs.es_program;
+        out.gs_prog = &regs.gs_program;
+        break;
+    default:
+        out.valid_mode = false;
+        return out;
+    }
+    out.ps_prog = &regs.ps_program;
+    out.vertex_pgm = out.vertex_prog->Address<u64>();
+    out.ps_pgm = out.ps_prog->Address<u64>();
+    out.hs_pgm = out.hs_prog != nullptr ? out.hs_prog->Address<u64>() : 0;
+    out.ds_pgm = out.ds_prog != nullptr ? out.ds_prog->Address<u64>() : 0;
+    out.gs_pgm = out.gs_prog != nullptr ? out.gs_prog->Address<u64>() : 0;
+    return out;
+}
+
+void FlushHookDirectThreadCounters(GameThreadCtx& ctx) noexcept {
+    if (ctx.hd_covered_bytes == 0 && ctx.hd_gap_bytes == 0 && ctx.hd_gap_packets == 0 &&
+        ctx.hd_direct_draws == 0 && ctx.hd_fallback_draws == 0) {
+        return;
+    }
+    AddHookDirectBatchStats(ctx.hd_covered_bytes, ctx.hd_gap_bytes, ctx.hd_gap_packets,
+                            ctx.hd_direct_draws, ctx.hd_fallback_draws);
+    ctx.hd_covered_bytes = 0;
+    ctx.hd_gap_bytes = 0;
+    ctx.hd_gap_packets = 0;
+    ctx.hd_direct_draws = 0;
+    ctx.hd_fallback_draws = 0;
+}
+
+void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexcept {
+    if (submit_stamp == 0 || guest_dcb_addr == 0 || dwords == 0 || g_spans == nullptr ||
+        g_unbound_pages == nullptr) {
+        return;
+    }
+    const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
+    const u64 first_page = guest_dcb_addr >> 16;
+    const u64 last_page = (end_addr - 1) >> 16;
+    if (last_page - first_page > 64) {
+        for (SpanBucket& bucket : *g_spans) {
+            std::scoped_lock lock{bucket.mutex};
+            for (RecordedSpan& s : bucket.spans) {
+                if (s.bound_stamp == 0 && s.packets_hash == 0 && s.start_addr >= guest_dcb_addr &&
+                    s.start_addr + u64(s.dwords) * 4 <= end_addr) {
+                    s.bound_stamp = submit_stamp;
+                    RemoveUnboundSpan(s.start_addr);
+                }
+            }
+        }
+        return;
+    }
+    static thread_local std::vector<UnboundEntry> matched;
+    matched.clear();
+    for (u64 page = first_page; page <= last_page; ++page) {
+        UnboundStripe& stripe = UnboundStripeOf(page);
+        std::scoped_lock lock{stripe.mutex};
+        for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
+            if (it->start_addr >= guest_dcb_addr &&
+                it->start_addr + u64(it->dwords) * 4 <= end_addr) {
+                matched.push_back(*it);
+                it = stripe.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const UnboundEntry& e : matched) {
+        SpanBucket& bucket = BucketOf(e.start_addr);
+        std::scoped_lock lock{bucket.mutex};
+        for (RecordedSpan& s : bucket.spans) {
+            if (s.bound_stamp == 0 && s.packets_hash == 0 && s.start_addr == e.start_addr &&
+                s.dwords == e.dwords) {
+                s.bound_stamp = submit_stamp;
+                break;
+            }
+        }
+    }
+}
+
+/// GPU thread (or a game thread evicting an old span): gives a secondary back to its owner.
+/// Never touches the owner's pool; an entry whose tick is still in flight stays in `returned`.
+void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept {
+    std::scoped_lock lock{ctx.return_mutex};
+    ctx.returned.push_back(entry);
+}
+
+/// Owning game thread: recycles the secondaries the GPU is done with into the free list. The
+/// sweep reads the known timeline tick (no driver call); only when that leaves the free list
+/// empty does it ask the driver once for the GPU's progress. `IsFree`/`erase` per entry would be
+/// an ioctl and a quadratic shift on every returned buffer.
+void DrainReturned(GameThreadCtx& ctx) noexcept {
+    std::scoped_lock lock{ctx.return_mutex};
+    if (ctx.returned.empty()) {
+        return;
+    }
+    Semaphore* const sem = g_scheduler != nullptr ? g_scheduler->GetWorkSemaphore() : nullptr;
+    const auto drain_up_to = [&](u64 done) {
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < ctx.returned.size(); ++i) {
+            const ReturnedCmd& entry = ctx.returned[i];
+            if (entry.retire_tick == 0 || (sem != nullptr && entry.retire_tick <= done)) {
+                ctx.free_cmds.push_back(entry);
+            } else {
+                ctx.returned[keep++] = entry;
+            }
+        }
+        ctx.returned.resize(keep);
+    };
+    drain_up_to(sem != nullptr ? sem->KnownGpuTick() : 0);
+    if (ctx.free_cmds.empty() && !ctx.returned.empty() && sem != nullptr) {
+        sem->Refresh();
+        drain_up_to(sem->KnownGpuTick());
+    }
+}
+
+vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept {
+    const auto take_free = [&ctx]() -> vk::CommandBuffer {
+        const ReturnedCmd entry = ctx.free_cmds.back();
+        ctx.free_cmds.pop_back();
+        if (TickCheckEnabled() && entry.retire_tick != 0 && g_scheduler != nullptr) {
+            // The buffer may only re-enter a recording once the GPU finished the submission that
+            // last executed it: reuse before that rewrites commands inside the GPU's IB2. Ask the
+            // driver first (debug flag only): the known tick may lag behind the completion.
+            Semaphore* const sem = g_scheduler->GetWorkSemaphore();
+            if (sem != nullptr) {
+                sem->Refresh();
+            }
+            const u64 done = sem != nullptr ? sem->KnownGpuTick() : 0;
+            ASSERT_MSG(entry.retire_tick <= done,
+                       "Game VK direct: a secondary is reused at GPU tick {} before its retirement "
+                       "tick {} finished (submitted tick {})",
+                       done, entry.retire_tick, g_scheduler->SubmittedTick());
+        }
+        return entry.cmd;
+    };
+    // The common case: a recycled buffer is already waiting. Draining here would lock and read
+    // the timeline on every span even though nothing is needed.
+    if (!ctx.free_cmds.empty()) {
+        return take_free();
+    }
+    DrainReturned(ctx);
+    if (!ctx.free_cmds.empty()) {
+        return take_free();
+    }
+    if (g_instance == nullptr || !ctx.pool) {
+        return {};
+    }
+    constexpr u32 kBatch = 4;
+    const vk::CommandBufferAllocateInfo info{
+        .commandPool = ctx.pool.get(),
+        .level = vk::CommandBufferLevel::eSecondary,
+        .commandBufferCount = kBatch,
+    };
+    vk::Device device = g_instance->GetDevice();
+    vk::ResultValue<std::vector<vk::CommandBuffer>> allocated =
+        device.allocateCommandBuffers(info);
+    if (allocated.result != vk::Result::eSuccess || allocated.value.empty()) {
+        return {};
+    }
+    for (std::size_t i = 0; i < allocated.value.size(); ++i) {
+        ctx.owned.push_back(allocated.value[i]);
+        if (i + 1 < allocated.value.size()) {
+            ctx.free_cmds.push_back(ReturnedCmd{allocated.value[i], 0});
+        }
+    }
+    return allocated.value.back();
+}
+
+/// Gives every prep-arena chunk of an abandoned build back: the completed ones and the current
+/// (part-filled) one. The publication path seals the current chunk itself.
+void ReleaseBuildChunks(GameThreadCtx::Build& build) noexcept {
+    for (const SlotChunk& chunk : build.span.slot_chunks) {
+        DiscardChunk(chunk.first_slot, chunk.count);
+    }
+    build.span.slot_chunks.clear();
+    if (build.slots.held) {
+        DiscardChunk(build.slots.first, kChunkSlots);
+        build.slots.Release();
+    }
+}
+
+void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept {
+    if (open) {
+        ctx.open_span_addr.store(addr, std::memory_order_relaxed);
+        ctx.has_open_span.store(true, std::memory_order_release);
+    } else {
+        ctx.has_open_span.store(false, std::memory_order_release);
+    }
+}
+
+/// Clears one build for reuse. Unlike `build = {}` this keeps the span-delta vectors' capacity:
+/// a span close must not free and re-allocate them on every span.
+void ResetBuildState(GameThreadCtx::Build& build) noexcept {
+    build.open = false;
+    build.span = RecordedSpan{};
+    build.slots = SpanSlots{};
+    build.cmdbuf = vk::CommandBuffer{};
+    build.inheritance = vk::CommandBufferInheritanceInfo{};
+    build.rendering = vk::CommandBufferInheritanceRenderingInfo{};
+    build.last_pipeline = nullptr;
+    build.last_dynamic_hash = 0;
+    build.last_index_buffer = vk::Buffer{};
+    build.last_index_offset = 0;
+    build.last_index_type = vk::IndexType::eUint16;
+    build.has_last_index = false;
+    build.has_last_vertex_input = false;
+    build.last_vertex_input_hash = 0;
+    build.last_vb_buffers = {};
+    build.last_vb_offsets = {};
+    build.last_vb_sizes = {};
+    build.last_vb_count = 0;
+    build.last_cpass = {};
+    build.last_write_masks = {};
+    build.has_last_write_masks = false;
+    build.dyn_state.Reset();
+    build.any_draw = false;
+    build.delta.Clear();
+    build.pending_hash = 0;
+    build.pending_dwords = 0;
+    build.committed_hash = 0;
+    build.committed_dwords = 0;
+    build.committed_first_word = 0;
+    build.committed_last_word = 0;
+    build.last_noted_ib_va = 0;
+    build.last_noted_ib_size = 0;
+    build.last_noted_vb_begin = 0;
+    build.last_noted_vb_end = 0;
+    build.last_hw_vb_pub = nullptr;
+    build.last_hw_vb_first_block = 0;
+    build.last_hw_vb_end_block = 0;
+}
+
+void ResetBuild(GameThreadCtx& ctx) noexcept {
+    ReleaseBuildChunks(ctx.build);
+    ResetBuildState(ctx.build);
+    NoteOpenSpan(ctx, false, 0);
+}
+
+namespace {
+constexpr std::size_t kRecordedDrawSlots = 131072; // 1 MiB, allocated only under SHADOW_SKIP=1
+std::once_flag g_recorded_draw_once;
+std::unique_ptr<std::atomic<u64>[]> g_recorded_draws;
+
+std::atomic<u64>* RecordedDrawTable() noexcept {
+    std::call_once(g_recorded_draw_once, [] {
+        g_recorded_draws = std::make_unique<std::atomic<u64>[]>(kRecordedDrawSlots);
+    });
+    return g_recorded_draws.get();
+}
+
+std::size_t RecordedDrawSlot(u64 addr) noexcept {
+    const u64 h = (addr >> 2) ^ (addr >> 19);
+    return std::size_t(h) & (kRecordedDrawSlots - 1);
+}
+
+
+} // namespace
+void NoteRecordedDraw(u64 addr) noexcept {
+    if (addr == 0) {
+        return;
+    }
+    RecordedDrawTable()[RecordedDrawSlot(addr)].store(addr, std::memory_order_release);
+}
+
+bool HasRecordedDraw(u64 addr) noexcept {
+    if (addr == 0) {
+        return false;
+    }
+    return RecordedDrawTable()[RecordedDrawSlot(addr)].load(std::memory_order_acquire) == addr;
+}
+
+bool ConsumeRecordedDraw(u64 addr) noexcept {
+    if (addr == 0) {
+        return false;
+    }
+    std::atomic<u64>& slot = RecordedDrawTable()[RecordedDrawSlot(addr)];
+    u64 expected = addr;
+    return slot.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                        std::memory_order_relaxed);
+}
+
+void PublishBuild(GameThreadCtx& ctx) noexcept {
+    const RecordProfScope bine_prof{ctx, RecordProf::Publish};
+    GameThreadCtx::Build& build = ctx.build;
+    if (!build.open) {
+        return;
+    }
+    RecordedSpan& span = build.span;
+    // The digest committed at the last accepted draw is the span's content: re-reading the guest
+    // words here would hash whatever a ring-buffer rollover already wrote over them.
+    const bool publish = span.draws != 0 && build.cmdbuf && span.dwords != 0 &&
+                         build.committed_dwords == span.dwords;
+    if (publish) {
+        vk::Result result{};
+        {
+            const RecordProfScope bine_vk_end{ctx, RecordProf::VkBeginEnd};
+            result = build.cmdbuf.end();
+        }
+        if (result != vk::Result::eSuccess) {
+            if (ReportEnabled()) {
+                NoteZeroAbSpanFate(span.draw_addrs, ZeroAbInlineReason::ExecEvicted);
+            }
+            (void)build.cmdbuf.reset();
+            PushReturned(ctx, {build.cmdbuf, 0});
+            ResetBuild(ctx);
+            g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // Seal the last chunk. The earlier full ones are already in `span.slot_chunks`; only the
+        // unused tail of this one goes back to the arena.
+        if (build.slots.held) {
+            if (build.slots.used > 0) {
+                FlushInputs(build.slots.first, build.slots.used);
+                if (HostPrepEnabled()) {
+                    if (ShaderV2::ReadyGpuFlatPrepVerify()) {
+                        FlushVerifyRows(build.slots.first, build.slots.used);
+                        if (HostPrepMultiEnabled()) {
+                            FlushMultiVerifyRows(build.slots.first, build.slots.used);
+                        }
+                    } else if (build.slots.host_ok) {
+                        FlushRows(build.slots.first, build.slots.used);
+                        if (HostPrepMultiEnabled()) {
+                            FlushMultiRows(build.slots.first, build.slots.used);
+                        }
+                        MarkChunkHostPrepped(build.slots.first, build.slots.host_table_epoch,
+                                             build.slots.host_inv_epoch, build.slots.host_ready_set,
+                                             build.slots.host_resolve_snapshot);
+                    } else {
+                        span.any_gpu_prep_needed = true;
+                    }
+                }
+                span.slot_chunks.push_back(
+                    SlotChunk{build.slots.first, build.slots.used});
+            }
+            if (const u32 tail = build.slots.Tail(); tail != 0) {
+                DiscardChunk(build.slots.first + build.slots.used, tail);
+            }
+            build.slots.Release();
+        }
+        // The register state after the span, for a command processor that skips its packets.
+        // Only the writes committed at accepted draws count: the shadow itself may have moved
+        // past them (a rejected draw, packets outside the span) and must not be read here.
+        build.delta.Finalize(span.final_regs_delta, span.has_index_base, span.final_index_base,
+                             span.has_index_type, span.final_index_type,
+                             span.has_num_instances, span.final_num_instances,
+                             span.has_target_hint_reg, DeltaFastEnabled() || HookDirectOn());
+        span.secondary_cmdbuf = build.cmdbuf;
+        span.owner = &ctx;
+        span.publish_frame = g_frame_index.load(std::memory_order_acquire);
+        // The digest was folded while the packets were walked; under HOOK_DIRECT=1, spans are
+        // bound to work->stamp in OnSubmitGfx without touching guest words or hashing packets.
+        const bool stamp_bound_mode = HookDirectOn() && build.committed_hash == 0;
+        if (stamp_bound_mode) {
+            span.first_word = 0;
+            span.last_word = 0;
+            span.packets_hash = 0;
+            span.bound_stamp = 0;
+        } else {
+            span.first_word = build.committed_first_word;
+            span.last_word = build.committed_last_word;
+            span.packets_hash = build.committed_hash;
+            span.bound_stamp = 0;
+        }
+        // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
+        // dispatch them ahead of the next pass instead of inside the batch flush.
+        if (PreDispatchEnabled() && (!HostPrepEnabled() || span.any_gpu_prep_needed) &&
+            span.dynamic_motion.empty() && span.ce_draws.empty()) {
+            // The live invalidation epoch, not the span's recording one: a bump between
+            // recording and publication stales the rows, and dispatching them now against the
+            // current tables makes them ready for the pass that is about to open.
+            EnqueuePreDispatch(span.slot_chunks, span.table_epoch,
+                               V2Ready::Available() ? V2Ready::InvalidationEpoch()
+                                                    : span.invalidation_epoch,
+                               span.set2);
+        }
+
+        const u64 span_start_addr = span.start_addr;
+        const u32 span_dwords = span.dwords;
+        {
+            SpanBucket& bucket = BucketOf(span_start_addr);
+            std::scoped_lock lock{bucket.mutex};
+            for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
+                const bool same_unbound =
+                    stamp_bound_mode && it->bound_stamp == 0 && it->start_addr == span_start_addr;
+                const bool same_hashed =
+                    !stamp_bound_mode && it->start_addr == span_start_addr &&
+                    it->dwords == span_dwords && it->packets_hash == span.packets_hash;
+                if (!same_unbound && !same_hashed) {
+                    ++it;
+                    continue;
+                }
+                if (ReportEnabled()) {
+                    NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+                }
+                RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
+                for (const SlotChunk& chunk : it->slot_chunks) {
+                    DiscardChunk(chunk.first_slot, chunk.count);
+                }
+                it = bucket.spans.erase(it);
+                g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (bucket.spans.size() >= kSpansPerStripe) {
+                RecordedSpan& old = bucket.spans.front();
+                if (ReportEnabled()) {
+                    NoteZeroAbSpanFate(old.draw_addrs, ZeroAbInlineReason::ExecEvicted);
+                }
+                if (old.bound_stamp == 0 && old.packets_hash == 0) {
+                    RemoveUnboundSpan(old.start_addr);
+                }
+                RecycleSecondary(old.owner, old.secondary_cmdbuf, 0);
+                for (const SlotChunk& chunk : old.slot_chunks) {
+                    DiscardChunk(chunk.first_slot, chunk.count);
+                }
+                bucket.spans.erase(bucket.spans.begin());
+                g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (ShadowSkipEnabled() && !VerifyMode()) {
+                for (const u64 addr : span.draw_addrs) {
+                    NoteRecordedDraw(addr);
+                }
+            }
+            bucket.spans.push_back(std::move(span));
+            BB_GVK_INC(ctx, spans_published);
+            if (stamp_bound_mode) {
+                NoteUnboundSpan(span_start_addr, span_dwords);
+            }
+        }
+    } else {
+        // Nothing drawable: give every chunk (the full ones and the part-filled last one) back.
+        ReleaseBuildChunks(build);
+        if (build.cmdbuf) {
+            (void)build.cmdbuf.reset();
+            PushReturned(ctx, {build.cmdbuf, 0});
+        }
+    }
+    if (ctx.local_count.pending >= 64) {
+        ctx.FlushLocalCounters();
+    }
+    ResetBuildState(ctx.build);
+    NoteOpenSpan(ctx, false, 0);
+}
+
+void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept {
+    if (ctx.build.open && ctx.build.span.draws != 0) {
+        BB_GVK_INC(ctx, close_reasons[u32(reason)]);
+    }
+    PublishBuild(ctx);
+}
+
+void CloseSpanOther(GameThreadCtx& ctx, OtherClose what) noexcept {
+    if (ctx.build.open && ctx.build.span.draws != 0) {
+        switch (what) {
+        case OtherClose::NonContig:
+            BB_GVK_INC(ctx, other_non_contig);
+            break;
+        case OtherClose::Invalid:
+            BB_GVK_INC(ctx, other_invalid);
+            break;
+        case OtherClose::DcbSwitch:
+            BB_GVK_INC(ctx, other_dcb_switch);
+            break;
+        case OtherClose::ImportedSwitch:
+            BB_GVK_INC(ctx, other_imported_switch);
+            break;
+        }
+    }
+    CloseSpan(ctx, CloseReason::Other);
+}
+
+/// Applies one register-writing packet to the shadow and marks the words known. `written`, when
+/// given, also receives every word the packet wrote, in packet order.
+void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
+                   std::vector<u32>* written) noexcept {
+    u64 checksum = 0;
+    const u64 old_vs = stream.shadow.vs_program.Address<u64>();
+    const u64 old_ps = stream.shadow.ps_program.Address<u64>();
+    const u64 old_hs = stream.shadow.hs_program.Address<u64>();
+    const u64 old_gs = stream.shadow.gs_program.Address<u64>();
+    const u64 old_es = stream.shadow.es_program.Address<u64>();
+    const u64 old_ls = stream.shadow.ls_program.Address<u64>();
+    const u32 old_stage_en = stream.shadow.stage_enable.raw;
+    // BB_GAME_VK_DIRECT_SEED_CACHE: a template seed and its hashes depend on the snapshot-range
+    // words and the program addresses; bump the stream's version only when one of them really
+    // takes another value (a rewritten viewport/format word must not invalidate the seed).
+    bool seed_changed = op == BbCp::Op::ClearState;
+    bool static_reg_changed = op == BbCp::Op::ClearState;
+    bool dynamic_reg_changed = op == BbCp::Op::ClearState;
+    const bool mask_statics = StaticsMaskEnabled();
+    const auto note_seed_words = [&](u32 first, u32 count, const u32* values) {
+        if (first >= Gcn::Regs::NumRegs) {
+            return;
+        }
+        count = std::min(count, Gcn::Regs::NumRegs - first);
+        for (u32 i = 0; i < count; ++i) {
+            const u32 word = first + i;
+            if (InSnapshotRanges(word) && stream.shadow.reg_array[word] != values[i]) {
+                seed_changed = true;
+                const u32 smask = StaticSeedWordMask(
+                    word, mask_statics, StaticsExtEnabled(),
+                    g_caps.dynamic_depth_clip_negative_one_to_one,
+                    g_caps.dynamic_depth_clip_enable, g_caps.dynamic_depth_clamp_enable);
+                if (smask != 0 &&
+                    ((stream.shadow.reg_array[word] & smask) != (values[i] & smask))) {
+                    static_reg_changed = true;
+                } else {
+                    dynamic_reg_changed = true;
+                }
+            }
+        }
+    };
+    switch (op) {
+    case BbCp::Op::SetConfigReg:
+        if (body_words >= 1) {
+            note_seed_words(BbCp::Bank::Config + (packet[1] & 0xFFFF), body_words - 1,
+                            packet + 2);
+        }
+        break;
+    case BbCp::Op::SetContextReg:
+        if (body_words >= 1) {
+            note_seed_words(BbCp::Bank::Context + (packet[1] & 0xFFFF), body_words - 1,
+                            packet + 2);
+        }
+        break;
+    case BbCp::Op::SetUconfigReg:
+        if (body_words >= 1) {
+            note_seed_words(BbCp::Bank::Uconfig + (packet[1] & 0xFFFF), body_words - 1,
+                            packet + 2);
+        }
+        break;
+    default:
+        break;
+    }
+    BbCp::CommandProcessor::ApplyGraphicsRegisterPacket(stream.shadow, packet, checksum, nullptr,
+                                                        nullptr, false, 0);
+    if (old_stage_en != stream.shadow.stage_enable.raw) {
+        seed_changed = true;
+        static_reg_changed = true;
+    }
+    if (old_vs != stream.shadow.vs_program.Address<u64>() ||
+        old_ps != stream.shadow.ps_program.Address<u64>() ||
+        old_hs != stream.shadow.hs_program.Address<u64>() ||
+        old_gs != stream.shadow.gs_program.Address<u64>() ||
+        old_es != stream.shadow.es_program.Address<u64>() ||
+        old_ls != stream.shadow.ls_program.Address<u64>()) {
+        seed_changed = true;
+    }
+    if (seed_changed) {
+        ++stream.seed_version;
+    }
+    if (static_reg_changed) {
+        ++stream.static_regs_version;
+    }
+    if (dynamic_reg_changed) {
+        ++stream.dynamic_version;
+    }
+    const u32* body = packet + 1;
+    switch (op) {
+    case BbCp::Op::ClearState:
+        stream.clear_state_seen = true;
+        stream.MarkAllKnown();
+        break;
+    case BbCp::Op::SetConfigReg:
+        stream.MarkKnown(BbCp::Bank::Config + (body[0] & 0xFFFF), body_words - 1, written);
+        break;
+    case BbCp::Op::SetContextReg:
+        stream.MarkKnown(BbCp::Bank::Context + (body[0] & 0xFFFF), body_words - 1, written);
+        break;
+    case BbCp::Op::SetShReg:
+        // Only the graphics SH words below 0x200 are stream state: a write reaching into the
+        // compute bank (ComputeShOffset) marks just its graphics prefix.
+        if (body_words > 1 && (body[0] & 0xFFFF) < 0x200) {
+            const u32 count = std::min(body_words - 1, 0x200u - (body[0] & 0xFFFF));
+            stream.MarkKnown(BbCp::Bank::Sh + (body[0] & 0xFFFF), count, written);
+        }
+        break;
+    case BbCp::Op::SetUconfigReg:
+        stream.MarkKnown(BbCp::Bank::Uconfig + (body[0] & 0xFFFF), body_words - 1, written);
+        break;
+    case BbCp::Op::IndexType:
+        stream.MarkKnown(BbCp::Reg::VgtDmaIndexType, 1, written);
+        break;
+    case BbCp::Op::NumInstances:
+        stream.MarkKnown(BbCp::Reg::VgtNumInstances, 1, written);
+        break;
+    case BbCp::Op::IndexBase:
+        // The 40-bit base is carried by NoteIndexBase/VerifyCheck: the raw 0xA1F9/0xA1FA words
+        // are not needed in the delta, and VGT_DMA_BASE_HI's upper 24 bits are not address bits.
+        stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2);
+        break;
+    case BbCp::Op::IndexBufferSize:
+        stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
+        break;
+    case BbCp::Op::DrawIndex2:
+        stream.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1, written);
+        stream.MarkKnown(BbCp::Reg::VgtDmaBase, 1);
+        stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 1);
+        stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
+        stream.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, written);
+        break;
+    case BbCp::Op::DrawIndexOffset2:
+        stream.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1, written);
+        stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
+        stream.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, written);
+        break;
+    case BbCp::Op::DrawIndexAuto:
+        stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
+        stream.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, written);
+        break;
+    default:
+        break;
+    }
+}
+
+bool PassStateKnown(const DcbStream& stream) noexcept {
+    return stream.RangeKnown(0xA010, 8) && // DB_Z_INFO..DB_DEPTH_SLICE
+           stream.RangeKnown(0xA08E, 2) && // target masks
+           stream.RangeKnown(0xA202, 1) && // CB_COLOR_CONTROL
+           stream.RangeKnown(0xA318, 0x78) && // eight colour targets
+           stream.RangeKnown(0xA2D5, 1);      // VGT_SHADER_STAGES_EN
+}
+
+bool TargetFormatsKnown(const DcbStream& stream) noexcept {
+    return PassStateKnown(stream);
+}
+
+bool IsIndexedDraw(BbCp::Op op) noexcept {
+    return op == BbCp::Op::DrawIndex2 || op == BbCp::Op::DrawIndexOffset2;
+}
+
+/// Resolves the `target_scale` and `scene_size` a draw will have at execute time so spans
+/// recorded ahead of `bb:GpuComm` across a scene<->UI pass boundary do not bake a stale scale.
+void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
+                        std::array<float, 2>& out_scale, u32& out_scene_size) noexcept {
+    if (!ScaleKeyEnabled()) {
+        out_scale = {env.target_scale[0], env.target_scale[1]};
+        out_scene_size = env.scene_size;
+        return;
+    }
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const u64 raw_cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+    const u64 cb0_addr =
+        (!color_disabled && regs.color_target_mask.GetMask(0) != 0) ? raw_cb0_addr : 0;
+    const u64 db_addr =
+        regs.depth_buffer.DepthValid()
+            ? regs.depth_buffer.DepthAddress()
+            : (regs.depth_buffer.StencilValid() ? regs.depth_buffer.StencilAddress() : 0);
+    const bool is_ui_target =
+        env.ui_output_width != 0 &&
+        ((cb0_addr != 0 && cb0_addr == env.ui_color_addr) ||
+         (cb0_addr == 0 && db_addr != 0 &&
+          (db_addr == env.ui_depth_addr || raw_cb0_addr == env.ui_color_addr)));
+    if (is_ui_target) {
+        out_scene_size = 0;
+        const auto& vp = regs.viewports[0];
+        const bool native_coords =
+            env.ui_native_ui != 0 &&
+            (UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
+             (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
+              !regs.viewport_control.yscale_enable));
+        out_scale = UiComposition::Scale(env.ui_guest_width, env.ui_guest_height,
+                                         env.ui_output_width, env.ui_output_height, native_coords);
+        return;
+    }
+    if (env.scene_size == 0) {
+        out_scene_size = 0;
+        out_scale = {1.0f, 1.0f};
+        return;
+    }
+    out_scene_size = env.scene_size;
+    out_scale = {env.target_scale[0], env.target_scale[1]};
+}
+
+/// The viewport transform of the first viewport, as the pass push block carries it (raster_bind's
+/// MakeUserData and ScaleToTarget).
+void FillPassTransform(const Gcn::Regs& regs, const float target_scale[2],
+                       Shader::AbiV2::ReadyCompactPassPush& push) noexcept {
+    const auto& ctl = regs.viewport_control;
+    const auto& vp = regs.viewports[0];
+    push.xoffset = (ctl.xoffset_enable ? vp.xoffset : 0.f) * target_scale[0];
+    push.xscale = (ctl.xscale_enable ? vp.xscale : 1.f) * target_scale[0];
+    push.yoffset = (ctl.yoffset_enable ? vp.yoffset : 0.f) * target_scale[1];
+    push.yscale = (ctl.yscale_enable ? vp.yscale : 1.f) * target_scale[1];
+}
+
+} // namespace Detail
+
+using namespace Detail;
+
+u64 FetchWitnessSpec(const Shader::Gcn::FetchShaderData* fetch) noexcept {
+    u64 hash = WitnessMix(0x4645544348574954ull, fetch != nullptr ? 1u : 0u); // "FETCHWIT"
+    if (fetch == nullptr) {
+        return hash;
+    }
+    hash = WitnessMix(hash, fetch->size);
+    hash = WitnessMix(hash, u64(u8(fetch->vertex_offset_sgpr)) |
+                               (u64(u8(fetch->instance_offset_sgpr)) << 8));
+    for (const auto& attr : fetch->attributes) {
+        hash = WitnessMix(hash, u64(attr.semantic) | (u64(attr.dest_vgpr) << 8) |
+                                   (u64(attr.num_elements) << 16) |
+                                   (u64(attr.sgpr_base) << 24) |
+                                   (u64(attr.dword_offset) << 32) |
+                                   (u64(attr.instance_data) << 40) |
+                                   (u64(attr.inst_offset) << 48) |
+                                   (u64(attr.data_format) << 56));
+        hash = WitnessMix(hash, attr.num_format);
+    }
+    return hash;
+}
+
+/// The format-bearing V#s and the bindless sampled images/samplers of one stage's v2 plan, in
+/// descriptor order. A stage without a v2 module cannot name them: the publication is then
+/// ineligible rather than aliasing formats.
+ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage) noexcept {
+    ProgramWitness witness;
+    if ((graphics.V2Stages() & (1u << sw_stage)) == 0) {
+        return witness;
+    }
+    witness.valid = true;
+    const bool force_degamma = graphics.ReadyForceDegamma(sw_stage);
+    if (sw_stage == u32(Shader::SwStage::Vertex)) {
+        if (const auto* motion = graphics.V2MotionPlan(sw_stage); motion != nullptr) {
+            witness.motion_instance_matrix = motion->has_instance_matrix;
+        }
+    }
+    u32 image_ordinal = 0;
+    u32 sampler_ordinal = 0;
+    for (const ShaderV2::DescriptorBinding& descriptor : graphics.V2Descriptors(sw_stage)) {
+        if (descriptor.kind == ShaderV2::DescriptorKind::StorageImage) {
+            ++image_ordinal;
+            witness.has_storage_image = true;
+            continue;
+        }
+        if (descriptor.kind == ShaderV2::DescriptorKind::SampledImage ||
+            descriptor.kind == ShaderV2::DescriptorKind::Sampler) {
+            const bool is_image = descriptor.kind == ShaderV2::DescriptorKind::SampledImage;
+            const u32 ord = is_image ? image_ordinal++ : sampler_ordinal++;
+            // A stage that compiled a Ready module reads every sampled image and sampler through
+            // the set-1 arrays (its translator runs with bindless off, so DescriptorBinding::
+            // bindless describes the other module and says nothing here); each has the compile-
+            // time key the module specialized. A stage without a Ready module has no key and
+            // takes the old path, where its own module names the resource.
+            if (!descriptor.has_ready_spec_key) {
+                if (graphics.UsesReady()) {
+                    witness.valid = false;
+                    return witness;
+                }
+                continue;
+            }
+            WitnessResource resource{};
+            resource.kind = u8(descriptor.kind);
+            resource.dwords = descriptor.dwords;
+            resource.usage = descriptor.usage;
+            resource.sampler_edits = descriptor.sampler_edits;
+            resource.table_mask = descriptor.table_mask;
+            resource.bindless_kind =
+                WitnessKeyEnabled() ? descriptor.bindless_kind
+                                    : (descriptor.bindless ? descriptor.bindless_kind : u8{0});
+            resource.ordinal = ord < 255u ? u8(ord) : u8(255u);
+            resource.force_degamma = force_degamma;
+            resource.apply_scene_mip_bias = descriptor.apply_scene_mip_bias;
+            resource.expected_spec_key = descriptor.ready_spec_key;
+            resource.source = descriptor.source;
+            resource.table_offset = descriptor.table_offset;
+            resource.immediate = descriptor.immediate;
+            witness.ready_resources.push_back(resource);
+            continue;
+        }
+        if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+            continue;
+        }
+        WitnessBuffer buffer{};
+        buffer.kind = u8(descriptor.kind);
+        buffer.dwords = descriptor.dwords;
+        buffer.usage = descriptor.usage;
+        buffer.table_mask = descriptor.table_mask;
+        buffer.source = descriptor.source;
+        buffer.table_offset = descriptor.table_offset;
+        buffer.immediate = descriptor.immediate;
+        // The motion class needs every V# the plan binds, not only the format-bearing ones:
+        // a bone palette or an instance matrix is an unformatted buffer.
+        witness.storage_buffers.push_back(buffer);
+        if ((descriptor.usage & u16(GcnV2::Plan::UsageFormatted)) != 0) {
+            witness.formatted_buffers.push_back(buffer);
+        }
+    }
+    return witness;
+}
+
+/// A publication that is ineligible only because its formats could not be witnessed (a V# table
+/// not yet mapped on the publication draw): a later draw may resolve them, so the early return
+/// below lets it publish again. Other ineligible reasons are static and stop the retries.
+inline constexpr u8 kIneligibleWitness = 32;
+
+void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
+                         const Gcn::Regs& regs, vk::Pipeline bine_sourceHandle) noexcept {
+    if (!g_initialized.load(std::memory_order_acquire) || g_instance == nullptr) {
+        return;
+    }
+    const bool is_multistage = graphics.IsMultiStageReady();
+    if (!pipeline.UsesReady() || (is_multistage && !MultistageEnabled())) {
+        return;
+    }
+    const StagePrograms progs = ResolveStagePrograms(regs);
+    if (!progs.valid_mode || progs.vertex_pgm == 0) {
+        return;
+    }
+    const GraphicsPipelineKey& key = graphics.GetGraphicsKey();
+    bool any_vertex_format = false;
+    for (const vk::Format format : key.vertex_buffer_formats) {
+        if (format != vk::Format::eUndefined) {
+            any_vertex_format = true;
+            break;
+        }
+    }
+    const bool hw_vertex_input = HwVfetchEnabled() && g_caps.dynamic_vertex_input &&
+                                 !graphics.VertexPulled() &&
+                                 graphics.GetFetchShader().has_value() &&
+                                 !graphics.GetFetchShader()->attributes.empty();
+    // A pipeline declares zero Vulkan vertex inputs when it pulls its attributes itself or has
+    // no fetch shader at all; with dynamic vertex input the key's formats may be empty even when
+    // the shader still expects vs_in_attr* inputs, so a non-pulled pipeline stays ineligible
+    // unless BB_GAME_VK_DIRECT_HW_VFETCH is enabled.
+    const bool no_vertex_input =
+        graphics.VertexPulled() || (!graphics.GetFetchShader().has_value() && !any_vertex_format);
+    const u32 prim = u32(regs.primitive_type);
+    const u64 vs_pgm_addr = progs.vertex_pgm;
+    const u64 ps_pgm_addr = progs.ps_pgm;
+    const u64 hs_pgm_addr = progs.hs_pgm;
+    const u64 ds_pgm_addr = progs.ds_pgm;
+    const u64 gs_pgm_addr = progs.gs_pgm;
+    // The exact key names the fetch shader this pipeline was selected for: one (vs, ps) pair is
+    // used with several uber-shader fetch layouts, and the vertices a draw reads come from the
+    // one its own user data points to now, not from whichever variant was published first.
+    const Shader::Info& vs_info = graphics.GetStage(Shader::SwStage::Vertex);
+    const s32 fetch_sgpr_base =
+        vs_info.has_fetch_shader ? s32(vs_info.fetch_shader_sgpr_base) : -1;
+    // The recording threads read this instead of the shader cache, which the GPU thread owns.
+    PublishProgramFetch(vs_pgm_addr, fetch_sgpr_base);
+    u64 fetch_addr = 0;
+    if (fetch_sgpr_base >= 0 && u32(fetch_sgpr_base) + 1 < Gcn::NUM_USER_DATA) {
+        const auto& ud = progs.vertex_prog->user_data;
+        fetch_addr =
+            (u64(ud[u32(fetch_sgpr_base)]) | (u64(ud[u32(fetch_sgpr_base) + 1]) << 32)) &
+            kFetchAddressMask;
+    }
+    const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
+    const u64 dynamic_base_hash = HashDynamicBaseState(regs);
+    const auto stage_ud = [](const Gcn::ShaderProgram* prog) -> std::span<const u32> {
+        return prog != nullptr ? std::span<const u32>{prog->user_data} : std::span<const u32>{};
+    };
+    u64 pre_witness = 0;
+    bool pre_witness_ok = !(WitnessEnabled() && WitnessKeyEnabled());
+    if (!pre_witness_ok) {
+        pre_witness_ok =
+            TryComputeDrawWitness(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr,
+                                  fetch_addr, progs.vertex_prog->user_data,
+                                  stage_ud(progs.ps_prog), stage_ud(progs.hs_prog),
+                                  stage_ud(progs.ds_prog), stage_ud(progs.gs_prog), nullptr,
+                                  pre_witness) == WitnessCheck::Match;
+    }
+    // The GPU thread calls this for every draw of the pipeline. While an eligible entry already
+    // describes this draw's static state and either its dynamic state or the bounded refresh
+    // budget is spent, a new copy would be dropped by PublishPipeline; skip `Handle()` (which
+    // may compile) and the allocation instead of freezing the first snapshot forever.
+    if (pre_witness_ok &&
+        HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                       dynamic_base_hash, key.motion_vectors != 0, hs_pgm_addr, ds_pgm_addr,
+                       gs_pgm_addr, pre_witness)) {
+        return;
+    }
+    // An entry that is ineligible for a static reason (formats, no plan, ...) would be dropped
+    // by PublishPipeline as well: the recording threads would otherwise allocate and lock on
+    // every draw of such a pipeline for nothing. A witness-only refusal may be transient (a V#
+    // table not yet mapped), so a later draw retries it.
+    if (pre_witness_ok) {
+        if (const PublishedPipeline* existing =
+                FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
+                             key.motion_vectors != 0, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr,
+                             pre_witness);
+            existing != nullptr && !existing->eligible &&
+            existing->ineligible_flags != kIneligibleWitness) {
+            return;
+        }
+    }
+    auto entry = std::make_unique<PublishedPipeline>();
+    entry->handle = pipeline.Handle();
+    if (!entry->handle) {
+        return;
+    }
+    // BB_GAME_VK_DIRECT verify: the recording threads name the pipeline the catalog published
+    // (the pulled twin), while the verify walk draws the pipeline the inline selection picked
+    // (the hardware-fetch form). Both threads must still agree on the draw's selection, so the
+    // entry carries the drawn pipeline's handle for VerifyPipeline to compare against.
+    entry->source_handle = bine_sourceHandle ? bine_sourceHandle : entry->handle;
+    entry->pipeline = &graphics;
+    u32 plan_id = kInvalidPlanId;
+    const bool has_plan =
+        V2Ready::GpuFlatPrepUsable() && V2Ready::GpuPrepEnsurePlanId(pipeline, plan_id);
+    entry->plan_id = has_plan ? plan_id : kInvalidPlanId;
+    entry->multistage = is_multistage;
+    // The pipeline's own rendering info (key-derived) is what the secondary's inheritance info
+    // must repeat (VUID-vkCmdDraw-colorAttachmentCount-06179); deriving it from the register
+    // file again is what could drift.
+    FillPipelineRenderingFormats(*g_instance, key, entry->formats);
+    const bool formats_ok =
+        entry->formats.num_color_attachments != 0 ||
+        entry->formats.depth_format != vk::Format::eUndefined ||
+        entry->formats.stencil_format != vk::Format::eUndefined;
+    entry->formats_hash = HashRenderingFormats(entry->formats);
+    entry->static_regs_hash = static_regs_hash;
+    entry->plain_static_hash = HashGamePipelineStaticStateNoFormats(regs, prim);
+    entry->inherited_state_hash = HashInheritedPassState(regs);
+    entry->dynamic_base_hash = dynamic_base_hash;
+    entry->prim_topology = prim;
+    entry->vgt_shader_stages_en = u8(regs.stage_enable.raw);
+    entry->vs_pgm_addr = vs_pgm_addr;
+    entry->ps_pgm_addr = ps_pgm_addr;
+    entry->hs_pgm_addr = hs_pgm_addr;
+    entry->ds_pgm_addr = ds_pgm_addr;
+    entry->gs_pgm_addr = gs_pgm_addr;
+    entry->fetch_addr = fetch_addr;
+    entry->fetch_sgpr_base = fetch_sgpr_base;
+    // The fetch attributes the witness resolves per draw (their V# word 3), plus the static
+    // layout hash: the pair's own user data names the table each attribute reads.
+    const auto& fetch = graphics.GetFetchShader();
+    entry->fetch_spec_hash = FetchWitnessSpec(fetch.has_value() ? &*fetch : nullptr);
+    entry->fetch_vertex_offset_sgpr =
+        fetch.has_value() ? fetch->vertex_offset_sgpr : -1;
+    entry->fetch_instance_offset_sgpr =
+        fetch.has_value() ? fetch->instance_offset_sgpr : -1;
+    if (fetch.has_value()) {
+        entry->fetch_attributes.reserve(fetch->attributes.size());
+        for (const Shader::Gcn::VertexAttribute& attr : fetch->attributes) {
+            entry->fetch_attributes.push_back(WitnessAttribute{
+                .sgpr_base = attr.sgpr_base,
+                .dword_offset = attr.dword_offset,
+                .data_format = attr.data_format,
+                .num_format = attr.num_format,
+                .inst_offset = attr.inst_offset,
+                .semantic = attr.semantic,
+                .instance_data = attr.instance_data,
+            });
+        }
+    }
+    entry->motion_vectors = key.motion_vectors != 0;
+    entry->scene_mip_bias = graphics.UsesReadySceneMipBias();
+    CaptureRegSnapshot(regs, entry->snapshot);
+    entry->write_masks = key.write_masks;
+    // The format witness: publish the programs' plans first (the recording threads find the
+    // entry and then the plans; the entry's release store orders them), then hash this draw's
+    // V# words. A plan that cannot name the stage's formats makes the entry ineligible.
+    bool witness_ok = !WitnessEnabled();
+    if (WitnessEnabled()) {
+        const ProgramWitness vs_witness =
+            MakeProgramWitness(graphics, u32(Shader::SwStage::Vertex));
+        ProgramWitness ps_witness;
+        ProgramWitness hs_witness;
+        ProgramWitness ds_witness;
+        ProgramWitness gs_witness;
+        if (ps_pgm_addr != 0) {
+            ps_witness = MakeProgramWitness(graphics, u32(Shader::SwStage::Fragment));
+        }
+        if (hs_pgm_addr != 0) {
+            hs_witness = MakeProgramWitness(graphics, u32(Shader::SwStage::TessellationControl));
+        }
+        if (ds_pgm_addr != 0) {
+            ds_witness = MakeProgramWitness(graphics, u32(Shader::SwStage::TessellationEval));
+        }
+        if (gs_pgm_addr != 0) {
+            gs_witness = MakeProgramWitness(graphics, u32(Shader::SwStage::Geometry));
+        }
+        // A depth-only draw has no fragment stage to name.
+        const bool plans_ok =
+            vs_witness.valid && (ps_pgm_addr == 0 || ps_witness.valid) &&
+            (hs_pgm_addr == 0 || hs_witness.valid) && (ds_pgm_addr == 0 || ds_witness.valid) &&
+            (gs_pgm_addr == 0 || gs_witness.valid);
+        if (plans_ok) {
+            entry->vs_ready_spec_keys.reserve(vs_witness.ready_resources.size());
+            for (const WitnessResource& res : vs_witness.ready_resources) {
+                entry->vs_ready_spec_keys.push_back(res.expected_spec_key);
+            }
+            if (ps_pgm_addr != 0) {
+                entry->ps_ready_spec_keys.reserve(ps_witness.ready_resources.size());
+                for (const WitnessResource& res : ps_witness.ready_resources) {
+                    entry->ps_ready_spec_keys.push_back(res.expected_spec_key);
+                }
+            }
+            // The witness must be computed from the same data a recording thread will read: the
+            // plans are local here (the publication's V# tables are live), so compute directly.
+            const std::span<const u32> hs_ud =
+                progs.hs_prog != nullptr ? std::span<const u32>{progs.hs_prog->user_data}
+                                         : std::span<const u32>{};
+            const std::span<const u32> ds_ud =
+                progs.ds_prog != nullptr ? std::span<const u32>{progs.ds_prog->user_data}
+                                         : std::span<const u32>{};
+            const std::span<const u32> gs_ud =
+                progs.gs_prog != nullptr ? std::span<const u32>{progs.gs_prog->user_data}
+                                         : std::span<const u32>{};
+            u64 witness = 0;
+            witness_ok = ComputeDrawWitness(
+                entry->fetch_spec_hash, entry->fetch_attributes, vs_witness,
+                ps_pgm_addr != 0 ? &ps_witness : nullptr, hs_pgm_addr != 0 ? &hs_witness : nullptr,
+                ds_pgm_addr != 0 ? &ds_witness : nullptr, gs_pgm_addr != 0 ? &gs_witness : nullptr,
+                progs.vertex_prog->user_data, stage_ud(progs.ps_prog), hs_ud, ds_ud, gs_ud,
+                nullptr, witness, /*use_expected_spec=*/true);
+            entry->witness = witness;
+        }
+        entry->witness_valid = witness_ok;
+        if (fetch_addr != 0) {
+            FetchWitness fw;
+            fw.fetch_spec_hash = entry->fetch_spec_hash;
+            fw.attributes = entry->fetch_attributes;
+            fw.valid = true;
+            PublishFetchWitness(fetch_addr, std::move(fw));
+        }
+        PublishProgramWitness(vs_pgm_addr, vs_witness);
+        if (ps_pgm_addr != 0) {
+            PublishProgramWitness(ps_pgm_addr, ps_witness);
+        }
+        if (hs_pgm_addr != 0) {
+            PublishProgramWitness(hs_pgm_addr, hs_witness);
+        }
+        if (ds_pgm_addr != 0) {
+            PublishProgramWitness(ds_pgm_addr, ds_witness);
+        }
+        if (gs_pgm_addr != 0) {
+            PublishProgramWitness(gs_pgm_addr, gs_witness);
+        }
+    }
+    // A motion-vector pipeline is eligible like any other: the recording thread admits only its
+    // gated static class (the directory key carries the bit, and a dynamic draw falls back). A
+    // pipeline without the format witness cannot name that class, so it stays out.
+    entry->hw_vertex_input = hw_vertex_input;
+    entry->eligible = formats_ok && has_plan && (no_vertex_input || hw_vertex_input) &&
+                      witness_ok && (WitnessEnabled() || !entry->motion_vectors);
+    // What made the entry ineligible, bit by bit: 1 formats, 2 no plan, 4 a fixed-function
+    // vertex input, 8 a Ready pipeline that does not pull its attributes, 16 a motion-vector
+    // pipeline without a format witness (BB_GAME_VK_DIRECT_WITNESS=0), 32 a format witness that
+    // could not be read (or a stage without a v2 plan).
+    entry->ineligible_flags = entry->eligible
+                                  ? u8{0}
+                                  : u8((formats_ok ? 0 : 1) | (has_plan ? 0 : 2) |
+                                       ((no_vertex_input || hw_vertex_input) ? 0 : 4) |
+                                       ((graphics.VertexPulled() || hw_vertex_input) ? 0 : 8) |
+                                       (entry->motion_vectors && !WitnessEnabled() ? 16 : 0) |
+                                       (witness_ok ? 0 : kIneligibleWitness));
+    PublishPipeline(std::move(entry));
+}
+
+namespace {
+
+const PublishedPipeline* FindPublishedForGraphics(const GraphicsPipeline& graphics,
+                                                  const Gcn::Regs& regs) noexcept {
+    const StagePrograms progs = ResolveStagePrograms(regs);
+    if (!progs.valid_mode || progs.vertex_pgm == 0) {
+        return nullptr;
+    }
+    const u32 prim = u32(regs.primitive_type);
+    const Shader::Info& vs_info = graphics.GetStage(Shader::SwStage::Vertex);
+    const s32 fetch_sgpr_base =
+        vs_info.has_fetch_shader ? s32(vs_info.fetch_shader_sgpr_base) : -1;
+    u64 fetch_addr = 0;
+    if (fetch_sgpr_base >= 0 && u32(fetch_sgpr_base) + 1 < Gcn::NUM_USER_DATA) {
+        const auto& ud = progs.vertex_prog->user_data;
+        fetch_addr =
+            (u64(ud[u32(fetch_sgpr_base)]) | (u64(ud[u32(fetch_sgpr_base) + 1]) << 32)) &
+            kFetchAddressMask;
+    }
+    const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
+    u64 witness = 0;
+    if (WitnessEnabled() && WitnessKeyEnabled()) {
+        const auto stage_ud = [](const Gcn::ShaderProgram* prog) -> std::span<const u32> {
+            return prog != nullptr ? std::span<const u32>{prog->user_data}
+                                   : std::span<const u32>{};
+        };
+        if (TryComputeDrawWitness(progs.vertex_pgm, progs.ps_pgm, progs.hs_pgm, progs.ds_pgm,
+                                  progs.gs_pgm, fetch_addr, progs.vertex_prog->user_data,
+                                  stage_ud(progs.ps_prog), stage_ud(progs.hs_prog),
+                                  stage_ud(progs.ds_prog), stage_ud(progs.gs_prog), nullptr,
+                                  witness) != WitnessCheck::Match) {
+            return nullptr;
+        }
+    }
+    return FindPipeline(progs.vertex_pgm, progs.ps_pgm, static_regs_hash, fetch_addr,
+                        graphics.GetGraphicsKey().motion_vectors != 0, progs.hs_pgm, progs.ds_pgm,
+                        progs.gs_pgm, witness);
+}
+
+} // namespace
+
+bool NeedsPulledTwin(const GraphicsPipeline& graphics, const Gcn::Regs& regs) noexcept {
+    if (!HwVfetchTwinEnabled() && !StaticsMaskEnabled() && !GpuVbIbEnabled()) {
+        return false;
+    }
+    const PublishedPipeline* const existing = FindPublishedForGraphics(graphics, regs);
+    if (existing == nullptr || !existing->eligible || !existing->hw_vertex_input ||
+        existing->twin_ready.load(std::memory_order_relaxed) ||
+        existing->twin_unavailable.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return (HwVfetchTwinEnabled() && existing->gpu_vb_rejected.load(std::memory_order_acquire)) ||
+           ((StaticsMaskEnabled() || GpuVbIbEnabled()) &&
+            existing->vfetch_rejected.load(std::memory_order_acquire));
+}
+
+void AttachPulledTwin(const GraphicsPipeline& graphics, const GraphicsPipeline& twin,
+                      const Gcn::Regs& regs) noexcept {
+    const PublishedPipeline* const existing = FindPublishedForGraphics(graphics, regs);
+    if (existing == nullptr || !existing->hw_vertex_input ||
+        existing->twin_ready.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (&twin == &graphics || !twin.UsesReady() || !twin.VertexPulled()) {
+        existing->twin_unavailable.store(true, std::memory_order_relaxed);
+        return;
+    }
+    const vk::Pipeline twin_handle = twin.Handle();
+    u32 twin_plan_id = kInvalidPlanId;
+    if (!twin_handle || !V2Ready::GpuFlatPrepUsable() ||
+        !V2Ready::GpuPrepEnsurePlanId(twin, twin_plan_id) || twin_plan_id == kInvalidPlanId) {
+        return;
+    }
+    existing->twin_pipeline = &twin;
+    existing->twin_handle = twin_handle;
+    existing->twin_plan_id = twin_plan_id;
+    existing->twin_ready.store(true, std::memory_order_release);
+    g_count.vfetch_twins_attached.fetch_add(1, std::memory_order_relaxed);
+}
+
+
+} // namespace Vulkan::GameVkDirect
