@@ -709,9 +709,10 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             V2Ready::Available() && V2Ready::Set() ? V2Ready::Set() : batch.set2;
         // The prep rows every secondary's draws read, built by one dispatch per run for the whole
         // batch (a dispatch may not sit inside a render pass).
+        const bool need_transfer = GameVkDirect::ConsumePrepTransferDirty();
         scheduler.Record([chunks = std::move(coalesced_chunks),
-                          ready_set](vk::CommandBuffer cmdbuf) {
-            GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks);
+                          ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
+            GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks, 0, need_transfer);
         });
         log_ready_reads();
         emit_mirror_barriers();

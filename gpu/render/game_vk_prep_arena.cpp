@@ -58,8 +58,35 @@ struct Me {
 };
 
 std::unique_ptr<Me> me;
+PrepTransferTracker g_prep_transfer_tracker;
 
 } // namespace
+
+bool PrepBarrierNarrowEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_PREP_BARRIER_NARROW") != 0;
+    return on;
+}
+
+bool PreDispatchLookaheadEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD") != 0;
+    return on;
+}
+
+void NotePrepTransferDirty() noexcept {
+    g_prep_transfer_tracker.Note();
+}
+
+void ClearPrepTransferDirty() noexcept {
+    g_prep_transfer_tracker.Clear();
+}
+
+bool PrepTransferDirty() noexcept {
+    return g_prep_transfer_tracker.IsDirty();
+}
+
+bool ConsumePrepTransferDirty() noexcept {
+    return g_prep_transfer_tracker.Consume(PrepBarrierNarrowEnabled());
+}
 
 bool HostPrepEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_HOST_PREP");
@@ -559,7 +586,8 @@ void RetireCompleted(Scheduler& scheduler, bool refresh) noexcept {
 }
 
 void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
-                    std::span<const SlotChunk> chunks, u64 rows_bda) noexcept {
+                    std::span<const SlotChunk> chunks, u64 rows_bda,
+                    bool need_transfer_barrier) noexcept {
     if (!PrepArenaAvailable() || chunks.empty() || !V2Ready::GpuPrepAvailable()) {
         return;
     }
@@ -581,11 +609,15 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
                     }
                 }
             }
+            bool need_transfer = need_transfer_barrier;
             if (!single_runs.empty()) {
-                DispatchChunks(cmd, ready_set, single_runs, me->rows->BufferDeviceAddress());
+                DispatchChunks(cmd, ready_set, single_runs, me->rows->BufferDeviceAddress(),
+                               need_transfer);
+                need_transfer = false;
             }
             if (!multi_runs.empty()) {
-                DispatchChunks(cmd, ready_set, multi_runs, me->multi_rows->BufferDeviceAddress());
+                DispatchChunks(cmd, ready_set, multi_runs, me->multi_rows->BufferDeviceAddress(),
+                               need_transfer);
             }
             return;
         }
@@ -603,19 +635,9 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
                                Shader::AbiV2::ReadySet, ready_set, {});
     }
-    // The input records and the plan buffer were written by the host and by earlier transfer or
-    // compute work; the shader reads them (Stage B emits the same barrier before its dispatch).
-    const vk::MemoryBarrier2 before{
-        .srcStageMask = vk::PipelineStageFlagBits2::eHost |
-                        vk::PipelineStageFlagBits2::eComputeShader |
-                        vk::PipelineStageFlagBits2::eTransfer,
-        .srcAccessMask = vk::AccessFlagBits2::eHostWrite |
-                         vk::AccessFlagBits2::eShaderStorageWrite |
-                         vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                         vk::AccessFlagBits2::eShaderStorageWrite,
-    };
+    // The input records and the plan buffer were written by the host and by earlier compute or
+    // (when prep_transfer_dirty is set) transfer work; the shader reads them.
+    const vk::MemoryBarrier2 before = MakePrepBeforeBarrier(need_transfer_barrier);
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
     for (const SlotChunk& chunk : chunks) {
         if (chunk.count == 0) {
@@ -656,7 +678,7 @@ namespace {
 /// One dispatch over a packed slot list: invocation `i` reads the slot index the host wrote at
 /// `slot_list_bda[i]` instead of a contiguous run.
 void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 slot_list_bda,
-                        u32 count, u64 rows_bda) noexcept {
+                        u32 count, u64 rows_bda, bool need_transfer_barrier = true) noexcept {
     const vk::Pipeline pipeline = V2Ready::GpuPrepComputePipeline();
     const vk::PipelineLayout layout = V2Ready::GpuPrepComputeLayout();
     if (!pipeline || !layout || rows_bda == 0) {
@@ -669,18 +691,8 @@ void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
                                Shader::AbiV2::ReadySet, ready_set, {});
     }
-    // The slot list and the input records are host/transfer written; see DispatchChunks.
-    const vk::MemoryBarrier2 before{
-        .srcStageMask = vk::PipelineStageFlagBits2::eHost |
-                        vk::PipelineStageFlagBits2::eComputeShader |
-                        vk::PipelineStageFlagBits2::eTransfer,
-        .srcAccessMask = vk::AccessFlagBits2::eHostWrite |
-                         vk::AccessFlagBits2::eShaderStorageWrite |
-                         vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                         vk::AccessFlagBits2::eShaderStorageWrite,
-    };
+    // The slot list and the input records are host/compute/transfer written; see DispatchChunks.
+    const vk::MemoryBarrier2 before = MakePrepBeforeBarrier(need_transfer_barrier);
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
     const ReadyGpuPrepDispatchPush push{
         .input_bda_lo = u32(input_base),
@@ -843,6 +855,9 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         std::scoped_lock lock{me->pool.predispatch_mutex};
         queued.swap(me->pool.pending_predispatch);
         me->pool.pending_predispatch_count.store(0, std::memory_order_release);
+    }
+    if (PreDispatchLookaheadEnabled() && V2Ready::SafeForGpu()) {
+        CollectPublishedPrepChunks(me->pool, queued);
     }
     struct Target {
         u32 c = 0;
@@ -1042,17 +1057,20 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
                         me->slot_list->BufferDeviceAddress() + u64(base_index) * sizeof(u32);
                     const u64 multi_bda = single_bda + u64(single_count) * sizeof(u32);
                     const u32 dispatches = (single_count != 0 ? 1u : 0u) + 1u;
+                    const bool need_transfer = ConsumePrepTransferDirty();
                     scheduler.RecordInternal(
                         "internal dispatch: prep arena multistage slot list", 0,
                         (single_count + 63) / 64 + (multi_count + 63) / 64,
                         [single_bda, single_count, single_rows_bda, multi_bda, multi_count,
-                         multi_rows_bda, ready_set](vk::CommandBuffer cmdbuf) {
+                         multi_rows_bda, ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
+                            bool transfer_pending = need_transfer;
                             if (single_count != 0) {
                                 DispatchSlotListVk(cmdbuf, ready_set, single_bda, single_count,
-                                                   single_rows_bda);
+                                                   single_rows_bda, transfer_pending);
+                                transfer_pending = false;
                             }
                             DispatchSlotListVk(cmdbuf, ready_set, multi_bda, multi_count,
-                                               multi_rows_bda);
+                                               multi_rows_bda, transfer_pending);
                             EmitPrepBarrier(cmdbuf);
                         });
                     result.dispatches = dispatches;
@@ -1074,15 +1092,21 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             std::vector<SlotChunk> single_runs = make_runs(single_slots);
             std::vector<SlotChunk> multi_runs = make_runs(multi_slots);
             result.dispatches = u32(single_runs.size() + multi_runs.size());
+            const bool need_transfer = ConsumePrepTransferDirty();
             scheduler.RecordInternal(
                 "internal dispatch: prep arena multistage chunks", 0, 0,
                 [s_runs = std::move(single_runs), m_runs = std::move(multi_runs),
-                 single_rows_bda, multi_rows_bda, ready_set](vk::CommandBuffer cmdbuf) {
+                 single_rows_bda, multi_rows_bda, ready_set,
+                 need_transfer](vk::CommandBuffer cmdbuf) {
+                    bool transfer_pending = need_transfer;
                     if (!s_runs.empty()) {
-                        DispatchChunks(cmdbuf, ready_set, s_runs, single_rows_bda);
+                        DispatchChunks(cmdbuf, ready_set, s_runs, single_rows_bda,
+                                       transfer_pending);
+                        transfer_pending = false;
                     }
                     if (!m_runs.empty()) {
-                        DispatchChunks(cmdbuf, ready_set, m_runs, multi_rows_bda);
+                        DispatchChunks(cmdbuf, ready_set, m_runs, multi_rows_bda,
+                                       transfer_pending);
                     }
                 });
             return result;
@@ -1137,10 +1161,12 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
                     });
                 }
             }
+            const bool need_transfer = ConsumePrepTransferDirty();
             scheduler.RecordInternal("internal dispatch: prep arena slot list", 0, (count + 63) / 64,
                                     [slot_list_bda, count, single_rows_bda,
-                                     ready_set](vk::CommandBuffer cmdbuf) {
-                DispatchSlotListVk(cmdbuf, ready_set, slot_list_bda, count, single_rows_bda);
+                                     ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
+                DispatchSlotListVk(cmdbuf, ready_set, slot_list_bda, count, single_rows_bda,
+                                   need_transfer);
                 EmitPrepBarrier(cmdbuf);
             });
             result.dispatches = 1;
@@ -1164,10 +1190,11 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             });
         }
     }
+    const bool need_transfer = ConsumePrepTransferDirty();
     scheduler.RecordInternal("internal dispatch: prep arena chunks", 0, 0,
                             [chunks = std::move(coalesced), single_rows_bda,
-                      ready_set](vk::CommandBuffer cmdbuf) {
-        DispatchChunks(cmdbuf, ready_set, chunks, single_rows_bda);
+                      ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
+        DispatchChunks(cmdbuf, ready_set, chunks, single_rows_bda, need_transfer);
     });
     return result;
 }

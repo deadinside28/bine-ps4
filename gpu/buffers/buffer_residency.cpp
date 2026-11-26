@@ -31,6 +31,7 @@
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
 #include "memory/dirty_tracker.h"
+#include "render/game_vk_prep_arena.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
@@ -172,6 +173,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     // (GPUVM faults, a GPU hang in a full-screen pass, 2026-10-23).
     if (!LayerMode()) {
         runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+        Vulkan::GameVkDirect::NotePrepTransferDirty();
     }
 }
 
