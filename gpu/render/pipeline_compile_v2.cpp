@@ -126,6 +126,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         .index_only = ShaderV2::ReadyIndexOnlyWanted() && V2Ready::IndexUsable() &&
                       !ShaderV2::ReadyVerifyWanted(),
         .flat_cache = ShaderV2::ReadyFlatCacheWanted() && V2Ready::FlatRootsUsable(),
+        .slim_6mrt = ShaderV2::ReadySlim6MrtWanted() && V2Ready::FlatRootsUsable() &&
+                     !ShaderV2::ReadyVerifyWanted(),
         .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
         .scene_mip_bias = stage_scene_mip_bias,
         .smart_mip_bias = UpscalerHints::SmartMipBias(),

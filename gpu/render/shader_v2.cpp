@@ -990,6 +990,13 @@ bool ReadyFlatCacheWanted() {
     return on;
 }
 
+bool ReadySlim6MrtWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && !ReadyVerifyWanted() && bb_env_on("BB_V2_READY_SLIM_6MRT");
+    }();
+    return on;
+}
+
 bool ReadyFlatRootsWanted() {
     static const bool on = [] {
         if (!ReadyWanted()) {
