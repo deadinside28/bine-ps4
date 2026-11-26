@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/regs_geometry.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/bindless.h"

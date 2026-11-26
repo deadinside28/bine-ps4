@@ -14,7 +14,7 @@
 //   ahead: sceGnmSubmitDone(F) waits for frame F-1 only (an experiment).
 
 #include <algorithm>
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 #include <array>
 #include <atomic>
 #include <bit>
@@ -35,7 +35,6 @@
 #include "bbport_toggles.h"
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
-#include "core/libraries/libs.h"
 #include "platform/videoout/videoout.h"
 #include "platform/errors.h"
 #include "shim/bine_host_bridge.h"
@@ -445,7 +444,7 @@ s32 PS4_SYSV_ABI sceGnmMapComputeQueueWithPriority(u32 pipe_id, u32 queue_id, u6
 }
 
 s32 PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid) {
-    liverpool->asc_queues.erase(Common::SlotId{vqid - 1});
+    liverpool->asc_queues.erase(BinePs4::SlotId{vqid - 1});
     return BbErr::Ok;
 }
 
@@ -457,7 +456,7 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 vqid, u32 next_dw) {
     }
     std::scoped_lock lock{submit_mutex};
     WaitBeforeSubmit();
-    auto& queue = liverpool->asc_queues[Common::SlotId{vqid - 1}];
+    auto& queue = liverpool->asc_queues[BinePs4::SlotId{vqid - 1}];
     u32& read_dw = queue_read_dw[vqid - 1];
     const auto* ring = reinterpret_cast<const u32*>(queue.ring_base);
     if (next_dw != read_dw) {
@@ -859,7 +858,7 @@ constexpr std::array<StubFn, sizeof...(Index)> MakeStubFunctions(
 
 } // namespace
 
-void RegisterLib(Core::Loader::SymbolsResolver* sym) {
+void RegisterLib(BinePs4::SymbolsResolver* sym) {
     LOG_INFO(Lib_GnmDriver, "Initializing presenter");
     liverpool = std::make_unique<BbCp::CommandProcessor>();
     presenter = std::make_unique<Vulkan::Presenter>(*g_window, liverpool.get());
@@ -941,14 +940,13 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
         {"Fwvh++m9IQI", Lib::CoreClock, Fn(sceGnmGetGpuCoreClockFrequency)},
     };
     for (const Export& entry : exports) {
-        sym->AddSymbol(entry.nid, LibName(entry.lib), "libSceGnmDriver",
-                       Core::Loader::SymbolType::Function, entry.address);
+        sym->AddSymbol(entry.nid, LibName(entry.lib), "libSceGnmDriver", 0u, entry.address);
     }
     static constexpr auto stub_functions =
         MakeStubFunctions(std::make_index_sequence<std::size(Stubs)>{});
     for (std::size_t i = 0; i < std::size(Stubs); ++i) {
-        sym->AddSymbol(Stubs[i].nid, LibName(Stubs[i].lib), "libSceGnmDriver",
-                       Core::Loader::SymbolType::Function, reinterpret_cast<u64>(stub_functions[i]));
+        sym->AddSymbol(Stubs[i].nid, LibName(Stubs[i].lib), "libSceGnmDriver", 0u,
+                       reinterpret_cast<u64>(stub_functions[i]));
     }
 }
 

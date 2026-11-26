@@ -11,8 +11,7 @@
 
 #include <fmt/format.h>
 
-#include "common/alignment.h"
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 #include "gcn/formats.h"
 #include "gcn/tiling.h"
 #include "gcn/xmacro.h"
@@ -132,7 +131,7 @@ struct Buffer {
         return stride == 0 ? num_records : stride * num_records;
     }
     u32 NumDwords() const noexcept {
-        return Common::AlignUp(GetSize(), u32(sizeof(u32))) / sizeof(u32);
+        return BinePs4::AlignUp(GetSize(), u32(sizeof(u32))) / sizeof(u32);
     }
     /// Swizzled buffers: 8, 16, 32 or 64 records per index.
     u32 GetIndexStride() const noexcept {

@@ -22,7 +22,6 @@
 #include "bbport_write_log.h"
 #include "bbport_free_check.h"
 #include "bbport_gnm_hooks.h"
-#include "core/emulator_settings.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
@@ -180,7 +179,7 @@ bool IsDraw(Op op) {
 } // namespace
 
 bool DcbStatsEnabled() {
-    static const bool enabled = EmulatorSettingsImpl::Flag("BB_DCB_STATS", false);
+    static const bool enabled = bb_env_on("BB_DCB_STATS");
     return enabled;
 }
 

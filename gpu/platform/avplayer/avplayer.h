@@ -10,11 +10,7 @@
 #include <cstdarg>
 #include <cstddef>
 
-#include "platform/ps4_core_api.h"
-
-namespace Core::Loader {
-class SymbolsResolver;
-}
+#include "platform/ps4_common.h"
 
 namespace BbAvPlayer {
 
@@ -309,7 +305,7 @@ using LogCallback = int PS4_SYSV_ABI (*)(void* self, const char* format, va_list
 
 class Player;
 
-void RegisterLib(Core::Loader::SymbolsResolver* sym);
+void RegisterLib(BinePs4::SymbolsResolver* sym);
 
 // ---- Layout contract -------------------------------------------------------------------------
 // The game and the runtime exchange these records through guest memory. The values below are the

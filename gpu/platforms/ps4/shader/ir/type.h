@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <string>
 
-#include "common/enum.h"
+#include "platform/ps4_common.h"
 
 namespace Shader::IR {
 
@@ -41,7 +41,7 @@ enum class Type : unsigned {
     F64x4 = 0x2000000,
     StringLiteral = 0x4000000,
 };
-DECLARE_ENUM_FLAG_OPERATORS(Type)
+BINE_PS4_ENUM_FLAG_OPERATORS(Type)
 
 /// The names of the bits set, joined by '|' ("Void" for none).
 [[nodiscard]] std::string NameOf(Type bine_type);

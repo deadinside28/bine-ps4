@@ -18,7 +18,7 @@
 #include "bbport_free_check.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
-#include "core/memory.h"
+#include "platform/ps4_common.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_tasks.h"
@@ -86,18 +86,20 @@ void StoreLabel(void* address, u64 value, u32 num_bytes) {
 
 /// A fence label: through the backing mapping when the address is mapped there, and into the
 /// GPU side's VRAM copy of it too.
-void WriteLabel(void* address, u64 value, u32 num_bytes, BbFreeCheck::Source source, u64 seq) {
-    auto* memory = Core::Memory::Instance();
+void WriteLabel(void* address, u64 value, u32 num_bytes, BbFreeCheck::Source source, u64 seq,
+                Vulkan::Rasterizer* rasterizer) {
     BbFreeCheck::Check(reinterpret_cast<u64>(address), num_bytes, &value, source, seq);
     BbFreeCheck::NoteFenceWriting(reinterpret_cast<u64>(address));
     BbWriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, BbWriteLog::Fence);
     Diagnostics::NoteLabel(Diagnostics::LabelStep::GraphicsWritten, reinterpret_cast<u64>(address),
                            value, num_bytes);
     const auto start = std::chrono::steady_clock::now();
-    if (!memory->TryWriteBacking(address, &value, num_bytes)) {
+    const auto* sys = BinePs4::SystemOps();
+    if (!sys || !sys->try_write_backing ||
+        !sys->try_write_backing(reinterpret_cast<u64>(address), &value, num_bytes)) {
         StoreLabel(address, value, num_bytes);
     }
-    if (auto* rasterizer = memory->GetRasterizer()) {
+    if (rasterizer) {
         rasterizer->NoteLateCommandWrite(reinterpret_cast<VAddr>(address), &value, num_bytes);
     }
     BbFreeCheck::NoteFenceWritten(
@@ -118,15 +120,19 @@ void MaybeDelay(u64 seq) {
 
 } // namespace
 
-void SignalEop(const EventWriteEop& eop, u64 seq) {
+void SignalEop(const EventWriteEop& eop, u64 seq, Vulkan::Rasterizer* rasterizer) {
     eop.Signal(
-        [seq](void* address, u64 value, u32 num_bytes) {
+        [seq, rasterizer](void* address, u64 value, u32 num_bytes) {
             MaybeDelay(seq);
             BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(address), num_bytes);
-            WriteLabel(address, value, num_bytes, BbFreeCheck::Eop, seq);
+            WriteLabel(address, value, num_bytes, BbFreeCheck::Eop, seq, rasterizer);
             BbStats::eop_written.fetch_add(1, std::memory_order_relaxed);
         },
         [] { BbIrq::Raise(BbIrq::Line::GfxEop); });
+}
+
+void SignalEop(const EventWriteEop& eop, u64 seq) {
+    SignalEop(eop, seq, nullptr);
 }
 
 void EventWriteEopTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
@@ -154,14 +160,14 @@ void EventWriteEopTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
         return;
     }
     const bool writes = eop.Data() != DataSel::None;
-    rasterizer.SignalAfterGpu([eop, seq] { SignalEop(eop, seq); }, writes ? eop.Address() : 0,
-                              eop.Value());
+    rasterizer.SignalAfterGpu([eop, seq, &rasterizer] { SignalEop(eop, seq, &rasterizer); },
+                              writes ? eop.Address() : 0, eop.Value());
 }
 
 namespace {
-void WriteEosLabel(void* address, u64 value, u32 num_bytes) {
+void WriteEosLabel(void* address, u64 value, u32 num_bytes, Vulkan::Rasterizer* rasterizer) {
     BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(address), num_bytes);
-    WriteLabel(address, value, num_bytes, BbFreeCheck::Eos, 0);
+    WriteLabel(address, value, num_bytes, BbFreeCheck::Eos, 0, rasterizer);
 }
 } // namespace
 
@@ -177,8 +183,8 @@ void EventWriteEosTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
                                    eos.Value(), sizeof(u32));
             return;
         }
-        rasterizer.SignalAfterGpu([address, value = eos.Value()] {
-            WriteEosLabel(address, value, sizeof(u32));
+        rasterizer.SignalAfterGpu([address, value = eos.Value(), &rasterizer] {
+            WriteEosLabel(address, value, sizeof(u32), &rasterizer);
         },
                                   eos.Address(), eos.Value());
         return;
@@ -187,7 +193,7 @@ void EventWriteEosTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.ProcessDownloadImages();
     switch (eos.Command()) {
     case EventWriteEos::SignalFence:
-        WriteEosLabel(address, eos.Value(), sizeof(u32));
+        WriteEosLabel(address, eos.Value(), sizeof(u32), &rasterizer);
         break;
     case EventWriteEos::GdsStore: {
         ASSERT(eos.GdsDwords() == 1);

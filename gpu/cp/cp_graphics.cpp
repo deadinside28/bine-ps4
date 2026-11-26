@@ -22,7 +22,6 @@
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
-#include "core/memory.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"

@@ -1277,7 +1277,7 @@ void Rasterizer::CollectRingBindings(
     const auto copy_sampled_gnm = [&](u32 index, VAddr address, u64 size, bool approved) {
         const u8* bytes = nullptr;
         if (const u64 id =
-                BbGnmConsts::CaptureShadow(*memory, address, u32(size), approved, &bytes)) {
+                BbGnmConsts::CaptureShadow(address, u32(size), approved, &bytes)) {
             if (copy(index, bytes, address, size)) {
                 out.back().shadow = id;
                 return true;

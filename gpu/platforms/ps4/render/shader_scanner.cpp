@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/logging/log.h"
+#include "platform/ps4_core_api.h"
 #include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
@@ -30,7 +30,6 @@
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
-#include "shim/bb_env.h"
 
 namespace Vulkan::ShaderV2 {
 

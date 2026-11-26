@@ -8,7 +8,7 @@
 #include <array>
 #include <cstddef>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbResources::ReadyValues {
 

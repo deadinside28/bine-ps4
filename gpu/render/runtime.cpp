@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/runtime.h"
+#include "common/alignment.h"
 #include "shim/bb_env.h"
 
 #include <algorithm>

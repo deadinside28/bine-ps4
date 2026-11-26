@@ -9,7 +9,7 @@
 #include <optional>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/info.h"
 
 namespace Serialization {

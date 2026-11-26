@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/shader_capture.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_serdes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +11,6 @@
 #include <string>
 #include <vector>
 
-#include "common/serdes.h"
 #include "shader/backend/bindings.h"
 #include "gcn/decoder.h"
 #include "shader/info.h"

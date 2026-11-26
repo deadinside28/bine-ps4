@@ -30,8 +30,7 @@
 #include "bbport_timeline.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
-#include "common/polyfill_thread.h"
-#include "common/thread.h"
+#include "platform/ps4_common.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
@@ -42,7 +41,6 @@
 #include "render/game_vk_recorder.h"
 #include "render/vk_breadcrumbs.h"
 #include "render/vk_submit_sync.h"
-#include "core/emulator_settings.h"
 #include "bbport_sections.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
@@ -199,7 +197,7 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
 // ---- Thread ----------------------------------------------------------------------------------
 
 CommandProcessor::CommandProcessor()
-    : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+    : guest_markers_enabled{BinePs4::IsVkGuestMarkersEnabled()} {
     thread = std::jthread{[this](std::stop_token stop) { Run(stop); }};
     if (!bb_env_off("BB_STALL_REPORT")) {
         stall_watch = std::jthread{[this](std::stop_token stop) { StallWatch(stop); }};
@@ -241,7 +239,7 @@ bool CommandProcessor::IsGpuIdle() const {
 
 void CommandProcessor::RunCommands() {
     while (num_commands) {
-        Common::UniqueFunction<void> command;
+        BinePs4::UniqueFunction<void()> command;
         {
             // Light commands (SendLightCommand) only queue ordered work: no drain.
             std::scoped_lock lock{submit_mutex};
@@ -289,7 +287,7 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
             return env ? std::strtoll(env, nullptr, 10) : 200ll;
         }());
         std::unique_lock lock{submit_mutex};
-        if (!Common::WaitFor(submit_cv, lock, idle_wait, has_work)) {
+        if (!BinePs4::WaitFor(submit_cv, lock, idle_wait, has_work)) {
             lock.unlock();
             if (rasterizer->PipeSignals()) {
                 // The recording thread submits once it gets there (waiting for it to run dry,
@@ -322,7 +320,7 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
     }
     {
         std::unique_lock lock{submit_mutex};
-        Common::CondvarWait(submit_cv, lock, stop, has_work);
+        BinePs4::CondvarWait(submit_cv, lock, stop, has_work);
     }
     BbStats::gpu_idle_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                            std::chrono::steady_clock::now() - idle_start)
@@ -332,7 +330,7 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
 }
 
 void CommandProcessor::StallWatch(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:StallWatch");
+    BinePs4::SetCurrentThreadName("bb:StallWatch");
     using Clock = std::chrono::steady_clock;
     constexpr auto Limit = std::chrono::seconds(5);
     u64 last_submitted = ~0ull, last_decoded = ~0ull;
@@ -383,8 +381,8 @@ void CommandProcessor::ReportStall(const char* why) {
     for (u32 q = 0; q < num_mapped_queues && q < NumTotalQueues; ++q) {
         Queue& queue = queues[q];
         std::scoped_lock lock{queue.mutex};
-        if (q != GfxQueueId && asc_queues.is_allocated(Common::SlotId{q - 1})) {
-            const auto& ring = asc_queues[Common::SlotId{q - 1}];
+        if (q != GfxQueueId && asc_queues.is_allocated(BinePs4::SlotId{q - 1})) {
+            const auto& ring = asc_queues[BinePs4::SlotId{q - 1}];
             u32 read = 0;
             const bool readable = Diagnostics::ReadGuest(ring.rptr, &read, sizeof(read));
             out += fmt::format("  compute queue {} (pipe {}): ring {:#x}, {} dwords, read pointer "
@@ -469,7 +467,7 @@ void CommandProcessor::ReportStall(const char* why) {
 }
 
 void CommandProcessor::Run(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:GpuComm");
+    BinePs4::SetCurrentThreadName("bb:GpuComm");
     BbThreads::MakeCritical();
     BbSections::command_thread = true;
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
@@ -807,7 +805,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
     std::shared_ptr<SubmittedCopy> copy;
     {
         const BbCpSubmitProfile::Scope prof_copy{BbCpSubmitProfile::Copy};
-        if (force_copy || EmulatorSettings.IsCopyGpuBuffers()) {
+        if (force_copy || BinePs4::IsCopyGpuBuffers()) {
             copy = std::make_shared<SubmittedCopy>();
             copy->data.resize(dcb.size() + ccb.size());
             std::memcpy(copy->data.data(), dcb.data(), dcb.size_bytes());

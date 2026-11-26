@@ -22,7 +22,7 @@
 
 #include "cp/cp_packets.h"
 #include "cp/cp_pm4.h"
-#include "common/hash.h"
+#include "platform/ps4_common.h"
 #include "gcn/regs.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
@@ -794,20 +794,21 @@ u64 ReadyFetchSpecSharpHash(const FetchSpecDesc& f,
                             std::span<const Gcn::Buffer> sharps) noexcept {
     u64 hash = 0x4645544348444154ull; // "FETCHDAT"
     if (!f.has_fetch) {
-        return HashCombine(hash, 0x4E4F4E45ull); // "NONE"
+        return BinePs4::HashCombine(hash, 0x4E4F4E45ull); // "NONE"
     }
-    hash = HashCombine(hash, u64(f.size));
-    hash = HashCombine(hash,
-                       u64(u8(f.vertex_offset_sgpr)) | (u64(u8(f.instance_offset_sgpr)) << 8));
+    hash = BinePs4::HashCombine(hash, u64(f.size));
+    hash = BinePs4::HashCombine(
+        hash, u64(u8(f.vertex_offset_sgpr)) | (u64(u8(f.instance_offset_sgpr)) << 8));
     const u32 count = std::min<u32>(f.count, u32(f.attributes.size()));
     for (u32 i = 0; i < count; ++i) {
         const auto& a = f.attributes[i];
-        hash = HashCombine(hash, u64(a.semantic) | (u64(a.dest_vgpr) << 8) |
-                                     (u64(a.num_elements) << 16) | (u64(a.sgpr_base) << 24) |
-                                     (u64(a.dword_offset) << 32) |
-                                     (u64(a.instance_data) << 40) | (u64(a.inst_offset) << 48) |
-                                     (u64(a.data_format) << 56));
-        hash = HashCombine(hash, u64(a.num_format));
+        hash = BinePs4::HashCombine(hash, u64(a.semantic) | (u64(a.dest_vgpr) << 8) |
+                                              (u64(a.num_elements) << 16) | (u64(a.sgpr_base) << 24) |
+                                              (u64(a.dword_offset) << 32) |
+                                              (u64(a.instance_data) << 40) |
+                                              (u64(a.inst_offset) << 48) |
+                                              (u64(a.data_format) << 56));
+        hash = BinePs4::HashCombine(hash, u64(a.num_format));
     }
     for (u32 i = 0; i < count; ++i) {
         Gcn::Buffer sharp{};
@@ -816,9 +817,9 @@ u64 ReadyFetchSpecSharpHash(const FetchSpecDesc& f,
         }
         u32 word3 = 0;
         std::memcpy(&word3, reinterpret_cast<const u8*>(&sharp) + 12, 4);
-        hash = HashCombine(hash, u64(word3));
-        hash = HashCombine(hash,
-                           u64(sharp.GetNumberFmt()) | (u64(sharp.GetNumberConversion()) << 32));
+        hash = BinePs4::HashCombine(hash, u64(word3));
+        hash = BinePs4::HashCombine(
+            hash, u64(sharp.GetNumberFmt()) | (u64(sharp.GetNumberConversion()) << 32));
     }
     return hash;
 }
@@ -912,8 +913,8 @@ void PublishDrawDecision(const DrawDecision& decision, u64 submit_stamp) noexcep
     if (decision.reason == u8(Decision::Admitted)) {
         for (u32 i = 0; i < decision.admitted_count && i < kMaxAdmittedPerDraw; ++i) {
             const AdmittedStage& stage = decision.admitted[i];
-            digest ^= HashCombine(HashCombine(stage.pgm_hash, stage.stage_state),
-                                  u64(stage.sw_stage));
+            digest ^= BinePs4::HashCombine(
+                BinePs4::HashCombine(stage.pgm_hash, stage.stage_state), u64(stage.sw_stage));
         }
     }
     const u32 id = g_decision_next.fetch_add(1, std::memory_order_relaxed) & (kRingSlots - 1);

@@ -7,7 +7,7 @@
 #include "bbport_gnm_hooks.h"
 #include "cp/cp_packets.h"
 #include "gcn/regs.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/gnm_fold_profile.h"
 #include "shim/gnm_fold_record.h"
 #include "shim/gnm_record_table.h"

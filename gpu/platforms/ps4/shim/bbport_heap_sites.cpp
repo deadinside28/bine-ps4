@@ -5,8 +5,7 @@
 // the live allocations are counted per call site in the game (the first two return addresses into
 // its code on the stack). Report() prints the sites whose live bytes grew since the last report:
 // what leaks when the guest heap runs out.
-#include "common/types.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/bine_host_bridge.h"
 #include "bbport_heap_sites.h"
 

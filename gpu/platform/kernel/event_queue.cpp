@@ -7,10 +7,7 @@
 #include <queue>
 #include <thread>
 
-#include "platform/ps4_core_api.h"
-#include "common/rdtsc.h"
-#include "common/thread.h"
-#include "core/libraries/libs.h"
+#include "platform/ps4_common.h"
 #include "platform/errors.h"
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
@@ -49,7 +46,7 @@ u64 DisplayData(u64 ident, u64 data, u64 hint) {
     if (count != 0xF) {
         ++count;
     }
-    return (Common::FencedRDTSC() & 0xFFF) | (count << 12) | (hint & 0xFFFF'FFFF'FFFF'0000ull);
+    return (BinePs4::FencedRDTSC() & 0xFFF) | (count << 12) | (hint & 0xFFFF'FFFF'FFFF'0000ull);
 }
 
 /// A bintime (seconds, 2^-64 fractions) as kevent's HR timer data points at, in nanoseconds.
@@ -97,7 +94,7 @@ public:
 
 private:
     void Run(std::stop_token stop) {
-        Common::SetCurrentThreadName("bb:Timers");
+        BinePs4::SetCurrentThreadName("bb:Timers");
         constexpr auto Spin = std::chrono::microseconds(150);
         std::unique_lock lock{mutex};
         while (!stop.stop_requested()) {
@@ -107,7 +104,7 @@ private:
             }
             const auto at = items.top().at;
             if (std::chrono::steady_clock::now() < at - Spin) {
-                Common::WaitUntil(cv, lock, at - Spin, [&] { return stop.stop_requested(); });
+                BinePs4::WaitUntil(cv, lock, at - Spin, [&] { return stop.stop_requested(); });
                 continue; // an earlier timer may have come in
             }
             const TimerItem item = items.top();
@@ -289,7 +286,7 @@ int EventQueue::Wait(Event* out, int max, const u32* timeout_us) {
     } else if (!timeout_us) {
         cv.wait(lock, ready);
     } else {
-        Common::WaitFor(cv, lock, std::chrono::microseconds(*timeout_us), ready);
+        BinePs4::WaitFor(cv, lock, std::chrono::microseconds(*timeout_us), ready);
     }
     return count;
 }
@@ -551,7 +548,7 @@ void ReportEqueueWaits(double frames) {
     std::printf("\n");
 }
 
-void RegisterEventQueue(Core::Loader::SymbolsResolver* sym) {
+void RegisterEventQueue(BinePs4::SymbolsResolver* sym) {
     struct Entry {
         const char* nid;
         const char* library;
@@ -578,8 +575,7 @@ void RegisterEventQueue(Core::Loader::SymbolsResolver* sym) {
         {"kwGyyjohI50", "libkernel", fn(sceKernelGetEventData)},
     };
     for (const Entry& entry : entries) {
-        sym->AddSymbol(entry.nid, entry.library, "libkernel", Core::Loader::SymbolType::Function,
-                       entry.address);
+        sym->AddSymbol(entry.nid, entry.library, "libkernel", 0u, entry.address);
     }
 }
 

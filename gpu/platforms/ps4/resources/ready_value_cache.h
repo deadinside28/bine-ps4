@@ -8,7 +8,7 @@
 // caller's MemoValid answer decides, and a stale memo merely means the caller re-registers.
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "resources/ready_image_values.h"
 #include "resources/ready_sampler_values.h"
 #include "resources/ready_value_key.h"

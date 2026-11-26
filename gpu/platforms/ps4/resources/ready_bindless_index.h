@@ -10,7 +10,7 @@
 
 #include <array>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "textures/types.h"
 
 namespace Vulkan::V2Ready {

@@ -5,18 +5,12 @@
 // display, handle 1).
 #pragma once
 
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 
 #include <vector>
 #include <array>
 #include <mutex>
 #include <condition_variable>
-
-namespace Core {
-namespace Loader {
-class SymbolsResolver;
-}
-}
 
 namespace BbVideoOut {
 
@@ -154,6 +148,6 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 bine_handle, uintptr_t* bi
 /// for sceGnmSubmitAndFlipCommandBuffers.
 s32 sceVideoOutSubmitEopFlip(s32 bine_handle, u32 bine_bufId, u32 bine_mode, s64 bine_flipArg, void** bine_unk);
 
-void RegisterLib(Core::Loader::SymbolsResolver* bine_sym);
+void RegisterLib(BinePs4::SymbolsResolver* bine_sym);
 
 } // namespace BbVideoOut

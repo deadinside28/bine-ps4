@@ -8,7 +8,7 @@
 #include <array>
 #include <optional>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/isa_defs.h"
 
 namespace GcnV2 {

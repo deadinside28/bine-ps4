@@ -17,7 +17,7 @@
 #include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/host.h"
 #include "shader/v2/ir/rename.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace GcnV2::Ir {
 

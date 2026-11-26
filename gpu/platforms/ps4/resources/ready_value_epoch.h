@@ -16,7 +16,7 @@
 // only on a miss (and then with a fresh detailed capture).
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbResources::ReadyValues {
 

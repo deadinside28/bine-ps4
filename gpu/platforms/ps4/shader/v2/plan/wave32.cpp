@@ -6,7 +6,7 @@
 
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/uses.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace GcnV2::Plan {
 

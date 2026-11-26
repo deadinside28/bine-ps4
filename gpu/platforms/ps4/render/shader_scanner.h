@@ -10,7 +10,7 @@
 #include <atomic>
 #include <filesystem>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "shader/core/shader_interfaces.h"
 #include "vulkan/vk_common.h"
 

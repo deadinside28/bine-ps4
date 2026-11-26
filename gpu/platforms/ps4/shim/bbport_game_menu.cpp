@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_map_near.h"
-#include "shim/bb_env.h"
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "bbport_game_menu.h"
 
 #include <new>

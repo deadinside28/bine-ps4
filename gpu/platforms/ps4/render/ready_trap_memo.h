@@ -10,7 +10,7 @@
 
 #include <atomic>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace Vulkan {
 

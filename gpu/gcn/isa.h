@@ -10,8 +10,7 @@
 #include <optional>
 #include <string_view>
 
-#include "platform/ps4_core_api.h"
-#include "common/enum.h"
+#include "platform/ps4_common.h"
 #include "gcn/isa_defs.h"
 
 namespace GcnIsa {
@@ -340,13 +339,13 @@ enum class MimgModifier : u32 {
     Pcf,              ///< depth comparison
     Offset,           ///< integer texel offsets (packed in one dword)
 };
-using MimgModifierFlags = Common::Flags<MimgModifier>;
+using MimgModifierFlags = BinePs4::Flags<MimgModifier>;
 
 /// The modifiers of an image sampling opcode.
 MimgModifierFlags MimgModifiersOf(Opcode opcode) noexcept;
 
 enum class ImageResComponent : u32 { Width, Height, Depth, MipCount };
-using ImageResFlags = Common::Flags<ImageResComponent>;
+using ImageResFlags = BinePs4::Flags<ImageResComponent>;
 
 /// S_SENDMSG's immediate.
 struct SendMsgSimm {

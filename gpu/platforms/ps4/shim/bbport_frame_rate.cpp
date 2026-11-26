@@ -17,8 +17,7 @@
 // in 30 FPS frames. Durations the game converts from 30 FPS frames into seconds stay as they are:
 // what counts them down uses the real time.
 #include "bbport_map_near.h"
-#include "shim/bb_env.h"
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "bbport_frame_rate.h"
 #include "render/vk_low_latency.h"
 #include "bbport_guest_code.h"
