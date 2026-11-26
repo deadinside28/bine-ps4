@@ -84,7 +84,7 @@ std::size_t GplFragmentShaderKeyHash::operator()(const GplFragmentShaderKey& key
 std::size_t GplFragmentOutputKeyHash::operator()(const GplFragmentOutputKey& key) const noexcept {
     std::size_t h = 0;
     MixHash(h, key.num_color_attachments);
-    for (u32 i = 0; i < Shader::IR::NumRenderTargets; ++i) {
+    for (u32 i = 0; i < ShaderV2::GplMaxColorAttachments; ++i) {
         MixHash(h, static_cast<u64>(key.color_formats[i]));
     }
     MixHash(h, static_cast<u64>(key.depth_format));
@@ -111,14 +111,14 @@ bool GplManager::IsSupported() const noexcept {
 }
 
 u64 GplManager::HashColorSpecConstants(
-    const std::array<u32, Shader::AbiV2::SpecConstantCount>& values) noexcept {
+    const std::array<u32, ShaderV2::GplMaxSpecConstants>& values) noexcept {
     return XXH3_64bits(values.data(), values.size() * sizeof(u32));
 }
 
 u64 GplManager::HashBlendState(const GplFragmentOutputDesc& desc,
                                u32 num_color_attachments) noexcept {
     u64 h = 0;
-    const u32 count = std::min<u32>(num_color_attachments, Gcn::NUM_COLOR_BUFFERS);
+    const u32 count = std::min<u32>(num_color_attachments, ShaderV2::GplMaxColorAttachments);
     for (u32 i = 0; i < count; ++i) {
         const auto& b = desc.blend_attachments[i];
         const u64 packed = (static_cast<u64>(b.blendEnable) << 0) |
@@ -384,17 +384,17 @@ vk::Pipeline GplManager::BuildFragmentShader(const GplFragmentShaderKey& key,
         .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader,
     };
 
-    std::array<vk::SpecializationMapEntry, Shader::AbiV2::SpecConstantCount> spec_entries{};
+    std::array<vk::SpecializationMapEntry, ShaderV2::GplMaxSpecConstants> spec_entries{};
     vk::SpecializationInfo spec_info{};
     if (key.has_spec_constants) {
-        for (u32 id = 0; id < Shader::AbiV2::SpecConstantCount; ++id) {
+        for (u32 id = 0; id < ShaderV2::GplMaxSpecConstants; ++id) {
             spec_entries[id] =
                 vk::SpecializationMapEntry{id, id * u32(sizeof(u32)), u32(sizeof(u32))};
         }
         spec_info = vk::SpecializationInfo{
-            Shader::AbiV2::SpecConstantCount,
+            ShaderV2::GplMaxSpecConstants,
             spec_entries.data(),
-            Shader::AbiV2::SpecConstantCount * sizeof(u32),
+            ShaderV2::GplMaxSpecConstants * sizeof(u32),
             desc.spec_values.data(),
         };
     }

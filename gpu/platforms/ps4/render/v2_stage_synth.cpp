@@ -14,6 +14,7 @@
 #include "shader/runtime_info.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/mem.h"
+#include "shader/v2/mem/common.h"
 #include "shader/v2/ir/op.h"
 #include "shader/v2/plan/wave32.h"
 

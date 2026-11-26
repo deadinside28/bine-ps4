@@ -18,6 +18,7 @@
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/plan/motion_plan.h"
+#include "shader/v2/plan/plan.h"
 #include "upscale/camera_matrices.h"
 #include "upscale/motion_history.h"
 #include "upscale/v2_camera_tracker.h"

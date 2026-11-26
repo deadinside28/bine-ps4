@@ -26,6 +26,7 @@
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
+#include "shader/v2/spirv/spirv.h"
 #include "shader/v2/spirv/spirv_aux.h"
 #include "shader/resource.h"
 #include "render/pipeline_cache.h"

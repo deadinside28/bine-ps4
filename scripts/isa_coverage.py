@@ -113,22 +113,23 @@ def _is_vopc_supported(name: str) -> bool:
 
 
 def extract_v2_supported(repo_root: Path) -> set[str]:
-    """Extract instruction names that have an actual translation path in gpu/shader/v2."""
+    """Extract instruction names that have an actual translation path in the v2 translator."""
     by_enc = parse_isa_table(repo_root / "gpu/gcn/isa_table.inc")
     decodable = set().union(*by_enc.values()) if by_enc else set()
 
-    v2_root = repo_root / "gpu/shader/v2"
+    v2_core_root = repo_root / "gpu/shader/v2"
+    v2_ps4_root = repo_root / "gpu/platforms/ps4/shader/v2"
     supported: set[str] = set()
 
     # Scalar ALU (SOP1/SOP2/SOPC/SOPK): explicit names + pattern-matched families.
-    scalar_names = _extract_name_comparisons(v2_root / "ir/scalar.cpp")
+    scalar_names = _extract_name_comparisons(v2_ps4_root / "ir/scalar.cpp")
     supported.update(scalar_names & decodable)
     for name in decodable:
         if name.startswith(("S_CMPK_", "S_CMP_")) or "SAVEEXEC" in name:
             supported.add(name)
 
     # Vector ALU (VOP1/VOP2/VOP3/VOPC): explicit names minus explicit fallback, plus V_CMP*.
-    vector_names = _extract_name_comparisons(v2_root / "ir/vector.cpp")
+    vector_names = _extract_name_comparisons(v2_ps4_root / "ir/vector.cpp")
     vector_names.discard("V_CVT_OFF_F32_I4")  # calls EmitFallback(inst, "cvt-off")
     supported.update(vector_names & decodable)
     for name in decodable:
@@ -136,14 +137,14 @@ def extract_v2_supported(repo_root: Path) -> set[str]:
             supported.add(name)
 
     # Flow control (SOPP + indirect SOP1 jumps) from decode/gcn_cfg_adapter.cpp and ir/translate.cpp.
-    cfg_names = _extract_name_comparisons(v2_root / "decode/gcn_cfg_adapter.cpp") | _extract_name_comparisons(
-        v2_root / "cfg/build.cpp"
-    )
+    cfg_names = _extract_name_comparisons(
+        v2_ps4_root / "decode/gcn_cfg_adapter.cpp"
+    ) | _extract_name_comparisons(v2_core_root / "cfg/build.cpp")
     for rejected in ("S_CBRANCH_I_FORK", "S_CBRANCH_G_FORK", "S_CBRANCH_JOIN"):
         cfg_names.discard(rejected)
     supported.update(cfg_names & decodable)
 
-    translate_names = _extract_name_comparisons(v2_root / "ir/translate.cpp")
+    translate_names = _extract_name_comparisons(v2_ps4_root / "ir/translate.cpp")
     supported.update((translate_names & {"S_BARRIER", "S_SENDMSG"}) & decodable)
 
     # Scalar memory (SMRD): S_DCACHE_INV, S_MEMTIME, S_LOAD_*, S_BUFFER_LOAD_*.

@@ -10,8 +10,7 @@
 #include <vector>
 
 #include "common/types.h"
-#include "render/gpl_state_cache.h"
-#include "shader/abi_v2/spec_constants.h"
+#include "render/gpl_cache_key.h"
 
 namespace Vulkan::ShaderV2 {
 
@@ -26,7 +25,7 @@ struct GplSpirvCacheEntry {
     u64 pgm_hash = 0;
     u64 stage_state_hash = 0;
     u32 subgroup_size = 64;
-    std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
+    std::array<u32, GplMaxSpecConstants> spec_values{};
     std::vector<u32> spirv;
 };
 
