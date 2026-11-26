@@ -5,16 +5,16 @@
 // allocator, and the device's capabilities as the renderer and the shader translator ask them.
 #pragma once
 
-#include <cstdlib>
-#include "shim/bb_env.h"
-#include <mutex>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
-
-#include "common/types.h"
 #include "vulkan/platform.h"
+#include "common/types.h"
+#include "shim/bb_env.h"
+
+#include <string>
+#include <vector>
+#include <mutex>
+#include <unordered_map>
+#include <string_view>
+#include <cstdlib>
 
 namespace Frontend {
 class WindowSDL;
@@ -303,19 +303,11 @@ public:
     bool IsSubgroupSizeControlEnabled() const {
         return vk13_features.subgroupSizeControl;
     }
-    /// requiredSubgroupSize=64 is only valid for the stages the implementation lists (AMD:
-    /// compute, and on some drivers fragment; never the vertex/geometry/tessellation stages).
-    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits bine_stage) const {
-        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 64 &&
-               vk13_props.maxSubgroupSize >= 64 &&
-               bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
-    }
-    /// requiredSubgroupSize=32 for BB_EMULATE_NV_LIMITS; the same stage restrictions apply
-    /// (RADV lists fragment, compute, task and mesh, so its vertex-class stages cannot be forced).
     bool IsSubgroupSize32Supported(vk::ShaderStageFlagBits bine_stage) const {
-        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 32 &&
-               vk13_props.maxSubgroupSize >= 32 &&
-               bool(vk13_props.requiredSubgroupSizeStages & bine_stage);
+        return SupportsForcedSubgroupLanes(32u, bine_stage);
+    }
+    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits bine_stage) const {
+        return SupportsForcedSubgroupLanes(64u, bine_stage);
     }
     /// BB_EMULATE_NV_LIMITS: the device is treated as NVIDIA's (see vulkan/nv_emulation.h).
     bool EmulatesNvidiaLimits() const {
@@ -478,19 +470,21 @@ public:
     /// FSR 4 v07 INT8/DOT4: Float16, Int8, Int16, int8 dot products, linear compute derivatives,
     /// extended storage image formats.
     bool IsFsr4Int8Supported() const {
-        return vk12_features.shaderFloat16 && vk12_features.shaderInt8 && features.shaderInt16 &&
-               vk13_features.shaderIntegerDotProduct && ext.compute_derivatives &&
-               derivatives_linear && features.shaderStorageImageExtendedFormats;
+        const bool scalar_types =
+            vk12_features.shaderFloat16 && vk12_features.shaderInt8 && features.shaderInt16;
+        const bool dot_and_storage =
+            vk13_features.shaderIntegerDotProduct && features.shaderStorageImageExtendedFormats;
+        return scalar_types && dot_and_storage && ext.compute_derivatives && derivatives_linear;
     }
-    /// FSR 4.1.1: INT8 model passes and VK_VALVE_shader_mixed_float_dot_product.
     bool IsFsr411Supported() const {
         return IsFsr4Int8Supported() && ext.mixed_float_dot;
     }
-    /// FSR 4.1.1 with FP16 matrices (the FP8 variant emulated, for testing).
     bool IsFsr411MatrixSupported() const {
-        return IsFsr411Supported() && ext.cooperative_matrix && vk12_features.vulkanMemoryModel &&
-               vk13_features.subgroupSizeControl && vk13_features.computeFullSubgroups &&
-               vk12_features.storageBuffer8BitAccess;
+        const bool coop_ok = ext.cooperative_matrix && vk12_features.vulkanMemoryModel;
+        const bool subgroup_ok = vk13_features.subgroupSizeControl &&
+                                 vk13_features.computeFullSubgroups &&
+                                 vk12_features.storageBuffer8BitAccess;
+        return IsFsr411Supported() && coop_ok && subgroup_ok;
     }
     /// FSR 4.1.1's FP8 matrix variant (RDNA4).
     bool IsFsr411Fp8Supported() const {
@@ -528,6 +522,11 @@ public:
         vk::ImageCreateFlags bine_flags) const;
 
 private:
+    bool SupportsForcedSubgroupLanes(u32 lanes, vk::ShaderStageFlagBits stage) const noexcept {
+        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= lanes &&
+               vk13_props.maxSubgroupSize >= lanes &&
+               static_cast<bool>(vk13_props.requiredSubgroupSizeStages & stage);
+    }
     struct ImageFormatKey {
         vk::Format format;
         vk::ImageType type;
@@ -537,17 +536,18 @@ private:
         bool operator==(const ImageFormatKey&) const = default;
     };
     struct ImageFormatKeyHash {
-        std::size_t operator()(const ImageFormatKey& bine_key) const noexcept {
-            const auto bine_mix = [](std::size_t bine_hash, u32 bine_value) {
-                return bine_hash ^ (std::size_t(bine_value) + 0x9e3779b9u + (bine_hash << 6) + (bine_hash >> 2));
+        std::size_t operator()(const ImageFormatKey& key) const noexcept {
+            u64 acc = 0xcbf29ce484222325ull;
+            const auto feed = [&acc](u32 part) noexcept {
+                acc ^= static_cast<u64>(part);
+                acc *= 0x100000001b3ull;
             };
-            std::size_t bine_hash = 0;
-            bine_hash = bine_mix(bine_hash, u32(bine_key.format));
-            bine_hash = bine_mix(bine_hash, u32(bine_key.type));
-            bine_hash = bine_mix(bine_hash, u32(bine_key.tiling));
-            bine_hash = bine_mix(bine_hash, u32(static_cast<VkImageUsageFlags>(bine_key.usage)));
-            bine_hash = bine_mix(bine_hash, u32(static_cast<VkImageCreateFlags>(bine_key.flags)));
-            return bine_hash;
+            feed(static_cast<u32>(key.format));
+            feed(static_cast<u32>(key.type));
+            feed(static_cast<u32>(key.tiling));
+            feed(static_cast<u32>(static_cast<VkImageUsageFlags>(key.usage)));
+            feed(static_cast<u32>(static_cast<VkImageCreateFlags>(key.flags)));
+            return static_cast<std::size_t>(acc ^ (acc >> 32));
         }
     };
     struct ImageFormatValue {
@@ -584,56 +584,56 @@ private:
     vk::PhysicalDevice physical_device;
     vk::UniqueDevice device;
     VmaAllocator allocator{};
-    vk::Queue graphics_queue;
-    vk::Queue readback_queue;
-    u32 graphics_family = 0;
-    u32 readback_family = NoFamily;
-    u32 compute_family = NoFamily;
     vk::Queue async_compute_queue;
+    vk::Queue readback_queue;
+    vk::Queue graphics_queue;
+    u32 compute_family = NoFamily;
+    u32 readback_family = NoFamily;
+    u32 graphics_family = 0;
     mutable std::mutex async_compute_mutex;
 
-    vk::PhysicalDeviceProperties properties;
-    vk::PhysicalDeviceMemoryProperties memory_properties;
-    vk::PhysicalDeviceVulkan11Properties vk11_props;
-    vk::PhysicalDeviceVulkan12Properties vk12_props;
-    vk::PhysicalDeviceVulkan13Properties vk13_props;
     vk::DriverId driver_id{};
     u32 subgroup_size = 0;
     bool emulates_nv_limits = false;
     u32 max_push_descriptors = 0;
     u32 max_multi_draw_count = 0;
-    vk::PhysicalDeviceFeatures features;
-    vk::PhysicalDeviceVulkan11Features vk11_features;
-    vk::PhysicalDeviceVulkan12Features vk12_features;
+    vk::PhysicalDeviceVulkan13Properties vk13_props;
+    vk::PhysicalDeviceVulkan12Properties vk12_props;
+    vk::PhysicalDeviceVulkan11Properties vk11_props;
+    vk::PhysicalDeviceMemoryProperties memory_properties;
+    vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceVulkan13Features vk13_features;
+    vk::PhysicalDeviceVulkan12Features vk12_features;
+    vk::PhysicalDeviceVulkan11Features vk11_features;
+    vk::PhysicalDeviceFeatures features;
     Extensions ext{};
     // Features of extensions the renderer checks one by one.
-    bool dynamic_color_write_mask = false;
-    bool dynamic_depth_clip_enable = false;
-    bool dynamic_depth_clip_negative_one_to_one = false;
-    bool dynamic_depth_clamp_enable = false;
     bool bindless = false;
+    bool block_texel_view = false;
     bool list_restart = false;
     bool patch_list_restart = false;
-    bool atomic_float_buffer_minmax = false;
-    bool atomic_float_image_minmax = false;
-    bool workgroup_layout_16bit = false;
     bool view_2d_of_3d = false;
     bool subgroup_clock = false;
     bool derivatives_linear = false;
-    bool block_texel_view = false;
     bool robust_buffer_access2 = false;
+    bool workgroup_layout_16bit = false;
+    bool atomic_float_buffer_minmax = false;
+    bool atomic_float_image_minmax = false;
+    bool dynamic_color_write_mask = false;
+    bool dynamic_depth_clip_enable = false;
+    bool dynamic_depth_clamp_enable = false;
+    bool dynamic_depth_clip_negative_one_to_one = false;
     bool validation_enabled = false;
     bool gpl_fast_linking = false;
     bool gpl_independent_interpolation = false;
 
-    std::vector<std::string> available_extensions;
-    std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
-    mutable std::mutex image_format_mutex;
-    mutable std::unordered_map<ImageFormatKey, ImageFormatValue, ImageFormatKeyHash>
-        image_format_cache;
     std::vector<u32> counted_heaps; ///< the heaps of the usage and budget figures
     u64 total_memory_budget = 0;
+    mutable std::mutex image_format_mutex;
+    std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
+    std::vector<std::string> available_extensions;
+    mutable std::unordered_map<ImageFormatKey, ImageFormatValue, ImageFormatKeyHash>
+        image_format_cache;
 };
 
 /// Memory statistics: device-local VMA blocks and the allocations in them (the difference is
