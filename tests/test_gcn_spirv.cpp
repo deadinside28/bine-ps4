@@ -48,6 +48,7 @@
 #include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
+#include "shader/v2/decode/gcn_cfg_adapter.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/decode/mimg_modifiers.h"
@@ -131,14 +132,15 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
               const Inject::Program* injection = nullptr,
               const Spirv::BindlessInfo* bindless = nullptr, bool table_draw_id = false,
               u64 program_hash = 0, const Spirv::ReadyInfo* ready = nullptr) {
+    const auto flow_insts = BuildGcnFlowInsts(insts);
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
-    if (!Cfg::Build(insts, cfg, &cfg_error)) {
+    if (!Cfg::Build(flow_insts, cfg, &cfg_error)) {
         std::printf("FAIL: CFG: %s\n", cfg_error.message.c_str());
         ++failures;
         return false;
     }
-    Cfg::AnalyzeExec(insts, cfg);
+    Cfg::AnalyzeExec(flow_insts, cfg);
     Cfg::Dominators dominators;
     Cfg::DomError dom_error;
     if (!Cfg::ComputeDominators(cfg, dominators, &dom_error)) {
@@ -660,13 +662,14 @@ void TestSharedMergeWithLoop() {
 
 bool BuildPipeline(std::span<const GcnInst> insts, Cfg::Program& cfg, Cfg::Dominators& dominators,
                    Cfg::Tree& tree, Ir::Program& ir) {
+    const auto flow_insts = BuildGcnFlowInsts(insts);
     Cfg::BuildError cfg_error;
-    if (!Cfg::Build(insts, cfg, &cfg_error)) {
+    if (!Cfg::Build(flow_insts, cfg, &cfg_error)) {
         std::printf("FAIL: CFG: %s\n", cfg_error.message.c_str());
         ++failures;
         return false;
     }
-    Cfg::AnalyzeExec(insts, cfg);
+    Cfg::AnalyzeExec(flow_insts, cfg);
     Cfg::DomError dom_error;
     if (!Cfg::ComputeDominators(cfg, dominators, &dom_error)) {
         std::printf("FAIL: dominators: %s\n", dom_error.message.c_str());
@@ -6513,11 +6516,12 @@ void TestStructuredExec() {
                 inst.length = 4;
             }
         }
+        const auto flow_insts = BuildGcnFlowInsts(insts);
         Cfg::Program cfg;
         Cfg::BuildError cfg_error;
-        Expect(Cfg::Build(insts, cfg, &cfg_error),
+        Expect(Cfg::Build(flow_insts, cfg, &cfg_error),
                std::string(label) + ": Cfg::Build: " + cfg_error.message);
-        Cfg::AnalyzeExec(insts, cfg);
+        Cfg::AnalyzeExec(flow_insts, cfg);
         Cfg::Dominators dominators;
         Expect(Cfg::ComputeDominators(cfg, dominators),
                std::string(label) + ": ComputeDominators");
@@ -6527,7 +6531,8 @@ void TestStructuredExec() {
         Expect(Cfg::Structure(cfg, dominators, loops, tree), std::string(label) + ": Structure");
         Cfg::ExecLiftInfo exec_lifts;
         Cfg::ExecLiftStats stats;
-        Cfg::LiftStructuredExec(insts, cfg, dominators, loops, tree, exec_lifts, &stats);
+        Cfg::LiftStructuredExec(flow_insts, cfg, dominators, loops, tree, exec_lifts, &stats, true,
+                                false, &Ir::GcnRegisterModel());
         ExpectEq(stats.if_lifted, expect_if, std::string(label) + ": if_lifted");
         ExpectEq(stats.if_else_lifted, expect_if_else, std::string(label) + ": if_else_lifted");
         ExpectEq(stats.demote_lifted, expect_demote, std::string(label) + ": demote_lifted");
@@ -6784,11 +6789,12 @@ void TestStructuredExecLoopAndSelectiveWave32() {
                 inst.length = 4;
             }
         }
+        const auto flow_insts = BuildGcnFlowInsts(insts);
         Cfg::Program cfg;
         Cfg::BuildError cfg_error;
-        Expect(Cfg::Build(insts, cfg, &cfg_error),
+        Expect(Cfg::Build(flow_insts, cfg, &cfg_error),
                std::string(label) + ": Cfg::Build: " + cfg_error.message);
-        Cfg::AnalyzeExec(insts, cfg);
+        Cfg::AnalyzeExec(flow_insts, cfg);
         Cfg::Dominators dominators;
         Expect(Cfg::ComputeDominators(cfg, dominators),
                std::string(label) + ": ComputeDominators");
@@ -6798,8 +6804,8 @@ void TestStructuredExecLoopAndSelectiveWave32() {
         Expect(Cfg::Structure(cfg, dominators, loops, tree), std::string(label) + ": Structure");
         Cfg::ExecLiftInfo exec_lifts;
         Cfg::ExecLiftStats stats;
-        Cfg::LiftStructuredExec(insts, cfg, dominators, loops, tree, exec_lifts, &stats,
-                                 /*lift_ifs=*/true, /*lift_loops=*/true);
+        Cfg::LiftStructuredExec(flow_insts, cfg, dominators, loops, tree, exec_lifts, &stats,
+                                 /*lift_ifs=*/true, /*lift_loops=*/true, &Ir::GcnRegisterModel());
         ExpectEq(stats.loop_lifted, expect_loops, std::string(label) + ": loop_lifted");
 
         Ir::Program ir;

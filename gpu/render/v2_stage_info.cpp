@@ -24,6 +24,7 @@
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/decode.h"
+#include "shader/v2/decode/gcn_cfg_adapter.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/plan/plan.h"
@@ -63,11 +64,12 @@ struct FrontEnd {
     if (!GcnV2::DecodeProgram(bytes, out.insts, &decode_error)) {
         return false;
     }
+    const auto flow_insts = GcnV2::BuildGcnFlowInsts(out.insts);
     GcnV2::Cfg::BuildError cfg_error;
-    if (!GcnV2::Cfg::Build(out.insts, out.cfg, &cfg_error)) {
+    if (!GcnV2::Cfg::Build(flow_insts, out.cfg, &cfg_error)) {
         return false;
     }
-    GcnV2::Cfg::AnalyzeExec(out.insts, out.cfg);
+    GcnV2::Cfg::AnalyzeExec(flow_insts, out.cfg);
     GcnV2::Cfg::DomError dom_error;
     if (!GcnV2::Cfg::ComputeDominators(out.cfg, out.dominators, &dom_error)) {
         return false;
