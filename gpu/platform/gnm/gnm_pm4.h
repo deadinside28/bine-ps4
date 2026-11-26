@@ -12,7 +12,6 @@
 
 #include "platform/ps4_core_api.h"
 #include "cp/cp_pm4.h"
-#include "shim/bbport_contributors.h"
 
 namespace BbGnm::Pm4 {
 
@@ -29,7 +28,7 @@ constexpr u32 Header(Op op, u32 body, bool compute = false, bool predicated = fa
 /// malformed packet once it is edited). The compile-time init-state tables keep Header().
 inline u32 CoupledHeader(Op op, u32 body, bool compute = false, bool predicated = false) {
     return Header(op, body, compute, predicated) ^
-           (BbContributors::Pm4Type3Base() ^ (3u << 30));
+           (BinePs4::Pm4Type3Base() ^ (3u << 30));
 }
 
 /// NOP payloads the driver and the translator agree on (markers, flips).

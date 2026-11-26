@@ -322,8 +322,10 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     opts.profile = &profile;
     if (has_gpl_gpu) {
         opts.gpl_manager = gpl.get();
-        opts.device = instance->GetDevice();
-        opts.ready_layout = ready_layout;
+        opts.device_handle = static_cast<u64>(
+            reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance->GetDevice())));
+        opts.ready_layout_handle = static_cast<u64>(
+            reinterpret_cast<std::uintptr_t>(static_cast<VkPipelineLayout>(ready_layout)));
     }
 
     const PrecompileStats run1 = ShaderScanner::RunStartupPrecompile(opts);

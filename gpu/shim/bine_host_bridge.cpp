@@ -40,6 +40,12 @@ constexpr BineRuntimeServices MakeDefaultRuntimeServices() {
     svc.abi_version = BINE_FRONTEND_ABI_VERSION;
     return svc;
 }
+constexpr BineFrontendUiHooks MakeDefaultFrontendUiHooks() {
+    BineFrontendUiHooks hooks{};
+    hooks.struct_size = static_cast<uint32_t>(sizeof(hooks));
+    hooks.abi_version = BINE_FRONTEND_ABI_VERSION;
+    return hooks;
+}
 } // namespace
 
 // Constant-initialized so pre-main Register* calls from bbgpu.cpp are never clobbered by TU init order.
@@ -47,6 +53,7 @@ constinit BineGuestMemoryOps g_default_guest_memory = MakeDefaultGuestMemory();
 constinit BineModHostOps g_default_mod_host = MakeDefaultModHost();
 constinit BineGameHints g_default_game_hints = MakeDefaultGameHints();
 constinit BineRuntimeServices g_default_runtime_services = MakeDefaultRuntimeServices();
+constinit BineFrontendUiHooks g_default_frontend_hooks = MakeDefaultFrontendUiHooks();
 
 constinit std::atomic<const BineGuestMemoryOps*> g_guest_memory{&g_default_guest_memory};
 constinit std::atomic<const BineModHostOps*> g_mod_host{&g_default_mod_host};
@@ -54,6 +61,7 @@ constinit std::atomic<const BineGameHints*> g_game_hints{&g_default_game_hints};
 constinit std::atomic<const BineRuntimeServices*> g_runtime_services{&g_default_runtime_services};
 constinit std::atomic<const BineCoreApi*> g_core_api{nullptr};
 constinit std::atomic<GameProfileSelectFn> g_profile_select{nullptr};
+constinit std::atomic<const BineFrontendUiHooks*> g_frontend_hooks{&g_default_frontend_hooks};
 
 constinit thread_local sigjmp_buf* g_fallback_fault_recover = nullptr;
 
@@ -123,6 +131,21 @@ void RegisterCoreApi(const BineCoreApi* api) noexcept {
 
 void RegisterGameProfileSelector(GameProfileSelectFn fn) noexcept {
     detail::g_profile_select.store(fn, std::memory_order_release);
+}
+
+int RegisterFrontendUiHooks(const BineFrontendUiHooks* hooks) noexcept {
+    if (!hooks) return -1;
+    if (hooks->struct_size >= sizeof(BineFrontendUiHooks)) {
+        detail::g_default_frontend_hooks = *hooks;
+    } else {
+        BineFrontendUiHooks copy = detail::g_default_frontend_hooks;
+        const size_t n = hooks->struct_size < sizeof(copy) ? hooks->struct_size : sizeof(copy);
+        std::memcpy(&copy, hooks, n);
+        copy.struct_size = static_cast<uint32_t>(sizeof(copy));
+        detail::g_default_frontend_hooks = copy;
+    }
+    detail::g_frontend_hooks.store(&detail::g_default_frontend_hooks, std::memory_order_release);
+    return 0;
 }
 
 } // namespace BineHost

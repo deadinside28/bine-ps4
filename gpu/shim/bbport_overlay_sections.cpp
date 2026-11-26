@@ -12,8 +12,6 @@
 #include <string>
 #include <string_view>
 
-#include "bbport_frame_rate.h"
-#include "bbport_guest_hooks.h"
 #include "imgui.h"
 #include "render/compile_log.h"
 #include "shim/bine_host_bridge.h"
@@ -720,7 +718,7 @@ void GameEffectsSection(BbSettings::Values& s) {
                 "Nexus #253 (шрифты в adhoc/font)."));
         }
     }
-    BbGuestHooks::ApplyGameEffects();
+    BineHost::ApplyGameEffects();
     Hint(BbSettings::MenuText(
         "Chromatic aberration and depth of field switch immediately; ambient occlusion, motion blur, "
         "the game's AA and dynamic shadows at the next load (a lamp, a death, a save loaded). SSR "
@@ -774,13 +772,13 @@ void FrameRateLimitSection(BbSettings::Values& s) {
         static const char* labels_ru[] = {"Как при запуске", "30", "60", "90", "120", "144", "240"};
         int index = 0;
         for (int i = 0; i < 7; ++i) {
-            if (steps[i] == BbFrameRate::Limit()) index = i;
+            if (steps[i] == BineHost::FrameRateLimit()) index = i;
         }
         if (ImGui::BeginCombo(BbSettings::MenuText("Limit (F3: 30 FPS on and off)", "Лимит (F3: 30 FPS вкл/выкл)"),
                               BbSettings::MenuText(labels[index], labels_ru[index]))) {
             for (int i = 0; i < 7; ++i) {
                 if (ImGui::Selectable(BbSettings::MenuText(labels[i], labels_ru[i]), i == index)) {
-                    BbFrameRate::SetLimit(steps[i]);
+                    BineHost::FrameRateSetLimit(steps[i]);
                 }
             }
             ImGui::EndCombo();

@@ -1342,8 +1342,8 @@ void Rasterizer::CollectRingBindings(
                         buffer_cache.UnmapsQueued(), buffer_cache.LayerGeneration(),
                         BbLayer::GpuMemory::Get().SourceVersion()));
                 if (slice.reject == BbGnmConsts::RejectReason::None) {
-                    if (const VideoCore::Buffer* buffer =
-                            buffer_cache.GuestSourceBuffer(slice.source);
+                    if (const VideoCore::Buffer* buffer = buffer_cache.GuestSourceBuffer(
+                            static_cast<const BbLayer::MemorySource*>(slice.source));
                         buffer != nullptr && slice.offset + size <= buffer->SizeBytes()) {
                         out.push_back({index, static_cast<u32>(size), RingDirect, address, 0, 0,
                                        0, buffer, slice.offset});
@@ -1378,8 +1378,8 @@ void Rasterizer::CollectRingBindings(
                     [this](u64 tick) { return scheduler.IsFree(tick); });
                 gnm_approved = slice.reject == BbGnmConsts::RejectReason::None;
                 if (gnm_direct && gnm_approved) {
-                    if (const VideoCore::Buffer* buffer =
-                            buffer_cache.GuestSourceBuffer(slice.source);
+                    if (const VideoCore::Buffer* buffer = buffer_cache.GuestSourceBuffer(
+                            static_cast<const BbLayer::MemorySource*>(slice.source));
                         buffer != nullptr && slice.offset + size <= buffer->SizeBytes()) {
                         out.push_back({index, static_cast<u32>(size), RingDirect, address, 0, 0,
                                        0, buffer, slice.offset});

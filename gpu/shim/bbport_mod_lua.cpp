@@ -7,7 +7,6 @@
 #include "bbport_mod_lua.h"
 
 #include "bb_env.h"
-#include "bbport_guest_code_hooks.h"
 #include "bbport_mod_sig.h"
 #include "common/decoder.h"
 #include "common/game_profile_file.h"
@@ -278,7 +277,11 @@ bool ResolveTarget(const char* target, std::string& signature, std::string& erro
     return true;
 }
 
-void PS4_SYSV_ABI DispatchHook(u64 tag, const Core::GuestRegisterSnapshot* registers);
+struct GuestRegsView {
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9;
+};
+
+void PS4_SYSV_ABI DispatchHook(u64 tag, const GuestRegsView* registers);
 
 int BindSite(Mod* mod, const char* signature, std::string& error) {
     (void)mod;
@@ -315,7 +318,9 @@ int BindSite(Mod* mod, const char* signature, std::string& error) {
     }
     const int index = site_count;
     Site& site = sites[index];
-    if (!Core::InstallGuestCodeHook(image_base + offset, prologue, u64(index) + 1, DispatchHook)) {
+    if (!BineHost::InstallGuestCodeHook(image_base + offset, prologue.data(), prologue.size(),
+                                        u64(index) + 1,
+                                        reinterpret_cast<void*>(DispatchHook))) {
         error = "the function's prologue cannot be hooked (see the guest code hook line above; "
                 "another hook may overlap it)";
         return -1;
@@ -781,7 +786,7 @@ void ReloadLocked(Mod* mod) {
 }
 
 /// The hook's entry. Called on the game's thread with the SysV ABI; it must not throw.
-void PS4_SYSV_ABI DispatchHook(u64 tag, const Core::GuestRegisterSnapshot* registers) {
+void PS4_SYSV_ABI DispatchHook(u64 tag, const GuestRegsView* registers) {
     if (tag == 0 || tag > u64(MaxSites)) return;
     try {
     Site& site = sites[tag - 1];

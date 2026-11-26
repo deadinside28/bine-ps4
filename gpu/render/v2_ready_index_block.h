@@ -10,14 +10,13 @@
 
 #include <array>
 
-#include "platform/ps4_core_api.h"
-#include "shader/abi_v2/ready.h"
+#include "common/types.h"
 
 namespace Vulkan::V2Ready {
 
-inline constexpr u32 IndexWords = Shader::AbiV2::ReadyIndexWords;   ///< 8 u32 = 16 u16 entries
-inline constexpr u32 IndexPerStage = Shader::AbiV2::ReadyIndexPerStage;
-inline constexpr u32 IndexNoEntry = Shader::AbiV2::ReadyNoIndex;
+inline constexpr u32 IndexWords = 8u;        ///< 8 u32 = 16 u16 entries
+inline constexpr u32 IndexPerStage = 8u;     ///< entries per stage (fragment 0..7, vertex 8..15)
+inline constexpr u32 IndexNoEntry = 0xFFFFu; ///< missing/unresolved entry sentinel
 
 /// One draw's staged index block: what the worker's lookups answered, ready to become members
 /// 12..27 of the ready push block. Both halves start as ReadyNoIndex in every u16 and keep it for

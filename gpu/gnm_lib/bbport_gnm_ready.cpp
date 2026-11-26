@@ -26,51 +26,44 @@
 #include "gcn/regs.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
-#include "render/game_vk_recorder.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_queue.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
-#include "memory/chunk_epoch.h"
-#include "render/shader_v2.h"
-#include "render/v2_bind_tables.h"
-#include "render/v2_ready.h"
-#include "render/v2_ready_census.h"
 #include "render/v2_ready_hook_traps.h"
-#include "render/v2_ready_table_traps.h"
 #include "resources/ready_value_epoch.h"
 #include "resources/ready_vs_motion_classify.h"
 #include "resources/ready_value_registry.h"
 #include "resources/ready_value_shadow.h"
+#include "shader/abi_v2/bindings.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
 #include "platform/ps4_core_api.h"
-#include "shim/bine_host_bridge.h"
 #include "shim/gnm_fold_profile.h"
 #include "shim/gnm_state.h"
 
 // runtime_memory.c: the guest mapping table's clamped length (gpu_traps.c). The record's V#
 // snapshot reads an SRT the game may have unmapped since the submission, so it checks the
 // mapping first and still guards the copy against a page the GPU thread has read-protected.
-extern "C" std::uint64_t runtime_memory_clamp(std::uintptr_t address, std::uint64_t size);
 
 namespace BbGnmReady {
 
 /// Names the V2Ready status as the registry's own; a switch, so reordering either enum fails the
 /// build instead of silently remapping the memo.
-inline BbResources::ReadyValues::ValueStatus ValueStatusOf(
-    Vulkan::V2Ready::RegStatus status) noexcept {
+inline BbResources::ReadyValues::ValueStatus ValueStatusOf(u8 status) noexcept {
     using BbResources::ReadyValues::ValueStatus;
     switch (status) {
-    case Vulkan::V2Ready::RegStatus::Missing:
+    case 0: // Missing
         return ValueStatus::Missing;
-    case Vulkan::V2Ready::RegStatus::Pending:
+    case 1: // Pending
         return ValueStatus::Pending;
-    case Vulkan::V2Ready::RegStatus::PublishedEligible:
+    case 2: // PublishedEligible
         return ValueStatus::PublishedEligible;
-    case Vulkan::V2Ready::RegStatus::ContextUnavailable:
+    case 3: // ContextUnavailable
         return ValueStatus::ContextUnavailable;
+    default:
+        break;
     }
     return ValueStatus::None;
 }
@@ -111,6 +104,13 @@ u64 ReadTsc() noexcept {
 #endif
 }
 
+enum class ReadyRegStatus : u8 {
+    Missing = 0,
+    Pending = 1,
+    PublishedEligible = 2,
+    ContextUnavailable = 3,
+};
+
 struct PublishedVariant {
     u64 pgm_addr = 0;
     u64 pgm_hash = 0;
@@ -126,9 +126,9 @@ struct PublishedVariant {
     bool force_degamma = false;
     bool uses_scene_mip_bias = false;
     bool has_images = false;
-    std::vector<Vulkan::ShaderV2::ReadyResourceSlot> resources;
+    std::vector<BineReadyResourceSlot> resources;
     /// A motion vertex variant's storage-buffer descriptors (the motion-buffer rule's input).
-    std::vector<Vulkan::ShaderV2::DescriptorBinding> vertex_sharps;
+    std::vector<BineReadyDescriptorBinding> vertex_sharps;
     bool vertex_sharps_known = false;
 };
 
@@ -181,7 +181,7 @@ struct DrawSlot {
     /// BB_V2_READY_INDEX_ON_WORKERS: the push block T#/S# index halves the worker built while
     /// it resolved this draw, with the mirror stamps that say they are still its answer. Plain
     /// members: the seqlock already orders them, and a draw reads them after checking `seq`.
-    Vulkan::V2Ready::IndexBlock index{};
+    BineReadyIndexBlock index{};
 };
 
 /// BB_V2_READY_ADMIT_RECORD: the scan's decision for one draw. Kept out of DrawSlot on purpose:
@@ -416,7 +416,7 @@ bool TraceSlotWanted() {
 template <typename F>
 bool Guarded(F&& body) noexcept {
     sigjmp_buf recover;
-    BineHost::ScopedFaultRecover fault_guard(&recover);
+    BinePs4::Host::ScopedFaultRecover fault_guard(&recover);
     if (sigsetjmp(recover, 0) != 0) {
         return false;
     }
@@ -449,18 +449,18 @@ struct ChunkList {
         if (size == 0) {
             return true;
         }
-        if (BbMem::ChunkEpoch::table == nullptr) {
+        if (BinePs4::ChunkEpoch::Table() == nullptr) {
             return false;
         }
         address &= kAddressMask;
-        if (address >= BbMem::ChunkEpoch::Limit) {
+        if (address >= BinePs4::ChunkEpoch::Limit) {
             return false;
         }
-        if (size > BbMem::ChunkEpoch::Limit - address) {
-            size = BbMem::ChunkEpoch::Limit - address;
+        if (size > BinePs4::ChunkEpoch::Limit - address) {
+            size = BinePs4::ChunkEpoch::Limit - address;
         }
-        const u32 first = static_cast<u32>(address >> BbMem::ChunkEpoch::Shift);
-        const u32 last = static_cast<u32>((address + size - 1) >> BbMem::ChunkEpoch::Shift);
+        const u32 first = static_cast<u32>(address >> BinePs4::ChunkEpoch::Shift);
+        const u32 last = static_cast<u32>((address + size - 1) >> BinePs4::ChunkEpoch::Shift);
         for (u32 c = first; c <= last; ++c) {
             bool exists = false;
             for (u32 i = 0; i < count; ++i) {
@@ -481,13 +481,13 @@ struct ChunkList {
 };
 
 [[nodiscard]] u64 SumChunks(const u32* chunks, u32 count) noexcept {
-    const auto* table = BbMem::ChunkEpoch::table;
+    const auto* table = BinePs4::ChunkEpoch::Table();
     if (table == nullptr || count == 0) {
         return 0;
     }
     u64 sum = 0;
     for (u32 i = 0; i < count; ++i) {
-        sum += table[chunks[i]].load(std::memory_order_acquire);
+        sum += __atomic_load_n(&table[chunks[i]], __ATOMIC_ACQUIRE);
     }
     return sum;
 }
@@ -496,12 +496,12 @@ struct ChunkList {
     if (count == 0) {
         return true;
     }
-    if (BbMem::ChunkEpoch::table == nullptr) {
+    if (BinePs4::ChunkEpoch::Table() == nullptr) {
         return false;
     }
     for (u32 i = 0; i < count; ++i) {
-        if (!BbMem::ChunkEpoch::Trapped(u64(chunks[i]) << BbMem::ChunkEpoch::Shift,
-                                        u64(1) << BbMem::ChunkEpoch::Shift)) {
+        if (!BinePs4::ChunkEpoch::Trapped(u64(chunks[i]) << BinePs4::ChunkEpoch::Shift,
+                                        u64(1) << BinePs4::ChunkEpoch::Shift)) {
             return false;
         }
     }
@@ -648,7 +648,7 @@ void ForgetSlot(u64 cmdptr, u64 stamp) noexcept {
 void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_write_seq,
                      u64 required_seq, const ChunkList& chunks, u64 chunk_epoch,
                      std::span<const AdmittedStage> admitted,
-                     const Vulkan::V2Ready::IndexBlock* index = nullptr,
+                     const BineReadyIndexBlock* index = nullptr,
                      const BbGnmAdmitContracts::OneShotRanges* oneshot = nullptr,
                      BbResources::VsMotionBuf vs_motion_buf =
                          BbResources::VsMotionBuf::Unknown) noexcept {
@@ -674,7 +674,7 @@ void PublishDrawSlot(u64 cmdptr, u64 stamp, u64 invalidation_epoch, u64 gpu_writ
     for (u32 i = 0; i < count; ++i) {
         slot.admitted[i] = admitted[i];
     }
-    slot.index = index != nullptr ? *index : Vulkan::V2Ready::IndexBlock{};
+    slot.index = index != nullptr ? *index : BineReadyIndexBlock{};
     slot.pair_ready.store(0, std::memory_order_relaxed);
     slot.vs_motion_buf = vs_motion_buf;
 
@@ -1032,7 +1032,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         ForgetSlot(guest_draw_addr, submit_stamp);
     }
 
-    const bool geom_tess = Vulkan::ShaderV2::ReadyGeomTessWanted();
+    const bool geom_tess = BinePs4::Ready()->ready_geom_tess_wanted() != 0;
     using Vgt = Gcn::ShaderStageEnable::VgtStages;
     if (geom_tess && !m.stage_enable_known) {
         decision.reason = u8(Decision::NoStageHeader);
@@ -1101,7 +1101,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     }
     if (!any_header || missing_required_header) {
         if (count) {
-            Vulkan::V2ReadyCensus::NoteNoStageHeader(vs_pgm, ps_pgm);
+            BinePs4::Ready()->census_note_no_stage_header(vs_pgm, ps_pgm);
         }
         decision.reason = u8(Decision::NoStageHeader);
         return;
@@ -1135,8 +1135,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         }
     }
     if (total_candidates == 0) {
-        if (count && Vulkan::V2ReadyCensus::Enabled()) {
-            Vulkan::V2ReadyCensus::NoteNoCandidate(vs_pgm, ps_pgm, {}, {});
+        if (count && BinePs4::Ready()->census_enabled() != 0) {
+            BinePs4::Ready()->census_note_no_candidate(vs_pgm, 0u, ps_pgm);
         }
         decision.reason = u8(Decision::NoCandidate);
         return;
@@ -1150,10 +1150,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         return;
     }
 
-    const u64 inv_epoch0 = snap != nullptr ? snap->inv_epoch0
-                                           : Vulkan::V2Ready::InvalidationEpoch();
+    const u64 inv_epoch0 =
+        snap != nullptr ? snap->inv_epoch0 : BinePs4::Ready()->invalidation_epoch();
     const u64 gpu_seq0 = snap != nullptr ? snap->gpu_seq0 : BbGameAsync::GpuWriteSeq();
-    const bool context0 = snap != nullptr ? snap->context0 : Vulkan::V2Ready::ContextUnavailable();
+    const bool context0 =
+        snap != nullptr ? snap->context0 : (BinePs4::Ready()->context_unavailable() != 0);
     decision.inv_epoch0 = inv_epoch0;
     decision.gpu_seq0 = gpu_seq0;
     decision.context0 = context0;
@@ -1178,10 +1179,10 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     // that came through libGnm); arm them before the admission test, so a write of the game's
     // own into the table contents faults instead of landing unseen.
     ChunkList lib_chunks;
-    static const bool trap_tables = Vulkan::V2ReadyTableTraps::Enabled();
-    const bool census = Vulkan::V2ReadyCensus::Enabled();
+    static const bool trap_tables = BinePs4::Ready()->traps_enabled() != 0;
+    const bool census = BinePs4::Ready()->census_enabled() != 0;
     constexpr u32 kMaxCensusEntries = 64;
-    std::array<Vulkan::V2ReadyCensus::UntrappedEntry, kMaxCensusEntries> census_entries{};
+    std::array<BineReadyUntrappedEntry, kMaxCensusEntries> census_entries{};
     u32 census_count = 0;
 
     const auto collect_chunks = [&](const PublishedVariant& v,
@@ -1233,15 +1234,15 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     // BB_V2_READY_CENSUS: which SRT word each 64 KiB chunk comes from, and
                     // whether the UD pair naming it was written by an intercepted libGnm call.
                     if (census && census_count < kMaxCensusEntries) {
-                        census_entries[census_count++] = Vulkan::V2ReadyCensus::UntrappedEntry{
+                        census_entries[census_count++] = BineReadyUntrappedEntry{
                             .table_addr = table,
                             .chunk_addr = table & ~u64{0xFFFF},
                             .pgm_hash = v.pgm_hash,
                             .pgm_addr = u32(v.pgm_addr),
                             .sw_stage = v.sw_stage,
                             .ud_source = src,
-                            .from_lib = lib,
-                            .in_buffer = table >= buf_start && table < buf_end,
+                            .from_lib = lib ? u8(1) : u8(0),
+                            .in_buffer = (table >= buf_start && table < buf_end) ? u8(1) : u8(0),
                         };
                     }
                 }
@@ -1270,11 +1271,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     if (trap_tables && count && hook_scan_arms) {
         const bool compare_hook = hook_compares;
         for (u32 i = 0; i < lib_chunks.count; ++i) {
-            const u64 chunk = u64(lib_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift;
-            Vulkan::V2ReadyTableTraps::Arm(chunk, u64{1} << BbMem::ChunkEpoch::Shift);
+            const u64 chunk = u64(lib_chunks.chunks[i]) << BinePs4::ChunkEpoch::Shift;
+            BinePs4::Ready()->traps_arm(chunk, u64{1} << BinePs4::ChunkEpoch::Shift);
             if (compare_hook) {
                 Vulkan::V2ReadyHookTraps::NoteScanArm(chunk,
-                                                      u64{1} << BbMem::ChunkEpoch::Shift);
+                                                      u64{1} << BinePs4::ChunkEpoch::Shift);
             }
         }
     }
@@ -1295,17 +1296,17 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
             g_cp_draws_rejected_untrapped.fetch_add(1, std::memory_order_relaxed);
         }
         if (census && count) {
-            std::array<Vulkan::V2ReadyCensus::UntrappedEntry, kMaxCensusEntries> failing{};
+            std::array<BineReadyUntrappedEntry, kMaxCensusEntries> failing{};
             u32 failing_count = 0;
             for (u32 i = 0; i < census_count && failing_count < kMaxCensusEntries; ++i) {
                 const auto& e = census_entries[i];
-                if (!BbMem::ChunkEpoch::Trapped(e.chunk_addr, u64{1} << BbMem::ChunkEpoch::Shift)) {
+                if (!BinePs4::ChunkEpoch::Trapped(e.chunk_addr, u64{1} << BinePs4::ChunkEpoch::Shift)) {
                     failing[failing_count++] = e;
                 }
             }
             for (u32 i = 0; i < draw_chunks.count && failing_count < kMaxCensusEntries; ++i) {
-                const u64 chunk = u64(draw_chunks.chunks[i]) << BbMem::ChunkEpoch::Shift;
-                if (BbMem::ChunkEpoch::Trapped(chunk, u64{1} << BbMem::ChunkEpoch::Shift)) {
+                const u64 chunk = u64(draw_chunks.chunks[i]) << BinePs4::ChunkEpoch::Shift;
+                if (BinePs4::ChunkEpoch::Trapped(chunk, u64{1} << BinePs4::ChunkEpoch::Shift)) {
                     continue;
                 }
                 bool covered = false;
@@ -1317,11 +1318,13 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 }
                 if (!covered) {
                     // The 4-byte SRT word crossed into this chunk; no ref names it exactly.
-                    failing[failing_count++] = Vulkan::V2ReadyCensus::UntrappedEntry{
+                    failing[failing_count++] = BineReadyUntrappedEntry{
                         .table_addr = 0, .chunk_addr = chunk};
                 }
             }
-            Vulkan::V2ReadyCensus::NoteUntrapped(failing.data(), failing_count);
+            BinePs4::Ready()->census_note_untrapped(
+                static_cast<u64>(reinterpret_cast<std::uintptr_t>(failing.data())), failing_count,
+                nullptr);
         }
         decision.reason = u8(Decision::Untrapped);
         return;
@@ -1343,10 +1346,11 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     const auto evaluate_variant = [&](const PublishedVariant& v,
                                       std::span<const u32> ud_span,
                                       u16 ud_lib_mask, u16 valid_ud_mask) {
+        static const bool mip_bias_wanted = bb_env_on("BB_V2_READY_MIP_BIAS");
         if (v.sw_stage == u32(Shader::SwStage::Fragment) &&
             std::popcount(v.mrt_mask & 0xffu) >= 5 &&
-            Vulkan::ShaderV2::ReadyMipBiasWanted() &&
-            v.uses_scene_mip_bias != Vulkan::V2Ready::SceneMipBiasActive()) {
+            mip_bias_wanted &&
+            v.uses_scene_mip_bias != (BinePs4::Ready()->scene_mip_bias_active() != 0)) {
             note_reject(RejectReason::Resolve);
             return;
         }
@@ -1356,12 +1360,16 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
             return;
         }
         const u16 ce_mask =
-            Vulkan::V2Ready::NonReadyAdmitWanted() ? v.cpu_root_ptr_mask : v.root_ptr_mask;
-        if (Vulkan::V2Ready::StageTouchesCe(ce_mask, ud_span, v.root_read_bytes)) {
+            (BinePs4::Ready()->non_ready_admit_wanted() != 0) ? v.cpu_root_ptr_mask : v.root_ptr_mask;
+        if (BinePs4::Ready()->stage_touches_ce(ce_mask, ud_span.data(), u32(ud_span.size()),
+                                               v.root_read_bytes.data(),
+                                               u32(v.root_read_bytes.size())) != 0) {
             note_reject(RejectReason::Ce);
             return;
         }
-        if (!Vulkan::V2Ready::StageRootsBacked(v.root_ptr_mask, ud_span, v.root_read_bytes)) {
+        if (BinePs4::Ready()->stage_roots_backed(v.root_ptr_mask, ud_span.data(),
+                                                 u32(ud_span.size()), v.root_read_bytes.data(),
+                                                 u32(v.root_read_bytes.size())) == 0) {
             note_reject(RejectReason::Resolve);
             return;
         }
@@ -1375,20 +1383,24 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
             std::array<u32, 8> dwords{};
             bool resolved = false;
             if (!Guarded([&] {
-                    resolved = Vulkan::V2BindTables::Resolve(slot.binding, ud_span, dwords);
+                    resolved = BinePs4::Ready()->resolve_bind_table_binding(
+                                   &slot.binding, ud_span.data(), u32(ud_span.size()),
+                                   dwords.data()) != 0;
                 }) ||
                 !resolved) {
                 note_reject(RejectReason::Resolve);
                 return;
             }
 
-            if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::SampledImage) {
+            if (slot.binding.kind == 2u /* SampledImage */) {
                 u32 spec_key = 0;
                 u8 bindless_kind = 0;
-                bool is_null = false;
-                const bool direct_ok = Vulkan::ShaderV2::MatchReadyImageSlot(
-                    std::span<const u32, 8>{dwords}, slot.binding.usage, v.force_degamma,
-                    spec_key, bindless_kind, is_null);
+                int32_t null_i = 0;
+                const bool direct_ok =
+                    BinePs4::Ready()->match_ready_image_slot(
+                        dwords.data(), slot.binding.usage, v.force_degamma ? 1 : 0, &spec_key,
+                        &bindless_kind, &null_i, nullptr, 0) != 0;
+                const bool is_null = (null_i != 0);
                 BbResources::ReadyValues::ShadowImageDerived(
                     dwords, slot.binding.usage, v.force_degamma, direct_ok, spec_key,
                     bindless_kind, is_null);
@@ -1396,9 +1408,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     note_reject(RejectReason::Resolve);
                     return;
                 }
-                Vulkan::V2Ready::TraceImageKey("cp", v.pgm_hash, v.sw_stage, slot.plan_slot,
-                                               dwords, spec_key,
-                                               is_null ? -2 : int(slot.expected_spec_key));
+                BinePs4::Ready()->trace_image_key("cp", v.pgm_hash, v.sw_stage, slot.plan_slot,
+                                                  dwords.data(), spec_key,
+                                                  is_null ? -2 : int(slot.expected_spec_key));
                 if (is_null) {
                     continue;
                 }
@@ -1412,7 +1424,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     BbResources::ReadyValues::ShadowEnabled()
                         ? BbResources::ReadyValues::CaptureValueEpoch()
                         : BbResources::ReadyValues::ValueEpoch{};
-                const auto res = Vulkan::V2Ready::PreRegisterImageSlot(dwords, spec_key);
+                BineReadyRegisterResult res{};
+                BinePs4::Ready()->pre_register_image_slot(dwords.data(), spec_key, &res);
                 BbResources::ReadyValues::MemoFill fill;
                 fill.status = ValueStatusOf(res.status);
                 fill.table_slot = res.table_slot;
@@ -1422,8 +1435,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 fill.epoch = memo_epoch;
                 BbResources::ReadyValues::ShadowImageMemo(dwords, slot.binding.usage,
                                                           v.force_degamma, fill);
-                if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
-                    res.status != Vulkan::V2Ready::RegStatus::Pending) {
+                if (res.status != u8(ReadyRegStatus::PublishedEligible) &&
+                    res.status != u8(ReadyRegStatus::Pending)) {
                     note_reject(RejectReason::Register);
                     return;
                 }
@@ -1431,14 +1444,16 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 if (count) {
                     g_images_preregistered.fetch_add(1, std::memory_order_relaxed);
                 }
-            } else if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::Sampler) {
+            } else if (slot.binding.kind == 4u /* Sampler */) {
                 std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
                 const bool apply_mip_bias = ((slot.expected_spec_key >> 8) & 1u) != 0;
                 u32 spec_key = 0;
-                bool is_null = false;
-                const bool direct_ok = Vulkan::ShaderV2::MatchReadySamplerSlot(
-                    raw4, slot.binding.usage, slot.binding.sampler_edits, spec_key, is_null,
-                    apply_mip_bias);
+                int32_t null_i = 0;
+                const bool direct_ok =
+                    BinePs4::Ready()->match_ready_sampler_slot(
+                        raw4.data(), slot.binding.usage, slot.binding.sampler_edits, &spec_key,
+                        &null_i, apply_mip_bias ? 1 : 0) != 0;
+                const bool is_null = (null_i != 0);
                 BbResources::ReadyValues::ShadowSamplerDerived(
                     raw4, slot.binding.usage, slot.binding.sampler_edits, direct_ok, spec_key,
                     is_null, apply_mip_bias);
@@ -1446,9 +1461,9 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     note_reject(RejectReason::Resolve);
                     return;
                 }
-                Vulkan::V2Ready::TraceSamplerKey("cp", v.pgm_hash, v.sw_stage, slot.plan_slot,
-                                                 raw4, spec_key,
-                                                 is_null ? -2 : int(slot.expected_spec_key));
+                BinePs4::Ready()->trace_sampler_key("cp", v.pgm_hash, v.sw_stage, slot.plan_slot,
+                                                    raw4.data(), spec_key,
+                                                    is_null ? -2 : int(slot.expected_spec_key));
                 if (spec_key != slot.expected_spec_key) {
                     note_reject(RejectReason::Resolve);
                     return;
@@ -1457,7 +1472,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                     BbResources::ReadyValues::ShadowEnabled()
                         ? BbResources::ReadyValues::CaptureValueEpoch()
                         : BbResources::ReadyValues::ValueEpoch{};
-                const auto res = Vulkan::V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
+                BineReadyRegisterResult res{};
+                BinePs4::Ready()->pre_register_sampler_slot(raw4.data(), spec_key, &res);
                 BbResources::ReadyValues::MemoFill sampler_fill;
                 sampler_fill.status = ValueStatusOf(res.status);
                 sampler_fill.table_slot = res.table_slot;
@@ -1466,8 +1482,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                 BbResources::ReadyValues::ShadowSamplerMemo(
                     raw4, slot.binding.usage, slot.binding.sampler_edits, sampler_fill,
                     apply_mip_bias);
-                if (res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
-                    res.status != Vulkan::V2Ready::RegStatus::Pending) {
+                if (res.status != u8(ReadyRegStatus::PublishedEligible) &&
+                    res.status != u8(ReadyRegStatus::Pending)) {
                     note_reject(RejectReason::Register);
                     return;
                 }
@@ -1481,13 +1497,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                         GcnV2::Plan::ApplySamplerEdits(raw4[0], slot.binding.sampler_edits);
                     if (edited0 != raw4[0]) {
                         std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
-                        const auto edit_res =
-                            Vulkan::V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
+                        BineReadyRegisterResult edit_res{};
+                        BinePs4::Ready()->pre_register_sampler_slot(edited4.data(), spec_key,
+                                                                    &edit_res);
                         // No memo for the edited sharp: the scan never derives/looks it up, so
                         // the registry has no value to attach the answer to, and updating a raw
                         // S# that happens to share the words would attach a foreign spec key.
-                        if (edit_res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
-                            edit_res.status != Vulkan::V2Ready::RegStatus::Pending) {
+                        if (edit_res.status != u8(ReadyRegStatus::PublishedEligible) &&
+                            edit_res.status != u8(ReadyRegStatus::Pending)) {
                             note_reject(RejectReason::Register);
                             return;
                         }
@@ -1584,8 +1601,8 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         const bool gpu_seq_moved = (draw_chunks.count != 0 || !admit_contracts) &&
                                    BbGameAsync::GpuWriteSeq() != gpu_seq0;
         seq_late = !chunks_held || gpu_seq_moved ||
-                   Vulkan::V2Ready::InvalidationEpoch() != inv_epoch0 ||
-                   Vulkan::V2Ready::ContextUnavailable();
+                   BinePs4::Ready()->invalidation_epoch() != inv_epoch0 ||
+                   BinePs4::Ready()->context_unavailable() != 0;
     }
     // The one-shot ranges are asked again now that the tables were read, in the replay too.
     if (!seq_late && draw_oneshot.count != 0 &&
@@ -1766,7 +1783,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
             at += 1 + body_words;
             continue;
         }
-        if (Vulkan::ShaderV2::ReadyGeomTessWanted()) {
+        if (BinePs4::Ready()->ready_geom_tess_wanted() != 0) {
             if (op == Op::SetContextReg && body_words >= 1) {
                 const u32 first = body[0] & 0xFFFFu;
                 const u32 count = body_words - 1;
@@ -1870,13 +1887,13 @@ SlotRefusal CheckSlotStillAdmissible(const DrawSlot& slot, u64 seq) noexcept {
     if (slot.oneshot.count != 0 && !BbGnmAdmitContracts::OneShotRangesClean(slot.oneshot)) {
         return SlotRefusal::OneShot;
     }
-    if (slot.invalidation_epoch != Vulkan::V2Ready::InvalidationEpoch()) {
+    if (slot.invalidation_epoch != BinePs4::Ready()->invalidation_epoch()) {
         return SlotRefusal::Epoch;
     }
-    if (Vulkan::V2Ready::ContextUnavailable()) {
+    if (BinePs4::Ready()->context_unavailable() != 0) {
         return SlotRefusal::Context;
     }
-    if (!Vulkan::V2Ready::IsPublishedSeqCovered(slot.required_seq)) {
+    if (BinePs4::Ready()->is_published_seq_covered(slot.required_seq) == 0) {
         return SlotRefusal::SeqNotCovered;
     }
     if (slot.seq.load(std::memory_order_acquire) != seq) {
@@ -2048,7 +2065,7 @@ bool Wanted() noexcept {
     if (forced >= 0) {
         return forced != 0;
     }
-    return Vulkan::ShaderV2::ReadyWanted() && Vulkan::ShaderV2::ReadyImagesWanted();
+    return BinePs4::Ready()->ready_wanted() != 0 && BinePs4::Ready()->ready_images_wanted() != 0;
 }
 
 void NoteSharpHooksInstalled(u32 sharp_hook_mask) noexcept {
@@ -2146,8 +2163,8 @@ bool PublishReadyStage(const StagePublishInfo& info) noexcept {
                 span = std::max<u64>(span, info.root_read_bytes[root]);
             }
         }
-        for (const Vulkan::ShaderV2::ReadyResourceSlot& slot : info.resources) {
-            const Vulkan::ShaderV2::DescriptorBinding& binding = slot.binding;
+        for (const BineReadyResourceSlot& slot : info.resources) {
+            const BineReadyDescriptorBinding& binding = slot.binding;
             for (u32 i = 0; i < binding.dwords && i < 8; ++i) {
                 if ((binding.table_mask & (1u << i)) != 0) {
                     span = std::max<u64>(span, u64(binding.table_offset[i]) + sizeof(u32));
@@ -2382,7 +2399,7 @@ namespace {
 /// the scan's provenance checks). Queued scans therefore stay off for this configuration, and the
 /// consumer must not wait for a queue stamp that was never queued.
 BbGnmReadyQueue::Mode EffectiveScanMode(BbGnmReadyQueue::Mode mode) noexcept {
-    if (mode != BbGnmReadyQueue::Mode::Async || !Vulkan::V2ReadyTableTraps::Enabled() ||
+    if (mode != BbGnmReadyQueue::Mode::Async || BinePs4::Ready()->traps_enabled() == 0 ||
         bb_env_on("BB_V2_READY_SCAN_ASYNC_TRAP_UNSAFE")) {
         return mode;
     }
@@ -2528,9 +2545,9 @@ bool PublishAdmissionForDraw(const BbResources::RecordedDrawState& draw, u64 gue
         return false;
     }
     const bool admit_contracts = BbGnmAdmitContracts::Enabled();
-    const u64 inv_epoch = Vulkan::V2Ready::InvalidationEpoch();
+    const u64 inv_epoch = BinePs4::Ready()->invalidation_epoch();
     const u64 gpu_seq = BbGameAsync::GpuWriteSeq();
-    if (Vulkan::V2Ready::ContextUnavailable() ||
+    if (BinePs4::Ready()->context_unavailable() != 0 ||
         (!admit_contracts && (gpu_seq & 0xFFFFull) != 0)) {
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
@@ -2544,7 +2561,7 @@ bool PublishAdmissionForDraw(const BbResources::RecordedDrawState& draw, u64 gue
     // submission thread would pay for lookups whose draw records just as cheaply itself.
     mark(BbGnmShadow::kFoldVerdictPre);
     const bool collect_index =
-        Vulkan::V2Ready::IndexOnWorkersWanted() && AdmitWorkersActive();
+        BinePs4::Ready()->index_on_workers_wanted() != 0 && AdmitWorkersActive();
     const BbResources::AdmissionVerdict verdict =
         BbResources::Admit(draw, source, true, collect_index);
     mark(BbGnmShadow::kFoldVerdictAdmit);
@@ -2601,9 +2618,9 @@ bool PublishAdmissionForDraw(const BbResources::RecordedDrawState& draw, u64 gue
     if (!ChunksTrappedAndHold(chunks.chunks.data(), chunks.count, verdict.chunk_epoch) ||
         (verdict.oneshot.count != 0 &&
          !BbGnmAdmitContracts::OneShotRangesClean(verdict.oneshot)) ||
-        Vulkan::V2Ready::InvalidationEpoch() != inv_epoch ||
+        BinePs4::Ready()->invalidation_epoch() != inv_epoch ||
         (need_gpu_seq && ((gpu_seq & 0xFFFFull) != 0 || BbGameAsync::GpuWriteSeq() != gpu_seq)) ||
-        Vulkan::V2Ready::ContextUnavailable()) {
+        BinePs4::Ready()->context_unavailable() != 0) {
         mark(BbGnmShadow::kFoldVerdictLate);
         g_record_draws_refused.fetch_add(1, std::memory_order_relaxed);
         g_record_refused_seq.fetch_add(1, std::memory_order_relaxed);
@@ -2796,7 +2813,7 @@ void CountSettledSubmission(bool captured) noexcept {
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
                        u64 submit_stamp, std::shared_ptr<const void> keepalive) noexcept {
     if (!Wanted() || dwords == nullptr || dword_count == 0 ||
-        Vulkan::GameVkDirect::OnDemandAdmitEnabled()) {
+        BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
         return;
     }
     g_submissions.fetch_add(1, std::memory_order_relaxed);
@@ -3134,7 +3151,7 @@ VertexSharpState ReadVertexSharpsForRecord(const BbGnmShadow::PassDraw& draw,
             if (table != 0) {
                 const u64 at = table + u64(a.dword_offset) * sizeof(u32);
                 if (at < table ||
-                    runtime_memory_clamp(uintptr_t(at), sizeof(sharp)) != sizeof(sharp) ||
+                    BinePs4::Host::ClampRange(uintptr_t(at), sizeof(sharp)) != sizeof(sharp) ||
                     !Guarded([&] {
                         std::memcpy(&sharp, reinterpret_cast<const void*>(at), sizeof(sharp));
                     })) {
@@ -3160,19 +3177,19 @@ VertexSharpState ReadVertexSharpsForRecord(const BbGnmShadow::PassDraw& draw,
     return VertexSharpState::kReady;
 }
 
-bool CurrentIndexBlock(Vulkan::V2Ready::IndexBlock& out) noexcept {
-    out = Vulkan::V2Ready::IndexBlock{};
+bool CurrentIndexBlock(BineReadyIndexBlock& out) noexcept {
+    out = BineReadyIndexBlock{};
     if (!HasAdmittedDraw()) {
         return false;
     }
     const DrawSlot* const slot = tls_slot;
-    const Vulkan::V2Ready::IndexBlock block = slot->index;
+    const BineReadyIndexBlock block = slot->index;
     // The seqlock: a slot reused while it was read is not this draw's block.
     if (slot->seq.load(std::memory_order_acquire) != tls_seq) {
         return false;
     }
     out = block;
-    return block.valid;
+    return block.valid != 0;
 }
 
 void PublishPairReady(bool ready) noexcept {
@@ -3264,9 +3281,9 @@ u64 CurrentRequiredSeq() noexcept {
 }
 
 bool ReadSlotForRecord(u64 guest_draw_addr, u64 submit_stamp, u64& req_seq,
-                       Vulkan::V2Ready::IndexBlock& out) noexcept {
+                       BineReadyIndexBlock& out) noexcept {
     req_seq = 0;
-    out = Vulkan::V2Ready::IndexBlock{};
+    out = BineReadyIndexBlock{};
     if (!Wanted() || guest_draw_addr == 0) {
         return false;
     }
@@ -3278,7 +3295,7 @@ bool ReadSlotForRecord(u64 guest_draw_addr, u64 submit_stamp, u64& req_seq,
         return false;
     }
     const u64 required = slot->required_seq;
-    const Vulkan::V2Ready::IndexBlock block = slot->index;
+    const BineReadyIndexBlock block = slot->index;
     // The seqlock: a slot reused while it was read is not this draw's record.
     if (slot->seq.load(std::memory_order_acquire) != seq) {
         return false;
@@ -3504,8 +3521,8 @@ void Report() noexcept {
             static_cast<unsigned long long>(s.prewarm_image_hits),
             static_cast<unsigned long long>(s.prewarm_sampler_hits));
     }
-    Vulkan::V2ReadyCensus::Report();
-    Vulkan::V2ReadyTableTraps::Report();
+    BinePs4::Ready()->census_report();
+    BinePs4::Ready()->traps_report();
     Vulkan::V2ReadyHookTraps::Report();
     ReportOverlap();
 }

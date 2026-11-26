@@ -17,11 +17,10 @@
 #include <vector>
 
 #include "platform/ps4_core_api.h"
-#include "render/gpl_spirv_cache.h"
+#include "platform/ps4_host_bridge.h"
 #include "render/gpl_state_cache.h"
-#include "render/pipeline_gpl.h"
 #include "render/shader_scan.h"
-#include "render/shader_v2.h"
+#include "render/stage_state_hash.h"
 #include "render/v2_frontend_cache.h"
 #include "render/v2_stage_synth.h"
 #include "shader/abi_v2/spec_constants.h"
@@ -151,58 +150,42 @@ u32 ComputeEntryUserDataMask(const GcnV2::FrontEnd& front) noexcept {
     return ud_mask;
 }
 
+constexpr u32 kUserDataBindingVertex = 65534u;
+constexpr u32 kUserDataBindingFragment = 65535u;
+
 bool CompileGplStageLibrary(const PrecompileOptions& opts, u64 pgm_hash,
                             GcnV2::Spirv::Stage stage, u64 stage_state_hash, u32 subgroup_size,
                             bool sample_shading_enable,
                             const std::array<u32, Shader::AbiV2::SpecConstantCount>* spec_values,
                             std::span<const u32> spirv) {
-    if (opts.gpl_manager == nullptr || !opts.gpl_manager->IsSupported() || !opts.device ||
-        !opts.ready_layout || spirv.empty()) {
+    const auto* ready_ops = BinePs4::Ready();
+    if (opts.gpl_manager == nullptr || ready_ops->gpl_is_supported(opts.gpl_manager) == 0 ||
+        opts.device_handle == 0 || opts.ready_layout_handle == 0 || spirv.empty()) {
         return false;
     }
     if (stage != GcnV2::Spirv::Stage::Vertex && stage != GcnV2::Spirv::Stage::Fragment) {
         return false;
     }
 
-    auto [mod_res, shader_mod] = opts.device.createShaderModuleUnique({
-        .codeSize = spirv.size() * sizeof(u32),
-        .pCode = spirv.data(),
-    });
-    if (mod_res != vk::Result::eSuccess || !shader_mod) {
-        return false;
-    }
-
     if (stage == GcnV2::Spirv::Stage::Vertex) {
-        const u64 vs_hash = StageHash(pgm_hash, u32(Shader::SwStage::Vertex), stage_state_hash);
-        const GplPreRasterKey key{
-            .vs_hash = vs_hash,
-            .layout = opts.ready_layout,
-        };
-        const GplPreRasterDesc desc{
-            .vs_module = *shader_mod,
-            .vs_subgroup_size = subgroup_size != 0u ? std::optional<u32>{subgroup_size}
-                                                   : std::nullopt,
-        };
-        return bool(opts.gpl_manager->GetOrCreatePreRaster(key, desc, opts.pipeline_cache));
+        const u64 vs_hash = BinePs4::StageHashUtil::StageHash(
+            pgm_hash, u32(Shader::SwStage::Vertex), stage_state_hash);
+        return ready_ops->gpl_create_pre_raster(
+                   opts.gpl_manager, opts.device_handle, opts.ready_layout_handle,
+                   opts.pipeline_cache_handle, vs_hash, subgroup_size, spirv.data(),
+                   u64(spirv.size())) != 0;
     }
 
     const auto default_specs = IdentityColorSpecConstants();
     const auto& active_specs = spec_values != nullptr ? *spec_values : default_specs;
-    const u64 fs_hash = StageHash(pgm_hash, u32(Shader::SwStage::Fragment), stage_state_hash);
-    const GplFragmentShaderKey key{
-        .fs_hash = fs_hash,
-        .color_spec_hash = GplManager::HashColorSpecConstants(active_specs),
-        .layout = opts.ready_layout,
-        .rasterization_samples = vk::SampleCountFlagBits::e1,
-        .sample_shading_enable = sample_shading_enable,
-        .has_spec_constants = true,
-    };
-    const GplFragmentShaderDesc desc{
-        .fs_module = *shader_mod,
-        .fs_subgroup_size = subgroup_size != 0u ? std::optional<u32>{subgroup_size} : std::nullopt,
-        .spec_values = active_specs,
-    };
-    return bool(opts.gpl_manager->GetOrCreateFragmentShader(key, desc, opts.pipeline_cache));
+    const u64 fs_hash = BinePs4::StageHashUtil::StageHash(
+        pgm_hash, u32(Shader::SwStage::Fragment), stage_state_hash);
+    const u64 color_spec_hash = ready_ops->gpl_hash_color_spec(active_specs.data());
+    return ready_ops->gpl_create_fragment(
+               opts.gpl_manager, opts.device_handle, opts.ready_layout_handle,
+               opts.pipeline_cache_handle, fs_hash, color_spec_hash, subgroup_size,
+               sample_shading_enable ? 1 : 0, active_specs.data(), spirv.data(),
+               u64(spirv.size())) != 0;
 }
 
 bool StopRequested(const PrecompileOptions& opts) noexcept {
@@ -210,11 +193,25 @@ bool StopRequested(const PrecompileOptions& opts) noexcept {
            opts.stop_requested->load(std::memory_order_acquire);
 }
 
-GplSpirvCacheEntry MakeSpirvCacheEntry(
+struct SpirvCacheItem {
+    static constexpr u8 StageFragment = 0;
+    static constexpr u8 StageVertex = 1;
+
+    u8 stage = StageFragment;
+    bool sample_shading_enable = false;
+    bool has_spec_constants = false;
+    u64 pgm_hash = 0;
+    u64 stage_state_hash = 0;
+    u32 subgroup_size = 64;
+    std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
+    std::vector<u32> spirv;
+};
+
+SpirvCacheItem MakeSpirvCacheEntry(
     u8 stage, u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size, bool sample_shading_enable,
     const std::array<u32, Shader::AbiV2::SpecConstantCount>* spec_values,
     std::span<const u32> spirv) {
-    GplSpirvCacheEntry entry{};
+    SpirvCacheItem entry{};
     entry.stage = stage;
     entry.sample_shading_enable = sample_shading_enable;
     entry.has_spec_constants = spec_values != nullptr;
@@ -228,84 +225,74 @@ GplSpirvCacheEntry MakeSpirvCacheEntry(
     return entry;
 }
 
-class Ps4OrbShdrArchiveScanner final : public GcnV2::Core::IShaderArchiveScanner {
-public:
-    std::string ScannerName() const override {
-        return "ps4-orbshdr-dcx";
-    }
+[[nodiscard]] std::filesystem::path DefaultSpirvCachePath() {
+    std::array<char, 1024> buf{};
+    const int32_t len =
+        BinePs4::Ready()->spirv_cache_default_path(buf.data(), static_cast<u32>(buf.size()));
+    return (len > 0) ? std::filesystem::path{std::string_view{buf.data(), size_t(len)}}
+                     : std::filesystem::path{};
+}
 
-    std::vector<ScannedProgram> ScanDirectory(std::string_view root_dir,
-                                              u32 max_programs) const override {
-        ScanCollector collector;
-        const std::string dir_str{root_dir};
-        if (BbShaderScan::ScanGame(dir_str.c_str(), nullptr, CollectProgramVisitor, &collector) !=
-            0) {
-            return {};
+[[nodiscard]] bool SpirvCacheLoad(const std::filesystem::path& path, const GplStateCacheKey& key,
+                                  std::vector<SpirvCacheItem>& out_entries) {
+    out_entries.clear();
+    const std::string path_str = path.string();
+    auto sink = [](void* ctx, uint8_t stage, int32_t sample_shading_enable,
+                   int32_t has_spec_constants, uint64_t pgm_hash, uint64_t stage_state_hash,
+                   uint32_t subgroup_size, const uint32_t* spec56, const uint32_t* spirv,
+                   uint64_t spirv_words) {
+        auto* list = static_cast<std::vector<SpirvCacheItem>*>(ctx);
+        SpirvCacheItem item{};
+        item.stage = stage;
+        item.sample_shading_enable = (sample_shading_enable != 0);
+        item.has_spec_constants = (has_spec_constants != 0);
+        item.pgm_hash = pgm_hash;
+        item.stage_state_hash = stage_state_hash;
+        item.subgroup_size = subgroup_size;
+        if (spec56 != nullptr) {
+            std::memcpy(item.spec_values.data(), spec56, sizeof(item.spec_values));
         }
-        std::sort(collector.programs.begin(), collector.programs.end(),
-                  [](const ::Vulkan::ShaderV2::ScannedProgram& a,
-                     const ::Vulkan::ShaderV2::ScannedProgram& b) {
-                      return a.hash < b.hash;
-                  });
-        if (max_programs != 0 && collector.programs.size() > max_programs) {
-            collector.programs.resize(max_programs);
+        if (spirv != nullptr && spirv_words > 0) {
+            item.spirv.assign(spirv, spirv + spirv_words);
         }
-        std::vector<ScannedProgram> out;
-        out.reserve(collector.programs.size());
-        for (auto& p : collector.programs) {
-            GcnV2::Core::ShaderStage core_stage = GcnV2::Core::ShaderStage::Fragment;
-            switch (p.stage) {
-            case GcnV2::Spirv::Stage::Vertex:
-            case GcnV2::Spirv::Stage::Export:
-            case GcnV2::Spirv::Stage::Local:
-                core_stage = GcnV2::Core::ShaderStage::Vertex;
-                break;
-            case GcnV2::Spirv::Stage::Compute:
-                core_stage = GcnV2::Core::ShaderStage::Compute;
-                break;
-            case GcnV2::Spirv::Stage::Geometry:
-                core_stage = GcnV2::Core::ShaderStage::Geometry;
-                break;
-            case GcnV2::Spirv::Stage::Hull:
-                core_stage = GcnV2::Core::ShaderStage::TessControl;
-                break;
-            case GcnV2::Spirv::Stage::Domain:
-                core_stage = GcnV2::Core::ShaderStage::TessEval;
-                break;
-            case GcnV2::Spirv::Stage::Fragment:
-            default:
-                core_stage = GcnV2::Core::ShaderStage::Fragment;
-                break;
-            }
-            out.push_back(ScannedProgram{
-                .hash = p.hash,
-                .stage = core_stage,
-                .platform_stage_id = p.orb_type,
-                .code = std::move(p.code),
-            });
-        }
-        return out;
-    }
+        list->push_back(std::move(item));
+    };
+    return BinePs4::Ready()->spirv_cache_load(path_str.c_str(), key.v2_module_version,
+                                              key.translator_hash, key.ready_flags,
+                                              key.game_scan_fingerprint, sink, &out_entries) != 0;
+}
 
-    bool ComputeDirectoryFingerprint(std::string_view root_dir,
-                                     u64& out_fingerprint) const override {
-        const std::filesystem::path dir{root_dir};
-        std::error_code ec;
-        if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
-            out_fingerprint = 0;
-            return false;
+[[nodiscard]] bool SpirvCacheSave(const std::filesystem::path& path, const GplStateCacheKey& key,
+                                  const std::vector<SpirvCacheItem>& entries) {
+    const std::string path_str = path.string();
+    auto read_entry = [](void* ctx, uint64_t idx, uint8_t* out_stage,
+                         int32_t* out_sample_shading, int32_t* out_has_spec,
+                         uint64_t* out_pgm_hash, uint64_t* out_state_hash,
+                         uint32_t* out_subgroup, uint32_t* out_spec56,
+                         const uint32_t** out_spirv, uint64_t* out_words) -> int32_t {
+        const auto& vec = *static_cast<const std::vector<SpirvCacheItem>*>(ctx);
+        if (idx >= vec.size()) {
+            return 0;
         }
-        out_fingerprint = ComputeGameDirStamp(dir);
-        return true;
-    }
-};
+        const auto& e = vec[size_t(idx)];
+        *out_stage = e.stage;
+        *out_sample_shading = e.sample_shading_enable ? 1 : 0;
+        *out_has_spec = e.has_spec_constants ? 1 : 0;
+        *out_pgm_hash = e.pgm_hash;
+        *out_state_hash = e.stage_state_hash;
+        *out_subgroup = e.subgroup_size;
+        std::memcpy(out_spec56, e.spec_values.data(), sizeof(e.spec_values));
+        *out_spirv = e.spirv.data();
+        *out_words = u64(e.spirv.size());
+        return 1;
+    };
+    return BinePs4::Ready()->spirv_cache_save(
+               path_str.c_str(), key.v2_module_version, key.translator_hash, key.ready_flags,
+               key.game_scan_fingerprint, u64(entries.size()), read_entry,
+               const_cast<void*>(static_cast<const void*>(&entries))) != 0;
+}
 
 } // namespace
-
-const GcnV2::Core::IShaderArchiveScanner& ShaderScanner::Ps4ArchiveScanner() {
-    static const Ps4OrbShdrArchiveScanner instance;
-    return instance;
-}
 
 std::filesystem::path ShaderScanner::ResolveGameDirectory() {
     std::error_code ec;
@@ -372,10 +359,7 @@ bool ShaderScanner::HasValidWarmCache(const PrecompileOptions& options) {
     if (game_dir.empty() || !std::filesystem::is_directory(game_dir, ec)) {
         return false;
     }
-    const GcnV2::Core::IShaderArchiveScanner& scanner =
-        options.archive_scanner != nullptr ? *options.archive_scanner : Ps4ArchiveScanner();
-    u64 game_dir_stamp = 0;
-    (void)scanner.ComputeDirectoryFingerprint(game_dir.string(), game_dir_stamp);
+    const u64 game_dir_stamp = ComputeGameDirStamp(game_dir);
     const Shader::Profile fallback_profile{};
     const Shader::Profile& profile =
         options.profile != nullptr ? *options.profile : fallback_profile;
@@ -383,9 +367,12 @@ bool ShaderScanner::HasValidWarmCache(const PrecompileOptions& options) {
     const GplStateCacheKey cache_key =
         MakeDefaultGplStateCacheKey(ready_info, &profile, game_dir_stamp);
     const std::filesystem::path spirv_cache_path = options.gpl_spirv_cache_path.empty()
-                                                       ? GplSpirvCache::DefaultPath()
+                                                       ? DefaultSpirvCachePath()
                                                        : options.gpl_spirv_cache_path;
-    return GplSpirvCache::IsHeaderValid(spirv_cache_path, cache_key);
+    const std::string path_str = spirv_cache_path.string();
+    return BinePs4::Ready()->spirv_cache_is_header_valid(
+               path_str.c_str(), cache_key.v2_module_version, cache_key.translator_hash,
+               cache_key.ready_flags, cache_key.game_scan_fingerprint) != 0;
 }
 
 PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& options) {
@@ -404,10 +391,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         return stats;
     }
 
-    const GcnV2::Core::IShaderArchiveScanner& scanner =
-        options.archive_scanner != nullptr ? *options.archive_scanner : Ps4ArchiveScanner();
-    u64 game_dir_stamp = 0;
-    (void)scanner.ComputeDirectoryFingerprint(game_dir.string(), game_dir_stamp);
+    const u64 game_dir_stamp = ComputeGameDirStamp(game_dir);
     stats.game_scan_fingerprint = game_dir_stamp;
 
     const Shader::Profile fallback_profile{};
@@ -434,13 +418,13 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     const u32 max_programs =
         options.max_programs != 0 ? options.max_programs : ReadPrecompileMaxEnv();
     const std::filesystem::path spirv_cache_path = options.gpl_spirv_cache_path.empty()
-                                                       ? GplSpirvCache::DefaultPath()
+                                                       ? DefaultSpirvCachePath()
                                                        : options.gpl_spirv_cache_path;
 
     // Warm start: load precompiled SPIR-V from gpl_spirv_cache.bin without ScanGame/V2FrontEnd.
-    std::vector<GplSpirvCacheEntry> cached_spirv;
+    std::vector<SpirvCacheItem> cached_spirv;
     if (options.use_spirv_cache && max_programs == 0 &&
-        GplSpirvCache::Load(spirv_cache_path, cache_key, cached_spirv)) {
+        SpirvCacheLoad(spirv_cache_path, cache_key, cached_spirv)) {
         stats.ran = true;
         stats.cache_hit = true;
         stats.spirv_cache_loaded = cached_spirv.size();
@@ -464,8 +448,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     if (idx >= cached_spirv.size()) {
                         break;
                     }
-                    const GplSpirvCacheEntry& e = cached_spirv[idx];
-                    const auto stage = (e.stage == GplSpirvCacheEntry::StageVertex)
+                    const SpirvCacheItem& e = cached_spirv[idx];
+                    const auto stage = (e.stage == SpirvCacheItem::StageVertex)
                                            ? GcnV2::Spirv::Stage::Vertex
                                            : GcnV2::Spirv::Stage::Fragment;
                     const auto* spec_ptr = e.has_spec_constants ? &e.spec_values : nullptr;
@@ -516,48 +500,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     }
 
     std::vector<ScannedProgram> scanned_programs;
-    if (options.archive_scanner != nullptr) {
-        auto raw_scanned = options.archive_scanner->ScanDirectory(game_dir.string(), max_programs);
-        if (raw_scanned.empty()) {
-            return stats;
-        }
-        scanned_programs.reserve(raw_scanned.size());
-        for (auto& p : raw_scanned) {
-            const auto mapped = MapOrbShdrStage(p.platform_stage_id);
-            GcnV2::Spirv::Stage st = GcnV2::Spirv::Stage::Fragment;
-            if (mapped.has_value()) {
-                st = *mapped;
-            } else {
-                switch (p.stage) {
-                case GcnV2::Core::ShaderStage::Vertex:
-                    st = GcnV2::Spirv::Stage::Vertex;
-                    break;
-                case GcnV2::Core::ShaderStage::Compute:
-                    st = GcnV2::Spirv::Stage::Compute;
-                    break;
-                case GcnV2::Core::ShaderStage::Geometry:
-                    st = GcnV2::Spirv::Stage::Geometry;
-                    break;
-                case GcnV2::Core::ShaderStage::TessControl:
-                    st = GcnV2::Spirv::Stage::Hull;
-                    break;
-                case GcnV2::Core::ShaderStage::TessEval:
-                    st = GcnV2::Spirv::Stage::Domain;
-                    break;
-                case GcnV2::Core::ShaderStage::Fragment:
-                default:
-                    st = GcnV2::Spirv::Stage::Fragment;
-                    break;
-                }
-            }
-            scanned_programs.push_back(ScannedProgram{
-                .hash = p.hash,
-                .orb_type = p.platform_stage_id,
-                .stage = st,
-                .code = std::move(p.code),
-            });
-        }
-    } else {
+    {
         ScanCollector collector;
         const std::string game_dir_str = game_dir.string();
         if (BbShaderScan::ScanGame(game_dir_str.c_str(), nullptr, CollectProgramVisitor,
@@ -600,10 +543,10 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     std::atomic<u64> failed_programs{0};
     std::atomic<bool> stopped{false};
     std::mutex spirv_collect_mutex;
-    std::vector<GplSpirvCacheEntry> collected_spirv;
+    std::vector<SpirvCacheItem> collected_spirv;
 
     auto worker = [&] {
-        std::vector<GplSpirvCacheEntry> local_spirv;
+        std::vector<SpirvCacheItem> local_spirv;
         for (;;) {
             if (StopRequested(options)) {
                 stopped.store(true, std::memory_order_relaxed);
@@ -638,19 +581,19 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 if (res.ok && !res.spirv.empty()) {
                     spirv_compiled.fetch_add(1, std::memory_order_relaxed);
                     if (prog.stage == GcnV2::Spirv::Stage::Vertex && res.vertex_info.has_value()) {
-                        const u64 sh = VertexStageHash(*res.vertex_info);
+                        const u64 sh = BinePs4::StageHashUtil::VertexStageHash(*res.vertex_info);
                         if (CompileGplStageLibrary(options, prog.hash, prog.stage, sh,
                                                    res.subgroup_size, false, nullptr, res.spirv)) {
                             pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
                             if (options.use_spirv_cache) {
                                 local_spirv.push_back(MakeSpirvCacheEntry(
-                                    GplSpirvCacheEntry::StageVertex, prog.hash, sh,
+                                    SpirvCacheItem::StageVertex, prog.hash, sh,
                                     res.subgroup_size, false, nullptr, res.spirv));
                             }
                         }
                     } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
                                res.fragment_info.has_value()) {
-                        const u64 sh = FragmentStageHash(*res.fragment_info);
+                        const u64 sh = BinePs4::StageHashUtil::FragmentStageHash(*res.fragment_info);
                         const bool sample_shading =
                             res.fragment_info->persp_sample || res.fragment_info->linear_sample;
                         if (CompileGplStageLibrary(options, prog.hash, prog.stage, sh,
@@ -659,7 +602,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             fragment_shader_compiled.fetch_add(1, std::memory_order_relaxed);
                             if (options.use_spirv_cache) {
                                 local_spirv.push_back(MakeSpirvCacheEntry(
-                                    GplSpirvCacheEntry::StageFragment, prog.hash, sh,
+                                    SpirvCacheItem::StageFragment, prog.hash, sh,
                                     res.subgroup_size, sample_shading, nullptr, res.spirv));
                             }
                         }
@@ -685,8 +628,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     GcnV2::TranslateOptions tr_opts{};
                     tr_opts.subgroup_size = entry.subgroup_size;
                     tr_opts.user_data_binding = GcnV2::Spirv::IsVertexClass(prog.stage)
-                                                    ? Vulkan::ShaderV2::UserDataBindingVertex
-                                                    : Vulkan::ShaderV2::UserDataBindingFragment;
+                                                    ? kUserDataBindingVertex
+                                                    : kUserDataBindingFragment;
                     tr_opts.user_data_vertex = GcnV2::Spirv::IsVertexClass(prog.stage);
                     tr_opts.buffer_offsets = profile.needs_buffer_offsets;
                     tr_opts.program_hash = prog.hash;
@@ -721,7 +664,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                 pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
                                 if (options.use_spirv_cache) {
                                     local_spirv.push_back(MakeSpirvCacheEntry(
-                                        GplSpirvCacheEntry::StageVertex, prog.hash,
+                                        SpirvCacheItem::StageVertex, prog.hash,
                                         entry.stage_state_hash, entry.subgroup_size, false, nullptr,
                                         tr.spirv));
                                 }
@@ -739,7 +682,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                 fragment_shader_compiled.fetch_add(1, std::memory_order_relaxed);
                                 if (options.use_spirv_cache) {
                                     local_spirv.push_back(MakeSpirvCacheEntry(
-                                        GplSpirvCacheEntry::StageFragment, prog.hash,
+                                        SpirvCacheItem::StageFragment, prog.hash,
                                         entry.stage_state_hash, entry.subgroup_size, sample_shading,
                                         spec_ptr, tr.spirv));
                                 }
@@ -782,7 +725,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     u64 spirv_saved = 0;
     if (!stats.stopped && options.use_spirv_cache && max_programs == 0 &&
         !collected_spirv.empty()) {
-        if (GplSpirvCache::Save(spirv_cache_path, cache_key, collected_spirv)) {
+        if (SpirvCacheSave(spirv_cache_path, cache_key, collected_spirv)) {
             spirv_saved = collected_spirv.size();
         }
     }

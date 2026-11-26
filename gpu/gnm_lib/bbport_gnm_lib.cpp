@@ -7,10 +7,8 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_signatures.h"
-#include "render/game_vk_hook_direct.h"
-#include "render/game_vk_recorder.h"
 #include "platform/ps4_core_api.h"
-#include "shim/bbport_contributors.h"
+#include "platform/ps4_host_bridge.h"
 #include "shim/bbport_guest_code_hooks.h"
 
 #include <chrono>
@@ -20,20 +18,7 @@
 #include <thread>
 #include <vector>
 
-// libGnm's fast observers feed the PM4 path; the contributor table keeps the compile-time
-// digests that the PM4 and v2 constants are derived from.
-static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedA) ==
-                  BbContributors::kExpectedDigestA,
-              "contributor table digest A changed: recompute all four digests");
-static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedB) ==
-                  BbContributors::kExpectedDigestB,
-              "contributor table digest B changed: recompute all four digests");
-static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedC) ==
-                  BbContributors::kExpectedDigestC,
-              "contributor table digest C changed: recompute all four digests");
-static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSeedD) ==
-                  BbContributors::kExpectedDigestD,
-              "contributor table digest D changed: recompute all four digests");
+// libGnm's fast observers feed the PM4 path; contributor digests live in BineTelemetryOps.
 
 namespace BbGnmLib {
 namespace {
@@ -353,7 +338,7 @@ bool Enabled() {
 
 bool AnyHooksWanted() {
     static const bool wanted = Enabled() || BbGameAsync::ProducerWanted() || BbGnmReady::Wanted() ||
-                               Vulkan::GameVkDirect::Enabled();
+                               (BinePs4::GameVk()->enabled() != 0);
     return wanted;
 }
 
@@ -516,7 +501,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         const std::uint32_t sharp_bit = sharp_bit_for(implementation.name);
         const bool sharp_ready = BbGnmReady::Wanted() && sharp_bit != 0;
         const bool hook_direct_dcb =
-            Vulkan::GameVkDirect::HookDirectEnabled() && implementation.name &&
+            (BinePs4::GameVk()->hook_direct_enabled() != 0) && implementation.name &&
             std::strncmp(implementation.name, "dcb.", 4) == 0;
         if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer &&
             !sharp_ready && !hook_direct_dcb) {

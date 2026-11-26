@@ -31,7 +31,7 @@ struct SamplerKey {
 struct Entry {
     u32 index = 0;
     u32 epoch = 0;
-    u32 image = VideoCore::ImageId::INVALID_INDEX;
+    u32 image = ~0u;
 };
 
 template <class Key>
@@ -87,7 +87,7 @@ void DropImageIndices() noexcept {
 }
 
 void NoteImageIndex(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
-                    u32 epoch, VideoCore::ImageId image_id) {
+                    u32 epoch, u32 image_id) {
     Tables& t = Get();
     std::scoped_lock lock{t.mutex};
     const ImageKey key{.sharp = tsharp, .spec_key = spec_key};
@@ -96,10 +96,10 @@ void NoteImageIndex(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless
     // nothing: only a write a reader could observe as a new answer counts as a mutation.
     const auto it = t.images.find(key);
     if (it != t.images.end() && it->second.index == bindless_index &&
-        it->second.epoch == epoch && it->second.image == image_id.index) {
+        it->second.epoch == epoch && it->second.image == image_id) {
         return;
     }
-    t.images[key] = Entry{.index = bindless_index, .epoch = epoch, .image = image_id.index};
+    t.images[key] = Entry{.index = bindless_index, .epoch = epoch, .image = image_id};
     g_generation.fetch_add(1u, std::memory_order_release);
 }
 
@@ -141,15 +141,15 @@ bool LookupSamplerIndex(const std::array<u32, 4>& ssharp, u32 spec_key, u32 epoc
     return true;
 }
 
-void NoteImageIndexDeleted(VideoCore::ImageId image_id) noexcept {
-    if (!image_id) {
+void NoteImageIndexDeleted(u32 image_id) noexcept {
+    if (image_id == ~0u) {
         return;
     }
     Tables& t = Get();
     std::scoped_lock lock{t.mutex};
     bool dropped = false;
     for (auto it = t.images.begin(); it != t.images.end();) {
-        if (it->second.image == image_id.index) {
+        if (it->second.image == image_id) {
             it = t.images.erase(it);
             dropped = true;
         } else {

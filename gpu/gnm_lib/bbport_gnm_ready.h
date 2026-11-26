@@ -4,14 +4,10 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include "bine/frontend.h"
 #include "platform/ps4_core_api.h"
 #include "resources/ready_draw_admission.h"
 #include "shim/gnm_fold_record.h"
-
-namespace Vulkan::ShaderV2 {
-struct ReadyResourceSlot;
-struct DescriptorBinding;
-} // namespace Vulkan::ShaderV2
 
 namespace Gcn {
 struct Buffer;
@@ -114,10 +110,10 @@ struct StagePublishInfo {
     u32 flags = kStageReady;   ///< StageFlag
     u32 mrt_mask = 0;          ///< the fragment stage's exports (a vertex stage publishes 0)
     FetchSpecDesc fetch{};     ///< the vertex stage's fetch attributes (empty elsewhere)
-    std::span<const Vulkan::ShaderV2::ReadyResourceSlot> resources{};
+    std::span<const BineReadyResourceSlot> resources{};
     /// A vertex stage's storage-buffer descriptors, for the admission's motion-buffer answer
     /// (BbResources::VsMotionBuf). `vertex_sharps_known` false: the publisher did not name them.
-    std::span<const Vulkan::ShaderV2::DescriptorBinding> vertex_sharps{};
+    std::span<const BineReadyDescriptorBinding> vertex_sharps{};
     bool vertex_sharps_known = false;
 };
 
@@ -364,7 +360,7 @@ u64 CurrentRequiredSeq() noexcept;
 /// when the scan published no slot for (address, stamp) or the slot was reused while it was
 /// read; `req_seq` and `out` are then left empty.
 bool ReadSlotForRecord(u64 guest_draw_addr, u64 submit_stamp, u64& req_seq,
-                       Vulkan::V2Ready::IndexBlock& out) noexcept;
+                       BineReadyIndexBlock& out) noexcept;
 
 /// The same admission checks as BeginDraw, without taking the thread-local slot: the Ready probe
 /// asks whether this draw would be admitted, just before the rasterizer records it.
@@ -403,7 +399,7 @@ enum class VertexSharpState : std::uint8_t { kMissing, kReady, kPulled };
 /// (BeginDraw/ScopedDraw), copied under the slot's seqlock. False when there is no slot, the
 /// worker did not build a block (the switch was off at admission), or the slot was reused;
 /// `out` is then an empty block.
-bool CurrentIndexBlock(Vulkan::V2Ready::IndexBlock& out) noexcept;
+bool CurrentIndexBlock(BineReadyIndexBlock& out) noexcept;
 
 /// BB_GNM_READY_CAPTURE_KEY=shadow (read once): the admission also resolves the vertex fetch
 /// V#s into a ReadyFetchSpec hash and AdmittedStageInfo carries the stage's flags and MR T mask.

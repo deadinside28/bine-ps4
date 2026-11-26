@@ -8,13 +8,6 @@
 #include <cstdint>
 #include <functional>
 
-namespace BbLayer {
-struct MemorySource;
-}
-namespace Core {
-class MemoryManager;
-}
-
 namespace BbGnmConsts {
 
 enum class Mode : std::uint8_t {
@@ -42,7 +35,7 @@ enum class RejectReason : std::uint8_t {
 };
 
 struct DirectSlice {
-    const BbLayer::MemorySource* source = nullptr;
+    const void* source = nullptr;
     std::uint64_t offset = 0;
     std::uint32_t ring_id = 0; ///< non-zero, != ~0u tag for V2SetSkip
     bool from_trapped = false; ///< true: static AssetObject under ChunkEpoch::Trapped

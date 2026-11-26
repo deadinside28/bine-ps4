@@ -929,9 +929,9 @@ int main() {
         std::memcpy(tsharp_dwords.data(), &tsharp, sizeof(tsharp));
         std::memcpy(ssharp_dwords.data(), &ssharp, sizeof(ssharp));
 
-        Vulkan::ShaderV2::ReadyResourceSlot img_slot{};
+        BineReadyResourceSlot img_slot{};
         img_slot.plan_slot = 0;
-        img_slot.binding.kind = Vulkan::ShaderV2::DescriptorKind::SampledImage;
+        img_slot.binding.kind = static_cast<uint8_t>(Vulkan::ShaderV2::DescriptorKind::SampledImage);
         img_slot.binding.dwords = 8;
         img_slot.binding.usage = u16(GcnV2::Plan::UsageSample);
         img_slot.binding.table_mask = 0xFFu;
@@ -946,9 +946,9 @@ int main() {
                   !is_null,
               "MatchReadyImageSlot failed on test 2D T#");
 
-        Vulkan::ShaderV2::ReadyResourceSlot smp_slot{};
+        BineReadyResourceSlot smp_slot{};
         smp_slot.plan_slot = 1;
-        smp_slot.binding.kind = Vulkan::ShaderV2::DescriptorKind::Sampler;
+        smp_slot.binding.kind = static_cast<uint8_t>(Vulkan::ShaderV2::DescriptorKind::Sampler);
         smp_slot.binding.dwords = 4;
         smp_slot.binding.usage = u16(GcnV2::Plan::UsageSample);
         smp_slot.binding.table_mask = 0x0Fu;
@@ -961,7 +961,7 @@ int main() {
                   !is_null,
               "MatchReadySamplerSlot failed on test S#");
 
-        const std::array<Vulkan::ShaderV2::ReadyResourceSlot, 2> ps_slots{img_slot, smp_slot};
+        const std::array<BineReadyResourceSlot, 2> ps_slots{img_slot, smp_slot};
         constexpr u64 kReadyVsHash = 0x101010101u;
         constexpr u64 kReadyPsHash = 0x202020202u;
         constexpr u64 kReadyPsState = 0x55AAu;

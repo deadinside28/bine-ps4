@@ -408,7 +408,16 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     Vulkan::V2Ready::IndexBlock v2_ready_index{};
     if (pipeline->UsesReady() && Vulkan::V2Ready::IndexOnWorkersWanted() && gnm_ready_slot &&
         gnm_ready_slot->active) {
-        (void)BbGnmReady::CurrentIndexBlock(v2_ready_index);
+        BineReadyIndexBlock abi_index{};
+        if (BbGnmReady::CurrentIndexBlock(abi_index)) {
+            std::memcpy(v2_ready_index.image.data(), abi_index.image, sizeof(v2_ready_index.image));
+            std::memcpy(v2_ready_index.sampler.data(), abi_index.sampler,
+                        sizeof(v2_ready_index.sampler));
+            v2_ready_index.epoch = abi_index.epoch;
+            v2_ready_index.generation = abi_index.generation;
+            v2_ready_index.valid = (abi_index.valid != 0);
+            v2_ready_index.gate_built = (abi_index.gate_built != 0);
+        }
     }
     const Vulkan::V2Ready::IndexBlock* v2_ready_index_ptr =
         v2_ready_index.valid ? &v2_ready_index : nullptr;

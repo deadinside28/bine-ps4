@@ -21,7 +21,6 @@
 #include "bbport_guest_code.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_map_near.h"
-#include "bbport_settings.h"
 
 namespace BbEngineFixes {
 namespace {
@@ -144,7 +143,8 @@ void __attribute__((sysv_abi)) RenderViewHook(std::uint64_t, const Core::GuestRe
     }();
     static bool applied = false;
     const bool want = forced >= 0 ? forced == 1
-                                  : BbSettings::Get().light_grid_opt.load(std::memory_order_relaxed);
+                                  : BinePs4::Settings() && BinePs4::Settings()->get_i32 &&
+                                        BinePs4::Settings()->get_i32(BINE_SET_LIGHT_GRID_OPT) != 0;
     if (!want && !applied) {
         return;
     }

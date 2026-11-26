@@ -16,11 +16,8 @@
 
 #include "gcn/regs_geometry.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
-#include "memory/chunk_epoch.h"
-#include "render/shader_v2.h"
-#include "render/v2_bind_tables.h"
-#include "render/v2_ready.h"
-#include "render/v2_ready_table_traps.h"
+#include "platform/ps4_core_api.h"
+#include "platform/ps4_host_bridge.h"
 #include "resources/ready_bindless_index.h"
 #include "resources/ready_image_values.h"
 #include "resources/ready_sampler_values.h"
@@ -28,8 +25,6 @@
 #include "resources/ready_vs_motion_classify.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
-#include "shim/bbport_toggles.h"
-#include "shim/bine_host_bridge.h"
 #include "shim/gnm_fold_profile.h"
 
 namespace BbResources {
@@ -41,13 +36,49 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
 constexpr u32 kMaxChunks = 32;
+constexpr u32 kIndexWords = 8;
+constexpr u32 kIndexPerStage = 8;
+constexpr u32 kIndexNoEntry = 0xFFFFu;
+
+enum class ReadyRegStatus : u32 {
+    Missing = 0,
+    Pending = 1,
+    PublishedEligible = 2,
+    ContextUnavailable = 3,
+};
+
+[[nodiscard]] bool ReadyMipBiasWanted() {
+    static const bool on = [] {
+        return BinePs4::Ready()->ready_wanted() != 0 && bb_env_on("BB_V2_READY_MIP_BIAS");
+    }();
+    return on;
+}
+
+void ClearIndexEntries(BineReadyIndexBlock& block) noexcept {
+    constexpr u32 kNoPair = kIndexNoEntry | (kIndexNoEntry << 16u);
+    for (u32& w : block.image) {
+        w = kNoPair;
+    }
+    for (u32& w : block.sampler) {
+        w = kNoPair;
+    }
+}
+
+void PutIndexEntry(u32 (&words)[kIndexWords], u32 entry, u32 index) noexcept {
+    if (entry >= 2u * kIndexWords) {
+        return;
+    }
+    const u32 shift = (entry % 2u) * 16u;
+    words[entry / 2u] =
+        (words[entry / 2u] & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+}
 
 /// The scan's evaluate_variant guards V2BindTables::Resolve the same way: a stale SRT pointer
 /// must be a rejection, not a fault of the fold thread.
 template <typename F>
 bool Guarded(F&& body) {
     sigjmp_buf recover;
-    sigjmp_buf** const slot = BineHost::FaultRecoverSlot();
+    sigjmp_buf** const slot = BinePs4::Host::FaultRecoverSlot();
     sigjmp_buf* const saved = *slot;
     if (sigsetjmp(recover, 0) != 0) {
         *slot = saved;
@@ -71,7 +102,7 @@ bool Guarded(F&& body) {
 
 /// A descriptor whose table words are one contiguous sharp in one root pair: the common T#/S#
 /// shape, and the case where collecting a chunk per word is redundant.
-[[nodiscard]] bool ContiguousTable(const Vulkan::ShaderV2::DescriptorBinding& binding, u32 count) {
+[[nodiscard]] bool ContiguousTable(const BineReadyDescriptorBinding& binding, u32 count) {
     for (u32 i = 1; i < count; ++i) {
         if (binding.source[i] != binding.source[0] ||
             u64(binding.table_offset[i]) != u64(binding.table_offset[0]) + u64(i) * 4) {
@@ -112,15 +143,15 @@ struct ChunkSet {
         if (size == 0) {
             return true;
         }
-        if (BbMem::ChunkEpoch::table == nullptr) {
+        if (BinePs4::ChunkEpoch::Table() == nullptr) {
             return false;
         }
         address &= 0xFFFFFFFFFFFFull;
-        if (address >= BbMem::ChunkEpoch::Limit) {
+        if (address >= BinePs4::ChunkEpoch::Limit) {
             return false;
         }
-        if (size > BbMem::ChunkEpoch::Limit - address) {
-            size = BbMem::ChunkEpoch::Limit - address;
+        if (size > BinePs4::ChunkEpoch::Limit - address) {
+            size = BinePs4::ChunkEpoch::Limit - address;
         }
         if (BbGnmAdmitContracts::Enabled()) {
             u64 one_base = address;
@@ -137,8 +168,8 @@ struct ChunkSet {
             }
             BbGnmAdmitContracts::NoteCbArenaOutside();
         }
-        const u32 first = static_cast<u32>(address >> BbMem::ChunkEpoch::Shift);
-        const u32 last = static_cast<u32>((address + size - 1) >> BbMem::ChunkEpoch::Shift);
+        const u32 first = static_cast<u32>(address >> BinePs4::ChunkEpoch::Shift);
+        const u32 last = static_cast<u32>((address + size - 1) >> BinePs4::ChunkEpoch::Shift);
         for (u32 c = first; c <= last; ++c) {
             if (!AddChunk(c, lib)) {
                 return false;
@@ -177,23 +208,23 @@ struct ChunkSet {
     }
 
     void ArmLibraryChunks() const {
-        if (!Vulkan::V2ReadyTableTraps::Enabled()) {
+        if (BinePs4::Ready()->traps_enabled() == 0) {
             return;
         }
         for (u32 i = 0; i < lib_count; ++i) {
-            Vulkan::V2ReadyTableTraps::Arm(u64(lib_chunks[i]) << BbMem::ChunkEpoch::Shift,
-                                           u64(1) << BbMem::ChunkEpoch::Shift);
+            BinePs4::Ready()->traps_arm(u64(lib_chunks[i]) << BinePs4::ChunkEpoch::Shift,
+                                        u64(1) << BinePs4::ChunkEpoch::Shift);
         }
     }
 
     [[nodiscard]] u64 EpochSum() const {
-        const auto* table = BbMem::ChunkEpoch::table;
+        const auto* table = BinePs4::ChunkEpoch::Table();
         if (table == nullptr || count == 0) {
             return 0;
         }
         u64 sum = 0;
         for (u32 i = 0; i < count; ++i) {
-            sum += table[chunks[i]].load(std::memory_order_acquire);
+            sum += __atomic_load_n(&table[chunks[i]], __ATOMIC_ACQUIRE);
         }
         return sum;
     }
@@ -202,12 +233,12 @@ struct ChunkSet {
         if (count == 0) {
             return true;
         }
-        if (BbMem::ChunkEpoch::table == nullptr) {
+        if (BinePs4::ChunkEpoch::Table() == nullptr) {
             return false;
         }
         for (u32 i = 0; i < count; ++i) {
-            if (!BbMem::ChunkEpoch::Trapped(u64(chunks[i]) << BbMem::ChunkEpoch::Shift,
-                                            u64(1) << BbMem::ChunkEpoch::Shift)) {
+            if (!BinePs4::ChunkEpoch::Trapped(u64(chunks[i]) << BinePs4::ChunkEpoch::Shift,
+                                            u64(1) << BinePs4::ChunkEpoch::Shift)) {
                 return false;
             }
         }
@@ -228,7 +259,7 @@ struct Pass {
     AdmissionVerdict* verdict = nullptr; ///< the evaluate pass only
     /// BB_V2_READY_INDEX_ON_WORKERS: where the evaluate pass builds the draw push block T#/S#
     /// indices, and the table epoch its mirror lookups run under. Null in the collect pass.
-    Vulkan::V2Ready::IndexBlock* index = nullptr;
+    BineReadyIndexBlock* index = nullptr;
     u32 index_epoch = 0;
     VsMotionAcc vs_motion; ///< the evaluate pass: the vertex variants' motion-buffer answers
 };
@@ -290,36 +321,36 @@ struct PartTimer {
 };
 
 /// The Ready table's status named as the registry's own; a switch, so reordering either enum
-/// fails the build instead of silently remapping a memo.
-[[nodiscard]] ReadyValues::ValueStatus ValueStatusOf(Vulkan::V2Ready::RegStatus status) noexcept {
+/// Map the host registration status into the compact ValueStatus stored inside the memo.
+[[nodiscard]] ReadyValues::ValueStatus ValueStatusOf(ReadyRegStatus status) noexcept {
     switch (status) {
-    case Vulkan::V2Ready::RegStatus::Missing:
+    case ReadyRegStatus::Missing:
         return ReadyValues::ValueStatus::Missing;
-    case Vulkan::V2Ready::RegStatus::Pending:
+    case ReadyRegStatus::Pending:
         return ReadyValues::ValueStatus::Pending;
-    case Vulkan::V2Ready::RegStatus::PublishedEligible:
+    case ReadyRegStatus::PublishedEligible:
         return ReadyValues::ValueStatus::PublishedEligible;
-    case Vulkan::V2Ready::RegStatus::ContextUnavailable:
+    case ReadyRegStatus::ContextUnavailable:
         return ReadyValues::ValueStatus::ContextUnavailable;
     }
     return ReadyValues::ValueStatus::None;
 }
 
 /// The reverse switch, for a memo hit: the answer PreRegister returned when the memo was filled.
-[[nodiscard]] Vulkan::V2Ready::RegStatus RegStatusOf(ReadyValues::ValueStatus status) noexcept {
+[[nodiscard]] ReadyRegStatus RegStatusOf(ReadyValues::ValueStatus status) noexcept {
     switch (status) {
     case ReadyValues::ValueStatus::Missing:
-        return Vulkan::V2Ready::RegStatus::Missing;
+        return ReadyRegStatus::Missing;
     case ReadyValues::ValueStatus::Pending:
-        return Vulkan::V2Ready::RegStatus::Pending;
+        return ReadyRegStatus::Pending;
     case ReadyValues::ValueStatus::PublishedEligible:
-        return Vulkan::V2Ready::RegStatus::PublishedEligible;
+        return ReadyRegStatus::PublishedEligible;
     case ReadyValues::ValueStatus::ContextUnavailable:
-        return Vulkan::V2Ready::RegStatus::ContextUnavailable;
+        return ReadyRegStatus::ContextUnavailable;
     case ReadyValues::ValueStatus::None:
         break;
     }
-    return Vulkan::V2Ready::RegStatus::Missing;
+    return ReadyRegStatus::Missing;
 }
 
 /// The scan's collect_chunks body (bbport_gnm_ready.cpp:876-925), without its trap arming and
@@ -355,8 +386,8 @@ void CollectVariant(void* ctx, const PublishedStageView& v) {
                 // the per-word loop would name, so it takes the loop.
                 const u64 raw = ptr + slot.binding.table_offset[0];
                 const u64 base = raw & 0xFFFFFFFFFFFFull;
-                if (ptr != 0 && raw == base && base <= BbMem::ChunkEpoch::Limit &&
-                    u64(dwords) * 4 <= BbMem::ChunkEpoch::Limit - base) {
+                if (ptr != 0 && raw == base && base <= BinePs4::ChunkEpoch::Limit &&
+                    u64(dwords) * 4 <= BinePs4::ChunkEpoch::Limit - base) {
                     if (pass.profile) {
                         BbGnmShadow::CountAdmit(BbGnmShadow::kAdmitChunkAdds, dwords);
                     }
@@ -407,19 +438,16 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
     // BB_V2_READY_INDEX_ON_WORKERS: this stage half of the draw push index block, filled as the
     // loop below resolves each T#/S#. It is committed only with the stage: a variant rejected
     // after some entries were packed must not lend them to the one that is admitted.
-    Vulkan::V2Ready::IndexBlock index{};
+    BineReadyIndexBlock index{};
     const bool collecting = pass.index != nullptr &&
                             (v.sw_stage == u32(Shader::SwStage::Vertex) ||
                              v.sw_stage == u32(Shader::SwStage::Fragment));
     u32 index_base = 0;
     if (collecting) {
         index = *pass.index;
-        index_base = v.sw_stage == u32(Shader::SwStage::Vertex)
-                         ? Vulkan::V2Ready::IndexPerStage
-                         : 0;
-        constexpr u32 kNoPair = Vulkan::V2Ready::IndexNoEntry |
-                                (Vulkan::V2Ready::IndexNoEntry << 16u);
-        for (u32 w = 0; w < Vulkan::V2Ready::IndexPerStage / 2u; ++w) {
+        index_base = v.sw_stage == u32(Shader::SwStage::Vertex) ? kIndexPerStage : 0;
+        constexpr u32 kNoPair = kIndexNoEntry | (kIndexNoEntry << 16u);
+        for (u32 w = 0; w < kIndexPerStage / 2u; ++w) {
             index.image[index_base / 2u + w] = kNoPair;
             index.sampler[index_base / 2u + w] = kNoPair;
         }
@@ -429,8 +457,8 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
     }
     if (v.sw_stage == u32(Shader::SwStage::Fragment) &&
         std::popcount(v.mrt_mask & 0xffu) >= 5 &&
-        Vulkan::ShaderV2::ReadyMipBiasWanted() &&
-        v.uses_scene_mip_bias != Vulkan::V2Ready::SceneMipBiasActive()) {
+        ReadyMipBiasWanted() &&
+        v.uses_scene_mip_bias != (BinePs4::Ready()->scene_mip_bias_active() != 0)) {
         NoteReject(pass, AdmitReason::Resolve);
         return;
     }
@@ -440,12 +468,16 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
         return;
     }
     const std::uint16_t ce_mask =
-        Vulkan::V2Ready::NonReadyAdmitWanted() ? v.cpu_root_ptr_mask : v.root_ptr_mask;
-    if (Vulkan::V2Ready::StageTouchesCe(ce_mask, pass.ud, v.root_read_bytes)) {
+        (BinePs4::Ready()->non_ready_admit_wanted() != 0) ? v.cpu_root_ptr_mask : v.root_ptr_mask;
+    if (BinePs4::Ready()->stage_touches_ce(ce_mask, pass.ud.data(), u32(pass.ud.size()),
+                                           v.root_read_bytes.data(),
+                                           u32(v.root_read_bytes.size())) != 0) {
         NoteReject(pass, AdmitReason::Ce);
         return;
     }
-    if (!Vulkan::V2Ready::StageRootsBacked(v.root_ptr_mask, pass.ud, v.root_read_bytes)) {
+    if (BinePs4::Ready()->stage_roots_backed(v.root_ptr_mask, pass.ud.data(), u32(pass.ud.size()),
+                                             v.root_read_bytes.data(),
+                                             u32(v.root_read_bytes.size())) == 0) {
         NoteReject(pass, AdmitReason::Resolve);
         return;
     }
@@ -465,7 +497,9 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
         {
             const PartTimer resolve_timer(pass.profile, BbGnmShadow::kFoldAdmitResolve);
             if (!Guarded([&] {
-                    resolved = Vulkan::V2BindTables::Resolve(slot.binding, pass.ud, dwords);
+                    resolved = BinePs4::Ready()->resolve_bind_table_binding(
+                                   &slot.binding, pass.ud.data(), u32(pass.ud.size()),
+                                   dwords.data()) != 0;
                 }) ||
                 !resolved) {
                 NoteReject(pass, AdmitReason::Resolve);
@@ -473,7 +507,7 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
             }
         }
 
-        if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::SampledImage) {
+        if (slot.binding.kind == 2u /* SampledImage */) {
             const PartTimer image_timer(pass.profile, BbGnmShadow::kFoldAdmitImage);
             // The by-value registry (3a-3) answers both halves the scan asks for: the pure
             // derivation (spec key, bindless kind, null) and, while nothing it was derived from
@@ -515,9 +549,10 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
                 if (pass.profile) {
                     NoteMemoMiss(pass.profile, false, lookup.value.memo, epoch);
                 }
-                const auto res = Vulkan::V2Ready::PreRegisterImageSlot(dwords, spec_key);
+                BineReadyRegisterResult res{};
+                BinePs4::Ready()->pre_register_image_slot(dwords.data(), spec_key, &res);
                 ReadyValues::MemoFill fill;
-                fill.status = ValueStatusOf(res.status);
+                fill.status = ValueStatusOf(static_cast<ReadyRegStatus>(res.status));
                 fill.table_slot = res.table_slot;
                 fill.required_seq = res.required_seq;
                 fill.image_tag = res.image_tag;
@@ -527,20 +562,20 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
                 status = u32(res.status);
                 required_seq = res.required_seq;
             }
-            if (status != u32(Vulkan::V2Ready::RegStatus::PublishedEligible) &&
-                status != u32(Vulkan::V2Ready::RegStatus::Pending)) {
+            if (status != u32(ReadyRegStatus::PublishedEligible) &&
+                status != u32(ReadyRegStatus::Pending)) {
                 NoteReject(pass, AdmitReason::Register);
                 return;
             }
             variant_req_seq = std::max(variant_req_seq, required_seq);
-            if (collecting && slot.ordinal < Vulkan::V2Ready::IndexPerStage) {
+            if (collecting && slot.ordinal < kIndexPerStage) {
                 u32 bindless = 0;
-                if (Vulkan::V2Ready::LookupImageIndex(dwords, spec_key, pass.index_epoch,
-                                                      bindless)) {
-                    Vulkan::V2Ready::PutIndex(index.image, index_base + slot.ordinal, bindless);
+                if (BinePs4::Ready()->lookup_image_index(dwords.data(), spec_key, pass.index_epoch,
+                                                         &bindless) != 0) {
+                    PutIndexEntry(index.image, index_base + slot.ordinal, bindless);
                 }
             }
-        } else if (slot.binding.kind == Vulkan::ShaderV2::DescriptorKind::Sampler) {
+        } else if (slot.binding.kind == 4u /* Sampler */) {
             const PartTimer sampler_timer(pass.profile, BbGnmShadow::kFoldAdmitSampler);
             const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
             const bool apply_mip_bias = ((slot.expected_spec_key >> 8) & 1u) != 0;
@@ -573,9 +608,10 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
                 if (pass.profile) {
                     NoteMemoMiss(pass.profile, true, lookup.value.memo, epoch);
                 }
-                const auto res = Vulkan::V2Ready::PreRegisterSamplerSlot(raw4, spec_key);
+                BineReadyRegisterResult res{};
+                BinePs4::Ready()->pre_register_sampler_slot(raw4.data(), spec_key, &res);
                 ReadyValues::MemoFill fill;
-                fill.status = ValueStatusOf(res.status);
+                fill.status = ValueStatusOf(static_cast<ReadyRegStatus>(res.status));
                 fill.table_slot = res.table_slot;
                 fill.required_seq = res.required_seq;
                 fill.epoch = epoch;
@@ -584,8 +620,8 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
                 status = u32(res.status);
                 required_seq = res.required_seq;
             }
-            if (status != u32(Vulkan::V2Ready::RegStatus::PublishedEligible) &&
-                status != u32(Vulkan::V2Ready::RegStatus::Pending)) {
+            if (status != u32(ReadyRegStatus::PublishedEligible) &&
+                status != u32(ReadyRegStatus::Pending)) {
                 NoteReject(pass, AdmitReason::Register);
                 return;
             }
@@ -596,20 +632,21 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
                     GcnV2::Plan::ApplySamplerEdits(raw4[0], slot.binding.sampler_edits);
                 if (edited0 != raw4[0]) {
                     const std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
-                    const auto edit_res = Vulkan::V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
-                    if (edit_res.status != Vulkan::V2Ready::RegStatus::PublishedEligible &&
-                        edit_res.status != Vulkan::V2Ready::RegStatus::Pending) {
+                    BineReadyRegisterResult edit_res{};
+                    BinePs4::Ready()->pre_register_sampler_slot(edited4.data(), spec_key, &edit_res);
+                    if (edit_res.status != u8(ReadyRegStatus::PublishedEligible) &&
+                        edit_res.status != u8(ReadyRegStatus::Pending)) {
                         NoteReject(pass, AdmitReason::Register);
                         return;
                     }
                     variant_req_seq = std::max(variant_req_seq, edit_res.required_seq);
                 }
             }
-            if (collecting && slot.ordinal < Vulkan::V2Ready::IndexPerStage) {
+            if (collecting && slot.ordinal < kIndexPerStage) {
                 u32 bindless = 0;
-                if (Vulkan::V2Ready::LookupSamplerIndex(raw4, spec_key, pass.index_epoch,
-                                                       bindless)) {
-                    Vulkan::V2Ready::PutIndex(index.sampler, index_base + slot.ordinal, bindless);
+                if (BinePs4::Ready()->lookup_sampler_index(raw4.data(), spec_key, pass.index_epoch,
+                                                           &bindless) != 0) {
+                    PutIndexEntry(index.sampler, index_base + slot.ordinal, bindless);
                 }
             }
         }
@@ -672,7 +709,7 @@ AdmissionVerdict Admit(const RecordedDrawState& draw, const StageVariantSource& 
             stages[stage_count++] = Stage{draw.ps_pgm, u32(Shader::SwStage::Fragment), &draw.ps_ud,
                                           draw.ps_valid, draw.ps_lib};
         }
-    } else if (Vulkan::ShaderV2::ReadyGeomTessWanted() && mode == Vgt::LsHs) {
+    } else if (BinePs4::Ready()->ready_geom_tess_wanted() != 0 && mode == Vgt::LsHs) {
         if (draw.vs_pgm == 0 || draw.aux_pgm[0] == 0 || draw.aux_pgm[1] == 0) {
             return verdict;
         }
@@ -686,7 +723,7 @@ AdmissionVerdict Admit(const RecordedDrawState& draw, const StageVariantSource& 
             stages[stage_count++] = Stage{draw.ps_pgm, u32(Shader::SwStage::Fragment), &draw.ps_ud,
                                           draw.ps_valid, draw.ps_lib};
         }
-    } else if (Vulkan::ShaderV2::ReadyGeomTessWanted() && mode == Vgt::EsGs) {
+    } else if (BinePs4::Ready()->ready_geom_tess_wanted() != 0 && mode == Vgt::EsGs) {
         if (draw.vs_pgm == 0 || draw.aux_pgm[0] == 0) {
             return verdict;
         }
@@ -707,10 +744,10 @@ AdmissionVerdict Admit(const RecordedDrawState& draw, const StageVariantSource& 
     // lookup of this draw: an entry remembered after a write would carry a stamp older than the
     // write and could be trusted by the draw, so the reader always over-invalidates.
     if (collect_index) {
-        verdict.index.valid = true;
-        verdict.index.ClearEntries();
-        verdict.index.epoch = Vulkan::V2Ready::PublishedEpoch();
-        verdict.index.generation = Vulkan::V2Ready::IndexGeneration();
+        verdict.index.valid = 1;
+        ClearIndexEntries(verdict.index);
+        verdict.index.epoch = BinePs4::Ready()->published_epoch();
+        verdict.index.generation = BinePs4::Ready()->index_generation();
     }
 
     ChunkSet chunks;

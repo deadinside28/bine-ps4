@@ -68,7 +68,7 @@ int main() {
 
     // A mirror write (a republish, a new registration) stales the remembered index.
     const u64 before = IndexGeneration();
-    NoteImageIndex(tsharp, 0x11, 77, 1, VideoCore::ImageId{3});
+    NoteImageIndex(tsharp, 0x11, 77, 1, 3u);
     Check(IndexGeneration() != before, "a mirror insert bumps its generation");
     Check(RecallImageIndex(tsharp, 0, false, 1, answer) == IndexMemoResult::IndexStale,
           "a mirror write stales the remembered index");
@@ -87,7 +87,7 @@ int main() {
     // The derivation alone carries no mirror answer: it survives an epoch and a generation change.
     const std::array<u32, 8> invalid{1, 2, 3, 4, 5, 6, 7, 8};
     RememberImageIndex(invalid, 0, false, 1, IndexGeneration(), IndexAnswer{false, 0, kNoIndex});
-    NoteImageIndex(tsharp, 0x11, 78, 1, VideoCore::ImageId{4});
+    NoteImageIndex(tsharp, 0x11, 78, 1, 4u);
     answer = {};
     Check(RecallImageIndex(invalid, 0, false, 9, answer) == IndexMemoResult::Hit &&
               !answer.matched && answer.index == kNoIndex,
@@ -101,7 +101,7 @@ int main() {
     Check(RecallImageIndex(late, 0, false, 1, answer) == IndexMemoResult::Hit &&
               answer.index == kNoIndex,
           "no index yet is a remembered answer");
-    NoteImageIndex(late, 0x12, 90, 1, VideoCore::ImageId{5});
+    NoteImageIndex(late, 0x12, 90, 1, 5u);
     Check(RecallImageIndex(late, 0, false, 1, answer) == IndexMemoResult::IndexStale,
           "the late registration stales the remembered 'no index'");
 
@@ -120,7 +120,7 @@ int main() {
 
     // An image the table drops takes its mirror entries with it, so the memo must re-read.
     RememberImageIndex(tsharp, 0, false, 1, IndexGeneration(), IndexAnswer{true, 0x11, 78});
-    NoteImageIndexDeleted(VideoCore::ImageId{4});
+    NoteImageIndexDeleted(4u);
     Check(RecallImageIndex(tsharp, 0, false, 1, answer) == IndexMemoResult::IndexStale,
           "a deleted image stales the remembered index");
     RememberImageIndex(tsharp, 0, false, 1, IndexGeneration(), IndexAnswer{true, 0x11, 78});

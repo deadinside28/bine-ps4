@@ -30,6 +30,12 @@ int Ps4FrontendInit(const BineCoreApi* core_api) {
             core_api->register_mod_host(mods);
         }
     }
+    if (core_api->register_frontend_hooks) {
+        if (const BineFrontendUiHooks* ui_hooks =
+                BinePs4::g_frontend_ui_hooks.load(std::memory_order_acquire)) {
+            core_api->register_frontend_hooks(ui_hooks);
+        }
+    }
     return 0;
 }
 

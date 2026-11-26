@@ -6,7 +6,7 @@
 #include <span>
 
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
-#include "render/shader_v2.h"
+#include "platform/ps4_host_bridge.h"
 #include "resources/ready_value_cache.h"
 #include "resources/ready_value_key.h"
 #include "resources/ready_value_table.h"
@@ -31,9 +31,14 @@ ImageValueKey MakeKey(const std::array<u32, 8>& words, u32 usage, bool force_deg
 
 ImageValue Derive(const std::array<u32, 8>& words, u32 usage, bool force_degamma) noexcept {
     ImageValue value{};
-    value.matched = Vulkan::ShaderV2::MatchReadyImageSlot(
-        std::span<const u32, 8>{words}, u16(usage), force_degamma, value.spec_key,
-        value.bindless_kind, value.is_null);
+    const auto* r = BinePs4::Ready();
+    if (r && r->match_ready_image_slot) {
+        std::int32_t is_null = 0;
+        value.matched = r->match_ready_image_slot(
+                            words.data(), u16(usage), force_degamma ? 1 : 0, &value.spec_key,
+                            &value.bindless_kind, &is_null, nullptr, 0) != 0;
+        value.is_null = is_null != 0;
+    }
     return value;
 }
 } // namespace

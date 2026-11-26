@@ -6,7 +6,6 @@
 // its code on the stack). Report() prints the sites whose live bytes grew since the last report:
 // what leaks when the guest heap runs out.
 #include "platform/ps4_core_api.h"
-#include "shim/bine_host_bridge.h"
 #include "bbport_heap_sites.h"
 
 #include <algorithm>
@@ -222,7 +221,7 @@ void InstallWrappers(bool counters) {
     static const bool wanted = bb_env_on("BB_HEAP_SITES");
     static bool done = false;
     // Bloodborne's libc.prx (its slots at its link address): other games have none here.
-    if ((!wanted && !counters) || done || !BineHost::HasActiveGame()) {
+    if ((!wanted && !counters) || done || !BinePs4::Host::HasActiveGame()) {
         return;
     }
     auto* slots = reinterpret_cast<u64*>(LibcBase);

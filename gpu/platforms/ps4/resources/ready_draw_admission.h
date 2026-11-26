@@ -12,14 +12,9 @@
 #include <cstdint>
 #include <span>
 
+#include "bine/frontend.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
-#include "render/v2_ready_index_block.h"
 #include "resources/ready_vs_motion.h"
-
-namespace Vulkan::ShaderV2 {
-struct ReadyResourceSlot;
-struct DescriptorBinding;
-} // namespace Vulkan::ShaderV2
 
 namespace BbResources {
 
@@ -66,9 +61,9 @@ struct PublishedStageView {
     bool force_degamma = false;
     bool uses_scene_mip_bias = false;
     std::array<std::uint32_t, 16> root_read_bytes{};
-    std::span<const Vulkan::ShaderV2::ReadyResourceSlot> resources{};
+    std::span<const BineReadyResourceSlot> resources{};
     /// A vertex stage's storage-buffer descriptors (the motion-buffer rule's input).
-    std::span<const Vulkan::ShaderV2::DescriptorBinding> vertex_sharps{};
+    std::span<const BineReadyDescriptorBinding> vertex_sharps{};
     bool vertex_sharps_known = false;
 };
 
@@ -114,7 +109,7 @@ struct AdmissionVerdict {
     /// because this walk already resolves every resource by value, with the table epoch and the
     /// mirror generation (read before the lookups) that say whether it is still the mirror
     /// answer. `valid` stays false unless the caller asked for it.
-    Vulkan::V2Ready::IndexBlock index{};
+    BineReadyIndexBlock index{};
     /// The vertex stage's motion-buffer answer over the admitted vertex variants.
     VsMotionBuf vs_motion_buf = VsMotionBuf::Unknown;
 };

@@ -6,7 +6,6 @@
 
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
 #include "bbport_fx_init_clear.h"
@@ -56,13 +55,13 @@ constexpr std::size_t MaxEffectObjects = 64;
 std::array<std::atomic<u64>, MaxEffectObjects> effects_objects{};
 std::atomic<std::size_t> effects_object_count{0};
 /// The code switches' state; the slot after the effects: the game's FXAA forced.
-constexpr int FxaaSlot = BbSettings::EffectCount;
+constexpr int FxaaSlot = BinePs4::SettingsHelpers::EffectCountMax;
 /// The AA step's `testb $4, 0x49(%r12)` (6 bytes) and where the step goes on (all text offsets).
 constexpr u64 FxaaSite = 0x22a07a6;
 constexpr u64 FxaaDone = 0x22a081a;
 constexpr u64 AaPrepare = 0xe596f0; ///< (AA object, options): enabled, technique - 1, constants
 constexpr u64 AaPass = 0xe58c50;    ///< (AA object, target, 0x34, 9, r8): the pass
-std::atomic<int> effects_applied[BbSettings::EffectCount + 1];
+std::atomic<int> effects_applied[BinePs4::SettingsHelpers::EffectCountMax + 1];
 struct HotCode {
     int effect;              ///< BbSettings::Effects index
     u64 offset;
@@ -135,15 +134,17 @@ void WriteHotCode(u64 address, const u8* bytes, std::size_t size, bool data) {
 }
 
 void ApplyHotEffects(bool force, u64 fresh = 0) {
-    auto& settings = BbSettings::Get();
-    BbSettings::SyncAntiAliasing(); // the game's AA and FXAA from anti_aliasing and the upscaler
+    const auto* s = BinePs4::Settings();
+    if (s && s->sync_aa) {
+        s->sync_aa(); // the game's AA and FXAA from anti_aliasing and the upscaler
+    }
     for (auto& code : hot_code) {
         if (!code.ready) {
             continue;
         }
         const bool on = code.effect == FxaaSlot
-                            ? settings.fxaa_forced.load(std::memory_order_relaxed)
-                            : settings.effects[code.effect].load(std::memory_order_relaxed);
+                            ? (s && s->get_i32 && s->get_i32(BINE_SET_FXAA_FORCED) != 0)
+                            : (s && s->get_effect && s->get_effect(code.effect) != 0);
         const int want = on ? 1 : 0;
         if (!force && effects_applied[code.effect].load() == want) {
             continue;
@@ -173,7 +174,7 @@ void ApplyHotEffects(bool force, u64 fresh = 0) {
         u8 block[0x40]{};
         // process_vm_readv fails on the game's memory (its pages are protected for the kernel's copy);
         // the runtime's own map says whether the range is still mapped.
-        if (!runtime_memory_is_mapped(object + 0x2960, sizeof(block))) {
+        if (!BinePs4::Host::IsMapped(object + 0x2960, sizeof(block))) {
             continue; // not mapped any more
         }
         std::memcpy(block, reinterpret_cast<const void*>(object + 0x2960), sizeof(block));
@@ -198,7 +199,7 @@ void ApplyHotEffects(bool force, u64 fresh = 0) {
                         static_cast<unsigned long long>(target_b));
         }
         for (const auto& flag : hot_flags) {
-            int want = settings.effects[flag.effect].load(std::memory_order_relaxed) ? 1 : 0;
+            int want = (s && s->get_effect && s->get_effect(flag.effect) != 0) ? 1 : 0;
             if (flag.effect == 3) {
                 // Menus and auxiliary contexts can deliberately have no SSAO target.
                 // Preserve that restriction instead of overriding the game's safety flag.
@@ -209,7 +210,7 @@ void ApplyHotEffects(bool force, u64 fresh = 0) {
                 // secondary renderer attaches its owner at +0x1b90 and clears dynamic shadows;
                 // re-enabling them there leaves its GX worker without a shadow context.
                 std::uint64_t owner = 0;
-                if (runtime_memory_is_mapped(object + 0x1b90, sizeof(owner))) {
+                if (BinePs4::Host::IsMapped(object + 0x1b90, sizeof(owner))) {
                     std::memcpy(&owner, reinterpret_cast<const void*>(object + 0x1b90),
                                 sizeof(owner));
                 }
@@ -305,11 +306,11 @@ void InstallFxaaStub() {
 
 void PS4_SYSV_ABI FxInitClear(void* context, void* state, void* texture, const float* color) {
     if (gettid() == getpid() && texture && color &&
-        runtime_memory_is_mapped(reinterpret_cast<u64>(texture) + 0x10, 11 * sizeof(u32))) {
+        BinePs4::Host::IsMapped(reinterpret_cast<u64>(texture) + 0x10, 11 * sizeof(u32))) {
         std::array<u32, 11> target;
         std::memcpy(target.data(), static_cast<const u8*>(texture) + 0x10, sizeof(target));
         const auto clear = BbFxInit::Plan(target, std::span{color, 4});
-        if (clear && runtime_memory_is_mapped(clear->address, clear->bytes) &&
+        if (clear && BinePs4::Host::IsMapped(clear->address, clear->bytes) &&
             BbGnm::SubmitFxInitZero(clear->address, clear->bytes)) {
             static u64 count = 0; // main thread only
             if (++count <= 3 || (count & (count - 1)) == 0)

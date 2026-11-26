@@ -107,7 +107,7 @@ int main() {
     std::array<u32, 8> tsharp{};
     tsharp[0] = 0x12345000;
     tsharp[3] = 0x00000123;
-    const VideoCore::ImageId image{7};
+    const u32 image = 7u;
     NoteImageIndex(tsharp, 0x11, 5, 3, image);
     const u64 after_first = IndexGeneration();
     NoteImageIndex(tsharp, 0x11, 5, 3, image);

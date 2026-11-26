@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
-#include "bbport_toggles.h"
 #include "platform/ps4_common.h"
 #include <atomic>
 #include <chrono>
@@ -14,23 +13,29 @@
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
 #include "platform/videoout/display.h"
-#include "render/rasterizer.h"
+#include "platform/ps4_host_bridge.h"
 #include "platform/videoout/frame_stats.h"
-#include "render/vk_frame_capture.h"
 #include "cp/command_processor.h"
-#include "render/presenter.h"
 #include "bbport_frame_rate.h"
-#include "bbport_timeline.h"
-#include "bbport_sections.h"
 
-extern "C" uint64_t runtime_tsc_frequency(void);
-
-extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<BbCp::CommandProcessor> liverpool;
 
 namespace BbVideoOut {
 
 namespace {
+
+inline BineVoBufferGroup ToVoGroup(const BufferAttributeGroup& group) noexcept {
+    BineVoBufferGroup out{};
+    out.is_occupied = group.is_occupied ? 1u : 0u;
+    out.pixel_format = static_cast<u32>(group.attrib.pixel_format);
+    out.tiling_mode = static_cast<s32>(group.attrib.tiling_mode);
+    out.aspect_ratio = group.attrib.aspect_ratio;
+    out.width = group.attrib.width;
+    out.height = group.attrib.height;
+    out.pitch_in_pixel = group.attrib.pitch_in_pixel;
+    out.option = group.attrib.option;
+    return out;
+}
 /// The game shows its world now (Display::Flip): the pad recording clock runs (bbgpu_world_active).
 std::atomic<bool> world_active{false};
 /// Microseconds of world frames (each flip's interval while the world is shown): the pad clock.
@@ -161,10 +166,11 @@ s32 Display::RegisterBuffers(Port* port, s32 start, void* const* addresses, s32 
     for (s32 i = 0; i < count; i++) {
         const auto address = reinterpret_cast<uintptr_t>(addresses[i]);
         port->buffers[start + i] = {group_index, address, 0};
-        Vulkan::FrameCapture::AddDisplayBuffer(address);
+        BinePs4::Render()->frame_capture_add_display_buffer(nullptr, address);
         port->buffer_labels[start + i] = 0;
         port->SignalVoLabel();
-        presenter->RegisterVideoOutSurface(slot, address);
+        const BineVoBufferGroup vo_group = ToVoGroup(slot);
+        BinePs4::Render()->presenter_register_vo_surface(&vo_group, address);
     }
     return group_index;
 }
@@ -223,14 +229,15 @@ bool Display::SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
 }
 
 void Display::QueueFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
-    Vulkan::Frame* frame = nullptr;
+    void* frame = nullptr;
     if (index == -1) {
         // No buffer named: the composer gets a blank frame.
-        frame = presenter->PrepareBlankFrame(false);
+        frame = BinePs4::Render()->presenter_prepare_blank_frame(0);
     } else {
         const DisplayBuffer& buffer = port->buffers[index];
         ASSERT_MSG(buffer.group_index >= 0, "flip to an unregistered display buffer");
-        frame = presenter->PrepareFrame(port->groups[buffer.group_index], buffer.address_left);
+        const BineVoBufferGroup vo_group = ToVoGroup(port->groups[buffer.group_index]);
+        frame = BinePs4::Render()->presenter_prepare_frame(&vo_group, buffer.address_left);
     }
     // BB_FLIP_AHEAD (default 1, 0 off): the buffer shown before this flip goes back to the game
     // when this flip is queued instead of when it is shown at the next vblank. A game with two
@@ -323,7 +330,7 @@ void Display::Flip(const Request& request) {
         static u64 last_draws = 0;
         static auto last_flip = std::chrono::steady_clock::now();
         const auto now = std::chrono::steady_clock::now();
-        const u64 draws = BbStats::draws.load(std::memory_order_relaxed);
+        const u64 draws = BinePs4::Stats::LoadU64(BINE_STAT_DRAWS);
         const bool world = draws - last_draws >= world_draws;
         if (world) {
             world_us.fetch_add(u64(std::chrono::duration_cast<std::chrono::microseconds>(now - last_flip).count()),
@@ -333,15 +340,17 @@ void Display::Flip(const Request& request) {
         world_active.store(world, std::memory_order_relaxed);
         last_draws = draws;
     }
-    BbTimeline::Note(BbTimeline::FlipProcessed, ++flips);
-    BbSections::FrameEnd(runtime_tsc_frequency());
+    BinePs4::Timeline::Note(BinePs4::Timeline::FlipProcessed, ++flips);
+    if (const auto* t = BinePs4::Telemetry(); t && t->sections_frame_end) {
+        t->sections_frame_end(BinePs4::Host::TscFrequency());
+    }
     RunPresenter([frame = request.frame, hdr = request.port->is_hdr] {
-        presenter->SetHDR(hdr);
-        presenter->Present(frame);
+        BinePs4::Render()->presenter_set_hdr(hdr ? 1 : 0);
+        BinePs4::Render()->presenter_present(frame, 0, 1);
     });
     Port* port = request.port;
-    Vulkan::FrameCapture::OnFlip(request.index >= 0 ? port->buffers[request.index].address_left
-                                                    : 0);
+    BinePs4::Render()->frame_capture_on_flip(
+        nullptr, request.index >= 0 ? port->buffers[request.index].address_left : 0);
     if (FrameStatsEnabled()) {
         OnFlipStats();
     }
@@ -349,7 +358,7 @@ void Display::Flip(const Request& request) {
     // as on the console (a vblank after the frame's commands end), instead of when it is queued.
     static const bool honest_flips = bb_env_on("BB_HONEST_FLIPS");
     if (honest_flips) {
-        presenter->WaitRendered(request.frame);
+        BinePs4::Render()->presenter_wait_rendered(request.frame);
     }
     {
         std::scoped_lock lock{port->status_mutex};
@@ -384,8 +393,8 @@ void Display::Flip(const Request& request) {
 void Display::DrawBlankFrame() {
     RunPresenter(
         [] {
-            Vulkan::Frame* frame = presenter->PrepareBlankFrame(true);
-            presenter->Present(frame, false, false);
+            void* frame = BinePs4::Render()->presenter_prepare_blank_frame(1);
+            BinePs4::Render()->presenter_present(frame, 0, 0);
         },
         true);
 }

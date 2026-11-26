@@ -1704,14 +1704,14 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
     // The fold runs on its own thread and holds no admission slot: read the draw's slot under
     // its seqlock by (packet, stamp). The required table sequence is the replay's admission key.
     bool slot_read = false;
-    V2Ready::IndexBlock index{};
+    BineReadyIndexBlock index{};
     if (draw.ready && draw.packet != 0) {
         slot_read =
             BbGnmReady::ReadSlotForRecord(draw.packet, draw.stamp, entry.ready_req_seq, index);
     }
-    if (slot_read && index.valid) {
-        std::memcpy(entry.index_image.data(), index.image.data(), sizeof(entry.index_image));
-        std::memcpy(entry.index_sampler.data(), index.sampler.data(), sizeof(entry.index_sampler));
+    if (slot_read && index.valid != 0) {
+        std::memcpy(entry.index_image.data(), index.image, sizeof(entry.index_image));
+        std::memcpy(entry.index_sampler.data(), index.sampler, sizeof(entry.index_sampler));
         entry.index_epoch = index.epoch;
         entry.index_generation = index.generation;
         entry.index_valid = 1;
