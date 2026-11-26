@@ -218,7 +218,8 @@ void Instance::ReadProperties() {
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
         vk::PhysicalDevicePushDescriptorPropertiesKHR, vk::PhysicalDeviceMultiDrawPropertiesEXT,
-        vk::PhysicalDeviceDriverProperties>();
+        vk::PhysicalDeviceDriverProperties,
+        vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
     properties = bine_chain.get().properties;
     vk11_props = bine_chain.get<vk::PhysicalDeviceVulkan11Properties>();
     vk12_props = bine_chain.get<vk::PhysicalDeviceVulkan12Properties>();
@@ -229,6 +230,11 @@ void Instance::ReadProperties() {
         bine_chain.get<vk::PhysicalDeviceMultiDrawPropertiesEXT>().maxMultiDrawCount;
     const auto& bine_driver = bine_chain.get<vk::PhysicalDeviceDriverProperties>();
     driver_id = bine_driver.driverID;
+    const auto& bine_gplProps =
+        bine_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+    gpl_fast_linking = bine_gplProps.graphicsPipelineLibraryFastLinking;
+    gpl_independent_interpolation =
+        bine_gplProps.graphicsPipelineLibraryIndependentInterpolationDecoration;
     memory_properties = physical_device.getMemoryProperties();
 
     const auto [result, extensions] = physical_device.enumerateDeviceExtensionProperties();
@@ -457,7 +463,8 @@ void Instance::CreateDevice() {
         vk::PhysicalDeviceFaultFeaturesEXT, vk::PhysicalDeviceMultiDrawFeaturesEXT,
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
         vk::PhysicalDeviceMaintenance7FeaturesKHR,
-        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
+        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
     features = bine_query.get().features;
     const auto& bine_vk11 = bine_query.get<vk::PhysicalDeviceVulkan11Features>();
     vk11_features = bine_vk11;
@@ -532,6 +539,17 @@ void Instance::CreateDevice() {
     ext.depth_clip_control = bine_enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     ext.depth_clip_enable = bine_enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
     ext.vertex_input_dynamic_state = bine_enable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    const bool bine_gplWanted = !bb_env_off("BB_SHADER_PRECOMPILE_GPL");
+    const auto& bine_gplFeats =
+        bine_query.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+    ext.graphics_pipeline_library =
+        bine_gplWanted && bine_gplFeats.graphicsPipelineLibrary &&
+        bine_has(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        bine_has(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    if (ext.graphics_pipeline_library) {
+        bine_enable(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        bine_enable(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    }
     static const bool bine_multiDrawWanted = !bb_env_off("BB_MULTI_DRAW");
     ext.multi_draw = bine_multiDrawWanted && max_multi_draw_count >= 2 &&
                      bine_query.get<vk::PhysicalDeviceMultiDrawFeaturesEXT>().multiDraw &&
@@ -765,6 +783,8 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceDepthClipEnableFeaturesEXT bine_clipEnable{.depthClipEnable = true};
     vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT bine_vertexInput{
         .vertexInputDynamicState = true};
+    vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT bine_gpl{
+        .graphicsPipelineLibrary = true};
     vk::PhysicalDeviceMultiDrawFeaturesEXT bine_multiDraw{.multiDraw = true};
     vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT bine_listRestartEnable{
         .primitiveTopologyListRestart = list_restart,
@@ -828,6 +848,7 @@ void Instance::CreateDevice() {
     bine_linkIf(ext.depth_clip_control, bine_clipControl);
     bine_linkIf(ext.depth_clip_enable, bine_clipEnable);
     bine_linkIf(ext.vertex_input_dynamic_state, bine_vertexInput);
+    bine_linkIf(ext.graphics_pipeline_library, bine_gpl);
     bine_linkIf(ext.multi_draw, bine_multiDraw);
     bine_linkIf(ext.list_restart, bine_listRestartEnable);
     bine_linkIf(ext.barycentric, bine_barycentric);
