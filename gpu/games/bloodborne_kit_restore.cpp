@@ -20,7 +20,6 @@
 //    SprjEventFlagMan ([0x553b100]) to exist.
 #include "bloodborne_kit_restore.h"
 #include "platform/ps4_core_api.h"
-#include "shim/bine_host_bridge.h"
 
 #include <csetjmp>
 #include <cstdio>
@@ -36,11 +35,7 @@
 #include <string>
 #include <vector>
 
-#include "bbgpu.h"
 #include "bbport_guest_code_hooks.h"
-
-extern "C" const char* runtime_file_user_dir(void);
-extern "C" int runtime_savedata_active_slot(char* dir, size_t size);
 
 namespace BbKitRestore {
 namespace {
@@ -90,14 +85,14 @@ bool Read(Addr address, void* out, std::size_t size) {
     }
     sigjmp_buf recover;
     if (sigsetjmp(recover, 0)) {
-        BineHost::SetFaultRecover(nullptr);
+        BinePs4::Host::SetFaultRecover(nullptr);
         return false;
     }
-    BineHost::SetFaultRecover(&recover);
+    BinePs4::Host::SetFaultRecover(&recover);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     std::memcpy(out, reinterpret_cast<const void*>(address), size);
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    BineHost::SetFaultRecover(nullptr);
+    BinePs4::Host::SetFaultRecover(nullptr);
     return true;
 }
 
@@ -253,7 +248,7 @@ void ClearEventFlag(std::uint32_t flag) {
 /// The character save the game uses, and its journal; false before the game opened one.
 bool ActiveSave(std::filesystem::path* save_dir, std::filesystem::path* journal) {
     char dir[1024];
-    const int slot = runtime_savedata_active_slot(dir, sizeof(dir));
+    const int slot = BinePs4::Host::SavedataActiveSlot(dir, sizeof(dir));
     if (slot < 0 || !dir[0]) {
         return false;
     }
@@ -267,7 +262,7 @@ bool ActiveSave(std::filesystem::path* save_dir, std::filesystem::path* journal)
         *save_dir = folder;
     }
     if (journal) {
-        *journal = std::filesystem::path{runtime_file_user_dir()} / "bbsc" / "kit-journal" /
+        *journal = std::filesystem::path{BinePs4::Host::FileUserDir()} / "bbsc" / "kit-journal" /
                    (user + "-" + std::to_string(slot) + ".txt");
     }
     return true;
@@ -322,7 +317,7 @@ bool LoadJournal(const std::filesystem::path& journal, std::vector<Give>& gives,
 bool BackupSave(const std::filesystem::path& save_dir) {
     namespace fs = std::filesystem;
     const s64 stamp = BbTime::WallSeconds();
-    const fs::path target = fs::path{runtime_file_user_dir()} / "save-backups" /
+    const fs::path target = fs::path{BinePs4::Host::FileUserDir()} / "save-backups" /
                             ("before-kit-restore-" + std::to_string(stamp)) / save_dir.filename();
     std::error_code ec;
     fs::create_directories(target.parent_path(), ec);
@@ -344,7 +339,7 @@ std::chrono::steady_clock::time_point next_check{}, banner_until{};
 bool banner_shown = false;
 
 void ShowBanner(const char* text) {
-    bbgpu_overlay_banner(text);
+    if (const auto* s = BinePs4::Settings(); s && s->overlay_banner) s->overlay_banner(text);
     banner_shown = true;
     banner_until = std::chrono::steady_clock::now() + std::chrono::seconds(8);
 }
@@ -438,7 +433,7 @@ void Restore(Addr chr) {
 void PS4_SYSV_ABI OnGameTick(std::uint64_t, const Core::GuestRegisterSnapshot*) {
     const auto now = std::chrono::steady_clock::now();
     if (banner_shown && now >= banner_until) {
-        bbgpu_overlay_banner(nullptr);
+        if (const auto* s = BinePs4::Settings(); s && s->overlay_banner) s->overlay_banner(nullptr);
         banner_shown = false;
     }
     if (now < next_check) {

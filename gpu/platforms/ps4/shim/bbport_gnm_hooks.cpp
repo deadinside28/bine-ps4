@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_map_near.h"
 #include "platform/ps4_core_api.h"
+#include "platform/ps4_host_bridge.h"
 #include "bbport_gnm_hooks.h"
 #include "bbport_guest_code_hooks.h"
 #include "gnm_state.h"
 #include "gnm_lib/bbport_hot_consts.h"
 #include "cp/cp_diagnostics.h"
-#include "render/game_vk_recorder.h"
 
 #include <algorithm>
 #include <array>
@@ -839,7 +839,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk) {
     // point; they need the shadow state, initialised once the build table is chosen. The Ready
     // draw pool (BB_V2_READY_DRAW_POOL=shadow) is fed by the same record, so PassWanted() asks
     // for the capture too: one flag has to raise the whole path.
-    const bool on_demand_admit = Vulkan::GameVkDirect::OnDemandAdmitEnabled();
+    const bool on_demand_admit = BinePs4::GameVk()->on_demand_admit_enabled() != 0;
     const bool shadow_requested = bb_env_on("BB_GNM_SHADOW") || bb_env_on("BB_GNM_READY_PROBE") ||
                                   bb_env("BB_GNM_READY_CAPTURE") != nullptr ||
                                   (!on_demand_admit && BbGnmShadow::PassWanted());

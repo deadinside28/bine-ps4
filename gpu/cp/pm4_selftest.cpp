@@ -13,8 +13,6 @@
 
 #include "cp/cp_packets.h"
 
-extern "C" std::uintptr_t runtime_memory_resolve(const char* name);
-
 namespace BbCp::Pm4SelfTest {
 
 namespace {
@@ -143,8 +141,8 @@ State state;
 VAddr AllocateScratch() {
     using Allocate = int32_t PS4_SYSV_ABI (*)(int64_t, int64_t, u64, u64, int, int64_t*);
     using Map = int32_t PS4_SYSV_ABI (*)(void**, u64, int, int, int64_t, u64);
-    const auto allocate = reinterpret_cast<Allocate>(runtime_memory_resolve("rTXw65xmLIA#p#J"));
-    const auto map = reinterpret_cast<Map>(runtime_memory_resolve("L-Q3LEjIbgA#p#J"));
+    const auto allocate = reinterpret_cast<Allocate>(BinePs4::Host::MemoryResolve("rTXw65xmLIA#p#J"));
+    const auto map = reinterpret_cast<Map>(BinePs4::Host::MemoryResolve("L-Q3LEjIbgA#p#J"));
     if (!allocate || !map) {
         return 0;
     }

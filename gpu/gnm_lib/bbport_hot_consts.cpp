@@ -19,11 +19,6 @@
 #endif
 #endif
 
-extern "C" std::uint64_t runtime_tsc_frequency(void);
-// The guest's VMA table (runtime_memory.c): its kind (direct type, flexible) for class Other.
-extern "C" int runtime_memory_vma_info(std::uintptr_t address, int* prot, int* type,
-                                       std::uintptr_t* end);
-
 namespace BbHotConsts {
 
 std::atomic<bool> g_census_enabled{false};
@@ -60,7 +55,7 @@ u64 Now() {
 
 u64 RecentTicks() {
     static const u64 ticks = [] {
-        const u64 hz = std::max<u64>(1, runtime_tsc_frequency());
+        const u64 hz = std::max<u64>(1, BinePs4::Host::TscFrequency());
         return std::max<u64>(1, hz * kRecentMicroseconds / 1'000'000);
     }();
     return ticks;
@@ -163,7 +158,7 @@ OtherKind QueryOtherKind(u64 address) {
     int prot = 0;
     int type = -1;
     std::uintptr_t end = 0;
-    if (!runtime_memory_vma_info(address, &prot, &type, &end)) {
+    if (!BinePs4::Host::VmaInfo(address, &prot, &type, &end)) {
         return Unmapped;
     }
     if (type < 0) {
@@ -421,7 +416,7 @@ void Report() {
     if (!CensusEnabled()) {
         return;
     }
-    const u64 hz = std::max<u64>(1, runtime_tsc_frequency());
+    const u64 hz = std::max<u64>(1, BinePs4::Host::TscFrequency());
     std::array<u64, OriginCount> bindings{}, bytes{}, cycles{}, copied{}, copied_bindings{};
     u64 total_bindings = 0, total_bytes = 0, total_cycles = 0, total_copied = 0,
         total_copied_bindings = 0;

@@ -5,7 +5,7 @@
 
 #include <atomic>
 
-#include "render/v2_ready.h"
+#include "platform/ps4_host_bridge.h"
 #include "resources/ready_value_shadow.h"
 
 namespace BbResources::ReadyValues {
@@ -23,10 +23,11 @@ std::atomic<u64> g_image_gen[kImageGenSlots];
 
 ValueEpoch CaptureRaw() noexcept {
     ValueEpoch epoch{};
-    epoch.table_epoch = Vulkan::V2Ready::CurrentEpoch();
-    epoch.invalidation_epoch = Vulkan::V2Ready::InvalidationEpoch();
-    epoch.registration_seq = Vulkan::V2Ready::RegistrationSeq();
-    epoch.published_seq = Vulkan::V2Ready::PublishedSeq();
+    const auto* r = BinePs4::Ready();
+    epoch.table_epoch = (r && r->current_epoch) ? r->current_epoch() : 0u;
+    epoch.invalidation_epoch = (r && r->invalidation_epoch) ? r->invalidation_epoch() : 0ull;
+    epoch.registration_seq = (r && r->registration_seq) ? r->registration_seq() : 0ull;
+    epoch.published_seq = (r && r->published_seq) ? r->published_seq() : 0ull;
     epoch.local_epoch = g_local_epoch.load(std::memory_order_acquire);
     epoch.stamp = g_memo_stamp.load(std::memory_order_acquire);
     return epoch;
@@ -45,7 +46,8 @@ ValueEpoch CaptureMemoEpoch() noexcept {
 
 ValueEpoch CaptureValueEpoch() noexcept {
     ValueEpoch epoch = CaptureRaw();
-    epoch.table_quiet = !Vulkan::V2Ready::HasTableFlushWork();
+    const auto* r = BinePs4::Ready();
+    epoch.table_quiet = !(r && r->has_table_flush_work && r->has_table_flush_work() != 0);
     return epoch;
 }
 

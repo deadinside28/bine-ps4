@@ -11,12 +11,11 @@
 #include <array>
 
 #include "platform/ps4_core_api.h"
-#include "textures/types.h"
 
 namespace Vulkan::V2Ready {
 
 void NoteImageIndex(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
-                    u32 epoch, VideoCore::ImageId image_id);
+                    u32 epoch, u32 image_id = ~0u);
 void NoteSamplerIndex(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
                       u32 epoch);
 /// False when the key was not registered under `epoch`: the shader then runs the hash lookup.
@@ -26,7 +25,7 @@ void NoteSamplerIndex(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindle
                                       u32& out_index);
 /// NoteImageDeleted: the image table entries of the image are cleared without an epoch change,
 /// so the host mirror must drop them too.
-void NoteImageIndexDeleted(VideoCore::ImageId image_id) noexcept;
+void NoteImageIndexDeleted(u32 image_id) noexcept;
 /// Telemetry: entries the host mirror holds.
 [[nodiscard]] u64 ImageIndexEntries() noexcept;
 [[nodiscard]] u64 SamplerIndexEntries() noexcept;

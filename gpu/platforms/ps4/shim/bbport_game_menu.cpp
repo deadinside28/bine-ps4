@@ -22,7 +22,6 @@
 #include <SDL3/SDL_events.h>
 
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include <fmt/format.h>
 
 namespace BbGameMenu {
@@ -131,9 +130,9 @@ std::atomic<GameLanguage> game_language{GameLanguage::Unknown};
 
 bool RussianTexts() {
     const GameLanguage game = game_language.load();
-    return game == GameLanguage::Unknown
-               ? BbSettings::Get().menu_language == BbSettings::MenuLanguage::Russian
-               : game == GameLanguage::Russian;
+    const auto* s = BinePs4::Settings();
+    const bool ui_ru = s && s->get_i32 && s->get_i32(BINE_SET_MENU_LANGUAGE) != 0;
+    return game == GameLanguage::Unknown ? ui_ru : game == GameLanguage::Russian;
 }
 
 // Texts that change while the game runs (the chosen aspect ratio's resolutions, "Auto (21:9)"):
@@ -177,8 +176,9 @@ const char16_t* TextOf(u32 id) {
 }
 
 // ---- The port's values the game's rows edit (ints: the list rows bind ints). ----
+namespace Sh = BinePs4::SettingsHelpers;
 enum Field : int {
-    Aspect, OutputRes, Upscaler, Preset, Sharpness, ModelLod, TextureQuality, FirstEffect, FieldCount = FirstEffect + BbSettings::EffectCount
+    Aspect, OutputRes, Upscaler, Preset, Sharpness, ModelLod, TextureQuality, FirstEffect, FieldCount = FirstEffect + Sh::EffectCountMax
 };
 int values[FieldCount];  // what the game's rows show and change (list rows bind ints)
 u8 bytes[FieldCount];    // the same for toggle and slider rows (they bind bytes)
@@ -190,28 +190,38 @@ std::atomic<bool> values_valid{false};
 constexpr float SharpnessStep = 0.2f; // the game's slider: 0..10 -> 0.0 .. 2.0
 constexpr int SharpnessSteps = 11;
 constexpr int LodValues[] = {-2, 0, 1, 2};
-/// The resolution row's values: the outputs of the aspect ratio it shows (value i: entry i). Set
-/// when the page is built and when another aspect ratio is chosen on it (RefreshOutputRow, the
-/// game's menu thread; Poll reads it once the rows have rested).
-BbSettings::OutputList menu_outputs;
+struct MenuOutputList {
+    std::array<BineOutputSize, OutputSlots> sizes{};
+    int count = 0;
+};
+MenuOutputList menu_outputs;
 int output_row_aspect = -1; ///< the aspect ratio the resolution row shows
 
-BbSettings::OutputSize MenuOutput(int aspect, int index) {
-    if (menu_outputs.count == 0) return BbSettings::NearestOutput(aspect, BbSettings::OutputDefault);
-    return BbSettings::NearestOutput(aspect, menu_outputs.sizes[std::clamp(index, 0, menu_outputs.count - 1)]);
+BineOutputSize NearestOut(int aspect, BineOutputSize size) {
+    const auto* s = BinePs4::Settings();
+    return (s && s->nearest_output) ? s->nearest_output(aspect, size) : size;
+}
+
+BineOutputSize MenuOutput(int aspect, int index) {
+    if (menu_outputs.count == 0) return NearestOut(aspect, Sh::OutputDefault);
+    return NearestOut(aspect, menu_outputs.sizes[std::clamp(index, 0, menu_outputs.count - 1)]);
 }
 
 /// The resolution row's value of `output` (0 if none).
-int MenuOutputIndex(int aspect, BbSettings::OutputSize output) {
+int MenuOutputIndex(int aspect, BineOutputSize output) {
     for (int i = 0; i < menu_outputs.count; ++i) {
-        if (MenuOutput(aspect, i) == output) return i;
+        const auto m = MenuOutput(aspect, i);
+        if (m.width == output.width && m.height == output.height) return i;
     }
     return 0;
 }
 
 /// The resolution row's texts for `aspect`, "Auto (..)" for the monitor's aspect ratio.
 void RefreshOutputs(int aspect) {
-    const std::string group = BbSettings::AspectKey(BbSettings::ResolvedAspect(BbSettings::AspectAuto));
+    const auto* s = BinePs4::Settings();
+    const int res_aspect = (s && s->resolved_aspect) ? s->resolved_aspect(Sh::AspectAuto) : aspect;
+    const char* key = (s && s->aspect_key) ? s->aspect_key(res_aspect) : "16:9";
+    const std::string group = key ? key : "16:9";
     SetDynamic(AutoText, ("Auto (" + group + ")").c_str(), ("Авто (" + group + ")").c_str());
     for (int i = 0; i < int(OutputSlots); ++i) {
         const auto o = MenuOutput(aspect, i);
@@ -220,38 +230,53 @@ void RefreshOutputs(int aspect) {
     }
 }
 
-/// The rows' values of settings `s`.
-void Fill(const BbSettings::Values& s, int* values) {
-    values[Aspect] = s.aspect;
-    values[OutputRes] = MenuOutputIndex(s.aspect, BbSettings::NearestOutput(
-                                                      s.aspect, BbSettings::UnpackSize(s.output_res)));
-    values[Upscaler] = s.upscaler;
-    values[Preset] = s.preset;
-    // One slider for both: 0 is sharpening off.
-    values[Sharpness] =
-        s.sharpen ? std::clamp(int(std::lround(s.sharpness / SharpnessStep)), 1, SharpnessSteps - 1) : 0;
-    values[ModelLod] = 1;
-    for (int i = 0; i < 4; ++i) {
-        if (LodValues[i] == s.model_lod) values[ModelLod] = i;
+void QueryOutputs(int aspect) {
+    menu_outputs = {};
+    const auto* s = BinePs4::Settings();
+    if (s && s->get_outputs) {
+        menu_outputs.count =
+            std::clamp(s->get_outputs(aspect, menu_outputs.sizes.data(), int(OutputSlots)), 0,
+                       int(OutputSlots));
     }
-    values[TextureQuality] = std::clamp(int(s.texture_quality), 0, BbSettings::TqCount - 1);
-    for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        values[FirstEffect + e] = s.effects[e];
+}
+
+void FillFromLive(int* out) {
+    const auto* s = BinePs4::Settings();
+    const int aspect = (s && s->get_i32) ? s->get_i32(BINE_SET_ASPECT) : Sh::AspectAuto;
+    const u32 output_res = (s && s->get_i32) ? u32(s->get_i32(BINE_SET_OUTPUT_RES))
+                                             : Sh::PackSize(Sh::OutputDefault);
+    out[Aspect] = aspect;
+    out[OutputRes] = MenuOutputIndex(aspect, NearestOut(aspect, Sh::UnpackSize(output_res)));
+    out[Upscaler] = (s && s->get_i32) ? s->get_i32(BINE_SET_UPSCALER) : Sh::UpscalerFsr3;
+    out[Preset] = (s && s->get_i32) ? s->get_i32(BINE_SET_PRESET) : 0;
+    const bool sharpen = s && s->get_i32 && s->get_i32(BINE_SET_SHARPEN) != 0;
+    const float sharpness = (s && s->get_f32) ? s->get_f32(BINE_SET_SHARPNESS) : 0.0f;
+    out[Sharpness] = sharpen ? std::clamp(int(std::lround(sharpness / SharpnessStep)), 1, SharpnessSteps - 1) : 0;
+    const int lod = (s && s->get_i32) ? s->get_i32(BINE_SET_MODEL_LOD) : 0;
+    out[ModelLod] = 1;
+    for (int i = 0; i < 4; ++i) {
+        if (LodValues[i] == lod) out[ModelLod] = i;
+    }
+    const int tq = (s && s->get_i32) ? s->get_i32(BINE_SET_TEXTURE_QUALITY) : 0;
+    out[TextureQuality] = std::clamp(tq, 0, Sh::TqCount - 1);
+    const int n_eff = std::clamp(Sh::EffectCount(), 0, Sh::EffectCountMax);
+    for (int e = 0; e < n_eff; ++e) {
+        out[FirstEffect + e] = (s && s->get_effect && s->get_effect(e) != 0) ? 1 : 0;
     }
 }
 
 void LoadValues() {
-    const int aspect = BbSettings::Get().aspect;
-    menu_outputs = BbSettings::Outputs(aspect);
+    const auto* s = BinePs4::Settings();
+    const int aspect = (s && s->get_i32) ? s->get_i32(BINE_SET_ASPECT) : Sh::AspectAuto;
+    QueryOutputs(aspect);
     RefreshOutputs(aspect);
-    Fill(BbSettings::Get(), values);
+    FillFromLive(values);
     output_row_aspect = values[Aspect];
     for (int f = 0; f < FieldCount; ++f) {
         bytes[f] = u8(values[f]);
     }
     // "Default" on the page: the game's resolution in this list.
-    default_values[OutputRes] =
-        MenuOutputIndex(aspect, BbSettings::NearestOutput(aspect, BbSettings::OutputDefault));
+    default_values[OutputRes] = MenuOutputIndex(aspect, NearestOut(aspect, Sh::OutputDefault));
     std::memcpy(applied, values, sizeof(values));
     values_valid = true;
 }
@@ -302,8 +327,10 @@ void DefineTexts() {
         "Готового кадра: шире - больше видно по бокам, интерфейс у краёв экрана",
         [] {
             std::vector<u32> aspects = {AutoText};
-            for (int a = BbSettings::AspectAuto + 1; a < BbSettings::AspectCount; ++a) {
-                aspects.push_back(AddText(BbSettings::AspectKey(a), BbSettings::AspectKey(a)));
+            const auto* s = BinePs4::Settings();
+            for (int a = Sh::AspectAuto + 1; a < Sh::AspectCount; ++a) {
+                const char* key = (s && s->aspect_key) ? s->aspect_key(a) : "";
+                aspects.push_back(AddText(key, key));
             }
             return aspects;
         }(),
@@ -372,21 +399,27 @@ void DefineTexts() {
         {"debug_menu", "Debug menu", "Debug menu", "The game's debug menu (requires font files)",
          "Отладочное меню игры (нужны файлы шрифтов)", false},
     };
-    for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        const auto& effect = BbSettings::Effects[e];
+    const auto* s = BinePs4::Settings();
+    const int n_eff = std::clamp(Sh::EffectCount(), 0, Sh::EffectCountMax);
+    for (int e = 0; e < n_eff; ++e) {
+        const char *ekey = "", *elabel = "", *elabel_ru = "";
+        int32_t edef = 0, ehot = 0;
+        if (!s || !s->effect_info || !s->effect_info(e, &ekey, &elabel, &elabel_ru, &edef, &ehot)) {
+            continue;
+        }
         const Short* name = nullptr;
-        for (const Short& s : shorts) {
-            if (std::strcmp(s.key, effect.key) == 0) name = &s;
+        for (const Short& sh : shorts) {
+            if (std::strcmp(sh.key, ekey) == 0) name = &sh;
         }
         if ((name && !name->graphics) || pages.back().rows.size() == pages.back().layout->rows) {
             continue; // the overlay menu and the launcher have it
         }
         // A new effect without a short name: its full label.
-        const bool live = BbSettings::IsHotEffect(e);
-        const std::string help_en = std::string(name ? name->help_en : effect.label) + (live ? "" : " (after a restart)");
+        const bool live = ehot != 0;
+        const std::string help_en = std::string(name ? name->help_en : elabel) + (live ? "" : " (after a restart)");
         const std::string help_ru =
-            std::string(name ? name->help_ru : effect.label_ru) + (live ? "" : " (после перезапуска)");
-        row(Field(FirstEffect + e), name ? name->en : effect.label, name ? name->ru : effect.label_ru,
+            std::string(name ? name->help_ru : elabel_ru) + (live ? "" : " (после перезапуска)");
+        row(Field(FirstEffect + e), name ? name->en : elabel, name ? name->ru : elabel_ru,
             help_en.c_str(), help_ru.c_str(), toggle);
     }
     exit_name = AddText("Exit to desktop", "Выйти на рабочий стол");
@@ -445,23 +478,24 @@ void MakeTexts(u8* pair, u32 name, u32 help) {
 
 /// Upscalers this GPU and build can run (known once the device exists, before any menu).
 bool UpscalerAvailable(int i) {
-    const auto& s = BbSettings::Get();
-    return i == BbSettings::UpscalerFsr4     ? s.fsr4_supported.load()
-           : i == BbSettings::UpscalerFsr411 ? s.fsr411_supported.load()
-           : i == BbSettings::UpscalerDlss   ? s.dlss_supported.load()
-           : i == BbSettings::UpscalerFsrAmd ? s.fsr_amd_supported.load()
-                                             : true;
+    const auto* s = BinePs4::Settings();
+    if (!s || !s->get_i32) return i == Sh::UpscalerOff || i == Sh::UpscalerFsr3 || i == Sh::UpscalerTaa || i == Sh::UpscalerFsr1;
+    return i == Sh::UpscalerFsr4     ? s->get_i32(BINE_SET_FSR4_SUPPORTED) != 0
+           : i == Sh::UpscalerFsr411 ? s->get_i32(BINE_SET_FSR411_SUPPORTED) != 0
+           : i == Sh::UpscalerDlss   ? s->get_i32(BINE_SET_DLSS_SUPPORTED) != 0
+           : i == Sh::UpscalerFsrAmd ? s->get_i32(BINE_SET_FSR_AMD_SUPPORTED) != 0
+                                     : true;
 }
 
 /// Another aspect ratio chosen on the page: the resolution row gets that aspect ratio's outputs
 /// as its values (as many; the texts are looked up in the port's buffers, RefreshOutputs, when the
 /// row shows them) and keeps the chosen height.
 void RefreshOutputRow(u8* row) {
-    const int aspect = std::clamp(values[Aspect], 0, BbSettings::AspectCount - 1);
+    const int aspect = std::clamp(values[Aspect], 0, Sh::AspectCount - 1);
     if (aspect == output_row_aspect) return;
-    const BbSettings::OutputSize shown = MenuOutput(output_row_aspect, values[OutputRes]);
+    const BineOutputSize shown = MenuOutput(output_row_aspect, values[OutputRes]);
     output_row_aspect = aspect;
-    menu_outputs = BbSettings::Outputs(aspect);
+    QueryOutputs(aspect);
     RefreshOutputs(aspect);
     u8* items = row + RowValues;
     items += (0 - reinterpret_cast<std::uintptr_t>(items)) & 7;
@@ -481,9 +515,9 @@ void RefreshOutputRow(u8* row) {
         count = want;
         Game<void (PS4_SYSV_ABI*)(void*, u32)>(ListSetCount)(row + RowList, u32(want));
     }
-    const int value = MenuOutputIndex(aspect, BbSettings::NearestOutput(aspect, shown));
+    const int value = MenuOutputIndex(aspect, NearestOut(aspect, shown));
     values[OutputRes] = value;
-    default_values[OutputRes] = MenuOutputIndex(aspect, BbSettings::NearestOutput(aspect, BbSettings::OutputDefault));
+    default_values[OutputRes] = MenuOutputIndex(aspect, NearestOut(aspect, Sh::OutputDefault));
     *reinterpret_cast<int*>(row + RowDefault) = default_values[OutputRes];
     Game<int (PS4_SYSV_ABI*)(void*, u32)>(ListSelect)(row + RowList, u32(value));
     Game<void (PS4_SYSV_ABI*)(void*)>(ListShow)(row + RowList);
@@ -777,10 +811,21 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             byte_field[r.field] = r.kind == Kind::Toggle || r.kind == Kind::Slider;
         }
     }
-    static const BbSettings::Values defaults;
-    Fill(defaults, default_values);
-    for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        default_values[FirstEffect + e] = BbSettings::Effects[e].default_on;
+    default_values[Aspect] = Sh::AspectAuto;
+    default_values[OutputRes] = MenuOutputIndex(Sh::AspectAuto, NearestOut(Sh::AspectAuto, Sh::OutputDefault));
+    default_values[Upscaler] = Sh::UpscalerFsr3;
+    default_values[Preset] = 0;
+    default_values[Sharpness] = 0;
+    default_values[ModelLod] = 1;
+    default_values[TextureQuality] = Sh::TqAuto;
+    const auto* s = BinePs4::Settings();
+    const int n_eff = std::clamp(Sh::EffectCount(), 0, Sh::EffectCountMax);
+    for (int e = 0; e < n_eff; ++e) {
+        int32_t edef = 0;
+        if (s && s->effect_info) {
+            s->effect_info(e, nullptr, nullptr, nullptr, &edef, nullptr);
+        }
+        default_values[FirstEffect + e] = edef;
     }
     for (int f = 0; f < FieldCount; ++f) {
         default_bytes[f] = u8(default_values[f]);
@@ -834,38 +879,48 @@ void Poll() {
     if (std::memcmp(now_values, applied, sizeof(now_values)) == 0) {
         return;
     }
-    auto& s = BbSettings::Get();
+    const auto* s = BinePs4::Settings();
+    if (!s) return;
     if (now_values[Aspect] != applied[Aspect]) {
         // Another aspect ratio keeps the resolution row's height (its texts show the new
         // aspect ratio's sizes, RefreshOutputRow).
-        const int aspect = std::clamp(now_values[Aspect], 0, BbSettings::AspectCount - 1);
-        s.output_res = BbSettings::PackSize(MenuOutput(aspect, now_values[OutputRes]));
-        s.output_auto = false;
-        s.aspect = aspect;
+        const int aspect = std::clamp(now_values[Aspect], 0, Sh::AspectCount - 1);
+        if (s->set_i32) {
+            s->set_i32(BINE_SET_OUTPUT_RES, int32_t(Sh::PackSize(MenuOutput(aspect, now_values[OutputRes]))));
+            s->set_i32(BINE_SET_OUTPUT_AUTO, 0);
+            s->set_i32(BINE_SET_ASPECT, aspect);
+        }
     } else if (now_values[OutputRes] != applied[OutputRes]) {
-        s.output_res = BbSettings::PackSize(MenuOutput(s.aspect, now_values[OutputRes]));
-        s.output_auto = false;
+        const int cur_aspect = s->get_i32 ? s->get_i32(BINE_SET_ASPECT) : Sh::AspectAuto;
+        if (s->set_i32) {
+            s->set_i32(BINE_SET_OUTPUT_RES, int32_t(Sh::PackSize(MenuOutput(cur_aspect, now_values[OutputRes]))));
+            s->set_i32(BINE_SET_OUTPUT_AUTO, 0);
+        }
     }
-    const int upscaler = std::clamp(now_values[Upscaler], 0, BbSettings::UpscalerCount - 1);
-    s.upscaler = UpscalerAvailable(upscaler) ? upscaler : int(BbSettings::UpscalerFsr3);
-    s.preset = std::clamp(now_values[Preset], 0, BbSettings::PresetCount - 1);
-    s.sharpen = now_values[Sharpness] != 0;
-    if (now_values[Sharpness] != 0) {
-        s.sharpness = std::clamp(now_values[Sharpness], 0, SharpnessSteps - 1) * SharpnessStep;
+    const int upscaler = std::clamp(now_values[Upscaler], 0, Sh::UpscalerCount - 1);
+    if (s->set_i32) {
+        s->set_i32(BINE_SET_UPSCALER, UpscalerAvailable(upscaler) ? upscaler : int(Sh::UpscalerFsr3));
+        s->set_i32(BINE_SET_PRESET, std::clamp(now_values[Preset], 0, Sh::PresetCount - 1));
+        s->set_i32(BINE_SET_SHARPEN, now_values[Sharpness] != 0 ? 1 : 0);
+        s->set_i32(BINE_SET_MODEL_LOD, LodValues[std::clamp(now_values[ModelLod], 0, 3)]);
+        s->set_i32(BINE_SET_TEXTURE_QUALITY, std::clamp(now_values[TextureQuality], 0, Sh::TqCount - 1));
     }
-    s.model_lod = LodValues[std::clamp(now_values[ModelLod], 0, 3)];
-    s.texture_quality = std::clamp(now_values[TextureQuality], 0, BbSettings::TqCount - 1);
-    for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        s.effects[e] = now_values[FirstEffect + e] != 0;
+    if (now_values[Sharpness] != 0 && s->set_f32) {
+        s->set_f32(BINE_SET_SHARPNESS, std::clamp(now_values[Sharpness], 0, SharpnessSteps - 1) * SharpnessStep);
+    }
+    const int n_eff = std::clamp(Sh::EffectCount(), 0, Sh::EffectCountMax);
+    for (int e = 0; e < n_eff; ++e) {
+        if (s->set_effect) s->set_effect(e, now_values[FirstEffect + e] != 0 ? 1 : 0);
     }
     // The game's AA switch here sets the anti-aliasing choice (the overlay has all of them).
-    const int game_aa = FirstEffect + BbSettings::GameAaEffect;
-    if (now_values[game_aa] != applied[game_aa]) {
-        s.anti_aliasing = now_values[game_aa] ? int(BbSettings::AaGame) : int(BbSettings::AaOff);
+    constexpr int GameAaEffect = 4;
+    const int game_aa = FirstEffect + GameAaEffect;
+    if (now_values[game_aa] != applied[game_aa] && s->set_i32) {
+        s->set_i32(BINE_SET_ANTI_ALIASING, now_values[game_aa] ? int(Sh::AaGame) : int(Sh::AaOff));
     }
     BbGuestHooks::ApplyGameEffects();
     std::memcpy(applied, now_values, sizeof(now_values));
-    BbSettings::Save();
+    if (s->save) s->save();
 }
 
 } // namespace BbGameMenu

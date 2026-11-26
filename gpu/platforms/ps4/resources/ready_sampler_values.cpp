@@ -6,7 +6,7 @@
 #include <span>
 
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
-#include "render/shader_v2.h"
+#include "platform/ps4_host_bridge.h"
 #include "resources/ready_value_cache.h"
 #include "resources/ready_value_key.h"
 #include "resources/ready_value_table.h"
@@ -34,9 +34,14 @@ SamplerValueKey MakeKey(const std::array<u32, 4>& words, u32 usage, u32 sampler_
 SamplerValue Derive(const std::array<u32, 4>& words, u32 usage, u32 sampler_edits,
                     bool apply_scene_mip_bias) noexcept {
     SamplerValue value{};
-    value.matched = Vulkan::ShaderV2::MatchReadySamplerSlot(
-        std::span<const u32, 4>{words}, u16(usage), sampler_edits, value.spec_key, value.is_null,
-        apply_scene_mip_bias);
+    const auto* r = BinePs4::Ready();
+    if (r && r->match_ready_sampler_slot) {
+        std::int32_t is_null = 0;
+        value.matched = r->match_ready_sampler_slot(
+                            words.data(), u16(usage), sampler_edits, &value.spec_key, &is_null,
+                            apply_scene_mip_bias ? 1 : 0) != 0;
+        value.is_null = is_null != 0;
+    }
     return value;
 }
 } // namespace

@@ -3,21 +3,21 @@
 // BB_GAME_VK_IDLE_FLUSH: the switch and the thresholds (render/game_vk_idle_flush.h).
 #include "render/game_vk_idle_flush.h"
 
-#include "render/game_vk_recorder.h"
 #include "platform/ps4_core_api.h"
+#include "platform/ps4_host_bridge.h"
 
 namespace Vulkan {
 
 bool GameVkIdleFlushEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_IDLE_FLUSH");
-    return enabled;
+    static const bool flag = bb_env_on("BB_GAME_VK_IDLE_FLUSH");
+    return flag;
 }
 
 bool GameVkIdleFlushCounts() noexcept {
     // The direct recorder owns the spans this policy hands over; with it off the decode path is
     // the old one and its draw pipe has its own BB_IDLE_FLUSH_DRAWS.
-    static const bool counts = GameVkIdleFlushEnabled() && GameVkDirect::Enabled();
-    return counts;
+    const auto* gv = BinePs4::GameVk();
+    return GameVkIdleFlushEnabled() && gv && gv->enabled && gv->enabled() != 0;
 }
 
 GameVkIdleFlushPolicy GameVkIdleFlushConfig() noexcept {

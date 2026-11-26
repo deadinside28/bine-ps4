@@ -28,10 +28,12 @@ extern std::atomic<const BineGameHints*> g_game_hints;
 extern std::atomic<const BineRuntimeServices*> g_runtime_services;
 extern std::atomic<const BineCoreApi*> g_core_api;
 extern std::atomic<GameProfileSelectFn> g_profile_select;
+extern std::atomic<const BineFrontendUiHooks*> g_frontend_hooks;
 extern BineGuestMemoryOps g_default_guest_memory;
 extern BineModHostOps g_default_mod_host;
 extern BineGameHints g_default_game_hints;
 extern BineRuntimeServices g_default_runtime_services;
+extern BineFrontendUiHooks g_default_frontend_hooks;
 extern thread_local sigjmp_buf* g_fallback_fault_recover;
 } // namespace detail
 
@@ -41,6 +43,7 @@ void RegisterGameHints(const BineGameHints* hints) noexcept;
 void RegisterRuntimeServices(const BineRuntimeServices* svc) noexcept;
 void RegisterCoreApi(const BineCoreApi* api) noexcept;
 void RegisterGameProfileSelector(GameProfileSelectFn fn) noexcept;
+int RegisterFrontendUiHooks(const BineFrontendUiHooks* hooks) noexcept;
 
 /// Hot-path table pointers (safe to cache locally in per-frame / per-draw callers).
 [[nodiscard]] inline const BineGuestMemoryOps* GuestMemory() noexcept {
@@ -759,6 +762,49 @@ inline void InstallGameHooks(void (*fresh_range)(std::uint64_t, std::uint64_t),
         return {};
     }
     return {h->mod_functions, h->mod_function_count};
+}
+
+inline void NoteGpuWrite(std::uint64_t address, std::uint64_t size, std::uint32_t tid,
+                         std::uint32_t source) noexcept {
+    const BineFrontendUiHooks* h = detail::g_frontend_hooks.load(std::memory_order_acquire);
+    if (h && h->note_gpu_write) {
+        h->note_gpu_write(address, size, tid, source);
+    }
+}
+
+inline void NoteMirrorCopy(std::uint64_t address, std::uint64_t size) noexcept {
+    const BineFrontendUiHooks* h = detail::g_frontend_hooks.load(std::memory_order_acquire);
+    if (h && h->note_mirror_copy) {
+        h->note_mirror_copy(address, size);
+    }
+}
+
+inline void ApplyGameEffects() noexcept {
+    const BineFrontendUiHooks* h = detail::g_frontend_hooks.load(std::memory_order_acquire);
+    if (h && h->apply_game_effects) {
+        h->apply_game_effects();
+    }
+}
+
+[[nodiscard]] inline int32_t FrameRateLimit() noexcept {
+    const BineFrontendUiHooks* h = detail::g_frontend_hooks.load(std::memory_order_acquire);
+    return (h && h->frame_rate_limit) ? h->frame_rate_limit() : 0;
+}
+
+inline void FrameRateSetLimit(int32_t fps) noexcept {
+    const BineFrontendUiHooks* h = detail::g_frontend_hooks.load(std::memory_order_acquire);
+    if (h && h->frame_rate_set_limit) {
+        h->frame_rate_set_limit(fps);
+    }
+}
+
+[[nodiscard]] inline bool InstallGuestCodeHook(void* address, const uint8_t* expected_bytes,
+                                               size_t expected_len, uint64_t tag, void* hook_fn,
+                                               size_t skip_bytes = 0) noexcept {
+    const BineFrontendUiHooks* h = detail::g_frontend_hooks.load(std::memory_order_acquire);
+    return h && h->install_guest_code_hook &&
+           h->install_guest_code_hook(reinterpret_cast<uint64_t>(address), expected_bytes,
+                                      expected_len, tag, hook_fn, skip_bytes) != 0;
 }
 
 } // namespace BineHost

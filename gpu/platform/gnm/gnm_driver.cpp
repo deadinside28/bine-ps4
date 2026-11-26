@@ -31,30 +31,18 @@
 #include "bbport_gnm_hooks.h"
 #include "bbport_fx_init_clear.h"
 #include "bbport_heap_sites.h"
-#include "bbport_timeline.h"
-#include "bbport_toggles.h"
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
 #include "platform/videoout/videoout.h"
 #include "platform/errors.h"
-#include "shim/bine_host_bridge.h"
 #include "platform/gnm/gnm.h"
 #include "platform/gnm/gnm_init_state.h"
 #include "platform/gnm/gnm_pm4.h"
 #include "platform/interrupts.h"
 #include "cp/command_processor.h"
-#include "render/presenter.h"
-#include "render/rasterizer.h"
+#include "platform/ps4_host_bridge.h"
 
-namespace Frontend {
-class WindowSDL;
-}
-extern Frontend::WindowSDL* g_window;
-std::unique_ptr<Vulkan::Presenter> presenter;
 std::unique_ptr<BbCp::CommandProcessor> liverpool;
-
-extern "C" std::uint64_t runtime_heap_growths(void);
-
 
 namespace BbGnm {
 
@@ -119,11 +107,12 @@ u32 SubmitsAhead() {
 }
 
 void AddWait(std::chrono::steady_clock::time_point start) {
-    BbStats::gnm_frame_waits.fetch_add(1, std::memory_order_relaxed);
-    BbStats::gnm_frame_wait_ns.fetch_add(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
-            .count(),
-        std::memory_order_relaxed);
+    BinePs4::Stats::Add(BINE_STAT_GNM_FRAME_WAITS, 1);
+    BinePs4::Stats::Add(
+        BINE_STAT_GNM_FRAME_WAIT_NS,
+        u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count()));
 }
 
 /// Until the GPU has finished every frame submitted so far.
@@ -132,11 +121,11 @@ void WaitPreviousFrame() {
     if (pacing.frames_retired >= pacing.frames_submitted) {
         return;
     }
-    BbTimeline::Note(BbTimeline::GuestWaitBegin, pacing.frames_submitted);
+    BinePs4::Timeline::Note(BinePs4::Timeline::GuestWaitBegin, pacing.frames_submitted);
     const auto start = std::chrono::steady_clock::now();
     pacing.cv.wait(lock, [] { return pacing.frames_retired >= pacing.frames_submitted; });
     AddWait(start);
-    BbTimeline::Note(BbTimeline::GuestWaitEnd, pacing.frames_submitted);
+    BinePs4::Timeline::Note(BinePs4::Timeline::GuestWaitEnd, pacing.frames_submitted);
 }
 
 /// BB_SUBMIT_LOCK=gpu: until the GPU went idle after the last sceGnmSubmitDone.
@@ -163,7 +152,7 @@ void WaitAfterSubmit() {
 /// seen (or the heap asking the system for more memory) stops the overlap for the session.
 void WatchOverlapLeak() {
     // The live allocations are counted in Bloodborne's libc (BbHeapSites): its profile only.
-    if (SubmitsAhead() == 0 || !BineHost::HasActiveGame()) {
+    if (SubmitsAhead() == 0 || !BinePs4::Host::HasActiveGame()) {
         return;
     }
     if (!BbHeapSites::Counting()) {
@@ -177,7 +166,7 @@ void WatchOverlapLeak() {
         lowest = live; // warming up: area loads
         return;
     }
-    if (live - lowest > 100000 || runtime_heap_growths() != 0) {
+    if (live - lowest > 100000 || BinePs4::Host::HeapGrowths() != 0) {
         pacing.overlap_off = true;
         std::printf("Gnm: the game's heap grows (%lld allocations over %lld): frames no longer "
                     "overlap (BB_SUBMIT_AHEAD 0)\n",
@@ -326,7 +315,7 @@ void ReleaseSubmissionLock() {
 }
 
 void NoteFramesRetired(u64 frames) {
-    BbTimeline::Note(BbTimeline::FrameRetired, frames);
+    BinePs4::Timeline::Note(BinePs4::Timeline::FrameRetired, frames);
     std::scoped_lock lock{pacing.mutex};
     pacing.frames_retired = std::max(pacing.frames_retired, frames);
     pacing.cv.notify_all();
@@ -370,9 +359,9 @@ u64 PS4_SYSV_ABI sceGnmGetEqEventType(const OrbisKernelEvent* event) {
 
 s32 PS4_SYSV_ABI sceGnmAreSubmitsAllowed() {
     const bool allowed = !pacing.locked;
-    BbStats::submits_allowed_queries.fetch_add(1, std::memory_order_relaxed);
+    BinePs4::Stats::Add(BINE_STAT_SUBMITS_ALLOWED_QUERIES, 1);
     if (!allowed) {
-        BbStats::submits_refused.fetch_add(1, std::memory_order_relaxed);
+        BinePs4::Stats::Add(BINE_STAT_SUBMITS_REFUSED, 1);
     }
     return allowed;
 }
@@ -533,8 +522,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(u32, u32 count, u3
 }
 
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
-    BbStats::submit_done_calls.fetch_add(1, std::memory_order_relaxed);
-    BbTimeline::Note(BbTimeline::GuestSubmitDone, pacing.frames_submitted + 1);
+    BinePs4::Stats::Add(BINE_STAT_SUBMIT_DONE_CALLS, 1);
+    BinePs4::Timeline::Note(BinePs4::Timeline::GuestSubmitDone, pacing.frames_submitted + 1);
     std::scoped_lock lock{submit_mutex};
     if (SubmitLockOnDecode()) {
         // A frame without submissions waits here, as the lock made sceGnmSubmitDone wait.
@@ -861,7 +850,7 @@ constexpr std::array<StubFn, sizeof...(Index)> MakeStubFunctions(
 void RegisterLib(BinePs4::SymbolsResolver* sym) {
     LOG_INFO(Lib_GnmDriver, "Initializing presenter");
     liverpool = std::make_unique<BbCp::CommandProcessor>();
-    presenter = std::make_unique<Vulkan::Presenter>(*g_window, liverpool.get());
+    BinePs4::Render()->presenter_create(liverpool.get());
 
     s32 version = 0;
     sdk_version =

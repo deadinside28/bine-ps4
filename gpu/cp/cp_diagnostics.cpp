@@ -32,9 +32,6 @@ struct magic_enum::customize::enum_range<BbCp::Op> {
     static constexpr int max = 255;
 };
 
-extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
-extern "C" void runtime_memory_read_backing(uintptr_t address, void* data, u64 size);
-
 namespace BbCp::Diagnostics {
 
 std::string OpName(u32 op) {
@@ -78,10 +75,10 @@ bool ReadGuest(const void* address, void* out, u32 bytes) {
     int prot, type;
     uintptr_t end;
     const auto at = reinterpret_cast<uintptr_t>(address);
-    if (bytes == 0 || !runtime_memory_vma_info(at, &prot, &type, &end) || end < at + bytes) {
+    if (bytes == 0 || !BinePs4::Host::VmaInfo(at, &prot, &type, &end) || end < at + bytes) {
         return false;
     }
-    runtime_memory_read_backing(at, out, bytes);
+    BinePs4::Host::ReadBacking(at, out, bytes);
     return true;
 }
 
@@ -520,7 +517,7 @@ void ReportBadPacket(uintptr_t base, std::size_t dwords, const u32* at, u64 seq,
         copied ? reinterpret_cast<uintptr_t>(copy->guest_dcb + (at - copy->data.data())) : address;
     int prot = 0, type = -1;
     uintptr_t end = 0;
-    runtime_memory_vma_info(guest_address, &prot, &type, &end);
+    (void)BinePs4::Host::VmaInfo(guest_address, &prot, &type, &end);
     std::fprintf(stderr,
                  "Bad PM4 packet at %#llx: dword %#x, %#llx bytes into a %#llx-byte buffer at %#llx "
                  "(IB depth %d, submission %llu; guest %#llx, memory type %d, prot %#x)\n",
@@ -612,7 +609,7 @@ void CheckSubmittedCopy(const SubmittedCopy& copy, u64 seq) {
                 int prot = 0, type = -1;
                 uintptr_t end = 0;
                 const auto from = reinterpret_cast<uintptr_t>(guest + at);
-                if (!runtime_memory_vma_info(from, &prot, &type, &end) || end < from + n * 4) {
+                if (!BinePs4::Host::VmaInfo(from, &prot, &type, &end) || end < from + n * 4) {
                     return -2 - s64(at); // unmapped
                 }
                 std::memcpy(buf.data(), guest + at, n * 4);

@@ -10,11 +10,8 @@
 #include "platform/interrupts.h"
 #include "platform/kernel/event_queue.h"
 #include "platform/videoout/display.h"
-#include "render/vk_low_latency.h"
+#include "platform/ps4_host_bridge.h"
 #include "platform/videoout/videoout.h"
-#include "render/presenter.h"
-
-extern std::unique_ptr<Vulkan::Presenter> presenter;
 
 namespace BbVideoOut {
 
@@ -171,7 +168,7 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 index, s32 flip_mode, s64
     if (flip_mode != 1) {
         LOG_WARNING(Lib_VideoOut, "flip mode {}", flip_mode);
     }
-    Vulkan::LowLatency::Get().GameFrameEnd(); // the game's thread: its frame is handed over
+    BinePs4::Render()->low_latency_game_frame_end(); // the game's thread: its frame is handed over
     return display->SubmitFlip(port, index, flip_arg) ? BbErr::Ok : ErrorFlipQueueFull;
 }
 
@@ -296,7 +293,7 @@ struct DeviceCapabilityInfo {
 s32 PS4_SYSV_ABI sceVideoOutGetDeviceCapabilityInfo(s32, DeviceCapabilityInfo* info) {
     // HDR when both the display and the game support it.
     info->capability =
-        presenter->IsHDRSupported() && BinePs4::GetPsfSupportHdr()
+        (BinePs4::Render()->presenter_is_hdr_supported() != 0) && BinePs4::GetPsfSupportHdr()
             ? CapabilityBt2020Pq
             : 0;
     return BbErr::Ok;
@@ -322,7 +319,7 @@ s32 PS4_SYSV_ABI sceVideoOutAdjustColor(s32 handle, const ColorSettings* setting
     if (!display->GetPort(handle)) {
         return ErrorInvalidHandle;
     }
-    presenter->SetGamma(settings->gamma);
+    BinePs4::Render()->presenter_set_gamma(settings->gamma);
     return BbErr::Ok;
 }
 
@@ -410,7 +407,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32, s64 flip_arg, void**) 
         const bool queued = display->SubmitFlip(port, s32(buf_id), flip_arg, true);
         ASSERT_MSG(queued, "end-of-pipe flip refused");
     });
-    Vulkan::LowLatency::Get().GameFrameEnd(); // the game's thread: its frame is handed over
+    BinePs4::Render()->low_latency_game_frame_end(); // the game's thread: its frame is handed over
     return BbErr::Ok;
 }
 

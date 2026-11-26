@@ -16,8 +16,6 @@ extern "C" {
 #include "platform/ps4_common.h"
 #include "platform/avplayer/source.h"
 
-extern "C" int runtime_file_translate(const char* guest, char* out, size_t size);
-
 namespace BbAvPlayer {
 
 namespace {
@@ -208,7 +206,7 @@ bool Source::Open(const InitData& init, std::string_view path) {
         return true;
     }
     char host[1024];
-    if (runtime_file_translate(guest_path.c_str(), host, sizeof(host)) != 0) {
+    if (BinePs4::Host::FileTranslate(guest_path.c_str(), host, sizeof(host)) != 0) {
         LOG_ERROR(Lib_AvPlayer, "no host file for {}", guest_path);
         avformat_free_context(format);
         format = nullptr;

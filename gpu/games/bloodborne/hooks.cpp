@@ -8,10 +8,8 @@
 #include "bbport_map_near.h"
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
-#include "bbport_toggles.h"
 #include "bbport_fx_init_clear.h"
 #include "bbport_effect_flags.h"
 #include "platform/gnm/gnm.h"
@@ -77,9 +75,9 @@ std::array<std::atomic<u64>, MemcpySites.size()> hits{};
 /// The game's memcpy at those sites: the GPU side is told before (its write traps lift: no fault
 /// per page) and after the copy (the data now there), as for file reads.
 void* PS4_SYSV_ABI LoaderCopy(void* dst, const void* src, std::size_t size) {
-    runtime_memory_note_write(reinterpret_cast<u64>(dst), size);
+    BinePs4::Host::MemoryNoteWrite(reinterpret_cast<u64>(dst), size);
     std::memcpy(dst, src, size);
-    runtime_memory_note_write(reinterpret_cast<u64>(dst), size);
+    BinePs4::Host::MemoryNoteWrite(reinterpret_cast<u64>(dst), size);
     return dst;
 }
 
@@ -281,14 +279,16 @@ void OnTrap(int sig, siginfo_t* info, void* context) {
     }
     if (rip == ImageBase + CollectorEntry) {
         const u64 allocator = u64(g[REG_RDI]);
-        for (std::size_t i = 0; i < BbStats::range_allocators.size(); ++i) {
+        static std::array<std::atomic<u64>, 4> range_allocators{};
+        for (std::size_t i = 0; i < range_allocators.size(); ++i) {
             u64 expected = 0;
-            if (BbStats::range_allocators[i].load(std::memory_order_relaxed) == allocator ||
-                BbStats::range_allocators[i].compare_exchange_strong(expected, allocator)) {
-                BbStats::range_live[i].store(*reinterpret_cast<const u64*>(allocator + 0xc8),
-                                             std::memory_order_relaxed);
-                BbStats::range_bytes[i].store(*reinterpret_cast<const u64*>(allocator + 0xd0),
-                                              std::memory_order_relaxed);
+            if (range_allocators[i].load(std::memory_order_relaxed) == allocator ||
+                range_allocators[i].compare_exchange_strong(expected, allocator)) {
+                BinePs4::Stats::StoreU64(BINE_STAT_RANGE_ALLOCATORS, allocator, u32(i));
+                BinePs4::Stats::StoreU64(BINE_STAT_RANGE_LIVE,
+                                         *reinterpret_cast<const u64*>(allocator + 0xc8), u32(i));
+                BinePs4::Stats::StoreU64(BINE_STAT_RANGE_BYTES,
+                                         *reinterpret_cast<const u64*>(allocator + 0xd0), u32(i));
                 break;
             }
         }
@@ -398,7 +398,7 @@ void Install(RangeCallback on_gpu_range_allocated, RangeCallback on_range_freed,
     // BB_HEAP_HOOKS=0 (bisecting): the heap's ranges are not reported.
     const char* heap_env = bb_env("BB_HEAP_HOOKS");
     const bool heap_hooks = memory_hooks && (!heap_env || heap_env[0] != '0');
-    if (memory_hooks && BbStats::enabled) {
+    if (memory_hooks && BinePs4::Stats::LoadU64(BINE_STAT_ENABLED) != 0) {
         Patch(ImageBase + CollectorEntry, CollectorEntryCode, sizeof(CollectorEntryCode));
     }
     int heap_sites = 0;

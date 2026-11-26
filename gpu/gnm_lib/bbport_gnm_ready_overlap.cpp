@@ -17,8 +17,6 @@
 #include "platform/ps4_core_api.h"
 #include "shim/gnm_state.h"
 
-extern "C" std::uint64_t runtime_tsc_frequency(void);
-
 namespace BbGnmReady {
 namespace {
 
@@ -72,7 +70,7 @@ std::atomic<u64> g_stat_evictions{0};
 
 u64 CyclesPerUs() noexcept {
     static const u64 per_us = [] {
-        const u64 hz = runtime_tsc_frequency();
+        const u64 hz = BinePs4::Host::TscFrequency();
         return std::max<u64>(1, hz / 1000000u);
     }();
     return per_us;
@@ -361,7 +359,7 @@ void ReportOverlap() noexcept {
         timeouts == 0 && plain == 0) {
         return;
     }
-    const double hz = double(std::max<u64>(runtime_tsc_frequency(), 1));
+    const double hz = double(std::max<u64>(BinePs4::Host::TscFrequency(), 1));
     std::printf("BbGnmReady overlap: submissions %llu, fold decisions ready %llu refused %llu; "
                 "slot waits %llu, wait %.3f us/wait, %.1f us/window, timeouts %llu, plain after "
                 "wait %llu, decision evictions %llu\n",

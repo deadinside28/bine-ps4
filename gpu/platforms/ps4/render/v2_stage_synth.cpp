@@ -9,7 +9,7 @@
 #include <unordered_map>
 
 #include "gcn/formats.h"
-#include "render/shader_v2.h"
+#include "platform/ps4_core_api.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/decode/gcn_register_model.h"
@@ -19,6 +19,14 @@
 namespace Vulkan::ShaderV2 {
 
 namespace {
+
+constexpr u32 kUserDataBindingVertex = 65534u;
+constexpr u32 kUserDataBindingFragment = 65535u;
+
+[[nodiscard]] bool BindlessAll() {
+    static const bool on = !bb_env_off("BB_V2_BINDLESS_ALL");
+    return on;
+}
 
 enum class ValueUseClass : u8 {
     None = 0,
@@ -561,8 +569,8 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
 
     GcnV2::TranslateOptions options{};
     options.subgroup_size = subgroup_size;
-    options.user_data_binding = GcnV2::Spirv::IsVertexClass(stage) ? UserDataBindingVertex
-                                                                   : UserDataBindingFragment;
+    options.user_data_binding = GcnV2::Spirv::IsVertexClass(stage) ? kUserDataBindingVertex
+                                                                   : kUserDataBindingFragment;
     options.user_data_vertex = GcnV2::Spirv::IsVertexClass(stage);
     options.buffer_offsets = false;
     options.program_hash = program_hash;

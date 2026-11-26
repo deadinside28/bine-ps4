@@ -9,16 +9,14 @@
 
 #include <x86intrin.h>
 
-#include "memory/chunk_epoch.h"
 #include "render/ready_trap_memo.h"
-#include "render/v2_ready_table_traps.h"
 #include "platform/ps4_core_api.h"
-#include "shim/bine_host_bridge.h"
+#include "platform/ps4_host_bridge.h"
 
 namespace Vulkan::V2ReadyHookTraps {
 namespace {
 
-constexpr u64 kChunk = u64{1} << BbMem::ChunkEpoch::Shift;
+constexpr u64 kChunk = u64{1} << BinePs4::ChunkEpoch::Shift;
 constexpr u64 kAddressMask = 0xFFFFFFFFFFFFull;
 /// One table lives inside a 64 KiB chunk; reading past the next chunk is not a table read.
 constexpr u64 kMaxSpan = kChunk;
@@ -49,11 +47,11 @@ u64 Now() noexcept {
 /// The chunk's change counter: a lift (fault or announced write) bumps it, so an entry of another
 /// epoch is stale. Null when BB_CHUNK_COHERENCE=off: the memo is then bypassed.
 bool EpochOf(u64 chunk, u32& epoch) noexcept {
-    const auto* const table = BbMem::ChunkEpoch::table;
+    const auto* const table = BinePs4::ChunkEpoch::Table();
     if (table == nullptr) {
         return false;
     }
-    epoch = table[chunk].load(std::memory_order_acquire);
+    epoch = __atomic_load_n(&table[chunk], __ATOMIC_ACQUIRE);
     return true;
 }
 
@@ -73,7 +71,7 @@ Mode ParseMode() noexcept {
 }
 
 void ArmChunk(u64 base) noexcept {
-    const u64 chunk = base >> BbMem::ChunkEpoch::Shift;
+    const u64 chunk = base >> BinePs4::ChunkEpoch::Shift;
     u32 epoch = 0;
     const bool epoch_known = EpochOf(chunk, epoch);
     if (epoch_known) {
@@ -82,19 +80,21 @@ void ArmChunk(u64 base) noexcept {
             g_memo_hits.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-    } else if (BbMem::ChunkEpoch::Trapped(base, kChunk)) {
+    } else if (BinePs4::ChunkEpoch::Trapped(base, kChunk)) {
         // No chunk counters (BB_CHUNK_COHERENCE=off): the protection itself is the memo.
         g_memo_hits.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    V2ReadyTableTraps::Arm(base, kChunk);
+    if (const auto* r = BinePs4::Ready(); r && r->traps_arm) {
+        r->traps_arm(base, kChunk);
+    }
     g_arms.fetch_add(1, std::memory_order_relaxed);
     if (!epoch_known) {
         return;
     }
     // A chunk that is not writable whole stays untrapped; not memoizing it lets a later remap
     // retry, as the scan's per-draw arm would. The check runs on new chunks only.
-    if (EpochOf(chunk, epoch) && BbMem::ChunkEpoch::Trapped(base, kChunk)) {
+    if (EpochOf(chunk, epoch) && BinePs4::ChunkEpoch::Trapped(base, kChunk)) {
         g_memo.Store(chunk, epoch, Now());
     }
 }
@@ -133,7 +133,9 @@ void NotePublishedRange(u64 bytes) noexcept {
 }
 
 void ArmPointer(VAddr address) noexcept {
-    if (GetMode() == Mode::Off || address == 0 || !V2ReadyTableTraps::Enabled()) {
+    const auto* ready = BinePs4::Ready();
+    if (GetMode() == Mode::Off || address == 0 || !ready || !ready->traps_enabled ||
+        ready->traps_enabled() == 0) {
         return;
     }
     static thread_local u32 sample = 0;
@@ -149,14 +151,14 @@ void ArmPointer(VAddr address) noexcept {
         span = kMaxSpan;
         g_clamped.fetch_add(1, std::memory_order_relaxed);
     }
-    if (pointer < BbMem::ChunkEpoch::Limit) {
+    if (pointer < BinePs4::ChunkEpoch::Limit) {
         // The epoch table has Slots entries: a span crossing the limit would read past it.
-        span = std::min<u64>(span, BbMem::ChunkEpoch::Limit - pointer);
-        const u64 first = pointer >> BbMem::ChunkEpoch::Shift;
-        const u64 last = (pointer + span - 1) >> BbMem::ChunkEpoch::Shift;
+        span = std::min<u64>(span, BinePs4::ChunkEpoch::Limit - pointer);
+        const u64 first = pointer >> BinePs4::ChunkEpoch::Shift;
+        const u64 last = (pointer + span - 1) >> BinePs4::ChunkEpoch::Shift;
         for (u64 chunk = first; chunk <= last; ++chunk) {
             g_chunks.fetch_add(1, std::memory_order_relaxed);
-            ArmChunk(chunk << BbMem::ChunkEpoch::Shift);
+            ArmChunk(chunk << BinePs4::ChunkEpoch::Shift);
         }
     }
     if (sampled) {
@@ -169,14 +171,14 @@ void NoteScanArm(VAddr address, u64 size) noexcept {
         return;
     }
     const u64 pointer = u64(address) & kAddressMask;
-    if (pointer >= BbMem::ChunkEpoch::Limit) {
+    if (pointer >= BinePs4::ChunkEpoch::Limit) {
         return;
     }
-    const u64 first = pointer >> BbMem::ChunkEpoch::Shift;
-    const u64 last = (pointer + size - 1) >> BbMem::ChunkEpoch::Shift;
+    const u64 first = pointer >> BinePs4::ChunkEpoch::Shift;
+    const u64 last = (pointer + size - 1) >> BinePs4::ChunkEpoch::Shift;
     const u32 generation = g_scan_generation.load(std::memory_order_relaxed);
     for (u64 chunk = first; chunk <= last; ++chunk) {
-        const u64 base = chunk << BbMem::ChunkEpoch::Shift;
+        const u64 base = chunk << BinePs4::ChunkEpoch::Shift;
         g_scan_calls.fetch_add(1, std::memory_order_relaxed);
         const u64 now = Now();
         if (g_scan_memo.Scanned(chunk) != generation) {
@@ -232,7 +234,7 @@ void Report() {
     const u64 before_max = g_before_max.load(std::memory_order_relaxed);
     const u64 span = g_published_span.load(std::memory_order_relaxed);
     const u64 published = g_published_count.load(std::memory_order_relaxed);
-    const double hz = double(BineHost::TscFrequency());
+    const double hz = double(BinePs4::Host::TscFrequency());
     const auto us = [hz](u64 value, u64 count) {
         return count == 0 ? 0.0 : double(value) * 1e6 / hz / double(count);
     };
@@ -261,7 +263,10 @@ void Report() {
     std::printf("\n");
     if (mode == Mode::On) {
         // The scan's per-draw arm is off: the table summary is the hook's own arm count.
-        const V2ReadyTableTraps::Summary traps = V2ReadyTableTraps::GetSummary();
+        BineReadyTrapSummary traps{};
+        if (const auto* ready = BinePs4::Ready(); ready && ready->traps_get_summary) {
+            ready->traps_get_summary(&traps);
+        }
         std::printf("  table traps: armed=%llu already=%llu faults=%llu announced=%llu lifts=%llu "
                     "waits=%llu\n",
                     (unsigned long long)traps.armed, (unsigned long long)traps.already,

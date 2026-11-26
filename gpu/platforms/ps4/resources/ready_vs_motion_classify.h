@@ -9,11 +9,10 @@
 #include <cstring>
 #include <span>
 
+#include "bine/frontend.h"
 #include "gcn/sharps.h"
-#include "render/shader_v2.h"
-#include "render/v2_bind_tables.h"
+#include "platform/ps4_host_bridge.h"
 #include "resources/ready_vs_motion.h"
-#include "upscale/motion_history.h"
 
 namespace BbResources {
 
@@ -24,11 +23,11 @@ namespace BbResources {
 /// it does not have is unknown, never "no".
 template <typename Guard>
 [[nodiscard]] VsMotionBuf ClassifyVertexSharps(
-    std::span<const Vulkan::ShaderV2::DescriptorBinding> sharps, std::span<const std::uint32_t> ud,
+    std::span<const BineReadyDescriptorBinding> sharps, std::span<const std::uint32_t> ud,
     std::uint16_t valid_ud, Guard&& guarded) {
     bool unknown = false;
     for (const auto& desc : sharps) {
-        if (desc.kind != Vulkan::ShaderV2::DescriptorKind::StorageBuffer) {
+        if (desc.kind != 0u /* DescriptorKind::StorageBuffer */) {
             continue;
         }
         std::uint32_t need = 0;
@@ -38,7 +37,7 @@ template <typename Guard>
                 continue; // an immediate dword: nothing to be valid
             }
             need |= 1u << src;
-            if (((desc.table_mask >> i) & 1u) != 0 && src + 1 < 16) {
+            if ((((desc.table_mask | desc.nested_mask) >> i) & 1u) != 0 && src + 1 < 16) {
                 need |= 1u << (src + 1);
             }
         }
@@ -48,15 +47,21 @@ template <typename Guard>
         }
         std::array<std::uint32_t, 8> words{};
         bool resolved = false;
-        if (!guarded([&] { resolved = Vulkan::V2BindTables::Resolve(desc, ud, words); }) ||
+        if (!guarded([&] {
+                resolved = BinePs4::Ready()->resolve_bind_table_binding(
+                               &desc, ud.data(), static_cast<std::uint32_t>(ud.size()),
+                               words.data()) != 0;
+            }) ||
             !resolved) {
             unknown = true;
             continue;
         }
         ::Gcn::Buffer sharp{};
         std::memcpy(&sharp, words.data(), sizeof(sharp));
-        if (sharp.Valid() && sharp.GetStride() == 16 &&
-            Vulkan::Motion::ClassifyBuffer(sharp.GetSize()) != Vulkan::Motion::BufferRole::Other) {
+        const std::uint32_t sz = sharp.GetSize();
+        const bool is_skeleton =
+            sz != 864u && sz <= 16384u && (sz >= 640u || (sz >= 96u && (sz % 48u) == 0u));
+        if (sharp.Valid() && sharp.GetStride() == 16 && is_skeleton) {
             return VsMotionBuf::Yes;
         }
     }

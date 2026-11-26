@@ -8,7 +8,6 @@
 
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
 #include "bbport_fx_init_clear.h"
@@ -38,9 +37,6 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <utility>
-
-extern "C" void runtime_memory_note_write(uintptr_t address, uint64_t size);
-extern "C" void runtime_re_watch(uint64_t address);
 
 namespace BbGuestHooks {
 
@@ -102,11 +98,10 @@ inline void WriteJumpOverTrap(u64 address, u8 opcode, std::uint32_t rel) {
 void HeapFind();
 
 // (counted below)
-extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 
 inline u64 JobProbeWord(u64 address) {
     u64 value = 0;
-    if (address && runtime_memory_is_mapped(address, sizeof(value))) {
+    if (address && BinePs4::Host::IsMapped(address, sizeof(value))) {
         std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
     } else if (address) {
         // Stack locals and image vtables are outside the direct-memory map. Read them safely

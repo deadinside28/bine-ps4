@@ -16,10 +16,8 @@
 
 #include "platform/ps4_common.h"
 #include "gnm_lib/bbport_gnm_ready.h"
-#include "render/shader_v2.h"
 #include "resources/ready_draw_admission.h"
 #include "shader/runtime_info.h"
-#include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
 
 namespace Vulkan::ReadyAdmissionShadow {
@@ -261,7 +259,8 @@ void NoteStageBDraw(std::uint64_t packet, std::uint64_t stamp, std::uint32_t rea
         return;
     }
     const u64 t0 = __rdtsc();
-    const bool gnm = ready_refusal == u32(ShaderV2::ReadyRefusal::GateGnm);
+    constexpr std::uint32_t kReadyRefusalGateGnm = 25u;
+    const bool gnm = ready_refusal == kReadyRefusalGateGnm;
     if (gnm) {
         ++g_c.gnm_draws;
     }
@@ -367,7 +366,7 @@ void Report() {
     for (u32 i = 0; i < record_reasons.size(); ++i) {
         record_reasons[i] = g_f.reasons[i].exchange(0, std::memory_order_relaxed);
     }
-    const double hz = double(BineHost::TscFrequency());
+    const double hz = double(BinePs4::Host::TscFrequency());
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };

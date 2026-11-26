@@ -22,12 +22,10 @@
 #include <fmt/format.h>
 #include <unordered_map>
 #include <xxhash.h>
-#include "shader/profile.h"
-#include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
-#include "bbport_write_log.h"
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
+#include "shim/bine_host_bridge.h"
 #include "buffers/buffer_cache.h"
 #include "memory/dirty_tracker.h"
 #include "common/signal_context.h"
@@ -44,22 +42,26 @@
 
 namespace VideoCore {
 
+namespace {
+inline constexpr u64 kPageTableBase = 0x800000000ull;
+inline constexpr u64 kPageTableSpan = u64{1} << 36;
+} // namespace
 
 void BufferCache::LayerWriteEntries(u64 first, u64 end) {
     if (first >= end) {
         return;
     }
-    // The table covers its window only (Shader::PageTableBase): blocks outside it read as unmapped.
-    const u64 window_first = Shader::PageTableBase >> block_shift;
-    const u64 window_end = window_first + (Shader::PageTableSpan >> block_shift);
+    // The table covers its window only (kPageTableBase): blocks outside it read as unmapped.
+    const u64 window_first = kPageTableBase >> block_shift;
+    const u64 window_end = window_first + (kPageTableSpan >> block_shift);
     if (first < window_first || end > window_end) {
         static std::atomic<u32> told{0};
         if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
             std::printf("Layer memory: page table entries %#llx..%#llx outside its window "
                         "[%#llx, %#llx): left unmapped\n",
                         (unsigned long long)(first << block_shift), (unsigned long long)(end << block_shift),
-                        (unsigned long long)Shader::PageTableBase,
-                        (unsigned long long)(Shader::PageTableBase + Shader::PageTableSpan));
+                        (unsigned long long)kPageTableBase,
+                        (unsigned long long)(kPageTableBase + kPageTableSpan));
         }
         first = std::max(first, window_first);
         end = std::min(end, window_end);
@@ -386,7 +388,7 @@ std::pair<const Buffer*, u64> BufferCache::LayerPagedRecord(VAddr address, u64 s
         LayerVerifyPaged(address, size, is_written);
     }
     if (is_written) {
-        BbFreeCheck::NoteGpuWrite(address, size, 0, BbFreeCheck::InPlaceWrite);
+        BineHost::NoteGpuWrite(address, size, 0, 14u);
         NoteBindingWriteTick(address, size);
         // Where it writes is unknown: what is in VRAM there may now differ from the game's
         // memory; it is copied back before it goes in place (LayerDemote).
@@ -566,8 +568,8 @@ void BufferCache::LayerZeroEntries(u64 first, u64 end) {
     if (!bda_pagetable_buffer || !LayerActive() || first >= end) {
         return;
     }
-    const u64 window_first = Shader::PageTableBase >> block_shift;
-    const u64 window_end = window_first + (Shader::PageTableSpan >> block_shift);
+    const u64 window_first = kPageTableBase >> block_shift;
+    const u64 window_end = window_first + (kPageTableSpan >> block_shift);
     first = std::max(first, window_first);
     end = std::min(end, window_end);
     if (first >= end) {
@@ -625,8 +627,8 @@ bool BufferCache::LayerPrepareReadyPageTable(bool* out_updated) {
     LayerProcessTraps();
     LayerFlushUploads();
 
-    const u64 window_first = Shader::PageTableBase >> block_shift;
-    const u64 window_end = window_first + (Shader::PageTableSpan >> block_shift);
+    const u64 window_first = kPageTableBase >> block_shift;
+    const u64 window_end = window_first + (kPageTableSpan >> block_shift);
     std::vector<std::pair<u64, u64>> scan_ranges;
     if (!ready_initial_seeded) {
         ready_initial_seeded = true;

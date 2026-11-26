@@ -19,9 +19,7 @@
 #include "bbport_map_near.h"
 #include "platform/ps4_core_api.h"
 #include "bbport_frame_rate.h"
-#include "render/vk_low_latency.h"
 #include "bbport_guest_code.h"
-#include "bbport_toggles.h"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -82,7 +80,9 @@ bool cloth_steady = false;
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
     // Low latency (NVIDIA Reflex, AMD Anti-Lag 2): the driver's sleep before the frame's
     // simulation.
-    Vulkan::LowLatency::Get().GameFrameStart();
+    if (const auto* r = BinePs4::Render(); r && r->low_latency_game_frame_start) {
+        r->low_latency_game_frame_start();
+    }
     const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
     float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, live->shortest, Frame30);
     // BB_FRAME_DT_SMOOTH=a (diagnostics, 0 < a < 1): the step follows the measured frame time by
@@ -166,13 +166,13 @@ float PS4_SYSV_ABI ClothStiffnessFactor(const u8* set, int mode, int iteration, 
     if (adapts && (type == 5 || type == 10)) {
         return substeps - 1 == iteration ? 1.0f : 0.0f;
     }
-    if (type == 5 || type == 8 || type == 10 || BbToggle::Experiment(65536)) {
+    if (type == 5 || type == 8 || type == 10 || BinePs4::Toggle::Experiment(65536)) {
         return adapts ? std::pow(float(substeps) * a * b, cloth_exponent) : 1.0f;
     }
     const float frames = live->cloth_time * 30.0f;
     const float game = adapts ? std::pow(float(substeps) * a * b, cloth_exponent) : 1.0f;
     // Experiment bit 131072: the frame rate counts as more substeps by Havok's law too.
-    if (BbToggle::Experiment(131072)) {
+    if (BinePs4::Toggle::Experiment(131072)) {
         return game * std::pow(frames, -cloth_exponent);
     }
     // A constraint solved with stiffness k pulls its particles k of the way per solve: at 30 FPS

@@ -5,7 +5,6 @@
 
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
 #include "bbport_fx_init_clear.h"
@@ -35,7 +34,6 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <utility>
-#include "bbport_guest_memory.h"
 #include "games/bloodborne/hooks_internal.h"
 
 namespace BbGuestHooks {
@@ -193,12 +191,6 @@ void PS4_SYSV_ABI HeapGrowObserve(u64, const Core::GuestRegisterSnapshot* r) {
 // reserve is freed: fences keep every block within one piece, so every buffer the GPU binds lies
 // whole in one Vulkan chunk. The heap's counters ([core + 0xb0] blocks, [core + 0xb8] free bytes)
 // are kept as if the reserves were free: the game budgets its streaming by them.
-extern "C" void runtime_memory_set_grow(const std::uint64_t* size_at, std::uint64_t initial);
-extern "C" int runtime_memory_deferred(std::uint64_t* phys, std::uint64_t* end);
-extern "C" int runtime_memory_commit(std::uint64_t phys, std::uint64_t size);
-extern "C" int runtime_memory_decommit(std::uint64_t phys, std::uint64_t size);
-extern "C" int runtime_memory_direct_phys(uintptr_t address, std::uint64_t* phys, uintptr_t* end);
-extern "C" void runtime_memory_commit_ahead(std::uint64_t phys, std::uint64_t size);
 using CoreAlloc = u64(PS4_SYSV_ABI*)(u64 core, u64 size, u64 alignment);
 using CoreFree = void(PS4_SYSV_ABI*)(u64 core, u64 address);
 constexpr u64 CoreAllocate = 0x2088030, CoreRelease = 0x2088900;
@@ -219,7 +211,8 @@ HeapGrowState heap_grow;
 /// game may hand out blocks there; the GPU must see them).
 void HeapGrowCommitAll() {
     u64 dphys = 0, dend = 0;
-    if (runtime_memory_deferred(&dphys, &dend) && runtime_memory_commit(dphys, dend - dphys) == 0) {
+    if (BinePs4::Host::MemoryDeferred(&dphys, &dend) &&
+        BinePs4::Host::MemoryCommit(dphys, dend - dphys) == 0) {
         std::printf("Heap grow: the deferred %llu MiB got their GPU memory (as without growth)\n",
                     (unsigned long long)((dend - dphys) >> 20));
     }
@@ -242,8 +235,8 @@ void HeapGrowSetup(u64 core) {
     const u64 low = JobProbeWord(core + 0xa0), high = JobProbeWord(core + 0xa8);
     u64 dphys = 0, dend = 0, low_phys = 0;
     uintptr_t map_end = 0;
-    if (!runtime_memory_deferred(&dphys, &dend) ||
-        !runtime_memory_direct_phys(low, &low_phys, &map_end) || dend - low_phys != high - low) {
+    if (!BinePs4::Host::MemoryDeferred(&dphys, &dend) ||
+        !BinePs4::Host::DirectPhys(low, &low_phys, &map_end) || dend - low_phys != high - low) {
         std::printf("Heap grow: off (core %#llx [%#llx, %#llx) is not the deferred allocation)\n",
                     (unsigned long long)core, (unsigned long long)low, (unsigned long long)high);
         return;
@@ -314,7 +307,10 @@ void HeapGrowAhead() {
     static const int depth = [] {
         const char* env = bb_env("BB_HEAP_GROW_AHEAD");
         const int n = env && *env ? std::atoi(env) : 2;
-        return BbGuestMemory::HostImported() && !BbGuestMemory::Lazy() ? std::clamp(n, 0, 4) : 0;
+        const auto* r = BinePs4::Render();
+        const bool host_imported = r && r->guest_memory_host_imported && r->guest_memory_host_imported() != 0;
+        const bool lazy = r && r->guest_memory_lazy && r->guest_memory_lazy() != 0;
+        return host_imported && !lazy ? std::clamp(n, 0, 4) : 0;
     }();
     int left = depth;
     for (const auto& p : heap_grow.pieces) {
@@ -322,7 +318,7 @@ void HeapGrowAhead() {
             return;
         }
         if (!p.committed) {
-            runtime_memory_commit_ahead(heap_grow.low_phys + (p.start - heap_grow.low), p.size);
+            BinePs4::Host::MemoryCommitAhead(heap_grow.low_phys + (p.start - heap_grow.low), p.size);
             --left;
         }
     }
@@ -341,7 +337,7 @@ bool HeapGrowOne(u64 core, u64 wanted) {
             return false;
         }
         const u64 phys = heap_grow.low_phys + (p.start - heap_grow.low);
-        if (runtime_memory_commit(phys, p.size) != 0) {
+        if (BinePs4::Host::MemoryCommit(phys, p.size) != 0) {
             std::printf("Heap grow: no GPU memory for the piece at %#llx\n", (unsigned long long)p.start);
             return false;
         }
@@ -456,7 +452,7 @@ void HeapGrowShrink(u64 core) {
         *reinterpret_cast<u64*>(core + 0xb0) -= 1;
         *reinterpret_cast<u64*>(core + 0xb8) += payload;
         const u64 phys = heap_grow.low_phys + (p.start - heap_grow.low);
-        if (runtime_memory_decommit(phys, p.size) != 0) {
+        if (BinePs4::Host::MemoryDecommit(phys, p.size) != 0) {
             *reinterpret_cast<u64*>(core + 0xb0) += 1;
             *reinterpret_cast<u64*>(core + 0xb8) -= payload;
             release(core, block);
@@ -540,7 +536,7 @@ void HeapFind() {
     unsigned found = 0;
     for (const auto& [start, size] : ranges) {
         for (u64 a = start; a + 8 <= start + size && found < 40; a += 8) {
-            if (!runtime_memory_is_mapped(a & ~u64{0xfff}, 0x1000) && a >= 0x1000000000ull) {
+            if (!BinePs4::Host::IsMapped(a & ~u64{0xfff}, 0x1000) && a >= 0x1000000000ull) {
                 a = (a | 0xfff) - 7;
                 continue;
             }
@@ -699,7 +695,7 @@ bool InstallHeapGrow() {
                                     HeapShrinkHook)) {
         std::printf("Heap grow: the free hook is not installed (grow only)\n");
     }
-    runtime_memory_set_grow(size_at, initial);
+    BinePs4::Host::MemorySetGrow(size_at, initial);
     return true;
 }
 

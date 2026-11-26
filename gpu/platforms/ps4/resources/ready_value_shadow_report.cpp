@@ -13,7 +13,7 @@
 #include "resources/ready_target_registry.h"
 #include "resources/ready_value_registry.h"
 #include "resources/ready_value_shadow_stats.h"
-#include "shim/bine_host_bridge.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbResources::ReadyValues {
 
@@ -34,7 +34,7 @@ double Percent(u64 part, u64 total) noexcept {
 double AverageNs(u64 cycles, u64 calls) noexcept {
     // A zero frequency means the shim could not calibrate the TSC; print no price rather than a
     // made-up one (the cycles are still valid, the unit conversion is not).
-    static const u64 hz = BineHost::TscFrequency();
+    static const u64 hz = BinePs4::Host::TscFrequency();
     return hz == 0 || calls == 0 ? 0.0 : double(cycles) * 1e9 / double(hz) / double(calls);
 }
 

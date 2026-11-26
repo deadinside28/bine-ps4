@@ -13,9 +13,11 @@
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
 #include "bbport_guest_hooks.h"
+#include "bbport_guest_code_hooks.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
 #include "shim/bbport_contributors.h"
+#include "shim/bine_core_api_populate.h"
 #include "shim/bine_host_bridge.h"
 #include <sys/resource.h>
 #include "bbport_free_check.h"
@@ -708,8 +710,41 @@ static void RegisterMonolithicBridge() {
     g_mono_core_api.spirv_header_magic = BbContributors::SpirvHeaderMagic();
     g_mono_core_api.pm4_type3_base = BbContributors::Pm4Type3Base();
     g_mono_core_api.orbis_vaddr_mask = BbContributors::OrbisVAddrMask();
+    BineHost::PopulateCoreApiTables(g_mono_core_api);
     BineHost::RegisterCoreApi(&g_mono_core_api);
     BinePs4::SetCoreApi(&g_mono_core_api);
+
+    static BineFrontendUiHooks g_mono_ui_hooks{};
+    bine_frontend_ui_hooks_init(&g_mono_ui_hooks);
+    g_mono_ui_hooks.note_gpu_write = +[](uint64_t address, uint64_t size, uint32_t tid,
+                                           uint32_t source) {
+        BbFreeCheck::NoteGpuWrite(address, size, tid, static_cast<BbFreeCheck::Source>(source));
+    };
+    g_mono_ui_hooks.note_mirror_copy = +[](uint64_t address, uint64_t size) {
+        BbWriteLog::NoteMirrorCopy(address, size);
+    };
+    g_mono_ui_hooks.apply_game_effects = +[]() { BbGuestHooks::ApplyGameEffects(); };
+    g_mono_ui_hooks.frame_rate_limit = +[]() -> int32_t { return BbFrameRate::Limit(); };
+    g_mono_ui_hooks.frame_rate_set_limit = +[](int32_t fps) { BbFrameRate::SetLimit(fps); };
+    g_mono_ui_hooks.install_guest_code_hook =
+        +[](uint64_t address, const uint8_t* expected_bytes, size_t expected_len, uint64_t tag,
+            void* hook_fn, size_t skip_bytes) -> int32_t {
+        static_assert(offsetof(Core::GuestRegisterSnapshot, rcx) == 16 &&
+                      offsetof(Core::GuestRegisterSnapshot, rdx) == 24 &&
+                      offsetof(Core::GuestRegisterSnapshot, rsi) == 32 &&
+                      offsetof(Core::GuestRegisterSnapshot, rdi) == 40 &&
+                      offsetof(Core::GuestRegisterSnapshot, r8) == 64 &&
+                      offsetof(Core::GuestRegisterSnapshot, r9) == 72);
+        if (!expected_bytes || !hook_fn) return 0;
+        return Core::InstallGuestCodeHook(
+                   reinterpret_cast<void*>(uintptr_t(address)),
+                   std::span<const std::uint8_t>(expected_bytes, expected_len), tag,
+                   reinterpret_cast<Core::GuestCodeHook>(hook_fn), nullptr, skip_bytes)
+                   ? 1
+                   : 0;
+    };
+    BineHost::RegisterFrontendUiHooks(&g_mono_ui_hooks);
+    BinePs4::RegisterFrontendUiHooks(&g_mono_ui_hooks);
 }
 
 static void RegisterShaderHostCallbacks() {

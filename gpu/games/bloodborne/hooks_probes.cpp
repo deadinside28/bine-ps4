@@ -6,7 +6,6 @@
 
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
 #include "bbport_fx_init_clear.h"
@@ -76,7 +75,8 @@ float PS4_SYSV_ABI AnalogProbe(const u8* device, int axis, u64 ret, u64 caller_r
         }();
         if (watch_virtual && axis == 2 && (caller_r13 & 0xffffffff) == watch_index &&
             probe_calls.fetch_add(1) == 3000) {
-            runtime_re_watch(*reinterpret_cast<const u64*>(device + 0x100) + 4 * (caller_r13 & 0xffffffff));
+            BinePs4::Host::ReWatch(*reinterpret_cast<const u64*>(device + 0x100) +
+                                   4 * (caller_r13 & 0xffffffff));
         }
     }
     const float value = unsigned(axis) <= 0x15 ? *reinterpret_cast<const float*>(device + 0x1e4 + 4 * axis)
@@ -137,7 +137,7 @@ void PS4_SYSV_ABI StickCaller(u64 ret, u64 first, u64 second, u64 caller_r12) {
     static const bool watch_camera_input = bb_env_on("BB_RE_WATCH_CAMIN");
     static std::atomic<u64> camera_calls{0};
     if (watch_camera_input && ret == ImageBase + 0x15283e4 && camera_calls.fetch_add(1) == 1000) {
-        runtime_re_watch(caller_r12 + 0x40);
+        BinePs4::Host::ReWatch(caller_r12 + 0x40);
     }
     for (std::size_t i = 0; i < stick_slots.size(); ++i) {
         auto& slot = stick_slots[((ret * 0x9E3779B97F4A7C15ull >> 58) + i) & 63];
@@ -201,7 +201,7 @@ void PS4_SYSV_ABI CameraEntry(u8* camera) {
     static std::atomic<u64> calls{0};
     const u64 n = calls.fetch_add(1, std::memory_order_relaxed);
     if (watch_angle && n == 1000) {
-        runtime_re_watch(reinterpret_cast<u64>(camera) + 0x140);
+        BinePs4::Host::ReWatch(reinterpret_cast<u64>(camera) + 0x140);
     }
     if (add != 0.0f) {
         float& yaw = *reinterpret_cast<float*>(camera + 0x140);

@@ -9,7 +9,6 @@
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_verify.h"
-#include "memory/writer_census.h"
 #include "platform/ps4_core_api.h"
 #include "shim/bbport_guest_code_hooks.h"
 
@@ -175,7 +174,7 @@ void PublishData(u64 address, u32 payload, u8 kind) {
         const Payload& created = g_payloads[payload];
         const u32 levels = created.levels ? created.levels : 1u;
         BbGnmCensus::NoteTextureObject(address, 0, created.width, created.height, levels);
-        BbMem::WriterCensus::NoteObject(address, 0);
+        BinePs4::WriterCensus::NoteObject(address, 0);
     }
     if (g_data_entries.load(std::memory_order_relaxed) >= kDataInserts) {
         return;
@@ -326,7 +325,7 @@ void ObserveBufferInitCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi,
     if (BbGnmLib::FastHooks()) {
         PublishRecent(address, kBuffer);
         BbGnmCensus::NoteBufferObject(address, u32(rdx));
-        BbMem::WriterCensus::NoteObject(address, rdx);
+        BinePs4::WriterCensus::NoteObject(address, rdx);
         g_buffer_transient.fetch_add(1, std::memory_order_relaxed);
     } else if (const u32 payload = PayloadFor(rdi, kBuffer)) {
         g_payloads[payload].data = address;
@@ -335,7 +334,7 @@ void ObserveBufferInitCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi,
         g_payloads[payload].height = 0;
         PublishRecent(address, kBuffer);
         BbGnmCensus::NoteBufferObject(address, u32(rdx));
-        BbMem::WriterCensus::NoteObject(address, rdx);
+        BinePs4::WriterCensus::NoteObject(address, rdx);
     }
     BbGnmVerify::RecordConstantBuffer(address, aligned_size);
     // The engine's constant ring passes through here every draw: the census' class 3, and the
@@ -363,12 +362,12 @@ void ObserveBufferSetBaseCore([[maybe_unused]] u64 rdi, [[maybe_unused]] u64 rsi
         }
         PublishRecent(address, kBuffer);
         BbGnmCensus::NoteBufferObject(address, size);
-        BbMem::WriterCensus::NoteObject(address, size);
+        BinePs4::WriterCensus::NoteObject(address, size);
     } else if (const u32 payload = PayloadFor(rdi, kBuffer)) {
         g_payloads[payload].data = address;
         PublishRecent(address, kBuffer);
         BbGnmCensus::NoteBufferObject(address, g_payloads[payload].size);
-        BbMem::WriterCensus::NoteObject(address, g_payloads[payload].size);
+        BinePs4::WriterCensus::NoteObject(address, g_payloads[payload].size);
     }
     BbGnmVerify::InvalidateConstantBuffer(address);
     // The size comes from the object registry (the full-hook path); a fast hook that never made
@@ -450,7 +449,7 @@ void LearnTexture(u64 address, u32 width, u32 height) {
 void LearnBuffer(u64 address, u64 size) {
     PublishRecent(address, kBuffer);
     BbGnmCensus::NoteBufferObject(address, size);
-    BbMem::WriterCensus::NoteObject(address, size);
+    BinePs4::WriterCensus::NoteObject(address, size);
     g_buffer_learned.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -516,7 +515,7 @@ void PublishTransientBuffer(u64 address, u64 size) {
     if ((address &= kAddressMask) == 0) return;
     PublishRecent(address, kBuffer);
     BbGnmCensus::NoteBufferObject(address, size);
-    BbMem::WriterCensus::NoteObject(address, size);
+    BinePs4::WriterCensus::NoteObject(address, size);
     g_buffer_transient.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -616,7 +615,7 @@ void Report() {
     BbHotConsts::Report();
     BbGnmVerify::Report();
     BbGnmCensus::Report();
-    BbMem::WriterCensus::Report();
+    BinePs4::WriterCensus::Report();
 }
 
 } // namespace BbGnmObjects
