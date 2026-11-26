@@ -971,28 +971,53 @@ bool ReadyLazySharpWanted() {
 
 bool ReadyIndexPrologueWanted() {
     static const bool on = [] {
-        return ReadyWanted() && bb_env_on("BB_V2_READY_INDEX_PROLOGUE");
+        if (!ReadyWanted()) {
+            return false;
+        }
+        if (bb_env_on("BB_V2_READY_INDEX_PROLOGUE")) {
+            return true;
+        }
+        return DirectRequested() && !ReadyVerifyWanted() &&
+               !bb_env_off("BB_V2_READY_INDEX_PROLOGUE");
     }();
     return on;
 }
 
 bool ReadyIndexOnlyWanted() {
     static const bool on = [] {
-        return ReadyWanted() && !ReadyVerifyWanted() && bb_env_on("BB_V2_READY_INDEX_ONLY");
+        if (!ReadyWanted() || ReadyVerifyWanted()) {
+            return false;
+        }
+        if (bb_env_on("BB_V2_READY_INDEX_ONLY")) {
+            return true;
+        }
+        return DirectRequested() && !bb_env_off("BB_V2_READY_INDEX_ONLY");
     }();
     return on;
 }
 
 bool ReadyFlatCacheWanted() {
     static const bool on = [] {
-        return ReadyWanted() && bb_env_on("BB_V2_READY_FLAT_CACHE");
+        if (!ReadyWanted()) {
+            return false;
+        }
+        if (bb_env_on("BB_V2_READY_FLAT_CACHE")) {
+            return true;
+        }
+        return DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_CACHE");
     }();
     return on;
 }
 
 bool ReadySlim6MrtWanted() {
     static const bool on = [] {
-        return ReadyWanted() && !ReadyVerifyWanted() && bb_env_on("BB_V2_READY_SLIM_6MRT");
+        if (!ReadyWanted() || ReadyVerifyWanted()) {
+            return false;
+        }
+        if (bb_env_on("BB_V2_READY_SLIM_6MRT")) {
+            return true;
+        }
+        return DirectRequested() && !bb_env_off("BB_V2_READY_SLIM_6MRT");
     }();
     return on;
 }

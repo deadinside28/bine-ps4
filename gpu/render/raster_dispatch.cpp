@@ -616,7 +616,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             why = {};
         }
     }
-    static const bool batch_copy_barriers = bb_env_on("BB_COPY_SHADER_BATCH_BARRIER") != 0;
+    static const bool batch_copy_barriers = !bb_env_off("BB_COPY_SHADER_BATCH_BARRIER");
     const bool can_batch_copy =
         batch_copy_barriers && copy_shader && writes_known && !copy_ranges[0].empty() &&
         !skip_barriers && !prelude && ctx.bound_images.empty() && ctx.image_infos.empty();
