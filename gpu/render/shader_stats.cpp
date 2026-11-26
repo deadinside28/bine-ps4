@@ -27,7 +27,7 @@
 #include "common/path_util.h"
 #include "cp/command_processor.h"
 #include "gcn/decoder.h"
-#include "games/game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_store.h"
 #include "render/shader_rebuild.h"
@@ -590,7 +590,7 @@ int Run(const char* cache_dir, const char* out_csv) {
     const std::string serial = serial_path.string();
     Common::FS::SetUserPath(Common::FS::PathType::CacheDir, temp.parent_path());
     Common::ElfInfo::Instance().Set(temp.filename().string(), "shader-stats", 0, 0);
-    Game::Select(serial.c_str());
+    BineHost::SelectGameProfile(serial.c_str());
     setenv("BB_SHADER_STATS", out_csv, 1);
     setenv("BB_PRELOAD_BACKGROUND", "0", 1);
     setenv("BB_SHADER_STATS_LABEL", serial.c_str(), 1);

@@ -28,7 +28,6 @@
 #include "buffers/buffer_cache.h"
 #include "common/alignment.h"
 #include "common/hash.h"
-#include "games/game_profile.h"
 #include "gcn/formats.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"

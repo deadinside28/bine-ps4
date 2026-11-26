@@ -26,7 +26,6 @@
 #include <vk_mem_alloc.h>
 
 #include "bbport_guest_hooks.h"
-#include "game_profile.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "ffx_vk_portable.h"

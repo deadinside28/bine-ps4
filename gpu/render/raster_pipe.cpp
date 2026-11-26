@@ -43,6 +43,7 @@
 #include "render/stage_sig_census.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
 
 // The draw pipeline is the main consumer of the v2 constants derived from the contributor
@@ -1968,8 +1969,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     V2Ready::DrawPhases::Phase ph_packet{ready_cpu, V2Ready::PhPost_Packet};
     if (cs) {
         size += AlignPacket(sizeof(Gcn::ComputeProgram));
-        if (Game::BufferCopyShader() != 0 && !stages.empty() && stages[0] &&
-            stages[0]->pgm_hash == Game::BufferCopyShader()) {
+        if (BineHost::BufferCopyShader() != 0 && !stages.empty() && stages[0] &&
+            stages[0]->pgm_hash == BineHost::BufferCopyShader()) {
             PostCopyFilterJob(*stages[0], cs->dim_x);
         }
     }

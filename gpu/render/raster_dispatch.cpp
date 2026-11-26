@@ -26,6 +26,7 @@
 #include "render/shader_v2.h"
 #include "render/skip_census.h"
 #include "render/v2_series.h"
+#include "shim/bine_host_bridge.h"
 #include <vk_mem_alloc.h>
 
 
@@ -403,14 +404,14 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     // Experiment bit 4096 (measurement only, wrong images): the game's copy shader not run at all,
     // to see what it costs the GPU with everything around it (breaks, waits on its writes).
-    if (BbToggle::Experiment(4096) && Game::BufferCopyShader() != 0 &&
-        cs.pgm_hash == Game::BufferCopyShader()) {
+    if (BbToggle::Experiment(4096) && BineHost::BufferCopyShader() != 0 &&
+        cs.pgm_hash == BineHost::BufferCopyShader()) {
         return;
     }
     // BB_COPY_SKIP_SAME: the copies that change something (checked by bb:CopyFilter), as the
     // shader's control list (one entry per work group) in the stream buffer, bound instead of the
     // game's (BindBuffers); none: the call is left out.
-    const bool copy_shader = Game::BufferCopyShader() != 0 && cs.pgm_hash == Game::BufferCopyShader();
+    const bool copy_shader = BineHost::BufferCopyShader() != 0 && cs.pgm_hash == BineHost::BufferCopyShader();
     static const bool copy_filter_env = !bb_env_off("BB_COPY_SKIP_SAME") || bb_env("BB_TOGGLE_FILE");
     u32 kept_groups = 0; // with a filtered control list: its work groups
     bool copy_job = false; // the call runs as its job said (else the history starts again)
@@ -476,7 +477,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // game uploads this way); a VRAM copy of them showed it a stale copy (a black scene). The
     // copy list read on the CPU (vk_shader_hle.cpp) kept them in place too.
     buffer_cache.force_writes_in_place =
-        Game::BufferCopyShader() != 0 && cs.pgm_hash == Game::BufferCopyShader();
+        BineHost::BufferCopyShader() != 0 && cs.pgm_hash == BineHost::BufferCopyShader();
     // What it writes, from its control list: GPU-written marks on those bytes only (the bound
     // destination spans tens of MiB, marked whole it kept the constants there in place).
     // (From its checked job when it has one, the same ranges.)
@@ -560,8 +561,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     // Experiment bit 128 (measurement only, unsafe): the game's copy shader without the barriers
     // around it, to see what they cost.
-    const bool skip_barriers = BbToggle::Experiment(128) && Game::BufferCopyShader() != 0 &&
-                               cs.pgm_hash == Game::BufferCopyShader();
+    const bool skip_barriers = BbToggle::Experiment(128) && BineHost::BufferCopyShader() != 0 &&
+                               cs.pgm_hash == BineHost::BufferCopyShader();
     // BB_PASS_PRELUDE: a dispatch binding only buffers (no image, no paged binding) that nothing
     // since the last barrier touched runs before the open render pass instead of ending it. Its
     // commands go into the pass's prelude; the prelude's barrier stands for its accesses.

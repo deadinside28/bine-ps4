@@ -6,51 +6,56 @@ namespace BineHost {
 namespace detail {
 
 namespace {
+constexpr uint64_t g_default_zero_generation = 0;
 const uint64_t* DefaultMemoryGenerationPtr() {
-    static const uint64_t zero = 0;
-    return &zero;
+    return &g_default_zero_generation;
 }
 uint64_t DefaultTscFrequency() {
     return 1000000000ull;
 }
-BineGuestMemoryOps MakeDefaultGuestMemory() {
+constexpr BineGuestMemoryOps MakeDefaultGuestMemory() {
     BineGuestMemoryOps ops{};
-    bine_guest_memory_ops_init(&ops);
+    ops.struct_size = static_cast<uint32_t>(sizeof(ops));
+    ops.abi_version = BINE_FRONTEND_ABI_VERSION;
     ops.memory_generation = DefaultMemoryGenerationPtr;
     ops.tsc_frequency = DefaultTscFrequency;
     return ops;
 }
-BineModHostOps MakeDefaultModHost() {
+constexpr BineModHostOps MakeDefaultModHost() {
     BineModHostOps ops{};
-    bine_mod_host_ops_init(&ops);
+    ops.struct_size = static_cast<uint32_t>(sizeof(ops));
+    ops.abi_version = BINE_FRONTEND_ABI_VERSION;
     return ops;
 }
-BineGameHints MakeDefaultGameHints() {
+constexpr BineGameHints MakeDefaultGameHints() {
     BineGameHints hints{};
-    bine_game_hints_init(&hints);
+    hints.struct_size = static_cast<uint32_t>(sizeof(hints));
+    hints.abi_version = BINE_FRONTEND_ABI_VERSION;
     hints.flags = BINE_HINT_SHADER_V2_COMPUTE | BINE_HINT_INDIRECT_DRAW_GUARD;
     return hints;
 }
-BineRuntimeServices MakeDefaultRuntimeServices() {
+constexpr BineRuntimeServices MakeDefaultRuntimeServices() {
     BineRuntimeServices svc{};
-    bine_runtime_services_init(&svc);
+    svc.struct_size = static_cast<uint32_t>(sizeof(svc));
+    svc.abi_version = BINE_FRONTEND_ABI_VERSION;
     return svc;
 }
 } // namespace
 
-BineGuestMemoryOps g_default_guest_memory = MakeDefaultGuestMemory();
-BineModHostOps g_default_mod_host = MakeDefaultModHost();
-BineGameHints g_default_game_hints = MakeDefaultGameHints();
-BineRuntimeServices g_default_runtime_services = MakeDefaultRuntimeServices();
+// Constant-initialized so pre-main Register* calls from bbgpu.cpp are never clobbered by TU init order.
+constinit BineGuestMemoryOps g_default_guest_memory = MakeDefaultGuestMemory();
+constinit BineModHostOps g_default_mod_host = MakeDefaultModHost();
+constinit BineGameHints g_default_game_hints = MakeDefaultGameHints();
+constinit BineRuntimeServices g_default_runtime_services = MakeDefaultRuntimeServices();
 
-std::atomic<const BineGuestMemoryOps*> g_guest_memory{&g_default_guest_memory};
-std::atomic<const BineModHostOps*> g_mod_host{&g_default_mod_host};
-std::atomic<const BineGameHints*> g_game_hints{&g_default_game_hints};
-std::atomic<const BineRuntimeServices*> g_runtime_services{&g_default_runtime_services};
-std::atomic<const BineCoreApi*> g_core_api{nullptr};
-std::atomic<GameProfileSelectFn> g_profile_select{nullptr};
+constinit std::atomic<const BineGuestMemoryOps*> g_guest_memory{&g_default_guest_memory};
+constinit std::atomic<const BineModHostOps*> g_mod_host{&g_default_mod_host};
+constinit std::atomic<const BineGameHints*> g_game_hints{&g_default_game_hints};
+constinit std::atomic<const BineRuntimeServices*> g_runtime_services{&g_default_runtime_services};
+constinit std::atomic<const BineCoreApi*> g_core_api{nullptr};
+constinit std::atomic<GameProfileSelectFn> g_profile_select{nullptr};
 
-thread_local sigjmp_buf* g_fallback_fault_recover = nullptr;
+constinit thread_local sigjmp_buf* g_fallback_fault_recover = nullptr;
 
 } // namespace detail
 

@@ -19,7 +19,7 @@
 
 #include "render/pass_mt.h"
 #include "render/pass_light.h"
-#include "games/game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
@@ -194,7 +194,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // render pass.
     vk::Buffer checked_args = buffer->Handle();
     u64 checked_offset = base;
-    if (IndirectGuard::DrawGuardEnabled(Game::IndirectDrawGuard())) {
+    if (IndirectGuard::DrawGuardEnabled(BineHost::IndirectDrawGuard())) {
         // One guard and its ring for all threads: pass workers draw at once.
         const auto pool_lock = buffer_cache.PoolLock();
         if (!indirect_guard) {

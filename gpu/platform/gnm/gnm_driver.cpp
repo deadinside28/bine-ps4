@@ -40,7 +40,7 @@
 #include "core/libraries/libs.h"
 #include "platform/videoout/videoout.h"
 #include "platform/errors.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "platform/gnm/gnm.h"
 #include "platform/gnm/gnm_init_state.h"
 #include "platform/gnm/gnm_pm4.h"
@@ -166,7 +166,7 @@ void WaitAfterSubmit() {
 /// seen (or the heap asking the system for more memory) stops the overlap for the session.
 void WatchOverlapLeak() {
     // The live allocations are counted in Bloodborne's libc (BbHeapSites): its profile only.
-    if (SubmitsAhead() == 0 || !Game::Active()) {
+    if (SubmitsAhead() == 0 || !BineHost::HasActiveGame()) {
         return;
     }
     if (!BbHeapSites::Counting()) {
