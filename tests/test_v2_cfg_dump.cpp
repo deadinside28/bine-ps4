@@ -15,6 +15,7 @@
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/decode.h"
+#include "shader/v2/decode/gcn_cfg_adapter.h"
 #include "shader/v2/ir/build.h"
 
 namespace {
@@ -69,13 +70,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("instructions %zu\n", insts.size());
+    const auto flow_insts = BuildGcnFlowInsts(insts);
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
-    if (!Cfg::Build(insts, cfg, &cfg_error)) {
+    if (!Cfg::Build(flow_insts, cfg, &cfg_error)) {
         std::fprintf(stderr, "cfg: pc %u: %s\n", cfg_error.pc, cfg_error.message.c_str());
         return 1;
     }
-    Cfg::AnalyzeExec(insts, cfg);
+    Cfg::AnalyzeExec(flow_insts, cfg);
     Cfg::Dominators dominators;
     Cfg::DomError dom_error;
     if (!Cfg::ComputeDominators(cfg, dominators, &dom_error)) {
