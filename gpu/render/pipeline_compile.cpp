@@ -170,7 +170,10 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         }
     }
     const auto it = graphics_pipelines.find(prepared.key);
-    return it != graphics_pipelines.end() ? it->second.get() : nullptr;
+    // A pipeline the driver rejected has no handle: no pipeline, the draw is skipped (332a775).
+    return it != graphics_pipelines.end() && it->second && !it->second->IsRejected()
+               ? it->second.get()
+               : nullptr;
 }
 
 const GraphicsPipeline* PipelineCache::FindGraphicsPipeline(const GraphicsPipelineKey& key,
@@ -188,7 +191,9 @@ const GraphicsPipeline* PipelineCache::FindGraphicsPipeline(const GraphicsPipeli
         return nullptr;
     }
     const auto it = graphics_pipelines.find(key);
-    return it != graphics_pipelines.end() ? it->second.get() : nullptr;
+    return it != graphics_pipelines.end() && it->second && !it->second->IsRejected()
+               ? it->second.get()
+               : nullptr;
 }
 
 void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
@@ -411,6 +416,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     const bool remember = select_regs && !indirect && !skip_memo;
     sel.draw_indirect_params = params;
     const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
+    if (fast && fast->IsRejected()) {
+        fast = nullptr;
+    }
     // BB_PIPELINE_DRAW_MEMO=2: the memo's result is checked against the full selection below.
     const bool check = RegsState::Mode() == 2 || DrawMemoMode() == 2;
     if (fast && !check) {
@@ -434,6 +442,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     }
     if (const auto found = graphics_pipelines.find(sel.graphics_key);
         found != graphics_pipelines.end()) {
+        // A pipeline the driver rejected has no handle: no pipeline, the draw is skipped. It
+        // stays in the map, so the same key is not compiled again (332a775).
+        if (!found->second || found->second->IsRejected()) {
+            return nullptr;
+        }
         if (fast && fast != found->second.get() && remembered_mismatches++ < 16) {
             std::printf("Pipeline selection check: remembered %p, full selection %p\n",
                         (const void*)fast, (const void*)found->second.get());
@@ -547,7 +560,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
         sel.ready_refusal_detail, sel.v2_ready_scene_mip_bias, sel.v2_ready_cpu_root_masks,
         sel.v2_ready_const_only_root_masks, sel.v2_ready_nested_srts, gpl_manager.get(),
         sel.v2_ready_module_stage_states);
-    if (!compiled->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
+    // Only a pipeline the driver made goes into the persistent cache: preloading a rejected key
+    // would reject it again and discard the whole shader cache (332a775).
+    if (!compiled->Deferred() && (sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0 &&
+        !compiled->IsRejected()) {
         PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
     }
     // Heap-owned: the gate below may build the non-Ready twin, which inserts into this map. The
@@ -559,10 +575,13 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
         slot = std::move(compiled);
         made = slot.get();
     }
+    sel.fetch_shader.reset();
+    if (made->IsRejected()) {
+        return nullptr; // kept in the map, so the draw is skipped at once from now on
+    }
     if (remember && !suppress_ready_) {
         RememberSelection(made);
     }
-    sel.fetch_shader.reset();
     return GateReadySelection(made, params, indirect);
 }
 
@@ -667,17 +686,23 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
 
 const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
                                                       PendingPipeline& job) {
-    if (!job.saved && (key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0) {
+    if (!job.saved && (key.v2_stages & Shader::AbiV2::ReadyStageBit) == 0 &&
+        job.pipeline && !job.pipeline->IsRejected()) {
         PipelineStore::SaveGraphics(key, std::hash<GraphicsPipelineKey>{}(key), job.sdata);
     }
     const GraphicsPipeline* made = nullptr;
     {
         std::unique_lock lk{graphics_mutex};
         auto& slot = graphics_pipelines[key];
+        if (!job.pipeline && slot) {
+            return !slot->IsRejected() ? slot.get() : nullptr;
+        }
         slot = std::move(job.pipeline);
         made = slot.get();
     }
-    return made;
+    // 332a775: a driver-rejected pipeline has no handle; the cache returns none and the draw is
+    // skipped. The empty slot stays, so the key is not compiled again.
+    return made && !made->IsRejected() ? made : nullptr;
 }
 
 bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indirect) {

@@ -785,11 +785,19 @@ void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pip
                 hdr->direct_ptr = &hdr->first_direct;
             }
             if (same_pipe) {
-                scheduler.Record(
-                    [hdr](vk::CommandBuffer cmdbuf) { ExecuteMultiDrawHeader(cmdbuf, *hdr); });
+                scheduler.Record([pipe, hdr](vk::CommandBuffer cmdbuf) {
+                    if (pipe->IsRejected()) {
+                        return;
+                    }
+                    ExecuteMultiDrawHeader(cmdbuf, *hdr);
+                });
             } else {
                 scheduler.Record([pipe, hdr](vk::CommandBuffer cmdbuf) {
-                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+                    const vk::Pipeline handle = pipe->Handle();
+                    if (!handle) {
+                        return;
+                    }
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
                     ExecuteMultiDrawHeader(cmdbuf, *hdr);
                 });
             }
@@ -803,6 +811,9 @@ void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pip
     state.batch = nullptr;
     if (same_pipe) {
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            if (pipe->IsRejected()) {
+                return;
+            }
             if (is_indexed) {
                 cmdbuf.drawIndexed(num_indices, num_instances, first_index, s32(first_vertex),
                                    first_instance);
@@ -812,7 +823,11 @@ void MultiDrawEmitDraw(Scheduler& scheduler, const Instance& instance, const Pip
         });
     } else {
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+            const vk::Pipeline handle = pipe->Handle();
+            if (!handle) {
+                return;
+            }
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
             if (is_indexed) {
                 cmdbuf.drawIndexed(num_indices, num_instances, first_index, s32(first_vertex),
                                    first_instance);

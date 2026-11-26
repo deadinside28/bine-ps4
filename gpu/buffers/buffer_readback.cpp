@@ -206,6 +206,9 @@ void BufferCache::ReadMemory(VAddr bine_deviceAddr, u64 bine_size, bool bine_isW
         const u32 bine_firstBlock = bine_deviceAddr >> block_shift;
         const u32 bine_lastBlock = (bine_deviceAddr + bine_size - 1) >> block_shift;
         const auto* bine_arena = GetArena(bine_firstBlock, bine_lastBlock);
+        if (!bine_arena) {
+            return;
+        }
 
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
