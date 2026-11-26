@@ -159,6 +159,7 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* buffer, u64 offset, u64 
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
                            vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+    B().copy_batch.Reset();
     const u64 id = reinterpret_cast<u64>(buffer);
     u64 first = offset;
     u64 last = offset + size - 1;
@@ -206,6 +207,7 @@ bool Runtime::PagedReadNeedsBarrier(VAddr address, u64 size) const {
 }
 
 void Runtime::AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+    B().copy_batch.Reset();
     B().pending_stages |= stage;
     if (access & AccessBit::eShaderRead) {
         B().global_read = true;
@@ -299,6 +301,7 @@ void Runtime::FlushBarriers() {
     B().global_write = false;
     B().global_read = false;
     B().unknown_write = false;
+    B().copy_batch.Reset();
 }
 
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
@@ -1158,6 +1161,23 @@ bool Runtime::TakePreludeGuest(GuestRanges writes, GuestRanges reads,
         }
     }
     return true;
+}
+
+bool Runtime::CanBatchCopyShader(GuestRanges writes, GuestRanges reads,
+                                 CopyShaderBatch::Range ctl_range) const noexcept {
+    if (!B().image_barriers.empty() || B().unknown_write) {
+        return false;
+    }
+    return B().copy_batch.CanBatch(writes, reads, ctl_range);
+}
+
+void Runtime::SetCopyShaderBatchRecording(bool recording) noexcept {
+    B().copy_batch.recording = recording;
+}
+
+void Runtime::NoteCopyShaderBatch(GuestRanges writes, GuestRanges reads,
+                                  CopyShaderBatch::Range ctl_range) {
+    B().copy_batch.Append(writes, reads, ctl_range);
 }
 
 } // namespace Vulkan
