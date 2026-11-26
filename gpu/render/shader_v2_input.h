@@ -13,11 +13,33 @@
 #include "common/types.h"
 #include "shader/v2/spirv/spirv.h"
 
+namespace Serialization {
+struct Reader;
+struct Writer;
+} // namespace Serialization
+
 namespace Shader {
 struct Info;
 } // namespace Shader
 
 namespace Vulkan::PipelineStore {
+
+/// Shared stage-info serialization helpers (used by both `.v2in` and `gpl_states.bin`).
+u32 PackFloatModeFlags(const GcnV2::Spirv::FloatModes& in);
+void UnpackFloatModeFlags(u32 packed, GcnV2::Spirv::FloatModes& out);
+void WriteImageSpecializations(Serialization::Writer& writer,
+                               const std::vector<GcnV2::Spirv::ImageSpecialization>& images);
+void ReadImageSpecializations(Serialization::Reader& reader,
+                              std::vector<GcnV2::Spirv::ImageSpecialization>& out);
+void WriteSamplerSpecializations(Serialization::Writer& writer,
+                                 const std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers);
+void ReadSamplerSpecializations(Serialization::Reader& reader,
+                                std::vector<GcnV2::Spirv::SamplerSpecialization>& out);
+void WriteVertexStageInfo(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageInfo& in);
+void ReadVertexStageInfo(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& out);
+void WriteFragmentStageInfo(Serialization::Writer& writer,
+                            const GcnV2::Spirv::FragmentStageInfo& in);
+void ReadFragmentStageInfo(Serialization::Reader& reader, GcnV2::Spirv::FragmentStageInfo& out);
 
 /// Increment when the record's layout changes (a record of another layout is dropped).
 constexpr u32 ShaderV2InputVersion =
