@@ -341,7 +341,7 @@ static void video_skip(PadData *d, const bool *k) {
     static int was_down;
     const int down=(k && (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER] || k[SDL_SCANCODE_ESCAPE])) ||
                    (d->buttons & BTN_OPTIONS);
-    if (down && !was_down && bbgpu_video_active() && bbgpu_video_skip()) {
+    if (down && !was_down && runtime_gpu_video_active() && runtime_gpu_video_skip()) {
         d->buttons=(d->buttons & ~(uint32_t)(BTN_CIRCLE|BTN_CROSS))|BTN_OPTIONS;
     }
     was_down=down;
@@ -349,7 +349,7 @@ static void video_skip(PadData *d, const bool *k) {
 
 static void apply_keyboard(PadData *d, const bool *k) {
     key_watch_start();
-    const int menu=bbgpu_pointer_wanted()!=0;
+    const int menu=runtime_gpu_pointer_wanted()!=0;
     /* The way back in a game menu is Escape; Options opens the menu at other times. A press that
      * began outside a menu is Options for as long as it is held: the menu it opens must not take
      * the same press for its way back (it opened and closed at once). */
@@ -431,13 +431,13 @@ static void mouse_auto_rotation_hold(int hold) {
     held=hold;
 }
 static void apply_mouse_look(PadData *d, double dx, double dy, uint64_t now, int captured) {
-    mouse_auto_rotation_hold(mouse_look && captured && !bbgpu_free_camera());
+    mouse_auto_rotation_hold(mouse_look && captured && !runtime_gpu_free_camera());
     /* The free camera (patch) takes the mouse through the right stick below. */
-    if (captured && (dx!=0 || dy!=0) && !bbgpu_free_camera()) {
+    if (captured && (dx!=0 || dy!=0) && !runtime_gpu_free_camera()) {
         const float k=MOUSE_RAD_PER_PIXEL*mouse_sensitivity;
         /* The camera's pitch grows as it rises (looking down): the mouse moving down (dy > 0)
            looks down, as the stick pushed down does. */
-        if (bbgpu_camera_look((float)(mouse_invert_x ? -dx : dx)*k,(float)(mouse_invert_y ? -dy : dy)*k)) dx=dy=0;
+        if (runtime_gpu_camera_look((float)(mouse_invert_x ? -dx : dx)*k,(float)(mouse_invert_y ? -dy : dy)*k)) dx=dy=0;
     }
     float dt=look_last_us && now>look_last_us ? (float)(now-look_last_us) : 0.0f;
     look_last_us=now;

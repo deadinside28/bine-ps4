@@ -3,7 +3,7 @@
 /* Narrow, explicit PS4 libc contracts. No automatic success stubs. */
 #define _CRT_RAND_S
 #include "runtime.h"
-#include "gpu/bbgpu.h"
+#include "runtime_gpu_host.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -184,22 +184,31 @@ static ABI __attribute__((noreturn)) void stack_fail(void) {
 static ABI void *guest_memset(void *dst, int value, size_t size) {
     atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
     bb_gpu_pre_write_range(dst, size);
-    if (bbgpu_coherence_census) bbgpu_coherence_note_write((uintptr_t)dst, size, BBGPU_COHERENCE_LIBC);
-    if (bbgpu_writer_census) bbgpu_writer_note_write((uintptr_t)dst, size, BBGPU_WRITE_LIBC, (uintptr_t)__builtin_return_address(0));
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    if (gpu && gpu->coherence_census && *gpu->coherence_census && gpu->coherence_note_write)
+        gpu->coherence_note_write((uintptr_t)dst, size, BINE_RUNTIME_COHERENCE_LIBC);
+    if (gpu && gpu->writer_census && *gpu->writer_census && gpu->writer_note_write)
+        gpu->writer_note_write((uintptr_t)dst, size, BINE_RUNTIME_WRITE_LIBC, (uintptr_t)__builtin_return_address(0));
     memset(dst, value, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
 }
 static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
     atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
     bb_gpu_pre_write_range(dst, size);
-    if (bbgpu_coherence_census) bbgpu_coherence_note_write((uintptr_t)dst, size, BBGPU_COHERENCE_LIBC);
-    if (bbgpu_writer_census) bbgpu_writer_note_write((uintptr_t)dst, size, BBGPU_WRITE_LIBC, (uintptr_t)__builtin_return_address(0));
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    if (gpu && gpu->coherence_census && *gpu->coherence_census && gpu->coherence_note_write)
+        gpu->coherence_note_write((uintptr_t)dst, size, BINE_RUNTIME_COHERENCE_LIBC);
+    if (gpu && gpu->writer_census && *gpu->writer_census && gpu->writer_note_write)
+        gpu->writer_note_write((uintptr_t)dst, size, BINE_RUNTIME_WRITE_LIBC, (uintptr_t)__builtin_return_address(0));
     memcpy(dst, src, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
 }
 static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
     atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
     bb_gpu_pre_write_range(dst, size);
-    if (bbgpu_coherence_census) bbgpu_coherence_note_write((uintptr_t)dst, size, BBGPU_COHERENCE_LIBC);
-    if (bbgpu_writer_census) bbgpu_writer_note_write((uintptr_t)dst, size, BBGPU_WRITE_LIBC, (uintptr_t)__builtin_return_address(0));
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    if (gpu && gpu->coherence_census && *gpu->coherence_census && gpu->coherence_note_write)
+        gpu->coherence_note_write((uintptr_t)dst, size, BINE_RUNTIME_COHERENCE_LIBC);
+    if (gpu && gpu->writer_census && *gpu->writer_census && gpu->writer_note_write)
+        gpu->writer_note_write((uintptr_t)dst, size, BINE_RUNTIME_WRITE_LIBC, (uintptr_t)__builtin_return_address(0));
     memmove(dst, src, size); runtime_memory_note_cpu_write((uintptr_t)dst, size); return dst;
 }
 static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
@@ -282,7 +291,8 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (ngs2) return ngs2;
     uintptr_t compat = runtime_compat_resolve(name);
     if (compat) return compat;
-    return bbgpu_resolve(name);
+    const BineGpuHostApi *gpu = runtime_gpu_host();
+    return (gpu && gpu->resolve) ? gpu->resolve(name) : 0;
 }
 static const struct { const char *nid, *symbol; } import_names[]={
 #include "import_names.inc"
