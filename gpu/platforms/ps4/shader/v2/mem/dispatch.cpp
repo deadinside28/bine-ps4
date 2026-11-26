@@ -8,7 +8,7 @@
 namespace GcnV2::Ir {
 
 void Emitter::EmitMemory(const GcnV2::Inst& inst) {
-    ++program.memory_nodes;
+    ++stats_delta.memory_nodes;
     switch (inst.format.inst_category) {
     case GcnV2::InstCategory::ScalarMemory:
         EmitScalarMemory(inst);
@@ -57,7 +57,7 @@ void Emitter::EmitMemory(const GcnV2::Inst& inst) {
             // A memory instruction this translator does not know how to lower must not become a
             // default-constructed typed node: count it and let ir-check fail the run.
             NoteUnsupported(inst, "memory encoding not lowered");
-            ++program.memory_unsupported;
+            ++stats_delta.memory_unsupported;
             return;
         }
     }

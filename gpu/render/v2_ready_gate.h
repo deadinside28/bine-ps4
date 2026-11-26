@@ -7,6 +7,7 @@
 #include "common/types.h"
 
 namespace GcnV2::Ir { struct Program; }
+namespace GcnV2::Ps4Abi { class IrProgram; }
 namespace Vulkan::ShaderV2 { struct ReadyNestedSrtSpan; }
 
 namespace Vulkan::V2Ready {
@@ -17,6 +18,10 @@ namespace Vulkan::V2Ready {
                              bool flat_only = false);
 /// The initial live subset requires bounded, direct UD roots or proven library SRTs.
 bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
+               std::array<u32, 16>& bytes, std::string& reason,
+               std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans = nullptr,
+               bool allow_nested = false);
+bool RootSpans(const GcnV2::Ps4Abi::IrProgram& program, u16& mask,
                std::array<u32, 16>& bytes, std::string& reason,
                std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans = nullptr,
                bool allow_nested = false);

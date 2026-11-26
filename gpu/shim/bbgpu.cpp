@@ -15,6 +15,7 @@
 #include "bbport_guest_hooks.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
+#include "shim/bbport_contributors.h"
 #include "shim/bine_host_bridge.h"
 #include <sys/resource.h>
 #include "bbport_free_check.h"
@@ -43,6 +44,7 @@
 #include "platform/errors.h"
 #include "platform/f16c_emulation.h"
 #include "platform/sse4a_emulation.h"
+#include "shader/core/shader_c_abi.h"
 #include "core/libraries/libs.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -702,6 +704,10 @@ static void RegisterMonolithicBridge() {
     static BineCoreApi g_mono_core_api{};
     bine_core_api_init(&g_mono_core_api);
     g_mono_core_api.system_ops = &g_mono_sys_ops;
+    g_mono_core_api.shader_core_api = bine_shader_core_get_api();
+    g_mono_core_api.spirv_header_magic = BbContributors::SpirvHeaderMagic();
+    g_mono_core_api.pm4_type3_base = BbContributors::Pm4Type3Base();
+    g_mono_core_api.orbis_vaddr_mask = BbContributors::OrbisVAddrMask();
     BineHost::RegisterCoreApi(&g_mono_core_api);
     BinePs4::SetCoreApi(&g_mono_core_api);
 }
@@ -712,6 +718,14 @@ static void RegisterShaderHostCallbacks() {
     callbacks.lane_regions = []() -> bool { return Game::V2LaneRegions(); };
     callbacks.access_words = []() -> bool { return Game::V2AccessWords(); };
     callbacks.export_f16_direct = []() -> bool { return Game::V2ExportF16Direct(); };
+    callbacks.allow_image_mods = []() -> bool {
+        static const bool enabled = !bb_env_off("BB_V2_IMAGE_MODS");
+        return enabled;
+    };
+    callbacks.defer_stats = []() -> bool {
+        static const bool enabled = bb_env_on("BB_V2_DEFER_STATS") != 0;
+        return enabled;
+    };
     callbacks.enumerate_mod_folders = [](std::vector<std::string>& folders) -> bool {
         if (runtime_mods_count == nullptr || runtime_mods_root == nullptr ||
             runtime_mods_enabled == nullptr || runtime_mods_folder == nullptr) {

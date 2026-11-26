@@ -138,8 +138,10 @@ void CollectProgramVisitor(void* context, const BbShaderScan::Program& program,
 
 u32 ComputeEntryUserDataMask(const GcnV2::FrontEnd& front) noexcept {
     u32 ud_mask = 0;
-    for (const auto& val : front.ir.values) {
-        if (val.kind == GcnV2::Ir::ValueKind::Entry && val.var != GcnV2::Ir::NoVar) {
+    const u32 n = front.ir.ValueCount();
+    for (u32 i = 0; i < n; ++i) {
+        const auto val = front.ir.Value(i);
+        if (val.kind == GcnV2::Ps4Abi::ValueKind::Entry && val.var != GcnV2::Ps4Abi::NoVar) {
             const u16 v = u16(val.var);
             if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
                 ud_mask |= 1u << GcnV2::Ir::GcnReg::SgprIndex(v);

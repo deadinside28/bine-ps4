@@ -12,6 +12,7 @@
 // which is what the old frontend's hull transform does with ResolveTessConstantReads.
 #include <array>
 #include <bit>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -22,18 +23,21 @@ namespace GcnV2::Spirv {
 
 namespace {
 
-/// The instruction that defines `value`, or null for an entry and a phi.
-const Ir::Inst* InstOf(const Ir::Program& program, u32 value) {
-    if (value == Ir::NoValue || value >= program.values.size()) {
-        return nullptr;
+/// The instruction that defines `value`, or nullopt for an entry and a phi.
+std::optional<Ir::Inst> InstOf(const Ir::Program& program, u32 value) {
+    if (value == Ir::NoValue || value >= program.ValueCount()) {
+        return std::nullopt;
     }
-    const Ir::ValueInfo& info = program.Value(value);
+    const Ir::ValueInfo info = program.Value(value);
     if (info.kind != Ir::ValueKind::Inst || info.block == Ir::NoBlock ||
-        info.block >= program.blocks.size()) {
-        return nullptr;
+        info.block >= program.BlockCount()) {
+        return std::nullopt;
     }
-    const Ir::Block& block = program.blocks[info.block];
-    return info.index < block.insts.size() ? &block.insts[info.index] : nullptr;
+    const Ir::Block block = program.Block(info.block);
+    if (info.index >= block.inst_count) {
+        return std::nullopt;
+    }
+    return program.Inst(info.block, info.index);
 }
 
 /// The driver's tessellation-constants buffer is the nine-dword structure the old frontend reads
@@ -63,10 +67,10 @@ bool Ps4SpirvContext::TessConstantDword(u32 index, u32& bits) const {
 }
 
 bool Ps4SpirvContext::TessFold(u32 value, u32& bits, u32 depth) const {
-    if (depth > 24 || value == Ir::NoValue || value >= program_.values.size()) {
+    if (depth > 24 || value == Ir::NoValue || value >= program_.ValueCount()) {
         return false;
     }
-    const Ir::ValueInfo& info = program_.Value(value);
+    const Ir::ValueInfo info = program_.Value(value);
     if (info.kind == Ir::ValueKind::Entry) {
         // The domain shader's V2 is the patch id within the VGT group; Vulkan evaluates one
         // patch per invocation, so the old frontend pins it to 0 (translate.cpp:317).
@@ -78,8 +82,8 @@ bool Ps4SpirvContext::TessFold(u32 value, u32& bits, u32 depth) const {
         }
         return false;
     }
-    const Ir::Inst* const inst = InstOf(program_, value);
-    if (inst == nullptr) {
+    const std::optional<Ir::Inst> inst = InstOf(program_, value);
+    if (!inst.has_value()) {
         return false;
     }
     const auto args = program_.Args(*inst);
@@ -179,7 +183,7 @@ bool Ps4SpirvContext::TessFold(u32 value, u32& bits, u32 depth) const {
     case Ir::Op::ScalarLoad: {
         // A read from the descriptor the LDS addresses are built from: the driver's
         // tessellation constants, whose values are draw state the caller passed in.
-        if (!tess_constants_found_ || inst->imm >= program_.mem.size()) {
+        if (!tess_constants_found_ || inst->imm >= program_.MemCount()) {
             return false;
         }
         const u32 slot =
@@ -187,7 +191,7 @@ bool Ps4SpirvContext::TessFold(u32 value, u32& bits, u32 depth) const {
         if (slot == Plan::NoSlot || slot != tess_constants_slot_) {
             return false;
         }
-        const Ir::MemInfo& mem = program_.mem[inst->imm];
+        const Ir::MemInfo mem = program_.Mem(inst->imm);
         const u32 index = mem.offset / 4 + mem.word;
         // The region-base constants (HsNumPatch, HsOutputBase, PatchConstBase) are replaced
         // with zero, as the old frontend's ResolveTessConstantReads does: an address is then
@@ -213,17 +217,17 @@ bool Ps4SpirvContext::TessFindConstants(u32 value) {
     while (!work.empty()) {
         const u32 current = work.back();
         work.pop_back();
-        if (current == Ir::NoValue || current >= program_.values.size() ||
+        if (current == Ir::NoValue || current >= program_.ValueCount() ||
             !visited.insert(current).second) {
             continue;
         }
-        const Ir::Inst* const inst = InstOf(program_, current);
-        if (inst == nullptr) {
+        const std::optional<Ir::Inst> inst = InstOf(program_, current);
+        if (!inst.has_value()) {
             continue;
         }
         if (inst->op == Ir::Op::ScalarLoad) {
             saw_load = true;
-            if (inst->imm >= program_.mem.size()) {
+            if (inst->imm >= program_.MemCount()) {
                 return Fail("tess_address", "scalar load without payload");
             }
             const u32 slot =
@@ -255,8 +259,8 @@ Sirit::Id Ps4SpirvContext::TessAddressValue(u32 value) {
     if (const auto it = tess_values_.find(value); it != tess_values_.end()) {
         return it->second;
     }
-    const Ir::Inst* const inst = InstOf(program_, value);
-    if (inst == nullptr) {
+    const std::optional<Ir::Inst> inst = InstOf(program_, value);
+    if (!inst.has_value()) {
         // An entry or phi value: the module already holds it (the domain entry mapping puts
         // gl_TessCoord and gl_PrimitiveID there), so the address uses it as is.
         return ValueOrUndef(value);
@@ -390,7 +394,7 @@ Sirit::Id Ps4SpirvContext::TessAddressValue(u32 value) {
         break;
     }
     default:
-        Fail("tess_address", Ir::OpName(inst->op));
+        Fail("tess_address", "op=" + std::to_string(u32(inst->op)));
         return ConstU32(0);
     }
     // Record the type so later AsU32/AsI32/AsU64 calls see the truth: SPIR-V instructions built
@@ -466,19 +470,19 @@ Ps4SpirvContext::TessRegion Ps4SpirvContext::TessRegionOf(const Ir::Inst& inst, 
     while (!work.empty()) {
         const u32 current = work.back();
         work.pop_back();
-        if (current == Ir::NoValue || current >= program_.values.size() ||
+        if (current == Ir::NoValue || current >= program_.ValueCount() ||
             !visited.insert(current).second) {
             continue;
         }
-        const Ir::Inst* const node = InstOf(program_, current);
-        if (node == nullptr) {
+        const std::optional<Ir::Inst> node = InstOf(program_, current);
+        if (!node.has_value()) {
             continue;
         }
-        if (node->op == Ir::Op::ScalarLoad && node->imm < program_.mem.size()) {
+        if (node->op == Ir::Op::ScalarLoad && node->imm < program_.MemCount()) {
             const u32 slot =
                 node->imm < plan_.node_slots.size() ? plan_.node_slots[node->imm] : Plan::NoSlot;
             if (slot != Plan::NoSlot && slot == tess_constants_slot_) {
-                const Ir::MemInfo& load = program_.mem[node->imm];
+                const Ir::MemInfo load = program_.Mem(node->imm);
                 const u32 index = load.offset / 4 + load.word;
                 if (index == 2 || index == 3) {
                     weight += 1;
@@ -523,10 +527,10 @@ bool Ps4SpirvContext::TessFactorBuffer(u32 value) const {
     // The prologue may move the register through a copy; an arithmetic expression is not the
     // register any more, and matching it would misclassify a guest-memory store.
     for (u32 depth = 0; depth < 8; ++depth) {
-        if (value == Ir::NoValue || value >= program_.values.size()) {
+        if (value == Ir::NoValue || value >= program_.ValueCount()) {
             return false;
         }
-        const Ir::ValueInfo& info = program_.Value(value);
+        const Ir::ValueInfo info = program_.Value(value);
         if (info.kind == Ir::ValueKind::Entry) {
             if (info.type != Ir::Type::B32 || info.var == Ir::NoVar) {
                 return false;
@@ -534,8 +538,8 @@ bool Ps4SpirvContext::TessFactorBuffer(u32 value) const {
             return Ir::GcnReg::IsSgpr(u16(info.var)) &&
                    Ir::GcnReg::SgprIndex(u16(info.var)) == tess_->factor_buffer_sgpr;
         }
-        const Ir::Inst* const inst = InstOf(program_, value);
-        if (inst == nullptr || program_.Args(*inst).empty() ||
+        const std::optional<Ir::Inst> inst = InstOf(program_, value);
+        if (!inst.has_value() || program_.Args(*inst).empty() ||
             (inst->op != Ir::Op::Copy && inst->op != Ir::Op::Bitcast)) {
             return false;
         }
@@ -786,9 +790,8 @@ bool Ps4SpirvContext::EmitTessShared(const Ir::Inst& inst, const Ir::MemInfo& me
         return Fail("shared_or_atomic", "LDS in " + std::string(StageName(stage_)));
     }
     if (mem.size != 4 && mem.size != 8) {
-        const std::string& name =
-            mem.name < program_.mem_names.size() ? program_.mem_names[mem.name] : "?";
-        return Fail("tess_size", name);
+        const std::string name = program_.MemName(mem.name);
+        return Fail("tess_size", name.empty() ? std::string("?") : name);
     }
     Sirit::Id base{};
     bool constant = false;

@@ -12,14 +12,11 @@
 #include <unordered_map>
 
 #include "platform/ps4_common.h"
-#include "shader/v2/cfg/cfg.h"
-#include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/decode/decode.h"
 #include "shader/v2/decode/gcn_cfg_adapter.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/build.h"
-#include "shader/v2/ir/integer_interpolation.h"
-#include "shader/v2/ir/local_predicate.h"
+#include "shader/v2/ps4_core_proxy.h"
 
 namespace GcnV2 {
 
@@ -67,41 +64,35 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         }
     }
     const auto flow_insts = BuildGcnFlowInsts(insts);
-    Cfg::BuildError cfg_error;
-    if (!Cfg::Build(flow_insts, out.cfg, &cfg_error)) {
+    std::string cfg_msg;
+    if (!out.cfg.Build(flow_insts, &cfg_msg)) {
         out.reason = "cfg";
-        out.detail = Trim(cfg_error.message);
+        out.detail = Trim(cfg_msg);
         return false;
     }
-    Cfg::AnalyzeExec(flow_insts, out.cfg);
-    Cfg::DomError dom_error;
-    if (!Cfg::ComputeDominators(out.cfg, out.dominators, &dom_error)) {
+    out.cfg.AnalyzeExec(flow_insts);
+    if (!out.cfg.ComputeDominators(&cfg_msg)) {
         out.reason = "dominators";
-        out.detail = Trim(dom_error.message);
+        out.detail = Trim(cfg_msg);
         return false;
     }
-    Cfg::LoopInfo loops;
-    Cfg::LoopError loop_error;
-    if (!Cfg::FindLoops(out.cfg, out.dominators, loops, &loop_error)) {
+    if (!out.cfg.FindLoops(&cfg_msg)) {
         out.reason = "loops";
-        out.detail = Trim(loop_error.message);
+        out.detail = Trim(cfg_msg);
         return false;
     }
-    Cfg::StructureError structure_error;
-    if (!Cfg::Structure(out.cfg, out.dominators, loops, out.tree, &structure_error)) {
+    if (!out.cfg.Structure(&cfg_msg)) {
         out.reason = "structure";
-        out.detail = Trim(structure_error.message);
+        out.detail = Trim(cfg_msg);
         return false;
     }
-    Cfg::ExecLiftInfo exec_lifts;
     const bool structured_exec = bb_env_on("BB_V2_STRUCTURED_EXEC") != 0;
     const bool structured_exec_loop = bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0;
     if (structured_exec || structured_exec_loop) {
         static const bool lift_stats = bb_env_on("BB_V2_EXEC_LIFT_STATS") != 0;
-        Cfg::ExecLiftStats stats;
-        Cfg::LiftStructuredExec(flow_insts, out.cfg, out.dominators, loops, out.tree, exec_lifts,
-                                lift_stats ? &stats : nullptr, structured_exec,
-                                structured_exec_loop, &Ir::GcnRegisterModel());
+        BineCfgExecLiftStats stats{};
+        out.cfg.LiftExec(flow_insts, Ir::GcnAbiRegisterModel(), structured_exec,
+                         structured_exec_loop, lift_stats ? &stats : nullptr);
         if (lift_stats) {
             static std::atomic<u64> g_cand{0}, g_if{0}, g_ifelse{0}, g_demote{0}, g_lcand{0},
                 g_loop{0}, g_xlane{0}, g_sgpr{0}, g_wqm{0}, g_execrd{0}, g_unbal{0}, g_shape{0};
@@ -136,14 +127,13 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         }
     }
     Ir::BuildError ir_error;
-    if (!Ir::BuildIr(insts, out.cfg, out.dominators, out.tree, out.ir, &ir_error,
-                     (structured_exec || structured_exec_loop) ? &exec_lifts : nullptr)) {
+    if (!Ir::BuildIr(insts, out.cfg, out.ir, &ir_error, structured_exec || structured_exec_loop)) {
         out.reason = "ir";
         out.detail = Trim(ir_error.message);
         return false;
     }
     if (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) {
-        Ir::EliminateLocalBallots(out.ir);
+        out.ir.EliminateLocalBallots();
     }
     out.plan = Plan::BuildPlan(out.ir);
     out.ok = true;
@@ -299,8 +289,6 @@ Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
                       const TranslateOptions& options) {
     Translation out;
     out.cfg = fe.cfg;
-    out.dominators = fe.dominators;
-    out.tree = fe.tree;
     out.ir = fe.ir;
     out.plan = fe.plan;
     if (!fe.ok) {
@@ -314,7 +302,7 @@ Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
     // without barycentrics. A stage that does not need it keeps its IR unchanged (and its hash).
     if (stage == Spirv::Stage::Fragment && options.fragment != nullptr &&
         options.fragment->integer_interpolation_fix) {
-        const u32 patched = Ir::ApplyIntegerInterpolationFix(out.ir);
+        const u32 patched = out.ir.ApplyIntegerInterpolationFix();
         // The old backend's pass printed the same line for its first programs; it names the
         // program a scaled module belongs to when a run is read afterwards.
         if (patched != 0) {
@@ -351,7 +339,7 @@ Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
     out.table_draw_id = out.table && options.table_draw_id;
     Spirv::BindlessInfo bindless_info = Spirv::BindlessInfoFor(out.plan);
     Spirv::Error error;
-    if (!Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage, out.spirv,
+    if (!Spirv::Generate(out.ir, out.cfg, out.plan, stage, out.spirv,
                          &error, options.exports, options.subgroup_size, options.compute,
                          options.geometry, options.tess, options.user_data_binding, options.vertex,
                          options.fragment, options.user_data_mask, options.user_data_vertex,
@@ -366,7 +354,7 @@ Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
             out.table_draw_id = false;
             out.spirv.clear();
             error = {};
-            if (Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage,
+            if (Spirv::Generate(out.ir, out.cfg, out.plan, stage,
                                 out.spirv, &error, options.exports, options.subgroup_size,
                                 options.compute, options.geometry, options.tess,
                                 options.user_data_binding, options.vertex, options.fragment,

@@ -232,11 +232,11 @@ void TestTranslation(const Cap::File& file) {
                   nullptr, nullptr, nullptr, vertex->user_data_mask, vertex->user_data_vertex);
     Expect(vs.ok, "the captured VS compiles through v2");
     if (vs.ok) {
-        Expect(vs.motion.camera_layout == Plan::CameraLayout::ViewProjection4x4,
+        Expect(vs.motion.camera_layout == Ps4Abi::CameraLayout::ViewProjection4x4,
                "the VS motion plan finds the 4x4 camera");
         Expect(vs.motion.Valid() && vs.motion.camera_slot == 0 && vs.motion.camera_offset == 0,
                "camera slot/offset come from the V# in s0");
-        Expect(vs.upscale.vs_role == Plan::VsRole::Scene3D, "the VS is a 3D scene pass");
+        Expect(vs.upscale.vs_role == Ps4Abi::VsRole::Scene3D, "the VS is a 3D scene pass");
         Expect(!vs.spirv.empty() && vs.spirv[0] == 0x07230203u, "the VS emits a SPIR-V module");
     }
     Spirv::FragmentStageInfo fragment{};
@@ -245,7 +245,7 @@ void TestTranslation(const Cap::File& file) {
                   nullptr, nullptr, &fragment);
     Expect(ps.ok, "the captured PS compiles through v2");
     if (ps.ok) {
-        Expect(ps.upscale.ps_class == Plan::PsMaterialClass::Opaque,
+        Expect(ps.upscale.ps_class == Ps4Abi::PsMaterialClass::Opaque,
                "a constant alpha=1 MRT0 export is opaque");
         Expect(!ps.spirv.empty() && ps.spirv[0] == 0x07230203u, "the PS emits a SPIR-V module");
     }

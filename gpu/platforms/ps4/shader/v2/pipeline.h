@@ -11,15 +11,9 @@
 #include <vector>
 
 #include "platform/ps4_core_api.h"
-#include "shader/v2/cfg/dominators.h"
-#include "shader/v2/cfg/exec.h"
-#include "shader/v2/cfg/loops.h"
-#include "shader/v2/cfg/structure.h"
-#include "shader/v2/ir/program.h"
-#include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/plan.h"
-#include "shader/v2/plan/upscale_hints.h"
 #include "shader/v2/plan/wave32.h"
+#include "shader/v2/ps4_core_proxy.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace GcnV2 {
@@ -35,10 +29,8 @@ struct FrontEnd {
     std::string reason;
     std::string detail;
     std::vector<u32> code;
-    Cfg::Program cfg;
-    Cfg::Dominators dominators;
-    Cfg::Tree tree;
-    Ir::Program ir;
+    Ps4Abi::CfgState cfg;
+    Ps4Abi::IrProgram ir;
     Plan::Plan plan;
     bool has_fetch_shader = false;
     u32 fetch_sgpr_base = 0;
@@ -91,14 +83,12 @@ struct Translation {
     bool ok = false;
     std::string reason; ///< the first refusing step or Spirv::Error::reason
     std::string detail;
-    Cfg::Program cfg;
-    Cfg::Dominators dominators;
-    Cfg::Tree tree;
-    Ir::Program ir;
+    Ps4Abi::CfgState cfg;
+    Ps4Abi::IrProgram ir;
     Plan::Plan plan;
     /// The camera/palette/instance reads of the POS0 path (plan/motion_plan.h). Module
     /// metadata: the renderer's universal camera and instance history read it.
-    Plan::MotionPlan motion;
+    Ps4Abi::MotionPlan motion;
     std::vector<u32> spirv; ///< written only when ok
     /// BB_V2_BINDLESS: the module reads the set-1 arrays; the plan's descriptors of those kinds
     /// are not individual bindings and the caller puts their per-draw indices into the push block.
@@ -114,7 +104,7 @@ struct Translation {
     bool uses_flat_ud = false;
     /// What the program says about its role in a frame (stage Vertex and Fragment only); read by
     /// the temporal upscaler and the smart mip bias. Set whether or not SPIR-V generation succeeds.
-    Plan::UpscaleHints upscale;
+    Ps4Abi::UpscaleHints upscale;
     /// True when the program or its plan uses any 64-lane wave feature (ballots, EXEC/VCC masks,
     /// cross-lane ops, swizzles, GDS, state-machine fallback or compute shared/barriers); false
     /// when it is safe to run in Wave32 (BB_V2_AUTO_WAVE32).

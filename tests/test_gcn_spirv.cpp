@@ -41,6 +41,7 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#include "shader/core/shader_c_abi.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/cfg/dominators.h"
@@ -121,6 +122,52 @@ void Dst(GcnInst& inst, u32 index, OperandField field, u32 code,
     inst.dst_count = std::max(inst.dst_count, index + 1);
 }
 
+Plan::Plan BuildPlanCompat(Ir::Program& program) {
+    auto wrapped = CoreAbi::WrapExternalIr(program);
+    const Ps4Abi::IrProgram abi = Ps4Abi::IrProgram::NonOwning(wrapped.get());
+    return GcnV2::Plan::BuildPlan(abi);
+}
+
+Ps4Abi::UpscaleHints AnalyzeUpscaleCompat(Ir::Program& program, const Plan::Plan& plan,
+                                          Spirv::Stage stage,
+                                          const Spirv::VertexStageInfo* vertex,
+                                          const Spirv::FragmentStageInfo* fragment) {
+    auto wrapped = CoreAbi::WrapExternalIr(program);
+    const Ps4Abi::IrProgram abi = Ps4Abi::IrProgram::NonOwning(wrapped.get());
+    return GcnV2::Plan::AnalyzeUpscale(abi, plan, stage, vertex, fragment);
+}
+
+bool GenerateSpirvCompat(
+    Ir::Program& program, const Cfg::Program& cfg, const Cfg::Dominators& dominators,
+    const Cfg::Tree& tree, const Plan::Plan& plan, Spirv::Stage stage, std::vector<u32>& out,
+    Spirv::Error* error = nullptr, const Spirv::VertexExportMap* exports = nullptr,
+    u32 subgroup_size = 0, const Spirv::ComputeInfo* compute = nullptr,
+    const Spirv::GeometryInfo* geometry = nullptr,
+    const Spirv::TessellationInfo* tess = nullptr, u32 user_data_binding = 65535,
+    const Spirv::VertexStageInfo* vertex = nullptr,
+    const Spirv::FragmentStageInfo* fragment = nullptr, u32 user_data_mask = 0,
+    bool user_data_vertex = false, bool buffer_offsets = true,
+    const Spirv::FloatModes* float_modes = nullptr, const Inject::Program* injection = nullptr,
+    const Spirv::BindlessInfo* bindless = nullptr, bool table = false, bool table_draw_id = false,
+    u64 program_hash = 0, const Spirv::ReadyInfo* ready = nullptr,
+    Ps4Abi::VsRole vs_role = Ps4Abi::VsRole::Unknown,
+    const Ps4Abi::UpscaleHints* upscale = nullptr) {
+    auto wrapped_ir = CoreAbi::WrapExternalIr(program);
+    const Ps4Abi::IrProgram abi_ir = Ps4Abi::IrProgram::NonOwning(wrapped_ir.get());
+    const Ps4Abi::CfgState abi_cfg{CoreAbi::WrapCfgCopy(cfg, dominators, tree)};
+    return GcnV2::Spirv::Generate(
+        abi_ir, abi_cfg, plan, stage, out, error, exports, subgroup_size, compute, geometry, tess,
+        user_data_binding, vertex, fragment, user_data_mask, user_data_vertex, buffer_offsets,
+        float_modes, injection, bindless, table, table_draw_id, program_hash, ready, vs_role,
+        upscale);
+}
+
+bool RequiresWave64Compat(Ir::Program& program, const Plan::Plan& plan, Spirv::Stage stage) {
+    auto wrapped = CoreAbi::WrapExternalIr(program);
+    const Ps4Abi::IrProgram abi = Ps4Abi::IrProgram::NonOwning(wrapped.get());
+    return GcnV2::RequiresWave64(abi, plan, stage);
+}
+
 bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u32>& words,
               Spirv::Error& error, Ir::Program* ir_out = nullptr,
               const Spirv::VertexExportMap* exports = nullptr, u32 subgroup_size = 64,
@@ -132,7 +179,7 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
               const Inject::Program* injection = nullptr,
               const Spirv::BindlessInfo* bindless = nullptr, bool table_draw_id = false,
               u64 program_hash = 0, const Spirv::ReadyInfo* ready = nullptr) {
-    const auto flow_insts = BuildGcnFlowInsts(insts);
+    const auto flow_insts = CoreAbi::ToCfgFlowInsts(BuildGcnFlowInsts(insts));
     Cfg::Program cfg;
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(flow_insts, cfg, &cfg_error)) {
@@ -164,23 +211,28 @@ bool Generate(std::span<const GcnInst> insts, Spirv::Stage stage, std::vector<u3
     }
     Ir::Program ir;
     Ir::BuildError ir_error;
-    if (!Ir::BuildIr(insts, cfg, dominators, tree, ir, &ir_error)) {
-        std::printf("FAIL: IR: %s\n", ir_error.message.c_str());
-        ++failures;
-        return false;
+    {
+        const Ps4Abi::CfgState abi_cfg{CoreAbi::WrapCfgCopy(cfg, dominators, tree)};
+        Ps4Abi::IrProgram abi_ir;
+        if (!Ir::BuildIr(insts, abi_cfg, abi_ir, &ir_error)) {
+            std::printf("FAIL: IR: %s\n", ir_error.message.c_str());
+            ++failures;
+            return false;
+        }
+        ir = CoreAbi::UnwrapIr(abi_ir.Handle());
     }
     if (ir_out != nullptr) {
         *ir_out = ir;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
-    const Plan::UpscaleHints upscale =
+    const Plan::Plan plan = BuildPlanCompat(ir);
+    const Ps4Abi::UpscaleHints upscale =
         stage == Spirv::Stage::Vertex
-            ? Plan::AnalyzeUpscale(ir, plan, stage, vertex, fragment)
-            : Plan::UpscaleHints{};
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
-                         subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
-                         false, true, nullptr, injection, bindless, table, table_draw_id,
-                         program_hash, ready, upscale.vs_role)) {
+            ? AnalyzeUpscaleCompat(ir, plan, stage, vertex, fragment)
+            : Ps4Abi::UpscaleHints{};
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, stage, words, &error, exports,
+                             subgroup_size, compute, geometry, tess, 65535, vertex, fragment, 0,
+                             false, true, nullptr, injection, bindless, table, table_draw_id,
+                             program_hash, ready, upscale.vs_role)) {
         if (refusal_expected) {
             return false;
         }
@@ -602,10 +654,10 @@ void TestSharedMerge() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error)) {
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error)) {
         std::printf("FAIL: shared merge: %s %s\n", error.reason.c_str(), error.detail.c_str());
         ++failures;
         return;
@@ -648,10 +700,10 @@ void TestSharedMergeWithLoop() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error)) {
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error)) {
         std::printf("FAIL: shared merge with loop: %s %s\n", error.reason.c_str(),
                     error.detail.c_str());
         ++failures;
@@ -662,7 +714,7 @@ void TestSharedMergeWithLoop() {
 
 bool BuildPipeline(std::span<const GcnInst> insts, Cfg::Program& cfg, Cfg::Dominators& dominators,
                    Cfg::Tree& tree, Ir::Program& ir) {
-    const auto flow_insts = BuildGcnFlowInsts(insts);
+    const auto flow_insts = CoreAbi::ToCfgFlowInsts(BuildGcnFlowInsts(insts));
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(flow_insts, cfg, &cfg_error)) {
         std::printf("FAIL: CFG: %s\n", cfg_error.message.c_str());
@@ -690,10 +742,15 @@ bool BuildPipeline(std::span<const GcnInst> insts, Cfg::Program& cfg, Cfg::Domin
         return false;
     }
     Ir::BuildError ir_error;
-    if (!Ir::BuildIr(insts, cfg, dominators, tree, ir, &ir_error)) {
-        std::printf("FAIL: IR: %s\n", ir_error.message.c_str());
-        ++failures;
-        return false;
+    {
+        const Ps4Abi::CfgState abi_cfg{CoreAbi::WrapCfgCopy(cfg, dominators, tree)};
+        Ps4Abi::IrProgram abi_ir;
+        if (!Ir::BuildIr(insts, abi_cfg, abi_ir, &ir_error)) {
+            std::printf("FAIL: IR: %s\n", ir_error.message.c_str());
+            ++failures;
+            return false;
+        }
+        ir = CoreAbi::UnwrapIr(abi_ir.Handle());
     }
     return true;
 }
@@ -1337,7 +1394,7 @@ void TestTypedBufferFormats() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        Plan::Plan plan = Plan::BuildPlan(ir);
+        Plan::Plan plan = BuildPlanCompat(ir);
         bool fetched = false;
         const Plan::BufferFormatFetcher fetch = [&fetched](const Plan::Resource&,
                                                            Gcn::Buffer&) {
@@ -1408,10 +1465,10 @@ void TestFormattedBufferFormats() {
     }
     {
         // A formatted access has no format until the draw's V# is known.
-        Plan::Plan plan = Plan::BuildPlan(ir);
+        Plan::Plan plan = BuildPlanCompat(ir);
         std::vector<u32> words;
         Spirv::Error error;
-        const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
                                         words, &error);
         Expect(!ok, "formatted buffer without a V# format is refused");
         Expect(error.reason == "buffer_form", "formatted buffer refusal reason");
@@ -1432,7 +1489,7 @@ void TestFormattedBufferFormats() {
         {14, 7, "32_32_32_32 float"},
     }};
     for (const Case& test : cases) {
-        Plan::Plan plan = Plan::BuildPlan(ir);
+        Plan::Plan plan = BuildPlanCompat(ir);
         const Gcn::Buffer sharp = FormatSharp(test.dfmt, test.nfmt);
         const Plan::BufferFormatFetcher fetch =
             [&sharp](const Plan::Resource&, Gcn::Buffer& out) {
@@ -1444,7 +1501,7 @@ void TestFormattedBufferFormats() {
                std::string("formatted buffer format: ") + test.what);
         std::vector<u32> words;
         Spirv::Error error;
-        const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
                                         words, &error);
         if (!ok) {
             std::printf("FAIL: formatted buffer %s: %s %s\n", test.what,
@@ -1488,7 +1545,7 @@ void TestNullBufferFormat() {
     Expect(Plan::FormatOfSharp(not_a_buffer) == zero_format,
            "a non-buffer sharp is keyed as the zero format");
 
-    Plan::Plan plan = Plan::BuildPlan(ir);
+    Plan::Plan plan = BuildPlanCompat(ir);
     const Plan::BufferFormatFetcher fetch = [&zero](const Plan::Resource&, Gcn::Buffer& out) {
         out = zero;
         return true;
@@ -1505,14 +1562,14 @@ void TestNullBufferFormat() {
     Expect(zero_plan, "dfmt=0 reaches the plan as the zero format");
     std::vector<u32> words;
     Spirv::Error error;
-    Expect(Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error),
+    Expect(GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error),
            "dfmt=0 formatted access is supported");
     Expect(Validate(words), "dfmt=0 formatted access validates");
     // The zero format never touches the V#: the module declares the user-data record and no
     // buffer descriptor at all (with a real format the same program declares one).
     ExpectEq(CountStorageBufferVariables(words), 1, "dfmt=0: no V# descriptor");
 
-    Plan::Plan control = Plan::BuildPlan(ir);
+    Plan::Plan control = BuildPlanCompat(ir);
     const Gcn::Buffer real = FormatSharp(14, 7); // 32_32_32_32 float
     const Plan::BufferFormatFetcher real_fetch = [&real](const Plan::Resource&, Gcn::Buffer& out) {
         out = real;
@@ -1520,7 +1577,7 @@ void TestNullBufferFormat() {
     };
     Expect(Plan::ResolveBufferFormats(control, real_fetch, &format_error),
            "control format resolves for the plan: " + format_error);
-    Expect(Spirv::Generate(ir, cfg, dominators, tree, control, Spirv::Stage::Fragment, words,
+    Expect(GenerateSpirvCompat(ir, cfg, dominators, tree, control, Spirv::Stage::Fragment, words,
                            &error),
            "control formatted access is supported");
     ExpectEq(CountStorageBufferVariables(words), 2, "control: the V# descriptor is declared");
@@ -1537,14 +1594,14 @@ void TestNullBufferFormat() {
     if (!BuildPipeline(live, live_cfg, live_dominators, live_tree, live_ir)) {
         return;
     }
-    Plan::Plan live_plan = Plan::BuildPlan(live_ir);
+    Plan::Plan live_plan = BuildPlanCompat(live_ir);
     const Plan::BufferFormatFetcher live_fetch = [&zero](const Plan::Resource&, Gcn::Buffer& out) {
         out = zero;
         return true;
     };
     Expect(Plan::ResolveBufferFormats(live_plan, live_fetch, &format_error),
            "dfmt=0 live plan resolves: " + format_error);
-    Expect(Spirv::Generate(live_ir, live_cfg, live_dominators, live_tree, live_plan,
+    Expect(GenerateSpirvCompat(live_ir, live_cfg, live_dominators, live_tree, live_plan,
                            Spirv::Stage::Fragment, words, &error),
            "dfmt=0 live module is generated");
     Expect(Validate(words), "dfmt=0 live module validates");
@@ -1588,7 +1645,7 @@ void TestSharpDstSelect() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    Plan::Plan plan = Plan::BuildPlan(ir);
+    Plan::Plan plan = BuildPlanCompat(ir);
     const Plan::BufferFormatFetcher fetch = [&swapped](const Plan::Resource&, Gcn::Buffer& out) {
         out = swapped;
         return true;
@@ -1598,7 +1655,7 @@ void TestSharpDstSelect() {
            "dst_sel V# resolves for the plan: " + format_error);
     std::vector<u32> words;
     Spirv::Error error;
-    Expect(Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error),
+    Expect(GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error),
            "dst_sel formatted load is supported");
     Expect(Validate(words), "dst_sel formatted load validates");
 }
@@ -1631,11 +1688,11 @@ void TestSharedMemory() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     std::vector<u32> words;
     Spirv::Error error;
     const bool ok =
-        Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error);
+        GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error);
     // Vulkan forbids Workgroup storage in vertex/fragment stages, so LDS has no legal
     // lowering here and must stay an explicit refusal.
     Expect(!ok, "LDS read/write is refused in a graphics stage");
@@ -1656,11 +1713,11 @@ void TestSharedSubDwordStoreRefusal() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     std::vector<u32> words;
     Spirv::Error error;
     const bool ok =
-        Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error);
+        GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex, words, &error);
     Expect(!ok, "shared halfword store is refused");
     Expect(error.reason == "shared_or_atomic", "shared halfword refusal reason");
 }
@@ -1877,10 +1934,10 @@ void TestImageModifiers() {
         Cfg::Tree tree;
         Ir::Program ir;
         if (BuildPipeline(insts, cfg, dominators, tree, ir)) {
-            const Plan::Plan plan = Plan::BuildPlan(ir);
+            const Plan::Plan plan = BuildPlanCompat(ir);
             std::vector<u32> words;
             Spirv::Error error;
-            const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+            const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan,
                                             Spirv::Stage::Fragment, words, &error);
             Expect(!ok, "gather LOD is refused");
             Expect(error.reason == "image_modifier", "gather LOD refusal reason");
@@ -2250,10 +2307,10 @@ void TestSwizzle() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     for (const u32 size : {0u, 16u, 48u, 128u}) {
         Spirv::Error refusal;
-        const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
                                         words, &refusal, nullptr, size);
         Expect(!ok, "DS_SWIZZLE_B32 is refused with subgroup " + std::to_string(size));
         Expect(refusal.reason == "wave_size", "DS_SWIZZLE_B32 refusal reason is wave_size");
@@ -2307,10 +2364,10 @@ void TestImageQueries() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         std::vector<u32> words;
         Spirv::Error error;
-        const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan,
                                         Spirv::Stage::Vertex, words, &error);
         Expect(!ok, "IMAGE_GET_LOD in a vertex program is refused");
         Expect(error.reason == "image_stage", "GET_LOD vertex refusal reason");
@@ -2335,10 +2392,10 @@ void TestImageQueries() {
         Cfg::Tree tree;
         Ir::Program ir;
         if (BuildPipeline(insts, cfg, dominators, tree, ir)) {
-            const Plan::Plan plan = Plan::BuildPlan(ir);
+            const Plan::Plan plan = BuildPlanCompat(ir);
             std::vector<u32> words;
             Spirv::Error error;
-            const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+            const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan,
                                             Spirv::Stage::Fragment, words, &error);
             Expect(!ok, "query on a storage image is refused");
             Expect(error.reason == "image_query", "storage query refusal reason");
@@ -2359,7 +2416,7 @@ void TestImageSpecializations() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return Plan::NoSlot;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         for (const auto& resource : plan.resources) {
             if (resource.kind == Plan::ResourceKind::Image) {
                 return resource.slot;
@@ -2456,10 +2513,10 @@ void TestImageSpecializations() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         std::vector<u32> words;
         Spirv::Error error;
-        const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan,
                                         Spirv::Stage::Fragment, words, &error, nullptr, 64,
                                         nullptr, nullptr, nullptr, 65535, nullptr, &fragment);
         Expect(!ok, std::string(what) + ": refused");
@@ -2517,7 +2574,7 @@ void TestImageSpecializations() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         const Spirv::BindlessInfo bindless = Spirv::BindlessInfoFor(plan);
         Spirv::FragmentStageInfo fragment{};
         fragment.images.push_back(
@@ -2641,7 +2698,7 @@ void TestDynamicSamplerReason() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     bool dynamic_sampler = false;
     for (const Plan::DynamicUse& use : plan.dynamic) {
         if (use.kind == Plan::ResourceKind::Sampler) {
@@ -2653,7 +2710,7 @@ void TestDynamicSamplerReason() {
     std::vector<u32> words;
     Spirv::Error error;
     const bool ok =
-        Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error);
+        GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error);
     if (ok || error.reason != "dynamic_resource" || error.detail != "sampler:vgpr") {
         std::printf("bindless sampler: ok=%d reason=%s detail=%s\n", ok ? 1 : 0,
                     error.reason.c_str(), error.detail.c_str());
@@ -2841,10 +2898,10 @@ void TestVertexExportMap() {
         Cfg::Tree tree;
         Ir::Program ir;
         if (BuildPipeline(insts, cfg, dominators, tree, ir)) {
-            const Plan::Plan plan = Plan::BuildPlan(ir);
+            const Plan::Plan plan = BuildPlanCompat(ir);
             std::vector<u32> words;
             Spirv::Error error;
-            const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+            const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan,
                                             Spirv::Stage::Vertex, words, &error);
             Expect(!ok, "EXP 13 without a map is refused");
             Expect(error.reason == "export_target" && error.detail == "13",
@@ -2889,10 +2946,10 @@ void TestVertexExportMap() {
         Cfg::Tree tree;
         Ir::Program ir;
         if (BuildPipeline(insts, cfg, dominators, tree, ir)) {
-            const Plan::Plan plan = Plan::BuildPlan(ir);
+            const Plan::Plan plan = BuildPlanCompat(ir);
             std::vector<u32> words;
             Spirv::Error error;
-            const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+            const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan,
                                             Spirv::Stage::Vertex, words, &error, &map);
             Expect(!ok && error.reason == "export_target",
                    "out-of-range distance index is refused");
@@ -3362,7 +3419,7 @@ void TestSamplerEditGate() {
         Expect(false, "sampler gate test: the pipeline did not build");
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     bool image_dynamic = false;
     bool sampler_dynamic = false;
     for (const Plan::DynamicUse& use : plan.dynamic) {
@@ -3380,7 +3437,7 @@ void TestSamplerEditGate() {
     std::vector<u32> words;
     Spirv::Error error;
     const bool ok =
-        Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error);
+        GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error);
     Expect(!ok, "a dynamic image does not bypass the sampler gate");
     Expect(error.reason == "dynamic_resource" && error.detail == "sampler:vgpr",
            "the sampler gate still names the plan reason");
@@ -3408,7 +3465,7 @@ void TestSamplerEditsAreKept() {
         Expect(false, "sampler edit test: the pipeline did not build");
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     const Plan::Resource* sampler = nullptr;
     for (const Plan::Resource& resource : plan.resources) {
         if (resource.kind == Plan::ResourceKind::Sampler) {
@@ -3423,7 +3480,7 @@ void TestSamplerEditsAreKept() {
     std::vector<u32> words;
     Spirv::Error error;
     const bool ok =
-        Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error);
+        GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words, &error);
     Expect(ok, "an edited S# is not a sampler-gate refusal");
     if (ok) {
         Expect(Validate(words), "edited S# module validates");
@@ -3454,7 +3511,7 @@ void TestComputeStage() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     Spirv::ComputeInfo info;
     info.num_thread = {8, 8, 1};
     info.tgid_enable = {false, true, false};
@@ -3463,7 +3520,7 @@ void TestComputeStage() {
 
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
                          nullptr, 64, &info)) {
         std::printf("FAIL: compute: %s %s\n", error.reason.c_str(), error.detail.c_str());
         ++failures;
@@ -3499,7 +3556,7 @@ void TestComputeStage() {
     fp.float_modes.denorm_flush32 = true;
     fp.float_modes.round_to_zero32 = true;
     fp.float_modes.signed_zero_inf_nan32 = true;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
                          nullptr, 64, &fp)) {
         std::printf("FAIL: compute fp modes: %s %s\n", error.reason.c_str(),
                     error.detail.c_str());
@@ -3553,9 +3610,9 @@ void TestComputeStage() {
         Expect(false, "vertex fp modes: the pipeline did not build");
         return;
     }
-    const Plan::Plan vs_plan = Plan::BuildPlan(vs_ir);
+    const Plan::Plan vs_plan = BuildPlanCompat(vs_ir);
     std::vector<u32> vs_words;
-    if (!Spirv::Generate(vs_ir, vs_cfg, vs_dominators, vs_tree, vs_plan, Spirv::Stage::Vertex,
+    if (!GenerateSpirvCompat(vs_ir, vs_cfg, vs_dominators, vs_tree, vs_plan, Spirv::Stage::Vertex,
                          vs_words, &error, nullptr, 0, nullptr, nullptr, nullptr, 65535, nullptr,
                          nullptr, 0, false, true, &graphics_modes)) {
         std::printf("FAIL: vertex fp modes: %s %s\n", error.reason.c_str(),
@@ -3584,15 +3641,15 @@ void TestComputeStage() {
 
     // The dispatch state is required and is part of the module: without it there is no
     // LocalSize, and the wave contract is the old pipeline's requiredSubgroupSize = 64.
-    const bool no_info = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
+    const bool no_info = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
                                          words, &error, nullptr, 64, nullptr);
     Expect(!no_info && error.reason == "compute_info", "compute: missing state is refused");
-    const bool wave32 = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
+    const bool wave32 = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
                                         words, &error, nullptr, 32, &info);
     Expect(wave32 && Validate(words), "compute: wave32 LDS module validates");
     Spirv::ComputeInfo no_lds = info;
     no_lds.lds_size = 0;
-    const bool no_window = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
+    const bool no_window = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
                                            words, &error, nullptr, 64, &no_lds);
     Expect(!no_window && error.reason == "lds_size", "compute: LDS without LDS_SIZE is refused");
 
@@ -3605,8 +3662,8 @@ void TestComputeStage() {
     if (!BuildPipeline(barrier_only, cfg2, dominators2, tree2, ir2)) {
         return;
     }
-    const Plan::Plan plan2 = Plan::BuildPlan(ir2);
-    const bool graphics = Spirv::Generate(ir2, cfg2, dominators2, tree2, plan2,
+    const Plan::Plan plan2 = BuildPlanCompat(ir2);
+    const bool graphics = GenerateSpirvCompat(ir2, cfg2, dominators2, tree2, plan2,
                                           Spirv::Stage::Vertex, words, &error);
     Expect(!graphics && error.reason == "barrier_stage",
            "S_BARRIER outside compute is refused");
@@ -3647,7 +3704,7 @@ void TestSplitComputeWave() {
     Cfg::Tree tree;
     Ir::Program ir;
     if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
-    const auto plan = Plan::BuildPlan(ir);
+    const auto plan = BuildPlanCompat(ir);
     const std::array<std::array<u32, 3>, 7> sizes{{{8, 8, 1}, {3, 11, 2}, {1, 1, 1},
         {32, 1, 1}, {33, 1, 1}, {96, 1, 1}, {128, 1, 1}}};
     for (const auto size : sizes) {
@@ -3655,7 +3712,7 @@ void TestSplitComputeWave() {
         info.num_thread = size;
         std::vector<u32> words;
         Spirv::Error error;
-        const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
                                         words, &error, nullptr, 32, &info);
         if (!ok) std::printf("split compute refusal: %s %s\n", error.reason.c_str(), error.detail.c_str());
         Expect(ok, "split compute: ballot and cross-half reads generate");
@@ -3674,7 +3731,7 @@ void TestSplitComputeWave() {
     }
     std::vector<u32> words;
     Spirv::Error error;
-    Expect(!Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Vertex,
+    Expect(!GenerateSpirvCompat(ir, cfg, dom, tree, plan, Spirv::Stage::Vertex,
                             words, &error, nullptr, 32) && error.reason == "wave32_readlane",
            "graphics wave32: explicit cross-half read is refused");
 
@@ -3691,14 +3748,14 @@ void TestSplitComputeWave() {
     Dst(add, 0, OperandField::VectorGPR, 0);
     const std::vector<GcnInst> loop{init, cmp, shrink, add, Branch("S_CBRANCH_EXECNZ", -4), end};
     if (BuildPipeline(loop, cfg, dom, tree, ir)) {
-        const auto loop_plan = Plan::BuildPlan(ir);
+        const auto loop_plan = BuildPlanCompat(ir);
         for (const auto stage : {Spirv::Stage::Vertex, Spirv::Stage::Fragment}) {
-            Expect(Spirv::Generate(ir, cfg, dom, tree, loop_plan, stage, words, &error, nullptr, 32) && Validate(words),
+            Expect(GenerateSpirvCompat(ir, cfg, dom, tree, loop_plan, stage, words, &error, nullptr, 32) && Validate(words),
                    "graphics32: EXEC and VGPR loop phis stay valid");
         }
         Spirv::ComputeInfo loop_info;
         loop_info.num_thread = {128, 1, 1};
-        const bool loop_ok = Spirv::Generate(ir, cfg, dom, tree, loop_plan, Spirv::Stage::Compute,
+        const bool loop_ok = GenerateSpirvCompat(ir, cfg, dom, tree, loop_plan, Spirv::Stage::Compute,
                                              words, &error, nullptr, 32, &loop_info);
         Expect(loop_ok && Validate(words), "split compute: collective in loop header validates");
         if (loop_ok) save(words, "loop-128");
@@ -3712,8 +3769,8 @@ void TestSplitComputeWave() {
     // are absent/helper-only; SCC must not keep the waterfall loop alive for those bits.
     const std::vector<GcnInst> low_loop{init, cmp, word, Branch("S_CBRANCH_SCC1", -2), end};
     if (BuildPipeline(low_loop, cfg, dom, tree, ir)) {
-        const auto low_plan = Plan::BuildPlan(ir);
-        Expect(Spirv::Generate(ir, cfg, dom, tree, low_plan, Spirv::Stage::Fragment,
+        const auto low_plan = BuildPlanCompat(ir);
+        Expect(GenerateSpirvCompat(ir, cfg, dom, tree, low_plan, Spirv::Stage::Fragment,
                                words, &error, nullptr, 32) && Validate(words),
                "fragment32: B32 saved mask SCC loop validates");
 
@@ -3734,9 +3791,9 @@ void TestSplitComputeWave() {
     const std::vector<GcnInst> counter{counter_init, counter_add, counter_cmp,
                                      Branch("S_CBRANCH_SCC1", -3), end};
     if (BuildPipeline(counter, cfg, dom, tree, ir)) {
-        const auto counter_plan = Plan::BuildPlan(ir);
+        const auto counter_plan = BuildPlanCompat(ir);
         for (const u32 width : {32u, 64u}) {
-            const bool ok = Spirv::Generate(ir, cfg, dom, tree, counter_plan,
+            const bool ok = GenerateSpirvCompat(ir, cfg, dom, tree, counter_plan,
                                             Spirv::Stage::Fragment, words, &error, nullptr, width);
             Expect(ok && Validate(words), "scalar VCC counter: loop validates");
             bool varying_counter = false;
@@ -3753,14 +3810,14 @@ void TestSplitComputeWave() {
     // Different waves may take different scalar branches. Exchange waits only for its pair.
     const std::vector<GcnInst> controlled{Branch("S_CBRANCH_SCC1", 1), cmp, first, end};
     if (!BuildPipeline(controlled, cfg, dom, tree, ir)) return;
-    const auto controlled_plan = Plan::BuildPlan(ir);
+    const auto controlled_plan = BuildPlanCompat(ir);
     Spirv::ComputeInfo info;
     info.num_thread = {64, 1, 1};
-    Expect(Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
+    Expect(GenerateSpirvCompat(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
                            words, &error, nullptr, 32, &info) && Validate(words),
            "split compute: one-wave scalar control validates");
     info.num_thread = {128, 1, 1};
-    Expect(Spirv::Generate(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
+    Expect(GenerateSpirvCompat(ir, cfg, dom, tree, controlled_plan, Spirv::Stage::Compute,
                            words, &error, nullptr, 32, &info) && Validate(words),
            "split compute: multi-wave scalar control validates");
 
@@ -3774,10 +3831,10 @@ void TestSplitComputeWave() {
     const std::vector<GcnInst> arms{first, scalar_cmp, Branch("S_CBRANCH_SCC1", 3),
         cmp, first, Branch("S_BRANCH", 2), other_cmp, lane, end};
     if (!BuildPipeline(arms, cfg, dom, tree, ir)) return;
-    const auto arms_plan = Plan::BuildPlan(ir);
+    const auto arms_plan = BuildPlanCompat(ir);
     for (const u32 threads : {66u, 128u}) {
         info.num_thread = {threads, 1, 1};
-        const bool ok = Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
                                         words, &error, nullptr, 32, &info);
         Expect(ok && Validate(words), "split compute: two waves in different collective arms validate");
         if (ok) {
@@ -3787,7 +3844,7 @@ void TestSplitComputeWave() {
         }
     }
     info.num_thread = {128, 1, 1};
-    Expect(Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+    Expect(GenerateSpirvCompat(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
                            words, &error, nullptr, 64, &info) && Validate(words),
            "native64: multi-wave scalar control still validates");
     ExpectEq(CountOpcode(words, spv::Op::OpAtomicLoad), 0, "native64: no pair counters");
@@ -3799,7 +3856,7 @@ void TestSplitComputeWave() {
             changed = true;
         }
     }
-    Expect(changed && !Spirv::Generate(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
+    Expect(changed && !GenerateSpirvCompat(ir, cfg, dom, tree, arms_plan, Spirv::Stage::Compute,
                                       words, &error, nullptr, 32, &info) &&
            error.reason == "wave32_workgroup_control",
            "split compute: varying scalar control fails closed");
@@ -3837,7 +3894,7 @@ void TestComputeLoopHeaderSelection() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     Spirv::ComputeInfo info;
     info.num_thread = {64, 1, 1};
     info.tgid_enable = {false, false, false};
@@ -3845,7 +3902,7 @@ void TestComputeLoopHeaderSelection() {
     info.lds_size = 0;
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
                          nullptr, 64, &info)) {
         std::printf("FAIL: loop header selection: %s %s\n", error.reason.c_str(),
                     error.detail.c_str());
@@ -3862,7 +3919,7 @@ void TestComputeLoopHeaderSelection() {
     // spirv-val rejects the module (seen with Bloodborne's 16x1x1 compute program).
     Spirv::ComputeInfo split_info = info;
     split_info.num_thread = {16, 1, 1};
-    const bool split_ok = Spirv::Generate(ir, cfg, dominators, tree, plan,
+    const bool split_ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan,
                                           Spirv::Stage::Compute, words, &error, nullptr, 32,
                                           &split_info);
     Expect(split_ok && Validate(words), "split compute: loop header selection validates");
@@ -3895,7 +3952,7 @@ void TestComputePagedBuffer() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     u32 ordinal = 0;
     u32 paged_ordinal = ~0u;
     for (const auto& resource : plan.resources) {
@@ -3922,7 +3979,7 @@ void TestComputePagedBuffer() {
     info.paged_buffer_mask = u64{1} << paged_ordinal;
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
                          nullptr, 64, &info)) {
         std::printf("FAIL: paged buffer: %s %s\n", error.reason.c_str(), error.detail.c_str());
         ++failures;
@@ -3955,7 +4012,7 @@ void TestComputeStorageImageAtomic() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     u32 slot = Plan::NoSlot;
     for (const auto& resource : plan.resources) {
         if (resource.kind == Plan::ResourceKind::Image) {
@@ -3979,7 +4036,7 @@ void TestComputeStorageImageAtomic() {
     info.images.push_back(spec);
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
                          nullptr, 64, &info)) {
         std::printf("FAIL: storage atomic: %s %s\n", error.reason.c_str(), error.detail.c_str());
         ++failures;
@@ -4020,7 +4077,7 @@ void TestComputeImageExec() {
             Cfg::Tree tree;
             Ir::Program ir;
             if (!BuildPipeline(insts, cfg, dom, tree, ir)) return;
-            const auto plan = Plan::BuildPlan(ir);
+            const auto plan = BuildPlanCompat(ir);
             u32 slot = Plan::NoSlot;
             for (const auto& resource : plan.resources) {
                 if (resource.kind == Plan::ResourceKind::Image) slot = resource.slot;
@@ -4041,7 +4098,7 @@ void TestComputeImageExec() {
                 for (const u32 width : {32u, 64u}) {
                     std::vector<u32> words;
                     Spirv::Error error;
-                    const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                    const bool ok = GenerateSpirvCompat(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
                                                     words, &error, nullptr, width, &info);
                     if (!ok) std::printf("image EXEC: %s %s\n", error.reason.c_str(), error.detail.c_str());
                     Expect(ok && Validate(words), "image EXEC: partial-mask module validates");
@@ -4113,7 +4170,7 @@ void TestComputeSharedStoreExec() {
                 if (mem.kind == Ir::MemKind::SharedStore)
                     Expect(mem.exec_arg != Ir::NoArg, "LDS EXEC: store carries EXEC");
             }
-            const auto plan = Plan::BuildPlan(ir);
+            const auto plan = BuildPlanCompat(ir);
             for (const auto shape : {std::array<u32, 3>{64, 1, 1},
                                       std::array<u32, 3>{32, 18, 1}}) {
                 Spirv::ComputeInfo info;
@@ -4122,7 +4179,7 @@ void TestComputeSharedStoreExec() {
                 for (const u32 width : {32u, 64u}) {
                     std::vector<u32> words;
                     Spirv::Error error;
-                    const bool ok = Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
+                    const bool ok = GenerateSpirvCompat(ir, cfg, dom, tree, plan, Spirv::Stage::Compute,
                                                     words, &error, nullptr, width, &info);
                     if (!ok) std::printf("LDS EXEC: %s %s\n", error.reason.c_str(), error.detail.c_str());
                     Expect(ok && Validate(words), "LDS EXEC: partial-mask module validates");
@@ -4321,10 +4378,10 @@ void TestBufferAtomics() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         std::vector<u32> words;
         Spirv::Error error;
-        const bool ok = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+        const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
                                         words, &error);
         Expect(!ok && error.reason == "buffer_atomic",
                "buffer atomic x2 without int64 atomics is refused");
@@ -4624,7 +4681,7 @@ void TestSharedAtomics() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     Spirv::ComputeInfo info;
     info.num_thread = {8, 8, 1};
     info.tgid_enable = {false, false, false};
@@ -4632,7 +4689,7 @@ void TestSharedAtomics() {
     info.lds_size = 1024;
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
                          nullptr, 64, &info)) {
         std::printf("FAIL: shared atomics: %s %s\n", error.reason.c_str(), error.detail.c_str());
         ++failures;
@@ -4653,7 +4710,7 @@ void TestSharedAtomics() {
     // LDS atomics outside compute have no workgroup to address.
     const auto graphics = [&](Spirv::Stage stage, Spirv::Error& e) {
         std::vector<u32> out;
-        return Spirv::Generate(ir, cfg, dominators, tree, plan, stage, out, &e);
+        return GenerateSpirvCompat(ir, cfg, dominators, tree, plan, stage, out, &e);
     };
     Spirv::Error graphics_error;
     Expect(!graphics(Spirv::Stage::Vertex, graphics_error) &&
@@ -4703,7 +4760,7 @@ void TestDataShareCounter() {
     if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(ir);
+    const Plan::Plan plan = BuildPlanCompat(ir);
     u32 gds_slot = Plan::NoSlot;
     u32 gds_usage = 0;
     for (u32 slot = 0; slot < plan.resources.size(); ++slot) {
@@ -4725,7 +4782,7 @@ void TestDataShareCounter() {
     info.lds_size = 0;
     std::vector<u32> words;
     Spirv::Error error;
-    if (!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
+    if (!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute, words, &error,
                          nullptr, 64, &info)) {
         std::printf("FAIL: GDS counter: %s %s\n", error.reason.c_str(), error.detail.c_str());
         ++failures;
@@ -4769,16 +4826,16 @@ void TestDataShareCounter() {
     Expect(bound, "GDS counter: counter buffer is bound at its plan slot");
 
     // Graphics uses a logical wave32: count and MBCNT agree within the physical subgroup.
-    const bool wave32 = Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex,
+    const bool wave32 = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Vertex,
                                         words, &error, nullptr, 32, &info);
     Expect(wave32 && Validate(words), "GDS counter: graphics wave32 module validates");
 
     info.num_thread = {64, 1, 1};
-    Expect(Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
+    Expect(GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Compute,
                            words, &error, nullptr, 32, &info) && Validate(words),
            "GDS counter: split wave64 append/consume validates");
 
-    Expect(!Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+    Expect(!GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
                             words, &error, nullptr, 32) && error.reason == "wave32_fragment_gds",
            "GDS counter: fragment helper election is refused in wave32");
 
@@ -4795,9 +4852,9 @@ void TestDataShareCounter() {
                        ordered_ir)) {
         return;
     }
-    const Plan::Plan ordered_plan = Plan::BuildPlan(ordered_ir);
+    const Plan::Plan ordered_plan = BuildPlanCompat(ordered_ir);
     const bool ordered_ok =
-        Spirv::Generate(ordered_ir, ordered_cfg, ordered_dominators, ordered_tree, ordered_plan,
+        GenerateSpirvCompat(ordered_ir, ordered_cfg, ordered_dominators, ordered_tree, ordered_plan,
                         Spirv::Stage::Compute, words, &error, nullptr, 64, &info);
     Expect(!ordered_ok && error.reason == "gds_counter",
            "GDS counter: DS_ORDERED_COUNT is refused");
@@ -5118,7 +5175,7 @@ void TestStageInfoCompleteness() {
             Expect(false, "sampler specialization: the pipeline did not build");
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         for (const Plan::Resource& resource : plan.resources) {
             if (resource.kind == Plan::ResourceKind::Sampler) {
                 slot = resource.slot;
@@ -5762,13 +5819,13 @@ void TestTableWritableAndFormattedModule() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/false),
                std::string(name) + " table: plan compatible");
         std::vector<u32> words;
         Spirv::Error error;
         const bool ok =
-            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+            GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
                             &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
                             nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
         const std::string what = std::string(name) + " table: ";
@@ -5812,13 +5869,13 @@ void TestTableWritableAndFormattedModule() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         Expect(Spirv::TableCompatible(plan, /*allow_writable=*/true, /*allow_formatted=*/false),
                "table atomic: plan compatible");
         std::vector<u32> words;
         Spirv::Error error;
         const bool ok =
-            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+            GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
                             &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
                             nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
         Expect(ok, "table atomic add: SPIR-V generation succeeds");
@@ -5847,7 +5904,7 @@ void TestTableWritableAndFormattedModule() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        Plan::Plan plan = Plan::BuildPlan(ir);
+        Plan::Plan plan = BuildPlanCompat(ir);
         const Gcn::Buffer sharp = FormatSharp(dfmt, nfmt);
         const Plan::BufferFormatFetcher fetch =
             [&sharp](const Plan::Resource&, Gcn::Buffer& out) {
@@ -5862,7 +5919,7 @@ void TestTableWritableAndFormattedModule() {
         std::vector<u32> words;
         Spirv::Error error;
         const bool ok =
-            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+            GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
                             &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
                             nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
         const std::string what = std::string("table formatted ") + label + ": ";
@@ -5926,13 +5983,13 @@ void TestTableWritableAndFormattedModule() {
         if (!BuildPipeline(insts, cfg, dominators, tree, ir)) {
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         Expect(Spirv::TableCompatible(plan, /*allow_writable=*/false, /*allow_formatted=*/false),
                std::string(name) + " table: plan compatible");
         std::vector<u32> words;
         Spirv::Error error;
         const bool ok =
-            Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+            GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
                             &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr,
                             nullptr, 0, false, true, nullptr, nullptr, nullptr, /*table=*/true);
         const std::string what = std::string(name) + " table: ";
@@ -5987,15 +6044,15 @@ void TestAutoWave32() {
             Expect(false, std::string(label) + ": BuildPipeline");
             return;
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
-        Expect(GcnV2::RequiresWave64(ir, plan, stage) == expected_wave64,
+        const Plan::Plan plan = BuildPlanCompat(ir);
+        Expect(RequiresWave64Compat(ir, plan, stage) == expected_wave64,
                std::string(label) + (expected_wave64 ? ": RequiresWave64 == true"
                                                      : ": RequiresWave64 == false"));
         if (!expected_wave64) {
             std::vector<u32> words;
             Spirv::Error error;
             const bool ok =
-                Spirv::Generate(ir, cfg, dominators, tree, plan, stage, words, &error, nullptr,
+                GenerateSpirvCompat(ir, cfg, dominators, tree, plan, stage, words, &error, nullptr,
                                 /*subgroup_size=*/32, compute);
             Expect(ok, std::string(label) + ": SPIR-V generation at subgroup_size=32 succeeds");
             if (ok) {
@@ -6242,10 +6299,10 @@ void TestAutoWave32() {
             Ir::Program ir;
             Expect(BuildPipeline(tess_insts, cfg, dominators, tree, ir),
                    std::string("auto_wave32 tess ") + name + ": BuildPipeline");
-            const Plan::Plan plan = Plan::BuildPlan(ir);
+            const Plan::Plan plan = BuildPlanCompat(ir);
             Expect(plan.shared_uses != 0,
                    std::string("auto_wave32 tess ") + name + ": shared_uses != 0");
-            Expect(!GcnV2::RequiresWave64(ir, plan, st),
+            Expect(!RequiresWave64Compat(ir, plan, st),
                    std::string("auto_wave32 tess ") + name + ": RequiresWave64 == false");
         }
     }
@@ -6308,9 +6365,9 @@ void TestLocalPredicate() {
         if (run_elim) {
             Ir::EliminateLocalBallots(ir);
         }
-        const Plan::Plan plan = Plan::BuildPlan(ir);
+        const Plan::Plan plan = BuildPlanCompat(ir);
         setenv("BB_V2_AUTO_WAVE32_LOCAL", wave32_local ? "1" : "0", 1);
-        const bool req_w64 = GcnV2::RequiresWave64(ir, plan, Spirv::Stage::Fragment);
+        const bool req_w64 = RequiresWave64Compat(ir, plan, Spirv::Stage::Fragment);
         unsetenv("BB_V2_AUTO_WAVE32_LOCAL");
         ExpectEq(req_w64 ? 1 : 0, expect_wave64 ? 1 : 0,
                  std::string(label) + ": RequiresWave64");
@@ -6319,7 +6376,7 @@ void TestLocalPredicate() {
             std::vector<u32> words;
             Spirv::Error error;
             const bool ok =
-                Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
+                GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
                                 &error, nullptr, sg_size);
             Expect(ok, std::string(label) + " sg=" + std::to_string(sg_size) + ": SPIR-V ok (" +
                            error.reason + ")");
@@ -6516,7 +6573,8 @@ void TestStructuredExec() {
                 inst.length = 4;
             }
         }
-        const auto flow_insts = BuildGcnFlowInsts(insts);
+        const auto raw_flow = BuildGcnFlowInsts(insts);
+        const auto flow_insts = CoreAbi::ToCfgFlowInsts(raw_flow);
         Cfg::Program cfg;
         Cfg::BuildError cfg_error;
         Expect(Cfg::Build(flow_insts, cfg, &cfg_error),
@@ -6531,19 +6589,28 @@ void TestStructuredExec() {
         Expect(Cfg::Structure(cfg, dominators, loops, tree), std::string(label) + ": Structure");
         Cfg::ExecLiftInfo exec_lifts;
         Cfg::ExecLiftStats stats;
+        static const Ir::RegisterModel gcn_model = CoreAbi::ToRegisterModel(Ir::GcnAbiRegisterModel());
         Cfg::LiftStructuredExec(flow_insts, cfg, dominators, loops, tree, exec_lifts, &stats, true,
-                                false, &Ir::GcnRegisterModel());
+                                false, &gcn_model);
         ExpectEq(stats.if_lifted, expect_if, std::string(label) + ": if_lifted");
         ExpectEq(stats.if_else_lifted, expect_if_else, std::string(label) + ": if_else_lifted");
         ExpectEq(stats.demote_lifted, expect_demote, std::string(label) + ": demote_lifted");
 
-        Ir::Program ir;
+        Ps4Abi::CfgState abi_cfg;
+        Expect(abi_cfg.Build(raw_flow), std::string(label) + ": abi cfg");
+        abi_cfg.AnalyzeExec(raw_flow);
+        Expect(abi_cfg.ComputeDominators(), std::string(label) + ": abi dom");
+        Expect(abi_cfg.FindLoops(), std::string(label) + ": abi loops");
+        Expect(abi_cfg.Structure(), std::string(label) + ": abi structure");
+        abi_cfg.LiftExec(raw_flow, Ir::GcnAbiRegisterModel(), true, false, nullptr);
+
+        Ps4Abi::IrProgram abi_ir;
         Ir::BuildError ir_error;
-        Expect(Ir::BuildIr(insts, cfg, dominators, tree, ir, &ir_error, &exec_lifts),
+        Expect(Ir::BuildIr(insts, abi_cfg, abi_ir, &ir_error, true),
                std::string(label) + ": BuildIr: " + ir_error.message);
-        Ir::EliminateLocalBallots(ir);
-        const Plan::Plan plan = Plan::BuildPlan(ir);
-        const bool req_w64 = GcnV2::RequiresWave64(ir, plan, Spirv::Stage::Fragment);
+        abi_ir.EliminateLocalBallots();
+        const Plan::Plan plan = GcnV2::Plan::BuildPlan(abi_ir);
+        const bool req_w64 = GcnV2::RequiresWave64(abi_ir, plan, Spirv::Stage::Fragment);
         ExpectEq(req_w64 ? 1 : 0, expect_wave64 ? 1 : 0,
                  std::string(label) + ": RequiresWave64");
 
@@ -6551,8 +6618,8 @@ void TestStructuredExec() {
             std::vector<u32> words;
             Spirv::Error error;
             const bool ok =
-                Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
-                                &error, nullptr, sg_size);
+                GcnV2::Spirv::Generate(abi_ir, abi_cfg, plan, Spirv::Stage::Fragment, words,
+                                       &error, nullptr, sg_size);
             Expect(ok, std::string(label) + " sg=" + std::to_string(sg_size) + ": SPIR-V ok (" +
                            error.reason + ")");
             if (ok) {
@@ -6789,7 +6856,8 @@ void TestStructuredExecLoopAndSelectiveWave32() {
                 inst.length = 4;
             }
         }
-        const auto flow_insts = BuildGcnFlowInsts(insts);
+        const auto raw_flow = BuildGcnFlowInsts(insts);
+        const auto flow_insts = CoreAbi::ToCfgFlowInsts(raw_flow);
         Cfg::Program cfg;
         Cfg::BuildError cfg_error;
         Expect(Cfg::Build(flow_insts, cfg, &cfg_error),
@@ -6804,17 +6872,26 @@ void TestStructuredExecLoopAndSelectiveWave32() {
         Expect(Cfg::Structure(cfg, dominators, loops, tree), std::string(label) + ": Structure");
         Cfg::ExecLiftInfo exec_lifts;
         Cfg::ExecLiftStats stats;
+        static const Ir::RegisterModel gcn_model = CoreAbi::ToRegisterModel(Ir::GcnAbiRegisterModel());
         Cfg::LiftStructuredExec(flow_insts, cfg, dominators, loops, tree, exec_lifts, &stats,
-                                 /*lift_ifs=*/true, /*lift_loops=*/true, &Ir::GcnRegisterModel());
+                                 /*lift_ifs=*/true, /*lift_loops=*/true, &gcn_model);
         ExpectEq(stats.loop_lifted, expect_loops, std::string(label) + ": loop_lifted");
 
-        Ir::Program ir;
+        Ps4Abi::CfgState abi_cfg;
+        Expect(abi_cfg.Build(raw_flow), std::string(label) + ": abi cfg");
+        abi_cfg.AnalyzeExec(raw_flow);
+        Expect(abi_cfg.ComputeDominators(), std::string(label) + ": abi dom");
+        Expect(abi_cfg.FindLoops(), std::string(label) + ": abi loops");
+        Expect(abi_cfg.Structure(), std::string(label) + ": abi structure");
+        abi_cfg.LiftExec(raw_flow, Ir::GcnAbiRegisterModel(), true, true, nullptr);
+
+        Ps4Abi::IrProgram abi_ir;
         Ir::BuildError ir_error;
-        Expect(Ir::BuildIr(insts, cfg, dominators, tree, ir, &ir_error, &exec_lifts),
+        Expect(Ir::BuildIr(insts, abi_cfg, abi_ir, &ir_error, true),
                std::string(label) + ": BuildIr: " + ir_error.message);
-        Ir::EliminateLocalBallots(ir);
-        const Plan::Plan plan = Plan::BuildPlan(ir);
-        const bool req_w64 = GcnV2::RequiresWave64(ir, plan, Spirv::Stage::Fragment);
+        abi_ir.EliminateLocalBallots();
+        const Plan::Plan plan = GcnV2::Plan::BuildPlan(abi_ir);
+        const bool req_w64 = GcnV2::RequiresWave64(abi_ir, plan, Spirv::Stage::Fragment);
         ExpectEq(req_w64 ? 1 : 0, expect_wave64 ? 1 : 0,
                  std::string(label) + ": RequiresWave64");
 
@@ -6822,8 +6899,8 @@ void TestStructuredExecLoopAndSelectiveWave32() {
             std::vector<u32> words;
             Spirv::Error error;
             const bool ok =
-                Spirv::Generate(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment, words,
-                                &error, nullptr, sg_size);
+                GcnV2::Spirv::Generate(abi_ir, abi_cfg, plan, Spirv::Stage::Fragment, words,
+                                       &error, nullptr, sg_size);
             Expect(ok, std::string(label) + " sg=" + std::to_string(sg_size) + ": SPIR-V ok (" +
                            error.reason + ")");
             if (ok) {
@@ -6914,10 +6991,10 @@ void TestStructuredExecLoopAndSelectiveWave32() {
     {
         setenv("BB_V2_AUTO_WAVE32_SELECTIVE", "1", 1);
         const std::vector<GcnInst> cheap_ps{vadd, make_exp(0, 0xF, 1), end};
-        Ir::Program ir_cheap;
+        Ps4Abi::IrProgram ir_cheap;
         Ir::BuildError err;
         Expect(Ir::BuildFromInstructions(cheap_ps, ir_cheap, &err), "selective cheap BuildIr");
-        const Plan::Plan plan_cheap = Plan::BuildPlan(ir_cheap);
+        const Plan::Plan plan_cheap = GcnV2::Plan::BuildPlan(ir_cheap);
         Expect(GcnV2::RequiresWave64(ir_cheap, plan_cheap, Spirv::Stage::Fragment),
                "selective cheap PS stays Wave64");
 
@@ -6929,9 +7006,9 @@ void TestStructuredExecLoopAndSelectiveWave32() {
             make_exp(3, 0xF, 1),
             end,
         };
-        Ir::Program ir_mrt;
+        Ps4Abi::IrProgram ir_mrt;
         Expect(Ir::BuildFromInstructions(mrt_ps, ir_mrt, &err), "selective mrt BuildIr");
-        const Plan::Plan plan_mrt = Plan::BuildPlan(ir_mrt);
+        const Plan::Plan plan_mrt = GcnV2::Plan::BuildPlan(ir_mrt);
         Expect(!GcnV2::RequiresWave64(ir_mrt, plan_mrt, Spirv::Stage::Fragment),
                "selective 4-MRT PS goes Wave32");
         unsetenv("BB_V2_AUTO_WAVE32_SELECTIVE");

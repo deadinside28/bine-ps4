@@ -84,14 +84,18 @@ bool IsLoweredStageBufferResource(const Ir::Program& program, const Plan::Plan& 
         return false;
     }
     bool seen = false;
-    for (const Ir::Block& block : program.blocks) {
-        for (const Ir::Inst& inst : block.insts) {
-            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program.mem.size() ||
+    const u32 block_count = program.BlockCount();
+    const u32 mem_count = program.MemCount();
+    for (u32 b = 0; b < block_count; ++b) {
+        const Ps4Abi::IrBlockInfo block = program.Block(b);
+        for (u32 idx = 0; idx < block.inst_count; ++idx) {
+            const Ps4Abi::InstInfo inst = program.Inst(b, idx);
+            if (!Ps4Abi::IsMemoryOp(inst.op) || inst.imm >= mem_count ||
                 inst.imm >= plan.node_slots.size() || plan.node_slots[inst.imm] != slot) {
                 continue;
             }
             seen = true;
-            const Ir::MemInfo& mem = program.mem[inst.imm];
+            const Ps4Abi::MemInfo mem = program.Mem(inst.imm);
             if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
                 return false;
             }
@@ -245,13 +249,17 @@ bool Ps4SpirvContext::CheckReady() {
         }
         return Fail("ready_resource", std::string("kind=") + Plan::ResourceKindName(resource.kind));
     }
-    for (const Ir::Block& block : program_.blocks) {
-        for (const Ir::Inst& inst : block.insts) {
-            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+    const u32 block_count = program_.BlockCount();
+    const u32 mem_count = program_.MemCount();
+    for (u32 b = 0; b < block_count; ++b) {
+        const Ir::Block block = program_.Block(b);
+        for (u32 idx = 0; idx < block.inst_count; ++idx) {
+            const Ir::Inst inst = program_.Inst(b, idx);
+            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= mem_count) {
                 continue;
             }
             const u32 mem_idx = inst.imm;
-            const auto& mem = program_.mem[mem_idx];
+            const Ir::MemInfo mem = program_.Mem(mem_idx);
             const bool lowered_stage_io = ready_->multistage && IsLoweredStageInstImpl(inst, mem);
             const bool tess_patch_lds =
                 ready_->multistage && tess_lds &&
@@ -311,10 +319,7 @@ bool Ps4SpirvContext::CheckReady() {
                 return Fail("ready_dynamic", is_image_op ? "untraced T#" : "untraced V#");
             }
             if (is_image_op) {
-                const std::string_view mem_name =
-                    mem.name < program_.mem_names.size()
-                        ? std::string_view(program_.mem_names[mem.name])
-                        : std::string_view{};
+                const std::string_view mem_name = program_.MemName(mem.name);
                 const bool needs_sampler =
                     mem.kind == Ir::MemKind::ImageSample ||
                     mem.kind == Ir::MemKind::ImageGather ||
@@ -874,12 +879,16 @@ void Ps4SpirvContext::DeclareReadyReader() {
         need_image_lookup = img_count > Shader::AbiV2::ReadyIndexPerStage;
         need_sampler_lookup = smp_count > Shader::AbiV2::ReadyIndexPerStage;
         if (!need_image_lookup || !need_sampler_lookup) {
-            for (const Ir::Block& block : program_.blocks) {
-                for (const Ir::Inst& inst : block.insts) {
-                    if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+            const u32 block_count = program_.BlockCount();
+            const u32 mem_count = program_.MemCount();
+            for (u32 b = 0; b < block_count; ++b) {
+                const Ir::Block block = program_.Block(b);
+                for (u32 idx = 0; idx < block.inst_count; ++idx) {
+                    const Ir::Inst inst = program_.Inst(b, idx);
+                    if (!Ir::IsMemoryOp(inst.op) || inst.imm >= mem_count) {
                         continue;
                     }
-                    const Ir::MemInfo& mem = program_.mem[inst.imm];
+                    const Ir::MemInfo mem = program_.Mem(inst.imm);
                     if (mem.kind != Ir::MemKind::ImageSample &&
                         mem.kind != Ir::MemKind::ImageGather &&
                         mem.kind != Ir::MemKind::ImageLoad &&
@@ -1460,9 +1469,10 @@ bool Ps4SpirvContext::ReadySharpUniform(const Ir::Inst& inst, const Ir::MemInfo&
     if (base == Ir::NoArg || base + words > inst_args.size()) {
         return false;
     }
+    const u32 value_count = program_.ValueCount();
     for (u32 i = 0; i < words; ++i) {
         const u32 id = inst_args[base + i];
-        if (id == Ir::NoValue || id >= program_.values.size() ||
+        if (id == Ir::NoValue || id >= value_count ||
             !program_.Value(id).uniform) {
             return false;
         }

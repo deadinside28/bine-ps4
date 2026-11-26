@@ -12,14 +12,14 @@
 
 #include <string>
 
-#include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
+#include "shader/v2/ps4_core_proxy.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace GcnV2::Slice {
 
 /// Empty `reason` when the program fits the slice; otherwise a short class name for the stats.
-[[nodiscard]] bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan,
+[[nodiscard]] bool ProgramCompatible(const Ps4Abi::IrProgram& program, const Plan::Plan& plan,
                                      Spirv::Stage stage, std::string& reason);
 
 } // namespace GcnV2::Slice

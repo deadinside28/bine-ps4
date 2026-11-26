@@ -8,7 +8,6 @@
 // index block is an optimization, never the only way to resolve a descriptor.
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
-#include "shader/v2/ir/uses.h"
 #include "shader/v2/spirv/ps4_spirv_emitter.h"
 
 namespace GcnV2::Spirv {
@@ -65,32 +64,25 @@ void Ps4SpirvContext::DeclareReadyIndexScratch() {
 }
 
 void Ps4SpirvContext::PrepareLazySharpLoads() {
-    lazy_sharp_state_.assign(program_.values.size(), 0);
-    lazy_sharp_dup_epoch_.assign(program_.values.size(), 0);
+    const u32 value_count = program_.ValueCount();
+    lazy_sharp_state_.assign(value_count, 0);
+    lazy_sharp_dup_epoch_.assign(value_count, 0);
     lazy_sharp_loads_.clear();
     if (ready_ == nullptr || !ready_->lazy_sharp || !ready_->tsharp_index || ready_->verify ||
         !ready_->allow_images) {
         return;
     }
-    // A descriptor S_LOAD may be moved into the image fallback branch only when every word it
-    // produces is used by an image operation and only as its T#/S# operand. A multi-word image is
-    // several IR nodes of one group that all carry the instruction's args, so the users are
-    // compared by group rather than by instruction.
-    //
-    // A load whose words feed several image groups (the guest's S_LOAD_DWORDX16 loads two T# or
-    // four S# at once) is still deferred: each image's fallback re-emits the scalar load in its
-    // own arm (EmitLazySharpDupValue), so a current CPU index skips every word and a missing one
-    // still sees exactly the guest words. A load read anywhere outside a T#/S# operand keeps its
-    // guest position: duplicating it would duplicate a side-effect-free read, but an unrelated
-    // consumer would have no arm to duplicate it into.
     const Ir::UseIndex uses = Ir::BuildUses(program_);
-    for (const Ir::Block& block : program_.blocks) {
-        for (u32 index = 0; index < block.insts.size(); ++index) {
-            const Ir::Inst& inst = block.insts[index];
-            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+    const u32 block_count = program_.BlockCount();
+    const u32 mem_count = program_.MemCount();
+    for (u32 b = 0; b < block_count; ++b) {
+        const Ir::Block block = program_.Block(b);
+        for (u32 index = 0; index < block.inst_count; ++index) {
+            const Ir::Inst inst = program_.Inst(b, index);
+            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= mem_count) {
                 continue;
             }
-            const Ir::MemInfo& mem = program_.mem[inst.imm];
+            const Ir::MemInfo mem = program_.Mem(inst.imm);
             // Only the group leader emits; a word > 0 is a no-op in EmitMemory.
             if (mem.kind != Ir::MemKind::ScalarLoad || mem.word != 0 || mem.words == 0) {
                 continue;
@@ -113,17 +105,21 @@ void Ps4SpirvContext::PrepareLazySharpLoads() {
                 }
                 for (const Ir::Use& use : uses.UsesOf(id)) {
                     if (use.kind != Ir::UseKind::Inst || use.block != block.order ||
-                        use.block >= program_.blocks.size() ||
-                        use.index >= program_.blocks[use.block].insts.size()) {
+                        use.block >= block_count) {
                         ok = false;
                         break;
                     }
-                    const Ir::Inst& user = program_.blocks[use.block].insts[use.index];
-                    if (!Ir::IsMemoryOp(user.op) || user.imm >= program_.mem.size()) {
+                    const Ir::Block ublk = program_.Block(use.block);
+                    if (use.index >= ublk.inst_count) {
                         ok = false;
                         break;
                     }
-                    const Ir::MemInfo& image = program_.mem[user.imm];
+                    const Ir::Inst user = program_.Inst(use.block, use.index);
+                    if (!Ir::IsMemoryOp(user.op) || user.imm >= mem_count) {
+                        ok = false;
+                        break;
+                    }
+                    const Ir::MemInfo image = program_.Mem(user.imm);
                     if (!ReadyImageKind(image.kind)) {
                         ok = false;
                         break;
@@ -187,14 +183,14 @@ void Ps4SpirvContext::EmitLazySharpValue(u32 id) {
     }
     const u32 block = it->second.first;
     const u32 index = it->second.second;
-    if (block >= program_.blocks.size() || index >= program_.blocks[block].insts.size()) {
+    if (block >= program_.BlockCount() || index >= program_.Block(block).inst_count) {
         return;
     }
-    const Ir::Inst& inst = program_.blocks[block].insts[index];
-    if (inst.imm >= program_.mem.size()) {
+    const Ir::Inst inst = program_.Inst(block, index);
+    if (inst.imm >= program_.MemCount()) {
         return;
     }
-    const Ir::MemInfo& mem = program_.mem[inst.imm];
+    const Ir::MemInfo mem = program_.Mem(inst.imm);
     const std::vector<u32> results = MemResults(inst.imm);
     // Mark the whole group in progress first: translating the load reads its address operands,
     // which may themselves be lazy loads (a nested SRT root), and must not re-enter this one.
@@ -238,14 +234,14 @@ Sirit::Id Ps4SpirvContext::EmitLazySharpDupValue(u32 id) {
     }
     const u32 block = it->second.first;
     const u32 index = it->second.second;
-    if (block >= program_.blocks.size() || index >= program_.blocks[block].insts.size()) {
+    if (block >= program_.BlockCount() || index >= program_.Block(block).inst_count) {
         return {};
     }
-    const Ir::Inst& inst = program_.blocks[block].insts[index];
-    if (inst.imm >= program_.mem.size()) {
+    const Ir::Inst inst = program_.Inst(block, index);
+    if (inst.imm >= program_.MemCount()) {
         return {};
     }
-    const Ir::MemInfo& mem = program_.mem[inst.imm];
+    const Ir::MemInfo mem = program_.Mem(inst.imm);
     const std::vector<u32> results = MemResults(inst.imm);
     for (const u32 word : results) {
         if (word != Ir::NoValue && word < lazy_sharp_state_.size()) {

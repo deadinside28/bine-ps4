@@ -127,7 +127,7 @@ void Emitter::EmitBufferMemory(const GcnV2::Inst& inst) {
         }
     }
 
-    if ((store || atomic) && block != nullptr && block->divergent) {
+    if ((store || atomic) && block_divergent) {
         // The store/atomic runs under the wave's EXEC mask: lanes outside it must not touch
         // memory and their payload is the old (possibly undefined) register value. The v2
         // register writeback is LaneSelect-masked, memory is not, so the mask is part of the

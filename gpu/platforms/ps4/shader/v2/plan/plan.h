@@ -12,10 +12,9 @@
 #include <string>
 #include <vector>
 
-#include "shader/v2/ir/program.h"
-#include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/sampler_edits.h"
 #include "shader/v2/plan/trace.h"
+#include "shader/v2/ps4_core_proxy.h"
 
 namespace GcnV2::Plan {
 
@@ -199,11 +198,12 @@ struct Plan {
 };
 
 /// Builds the plan from one translated program. No draw state is read.
-Plan BuildPlan(const Ir::Program& program);
+Plan BuildPlan(const Ps4Abi::IrProgram& program);
 
 /// PS4 compatibility wrapper forwarding to platform-neutral AnalyzeMotionPlan.
-[[nodiscard]] MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan,
-                                           u32 pos0_export_target = 12);
+[[nodiscard]] Ps4Abi::MotionPlan AnalyzeMotionPlan(const Ps4Abi::IrProgram& program,
+                                                   const Plan& plan,
+                                                   u32 pos0_export_target = 12);
 
 /// Corpus aggregation over many programs.
 struct Stats {

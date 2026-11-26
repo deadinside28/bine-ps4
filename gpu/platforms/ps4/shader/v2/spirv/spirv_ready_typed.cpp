@@ -39,7 +39,9 @@ bool Ps4SpirvContext::NeedsReadyTyped() const {
     if (stage_ == Stage::Vertex && vertex_ != nullptr && !vertex_->pulled.empty()) {
         return true;
     }
-    for (const auto& mem : program_.mem) {
+    const u32 mem_count = program_.MemCount();
+    for (u32 i = 0; i < mem_count; ++i) {
+        const Ir::MemInfo mem = program_.Mem(i);
         if (mem.kind != Ir::MemKind::BufferLoad) {
             continue;
         }
@@ -57,10 +59,10 @@ bool Ps4SpirvContext::NeedsReadyTyped() const {
 }
 
 bool Ps4SpirvContext::ReadyTypedFormatForMem(u32 mem_index, ReadyTypedFormat& out) const {
-    if (mem_index >= program_.mem.size()) {
+    if (mem_index >= program_.MemCount()) {
         return false;
     }
-    const Ir::MemInfo& mem = program_.mem[mem_index];
+    const Ir::MemInfo mem = program_.Mem(mem_index);
     if (mem.kind != Ir::MemKind::BufferLoad || (mem.flags & Ir::MemTfe) != 0) {
         return false;
     }
@@ -186,7 +188,8 @@ void Ps4SpirvContext::DeclareReadyTyped() {
         }
         formats.push_back(format);
     };
-    for (u32 i = 0; i < program_.mem.size(); ++i) {
+    const u32 mem_count = program_.MemCount();
+    for (u32 i = 0; i < mem_count; ++i) {
         ReadyTypedFormat format;
         if (ReadyTypedFormatForMem(i, format)) {
             add(format);

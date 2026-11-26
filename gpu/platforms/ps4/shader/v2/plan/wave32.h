@@ -7,8 +7,8 @@
 #pragma once
 
 #include "platform/ps4_core_api.h"
-#include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
+#include "shader/v2/ps4_core_proxy.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace GcnV2::Plan {
@@ -16,7 +16,7 @@ namespace GcnV2::Plan {
 /// Returns true when the translated program or its resource plan may depend on a 64-lane
 /// wavefront, and false only when every operation in the program is provably independent of the
 /// subgroup width (safe to compile and execute with requiredSubgroupSize = 32).
-[[nodiscard]] bool RequiresWave64(const Ir::Program& program, const Plan& plan,
+[[nodiscard]] bool RequiresWave64(const Ps4Abi::IrProgram& program, const Plan& plan,
                                   Spirv::Stage stage) noexcept;
 
 } // namespace GcnV2::Plan

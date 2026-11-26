@@ -409,6 +409,8 @@ typedef int (*BineCoreNotifyTrophyFn)(int32_t trophy_id, const char *title, cons
 typedef int (*BineCoreRegisterDevHostFn2)(const void *dev_host_api);
 
 /* Core API table provided by bine to a frontend module at init(). */
+struct BineShaderCoreApi;
+
 typedef struct BineCoreApi {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -427,9 +429,13 @@ typedef struct BineCoreApi {
     BINE_PTR_FIELD(const BineCommandSink *, command_sink);
     BINE_PTR_FIELD(void *, user_data);
     BINE_PTR_FIELD(const BineHostSystemOps *, system_ops);
+    BINE_PTR_FIELD(const struct BineShaderCoreApi *, shader_core_api);
+    uint32_t spirv_header_magic;
+    uint32_t pm4_type3_base;
+    uint64_t orbis_vaddr_mask;
 } BineCoreApi;
 
-BINE_STATIC_ASSERT(sizeof(BineCoreApi) == 128u, "BineCoreApi must be 128 bytes");
+BINE_STATIC_ASSERT(sizeof(BineCoreApi) == 152u, "BineCoreApi must be 152 bytes");
 BINE_STATIC_ASSERT(offsetof(BineCoreApi, log_sink) == 8u,
                    "BineCoreApi::log_sink must be at offset 8");
 BINE_STATIC_ASSERT(offsetof(BineCoreApi, set_game_hints) == 64u,
@@ -440,6 +446,8 @@ BINE_STATIC_ASSERT(offsetof(BineCoreApi, user_data) == 112u,
                    "BineCoreApi::user_data must be at offset 112");
 BINE_STATIC_ASSERT(offsetof(BineCoreApi, system_ops) == 120u,
                    "BineCoreApi::system_ops must be at offset 120");
+BINE_STATIC_ASSERT(offsetof(BineCoreApi, shader_core_api) == 128u,
+                   "BineCoreApi::shader_core_api must be at offset 128");
 
 /* Image load / execution descriptors passed to BineFrontendModule::load_image / run. */
 typedef struct BineFrontendImageDesc {
