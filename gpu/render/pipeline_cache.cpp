@@ -38,9 +38,11 @@ extern char** environ;
 #include "common/hash.h"
 #include "common/scope_exit.h"
 #include "render/compile_log.h"
+#include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/shader_scanner.h"
 #include "render/v2_ready.h"
+#include "render/v2_stage_synth.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
 #include "common/serdes.h"
@@ -277,6 +279,7 @@ PipelineCache::PipelineCache(const Instance& bine_instance, Scheduler& bine_sche
 std::atomic<u64> PipelineCache::fetch_shader_skips{0};
 
 PipelineCache::~PipelineCache() {
+    StopGplBackgroundTasks();
     if (gpl_manager) {
         gpl_manager->Shutdown();
     }
@@ -296,24 +299,97 @@ void PipelineCache::DrainGplRetired(u64 current_frame) {
     }
 }
 
+void PipelineCache::StopGplBackgroundTasks() {
+    gpl_precompile_stop.store(true, std::memory_order_release);
+    if (gpl_precompile_thread.joinable()) {
+        gpl_precompile_thread.join();
+    }
+    if (gpl_flusher_thread.joinable()) {
+        gpl_flusher_thread.request_stop();
+        gpl_flusher_wake.notify_all();
+        gpl_flusher_thread.join();
+    }
+}
+
+void PipelineCache::StartGplStateFlusher() {
+    if (gpl_flusher_thread.joinable()) {
+        return;
+    }
+    gpl_flusher_thread = std::jthread([this](std::stop_token stop) {
+        Common::SetCurrentThreadName("bb:GplStateFlush");
+        const std::filesystem::path states_path = ShaderV2::GplStateCache::DefaultPath();
+        const auto ready_info = ShaderV2::MakeCanonicalReadyInfo(profile);
+        const auto key =
+            ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile, gpl_scan_fingerprint);
+        std::unique_lock lock{gpl_flusher_mutex};
+        while (!stop.stop_requested()) {
+            if (gpl_flusher_wake.wait_for(lock, stop, std::chrono::seconds(5),
+                                          [] { return false; }) ||
+                stop.stop_requested()) {
+                break;
+            }
+            if (ShaderV2::GplStateCache::Global().IsDirty()) {
+                lock.unlock();
+                ShaderV2::GplStateCache::Global().SaveIfDirty(states_path, key);
+                lock.lock();
+            }
+        }
+    });
+}
+
 void PipelineCache::RunStartupGplPrecompile() {
     if (!GplManager::IsEnabledByEnv() || !gpl_manager || !gpl_manager->IsSupported() ||
         !V2Ready::Available()) {
         return;
     }
+    const std::filesystem::path game_dir = ShaderV2::ShaderScanner::ResolveGameDirectory();
+    gpl_scan_fingerprint = ShaderV2::ComputeGameDirStamp(game_dir);
+
     ShaderV2::PrecompileOptions opts{};
+    opts.game_dir = game_dir;
     opts.profile = &profile;
     opts.gpl_manager = gpl_manager.get();
     opts.device = instance.GetDevice();
     opts.ready_layout = V2Ready::PipelineLayout();
     opts.pipeline_cache = *pipeline_cache;
-    const ShaderV2::PrecompileStats stats = ShaderV2::ShaderScanner::RunStartupPrecompile(opts);
-    if (stats.ran) {
-        gpl_scan_fingerprint = stats.game_scan_fingerprint;
-        if (driver_pcache) {
-            driver_pcache->SaveNow();
+
+    const bool force_sync = bb_env_on("BB_SHADER_PRECOMPILE_SYNC");
+    const bool warm_hit = ShaderV2::ShaderScanner::HasValidWarmCache(opts);
+
+    if (warm_hit || force_sync) {
+        const ShaderV2::PrecompileStats stats =
+            ShaderV2::ShaderScanner::RunStartupPrecompile(opts);
+        if (stats.ran) {
+            gpl_scan_fingerprint = stats.game_scan_fingerprint;
+            if (driver_pcache) {
+                driver_pcache->SaveNow();
+            }
         }
+    } else {
+        const u32 hw = std::thread::hardware_concurrency();
+        opts.num_threads = std::min<u32>(std::max<u32>(1u, hw / 2u), 4u);
+        opts.stop_requested = &gpl_precompile_stop;
+        gpl_precompile_stop.store(false, std::memory_order_release);
+        std::printf("ShaderScanner: cold start, running asynchronously on %u thread(s) "
+                    "(BB_SHADER_PRECOMPILE_SYNC=1 to block)\n",
+                    opts.num_threads);
+        gpl_precompile_thread = std::jthread([this, opts]() {
+            Common::SetCurrentThreadName("bb:GplPrecompile");
+            const ShaderV2::PrecompileStats stats =
+                ShaderV2::ShaderScanner::RunStartupPrecompile(opts);
+            if (!gpl_precompile_stop.load(std::memory_order_acquire) && stats.ran) {
+                if (driver_pcache) {
+                    driver_pcache->SaveNow();
+                }
+                const auto ready_info = ShaderV2::MakeCanonicalReadyInfo(profile);
+                ShaderV2::GplStateCache::Global().SaveIfDirty(
+                    ShaderV2::GplStateCache::DefaultPath(),
+                    ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile,
+                                                          gpl_scan_fingerprint));
+            }
+        });
     }
+    StartGplStateFlusher();
 }
 
 bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& bine_workerSel) {

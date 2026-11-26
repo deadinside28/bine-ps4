@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/gpl_state_cache.h"
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -150,6 +152,78 @@ void ReadEntry(Serialization::Reader& reader, GplStageStateEntry& out) {
 
 } // namespace
 
+u64 ComputeGameDirStamp(const std::filesystem::path& game_dir) {
+    std::error_code ec;
+    if (game_dir.empty() || !std::filesystem::is_directory(game_dir, ec)) {
+        return 0;
+    }
+
+    struct TopEntry {
+        std::string name;
+        u64 kind = 0;
+        u64 size = 0;
+        s64 mtime_ns = 0;
+    };
+    std::vector<TopEntry> entries;
+    for (const auto& de : std::filesystem::directory_iterator(game_dir, ec)) {
+        if (ec) {
+            break;
+        }
+        TopEntry te;
+        te.name = de.path().filename().string();
+        std::error_code item_ec;
+        if (de.is_regular_file(item_ec)) {
+            te.kind = 1;
+            const u64 sz = de.file_size(item_ec);
+            te.size = item_ec ? 0 : sz;
+        } else if (de.is_directory(item_ec)) {
+            te.kind = 2;
+        }
+        item_ec.clear();
+        const auto mtime = de.last_write_time(item_ec);
+        if (!item_ec) {
+            te.mtime_ns = static_cast<s64>(mtime.time_since_epoch().count());
+        }
+        entries.push_back(std::move(te));
+    }
+
+    std::sort(entries.begin(), entries.end(),
+              [](const TopEntry& a, const TopEntry& b) { return a.name < b.name; });
+
+    std::vector<u64> words;
+    words.reserve(entries.size() * 4 + 12);
+    words.push_back(static_cast<u64>(entries.size()));
+
+    for (const char* eboot_name : {"eboot.bin", "eboot.elf"}) {
+        const auto eboot_path = game_dir / eboot_name;
+        std::error_code eb_ec;
+        if (std::filesystem::is_regular_file(eboot_path, eb_ec)) {
+            const u64 sz = std::filesystem::file_size(eboot_path, eb_ec);
+            const u64 eboot_sz = eb_ec ? 0 : sz;
+            eb_ec.clear();
+            const auto mtime = std::filesystem::last_write_time(eboot_path, eb_ec);
+            const s64 eboot_mt =
+                eb_ec ? 0 : static_cast<s64>(mtime.time_since_epoch().count());
+            words.push_back(XXH3_64bits(eboot_name, std::strlen(eboot_name)));
+            words.push_back(eboot_sz);
+            words.push_back(static_cast<u64>(eboot_mt));
+        }
+    }
+
+    u64 total_size = 0;
+    for (const auto& te : entries) {
+        total_size += te.size;
+        words.push_back(XXH3_64bits(te.name.data(), te.name.size()));
+        words.push_back(te.kind);
+        words.push_back(te.size);
+        words.push_back(static_cast<u64>(te.mtime_ns));
+    }
+    words.push_back(total_size);
+
+    const u64 h = XXH3_64bits(words.data(), words.size() * sizeof(u64));
+    return h == 0 ? 1ULL : h;
+}
+
 u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
                               const Shader::Profile* profile) noexcept {
     u64 flags = 0;
@@ -223,6 +297,7 @@ bool GplStateCache::Load(const std::filesystem::path& path, const GplStateCacheK
     std::lock_guard lock{mutex_};
     entries_.clear();
     seen_.clear();
+    generation_ = 0;
     dirty_ = false;
 
     std::error_code ec;
@@ -294,6 +369,7 @@ bool GplStateCache::Load(const std::filesystem::path& path, const GplStateCacheK
 }
 
 bool GplStateCache::Save(const std::filesystem::path& path, const GplStateCacheKey& key) const {
+    std::lock_guard save_lock{save_mutex_};
     std::vector<GplStageStateEntry> snapshot;
     {
         std::lock_guard lock{mutex_};
@@ -363,17 +439,21 @@ bool GplStateCache::Save(const std::filesystem::path& path, const GplStateCacheK
 }
 
 bool GplStateCache::SaveIfDirty(const std::filesystem::path& path, const GplStateCacheKey& key) {
+    u64 snap_gen = 0;
     {
         std::lock_guard lock{mutex_};
         if (!dirty_) {
             return true;
         }
+        snap_gen = generation_;
     }
     if (!Save(path, key)) {
         return false;
     }
     std::lock_guard lock{mutex_};
-    dirty_ = false;
+    if (generation_ == snap_gen) {
+        dirty_ = false;
+    }
     return true;
 }
 
@@ -384,6 +464,7 @@ bool GplStateCache::RecordStageState(GplStageStateEntry entry) {
         return false;
     }
     entries_.push_back(std::move(entry));
+    ++generation_;
     dirty_ = true;
     return true;
 }
@@ -418,6 +499,7 @@ void GplStateCache::Clear() {
     std::lock_guard lock{mutex_};
     entries_.clear();
     seen_.clear();
+    generation_ = 0;
     dirty_ = false;
 }
 
