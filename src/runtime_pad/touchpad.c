@@ -49,7 +49,7 @@ static void touch_click(PadData *d, int right) {
 #include <unistd.h>
 /* linux/input.h names the mouse buttons as this file names the d-pad's: those stay the d-pad's. */
 #define EVDEV_BTN_LEFT 0x110
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #undef BTN_LEFT
 #undef BTN_RIGHT
 static struct {

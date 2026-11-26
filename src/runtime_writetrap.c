@@ -22,7 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 
 #ifndef _WIN32
 #include <errno.h>

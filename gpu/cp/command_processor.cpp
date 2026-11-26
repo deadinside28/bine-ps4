@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -30,8 +30,6 @@
 #include "bbport_timeline.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
-#include "common/assert.h"
-#include "common/logging/log.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "gnm_lib/bbport_game_async.h"

@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <chrono>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#include "common/logging/log.h"
 #include "common/thread.h"
 #include "platform/avplayer/player.h"
 

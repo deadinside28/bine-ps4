@@ -4,7 +4,7 @@
 #include "gnm_lib/bbport_gnm_consts_internal.h"
 
 #include "core/memory.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #include <array>
 #include <atomic>

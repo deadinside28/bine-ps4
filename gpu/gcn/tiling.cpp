@@ -6,7 +6,7 @@
 #include <array>
 #include <bit>
 
-#include "common/assert.h"
+#include "platform/ps4_core_api.h"
 
 namespace Gcn {
 

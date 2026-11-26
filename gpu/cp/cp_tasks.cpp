@@ -6,7 +6,7 @@
 
 #include "memory/chunk_epoch.h"
 #include <chrono>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -18,8 +18,6 @@
 #include "bbport_free_check.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
-#include "common/assert.h"
-#include "common/logging/log.h"
 #include "core/memory.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_diagnostics.h"

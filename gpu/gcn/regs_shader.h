@@ -9,8 +9,7 @@
 #include <cstddef>
 #include <span>
 
-#include "common/assert.h"
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/regs_gfx7.inc"
 #include "gcn/xmacro.h"
 #include "shader/params.h"

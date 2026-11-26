@@ -14,8 +14,7 @@ extern "C" {
 }
 
 #include "common/alignment.h"
-#include "common/assert.h"
-#include "common/logging/log.h"
+#include "platform/ps4_core_api.h"
 #include "common/thread.h"
 #include "core/memory.h"
 #include "platform/avplayer/source.h"

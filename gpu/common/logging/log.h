@@ -41,6 +41,9 @@ namespace spdlog {
 using level = Common::Log::Level;
 }
 
+#ifndef BINE_LOG_MACROS_DEFINED
+#define BINE_LOG_MACROS_DEFINED
+
 #define LOG_GENERIC(log_class, log_level, fmt_str, ...)                                            \
     do {                                                                                           \
         if (::Common::Log::ShouldLog(log_level)) {                                                 \
@@ -61,3 +64,5 @@ using level = Common::Log::Level;
     LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::err, __VA_ARGS__)
 #define LOG_CRITICAL(cls, ...)                                                                     \
     LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::critical, __VA_ARGS__)
+
+#endif // BINE_LOG_MACROS_DEFINED

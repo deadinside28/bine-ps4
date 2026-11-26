@@ -25,8 +25,8 @@
 #include "resources/ready_image_values.h"
 #include "resources/ready_sampler_values.h"
 #include "shader/v2/plan/plan.h"
-#include "shim/bb_env.h"
-#include "shim/bbport_toggles.h"
+#include "platform/ps4_core_api.h"
+#include "shim/bine_host_bridge.h"
 
 namespace BbGnmAdmitContracts {
 

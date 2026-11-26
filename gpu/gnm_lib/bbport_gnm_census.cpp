@@ -3,7 +3,7 @@
 #include "gnm_lib/bbport_gnm_census.h"
 
 #include "gcn/formats.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/bbport_toggles.h"
 
 #include <algorithm>

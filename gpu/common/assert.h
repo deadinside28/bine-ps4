@@ -12,6 +12,9 @@ void assert_fail_impl();
 extern bool g_bb_assert_throws;
 [[noreturn]] void unreachable_impl();
 
+#ifndef BINE_ASSERT_MACROS_DEFINED
+#define BINE_ASSERT_MACROS_DEFINED
+
 #define ASSERT(cond)                                                                               \
     do {                                                                                           \
         if (!(cond)) [[unlikely]] {                                                                \
@@ -69,3 +72,5 @@ extern bool g_bb_assert_throws;
             otherwise                                                                              \
         }                                                                                          \
     } while (false)
+
+#endif // BINE_ASSERT_MACROS_DEFINED

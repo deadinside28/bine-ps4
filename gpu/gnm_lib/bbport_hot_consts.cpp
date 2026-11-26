@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gnm_lib/bbport_hot_consts.h"
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #include <algorithm>
 #include <array>

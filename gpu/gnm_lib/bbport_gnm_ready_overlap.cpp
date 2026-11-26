@@ -14,7 +14,7 @@
 
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/gnm_state.h"
 
 extern "C" std::uint64_t runtime_tsc_frequency(void);

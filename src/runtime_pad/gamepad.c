@@ -6,7 +6,7 @@
 
 /* BB_GAMEPAD (the launcher's controller choice): its SDL GUID, or part of its name. Issue #15:
  * wheels and other controllers connected for good came first. */
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 static const char *preferred_gamepad(void) {
     static const char *want; static int read;
     if (!read) { want=bb_env("BB_GAMEPAD"); if (want && !*want) want=NULL; read=1; }
