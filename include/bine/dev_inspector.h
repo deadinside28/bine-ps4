@@ -1,5 +1,5 @@
-/* SPDX-FileCopyrightText: Copyright 2026 bbport contributors
- * SPDX-License-Identifier: GPL-2.0-or-later
+/* SPDX-FileCopyrightText: Copyright 2026 bine contributors
+ * SPDX-License-Identifier: 0BSD
  *
  * bine-dev-sdk: what the v2 shader translator knows about a draw call.
  *
@@ -23,6 +23,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define BINE_DEV_INSPECTOR_ABI_VERSION 1u
 
 /* BineDrawSemanticInfo::vs_role (GcnV2::Plan::VsRole). */
 enum {
@@ -48,28 +50,55 @@ enum {
 };
 
 typedef struct BineDrawSemanticInfo {
+    uint32_t struct_size;
+    uint32_t abi_version;
     uint64_t vs_hash;          /* GCN program hashes, as the frame debugger shows them */
     uint64_t ps_hash;
     uint64_t cs_hash;          /* compute programs are not part of a draw: zero in this query */
     uint8_t vs_role;           /* BINE_VS_ROLE_* */
     uint8_t ps_role;           /* BINE_PS_ROLE_* */
     uint8_t camera_layout;     /* BINE_CAMERA_* */
-    bool has_bone_palette;     /* vertex attributes index a skinning matrix palette */
-    bool has_instance_matrix;  /* the instance index selects a world matrix */
-    bool has_procedural_vertex_offset; /* wind/wave/time uniforms move vertices (conservative) */
+    uint8_t has_bone_palette;  /* 0/1: vertex attributes index a skinning matrix palette */
+    uint8_t has_instance_matrix;          /* 0/1: the instance index selects a world matrix */
+    uint8_t has_procedural_vertex_offset; /* 0/1: wind/wave/time uniforms move vertices */
+    uint8_t reserved[2];                  /* explicit padding (zero) */
     uint32_t num_descriptors;  /* resources of the vertex and pixel module together */
     /* Bit i: the pixel program's sampler in plan slot i (slots 0..31) is only ever used with
      * interpolated surface UVs, i.e. it samples a material texture, not a screen buffer or LUT. */
     uint32_t surface_uv_sampler_mask;
 } BineDrawSemanticInfo;
 
-/* Fills *out for the pair; false (and *out zeroed except the hashes) when the pair is unknown.
- * ps_hash may be 0 for a depth-only draw. */
-bool BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemanticInfo* out);
+#if defined(__cplusplus)
+#define BINE_INSPECTOR_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define BINE_INSPECTOR_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#define BINE_INSPECTOR_CAT_(a, b) a##b
+#define BINE_INSPECTOR_CAT(a, b) BINE_INSPECTOR_CAT_(a, b)
+#define BINE_INSPECTOR_STATIC_ASSERT(cond, msg) \
+    typedef char BINE_INSPECTOR_CAT(bine_inspector_sa_, __LINE__)[(cond) ? 1 : -1]
+#endif
+
+BINE_INSPECTOR_STATIC_ASSERT(sizeof(BineDrawSemanticInfo) == 48u,
+                             "BineDrawSemanticInfo must be 48 bytes without hidden padding");
+BINE_INSPECTOR_STATIC_ASSERT(offsetof(BineDrawSemanticInfo, vs_hash) == 8u,
+                             "BineDrawSemanticInfo::vs_hash must be 8-byte aligned");
+BINE_INSPECTOR_STATIC_ASSERT(offsetof(BineDrawSemanticInfo, vs_role) == 32u,
+                             "BineDrawSemanticInfo::vs_role must be at offset 32");
+BINE_INSPECTOR_STATIC_ASSERT(offsetof(BineDrawSemanticInfo, num_descriptors) == 40u,
+                             "BineDrawSemanticInfo::num_descriptors must be at offset 40");
+BINE_INSPECTOR_STATIC_ASSERT(offsetof(BineDrawSemanticInfo, surface_uv_sampler_mask) == 44u,
+                             "BineDrawSemanticInfo::surface_uv_sampler_mask must be at offset 44");
+
+#undef BINE_INSPECTOR_STATIC_ASSERT
+
+/* Fills *out for the pair; false (and *out zeroed except struct_size, abi_version and hashes)
+ * when the pair is unknown.  ps_hash may be 0 for a depth-only draw. */
+bool BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemanticInfo *out);
 
 /* Writes the badges the frame debugger shows ("[Scene3D] [Camera: VP4x4] [Skinned] ...") into
  * out as a NUL-terminated string (truncated to cap); returns the full length. */
-size_t BineFormatDrawBadges(const BineDrawSemanticInfo* info, char* out, size_t cap);
+size_t BineFormatDrawBadges(const BineDrawSemanticInfo *info, char *out, size_t cap);
 
 /* Feeds a vec4 to `params[index]` (0..3) of every shader injection, every frame, without
  * touching the mod's manifest: for example the player's position and a trample radius
@@ -81,4 +110,4 @@ void BineInjectClearParams(void);
 }
 #endif
 
-#endif
+#endif /* BINE_DEV_INSPECTOR_H */

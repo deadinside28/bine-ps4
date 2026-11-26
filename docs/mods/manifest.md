@@ -106,7 +106,7 @@ break an old mod needs a new API version, and the old version keeps working.
 api = 1
 ```
 
-The build implements version `2` and supports `1..2` (`src/mod_api.h`). Version 2 added
+The build implements version `2` and supports `1..2` (`include/bine/mod_api.h`). Version 2 added
 `bine.set_inject_param()`/`bine.clear_inject_params()` and
 `bine.camera_position()`/`bine.camera_forward()` ([lua.md](lua.md)). A manifest without `api` is
 version 1, so mods written before the field keep loading. A mod that asks for a newer API is not

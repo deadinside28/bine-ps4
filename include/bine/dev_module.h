@@ -1,36 +1,102 @@
-/* SPDX-FileCopyrightText: Copyright 2026 bbport contributors
- * SPDX-License-Identifier: GPL-2.0-or-later
+/* SPDX-FileCopyrightText: Copyright 2026 bine contributors
+ * SPDX-License-Identifier: 0BSD
  *
  * bine-dev-sdk: write a PS4 system-library stub (libSce*) in a few lines.
  *
+ * Portable C99 entry-point style (works identically on Linux .so and Windows .dll
+ * without -rdynamic, __COUNTER__, or __attribute__((constructor))):
+ *
  *     #include <bine/dev_module.h>
  *
- *     BINE_DECLARE_MODULE(libSceFoo, 1)
- *
  *     static BINE_SYSV int64_t foo_init(uint64_t a, uint64_t b) { return 0; }
- *     BINE_EXPORT_SYSV(libSceFoo, sceFooInit, foo_init)
- *     BINE_STUB_LOG(libSceFoo, sceFooTerm, 0)   // logs each call, returns 0 (SCE_OK)
  *
- * Build it as a shared library and start the game with BB_DEV_MODULES=/path/libfoo.so (or compile
- * the file into bb-probe).  The runtime asks registered exports first, so a module may also
- * replace a built-in stub for the contributor's debugging.  No loader table is edited.
+ *     BINE_DEV_MODULE_EXPORT int BineDevModuleEntry(const BineDevHostApi *host) {
+ *         if (!host || host->abi_version != BINE_DEV_MODULE_ABI_VERSION) return -1;
+ *         host->register_module("libSceFoo", 1);
+ *         host->register_export("libSceFoo", "sceFooInit", (void *)foo_init);
+ *         return 0;
+ *     }
  *
- * `symbol` is the plain function name, written as a bare identifier.  A guest import whose NID is
- * unknown to the runtime's name list can be exported by NID with BINE_EXPORT_SYSV_NAME(). */
+ * Legacy GNU/Clang constructor style is also preserved below when compiling with
+ * GCC/Clang against a host that exports bine_dev_register_*.
+ *
+ * Build as a shared library and start the game with BB_DEV_MODULES=/path/libfoo.so
+ * (or compile the file into bb-probe). The runtime asks registered exports first, so a
+ * module may also replace a built-in stub for debugging. No loader table is edited. */
 #ifndef BINE_DEV_MODULE_H
 #define BINE_DEV_MODULE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
-/* PS4 guest code calls host functions with the System V AMD64 ABI. The attribute makes that
- * explicit, so a module still links correctly into a build whose default convention differs. */
+#define BINE_DEV_MODULE_ABI_VERSION 1u
+#define BINE_DEV_MODULE_ENTRY_SYMBOL "BineDevModuleEntry"
+
+#if defined(_WIN32)
+#ifdef __cplusplus
+#define BINE_DEV_MODULE_EXPORT extern "C" __declspec(dllexport)
+#else
+#define BINE_DEV_MODULE_EXPORT __declspec(dllexport)
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#ifdef __cplusplus
+#define BINE_DEV_MODULE_EXPORT extern "C" __attribute__((visibility("default")))
+#else
+#define BINE_DEV_MODULE_EXPORT __attribute__((visibility("default")))
+#endif
+#else
+#ifdef __cplusplus
+#define BINE_DEV_MODULE_EXPORT extern "C"
+#else
+#define BINE_DEV_MODULE_EXPORT
+#endif
+#endif
+
+/* PS4 guest code calls host functions with the System V AMD64 ABI. On x86-64 GCC/Clang
+ * the attribute makes that explicit; MSVC (which lacks sysv_abi) and non-x86_64 targets
+ * fall back to an empty macro so headers remain parseable everywhere. */
+#if defined(_MSC_VER)
+#define BINE_SYSV
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #define BINE_SYSV __attribute__((sysv_abi))
+#else
+#define BINE_SYSV
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Provided by the runtime (src/runtime_dev_module.c). */
+/* Host registration table handed to BineDevModuleEntry() on module load. */
+typedef struct BineDevHostApi {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    void (*register_module)(const char *name, uint32_t version);
+    void (*register_export)(const char *module, const char *symbol, void *function);
+    void (*log_stub)(const char *module, const char *symbol);
+} BineDevHostApi;
+
+typedef int (*BineDevModuleEntryFn)(const BineDevHostApi *host);
+
+#if defined(__cplusplus)
+#define BINE_DEV_MOD_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define BINE_DEV_MOD_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#define BINE_DEV_MOD_CAT_(a, b) a##b
+#define BINE_DEV_MOD_CAT(a, b) BINE_DEV_MOD_CAT_(a, b)
+#define BINE_DEV_MOD_STATIC_ASSERT(cond, msg) \
+    typedef char BINE_DEV_MOD_CAT(bine_dev_mod_sa_, __LINE__)[(cond) ? 1 : -1]
+#endif
+
+BINE_DEV_MOD_STATIC_ASSERT(offsetof(BineDevHostApi, register_module) == 8u,
+                           "BineDevHostApi::register_module must follow struct_size/abi_version");
+BINE_DEV_MOD_STATIC_ASSERT(sizeof(BineDevHostApi) == 8u + 3u * sizeof(void *),
+                           "BineDevHostApi must have no hidden padding");
+
+#undef BINE_DEV_MOD_STATIC_ASSERT
+
+/* Provided by the runtime (src/runtime_dev_module.c) for built-in and constructor-based modules. */
 void bine_dev_register_module(const char *name, uint32_t version);
 void bine_dev_register_export(const char *module, const char *symbol, void *function);
 void bine_dev_log_stub(const char *module, const char *symbol);
@@ -41,6 +107,31 @@ void bine_dev_log_stub(const char *module, const char *symbol);
 
 #define BINE_DEV_CONCAT_(a, b) a##b
 #define BINE_DEV_CONCAT(a, b) BINE_DEV_CONCAT_(a, b)
+
+/* Portable helpers for use inside BineDevModuleEntry(const BineDevHostApi *host). */
+#define BINE_DEV_REGISTER_MODULE(host, name, version) \
+    do { \
+        if ((host) && (host)->register_module) { \
+            (host)->register_module(#name, (uint32_t)(version)); \
+        } \
+    } while (0)
+
+#define BINE_DEV_EXPORT_SYSV(host, module, symbol, fn) \
+    do { \
+        if ((host) && (host)->register_export) { \
+            (host)->register_export(#module, #symbol, (void *)(fn)); \
+        } \
+    } while (0)
+
+#define BINE_DEV_EXPORT_SYSV_NAME(host, module, name_string, fn) \
+    do { \
+        if ((host) && (host)->register_export) { \
+            (host)->register_export(#module, (name_string), (void *)(fn)); \
+        } \
+    } while (0)
+
+/* Legacy GCC/Clang constructor macros (preserved for backwards compatibility). */
+#if defined(__GNUC__) || defined(__clang__)
 
 /* Names the module in the log; `name` is a bare identifier or a string. Once per module. */
 #define BINE_DECLARE_MODULE(name, version) \
@@ -70,4 +161,6 @@ void bine_dev_log_stub(const char *module, const char *symbol);
     } \
     BINE_EXPORT_SYSV(module, symbol, BINE_DEV_CONCAT(bine_stub_, symbol))
 
-#endif
+#endif /* defined(__GNUC__) || defined(__clang__) */
+
+#endif /* BINE_DEV_MODULE_H */

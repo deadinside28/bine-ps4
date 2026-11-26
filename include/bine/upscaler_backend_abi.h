@@ -1,7 +1,7 @@
-/* SPDX-FileCopyrightText: Copyright 2026 bbport contributors
- * SPDX-License-Identifier: MIT
+/* SPDX-FileCopyrightText: Copyright 2026 bine contributors
+ * SPDX-License-Identifier: 0BSD
  *
- * bine open upscaler backend ABI: the C contract between the MIT `libbine_upscaler.so` frame
+ * bine open upscaler backend ABI: the C contract between the `libbine_upscaler.so` frame
  * plugin and an external user/system upscaler backend (for example a user-owned wrapper around a
  * vendor upscaler). The bridge carries only handles, extents, jitter and flags; no model weights,
  * no proprietary DLL and no vendor extension are part of this repository.
@@ -16,10 +16,10 @@
  * upscaler runs instead. The ABI is append-only: an owner fills struct_size with its capacity and
  * never reads past the size the other side declared.
  *
- * Everything here is pure C11 (gcc -std=c11 -Wall -Wextra -Werror) and C++20, depends only on
- * <stddef.h>, <stdint.h> and <vulkan/vulkan.h>, and is layout-stable on x86-64 and x86-32: every
- * exported struct starts with struct_size/abi_version, enum values live in uint32_t fields and
- * the static asserts below pin the sizes an x86-32 compiler must also produce.
+ * Everything here is pure C99/C11 and C++20, depends only on <stddef.h>, <stdint.h> and
+ * <vulkan/vulkan.h>, and is layout-stable on x86-64 and x86-32: every exported struct starts with
+ * struct_size/abi_version, enum values live in uint32_t fields and the static asserts below pin
+ * the sizes an x86-32 compiler must also produce.
  */
 #ifndef BINE_UPSCALER_BACKEND_ABI_H
 #define BINE_UPSCALER_BACKEND_ABI_H
@@ -68,8 +68,8 @@ enum {
     BINE_UPSCALER_FLAG_JITTER_IN_NDC = 1u << 2,
     BINE_UPSCALER_FLAG_MV_IS_PIXEL_SPACE = 1u << 3,
     BINE_UPSCALER_FLAG_CAMERA_CUT = 1u << 4,
-    /* Pass metadata hints (frame_pipeline_sdk.h): skinning-driven characters and cel-shading /
-     * outline passes may move or switch shading at a pixel without a trustworthy motion vector. */
+    /* Pass metadata hints: skinning-driven characters and cel-shading / outline passes may move
+     * or switch shading at a pixel without a trustworthy motion vector. */
     BINE_UPSCALER_FLAG_SKINNING_HINT = 1u << 5,
     BINE_UPSCALER_FLAG_CEL_SHADING_HINT = 1u << 6
 };
@@ -115,8 +115,8 @@ typedef struct bine_upscaler_dispatch_t {
     float mv_scale[2];
     uint32_t flags; /* bine_upscaler_flags_t */
     uint32_t reset; /* non-zero: drop history (first frame, camera cut, resize) */
-    const char* assets_dir; /* may be NULL/empty */
-    uint32_t frame_index;
+    const char *assets_dir; /* may be NULL/empty */
+    uint32_t frame_index;   /* low 32 bits for v1 backends */
     uint32_t reserved;
     /* Append-only: display region (output pixels) the game's composite covers. All zero means the
      * whole output image. A backend that only knows the older prefix ignores this tail, so the
@@ -126,6 +126,8 @@ typedef struct bine_upscaler_dispatch_t {
     uint32_t output_y;
     uint32_t output_width;
     uint32_t output_height;
+    /* Append-only: full 64-bit frame index (use bine_upscaler_dispatch_frame_index()). */
+    uint64_t frame_index_u64;
 } bine_upscaler_dispatch_t;
 
 /* Device entry points handed to a backend once, resolved below the bine layer. */
@@ -140,31 +142,37 @@ typedef struct bine_upscaler_host_v1_t {
     uint32_t reserved;
     PFN_vkGetInstanceProcAddr get_instance_proc_addr;
     PFN_vkGetDeviceProcAddr get_device_proc_addr;
-    void (*log_fn)(void* user_data, int level, const char* message);
-    void* user_data;
+    void (*log_fn)(void *user_data, int level, const char *message);
+    void *user_data;
 } bine_upscaler_host_v1_t;
 
 /* The exported backend interface (one instance per process, like the frame plugin). */
 typedef struct bine_upscaler_backend_v1_t {
     uint32_t struct_size;
     uint32_t abi_version;
-    const char* name;
+    const char *name;
     uint32_t backend_version;
     uint32_t status; /* bine_upscaler_backend_status_t, set before init() is called */
-    VkResult (*init)(const bine_upscaler_host_v1_t* host, const char* assets_dir,
-                     void** user_ctx);
-    void (*shutdown)(void* user_ctx);
-    bine_upscaler_result_t (*dispatch)(void* user_ctx, const bine_upscaler_dispatch_t* dispatch);
+    VkResult (*init)(const bine_upscaler_host_v1_t *host, const char *assets_dir,
+                     void **user_ctx);
+    void (*shutdown)(void *user_ctx);
+    bine_upscaler_result_t (*dispatch)(void *user_ctx, const bine_upscaler_dispatch_t *dispatch);
 } bine_upscaler_backend_v1_t;
 
-typedef const bine_upscaler_backend_v1_t* (*bine_upscaler_backend_get_v1_fn_t)(void);
+typedef const bine_upscaler_backend_v1_t *(*bine_upscaler_backend_get_v1_fn_t)(void);
 
 /* --- layout stability ---------------------------------------------------- */
 #if defined(__cplusplus)
 #define BINE_UPSCALER_STATIC_ASSERT(condition, message) static_assert(condition, message)
-#else
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define BINE_UPSCALER_STATIC_ASSERT(condition, message) _Static_assert(condition, message)
+#else
+#define BINE_UPSCALER_SA_CAT_(a, b) a##b
+#define BINE_UPSCALER_SA_CAT(a, b) BINE_UPSCALER_SA_CAT_(a, b)
+#define BINE_UPSCALER_STATIC_ASSERT(condition, message) \
+    typedef char BINE_UPSCALER_SA_CAT(bine_upscaler_sa_, __LINE__)[(condition) ? 1 : -1]
 #endif
+
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_image_t) == 48u,
                             "upscaler image: stable v1 size on x86-64 and x86-32");
 BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_image_t, image) == 8u,
@@ -180,18 +188,23 @@ BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, output) ==
 BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, render_width) ==
                                 offsetof(bine_upscaler_dispatch_t, output) + 48u,
                             "upscaler dispatch: extents follow the five image slots");
+BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, frame_index_u64) % 8u == 0u,
+                            "upscaler dispatch: frame_index_u64 must be 8-byte aligned");
+BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_dispatch_t) ==
+                                offsetof(bine_upscaler_dispatch_t, frame_index_u64) + 8u,
+                            "upscaler dispatch: no hidden tail padding after frame_index_u64");
 #undef BINE_UPSCALER_STATIC_ASSERT
 
 /* --- helpers ------------------------------------------------------------- */
-static inline void bine_upscaler_zero(void* memory, size_t size) {
-    unsigned char* bytes = (unsigned char*)memory;
+static inline void bine_upscaler_zero(void *memory, size_t size) {
+    unsigned char *bytes = (unsigned char *)memory;
     size_t index;
     for (index = 0; index < size; ++index) {
         bytes[index] = 0;
     }
 }
 
-static inline void bine_upscaler_image_init(bine_upscaler_image_t* image) {
+static inline void bine_upscaler_image_init(bine_upscaler_image_t *image) {
     if (image == NULL) {
         return;
     }
@@ -204,7 +217,7 @@ static inline void bine_upscaler_image_init(bine_upscaler_image_t* image) {
     image->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
-static inline void bine_upscaler_dispatch_init(bine_upscaler_dispatch_t* dispatch) {
+static inline void bine_upscaler_dispatch_init(bine_upscaler_dispatch_t *dispatch) {
     if (dispatch == NULL) {
         return;
     }
@@ -218,16 +231,25 @@ static inline void bine_upscaler_dispatch_init(bine_upscaler_dispatch_t* dispatc
     bine_upscaler_image_init(&dispatch->output);
 }
 
+static inline uint64_t bine_upscaler_dispatch_frame_index(const bine_upscaler_dispatch_t *dispatch) {
+    if (dispatch == NULL) {
+        return 0u;
+    }
+    if (dispatch->struct_size >=
+        (uint32_t)(offsetof(bine_upscaler_dispatch_t, frame_index_u64) + sizeof(uint64_t))) {
+        return dispatch->frame_index_u64;
+    }
+    return (uint64_t)dispatch->frame_index;
+}
+
 /* Whether an image slot names a usable image (both handles non-null, non-zero extent). */
-static inline int bine_upscaler_image_usable(const bine_upscaler_image_t* image) {
+static inline int bine_upscaler_image_usable(const bine_upscaler_image_t *image) {
     return image != NULL && image->image != VK_NULL_HANDLE && image->view != VK_NULL_HANDLE &&
            image->width != 0 && image->height != 0;
 }
 
-/* A backend interface a host may call: version and size match and it declared READY. The size is
- * checked before any other field, so a stale/truncated struct is never read past its declared
- * extent. */
-static inline int bine_upscaler_backend_usable(const bine_upscaler_backend_v1_t* backend) {
+/* A backend interface a host may call: version and size match and it declared READY. */
+static inline int bine_upscaler_backend_usable(const bine_upscaler_backend_v1_t *backend) {
     if (backend == NULL || backend->struct_size < sizeof(bine_upscaler_backend_v1_t)) {
         return 0;
     }
