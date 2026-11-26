@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <array>
 #include <condition_variable>
@@ -45,6 +46,7 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 class DescriptorHeap;
+class GplManager;
 
 static constexpr auto AllGraphicsStageBits =
     vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eGeometry |
@@ -67,6 +69,9 @@ public:
     vk::Pipeline Handle() const noexcept {
         if (!compiled.load(std::memory_order_acquire)) [[unlikely]] {
             WaitCompiled();
+        }
+        if (const VkPipeline active = active_handle.load(std::memory_order_acquire)) {
+            return vk::Pipeline{active};
         }
         return *pipeline;
     }
@@ -338,6 +343,7 @@ protected:
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniquePipeline pipeline;
+    std::atomic<VkPipeline> active_handle{VK_NULL_HANDLE};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool is_compute;
     bool uses_push_descriptors{};
@@ -511,7 +517,9 @@ public:
                      std::array<u16, MaxShaderStages> ready_cpu_root_masks_ = {},
                      std::array<u16, MaxShaderStages> ready_const_only_root_masks_ = {},
                      std::array<std::vector<ShaderV2::ReadyNestedSrtSpan>, MaxShaderStages>
-                         ready_nested_srts_ = {});
+                         ready_nested_srts_ = {},
+                     GplManager* gpl_manager = nullptr,
+                     std::array<u64, MaxShaderStages> ready_module_stage_states_ = {});
     ~GraphicsPipeline() override;
 
     [[nodiscard]] const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader()
@@ -551,6 +559,15 @@ private:
     void Build(std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                const std::array<vk::ShaderModule, MaxShaderStages>& modules,
                SerializationSupport& serialization, vk::PipelineCache cache, bool from_cache);
+    bool BuildWithGpl(GplManager& gpl_manager,
+                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+                      const std::array<vk::ShaderModule, MaxShaderStages>& modules,
+                      SerializationSupport& serialization, vk::PipelineCache cache);
+
+    struct GplLtoState {
+        std::atomic<bool> alive{true};
+        std::mutex mutex;
+    };
 
     GraphicsPipelineKey key;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
@@ -561,6 +578,8 @@ private:
     vk::PipelineCache driver_cache{};
     mutable vk::UniquePipeline pick_pipeline;
     mutable const GraphicsPipeline* non_ready_fallback = nullptr;
+    std::array<u64, MaxShaderStages> ready_module_stage_states{};
+    std::shared_ptr<GplLtoState> gpl_lto_state;
 };
 
 class ClipDistanceShaderKey {

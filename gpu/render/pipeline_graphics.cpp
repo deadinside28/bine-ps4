@@ -18,10 +18,12 @@
 #include "render/game_vk_state.h"
 #include "render/pipeline.h"
 #include "render/pipeline_common.h"
+#include "render/pipeline_gpl.h"
 #include "render/pipeline_rendering_formats.h"
 #include "bine_dev_inspector.h"
 #include "render/scheduler.h"
 #include "render/shader_stats.h"
+#include "shim/bbport_toggles.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
@@ -311,9 +313,12 @@ GraphicsPipeline::GraphicsPipeline(
     u8 ready_refusal_detail_, bool uses_ready_scene_mip_bias_,
     std::array<u16, MaxShaderStages> ready_cpu_root_masks_,
     std::array<u16, MaxShaderStages> ready_const_only_root_masks_,
-    std::array<std::vector<ShaderV2::ReadyNestedSrtSpan>, MaxShaderStages> ready_nested_srts_)
+    std::array<std::vector<ShaderV2::ReadyNestedSrtSpan>, MaxShaderStages> ready_nested_srts_,
+    GplManager* gpl_manager,
+    std::array<u64, MaxShaderStages> ready_module_stage_states_)
     : Pipeline{instance, sched, heap, prof, false}, key{key_arg},
-      fetch_shader{std::move(initial_fetch)} {
+      fetch_shader{std::move(initial_fetch)},
+      ready_module_stage_states{ready_module_stage_states_} {
     v2_stages = key.v2_stages;
     ready_refusal = ready_refusal_;
     ready_refusal_stage = u8(ready_refusal_stage_);
@@ -372,6 +377,12 @@ GraphicsPipeline::GraphicsPipeline(
     std::array<vk::ShaderModule, MaxShaderStages> stage_modules{};
     std::copy_n(module_list.begin(), std::min<size_t>(module_list.size(), MaxShaderStages),
                 stage_modules.begin());
+    // Try GPL fast-linking first for v2 Ready pipelines (including CatalogTwin / pulled).
+    // LinkFast takes < 0.15ms, so no deferred compile worker is needed.
+    if (!warm && gpl_manager != nullptr &&
+        BuildWithGpl(*gpl_manager, runtime_list, stage_modules, support, pcache)) {
+        return;
+    }
     // Deferred only with dynamic vertex input: the static one reads the V#s through the stages'
     // user data, which the GPU command thread rewrites draw by draw.
     if (deferral == nullptr || warm || !instance.IsVertexInputDynamicState()) {
@@ -597,6 +608,178 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     driver_cache = pipeline_cache;
 }
 
+bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
+                                    std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+                                    const std::array<vk::ShaderModule, MaxShaderStages>& modules,
+                                    SerializationSupport& sdata, vk::PipelineCache cache) {
+    if (!gpl_manager.IsSupported() || !UsesReady() || IsMultiStageReady() ||
+        BbShaderStats::PipelineFlags() != vk::PipelineCreateFlags{}) {
+        return false;
+    }
+    const bool is_rect_list = key.prim_type == Gcn::PrimitiveType::RectList;
+    const bool is_quad_list = key.prim_type == Gcn::PrimitiveType::QuadList;
+    if (is_rect_list || is_quad_list) {
+        return false;
+    }
+    constexpr u32 kVs = u32(Shader::SwStage::Vertex);
+    constexpr u32 kFs = u32(Shader::SwStage::Fragment);
+    if (stages[kVs] == nullptr || !modules[kVs] || stages[kFs] == nullptr || !modules[kFs]) {
+        return false;
+    }
+    const auto& fs_info = runtime_infos[kFs].hw.fs;
+    if (fs_info.clip_distance_emulation) {
+        return false;
+    }
+    const bool dynamic_vi = !VertexPulled() && instance.IsVertexInputDynamicState();
+    if (!VertexPulled() && !dynamic_vi) {
+        return false;
+    }
+
+    const vk::Device device = instance.GetDevice();
+    const vk::PipelineLayout layout = GetLayout();
+    const auto sample_counts =
+        instance.GetColorSampleCounts() & instance.GetDepthSampleCounts();
+    const vk::SampleCountFlagBits num_samples =
+        GcnToVk::NumSamples(key.num_samples, sample_counts);
+    sdata.multisampling = vk::PipelineMultisampleStateCreateInfo{
+        .rasterizationSamples = num_samples,
+        .sampleShadingEnable =
+            fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
+    };
+
+    // 1. Vertex Input library
+    const GplVertexInputKey vi_key{
+        .topology = GcnToVk::PrimitiveType(key.prim_type),
+        .primitive_restart_enable = false,
+        .vertex_input_dynamic_state = instance.IsVertexInputDynamicState(),
+    };
+    const vk::Pipeline vi_lib = gpl_manager.GetOrCreateVertexInput(vi_key, cache);
+
+    // 2. Pre-Rasterization library
+    const auto resolve_subgroup = [&](vk::ShaderStageFlagBits stage, u32 sw) -> std::optional<u32> {
+        if ((key.v2_stages & (1u << sw)) != 0 &&
+            ShaderV2::IsWave32ModuleKey(key.stage_hashes[sw]) &&
+            instance.CanAutoWave32(stage)) {
+            return 32u;
+        }
+        if (const auto* wave_info = Pipelines::WaveSize(instance, stage)) {
+            return wave_info->requiredSubgroupSize;
+        }
+        return std::nullopt;
+    };
+    const u64 vs_stage_state = ready_module_stage_states[kVs] != 0
+                                   ? ready_module_stage_states[kVs]
+                                   : v2_ready_stage_states[kVs];
+    const u64 vs_gpl_hash = ShaderV2::StageHash(stages[kVs]->pgm_hash, kVs, vs_stage_state);
+    const bool statics_ext = GameVkDirect::StaticsExtEnabled();
+    const bool dyn_neg_one =
+        statics_ext && instance.IsDynamicDepthClipNegativeOneToOneSupported();
+    const bool dyn_depth_clip = statics_ext && instance.IsDynamicDepthClipEnableSupported();
+    const bool dyn_depth_clamp = statics_ext && instance.IsDynamicDepthClampEnableSupported();
+    const GplPreRasterKey pr_key{
+        .vs_hash = vs_gpl_hash,
+        .layout = layout,
+        .polygon_mode = GcnToVk::PolygonMode(key.polygon_mode),
+        .provoking_vertex = key.provoking_vtx_last == Gcn::ProvokingVtxLast::First
+                                ? vk::ProvokingVertexModeEXT::eFirstVertex
+                                : vk::ProvokingVertexModeEXT::eLastVertex,
+        .patch_control_points = key.patch_control_points,
+        .negative_one_to_one =
+            dyn_neg_one ? false : (key.clip_space == Gcn::ClipSpace::MinusWToW),
+        .depth_clip_enable = dyn_depth_clip ? true : static_cast<bool>(key.depth_clip_enable),
+        .depth_clamp_enable =
+            dyn_depth_clamp
+                ? false
+                : (key.depth_clamp_enable &&
+                   (!key.depth_clip_enable || instance.IsDepthClipEnableSupported())),
+    };
+    const GplPreRasterDesc pr_desc{
+        .vs_module = modules[kVs],
+        .vs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eVertex, kVs),
+    };
+    const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache);
+
+    // 3. Fragment Shader library
+    const u64 fs_stage_state = ready_module_stage_states[kFs] != 0
+                                   ? ready_module_stage_states[kFs]
+                                   : v2_ready_stage_states[kFs];
+    const u64 fs_gpl_hash = ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state);
+    GplFragmentShaderDesc fs_desc{
+        .fs_module = modules[kFs],
+        .fs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eFragment, kFs),
+    };
+    Shader::AbiV2::FillColorConstants(fs_desc.spec_values, key.color_buffers);
+    const GplFragmentShaderKey fs_key{
+        .fs_hash = fs_gpl_hash,
+        .color_spec_hash = GplManager::HashColorSpecConstants(fs_desc.spec_values),
+        .layout = layout,
+        .rasterization_samples = num_samples,
+        .sample_shading_enable = static_cast<bool>(sdata.multisampling.sampleShadingEnable),
+        .has_spec_constants = true,
+    };
+    const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache);
+
+    // 4. Fragment Output library
+    PipelineRenderingFormats rendering_formats;
+    FillPipelineRenderingFormats(instance, key, rendering_formats);
+    GplFragmentOutputDesc fo_desc{};
+    for (u32 i = 0; i < key.num_color_attachments; ++i) {
+        fo_desc.blend_attachments[i] = BlendAttachment(instance, key, i);
+    }
+    fo_desc.logic_op_enable =
+        instance.IsLogicOpSupported() && key.logic_op != Gcn::ColorControl::LogicOp::Copy;
+    fo_desc.logic_op = GcnToVk::LogicOp(key.logic_op);
+    fo_desc.color_samples = rendering_formats.color_samples;
+    fo_desc.depth_samples = rendering_formats.sample_counts.depthStencilAttachmentSamples;
+    fo_desc.mixed_depth_samples = rendering_formats.mixed_depth_samples;
+    const GplFragmentOutputKey fo_key{
+        .num_color_attachments = key.num_color_attachments,
+        .color_formats = rendering_formats.color_formats,
+        .depth_format = rendering_formats.depth_format,
+        .stencil_format = rendering_formats.stencil_format,
+        .rasterization_samples = num_samples,
+        .sample_shading_enable = static_cast<bool>(sdata.multisampling.sampleShadingEnable),
+        .blend_hash = GplManager::HashBlendState(fo_desc, key.num_color_attachments),
+    };
+    const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache);
+
+    pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
+    active_handle.store(static_cast<VkPipeline>(*pipeline), std::memory_order_release);
+
+    if (key.v2_stages != 0) {
+        const bool any_wave32 = (pr_desc.vs_subgroup_size && *pr_desc.vs_subgroup_size == 32u) ||
+                                (fs_desc.fs_subgroup_size && *fs_desc.fs_subgroup_size == 32u);
+        ShaderV2::NotePipelineSubgroupSize(any_wave32);
+    }
+    SetObjectName(device, *pipeline, "Graphics Pipeline (GPL) {}", GetDebugString());
+
+    if (gpl_manager.RetainsLtoInfo()) {
+        gpl_lto_state = std::make_shared<GplLtoState>();
+        gpl_manager.EnqueueLtoTask(
+            [this, &gpl_manager, lto_state = gpl_lto_state, vi_lib, pr_lib, fs_lib, fo_lib,
+             layout, cache]() {
+                vk::UniquePipeline lto_pipe =
+                    gpl_manager.LinkOptimized(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
+                if (!lto_pipe) {
+                    return;
+                }
+                std::scoped_lock lk{lto_state->mutex};
+                if (!lto_state->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                std::swap(pipeline, lto_pipe);
+                active_handle.store(static_cast<VkPipeline>(*pipeline), std::memory_order_release);
+                const u64 retire_frame = BbStats::gpu_frames.load(std::memory_order_relaxed) + 4;
+                gpl_manager.RetirePipeline(std::move(lto_pipe), retire_frame);
+            });
+    }
+
+    pick_support = sdata;
+    pick_modules = modules;
+    driver_cache = cache;
+    return true;
+}
+
 vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
     if (pick_pipeline) {
         return *pick_pipeline;
@@ -742,7 +925,12 @@ vk::Pipeline GraphicsPipeline::GetPickPipeline() const {
     return *pick_pipeline;
 }
 
-GraphicsPipeline::~GraphicsPipeline() {}
+GraphicsPipeline::~GraphicsPipeline() {
+    if (gpl_lto_state) {
+        std::scoped_lock lk{gpl_lto_state->mutex};
+        gpl_lto_state->alive.store(false, std::memory_order_release);
+    }
+}
 
 template <typename Attr, typename Bind>
 void GraphicsPipeline::GetVertexInputs(

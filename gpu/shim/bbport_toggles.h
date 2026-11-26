@@ -437,4 +437,9 @@ inline std::atomic<std::uint64_t> protect_calls{0}, protect_pages{0}, protect_re
 inline std::atomic<std::uint64_t> multi_draw_batches{0}, multi_draw_merged{0};
 inline std::atomic<std::uint64_t> dedup_pipe{0}, dedup_push{0}, dedup_set0{0}, dedup_vi{0},
     dedup_vb{0}, dedup_ib{0};
+/// GPL fast-link & library cache telemetry (render/pipeline_gpl.cpp).
+inline std::atomic<std::uint64_t> gpl_fast_links{0}, gpl_fast_link_total_ns{0},
+    gpl_optimized_links{0}, gpl_lib_hits{0}, gpl_lib_misses{0},
+    gpl_pre_raster_hits{0}, gpl_pre_raster_misses{0},
+    gpl_fs_hits{0}, gpl_fs_misses{0};
 } // namespace BbStats

@@ -754,6 +754,7 @@ void Instance::CreateDevice() {
         .vulkanMemoryModelDeviceScope = bine_caps12.vulkanMemoryModelDeviceScope,
         .shaderOutputLayer = bine_caps12.shaderOutputLayer,
     };
+    bine_enable12.shaderSubgroupExtendedTypes = bine_caps12.shaderSubgroupExtendedTypes;
     vk::PhysicalDeviceVulkan13Features bine_enable13{
         .robustImageAccess = bine_robustAccess && bine_caps13.robustImageAccess,
         .shaderDemoteToHelperInvocation = bine_caps13.shaderDemoteToHelperInvocation,
