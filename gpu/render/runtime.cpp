@@ -262,7 +262,7 @@ void Runtime::FlushBarriers() {
                         (unsigned long long)u64(B().pending_stages), (unsigned long long)images_only.load());
         }
     }
-    static const bool narrow_barriers = bb_env_on("BB_BARRIER_NARROW") != 0;
+    static const bool narrow_barriers = !bb_env_off("BB_BARRIER_NARROW");
     vk::PipelineStageFlags2 dst_stage = Stage::eAllCommands;
     vk::AccessFlags2 dst_access = AccessBit::eMemoryRead | AccessBit::eMemoryWrite;
     if (narrow_barriers && memory) {

@@ -492,7 +492,7 @@ void CommandProcessor::Run(std::stop_token stop) {
             break;
         }
         // The queues in turn: each one's front submission runs until it is done or waits.
-        static const bool smart_wait = bb_env_on("BB_GPU_WAIT_SMART_SPIN") != 0;
+        static const bool smart_wait = !bb_env_off("BB_GPU_WAIT_SMART_SPIN");
         constexpr auto SmartSpinWindow = std::chrono::microseconds(40);
         constexpr auto SmartSleepStep = std::chrono::microseconds(75);
         const auto smart_sleep = [&](u32 expected_submits) {
