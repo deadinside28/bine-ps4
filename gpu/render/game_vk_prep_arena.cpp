@@ -100,7 +100,7 @@ bool HostPrepV2Enabled() noexcept {
 
 bool HostPrepMultiEnabled() noexcept {
     static const bool on =
-        HostPrepV2Enabled() && bb_env_on("BB_GAME_VK_DIRECT_HOST_PREP_MULTI") != 0;
+        HostPrepV2Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_HOST_PREP_MULTI");
     return on;
 }
 

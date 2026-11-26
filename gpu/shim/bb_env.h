@@ -137,19 +137,19 @@ static inline int bb_env_on(const char* name) {
     return value && value[0] == '1';
 }
 
-/// BB_CPU_DECK_OPT=1: Steam Deck CPU/TDP optimization pack (default 0).
-static inline int bb_cpu_deck_opt(void) {
-    static int on = -1;
-    if (__builtin_expect(on < 0, 0)) {
-        on = bb_env_on("BB_CPU_DECK_OPT");
-    }
-    return on;
-}
-
 /// Set and starting with '0' (BB_X=0: a feature on by default switched off).
 static inline int bb_env_off(const char* name) {
     const char* value = bb_env(name);
     return value && value[0] == '0';
+}
+
+/// BB_CPU_DECK_OPT=1: Steam Deck CPU/TDP optimization pack (default 1).
+static inline int bb_cpu_deck_opt(void) {
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        on = !bb_env_off("BB_CPU_DECK_OPT");
+    }
+    return on;
 }
 
 /// BB_SHADER_V2 with its default applied: unset or empty is "on" (the v2 translator draws);
