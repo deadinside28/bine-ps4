@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: objects addressed by small integer ids (images, views, queues). Storage grows in fixed
-// blocks, so an object never moves: references to it stay valid while other objects come and go
-// (a growing array moved every object, and a reference held across an insert dangled). Freed ids
-// are reused last-in first-out; new ones count up from 0.
+// bine: pointer-stable paged slot container indexed by 32-bit SlotId handles.
 #pragma once
 
+#include <array>
 #include <bit>
 #include <compare>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,181 +21,211 @@
 namespace Common {
 
 struct SlotId {
-    static constexpr u32 INVALID_INDEX = std::numeric_limits<u32>::max();
-
-    SlotId() noexcept = default;
-    constexpr SlotId(u32 index_) noexcept : index{index_} {}
-    constexpr auto operator<=>(const SlotId&) const noexcept = default;
-    constexpr explicit operator bool() const noexcept {
-        return index != INVALID_INDEX;
-    }
+    static constexpr u32 INVALID_INDEX = ~u32{0};
 
     u32 index = INVALID_INDEX;
+
+    constexpr SlotId() noexcept = default;
+    constexpr SlotId(u32 slot) noexcept : index{slot} {}
+    [[nodiscard]] constexpr explicit operator bool() const noexcept {
+        return index != INVALID_INDEX;
+    }
+    constexpr auto operator<=>(const SlotId&) const noexcept = default;
 };
 
 template <class T>
 class SlotVector {
-    static constexpr u32 BlockShift = 10; ///< 1024 objects per block
-    static constexpr u32 BlockSize = 1u << BlockShift;
+    static constexpr u32 kPageBits = 10;
+    static constexpr u32 kPageLen = 1u << kPageBits;
+    static constexpr u32 kPageMask = kPageLen - 1;
+    static constexpr u32 kWordsPerPage = kPageLen / 64;
+    static constexpr std::size_t kInitialPageTableReserve = 4096;
 
-    struct Block {
-        alignas(T) std::byte storage[sizeof(T) * BlockSize];
-        u64 used[BlockSize / 64]{};
+    struct Page {
+        alignas(T) std::array<std::byte, sizeof(T) * kPageLen> raw_mem;
+        std::array<u64, kWordsPerPage> occupied{};
 
-        T* At(u32 i) {
-            return std::launder(reinterpret_cast<T*>(storage) + i);
+        void ClearOccupied(u32 offset) noexcept {
+            occupied[offset >> 6] &= ~(u64{1} << (offset & 63));
         }
-        const T* At(u32 i) const {
-            return std::launder(reinterpret_cast<const T*>(storage) + i);
+        void MarkOccupied(u32 offset) noexcept {
+            occupied[offset >> 6] |= (u64{1} << (offset & 63));
         }
-        bool Used(u32 i) const {
-            return (used[i >> 6] >> (i & 63)) & 1;
+        bool IsOccupied(u32 offset) const noexcept {
+            return ((occupied[offset >> 6] >> (offset & 63)) & 1u) != 0;
+        }
+        const T* Slot(u32 offset) const noexcept {
+            return std::launder(reinterpret_cast<const T*>(raw_mem.data()) + offset);
+        }
+        T* Slot(u32 offset) noexcept {
+            return std::launder(reinterpret_cast<T*>(raw_mem.data()) + offset);
         }
     };
 
 public:
-    template <typename Value, typename Owner>
-    class Iterator {
+    template <typename Elem, typename Container>
+    class Cursor {
     public:
-        using iterator_category = std::forward_iterator_tag;
-        using value_type = std::remove_const_t<Value>;
         using difference_type = std::ptrdiff_t;
-        using pointer = Value*;
-        using reference = Value&;
+        using value_type = std::remove_const_t<Elem>;
+        using pointer = Elem*;
+        using reference = Elem&;
+        using iterator_concept = std::forward_iterator_tag;
+        using iterator_category = std::forward_iterator_tag;
 
-        Iterator(Owner& owner_, u32 index_) : owner{&owner_}, index{index_} {
-            Skip();
+        Cursor() noexcept = default;
+        Cursor(Container& host, u32 start_pos) noexcept : host_{&host}, pos_{start_pos} {
+            AdvanceToNextLive();
         }
-        reference operator*() const {
-            return (*owner)[SlotId{index}];
+
+        bool operator==(const Cursor& rhs) const noexcept {
+            return pos_ == rhs.pos_;
         }
-        pointer operator->() const {
-            return &(*owner)[SlotId{index}];
+        [[nodiscard]] pointer operator->() const noexcept {
+            return std::addressof((*host_)[SlotId{pos_}]);
         }
-        Iterator& operator++() {
-            ++index;
-            Skip();
+        [[nodiscard]] reference operator*() const noexcept {
+            return (*host_)[SlotId{pos_}];
+        }
+        Cursor operator++(int) noexcept {
+            Cursor snapshot = *this;
+            AdvanceOne();
+            return snapshot;
+        }
+        Cursor& operator++() noexcept {
+            AdvanceOne();
             return *this;
-        }
-        Iterator operator++(int) {
-            Iterator old = *this;
-            ++*this;
-            return old;
-        }
-        bool operator==(const Iterator& other) const {
-            return index == other.index;
         }
 
     private:
-        void Skip() {
-            while (index < owner->capacity && !owner->is_allocated(SlotId{index})) {
-                ++index;
+        void AdvanceOne() noexcept {
+            ++pos_;
+            AdvanceToNextLive();
+        }
+        void AdvanceToNextLive() noexcept {
+            const u32 cap = host_->watermark_;
+            for (; pos_ < cap;) {
+                const u32 page_i = pos_ >> kPageBits;
+                const u32 offset_in_page = pos_ & kPageMask;
+                const u32 word_i = offset_in_page >> 6;
+                const u64 tail_mask = ~u64{0} << (offset_in_page & 63);
+                const u64 active_word = host_->pages_[page_i]->occupied[word_i] & tail_mask;
+                if (active_word != 0) {
+                    const u32 tz = static_cast<u32>(std::countr_zero(active_word));
+                    const u32 next_pos = (page_i << kPageBits) | (word_i << 6) | tz;
+                    pos_ = std::min(next_pos, cap);
+                    return;
+                }
+                const u32 next_block = ((pos_ >> 6) + 1) << 6;
+                pos_ = std::min(next_block, cap);
             }
         }
-        Owner* owner;
-        u32 index;
+
+        Container* host_;
+        u32 pos_;
     };
 
-    using iterator = Iterator<T, SlotVector>;
-    using const_iterator = Iterator<const T, const SlotVector>;
+    using const_iterator = Cursor<const T, const SlotVector>;
+    using iterator = Cursor<T, SlotVector>;
 
-    // The block table is read by GetImage on other threads (pass workers) while a new block may
-    // be added: reserved up front so it never moves.
     SlotVector() {
-        blocks.reserve(4096);
+        // Pre-reserve the page directory so concurrent readers never observe reallocation.
+        pages_.reserve(kInitialPageTableReserve);
     }
-    SlotVector(const SlotVector&) = delete;
-    SlotVector& operator=(const SlotVector&) = delete;
 
     ~SlotVector() {
-        for (auto& block : blocks) {
-            for (u32 i = 0; i < BlockSize; ++i) {
-                if (block->Used(i)) {
-                    std::destroy_at(block->At(i));
+        for (auto& pg : pages_) {
+            for (u32 w = 0; w < kWordsPerPage; ++w) {
+                for (u64 bits = pg->occupied[w]; bits != 0; bits &= bits - 1) {
+                    const u32 bit = static_cast<u32>(std::countr_zero(bits));
+                    std::destroy_at(pg->Slot((w << 6) | bit));
                 }
             }
         }
     }
 
-    [[nodiscard]] T& operator[](SlotId id) noexcept {
-        return *blocks[id.index >> BlockShift]->At(id.index & (BlockSize - 1));
-    }
-    [[nodiscard]] const T& operator[](SlotId id) const noexcept {
-        return *blocks[id.index >> BlockShift]->At(id.index & (BlockSize - 1));
+    SlotVector(const SlotVector&) = delete;
+    SlotVector& operator=(const SlotVector&) = delete;
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return active_count_;
     }
 
-    [[nodiscard]] bool is_allocated(SlotId id) const {
-        const u32 block = id.index >> BlockShift;
-        return block < blocks.size() && blocks[block]->Used(id.index & (BlockSize - 1));
+    [[nodiscard]] bool is_allocated(SlotId id) const noexcept {
+        const u32 page_idx = id.index >> kPageBits;
+        return page_idx < pages_.size() && pages_[page_idx]->IsOccupied(id.index & kPageMask);
+    }
+
+    [[nodiscard]] const T& operator[](SlotId id) const noexcept {
+        return *pages_[id.index >> kPageBits]->Slot(id.index & kPageMask);
+    }
+    [[nodiscard]] T& operator[](SlotId id) noexcept {
+        return *pages_[id.index >> kPageBits]->Slot(id.index & kPageMask);
     }
 
     template <typename... Args>
     SlotId insert(Args&&... args) {
-        const u32 index = TakeFreeIndex();
-        Block& block = *blocks[index >> BlockShift];
-        const u32 i = index & (BlockSize - 1);
-        std::construct_at(block.At(i), std::forward<Args>(args)...);
-        block.used[i >> 6] |= u64{1} << (i & 63);
-        ++live;
-        return SlotId{index};
+        const u32 idx = AcquireSlot();
+        Page& pg = *pages_[idx >> kPageBits];
+        const u32 offset = idx & kPageMask;
+        std::construct_at(pg.Slot(offset), std::forward<Args>(args)...);
+        pg.MarkOccupied(offset);
+        ++active_count_;
+        return SlotId{idx};
     }
 
     void erase(SlotId id) {
-        Block& block = *blocks[id.index >> BlockShift];
-        const u32 i = id.index & (BlockSize - 1);
-        std::destroy_at(block.At(i));
-        block.used[i >> 6] &= ~(u64{1} << (i & 63));
-        free_ids.push_back(id.index);
-        --live;
+        Page& pg = *pages_[id.index >> kPageBits];
+        const u32 offset = id.index & kPageMask;
+        std::destroy_at(pg.Slot(offset));
+        pg.ClearOccupied(offset);
+        recycled_.push_back(id.index);
+        --active_count_;
     }
 
-    [[nodiscard]] std::size_t size() const noexcept {
-        return live;
-    }
-
-    iterator begin() {
-        return iterator(*this, 0);
-    }
-    iterator end() {
-        return iterator(*this, capacity);
-    }
-    const_iterator begin() const {
+    const_iterator cbegin() const noexcept {
         return const_iterator(*this, 0);
     }
-    const_iterator end() const {
-        return const_iterator(*this, capacity);
+    const_iterator cend() const noexcept {
+        return const_iterator(*this, watermark_);
     }
-    const_iterator cbegin() const {
-        return begin();
+    const_iterator begin() const noexcept {
+        return cbegin();
     }
-    const_iterator cend() const {
-        return end();
+    const_iterator end() const noexcept {
+        return cend();
+    }
+    iterator begin() noexcept {
+        return iterator(*this, 0);
+    }
+    iterator end() noexcept {
+        return iterator(*this, watermark_);
     }
 
 private:
-    u32 TakeFreeIndex() {
-        if (!free_ids.empty()) {
-            const u32 index = free_ids.back();
-            free_ids.pop_back();
-            return index;
+    u32 AcquireSlot() {
+        if (!recycled_.empty()) {
+            const u32 idx = recycled_.back();
+            recycled_.pop_back();
+            return idx;
         }
-        if (capacity % BlockSize == 0) {
-            blocks.push_back(std::make_unique<Block>());
+        if ((watermark_ & kPageMask) == 0) {
+            pages_.push_back(std::make_unique<Page>());
         }
-        return capacity++;
+        return watermark_++;
     }
 
-    std::vector<std::unique_ptr<Block>> blocks;
-    std::vector<u32> free_ids;
-    u32 capacity = 0; ///< ids handed out so far (free or not)
-    std::size_t live = 0;
+    std::vector<std::unique_ptr<Page>> pages_;
+    std::vector<u32> recycled_;
+    u32 watermark_ = 0;
+    std::size_t active_count_ = 0;
 };
 
 } // namespace Common
 
 template <>
 struct std::hash<Common::SlotId> {
-    std::size_t operator()(const Common::SlotId& id) const noexcept {
+    std::size_t operator()(Common::SlotId id) const noexcept {
         return std::hash<u32>{}(id.index);
     }
 };

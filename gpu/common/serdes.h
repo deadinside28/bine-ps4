@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: the byte format of the pipeline cache's entries. A value is its bytes; a container is
-// its element count (size_t) followed by its elements; a string is its length (size_t) followed
-// by its characters. Entries already on disk depend on exactly this layout.
+// bine: binary serializer/deserializer for persistent pipeline cache entries.
 #pragma once
 
 #include <concepts>
@@ -10,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -17,91 +16,91 @@
 
 namespace Serialization {
 
-/// An entry that cannot be used: shorter than what it claims to hold (a file cut short by a
-/// crash or a power loss, issue #28), or rejected by the driver while preloading. The pipeline
-/// cache drops the entry and compiles it again instead of stopping the game.
 struct CorruptData : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-template <typename T>
-concept Container = requires(T t) {
-    typename T::iterator;
-    { t.begin() } -> std::same_as<typename T::iterator>;
-    { t.end() } -> std::same_as<typename T::iterator>;
-    { t.size() } -> std::convertible_to<std::size_t>;
+template <typename C>
+concept Container = requires(C c) {
+    typename C::iterator;
+    { c.begin() } -> std::same_as<typename C::iterator>;
+    { c.end() } -> std::same_as<typename C::iterator>;
+    { c.size() } -> std::convertible_to<std::size_t>;
 };
 
 struct Archive {
     Archive() = default;
-    explicit Archive(std::vector<u8>&& bytes_) : bytes{std::move(bytes_)} {}
+    explicit Archive(std::vector<u8>&& payload) noexcept : buffer{std::move(payload)} {}
 
-    [[nodiscard]] std::size_t SizeBytes() const {
-        return bytes.size();
+    [[nodiscard]] std::size_t SizeBytes() const noexcept {
+        return buffer.size();
     }
-    [[nodiscard]] bool IsEoS() const {
-        return offset >= bytes.size();
+    [[nodiscard]] bool IsEoS() const noexcept {
+        return cursor >= buffer.size();
     }
-    /// The bytes written (the archive is empty afterwards).
-    std::vector<u8>&& TakeOff() {
-        offset = 0;
-        return std::move(bytes);
+    [[nodiscard]] u8* CurrPtr() noexcept {
+        return buffer.data() + cursor;
     }
 
-    /// Room for `size` more bytes (the bytes written do not change).
-    void Grow(std::size_t size) {
-        bytes.reserve(bytes.size() + size);
+    void Grow(std::size_t extra_bytes) {
+        buffer.reserve(buffer.size() + extra_bytes);
     }
-    /// Reading in place: the bytes at the read position, then skipping `size` of them.
-    [[nodiscard]] u8* CurrPtr() {
-        return bytes.data() + offset;
-    }
-    void Advance(std::size_t size) {
-        if (size > Left()) {
-            Corrupt();
+
+    void Advance(std::size_t step) {
+        if (step > Remaining()) {
+            FailCorrupt();
         }
-        offset += size;
+        cursor += step;
+    }
+
+    std::vector<u8>&& TakeOff() noexcept {
+        cursor = 0;
+        return std::move(buffer);
     }
 
 private:
-    [[noreturn]] static void Corrupt() {
-        throw CorruptData{"Invalid or corrupted deserialization container/shader cache"};
-    }
-    std::size_t Left() const {
-        return bytes.size() - offset;
+    [[noreturn]] static void FailCorrupt() {
+        throw CorruptData{"Truncated or malformed binary archive"};
     }
 
-    std::size_t offset = 0;
-    std::vector<u8> bytes;
+    [[nodiscard]] std::size_t Remaining() const noexcept {
+        return buffer.size() - cursor;
+    }
+
+    std::vector<u8> buffer;
+    std::size_t cursor = 0;
 
     friend struct Writer;
     friend struct Reader;
 };
 
 struct Writer {
-    explicit Writer(Archive& ar_) : ar{ar_} {}
+    explicit Writer(Archive& target) noexcept : ar{target} {}
 
     template <typename T>
-    void Write(const T* data, std::size_t size) {
-        if (ar.offset + size > ar.bytes.size()) {
-            ar.bytes.resize(ar.offset + size);
+    void Write(const T* src, std::size_t byte_count) {
+        const std::size_t required = ar.cursor + byte_count;
+        if (required > ar.buffer.size()) {
+            ar.buffer.resize(required);
         }
-        std::memcpy(ar.bytes.data() + ar.offset, data, size);
-        ar.offset += size;
+        std::memcpy(ar.buffer.data() + ar.cursor, src, byte_count);
+        ar.cursor = required;
     }
 
     template <typename T>
-    void Write(const T& value) {
+    void Write(const T& item) {
         if constexpr (std::is_same_v<T, std::string>) {
-            Write(value.size());
-            Write(value.data(), value.size());
+            const std::size_t len = item.size();
+            Write(len);
+            Write(item.data(), len);
         } else if constexpr (Container<T>) {
-            Write(value.size());
-            for (const auto& element : value) {
-                Write(element);
+            const std::size_t count = item.size();
+            Write(count);
+            for (const auto& elem : item) {
+                Write(elem);
             }
         } else {
-            Write(&value, sizeof(value));
+            Write(&item, sizeof(item));
         }
     }
 
@@ -109,39 +108,38 @@ struct Writer {
 };
 
 struct Reader {
-    explicit Reader(Archive& ar_) : ar{ar_} {}
+    explicit Reader(Archive& source) noexcept : ar{source} {}
 
     template <typename T>
-    void Read(T* data, std::size_t size) {
-        if (size > ar.Left()) {
-            Archive::Corrupt();
+    void Read(T* dst, std::size_t byte_count) {
+        if (byte_count > ar.Remaining()) {
+            Archive::FailCorrupt();
         }
-        std::memcpy(data, ar.bytes.data() + ar.offset, size);
-        ar.offset += size;
+        std::memcpy(dst, ar.buffer.data() + ar.cursor, byte_count);
+        ar.cursor += byte_count;
     }
 
     template <typename T>
-    void Read(T& value) {
+    void Read(T& item) {
         if constexpr (std::is_same_v<T, std::string>) {
-            std::size_t length{};
-            Read(length);
-            if (length > ar.Left()) {
-                Archive::Corrupt();
+            std::size_t len = 0;
+            Read(len);
+            if (len > ar.Remaining()) {
+                Archive::FailCorrupt();
             }
-            value.resize(length);
-            Read(value.data(), length);
+            item.resize(len);
+            Read(item.data(), len);
         } else if constexpr (Container<T>) {
-            std::size_t count{};
+            std::size_t count = 0;
             Read(count);
-            if (count > ar.Left()) { // every element takes at least a byte
-                Archive::Corrupt();
+            if (count > ar.Remaining()) {
+                Archive::FailCorrupt();
             }
-            for (std::size_t i = 0; i < count; ++i) {
-                value.emplace_back();
-                Read(value.back());
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                Read(item.emplace_back());
             }
         } else {
-            Read(&value, sizeof(value));
+            Read(&item, sizeof(item));
         }
     }
 

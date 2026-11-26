@@ -11,84 +11,89 @@
 
 namespace Vulkan {
 
-DescriptorHeap::DescriptorHeap(const Instance& instance, Semaphore* timeline_,
-                               std::span<const vk::DescriptorPoolSize> pool_sizes_,
-                               u32 sets_per_pool_)
-    : device{instance.GetDevice()}, timeline{timeline_}, sets_per_pool{sets_per_pool_},
-      pool_sizes{pool_sizes_} {
-    NewPool();
+DescriptorHeap::DescriptorHeap(const Instance& vk_instance, Semaphore* timeline_sem,
+                               std::span<const vk::DescriptorPoolSize> sizes,
+                               u32 max_sets_per_pool)
+    : pool_sizes_{sizes},
+      sets_per_pool_{max_sets_per_pool},
+      timeline_{timeline_sem},
+      device_{vk_instance.GetDevice()} {
+    AllocateNewPool();
 }
 
 DescriptorHeap::~DescriptorHeap() {
-    device.destroyDescriptorPool(pool);
-    for (const auto& [full, tick] : full_pools) {
-        timeline->Wait(tick);
-        device.destroyDescriptorPool(full);
+    device_.destroyDescriptorPool(active_pool_);
+    for (const auto& [pool, retire_tick] : retired_pools_) {
+        timeline_->Wait(retire_tick);
+        device_.destroyDescriptorPool(pool);
     }
 }
 
-void DescriptorHeap::NewPool() {
-    const auto [result, created] = device.createDescriptorPool({
-        .flags = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind,
-        .maxSets = sets_per_pool,
-        .poolSizeCount = u32(pool_sizes.size()),
-        .pPoolSizes = pool_sizes.data(),
-    });
-    ASSERT_MSG(result == vk::Result::eSuccess, "descriptor pool: {}", vk::to_string(result));
-    pool = created;
+void DescriptorHeap::AllocateNewPool() {
+    vk::DescriptorPoolCreateInfo pool_ci{};
+    pool_ci.flags = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind;
+    pool_ci.maxSets = sets_per_pool_;
+    pool_ci.poolSizeCount = static_cast<u32>(pool_sizes_.size());
+    pool_ci.pPoolSizes = pool_sizes_.data();
+
+    const auto [res, created] = device_.createDescriptorPool(pool_ci);
+    ASSERT_MSG(res == vk::Result::eSuccess, "descriptor pool: {}", vk::to_string(res));
+    active_pool_ = created;
 }
 
-bool DescriptorHeap::AllocateBatch(vk::DescriptorSetLayout layout, Sets& sets) {
-    std::array<vk::DescriptorSetLayout, Batch> layouts;
+bool DescriptorHeap::TryAllocBatch(vk::DescriptorSetLayout layout, SetBatch& out_sets) {
+    std::array<vk::DescriptorSetLayout, kBatchSize> layouts;
     layouts.fill(layout);
-    sets.resize(Batch);
-    const vk::DescriptorSetAllocateInfo info{
-        .descriptorPool = pool,
-        .descriptorSetCount = Batch,
-        .pSetLayouts = layouts.data(),
-    };
-    const vk::Result result = device.allocateDescriptorSets(&info, sets.data());
-    if (result == vk::Result::eSuccess) {
+    out_sets.resize(kBatchSize);
+
+    vk::DescriptorSetAllocateInfo alloc_ci{};
+    alloc_ci.descriptorPool = active_pool_;
+    alloc_ci.descriptorSetCount = kBatchSize;
+    alloc_ci.pSetLayouts = layouts.data();
+
+    const vk::Result res = device_.allocateDescriptorSets(&alloc_ci, out_sets.data());
+    if (res == vk::Result::eSuccess) {
         return true;
     }
-    ASSERT_MSG(result == vk::Result::eErrorOutOfPoolMemory ||
-                   result == vk::Result::eErrorFragmentedPool,
-               "descriptor set allocation: {}", vk::to_string(result));
-    sets.clear();
+    ASSERT_MSG(res == vk::Result::eErrorOutOfPoolMemory ||
+                   res == vk::Result::eErrorFragmentedPool,
+               "descriptor set allocation: {}", vk::to_string(res));
+    out_sets.clear();
     return false;
 }
 
-vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout set_layout) {
-    std::scoped_lock lk{mutex};
-    const u64 key = std::bit_cast<u64>(set_layout);
-    auto it = free_sets.try_emplace(key).first;
+vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
+    std::scoped_lock lk{lock_};
+    const u64 layout_key = std::bit_cast<u64>(layout);
+    auto it = free_by_layout_.try_emplace(layout_key).first;
     if (!it->second.empty()) {
-        const vk::DescriptorSet set = it->second.back();
+        const vk::DescriptorSet recycled = it->second.back();
         it.value().pop_back();
-        return set;
+        return recycled;
     }
-    Sets sets;
-    if (!AllocateBatch(set_layout, sets)) {
-        // The pool is full: retired with the current tick; the oldest retired one is reset and
-        // reused if the GPU is done with it, else a new pool. Sets of the old pool are dropped.
-        full_pools.emplace_back(pool, timeline->CurrentTick());
-        if (const auto [oldest, tick] = full_pools.front(); timeline->IsFree(tick)) {
-            pool = oldest;
-            full_pools.pop_front();
-            const vk::Result reset = device.resetDescriptorPool(pool);
-            ASSERT_MSG(reset == vk::Result::eSuccess, "descriptor pool reset: {}",
-                       vk::to_string(reset));
+
+    SetBatch batch;
+    if (!TryAllocBatch(layout, batch)) {
+        retired_pools_.emplace_back(active_pool_, timeline_->CurrentTick());
+        const auto [oldest_pool, oldest_tick] = retired_pools_.front();
+        if (timeline_->IsFree(oldest_tick)) {
+            active_pool_ = oldest_pool;
+            retired_pools_.pop_front();
+            const vk::Result reset_res = device_.resetDescriptorPool(active_pool_);
+            ASSERT_MSG(reset_res == vk::Result::eSuccess, "descriptor pool reset: {}",
+                       vk::to_string(reset_res));
         } else {
-            NewPool();
+            AllocateNewPool();
         }
-        free_sets.clear();
-        ASSERT_MSG(AllocateBatch(set_layout, sets), "descriptor sets from a fresh pool");
-        it = free_sets.try_emplace(key).first;
+        free_by_layout_.clear();
+        ASSERT_MSG(TryAllocBatch(layout, batch), "descriptor sets from a fresh pool");
+        it = free_by_layout_.try_emplace(layout_key).first;
     }
-    const vk::DescriptorSet set = sets.back();
-    sets.pop_back();
-    it.value() = std::move(sets);
-    return set;
+
+    const vk::DescriptorSet fresh = batch.back();
+    batch.pop_back();
+    it.value() = std::move(batch);
+    return fresh;
 }
 
 } // namespace Vulkan

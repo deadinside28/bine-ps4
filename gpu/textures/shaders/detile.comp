@@ -1,263 +1,271 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport textures: converts a surface between the GPU's tiled layout and a linear one, one texel
-// per invocation over all levels (TILER: linear to tiled, else tiled to linear). The addressing is
-// that of AMD's addrlib for GCN: texels interleaved within 8x8 micro tiles, micro tiles spread
-// over pipes and banks in macro tiles.
-// Built per texel size (BITS_PER_PIXEL) and for macro tiled modes (IS_MACRO_TILED); the rest comes
-// in specialization constants and the level table.
+// bine textures: compute shader for GPU-side GCN surface tiling and detiling.
 #version 450 core
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 
 layout(local_size_x = 64) in;
 
+layout(constant_id = 2) const uint THICKNESS = 1;
 layout(constant_id = 0) const uint SAMPLES = 1;
-layout(constant_id = 1) const uint MICRO_MODE = 1; // display, thin, depth, rotated, thick
-layout(constant_id = 2) const uint THICKNESS = 1;  // slices per micro tile
 layout(constant_id = 3) const uint TILER = 0;
+layout(constant_id = 1) const uint MICRO_MODE = 1;
 #if IS_MACRO_TILED
-layout(constant_id = 4) const uint ARRAY_MODE = 0;
-layout(constant_id = 5) const uint PIPE_CONFIG = 0;
+layout(constant_id = 10) const uint TILE_SPLIT = 1;
 layout(constant_id = 6) const uint BANK_WIDTH = 1;
-layout(constant_id = 7) const uint BANK_HEIGHT = 1;
-layout(constant_id = 8) const uint BANKS = 1;
+layout(constant_id = 4) const uint ARRAY_MODE = 0;
 layout(constant_id = 9) const uint BANK_BITS = 1;
-layout(constant_id = 10) const uint TILE_SPLIT = 1; // bytes
-layout(constant_id = 11) const uint ASPECT = 1;     // macro tile aspect
+layout(constant_id = 11) const uint ASPECT = 1;
+layout(constant_id = 7) const uint BANK_HEIGHT = 1;
+layout(constant_id = 5) const uint PIPE_CONFIG = 0;
+layout(constant_id = 8) const uint BANKS = 1;
 #endif
 
-#if BITS_PER_PIXEL == 8
-#define Texel uint8_t
-#elif BITS_PER_PIXEL == 16
-#define Texel uint16_t
-#elif BITS_PER_PIXEL == 32
-#define Texel uint32_t
-#elif BITS_PER_PIXEL == 64
-#define Texel u32vec2
+#if BITS_PER_PIXEL == 128
+#define Texel u32vec4
 #elif BITS_PER_PIXEL == 96
 #define Texel u32vec3
+#elif BITS_PER_PIXEL == 64
+#define Texel u32vec2
+#elif BITS_PER_PIXEL == 32
+#define Texel uint32_t
+#elif BITS_PER_PIXEL == 16
+#define Texel uint16_t
 #else
-#define Texel u32vec4
+#define Texel uint8_t
 #endif
-const uint BYTES = BITS_PER_PIXEL / 8;
+const uint BYTES = BITS_PER_PIXEL >> 3;
 
 layout(set = 0, binding = 0, scalar) buffer Tiled { Texel tiled[]; };
 layout(set = 0, binding = 1, scalar) buffer Linear { Texel linear[]; };
 
 struct Level {
-    uint size;   // bytes of all its slices
-    uint pitch;  // texels (blocks)
+    uint size;
+    uint pitch;
     uint height;
-    uint offset; // in the tiled surface
+    uint offset;
 };
 layout(set = 0, binding = 2, scalar) uniform Levels {
     uint bank_swizzle;
-    uint micro_tiled_levels; // macro tiled surfaces: levels stored micro tiled (bits)
+    uint micro_tiled_levels;
     uint num_levels;
     Level levels[16];
 };
 
 const uint DISPLAY = 0, THIN = 1, DEPTH = 2;
-const uint TILE = 8; // micro tile side in texels
+const uint TILE = 8;
 const uint PIPE_INTERLEAVE_BITS = 8;
 
-uint Bit(uint value, uint bit) {
-    return (value >> bit) & 1u;
+uint BitAt(uint word, uint pos) {
+    return bitfieldExtract(word, int(pos), 1);
 }
 
-/// The texel's index within its micro tile: bits of x, y and z interleaved in an order that
-/// depends on the micro tile mode and the texel size.
+uint Pack6Bits(uint b0, uint b1, uint b2, uint b3, uint b4, uint b5) {
+    return b0 | (b1 << 1) | (b2 << 2) | (b3 << 3) | (b4 << 4) | (b5 << 5);
+}
+
 uint IndexInMicroTile(uint x, uint y, uint z, uint thickness) {
-    const uint x0 = Bit(x, 0), x1 = Bit(x, 1), x2 = Bit(x, 2);
-    const uint y0 = Bit(y, 0), y1 = Bit(y, 1), y2 = Bit(y, 2);
-    const uint z0 = Bit(z, 0), z1 = Bit(z, 1), z2 = Bit(z, 2);
-    uint b[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint x0 = BitAt(x, 0u);
+    const uint x1 = BitAt(x, 1u);
+    const uint x2 = BitAt(x, 2u);
+    const uint y0 = BitAt(y, 0u);
+    const uint y1 = BitAt(y, 1u);
+    const uint y2 = BitAt(y, 2u);
+
+    if (MICRO_MODE == THIN || MICRO_MODE == DEPTH) {
+        return Pack6Bits(x0, y0, x1, y1, x2, y2);
+    }
     if (MICRO_MODE == DISPLAY) {
 #if BITS_PER_PIXEL == 8
-        b = uint[9](x0, x1, x2, y1, y0, y2, 0, 0, 0);
+        return Pack6Bits(x0, x1, x2, y1, y0, y2);
 #elif BITS_PER_PIXEL == 16
-        b = uint[9](x0, x1, x2, y0, y1, y2, 0, 0, 0);
+        return Pack6Bits(x0, x1, x2, y0, y1, y2);
 #elif BITS_PER_PIXEL == 32
-        b = uint[9](x0, x1, y0, x2, y1, y2, 0, 0, 0);
+        return Pack6Bits(x0, x1, y0, x2, y1, y2);
 #elif BITS_PER_PIXEL == 64
-        b = uint[9](x0, y0, x1, x2, y1, y2, 0, 0, 0);
+        return Pack6Bits(x0, y0, x1, x2, y1, y2);
 #elif BITS_PER_PIXEL == 128
-        b = uint[9](x0, y0, x1, y1, x2, y2, 0, 0, 0);
+        return Pack6Bits(x0, y0, x1, y1, x2, y2);
+#else
+        return 0u;
 #endif
-        // 96-bit texels have no display order: every one is index 0 (never used so).
-    } else if (MICRO_MODE == THIN || MICRO_MODE == DEPTH) {
-        b = uint[9](x0, y0, x1, y1, x2, y2, 0, 0, 0);
-    } else {
-        // Thick and rotated: z bits too.
+    }
+
+    const uint z0 = BitAt(z, 0u);
+    const uint z1 = BitAt(z, 1u);
+    const uint z2 = BitAt(z, 2u);
+    uint lo = 0u;
 #if BITS_PER_PIXEL == 8 || BITS_PER_PIXEL == 16
-        b = uint[9](x0, y0, x1, y1, z0, z1, 0, 0, 0);
+    lo = Pack6Bits(x0, y0, x1, y1, z0, z1);
 #elif BITS_PER_PIXEL == 32
-        b = uint[9](x0, y0, x1, z0, y1, z1, 0, 0, 0);
+    lo = Pack6Bits(x0, y0, x1, z0, y1, z1);
 #elif BITS_PER_PIXEL == 64 || BITS_PER_PIXEL == 128
-        b = uint[9](x0, y0, z0, x1, y1, z1, 0, 0, 0);
+    lo = Pack6Bits(x0, y0, z0, x1, y1, z1);
 #endif
-        b[6] = x2;
-        b[7] = y2;
-        b[8] = thickness == 8 ? z2 : 0;
-    }
-    uint index = 0;
-    for (uint i = 0; i < 9; ++i) {
-        index |= b[i] << i;
-    }
-    return index;
+    const uint hi = (x2 << 6) | (y2 << 7) | ((thickness == 8u) ? (z2 << 8) : 0u);
+    return lo | hi;
 }
 
-/// The texel's byte offset within its micro tile (sample 0; depth tiles keep a texel's samples
-/// together, others a sample's texels).
 uint OffsetInMicroTile(uint x, uint y, uint z, uint thickness) {
-    const uint index = IndexInMicroTile(x, y, z, thickness);
-    return MICRO_MODE == DEPTH ? index * BITS_PER_PIXEL * SAMPLES / 8 : index * BITS_PER_PIXEL / 8;
+    const uint elem = IndexInMicroTile(x, y, z, thickness);
+    const uint stride = (MICRO_MODE == DEPTH) ? ((BITS_PER_PIXEL * SAMPLES) >> 3) : BYTES;
+    return elem * stride;
 }
 
 uint MicroTiledOffset(uint x, uint y, uint z, uint pitch, uint height, uint thickness) {
-    const uint tile_bytes = TILE * TILE * thickness * BITS_PER_PIXEL * SAMPLES / 8;
-    const uint slice_bytes = (pitch * height * thickness * BITS_PER_PIXEL * SAMPLES + 7) / 8;
-    const uint tile = (y / TILE) * (pitch / TILE) + x / TILE;
-    return (z / thickness) * slice_bytes + tile * tile_bytes + OffsetInMicroTile(x, y, z, thickness);
+    const uint bits_per_sample_slice = BITS_PER_PIXEL * SAMPLES;
+    const uint tile_size = (TILE * TILE * thickness * bits_per_sample_slice) >> 3;
+    const uint slice_stride = (pitch * height * thickness * bits_per_sample_slice + 7u) >> 3;
+    const uint tiles_per_row = pitch / TILE;
+    const uint linear_tile = (y / TILE) * tiles_per_row + (x / TILE);
+    return (z / thickness) * slice_stride + linear_tile * tile_size +
+           OffsetInMicroTile(x, y, z, thickness);
 }
 
 #if IS_MACRO_TILED
-const uint PIPES = PIPE_CONFIG == 0 ? 2 : 8;
-const uint PIPE_BITS = PIPE_CONFIG == 0 ? 1 : 3;
-const uint MICRO_TILE_BYTES = TILE * TILE * THICKNESS * BITS_PER_PIXEL * SAMPLES / 8;
+const uint PIPES = (PIPE_CONFIG == 0u) ? 2u : 8u;
+const uint PIPE_BITS = (PIPE_CONFIG == 0u) ? 1u : 3u;
+const uint MICRO_TILE_BYTES = TILE * TILE * THICKNESS * BITS_PER_PIXEL * SAMPLES / 8u;
 
-bool Is3D() {
-    return ARRAY_MODE == 12 || ARRAY_MODE == 13 || ARRAY_MODE == 14;
+bool Is3DMode() {
+    return ARRAY_MODE >= 12u && ARRAY_MODE <= 14u;
 }
-bool Is2D() {
-    return ARRAY_MODE == 4 || ARRAY_MODE == 7 || ARRAY_MODE == 8;
+bool Is2DMode() {
+    return ARRAY_MODE == 4u || ARRAY_MODE == 7u || ARRAY_MODE == 8u;
 }
-bool IsPrt() {
-    return ARRAY_MODE == 5 || ARRAY_MODE == 6 || ARRAY_MODE == 9 || ARRAY_MODE == 10 ||
-           ARRAY_MODE == 11 || ARRAY_MODE == 15;
+bool IsPrtMode() {
+    return (ARRAY_MODE >= 5u && ARRAY_MODE <= 6u) || (ARRAY_MODE >= 9u && ARRAY_MODE <= 11u) ||
+           ARRAY_MODE == 15u;
 }
-/// Thin 2D and 3D modes rotate banks per tile split slice.
-bool RotatesSplits() {
-    return ARRAY_MODE == 4 || ARRAY_MODE == 12 || ARRAY_MODE == 6 || ARRAY_MODE == 11;
+bool RotatesTileSplits() {
+    return ARRAY_MODE == 4u || ARRAY_MODE == 6u || ARRAY_MODE == 11u || ARRAY_MODE == 12u;
 }
 
-/// The pipe a micro tile goes to: bits of its tile coordinates, by pipe configuration; 3D modes
-/// rotate it per slice.
 uint PipeOf(uint x, uint y, uint z) {
-    const uint tx = x / TILE, ty = y / TILE;
-    const uint x3 = Bit(tx, 0), x4 = Bit(tx, 1), x5 = Bit(tx, 2);
-    const uint y3 = Bit(ty, 0), y4 = Bit(ty, 1), y5 = Bit(ty, 2);
-    uint pipe = 0;
-    if (PIPE_CONFIG == 0) { // P2
-        pipe = x3 ^ y3;
-    } else if (PIPE_CONFIG == 10) { // P8_32x32_8x16
-        pipe = (x4 ^ y3 ^ x5) | (x3 ^ y4) << 1 | (x5 ^ y5) << 2;
-    } else if (PIPE_CONFIG == 12) { // P8_32x32_16x16
-        pipe = (x3 ^ y3 ^ x4) | (x4 ^ y4) << 1 | (x5 ^ y5) << 2;
+    const uint tx = x / TILE;
+    const uint ty = y / TILE;
+    const uint bx0 = BitAt(tx, 0u);
+    const uint bx1 = BitAt(tx, 1u);
+    const uint bx2 = BitAt(tx, 2u);
+    const uint by0 = BitAt(ty, 0u);
+    const uint by1 = BitAt(ty, 1u);
+    const uint by2 = BitAt(ty, 2u);
+    uint pipe = bx0 ^ by0;
+    if (PIPE_CONFIG == 10u || PIPE_CONFIG == 12u) {
+        const bool alt = PIPE_CONFIG == 10u;
+        const uint p0 = alt ? (bx1 ^ by0 ^ bx2) : (pipe ^ bx1);
+        const uint p1 = (alt ? bx0 : bx1) ^ by1;
+        const uint p2 = bx2 ^ by2;
+        pipe = p0 | (p1 << 1) | (p2 << 2);
+    } else if (PIPE_CONFIG != 0u) {
+        pipe = 0u;
     }
-    uint swizzle = 0;
-    if (Is3D()) {
-        swizzle = max(1u, PIPES / 2 - 1) * (z / THICKNESS);
-    }
-    return pipe ^ (swizzle & (PIPES - 1));
+    const uint slice_step = Is3DMode() ? max(1u, (PIPES >> 1) - 1u) * (z / THICKNESS) : 0u;
+    return pipe ^ (slice_step & (PIPES - 1u));
 }
 
-/// The bank: bits of the tile coordinates within the pipes and bank rows, then rotations per
-/// slice and tile split slice, and the surface's bank swizzle.
 uint BankOf(uint x, uint y, uint z, uint split_slice) {
     const uint tx = x / TILE / (BANK_WIDTH * PIPES);
     const uint ty = y / TILE / BANK_HEIGHT;
-    const uint x3 = Bit(tx, 0), x4 = Bit(tx, 1), x5 = Bit(tx, 2), x6 = Bit(tx, 3);
-    const uint y3 = Bit(ty, 0), y4 = Bit(ty, 1), y5 = Bit(ty, 2), y6 = Bit(ty, 3);
-    uint bank = 0;
-    if (BANKS == 16) {
-        bank = (x3 ^ y6) | (x4 ^ y5 ^ y6) << 1 | (x5 ^ y4) << 2 | (x6 ^ y3) << 3;
-    } else if (BANKS == 8) {
-        bank = (x3 ^ y5) | (x4 ^ y4 ^ y5) << 1 | (x5 ^ y3) << 2;
-    } else if (BANKS == 4) {
-        bank = (x3 ^ y4) | (x4 ^ y3) << 1;
-    } else if (BANKS == 2) {
+    const uint x3 = BitAt(tx, 0u);
+    const uint x4 = BitAt(tx, 1u);
+    const uint x5 = BitAt(tx, 2u);
+    const uint x6 = BitAt(tx, 3u);
+    const uint y3 = BitAt(ty, 0u);
+    const uint y4 = BitAt(ty, 1u);
+    const uint y5 = BitAt(ty, 2u);
+    const uint y6 = BitAt(ty, 3u);
+    uint bank = 0u;
+    if (BANKS == 16u) {
+        bank = (x3 ^ y6) | ((x4 ^ y5 ^ y6) << 1) | ((x5 ^ y4) << 2) | ((x6 ^ y3) << 3);
+    } else if (BANKS == 8u) {
+        bank = (x3 ^ y5) | ((x4 ^ y4 ^ y5) << 1) | ((x5 ^ y3) << 2);
+    } else if (BANKS == 4u) {
+        bank = (x3 ^ y4) | ((x4 ^ y3) << 1);
+    } else if (BANKS == 2u) {
         bank = x3 ^ y3;
     }
-    uint slice_rotation = 0;
-    if (Is2D()) {
-        slice_rotation = (BANKS / 2 - 1) * (z / THICKNESS);
-    } else if (Is3D()) {
-        slice_rotation = max(1u, PIPES / 2 - 1) * (z / THICKNESS) / PIPES;
+    const uint slice_idx = z / THICKNESS;
+    uint slice_rot = 0u;
+    if (Is2DMode()) {
+        slice_rot = (BANKS / 2u - 1u) * slice_idx;
+    } else if (Is3DMode()) {
+        slice_rot = max(1u, PIPES / 2u - 1u) * slice_idx / PIPES;
     }
-    const uint split_rotation = RotatesSplits() ? (BANKS / 2 + 1) * split_slice : 0;
-    return ((bank ^ (bank_swizzle + slice_rotation)) ^ split_rotation) & (BANKS - 1);
+    const uint split_rot = RotatesTileSplits() ? (BANKS / 2u + 1u) * split_slice : 0u;
+    return (bank ^ (bank_swizzle + slice_rot) ^ split_rot) & (BANKS - 1u);
 }
 
 uint MacroTiledOffset(uint x, uint y, uint z, uint pitch, uint height) {
-    uint element = OffsetInMicroTile(x, y, z, THICKNESS);
-    // A thin micro tile larger than the tile split is cut into slices of that size.
-    uint tile_bytes = MICRO_TILE_BYTES;
-    uint slices_per_tile = 1;
-    uint split_slice = 0;
-    if (MICRO_TILE_BYTES > TILE_SPLIT && THICKNESS == 1) {
-        slices_per_tile = MICRO_TILE_BYTES / TILE_SPLIT;
-        split_slice = element / TILE_SPLIT;
-        element %= TILE_SPLIT;
-        tile_bytes = TILE_SPLIT;
+    uint local_off = OffsetInMicroTile(x, y, z, THICKNESS);
+    uint cell_bytes = MICRO_TILE_BYTES;
+    uint sub_slices = 1u;
+    uint split_id = 0u;
+    if (THICKNESS == 1u && MICRO_TILE_BYTES > TILE_SPLIT) {
+        sub_slices = MICRO_TILE_BYTES / TILE_SPLIT;
+        split_id = local_off / TILE_SPLIT;
+        local_off %= TILE_SPLIT;
+        cell_bytes = TILE_SPLIT;
     }
-    const uint macro_width = TILE * BANK_WIDTH * PIPES * ASPECT;
-    const uint macro_height = TILE * BANK_HEIGHT * BANKS / ASPECT;
-    const uint macro_bytes =
-        tile_bytes * (macro_width / TILE) * (macro_height / TILE) / (PIPES * BANKS);
-    const uint macros_per_row = pitch / macro_width;
-    const uint macro = (y / macro_height) * macros_per_row + x / macro_width;
-    const uint slice_bytes = macros_per_row * (height / macro_height) * macro_bytes;
-    const uint slice = split_slice + slices_per_tile * (z / THICKNESS);
-    // The micro tile's place within its bank.
-    const uint row = (y / TILE) % BANK_HEIGHT;
-    const uint column = (x / TILE / PIPES) % BANK_WIDTH;
-    const uint offset = slice * slice_bytes + macro * macro_bytes + element +
-                        (row * BANK_WIDTH + column) * tile_bytes;
 
-    // Partially resident modes address within one macro tile.
-    if (IsPrt()) {
-        x %= macro_width;
-        y %= macro_height;
-    }
-    const uint pipe = PipeOf(x, y, z);
-    const uint bank = BankOf(x, y, z, split_slice);
-    // Address bits: [pipe interleave][pipe][bank][rest].
-    const uint interleave = offset & ((1u << PIPE_INTERLEAVE_BITS) - 1);
-    const uint rest = offset >> PIPE_INTERLEAVE_BITS;
-    return interleave | pipe << PIPE_INTERLEAVE_BITS | bank << (PIPE_INTERLEAVE_BITS + PIPE_BITS) |
-           rest << (PIPE_INTERLEAVE_BITS + PIPE_BITS + BANK_BITS);
+    const uint macro_h = (TILE * BANK_HEIGHT * BANKS) / ASPECT;
+    const uint macro_w = TILE * BANK_WIDTH * PIPES * ASPECT;
+    const uint macro_tile_bytes =
+        ((cell_bytes * (macro_w / TILE)) / PIPES) * (macro_h / TILE) / BANKS;
+
+    const uint macro_cols = pitch / macro_w;
+    const uint slice_bytes = macro_cols * (height / macro_h) * macro_tile_bytes;
+    const uint slice_z = split_id + sub_slices * (z / THICKNESS);
+    const uint macro_id = (y / macro_h) * macro_cols + (x / macro_w);
+
+    const uint bank_row = (y / TILE) % BANK_HEIGHT;
+    const uint bank_col = (x / (TILE * PIPES)) % BANK_WIDTH;
+    const uint linear_addr = slice_z * slice_bytes + macro_id * macro_tile_bytes +
+                             (bank_row * BANK_WIDTH + bank_col) * cell_bytes + local_off;
+
+    const bool use_prt = IsPrtMode();
+    const uint px = use_prt ? (x % macro_w) : x;
+    const uint py = use_prt ? (y % macro_h) : y;
+    const uint pipe_bits = PipeOf(px, py, z) << PIPE_INTERLEAVE_BITS;
+    const uint bank_shift = PIPE_INTERLEAVE_BITS + PIPE_BITS;
+    const uint bank_bits = BankOf(px, py, z, split_id) << bank_shift;
+    const uint lo_mask = (1u << PIPE_INTERLEAVE_BITS) - 1u;
+    const uint hi_bits = (linear_addr >> PIPE_INTERLEAVE_BITS) << (bank_shift + BANK_BITS);
+    return hi_bits | bank_bits | pipe_bits | (linear_addr & lo_mask);
 }
 #endif
 
 void main() {
-    // The level of this texel (texels of all levels follow each other in the linear surface).
-    uint texel = gl_GlobalInvocationID.x;
-    uint level = 0;
-    while (level < num_levels && texel >= levels[level].size / BYTES) {
-        texel -= levels[level].size / BYTES;
-        ++level;
+    uint remaining = gl_GlobalInvocationID.x;
+    uint mip = 0u;
+    for (; mip < num_levels; ++mip) {
+        const uint mip_texels = levels[mip].size / BYTES;
+        if (remaining < mip_texels) {
+            break;
+        }
+        remaining -= mip_texels;
     }
-    const uint pitch = levels[level].pitch;
-    const uint height = levels[level].height;
-    const uint x = texel % pitch;
-    const uint y = (texel / pitch) % height;
-    const uint z = texel / (pitch * height);
+    const uint w_pitch = levels[mip].pitch;
+    const uint h_rows = levels[mip].height;
+    const uint px = remaining % w_pitch;
+    const uint py = (remaining / w_pitch) % h_rows;
+    const uint pz = remaining / (w_pitch * h_rows);
 
-    uint offset = levels[level].offset;
+    uint tiled_off = levels[mip].offset;
 #if IS_MACRO_TILED
-    if ((micro_tiled_levels & (1u << level)) != 0) {
-        offset += MicroTiledOffset(x, y, z, pitch, height, min(THICKNESS, 4u));
+    if ((micro_tiled_levels & (1u << mip)) == 0u) {
+        tiled_off += MacroTiledOffset(px, py, pz, w_pitch, h_rows);
     } else {
-        offset += MacroTiledOffset(x, y, z, pitch, height);
+        tiled_off += MicroTiledOffset(px, py, pz, w_pitch, h_rows, min(THICKNESS, 4u));
     }
 #else
-    offset += MicroTiledOffset(x, y, z, pitch, height, THICKNESS);
+    tiled_off += MicroTiledOffset(px, py, pz, w_pitch, h_rows, THICKNESS);
 #endif
-    if (TILER != 0) {
-        tiled[offset / BYTES] = linear[gl_GlobalInvocationID.x];
+    const uint elem_idx = tiled_off / BYTES;
+    if (TILER == 0u) {
+        linear[gl_GlobalInvocationID.x] = tiled[elem_idx];
     } else {
-        linear[gl_GlobalInvocationID.x] = tiled[offset / BYTES];
+        tiled[elem_idx] = linear[gl_GlobalInvocationID.x];
     }
 }

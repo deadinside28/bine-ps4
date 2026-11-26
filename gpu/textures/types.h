@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport textures: the small types of the texture cache.
+// bine textures: handle aliases, dimensions, and subresource coordinate types.
 #pragma once
 
 #include <compare>
@@ -10,45 +10,48 @@
 
 namespace VideoCore {
 
-using ImageId = Common::SlotId;
 using ImageViewId = Common::SlotId;
+using ImageId = Common::SlotId;
 
-struct Extent2D {
-    u32 width;
-    u32 height;
-
-    bool operator==(const Extent2D&) const = default;
-};
-
+/// 3D image dimensions in texels.
 struct Extent3D {
-    u32 width;
-    u32 height;
-    u32 depth;
+    u32 width{};
+    u32 height{};
+    u32 depth{};
 
-    bool operator==(const Extent3D&) const = default;
+    auto operator<=>(const Extent3D&) const noexcept = default;
 };
 
-/// The first mip level and array layer of a part of an image.
-struct SubresourceBase {
-    u32 level = 0;
-    u32 layer = 0;
+/// 2D image or block dimensions.
+struct Extent2D {
+    u32 width{};
+    u32 height{};
 
-    auto operator<=>(const SubresourceBase&) const = default;
+    auto operator<=>(const Extent2D&) const noexcept = default;
 };
 
-/// How many mip levels and array layers.
+/// Count of mip levels and array layers in a subresource span.
 struct SubresourceExtent {
-    u32 levels = 1;
-    u32 layers = 1;
+    u32 levels{1};
+    u32 layers{1};
 
-    auto operator<=>(const SubresourceExtent&) const = default;
+    auto operator<=>(const SubresourceExtent&) const noexcept = default;
 };
 
-struct SubresourceRange {
-    SubresourceBase base;
-    SubresourceExtent extent;
+/// Starting mip level and array layer of a subresource span.
+struct SubresourceBase {
+    u32 level{0};
+    u32 layer{0};
 
-    auto operator<=>(const SubresourceRange&) const = default;
+    auto operator<=>(const SubresourceBase&) const noexcept = default;
+};
+
+/// Complete mip/layer slice selection within a texture.
+struct SubresourceRange {
+    SubresourceBase base{};
+    SubresourceExtent extent{};
+
+    auto operator<=>(const SubresourceRange&) const noexcept = default;
 };
 
 } // namespace VideoCore

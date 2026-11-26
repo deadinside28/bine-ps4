@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport textures: how a binding sees an image: view type, format, levels and layers, swizzle.
+// bine textures: view metadata and RAII VkImageView handle wrapper.
 #pragma once
 
 #include "gcn/regs_targets.h"
@@ -8,47 +8,47 @@
 #include "textures/types.h"
 #include "vulkan/vk_common.h"
 
-namespace Shader {
-struct ImageResource;
-}
-
 namespace Vulkan {
 class Instance;
 }
 
+namespace Shader {
+struct ImageResource;
+}
+
 namespace VideoCore {
-
-struct ImageViewInfo {
-    ImageViewInfo() = default;
-    /// A texture or storage image binding.
-    ImageViewInfo(const Gcn::Image& bine_image, const Shader::ImageResource& bine_desc) noexcept;
-    /// A color target.
-    explicit ImageViewInfo(const Gcn::ColorBuffer& bine_buffer) noexcept;
-    /// A depth target.
-    ImageViewInfo(const Gcn::DepthBuffer& bine_buffer, Gcn::DepthView bine_view, Gcn::DepthControl bine_control);
-
-    Gcn::ImageType type = Gcn::ImageType::Color2D;
-    vk::Format format = vk::Format::eR8G8B8A8Unorm;
-    SubresourceRange range;
-    vk::ComponentMapping mapping{};
-    u32 min_lod = 0; ///< 4.8 fixed point
-    bool is_storage = false;
-
-    auto operator<=>(const ImageViewInfo&) const = default;
-};
 
 struct Image;
 
+struct ImageViewInfo {
+    ImageViewInfo() = default;
+    ImageViewInfo(const Gcn::Image& gcn_image, const Shader::ImageResource& binding_desc) noexcept;
+    explicit ImageViewInfo(const Gcn::ColorBuffer& color_buf) noexcept;
+    ImageViewInfo(const Gcn::DepthBuffer& depth_buf, Gcn::DepthView depth_view,
+                  Gcn::DepthControl depth_ctrl);
+
+    auto operator<=>(const ImageViewInfo&) const noexcept = default;
+
+    Gcn::ImageType type = Gcn::ImageType::Color2D;
+    vk::Format format = vk::Format::eR8G8B8A8Unorm;
+    SubresourceRange range{};
+    vk::ComponentMapping mapping{};
+    u32 min_lod = 0; // 4.8 fixed-point minimum LOD clamp
+    bool is_storage = false;
+};
+
 struct ImageView {
-    ImageView(const Vulkan::Instance& bine_instance, const ImageViewInfo& bine_info, const Image& bine_image);
-    ~ImageView();
+    ImageView(ImageView&&) noexcept = default;
+    ImageView& operator=(ImageView&&) noexcept = default;
     ImageView(const ImageView&) = delete;
     ImageView& operator=(const ImageView&) = delete;
-    ImageView(ImageView&&) = default;
-    ImageView& operator=(ImageView&&) = default;
 
-    ImageViewInfo info;
-    vk::UniqueImageView image_view;
+    ImageView(const Vulkan::Instance& vk_instance, const ImageViewInfo& view_info,
+              const Image& target_image);
+    ~ImageView();
+
+    ImageViewInfo info{};
+    vk::UniqueImageView image_view{};
 };
 
 } // namespace VideoCore

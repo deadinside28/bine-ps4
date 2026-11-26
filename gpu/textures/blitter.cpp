@@ -2,225 +2,257 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "textures/blitter.h"
 
-#include <algorithm>
 #include <array>
-
-#include "common/assert.h"
-#include "vulkan/instance.h"
-#include "render/scheduler.h"
-#include "vulkan/shader_module.h"
+#include <bit>
 
 #include "bbgpu/shaders/depth_from_color_frag.h"
 #include "bbgpu/shaders/fullscreen_vert.h"
 #include "bbgpu/shaders/texel_copy_frag.h"
 #include "bbgpu/shaders/texel_copy_msaa_frag.h"
+#include "common/assert.h"
+#include "render/scheduler.h"
+#include "vulkan/instance.h"
+#include "vulkan/shader_module.h"
 
 namespace VideoCore {
 
 namespace {
 
-vk::SampleCountFlagBits SampleCount(u32 samples) {
-    ASSERT_MSG(samples >= 1 && samples <= 16 && std::has_single_bit(samples), "{} samples",
-               samples);
-    return vk::SampleCountFlagBits(samples);
+[[nodiscard]] vk::SampleCountFlagBits ToSampleCount(u32 sample_count) {
+    ASSERT_MSG(sample_count >= 1 && sample_count <= 16 && std::has_single_bit(sample_count),
+               "{} samples", sample_count);
+    return static_cast<vk::SampleCountFlagBits>(sample_count);
 }
 
-vk::UniqueShaderModule Module(std::span<const u32> code, vk::Device device) {
-    return vk::UniqueShaderModule{Vulkan::CompileSPV(code, device), device};
+[[nodiscard]] vk::UniqueShaderModule CreateModule(vk::Device device, std::span<const u32> spirv) {
+    return vk::UniqueShaderModule{Vulkan::CompileSPV(spirv, device), device};
+}
+
+[[nodiscard]] vk::PipelineShaderStageCreateInfo MakeStageCI(vk::ShaderStageFlagBits stage_bit,
+                                                              vk::ShaderModule mod) noexcept {
+    return vk::PipelineShaderStageCreateInfo{
+        .stage = stage_bit,
+        .module = mod,
+        .pName = "main",
+    };
+}
+
+[[nodiscard]] vk::PipelineDepthStencilStateCreateInfo MakeBlitDepthState(bool is_depth) noexcept {
+    vk::PipelineDepthStencilStateCreateInfo depth{};
+    depth.depthTestEnable = is_depth ? VK_TRUE : VK_FALSE;
+    depth.depthWriteEnable = is_depth ? VK_TRUE : VK_FALSE;
+    depth.depthCompareOp = vk::CompareOp::eAlways;
+    return depth;
+}
+
+[[nodiscard]] vk::PipelineColorBlendStateCreateInfo MakeBlitBlendState(
+    bool is_depth, const vk::PipelineColorBlendAttachmentState* attachment) noexcept {
+    vk::PipelineColorBlendStateCreateInfo blend{};
+    if (!is_depth) {
+        blend.attachmentCount = 1u;
+        blend.pAttachments = attachment;
+    }
+    return blend;
+}
+
+[[nodiscard]] vk::UniquePipeline BuildBlitPipeline(vk::Device device, vk::PipelineLayout layout,
+                                                   vk::ShaderModule vs, vk::ShaderModule fs,
+                                                   u32 samples, vk::Format format, bool is_depth) {
+    const std::array stages{
+        MakeStageCI(vk::ShaderStageFlagBits::eVertex, vs),
+        MakeStageCI(vk::ShaderStageFlagBits::eFragment, fs),
+    };
+
+    vk::PipelineRenderingCreateInfo rendering{};
+    if (is_depth) {
+        rendering.depthAttachmentFormat = format;
+    } else {
+        rendering.colorAttachmentCount = 1u;
+        rendering.pColorAttachmentFormats = &format;
+    }
+
+    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
+    vk::PipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.topology = vk::PrimitiveTopology::eTriangleList;
+    const vk::PipelineViewportStateCreateInfo viewport{};
+    vk::PipelineRasterizationStateCreateInfo raster{};
+    raster.lineWidth = 1.0f;
+    vk::PipelineMultisampleStateCreateInfo msaa{};
+    msaa.rasterizationSamples = ToSampleCount(samples);
+
+    const vk::PipelineDepthStencilStateCreateInfo depth = MakeBlitDepthState(is_depth);
+    vk::PipelineColorBlendAttachmentState attach_blend{};
+    attach_blend.colorWriteMask =
+        vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+        vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+    const vk::PipelineColorBlendStateCreateInfo blend = MakeBlitBlendState(is_depth, &attach_blend);
+
+    const std::array dyn_states{
+        vk::DynamicState::eViewportWithCount,
+        vk::DynamicState::eScissorWithCount,
+    };
+    vk::PipelineDynamicStateCreateInfo dyn{};
+    dyn.dynamicStateCount = static_cast<u32>(dyn_states.size());
+    dyn.pDynamicStates = dyn_states.data();
+
+    vk::GraphicsPipelineCreateInfo info{};
+    info.pVertexInputState = &vertex_input;
+    info.pInputAssemblyState = &assembly;
+    info.pDynamicState = &dyn;
+    info.pStages = stages.data();
+    info.stageCount = static_cast<u32>(stages.size());
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pNext = &rendering;
+    info.pMultisampleState = &msaa;
+    info.pColorBlendState = &blend;
+    info.pDepthStencilState = &depth;
+    info.layout = layout;
+
+    auto [res, pipe] = device.createGraphicsPipelineUnique(VK_NULL_HANDLE, info);
+    ASSERT_MSG(res == vk::Result::eSuccess, "blitter pipeline: {}", vk::to_string(res));
+    return std::move(pipe);
 }
 
 } // namespace
 
-ImageBlitter::ImageBlitter(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_} {
-    const auto device = instance.GetDevice();
-    vertex = Module(FULLSCREEN_VERT, device);
-    depth_from_color = Module(DEPTH_FROM_COLOR_FRAG, device);
-    copy = Module(TEXEL_COPY_FRAG, device);
-    copy_msaa = Module(TEXEL_COPY_MSAA_FRAG, device);
+ImageBlitter::ImageBlitter(const Vulkan::Instance& vk_instance, Vulkan::Scheduler& sched)
+    : instance{vk_instance}, scheduler{sched} {
+    const vk::Device dev = instance.GetDevice();
+    vertex = CreateModule(dev, FULLSCREEN_VERT);
+    depth_from_color = CreateModule(dev, DEPTH_FROM_COLOR_FRAG);
+    copy = CreateModule(dev, TEXEL_COPY_FRAG);
+    copy_msaa = CreateModule(dev, TEXEL_COPY_MSAA_FRAG);
 
-    const vk::DescriptorSetLayoutBinding texture{
-        .binding = 0,
+    const vk::DescriptorSetLayoutBinding tex_binding{
+        .binding = 0u,
         .descriptorType = vk::DescriptorType::eSampledImage,
-        .descriptorCount = 1,
+        .descriptorCount = 1u,
         .stageFlags = vk::ShaderStageFlagBits::eFragment,
     };
-    auto layout = device.createDescriptorSetLayoutUnique({
+    const vk::DescriptorSetLayoutCreateInfo dsl_ci{
         .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = 1,
-        .pBindings = &texture,
-    });
-    ASSERT_MSG(layout.result == vk::Result::eSuccess, "blitter set layout: {}",
-               vk::to_string(layout.result));
-    set_layout = std::move(layout.value);
-    const vk::DescriptorSetLayout set = *set_layout;
-    auto pl_layout = device.createPipelineLayoutUnique({.setLayoutCount = 1, .pSetLayouts = &set});
-    ASSERT_MSG(pl_layout.result == vk::Result::eSuccess, "blitter pipeline layout: {}",
-               vk::to_string(pl_layout.result));
-    pipeline_layout = std::move(pl_layout.value);
-    Vulkan::SetObjectName(device, *pipeline_layout, "blitter layout");
+        .bindingCount = 1u,
+        .pBindings = &tex_binding,
+    };
+    set_layout = Vulkan::Check(dev.createDescriptorSetLayoutUnique(dsl_ci));
+
+    const vk::DescriptorSetLayout raw_dsl = *set_layout;
+    const vk::PipelineLayoutCreateInfo pl_ci{
+        .setLayoutCount = 1u,
+        .pSetLayouts = &raw_dsl,
+    };
+    pipeline_layout = Vulkan::Check(dev.createPipelineLayoutUnique(pl_ci));
+    Vulkan::SetObjectName(dev, *pipeline_layout, "blitter layout");
 }
 
 ImageBlitter::~ImageBlitter() = default;
 
 vk::Pipeline ImageBlitter::GetPipeline(Kind kind, u32 num_samples, vk::Format format) {
-    for (const auto& p : pipelines) {
-        if (p.kind == kind && p.num_samples == num_samples && p.format == format) {
-            return *p.pipeline;
+    for (const auto& cached : pipelines) {
+        if (cached.kind == kind && cached.num_samples == num_samples && cached.format == format) {
+            return *cached.pipeline;
         }
     }
-    const bool to_depth = kind == Kind::DepthFromColor;
-    const std::array stages = {
-        vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eVertex,
-            .module = *vertex,
-            .pName = "main",
-        },
-        vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = to_depth ? *depth_from_color : kind == Kind::CopyMsaa ? *copy_msaa : *copy,
-            .pName = "main",
-        },
-    };
-    const vk::PipelineRenderingCreateInfo rendering{
-        .colorAttachmentCount = to_depth ? 0u : 1u,
-        .pColorAttachmentFormats = to_depth ? nullptr : &format,
-        .depthAttachmentFormat = to_depth ? format : vk::Format::eUndefined,
-    };
-    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
-    const vk::PipelineInputAssemblyStateCreateInfo assembly{
-        .topology = vk::PrimitiveTopology::eTriangleList,
-    };
-    const vk::PipelineViewportStateCreateInfo viewport{};
-    const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.0f};
-    const vk::PipelineMultisampleStateCreateInfo multisample{
-        .rasterizationSamples = SampleCount(num_samples),
-    };
-    const vk::PipelineDepthStencilStateCreateInfo depth{
-        .depthTestEnable = to_depth,
-        .depthWriteEnable = to_depth,
-        .depthCompareOp = vk::CompareOp::eAlways,
-    };
-    const vk::PipelineColorBlendAttachmentState color_write{
-        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
-    };
-    const vk::PipelineColorBlendStateCreateInfo blend{
-        .attachmentCount = to_depth ? 0u : 1u,
-        .pAttachments = to_depth ? nullptr : &color_write,
-    };
-    const std::array dynamic_states = {vk::DynamicState::eViewportWithCount,
-                                       vk::DynamicState::eScissorWithCount};
-    const vk::PipelineDynamicStateCreateInfo dynamic{
-        .dynamicStateCount = u32(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
-    auto [result, pipeline] = instance.GetDevice().createGraphicsPipelineUnique(
-        VK_NULL_HANDLE, vk::GraphicsPipelineCreateInfo{
-                            .pNext = &rendering,
-                            .stageCount = u32(stages.size()),
-                            .pStages = stages.data(),
-                            .pVertexInputState = &vertex_input,
-                            .pInputAssemblyState = &assembly,
-                            .pViewportState = &viewport,
-                            .pRasterizationState = &raster,
-                            .pMultisampleState = &multisample,
-                            .pDepthStencilState = &depth,
-                            .pColorBlendState = &blend,
-                            .pDynamicState = &dynamic,
-                            .layout = *pipeline_layout,
-                        });
-    ASSERT_MSG(result == vk::Result::eSuccess, "blitter pipeline: {}", vk::to_string(result));
-    Vulkan::SetObjectName(instance.GetDevice(), *pipeline, "blit {} to {} samples",
-                          to_depth ? "color as depth" : "texels", num_samples);
-    const vk::Pipeline handle = *pipeline;
-    pipelines.push_back({kind, num_samples, format, std::move(pipeline)});
-    return handle;
+    const bool depth_mode = (kind == Kind::DepthFromColor);
+    const vk::ShaderModule frag_mod =
+        depth_mode ? *depth_from_color : (kind == Kind::CopyMsaa ? *copy_msaa : *copy);
+    auto built = BuildBlitPipeline(instance.GetDevice(), *pipeline_layout, *vertex, frag_mod,
+                                   num_samples, format, depth_mode);
+    Vulkan::SetObjectName(instance.GetDevice(), *built, "blit {} to {} samples",
+                          depth_mode ? "color as depth" : "texels", num_samples);
+    const vk::Pipeline raw = *built;
+    pipelines.push_back(Pipeline{kind, num_samples, format, std::move(built)});
+    return raw;
 }
 
 vk::ImageView ImageBlitter::View(vk::Image image, vk::Format format, vk::ImageAspectFlags aspect,
                                  vk::ImageUsageFlags usage) {
-    const vk::ImageViewUsageCreateInfo usage_info{.usage = usage};
-    const auto [result, view] = instance.GetDevice().createImageView({
-        .pNext = &usage_info,
-        .image = image,
-        .viewType = vk::ImageViewType::e2D,
-        .format = format,
-        .subresourceRange{aspect, 0, 1, 0, 1},
-    });
-    ASSERT_MSG(result == vk::Result::eSuccess, "blitter view: {}", vk::to_string(result));
-    return view;
+    vk::ImageViewUsageCreateInfo usage_ext{};
+    usage_ext.usage = usage;
+    vk::ImageViewCreateInfo view_ci{};
+    view_ci.subresourceRange = vk::ImageSubresourceRange{aspect, 0u, 1u, 0u, 1u};
+    view_ci.format = format;
+    view_ci.viewType = vk::ImageViewType::e2D;
+    view_ci.image = image;
+    view_ci.pNext = &usage_ext;
+
+    const auto [res, handle] = instance.GetDevice().createImageView(view_ci);
+    ASSERT_MSG(res == vk::Result::eSuccess, "blitter view: {}", vk::to_string(res));
+    return handle;
 }
 
 void ImageBlitter::Draw(vk::Pipeline pipeline, vk::ImageView source_view, u32 width, u32 height) {
-    const auto cmd = scheduler.CommandBuffer();
+    const vk::CommandBuffer cmd = scheduler.CommandBuffer();
     const Vulkan::Breadcrumbs::Scope crumb{cmd, scheduler.CrumbStream(), "image blit"};
-    const vk::DescriptorImageInfo source{
-        .imageView = source_view,
-        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-    };
-    cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
-                             vk::WriteDescriptorSet{
-                                 .dstBinding = 0,
-                                 .descriptorCount = 1,
-                                 .descriptorType = vk::DescriptorType::eSampledImage,
-                                 .pImageInfo = &source,
-                             });
+
+    const vk::DescriptorImageInfo img_desc{
+        {}, source_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::WriteDescriptorSet push_write{};
+    push_write.pImageInfo = &img_desc;
+    push_write.descriptorType = vk::DescriptorType::eSampledImage;
+    push_write.descriptorCount = 1u;
+    push_write.dstBinding = 0u;
+    cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0u, push_write);
+
+    const vk::Rect2D scissor_rect{{0, 0}, {width, height}};
+    const vk::Viewport viewport_box{0.0f, 0.0f, static_cast<float>(width),
+                                    static_cast<float>(height), 0.0f, 1.0f};
     cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
-    cmd.setViewportWithCount(vk::Viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f});
-    cmd.setScissorWithCount(vk::Rect2D{{0, 0}, {width, height}});
+    cmd.setViewportWithCount(viewport_box);
+    cmd.setScissorWithCount(scissor_rect);
     if (Vulkan::DynCheck::Enabled()) {
-        Vulkan::DynCheck::Set(cmd, {vk::Rect2D{{0, 0}, {width, height}}}, "blitter");
-        Vulkan::DynCheck::SetViewports(cmd, {vk::Viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f}}, "blitter");
+        Vulkan::DynCheck::Set(cmd, {scissor_rect}, "blitter");
+        Vulkan::DynCheck::SetViewports(cmd, {viewport_box}, "blitter");
     }
-    cmd.draw(3, 1, 0, 0);
+    cmd.draw(3u, 1u, 0u, 0u);
     scheduler.EndRendering();
-    scheduler.GetDynamicState().Invalidate();
     scheduler.InvalidateCommandDedup();
+    scheduler.GetDynamicState().Invalidate();
 }
 
 void ImageBlitter::ColorAsMsDepth(u32 width, u32 height, u32 num_samples, vk::Format src_format,
                                   vk::Format dst_format, vk::Image source, vk::Image dest) {
-    const auto color = View(source, src_format, vk::ImageAspectFlagBits::eColor,
-                            vk::ImageUsageFlagBits::eSampled);
-    const auto depth = View(dest, dst_format, vk::ImageAspectFlagBits::eDepth,
-                            vk::ImageUsageFlagBits::eDepthStencilAttachment);
-    scheduler.DeferOperation([device = instance.GetDevice(), color, depth] {
-        device.destroyImageView(color);
-        device.destroyImageView(depth);
+    const vk::ImageView src_v =
+        View(source, src_format, vk::ImageAspectFlagBits::eColor, vk::ImageUsageFlagBits::eSampled);
+    const vk::ImageView dst_v = View(dest, dst_format, vk::ImageAspectFlagBits::eDepth,
+                                     vk::ImageUsageFlagBits::eDepthStencilAttachment);
+    scheduler.DeferOperation([dev = instance.GetDevice(), src_v, dst_v] {
+        dev.destroyImageView(dst_v);
+        dev.destroyImageView(src_v);
     });
     Vulkan::RenderState state{};
-    state.width = width;
+    state.num_layers = 1u;
     state.height = height;
-    state.num_layers = 1;
-    state.depth_stencil_attachment.image_view = depth;
-    state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
-    state.depth_stencil_attachment.has_depth = true;
+    state.width = width;
     state.depth_stencil_attachment.depth_clear = true;
+    state.depth_stencil_attachment.has_depth = true;
+    state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
+    state.depth_stencil_attachment.image_view = dst_v;
     scheduler.BeginRendering(state);
-    Draw(GetPipeline(Kind::DepthFromColor, num_samples, dst_format), color, width, height);
+    Draw(GetPipeline(Kind::DepthFromColor, num_samples, dst_format), src_v, width, height);
 }
 
 void ImageBlitter::CopyMsImage(u32 width, u32 height, u32 num_samples, vk::Format format,
                                bool src_msaa, vk::Image source, vk::Image dest) {
-    const auto src = View(source, format, vk::ImageAspectFlagBits::eColor,
-                          vk::ImageUsageFlagBits::eSampled);
-    const auto dst = View(dest, format, vk::ImageAspectFlagBits::eColor,
-                          vk::ImageUsageFlagBits::eColorAttachment);
-    scheduler.DeferOperation([device = instance.GetDevice(), src, dst] {
-        device.destroyImageView(src);
-        device.destroyImageView(dst);
+    const vk::ImageView src_v =
+        View(source, format, vk::ImageAspectFlagBits::eColor, vk::ImageUsageFlagBits::eSampled);
+    const vk::ImageView dst_v =
+        View(dest, format, vk::ImageAspectFlagBits::eColor, vk::ImageUsageFlagBits::eColorAttachment);
+    scheduler.DeferOperation([dev = instance.GetDevice(), src_v, dst_v] {
+        dev.destroyImageView(dst_v);
+        dev.destroyImageView(src_v);
     });
     Vulkan::RenderState state{};
-    state.width = width;
+    state.num_layers = 1u;
     state.height = height;
-    state.num_layers = 1;
-    state.num_color_attachments = 1;
-    state.color_attachments[0].image_view = dst;
-    state.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    state.width = width;
+    state.num_color_attachments = 1u;
     state.color_attachments[0].is_clear = true;
+    state.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    state.color_attachments[0].image_view = dst_v;
     scheduler.BeginRendering(state);
-    Draw(GetPipeline(src_msaa ? Kind::CopyMsaa : Kind::Copy, num_samples, format), src, width,
+    Draw(GetPipeline(src_msaa ? Kind::CopyMsaa : Kind::Copy, num_samples, format), src_v, width,
          height);
 }
 

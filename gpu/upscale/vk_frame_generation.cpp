@@ -25,6 +25,7 @@
 #include "upscale/ffx_shaders.h"
 #include "upscale/vk_fsr_amd.h"
 #include "render/vk_gpu_profiler.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "vulkan/shader_module.h"
 #include "vulkan/instance.h"
 
@@ -62,17 +63,8 @@ void ImageBarrier(vk::CommandBuffer cmdbuf, vk::Image image, vk::PipelineStageFl
                   vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
                   vk::AccessFlags2 dst_access, vk::ImageLayout old_layout = vk::ImageLayout::eGeneral,
                   vk::ImageSubresourceRange range = ColorRange) {
-    const vk::ImageMemoryBarrier2 barrier{
-        .srcStageMask = src_stage,
-        .srcAccessMask = src_access,
-        .dstStageMask = dst_stage,
-        .dstAccessMask = dst_access,
-        .oldLayout = old_layout,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = image,
-        .subresourceRange = range,
-    };
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    UpscaleVk::BarrierImage2(cmdbuf, image, range.aspectMask, old_layout, src_stage, src_access,
+                             vk::ImageLayout::eGeneral, dst_stage, dst_access);
 }
 
 /// The real frame again where a generated one could not be made: shown instead of garbage.
@@ -83,9 +75,7 @@ void CopyFrame(vk::CommandBuffer cmdbuf, vk::Image from, vk::Image to, u32 width
     ImageBarrier(cmdbuf, from, all, vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
                  vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
     cmdbuf.copyImage(from, vk::ImageLayout::eGeneral, to, vk::ImageLayout::eGeneral,
-                     vk::ImageCopy{.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                                   .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                                   .extent = {width, height, 1}});
+                     UpscaleVk::MakeCopy2D(width, height));
     ImageBarrier(cmdbuf, to, vk::PipelineStageFlagBits2::eTransfer,
                  vk::AccessFlagBits2::eTransferWrite, all, vk::AccessFlagBits2::eMemoryRead);
     ImageBarrier(cmdbuf, from, vk::PipelineStageFlagBits2::eTransfer,
@@ -482,66 +472,46 @@ void FrameGeneration::CaptureScene(const Scene& in) {
         scheduler.Finish();
         In().depth_copy_view.reset();
         In().depth_copy = VideoCore::HostImage(instance.GetDevice(), instance.GetAllocator());
-        In().depth_copy.Create(Shared(vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = in.depth_format,
-            .extent = {in.render_width, in.render_height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst |
-                     vk::ImageUsageFlagBits::eDepthStencilAttachment,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        }));
+        In().depth_copy.Create(Shared(UpscaleVk::MakeImageInfo2D<VideoCore::HostImage>(
+            in.depth_format, in.render_width, in.render_height,
+            vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst |
+                vk::ImageUsageFlagBits::eDepthStencilAttachment)));
         // DLSS samples the depth through a view of its depth aspect.
-        In().depth_copy_view = Check<"create a frame generation depth view">(
-            instance.GetDevice().createImageViewUnique({
-                .image = vk::Image(In().depth_copy),
-                .viewType = vk::ImageViewType::e2D,
-                .format = in.depth_format,
-                .subresourceRange = DepthRange,
-            }));
+        In().depth_copy_view = UpscaleVk::CreateUniqueView2D(
+            instance.GetDevice(), vk::Image(In().depth_copy), in.depth_format,
+            vk::ImageAspectFlagBits::eDepth);
         In().depth_copy_format = in.depth_format;
         In().depth_copy_w = in.render_width;
         In().depth_copy_h = in.render_height;
     }
     scheduler.Record([depth = in.depth, copy = vk::Image(In().depth_copy), w = in.render_width,
                       h = in.render_height](vk::CommandBuffer cmdbuf) {
-        const auto all = vk::PipelineStageFlagBits2::eAllCommands;
-        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
-        const std::array<vk::ImageMemoryBarrier2, 2> before{{
-            {.srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-             .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
-             .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-             .oldLayout = vk::ImageLayout::eGeneral, .newLayout = vk::ImageLayout::eGeneral,
-             .image = depth, .subresourceRange = range},
-            {.srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryRead,
-             .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
-             .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-             .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
-             .image = copy, .subresourceRange = range},
-        }};
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = before.data()});
-        const vk::ImageCopy region{
-            .srcSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
-            .dstSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
-            .extent = {w, h, 1},
+        constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
+        constexpr auto depth_aspect = vk::ImageAspectFlagBits::eDepth;
+        constexpr auto gen = vk::ImageLayout::eGeneral;
+        constexpr auto copy_stage = vk::PipelineStageFlagBits2::eCopy;
+        const std::array<vk::ImageMemoryBarrier2, 2> before{
+            UpscaleVk::MakeImageBarrier2(depth, depth_aspect, gen, all,
+                                         vk::AccessFlagBits2::eMemoryWrite, gen, copy_stage,
+                                         vk::AccessFlagBits2::eTransferRead),
+            UpscaleVk::MakeImageBarrier2(copy, depth_aspect, vk::ImageLayout::eUndefined, all,
+                                         vk::AccessFlagBits2::eMemoryRead, gen, copy_stage,
+                                         vk::AccessFlagBits2::eTransferWrite),
         };
-        cmdbuf.copyImage(depth, vk::ImageLayout::eGeneral, copy, vk::ImageLayout::eGeneral, region);
-        const std::array<vk::ImageMemoryBarrier2, 2> after{{
-            {.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-             .srcAccessMask = vk::AccessFlagBits2::eTransferRead, .dstStageMask = all,
-             .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-             .oldLayout = vk::ImageLayout::eGeneral, .newLayout = vk::ImageLayout::eGeneral,
-             .image = depth, .subresourceRange = range},
-            {.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = all,
-             .dstAccessMask = vk::AccessFlagBits2::eMemoryRead,
-             .oldLayout = vk::ImageLayout::eGeneral, .newLayout = vk::ImageLayout::eGeneral,
-             .image = copy, .subresourceRange = range},
-        }};
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = after.data()});
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 2U,
+                                                   .pImageMemoryBarriers = before.data()});
+        cmdbuf.copyImage(depth, gen, copy, gen, UpscaleVk::MakeCopy2D(w, h, depth_aspect));
+        const std::array<vk::ImageMemoryBarrier2, 2> after{
+            UpscaleVk::MakeImageBarrier2(depth, depth_aspect, gen, copy_stage,
+                                         vk::AccessFlagBits2::eTransferRead, gen, all,
+                                         vk::AccessFlagBits2::eMemoryRead |
+                                             vk::AccessFlagBits2::eMemoryWrite),
+            UpscaleVk::MakeImageBarrier2(copy, depth_aspect, gen, copy_stage,
+                                         vk::AccessFlagBits2::eTransferWrite, gen, all,
+                                         vk::AccessFlagBits2::eMemoryRead),
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 2U,
+                                                   .pImageMemoryBarriers = after.data()});
     });
 }
 
@@ -555,24 +525,10 @@ void FrameGeneration::CaptureHudless(vk::Image color) {
         scheduler.Finish();
         In().hudless_view.reset();
         In().hudless = VideoCore::HostImage(instance.GetDevice(), instance.GetAllocator());
-        In().hudless.Create(Shared(vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = context_format,
-            .extent = {context_w, context_h, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = ColorUsage,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        }));
-        In().hudless_view = Check<"create a frame generation HUD-less view">(
-            instance.GetDevice().createImageViewUnique({
-                .image = vk::Image(In().hudless),
-                .viewType = vk::ImageViewType::e2D,
-                .format = context_format,
-                .subresourceRange = ColorRange,
-            }));
+        In().hudless.Create(Shared(UpscaleVk::MakeImageInfo2D<VideoCore::HostImage>(
+            context_format, context_w, context_h, ColorUsage)));
+        In().hudless_view = UpscaleVk::CreateUniqueView2D(
+            instance.GetDevice(), vk::Image(In().hudless), context_format);
     }
     hudless_ready = true;
     scheduler.EndRendering();
@@ -584,12 +540,8 @@ void FrameGeneration::CaptureHudless(vk::Image color) {
         ImageBarrier(cmdbuf, copy, all, vk::AccessFlagBits2::eMemoryRead,
                      vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite,
                      vk::ImageLayout::eUndefined);
-        const vk::ImageCopy region{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .extent = {w, h, 1},
-        };
-        cmdbuf.copyImage(color, vk::ImageLayout::eGeneral, copy, vk::ImageLayout::eGeneral, region);
+        cmdbuf.copyImage(color, vk::ImageLayout::eGeneral, copy, vk::ImageLayout::eGeneral,
+                         UpscaleVk::MakeCopy2D(w, h));
         ImageBarrier(cmdbuf, color, vk::PipelineStageFlagBits2::eCopy,
                      vk::AccessFlagBits2::eTransferRead, all,
                      vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
@@ -607,26 +559,12 @@ FrameGeneration::Target& FrameGeneration::EnsureTarget(u32 index) {
         const auto device = instance.GetDevice();
         target.view.reset();
         target.image = VideoCore::HostImage(device, instance.GetAllocator());
-        target.image.Create(Shared(vk::ImageCreateInfo{
-            // The presenter may view it as sRGB (as it views the display buffer).
-            .flags = vk::ImageCreateFlagBits::eMutableFormat |
-                     vk::ImageCreateFlagBits::eExtendedUsage,
-            .imageType = vk::ImageType::e2D,
-            .format = scene.color_format,
-            .extent = {scene.width, scene.height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = ColorUsage,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        }));
-        target.view = Check<"create a frame generation view">(device.createImageViewUnique({
-            .image = vk::Image(target.image),
-            .viewType = vk::ImageViewType::e2D,
-            .format = scene.color_format,
-            .subresourceRange = ColorRange,
-        }));
+        // The presenter may view it as sRGB (as it views the display buffer).
+        target.image.Create(Shared(UpscaleVk::MakeImageInfo2D<VideoCore::HostImage>(
+            scene.color_format, scene.width, scene.height, ColorUsage,
+            vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage)));
+        target.view = UpscaleVk::CreateUniqueView2D(device, vk::Image(target.image),
+                                                    scene.color_format);
         target.format = scene.color_format;
         target.width = scene.width;
         target.height = scene.height;
@@ -640,13 +578,7 @@ vk::ImageView FrameGeneration::ColorView(vk::Image image, vk::Format format) {
     }
     WaitAsyncIdle();
     scheduler.Finish(); // the last generation may still read through the old view
-    color_view = Check<"create a frame generation colour view">(
-        instance.GetDevice().createImageViewUnique({
-            .image = image,
-            .viewType = vk::ImageViewType::e2D,
-            .format = format,
-            .subresourceRange = ColorRange,
-        }));
+    color_view = UpscaleVk::CreateUniqueView2D(instance.GetDevice(), image, format);
     color_viewed = image;
     color_view_format = format;
     return *color_view;
@@ -853,18 +785,8 @@ void FrameGeneration::InterpolateAsync(vk::Image color, u64 id, bool reset) {
         WaitAsyncIdle();
         scheduler.Finish();
         image = VideoCore::HostImage(instance.GetDevice(), instance.GetAllocator());
-        image.Create(Shared(vk::ImageCreateInfo{
-            .flags = flags,
-            .imageType = vk::ImageType::e2D,
-            .format = format,
-            .extent = {w, h, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = usage,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        }));
+        image.Create(Shared(
+            UpscaleVk::MakeImageInfo2D<VideoCore::HostImage>(format, w, h, usage, flags)));
     };
     ensure(in.color_copy, scene.color_format, scene.width, scene.height,
            ColorUsage | vk::ImageUsageFlagBits::eColorAttachment, {});
@@ -1297,25 +1219,15 @@ bool FrameGeneration::EnsureLutPipeline() {
         return true;
     }
     const auto device = instance.GetDevice();
-    const std::array<vk::DescriptorSetLayoutBinding, 3> bindings{{
-        {.binding = 0, .descriptorType = vk::DescriptorType::eStorageImage,
-         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        {.binding = 1, .descriptorType = vk::DescriptorType::eSampledImage,
-         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        {.binding = 2, .descriptorType = vk::DescriptorType::eSampler,
-         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-    }};
-    lut_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-    lut_pipeline_layout = Check(device.createPipelineLayoutUnique(
-        {.setLayoutCount = 1, .pSetLayouts = &*lut_desc_layout}));
-    const auto module = CompileSPV(FG_DISPLAY_LUT_COMP, device);
-    lut_pipeline = Check(device.createComputePipelineUnique(
-        {}, vk::ComputePipelineCreateInfo{
-                .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
-                .layout = *lut_pipeline_layout}));
-    device.destroyShaderModule(module);
+    const std::array<vk::DescriptorSetLayoutBinding, 3> bindings = {
+        UpscaleVk::ComputeBinding(0, vk::DescriptorType::eStorageImage),
+        UpscaleVk::ComputeBinding(1, vk::DescriptorType::eSampledImage),
+        UpscaleVk::ComputeBinding(2, vk::DescriptorType::eSampler),
+    };
+    lut_desc_layout = UpscaleVk::CreatePushComputeSetLayout(device, bindings);
+    lut_pipeline_layout = UpscaleVk::CreateComputePushLayout(device, *lut_desc_layout, 0U);
+    lut_pipeline = UpscaleVk::CreateComputePipelineFromWords(
+        device, *lut_pipeline_layout, FG_DISPLAY_LUT_COMP);
     std::printf("Frame generation: generated frames get the game's display LUT\n");
     return bool(lut_pipeline);
 }
@@ -1323,46 +1235,32 @@ bool FrameGeneration::EnsureLutPipeline() {
 void FrameGeneration::RecordLut(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageView target,
                                 u32 w, u32 h, vk::ImageView view, vk::Sampler sampler,
                                 vk::ImageLayout layout) {
-    const vk::ImageMemoryBarrier2 before{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
-        .oldLayout = vk::ImageLayout::eGeneral,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = image,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &before});
-    const vk::DescriptorImageInfo frame_info{.imageView = target, .imageLayout = vk::ImageLayout::eGeneral};
+    constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
+    constexpr auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+    constexpr auto gen = vk::ImageLayout::eGeneral;
+    UpscaleVk::BarrierImage2(cmdbuf, image, vk::ImageAspectFlagBits::eColor, gen, all,
+                             vk::AccessFlagBits2::eMemoryWrite, gen, cs,
+                             vk::AccessFlagBits2::eShaderStorageRead |
+                                 vk::AccessFlagBits2::eShaderStorageWrite);
+    const auto frame_info = UpscaleVk::DescriptorView(target, gen);
     // In the layout the game's display pass sampled it in (its descriptor's, noted with it):
     // read-only optimal was assumed, while the texture cache keeps many images General; AMD reads
     // either, NVIDIA read a black LUT, and every generated frame came out black (DLSS FG,
     // RTX 5060, Windows, 2026-10-27).
-    const vk::DescriptorImageInfo lut_info{.imageView = view, .imageLayout = layout};
-    const vk::DescriptorImageInfo sampler_info{.sampler = sampler};
-    const std::array<vk::WriteDescriptorSet, 3> writes{{
-        {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage,
-         .pImageInfo = &frame_info},
-        {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,
-         .pImageInfo = &lut_info},
-        {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,
-         .pImageInfo = &sampler_info},
-    }};
+    const auto lut_info = UpscaleVk::DescriptorView(view, layout);
+    const auto sampler_info = UpscaleVk::DescriptorView(vk::ImageView{}, vk::ImageLayout::eUndefined,
+                                                        sampler);
+    const std::array<vk::WriteDescriptorSet, 3> writes = {
+        UpscaleVk::ImageWrite(0, vk::DescriptorType::eStorageImage, &frame_info),
+        UpscaleVk::ImageWrite(1, vk::DescriptorType::eSampledImage, &lut_info),
+        UpscaleVk::ImageWrite(2, vk::DescriptorType::eSampler, &sampler_info),
+    };
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *lut_pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *lut_pipeline_layout, 0, writes);
     cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
-    const vk::ImageMemoryBarrier2 after{
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead,
-        .oldLayout = vk::ImageLayout::eGeneral,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = image,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &after});
+    UpscaleVk::BarrierImage2(cmdbuf, image, vk::ImageAspectFlagBits::eColor, gen, cs,
+                             vk::AccessFlagBits2::eShaderStorageWrite, gen, all,
+                             vk::AccessFlagBits2::eMemoryRead);
 }
 
 } // namespace Vulkan
