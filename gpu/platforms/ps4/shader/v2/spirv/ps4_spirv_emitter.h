@@ -10,19 +10,39 @@
 #include <utility>
 #include <vector>
 
-#include <sirit/sirit.h>
+#include <spirv/unified1/spirv.hpp11>
 
 #include "platform/ps4_core_api.h"
 #include "gcn/formats.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/bindless.h"
-#include "shader/core/resource_binding_desc.h"
-#include "shader/core/shader_interfaces.h"
-#include "shader/core/stage_interface_desc.h"
+#include "shader/v2/decode/gcn_register_model.h"
+#include "shader/v2/ps4_core_proxy.h"
 #include "shader/v2/spirv/spirv.h"
-#include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
+
+using Basic = Ps4Abi::Basic;
+
+namespace Sirit {
+using Id = ::GcnV2::Ps4Abi::SpvId;
+using Module = ::GcnV2::Ps4Abi::SpvModuleProxy;
+} // namespace Sirit
+
+namespace Core {
+using NumberConversion = ::GcnV2::Ps4Abi::CoreNumberConversion;
+} // namespace Core
+
+namespace Ir {
+using namespace ::GcnV2::Ps4Abi;
+using ::GcnV2::Ir::GcnReg;
+using Program = ::GcnV2::Ps4Abi::IrProgram;
+using Inst = ::GcnV2::Ps4Abi::InstInfo;
+using Phi = ::GcnV2::Ps4Abi::PhiInfo;
+using Block = ::GcnV2::Ps4Abi::IrBlockInfo;
+using UseIndex = ::GcnV2::Ps4Abi::IrUses;
+using Use = ::GcnV2::Ps4Abi::IrUse;
+} // namespace Ir
 
 /// BB_V2_READY_TYPED_SPEC: the translation-time format of one typed or formatted element.
 struct ReadyTypedFormat {
@@ -75,91 +95,87 @@ enum class BaryKind : u8 {
     LineStipple,
 };
 
-[[nodiscard]] Core::NumberConversion ToCoreNumberConversion(Gcn::NumberConversion conv) noexcept;
+[[nodiscard]] Ps4Abi::CoreNumberConversion ToCoreNumberConversion(
+    Gcn::NumberConversion conv) noexcept;
 
-/// PS4/GCN implementation of Core::ISpirvCustomMemoryEmitter hosting Ready mode, BDA page
-/// tables, formatted buffers, GDS counters, vertex pulling, and tessellation/geometry rings.
-class Ps4SpirvContext final : public Core::ISpirvCustomMemoryEmitter {
+/// PS4/GCN custom memory/stage emitter invoked across `BineSpirvCustomEmitterVtable`.
+class Ps4SpirvContext final {
 public:
-    Ps4SpirvContext(const Ir::Program& program, const Cfg::Program& cfg,
-                    const Cfg::Dominators& dominators, const Cfg::Tree& tree,
+    Ps4SpirvContext(const Ir::Program& program, const Ps4Abi::CfgState& cfg,
                     const Plan::Plan& plan, Stage stage, const VertexExportMap* exports,
                     u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
                     const TessellationInfo* tess, const VertexStageInfo* vertex,
                     const FragmentStageInfo* fragment, const Inject::Program* injection,
                     const BindlessInfo* bindless, bool bindless_all, bool table,
-                    bool table_draw_id, const ReadyInfo* ready, const Plan::UpscaleHints* upscale);
+                    bool table_draw_id, const ReadyInfo* ready,
+                    const Ps4Abi::UpscaleHints* upscale);
 
-    // ---------------------------------------------------------------------------------------
-    // Core::ISpirvCustomMemoryEmitter hooks
-    // ---------------------------------------------------------------------------------------
-    [[nodiscard]] bool CheckPreconditions(Spirv::Builder& builder) override;
-    [[nodiscard]] bool RequiresPhysicalStorageBuffer() const noexcept override;
-    [[nodiscard]] bool RequiresInlineLoopControl() const noexcept override;
-    [[nodiscard]] bool CheckProgramSupported(Spirv::Builder& builder) override;
-    void PrepareModule(Spirv::Builder& builder) override;
-    void DeclareFunctions(Spirv::Builder& builder) override;
-    void DeclareEntryLocals(Spirv::Builder& builder) override;
-    void EmitEntryPrologue(Spirv::Builder& builder) override;
-    [[nodiscard]] bool EmitStagePrologue(Spirv::Builder& builder) override;
-    [[nodiscard]] bool IsLoweredStageInst(const Spirv::Builder& builder, const Ir::Inst& inst,
-                                            const Ir::MemInfo& mem) const override;
-    [[nodiscard]] bool CheckMemorySupported(Spirv::Builder& builder, const Ir::Inst& inst,
-                                            const Ir::MemInfo& mem, bool& handled) override;
-    [[nodiscard]] bool TryMaterializeEntryVar(Spirv::Builder& builder, u32 entry_id, u32 var,
-                                              Ir::Type type, Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryEmitLazyValue(Spirv::Builder& builder, u32 value_id) override;
-    [[nodiscard]] bool TryEmitScalarLoad(Spirv::Builder& builder, const Ir::Inst& inst,
-                                         const Ir::MemInfo& mem, bool& handled) override;
-    [[nodiscard]] bool TryEmitBufferLoad(Spirv::Builder& builder, const Ir::Inst& inst,
-                                         const Ir::MemInfo& mem, bool& handled) override;
-    [[nodiscard]] bool TryEmitBufferStore(Spirv::Builder& builder, const Ir::Inst& inst,
-                                          const Ir::MemInfo& mem, bool& handled) override;
-    [[nodiscard]] bool TryLoadWord(Spirv::Builder& builder, const Ir::Inst& inst,
+    [[nodiscard]] static BineSpirvCustomEmitterVtable MakeVtable() noexcept;
+
+    [[nodiscard]] bool CheckPreconditions();
+    [[nodiscard]] bool RequiresPhysicalStorageBuffer() const noexcept;
+    [[nodiscard]] bool RequiresInlineLoopControl() const noexcept;
+    [[nodiscard]] bool CheckProgramSupported();
+    void PrepareModule();
+    void DeclareFunctions();
+    void DeclareEntryLocals();
+    void EmitEntryPrologue();
+    [[nodiscard]] bool EmitStagePrologue();
+    [[nodiscard]] bool IsLoweredStageInst(const Ir::Inst& inst,
+                                            const Ir::MemInfo& mem) const;
+    [[nodiscard]] bool CheckMemorySupported(const Ir::Inst& inst,
+                                            const Ir::MemInfo& mem, bool& handled);
+    [[nodiscard]] bool TryMaterializeEntryVar(u32 entry_id, u32 var,
+                                              Ir::Type type, Sirit::Id& out_id);
+    [[nodiscard]] bool TryEmitLazyValue(u32 value_id);
+    [[nodiscard]] bool TryEmitScalarLoad(const Ir::Inst& inst,
+                                         const Ir::MemInfo& mem, bool& handled);
+    [[nodiscard]] bool TryEmitBufferLoad(const Ir::Inst& inst,
+                                         const Ir::MemInfo& mem, bool& handled);
+    [[nodiscard]] bool TryEmitBufferStore(const Ir::Inst& inst,
+                                          const Ir::MemInfo& mem, bool& handled);
+    [[nodiscard]] bool TryLoadWord(const Ir::Inst& inst,
                                    const Ir::MemInfo& mem, u32 slot, Sirit::Id byte_address,
-                                   Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryEmitPagedBufferStore(Spirv::Builder& builder, u32 slot,
+                                   Sirit::Id& out_id);
+    [[nodiscard]] bool TryEmitPagedBufferStore(u32 slot,
                                                Sirit::Id byte_address, Sirit::Id value,
-                                               bool& handled) override;
-    [[nodiscard]] bool TryEmitBufferStride(Spirv::Builder& builder, const Ir::Inst& inst,
+                                               bool& handled);
+    [[nodiscard]] bool TryEmitBufferStride(const Ir::Inst& inst,
                                            const Ir::MemInfo& mem, u32 slot,
-                                           Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryEmitShared(Spirv::Builder& builder, const Ir::Inst& inst,
-                                     const Ir::MemInfo& mem, bool& handled) override;
-    [[nodiscard]] bool TryEmitDataShareCounter(Spirv::Builder& builder, const Ir::Inst& inst,
+                                           Sirit::Id& out_id);
+    [[nodiscard]] bool TryEmitShared(const Ir::Inst& inst,
+                                     const Ir::MemInfo& mem, bool& handled);
+    [[nodiscard]] bool TryEmitDataShareCounter(const Ir::Inst& inst,
                                                const Ir::MemInfo& mem, bool append,
-                                               bool& handled) override;
-    [[nodiscard]] bool TryLoadImage(Spirv::Builder& builder, const Ir::Inst& inst,
+                                               bool& handled);
+    [[nodiscard]] bool TryLoadImage(const Ir::Inst& inst,
                                     const Ir::MemInfo& mem, u32 slot, Sirit::Id image_type,
-                                    Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryLoadSampler(Spirv::Builder& builder, const Ir::Inst& inst,
+                                    Sirit::Id& out_id);
+    [[nodiscard]] bool TryLoadSampler(const Ir::Inst& inst,
                                       const Ir::MemInfo& mem, u32 slot,
-                                      Sirit::Id& out_id) override;
-    [[nodiscard]] bool RequiresNonUniformSampledImage(const Spirv::Builder& builder,
-                                                      const Ir::Inst& inst,
-                                                      const Ir::MemInfo& mem) const override;
-    [[nodiscard]] bool TryReadMotionParam(Spirv::Builder& builder, Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryReadFlatUserData(Spirv::Builder& builder, u32 index,
-                                           Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryReadPushWord(Spirv::Builder& builder, u32 member,
-                                       Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryGetCustomPushBlock(Spirv::Builder& builder,
-                                             Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryEmitExport(Spirv::Builder& builder, const Ir::Block& block,
+                                      Sirit::Id& out_id);
+    [[nodiscard]] bool RequiresNonUniformSampledImage(const Ir::Inst& inst,
+                                                      const Ir::MemInfo& mem) const;
+    [[nodiscard]] bool TryReadMotionParam(Sirit::Id& out_id);
+    [[nodiscard]] bool TryReadFlatUserData(u32 index,
+                                           Sirit::Id& out_id);
+    [[nodiscard]] bool TryReadPushWord(u32 member,
+                                       Sirit::Id& out_id);
+    [[nodiscard]] bool TryGetCustomPushBlock(Sirit::Id& out_id);
+    [[nodiscard]] bool TryEmitExport(u32 block_order,
                                      const Ir::Inst& inst, const Ir::MemInfo& mem,
-                                     bool& handled) override;
-    [[nodiscard]] bool TryEmitImageAtomic(Spirv::Builder& builder, const Ir::Inst& inst,
-                                          const Ir::MemInfo& mem, bool& handled) override;
-    [[nodiscard]] bool TryEmitUserDataWord(Spirv::Builder& builder, u32 index,
-                                           Sirit::Id& out_id) override;
-    [[nodiscard]] bool TryEmitFlatWord(Spirv::Builder& builder, u32 index,
-                                       Sirit::Id& out_id) override;
+                                     bool& handled);
+    [[nodiscard]] bool TryEmitImageAtomic(const Ir::Inst& inst,
+                                          const Ir::MemInfo& mem, bool& handled);
+    [[nodiscard]] bool TryEmitUserDataWord(u32 index,
+                                           Sirit::Id& out_id);
+    [[nodiscard]] bool TryEmitFlatWord(u32 index,
+                                       Sirit::Id& out_id);
 
 private:
-    friend class Builder;
-    void Bind(Builder& builder) noexcept {
-        b_ = &builder;
-        module_ptr_ = &builder.Module();
+    void Bind(BineShaderSpvBuilderHandle builder) noexcept {
+        b_ = Ps4Abi::SpvBuilderProxy{Ps4Abi::CoreApi(), builder};
+        b_.BindModule(module_);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -349,166 +365,166 @@ private:
     // ---------------------------------------------------------------------------------------
     // Builder forwarding helpers (so moved PS4 .cpp files keep their terse call style)
     // ---------------------------------------------------------------------------------------
-    [[nodiscard]] Sirit::Module& Module() noexcept { return *module_ptr_; }
-    [[nodiscard]] Sirit::Id CurrentLabel() const { return b_->CurrentLabel(); }
-    void AddLabel(Sirit::Id label) { b_->AddLabel(label); }
-    void AddInterface(Sirit::Id var) { b_->AddInterface(var); }
+    [[nodiscard]] Sirit::Module& Module() noexcept { return module_; }
+    [[nodiscard]] Sirit::Id CurrentLabel() const { return b_.CurrentLabel(); }
+    void AddLabel(Sirit::Id label) { b_.AddLabel(label); }
+    void AddInterface(Sirit::Id var) { b_.AddInterface(var); }
     bool Fail(std::string reason, std::string detail = {}) {
-        return b_->Fail(std::move(reason), std::move(detail));
+        return b_.Fail(std::move(reason), std::move(detail));
     }
-    [[nodiscard]] bool HasFailed() const noexcept { return b_->HasFailed(); }
-    [[nodiscard]] u32 CurrentBlock() const noexcept { return b_->CurrentBlock(); }
+    [[nodiscard]] bool HasFailed() const noexcept { return b_.HasFailed(); }
+    [[nodiscard]] u32 CurrentBlock() const noexcept { return b_.CurrentBlock(); }
     void SetBlockExitLabel(u32 ir_block, Sirit::Id label) {
-        b_->SetBlockExitLabel(ir_block, label);
+        b_.SetBlockExitLabel(ir_block, label);
     }
-    void SetEntryLabel(Sirit::Id label) noexcept { b_->SetEntryLabel(label); }
-    [[nodiscard]] u64 LabelEpoch() const noexcept { return b_->LabelEpoch(); }
-    [[nodiscard]] Sirit::Id PushDataVar() const noexcept { return b_->PushDataVar(); }
-    void SetPushDataVar(Sirit::Id id) noexcept { b_->SetPushDataVar(id); }
+    void SetEntryLabel(Sirit::Id label) noexcept { b_.SetEntryLabel(label); }
+    [[nodiscard]] u64 LabelEpoch() const noexcept { return b_.LabelEpoch(); }
+    [[nodiscard]] Sirit::Id PushDataVar() const noexcept { return b_.PushDataVar(); }
+    void SetPushDataVar(Sirit::Id id) noexcept { b_.SetPushDataVar(id); }
 
-    Sirit::Id T(Basic basic) { return b_->T(basic); }
-    Sirit::Id Vec(Sirit::Id component, u32 count) { return b_->Vec(component, count); }
-    Sirit::Id Ptr(spv::StorageClass storage, Sirit::Id type) { return b_->Ptr(storage, type); }
-    Sirit::Id TypeOf(Ir::Type type) { return b_->TypeOf(type); }
-    Sirit::Id Undef(Sirit::Id type) { return b_->Undef(type); }
-    Sirit::Id ConstInt(Sirit::Id type, u64 bits) { return b_->ConstInt(type, bits); }
-    Sirit::Id ConstU32(u32 value) { return b_->ConstU32(value); }
-    Sirit::Id ConstU64(u64 value) { return b_->ConstU64(value); }
-    Sirit::Id ConstBool(bool value) { return b_->ConstBool(value); }
-    Sirit::Id ConstF32(float value) { return b_->ConstF32(value); }
-    Sirit::Id AddU32(Sirit::Id left, Sirit::Id right) { return b_->AddU32(left, right); }
-    Sirit::Id MulU32(Sirit::Id left, Sirit::Id right) { return b_->MulU32(left, right); }
-    bool WordConstant(Sirit::Id value, u32& bits) const { return b_->WordConstant(value, bits); }
+    Sirit::Id T(Basic basic) { return b_.T(basic); }
+    Sirit::Id Vec(Sirit::Id component, u32 count) { return b_.Vec(component, count); }
+    Sirit::Id Ptr(spv::StorageClass storage, Sirit::Id type) { return b_.Ptr(storage, type); }
+    Sirit::Id TypeOf(Ir::Type type) { return b_.TypeOf(type); }
+    Sirit::Id Undef(Sirit::Id type) { return b_.Undef(type); }
+    Sirit::Id ConstInt(Sirit::Id type, u64 bits) { return b_.ConstInt(type, bits); }
+    Sirit::Id ConstU32(u32 value) { return b_.ConstU32(value); }
+    Sirit::Id ConstU64(u64 value) { return b_.ConstU64(value); }
+    Sirit::Id ConstBool(bool value) { return b_.ConstBool(value); }
+    Sirit::Id ConstF32(float value) { return b_.ConstF32(value); }
+    Sirit::Id AddU32(Sirit::Id left, Sirit::Id right) { return b_.AddU32(left, right); }
+    Sirit::Id MulU32(Sirit::Id left, Sirit::Id right) { return b_.MulU32(left, right); }
+    bool WordConstant(Sirit::Id value, u32& bits) const { return b_.WordConstant(value, bits); }
     bool ConstantOf(Sirit::Id value, u64& bits, u32& width) const {
-        return b_->ConstantOf(value, bits, width);
+        return b_.ConstantOf(value, bits, width);
     }
-    Sirit::Id As(Sirit::Id value, Sirit::Id type) { return b_->As(value, type); }
-    Sirit::Id NoteType(Sirit::Id value, Sirit::Id type) { return b_->NoteType(value, type); }
-    Sirit::Id SpvTypeOf(Sirit::Id value) const { return b_->SpvTypeOf(value); }
-    Sirit::Id AsU32(Sirit::Id value) { return b_->AsU32(value); }
-    Sirit::Id AsI32(Sirit::Id value) { return b_->AsI32(value); }
-    Sirit::Id AsU64(Sirit::Id value) { return b_->AsU64(value); }
-    Sirit::Id AsF32(Sirit::Id value) { return b_->AsF32(value); }
-    Sirit::Id BoolToU32(Sirit::Id value) { return b_->BoolToU32(value); }
-    Sirit::Id U32ToBool(Sirit::Id value) { return b_->U32ToBool(value); }
-    Sirit::Id Value(u32 id) { return b_->Value(id); }
-    Sirit::Id ValueOrUndef(u32 id) { return b_->ValueOrUndef(id); }
-    void SetValue(u32 id, Sirit::Id spv, Sirit::Id type) { b_->SetValue(id, spv, type); }
-    [[nodiscard]] bool ValueReady(u32 id) const noexcept { return b_->ValueReady(id); }
-    [[nodiscard]] Sirit::Id CachedValue(u32 id) const noexcept { return b_->CachedValue(id); }
-    [[nodiscard]] u32 MemSlot(const Ir::Inst& inst) const noexcept { return b_->MemSlot(inst); }
-    std::vector<u32> MemResults(u32 mem_index) { return b_->MemResults(mem_index); }
+    Sirit::Id As(Sirit::Id value, Sirit::Id type) { return b_.As(value, type); }
+    Sirit::Id NoteType(Sirit::Id value, Sirit::Id type) { return b_.NoteType(value, type); }
+    Sirit::Id SpvTypeOf(Sirit::Id value) const { return b_.SpvTypeOf(value); }
+    Sirit::Id AsU32(Sirit::Id value) { return b_.AsU32(value); }
+    Sirit::Id AsI32(Sirit::Id value) { return b_.AsI32(value); }
+    Sirit::Id AsU64(Sirit::Id value) { return b_.AsU64(value); }
+    Sirit::Id AsF32(Sirit::Id value) { return b_.AsF32(value); }
+    Sirit::Id BoolToU32(Sirit::Id value) { return b_.BoolToU32(value); }
+    Sirit::Id U32ToBool(Sirit::Id value) { return b_.U32ToBool(value); }
+    Sirit::Id Value(u32 id) { return b_.Value(id); }
+    Sirit::Id ValueOrUndef(u32 id) { return b_.ValueOrUndef(id); }
+    void SetValue(u32 id, Sirit::Id spv, Sirit::Id type) { b_.SetValue(id, spv, type); }
+    [[nodiscard]] bool ValueReady(u32 id) const noexcept { return b_.ValueReady(id); }
+    [[nodiscard]] Sirit::Id CachedValue(u32 id) const noexcept { return b_.CachedValue(id); }
+    [[nodiscard]] bool EntryReachesLiveInst(u32 id) const noexcept {
+        return b_.EntryReachesLiveInst(id);
+    }
+    [[nodiscard]] u32 MemSlot(const Ir::Inst& inst) const noexcept { return b_.MemSlot(inst); }
+    std::vector<u32> MemResults(u32 mem_index) { return b_.MemResults(mem_index); }
     [[nodiscard]] bool EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
-        return b_->EmitScalarLoad(inst, mem);
+        return b_.EmitScalarLoad(inst, mem);
     }
     Sirit::Id LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address) {
-        return b_->LoadWord(inst, mem, byte_address);
+        return b_.LoadWord(inst, mem, byte_address);
     }
     Sirit::Id BufferAddress(const Ir::Inst& inst, const Ir::MemInfo& mem) {
-        return b_->BufferAddress(inst, mem);
+        return b_.BufferAddress(inst, mem);
     }
+    Sirit::Id NodeBufferOffset(const Ir::Inst& inst) { return b_.NodeBufferOffset(inst); }
     Sirit::Id LoadSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
                            u32 bytes) {
-        return b_->LoadSubDword(inst, mem, byte_address, bytes);
+        return b_.LoadSubDword(inst, mem, byte_address, bytes);
     }
     [[nodiscard]] bool StoreBufferDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                         Sirit::Id byte_address, Sirit::Id value) {
-        return b_->StoreBufferDword(inst, mem, byte_address, value);
+        return b_.StoreBufferDword(inst, mem, byte_address, value);
     }
     [[nodiscard]] bool StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                      Sirit::Id byte_address, u32 bytes, Sirit::Id value) {
-        return b_->StoreSubDword(inst, mem, byte_address, bytes, value);
+        return b_.StoreSubDword(inst, mem, byte_address, bytes, value);
     }
     [[nodiscard]] bool BeginExecGuard(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                       Sirit::Id& merge, Sirit::Id* body = nullptr,
                                       Sirit::Id* from = nullptr) {
-        return b_->BeginExecGuard(inst, mem, merge, body, from);
+        return b_.BeginExecGuard(inst, mem, merge, body, from);
     }
     [[nodiscard]] bool BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                        Sirit::Id extra_cond, Sirit::Id& merge,
                                        Sirit::Id* body = nullptr, Sirit::Id* from = nullptr) {
-        return b_->BeginStoreGuard(inst, mem, extra_cond, merge, body, from);
+        return b_.BeginStoreGuard(inst, mem, extra_cond, merge, body, from);
     }
-    void EndExecGuard(Sirit::Id merge) { b_->EndExecGuard(merge); }
+    void EndExecGuard(Sirit::Id merge) { b_.EndExecGuard(merge); }
     Sirit::Id EndExecGuardValue(Sirit::Id merge, Sirit::Id body, Sirit::Id from, Sirit::Id value) {
-        return b_->EndExecGuardValue(merge, body, from, value);
+        return b_.EndExecGuardValue(merge, body, from, value);
     }
     Sirit::Id ReadComponentConversion(Sirit::Id value, Gcn::NumberConversion conversion) {
-        return b_->ReadComponentConversion(value, ToCoreNumberConversion(conversion));
+        return b_.ReadComponentConversion(value, ToCoreNumberConversion(conversion));
     }
     Sirit::Id WriteComponentConversion(Sirit::Id value, Gcn::NumberConversion conversion) {
-        return b_->WriteComponentConversion(value, ToCoreNumberConversion(conversion));
+        return b_.WriteComponentConversion(value, ToCoreNumberConversion(conversion));
     }
     Sirit::Id UfloatToF32(u32 mantissa_bits, Sirit::Id bits) {
-        return b_->UfloatToF32(mantissa_bits, bits);
+        return b_.UfloatToF32(mantissa_bits, bits);
     }
     Sirit::Id F32ToUfloat(u32 mantissa_bits, Sirit::Id value) {
-        return b_->F32ToUfloat(mantissa_bits, value);
+        return b_.F32ToUfloat(mantissa_bits, value);
     }
-    Sirit::Id BufferStruct() { return b_->BufferStruct(); }
-    Sirit::Id BufferVar(u32 slot) { return b_->BufferVar(slot); }
-    Sirit::Id ConstantVar(u32 root) { return b_->ConstantVar(root); }
-    Sirit::Id UserDataWord(u32 index) { return b_->UserDataWord(index); }
-    Sirit::Id FallbackImage(u32 root) { return b_->FallbackImage(root); }
-    Sirit::Id FallbackSampler(u32 root) { return b_->FallbackSampler(root); }
+    Sirit::Id BufferStruct() { return b_.BufferStruct(); }
+    Sirit::Id BufferVar(u32 slot) { return b_.BufferVar(slot); }
+    Sirit::Id ConstantVar(u32 root) { return b_.ConstantVar(root); }
+    Sirit::Id UserDataWord(u32 index) { return b_.UserDataWord(index); }
+    Sirit::Id FallbackImage(u32 root) { return b_.FallbackImage(root); }
+    Sirit::Id FallbackSampler(u32 root) { return b_.FallbackSampler(root); }
     u32 DescriptorRoot(const Ir::Inst& inst, const Ir::MemInfo& mem) {
-        return b_->DescriptorRoot(inst, mem);
+        return b_.DescriptorRoot(inst, mem);
     }
     Sirit::Id BindlessImageArray(::Shader::AbiV2::BindlessImageKind kind, Sirit::Id element) {
-        return b_->BindlessImageArray(Core::BindlessImageClass(u32(kind)), element);
+        return b_.BindlessImageArray(u32(kind), element);
     }
-    Sirit::Id BindlessSamplerArray(Sirit::Id element) { return b_->BindlessSamplerArray(element); }
+    Sirit::Id BindlessSamplerArray(Sirit::Id element) { return b_.BindlessSamplerArray(element); }
     Sirit::Id ImageType(const Plan::Resource& resource) {
-        const auto* res = b_->ResourceAt(resource.slot);
-        return res != nullptr ? b_->ImageType(*res) : Sirit::Id{};
+        return b_.ResourceImageType(resource.slot);
     }
-    Sirit::Id VertexBuiltin(spv::BuiltIn builtin) { return b_->VertexBuiltin(builtin); }
+    Sirit::Id VertexBuiltin(spv::BuiltIn builtin) { return b_.VertexBuiltin(builtin); }
     Sirit::Id FragmentBuiltin(spv::BuiltIn builtin, Sirit::Id type) {
-        return b_->FragmentBuiltin(builtin, type);
+        return b_.FragmentBuiltin(builtin, type);
     }
-    Sirit::Id FragCoordComponent(u32 component) { return b_->FragCoordComponent(component); }
+    Sirit::Id FragCoordComponent(u32 component) { return b_.FragCoordComponent(component); }
     Sirit::Id ComputeBuiltin(spv::BuiltIn builtin, u32 component) {
-        return b_->ComputeBuiltin(builtin, component);
+        return b_.ComputeBuiltin(builtin, component);
     }
-    Sirit::Id PositionOutput() { return b_->PositionOutput(); }
-    Sirit::Id VertexOutput(u32 location) { return b_->VertexOutput(location); }
+    Sirit::Id PositionOutput() { return b_.PositionOutput(); }
+    Sirit::Id VertexOutput(u32 location) { return b_.VertexOutput(location); }
     void WriteComponent(Sirit::Id var, u32 component, Sirit::Id value) {
-        b_->WriteComponent(var, component, value);
+        b_.WriteComponent(var, component, value);
     }
-    void WriteScalar(Sirit::Id var, Sirit::Id value) { b_->WriteScalar(var, value); }
+    void WriteScalar(Sirit::Id var, Sirit::Id value) { b_.WriteScalar(var, value); }
     Sirit::Id VertexAttributeComponent(const VertexInputAttribute& attribute, u32 component);
-    Sirit::Id TessCoordVar() { return b_->TessCoordVar(); }
-    Sirit::Id TessPrimitiveIdVar() { return b_->TessPrimitiveIdVar(); }
-    Sirit::Id TessInvocationIdVar() { return b_->TessInvocationIdVar(); }
-    Sirit::Id TessInputVar() { return b_->TessInputVar(); }
-    Sirit::Id TessOutputVar() { return b_->TessOutputVar(); }
-    Sirit::Id TessPatchVar(u32 attribute, bool output) { return b_->TessPatchVar(attribute, output); }
-    Sirit::Id TessLevelOuterVar() { return b_->TessLevelOuterVar(); }
-    Sirit::Id TessLevelInnerVar() { return b_->TessLevelInnerVar(); }
+    Sirit::Id TessCoordVar() { return b_.TessCoordVar(); }
+    Sirit::Id TessPrimitiveIdVar() { return b_.TessPrimitiveIdVar(); }
+    Sirit::Id TessInvocationIdVar() { return b_.TessInvocationIdVar(); }
+    Sirit::Id TessInputVar() { return b_.TessInputVar(); }
+    Sirit::Id TessOutputVar() { return b_.TessOutputVar(); }
+    Sirit::Id TessPatchVar(u32 attribute, bool output) { return b_.TessPatchVar(attribute, output); }
+    Sirit::Id TessLevelOuterVar() { return b_.TessLevelOuterVar(); }
+    Sirit::Id TessLevelInnerVar() { return b_.TessLevelInnerVar(); }
     Sirit::Id GeometryInputComponent(u32 location, Sirit::Id vertex, u32 component) {
-        return b_->GeometryInputComponent(location, vertex, component);
+        return b_.GeometryInputComponent(location, vertex, component);
     }
     Sirit::Id GeometryPosition(Sirit::Id vertex, u32 component) {
-        return b_->GeometryPosition(vertex, component);
+        return b_.GeometryPosition(vertex, component);
     }
-    bool SplitComputeWave() const { return b_->SplitComputeWave(); }
-    Sirit::Id SubgroupLane() { return b_->SubgroupLane(); }
-    Sirit::Id BallotMask(Sirit::Id predicate) { return b_->BallotMask(predicate); }
-    Sirit::Id WaveShuffle(Sirit::Id value, Sirit::Id lane) { return b_->WaveShuffle(value, lane); }
-    Sirit::Id WaveBallot(Sirit::Id predicate) { return b_->WaveBallot(predicate); }
-    Sirit::Id LaneBit(u32 mask_value) { return b_->LaneBit(mask_value); }
+    bool SplitComputeWave() const { return b_.SplitComputeWave(); }
+    Sirit::Id SubgroupLane() { return b_.SubgroupLane(); }
+    Sirit::Id BallotMask(Sirit::Id predicate) { return b_.BallotMask(predicate); }
+    Sirit::Id WaveShuffle(Sirit::Id value, Sirit::Id lane) { return b_.WaveShuffle(value, lane); }
+    Sirit::Id WaveBallot(Sirit::Id predicate) { return b_.WaveBallot(predicate); }
+    Sirit::Id LaneBit(u32 mask_value) { return b_.LaneBit(mask_value); }
 
     // ---------------------------------------------------------------------------------------
     // State
     // ---------------------------------------------------------------------------------------
-    Builder* b_ = nullptr;
-    Sirit::Module* module_ptr_ = nullptr;
-    #define module_ (*module_ptr_)
+    Ps4Abi::SpvBuilderProxy b_;
+    Ps4Abi::SpvModuleProxy module_;
 
     const Ir::Program& program_;
-    const Cfg::Program& cfg_;
-    const Cfg::Dominators& dominators_;
-    const Cfg::Tree& tree_;
+    const Ps4Abi::CfgState& cfg_;
     const Plan::Plan& plan_;
     Stage stage_;
     const VertexExportMap* exports_ = nullptr;
@@ -524,7 +540,7 @@ private:
     bool table_ = false;
     bool table_draw_id_ = false;
     const ReadyInfo* ready_ = nullptr;
-    const Plan::UpscaleHints* upscale_ = nullptr;
+    const Ps4Abi::UpscaleHints* upscale_ = nullptr;
 
     std::vector<const ImageSpecialization*> image_specs_;
     std::vector<u8> paged_slots_;

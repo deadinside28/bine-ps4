@@ -35,11 +35,12 @@ void Emitter::NoteUnsupported(const GcnV2::Inst& inst, const char* reason) {
         text += " ";
         text += reason;
     }
-    program.unsupported.push_back(std::move(text));
+    program.AddUnsupported(text.c_str());
+    ++unsupported_count_;
 }
 
 void Emitter::EmitFallback(const GcnV2::Inst& inst, const char* reason) {
-    ++program.alu_unsupported;
+    ++stats_delta.alu_unsupported;
     NoteUnsupported(inst, reason);
     // The fallback still has to define the implicit results CollectWrites promises to the SSA
     // builder. Their value is unknown, but a later read must not see a stale definition.
@@ -81,7 +82,7 @@ void Emitter::EmitFallback(const GcnV2::Inst& inst, const char* reason) {
     }
     for (u32 i = 0; i < dest_count; ++i) {
         const Type type = Is64Type(dests[i]->type) ? Type::B64 : Type::B32;
-        const u32 value = program.AddOpaque(*block, inst.name, type, false, args, current_pc);
+        const u32 value = program.AddOpaque(block_index, inst.name, type, false, args, current_pc);
         WriteDstOperand(*dests[i], value);
     }
 }

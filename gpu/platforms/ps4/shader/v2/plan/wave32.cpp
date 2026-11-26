@@ -3,17 +3,18 @@
 #include "shader/v2/plan/wave32.h"
 
 #include <array>
+#include <optional>
 
 #include "shader/v2/decode/gcn_register_model.h"
-#include "shader/v2/ir/uses.h"
 #include "platform/ps4_core_api.h"
 
 namespace GcnV2::Plan {
 
-bool RequiresWave64(const Ir::Program& program, const Plan& plan,
+bool RequiresWave64(const Ps4Abi::IrProgram& program, const Plan& plan,
                     Spirv::Stage stage) noexcept {
-    if (program.order_fallback || program.memory_unsupported != 0 ||
-        program.alu_unsupported != 0) {
+    const BineShaderIrStats stats = program.Stats();
+    if (stats.order_fallback != 0 || stats.memory_unsupported != 0 ||
+        stats.alu_unsupported != 0) {
         return true;
     }
     if (plan.swizzle_nodes != 0 || plan.gds_uses != 0) {
@@ -43,46 +44,52 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
     // per-lane when every reader tests this lane's bit. A scalar consumer — a mask count
     // (S_BCNT1/S_FF1), a save/restore of the mask (S_AND/OR with EXEC), a phi carrying a mask —
     // would see a different set of lanes per subgroup; those keep Wave64.
-    Ir::UseIndex mask_uses;
+    const u32 value_count = program.ValueCount();
+    const u32 block_count = program.BlockCount();
+    const u32 mem_count = program.MemCount();
+    Ps4Abi::IrUses mask_uses;
     bool mask_uses_built = false;
     const auto mask_is_local = [&](u32 id) {
-        if (id == Ir::NoValue || id >= program.values.size()) {
+        if (id == Ps4Abi::NoValue || id >= value_count) {
             return false;
         }
         if (!mask_uses_built) {
-            mask_uses = Ir::BuildUses(program);
+            mask_uses.Rebuild(program);
             mask_uses_built = true;
         }
-        std::vector<u8> visited(program.values.size(), 0);
+        std::vector<u8> visited(value_count, 0);
         std::vector<u32> worklist;
         visited[id] = 1;
         worklist.push_back(id);
         while (!worklist.empty()) {
             const u32 cur = worklist.back();
             worklist.pop_back();
-            for (const Ir::Use& use : mask_uses.UsesOf(cur)) {
-                if (use.kind != Ir::UseKind::Inst || use.block >= program.blocks.size() ||
-                    use.index >= program.blocks[use.block].insts.size()) {
+            for (const Ps4Abi::IrUse& use : mask_uses.UsesOf(cur)) {
+                if (use.kind != Ps4Abi::UseKind::Inst || use.block >= block_count) {
                     return false;
                 }
-                const Ir::Inst& user = program.blocks[use.block].insts[use.index];
+                const Ps4Abi::IrBlockInfo blk = program.Block(use.block);
+                if (use.index >= blk.inst_count) {
+                    return false;
+                }
+                const Ps4Abi::InstInfo user = program.Inst(use.block, use.index);
                 switch (user.op) {
-                case Ir::Op::LaneSelect:
-                case Ir::Op::LaneMask:
-                case Ir::Op::LaneRegionBegin:
-                case Ir::Op::LaneRegionEnd:
+                case Ps4Abi::Op::LaneSelect:
+                case Ps4Abi::Op::LaneMask:
+                case Ps4Abi::Op::LaneRegionBegin:
+                case Ps4Abi::Op::LaneRegionEnd:
                     break;
-                case Ir::Op::And:
-                case Ir::Op::Or:
-                case Ir::Op::Xor:
-                case Ir::Op::Not:
-                case Ir::Op::Copy:
-                case Ir::Op::QuadMask:
-                case Ir::Op::Select: {
-                    if (user.op == Ir::Op::Select && use.arg == 0) {
+                case Ps4Abi::Op::And:
+                case Ps4Abi::Op::Or:
+                case Ps4Abi::Op::Xor:
+                case Ps4Abi::Op::Not:
+                case Ps4Abi::Op::Copy:
+                case Ps4Abi::Op::QuadMask:
+                case Ps4Abi::Op::Select: {
+                    if (user.op == Ps4Abi::Op::Select && use.arg == 0) {
                         return false;
                     }
-                    if (user.result == Ir::NoValue || user.result >= program.values.size()) {
+                    if (user.result == Ps4Abi::NoValue || user.result >= value_count) {
                         return false;
                     }
                     if (!visited[user.result]) {
@@ -91,36 +98,42 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                     }
                     break;
                 }
-                case Ir::Op::Lo32:
-                case Ir::Op::Hi32: {
-                    if (user.result == Ir::NoValue || user.result >= program.values.size()) {
+                case Ps4Abi::Op::Lo32:
+                case Ps4Abi::Op::Hi32: {
+                    if (user.result == Ps4Abi::NoValue || user.result >= value_count) {
                         return false;
                     }
-                    const bool want_lo = user.op == Ir::Op::Lo32;
-                    for (const Ir::Use& hu : mask_uses.UsesOf(user.result)) {
-                        if (hu.kind != Ir::UseKind::Inst || hu.block >= program.blocks.size() ||
-                            hu.index >= program.blocks[hu.block].insts.size()) {
+                    const bool want_lo = user.op == Ps4Abi::Op::Lo32;
+                    for (const Ps4Abi::IrUse& hu : mask_uses.UsesOf(user.result)) {
+                        if (hu.kind != Ps4Abi::UseKind::Inst || hu.block >= block_count) {
                             return false;
                         }
-                        const Ir::Inst& m = program.blocks[hu.block].insts[hu.index];
+                        const Ps4Abi::IrBlockInfo hblk = program.Block(hu.block);
+                        if (hu.index >= hblk.inst_count) {
+                            return false;
+                        }
+                        const Ps4Abi::InstInfo m = program.Inst(hu.block, hu.index);
                         const auto m_args = program.Args(m);
-                        if (m.op != Ir::Op::Make64 || m_args.size() != 2 ||
-                            hu.arg != (want_lo ? 0u : 1u) || m.result == Ir::NoValue ||
-                            m.result >= program.values.size()) {
+                        if (m.op != Ps4Abi::Op::Make64 || m_args.size() != 2 ||
+                            hu.arg != (want_lo ? 0u : 1u) || m.result == Ps4Abi::NoValue ||
+                            m.result >= value_count) {
                             return false;
                         }
                         const u32 other_id = m_args[want_lo ? 1u : 0u];
-                        if (other_id >= program.values.size()) {
+                        if (other_id >= value_count) {
                             return false;
                         }
-                        const Ir::ValueInfo& ov = program.values[other_id];
-                        if (ov.kind != Ir::ValueKind::Inst || ov.block >= program.blocks.size() ||
-                            ov.index >= program.blocks[ov.block].insts.size()) {
+                        const Ps4Abi::ValueInfo ov = program.Value(other_id);
+                        if (ov.kind != Ps4Abi::ValueKind::Inst || ov.block >= block_count) {
                             return false;
                         }
-                        const Ir::Inst& other = program.blocks[ov.block].insts[ov.index];
+                        const Ps4Abi::IrBlockInfo oblk = program.Block(ov.block);
+                        if (ov.index >= oblk.inst_count) {
+                            return false;
+                        }
+                        const Ps4Abi::InstInfo other = program.Inst(ov.block, ov.index);
                         const auto o_args = program.Args(other);
-                        if (other.op != (want_lo ? Ir::Op::Hi32 : Ir::Op::Lo32) ||
+                        if (other.op != (want_lo ? Ps4Abi::Op::Hi32 : Ps4Abi::Op::Lo32) ||
                             o_args.size() != 1 || o_args[0] != cur) {
                             return false;
                         }
@@ -131,19 +144,21 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                     }
                     break;
                 }
-                case Ir::Op::ICmp:
+                case Ps4Abi::Op::ICmp:
                     // Dead SCC nonzero check emitted by S_AND/OR/NOR/XOR/NOT_B64 when SCC is unused.
-                    if (user.result == Ir::NoValue || mask_uses.HasUses(user.result)) {
+                    if (user.result == Ps4Abi::NoValue || mask_uses.HasUses(user.result)) {
                         return false;
                     }
                     break;
                 default:
-                    if (!Ir::IsMemoryOp(user.op) || user.imm >= program.mem.size()) {
+                    if (!Ps4Abi::IsMemoryOp(user.op) || user.imm >= mem_count) {
                         return false;
                     }
-                    if (program.mem[user.imm].exec_arg == Ir::NoArg ||
-                        use.arg != program.mem[user.imm].exec_arg) {
-                        return false;
+                    {
+                        const Ps4Abi::MemInfo umem = program.Mem(user.imm);
+                        if (umem.exec_arg == Ps4Abi::NoArg || use.arg != umem.exec_arg) {
+                            return false;
+                        }
                     }
                     break;
                 }
@@ -152,94 +167,80 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
         return true;
     };
 
-    // Any non-entry definition of EXEC (comparison masks, saved EXEC masks, or 64-bit scalar
-    // operations writing EXEC) makes the shader wave-mask aware. Note that every PS4 OrbShdr
-    // starts with `s_mov_b32 vcc_hi, <imm>` (0xBEEB03FF) to name its header length, so a bare
-    // scalar write to VCC is not itself a wave op; any wave-mask producer or consumer of VCC
-    // goes through Op::Ballot, Op::LaneSelect, Op::LaneMask, or BranchCond::Vccz/Vccnz below.
-    // Likewise, EmitExportInst attaches the entry EXEC value to every `EXP ... vm` node even in
-    // a uniform block (where EmitExport ignores exec_arg), so an unmodified entry EXEC referenced
-    // only by uniform exports is not a wave64 dependency.
     if (!local) {
-        for (u32 id = 0; id < program.values.size(); ++id) {
-            const Ir::ValueInfo& value = program.values[id];
-            if (value.var == Ir::NoVar) {
+        for (u32 id = 0; id < value_count; ++id) {
+            const Ps4Abi::ValueInfo value = program.Value(id);
+            if (value.var == Ps4Abi::NoVar) {
                 continue;
             }
-            if (Ir::GcnReg::IsExec(u16(value.var)) && value.kind != Ir::ValueKind::Entry) {
+            if (Ir::GcnReg::IsExec(u16(value.var)) && value.kind != Ps4Abi::ValueKind::Entry) {
                 return true;
             }
         }
     } else {
-        for (u32 id = 0; id < program.values.size(); ++id) {
-            const Ir::ValueInfo& value = program.values[id];
-            if (value.var == Ir::NoVar) {
+        for (u32 id = 0; id < value_count; ++id) {
+            const Ps4Abi::ValueInfo value = program.Value(id);
+            if (value.var == Ps4Abi::NoVar) {
                 continue;
             }
-            if (Ir::GcnReg::IsExec(u16(value.var)) && value.kind != Ir::ValueKind::Entry &&
+            if (Ir::GcnReg::IsExec(u16(value.var)) && value.kind != Ps4Abi::ValueKind::Entry &&
                 !mask_is_local(id)) {
                 return true;
             }
         }
     }
 
-    for (const Ir::Block& block : program.blocks) {
+    for (u32 b = 0; b < block_count; ++b) {
+        const Ps4Abi::IrBlockInfo block = program.Block(b);
         if (block.divergent && !local) {
             return true;
         }
-        for (const Ir::Phi& phi : block.phis) {
-            if (phi.var != Ir::NoVar && Ir::GcnReg::IsExec(u16(phi.var))) {
+        for (u32 phi_idx = 0; phi_idx < block.phi_count; ++phi_idx) {
+            const Ps4Abi::PhiInfo phi = program.Phi(b, phi_idx);
+            if (phi.var != Ps4Abi::NoVar && Ir::GcnReg::IsExec(u16(phi.var))) {
                 return true;
             }
         }
         switch (block.cond) {
-        case Cfg::BranchCond::Vccz:
-        case Cfg::BranchCond::Vccnz:
-        case Cfg::BranchCond::Execz:
-        case Cfg::BranchCond::Execnz:
-            // The guest scalar branch is wave-wide; each 32-lane subgroup would test its own
-            // half of the mask and could take the other arm.
-            return true;
-        case Cfg::BranchCond::Indirect:
+        case Ps4Abi::BranchCond::Vccz:
+        case Ps4Abi::BranchCond::Vccnz:
+        case Ps4Abi::BranchCond::Execz:
+        case Ps4Abi::BranchCond::Execnz:
+        case Ps4Abi::BranchCond::Indirect:
             return true;
         default:
             break;
         }
-        for (const Ir::Inst& inst : block.insts) {
+        for (u32 inst_idx = 0; inst_idx < block.inst_count; ++inst_idx) {
+            const Ps4Abi::InstInfo inst = program.Inst(b, inst_idx);
             switch (inst.op) {
-            case Ir::Op::Ballot:
-                // The compare's mask reaches LaneSelect/LaneMask as a per-lane predicate; any
-                // other reader is wave-wide (see mask_is_local).
+            case Ps4Abi::Op::Ballot:
                 if (!local || !mask_is_local(inst.result)) {
                     return true;
                 }
                 break;
-            case Ir::Op::LaneSelect:
-            case Ir::Op::LaneMask:
-            case Ir::Op::LaneRegionBegin:
-            case Ir::Op::LaneRegionEnd:
-                // Mask construction and per-lane selection: every consumer tests this lane's
-                // bit, so the subgroup's own 32 lanes are the whole truth.
+            case Ps4Abi::Op::LaneSelect:
+            case Ps4Abi::Op::LaneMask:
+            case Ps4Abi::Op::LaneRegionBegin:
+            case Ps4Abi::Op::LaneRegionEnd:
                 if (!local) {
                     return true;
                 }
                 break;
-            case Ir::Op::QuadMask:
-                // A quad (4 adjacent lanes) never crosses a 32-lane wave boundary, so QuadMask
-                // is bit-identical per lane in Wave32 when its result is only consumed locally.
+            case Ps4Abi::Op::QuadMask:
                 if (!local || !mask_is_local(inst.result)) {
                     return true;
                 }
                 break;
-            case Ir::Op::ReadLane:
-            case Ir::Op::ReadFirstLane:
-            case Ir::Op::WriteLane:
-            case Ir::Op::Mbcnt:
-            case Ir::Op::DataAppend:
-            case Ir::Op::DataConsume:
-            case Ir::Op::Opaque:
+            case Ps4Abi::Op::ReadLane:
+            case Ps4Abi::Op::ReadFirstLane:
+            case Ps4Abi::Op::WriteLane:
+            case Ps4Abi::Op::Mbcnt:
+            case Ps4Abi::Op::DataAppend:
+            case Ps4Abi::Op::DataConsume:
+            case Ps4Abi::Op::Opaque:
                 return true;
-            case Ir::Op::Barrier:
+            case Ps4Abi::Op::Barrier:
                 if (stage == Spirv::Stage::Compute) {
                     return true;
                 }
@@ -247,58 +248,60 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
             default:
                 break;
             }
-            const bool is_mem = Ir::IsMemoryOp(inst.op);
-            if (is_mem && inst.imm >= program.mem.size()) {
+            const bool is_mem = Ps4Abi::IsMemoryOp(inst.op);
+            if (is_mem && inst.imm >= mem_count) {
                 return true;
             }
-            const Ir::MemInfo* mem = is_mem ? &program.mem[inst.imm] : nullptr;
+            std::optional<Ps4Abi::MemInfo> mem_storage;
+            if (is_mem) {
+                mem_storage = program.Mem(inst.imm);
+            }
+            const Ps4Abi::MemInfo* mem = mem_storage ? &*mem_storage : nullptr;
             const auto args = program.Args(inst);
             for (u32 arg_idx = 0; arg_idx < args.size(); ++arg_idx) {
                 const u32 arg_id = args[arg_idx];
-                if (arg_id >= program.values.size()) {
+                if (arg_id >= value_count) {
                     continue;
                 }
-                const Ir::ValueInfo& arg_val = program.values[arg_id];
-                if (arg_val.var == Ir::NoVar) {
+                const Ps4Abi::ValueInfo arg_val = program.Value(arg_id);
+                if (arg_val.var == Ps4Abi::NoVar) {
                     continue;
                 }
                 if (Ir::GcnReg::IsExec(u16(arg_val.var))) {
                     const bool uniform_export_vm =
-                        mem != nullptr && mem->kind == Ir::MemKind::Export &&
+                        mem != nullptr && mem->kind == Ps4Abi::MemKind::Export &&
                         !block.divergent && arg_idx == mem->exec_arg &&
-                        arg_val.kind == Ir::ValueKind::Entry;
-                    // BB_V2_AUTO_WAVE32_LOCAL: an EXEC operand is per-lane when it is the
-                    // instruction's memory guard or the mask a lane pseudo-op tests. A scalar
-                    // operation that reads the mask itself (S_BCNT1/S_FF1 and the like) still
-                    // counts the guest's 64 lanes, so it keeps Wave64.
+                        arg_val.kind == Ps4Abi::ValueKind::Entry;
+                    const bool is_mem_exec = mem != nullptr && arg_idx == mem->exec_arg;
                     const bool lane_mask_op =
-                        inst.op == Ir::Op::Ballot || inst.op == Ir::Op::LaneSelect ||
-                        inst.op == Ir::Op::LaneMask || inst.op == Ir::Op::LaneRegionBegin ||
-                        inst.op == Ir::Op::LaneRegionEnd ||
-                        ((inst.op == Ir::Op::QuadMask || inst.op == Ir::Op::And ||
-                          inst.op == Ir::Op::Or || inst.op == Ir::Op::Xor ||
-                          inst.op == Ir::Op::Not || inst.op == Ir::Op::Copy ||
-                          (inst.op == Ir::Op::Select && arg_idx != 0)) &&
+                        inst.op == Ps4Abi::Op::Ballot || inst.op == Ps4Abi::Op::LaneSelect ||
+                        inst.op == Ps4Abi::Op::LaneMask ||
+                        inst.op == Ps4Abi::Op::LaneRegionBegin ||
+                        inst.op == Ps4Abi::Op::LaneRegionEnd ||
+                        ((inst.op == Ps4Abi::Op::QuadMask || inst.op == Ps4Abi::Op::And ||
+                          inst.op == Ps4Abi::Op::Or || inst.op == Ps4Abi::Op::Xor ||
+                          inst.op == Ps4Abi::Op::Not || inst.op == Ps4Abi::Op::Copy ||
+                          (inst.op == Ps4Abi::Op::Select && arg_idx != 0)) &&
                          mask_is_local(inst.result));
-                    if (!uniform_export_vm && !(local && (is_mem || lane_mask_op))) {
+                    if (!uniform_export_vm && !(local && (is_mem_exec || lane_mask_op))) {
                         return true;
                     }
                 }
             }
             if (mem != nullptr) {
-                if (mem->exec_arg != Ir::NoArg &&
-                    (mem->kind != Ir::MemKind::Export || block.divergent) && !local) {
+                if (mem->exec_arg != Ps4Abi::NoArg &&
+                    (mem->kind != Ps4Abi::MemKind::Export || block.divergent) && !local) {
                     return true;
                 }
                 switch (mem->kind) {
-                case Ir::MemKind::Swizzle:
-                case Ir::MemKind::DataAppend:
-                case Ir::MemKind::DataConsume:
-                case Ir::MemKind::Clock:
+                case Ps4Abi::MemKind::Swizzle:
+                case Ps4Abi::MemKind::DataAppend:
+                case Ps4Abi::MemKind::DataConsume:
+                case Ps4Abi::MemKind::Clock:
                     return true;
-                case Ir::MemKind::SharedLoad:
-                case Ir::MemKind::SharedStore:
-                case Ir::MemKind::SharedAtomic:
+                case Ps4Abi::MemKind::SharedLoad:
+                case Ps4Abi::MemKind::SharedStore:
+                case Ps4Abi::MemKind::SharedAtomic:
                     if (!tess_lds) {
                         return true;
                     }
@@ -312,18 +315,20 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
 
     if (stage == Spirv::Stage::Fragment && bb_env_on("BB_V2_AUTO_WAVE32_SELECTIVE") != 0) {
         bool has_lifted_branch = false;
-        for (const Ir::Block& block : program.blocks) {
-            if (block.cond == Cfg::BranchCond::LaneTrue ||
-                block.cond == Cfg::BranchCond::LaneFalse) {
+        for (u32 b = 0; b < block_count; ++b) {
+            const Ps4Abi::IrBlockInfo block = program.Block(b);
+            if (block.cond == Ps4Abi::BranchCond::LaneTrue ||
+                block.cond == Ps4Abi::BranchCond::LaneFalse) {
                 has_lifted_branch = true;
                 break;
             }
         }
-        if (!has_lifted_branch && plan.export_nodes < 4 && program.machine_instructions < 256) {
+        if (!has_lifted_branch && plan.export_nodes < 4 && stats.machine_instructions < 256) {
             std::array<u64, 4> vgpr_mask{};
             u32 distinct_vgprs = 0;
-            for (const Ir::ValueInfo& val : program.values) {
-                if (val.var == Ir::NoVar) {
+            for (u32 id = 0; id < value_count; ++id) {
+                const Ps4Abi::ValueInfo val = program.Value(id);
+                if (val.var == Ps4Abi::NoVar) {
                     continue;
                 }
                 if (Ir::GcnReg::IsVgpr(u16(val.var))) {

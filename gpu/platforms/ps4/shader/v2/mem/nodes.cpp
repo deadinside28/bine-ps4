@@ -10,24 +10,14 @@ namespace GcnV2::Ir {
 
 u32 Emitter::AddMemory(const GcnV2::Inst& inst, MemInfo info, ArgList args, Type type,
                        bool uniform) {
-    info.name = u16(program.mem_names.size());
-    program.mem_names.emplace_back(inst.name);
-    program.mem.push_back(info);
-    const u32 payload = u32(program.mem.size() - 1);
-    // A node without sibling result words is a group of one; DefineMemoryWords overwrites this
-    // with the first word's payload index for the nodes of a multi-word instruction.
-    program.mem[payload].group = payload;
-    return program.AddInst(*block, MemOpcode(info.kind), type, uniform, args, payload,
+    const u32 payload = program.AddMem(info, inst.name);
+    return program.AddInst(block_index, MemOpcode(info.kind), type, uniform, args, payload,
                            0, current_pc);
 }
 
 void Emitter::AddMemoryVoid(const GcnV2::Inst& inst, MemInfo info, ArgList args) {
-    info.name = u16(program.mem_names.size());
-    program.mem_names.emplace_back(inst.name);
-    program.mem.push_back(info);
-    const u32 payload = u32(program.mem.size() - 1);
-    program.mem[payload].group = payload;
-    program.AddVoid(*block, MemOpcode(info.kind), args, payload, 0, current_pc);
+    const u32 payload = program.AddMem(info, inst.name);
+    program.AddVoid(block_index, MemOpcode(info.kind), args, payload, 0, current_pc);
 }
 
 void Emitter::DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperand& dst,
@@ -49,11 +39,12 @@ void Emitter::DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperan
         return;
     }
     const bool scalar = dst.field == GcnV2::OperandField::ScalarGPR;
-    const u32 first = u32(program.mem.size());
+    const u32 first = program.MemCount();
     for (u32 i = 0; i < words; ++i) {
         MemInfo word = info;
         word.word = u8(i);
         word.words = u8(words);
+        word.group = first;
         // `offset` stays the instruction's base offset; the planner adds 4*word for the
         // consecutive results of scalar/buffer loads.
         const u32 value = AddMemory(inst, word, args, Type::B32, scalar ? true : uniform_kind);
@@ -63,7 +54,7 @@ void Emitter::DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperan
         // keeps the register's previous value (a light colour loaded in a branch must not
         // reach the lanes that skipped it and kept the zero written before the branch).
         // With BB_V2_DEFER_LANE_SELECT the stretch's end restores them, as for an ALU write.
-        const bool masked = !scalar && block != nullptr && block->divergent;
+        const bool masked = !scalar && block_divergent;
         if (masked && DeferLaneSelect(var, ValueOfVar(var))) {
             DefineVar(var, value);
             continue;
@@ -71,12 +62,6 @@ void Emitter::DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperan
         DefineVar(var, masked ? Emit(Op::LaneSelect, Type::B32, false,
                                      {Exec(), value, ValueOfVar(var)})
                               : value);
-    }
-    // All result words name the first node so the planner and the SPIR-V emitter can find the
-    // siblings of a multi-word load. Without this, a DWORDX16 produces fifteen nodes whose SSA
-    // results are never emitted (they are skipped as non-first words).
-    for (u32 i = 0; i < words; ++i) {
-        program.mem[first + i].group = first;
     }
 }
 

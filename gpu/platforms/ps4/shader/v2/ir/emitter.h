@@ -12,26 +12,19 @@
 #include <utility>
 #include <vector>
 
-#include "shader/v2/cfg/cfg.h"
-#include "shader/v2/cfg/dominators.h"
 #include "shader/v2/decode/isa.h"
-#include "shader/v2/ir/program.h"
-#include "shader/v2/ir/rename.h"
-
-namespace GcnV2::Cfg {
-struct ExecLiftInfo;
-}
+#include "shader/v2/ps4_core_proxy.h"
 
 namespace GcnV2::Ir {
 
+using namespace GcnV2::Ps4Abi;
+
 class Emitter {
 public:
-    Emitter(std::span<const GcnV2::Inst> insts, const Cfg::Program& cfg,
-            const Cfg::Dominators& dominators, Program& program,
-            const Cfg::ExecLiftInfo* exec_lifts = nullptr)
-        : insts{insts}, cfg{cfg}, dominators{dominators}, program{program},
-          exec_lifts{exec_lifts}, stacks(program.VarCount()),
-          entry_values(program.VarCount(), NoValue) {}
+    Emitter(std::span<const GcnV2::Inst> insts, const CfgState& cfg,
+            IrProgram& program, bool has_exec_lifts = false)
+        : insts{insts}, cfg{cfg}, program{program}, has_exec_lifts{has_exec_lifts},
+          stacks(program.VarCount()), entry_values(program.VarCount(), NoValue) {}
 
     /// Renames every reachable block in dominator-tree order and translates its instructions.
     void Run();
@@ -103,27 +96,27 @@ public:
         return EnsureType(value, Type::B32);
     }
 
-    [[nodiscard]] const Program& Ir() const {
+    [[nodiscard]] const IrProgram& Ir() const {
         return program;
     }
 
 private:
-    friend class Renamer;
     void RenameBlock(u32 cfg_block);
     void FinishPhis();
     [[nodiscard]] u64 EntryBits(u32 var) const;
 
     std::span<const GcnV2::Inst> insts;
-    const Cfg::Program& cfg;
-    const Cfg::Dominators& dominators;
-    Program& program;
-    const Cfg::ExecLiftInfo* exec_lifts = nullptr;
+    const CfgState& cfg;
+    IrProgram& program;
+    bool has_exec_lifts = false;
     std::vector<std::vector<u32>> stacks;
     std::vector<u32> entry_values;
     std::vector<std::vector<u32>> dom_children;
     std::vector<std::pair<u32, u32>> changes; ///< variable -> stack size before a push
-    Block* block = nullptr;
-    u32 block_index = 0;
+    u32 block_index = NoBlock;
+    bool block_divergent = false;
+    BineShaderIrStats stats_delta{};
+    u32 unsupported_count_ = 0;
     /// BB_V2_DEFER_LANE_SELECT: in a divergent block with no EXEC write and no cross-lane read, a
     /// VGPR write keeps the new value for every lane and one LaneSelect per written register
     /// restores the inactive lanes at the end of the block (instead of one select per write).

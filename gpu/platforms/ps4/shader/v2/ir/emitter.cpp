@@ -14,9 +14,6 @@
 
 #include <fmt/format.h>
 
-#include "shader/v2/cfg/exec_lift.h"
-#include "shader/v2/host.h"
-#include "shader/v2/ir/rename.h"
 #include "platform/ps4_core_api.h"
 
 namespace GcnV2::Ir {
@@ -45,7 +42,7 @@ void Emitter::DefineVar(u32 var, u32 value) {
     if (var == NoVar || var >= stacks.size()) {
         return;
     }
-    program.Value(value).var = var;
+    program.SetValueVar(value, var);
     if (lane_region_open &&
         std::ranges::none_of(deferred_vars, [var](const auto& entry) { return entry.first == var; })) {
         deferred_vars.emplace_back(var, ValueOfVar(var));
@@ -58,10 +55,7 @@ void Emitter::DefineVar(u32 var, u32 value) {
 namespace {
 
 bool DeferLaneSelectEnabled() {
-    if (const auto fn = GetShaderHostCallbacks().defer_lane_select) {
-        return fn();
-    }
-    return true;
+    return HostDeferLaneSelect();
 }
 
 bool IsDecodedDst(const GcnV2::InstOperand& dst) {
@@ -86,13 +80,12 @@ bool WritesExec(const GcnV2::Inst& inst) {
     return false;
 }
 
-bool BlockIsLoopHeader(const Cfg::Program& cfg, const Cfg::Dominators& dominators, u32 block) {
-    if (block >= cfg.blocks.size()) {
+bool BlockIsLoopHeader(const CfgState& cfg, u32 block) {
+    if (block >= cfg.BlockCount()) {
         return false;
     }
-    for (const u32 pred : cfg.blocks[block].pred) {
-        if (pred < dominators.reachable.size() && dominators.reachable[pred] != 0 &&
-            dominators.Dominates(block, pred)) {
+    for (const u32 pred : cfg.BlockPreds(block)) {
+        if (cfg.IsReachable(pred) && cfg.Dominates(block, pred)) {
             return true;
         }
     }
@@ -100,10 +93,7 @@ bool BlockIsLoopHeader(const Cfg::Program& cfg, const Cfg::Dominators& dominator
 }
 
 bool LaneRegionsEnabled() {
-    if (const auto fn = GetShaderHostCallbacks().lane_regions) {
-        return fn();
-    }
-    return true;
+    return HostLaneRegions();
 }
 
 bool SafeInRegion(const GcnV2::Inst& inst) {
@@ -173,29 +163,30 @@ bool Emitter::DeferLaneSelect(u32 var, u32 entry_value) {
 }
 
 void Emitter::RenameBlock(u32 cfg_block) {
-    if (cfg_block >= program.block_of_cfg.size()) {
+    if (cfg_block >= cfg.BlockCount()) {
         return;
     }
-    const u32 ir_index = program.block_of_cfg[cfg_block];
+    const u32 ir_index = program.BlockOfCfg(cfg_block);
     if (ir_index == NoBlock) {
         return;
     }
     const size_t change_mark = changes.size();
-    block = &program.blocks[ir_index];
     block_index = ir_index;
-    Block& ir_block = *block;
+    const IrBlockInfo ir_block = program.Block(ir_index);
+    block_divergent = ir_block.divergent;
 
-    for (Phi& phi : ir_block.phis) {
+    for (u32 phi_idx = 0; phi_idx < ir_block.phi_count; ++phi_idx) {
+        const PhiInfo phi = program.Phi(ir_index, phi_idx);
         DefineVar(phi.var, phi.result);
     }
 
-    const Cfg::Block& machine_block = cfg.blocks[cfg_block];
+    const CfgBlockInfo machine_block = cfg.BlockInfo(cfg_block);
     const char* refuser = nullptr;
     const u32 refusal = ir_block.divergent ? DeferrableBlock(insts, machine_block.begin_index,
-                                                             machine_block.end_index, refuser)
-                                           : 0;
+                                                               machine_block.end_index, refuser)
+                                            : 0;
     defer_lane_select = DeferLaneSelectEnabled() && ir_block.divergent && refusal != 2;
-    static const bool defer_stats = bb_env_on("BB_V2_DEFER_STATS") != 0;
+    static const bool defer_stats = HostDeferStats();
     if (defer_stats && ir_block.divergent) {
         static std::atomic<u64> counts[3]{};
         static std::atomic<u64> total{0};
@@ -230,7 +221,7 @@ void Emitter::RenameBlock(u32 cfg_block) {
                 merge_values.push_back(
                     EnsureType(ValueOfVar(var), program.Value(entry_value).type));
             }
-            program.AddVoid(*block, Op::LaneRegionEnd, {}, 0, 0, current_pc);
+            program.AddVoid(block_index, Op::LaneRegionEnd, {}, 0, 0, current_pc);
             region_open = false;
         }
         size_t merge_index = 0;
@@ -244,23 +235,27 @@ void Emitter::RenameBlock(u32 cfg_block) {
         deferred_vars.clear();
         deferred_exec = NoValue;
     };
-    const bool lifted_loop =
-        exec_lifts != nullptr && cfg_block < exec_lifts->lifted_loop_header.size() &&
-        exec_lifts->lifted_loop_header[cfg_block] != 0;
+    bool block_lifted_loop = false;
+    if (has_exec_lifts) {
+        bool is_branch = false, skip = false, demote = false;
+        cfg.QueryExecLift(cfg_block, 0, is_branch, skip, demote, block_lifted_loop);
+    }
     const bool regions = defer_lane_select && LaneRegionsEnabled() &&
-                         (!BlockIsLoopHeader(cfg, dominators, cfg_block) || lifted_loop);
+                         (!BlockIsLoopHeader(cfg, cfg_block) || block_lifted_loop);
     for (u32 i = machine_block.begin_index; i <= machine_block.end_index && i < insts.size();
          ++i) {
-        current_pc = i < cfg.index_to_pc.size() ? cfg.index_to_pc[i] : 0;
-        if (exec_lifts != nullptr) {
-            if (cfg_block < exec_lifts->block_branch_inst.size() &&
-                exec_lifts->block_branch_inst[cfg_block] == i) {
+        current_pc = cfg.IndexToPc(i);
+        if (has_exec_lifts) {
+            bool is_branch = false, skip = false, demote = false, lifted_hdr = false;
+            cfg.QueryExecLift(cfg_block, i, is_branch, skip, demote, lifted_hdr);
+            if (is_branch) {
                 if (defer_lane_select) {
                     flush_deferred();
                 }
                 const std::string_view bname = insts[i].name ? insts[i].name : "";
+                u32 branch_cond = NoValue;
                 if (bname.starts_with("V_CMPX") || bname.starts_with("V_CMPSX")) {
-                    TranslateVopc(insts[i], false, &ir_block.branch_cond);
+                    TranslateVopc(insts[i], false, &branch_cond);
                 } else {
                     u32 mask_src = 0;
                     if (bname == "S_ANDN2_B64") {
@@ -270,14 +265,15 @@ void Emitter::RenameBlock(u32 cfg_block) {
                         mask_src = 1;
                     }
                     const u32 mask = ReadSrc(insts[i], mask_src, Type::B64);
-                    ir_block.branch_cond = Emit(Op::LaneMask, Type::U1, false, {mask});
+                    branch_cond = Emit(Op::LaneMask, Type::U1, false, {mask});
                 }
+                program.SetBranchCond(block_index, branch_cond);
                 continue;
             }
-            if (i < exec_lifts->skip_inst.size() && exec_lifts->skip_inst[i] != 0) {
+            if (skip) {
                 continue;
             }
-            if (i < exec_lifts->demote_inst.size() && exec_lifts->demote_inst[i] != 0) {
+            if (demote) {
                 TranslateDemote(insts[i]);
                 continue;
             }
@@ -293,7 +289,7 @@ void Emitter::RenameBlock(u32 cfg_block) {
                 if (deferred_exec == NoValue) {
                     deferred_exec = Exec();
                 }
-                program.AddVoid(*block, Op::LaneRegionBegin, {deferred_exec}, 0, 0, current_pc);
+                program.AddVoid(block_index, Op::LaneRegionBegin, {deferred_exec}, 0, 0, current_pc);
                 region_open = true;
             }
         }
@@ -304,16 +300,19 @@ void Emitter::RenameBlock(u32 cfg_block) {
         defer_lane_select = false;
     }
 
-    for (const Cfg::Edge& edge : machine_block.succ) {
-        if (edge.target == Cfg::NoBlock || edge.target >= program.block_of_cfg.size()) {
+    for (const Edge& edge : cfg.BlockSuccs(cfg_block)) {
+        if (edge.target == NoBlock) {
             continue;
         }
-        const u32 target = program.block_of_cfg[edge.target];
+        const u32 target = program.BlockOfCfg(edge.target);
         if (target == NoBlock) {
             continue;
         }
-        for (Phi& phi : program.blocks[target].phis) {
-            program.MutableIncoming(phi)[cfg_block] = EnsureType(ValueOfVar(phi.var), phi.type);
+        const IrBlockInfo target_info = program.Block(target);
+        for (u32 phi_idx = 0; phi_idx < target_info.phi_count; ++phi_idx) {
+            const PhiInfo phi = program.Phi(target, phi_idx);
+            program.SetPhiIncomingAt(target, phi_idx, cfg_block,
+                                     EnsureType(ValueOfVar(phi.var), phi.type));
         }
     }
 
@@ -326,15 +325,20 @@ void Emitter::RenameBlock(u32 cfg_block) {
         changes.pop_back();
         stacks[var].resize(previous_size);
     }
-    block = nullptr;
+    block_index = NoBlock;
+    block_divergent = false;
 }
 
 void Emitter::FinishPhis() {
-    for (Block& ir_block : program.blocks) {
-        for (Phi& phi : ir_block.phis) {
-            for (u32& incoming : program.MutableIncoming(phi)) {
-                if (incoming == NoValue) {
-                    incoming = program.Undef(phi.type, phi.uniform);
+    const u32 bc = program.BlockCount();
+    for (u32 b = 0; b < bc; ++b) {
+        const IrBlockInfo binfo = program.Block(b);
+        for (u32 phi_idx = 0; phi_idx < binfo.phi_count; ++phi_idx) {
+            const PhiInfo phi = program.Phi(b, phi_idx);
+            const auto incoming = program.Incoming(phi);
+            for (u32 p = 0; p < u32(incoming.size()); ++p) {
+                if (incoming[p] == NoValue) {
+                    program.SetPhiIncomingAt(b, phi_idx, p, program.Undef(phi.type, phi.uniform));
                 }
             }
         }
@@ -342,27 +346,31 @@ void Emitter::FinishPhis() {
 }
 
 void Emitter::Run() {
-    dom_children.assign(cfg.blocks.size(), {});
-    for (u32 b = 0; b < cfg.blocks.size(); ++b) {
-        if (!cfg.IsReachable(b) || b == cfg.entry) {
+    const u32 cfg_count = cfg.BlockCount();
+    const u32 entry = cfg.Entry();
+    dom_children.assign(cfg_count, {});
+    for (u32 b = 0; b < cfg_count; ++b) {
+        if (!cfg.IsReachable(b) || b == entry) {
             continue;
         }
-        const u32 parent = dominators.idom[b];
+        const u32 parent = cfg.Idom(b);
         if (parent < dom_children.size() && parent != b) {
             dom_children[parent].push_back(b);
         }
     }
-    if (cfg.entry < cfg.blocks.size()) {
-        RenameBlock(cfg.entry);
+    if (entry < cfg_count) {
+        RenameBlock(entry);
     }
     FinishPhis();
+    program.AddStats(stats_delta);
+    stats_delta = {};
 }
 
 u32 Emitter::Emit(Op op, Type type, bool uniform, ArgList args, u32 imm, u32 flags, u32 pc) {
-    if (block == nullptr) {
+    if (block_index == NoBlock) {
         return NoValue;
     }
-    return program.AddInst(*block, op, type, uniform, args, imm, flags, pc);
+    return program.AddInst(block_index, op, type, uniform, args, imm, flags, pc);
 }
 
 u32 Emitter::ConvertConst(Type type, u64 bits, bool uniform) {
@@ -400,24 +408,24 @@ u32 Emitter::ConstU1(bool value, bool uniform) {
 }
 
 u32 Emitter::BitcastValue(u32 value, Type want) {
-    if (block == nullptr) {
+    if (block_index == NoBlock) {
         return value;
     }
-    return BitcastInBlock(program, *block, value, want);
+    return program.BitcastInBlock(block_index, value, want, current_pc);
 }
 
 u32 Emitter::ExtendValue(u32 value, Type want, bool sign) {
-    if (block == nullptr) {
+    if (block_index == NoBlock) {
         return value;
     }
-    return ExtendInBlock(program, *block, value, want, sign);
+    return program.ExtendInBlock(block_index, value, want, sign, current_pc);
 }
 
 u32 Emitter::EnsureType(u32 value, Type want) {
-    if (block == nullptr) {
+    if (block_index == NoBlock) {
         return value;
     }
-    return EnsureInBlock(program, *block, value, want);
+    return program.EnsureInBlock(block_index, value, want, current_pc);
 }
 
 } // namespace GcnV2::Ir

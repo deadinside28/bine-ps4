@@ -14,11 +14,12 @@ bool ContiguousMask(u32 mask) {
 
 } // namespace
 
-bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv::Stage stage,
-                       std::string& reason) {
+bool ProgramCompatible(const Ps4Abi::IrProgram& program, const Plan::Plan& plan,
+                       Spirv::Stage stage, std::string& reason) {
+    (void)plan;
     // The multi-stage configurations translate the copy/export and local programs as
-    // Stage::Export/Stage::Local, the hull and domain stages as Stage::Hull/Stage::Domain, and
-    // the geometry stage as Stage::Geometry; the slice gate below reads their memory kinds too.
+    // Stage::Export/Stage::Local, the hull and domain stages as Stage::Hull/Stage::Domain,
+    // and the geometry stage as Stage::Geometry; the slice gate below reads their memory kinds too.
     switch (stage) {
     case Spirv::Stage::Vertex:
     case Spirv::Stage::Fragment:
@@ -35,16 +36,18 @@ bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv
     }
     // Resources are the runtime binder's gate (render/shader_v2.cpp: BindablePlan): it accepts
     // the descriptor shapes it can rebuild from the user data and refuses the rest.
-    if (program.memory_unsupported != 0) {
+    if (program.Stats().memory_unsupported != 0) {
         reason = "memory_unsupported";
         return false;
     }
-    for (const Ir::MemInfo& mem : program.mem) {
+    const u32 mem_count = program.MemCount();
+    for (u32 i = 0; i < mem_count; ++i) {
+        const Ps4Abi::MemInfo mem = program.Mem(i);
         switch (mem.kind) {
-        case Ir::MemKind::Export:
+        case Ps4Abi::MemKind::Export:
             // POS1..3 (13..15) need the draw's PA_CL_VS_OUT_CNTL map; EmitExport refuses them
             // with export_target when the caller passed none, so the module is never guessed.
-            if ((mem.flags & Ir::MemCompr) != 0) {
+            if ((mem.flags & Ps4Abi::MemCompr) != 0) {
                 // A compressed system export has no modeled meaning. A compressed MRT export is
                 // emitted as two unpacked 16-bit components per VGPR pair (EmitExport); its mask
                 // names the VGPR pairs (bits 0 and 2), so the contiguous-mask rule below does not
@@ -64,7 +67,7 @@ bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv
                 return false;
             }
             break;
-        case Ir::MemKind::Interp:
+        case Ps4Abi::MemKind::Interp:
             // P1/P2/MOV are all modeled by the emitter: P2's qualifier is resolved from the
             // draw's barycentric allocation and MOV reads the flat value; a non-flat per-vertex
             // MOV is refused there as interp_pervertex. A module that cannot name its source

@@ -14,9 +14,14 @@ namespace GcnV2::Plan {
 
 namespace {
 
-using Ir::MemFlags;
-using Ir::MemKind;
-using Ir::MemSpace;
+using Ps4Abi::IsMemoryOp;
+using Ps4Abi::MemAccess;
+using Ps4Abi::MemFlags;
+using Ps4Abi::MemInfo;
+using Ps4Abi::MemKind;
+using Ps4Abi::MemSpace;
+using Ps4Abi::NoArg;
+using Ps4Abi::NoValue;
 
 Resource* FindResource(Plan& plan, ResourceKind kind, RefKind ref, u32 root, u32 offset,
                        u32 dwords, u32 usage, const std::array<DwordSource, 8>& sources,
@@ -68,7 +73,7 @@ void AddDynamic(Plan& plan, ResourceKind kind, const Origin& origin) {
 
 Resource* AddTraced(Plan& plan, ResourceKind kind, const Origin& origin,
                     const std::vector<Origin>& details, u32 dwords, u32 usage,
-                    const Ir::MemInfo& mem) {
+                    const MemInfo& mem) {
     std::array<DwordSource, 8> sources{};
     const u32 count = u32(std::min<size_t>(details.size(), sources.size()));
     bool all_immediate = count != 0;
@@ -141,15 +146,15 @@ Resource* AddTraced(Plan& plan, ResourceKind kind, const Origin& origin,
     return resource;
 }
 
-u32 UsageOf(const Ir::MemInfo& mem) {
+u32 UsageOf(const MemInfo& mem) {
     u32 usage = 0;
-    if ((mem.access & Ir::MemRead) != 0) {
+    if ((mem.access & MemAccess::MemRead) != 0) {
         usage |= UsageRead;
     }
-    if ((mem.access & Ir::MemWrite) != 0) {
+    if ((mem.access & MemAccess::MemWrite) != 0) {
         usage |= UsageWrite;
     }
-    if ((mem.access & Ir::MemAtomic) != 0) {
+    if ((mem.access & MemAccess::MemAtomic) != 0) {
         usage |= UsageAtomic;
     }
     switch (mem.kind) {
@@ -177,25 +182,25 @@ u32 UsageOf(const Ir::MemInfo& mem) {
     default:
         break;
     }
-    if ((mem.flags & Ir::MemCompare) != 0) {
+    if ((mem.flags & MemFlags::MemCompare) != 0) {
         usage |= UsageCompare;
     }
-    if ((mem.flags & Ir::MemFormatted) != 0) {
+    if ((mem.flags & MemFlags::MemFormatted) != 0) {
         usage |= UsageFormatted;
     }
-    if ((mem.flags & Ir::MemTyped) != 0) {
+    if ((mem.flags & MemFlags::MemTyped) != 0) {
         usage |= UsageTyped;
     }
-    if ((mem.flags & Ir::MemR128) != 0) {
+    if ((mem.flags & MemFlags::MemR128) != 0) {
         usage |= UsageR128;
     }
-    if ((mem.flags & Ir::MemDa) != 0) {
+    if ((mem.flags & MemFlags::MemDa) != 0) {
         usage |= UsageArray;
     }
     return usage;
 }
 
-u32 AddShared(Plan& plan, ResourceKind kind, const Ir::MemInfo& mem) {
+u32 AddShared(Plan& plan, ResourceKind kind, const MemInfo& mem) {
     u32 slot = NoSlot;
     for (u32 i = 0; i < plan.resources.size(); ++i) {
         if (plan.resources[i].kind == kind) {
@@ -238,8 +243,8 @@ Origin RejectSamplerEdits(const Origin& origin) {
 
 /// Adds the resource(s) of one machine instruction and reports their slots. A dynamic or
 /// explicitly unsupported use has no slot.
-void AddDescriptorUse(const Ir::Program& program, Plan& plan, Tracer& tracer, const Ir::Inst& inst,
-                      const Ir::MemInfo& mem, u32& slot, u32& sampler_slot,
+void AddDescriptorUse(const Ps4Abi::IrProgram& program, Plan& plan, Tracer& tracer,
+                      const Ps4Abi::InstInfo& inst, const MemInfo& mem, u32& slot, u32& sampler_slot,
                       DynamicReason& sampler_reason) {
     slot = NoSlot;
     sampler_slot = NoSlot;
@@ -247,12 +252,12 @@ void AddDescriptorUse(const Ir::Program& program, Plan& plan, Tracer& tracer, co
     const bool is_buffer = mem.kind == MemKind::ScalarLoad || mem.kind == MemKind::BufferLoad ||
                            mem.kind == MemKind::BufferStore ||
                            mem.kind == MemKind::BufferAtomic;
-    const bool has_descriptor = mem.resource_arg != Ir::NoArg;
+    const bool has_descriptor = mem.resource_arg != NoArg;
     if (is_buffer) {
         if (mem.kind == MemKind::ScalarLoad && !has_descriptor) {
             // S_LOAD reads a constant table through a user-data pointer, not a V#.
             // Trace the loaded value: its origin is the table pointer plus the SMRD offset.
-            const Origin origin = inst.result == Ir::NoValue ? Origin{} : tracer.Trace(inst.result);
+            const Origin origin = inst.result == NoValue ? Origin{} : tracer.Trace(inst.result);
             ++plan.constant_uses;
             if (origin.kind == RefKind::Dynamic || origin.kind == RefKind::None ||
                 origin.sampler_edits != 0) {
@@ -298,7 +303,7 @@ void AddDescriptorUse(const Ir::Program& program, Plan& plan, Tracer& tracer, co
         slot = SlotOf(plan, AddTraced(plan, ResourceKind::Image, image, dwords,
                                       mem.resource_dwords, UsageOf(mem), mem));
     }
-    if (mem.sampler_arg != Ir::NoArg) {
+    if (mem.sampler_arg != NoArg) {
         bool sampler_ok = true;
         std::vector<Origin> sampler_dwords;
         const Origin sampler = tracer.TraceDwords(args, mem.sampler_arg,
@@ -310,7 +315,7 @@ void AddDescriptorUse(const Ir::Program& program, Plan& plan, Tracer& tracer, co
         } else {
             // R128/Array describe the T#, not the S#: keeping them in the sampler usage would
             // split one S# into two resources. The T# format fields are likewise not S# state.
-            Ir::MemInfo sampler_mem = mem;
+            MemInfo sampler_mem = mem;
             sampler_mem.dfmt = 0;
             sampler_mem.nfmt = 0;
             sampler_mem.image_mods = 0;
@@ -334,18 +339,22 @@ u64 Plan::Count(ResourceKind kind) const {
     return count;
 }
 
-Plan BuildPlan(const Ir::Program& program) {
+Plan BuildPlan(const Ps4Abi::IrProgram& program) {
     Plan plan;
-    plan.node_slots.assign(program.mem.size(), NoSlot);
-    plan.node_sampler_slots.assign(program.mem.size(), NoSlot);
-    plan.node_sampler_reasons.assign(program.mem.size(), DynamicReason::None);
+    const u32 mem_count = program.MemCount();
+    plan.node_slots.assign(mem_count, NoSlot);
+    plan.node_sampler_slots.assign(mem_count, NoSlot);
+    plan.node_sampler_reasons.assign(mem_count, DynamicReason::None);
     Tracer tracer{program};
-    for (const Ir::Block& block : program.blocks) {
-        for (const Ir::Inst& inst : block.insts) {
-            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program.mem.size()) {
+    const u32 block_count = program.BlockCount();
+    for (u32 b = 0; b < block_count; ++b) {
+        const Ps4Abi::IrBlockInfo block = program.Block(b);
+        for (u32 idx = 0; idx < block.inst_count; ++idx) {
+            const Ps4Abi::InstInfo inst = program.Inst(b, idx);
+            if (!IsMemoryOp(inst.op) || inst.imm >= mem_count) {
                 continue;
             }
-            const Ir::MemInfo& mem = program.mem[inst.imm];
+            const MemInfo mem = program.Mem(inst.imm);
             if (mem.word != 0) {
                 continue; // the machine instruction is counted once, on its first result word
             }
@@ -388,11 +397,11 @@ Plan BuildPlan(const Ir::Program& program) {
     for (u32 i = 0; i < plan.node_slots.size(); ++i) {
         // Result words after the first are not traced again; they borrow the descriptor slot of
         // the instruction's first node (MemInfo::group).
-        if (i >= program.mem.size()) {
+        if (i >= mem_count) {
             break;
         }
-        const Ir::MemInfo& mem = program.mem[i];
-        if (mem.word == 0 || mem.group >= program.mem.size() || mem.group == i) {
+        const MemInfo mem = program.Mem(i);
+        if (mem.word == 0 || mem.group >= mem_count || mem.group == i) {
             continue;
         }
         if (plan.node_slots[i] == NoSlot) {

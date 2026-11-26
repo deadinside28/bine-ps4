@@ -92,6 +92,29 @@ inline void RegisterFrontendTables(const BineGuestMemoryOps* mem, const BineGame
     return api ? api->env_ops : nullptr;
 }
 
+[[nodiscard]] inline uint32_t SpirvHeaderMagic() noexcept {
+    const BineCoreApi* api = CoreApi();
+    return (api != nullptr && api->struct_size >= sizeof(BineCoreApi) &&
+            api->spirv_header_magic != 0u)
+               ? api->spirv_header_magic
+               : 0x07230203u;
+}
+
+[[nodiscard]] inline uint32_t Pm4Type3Base() noexcept {
+    const BineCoreApi* api = CoreApi();
+    return (api != nullptr && api->struct_size >= sizeof(BineCoreApi) && api->pm4_type3_base != 0u)
+               ? api->pm4_type3_base
+               : 0xC0000000u;
+}
+
+[[nodiscard]] inline uint64_t OrbisVAddrMask() noexcept {
+    const BineCoreApi* api = CoreApi();
+    return (api != nullptr && api->struct_size >= sizeof(BineCoreApi) &&
+            api->orbis_vaddr_mask != 0ull)
+               ? api->orbis_vaddr_mask
+               : 0x0000FFFFFFFFFFFFull;
+}
+
 [[nodiscard]] inline bool FallbackShouldLog(BineLogLevel level) noexcept {
     static const uint32_t threshold = []() -> uint32_t {
         const char* env = std::getenv("BB_GPU_LOG");
