@@ -4,7 +4,7 @@
 // a copy of its packet (or a small task record) as bytes.
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace Vulkan {
 class Rasterizer;

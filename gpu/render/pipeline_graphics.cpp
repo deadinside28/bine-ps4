@@ -13,7 +13,6 @@
 
 #include "common/assert.h"
 #include "common/serdes.h"
-#include "games/game_profile.h"
 #include "render/gcn_to_vk.h"
 #include "render/game_vk_state.h"
 #include "render/pipeline.h"

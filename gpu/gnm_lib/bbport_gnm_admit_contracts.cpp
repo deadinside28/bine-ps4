@@ -25,8 +25,8 @@
 #include "resources/ready_image_values.h"
 #include "resources/ready_sampler_values.h"
 #include "shader/v2/plan/plan.h"
-#include "shim/bb_env.h"
-#include "shim/bbport_toggles.h"
+#include "platform/ps4_core_api.h"
+#include "shim/bine_host_bridge.h"
 
 namespace BbGnmAdmitContracts {
 
@@ -51,14 +51,15 @@ std::atomic<int> g_test_override{-1};
 template <typename F>
 bool Guarded(F&& body) noexcept {
     sigjmp_buf recover;
-    sigjmp_buf* const saved = runtime_fault_recover;
+    sigjmp_buf** const slot = BineHost::FaultRecoverSlot();
+    sigjmp_buf* const saved = *slot;
     if (sigsetjmp(recover, 0) != 0) {
-        runtime_fault_recover = saved;
+        *slot = saved;
         return false;
     }
-    runtime_fault_recover = &recover;
+    *slot = &recover;
     body();
-    runtime_fault_recover = saved;
+    *slot = saved;
     return true;
 }
 

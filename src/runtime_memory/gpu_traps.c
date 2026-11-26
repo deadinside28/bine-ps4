@@ -50,7 +50,7 @@ void runtime_memory_note_write(uintptr_t address, uint64_t size) {
  * imports, file reads, hooked game code) check them after writing and tell it, as a driver is
  * told of a resource update. */
 #define WATCH_LIMIT (1ull<<40)
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 static _Atomic(uint64_t) *write_watch;
 static GpuRange hook_cpu_write;
 void runtime_memory_set_cpu_write_hook(GpuRange hook) {

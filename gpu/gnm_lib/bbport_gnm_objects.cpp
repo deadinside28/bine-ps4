@@ -10,7 +10,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "memory/writer_census.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/bbport_guest_code_hooks.h"
 
 #include <atomic>

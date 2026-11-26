@@ -4,7 +4,7 @@
 // layouts in cp_packets.h ask for, kept out of that header (and out of the test-only decoder).
 #include "cp_packets.h"
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbCp {
 

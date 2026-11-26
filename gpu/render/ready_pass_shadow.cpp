@@ -34,9 +34,8 @@
 #include "render/ready_key_shadow.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan::ReadyPassShadow {
 namespace {
@@ -804,7 +803,7 @@ void ReportPortBoundariesLocked() {
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };
-    const double hz = double(runtime_tsc_frequency());
+    const double hz = double(BineHost::TscFrequency());
     const u64 calls = port_task_calls.load(std::memory_order_relaxed);
     const double task_ns =
         calls != 0 && hz > 0.0
@@ -1032,7 +1031,7 @@ void Report() {
     std::lock_guard lock{ring_mutex};
     SweepOrphansLocked();
     const u64 now = __rdtsc();
-    const double hz = double(runtime_tsc_frequency());
+    const double hz = double(BineHost::TscFrequency());
     if (!started) {
         start_cycles = now;
         started = true;

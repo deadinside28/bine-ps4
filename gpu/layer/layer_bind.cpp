@@ -129,7 +129,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
                                             !layer_cpu_hot.Contains(block, block + 1) ? 1
                                   : layer_volatile.Contains(block, block + 1) ? 2
                                   : layer_watch_failed.Contains(block, block + 1) ? 3
-                                  : (runtime_memory_vma_info(a, &prot, &type, &vma_end) &&
+                                  : (BineHost::VmaInfo(a, &prot, &type, &vma_end) &&
                                      (prot & 0x2) && vma_end < a + block_size) ? 4 : 0;
                     unwatched_why[w].fetch_add(size, std::memory_order_relaxed);
                 }
@@ -834,7 +834,7 @@ void BufferCache::NoteVertexInPlace(VAddr address, u64 size) {
             }
             int prot = 0, type = -1;
             uintptr_t vma_end = 0;
-            const bool vma = runtime_memory_vma_info(a & ~(block_size - 1), &prot, &type, &vma_end);
+            const bool vma = BineHost::VmaInfo(a & ~(block_size - 1), &prot, &type, &vma_end);
             std::printf("Vertex in place range %#llx+%#llx x%llu: %u blocks: VRAM %u, watchable %u, "
                         "failed %u, CPU-hot %u, dynamic %u, volatile %u, watched %u, strikes %u; "
                         "recently demoted %d; vma %d prot %#x type %d end %#llx; in place %d\n",
@@ -942,7 +942,7 @@ bool BufferCache::LayerWatchable(u64 block) {
     // holds the whole block (LayerArmTraps).
     int prot = 0, type = -1;
     uintptr_t vma_end = 0;
-    if (!runtime_memory_vma_info(address, &prot, &type, &vma_end)) {
+    if (!BineHost::VmaInfo(address, &prot, &type, &vma_end)) {
         return false;
     }
     return !(prot & 0x2) || vma_end >= address + block_size;

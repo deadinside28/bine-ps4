@@ -6,7 +6,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/chunk_epoch.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #include <algorithm>
 #include <atomic>

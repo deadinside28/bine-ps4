@@ -9,11 +9,8 @@
 
 #include <cstdint>
 
+#include "bine/frontend.h"
 #include "vulkan/vk_common.h"
-
-namespace Game {
-struct ReplacementShader;
-}
 
 namespace Vulkan {
 
@@ -22,14 +19,14 @@ class Instance;
 namespace ShaderReplace {
 
 /// The replacement registered for a captured program, when its variable is on; else nullptr.
-const Game::ReplacementShader* Find(std::uint64_t pgm_hash);
+const BineReplacementShaderDesc* Find(std::uint64_t pgm_hash);
 
 /// Whether the verify variant of that replacement is asked for (its counters in a buffer whose
 /// device address travels in the push data).
-bool VerifyVariant(const Game::ReplacementShader& entry);
+bool VerifyVariant(const BineReplacementShaderDesc& entry);
 
 /// A module for the replacement; null when the device cannot take it.
-vk::UniqueShaderModule CreateModule(vk::Device device, const Game::ReplacementShader& entry,
+vk::UniqueShaderModule CreateModule(vk::Device device, const BineReplacementShaderDesc& entry,
                                     bool verify);
 
 /// The buffer the verify variant counts into (host visible): its device address, 0 on failure.

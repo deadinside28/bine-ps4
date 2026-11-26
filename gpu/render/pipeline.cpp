@@ -10,7 +10,6 @@
 
 #include "common/assert.h"
 #include "common/serdes.h"
-#include "games/game_profile.h"
 #include "render/push_repeat_census.h"
 #include "render/bindless.h"
 #include "render/gcn_to_vk.h"

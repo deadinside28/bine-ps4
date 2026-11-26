@@ -21,7 +21,7 @@
 #include "bbport_sections.h"
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "bblayer_gpu_memory.h"
 #include "bblayer_write_traps.h"
 #include "common/alignment.h"
@@ -634,7 +634,7 @@ void BufferCache::BindInPlace(u64 start, u64 end, std::vector<ResidentBind>& out
         // Without write tracking only data whose writes we hear of may keep a VRAM copy.
         const bool garlic = !any_type && VramEligible(block);
         // LayerMode: what reaches the arena is not bound in place (no chunk memory in sparse).
-        if (!garlic && !LayerMode() && runtime_memory_direct_phys(address, &phys, &mapping_end) &&
+        if (!garlic && !LayerMode() && BineHost::DirectPhys(address, &phys, &mapping_end) &&
             (phys & (block_size - 1)) == 0 && (chunk = BbGuestMemory::Find(phys)) != nullptr) {
             // Whole blocks within the mapping, the chunk and the range.
             const u64 bytes = std::min<u64>({mapping_end - address, chunk->phys + chunk->size - phys,
@@ -673,7 +673,7 @@ void BufferCache::NoteCpuWrite(VAddr address, u64 guest_rip) {
     constexpr u32 Frames = 3, Window = 60;
     // Guest code the game's profile knows to write per-frame data: what it writes is an upload
     // heap at its first write (others after Frames writes in Window frames).
-    const bool dynamic_writer = Game::IsDynamicWriter(guest_rip);
+    const bool dynamic_writer = BineHost::IsDynamicWriter(guest_rip);
     const u64 block = address >> block_shift;
     const u32 frame = static_cast<u32>(BbStats::frame_number.load(std::memory_order_relaxed));
     std::scoped_lock lk{dynamic_mutex};
@@ -763,7 +763,7 @@ void BufferCache::ProcessDemotions() {
         u64 phys = 0;
         uintptr_t mapping_end = 0;
         const BbGuestMemory::Chunk* chunk = nullptr;
-        if (!runtime_memory_direct_phys(address, &phys, &mapping_end) ||
+        if (!BineHost::DirectPhys(address, &phys, &mapping_end) ||
             (phys & (block_size - 1)) != 0 || mapping_end - address < block_size ||
             (chunk = BbGuestMemory::Find(phys)) == nullptr) {
             if (force) {
@@ -822,7 +822,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::GuestChunkSource(VAddr
     u64 phys = 0;
     uintptr_t mapping_end = 0;
     const BbGuestMemory::Chunk* chunk = nullptr;
-    if (size == 0 || !runtime_memory_direct_phys(address, &phys, &mapping_end) ||
+    if (size == 0 || !BineHost::DirectPhys(address, &phys, &mapping_end) ||
         address + size > mapping_end || (chunk = BbGuestMemory::Find(phys)) == nullptr ||
         phys + size > chunk->phys + chunk->size) {
         return std::nullopt;
@@ -913,7 +913,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlaceUncached(V
         // Lazy guest memory: the largest import from its start (its granule ended it early).
         u64 phys = 0;
         uintptr_t mapping_end = 0;
-        if (runtime_memory_direct_phys(address, &phys, &mapping_end) &&
+        if (BineHost::DirectPhys(address, &phys, &mapping_end) &&
             BbGuestMemory::Widen(phys, std::min<u64>(size, mapping_end - address))) {
             if (const auto wider = BbLayer::GpuMemory::Get().ResolvePrefix(address, size);
                 wider && wider->size > span->size) {

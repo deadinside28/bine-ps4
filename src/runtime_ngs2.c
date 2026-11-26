@@ -17,7 +17,7 @@
  * parameters are accepted. BB_NGS2_TRACE=1 prints the graph and parameters as they come. */
 #define _GNU_SOURCE
 #include "runtime.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>

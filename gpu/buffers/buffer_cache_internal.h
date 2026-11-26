@@ -21,9 +21,7 @@
 #include "common/types.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
-
-extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
-extern "C" int runtime_memory_direct_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
+#include "shim/bine_host_bridge.h"
 
 namespace VideoCore {
 

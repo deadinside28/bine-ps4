@@ -47,7 +47,6 @@ extern char** environ;
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "cp/command_processor.h"
-#include "game_profile.h"
 #include "gcn/decoder.h"
 #include "bbport_free_check.h"
 #include "render/gcn_to_vk.h"

@@ -16,8 +16,7 @@
 #include "bbport_guest_hooks.h"
 #include "imgui.h"
 #include "render/compile_log.h"
-
-extern "C" void runtime_restart(void); // bb-probe (probe.c)
+#include "shim/bine_host_bridge.h"
 
 namespace BbOverlay::detail {
 
@@ -761,7 +760,7 @@ void GameEffectsSection(BbSettings::Values& s) {
         if (ImGui::Button(
                 BbSettings::MenuText("Apply and restart game", "Применить и перезапустить игру"))) {
             BbSettings::Save();
-            runtime_restart();
+            BineHost::RestartRuntime();
         }
     }
 }

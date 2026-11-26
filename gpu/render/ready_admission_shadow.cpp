@@ -20,9 +20,8 @@
 #include "resources/ready_draw_admission.h"
 #include "shader/runtime_info.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan::ReadyAdmissionShadow {
 namespace {
@@ -368,7 +367,7 @@ void Report() {
     for (u32 i = 0; i < record_reasons.size(); ++i) {
         record_reasons[i] = g_f.reasons[i].exchange(0, std::memory_order_relaxed);
     }
-    const double hz = double(runtime_tsc_frequency());
+    const double hz = double(BineHost::TscFrequency());
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };

@@ -5,7 +5,7 @@
 // display, handle 1).
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 #include <vector>
 #include <array>

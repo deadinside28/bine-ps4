@@ -13,11 +13,7 @@
 #include "core/memory.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_write_log.h"
-
-extern "C" {
-void runtime_re_watch_write_now(std::uint64_t address);
-void runtime_re_watch_report();
-}
+#include "shim/bine_host_bridge.h"
 
 namespace Vulkan::VsharpInPlace::Diag {
 namespace {
@@ -209,7 +205,7 @@ void OnChanged(Core::MemoryManager& memory, VAddr address, u64 bytes, u64 tick, 
     } else if (Crosses64K(address, bytes)) {
         target = ((address >> 16) + 1) << 16;
     }
-    runtime_re_watch_write_now(target);
+    BineHost::RewatchWriteNow(target);
 }
 
 void ReportSummary(bool force) {
@@ -224,7 +220,7 @@ void ReportSummary(bool force) {
                     (unsigned long long)g_tail_only_48b_changed.load(std::memory_order_relaxed));
     }
     if (force) {
-        runtime_re_watch_report();
+        BineHost::RewatchReport();
         std::fflush(stdout);
     }
 }

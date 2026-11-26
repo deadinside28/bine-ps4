@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <bit>
 
-#include "common/logging/log.h"
+#include "platform/ps4_core_api.h"
 
 namespace GcnIsa {
 

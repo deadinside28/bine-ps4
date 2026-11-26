@@ -299,9 +299,9 @@ void Install(const Vulkan::Instance& instance) {
         // The game's memory stays in the runtime's memfd; the layer's module asks for imports.
         // The port's own direct memory past the game's (the render resource cache: bound in
         // ~64 MiB windows at any offset, more than an import may hold) is one chunk as before.
-        runtime_memory_set_guest_lazy(1);
-        runtime_memory_set_guest_chunk_whole(1);
-        runtime_memory_set_guest_chunk_allocator(lazy_udmabuf ? &AllocChunk : &AllocImported);
+        BineHost::SetGuestLazy(1);
+        BineHost::SetGuestChunkWhole(1);
+        BineHost::SetGuestChunkAllocator(lazy_udmabuf ? &AllocChunk : &AllocImported);
         BbLayer::GpuMemory::Get().SetPopulate(&Populate);
         BbLayer::GpuMemory::Get().SetHoleEnd(&HoleEnd);
         if (!bb_env_off("BB_PAGED_CROSSING")) {
@@ -313,16 +313,16 @@ void Install(const Vulkan::Instance& instance) {
     }
     const bool host = mode == Mode::HostImport;
     // A heap's pieces given back (BB_HEAP_GROW): their chunk freed, whichever way it was made.
-    runtime_memory_set_guest_chunk_free(&FreeChunk);
+    BineHost::SetGuestChunkFree(&FreeChunk);
     if (private_regions) {
-        runtime_memory_set_guest_chunk_private(&ImportPrivate);
+        BineHost::SetGuestChunkPrivate(&ImportPrivate);
         std::printf("Guest memory: direct memory as private regions imported by the GPU\n");
         return;
     }
     // One chunk per direct allocation where the dma-buf maps at offset 0 only, and with the
     // layer's memory module (a mapping then lies whole in one chunk buffer).
-    runtime_memory_set_guest_chunk_whole(LayerMemory() || (!host && whole_only) ? 1 : 0);
-    runtime_memory_set_guest_chunk_allocator(host ? &AllocImported : &AllocChunk);
+    BineHost::SetGuestChunkWhole(LayerMemory() || (!host && whole_only) ? 1 : 0);
+    BineHost::SetGuestChunkAllocator(host ? &AllocImported : &AllocChunk);
 
     std::printf("Guest memory: direct memory chunks come from Vulkan\n");
 }
@@ -358,7 +358,7 @@ std::function<void()> TakeDroppedChunks() {
             device.destroyBuffer(chunk->buffer);
             device.freeMemory(chunk->memory);
             // Windows: the pages the import held go back to the system now that it let them go.
-            runtime_memory_discard_direct(chunk->phys, chunk->size);
+            BineHost::DiscardDirect(chunk->phys, chunk->size);
             delete chunk;
         }
     };

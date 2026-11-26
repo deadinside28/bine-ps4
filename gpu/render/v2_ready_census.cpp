@@ -18,12 +18,7 @@
 #include "shader/info.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
-
-extern "C" int runtime_memory_region(std::uintptr_t address, std::uintptr_t* start,
-                                     std::uintptr_t* end, int* mapped);
-extern "C" int runtime_memory_vma_info(std::uintptr_t address, int* prot, int* type,
-                                       std::uintptr_t* end);
-extern "C" unsigned runtime_memory_trap_reasons(std::uintptr_t address);
+#include "shim/bine_host_bridge.h"
 
 namespace Vulkan::V2ReadyCensus {
 namespace {
@@ -695,14 +690,14 @@ void NoteUntrapped(const UntrappedEntry* entries, u32 count) {
         int mapped = 0;
         u64 region_start = 0;
         u64 region_end = 0;
-        if (runtime_memory_region(chunk_addr, &start, &end, &mapped) && mapped) {
+        if (BineHost::RegionInfo(chunk_addr, &start, &end, &mapped) && mapped) {
             region_start = start;
             region_end = end;
         }
         int prot = 0;
         int type = -1;
         std::uintptr_t vma_end = 0;
-        if (runtime_memory_vma_info(chunk_addr, &prot, &type, &vma_end)) {
+        if (BineHost::VmaInfo(chunk_addr, &prot, &type, &vma_end)) {
             if (region_end == 0) {
                 region_end = vma_end;
             }
@@ -716,7 +711,7 @@ void NoteUntrapped(const UntrappedEntry* entries, u32 count) {
         u32 trap_bits = 0;
         for (u32 page = 0; page < kChunkPages; ++page) {
             const u32 reasons =
-                runtime_memory_trap_reasons(chunk_addr + u64(page) * 0x1000u);
+                BineHost::TrapReasons(chunk_addr + u64(page) * 0x1000u);
             if (reasons != 0) {
                 ++trapped_pages;
                 trap_bits |= reasons;

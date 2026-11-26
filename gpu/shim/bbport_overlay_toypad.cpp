@@ -10,8 +10,7 @@
 #include <vector>
 
 #include "imgui.h"
-
-extern "C" __attribute__((weak)) void runtime_toypad_lights(uint32_t out[3]); // runtime_toypad.c
+#include "shim/bine_host_bridge.h"
 
 namespace BbOverlay::detail {
 namespace {
@@ -119,9 +118,7 @@ void ToyPadSection() {
     auto figures = ReadToyPad(path);
     bool changed = false;
     u32 lights[3] = {};
-    if (runtime_toypad_lights) {
-        runtime_toypad_lights(lights);
-    }
+    BineHost::ToypadLights(lights);
     static unsigned pick_id = 1; // the figure to put on
     ImGui::SeparatorText(BbSettings::MenuText("Toy Pad", "Toy Pad (фигурки)"));
     // Choosing a figure: characters, then vehicles and gadgets (ids from 1000).

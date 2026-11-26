@@ -11,7 +11,7 @@
  * Steam's mouse, and the camera jumped with it, 2026-10-23). The gamepad is then the gamepad: no
  * keys and no mouse at all. BB_DECK_DESKTOP_INPUT=1 keeps the keyboard and mouse. */
 /* For the window (gpu/shim/window.cpp): its keyboard and mouse events are dropped as well. */
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 int runtime_pad_steam_only(void) { return atomic_load_explicit(&steam_only_now,memory_order_relaxed); }
 
 static int steam_pad_only(SDL_Gamepad *g) {

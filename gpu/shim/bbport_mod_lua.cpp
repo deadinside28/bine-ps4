@@ -10,12 +10,13 @@
 #include "bbport_guest_code_hooks.h"
 #include "bbport_mod_sig.h"
 #include "common/decoder.h"
+#include "common/game_profile_file.h"
 #include "common/types.h"
-#include "game_profile.h"
 #include "shader/v2/inject.h"
 #include "upscale/v2_camera_tracker.h"
 
 #include "bine/mod_api.h"
+#include "shim/bine_host_bridge.h"
 
 // Lua's headers have no extern "C" guards of their own (lua.h is a C header).
 extern "C" {
@@ -42,19 +43,6 @@ extern "C" {
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-extern "C" {
-// runtime_memory.c: the game's memory, as the GPU side queries it.
-int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
-void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
-// runtime_mods.c: the applied mods and their folders. Weak: GPU tools link libbbgpu alone.
-__attribute__((weak)) int runtime_mods_count(void);
-__attribute__((weak)) int runtime_mods_enabled(int index);
-__attribute__((weak)) int runtime_mods_usable(int index);
-__attribute__((weak)) const char* runtime_mods_root(void);
-__attribute__((weak)) const char* runtime_mods_name(int index);
-__attribute__((weak)) const char* runtime_mods_content_root(int index);
-}
 
 namespace BbModLua {
 namespace {
@@ -240,22 +228,20 @@ bool ExecutableAt(std::size_t offset) {
 
 /// Resolves a script's target: a name from the active game profile first, then a byte signature.
 bool ResolveTarget(const char* target, std::string& signature, std::string& error) {
-    if (const Game::Profile* profile = Game::Active()) {
-        for (const Game::NamedCode& named : profile->mod_functions) {
-            if (named.name && std::strcmp(named.name, target) == 0) {
-                signature = named.signature ? named.signature : "";
-                if (signature.empty()) {
-                    error = "the game profile's name has no signature";
-                    return false;
-                }
-                return true;
+    for (const BineNamedCodeDesc& named : BineHost::ModFunctions()) {
+        if (named.name && std::strcmp(named.name, target) == 0) {
+            signature = named.signature ? named.signature : "";
+            if (signature.empty()) {
+                error = "the game profile's name has no signature";
+                return false;
             }
+            return true;
         }
     }
     // profiles/<game>.toml's [logic]: a function by a name that survives the game's version.
-    if (const Game::ProfileValue* named =
-            Game::Lookup("logic." + std::string(target));
-        named != nullptr && named->type == Game::ProfileValueType::String) {
+    if (const BineKnowledge::ProfileValue* named =
+            BineKnowledge::Lookup("logic." + std::string(target));
+        named != nullptr && named->type == BineKnowledge::ProfileValueType::String) {
         signature = named->text;
         return true;
     }
@@ -361,14 +347,14 @@ int LuaLog(lua_State* L) {
 int LuaReadU32(lua_State* L) {
     const lua_Integer address = luaL_checkinteger(L, 1);
     const u64 at = static_cast<u64>(address);
-    if (!runtime_memory_is_mapped(at, sizeof(std::uint32_t))) {
+    if (!BineHost::IsMapped(at, sizeof(std::uint32_t))) {
         char text[96];
         std::snprintf(text, sizeof(text), "read_u32: the game address 0x%llx is not mapped",
                       static_cast<unsigned long long>(at));
         return luaL_error(L, "%s", text);
     }
     std::uint32_t value = 0;
-    runtime_memory_read_backing(at, &value, sizeof(value));
+    BineHost::ReadBacking(at, &value, sizeof(value));
     lua_pushinteger(L, static_cast<lua_Integer>(value));
     return 1;
 }
@@ -376,7 +362,7 @@ int LuaReadU32(lua_State* L) {
 int LuaReadF32(lua_State* L) {
     const lua_Integer address = luaL_checkinteger(L, 1);
     const u64 at = static_cast<u64>(address);
-    if (!runtime_memory_is_mapped(at, sizeof(std::uint32_t))) {
+    if (!BineHost::IsMapped(at, sizeof(std::uint32_t))) {
         char text[96];
         std::snprintf(text, sizeof(text), "read_f32: the game address 0x%llx is not mapped",
                       static_cast<unsigned long long>(at));
@@ -384,7 +370,7 @@ int LuaReadF32(lua_State* L) {
     }
     std::uint32_t bits = 0;
     float value = 0.0f;
-    runtime_memory_read_backing(at, &bits, sizeof(bits));
+    BineHost::ReadBacking(at, &bits, sizeof(bits));
     std::memcpy(&value, &bits, sizeof(value));
     lua_pushnumber(L, static_cast<lua_Number>(value));
     return 1;
@@ -480,43 +466,43 @@ int LuaHook(lua_State* L) {
 
 // State and scripts -------------------------------------------------------------------------------
 
-bool EmptyProfileValue(const Game::ProfileValue& value) {
+bool EmptyProfileValue(const BineKnowledge::ProfileValue& value) {
     switch (value.type) {
-    case Game::ProfileValueType::String:
+    case BineKnowledge::ProfileValueType::String:
         return value.text.empty();
-    case Game::ProfileValueType::Array:
+    case BineKnowledge::ProfileValueType::Array:
         return value.array.empty();
-    case Game::ProfileValueType::Table:
+    case BineKnowledge::ProfileValueType::Table:
         return value.table.empty();
-    case Game::ProfileValueType::None:
+    case BineKnowledge::ProfileValueType::None:
         return true;
     default:
         return false;
     }
 }
 
-void PushProfileValue(lua_State* L, const Game::ProfileValue& value) {
+void PushProfileValue(lua_State* L, const BineKnowledge::ProfileValue& value) {
     switch (value.type) {
-    case Game::ProfileValueType::String:
+    case BineKnowledge::ProfileValueType::String:
         lua_pushlstring(L, value.text.data(), value.text.size());
         break;
-    case Game::ProfileValueType::Integer:
+    case BineKnowledge::ProfileValueType::Integer:
         lua_pushinteger(L, static_cast<lua_Integer>(value.integer));
         break;
-    case Game::ProfileValueType::Float:
+    case BineKnowledge::ProfileValueType::Float:
         lua_pushnumber(L, static_cast<lua_Number>(value.number));
         break;
-    case Game::ProfileValueType::Boolean:
+    case BineKnowledge::ProfileValueType::Boolean:
         lua_pushboolean(L, value.boolean ? 1 : 0);
         break;
-    case Game::ProfileValueType::Array:
+    case BineKnowledge::ProfileValueType::Array:
         lua_createtable(L, static_cast<int>(value.array.size()), 0);
         for (std::size_t i = 0; i < value.array.size(); ++i) {
             PushProfileValue(L, value.array[i]);
             lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
         }
         break;
-    case Game::ProfileValueType::Table:
+    case BineKnowledge::ProfileValueType::Table:
         lua_createtable(L, 0, static_cast<int>(value.table.size()));
         for (const auto& field : value.table) {
             // An empty value is "not found yet": a section reads as if the key were absent.
@@ -527,7 +513,7 @@ void PushProfileValue(lua_State* L, const Game::ProfileValue& value) {
             lua_setfield(L, -2, field.first.c_str());
         }
         break;
-    case Game::ProfileValueType::None:
+    case BineKnowledge::ProfileValueType::None:
         lua_pushnil(L);
         break;
     }
@@ -536,7 +522,7 @@ void PushProfileValue(lua_State* L, const Game::ProfileValue& value) {
 /// profile.get("render.player_vs") -> the value, or nil when the profile does not know it.
 int LuaProfileGet(lua_State* L) {
     const char* key = luaL_checkstring(L, 1);
-    const Game::ProfileValue* value = Game::Lookup(key);
+    const BineKnowledge::ProfileValue* value = BineKnowledge::Lookup(key);
     if (value == nullptr) {
         lua_pushnil(L);
         return 1;
@@ -881,8 +867,8 @@ void LoadMod(Mod* mod) {
 }
 
 void OpenJournal() {
-    if (!runtime_mods_root) return;
-    const char* root = runtime_mods_root();
+    if (!BineHost::HasModHost()) return;
+    const char* root = BineHost::ModsRoot();
     if (!root || !*root) return;
     const std::string path = std::string(root) + "/lua.log";
     journal = std::fopen(path.c_str(), "w");
@@ -899,19 +885,19 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         return;
     }
     OpenJournal();
-    if (!runtime_mods_count || !runtime_mods_enabled || !runtime_mods_content_root) {
+    if (!BineHost::HasModHost()) {
         std::printf("Mods: lua: no mods layer in this build\n");
         return;
     }
     reload_ns.store(std::max(0ll, bb_env_int("BB_MOD_LUA_RELOAD_MS", 1000)) * 1'000'000ll,
                     std::memory_order_relaxed);
     int scripts = 0;
-    const int count = runtime_mods_count();
+    const int count = BineHost::ModsCount();
     int slot = 0;
     for (int i = 0; i < count; ++i) {
-        if (runtime_mods_usable ? !runtime_mods_usable(i) : !runtime_mods_enabled(i)) continue;
-        const char* root = runtime_mods_content_root(i);
-        const char* name = runtime_mods_name ? runtime_mods_name(i) : "";
+        if (!BineHost::ModsUsable(i)) continue;
+        const char* root = BineHost::ModsContentRoot(i);
+        const char* name = BineHost::ModsName(i);
         if (!root || !*root) continue;
         if (slot >= MaxMods) {
             LogF(name, "not loaded: more than %d Lua mods", MaxMods);

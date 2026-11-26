@@ -3,7 +3,7 @@
 /* runtime_memory.c part: the memfd pool and its backing view: chunks the GPU library makes, deferred (growing) heaps, zeroing, host mappings of physical ranges.
  * #included by runtime_memory.c in order (one translation unit: it shares that file's
  * statics); not compiled on its own. */
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 static int host_prot(int prot) {
     /* GPU read/write bits (0x10/0x20) need host access for the future GPU backend. */
     return ((prot & 0x11) ? PROT_READ : 0) | ((prot & 0x22) ? PROT_WRITE|PROT_READ : 0) | ((prot & 4) ? PROT_EXEC|PROT_READ : 0);

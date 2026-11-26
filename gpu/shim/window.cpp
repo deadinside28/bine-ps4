@@ -19,16 +19,12 @@
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
-
+#include "shim/bine_host_bridge.h"
 
 namespace {
 std::array<std::atomic<BbGpuEventFilter>, 4> event_filters{};
 
-/// runtime_pad.c: a Steam Deck's or Steam Controller's own controls are the gamepad, which Steam's
-/// desktop layout also sends as keys and the mouse. Weak: tools linking the GPU library alone.
-extern "C" int runtime_pad_steam_only(void) __attribute__((weak));
-
-/// A keyboard or mouse event the game must not take (runtime_pad_steam_only): the gamepad's own
+/// A keyboard or mouse event the game must not take (PadSteamOnly): the gamepad's own
 /// presses again. The port's menu (the overlay) keeps them, the trackpad as its pointer.
 bool SteamPadEcho(const SDL_Event& event) {
     switch (event.type) {
@@ -39,7 +35,7 @@ bool SteamPadEcho(const SDL_Event& event) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
     case SDL_EVENT_MOUSE_WHEEL:
-        return runtime_pad_steam_only && runtime_pad_steam_only() && !BbOverlay::MenuOpen();
+        return BineHost::PadSteamOnly() && !BbOverlay::MenuOpen();
     default:
         return false;
     }

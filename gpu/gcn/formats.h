@@ -11,8 +11,7 @@
 
 #include <fmt/format.h>
 
-#include "common/assert.h"
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/xmacro.h"
 
 namespace Gcn {

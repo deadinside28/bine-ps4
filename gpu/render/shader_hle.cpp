@@ -15,7 +15,7 @@
 
 #include "bbgpu/shaders/buffer_multi_copy_comp.h"
 #include "bbport_toggles.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_hle.h"
@@ -285,7 +285,7 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const Gcn::ComputePro
 bool ExecuteShaderHLE(const Shader::Info& info, const Gcn::Regs& regs,
                       const Gcn::ComputeProgram& cs_program, Rasterizer& rasterizer) {
     // The game's buffer copy shader, from its profile (games/); nothing else is replaced.
-    const u64 copy_shader = Game::BufferCopyShader();
+    const u64 copy_shader = BineHost::BufferCopyShader();
     if (copy_shader != 0 && info.pgm_hash == copy_shader) {
         // With the game's memory in place the game's shader runs (translated), reading its
         // copy list when the GPU executes it. BB_COPY_SHADER_NATIVE=0: the list read on the CPU
@@ -421,7 +421,7 @@ void BuildRanges(std::vector<std::pair<unsigned long long, unsigned long long>>&
 
 bool CopyShaderRanges(const Shader::Info& info, u32 groups, int which, u64 gap, u64& base,
                       std::vector<std::pair<unsigned long long, unsigned long long>>& out) {
-    const u64 copy_shader = Game::BufferCopyShader();
+    const u64 copy_shader = BineHost::BufferCopyShader();
     if (copy_shader == 0 || info.pgm_hash != copy_shader || info.buffers.size() < 3 || groups == 0 ||
         (which != 1 && which != 2)) {
         return false;
@@ -444,7 +444,7 @@ bool CopyShaderRanges(const Shader::Info& info, u32 groups, int which, u64 gap, 
 }
 
 bool CopyShaderEntries(const Shader::Info& info, u32 groups, std::vector<CopyEntry>& out) {
-    const u64 copy_shader = Game::BufferCopyShader();
+    const u64 copy_shader = BineHost::BufferCopyShader();
     if (copy_shader == 0 || info.pgm_hash != copy_shader || info.buffers.size() < 3 || groups == 0) {
         return false;
     }
@@ -468,7 +468,7 @@ bool CopyShaderEntries(const Shader::Info& info, u32 groups, std::vector<CopyEnt
 
 bool CopyShaderDestinations(const Shader::Info& info, u32 groups, u64 gap,
                             std::vector<std::pair<unsigned long long, unsigned long long>>& out) {
-    const u64 copy_shader = Game::BufferCopyShader();
+    const u64 copy_shader = BineHost::BufferCopyShader();
     if (copy_shader == 0 || info.pgm_hash != copy_shader || info.buffers.size() < 3 || groups == 0) {
         return false;
     }

@@ -43,6 +43,7 @@
 #include "render/stage_sig_census.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
 
 // The draw pipeline is the main consumer of the v2 constants derived from the contributor
@@ -60,11 +61,9 @@ static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSe
                   BbContributors::kExpectedDigestD,
               "contributor table digest D changed: recompute all four digests");
 
-// The guest mapping table (runtime_memory/gpu_traps.c): stage A's v2 buffer fast path caches
+// The guest mapping table (BineGuestMemoryOps): stage A's v2 buffer fast path caches
 // fully mapped pages against the table generation.
-extern "C" int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end,
-                                     int* mapped);
-extern "C" const uint64_t* runtime_memory_generation(void);
+#include "shim/bine_host_bridge.h"
 
 namespace Vulkan {
 
@@ -159,7 +158,8 @@ bool V2MappedPages(VAddr address, u64 size) {
     };
     static thread_local std::array<Page, 4> pages{};
     static thread_local u32 next = 0;
-    static const u64* const generation = runtime_memory_generation();
+    static const BineGuestMemoryOps* const mem = BineHost::GuestMemory();
+    static const u64* const generation = mem->memory_generation();
     const u64 now = __atomic_load_n(generation, __ATOMIC_ACQUIRE);
     if ((now & 1) != 0) {
         return false; // the table is being changed
@@ -178,7 +178,7 @@ bool V2MappedPages(VAddr address, u64 size) {
             uintptr_t start = 0;
             uintptr_t end = 0;
             int mapped = 0;
-            if (runtime_memory_region(page, &start, &end, &mapped) == 0 || mapped == 0 ||
+            if (BineHost::RegionInfo(page, &start, &end, &mapped) == 0 || mapped == 0 ||
                 start > page || end < page + PageSize) {
                 return false;
             }
@@ -1969,8 +1969,8 @@ void Rasterizer::PostDrawOn(const Gcn::Regs& regs, Gcn::RegDirty& dirty,
     V2Ready::DrawPhases::Phase ph_packet{ready_cpu, V2Ready::PhPost_Packet};
     if (cs) {
         size += AlignPacket(sizeof(Gcn::ComputeProgram));
-        if (Game::BufferCopyShader() != 0 && !stages.empty() && stages[0] &&
-            stages[0]->pgm_hash == Game::BufferCopyShader()) {
+        if (BineHost::BufferCopyShader() != 0 && !stages.empty() && stages[0] &&
+            stages[0]->pgm_hash == BineHost::BufferCopyShader()) {
             PostCopyFilterJob(*stages[0], cs->dim_x);
         }
     }
@@ -2728,12 +2728,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             // Pointers in the tables may be stale by now: a fault only skips the check.
             sigjmp_buf recover;
             if (sigsetjmp(recover, 0)) {
-                runtime_fault_recover = nullptr;
+                BineHost::SetFaultRecover(nullptr);
                 continue;
             }
-            runtime_fault_recover = &recover;
+            BineHost::SetFaultRecover(&recover);
             srt.walker_func(snapshot.user_data, flat.data());
-            runtime_fault_recover = nullptr;
+            BineHost::SetFaultRecover(nullptr);
             if (std::memcmp(flat.data(), snapshot.flat, snapshot.flat_size * sizeof(u32)) != 0) {
                 u32 first = 0, count = 0;
                 for (u32 w = 0; w < snapshot.flat_size; ++w) {

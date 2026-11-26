@@ -9,7 +9,7 @@
 #include "gnm_lib/bbport_gnm_signatures.h"
 #include "render/game_vk_hook_direct.h"
 #include "render/game_vk_recorder.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/bbport_contributors.h"
 #include "shim/bbport_guest_code_hooks.h"
 

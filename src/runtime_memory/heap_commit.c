@@ -14,7 +14,7 @@ static uint64_t trap_now_ns(void);
  * AHEAD_SLOTS ranges at once (pieces were asked for 0.1-0.2 s apart while loading, one ahead was
  * still being made); each taken by the commit of exactly its range. */
 #define AHEAD_SLOTS 4
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 static pthread_mutex_t ahead_mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ahead_cond=PTHREAD_COND_INITIALIZER;
 static struct { int state; uint64_t phys, size; int fd; } ahead[AHEAD_SLOTS]; /* state: 0 free, 1 being made, 2 made */

@@ -5,7 +5,7 @@
  * use FreeBSD numbering; host errno values never reach the guest directly. */
 #define _GNU_SOURCE
 #include "runtime.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -10,7 +10,7 @@
  * the runtime starts (prepare.py, param.sfo): the launcher pulls them first. */
 #define _GNU_SOURCE
 #include "runtime.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

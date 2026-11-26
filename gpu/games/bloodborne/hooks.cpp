@@ -6,8 +6,7 @@
 // (2026-10-26); the detour helpers and shared state are in hooks_internal.h.
 
 #include "bbport_map_near.h"
-#include "shim/bb_env.h"
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_settings.h"
 #include "bbport_guest_code.h"
