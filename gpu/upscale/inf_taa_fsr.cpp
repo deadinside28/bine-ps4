@@ -40,6 +40,7 @@
 #include "shim/bb_env.h"
 #include "textures/texture_cache.h"
 #include "upscale/fsr411/fsr411.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 #include "vulkan/shader_module.h"
@@ -299,19 +300,10 @@ void InfTaaFsr::CreateOutputImage() {
         Bindless::ReleaseExternalView(*entry.view);
     }
     ui_views.clear();
-    ui_image = VideoCore::HostImage(device, allocator);
-    ui_image.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR8G8B8A8Unorm,
-        .extent = {output_width, output_height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                 vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
+    ui_image = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+        device, allocator, vk::Format::eR8G8B8A8Unorm, output_width, output_height,
+        vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc);
     ui_layout = vk::ImageLayout::eUndefined;
 }
 
@@ -350,49 +342,20 @@ bool InfTaaFsr::CreateFsr4() {
     fsr4 = std::move(model);
 
     const auto device = instance.GetDevice();
-    const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
-        {.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage,
-         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        {.binding = 1, .descriptorType = vk::DescriptorType::eStorageImage,
-         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-    }};
-    fsr4_decode_set_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = u32(bindings.size()),
-        .pBindings = bindings.data(),
-    }));
-    fsr4_decode_pipeline_layout = Check(device.createPipelineLayoutUnique({
-        .setLayoutCount = 1,
-        .pSetLayouts = &*fsr4_decode_set_layout,
-    }));
-    fsr4_store_set_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = u32(bindings.size()),
-        .pBindings = bindings.data(),
-    }));
-    const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                     .offset = 0,
-                                     .size = sizeof(u32)};
-    fsr4_store_pipeline_layout = Check(device.createPipelineLayoutUnique({
-        .setLayoutCount = 1,
-        .pSetLayouts = &*fsr4_store_set_layout,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &push,
-    }));
-    const auto make_pipeline = [&](const auto& code, vk::PipelineLayout layout) {
-        const vk::ShaderModule module = CompileSPV(code, device);
-        auto pipeline = Check(device.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                              .module = module,
-                              .pName = "main"},
-                    .layout = layout,
-                }));
-        device.destroyShaderModule(module);
-        return pipeline;
+    const std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {
+        UpscaleVk::ComputeBinding(0, vk::DescriptorType::eSampledImage),
+        UpscaleVk::ComputeBinding(1, vk::DescriptorType::eStorageImage),
     };
-    fsr4_decode_pipeline = make_pipeline(FSR4_DECODE_COMP, *fsr4_decode_pipeline_layout);
-    fsr4_store_pipeline = make_pipeline(INF_TAA_FSR_STORE_COMP, *fsr4_store_pipeline_layout);
+    fsr4_decode_set_layout = UpscaleVk::CreatePushComputeSetLayout(device, bindings);
+    fsr4_decode_pipeline_layout =
+        UpscaleVk::CreateComputePushLayout(device, *fsr4_decode_set_layout, 0U);
+    fsr4_store_set_layout = UpscaleVk::CreatePushComputeSetLayout(device, bindings);
+    fsr4_store_pipeline_layout =
+        UpscaleVk::CreateComputePushLayout(device, *fsr4_store_set_layout, sizeof(u32));
+    fsr4_decode_pipeline = UpscaleVk::CreateComputePipelineFromWords(
+        device, *fsr4_decode_pipeline_layout, FSR4_DECODE_COMP);
+    fsr4_store_pipeline = UpscaleVk::CreateComputePipelineFromWords(
+        device, *fsr4_store_pipeline_layout, INF_TAA_FSR_STORE_COMP);
     std::printf("Inf TAA FSR4: on, %s, output %ux%u, colour %s, depth %s\n",
                 fsr4->Describe().c_str(), output_width, output_height,
                 fsr4_linear ? "decoded to linear light" : "as the game stores it",
@@ -412,44 +375,17 @@ bool InfTaaFsr::CreateFsr4Outputs(u32 width, u32 height) {
     fsr4_output = VideoCore::HostImage{};
     const auto allocator = instance.GetAllocator();
     const auto device = instance.GetDevice();
-    fsr4_color = VideoCore::HostImage(device, allocator);
-    fsr4_color.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .extent = {width, height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                 vk::ImageUsageFlagBits::eTransferSrc,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    fsr4_output = VideoCore::HostImage(device, allocator);
-    fsr4_output.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .extent = {output_width, output_height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                 vk::ImageUsageFlagBits::eTransferSrc,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    fsr4_color_view = Check(device.createImageViewUnique({
-        .image = static_cast<vk::Image>(fsr4_color),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
-    fsr4_output_view = Check(device.createImageViewUnique({
-        .image = static_cast<vk::Image>(fsr4_output),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
+    constexpr auto tex_usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                               vk::ImageUsageFlagBits::eTransferSrc;
+    fsr4_color = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+        device, allocator, vk::Format::eR16G16B16A16Sfloat, width, height, tex_usage);
+    fsr4_output = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+        device, allocator, vk::Format::eR16G16B16A16Sfloat, output_width, output_height,
+        tex_usage);
+    fsr4_color_view = UpscaleVk::CreateUniqueView2D(device, static_cast<vk::Image>(fsr4_color),
+                                                    vk::Format::eR16G16B16A16Sfloat);
+    fsr4_output_view = UpscaleVk::CreateUniqueView2D(device, static_cast<vk::Image>(fsr4_output),
+                                                     vk::Format::eR16G16B16A16Sfloat);
     fsr4_color_layout = vk::ImageLayout::eUndefined;
     fsr4_output_layout = vk::ImageLayout::eUndefined;
     fsr4_width = width;
@@ -467,13 +403,7 @@ vk::ImageView InfTaaFsr::GuestView(GuestViewEntry& entry, VideoCore::ImageId id,
     // A scene change replaces the game's images; commands of the old ones may still read them.
     scheduler.Finish();
     entry.view.reset();
-    const auto device = instance.GetDevice();
-    entry.view = Check(device.createImageViewUnique({
-        .image = image.GetImage(),
-        .viewType = vk::ImageViewType::e2D,
-        .format = format,
-        .subresourceRange = {aspect, 0, 1, 0, 1},
-    }));
+    entry.view = UpscaleVk::CreateUniqueView2D(instance.GetDevice(), image.GetImage(), format, aspect);
     entry.id = id;
     entry.uid = image.image_uid;
     entry.format = format;
@@ -538,28 +468,25 @@ bool InfTaaFsr::RecordFsr4(VideoCore::ImageId color_id, VideoCore::ImageId depth
     scheduler.Record([this, width, height, reset, auto_exposure, linear, slot, color_view,
                       depth_view, motion_view, ui_view, color16_view, output16_view, color_image,
                       depth_image, velocity_image, output_image, jitter](vk::CommandBuffer cmd) {
-        const vk::MemoryBarrier2 between{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                             vk::AccessFlagBits2::eShaderWrite};
+        constexpr auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+        constexpr auto gen = vk::ImageLayout::eGeneral;
+        const auto sync_compute = [&]() {
+            UpscaleVk::BarrierMemory2(
+                cmd, cs, vk::AccessFlagBits2::eShaderWrite, cs,
+                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+        };
         if (linear) {
-            const vk::DescriptorImageInfo source{.imageView = color_view,
-                                                 .imageLayout = vk::ImageLayout::eGeneral};
-            const vk::DescriptorImageInfo target{.imageView = color16_view,
-                                                 .imageLayout = vk::ImageLayout::eGeneral};
-            const std::array<vk::WriteDescriptorSet, 2> writes{{
-                {.dstBinding = 0, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &source},
-                {.dstBinding = 1, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &target},
-            }};
+            const auto source = UpscaleVk::DescriptorView(color_view, gen);
+            const auto target = UpscaleVk::DescriptorView(color16_view, gen);
+            const std::array<vk::WriteDescriptorSet, 2> writes{
+                UpscaleVk::ImageWrite(0, vk::DescriptorType::eSampledImage, &source),
+                UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &target),
+            };
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *fsr4_decode_pipeline);
             cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
                                      *fsr4_decode_pipeline_layout, 0, writes);
             cmd.dispatch((width + 7) / 8, (height + 7) / 8, 1);
-            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &between});
+            sync_compute();
         }
         Fsr411::Frame frame{};
         frame.cmdbuf = cmd;
@@ -597,17 +524,13 @@ bool InfTaaFsr::RecordFsr4(VideoCore::ImageId color_id, VideoCore::ImageId depth
             dispatch_failed.store(true, std::memory_order_relaxed);
             return;
         }
-        cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &between});
-        const vk::DescriptorImageInfo source{.imageView = output16_view,
-                                             .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo target{.imageView = ui_view,
-                                             .imageLayout = vk::ImageLayout::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 2> writes{{
-            {.dstBinding = 0, .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &source},
-            {.dstBinding = 1, .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &target},
-        }};
+        sync_compute();
+        const auto source = UpscaleVk::DescriptorView(output16_view, gen);
+        const auto target = UpscaleVk::DescriptorView(ui_view, gen);
+        const std::array<vk::WriteDescriptorSet, 2> writes{
+            UpscaleVk::ImageWrite(0, vk::DescriptorType::eSampledImage, &source),
+            UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &target),
+        };
         const u32 encode = linear ? 1u : 0u;
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *fsr4_store_pipeline);
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fsr4_store_pipeline_layout, 0,
@@ -627,14 +550,9 @@ vk::ImageView InfTaaFsr::ViewFor(vk::Format format, vk::ComponentMapping mapping
             return *entry.view;
         }
     }
-    const auto device = instance.GetDevice();
-    auto view = Check(device.createImageViewUnique({
-        .image = static_cast<vk::Image>(ui_image),
-        .viewType = vk::ImageViewType::e2D,
-        .format = format,
-        .components = mapping,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
+    auto view = UpscaleVk::CreateUniqueView2D(
+        instance.GetDevice(), static_cast<vk::Image>(ui_image), format,
+        vk::ImageAspectFlagBits::eColor, nullptr, mapping);
     ui_views.push_back({.format = format, .mapping = mapping, .view = std::move(view)});
     return *ui_views.back().view;
 }
@@ -643,13 +561,8 @@ vk::ImageView InfTaaFsr::DepthView() {
     if (ui_depth_view) {
         return *ui_depth_view;
     }
-    const auto device = instance.GetDevice();
-    ui_depth_view = Check(device.createImageViewUnique({
-        .image = static_cast<vk::Image>(ui_depth),
-        .viewType = vk::ImageViewType::e2D,
-        .format = ui_depth_format,
-        .subresourceRange = {ui_depth_aspect, 0, 1, 0, 1},
-    }));
+    ui_depth_view = UpscaleVk::CreateUniqueView2D(
+        instance.GetDevice(), static_cast<vk::Image>(ui_depth), ui_depth_format, ui_depth_aspect);
     return *ui_depth_view;
 }
 
@@ -661,18 +574,10 @@ void InfTaaFsr::TransitionHost(vk::Image image, vk::ImageAspectFlags aspect,
         return;
     }
     scheduler.EndRendering();
-    const vk::ImageMemoryBarrier2 barrier{
-        .srcStageMask = src_stage,
-        .srcAccessMask = src_access,
-        .dstStageMask = dst_stage,
-        .dstAccessMask = dst_access,
-        .oldLayout = old_layout,
-        .newLayout = new_layout,
-        .image = image,
-        .subresourceRange = {aspect, 0, 1, 0, 1},
-    };
-    scheduler.Record([barrier](vk::CommandBuffer cmd) {
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    scheduler.Record([image, aspect, old_layout, new_layout, src_stage, src_access, dst_stage,
+                      dst_access](vk::CommandBuffer cmd) {
+        UpscaleVk::BarrierImage2(cmd, image, aspect, old_layout, src_stage, src_access, new_layout,
+                                 dst_stage, dst_access);
     });
 }
 
@@ -1160,21 +1065,10 @@ bool InfTaaFsr::RedirectDepth(VideoCore::ImageId image, TemporalUpscaler::Target
             scheduler.DeferOperation([old = std::move(old)] {});
         }
         ui_depth_view.reset();
-        const auto allocator = instance.GetAllocator();
-        const auto device = instance.GetDevice();
-        ui_depth = VideoCore::HostImage(device, allocator);
-        ui_depth.Create(vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = depth.info.pixel_format,
-            .extent = {output_width, output_height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment |
-                     vk::ImageUsageFlagBits::eTransferDst,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        });
+        ui_depth = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+            instance.GetDevice(), instance.GetAllocator(), depth.info.pixel_format, output_width,
+            output_height,
+            vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eTransferDst);
         ui_depth_layout = vk::ImageLayout::eUndefined;
         ui_depth_format = depth.info.pixel_format;
         ui_depth_aspect = depth.info.props.has_stencil

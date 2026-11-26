@@ -4,17 +4,17 @@
 #include "shim/bb_env.h"
 #include "bbport_toggles.h"
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <deque>
-#include <fstream>
-#include <string>
-#include <thread>
-#include <utility>
 #include <vector>
+#include <utility>
+#include <thread>
+#include <string>
+#include <fstream>
+#include <deque>
+#include <cstdlib>
+#include <cstdio>
+#include <chrono>
+#include <atomic>
+#include <algorithm>
 
 #include "ffx_vk_fsr4_v07.h"
 #include "ffx_vk_fsr4_v07_assets.h"
@@ -225,17 +225,23 @@ struct Fsr4Upscaler::Impl {
         }
         backend_ok = true;
 
-        ffxCreateContextDescUpscale desc{};
-        desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-        desc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+        const u32 aligned_w = (ow + 7u) & ~7u;
+        const u32 aligned_h = (oh + 7u) & ~7u;
+        ffxCreateContextDescUpscale up_ci{};
         // Any preset's render size fits: the context is not recreated for a size change.
-        desc.maxRenderSize = {(ow + 7) & ~7u, (oh + 7) & ~7u};
-        desc.maxUpscaleSize = {(ow + 7) & ~7u, (oh + 7) & ~7u};
-        ffxFsr4V07SetBackendInterface(&backend);
-        const auto created = ffxFsr4V07CreateContext(&context, &desc.header, nullptr);
-        ffxFsr4V07SetBackendInterface(nullptr);
-        if (created != FFX_API_RETURN_OK) {
-            Fail("provider context creation failed (" + std::to_string(created) + ")", true);
+        up_ci.maxUpscaleSize = {.width = aligned_w, .height = aligned_h};
+        up_ci.maxRenderSize = up_ci.maxUpscaleSize;
+        up_ci.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+        up_ci.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+
+        const auto create_with_backend = [&] {
+            ffxFsr4V07SetBackendInterface(&backend);
+            const auto res = ffxFsr4V07CreateContext(&context, &up_ci.header, nullptr);
+            ffxFsr4V07SetBackendInterface(nullptr);
+            return res;
+        };
+        if (const auto status = create_with_backend(); status != FFX_API_RETURN_OK) {
+            Fail("provider context creation failed (" + std::to_string(status) + ")", true);
             return false;
         }
         context_ok = true;
@@ -249,24 +255,24 @@ struct Fsr4Upscaler::Impl {
 
     void Retire() {
         while (!in_flight.empty() && scheduler.IsFree(in_flight.front().second)) {
-            ffxFsr4VkRetireFrame(&backend, in_flight.front().first);
+            const u64 retired_frame = in_flight.front().first;
             in_flight.pop_front();
+            ffxFsr4VkRetireFrame(&backend, retired_frame);
         }
     }
 
     VkResult Register(const Image& image, VkAccessFlags access) {
-        const FfxFsr4VkExternalImageState state{
-            .structSize = sizeof(FfxFsr4VkExternalImageState),
-            .image = image.image,
-            .view = image.view,
-            .layout = VK_IMAGE_LAYOUT_GENERAL,
-            .stageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            .accessMask = access,
-            .restoreLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .restoreStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            .restoreAccessMask = access,
-        };
-        return ffxFsr4VkSetExternalImageState(&backend, &state);
+        FfxFsr4VkExternalImageState ext_state{};
+        ext_state.accessMask = access;
+        ext_state.restoreAccessMask = access;
+        ext_state.layout = VK_IMAGE_LAYOUT_GENERAL;
+        ext_state.restoreLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ext_state.stageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        ext_state.restoreStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        ext_state.view = image.view;
+        ext_state.image = image.image;
+        ext_state.structSize = sizeof(ext_state);
+        return ffxFsr4VkSetExternalImageState(&backend, &ext_state);
     }
 
     /// A replay for the menu's fsr4_model (BbSettings::Fsr4Model); also tells the menu which
@@ -539,46 +545,48 @@ struct Fsr4Upscaler::Impl {
                 return false;
             }
         }
-        const auto resource = [](const Image& image, u32 format, u32 state) {
-            FfxApiResource r{};
-            r.resource = reinterpret_cast<void*>(VkImageView(image.view));
-            r.description.type = FFX_RESOURCE_TYPE_TEXTURE2D;
-            r.description.format = format;
-            r.description.width = image.width;
-            r.description.height = image.height;
-            r.description.depth = 1;
-            r.description.mipCount = 1;
-            r.state = state;
-            return r;
+        const auto to_ffx_resource = [](const Image& img, u32 fmt, u32 state) {
+            return FfxApiResource{
+                .resource = reinterpret_cast<void*>(VkImageView(img.view)),
+                .description =
+                    {
+                        .type = FFX_RESOURCE_TYPE_TEXTURE2D,
+                        .format = fmt,
+                        .width = img.width,
+                        .height = img.height,
+                        .depth = 1u,
+                        .mipCount = 1u,
+                    },
+                .state = state,
+            };
         };
-        ffxDispatchDescUpscale d{};
-        d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-        d.commandList = reinterpret_cast<void*>(VkCommandBuffer(f.cmdbuf));
-        d.color = resource(f.color, FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT,
-                           FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        d.depth = resource(f.depth, FFX_SURFACE_FORMAT_R32_FLOAT,
-                           FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        d.motionVectors = resource(f.motion, FFX_SURFACE_FORMAT_R16G16_FLOAT,
-                                   FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        d.output = resource(f.output, FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT,
-                            FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-        d.jitterOffset = {f.jitter[0], f.jitter[1]};
-        // Vectors are in render pixels; the provider divides by the render size.
-        d.motionVectorScale = {1.0f,
-                               BbToggle::Disabled(BbToggle::Fsr4MotionYFlip) ? -1.0f : 1.0f};
-        d.renderSize = {f.render_width, f.render_height};
-        d.upscaleSize = {f.output.width, f.output.height};
-        d.enableSharpening = f.sharpen && f.sharpness > 0.0f;
-        d.sharpness = f.sharpness;
-        d.enableAutoExposure = f.auto_exposure;
-        d.frameTimeDelta = f.frame_ms;
-        d.preExposure = 1.0f;
-        d.reset = f.reset;
-        d.cameraNear = f.near_plane;
-        d.cameraFar = f.far_plane;
-        d.cameraFovAngleVertical = f.vertical_fov;
-        d.viewSpaceToMetersFactor = 1.0f;
-        if (const auto result = ffxFsr4V07Dispatch(&context, &d.header);
+        ffxDispatchDescUpscale dispatch{};
+        dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        dispatch.commandList = reinterpret_cast<void*>(VkCommandBuffer(f.cmdbuf));
+        dispatch.output = to_ffx_resource(f.output, FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+                                          FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatch.motionVectors = to_ffx_resource(f.motion, FFX_SURFACE_FORMAT_R16G16_FLOAT,
+                                                 FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.depth =
+            to_ffx_resource(f.depth, FFX_SURFACE_FORMAT_R32_FLOAT, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.color = to_ffx_resource(f.color, FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT,
+                                         FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        dispatch.upscaleSize = {f.output.width, f.output.height};
+        dispatch.renderSize = {f.render_width, f.render_height};
+        dispatch.jitterOffset = {f.jitter[0], f.jitter[1]};
+        dispatch.motionVectorScale = {
+            1.0f, BbToggle::Disabled(BbToggle::Fsr4MotionYFlip) ? -1.0f : 1.0f};
+        dispatch.enableAutoExposure = f.auto_exposure;
+        dispatch.enableSharpening = f.sharpen && f.sharpness > 0.0f;
+        dispatch.sharpness = f.sharpness;
+        dispatch.reset = f.reset;
+        dispatch.preExposure = 1.0f;
+        dispatch.frameTimeDelta = f.frame_ms;
+        dispatch.viewSpaceToMetersFactor = 1.0f;
+        dispatch.cameraFovAngleVertical = f.vertical_fov;
+        dispatch.cameraFar = f.far_plane;
+        dispatch.cameraNear = f.near_plane;
+        if (const auto result = ffxFsr4V07Dispatch(&context, &dispatch.header);
             result != FFX_API_RETURN_OK) {
             Fail("dispatch failed (" + std::to_string(result) + ")", false);
             abandon();

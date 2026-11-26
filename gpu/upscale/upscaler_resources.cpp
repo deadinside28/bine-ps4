@@ -49,6 +49,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "textures/texture_cache.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "upscale/upscaler_internal.h"
 
 namespace Vulkan {
@@ -126,69 +127,22 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     const auto allocator = instance.GetAllocator();
     motion_view.reset();
     output_view.reset();
-    motion_image = VideoCore::HostImage(device, allocator);
-    motion_image.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16Sfloat,
-        .extent = {w, h, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    output_image = VideoCore::HostImage(device, allocator);
-    output_image.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .extent = {ow, oh, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                 vk::ImageUsageFlagBits::eTransferSrc,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    output_view = Check(device.createImageViewUnique({
-        .image = vk::Image(output_image),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
-    motion_view = Check(device.createImageViewUnique({
-        .image = vk::Image(motion_image),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
     const auto make_image = [&](VideoCore::HostImage& image, vk::UniqueImageView& view,
                                 vk::Format format, vk::ImageUsageFlags usage, u32 iw = 0,
-                                u32 ih = 0, vk::ImageAspectFlags aspect =
-                                                vk::ImageAspectFlagBits::eColor,
+                                u32 ih = 0,
+                                vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor,
                                 vk::ImageCreateFlags flags = {}) {
         view.reset();
-        image = VideoCore::HostImage(device, allocator);
-        image.Create(vk::ImageCreateInfo{
-            .flags = flags,
-            .imageType = vk::ImageType::e2D,
-            .format = format,
-            .extent = {iw ? iw : w, ih ? ih : h, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = usage,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        });
-        view = Check(device.createImageViewUnique({
-            .image = vk::Image(image),
-            .viewType = vk::ImageViewType::e2D,
-            .format = format,
-            .subresourceRange = {aspect, 0, 1, 0, 1},
-        }));
+        image = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+            device, allocator, format, iw ? iw : w, ih ? ih : h, usage, flags);
+        view = UpscaleVk::CreateUniqueView2D(device, vk::Image(image), format, aspect);
     };
+    make_image(motion_image, motion_view, vk::Format::eR16G16Sfloat,
+               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
+    make_image(output_image, output_view, vk::Format::eR16G16B16A16Sfloat,
+               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                   vk::ImageUsageFlagBits::eTransferSrc,
+               ow, oh);
     make_image(opaque_image, opaque_view, vk::Format::eR16G16B16A16Sfloat,
                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst |
                    vk::ImageUsageFlagBits::eTransferSrc);
@@ -244,66 +198,32 @@ void TemporalUpscaler::CreatePipelines() {
         return;
     }
     const auto device = instance.GetDevice();
+    const auto init_stage = [&](std::span<const vk::DescriptorSetLayoutBinding> bindings,
+                                u32 push_size, vk::UniqueDescriptorSetLayout& desc,
+                                vk::UniquePipelineLayout& pipe_layout) {
+        desc = UpscaleVk::CreatePushComputeSetLayout(device, bindings);
+        pipe_layout = UpscaleVk::CreateComputePushLayout(device, *desc, push_size);
+    };
     const auto storage_layout = [&](u32 count, vk::UniqueDescriptorSetLayout& layout,
                                     vk::UniquePipelineLayout& pipeline_layout, u32 push_size) {
         std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
         for (u32 i = 0; i < count; ++i) {
-            bindings[i] = {.binding = i,
-                           .descriptorType = vk::DescriptorType::eStorageImage,
-                           .descriptorCount = 1,
-                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+            bindings[i] = UpscaleVk::ComputeBinding(i, vk::DescriptorType::eStorageImage);
         }
-        layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = count,
-            .pBindings = bindings.data(),
-        }));
-        const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                         .offset = 0,
-                                         .size = push_size};
-        pipeline_layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1,
-            .pSetLayouts = &*layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &push,
-        }));
+        init_stage(std::span(bindings.data(), count), push_size, layout, pipeline_layout);
     };
-    const auto compute = [&](const auto& code, vk::PipelineLayout layout) {
-        const auto module = CompileSPV(code, device);
-        auto pipeline = Check(device.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                              .module = module,
-                              .pName = "main"},
-                    .layout = layout,
-                }));
-        device.destroyShaderModule(module);
-        return pipeline;
+    const auto compute = [&](std::span<const u32> code, vk::PipelineLayout layout) {
+        return UpscaleVk::CreateComputePipelineFromWords(device, layout, code);
     };
     {
         // Merge: three storage images, then the motion and object motion images (debug).
         std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
-            bindings[i] = {.binding = i,
-                           .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
-                                                   : vk::DescriptorType::eSampledImage,
-                           .descriptorCount = 1,
-                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+            const auto kind = i < 3 ? vk::DescriptorType::eStorageImage
+                                    : vk::DescriptorType::eSampledImage;
+            bindings[i] = UpscaleVk::ComputeBinding(i, kind);
         }
-        merge_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = u32(bindings.size()),
-            .pBindings = bindings.data(),
-        }));
-        const vk::PushConstantRange push{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                         .offset = 0,
-                                         .size = sizeof(u32)};
-        merge_pipeline_layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1,
-            .pSetLayouts = &*merge_desc_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &push,
-        }));
+        init_stage(bindings, sizeof(u32), merge_desc_layout, merge_pipeline_layout);
     }
     merge_pipeline = compute(UPSCALE_MERGE_COMP, *merge_pipeline_layout);
     storage_layout(3, reactive_desc_layout, reactive_pipeline_layout, 3 * sizeof(float));
@@ -315,86 +235,46 @@ void TemporalUpscaler::CreatePipelines() {
     storage_layout(1, fsr4_encode_desc_layout, fsr4_encode_pipeline_layout, sizeof(u32));
     fsr4_encode_pipeline = compute(FSR4_ENCODE_COMP, *fsr4_encode_pipeline_layout);
     {
-        const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
-            {.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage,
-             .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 1, .descriptorType = vk::DescriptorType::eStorageImage,
-             .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        }};
-        fsr4_decode_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, sizeof(u32)};
-        fsr4_decode_pipeline_layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1, .pSetLayouts = &*fsr4_decode_desc_layout,
-            .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
+        const std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {
+            UpscaleVk::ComputeBinding(0, vk::DescriptorType::eSampledImage),
+            UpscaleVk::ComputeBinding(1, vk::DescriptorType::eStorageImage),
+        };
+        init_stage(bindings, sizeof(u32), fsr4_decode_desc_layout, fsr4_decode_pipeline_layout);
         fsr4_decode_pipeline = compute(FSR4_DECODE_COMP, *fsr4_decode_pipeline_layout);
     }
     {
-        std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
-        for (u32 i = 0; i < bindings.size(); ++i) {
-            bindings[i] = {.binding = i,
-                           .descriptorType = i < 2 ? vk::DescriptorType::eCombinedImageSampler
-                                                   : vk::DescriptorType::eStorageImage,
-                           .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute};
-        }
-        fsr4_reactive_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, 5 * sizeof(float)};
-        fsr4_reactive_pipeline_layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1, .pSetLayouts = &*fsr4_reactive_desc_layout,
-            .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
-        fsr4_linear_sampler = Check(device.createSamplerUnique({
-            .magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
-            .mipmapMode = vk::SamplerMipmapMode::eNearest,
-            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeW = vk::SamplerAddressMode::eClampToEdge}));
+        const std::array<vk::DescriptorSetLayoutBinding, 3> bindings = {
+            UpscaleVk::ComputeBinding(0, vk::DescriptorType::eCombinedImageSampler),
+            UpscaleVk::ComputeBinding(1, vk::DescriptorType::eCombinedImageSampler),
+            UpscaleVk::ComputeBinding(2, vk::DescriptorType::eStorageImage),
+        };
+        init_stage(bindings, 5 * sizeof(float), fsr4_reactive_desc_layout,
+                   fsr4_reactive_pipeline_layout);
+        fsr4_linear_sampler =
+            UpscaleVk::CreateClampSampler(device, vk::Filter::eLinear,
+                                          vk::SamplerAddressMode::eClampToEdge, 0.0f);
         fsr4_reactive_pipeline = compute(FSR4_REACTIVE_COMP, *fsr4_reactive_pipeline_layout);
     }
     {
         std::array<vk::DescriptorSetLayoutBinding, 7> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
-            bindings[i] = {.binding = i,
-                .descriptorType = i < 4 ? vk::DescriptorType::eCombinedImageSampler
-                                        : vk::DescriptorType::eStorageImage,
-                .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute};
+            const auto kind = i < 4 ? vk::DescriptorType::eCombinedImageSampler
+                                    : vk::DescriptorType::eStorageImage;
+            bindings[i] = UpscaleVk::ComputeBinding(i, kind);
         }
-        taa_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, 64};
-        taa_pipeline_layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1, .pSetLayouts = &*taa_desc_layout,
-            .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
-        taa_sampler = Check(device.createSamplerUnique({
-            .magFilter = vk::Filter::eNearest, .minFilter = vk::Filter::eNearest,
-            .mipmapMode = vk::SamplerMipmapMode::eNearest,
-            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeW = vk::SamplerAddressMode::eClampToEdge}));
+        init_stage(bindings, 64, taa_desc_layout, taa_pipeline_layout);
+        taa_sampler = UpscaleVk::CreateClampSampler(device, vk::Filter::eNearest,
+                                                    vk::SamplerAddressMode::eClampToEdge, 0.0f);
         taa_pipeline = compute(TAA_COMP, *taa_pipeline_layout);
     }
     if (!easu_pipeline) {
-        const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
-            {.binding = 0, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-             .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            {.binding = 1, .descriptorType = vk::DescriptorType::eStorageImage,
-             .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}}};
-        easu_desc_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, 6 * sizeof(u32)};
-        easu_pipeline_layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1, .pSetLayouts = &*easu_desc_layout,
-            .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
-        easu_sampler = Check(device.createSamplerUnique({
-            .magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
-            .mipmapMode = vk::SamplerMipmapMode::eNearest,
-            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeW = vk::SamplerAddressMode::eClampToEdge}));
+        const std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {
+            UpscaleVk::ComputeBinding(0, vk::DescriptorType::eCombinedImageSampler),
+            UpscaleVk::ComputeBinding(1, vk::DescriptorType::eStorageImage),
+        };
+        init_stage(bindings, 6 * sizeof(u32), easu_desc_layout, easu_pipeline_layout);
+        easu_sampler = UpscaleVk::CreateClampSampler(device, vk::Filter::eLinear,
+                                                     vk::SamplerAddressMode::eClampToEdge, 0.0f);
         easu_pipeline = compute(FSR1_EASU_COMP, *easu_pipeline_layout);
     }
 }

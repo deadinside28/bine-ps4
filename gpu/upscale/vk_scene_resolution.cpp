@@ -13,6 +13,7 @@
 #include "render/scheduler.h"
 #include "vulkan/shader_module.h"
 #include "textures/texture_cache.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "bbgpu/shaders/depth_resample_frag.h"
 #include "bbgpu/shaders/depth_stencil_resample_frag.h"
 #include "bbgpu/shaders/depth_stencil_bits_frag.h"
@@ -259,9 +260,9 @@ void SceneTargets::EndClear(VideoCore::Image& image, const VideoCore::Subresourc
         auto& e = *it->second;
         Transition(e, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferDstOptimal,
                    vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite);
-        scheduler.Record([image = vk::Image(e.image), color](vk::CommandBuffer cmd) {
-            cmd.clearColorImage(image, vk::ImageLayout::eTransferDstOptimal, color,
-                                vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1});
+        const auto clear_range = UpscaleVk::Subresource2D(vk::ImageAspectFlagBits::eColor);
+        scheduler.Record([target = vk::Image(e.image), color, clear_range](vk::CommandBuffer cmd) {
+            cmd.clearColorImage(target, vk::ImageLayout::eTransferDstOptimal, color, clear_range);
         });
         e.state.CopiedToProxy(); // both hold the clear value
     }
@@ -269,15 +270,12 @@ void SceneTargets::EndClear(VideoCore::Image& image, const VideoCore::Subresourc
 void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLayout layout,
                                vk::PipelineStageFlags2 stages, vk::AccessFlags2 access) {
     scheduler.EndRendering();
-    const vk::ImageMemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = stages, .dstAccessMask = access,
-        .oldLayout = e.layout, .newLayout = layout,
-        .image = e.image, .subresourceRange = {aspect, 0, 1, 0, 1},
-    };
-    scheduler.Record([barrier](vk::CommandBuffer cmd) {
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    scheduler.Record([image = vk::Image(e.image), aspect, old_layout = e.layout, layout, stages,
+                      access](vk::CommandBuffer cmd) {
+        UpscaleVk::BarrierImage2(cmd, image, aspect, old_layout,
+                                 vk::PipelineStageFlagBits2::eAllCommands,
+                                 vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+                                 layout, stages, access);
     });
     e.layout = layout;
 }
@@ -328,24 +326,31 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
                to_native ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eTransferDstOptimal,
                vk::PipelineStageFlagBits2::eTransfer,
                to_native ? vk::AccessFlagBits2::eTransferRead : vk::AccessFlagBits2::eTransferWrite);
-    const vk::Offset3D native{s32(std::max(1u, original.info.size.width >> e.level)),
-                              s32(std::max(1u, original.info.size.height >> e.level)), 1};
-    const vk::Offset3D reduced{s32(e.image.image_ci.extent.width),
-                               s32(e.image.image_ci.extent.height), 1};
-    for (auto aspect : {vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
-                        vk::ImageAspectFlagBits::eStencil}) {
-        if (!(original.aspect_mask & aspect)) continue;
-        const vk::ImageBlit region{
-            .srcSubresource = {aspect, to_native ? 0u : e.level, 0, 1},
-            .srcOffsets = std::array{vk::Offset3D{}, to_native ? reduced : native},
-            .dstSubresource = {aspect, to_native ? e.level : 0u, 0, 1},
-            .dstOffsets = std::array{vk::Offset3D{}, to_native ? native : reduced},
-        };
-        // Nearest preserves depth/stencil and avoids assuming linear blit support for
-        // integer G-buffer formats. FSR reconstructs color at the HDR scene boundary.
-        scheduler.Record([src,dst,region](vk::CommandBuffer cmd) {
+    const vk::Offset3D full_ext{s32(std::max(1u, original.info.size.width >> e.level)),
+                                  s32(std::max(1u, original.info.size.height >> e.level)), 1};
+    const vk::Offset3D proxy_ext{s32(e.image.image_ci.extent.width),
+                                   s32(e.image.image_ci.extent.height), 1};
+    const std::array aspect_bits{
+        vk::ImageAspectFlagBits::eColor,
+        vk::ImageAspectFlagBits::eDepth,
+        vk::ImageAspectFlagBits::eStencil,
+    };
+    const vk::Offset3D src_hi = to_native ? proxy_ext : full_ext;
+    const vk::Offset3D dst_hi = to_native ? full_ext : proxy_ext;
+    const u32 src_mip = to_native ? 0u : e.level;
+    const u32 dst_mip = to_native ? e.level : 0u;
+    for (const vk::ImageAspectFlagBits bit : aspect_bits) {
+        if (!(original.aspect_mask & bit)) {
+            continue;
+        }
+        vk::ImageBlit blit_op{};
+        blit_op.srcSubresource = vk::ImageSubresourceLayers{bit, src_mip, 0u, 1u};
+        blit_op.dstSubresource = vk::ImageSubresourceLayers{bit, dst_mip, 0u, 1u};
+        blit_op.srcOffsets[1] = src_hi;
+        blit_op.dstOffsets[1] = dst_hi;
+        scheduler.Record([src, dst, blit_op](vk::CommandBuffer cmd) {
             cmd.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
-                          vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
+                          vk::ImageLayout::eTransferDstOptimal, blit_op, vk::Filter::eNearest);
         });
     }
     if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();
@@ -360,10 +365,7 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
     const auto make_view = [&](vk::Image image, vk::ImageAspectFlags aspect,
                                vk::ImageUsageFlags usage) {
         const vk::ImageViewUsageCreateInfo usage_ci{.usage = usage};
-        return Check(device.createImageView({
-            .pNext = &usage_ci, .image = image, .viewType = vk::ImageViewType::e2D,
-            .format = format, .subresourceRange = {aspect, 0, 1, 0, 1},
-        }));
+        return UpscaleVk::CreateRawView2D(device, image, format, aspect, &usage_ci);
     };
     const auto depth_view = make_view(src, vk::ImageAspectFlagBits::eDepth,
                                       vk::ImageUsageFlagBits::eSampled);
@@ -397,16 +399,12 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
             .pStencilAttachment = stencil ? &stencil_attachment : nullptr,
         });
         const std::array infos{
-            vk::DescriptorImageInfo{{}, depth_view, vk::ImageLayout::eShaderReadOnlyOptimal},
-            vk::DescriptorImageInfo{{}, stencil_view, vk::ImageLayout::eShaderReadOnlyOptimal},
+            UpscaleVk::DescriptorView(depth_view, vk::ImageLayout::eShaderReadOnlyOptimal),
+            UpscaleVk::DescriptorView(stencil_view, vk::ImageLayout::eShaderReadOnlyOptimal),
         };
         const std::array writes{
-            vk::WriteDescriptorSet{.dstBinding = 0, .descriptorCount = 1,
-                                   .descriptorType = vk::DescriptorType::eSampledImage,
-                                   .pImageInfo = &infos[0]},
-            vk::WriteDescriptorSet{.dstBinding = 1, .descriptorCount = 1,
-                                   .descriptorType = vk::DescriptorType::eSampledImage,
-                                   .pImageInfo = &infos[1]},
+            UpscaleVk::ImageWrite(0, vk::DescriptorType::eSampledImage, &infos[0]),
+            UpscaleVk::ImageWrite(1, vk::DescriptorType::eSampledImage, &infos[1]),
         };
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0,
                                  vk::ArrayProxy<const vk::WriteDescriptorSet>(
@@ -453,74 +451,88 @@ void SceneTargets::CreateResampleResources() {
             vk::UniqueShaderModule(CompileSPV(DEPTH_STENCIL_BITS_FRAG, device), device);
     }
     const std::array bindings{
-        vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eSampledImage, 1,
-                                       vk::ShaderStageFlagBits::eFragment},
-        vk::DescriptorSetLayoutBinding{1, vk::DescriptorType::eSampledImage, 1,
-                                       vk::ShaderStageFlagBits::eFragment},
+        UpscaleVk::StageBinding(0, vk::DescriptorType::eSampledImage,
+                                vk::ShaderStageFlagBits::eFragment),
+        UpscaleVk::StageBinding(1, vk::DescriptorType::eSampledImage,
+                                vk::ShaderStageFlagBits::eFragment),
     };
-    resample_set_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = u32(bindings.size()), .pBindings = bindings.data(),
-    }));
-    const auto set_layout = *resample_set_layout;
-    const vk::PushConstantRange push{vk::ShaderStageFlagBits::eFragment, 0, sizeof(u32)};
-    resample_layout = Check(device.createPipelineLayoutUnique({
-        .setLayoutCount = 1, .pSetLayouts = &set_layout,
-        .pushConstantRangeCount = 1, .pPushConstantRanges = &push,
-    }));
+    resample_set_layout = UpscaleVk::CreatePushComputeSetLayout(device, bindings);
+    resample_layout = UpscaleVk::CreateComputePushLayout(
+        device, *resample_set_layout, sizeof(u32), vk::ShaderStageFlagBits::eFragment);
 }
 vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
     const bool stencil_bits = stencil && !depth_stencil_frag;
     const std::pair key{format, stencil};
     for (const auto& [k, pipeline] : resample_pipelines) if (k == key) return *pipeline;
-    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
-        .topology = vk::PrimitiveTopology::eTriangleList,
-    };
-    const vk::PipelineMultisampleStateCreateInfo multisampling{
-        .rasterizationSamples = vk::SampleCountFlagBits::e1,
-    };
+
+    vk::PipelineInputAssemblyStateCreateInfo ia_state{};
+    ia_state.topology = vk::PrimitiveTopology::eTriangleList;
+
+    vk::PipelineMultisampleStateCreateInfo msaa_state{};
+    msaa_state.rasterizationSamples = vk::SampleCountFlagBits::e1;
+
     // Reference, compare and write masks are static; the exported value replaces the reference.
-    const vk::StencilOpState stencil_op{
-        .failOp = vk::StencilOp::eReplace, .passOp = vk::StencilOp::eReplace,
-        .depthFailOp = vk::StencilOp::eReplace, .compareOp = vk::CompareOp::eAlways,
-        .compareMask = 0xff, .writeMask = 0xff, .reference = 0,
+    vk::StencilOpState stencil_op{};
+    stencil_op.failOp = vk::StencilOp::eReplace;
+    stencil_op.passOp = vk::StencilOp::eReplace;
+    stencil_op.depthFailOp = vk::StencilOp::eReplace;
+    stencil_op.compareOp = vk::CompareOp::eAlways;
+    stencil_op.compareMask = 0xffU;
+    stencil_op.writeMask = 0xffU;
+
+    vk::PipelineDepthStencilStateCreateInfo ds_state{};
+    ds_state.depthTestEnable = VK_TRUE;
+    ds_state.depthWriteEnable = VK_TRUE;
+    ds_state.depthCompareOp = vk::CompareOp::eAlways;
+    ds_state.stencilTestEnable = stencil ? VK_TRUE : VK_FALSE;
+    ds_state.front = stencil_op;
+    ds_state.back = stencil_op;
+
+    const std::array dyn_states{
+        vk::DynamicState::eViewportWithCount,
+        vk::DynamicState::eScissorWithCount,
+        vk::DynamicState::eStencilWriteMask,
+        vk::DynamicState::eStencilReference,
     };
-    const vk::PipelineDepthStencilStateCreateInfo depth_state{
-        .depthTestEnable = true, .depthWriteEnable = true,
-        .depthCompareOp = vk::CompareOp::eAlways,
-        .stencilTestEnable = stencil, .front = stencil_op, .back = stencil_op,
-    };
-    const std::array dynamic_states{vk::DynamicState::eViewportWithCount,
-                                    vk::DynamicState::eScissorWithCount,
-                                    vk::DynamicState::eStencilWriteMask,
-                                    vk::DynamicState::eStencilReference};
-    const vk::PipelineDynamicStateCreateInfo dynamic_info{
-        .dynamicStateCount = stencil_bits ? 4u : 2u, .pDynamicStates = dynamic_states.data(),
-    };
-    const std::array stages{
-        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex,
-                                          .module = *fs_tri_vert, .pName = "main"},
-        vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
-                                          .module = stencil ? (stencil_bits ? *stencil_bits_frag :
-                                                             *depth_stencil_frag) : *depth_frag,
-                                          .pName = "main"},
-    };
-    const vk::PipelineRenderingCreateInfo rendering{
-        .depthAttachmentFormat = format,
-        .stencilAttachmentFormat = stencil ? format : vk::Format::eUndefined,
-    };
-    const vk::PipelineColorBlendStateCreateInfo color_blending{};
-    const vk::PipelineViewportStateCreateInfo viewport_info{};
-    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
-    const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.f};
-    auto pipeline = Check(instance.GetDevice().createGraphicsPipelineUnique(VK_NULL_HANDLE, {
-        .pNext = &rendering, .stageCount = u32(stages.size()), .pStages = stages.data(),
-        .pVertexInputState = &vertex_input, .pInputAssemblyState = &input_assembly,
-        .pViewportState = &viewport_info, .pRasterizationState = &raster,
-        .pMultisampleState = &multisampling, .pDepthStencilState = &depth_state,
-        .pColorBlendState = &color_blending, .pDynamicState = &dynamic_info,
-        .layout = *resample_layout,
-    }));
+    vk::PipelineDynamicStateCreateInfo dyn_state{};
+    dyn_state.dynamicStateCount = stencil_bits ? 4U : 2U;
+    dyn_state.pDynamicStates = dyn_states.data();
+
+    const vk::ShaderModule chosen_frag =
+        stencil ? (stencil_bits ? *stencil_bits_frag : *depth_stencil_frag) : *depth_frag;
+    std::array<vk::PipelineShaderStageCreateInfo, 2> stages{};
+    stages[0].stage = vk::ShaderStageFlagBits::eVertex;
+    stages[0].module = *fs_tri_vert;
+    stages[0].pName = "main";
+    stages[1].stage = vk::ShaderStageFlagBits::eFragment;
+    stages[1].module = chosen_frag;
+    stages[1].pName = "main";
+
+    vk::PipelineRenderingCreateInfo rendering{};
+    rendering.depthAttachmentFormat = format;
+    rendering.stencilAttachmentFormat = stencil ? format : vk::Format::eUndefined;
+
+    vk::PipelineColorBlendStateCreateInfo color_blend{};
+    vk::PipelineViewportStateCreateInfo vp_state{};
+    vk::PipelineVertexInputStateCreateInfo vi_state{};
+    vk::PipelineRasterizationStateCreateInfo rs_state{};
+    rs_state.lineWidth = 1.0f;
+
+    vk::GraphicsPipelineCreateInfo gp_info{};
+    gp_info.pNext = &rendering;
+    gp_info.stageCount = static_cast<u32>(stages.size());
+    gp_info.pStages = stages.data();
+    gp_info.pVertexInputState = &vi_state;
+    gp_info.pInputAssemblyState = &ia_state;
+    gp_info.pViewportState = &vp_state;
+    gp_info.pRasterizationState = &rs_state;
+    gp_info.pMultisampleState = &msaa_state;
+    gp_info.pDepthStencilState = &ds_state;
+    gp_info.pColorBlendState = &color_blend;
+    gp_info.pDynamicState = &dyn_state;
+    gp_info.layout = *resample_layout;
+
+    auto pipeline = Check(instance.GetDevice().createGraphicsPipelineUnique(VK_NULL_HANDLE, gp_info));
     const auto result = *pipeline;
     resample_pipelines.emplace_back(key, std::move(pipeline));
     return result;
@@ -596,18 +608,17 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
                 vmaDestroyBuffer(instance.GetAllocator(), depth_copy_buffer, depth_copy_allocation);
                 depth_copy_buffer = VK_NULL_HANDLE;
             }
-            const VkBufferCreateInfo buffer_ci{
-                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                .size = bytes,
-                .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            };
-            const VmaAllocationCreateInfo alloc_ci{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-            if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &depth_copy_buffer,
-                                &depth_copy_allocation, nullptr) != VK_SUCCESS) {
+            auto alloc = UpscaleVk::AllocBuffer(
+                instance.GetAllocator(), bytes,
+                vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst, {},
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+            if (!alloc) {
                 depth_copy_buffer = VK_NULL_HANDLE;
                 depth_copy_size = 0;
                 return false;
             }
+            depth_copy_buffer = static_cast<VkBuffer>(alloc.handle);
+            depth_copy_allocation = alloc.allocation;
             depth_copy_size = bytes;
         }
         Transition(from, vk::ImageAspectFlagBits::eDepth, vk::ImageLayout::eTransferSrcOptimal,
@@ -616,35 +627,24 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
                    vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
         scheduler.Record([src_image = vk::Image(from.image), dst_image = vk::Image(to.image),
                           buffer = vk::Buffer(depth_copy_buffer), extent](vk::CommandBuffer cmd) {
+            constexpr auto copy_stage = vk::PipelineStageFlagBits2::eCopy;
             const vk::BufferImageCopy from_depth{
                 .imageSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
                 .imageExtent = extent,
             };
             cmd.copyImageToBuffer(src_image, vk::ImageLayout::eTransferSrcOptimal, buffer, from_depth);
-            const vk::BufferMemoryBarrier2 written{
-                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-                .buffer = buffer,
-                .size = VK_WHOLE_SIZE,
-            };
-            cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &written});
+            UpscaleVk::BarrierBuffer2(cmd, buffer, 0U, VK_WHOLE_SIZE, copy_stage,
+                                      vk::AccessFlagBits2::eTransferWrite, copy_stage,
+                                      vk::AccessFlagBits2::eTransferRead);
             const vk::BufferImageCopy to_color{
                 .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
                 .imageExtent = extent,
             };
             cmd.copyBufferToImage(buffer, dst_image, vk::ImageLayout::eTransferDstOptimal, to_color);
             // The next copy reuses the buffer: its reads of this one are done first.
-            const vk::BufferMemoryBarrier2 read{
-                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
-                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .buffer = buffer,
-                .size = VK_WHOLE_SIZE,
-            };
-            cmd.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &read});
+            UpscaleVk::BarrierBuffer2(cmd, buffer, 0U, VK_WHOLE_SIZE, copy_stage,
+                                      vk::AccessFlagBits2::eTransferRead, copy_stage,
+                                      vk::AccessFlagBits2::eTransferWrite);
         });
         to.state.ProxyWrite();
         dst.Content().flags |= VideoCore::ImageFlagBits::GpuModified;
@@ -719,10 +719,8 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
         ? (info.is_storage ? original.aspect_mask : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth))
         : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor);
     const auto format = original.info.props.is_depth ? original.backing->image.image_ci.format : info.format;
-    auto view = Check(instance.GetDevice().createImageViewUnique({
-        .image = e.image, .viewType = vk::ImageViewType::e2D, .format = format,
-        .components = info.mapping, .subresourceRange = {aspect,0,1,0,1},
-    }));
+    auto view = UpscaleVk::CreateUniqueView2D(instance.GetDevice(), e.image, format, aspect, nullptr,
+                                              info.mapping);
     const auto result = *view;
     e.views.emplace_back(info, std::move(view));
     return result;

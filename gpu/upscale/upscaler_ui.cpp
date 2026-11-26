@@ -48,6 +48,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "textures/texture_cache.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "upscale/upscaler_internal.h"
 
 namespace Vulkan {
@@ -90,49 +91,27 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
     ui_height = h;
     if (new_color) {
         ui_views.clear();
-        ui_image = VideoCore::HostImage(device, allocator);
-        ui_image.Create(vk::ImageCreateInfo{
-            .flags = vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage,
-            .imageType = vk::ImageType::e2D,
-            .format = color,
-            .extent = {w, h, 1},
-            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                     vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst |
-                     vk::ImageUsageFlagBits::eTransferSrc,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        });
+        ui_image = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+            device, allocator, color, w, h,
+            vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst |
+                vk::ImageUsageFlagBits::eTransferSrc,
+            vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage);
         ui_format = color;
         const auto props = instance.GetPhysicalDevice().getFormatProperties(color);
         if (props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage) {
-            ui_encode_view = Check(device.createImageViewUnique({
-                .image = vk::Image(ui_image),
-                .viewType = vk::ImageViewType::e2D,
-                .format = color,
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-            }));
+            ui_encode_view = UpscaleVk::CreateUniqueView2D(device, vk::Image(ui_image), color);
         }
     }
     if (new_depth) {
-        ui_depth_image = VideoCore::HostImage(device, allocator);
-        ui_depth_image.Create(vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = depth,
-            .extent = {w, h, 1},
-            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment |
-                     vk::ImageUsageFlagBits::eTransferDst,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        });
+        ui_depth_image = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+            device, allocator, depth, w, h,
+            vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eTransferDst);
         const auto aspect = vk::ImageAspectFlagBits::eDepth |
-            (depth == vk::Format::eD32SfloatS8Uint ? vk::ImageAspectFlagBits::eStencil
-                                                : vk::ImageAspectFlags{});
-        ui_depth_view = Check(device.createImageViewUnique({
-            .image = vk::Image(ui_depth_image), .viewType = vk::ImageViewType::e2D,
-            .format = depth, .subresourceRange = {aspect, 0, 1, 0, 1},
-        }));
+                            (depth == vk::Format::eD32SfloatS8Uint ? vk::ImageAspectFlagBits::eStencil
+                                                                   : vk::ImageAspectFlags{});
+        ui_depth_view =
+            UpscaleVk::CreateUniqueView2D(device, vk::Image(ui_depth_image), depth, aspect);
         ui_depth_format = depth;
     }
     std::printf("UI: native composition %ux%u (scene %ux%u), independent of FSR history\n",
@@ -152,7 +131,7 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
         runtime.FlushBarriers();
     }
-    const vk::ImageSubresourceRange range{aspect, 0, 1, 0, 1};
+    const auto range = UpscaleVk::Subresource2D(aspect);
     // Without blit support, UI depth is cleared but not copied from the scene.
     // UI elements will still depth-test correctly against the cleared buffer.
     vk::Image source{};
@@ -160,54 +139,46 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
     if (copy) {
         const auto& image = texture_cache.GetImage(depth_id);
         source = vk::Image(image.backing->image);
-        region = {
-            .srcSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
-            .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
-                vk::Offset3D{s32(image.info.size.width), s32(image.info.size.height), 1}},
-            .dstSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
-            .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
-                vk::Offset3D{s32(ui_width), s32(ui_height), 1}},
-        };
+        region = UpscaleVk::MakeBlit2D(vk::ImageAspectFlagBits::eDepth, 0, 0,
+                                       s32(image.info.size.width), s32(image.info.size.height), 0, 0,
+                                       s32(ui_width), s32(ui_height));
     }
     static const bool lean = !bb_env_off("BB_FSR4_LEAN");
     const bool skip_clear = lean && source && ui_depth_format == vk::Format::eD32Sfloat;
     // bbport: recorded on the recording thread (direct recording here waited for it to finish
     // everything queued, every frame).
-    scheduler.Record([depth = vk::Image(ui_depth_image), range, source, region,
+    scheduler.Record([depth = vk::Image(ui_depth_image), aspect, range, source, region,
                       skip_clear](vk::CommandBuffer cmd) {
-        vk::ImageMemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .oldLayout = vk::ImageLayout::eUndefined,
-            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .image = depth, .subresourceRange = range,
-        };
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        UpscaleVk::BarrierImage2(
+            cmd, depth, aspect, vk::ImageLayout::eUndefined,
+            vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eTransfer,
+            vk::AccessFlagBits2::eTransferWrite);
         if (!skip_clear) {
             cmd.clearDepthStencilImage(depth, vk::ImageLayout::eTransferDstOptimal,
                                        {.depth = 1.0f, .stencil = 0}, range);
         }
         if (source) {
             if (!skip_clear) {
-                barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
-                barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-                barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+                UpscaleVk::BarrierImage2(cmd, depth, aspect, vk::ImageLayout::eTransferDstOptimal,
+                                         vk::PipelineStageFlagBits2::eTransfer,
+                                         vk::AccessFlagBits2::eTransferWrite,
+                                         vk::ImageLayout::eTransferDstOptimal,
+                                         vk::PipelineStageFlagBits2::eTransfer,
+                                         vk::AccessFlagBits2::eTransferWrite);
             }
             cmd.blitImage(source, vk::ImageLayout::eTransferSrcOptimal, depth,
                           vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
         }
-        barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
-        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-        barrier.dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                               vk::PipelineStageFlagBits2::eLateFragmentTests;
-        barrier.dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-                                vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
-        barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-        barrier.newLayout = vk::ImageLayout::eGeneral;
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        UpscaleVk::BarrierImage2(
+            cmd, depth, aspect, vk::ImageLayout::eTransferDstOptimal,
+            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+            vk::ImageLayout::eGeneral,
+            vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                vk::PipelineStageFlagBits2::eLateFragmentTests,
+            vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                vk::AccessFlagBits2::eDepthStencilAttachmentWrite);
     });
 }
 
@@ -261,51 +232,36 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
         return s32(std::lround(float(size) * (high ? 1.0f + edge : 1.0f - edge) * 0.5f));
     };
     const float ex = screen_only ? edges[0] : 1.0f, ey = screen_only ? edges[1] : 1.0f;
-    const vk::ImageBlit region{
-        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-        .srcOffsets = std::array{
-            vk::Offset3D{part(source_width, ex, false), part(source_height, ey, false), 0},
-            vk::Offset3D{part(source_width, ex, true), part(source_height, ey, true), 1}},
-        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-        .dstOffsets = std::array{
-            vk::Offset3D{part(ui_width, ex, false), part(ui_height, ey, false), 0},
-            vk::Offset3D{part(ui_width, ex, true), part(ui_height, ey, true), 1}},
-    };
+    const auto region = UpscaleVk::MakeBlit2D(
+        vk::ImageAspectFlagBits::eColor, part(source_width, ex, false),
+        part(source_height, ey, false), part(source_width, ex, true),
+        part(source_height, ey, true), part(ui_width, ex, false), part(ui_height, ey, false),
+        part(ui_width, ex, true), part(ui_height, ey, true));
     scheduler.Record([source, source_layout, ui = vk::Image(ui_image), region,
                       screen_only](vk::CommandBuffer cmd) {
-        vk::ImageMemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .oldLayout = vk::ImageLayout::eUndefined,
-            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .image = ui,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        };
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        UpscaleVk::BarrierImage2(
+            cmd, ui, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
+            vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eTransfer,
+            vk::AccessFlagBits2::eTransferWrite);
         if (screen_only) {
             const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-            const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-            cmd.clearColorImage(ui, vk::ImageLayout::eTransferDstOptimal, black, all);
-            const vk::MemoryBarrier2 clear_then_blit{
-                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            };
-            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &clear_then_blit});
+            cmd.clearColorImage(ui, vk::ImageLayout::eTransferDstOptimal, black,
+                                UpscaleVk::Subresource2D());
+            UpscaleVk::BarrierMemory2(cmd, vk::PipelineStageFlagBits2::eTransfer,
+                                      vk::AccessFlagBits2::eTransferWrite,
+                                      vk::PipelineStageFlagBits2::eTransfer,
+                                      vk::AccessFlagBits2::eTransferWrite);
         }
         cmd.blitImage(source, source_layout, ui, vk::ImageLayout::eTransferDstOptimal, region,
                       vk::Filter::eLinear);
-        barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
-        barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-        barrier.dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-        barrier.dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
-                                vk::AccessFlagBits2::eColorAttachmentWrite;
-        barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-        barrier.newLayout = vk::ImageLayout::eGeneral;
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        UpscaleVk::BarrierImage2(
+            cmd, ui, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferDstOptimal,
+            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+            vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            vk::AccessFlagBits2::eColorAttachmentRead |
+                vk::AccessFlagBits2::eColorAttachmentWrite);
     });
     NoteReset(6); // returning to 3D must not reuse history from before a menu/loading screen
     done_this_frame = ui_phase = true;
