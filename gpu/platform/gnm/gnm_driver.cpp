@@ -14,7 +14,7 @@
 //   ahead: sceGnmSubmitDone(F) waits for frame F-1 only (an experiment).
 
 #include <algorithm>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <array>
 #include <atomic>
 #include <bit>
@@ -33,8 +33,6 @@
 #include "bbport_heap_sites.h"
 #include "bbport_timeline.h"
 #include "bbport_toggles.h"
-#include "common/assert.h"
-#include "common/logging/log.h"
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
 #include "core/libraries/libs.h"

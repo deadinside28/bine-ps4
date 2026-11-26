@@ -6,7 +6,7 @@
 // buffers to the command processor (submissions, compute queues, flips, end-of-frame pacing).
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace Core::Loader {
 class SymbolsResolver;

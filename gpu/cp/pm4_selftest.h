@@ -11,7 +11,7 @@
 #include <functional>
 #include <span>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbCp::Pm4SelfTest {
 

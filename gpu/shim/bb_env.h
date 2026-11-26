@@ -114,6 +114,8 @@ static inline void bb_env_apply_ready_preset(void) {
 /// expands BB_V2_READY=full, so every later read (here or through getenv) sees the preset.
 /// 0: not expanded, 1: one thread is expanding, 2: done: setenv must not run beside a getenv
 /// (glibc moves environ), and two first reads may start on two threads of the same TU.
+#ifndef BINE_BB_ENV_CORE_HELPERS_DEFINED
+#define BINE_BB_ENV_CORE_HELPERS_DEFINED
 static inline const char* bb_env(const char* name) {
     static int preset_state = 0;
     if (__atomic_load_n(&preset_state, __ATOMIC_ACQUIRE) != 2) {
@@ -151,6 +153,7 @@ static inline int bb_cpu_deck_opt(void) {
     }
     return on;
 }
+#endif // BINE_BB_ENV_CORE_HELPERS_DEFINED
 
 /// BB_SHADER_V2 with its default applied: unset or empty is "on" (the v2 translator draws);
 /// "0" and "off" select "off"; any other value is returned as it is.
@@ -192,6 +195,8 @@ static inline BbEnvReadyMode bb_env_ready_mode(void) {
     return BB_ENV_READY_OFF;
 }
 
+#ifndef BINE_BB_ENV_NUM_HELPERS_DEFINED
+#define BINE_BB_ENV_NUM_HELPERS_DEFINED
 /// The variable as a number (decimal, or hex after 0x), or `fallback` when it is not set or empty.
 static inline long long bb_env_int(const char* name, long long fallback) {
     const char* value = bb_env(name);
@@ -207,5 +212,6 @@ static inline double bb_env_float(const char* name, double fallback) {
     const char* value = bb_env(name);
     return value && value[0] ? strtod(value, NULL) : fallback;
 }
+#endif // BINE_BB_ENV_NUM_HELPERS_DEFINED
 
 #endif

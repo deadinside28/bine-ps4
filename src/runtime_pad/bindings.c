@@ -27,7 +27,7 @@ static const uint32_t input_buttons[IN_COUNT]={
     BTN_OPTIONS,BTN_TOUCHPAD,0,BTN_UP,BTN_DOWN,BTN_LEFT,BTN_RIGHT,
 };
 #define MAX_BIND 4
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 /* Mouse buttons and the wheel in key.<input> lines ("Mouse Left", "Wheel Down", ...): codes past
  * SDL's scancodes. They count only while the window holds the mouse for looking (gpu/shim
  * window.cpp): a click that takes the mouse is not an attack. */

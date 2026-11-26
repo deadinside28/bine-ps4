@@ -25,7 +25,8 @@
 //    blocked), 0x5562878 another input block (+0x2e4), 0x5128948 the region (5: Japan, circle
 //    confirms), 0x557fc60 the menu sound request (+8 its label: 0x49344e4 the cursor's move).
 #include "bloodborne_menu_pointer.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
+#include "shim/bine_host_bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,9 +43,6 @@
 #include "bbgpu.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_overlay.h"
-#include "bbport_toggles.h"
-#include "common/time_points.h"
-#include "common/types.h"
 
 namespace BbMenuPointer {
 namespace {

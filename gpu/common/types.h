@@ -6,6 +6,9 @@
 #include <array>
 #include <cstdint>
 
+#ifndef BINE_FIXED_WIDTH_TYPES_DEFINED
+#define BINE_FIXED_WIDTH_TYPES_DEFINED
+
 using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
@@ -35,3 +38,5 @@ constexpr unsigned long long operator""_MB(unsigned long long bine_n) {
 constexpr unsigned long long operator""_GB(unsigned long long bine_n) {
     return bine_n << 30;
 }
+
+#endif // BINE_FIXED_WIDTH_TYPES_DEFINED

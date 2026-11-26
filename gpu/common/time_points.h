@@ -9,6 +9,9 @@
 
 #include "common/types.h"
 
+#ifndef BINE_TIME_DEFINED
+#define BINE_TIME_DEFINED
+
 namespace BbTime {
 
 /// Seconds since the epoch (a name suffix or a log stamp).
@@ -30,3 +33,5 @@ inline double MillisecondsSince(std::chrono::steady_clock::time_point start) {
 }
 
 } // namespace BbTime
+
+#endif // BINE_TIME_DEFINED

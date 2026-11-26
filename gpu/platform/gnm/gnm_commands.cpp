@@ -8,8 +8,7 @@
 #include <cstring>
 
 #include "bbport_gnm_hooks.h"
-#include "common/assert.h"
-#include "common/logging/log.h"
+#include "platform/ps4_core_api.h"
 #include "gnm_lib/bbport_gnm_build_census.h"
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"

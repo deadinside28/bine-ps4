@@ -5,15 +5,13 @@
 // two waits in the queue for the rest, which the next submission brings.
 
 #include <algorithm>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <cstring>
 
 #include <fmt/format.h>
 
 #include "bbport_free_check.h"
 #include "bbport_toggles.h"
-#include "common/assert.h"
-#include "common/logging/log.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"

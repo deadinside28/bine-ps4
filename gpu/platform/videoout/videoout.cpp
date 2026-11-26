@@ -1,15 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cstring>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <memory>
 #include <utility>
 
 #include "common/thread.h"
 #include "bbport_frame_rate.h"
-#include "common/assert.h"
 #include "common/elf_info.h"
-#include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/libs.h"
 #include "platform/errors.h"

@@ -34,6 +34,7 @@
 #include <SDL3/SDL.h>
 #include "../bbgpu.h"
 #include "platform/kernel/event_queue.h"
+#include "platform/ps4_core_api.h"
 #include "platform/videoout/videoout.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
@@ -379,6 +380,7 @@ static void SyncGameHintsToBridge(const char* title_id = nullptr) {
     BineGameHints hints{};
     Game::FillGameHints(hints, title_id);
     BineHost::RegisterGameHints(&hints);
+    BinePs4::RegisterFrontendTables(nullptr, BineHost::GameHints(), nullptr, nullptr);
 }
 
 static void SelectGameProfileBridge(const char* serial) {
@@ -602,6 +604,8 @@ static void RegisterMonolithicBridge() {
     BineHost::RegisterRuntimeServices(&svc);
     BineHost::RegisterGameProfileSelector(SelectGameProfileBridge);
     SyncGameHintsToBridge();
+    BinePs4::RegisterFrontendTables(BineHost::GuestMemory(), BineHost::GameHints(),
+                                    BineHost::ModHost(), BineHost::RuntimeServices());
 }
 
 static void RegisterShaderHostCallbacks() {
@@ -854,4 +858,26 @@ extern "C" int bbgpu_text_input_poll(char* out, uint64_t size) {
         out[n] = 0;
     }
     return state;
+}
+
+extern "C" void bbgpu_apply_ready_preset(void) {
+    bb_env_apply_ready_preset();
+}
+
+extern "C" int bbgpu_env_var_kind(const char* name, size_t name_len) {
+    if (!name) return BINE_ENV_VAR_UNKNOWN;
+    static constexpr struct {
+        const char* name;
+        int kind;
+    } kKnownVars[] = {
+#define BB_ENV(n, kind, text) {#n, BINE_ENV_VAR_##kind},
+#include "shim/bb_env_vars.def"
+#undef BB_ENV
+    };
+    for (const auto& entry : kKnownVars) {
+        if (std::strlen(entry.name) == name_len && std::strncmp(entry.name, name, name_len) == 0) {
+            return entry.kind;
+        }
+    }
+    return BINE_ENV_VAR_UNKNOWN;
 }

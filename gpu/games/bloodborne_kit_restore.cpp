@@ -19,7 +19,8 @@
 //  - Event flags: 0x1399bf0 (0, flag) reads one, 0x132e5a0 (0, flag, value) sets it; both need
 //    SprjEventFlagMan ([0x553b100]) to exist.
 #include "bloodborne_kit_restore.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
+#include "shim/bine_host_bridge.h"
 
 #include <csetjmp>
 #include <cstdio>
@@ -37,9 +38,6 @@
 
 #include "bbgpu.h"
 #include "bbport_guest_code_hooks.h"
-#include "bbport_toggles.h"
-#include "common/time_points.h"
-#include "common/types.h"
 
 extern "C" const char* runtime_file_user_dir(void);
 extern "C" int runtime_savedata_active_slot(char* dir, size_t size);

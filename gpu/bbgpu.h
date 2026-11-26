@@ -4,6 +4,7 @@
  * GnmDriver, VideoOut and kernel event queues, adapted to the native loader. */
 #ifndef BBGPU_H
 #define BBGPU_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -170,6 +171,10 @@ void bbgpu_f16c_report(void);
 void bbgpu_sse4a_report(void);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
+/* Expands BB_V2_READY=full into process environment switches before runtime reads. */
+void bbgpu_apply_ready_preset(void);
+/* Returns BineEnvVarKind (-1 if unknown) for a BB_* name of length `name_len`. */
+int bbgpu_env_var_kind(const char *name, size_t name_len);
 #ifdef __cplusplus
 }
 #endif

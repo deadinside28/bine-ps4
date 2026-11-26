@@ -8,7 +8,7 @@
 
 #include <string_view>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/xmacro.h"
 
 namespace Gcn {

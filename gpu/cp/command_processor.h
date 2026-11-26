@@ -26,7 +26,7 @@
 #include <vector>
 
 #include "common/slot_vector.h"
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "common/unique_function.h"
 #include "cp/cp_packets.h"
 #include "platform/gnm/gnm.h"

@@ -10,9 +10,8 @@
 #include <optional>
 #include <string_view>
 
-#include "common/assert.h"
+#include "platform/ps4_core_api.h"
 #include "common/enum.h"
-#include "common/types.h"
 #include "gcn/isa_defs.h"
 
 namespace GcnIsa {

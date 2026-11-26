@@ -22,7 +22,7 @@
 
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shim/gnm_fold_record.h"
 #include "shim/gnm_record_table.h"
 

@@ -36,7 +36,7 @@
  * BB_PAD_CENTER_CAL=0 disables the measurement. */
 #define _GNU_SOURCE
 #include "runtime.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include "gpu/bbgpu.h"
 #include <math.h>
 #include <stdio.h>

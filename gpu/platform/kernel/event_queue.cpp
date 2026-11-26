@@ -7,8 +7,7 @@
 #include <queue>
 #include <thread>
 
-#include "common/assert.h"
-#include "common/logging/log.h"
+#include "platform/ps4_core_api.h"
 #include "common/rdtsc.h"
 #include "common/thread.h"
 #include "core/libraries/libs.h"

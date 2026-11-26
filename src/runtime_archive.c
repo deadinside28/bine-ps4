@@ -15,7 +15,7 @@
 #include "runtime_bnd.h"
 #include "runtime_dcx.h"
 #include "runtime_mods.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>

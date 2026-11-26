@@ -4,7 +4,7 @@
 // facts from the port's runtime) or needs. The online module links against these names.
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace Libraries::Kernel {
 

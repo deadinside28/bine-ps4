@@ -9,8 +9,8 @@
 #include "gcn/sharps.h"
 #include "cp/cp_packets.h"
 #include "memory/chunk_epoch.h"
-#include "shim/bb_env.h"
-#include "shim/bbport_toggles.h"
+#include "platform/ps4_core_api.h"
+#include "shim/bine_host_bridge.h"
 
 #include <algorithm>
 #include <array>

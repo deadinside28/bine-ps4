@@ -10,7 +10,7 @@
  * controller's, the others are the keyboard and mouse. No root: if /dev/hidraw* cannot be opened,
  * one clear line says why and motion emulation (pad_motion) is left as the fallback. Re-sent
  * every 5 s and, sooner, while SDL still reports zeros. */
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #ifdef __linux__
 #include <dirent.h>
 #include <errno.h>

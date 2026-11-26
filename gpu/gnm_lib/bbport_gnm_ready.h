@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <memory>
 #include <span>
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "resources/ready_draw_admission.h"
 #include "shim/gnm_fold_record.h"
 
