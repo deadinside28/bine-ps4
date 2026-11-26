@@ -12,53 +12,59 @@
 #include "common/types.h"
 
 namespace VideoCore {
+
 enum ImageFlagBits : u32 {
-    Empty = 0,
-    MaybeCpuDirty = 1 << 0,
-    CpuDirty = 1 << 1,
-    GpuDirty = 1 << 2,
-    GpuModified = 1 << 3, ///< the GPU wrote it as an image
-    Registered = 1 << 6, ///< cache membership, stored separately from content
-    Picked = 1 << 7, ///< region walk mark, stored separately from content
+    Empty = 0x0u,
+    MaybeCpuDirty = 0x1u,
+    CpuDirty = 0x2u,
+    GpuDirty = 0x4u,
+    GpuModified = 0x8u,
+    Registered = 0x40u,
+    Picked = 0x80u,
     Dirty = MaybeCpuDirty | CpuDirty | GpuDirty,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
 struct ImageContentState {
-    ImageFlagBits flags = ImageFlagBits::Dirty;
-    u8 resident_level = 0; ///< levels below this are not uploaded (sampled min LOD); 0: all
-    u8 prompt_icon = 0, prompt_atlas = 0; ///< BbPrompts icon/atlas + 1
     struct Usage {
         u32 texture : 1 = 0;
         u32 storage : 1 = 0;
         u32 render_target : 1 = 0;
         u32 depth_target : 1 = 0;
         u32 vo_surface : 1 = 0;
-        bool operator==(const Usage&) const = default;
-    } usage;
-    u32 prompt_upload = 0; ///< upload that supplied the prompt atlas bytes
-    u64 gpu_write_tick = 0; ///< scheduler tick of the last potentially writable binding
-    u64 hash = 0, maybe_dirty_hash = 0;
+
+        bool operator==(const Usage&) const noexcept = default;
+    };
+
+    ImageFlagBits flags = ImageFlagBits::Dirty;
+    u8 resident_level = 0;
+    u8 prompt_icon = 0;
+    u8 prompt_atlas = 0;
+    Usage usage{};
+    u32 prompt_upload = 0;
+    u64 gpu_write_tick = 0;
+    u64 hash = 0;
+    u64 maybe_dirty_hash = 0;
     std::array<u64, 16> mip_hashes{};
-    bool operator==(const ImageContentState&) const = default;
+
+    bool operator==(const ImageContentState&) const noexcept = default;
 };
 
 namespace ImageContent {
+
 class Transaction;
 extern thread_local Transaction* current;
-bool Enabled();
-// BB_EXP_PASS_CONTENT=2: workers are not forced into order; a conflicting pass is counted and
-// published anyway (diagnostic: its body is not replayed, the frame may be wrong).
-bool Observe();
+
+[[nodiscard]] bool Enabled();
+[[nodiscard]] bool Observe();
+[[nodiscard]] std::unique_lock<std::recursive_mutex> Lock();
 
 struct Conflicts {
-    u32 cells = 0;         ///< cells an earlier pass published to (or destroyed) after this one read them
-    u32 uploads = 0;       ///< of them, the pass cleared Dirty: it uploaded the guest copy
-    u32 over_writes = 0;   ///< of those, an earlier pass wrote the image on the GPU: upload over it
-    u32 dirty_skipped = 0; ///< the earlier pass made it Dirty again, this one did not upload
+    u32 cells = 0;
+    u32 uploads = 0;
+    u32 over_writes = 0;
+    u32 dirty_skipped = 0;
 };
-// Short metadata lock only. Never hold it while recording, waiting for the GPU or a worker.
-std::unique_lock<std::recursive_mutex> Lock();
 
 class Cell {
 public:
@@ -68,67 +74,78 @@ public:
     Cell& operator=(Cell&& other) noexcept;
     Cell(const Cell&) = delete;
     Cell& operator=(const Cell&) = delete;
-    ImageContentState& Access();
-    const ImageContentState& Access() const;
-    // Under Lock; only the bits this invalidation set. Guest memory changed outside any pass
-    // (a CPU write, or a sequencer GPU write: GpuDirty). An already set bit gives no visible
-    // change to merge, so each Dirty bit keeps its own revision.
+
+    [[nodiscard]] ImageContentState& Access();
+    [[nodiscard]] const ImageContentState& Access() const;
+
     void CpuChanged(ImageFlagBits dirtied);
-    // Page watching is shared, even while content is private. Keep the baseline of the first
-    // invalidation until the pages are watched again; a later callback must not hide writes
-    // that occurred while those pages were unwatched.
     void CpuWatchRearmed();
-    template <typename Hash>
-    u64 CaptureCpuBaseline(Hash&& hash) {
-        auto lock = Lock();
-        if (!watch_baseline) { watch_baseline = hash(); }
+
+    template <typename HashFn>
+    [[nodiscard]] u64 CaptureCpuBaseline(HashFn&& compute_hash) {
+        const auto guard = Lock();
+        if (!watch_baseline.has_value()) {
+            watch_baseline = compute_hash();
+        }
         return *watch_baseline;
     }
 
 private:
     friend class Transaction;
-    struct Handle { Cell* owner; };
-    ImageContentState published;
-    u64 revision = 0, cpu_revision = 0;
-    u64 cpu_dirty_revision = 0, cpu_maybe_revision = 0, gpu_dirty_revision = 0;
-    std::optional<u64> watch_baseline;
-    std::shared_ptr<Handle> handle; // allocated only when a transaction first touches the cell
+
+    struct Handle {
+        Cell* owner;
+    };
+
+    ImageContentState published{};
+    u64 revision = 0;
+    u64 cpu_revision = 0;
+    u64 cpu_dirty_revision = 0;
+    u64 cpu_maybe_revision = 0;
+    u64 gpu_dirty_revision = 0;
+    std::optional<u64> watch_baseline{};
+    std::shared_ptr<Handle> handle{};
 };
 
 class Transaction {
 public:
-    ImageContentState& Access(Cell& cell);
-    bool Validate() const;
-    // All cells are validated before any are published. False publishes nothing: discard the
-    // draft commands and replay from the new committed state before trying again.
-    // Earlier passes publish only through Commit (revision). A write outside any transaction
-    // (sequencer task, presenter) is logically after every open pass: Commit merges the pass's
-    // own changes under it field by field instead of overwriting it with the pass's snapshot.
-    bool Commit();
-    // Observe mode: what made Validate fail, then publish the valid cells regardless.
-    Conflicts Classify() const;
+    [[nodiscard]] ImageContentState& Access(Cell& cell);
+    [[nodiscard]] bool Validate() const;
+    [[nodiscard]] bool Commit();
+    [[nodiscard]] Conflicts Classify() const;
     void ForceCommit();
-    void Clear() { entries.clear(); }
-    std::size_t Size() const { return entries.size(); }
+
+    void Clear() noexcept {
+        entries.clear();
+    }
+    [[nodiscard]] std::size_t Size() const noexcept {
+        return entries.size();
+    }
 
 private:
     struct Entry {
         std::shared_ptr<Cell::Handle> handle;
-        ImageContentState base; ///< published state it started from, CPU merges folded in
-        ImageContentState local;
-        u64 revision, cpu_revision;
+        ImageContentState base{};
+        ImageContentState local{};
+        u64 revision{};
+        u64 cpu_revision{};
     };
+
     static void SyncCpu(Entry& entry, const Cell& cell);
-    static ImageContentState Merge(const Entry& entry, const ImageContentState& now);
-    void Publish(); // under Lock
+    [[nodiscard]] static ImageContentState Merge(const Entry& entry,
+                                                 const ImageContentState& current_state);
+    void Publish();
+
     std::unordered_map<Cell::Handle*, Entry> entries;
 };
 
 inline ImageContentState& Cell::Access() {
     return current != nullptr ? current->Access(*this) : published;
 }
+
 inline const ImageContentState& Cell::Access() const {
     return current != nullptr ? current->Access(*const_cast<Cell*>(this)) : published;
 }
+
 } // namespace ImageContent
 } // namespace VideoCore

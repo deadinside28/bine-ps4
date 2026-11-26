@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The texture cache: the registry of images by page, the guest pages each image watches, and
-// what guest and GPU writes to them do.
+// Page-watch tracking, invalidation, and slot registration for TextureCache.
 #include "textures/texture_cache.h"
-#include "shim/bb_env.h"
 
+#include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 
@@ -16,168 +17,187 @@
 #include "render/bindless.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "shim/bb_env.h"
 
 namespace VideoCore {
 
+namespace {
+
+[[nodiscard]] constexpr u64 AlignTo1KiB(u32 size_bytes) noexcept {
+    return (static_cast<u64>(size_bytes) + 1023ull) & ~1023ull;
+}
+
+[[nodiscard]] u64 HashGuestBytes(VAddr addr, u32 size) {
+    return XXH3_64bits(std::bit_cast<const u8*>(addr), size);
+}
+
+void ReleaseViewsForList(std::span<const ImageViewId> view_ids,
+                         Common::SlotVector<ImageView>& pool) {
+    for (const ImageViewId vid : view_ids) {
+        Vulkan::Bindless::ReleaseView(static_cast<u64>(vid.index) + 1u);
+        pool.erase(vid);
+    }
+}
+
+} // namespace
+
 void TextureCache::RegisterImage(ImageId image_id) {
     BbStats::images_registered.fetch_add(1, std::memory_order_relaxed);
-    Image& image = slot_images[image_id];
-    ASSERT_MSG(False(image.cache_flags & ImageFlagBits::Registered), "image registered twice");
-    image.cache_flags |= ImageFlagBits::Registered;
-    image.self_id = image_id;
-    NoteImagesChanged(image);
-    const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
-    total_used_memory += bytes;
-    BbStats::live_image_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    Image& img = slot_images[image_id];
+    ASSERT_MSG(False(img.cache_flags & ImageFlagBits::Registered), "image registered twice");
+    img.cache_flags |= ImageFlagBits::Registered;
+    img.self_id = image_id;
+    NoteImagesChanged(img);
+
+    const u64 mem_bytes = AlignTo1KiB(img.info.guest_size);
+    total_used_memory += mem_bytes;
+    BbStats::live_image_bytes.fetch_add(mem_bytes, std::memory_order_relaxed);
     BbStats::live_images.fetch_add(1, std::memory_order_relaxed);
-    image.lru_id = lru_cache.Insert(image_id, gc_tick);
-    image.lru_touched_tick = gc_tick;
-    ImageRegistry::ForEachPageIndex(image.info.guest_address, image.info.guest_size,
-                                    [&](u64 page) { registry.At(page).push_back(image_id); });
+
+    img.lru_id = lru_cache.Insert(image_id, gc_tick);
+    img.lru_touched_tick = gc_tick;
+    ImageRegistry::ForEachPageIndex(img.info.guest_address, img.info.guest_size,
+                                    [&](u64 page_idx) { registry.At(page_idx).push_back(image_id); });
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    ASSERT_MSG(True(image.cache_flags & ImageFlagBits::Registered), "image not registered");
-    image.cache_flags &= ~ImageFlagBits::Registered;
-    NoteImagesChanged(image);
-    lru_cache.Free(image.lru_id);
-    const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
-    total_used_memory -= bytes;
-    BbStats::live_image_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    Image& img = slot_images[image_id];
+    ASSERT_MSG(True(img.cache_flags & ImageFlagBits::Registered), "image not registered");
+    img.cache_flags &= ~ImageFlagBits::Registered;
+    NoteImagesChanged(img);
+    lru_cache.Free(img.lru_id);
+
+    const u64 mem_bytes = AlignTo1KiB(img.info.guest_size);
+    total_used_memory -= mem_bytes;
+    BbStats::live_image_bytes.fetch_sub(mem_bytes, std::memory_order_relaxed);
     BbStats::live_images.fetch_sub(1, std::memory_order_relaxed);
+
     ImageRegistry::ForEachPageIndex(
-        image.info.guest_address, image.info.guest_size, [&](u64 page) {
-            ImageRegistry::Ids* ids = registry.Find(page);
-            ASSERT_MSG(ids, "page {:#x} of an image has no images", page << ImageRegistry::PageBits);
-            const auto it = std::ranges::find(*ids, image_id);
-            ASSERT_MSG(it != ids->end(), "image missing from page {:#x}",
-                       page << ImageRegistry::PageBits);
-            ids->erase(it);
+        img.info.guest_address, img.info.guest_size, [&](u64 page_idx) {
+            ImageRegistry::Ids* bucket = registry.Find(page_idx);
+            ASSERT_MSG(bucket != nullptr, "page {:#x} of an image has no images",
+                       page_idx << ImageRegistry::PageBits);
+            const auto pos = std::ranges::find(*bucket, image_id);
+            ASSERT_MSG(pos != bucket->end(), "image missing from page {:#x}",
+                       page_idx << ImageRegistry::PageBits);
+            bucket->erase(pos);
         });
 }
 
-// Each image watches the guest pages under it while it is clean: [track_addr, track_addr_end).
-// A guest write fault on an edge page that the image only partly covers gives that page up
-// (head or tail) without marking the image dirty: its other pages would show a write into it.
-
 void TextureCache::TrackImage(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    if (False(image.cache_flags & ImageFlagBits::Registered)) {
+    Image& img = slot_images[image_id];
+    if (False(img.cache_flags & ImageFlagBits::Registered)) {
         return;
     }
-    const VAddr begin = image.info.guest_address;
-    const VAddr end = begin + image.info.guest_size;
-    if (image.track_addr == begin && image.track_addr_end == end) {
+    const VAddr start = img.info.guest_address;
+    const VAddr stop = start + img.info.guest_size;
+    if (img.track_addr == start && img.track_addr_end == stop) {
         return;
     }
-    if (ImageContent::Enabled()) { image.content.CpuWatchRearmed(); }
-    if (!image.IsTracked()) {
-        image.track_addr = begin;
-        image.track_addr_end = end;
-        page_watch.WatchImage<true>(begin, image.info.guest_size);
+    if (ImageContent::Enabled()) {
+        img.content.CpuWatchRearmed();
+    }
+    if (!img.IsTracked()) {
+        img.track_addr = start;
+        img.track_addr_end = stop;
+        page_watch.WatchImage<true>(start, img.info.guest_size);
         return;
     }
-    if (begin < image.track_addr) {
+    if (start < img.track_addr) {
         TrackImageHead(image_id);
     }
-    if (image.track_addr_end < end) {
+    if (img.track_addr_end < stop) {
         TrackImageTail(image_id);
     }
 }
 
 void TextureCache::TrackImageHead(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    const VAddr begin = image.info.guest_address;
-    if (False(image.cache_flags & ImageFlagBits::Registered) || image.track_addr == begin) {
+    Image& img = slot_images[image_id];
+    const VAddr start = img.info.guest_address;
+    if (False(img.cache_flags & ImageFlagBits::Registered) || img.track_addr == start) {
         return;
     }
-    ASSERT(image.track_addr != 0 && begin < image.track_addr);
-    const u64 size = image.track_addr - begin;
-    image.track_addr = begin;
-    page_watch.WatchImage<true>(begin, size);
+    ASSERT(img.track_addr != 0 && start < img.track_addr);
+    const u64 delta = img.track_addr - start;
+    img.track_addr = start;
+    page_watch.WatchImage<true>(start, delta);
 }
 
 void TextureCache::TrackImageTail(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    const VAddr end = image.info.guest_address + image.info.guest_size;
-    if (False(image.cache_flags & ImageFlagBits::Registered) || image.track_addr_end == end) {
+    Image& img = slot_images[image_id];
+    const VAddr stop = img.info.guest_address + img.info.guest_size;
+    if (False(img.cache_flags & ImageFlagBits::Registered) || img.track_addr_end == stop) {
         return;
     }
-    ASSERT(image.track_addr_end != 0 && image.track_addr_end < end);
-    const VAddr from = image.track_addr_end;
-    image.track_addr_end = end;
-    page_watch.WatchImage<true>(from, end - from);
+    ASSERT(img.track_addr_end != 0 && img.track_addr_end < stop);
+    const VAddr prev_end = img.track_addr_end;
+    img.track_addr_end = stop;
+    page_watch.WatchImage<true>(prev_end, stop - prev_end);
 }
 
 void TextureCache::UntrackImage(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    if (!image.IsTracked()) {
+    Image& img = slot_images[image_id];
+    if (!img.IsTracked()) {
         return;
     }
-    const VAddr from = image.track_addr;
-    const u64 size = image.track_addr_end - image.track_addr;
-    image.track_addr = 0;
-    image.track_addr_end = 0;
-    if (size != 0) {
-        page_watch.WatchImage<false>(from, size);
+    const VAddr span_start = img.track_addr;
+    const u64 span_bytes = img.track_addr_end - span_start;
+    img.track_addr = 0;
+    img.track_addr_end = 0;
+    if (span_bytes != 0) {
+        page_watch.WatchImage<false>(span_start, span_bytes);
     }
 }
 
 void TextureCache::UntrackImageHead(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    const VAddr begin = image.info.guest_address;
-    if (!image.IsTracked() || begin < image.track_addr) {
+    Image& img = slot_images[image_id];
+    const VAddr start = img.info.guest_address;
+    if (!img.IsTracked() || start < img.track_addr) {
         return;
     }
-    const VAddr next = BbMem::NextPage(begin);
-    image.track_addr = next;
-    if (image.track_addr == image.track_addr_end) {
-        // Two pages, both written, the image itself maybe not: its hash will tell.
-        MarkAsMaybeDirty(image_id, image);
+    const VAddr next_pg = BbMem::NextPage(start);
+    img.track_addr = next_pg;
+    if (img.track_addr == img.track_addr_end) {
+        MarkAsMaybeDirty(image_id, img);
     }
-    page_watch.WatchImage<false>(begin, next - begin);
+    page_watch.WatchImage<false>(start, next_pg - start);
 }
 
 void TextureCache::UntrackImageTail(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    const VAddr end = image.info.guest_address + image.info.guest_size;
-    if (!image.IsTracked() || image.track_addr_end < end) {
+    Image& img = slot_images[image_id];
+    const VAddr stop = img.info.guest_address + img.info.guest_size;
+    if (!img.IsTracked() || img.track_addr_end < stop) {
         return;
     }
-    ASSERT(image.track_addr_end != 0);
-    const VAddr last = BbMem::PageStart(end);
-    image.track_addr_end = last;
-    if (image.track_addr == image.track_addr_end) {
-        MarkAsMaybeDirty(image_id, image);
+    ASSERT(img.track_addr_end != 0);
+    const VAddr last_pg = BbMem::PageStart(stop);
+    img.track_addr_end = last_pg;
+    if (img.track_addr == img.track_addr_end) {
+        MarkAsMaybeDirty(image_id, img);
     }
-    page_watch.WatchImage<false>(last, end - last);
+    page_watch.WatchImage<false>(last_pg, stop - last_pg);
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
-    std::unique_lock<std::recursive_mutex> content_lock;
-    if (ImageContent::Enabled()) { content_lock = ImageContent::Lock(); }
-    // BB_V2_PASS_IMAGE_FAST: the image's guest bytes may now differ from what a bind validated.
-    BumpImageStateEpoch();
-    if (image.Content().hash == 0) {
-        image.Content().hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
-                                 image.info.guest_size);
+    std::unique_lock<std::recursive_mutex> content_lk;
+    if (ImageContent::Enabled()) {
+        content_lk = ImageContent::Lock();
     }
-    // GPU-written: its bytes as they are now, before writes into them go unseen. The collector
-    // writes the GPU's data back only if they stayed so.
-    const auto baseline = [&] {
-        return XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
-                          image.info.guest_size);
+    BumpImageStateEpoch();
+    auto& state = image.Content();
+    if (state.hash == 0) {
+        state.hash = HashGuestBytes(image.info.guest_address, image.info.guest_size);
+    }
+    const auto compute_baseline = [&] {
+        return HashGuestBytes(image.info.guest_address, image.info.guest_size);
     };
     if (ImageContent::Enabled()) {
-        // Published flags may not yet include the current pass's first GPU write. Capture
-        // independently of them, once per page-watch interval (not once per callback).
-        image.Content().maybe_dirty_hash = image.content.CaptureCpuBaseline(baseline);
-    } else if (True(image.Content().flags & ImageFlagBits::GpuModified) &&
-        False(image.Content().flags & ImageFlagBits::MaybeCpuDirty)) {
-        image.Content().maybe_dirty_hash = baseline();
+        state.maybe_dirty_hash = image.content.CaptureCpuBaseline(compute_baseline);
+    } else if (True(state.flags & ImageFlagBits::GpuModified) &&
+               False(state.flags & ImageFlagBits::MaybeCpuDirty)) {
+        state.maybe_dirty_hash = compute_baseline();
     }
-    image.Content().flags |= ImageFlagBits::MaybeCpuDirty;
+    state.flags |= ImageFlagBits::MaybeCpuDirty;
     image.content.CpuChanged(ImageFlagBits::MaybeCpuDirty);
     Vulkan::V2Ready::NoteImageModified(image_id);
     UntrackImage(image_id);
@@ -185,161 +205,158 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
 
 void TextureCache::TouchImage(const Image& image) {
     if (image.lru_touched_tick == gc_tick) {
-        return; // touched this period already (the LRU list is a cache miss)
+        return;
     }
     image.lru_touched_tick = gc_tick;
     lru_cache.Touch(image.lru_id, gc_tick);
 }
 
 void TextureCache::DeleteImage(ImageId image_id) {
-    Image& image = slot_images[image_id];
-    ASSERT_MSG(!image.IsTracked(), "image still watched");
-    ASSERT_MSG(False(image.cache_flags & ImageFlagBits::Registered), "image still registered");
+    Image& img = slot_images[image_id];
+    ASSERT_MSG(!img.IsTracked(), "image still watched");
+    ASSERT_MSG(False(img.cache_flags & ImageFlagBits::Registered), "image still registered");
     Vulkan::V2Ready::NoteImageDeleted(image_id);
-    const auto& meta = image.info.meta_info;
-    for (const VAddr address : {meta.cmask_addr, meta.fmask_addr, meta.htile_addr}) {
-        if (address) {
-            surface_metas.erase(address);
+
+    const auto& meta = img.info.meta_info;
+    for (const VAddr meta_addr : {meta.cmask_addr, meta.fmask_addr, meta.htile_addr}) {
+        if (meta_addr != 0) {
+            surface_metas.erase(meta_addr);
         }
     }
     {
-        std::scoped_lock lk{download_mutex};
+        std::scoped_lock dl_lk{download_mutex};
         download_images.erase(image_id);
     }
-    // The image and its views go once the GPU is done with them.
+
     scheduler.DeferOperation([this, image_id] {
-        Image& dead = slot_images[image_id];
-        // BB_BINDLESS_READY_TICK: the retire tick must be the position of the recording that
-        // may still name these views, not whatever bindless draw happened to be recorded last.
+        Image& doomed = slot_images[image_id];
         if (Vulkan::Bindless::ReadyTickWanted()) {
             Vulkan::Bindless::NotifyTick(scheduler.CurrentTick());
         }
-        for (const auto& backing : dead.backing_images) {
-            for (const ImageViewId view_id : backing.image_view_ids) {
-                // BB_V2_BINDLESS: the view's set-1 slot must not outlive the handle.
-                Vulkan::Bindless::ReleaseView(u64(view_id.index) + 1);
-                slot_image_views.erase(view_id);
-            }
+        for (const auto& backing : doomed.backing_images) {
+            ReleaseViewsForList(backing.image_view_ids, slot_image_views);
         }
-        if (dead.replacement) {
-            BbStats::tex_replace_bytes.fetch_sub(dead.replacement->bytes,
+        if (doomed.replacement) {
+            BbStats::tex_replace_bytes.fetch_sub(doomed.replacement->bytes,
                                                  std::memory_order_relaxed);
             BbStats::tex_replace_images.fetch_sub(1, std::memory_order_relaxed);
-            for (const ImageViewId view_id : dead.replacement->view_ids) {
-                Vulkan::Bindless::ReleaseView(u64(view_id.index) + 1);
-                slot_image_views.erase(view_id);
-            }
+            ReleaseViewsForList(doomed.replacement->view_ids, slot_image_views);
         }
         slot_images.erase(image_id);
     });
 }
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
-    // BB_V2_PASS_IMAGE_FAST: some image's sampled bytes may change (dirty/untracked below).
     BumpImageStateEpoch();
-    std::scoped_lock lock{mutex};
-    std::unique_lock<std::recursive_mutex> content_lock;
-    if (ImageContent::Enabled()) { content_lock = ImageContent::Lock(); }
-    const VAddr pages_begin = BbMem::PageStart(addr);
-    const VAddr pages_end = BbMem::NextPage(addr + size - 1);
-    ForEachImageInRegion(pages_begin, pages_end - pages_begin, [&](ImageId image_id, Image& image) {
-        const VAddr begin = image.info.guest_address;
-        const VAddr end = begin + image.info.guest_size;
-        if (image.Overlaps(addr, size)) {
-            // The write is into the image: dirty, and its pages free for the guest.
-            image.Content().flags |= ImageFlagBits::CpuDirty;
-            image.content.CpuChanged(ImageFlagBits::CpuDirty);
-            BbMem::FaultSites::NoteImage(begin, image.info.guest_size, image.info.size.width,
-                                         image.info.size.height, u32(image.info.pixel_format),
-                                         u32(image.info.tile_mode));
-            UntrackImage(image_id);
-        } else if (pages_end < end) {
-            // A write on its first page, before it: that page is given up.
-            UntrackImageHead(image_id);
-        } else if (begin < pages_begin) {
-            // On its last page, after it.
-            UntrackImageTail(image_id);
+    std::scoped_lock lk{mutex};
+    std::unique_lock<std::recursive_mutex> content_lk;
+    if (ImageContent::Enabled()) {
+        content_lk = ImageContent::Lock();
+    }
+    const VAddr pg_start = BbMem::PageStart(addr);
+    const VAddr pg_end = BbMem::NextPage(addr + size - 1);
+    ForEachImageInRegion(pg_start, pg_end - pg_start, [&](ImageId img_id, Image& img) {
+        const VAddr start = img.info.guest_address;
+        const VAddr stop = start + img.info.guest_size;
+        if (img.Overlaps(addr, size)) {
+            img.Content().flags |= ImageFlagBits::CpuDirty;
+            img.content.CpuChanged(ImageFlagBits::CpuDirty);
+            BbMem::FaultSites::NoteImage(start, img.info.guest_size, img.info.size.width,
+                                         img.info.size.height,
+                                         static_cast<u32>(img.info.pixel_format),
+                                         static_cast<u32>(img.info.tile_mode));
+            UntrackImage(img_id);
+        } else if (pg_end < stop) {
+            UntrackImageHead(img_id);
+        } else if (start < pg_start) {
+            UntrackImageTail(img_id);
         } else {
-            // Within these pages but not written: no other page can tell, the hash will.
-            MarkAsMaybeDirty(image_id, image);
+            MarkAsMaybeDirty(img_id, img);
         }
     });
 }
 
 void TextureCache::WatchImage(const Image& image, const char* what) {
-    static const u64 watched = [] {
+    static const u64 watched_addr = [] {
         const char* env = bb_env("BB_IMAGE_WATCH");
         return env ? std::strtoull(env, nullptr, 0) : 0ull;
     }();
-    if (!watched || image.info.guest_address != watched) {
+    if (!watched_addr || image.info.guest_address != watched_addr) {
         return;
     }
-    static std::atomic<u32> printed{0};
-    if (printed.fetch_add(1) < 200000) {
+    static std::atomic<u32> log_budget{0};
+    if (log_budget.fetch_add(1) < 200000u) {
         std::printf("Image watch %#llx: frame %llu %s, flags %#x, %ux%u fmt %u, image %p\n",
-                    (unsigned long long)watched,
-                    (unsigned long long)BbStats::frame_number.load(std::memory_order_relaxed), what,
-                    u32(image.Content().flags), image.info.size.width, image.info.size.height,
-                    u32(image.info.pixel_format), static_cast<const void*>(&image));
+                    static_cast<unsigned long long>(watched_addr),
+                    static_cast<unsigned long long>(
+                        BbStats::frame_number.load(std::memory_order_relaxed)),
+                    what, static_cast<u32>(image.Content().flags), image.info.size.width,
+                    image.info.size.height, static_cast<u32>(image.info.pixel_format),
+                    static_cast<const void*>(&image));
     }
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
-    std::scoped_lock lock{mutex};
-    std::unique_lock<std::recursive_mutex> content_lock;
-    if (ImageContent::Enabled()) { content_lock = ImageContent::Lock(); }
-    // Only fully overwritten images starting at `address` can be refreshed wholesale.
-    // A partial overwrite must preserve the image's other GPU-only texels.
-    ForEachImageInRegion(address, 1, [&](ImageId image_id, Image& image) {
-        static const bool log = bb_env("BB_IMAGE_SYNC_LOG") != nullptr;
-        if (log) {
-            static std::atomic<u32> printed{0};
-            if (printed.fetch_add(1) < 200) {
+    std::scoped_lock lk{mutex};
+    std::unique_lock<std::recursive_mutex> content_lk;
+    if (ImageContent::Enabled()) {
+        content_lk = ImageContent::Lock();
+    }
+    ForEachImageInRegion(address, 1, [&](ImageId img_id, Image& img) {
+        static const bool log_sync = bb_env("BB_IMAGE_SYNC_LOG") != nullptr;
+        if (log_sync) {
+            static std::atomic<u32> msg_count{0};
+            if (msg_count.fetch_add(1) < 200u) {
                 std::printf("Image sync: GPU write %#llx+%#llx over image %#llx %ux%u fmt %u "
                             "flags %#x%s\n",
-                            (unsigned long long)address, (unsigned long long)max_size,
-                            (unsigned long long)image.info.guest_address, image.info.size.width,
-                            image.info.size.height, u32(image.info.pixel_format), u32(image.Content().flags),
-                            image.info.guest_address == address ? "" : " (not at its start: kept)");
+                            static_cast<unsigned long long>(address),
+                            static_cast<unsigned long long>(max_size),
+                            static_cast<unsigned long long>(img.info.guest_address),
+                            img.info.size.width, img.info.size.height,
+                            static_cast<u32>(img.info.pixel_format),
+                            static_cast<u32>(img.Content().flags),
+                            img.info.guest_address == address ? "" : " (not at its start: kept)");
             }
         }
-        if (image.info.guest_address != address || image.info.guest_size > max_size) {
+        if (img.info.guest_address != address || img.info.guest_size > max_size) {
             return;
         }
-        WatchImage(image, "GPU write (marked for refresh)");
-        image.Content().flags |= ImageFlagBits::GpuDirty; // uploaded again from memory on next use
-        image.content.CpuChanged(ImageFlagBits::GpuDirty); // outside a pass: later than open ones
-        Vulkan::V2Ready::NoteImageModified(image_id);
+        WatchImage(img, "GPU write (marked for refresh)");
+        img.Content().flags |= ImageFlagBits::GpuDirty;
+        img.content.CpuChanged(ImageFlagBits::GpuDirty);
+        Vulkan::V2Ready::NoteImageModified(img_id);
     });
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
-    std::scoped_lock lock{mutex};
-    ImageIds gone;
-    ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { gone.push_back(id); });
-    for (const ImageId id : gone) {
+    std::scoped_lock lk{mutex};
+    ImageIds targets;
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { targets.push_back(id); });
+    for (const ImageId id : targets) {
         FreeImage(id);
     }
 }
 
 u64 TextureCache::FreeDeadImages(VAddr addr, size_t size, u64* gpu_made_bytes) {
-    std::scoped_lock lock{mutex};
-    ImageIds gone;
-    u64 bytes = 0;
-    ForEachImageInRegion(addr, size, [&](ImageId id, Image& image) {
-        if (image.info.guest_address >= addr &&
-            image.info.guest_address + image.info.guest_size <= addr + size) {
-            gone.push_back(id);
-            bytes += image.info.guest_size;
-            if (gpu_made_bytes && True(image.Content().flags & ImageFlagBits::GpuModified)) {
-                *gpu_made_bytes += image.info.guest_size;
-            }
+    std::scoped_lock lk{mutex};
+    ImageIds doomed;
+    u64 reclaimed_bytes = 0;
+    const VAddr range_end = addr + size;
+    ForEachImageInRegion(addr, size, [&](ImageId id, Image& img) {
+        if (img.info.guest_address < addr ||
+            img.info.guest_address + img.info.guest_size > range_end) {
+            return;
+        }
+        doomed.push_back(id);
+        reclaimed_bytes += img.info.guest_size;
+        if (gpu_made_bytes && True(img.Content().flags & ImageFlagBits::GpuModified)) {
+            *gpu_made_bytes += img.info.guest_size;
         }
     });
-    for (const ImageId id : gone) {
-        FreeImage(id); // the memory is the game's no more: nothing to write back
+    for (const ImageId id : doomed) {
+        FreeImage(id);
     }
-    return bytes;
+    return reclaimed_bytes;
 }
 
 } // namespace VideoCore
