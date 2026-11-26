@@ -121,7 +121,8 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(GpuFlatPrepUsable() && ShaderV2::ReadyMotionParamFromRowWanted()) << 34) |
                       (u64(ShaderV2::ReadyNestedSrtWanted() && FlatRootsUsable()) << 35) |
                       (u64(ShaderV2::ReadyIndexOnlyWanted() && IndexUsable() && !verify) << 36) |
-                      (u64(ShaderV2::ReadyFlatCacheWanted() && FlatRootsUsable()) << 37);
+                      (u64(ShaderV2::ReadyFlatCacheWanted() && FlatRootsUsable()) << 37) |
+                      (u64(ShaderV2::ReadySlim6MrtWanted() && FlatRootsUsable() && !verify) << 38);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

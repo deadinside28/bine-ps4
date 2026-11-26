@@ -320,6 +320,10 @@ enum class ReadyResourceDetail : u8 {
 /// size within each straight-line block and hoist the zero-page OpSelect out of load_flat.
 [[nodiscard]] bool ReadyFlatCacheWanted();
 
+/// BB_V2_READY_SLIM_6MRT (with BB_V2_READY_FLAT_ROOTS, off in verify): trim residual Ready
+/// branches and SALU in typed flat_only, index_only+index_prologue, zero-page BDA, and bounds.
+[[nodiscard]] bool ReadySlim6MrtWanted();
+
 /// BB_V2_READY_FLAT_ROOTS: the draw's root SRTs and its dense V# slots are resolved on the CPU
 /// into ReadyFlatArgs device addresses and pushed as one BDA (members 28..29); a module reads a
 /// root word or a typed element straight from that address, with no page walk. Needs the index
