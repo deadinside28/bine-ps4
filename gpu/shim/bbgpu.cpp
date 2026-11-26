@@ -14,8 +14,8 @@
 #include "bbport_overlay.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_settings.h"
-#include "game_profile.h"
 #include "bbport_copy.h"
+#include "shim/bine_host_bridge.h"
 #include <sys/resource.h>
 #include "bbport_free_check.h"
 #include "bbport_toggles.h"
@@ -53,39 +53,87 @@
 
 extern "C" {
 void bbgpu_read_sample_start(); // memory/read_sample.cpp (Linux; BB_READ_SAMPLE)
-// runtime_memory.c
-int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
-int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t size);
-void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
-uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
-int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
-const uint64_t* runtime_memory_generation(void);
-void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write);
 typedef void (*RuntimeGpuRange)(uintptr_t address, uint64_t size);
-// runtime_kernel.c: one clock for guest and GPU timestamps
-uint64_t runtime_process_time_us(void);
-uint64_t runtime_process_time_counter(void);
-uint64_t runtime_tsc_frequency(void);
-int32_t* runtime_errno(void);
-void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
-void runtime_memory_set_note_write_hook(RuntimeGpuRange note);
-void runtime_memory_set_cpu_write_hook(RuntimeGpuRange hook);
-void runtime_memory_set_host_only_allocations(uint64_t mask);
 #if defined(__GNUC__) && !defined(_WIN32)
-__attribute__((weak)) int runtime_mods_count(void);
-__attribute__((weak)) const char* runtime_mods_root(void);
-__attribute__((weak)) int runtime_mods_enabled(int index);
-__attribute__((weak)) int runtime_mods_usable(int index);
-__attribute__((weak)) int runtime_mods_locked(int index);
-__attribute__((weak)) const char* runtime_mods_folder(int index);
+#define BBGPU_WEAK __attribute__((weak))
 #else
-int runtime_mods_count(void);
-const char* runtime_mods_root(void);
-int runtime_mods_enabled(int index);
-int runtime_mods_usable(int index);
-int runtime_mods_locked(int index);
-const char* runtime_mods_folder(int index);
+#define BBGPU_WEAK
 #endif
+// runtime_memory.c
+BBGPU_WEAK int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+BBGPU_WEAK int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t size);
+BBGPU_WEAK void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
+BBGPU_WEAK uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
+BBGPU_WEAK int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
+BBGPU_WEAK int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
+BBGPU_WEAK int runtime_memory_direct_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
+BBGPU_WEAK const uint64_t* runtime_memory_generation(void);
+BBGPU_WEAK int runtime_memory_pool_fd(void);
+BBGPU_WEAK void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write);
+BBGPU_WEAK void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int on);
+BBGPU_WEAK unsigned runtime_memory_trap_reasons(uintptr_t address);
+BBGPU_WEAK int runtime_memory_trap_covered(uintptr_t address, uint64_t size);
+BBGPU_WEAK void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch);
+BBGPU_WEAK void* runtime_memory_backing_pointer(uint64_t phys);
+BBGPU_WEAK void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap,
+                                             RuntimeGpuRange invalidate);
+BBGPU_WEAK void runtime_memory_set_note_write_hook(RuntimeGpuRange note);
+BBGPU_WEAK void runtime_memory_set_cpu_write_hook(RuntimeGpuRange hook);
+BBGPU_WEAK void runtime_memory_set_chunk_bump_hook(RuntimeGpuRange hook);
+BBGPU_WEAK void runtime_memory_set_guest_chunk_allocator(int (*alloc)(uint64_t phys, uint64_t size));
+BBGPU_WEAK void runtime_memory_set_guest_chunk_whole(int whole);
+BBGPU_WEAK void runtime_memory_set_guest_chunk_private(int (*import)(uint64_t phys, uint64_t size,
+                                                                     void* pointer));
+BBGPU_WEAK void runtime_memory_set_guest_chunk_free(void (*free_chunk)(uint64_t phys, uint64_t size));
+BBGPU_WEAK void runtime_memory_set_guest_lazy(int lazy);
+BBGPU_WEAK void runtime_memory_note_pinned(uint64_t phys, uint64_t size);
+BBGPU_WEAK void runtime_memory_discard_direct(uint64_t phys, uint64_t size);
+BBGPU_WEAK void runtime_memory_set_host_only_allocations(uint64_t mask);
+BBGPU_WEAK void runtime_memory_trap_stats(uint64_t* wait_ns, uint64_t* apply_ns, uint64_t* calls,
+                                          uint64_t* bytes);
+// runtime_kernel.c / probe.c / runtime_file.c / runtime_pad.c / runtime_rewatch.c
+BBGPU_WEAK uint64_t runtime_process_time_us(void);
+BBGPU_WEAK uint64_t runtime_process_time_counter(void);
+BBGPU_WEAK uint64_t runtime_tsc_frequency(void);
+BBGPU_WEAK int32_t* runtime_errno(void);
+BBGPU_WEAK void runtime_thread_attach_host(const char* name);
+BBGPU_WEAK volatile int runtime_restarting;
+BBGPU_WEAK void bb_fault_wait(const char* what);
+BBGPU_WEAK void runtime_re_watch_write_now(uint64_t address);
+BBGPU_WEAK void runtime_re_watch_report(void);
+BBGPU_WEAK int runtime_file_host_path(const char* guest, char* out, size_t size);
+BBGPU_WEAK int runtime_pad_prompt(const char* name, int prefer_mouse, char* label, int size);
+BBGPU_WEAK unsigned runtime_pad_prompt_generation(void);
+BBGPU_WEAK int runtime_pad_prompt_device(void);
+BBGPU_WEAK int runtime_pad_mouse_look(void);
+BBGPU_WEAK int runtime_pad_steam_only(void);
+BBGPU_WEAK uint64_t runtime_heap_growths(void);
+BBGPU_WEAK void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
+BBGPU_WEAK void runtime_wait_report(double frames);
+// runtime_mods.c
+BBGPU_WEAK int runtime_mods_count(void);
+BBGPU_WEAK const char* runtime_mods_root(void);
+BBGPU_WEAK const char* runtime_mods_folder(int index);
+BBGPU_WEAK const char* runtime_mods_name(int index);
+BBGPU_WEAK const char* runtime_mods_content_root(int index);
+BBGPU_WEAK const char* runtime_mods_version(int index);
+BBGPU_WEAK const char* runtime_mods_author(int index);
+BBGPU_WEAK const char* runtime_mods_description(int index);
+BBGPU_WEAK const char* runtime_mods_status(int index);
+BBGPU_WEAK int runtime_mods_enabled(int index);
+BBGPU_WEAK int runtime_mods_usable(int index);
+BBGPU_WEAK int runtime_mods_locked(int index);
+BBGPU_WEAK int runtime_mods_applied(int index);
+BBGPU_WEAK int runtime_mods_movable(int index);
+BBGPU_WEAK int runtime_mods_priority(int index);
+BBGPU_WEAK int runtime_mods_files(int index);
+BBGPU_WEAK int runtime_mods_set_enabled(int index, int enabled);
+BBGPU_WEAK int runtime_mods_move(int index, int delta);
+BBGPU_WEAK int runtime_mods_changed(void);
+BBGPU_WEAK int runtime_mods_conflict_count(void);
+BBGPU_WEAK int runtime_mods_conflict(int index, char* path, size_t path_size, char* loser,
+                                     size_t loser_size, char* winner, size_t winner_size);
+#undef BBGPU_WEAK
 }
 
 Frontend::WindowSDL* g_window = nullptr;
@@ -320,6 +368,232 @@ static void StartProfileWriter() {
 }
 #endif
 
+static void SyncGameHintsToBridge(const char* title_id = nullptr) {
+    BineGameHints hints{};
+    Game::FillGameHints(hints, title_id);
+    BineHost::RegisterGameHints(&hints);
+}
+
+static void SelectGameProfileBridge(const char* serial) {
+    Game::Select(serial);
+    SyncGameHintsToBridge(serial);
+}
+
+static void RegisterMonolithicBridge() {
+    BineGuestMemoryOps mem{};
+    bine_guest_memory_ops_init(&mem);
+    mem.is_mapped = +[](uint64_t addr, uint64_t size) -> int {
+        return runtime_memory_is_mapped ? runtime_memory_is_mapped(uintptr_t(addr), size) : 0;
+    };
+    mem.vma_info = +[](uint64_t addr, int32_t* out_prot, int32_t* out_type, uint64_t* out_end) -> int {
+        if (!runtime_memory_vma_info) return 0;
+        int prot = 0, type = 0;
+        uintptr_t end = 0;
+        const int rc = runtime_memory_vma_info(uintptr_t(addr), &prot, &type, &end);
+        if (out_prot) *out_prot = int32_t(prot);
+        if (out_type) *out_type = int32_t(type);
+        if (out_end) *out_end = uint64_t(end);
+        return rc;
+    };
+    mem.region_info = +[](uint64_t addr, uint64_t* out_start, uint64_t* out_end,
+                          int32_t* out_mapped) -> int {
+        if (!runtime_memory_region) return 0;
+        uintptr_t start = 0, end = 0;
+        int mapped = 0;
+        const int rc = runtime_memory_region(uintptr_t(addr), &start, &end, &mapped);
+        if (out_start) *out_start = uint64_t(start);
+        if (out_end) *out_end = uint64_t(end);
+        if (out_mapped) *out_mapped = int32_t(mapped);
+        return rc;
+    };
+    mem.direct_phys = +[](uint64_t addr, uint64_t* out_phys, uint64_t* out_end) -> int {
+        if (!runtime_memory_direct_phys) return 0;
+        uint64_t phys = 0;
+        uintptr_t end = 0;
+        const int rc = runtime_memory_direct_phys(uintptr_t(addr), &phys, &end);
+        if (out_phys) *out_phys = phys;
+        if (out_end) *out_end = uint64_t(end);
+        return rc;
+    };
+    mem.memory_generation = +[]() -> const uint64_t* {
+        static const uint64_t zero = 0;
+        return runtime_memory_generation ? runtime_memory_generation() : &zero;
+    };
+    mem.pool_fd = +[]() -> int {
+        return runtime_memory_pool_fd ? runtime_memory_pool_fd() : -1;
+    };
+    mem.set_trap = +[](uint64_t addr, uint64_t size, uint32_t reason, int32_t enable) {
+        if (runtime_memory_trap) {
+            runtime_memory_trap(uintptr_t(addr), size, unsigned(reason), int(enable));
+        }
+    };
+    mem.trap_reasons = +[](uint64_t addr) -> uint32_t {
+        return runtime_memory_trap_reasons
+                   ? uint32_t(runtime_memory_trap_reasons(uintptr_t(addr)))
+                   : 0u;
+    };
+    mem.trap_covered = +[](uint64_t addr, uint64_t size) -> int {
+        return runtime_memory_trap_covered ? runtime_memory_trap_covered(uintptr_t(addr), size) : 0;
+    };
+    mem.fault_recover_slot = +[]() -> void** {
+        return reinterpret_cast<void**>(&runtime_fault_recover);
+    };
+    mem.tsc_frequency = +[]() -> uint64_t {
+        return runtime_tsc_frequency ? runtime_tsc_frequency() : 1000000000ull;
+    };
+    mem.read_guest = +[](uint64_t addr, void* out_data, uint64_t size) -> int {
+        if (!runtime_memory_is_mapped || !runtime_memory_is_mapped(uintptr_t(addr), size)) return 0;
+        std::memcpy(out_data, reinterpret_cast<const void*>(uintptr_t(addr)), size_t(size));
+        return 1;
+    };
+    mem.write_guest = +[](uint64_t addr, const void* data, uint64_t size) -> int {
+        if (!runtime_memory_is_mapped || !runtime_memory_is_mapped(uintptr_t(addr), size)) return 0;
+        std::memcpy(reinterpret_cast<void*>(uintptr_t(addr)), data, size_t(size));
+        return 1;
+    };
+    mem.clamp_range = +[](uint64_t addr, uint64_t size) -> uint64_t {
+        return runtime_memory_clamp ? runtime_memory_clamp(uintptr_t(addr), size) : 0;
+    };
+    mem.read_backing = +[](uint64_t addr, void* out_data, uint64_t size) {
+        if (runtime_memory_read_backing) runtime_memory_read_backing(uintptr_t(addr), out_data, size);
+    };
+    mem.write_backing = +[](uint64_t addr, const void* data, uint64_t size) -> int {
+        return runtime_memory_write_backing
+                   ? runtime_memory_write_backing(uintptr_t(addr), data, size)
+                   : 0;
+    };
+    mem.backing_pointer = +[](uint64_t phys) -> void* {
+        return runtime_memory_backing_pointer ? runtime_memory_backing_pointer(phys) : nullptr;
+    };
+    mem.gpu_protect = +[](uint64_t addr, uint64_t size, int32_t read, int32_t write) {
+        if (runtime_memory_gpu_protect) {
+            runtime_memory_gpu_protect(uintptr_t(addr), size, int(read), int(write));
+        }
+    };
+    mem.set_write_watch = +[](uint64_t addr, uint64_t size, int32_t watch) {
+        if (runtime_memory_set_write_watch) {
+            runtime_memory_set_write_watch(uintptr_t(addr), size, int(watch));
+        }
+    };
+    mem.set_gpu_hooks = +[](BineGuestRangeCallback map, BineGuestRangeCallback unmap,
+                            BineGuestRangeCallback invalidate) {
+        if (runtime_memory_set_gpu_hooks) {
+            runtime_memory_set_gpu_hooks(reinterpret_cast<RuntimeGpuRange>(map),
+                                         reinterpret_cast<RuntimeGpuRange>(unmap),
+                                         reinterpret_cast<RuntimeGpuRange>(invalidate));
+        }
+    };
+    mem.set_note_write_hook = +[](BineGuestRangeCallback note) {
+        if (runtime_memory_set_note_write_hook) {
+            runtime_memory_set_note_write_hook(reinterpret_cast<RuntimeGpuRange>(note));
+        }
+    };
+    mem.set_cpu_write_hook = +[](BineGuestRangeCallback hook) {
+        if (runtime_memory_set_cpu_write_hook) {
+            runtime_memory_set_cpu_write_hook(reinterpret_cast<RuntimeGpuRange>(hook));
+        }
+    };
+    mem.set_chunk_bump_hook = +[](BineGuestRangeCallback hook) {
+        if (runtime_memory_set_chunk_bump_hook) {
+            runtime_memory_set_chunk_bump_hook(reinterpret_cast<RuntimeGpuRange>(hook));
+        }
+    };
+    mem.set_guest_chunk_allocator = +[](BineGuestChunkAllocCallback alloc) {
+        if (runtime_memory_set_guest_chunk_allocator) runtime_memory_set_guest_chunk_allocator(alloc);
+    };
+    mem.set_guest_chunk_whole = +[](int32_t whole) {
+        if (runtime_memory_set_guest_chunk_whole) runtime_memory_set_guest_chunk_whole(int(whole));
+    };
+    mem.set_guest_chunk_private = +[](BineGuestChunkImportCallback import_fn) {
+        if (runtime_memory_set_guest_chunk_private) runtime_memory_set_guest_chunk_private(import_fn);
+    };
+    mem.set_guest_chunk_free = +[](BineGuestRangeCallback free_chunk) {
+        if (runtime_memory_set_guest_chunk_free) runtime_memory_set_guest_chunk_free(free_chunk);
+    };
+    mem.set_guest_lazy = +[](int32_t lazy) {
+        if (runtime_memory_set_guest_lazy) runtime_memory_set_guest_lazy(int(lazy));
+    };
+    mem.note_pinned = +[](uint64_t phys, uint64_t size) {
+        if (runtime_memory_note_pinned) runtime_memory_note_pinned(phys, size);
+    };
+    mem.discard_direct = +[](uint64_t phys, uint64_t size) {
+        if (runtime_memory_discard_direct) runtime_memory_discard_direct(phys, size);
+    };
+    mem.set_host_only_allocations = +[](uint64_t mask) {
+        if (runtime_memory_set_host_only_allocations) runtime_memory_set_host_only_allocations(mask);
+    };
+    BineHost::RegisterGuestMemory(&mem);
+
+    BineModHostOps mods{};
+    bine_mod_host_ops_init(&mods);
+    mods.mods_root = runtime_mods_root;
+    mods.mods_count = runtime_mods_count;
+    mods.mods_folder = runtime_mods_folder;
+    mods.mods_name = runtime_mods_name;
+    mods.mods_content_root = runtime_mods_content_root;
+    mods.mods_version = runtime_mods_version;
+    mods.mods_author = runtime_mods_author;
+    mods.mods_description = runtime_mods_description;
+    mods.mods_status = runtime_mods_status;
+    mods.mods_enabled = runtime_mods_enabled;
+    mods.mods_usable = runtime_mods_usable;
+    mods.mods_locked = runtime_mods_locked;
+    mods.mods_applied = runtime_mods_applied;
+    mods.mods_movable = runtime_mods_movable;
+    mods.mods_priority = runtime_mods_priority;
+    mods.mods_files = runtime_mods_files;
+    mods.mods_set_enabled = runtime_mods_set_enabled;
+    mods.mods_move = runtime_mods_move;
+    mods.mods_changed = runtime_mods_changed;
+    mods.mods_conflict_count = runtime_mods_conflict_count;
+    mods.mods_conflict = runtime_mods_conflict;
+    mods.resolve_shader_alias = +[](const char* alias, const char* stage,
+                                    uint64_t* out_hash) -> int {
+        if (!alias || !out_hash) return 0;
+        std::uint64_t h = 0;
+        if (!BineKnowledge::ResolveShaderAlias(alias, stage ? stage : "", h)) return 0;
+        *out_hash = h;
+        return 1;
+    };
+    BineHost::RegisterModHost(&mods);
+
+    BineRuntimeServices svc{};
+    bine_runtime_services_init(&svc);
+    svc.process_time_us = runtime_process_time_us;
+    svc.process_time_counter = runtime_process_time_counter;
+    svc.guest_errno_ptr = runtime_errno;
+    svc.thread_attach_host = runtime_thread_attach_host;
+    svc.restarting_ptr = +[]() -> const volatile int32_t* {
+        if (!&runtime_restarting) return nullptr;
+        static_assert(sizeof(runtime_restarting) == sizeof(int32_t));
+        return reinterpret_cast<const volatile int32_t*>(&runtime_restarting);
+    };
+    svc.fault_wait = bb_fault_wait;
+    svc.rewatch_write_now = runtime_re_watch_write_now;
+    svc.rewatch_report = runtime_re_watch_report;
+    svc.file_host_path = runtime_file_host_path;
+    svc.pad_prompt = runtime_pad_prompt;
+    svc.pad_prompt_generation = +[]() -> uint32_t {
+        return runtime_pad_prompt_generation ? uint32_t(runtime_pad_prompt_generation()) : 0u;
+    };
+    svc.pad_prompt_device = runtime_pad_prompt_device;
+    svc.pad_mouse_look = runtime_pad_mouse_look;
+    svc.pad_steam_only = runtime_pad_steam_only;
+    svc.heap_growths = runtime_heap_growths;
+    svc.sleep_stats = runtime_sleep_stats;
+    svc.trap_stats = runtime_memory_trap_stats;
+    svc.wait_report = runtime_wait_report;
+    svc.disabled_optimizations_ptr = +[]() -> const uint64_t* {
+        return &runtime_disabled_optimizations;
+    };
+    svc.experiment_bits_ptr = +[]() -> const uint64_t* {
+        return &runtime_experiment_bits;
+    };
+    BineHost::RegisterRuntimeServices(&svc);
+    BineHost::RegisterGameProfileSelector(SelectGameProfileBridge);
+    SyncGameHintsToBridge();
+}
+
 static void RegisterShaderHostCallbacks() {
     GcnV2::ShaderHostCallbacks callbacks{};
     callbacks.defer_lane_select = []() -> bool { return Game::V2DeferLaneSelect(); };
@@ -353,11 +627,13 @@ static void RegisterShaderHostCallbacks() {
 }
 
 static const bool g_shader_host_callbacks_registered = [] {
+    RegisterMonolithicBridge();
     RegisterShaderHostCallbacks();
     return true;
 }();
 
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
+    RegisterMonolithicBridge();
     RegisterShaderHostCallbacks();
     BbSettings::Load();
     BbAffinity::Start();
@@ -365,7 +641,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     // Select reads the profile.
     if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
     // What the translator knows about this game (games/), before anything asks for it.
-    Game::Select(config->serial);
+    SelectGameProfileBridge(config->serial);
     // Its direct memory allocations the GPU never uses stay host memory (BB_HOST_ONLY_DEFAULT=0: none).
     if (const Game::Profile* game = Game::Active()) {
         if (!bb_env_off("BB_HOST_ONLY_DEFAULT") && game->host_only_allocations) {

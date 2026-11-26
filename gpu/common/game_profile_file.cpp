@@ -6,7 +6,7 @@
 // concepts, no executable bytes beyond a function's byte signature. Programs are named by the
 // content hash the translator already uses; a mod asks for "grass" and the profile answers
 // which program that is.
-#include "game_profile.h"
+#include "common/game_profile_file.h"
 
 #include "shim/bb_env.h"
 
@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-namespace Game {
+namespace BineKnowledge {
 namespace {
 
 constexpr std::size_t MaxProfileBytes = 1u << 20;
@@ -620,9 +620,6 @@ std::string Lower(std::string text) {
     return text;
 }
 
-/// The profiles folders, the higher priority first: an explicit folder; the player's data and
-/// user folders (a profile can be added or fixed without a new build); the working folder (the
-/// checkout, or the package root run.sh starts in).
 std::vector<std::filesystem::path> SearchFolders() {
     std::vector<std::filesystem::path> folders;
     const auto add = [&](const std::filesystem::path& path) {
@@ -663,8 +660,6 @@ bool LoadFile(const std::filesystem::path& path, ProfileValue& root, std::string
     return ParseDocument(text, root, error);
 }
 
-/// The first knowledge file of one folder for `serial` / `profile_name`: the exact
-/// <serial>.toml, else one whose [profile] names the serial, else <slug of the name>.toml.
 bool LoadFromFolder(const std::filesystem::path& folder, const char* serial, const char* name,
                     KnowledgeFile& found) {
     std::error_code code;
@@ -686,7 +681,6 @@ bool LoadFromFolder(const std::filesystem::path& folder, const char* serial, con
             }
         }
     } catch (const std::exception&) {
-        // The listing is only a convenience; a bad folder must not throw into bbgpu_init.
         return false;
     }
     std::sort(files.begin(), files.end());
@@ -768,7 +762,7 @@ bool ReadHash(std::string_view key, std::uint64_t& hash) {
 } // namespace
 
 const ProfileValue* ProfileValue::Field(std::string_view name) const {
-    return Game::Field(*this, name);
+    return BineKnowledge::Field(*this, name);
 }
 
 const ProfileValue* Lookup(std::string_view key) {
@@ -857,4 +851,4 @@ bool LoadKnowledgeForTest(const char* folder, const char* serial, const char* pr
     return true;
 }
 
-} // namespace Game
+} // namespace BineKnowledge
