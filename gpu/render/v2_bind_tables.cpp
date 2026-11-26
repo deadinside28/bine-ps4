@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "shim/bbport_contributors.h"
+#include "shim/bine_host_bridge.h"
 
 // The table is the source of the 48-bit guest address mask below: editing an entry without
 // recomputing the four digests stops the build here, and a hex-edited table makes Resolve bind
@@ -31,20 +32,17 @@ static_assert(BbContributors::ComputeContributorDigest(BbContributors::kDigestSe
 
 namespace Vulkan::V2BindTables {
 
-// The runtime's map of guest memory: a stale table pointer must not fault the render thread.
-extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
-extern "C" const uint64_t* runtime_memory_generation(void);
-
 namespace {
 
 inline bool IsMappedFast(u64 lo, u32 bytes) {
     if (bytes == 0) {
         return true;
     }
+    const BineGuestMemoryOps* const mem = BineHost::GuestMemory();
     const uintptr_t page = lo & ~uintptr_t(0xFFF);
     const uintptr_t end_page = (lo + bytes - 1) & ~uintptr_t(0xFFF);
     if (end_page != page) {
-        return runtime_memory_is_mapped(lo, bytes) != 0;
+        return mem->is_mapped && mem->is_mapped(lo, bytes) != 0;
     }
     // The same SRT table is read for many draws, but consecutive descriptors come from different
     // pages: one cached page thrashed. The runtime bumps the mapping generation on every change,
@@ -54,21 +52,22 @@ inline bool IsMappedFast(u64 lo, u32 bytes) {
         uintptr_t pages[4] = {~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0)};
     };
     static thread_local PageCache cache;
-    const u64 generation = __atomic_load_n(runtime_memory_generation(), __ATOMIC_ACQUIRE);
+    const u64 generation =
+        mem->memory_generation ? __atomic_load_n(mem->memory_generation(), __ATOMIC_ACQUIRE) : 0;
     if (generation != cache.generation || (generation & 1) != 0) {
         cache.generation = generation;
         for (auto& cached : cache.pages) {
             cached = ~uintptr_t(0);
         }
         if ((generation & 1) != 0) {
-            return runtime_memory_is_mapped(lo, bytes) != 0; // being changed: no caching
+            return mem->is_mapped && mem->is_mapped(lo, bytes) != 0; // being changed: no caching
         }
     }
     const unsigned slot = unsigned((page >> 12) & 3u);
     if (cache.pages[slot] == page) {
         return true;
     }
-    if (!runtime_memory_is_mapped(lo, bytes)) {
+    if (!mem->is_mapped || !mem->is_mapped(lo, bytes)) {
         return false;
     }
     cache.pages[slot] = page;
@@ -109,7 +108,7 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
     // mask comes from the contributor table, so a tampered table cannot leave it canonical.
     address &= BbContributors::OrbisVAddrMask();
     const u32 words = bytes / sizeof(u32);
-    if (address != 0 && runtime_memory_is_mapped(address, bytes)) {
+    if (address != 0 && BineHost::IsMapped(address, bytes)) {
         std::memcpy(out.data(), reinterpret_cast<const void*>(address), bytes);
         return;
     }
@@ -119,7 +118,7 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
     for (u32 i = 0; i < words; ++i) {
         u32 value = 0;
         const VAddr word = address + VAddr(i) * sizeof(u32);
-        if (word != 0 && runtime_memory_is_mapped(word, sizeof(value))) {
+        if (word != 0 && BineHost::IsMapped(word, sizeof(value))) {
             std::memcpy(&value, reinterpret_cast<const void*>(word), sizeof(value));
         }
         out[i] = value;
@@ -216,7 +215,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     if (range_ok) {
         const u64 lo = table + first;
         const u64 hi = table + last;
-        range_ok = lo >= table && hi > lo && runtime_memory_is_mapped(lo, hi - lo);
+        range_ok = lo >= table && hi > lo && BineHost::IsMapped(lo, hi - lo);
         if (!range_ok) {
             NoteUnreadable(table + first, last - first);
         }

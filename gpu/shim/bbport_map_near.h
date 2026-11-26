@@ -20,7 +20,7 @@
 #include <initializer_list>
 #include <sys/mman.h>
 
-extern "C" void* runtime_low_map(size_t size, int prot);
+#include "shim/bine_host_bridge.h"
 
 namespace BbMapNear {
 
@@ -54,7 +54,7 @@ inline void* Map(std::uintptr_t first, std::uintptr_t last, std::size_t size, in
             }
         }
     }
-    if (void* p = runtime_low_map(size, prot);
+    if (void* p = BineHost::LowMap(size, prot);
         p && InReach(reinterpret_cast<std::uintptr_t>(p), size, first, last)) {
         std::printf("%s: memory near the game's code from the runtime's low region at %p (the "
                     "space around the image was taken: %s)\n",

@@ -595,6 +595,25 @@ inline void WaitReport(double frames) noexcept {
     return p ? __atomic_load_n(p, __ATOMIC_RELAXED) : 0ull;
 }
 
+[[nodiscard]] inline void* LowMap(std::size_t size, int prot) noexcept {
+    const BineRuntimeServices* s = RuntimeServices();
+    return (s && s->low_map) ? s->low_map(size, prot) : nullptr;
+}
+
+inline void RestartRuntime() noexcept {
+    const BineRuntimeServices* s = RuntimeServices();
+    if (s && s->restart) {
+        s->restart();
+    }
+}
+
+inline void ToypadLights(std::uint32_t out[3]) noexcept {
+    const BineRuntimeServices* s = RuntimeServices();
+    if (s && s->toypad_lights) {
+        s->toypad_lights(out);
+    }
+}
+
 // ---- Game hints inline wrappers (replaces #include "games/game_profile.h") --------------------
 
 inline void SelectGameProfile(const char* serial) noexcept {

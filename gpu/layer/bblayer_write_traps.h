@@ -7,10 +7,7 @@
 // CPU's page protections, not a driver feature. Reasons from 16 up trap reads too (no access).
 #pragma once
 #include <cstdint>
-
-extern "C" void runtime_memory_trap(std::uintptr_t address, std::uint64_t size, unsigned reason,
-                                    int on);
-extern "C" unsigned runtime_memory_trap_reasons(std::uintptr_t address);
+#include "shim/bine_host_bridge.h"
 
 namespace BbLayer::WriteTraps {
 
@@ -38,12 +35,12 @@ inline constexpr unsigned NoAccess = 0xf0;
 
 /// [address, address + size) trapped for `reason` or no longer (page granular).
 inline void Set(std::uintptr_t address, std::uint64_t size, Reason reason, bool on) {
-    runtime_memory_trap(address, size, reason, on ? 1 : 0);
+    BineHost::SetTrap(address, size, reason, on ? 1 : 0);
 }
 
 /// The reasons the page holding `address` is trapped for.
 inline unsigned Reasons(std::uintptr_t address) {
-    return runtime_memory_trap_reasons(address);
+    return BineHost::TrapReasons(address);
 }
 
 } // namespace BbLayer::WriteTraps

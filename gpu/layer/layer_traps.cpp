@@ -94,7 +94,7 @@ bool BufferCache::LayerTrapArmable(u64 block) {
     const VAddr address = block << block_shift;
     int prot = 0, type = 0;
     uintptr_t vma_end = 0;
-    if (!runtime_memory_vma_info(address, &prot, &type, &vma_end)) {
+    if (!BineHost::VmaInfo(address, &prot, &type, &vma_end)) {
         return false;
     }
     return BbLayer::BlockTrapArmable(prot, vma_end, address, block_size);
@@ -134,7 +134,7 @@ void BufferCache::LayerArmTraps(u64 first, u64 end) {
         const VAddr address = block << block_shift;
         // Only what the game's CPU may write (SCE_KERNEL_PROT_CPU_WRITE), whole in one mapping.
         if (address < vma_start || address >= vma_end) {
-            if (!runtime_memory_vma_info(address, &prot, &type, &vma_end)) {
+            if (!BineHost::VmaInfo(address, &prot, &type, &vma_end)) {
                 vma_start = vma_end = 0;
                 flush();
                 continue;
@@ -349,7 +349,7 @@ void BufferCache::LayerVerifyMirror(VAddr address, u64 size, bool is_texel_buffe
             }
             int prot = 0, type = -1;
             uintptr_t vma_end = 0;
-            const bool vma = runtime_memory_vma_info(a, &prot, &type, &vma_end);
+            const bool vma = BineHost::VmaInfo(a, &prot, &type, &vma_end);
             // Only a trap that should have seen the write: armed with pages open (a refresh
             // uploaded meanwhile also changes the bytes with nothing pending; not reported).
             // BB_LAYER_VERIFY=2: every unannounced change of a mirrored block (refreshes too).

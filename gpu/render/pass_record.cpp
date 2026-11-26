@@ -49,9 +49,8 @@
 #include "shader/info.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan::PassRecord {
 namespace {
@@ -1992,7 +1991,7 @@ void Report() {
     if (!Enabled()) {
         return;
     }
-    const u64 hz = runtime_tsc_frequency();
+    const u64 hz = BineHost::TscFrequency();
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };

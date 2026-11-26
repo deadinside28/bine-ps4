@@ -339,7 +339,7 @@ void BufferCache::ProcessLateWrites() {
             uintptr_t mapping_end = 0;
             const BbGuestMemory::Chunk* chunk = nullptr;
             if (resident_ranges.Contains(block) && !in_place_blocks.Contains(block) &&
-                runtime_memory_direct_phys(at, &phys, &mapping_end) && to <= mapping_end &&
+                BineHost::DirectPhys(at, &phys, &mapping_end) && to <= mapping_end &&
                 (chunk = BbGuestMemory::Find(phys)) != nullptr &&
                 phys + (to - at) <= chunk->phys + chunk->size) {
                 const auto* arena = GetArena(block, block);
@@ -725,7 +725,7 @@ void BufferCache::QueueCopyBacks(u64 submitted) {
         uintptr_t mapping_end = 0;
         const BbGuestMemory::Chunk* chunk = nullptr;
         if (!resident_ranges.Contains(block) || in_place_blocks.Contains(block) ||
-            !runtime_memory_direct_phys(address, &phys, &mapping_end) ||
+            !BineHost::DirectPhys(address, &phys, &mapping_end) ||
             (phys & (block_size - 1)) != 0 || mapping_end - address < block_size ||
             (chunk = BbGuestMemory::Find(phys)) == nullptr ||
             !address_space[block >> blocks_per_arena_page_shift]) {

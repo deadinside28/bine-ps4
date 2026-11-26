@@ -13,8 +13,7 @@
 #include <vector>
 #include "bblayer_gpu_memory.h"
 #include "common/types.h"
-
-extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
+#include "shim/bine_host_bridge.h"
 
 namespace VideoCore {
 

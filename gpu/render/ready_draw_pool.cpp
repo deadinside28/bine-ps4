@@ -43,9 +43,8 @@
 #include "shader/abi_v2/mod_params.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/gnm_state.h"
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan::ReadyDrawPool {
 namespace {
@@ -796,7 +795,7 @@ void Report() {
         return;
     }
     std::lock_guard lock{pool_mutex};
-    const u64 hz = runtime_tsc_frequency();
+    const u64 hz = BineHost::TscFrequency();
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };

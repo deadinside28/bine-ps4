@@ -31,11 +31,9 @@ constexpr u64 kPage = 4096;
 /// whole 64 KiB chunk (admission still arms the chunk: ChunksAllTrapped wants every page).
 /// The layer's own rule for a block the game may write (SCE_KERNEL_PROT_CPU_WRITE); the trap is
 /// the runtime's page protection, on the same mappings.
-constexpr int kCpuWrite = 0x2;
+#include "shim/bine_host_bridge.h"
 
-extern "C" uint64_t runtime_tsc_frequency(void);
-extern "C" int runtime_memory_vma_info(std::uintptr_t address, int* prot, int* type,
-                                      std::uintptr_t* end);
+constexpr int kCpuWrite = 0x2;
 
 std::atomic<u64> g_armed{0}, g_already{0}, g_skipped{0}, g_faults{0}, g_announced{0}, g_lifts{0},
     g_waits{0}, g_wait_skips{0}, g_wait_cycles{0}, g_lift_cycles{0}, g_arm_cycles{0};
@@ -123,7 +121,7 @@ void NoteThreadWait(u64 cycles) noexcept {
 [[nodiscard]] bool ChunkWritable(VAddr base) noexcept {
     int prot = 0, type = -1;
     uintptr_t end = 0;
-    return runtime_memory_vma_info(base, &prot, &type, &end) && (prot & kCpuWrite) != 0 &&
+    return BineHost::VmaInfo(base, &prot, &type, &end) && (prot & kCpuWrite) != 0 &&
            end >= base + kChunk;
 }
 
@@ -166,7 +164,7 @@ void LiftChunk(VAddr base) noexcept {
 /// waits for it without a timeout (v2_ready_reads.cpp).
 void WaitReads(Rasterizer& rasterizer, VAddr address, u64 size) noexcept {
     if (rasterizer.IsGpuSideThread() || BbThreads::gpu_side_helper || BbCopy::OnCopyThread() ||
-        runtime_fault_recover != nullptr) {
+        BineHost::GetFaultRecover() != nullptr) {
         g_wait_skips.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -348,7 +346,7 @@ void Report() {
     const u64 waits = s.waits - window.waits;
     window = Window{.armed = s.armed, .faults = s.faults, .announced = s.announced,
                     .waits = s.waits, .valid = true, .last = now};
-    const double hz = double(std::max<u64>(1, runtime_tsc_frequency()));
+    const double hz = double(BineHost::TscFrequency());
     const auto us_per = [hz](u64 cycles, u64 calls) {
         return calls == 0 ? 0.0 : double(cycles) * 1e6 / hz / double(calls);
     };
