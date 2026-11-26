@@ -7,6 +7,7 @@
 
 #include "common/hash.h"
 #include "render/v2_ready_gate.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/mem.h"
 #include "shader/v2/plan/wave32.h"
 
@@ -68,9 +69,9 @@ std::shared_ptr<const CachedFrontEnd> BuildCachedEntry(u64 code_hash, GcnV2::Spi
         if (val.kind != GcnV2::Ir::ValueKind::Entry || val.var == GcnV2::Ir::NoVar) {
             continue;
         }
-        const auto vr = GcnV2::Ir::VariableOf(val.var);
-        if (vr.kind == GcnV2::Ir::VarKind::Sgpr && vr.index < 16u) {
-            entry->ud_mask |= 1u << vr.index;
+        const u16 v = u16(val.var);
+        if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
+            entry->ud_mask |= 1u << GcnV2::Ir::GcnReg::SgprIndex(v);
         }
     }
     if (entry->has_fetch_shader && entry->fetch_sgpr_base < 15u) {

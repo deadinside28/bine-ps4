@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bit>
 #include "common/hash.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/program.h"
 
 namespace Vulkan::V2Ready {
@@ -150,8 +151,8 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
         if (value == NoValue || value >= program.values.size()) return ~0u;
         const auto& info = program.Value(value);
         if (info.kind != ValueKind::Entry || info.var == NoVar) return ~0u;
-        const auto var = VariableOf(info.var);
-        return var.kind == VarKind::Sgpr ? var.index : ~0u;
+        const u16 v = u16(info.var);
+        return GcnReg::IsSgpr(v) ? GcnReg::SgprIndex(v) : ~0u;
     };
     const auto level1_load = [&](u32 value, u32& out_root, u32& out_offset) -> bool {
         const auto* inst = def(strip(value));

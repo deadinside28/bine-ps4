@@ -32,7 +32,6 @@
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
 #include "shader/specialization.h"
-#include "shader/spirv_opt.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 
@@ -202,9 +201,6 @@ namespace PipelineStore {
 
 u32 CurrentShaderBinaryVersion() {
     u32 version = ShaderBinaryVersion;
-    if (Shader::SpirvOpt::Enabled()) {
-        version |= ShaderBinaryVersionOpt & 0x80000000u;
-    }
     if (Shader::AbiV2::Enabled()) {
         version |= ShaderBinaryVersionSpecConst & 0x40000000u;
     }

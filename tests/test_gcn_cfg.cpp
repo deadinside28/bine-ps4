@@ -13,6 +13,8 @@
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/cfg/verify.h"
+#include "shader/v2/decode/gcn_cfg_adapter.h"
+#include "shader/v2/decode/isa.h"
 
 namespace {
 
@@ -89,8 +91,9 @@ struct Result {
 };
 
 bool Analyze(const std::vector<Inst>& insts, Result& result) {
+    const auto flow_insts = BuildGcnFlowInsts(insts);
     Cfg::BuildError build_error;
-    if (!Build(insts, result.program, &build_error)) {
+    if (!Build(flow_insts, result.program, &build_error)) {
         std::printf("FAIL: build at %u: %s\n", build_error.pc, build_error.message.c_str());
         ++failures;
         return false;
@@ -107,7 +110,7 @@ bool Analyze(const std::vector<Inst>& insts, Result& result) {
         ++failures;
         return false;
     }
-    AnalyzeExec(insts, result.program, &result.exec);
+    AnalyzeExec(flow_insts, result.program, &result.exec);
     StructureError structure_error;
     if (!Structure(result.program, result.dominators, result.loops, result.tree,
                    &structure_error)) {
@@ -234,7 +237,7 @@ void TestExecDivergence() {
         return;
     }
     Expect(result.program.blocks.size() == 3, "saveexec and the branch share one block");
-    Expect(result.program.counts.saveexec == 1, "s_and_saveexec is counted");
+    Expect(result.program.counts.exec_save_mask == 1, "s_and_saveexec is counted");
     Expect(result.exec.saveexec == 1 && result.exec.restores == 1, "save and restore are seen");
     Expect(result.program.blocks[0].divergent && result.program.blocks[0].exec_write,
            "the saveexec block is divergent");
@@ -265,7 +268,7 @@ void TestSetPcPattern() {
     if (!Analyze(insts, result)) {
         return;
     }
-    Expect(result.program.counts.s_setpc == 1, "setpc is counted");
+    Expect(result.program.counts.indirect_jump == 1, "setpc is counted");
     Expect(result.program.unreachable_blocks == 1, "the endpgm after setpc-0 is unreachable");
     Expect(result.loops.loops.size() == 1 && result.loops.loops[0].header == 0,
            "a negative setpc offset resolves to block 0");
@@ -274,9 +277,10 @@ void TestSetPcPattern() {
 
 void TestUnresolvedSetPc() {
     const std::vector<Inst> insts{Make("S_SETPC_B64")};
+    const auto flow_insts = BuildGcnFlowInsts(insts);
     Cfg::Program program;
     Cfg::BuildError error;
-    Expect(!Build(insts, program, &error), "an unresolved setpc is a build error");
+    Expect(!Build(flow_insts, program, &error), "an unresolved setpc is a build error");
 }
 
 void TestConditionalToEnd() {
@@ -355,7 +359,7 @@ void TestCmpsx() {
     if (!Analyze(insts, result)) {
         return;
     }
-    Expect(result.program.counts.cmpx == 1, "V_CMPSX is counted as a CMPX");
+    Expect(result.program.counts.exec_compare_write == 1, "V_CMPSX is counted as a CMPX");
     Expect(result.program.blocks[0].exec_write, "V_CMPSX writes EXEC");
     Expect(result.exec.divergent_blocks == 2, "V_CMPSX makes the following block divergent");
 }

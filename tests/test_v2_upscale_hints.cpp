@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "render/v2_bind_image.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/upscale_hints.h"
@@ -36,7 +37,7 @@ struct Builder {
     Program program;
     Plan::Plan plan;
 
-    Builder() {
+    Builder() : program{&GcnRegisterModel()} {
         program.blocks.emplace_back();
     }
     Block& B() {
@@ -44,7 +45,7 @@ struct Builder {
     }
     u32 Vgpr(u32 index) {
         return program.AddValue(Type::B32, false, ValueKind::Entry,
-                                VariableId(VarKind::Vgpr, index));
+                                GcnReg::Vgpr(u16(index)));
     }
     u32 Const(u32 bits) {
         return program.AddInst(B(), Op::Const, Type::B32, true, {}, bits);
@@ -68,7 +69,7 @@ struct Builder {
         return program.AddInst(B(), Op::Interp, Type::B32, false, {Vgpr(8), Const(0)}, Mem(info));
     }
     u32 Exec() {
-        return program.AddValue(Type::B64, false, ValueKind::Entry, VariableId(VarKind::Exec, 0));
+        return program.AddValue(Type::B64, false, ValueKind::Entry, GcnReg::Exec());
     }
     u32 Mask(Op op, u32 a, u32 b) {
         return program.AddInst(B(), op, Type::B64, false, {a, b});
