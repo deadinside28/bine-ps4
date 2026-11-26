@@ -601,7 +601,7 @@ void Instance::CreateDevice() {
     // only steps in for a device created with the antiLag feature.
     const char* bine_antiLagEnv = bb_env("BB_ANTI_LAG");
 #ifdef _WIN32
-    const bool anti_lag_wanted = !(anti_lag_env && anti_lag_env[0] == '0');
+    const bool bine_antiLagWanted = !(bine_antiLagEnv && bine_antiLagEnv[0] == '0');
 #else
     // Linux: only with BB_ANTI_LAG=1 (issue #289, vulkan/platform.cpp): Mesa's layer crashes when
     // a frame generation layer adds presents, also when the host enabled the layer itself.

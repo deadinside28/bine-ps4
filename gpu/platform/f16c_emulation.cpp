@@ -406,7 +406,7 @@ void CopyToRegisters(const Core::GuestRegisterSnapshot* snapshot, F16cRegisters*
     registers->mxcsr = snapshot->mxcsr;
 }
 
-void F16cHook(std::uint64_t tag, const Core::GuestRegisterSnapshot* snapshot) {
+void __attribute__((sysv_abi)) F16cHook(std::uint64_t tag, const Core::GuestRegisterSnapshot* snapshot) {
     if (tag >= MaxSites) {
         return;
     }

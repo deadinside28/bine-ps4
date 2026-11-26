@@ -57,17 +57,17 @@ template <class CV, class Lock, class Pred>
 bool WaitUntil(CV& bine_cv, Lock& bine_lock, std::chrono::steady_clock::time_point bine_deadline, Pred bine_pred) {
 #ifdef _WIN32
     using namespace std::chrono;
-    while (!pred()) {
-        const auto left = deadline - steady_clock::now();
+    while (!bine_pred()) {
+        const auto left = bine_deadline - steady_clock::now();
         if (left <= nanoseconds{0}) {
-            return pred();
+            return bine_pred();
         }
         if (left > milliseconds{2}) {
-            cv.wait_for(lock, floor<milliseconds>(left) - milliseconds{1});
+            bine_cv.wait_for(bine_lock, floor<milliseconds>(left) - milliseconds{1});
         } else {
-            lock.unlock();
+            bine_lock.unlock();
             AccurateSleep(std::min<nanoseconds>(left, microseconds{250}), nullptr, false);
-            lock.lock();
+            bine_lock.lock();
         }
     }
     return true;

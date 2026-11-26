@@ -850,12 +850,14 @@ static int walk_mod(Mod *m, const char *dir, const char *relative, unsigned *seq
         else copy_string(next, sizeof(next), e->d_name);
         struct stat s;
         if (lstat(full, &s)) continue;
+#ifdef S_ISLNK
         if (S_ISLNK(s.st_mode)) {
             snprintf(m->reason, sizeof(m->reason), "symlinks are unsupported: %.200s", full);
             m->rejected = 1;
             closedir(d);
             return -1;
         }
+#endif
         if (S_ISDIR(s.st_mode)) {
             /* The SDK's folders are not game content, even in a bare layout whose game folders
              * imply dvdroot_ps4. */
@@ -1451,7 +1453,11 @@ int runtime_mods_configure(const char *user, const char *title_id) {
     copy_string(root, sizeof(root), dir);
     mkdir(root, 0755);
     char resolved[PATH_MAX];
+#ifdef _WIN32
+    if (_fullpath(resolved, root, sizeof(resolved))) copy_string(root, sizeof(root), resolved);
+#else
     if (realpath(root, resolved)) copy_string(root, sizeof(root), resolved);
+#endif
     snprintf(enabled_file, sizeof(enabled_file), "%s/enabled.toml", root);
     snprintf(conflicts_file, sizeof(conflicts_file), "%s/conflicts.txt", root);
     printf("Mods: folder %s\n", root);

@@ -75,6 +75,7 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
         Lane* const raw = lane.get();
         raw->thread = std::jthread{[this, raw](std::stop_token stop) { Run(stop, *raw); }};
     }
+#ifndef _WIN32
     // BB_EXP_DUMP_WORKERS_AT=seconds (diagnostics): then the stacks of stage B and the workers.
     if (const int at = int(bb_env_int("BB_EXP_DUMP_WORKERS_AT", 0)); at > 0) {
         static const int signal_number = SIGRTMIN + 9;
@@ -117,6 +118,7 @@ PassRunner::PassRunner(Rasterizer& rasterizer_, Scheduler& scheduler_, DrawPipe&
             }
         }).detach();
     }
+#endif
 }
 
 PassRunner::~PassRunner() {

@@ -138,6 +138,8 @@ long long NowNs() {
 long long FileTimeNs(const struct stat& st) {
 #if defined(__APPLE__)
     return st.st_mtimespec.tv_sec * 1'000'000'000ll + st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    return st.st_mtime * 1'000'000'000ll;
 #else
     return st.st_mtim.tv_sec * 1'000'000'000ll + st.st_mtim.tv_nsec;
 #endif

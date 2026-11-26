@@ -143,7 +143,6 @@ bool EffectiveAddress(ucontext_t* uc, const ZydisDecodedOperand& operand,
 }
 #endif
 
-#ifndef _WIN32
 bool Field(std::uint64_t length_bits, std::uint64_t index_bits, std::uint64_t* length,
            std::uint64_t* index) {
     *length = length_bits & 63;
@@ -169,6 +168,7 @@ void InsertField(std::uint64_t* low, std::uint64_t* high, const std::uint64_t* s
     *high = 0;
 }
 
+#ifndef _WIN32
 bool EmulateExtrq(ucontext_t* uc, const ZydisDecodedInstruction& instruction,
                   const ZydisDecodedOperand* operands) {
     if (instruction.operand_count_visible != 2 && instruction.operand_count_visible != 3) {
@@ -276,7 +276,7 @@ struct HookSite {
 
 HookSite g_hook_sites[MaxSites];
 
-void Sse4aHook(std::uint64_t tag, const Core::GuestRegisterSnapshot* registers) {
+void __attribute__((sysv_abi)) Sse4aHook(std::uint64_t tag, const Core::GuestRegisterSnapshot* registers) {
     if (tag >= MaxSites) {
         return;
     }
