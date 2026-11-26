@@ -42,6 +42,7 @@ void RegisterModHost(const BineModHostOps* ops) noexcept;
 void RegisterGameHints(const BineGameHints* hints) noexcept;
 void RegisterRuntimeServices(const BineRuntimeServices* svc) noexcept;
 void RegisterCoreApi(const BineCoreApi* api) noexcept;
+const BineCoreApi* EnsureStandaloneCoreApi(const BineShaderCoreApi* shader_core_api) noexcept;
 void RegisterGameProfileSelector(GameProfileSelectFn fn) noexcept;
 int RegisterFrontendUiHooks(const BineFrontendUiHooks* hooks) noexcept;
 
