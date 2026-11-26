@@ -20,9 +20,11 @@
 #include "common/hash.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/gcn_to_vk.h"
+#include "render/gpl_state_cache.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
 #include "render/pipeline_compile_v2_common.h"
+#include "render/pipeline_gpl.h"
 #include "render/pipeline_store.h"
 #include "render/pass_record.h"
 #include "render/ready_draw_pool.h"
@@ -175,6 +177,24 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                         static_cast<unsigned>(info.hw_stage), detail.c_str());
         }
         return; // ShaderV2 counted the refusal
+    }
+    if (ready && GplManager::IsEnabledByEnv()) {
+        ShaderV2::GplStageStateEntry gpl_entry{};
+        gpl_entry.pgm_hash = info.pgm_hash;
+        gpl_entry.sw_stage = u8(info.sw_stage);
+        gpl_entry.hw_stage = u8(info.hw_stage);
+        gpl_entry.subgroup_size = subgroup_size;
+        gpl_entry.stage_state_hash = stage_state;
+        gpl_entry.float_modes = float_modes;
+        if (vertex != nullptr) {
+            gpl_entry.has_vertex = true;
+            gpl_entry.vertex = *vertex;
+        }
+        if (fragment != nullptr) {
+            gpl_entry.has_fragment = true;
+            gpl_entry.fragment = *fragment;
+        }
+        ShaderV2::GplStateCache::Global().RecordStageState(std::move(gpl_entry));
     }
     // BB_SHADER_V2_SPIRV_DUMP=<dir>: every generated module as a .spv file for spirv-dis. The
     // module key is in the name: one program has several modules (one per draw state), and a
