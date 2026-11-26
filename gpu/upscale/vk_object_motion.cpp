@@ -3,20 +3,21 @@
 #include "upscale/vk_object_motion.h"
 #include "shim/bb_env.h"
 
-#include <cstdio>
-#include <algorithm>
-#include <cstdlib>
-#include <cstring>
-#include <array>
-#include <cstddef>
 #include <filesystem>
+#include <cstdio>
 #include <tuple>
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <cstddef>
+#include <cstdlib>
 
 #include <vk_mem_alloc.h>
 #include "bbport_settings.h"
 #include "common/path_util.h"
 #include "bbport_toggles.h"
 #include "shader/runtime_info.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "vulkan/instance.h"
 #include "render/scheduler.h"
 
@@ -31,16 +32,18 @@ bool CreateBuffer(const Instance& instance, vk::DeviceSize size, bool host, vk::
         .size = size,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
     };
-    VmaAllocationCreateInfo alloc_ci{
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-    if (host) {
-        alloc_ci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        alloc_ci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-    } else {
-        alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    }
+    const VmaAllocationCreateInfo alloc_ci = [&] {
+        VmaAllocationCreateInfo ci{};
+        if (host) {
+            ci.usage = VMA_MEMORY_USAGE_AUTO;
+            ci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            ci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                       VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+        } else {
+            ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        }
+        return ci;
+    }();
     VkBuffer raw{};
     VmaAllocationInfo info{};
     if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &raw, &allocation, &info) !=
@@ -51,7 +54,9 @@ bool CreateBuffer(const Instance& instance, vk::DeviceSize size, bool host, vk::
     if (mapped) {
         *mapped = info.pMappedData;
     }
-    address = instance.GetDevice().getBufferAddress({.buffer = buffer});
+    vk::BufferDeviceAddressInfo bda_info{};
+    bda_info.buffer = buffer;
+    address = instance.GetDevice().getBufferAddress(bda_info);
     return address != 0;
 }
 
@@ -81,6 +86,17 @@ ReplayAddresses ReplayIdentity(const Instance& instance, u64 params_size, u64 po
     return r;
 }
 
+u32 SelectMemoryType(const Instance& instance, u32 type_bits, VkMemoryPropertyFlags required) {
+    const auto& props = instance.GetMemoryProperties();
+    for (u32 i = 0; i < props.memoryTypeCount; ++i) {
+        const auto flags = static_cast<VkMemoryPropertyFlags>(props.memoryTypes[i].propertyFlags);
+        if ((type_bits & (1u << i)) != 0u && (flags & required) == required) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
 /// A buffer (and its own memory) at the address an earlier session gave it, when `buffer_address`
 /// and `memory_address` are its opaque capture addresses; a new address when they are 0 or the
 /// driver cannot place it there. The opaque addresses in use are returned through them.
@@ -88,86 +104,101 @@ bool CreateReplayBuffer(const Instance& instance, vk::DeviceSize size, bool host
                         VkDeviceMemory& memory, void** mapped, u64& address, u64& buffer_address,
                         u64& memory_address) {
     const VkDevice device = instance.GetDevice();
+    const auto& vk_fn = VULKAN_HPP_DEFAULT_DISPATCHER;
+    const VkMemoryPropertyFlags want =
+        host ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+             : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const bool replay = attempt == 0 && buffer_address && memory_address;
-        if (attempt == 1 && !(buffer_address && memory_address)) {
-            break; // the first attempt was already a fresh one
-        }
+        const bool replay = attempt == 0 && buffer_address != 0 && memory_address != 0;
         if (attempt == 1) {
-            buffer_address = memory_address = 0;
+            if (!buffer_address || !memory_address) {
+                break;
+            }
+            buffer_address = 0;
+            memory_address = 0;
         }
-        const VkBufferOpaqueCaptureAddressCreateInfo buffer_replay{
+
+        const VkBufferOpaqueCaptureAddressCreateInfo buf_replay{
             .sType = VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO,
+            .pNext = nullptr,
             .opaqueCaptureAddress = buffer_address,
         };
-        const VkBufferCreateInfo buffer_ci{
+        const VkBufferCreateInfo buf_ci{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .pNext = replay ? &buffer_replay : nullptr,
+            .pNext = replay ? &buf_replay : nullptr,
             .flags = VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
             .size = size,
             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
         };
+
         VkBuffer raw{};
-        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer(device, &buffer_ci, nullptr, &raw) != VK_SUCCESS) {
+        if (vk_fn.vkCreateBuffer(device, &buf_ci, nullptr, &raw) != VK_SUCCESS) {
             continue;
         }
         VkMemoryRequirements req{};
-        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferMemoryRequirements(device, raw, &req);
-        const auto& props = instance.GetMemoryProperties();
-        const VkMemoryPropertyFlags want =
-            host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        u32 type = UINT32_MAX;
-        for (u32 i = 0; i < props.memoryTypeCount && type == UINT32_MAX; ++i) {
-            if ((req.memoryTypeBits & (1u << i)) &&
-                (VkMemoryPropertyFlags(props.memoryTypes[i].propertyFlags) & want) == want) {
-                type = i;
-            }
-        }
-        if (type == UINT32_MAX) {
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyBuffer(device, raw, nullptr);
+        vk_fn.vkGetBufferMemoryRequirements(device, raw, &req);
+        const u32 type_idx = SelectMemoryType(instance, req.memoryTypeBits, want);
+        if (type_idx == UINT32_MAX) {
+            vk_fn.vkDestroyBuffer(device, raw, nullptr);
             return false;
         }
-        const VkMemoryOpaqueCaptureAddressAllocateInfo memory_replay{
+
+        const VkMemoryOpaqueCaptureAddressAllocateInfo mem_replay{
             .sType = VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO,
+            .pNext = nullptr,
             .opaqueCaptureAddress = memory_address,
         };
-        const VkMemoryAllocateFlagsInfo flags{
+        const VkMemoryAllocateFlagsInfo flags_info{
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-            .pNext = replay ? &memory_replay : nullptr,
+            .pNext = replay ? &mem_replay : nullptr,
             .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
                      VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+            .deviceMask = 0,
         };
-        const VkMemoryAllocateInfo alloc{
+        const VkMemoryAllocateInfo alloc_info{
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = &flags,
+            .pNext = &flags_info,
             .allocationSize = req.size,
-            .memoryTypeIndex = type,
+            .memoryTypeIndex = type_idx,
         };
+
         VkDeviceMemory mem{};
-        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &alloc, nullptr, &mem) != VK_SUCCESS) {
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyBuffer(device, raw, nullptr);
+        if (vk_fn.vkAllocateMemory(device, &alloc_info, nullptr, &mem) != VK_SUCCESS) {
+            vk_fn.vkDestroyBuffer(device, raw, nullptr);
             continue;
         }
         void* ptr = nullptr;
-        if (VULKAN_HPP_DEFAULT_DISPATCHER.vkBindBufferMemory(device, raw, mem, 0) != VK_SUCCESS ||
-            (host && VULKAN_HPP_DEFAULT_DISPATCHER.vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, &ptr) != VK_SUCCESS)) {
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyBuffer(device, raw, nullptr);
-            VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, mem, nullptr);
+        const bool mapped_ok =
+            vk_fn.vkBindBufferMemory(device, raw, mem, 0) == VK_SUCCESS &&
+            (!host || vk_fn.vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, &ptr) == VK_SUCCESS);
+        if (!mapped_ok) {
+            vk_fn.vkDestroyBuffer(device, raw, nullptr);
+            vk_fn.vkFreeMemory(device, mem, nullptr);
             continue;
         }
-        const VkBufferDeviceAddressInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-                                             .buffer = raw};
-        const VkDeviceMemoryOpaqueCaptureAddressInfo mem_info{
-            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO, .memory = mem};
+        const VkBufferDeviceAddressInfo bda{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .pNext = nullptr,
+            .buffer = raw,
+        };
+        const VkDeviceMemoryOpaqueCaptureAddressInfo mem_addr_ci{
+            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO,
+            .pNext = nullptr,
+            .memory = mem,
+        };
+
         buffer = raw;
         memory = mem;
         if (mapped) {
             *mapped = ptr;
         }
-        address = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress(device, &info);
-        buffer_address = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferOpaqueCaptureAddress(device, &info);
-        memory_address = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceMemoryOpaqueCaptureAddress(device, &mem_info);
+        address = vk_fn.vkGetBufferDeviceAddress(device, &bda);
+        buffer_address = vk_fn.vkGetBufferOpaqueCaptureAddress(device, &bda);
+        memory_address = vk_fn.vkGetDeviceMemoryOpaqueCaptureAddress(device, &mem_addr_ci);
         return address != 0;
     }
     return false;
@@ -439,25 +470,12 @@ ObjectMotion::Target& ObjectMotion::GetTarget(u32 width, u32 height) {
                     slot->width ? " (replacing one)" : "");
     }
     const auto device = instance.GetDevice();
-    slot->image = VideoCore::HostImage(device, instance.GetAllocator());
-    slot->image.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR32G32Uint, // EmitFragmentMotion's packing
-        .extent = {width, height, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
-                 vk::ImageUsageFlagBits::eTransferSrc,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    slot->view = Check(device.createImageViewUnique({
-        .image = vk::Image(slot->image),
-        .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR32G32Uint, // EmitFragmentMotion's packing
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
+    slot->image = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+        device, instance.GetAllocator(), vk::Format::eR32G32Uint, width, height,
+        vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
+            vk::ImageUsageFlagBits::eTransferSrc);
+    slot->view =
+        UpscaleVk::CreateUniqueView2D(device, vk::Image(slot->image), vk::Format::eR32G32Uint);
     slot->width = width;
     slot->height = height;
     slot->written = false;
@@ -477,25 +495,18 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
     if (!target.written || target.layout != vk::ImageLayout::eColorAttachmentOptimal) {
         // Clear once per frame; later reads must not erase the validity of this history.
         scheduler.EndRendering();
-        const vk::ImageMemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
-                             vk::AccessFlagBits2::eColorAttachmentRead,
-            .oldLayout = target.layout,
-            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .image = vk::Image(target.image),
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        };
         // Recorded in order on the recording thread: CommandBuffer() here switched the rest of
         // the submission (most of the G-buffer) to direct recording on the GPU thread.
-        scheduler.Record([barrier](vk::CommandBuffer cmd) {
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        scheduler.Record([img = vk::Image(target.image), prev = target.layout](vk::CommandBuffer cmd) {
+            constexpr auto dst_stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+            constexpr auto dst_access = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                        vk::AccessFlagBits2::eColorAttachmentRead;
+            UpscaleVk::TransitColorFromAny(cmd, img, prev, vk::ImageLayout::eColorAttachmentOptimal,
+                                           dst_stage, dst_access);
         });
-        target.layout = vk::ImageLayout::eColorAttachmentOptimal;
         attachment.is_clear = !target.written;
         target.written = true;
+        target.layout = vk::ImageLayout::eColorAttachmentOptimal;
     }
     state.num_color_attachments = std::max<u16>(state.num_color_attachments, slot + 1);
 }
@@ -515,18 +526,10 @@ vk::ImageView ObjectMotion::PrepareRead(u32 width, u32 height, bool& valid) {
         target = &GetTarget(1, 1);
     }
     valid = target->written && width == target->width && height == target->height;
-    const vk::ImageMemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-        .oldLayout = target->layout,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = vk::Image(target->image),
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    scheduler.Record([barrier](vk::CommandBuffer cmdbuf) {
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    scheduler.Record([img = vk::Image(target->image), old_layout = target->layout](vk::CommandBuffer cmdbuf) {
+        UpscaleVk::TransitColorFromAny(cmdbuf, img, old_layout, vk::ImageLayout::eGeneral,
+                                       vk::PipelineStageFlagBits2::eComputeShader,
+                                       vk::AccessFlagBits2::eShaderRead);
     });
     target->layout = vk::ImageLayout::eGeneral;
     read_target = target;

@@ -1,30 +1,33 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: waits that end when a std::stop_token is triggered.
+// bine: stop_token-aware condition and timed waits.
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
-#include <mutex>
+#include <semaphore>
 #include <stop_token>
-#include <thread>
 #include <utility>
 
 namespace Common {
 
-/// cv.wait(lk, pred), ending early once `token` asks to stop (cv: condition_variable_any).
+/// Waits on `cv` until `predicate()` holds or `stop_token` is triggered.
 template <typename Condvar, typename Lock, typename Pred>
-void CondvarWait(Condvar& cv, std::unique_lock<Lock>& lk, std::stop_token token, Pred&& pred) {
-    cv.wait(lk, token, std::forward<Pred>(pred));
+void CondvarWait(Condvar& cv, Lock& lock, std::stop_token stop_token, Pred&& predicate) {
+    cv.wait(lock, std::move(stop_token), std::forward<Pred>(predicate));
 }
 
-/// Sleeps `duration` unless stopped first; true if the whole time passed.
+/// Sleeps up to `duration` unless `stop_token` requests cancellation; returns true on full timeout.
 template <typename Rep, typename Period>
-bool StoppableTimedWait(std::stop_token token, const std::chrono::duration<Rep, Period>& duration) {
-    std::mutex mutex;
-    std::condition_variable_any cv;
-    std::unique_lock lock{mutex};
-    return !cv.wait_for(lock, token, duration, [&] { return token.stop_requested(); });
+bool StoppableTimedWait(std::stop_token stop_token,
+                        const std::chrono::duration<Rep, Period>& duration) {
+    if (stop_token.stop_requested()) {
+        return false;
+    }
+    std::binary_semaphore wake_signal{0};
+    const std::stop_callback on_cancel{std::move(stop_token), [&wake_signal] {
+                                           wake_signal.release();
+                                       }};
+    return !wake_signal.try_acquire_for(duration);
 }
 
 } // namespace Common

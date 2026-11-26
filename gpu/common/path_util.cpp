@@ -1,111 +1,161 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include <array>
-#include "shim/bb_env.h"
-#include <cstdlib>
-#include <mutex>
+#include "common/path_util.h"
 
-#include <limits.h>
+#include <array>
+#include <mutex>
+#include <string_view>
 
 #include "common/logging/log.h"
-#include "common/path_util.h"
+#include "shim/bb_env.h"
 
 namespace Common::FS {
 namespace fs = std::filesystem;
+
 namespace {
 
-constexpr std::size_t NumTypes = std::size_t(PathType::CustomModulesDir) + 1;
+constexpr std::size_t kPathTypeCount = 19;
 
-/// Sub-folder of the user folder for each type ("" = the user folder itself).
-constexpr std::array<const char*, NumTypes> SubFolders = {
-    "",          "log",       "screenshots",   "shader",         "temp",
-    "data",      "sys_modules", "download",    "captures",       "cheats",
-    "patches",   "game_data", "custom_trophy", "custom_configs", "cache",
-    "fonts",     "trophy",    "home",          "custom_modules",
-};
+constexpr std::string_view SubFolderFor(PathType kind) noexcept {
+    switch (kind) {
+    case PathType::UserDir:
+        return "";
+    case PathType::CacheDir:
+        return "cache";
+    case PathType::ShaderDir:
+        return "shader";
+    case PathType::LogDir:
+        return "log";
+    case PathType::ScreenshotsDir:
+        return "screenshots";
+    case PathType::CapturesDir:
+        return "captures";
+    case PathType::TempDataDir:
+        return "temp";
+    case PathType::GameDataDir:
+        return "data";
+    case PathType::MetaDataDir:
+        return "game_data";
+    case PathType::PatchesDir:
+        return "patches";
+    case PathType::CheatsDir:
+        return "cheats";
+    case PathType::SysModuleDir:
+        return "sys_modules";
+    case PathType::CustomModulesDir:
+        return "custom_modules";
+    case PathType::CustomConfigs:
+        return "custom_configs";
+    case PathType::CustomTrophy:
+        return "custom_trophy";
+    case PathType::TrophyDir:
+        return "trophy";
+    case PathType::DownloadDir:
+        return "download";
+    case PathType::FontsDir:
+        return "fonts";
+    case PathType::HomeDir:
+        return "home";
+    }
+    return "";
+}
 
-struct Paths {
-    std::mutex mutex;
-    std::array<fs::path, NumTypes> paths;
-    std::array<bool, NumTypes> ready{};
+struct UserPathStore {
+    struct Entry {
+        fs::path location;
+        bool created = false;
+    };
 
-    Paths() {
-        const char* env = bb_env("BB_GPU_USER_DIR");
-        const fs::path user = env && *env ? fs::path{env} : fs::current_path() / "user";
-        for (std::size_t i = 0; i < NumTypes; ++i) {
-            paths[i] = *SubFolders[i] ? user / SubFolders[i] : user;
+    std::mutex guard;
+    std::array<Entry, kPathTypeCount> entries;
+
+    UserPathStore() {
+        const char* override_dir = bb_env("BB_GPU_USER_DIR");
+        const fs::path base =
+            (override_dir && *override_dir) ? fs::path{override_dir} : fs::current_path() / "user";
+        for (std::size_t idx = 0; idx < kPathTypeCount; ++idx) {
+            const auto sub = SubFolderFor(static_cast<PathType>(idx));
+            entries[idx].location = sub.empty() ? base : (base / sub);
         }
     }
 };
 
-Paths& Instance() {
-    static Paths paths;
-    return paths;
+UserPathStore& PathStore() {
+    static UserPathStore store;
+    return store;
+}
+
+std::optional<fs::path> ProbeUnpackedTitle(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) {
+        return std::nullopt;
+    }
+    const fs::path sfo = dir / "sce_sys" / "param.sfo";
+    const fs::path eboot = dir / "eboot.bin";
+    if (fs::exists(sfo, ec) && fs::exists(eboot, ec)) {
+        return eboot;
+    }
+    return std::nullopt;
 }
 
 } // namespace
 
-
 std::string PathToUTF8String(const fs::path& path) {
-    const auto text = path.u8string();
-    return std::string{text.begin(), text.end()};
+    const auto utf8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
 }
 
-const fs::path& GetUserPath(PathType type) {
-    auto& state = Instance();
-    const auto index = std::size_t(type);
-    std::scoped_lock lock{state.mutex};
-    if (!state.ready[index]) {
+const fs::path& GetUserPath(PathType path_kind) {
+    auto& store = PathStore();
+    const auto slot = static_cast<std::size_t>(path_kind);
+    std::scoped_lock lock{store.guard};
+    auto& entry = store.entries[slot];
+    if (!entry.created) {
         std::error_code ec;
-        fs::create_directories(state.paths[index], ec);
-        state.ready[index] = true;
+        fs::create_directories(entry.location, ec);
+        entry.created = true;
     }
-    return state.paths[index];
+    return entry.location;
 }
 
-std::string GetUserPathString(PathType type) {
-    return PathToUTF8String(GetUserPath(type));
+std::string GetUserPathString(PathType path_kind) {
+    return PathToUTF8String(GetUserPath(path_kind));
 }
 
-void SetUserPath(PathType type, const fs::path& path) {
-    if (!fs::is_directory(path)) {
-        LOG_ERROR(Common_Filesystem, "not a directory: {}", path.string());
+void SetUserPath(PathType path_kind, const fs::path& target_dir) {
+    std::error_code ec;
+    if (!fs::is_directory(target_dir, ec)) {
+        LOG_ERROR(Common_Filesystem, "not a directory: {}", target_dir.string());
         return;
     }
-    auto& state = Instance();
-    std::scoped_lock lock{state.mutex};
-    state.paths[std::size_t(type)] = path;
-    state.ready[std::size_t(type)] = true;
+    auto& store = PathStore();
+    const auto slot = static_cast<std::size_t>(path_kind);
+    std::scoped_lock lock{store.guard};
+    store.entries[slot].location = target_dir;
+    store.entries[slot].created = true;
 }
 
-std::optional<fs::path> FindGameByID(const fs::path& dir, const std::string& game_id,
+std::optional<fs::path> FindGameByID(const fs::path& root_dir, const std::string& game_id,
                                      int max_depth) {
     if (max_depth < 0) {
         return std::nullopt;
     }
-    const auto eboot_in = [](const fs::path& root) -> std::optional<fs::path> {
-        std::error_code ec;
-        if (fs::is_directory(root, ec) && fs::exists(root / "sce_sys" / "param.sfo", ec) &&
-            fs::exists(root / "eboot.bin", ec)) {
-            return root / "eboot.bin";
-        }
-        return std::nullopt;
-    };
-    if (dir.filename() == game_id) {
-        if (auto found = eboot_in(dir)) {
-            return found;
+    if (root_dir.filename() == game_id) {
+        if (auto match = ProbeUnpackedTitle(root_dir)) {
+            return match;
         }
     }
-    if (auto found = eboot_in(dir / game_id)) {
-        return found;
+    if (auto match = ProbeUnpackedTitle(root_dir / game_id)) {
+        return match;
     }
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        std::error_code entry_ec;
-        if (entry.is_directory(entry_ec)) {
-            if (auto found = FindGameByID(entry.path(), game_id, max_depth - 1)) {
-                return found;
-            }
+    for (const auto& item : fs::directory_iterator(root_dir, ec)) {
+        std::error_code item_ec;
+        if (!item.is_directory(item_ec)) {
+            continue;
+        }
+        if (auto match = FindGameByID(item.path(), game_id, max_depth - 1)) {
+            return match;
         }
     }
     return std::nullopt;

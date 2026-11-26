@@ -31,6 +31,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "textures/texture_cache.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 
@@ -103,74 +104,36 @@ bool InfDisplayFsr1::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, vk::Format fo
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     if (!easu_pipeline) {
-        const auto compute = [&](const auto& code, vk::PipelineLayout layout) {
-            const auto module = CompileSPV(code, device);
-            auto pipeline = Check(device.createComputePipelineUnique(
-                {}, vk::ComputePipelineCreateInfo{
-                        .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                                  .module = module,
-                                  .pName = "main"},
-                        .layout = layout,
-                    }));
-            device.destroyShaderModule(module);
-            return pipeline;
+        const std::array<vk::DescriptorSetLayoutBinding, 2> easu_bindings{
+            UpscaleVk::ComputeBinding(0, vk::DescriptorType::eCombinedImageSampler),
+            UpscaleVk::ComputeBinding(1, vk::DescriptorType::eStorageImage),
         };
-        {
-            const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
-                {.binding = 0, .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                 .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-                {.binding = 1, .descriptorType = vk::DescriptorType::eStorageImage,
-                 .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            }};
-            easu_layout = Check(device.createDescriptorSetLayoutUnique({
-                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-                .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-            const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, 6 * sizeof(u32)};
-            easu_pipeline_layout = Check(device.createPipelineLayoutUnique({
-                .setLayoutCount = 1, .pSetLayouts = &*easu_layout,
-                .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
-            easu_pipeline = compute(FSR1_EASU_COMP, *easu_pipeline_layout);
-        }
-        {
-            const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
-                {.binding = 0, .descriptorType = vk::DescriptorType::eStorageImage,
-                 .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-                {.binding = 1, .descriptorType = vk::DescriptorType::eStorageImage,
-                 .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-            }};
-            rcas_layout = Check(device.createDescriptorSetLayoutUnique({
-                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-                .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-            const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, sizeof(float)};
-            rcas_pipeline_layout = Check(device.createPipelineLayoutUnique({
-                .setLayoutCount = 1, .pSetLayouts = &*rcas_layout,
-                .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
-            rcas_pipeline = compute(INF_FSR1_RCAS_COMP, *rcas_pipeline_layout);
-        }
-        sampler = Check(device.createSamplerUnique({
-            .magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
-            .mipmapMode = vk::SamplerMipmapMode::eNearest,
-            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-            .addressModeW = vk::SamplerAddressMode::eClampToEdge}));
+        easu_layout = UpscaleVk::CreatePushComputeSetLayout(device, easu_bindings);
+        easu_pipeline_layout =
+            UpscaleVk::CreateComputePushLayout(device, *easu_layout, 6 * sizeof(u32));
+        easu_pipeline =
+            UpscaleVk::CreateComputePipelineFromWords(device, *easu_pipeline_layout, FSR1_EASU_COMP);
+
+        const std::array<vk::DescriptorSetLayoutBinding, 2> rcas_bindings{
+            UpscaleVk::ComputeBinding(0, vk::DescriptorType::eStorageImage),
+            UpscaleVk::ComputeBinding(1, vk::DescriptorType::eStorageImage),
+        };
+        rcas_layout = UpscaleVk::CreatePushComputeSetLayout(device, rcas_bindings);
+        rcas_pipeline_layout =
+            UpscaleVk::CreateComputePushLayout(device, *rcas_layout, sizeof(float));
+        rcas_pipeline = UpscaleVk::CreateComputePipelineFromWords(device, *rcas_pipeline_layout,
+                                                                  INF_FSR1_RCAS_COMP);
+        sampler = UpscaleVk::CreateClampSampler(device, vk::Filter::eLinear,
+                                                vk::SamplerAddressMode::eClampToEdge, 0.0f);
     }
 
     retired_intermediate = std::move(intermediate);
     retired_intermediate_view = std::move(intermediate_view);
-    intermediate = VideoCore::HostImage(device, allocator);
-    intermediate.Create(vk::ImageCreateInfo{
-        .imageType = vk::ImageType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .extent = {ow, oh, 1},
-        .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
-    intermediate_view = Check(device.createImageViewUnique({
-        .image = vk::Image(intermediate), .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR16G16B16A16Sfloat,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
+    intermediate = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+        device, allocator, vk::Format::eR16G16B16A16Sfloat, ow, oh,
+        vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
+    intermediate_view = UpscaleVk::CreateUniqueView2D(device, vk::Image(intermediate),
+                                                      vk::Format::eR16G16B16A16Sfloat);
 
     // One output image per display buffer address, made as its guest target with room for the
     // presenter's view (it samples the game's own format).
@@ -202,24 +165,14 @@ bool InfDisplayFsr1::CreateTarget(Target& target, vk::Format format, u32 w, u32 
     // a B8G8R8A8 image gets its B,G,R bytes right (the previous blit from an RGBA image did not
     // convert the order on RADV).
     target.store_view.reset();
-    target.image = VideoCore::HostImage(device, instance.GetAllocator());
-    target.image.Create(vk::ImageCreateInfo{
-        .flags = vk::ImageCreateFlagBits::eMutableFormat |
-                 vk::ImageCreateFlagBits::eExtendedUsage,
-        .imageType = vk::ImageType::e2D,
-        .format = format,
-        .extent = {w, h, 1},
-        .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
-        .tiling = vk::ImageTiling::eOptimal,
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
-                 vk::ImageUsageFlagBits::eTransferSrc,
-        .initialLayout = vk::ImageLayout::eUndefined,
-    });
+    target.image = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+        device, instance.GetAllocator(), format, w, h,
+        vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
+            vk::ImageUsageFlagBits::eTransferSrc,
+        vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage);
     // The shader's image qualifier is rgba8: the view is RGBA8 even for a BGRA image.
-    target.store_view = Check(device.createImageViewUnique({
-        .image = vk::Image(target.image), .viewType = vk::ImageViewType::e2D,
-        .format = vk::Format::eR8G8B8A8Unorm,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
+    target.store_view = UpscaleVk::CreateUniqueView2D(device, vk::Image(target.image),
+                                                      vk::Format::eR8G8B8A8Unorm);
     target.format = format;
     target.width = w;
     target.height = h;
@@ -251,9 +204,7 @@ bool InfDisplayFsr1::EnsureSource(VideoCore::Image& image) {
     if (format != vk::Format::eR8G8B8A8Unorm && format != vk::Format::eB8G8R8A8Unorm) {
         return false;
     }
-    source_view.view = Check(instance.GetDevice().createImageViewUnique({
-        .image = handle, .viewType = vk::ImageViewType::e2D, .format = format,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}}));
+    source_view.view = UpscaleVk::CreateUniqueView2D(instance.GetDevice(), handle, format);
     return true;
 }
 
@@ -291,37 +242,20 @@ void InfDisplayFsr1::Record(VAddr display, VideoCore::Image& source, Target& tar
     scheduler.RecordCrumb(
         {.name = "infamous display FSR1"},
         [=](vk::CommandBuffer cmd) {
-            const auto image_barrier = [&](vk::Image image, vk::ImageLayout old_layout,
-                                           vk::PipelineStageFlags2 src, vk::AccessFlags2 src_access,
-                                           vk::PipelineStageFlags2 dst,
-                                           vk::AccessFlags2 dst_access) {
-                const vk::ImageMemoryBarrier2 barrier{
-                    .srcStageMask = src, .srcAccessMask = src_access,
-                    .dstStageMask = dst, .dstAccessMask = dst_access,
-                    .oldLayout = old_layout, .newLayout = vk::ImageLayout::eGeneral,
-                    .image = image,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
-                cmd.pipelineBarrier2(
-                    {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
-            };
             constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
             constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
-            constexpr auto rw = vk::AccessFlagBits2::eMemoryRead |
-                                vk::AccessFlagBits2::eMemoryWrite;
-
-            image_barrier(intermediate_image, vk::ImageLayout::eUndefined, all, rw, compute,
-                          vk::AccessFlagBits2::eShaderStorageWrite);
-            const vk::DescriptorImageInfo src{.sampler = sampler_handle,
-                                              .imageView = source_view_handle,
-                                              .imageLayout = vk::ImageLayout::eGeneral};
-            const vk::DescriptorImageInfo easu_out{.imageView = intermediate_view_handle,
-                                                   .imageLayout = vk::ImageLayout::eGeneral};
-            const std::array<vk::WriteDescriptorSet, 2> easu_writes{{
-                {.dstBinding = 0, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &src},
-                {.dstBinding = 1, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &easu_out},
-            }};
+            constexpr auto rw =
+                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            constexpr auto gen = vk::ImageLayout::eGeneral;
+            UpscaleVk::BarrierImage2(cmd, intermediate_image, vk::ImageAspectFlagBits::eColor,
+                                     vk::ImageLayout::eUndefined, all, rw, gen, compute,
+                                     vk::AccessFlagBits2::eShaderStorageWrite);
+            const auto src = UpscaleVk::DescriptorView(source_view_handle, gen, sampler_handle);
+            const auto easu_out = UpscaleVk::DescriptorView(intermediate_view_handle, gen);
+            const std::array<vk::WriteDescriptorSet, 2> easu_writes{
+                UpscaleVk::ImageWrite(0, vk::DescriptorType::eCombinedImageSampler, &src),
+                UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &easu_out),
+            };
             const std::array<u32, 6> params{w, h, w, h, ow, oh};
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, easu);
             cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, easu_layout_handle, 0,
@@ -339,53 +273,32 @@ void InfDisplayFsr1::Record(VAddr display, VideoCore::Image& source, Target& tar
     // RCAS reads the EASU result and writes the presented image directly, through its RGBA8
     // view (BGR stores when the video-out order is BGRA).
     scheduler.Record([=](vk::CommandBuffer cmd) {
-            const auto image_barrier = [&](vk::Image image, vk::ImageLayout old_layout,
-                                           vk::PipelineStageFlags2 src, vk::AccessFlags2 src_access,
-                                           vk::PipelineStageFlags2 dst,
-                                           vk::AccessFlags2 dst_access) {
-                const vk::ImageMemoryBarrier2 barrier{
-                    .srcStageMask = src, .srcAccessMask = src_access,
-                    .dstStageMask = dst, .dstAccessMask = dst_access,
-                    .oldLayout = old_layout, .newLayout = vk::ImageLayout::eGeneral,
-                    .image = image,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
-                cmd.pipelineBarrier2(
-                    {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
-            };
-            constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
-            constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
-            constexpr auto rw = vk::AccessFlagBits2::eMemoryRead |
-                                vk::AccessFlagBits2::eMemoryWrite;
-
-            const vk::MemoryBarrier2 upscaled{
-                .srcStageMask = compute, .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                .dstStageMask = compute,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                                 vk::AccessFlagBits2::eShaderStorageWrite,
-            };
-            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &upscaled});
-            image_barrier(present_image, vk::ImageLayout::eUndefined, all, rw, compute,
-                          vk::AccessFlagBits2::eShaderStorageWrite);
-            const vk::DescriptorImageInfo in{.imageView = intermediate_view_handle,
-                                             .imageLayout = vk::ImageLayout::eGeneral};
-            const vk::DescriptorImageInfo out{.imageView = present_view_handle,
-                                              .imageLayout = vk::ImageLayout::eGeneral};
-            const std::array<vk::WriteDescriptorSet, 2> rcas_writes{{
-                {.dstBinding = 0, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &in},
-                {.dstBinding = 1, .descriptorCount = 1,
-                 .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &out},
-            }};
-            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, rcas);
-            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, rcas_layout_handle, 0,
-                                     rcas_writes);
-            cmd.pushConstants(rcas_layout_handle, vk::ShaderStageFlagBits::eCompute, 0,
-                              sizeof(sharpness), &sharpness);
-            cmd.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
-            // The presenter reads the image it shows: its own barrier then changes the layout.
-            image_barrier(present_image, vk::ImageLayout::eGeneral, compute,
-                          vk::AccessFlagBits2::eShaderStorageWrite, all, rw);
-        });
+        constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
+        constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+        constexpr auto rw = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+        constexpr auto gen = vk::ImageLayout::eGeneral;
+        UpscaleVk::BarrierMemory2(
+            cmd, compute, vk::AccessFlagBits2::eShaderStorageWrite, compute,
+            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite);
+        UpscaleVk::BarrierImage2(cmd, present_image, vk::ImageAspectFlagBits::eColor,
+                                 vk::ImageLayout::eUndefined, all, rw, gen, compute,
+                                 vk::AccessFlagBits2::eShaderStorageWrite);
+        const auto in = UpscaleVk::DescriptorView(intermediate_view_handle, gen);
+        const auto out = UpscaleVk::DescriptorView(present_view_handle, gen);
+        const std::array<vk::WriteDescriptorSet, 2> rcas_writes{
+            UpscaleVk::ImageWrite(0, vk::DescriptorType::eStorageImage, &in),
+            UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &out),
+        };
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, rcas);
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, rcas_layout_handle, 0,
+                                 rcas_writes);
+        cmd.pushConstants(rcas_layout_handle, vk::ShaderStageFlagBits::eCompute, 0,
+                          sizeof(sharpness), &sharpness);
+        cmd.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+        // The presenter reads the image it shows: its own barrier then changes the layout.
+        UpscaleVk::BarrierImage2(cmd, present_image, vk::ImageAspectFlagBits::eColor, gen, compute,
+                                 vk::AccessFlagBits2::eShaderStorageWrite, gen, all, rw);
+    });
 
     // Closes the RCAS segment: without it its label would run to the frame's next timestamp.
     if (profiler) {

@@ -1,152 +1,157 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: a file opened for the life of the object (stdio underneath): pipeline cache entries,
-// shader dumps and patches.
+// bine: RAII stdio file stream wrapper for cache artifacts and shader dumps.
 #pragma once
 
 #include <cstdio>
 #include <filesystem>
+#include <ranges>
 #include <span>
 #include <string_view>
+#include <sys/stat.h>
 #include <type_traits>
 #include <utility>
-
-#include <sys/stat.h>
 
 #include "common/types.h"
 
 namespace Common::FS {
 
-enum class FileAccessMode {
-    Read = 1 << 0,
-    Write = 1 << 1,
-    ReadWrite = Read | Write,
-    Append = 1 << 2,
-    ReadAppend = Read | Append,
-    Create = 1 << 3, ///< write, emptying the file or making a new one
+enum class FileType : u8 {
+    TextFile = 0,
+    BinaryFile = 1,
 };
 
-enum class FileType {
-    BinaryFile,
-    TextFile,
+enum class FileAccessMode : u8 {
+    Read = 0x1,
+    Write = 0x2,
+    ReadWrite = 0x3,
+    Append = 0x4,
+    ReadAppend = 0x5,
+    Create = 0x8,
 };
 
 class IOFile final {
 public:
-    IOFile() = default;
-    IOFile(const std::filesystem::path& path, FileAccessMode mode,
-           FileType type = FileType::BinaryFile) {
-        Open(path, mode, type);
+    IOFile() noexcept = default;
+    IOFile(const std::filesystem::path& file_path, FileAccessMode access,
+           FileType kind = FileType::BinaryFile) {
+        Open(file_path, access, kind);
     }
     ~IOFile() {
         Close();
     }
+
     IOFile(const IOFile&) = delete;
     IOFile& operator=(const IOFile&) = delete;
-    IOFile(IOFile&& other) noexcept : file{std::exchange(other.file, nullptr)} {}
-    IOFile& operator=(IOFile&& other) noexcept {
-        if (this != &other) {
+
+    IOFile(IOFile&& rhs) noexcept : stream_{std::exchange(rhs.stream_, nullptr)} {}
+    IOFile& operator=(IOFile&& rhs) noexcept {
+        if (this != &rhs) {
             Close();
-            file = std::exchange(other.file, nullptr);
+            stream_ = std::exchange(rhs.stream_, nullptr);
         }
         return *this;
     }
 
-    void Open(const std::filesystem::path& path, FileAccessMode mode,
-              FileType type = FileType::BinaryFile) {
+    void Open(const std::filesystem::path& file_path, FileAccessMode access,
+              FileType kind = FileType::BinaryFile) {
         Close();
+        const char* mode_cstr = ResolveOpenMode(access, kind);
 #ifdef _WIN32
-        const char* narrow = ModeString(mode, type);
-        wchar_t wide[8] = {};
-        for (int i = 0; i < 7 && narrow[i]; ++i) {
-            wide[i] = wchar_t(narrow[i]);
+        wchar_t wide_mode[8]{};
+        for (std::size_t idx = 0; idx + 1 < std::size(wide_mode) && mode_cstr[idx] != '\0'; ++idx) {
+            wide_mode[idx] = static_cast<wchar_t>(mode_cstr[idx]);
         }
-        file = _wfopen(path.c_str(), wide);
+        stream_ = _wfopen(file_path.c_str(), wide_mode);
 #else
-        file = std::fopen(path.c_str(), ModeString(mode, type));
+        stream_ = std::fopen(file_path.c_str(), mode_cstr);
 #endif
     }
-    void Close() {
-        if (file) {
-            std::fclose(file);
-            file = nullptr;
-        }
-    }
-    [[nodiscard]] bool IsOpen() const {
-        return file != nullptr;
-    }
 
-    [[nodiscard]] u64 GetSize() const {
-        struct stat info {};
-        return file && fstat(fileno(file), &info) == 0 ? u64(info.st_size) : 0;
-    }
-
-    /// Fills a contiguous container (count of elements read) or one object (1 or 0).
-    template <typename T>
-    std::size_t Read(T& data) const {
-        if constexpr (requires { std::span{data}; }) {
-            const auto span = std::span{data};
-            return ReadRaw<typename decltype(span)::value_type>(span.data(), span.size());
-        } else {
-            static_assert(std::is_trivially_copyable_v<T>);
-            return ReadRaw<T>(&data, 1);
+    void Close() noexcept {
+        if (stream_ != nullptr) {
+            std::fclose(stream_);
+            stream_ = nullptr;
         }
     }
 
-    /// Writes a contiguous container (count of elements written) or one object (1 or 0).
-    template <typename T>
-    std::size_t Write(const T& data) const {
-        if constexpr (requires { std::span{data}; }) {
-            const auto span = std::span{data};
-            return WriteRaw<typename decltype(span)::element_type>(span.data(), span.size());
-        } else {
-            static_assert(std::is_trivially_copyable_v<T>);
-            return WriteRaw<T>(&data, 1);
-        }
+    [[nodiscard]] bool IsOpen() const noexcept {
+        return stream_ != nullptr;
     }
 
-    template <typename T>
-    std::size_t WriteSpan(std::span<const T> data) const {
-        return WriteRaw<T>(data.data(), data.size());
-    }
-    std::size_t WriteString(std::string_view text) const {
-        return WriteRaw<char>(text.data(), text.size());
-    }
-
-    /// `count` objects of T.
-    template <typename T>
-    std::size_t ReadRaw(void* data, std::size_t count) const {
-        return file ? std::fread(data, sizeof(T), count, file) : 0;
-    }
-    template <typename T>
-    std::size_t WriteRaw(const void* data, std::size_t count) const {
-        if (!file) {
+    [[nodiscard]] u64 GetSize() const noexcept {
+        if (stream_ == nullptr) {
             return 0;
         }
-        const std::size_t written = std::fwrite(data, sizeof(T), count, file);
-        return std::fflush(file) == 0 ? written : 0;
+        struct stat st {};
+        return ::fstat(::fileno(stream_), &st) == 0 ? static_cast<u64>(st.st_size) : 0;
+    }
+
+    template <typename T>
+    std::size_t ReadRaw(void* dst, std::size_t elem_count) const {
+        return stream_ != nullptr ? std::fread(dst, sizeof(T), elem_count, stream_) : 0;
+    }
+
+    template <typename T>
+    std::size_t WriteRaw(const void* src, std::size_t elem_count) const {
+        if (stream_ == nullptr) {
+            return 0;
+        }
+        const std::size_t count = std::fwrite(src, sizeof(T), elem_count, stream_);
+        return std::fflush(stream_) == 0 ? count : 0;
+    }
+
+    template <typename T>
+    std::size_t Read(T& target) const {
+        if constexpr (std::ranges::contiguous_range<T> && std::ranges::sized_range<T>) {
+            const auto view = std::span{target};
+            return ReadRaw<typename decltype(view)::value_type>(view.data(), view.size());
+        } else {
+            static_assert(std::is_trivially_copyable_v<T>);
+            return ReadRaw<T>(&target, 1);
+        }
+    }
+
+    template <typename T>
+    std::size_t Write(const T& source) const {
+        if constexpr (std::ranges::contiguous_range<const T> && std::ranges::sized_range<const T>) {
+            const auto view = std::span{source};
+            return WriteRaw<typename decltype(view)::element_type>(view.data(), view.size());
+        } else {
+            static_assert(std::is_trivially_copyable_v<T>);
+            return WriteRaw<T>(&source, 1);
+        }
+    }
+
+    template <typename T>
+    std::size_t WriteSpan(std::span<const T> view) const {
+        return WriteRaw<T>(view.data(), view.size());
+    }
+
+    std::size_t WriteString(std::string_view sv) const {
+        return WriteRaw<char>(sv.data(), sv.size());
     }
 
 private:
-    static const char* ModeString(FileAccessMode mode, FileType type) {
-        const bool text = type == FileType::TextFile;
-        switch (mode) {
-        case FileAccessMode::Read:
-            return text ? "r" : "rb";
+    static constexpr const char* ResolveOpenMode(FileAccessMode access, FileType kind) noexcept {
+        const bool is_text = (kind == FileType::TextFile);
+        switch (access) {
         case FileAccessMode::Write:
         case FileAccessMode::Create:
-            return text ? "w" : "wb";
+            return is_text ? "w" : "wb";
         case FileAccessMode::ReadWrite:
-            return text ? "r+" : "r+b";
+            return is_text ? "r+" : "r+b";
         case FileAccessMode::Append:
-            return text ? "a" : "ab";
+            return is_text ? "a" : "ab";
         case FileAccessMode::ReadAppend:
-            return text ? "a+" : "a+b";
+            return is_text ? "a+" : "a+b";
+        case FileAccessMode::Read:
+        default:
+            return is_text ? "r" : "rb";
         }
-        return "rb";
     }
 
-    std::FILE* file = nullptr;
+    std::FILE* stream_ = nullptr;
 };
 
 } // namespace Common::FS

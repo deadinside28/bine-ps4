@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: bit-flag operators for enums, and a small flag set.
+// bine: bitwise enum operator generator and compact enum-indexed bitset.
 #pragma once
 
 #include <type_traits>
@@ -8,113 +8,108 @@
 
 #include "common/types.h"
 
-/// Bitwise operators for an enum class used as flags, and True/False tests.
-#define DECLARE_ENUM_FLAG_OPERATORS(E)                                                             \
-    [[nodiscard]] constexpr E operator|(E a, E b) noexcept {                                       \
-        return static_cast<E>(std::to_underlying(a) | std::to_underlying(b));                      \
+#define BINE_ENUM_BIN_OP(EnumType, op)                                                             \
+    [[nodiscard]] constexpr EnumType operator op(EnumType lhs, EnumType rhs) noexcept {            \
+        return static_cast<EnumType>(std::to_underlying(lhs) op std::to_underlying(rhs));          \
+    }
+
+#define BINE_ENUM_MUT_OP(EnumType, mut_op, bin_op)                                                 \
+    constexpr EnumType& operator mut_op(EnumType& lhs, EnumType rhs) noexcept {                    \
+        lhs = lhs bin_op rhs;                                                                      \
+        return lhs;                                                                                \
+    }
+
+#define DECLARE_ENUM_FLAG_OPERATORS(EnumType)                                                      \
+    BINE_ENUM_BIN_OP(EnumType, |)                                                                  \
+    BINE_ENUM_BIN_OP(EnumType, &)                                                                  \
+    BINE_ENUM_BIN_OP(EnumType, ^)                                                                  \
+    BINE_ENUM_BIN_OP(EnumType, <<)                                                                 \
+    BINE_ENUM_BIN_OP(EnumType, >>)                                                                 \
+    [[nodiscard]] constexpr EnumType operator~(EnumType val) noexcept {                            \
+        return static_cast<EnumType>(~std::to_underlying(val));                                    \
     }                                                                                              \
-    [[nodiscard]] constexpr E operator&(E a, E b) noexcept {                                       \
-        return static_cast<E>(std::to_underlying(a) & std::to_underlying(b));                      \
+    BINE_ENUM_MUT_OP(EnumType, |=, |)                                                              \
+    BINE_ENUM_MUT_OP(EnumType, &=, &)                                                              \
+    BINE_ENUM_MUT_OP(EnumType, ^=, ^)                                                              \
+    BINE_ENUM_MUT_OP(EnumType, <<=, <<)                                                            \
+    BINE_ENUM_MUT_OP(EnumType, >>=, >>)                                                            \
+    [[nodiscard]] constexpr bool False(EnumType val) noexcept {                                    \
+        return std::to_underlying(val) == 0;                                                       \
     }                                                                                              \
-    [[nodiscard]] constexpr E operator^(E a, E b) noexcept {                                       \
-        return static_cast<E>(std::to_underlying(a) ^ std::to_underlying(b));                      \
-    }                                                                                              \
-    [[nodiscard]] constexpr E operator<<(E a, E b) noexcept {                                      \
-        return static_cast<E>(std::to_underlying(a) << std::to_underlying(b));                     \
-    }                                                                                              \
-    [[nodiscard]] constexpr E operator>>(E a, E b) noexcept {                                      \
-        return static_cast<E>(std::to_underlying(a) >> std::to_underlying(b));                     \
-    }                                                                                              \
-    [[nodiscard]] constexpr E operator~(E a) noexcept {                                            \
-        return static_cast<E>(~std::to_underlying(a));                                             \
-    }                                                                                              \
-    constexpr E& operator|=(E& a, E b) noexcept {                                                  \
-        return a = a | b;                                                                          \
-    }                                                                                              \
-    constexpr E& operator&=(E& a, E b) noexcept {                                                  \
-        return a = a & b;                                                                          \
-    }                                                                                              \
-    constexpr E& operator^=(E& a, E b) noexcept {                                                  \
-        return a = a ^ b;                                                                          \
-    }                                                                                              \
-    constexpr E& operator<<=(E& a, E b) noexcept {                                                 \
-        return a = a << b;                                                                         \
-    }                                                                                              \
-    constexpr E& operator>>=(E& a, E b) noexcept {                                                 \
-        return a = a >> b;                                                                         \
-    }                                                                                              \
-    [[nodiscard]] constexpr bool True(E a) noexcept {                                              \
-        return std::to_underlying(a) != 0;                                                         \
-    }                                                                                              \
-    [[nodiscard]] constexpr bool False(E a) noexcept {                                             \
-        return std::to_underlying(a) == 0;                                                         \
+    [[nodiscard]] constexpr bool True(EnumType val) noexcept {                                     \
+        return std::to_underlying(val) != 0;                                                       \
     }
 
 namespace Common {
 
-/// A set of flags, each enum value a bit position.
-template <typename T>
+template <typename EnumT>
 class Flags {
 public:
-    using IntType = std::underlying_type_t<T>;
+    using IntType = std::underlying_type_t<EnumT>;
 
-    Flags() = default;
-    Flags(IntType bine_raw) : bits_{bine_raw} {}
-    template <typename... More>
-    Flags(T bine_first, More... bine_more) : bits_{Mask(bine_first, bine_more...)} {}
+    constexpr Flags() noexcept = default;
+    constexpr Flags(IntType raw_mask) noexcept : mask_{raw_mask} {}
 
-    template <typename... All>
-    void set(All... bine_flags) {
-        bits_ |= Mask(bine_flags...);
+    template <typename... Tail>
+    constexpr Flags(EnumT head, Tail... tail) noexcept : mask_{PackBits(head, tail...)} {}
+
+    [[nodiscard]] constexpr u32 raw() const noexcept {
+        return static_cast<u32>(mask_);
     }
-    void set(Flags bine_other) {
-        bits_ |= bine_other.bits_;
+    [[nodiscard]] constexpr bool isClear() const noexcept {
+        return mask_ == 0;
     }
-    template <typename... All>
-    void clr(All... bine_flags) {
-        bits_ &= ~Mask(bine_flags...);
+    constexpr void clrAll() noexcept {
+        mask_ = 0;
     }
-    void clr(Flags bine_other) {
-        bits_ &= ~bine_other.bits_;
+
+    template <typename... Bits>
+    constexpr void set(Bits... bits) noexcept {
+        mask_ |= PackBits(bits...);
     }
-    template <typename... All>
-    bool any(All... bine_flags) const {
-        return (bits_ & Mask(bine_flags...)) != 0;
+    constexpr void set(Flags other) noexcept {
+        mask_ |= other.mask_;
     }
-    template <typename... All>
-    bool all(All... bine_flags) const {
-        const IntType bine_mask = Mask(bine_flags...);
-        return (bits_ & bine_mask) == bine_mask;
+
+    template <typename... Bits>
+    constexpr void clr(Bits... bits) noexcept {
+        mask_ &= ~PackBits(bits...);
     }
-    bool test(T bine_flag) const {
-        return any(bine_flag);
+    constexpr void clr(Flags other) noexcept {
+        mask_ &= ~other.mask_;
     }
-    bool isClear() const {
-        return bits_ == 0;
+
+    template <typename... Bits>
+    [[nodiscard]] constexpr bool any(Bits... bits) const noexcept {
+        return (mask_ & PackBits(bits...)) != 0;
     }
-    void clrAll() {
-        bits_ = 0;
+    template <typename... Bits>
+    [[nodiscard]] constexpr bool all(Bits... bits) const noexcept {
+        const IntType wanted = PackBits(bits...);
+        return (mask_ & wanted) == wanted;
     }
-    u32 raw() const {
-        return bits_;
+    [[nodiscard]] constexpr bool test(EnumT bit) const noexcept {
+        return any(bit);
     }
-    Flags operator&(const Flags& bine_o) const {
-        return Flags(IntType(bits_ & bine_o.bits_));
+
+    [[nodiscard]] constexpr Flags operator|(const Flags& rhs) const noexcept {
+        return Flags{static_cast<IntType>(mask_ | rhs.mask_)};
     }
-    Flags operator|(const Flags& bine_o) const {
-        return Flags(IntType(bits_ | bine_o.bits_));
+    [[nodiscard]] constexpr Flags operator&(const Flags& rhs) const noexcept {
+        return Flags{static_cast<IntType>(mask_ & rhs.mask_)};
     }
-    Flags operator^(const Flags& bine_o) const {
-        return Flags(IntType(bits_ ^ bine_o.bits_));
+    [[nodiscard]] constexpr Flags operator^(const Flags& rhs) const noexcept {
+        return Flags{static_cast<IntType>(mask_ ^ rhs.mask_)};
     }
-    bool operator==(const Flags&) const = default;
+    constexpr bool operator==(const Flags&) const noexcept = default;
 
 private:
-    template <typename... All>
-    static IntType Mask(All... bine_flags) {
-        return IntType((IntType{0} | ... | IntType(IntType{1} << static_cast<IntType>(bine_flags))));
+    template <typename... Bits>
+    static constexpr IntType PackBits(Bits... bits) noexcept {
+        return static_cast<IntType>((IntType{0} | ... | (IntType{1} << static_cast<IntType>(bits))));
     }
-    IntType bits_ = 0;
+
+    IntType mask_ = 0;
 };
 
 } // namespace Common

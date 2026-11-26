@@ -1,48 +1,44 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: where the GPU library keeps its files: BB_GPU_USER_DIR (run.sh points it at the
-// port's user folder), else ./user. A folder is created the first time it is asked for.
+// bine: user data directory registry (configured via BB_GPU_USER_DIR, defaulting to ./user).
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 
 namespace Common::FS {
 
-enum class PathType {
-    UserDir,
-    LogDir,
-    ScreenshotsDir,
-    ShaderDir,
-    TempDataDir,
-    GameDataDir,
-    SysModuleDir,
-    DownloadDir,
-    CapturesDir,
-    CheatsDir,
-    PatchesDir,
-    MetaDataDir,
-    CustomTrophy,
-    CustomConfigs,
-    CacheDir,
-    FontsDir,
-    TrophyDir,
-    HomeDir,
-    CustomModulesDir,
+enum class PathType : std::uint8_t {
+    UserDir = 0,
+    CacheDir = 1,
+    ShaderDir = 2,
+    LogDir = 3,
+    ScreenshotsDir = 4,
+    CapturesDir = 5,
+    TempDataDir = 6,
+    GameDataDir = 7,
+    MetaDataDir = 8,
+    PatchesDir = 9,
+    CheatsDir = 10,
+    SysModuleDir = 11,
+    CustomModulesDir = 12,
+    CustomConfigs = 13,
+    CustomTrophy = 14,
+    TrophyDir = 15,
+    DownloadDir = 16,
+    FontsDir = 17,
+    HomeDir = 18,
 };
 
-[[nodiscard]] std::string PathToUTF8String(const std::filesystem::path& bine_path);
+[[nodiscard]] std::optional<std::filesystem::path> FindGameByID(
+    const std::filesystem::path& root_dir, const std::string& game_id, int max_depth);
 
-/// The folder of `type` (created now if it is not there).
-[[nodiscard]] const std::filesystem::path& GetUserPath(PathType bine_type);
-[[nodiscard]] std::string GetUserPathString(PathType bine_type);
-/// Points `type` at another existing folder.
-void SetUserPath(PathType bine_type, const std::filesystem::path& bine_path);
+[[nodiscard]] std::string PathToUTF8String(const std::filesystem::path& path);
 
-/// The eboot.bin of an unpacked game `game_id` (folder name) under `dir`, `max_depth` levels down.
-[[nodiscard]] std::optional<std::filesystem::path> FindGameByID(const std::filesystem::path& bine_dir,
-                                                                const std::string& bine_gameId,
-                                                                int bine_maxDepth);
+[[nodiscard]] std::string GetUserPathString(PathType path_kind);
+[[nodiscard]] const std::filesystem::path& GetUserPath(PathType path_kind);
+void SetUserPath(PathType path_kind, const std::filesystem::path& target_dir);
 
 } // namespace Common::FS

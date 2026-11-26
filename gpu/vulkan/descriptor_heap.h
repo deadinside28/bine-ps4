@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport vulkan: descriptor sets for pipelines without push descriptors, allocated in batches
-// per set layout from pools; a full pool is reset for reuse once the GPU is done with it.
+// bine vulkan: batched descriptor set allocator with timeline-gated pool recycling.
 #pragma once
 
 #include <deque>
 #include <mutex>
 #include <span>
+#include <utility>
 
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
@@ -21,28 +21,27 @@ class Semaphore;
 
 class DescriptorHeap {
 public:
-    DescriptorHeap(const Instance& instance, Semaphore* timeline,
-                   std::span<const vk::DescriptorPoolSize> pool_sizes, u32 sets_per_pool = 1024);
+    DescriptorHeap(const Instance& vk_instance, Semaphore* timeline_sem,
+                   std::span<const vk::DescriptorPoolSize> sizes, u32 max_sets_per_pool = 1024);
     ~DescriptorHeap();
 
-    vk::DescriptorSet Commit(vk::DescriptorSetLayout set_layout);
+    [[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 
 private:
-    static constexpr u32 Batch = 32;
-    using Sets = boost::container::static_vector<vk::DescriptorSet, Batch>;
+    static constexpr u32 kBatchSize = 32;
+    using SetBatch = boost::container::static_vector<vk::DescriptorSet, kBatchSize>;
 
-    /// A batch of sets of the layout from the current pool; false when it is full.
-    bool AllocateBatch(vk::DescriptorSetLayout layout, Sets& sets);
-    void NewPool();
+    void AllocateNewPool();
+    [[nodiscard]] bool TryAllocBatch(vk::DescriptorSetLayout layout, SetBatch& out_sets);
 
-    vk::Device device;
-    Semaphore* timeline;
-    u32 sets_per_pool;
-    std::span<const vk::DescriptorPoolSize> pool_sizes;
-    vk::DescriptorPool pool;
-    std::deque<std::pair<vk::DescriptorPool, u64>> full_pools; ///< with the tick they were in use
-    tsl::robin_map<u64, Sets> free_sets;                      ///< by layout
-    std::mutex mutex; ///< pass workers commit sets at once (BB_PASS_POOL_LOCK=0)
+    std::mutex lock_;
+    tsl::robin_map<u64, SetBatch> free_by_layout_;
+    std::deque<std::pair<vk::DescriptorPool, u64>> retired_pools_;
+    vk::DescriptorPool active_pool_{};
+    std::span<const vk::DescriptorPoolSize> pool_sizes_;
+    u32 sets_per_pool_;
+    Semaphore* timeline_;
+    vk::Device device_;
 };
 
 } // namespace Vulkan

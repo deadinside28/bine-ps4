@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport textures: a Vulkan sampler for an S#.
+// bine textures: Vulkan sampler wrapper constructed from a GCN S# descriptor.
 #pragma once
+
+#include <cstddef>
 
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
@@ -15,24 +17,25 @@ namespace VideoCore {
 
 class Sampler {
 public:
-    /// `is_depth`: for depth comparisons (a compare sampler read without one is undefined in
-    /// Vulkan); `extra_lod_bias`: added to the S#'s (reduced-size scene rendering).
-    Sampler(const Vulkan::Instance& bine_instance, const Gcn::Sampler& bine_sampler,
-            Gcn::BorderColorBuffer bine_borderColorBase, bool bine_isDepth, float bine_extraLodBias = 0.0f);
-    ~Sampler();
+    Sampler(Sampler&&) noexcept = default;
+    Sampler& operator=(Sampler&&) noexcept = default;
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;
-    Sampler(Sampler&&) = default;
-    Sampler& operator=(Sampler&&) = default;
 
-    vk::Sampler Handle() const noexcept {
-        return *handle;
+    /// Builds a sampler from `gcn_sampler`; `depth_compare` enables comparison mode, and
+    /// `lod_bias_offset` shifts mip bias (used for downscaled scene rendering).
+    Sampler(const Vulkan::Instance& vk_instance, const Gcn::Sampler& gcn_sampler,
+            Gcn::BorderColorBuffer border_table, bool depth_compare, float lod_bias_offset = 0.0f);
+    ~Sampler();
+
+    [[nodiscard]] vk::Sampler Handle() const noexcept {
+        return handle.get();
     }
 
-    size_t lru_id{};
+    std::size_t lru_id{};
 
 private:
-    vk::UniqueSampler handle;
+    vk::UniqueSampler handle{};
 };
 
 } // namespace VideoCore

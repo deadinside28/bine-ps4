@@ -45,6 +45,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "textures/texture_cache.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "upscale/upscaler_internal.h"
 
 namespace Vulkan {
@@ -480,17 +481,8 @@ void TemporalUpscaler::Run() {
                                  vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                                  vk::ImageLayout new_layout, vk::PipelineStageFlags2 dst_stage,
                                  vk::AccessFlags2 dst_access) {
-        const vk::ImageMemoryBarrier2 barrier{
-            .srcStageMask = src_stage,
-            .srcAccessMask = src_access,
-            .dstStageMask = dst_stage,
-            .dstAccessMask = dst_access,
-            .oldLayout = old_layout,
-            .newLayout = new_layout,
-            .image = image,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        };
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+        UpscaleVk::BarrierImage2(cmdbuf, image, vk::ImageAspectFlagBits::eColor, old_layout,
+                                 src_stage, src_access, new_layout, dst_stage, dst_access);
     };
     const auto all = vk::PipelineStageFlagBits2::eAllCommands;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
@@ -639,41 +631,22 @@ void TemporalUpscaler::Run() {
         runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
         runtime.FlushBarriers();
-        const vk::DescriptorImageInfo out_info{.imageView = *output_view,
-                                               .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo scene_info{.imageView = color_view,
-                                                 .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo mask_info{.imageView = *reactive_view,
-                                                .imageLayout = vk::ImageLayout::eGeneral};
-        // Sampled for the debug view only; the object image falls back to the motion image.
         const vk::ImageView objects = camera_motion.ObjectMotionView();
-        const vk::DescriptorImageInfo motion_info{.imageView = *motion_view,
-                                                  .imageLayout = vk::ImageLayout::eGeneral};
-        const vk::DescriptorImageInfo objects_info{
-            .imageView = objects ? objects : *motion_view,
-            .imageLayout = vk::ImageLayout::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 5> writes = {{
-            {.dstBinding = 0,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
-             .pImageInfo = &out_info},
-            {.dstBinding = 1,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
-             .pImageInfo = &scene_info},
-            {.dstBinding = 2,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
-             .pImageInfo = &mask_info},
-            {.dstBinding = 3,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &motion_info},
-            {.dstBinding = 4,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eSampledImage,
-             .pImageInfo = &objects_info},
-        }};
+        constexpr auto gen = vk::ImageLayout::eGeneral;
+        const std::array<vk::DescriptorImageInfo, 5> infos{
+            UpscaleVk::DescriptorView(*output_view, gen),
+            UpscaleVk::DescriptorView(color_view, gen),
+            UpscaleVk::DescriptorView(*reactive_view, gen),
+            UpscaleVk::DescriptorView(*motion_view, gen),
+            UpscaleVk::DescriptorView(objects ? objects : *motion_view, gen),
+        };
+        const std::array<vk::WriteDescriptorSet, 5> writes{
+            UpscaleVk::ImageWrite(0, vk::DescriptorType::eStorageImage, &infos[0]),
+            UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &infos[1]),
+            UpscaleVk::ImageWrite(2, vk::DescriptorType::eStorageImage, &infos[2]),
+            UpscaleVk::ImageWrite(3, vk::DescriptorType::eSampledImage, &infos[3]),
+            UpscaleVk::ImageWrite(4, vk::DescriptorType::eSampledImage, &infos[4]),
+        };
         // Debug (menu or toggle 1 << 28): the reactive mask in red over a darkened frame;
         // or the motion vectors (menu).
         const int debug_view = BbSettings::Get().debug_view;
@@ -793,18 +766,10 @@ void TemporalUpscaler::RunScaled() {
                              vk::ImageLayout old_layout, vk::PipelineStageFlags2 src_stage,
                              vk::AccessFlags2 src_access, vk::ImageLayout new_layout,
                              vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
-        const vk::ImageMemoryBarrier2 b{
-            .srcStageMask = src_stage,
-            .srcAccessMask = src_access,
-            .dstStageMask = dst_stage,
-            .dstAccessMask = dst_access,
-            .oldLayout = old_layout,
-            .newLayout = new_layout,
-            .image = image,
-            .subresourceRange = {aspect, 0, 1, 0, 1},
-        };
-        scheduler.Record([b](vk::CommandBuffer cmdbuf) {
-            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        scheduler.Record([image, aspect, old_layout, src_stage, src_access, new_layout, dst_stage,
+                          dst_access](vk::CommandBuffer cmdbuf) {
+            UpscaleVk::BarrierImage2(cmdbuf, image, aspect, old_layout, src_stage, src_access,
+                                     new_layout, dst_stage, dst_access);
         });
     };
     const auto all = vk::PipelineStageFlagBits2::eAllCommands;
@@ -899,31 +864,21 @@ void TemporalUpscaler::RunScaled() {
                 }
             }
             if (fsr4_linear_frame) {
-                const vk::ImageMemoryBarrier2 to_write{
-                    .srcStageMask = lean ? vk::PipelineStageFlagBits2::eComputeShader : all,
-                    .srcAccessMask = vk::AccessFlagBits2::eNone,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                    .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
-                    .image = vk::Image(fsr4_linear_image),
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
-                const vk::MemoryBarrier2 source_ready{
-                    .srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead};
-                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &source_ready,
-                                         .imageMemoryBarrierCount = 1,
-                                         .pImageMemoryBarriers = &to_write});
-                const vk::DescriptorImageInfo src{.imageView = color_view,
-                                                  .imageLayout = vk::ImageLayout::eGeneral};
-                const vk::DescriptorImageInfo dst{.imageView = *fsr4_linear_view,
-                                                  .imageLayout = vk::ImageLayout::eGeneral};
-                const std::array<vk::WriteDescriptorSet, 2> writes{{
-                    {.dstBinding = 0, .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &src},
-                    {.dstBinding = 1, .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &dst},
-                }};
+                constexpr auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+                constexpr auto gen = vk::ImageLayout::eGeneral;
+                UpscaleVk::BarrierMemory2(cmdbuf, all, vk::AccessFlagBits2::eMemoryWrite, cs,
+                                          vk::AccessFlagBits2::eShaderSampledRead);
+                UpscaleVk::BarrierImage2(cmdbuf, vk::Image(fsr4_linear_image),
+                                         vk::ImageAspectFlagBits::eColor,
+                                         vk::ImageLayout::eUndefined, lean ? cs : all,
+                                         vk::AccessFlagBits2::eNone, gen, cs,
+                                         vk::AccessFlagBits2::eShaderStorageWrite);
+                const auto src = UpscaleVk::DescriptorView(color_view, gen);
+                const auto dst = UpscaleVk::DescriptorView(*fsr4_linear_view, gen);
+                const std::array<vk::WriteDescriptorSet, 2> writes{
+                    UpscaleVk::ImageWrite(0, vk::DescriptorType::eSampledImage, &src),
+                    UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &dst),
+                };
                 const u32 unused = 0;
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fsr4_decode_pipeline);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
@@ -931,14 +886,11 @@ void TemporalUpscaler::RunScaled() {
                 cmdbuf.pushConstants(*fsr4_decode_pipeline_layout,
                                      vk::ShaderStageFlagBits::eCompute, 0, sizeof(unused), &unused);
                 cmdbuf.dispatch((source_width + 7) / 8, (source_height + 7) / 8, 1);
-                const vk::MemoryBarrier2 decoded{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .srcAccessMask = lean ? (vk::AccessFlagBits2::eShaderStorageWrite |
-                                             vk::AccessFlagBits2::eShaderWrite)
-                                          : vk::AccessFlagBits2::eShaderStorageWrite,
-                    .dstStageMask = lean ? vk::PipelineStageFlagBits2::eComputeShader : all,
-                    .dstAccessMask = vk::AccessFlagBits2::eShaderRead};
-                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &decoded});
+                const auto decoded_access = lean ? (vk::AccessFlagBits2::eShaderStorageWrite |
+                                                    vk::AccessFlagBits2::eShaderWrite)
+                                                 : vk::AccessFlagBits2::eShaderStorageWrite;
+                UpscaleVk::BarrierMemory2(cmdbuf, cs, decoded_access, lean ? cs : all,
+                                          vk::AccessFlagBits2::eShaderRead);
                 input = {vk::Image(fsr4_linear_image), *fsr4_linear_view, source_width,
                          source_height, vk::Format::eR16G16B16A16Sfloat};
             } else if (lean) {
@@ -952,21 +904,20 @@ void TemporalUpscaler::RunScaled() {
                             {depth_image, depth_view, source_width, source_height, depth_format},
                             w, h, ow, oh, frame_ms, false, lean);
             if (ok4 && encode_to_ui) {
+                constexpr auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+                constexpr auto gen = vk::ImageLayout::eGeneral;
                 if (settings.upscaler != BbSettings::UpscalerFsr411) {
-                    const vk::MemoryBarrier2 upscaled{
-                        .srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead};
-                    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &upscaled});
+                    UpscaleVk::BarrierMemory2(cmdbuf, all, vk::AccessFlagBits2::eMemoryWrite, cs,
+                                              vk::AccessFlagBits2::eShaderStorageRead);
                 }
-                const std::array<vk::DescriptorImageInfo, 2> infos{{
-                    {.imageView = *output_view, .imageLayout = vk::ImageLayout::eGeneral},
-                    {.imageView = *ui_encode_view, .imageLayout = vk::ImageLayout::eGeneral}}};
-                const std::array<vk::WriteDescriptorSet, 2> writes{{
-                    {.dstBinding = 0, .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[0]},
-                    {.dstBinding = 1, .descriptorCount = 1,
-                     .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[1]}}};
+                const std::array<vk::DescriptorImageInfo, 2> infos{
+                    UpscaleVk::DescriptorView(*output_view, gen),
+                    UpscaleVk::DescriptorView(*ui_encode_view, gen),
+                };
+                const std::array<vk::WriteDescriptorSet, 2> writes{
+                    UpscaleVk::ImageWrite(0, vk::DescriptorType::eStorageImage, &infos[0]),
+                    UpscaleVk::ImageWrite(1, vk::DescriptorType::eStorageImage, &infos[1]),
+                };
                 const u32 unused = 0;
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fsr4_encode_to_ui_pipeline);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
@@ -974,22 +925,19 @@ void TemporalUpscaler::RunScaled() {
                 cmdbuf.pushConstants(*taa_sharpen_pipeline_layout,
                                      vk::ShaderStageFlagBits::eCompute, 0, sizeof(unused), &unused);
                 cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
-                barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
-                        vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderStorageWrite, vk::ImageLayout::eGeneral,
+                barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, gen, cs,
+                        vk::AccessFlagBits2::eShaderStorageWrite, gen,
                         vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
                 fused_to_ui = true;
             } else if (ok4 && fsr4_linear_frame) {
-                const vk::MemoryBarrier2 upscaled{
-                    .srcStageMask = all, .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                                     vk::AccessFlagBits2::eShaderStorageWrite};
-                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &upscaled});
-                const vk::DescriptorImageInfo out{.imageView = *output_view,
-                                                  .imageLayout = vk::ImageLayout::eGeneral};
-                const vk::WriteDescriptorSet write{.dstBinding = 0, .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &out};
+                constexpr auto cs = vk::PipelineStageFlagBits2::eComputeShader;
+                constexpr auto gen = vk::ImageLayout::eGeneral;
+                UpscaleVk::BarrierMemory2(
+                    cmdbuf, all, vk::AccessFlagBits2::eMemoryWrite, cs,
+                    vk::AccessFlagBits2::eShaderStorageRead |
+                        vk::AccessFlagBits2::eShaderStorageWrite);
+                const auto out = UpscaleVk::DescriptorView(*output_view, gen);
+                const auto write = UpscaleVk::ImageWrite(0, vk::DescriptorType::eStorageImage, &out);
                 const u32 unused = 0;
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fsr4_encode_pipeline);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
@@ -997,13 +945,9 @@ void TemporalUpscaler::RunScaled() {
                 cmdbuf.pushConstants(*fsr4_encode_pipeline_layout,
                                      vk::ShaderStageFlagBits::eCompute, 0, sizeof(unused), &unused);
                 cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
-                const vk::MemoryBarrier2 encoded{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-                    .dstStageMask = all,
-                    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
-                                     vk::AccessFlagBits2::eMemoryWrite};
-                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &encoded});
+                UpscaleVk::BarrierMemory2(
+                    cmdbuf, cs, vk::AccessFlagBits2::eShaderStorageWrite, all,
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
             }
             // The game's (encoded) frame, as the output is encoded again by now.
             if (ok4 && !fused_to_ui && mask_ready) {

@@ -6,15 +6,15 @@
 
 #include <windows.h>
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <deque>
-#include <filesystem>
-#include <thread>
 #include <vector>
+#include <thread>
+#include <filesystem>
+#include <deque>
+#include <cstring>
+#include <cstdio>
+#include <chrono>
+#include <atomic>
+#include <algorithm>
 
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -67,13 +67,28 @@ void Message(uint32_t type, const wchar_t* message) {
 }
 
 bool IsStencil(vk::Format format) {
-    return format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint ||
-           format == vk::Format::eD16UnormS8Uint;
+    switch (format) {
+    case vk::Format::eD32SfloatS8Uint:
+    case vk::Format::eD24UnormS8Uint:
+    case vk::Format::eD16UnormS8Uint:
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool IsDepth(vk::Format format) {
-    return IsStencil(format) || format == vk::Format::eD32Sfloat ||
-           format == vk::Format::eD16Unorm || format == vk::Format::eX8D24UnormPack32;
+    if (IsStencil(format)) {
+        return true;
+    }
+    switch (format) {
+    case vk::Format::eD32Sfloat:
+    case vk::Format::eD16Unorm:
+    case vk::Format::eX8D24UnormPack32:
+        return true;
+    default:
+        return false;
+    }
 }
 
 // bbport: the FSR 4 model. The DLL (and the driver's amdvkffx64.dll) holds four FSR 4 providers and
@@ -144,20 +159,26 @@ void** DeviceCheck(HMODULE module, const char* type) {
 }
 
 FfxApiResource Resource(const Fsr4Upscaler::Image& image, uint32_t usage, uint32_t state) {
-    FfxApiResource r{};
-    r.resource = reinterpret_cast<void*>(VkImage(image.image));
-    r.state = state;
-    r.description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
-    r.description.format = ffxApiGetSurfaceFormatVK(VkFormat(image.format));
-    r.description.width = image.width;
-    r.description.height = image.height;
-    r.description.depth = 1;
-    r.description.mipCount = 1;
-    r.description.flags = FFX_API_RESOURCE_FLAGS_NONE;
-    if (IsDepth(image.format)) usage |= FFX_API_RESOURCE_USAGE_DEPTHTARGET;
-    if (IsStencil(image.format)) usage |= FFX_API_RESOURCE_USAGE_STENCILTARGET;
-    r.description.usage = usage;
-    return r;
+    if (IsDepth(image.format)) {
+        usage |= FFX_API_RESOURCE_USAGE_DEPTHTARGET;
+    }
+    if (IsStencil(image.format)) {
+        usage |= FFX_API_RESOURCE_USAGE_STENCILTARGET;
+    }
+    FfxApiResourceDesc desc{};
+    desc.usage = usage;
+    desc.flags = FFX_API_RESOURCE_FLAGS_NONE;
+    desc.mipCount = 1;
+    desc.depth = 1;
+    desc.height = image.height;
+    desc.width = image.width;
+    desc.format = ffxApiGetSurfaceFormatVK(VkFormat(image.format));
+    desc.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
+    return FfxApiResource{
+        .resource = reinterpret_cast<void*>(VkImage(image.image)),
+        .description = desc,
+        .state = state,
+    };
 }
 
 } // namespace
@@ -323,36 +344,38 @@ struct FsrAmd::Impl {
 
     /// Creates a context (any thread); the error is kept in `c`.
     void Create(Context& c) {
-        ffxCreateContextDescUpscale desc{};
-        desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-        desc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
-                     (c.auto_exposure ? FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0u);
+        ffxCreateContextDescUpscale up_desc{};
+        up_desc.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE,
+                          .pNext = &backend.header};
+        up_desc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
+                        (c.auto_exposure ? FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0u);
         // Any preset's render size fits: the context is not recreated for a preset change.
-        desc.maxRenderSize = {c.width, c.height};
-        desc.maxUpscaleSize = {c.width, c.height};
-        desc.fpMessage = Message;
-        desc.header.pNext = &backend.header;
+        up_desc.maxRenderSize = {.width = c.width, .height = c.height};
+        up_desc.maxUpscaleSize = {.width = c.width, .height = c.height};
+        up_desc.fpMessage = Message;
         backend.header.pNext = override_on ? &override_version.header : nullptr;
         const auto start = std::chrono::steady_clock::now();
-        if (const auto result = create(&c.context, &desc.header, nullptr);
-            result != FFX_API_RETURN_OK) {
+        if (const auto status = create(&c.context, &up_desc.header, nullptr);
+            status != FFX_API_RETURN_OK) {
             c.context = nullptr;
-            c.error = "ffxCreateContext failed (" + std::to_string(result) + ")";
+            c.error = "ffxCreateContext failed (" + std::to_string(status) + ")";
             std::printf("Upscaler: AMD FSR %s\n", c.error.c_str());
             return;
         }
-        ffxQueryGetProviderVersion version{};
-        version.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-        if (query(&c.context, &version.header) == FFX_API_RETURN_OK && version.versionName) {
-            c.provider = version.versionName;
+        ffxQueryGetProviderVersion ver_query{};
+        ver_query.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        if (query(&c.context, &ver_query.header) == FFX_API_RETURN_OK && ver_query.versionName) {
+            c.provider = ver_query.versionName;
         }
         if (c.model != BbSettings::Fsr4Auto) {
             c.provider += std::string{" "} + BbSettings::Fsr4ModelName(c.model);
         }
+        const auto build_ms =
+            static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count());
         std::printf("Upscaler: AMD FSR %s, output %ux%u, context in %.0f ms\n", c.provider.c_str(),
-                    c.width, c.height,
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-                        .count());
+                    c.width, c.height, build_ms);
     }
 
     /// The current context goes; `recording`: inside a pass (its earlier frames are submitted).
@@ -450,30 +473,31 @@ struct FsrAmd::Impl {
             scheduler.Wait(ticks.front());
             ticks.pop_front();
         }
-        constexpr uint32_t read = FFX_API_RESOURCE_STATE_GENERIC_READ; // General layout
-        ffxDispatchDescUpscale d{};
-        d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-        d.commandList = reinterpret_cast<void*>(VkCommandBuffer(f.cmdbuf));
-        d.color = Resource(f.color, FFX_API_RESOURCE_USAGE_READ_ONLY, read);
-        d.depth = Resource(f.depth, FFX_API_RESOURCE_USAGE_READ_ONLY, read);
-        d.motionVectors = Resource(f.motion, FFX_API_RESOURCE_USAGE_READ_ONLY, read);
-        d.output = Resource(f.output, FFX_API_RESOURCE_USAGE_UAV,
-                            FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-        d.jitterOffset = {f.jitter[0], f.jitter[1]};
-        // Vectors are in render pixels (previous - current).
-        d.motionVectorScale = {1.0f, BbToggle::Disabled(BbToggle::Fsr4MotionYFlip) ? -1.0f : 1.0f};
-        d.renderSize = {f.render_width, f.render_height};
-        d.upscaleSize = {ow, oh};
-        d.enableSharpening = f.sharpen && f.sharpness > 0.0f;
-        d.sharpness = f.sharpness;
-        d.frameTimeDelta = f.frame_ms;
-        d.preExposure = 1.0f;
-        d.reset = f.reset;
-        d.cameraNear = f.near_plane;
-        d.cameraFar = f.far_plane;
-        d.cameraFovAngleVertical = f.vertical_fov;
-        d.viewSpaceToMetersFactor = 1.0f;
-        if (const auto result = dispatch(&current.context, &d.header);
+        const uint32_t read_state = FFX_API_RESOURCE_STATE_GENERIC_READ;
+        ffxDispatchDescUpscale dispatch_desc{};
+        dispatch_desc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        dispatch_desc.commandList = reinterpret_cast<void*>(VkCommandBuffer(f.cmdbuf));
+        dispatch_desc.output = Resource(f.output, FFX_API_RESOURCE_USAGE_UAV,
+                                        FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatch_desc.motionVectors =
+            Resource(f.motion, FFX_API_RESOURCE_USAGE_READ_ONLY, read_state);
+        dispatch_desc.depth = Resource(f.depth, FFX_API_RESOURCE_USAGE_READ_ONLY, read_state);
+        dispatch_desc.color = Resource(f.color, FFX_API_RESOURCE_USAGE_READ_ONLY, read_state);
+        dispatch_desc.upscaleSize = {ow, oh};
+        dispatch_desc.renderSize = {f.render_width, f.render_height};
+        dispatch_desc.jitterOffset = {f.jitter[0], f.jitter[1]};
+        dispatch_desc.motionVectorScale = {
+            1.0f, BbToggle::Disabled(BbToggle::Fsr4MotionYFlip) ? -1.0f : 1.0f};
+        dispatch_desc.enableSharpening = f.sharpen && f.sharpness > 0.0f;
+        dispatch_desc.sharpness = f.sharpness;
+        dispatch_desc.reset = f.reset;
+        dispatch_desc.preExposure = 1.0f;
+        dispatch_desc.frameTimeDelta = f.frame_ms;
+        dispatch_desc.viewSpaceToMetersFactor = 1.0f;
+        dispatch_desc.cameraFovAngleVertical = f.vertical_fov;
+        dispatch_desc.cameraFar = f.far_plane;
+        dispatch_desc.cameraNear = f.near_plane;
+        if (const auto result = dispatch(&current.context, &dispatch_desc.header);
             result != FFX_API_RETURN_OK) {
             problem = "ffxDispatch failed (" + std::to_string(result) + ")";
             return false;
@@ -664,34 +688,36 @@ struct FgAmd::Impl {
             return true;
         }
         Destroy();
-        ffxCreateContextDescFrameGeneration desc{};
-        desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-        desc.flags = 0; // non-inverted finite depth, LDR colour (as FSR 3.1's)
-        desc.displaySize = {w, h};
-        desc.maxRenderSize = {rw, rh};
-        desc.backBufferFormat = ffxApiGetSurfaceFormatVK(VkFormat(f));
-        desc.header.pNext = &api_version.header;
+        ffxCreateContextDescFrameGeneration fg_desc{};
+        fg_desc.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION,
+                          .pNext = &api_version.header};
+        fg_desc.flags = 0; // non-inverted finite depth, LDR colour (as FSR 3.1's)
+        fg_desc.displaySize = {.width = w, .height = h};
+        fg_desc.maxRenderSize = {.width = rw, .height = rh};
+        fg_desc.backBufferFormat = ffxApiGetSurfaceFormatVK(static_cast<VkFormat>(f));
         api_version.header.pNext = &backend.header;
         backend.header.pNext = override_on ? &override_version.header : nullptr;
         const auto start = std::chrono::steady_clock::now();
-        if (const auto result = create(&context, &desc.header, nullptr);
-            result != FFX_API_RETURN_OK) {
+        if (const auto status = create(&context, &fg_desc.header, nullptr);
+            status != FFX_API_RETURN_OK) {
             context = nullptr;
-            problem = "AMD's ffxCreateContext failed (" + std::to_string(result) + ")";
+            problem = "AMD's ffxCreateContext failed (" + std::to_string(status) + ")";
             return false;
         }
         static std::string provider; // read by the menu
         provider = "AMD";
-        ffxQueryGetProviderVersion version{};
-        version.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-        if (query(&context, &version.header) == FFX_API_RETURN_OK && version.versionName) {
-            provider += std::string{" "} + version.versionName;
+        ffxQueryGetProviderVersion ver_query{};
+        ver_query.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        if (query(&context, &ver_query.header) == FFX_API_RETURN_OK && ver_query.versionName) {
+            provider += std::string{" "} + ver_query.versionName;
         }
         BbSettings::Get().fg_amd_provider.store(provider.c_str());
+        const auto fg_build_ms =
+            static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count());
         std::printf("Frame generation: %s %ux%u from %ux%u scenes (%s), context in %.0f ms\n",
-                    provider.c_str(), w, h, rw, rh, vk::to_string(f).c_str(),
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-                        .count());
+                    provider.c_str(), w, h, rw, rh, vk::to_string(f).c_str(), fg_build_ms);
         render_w = rw;
         render_h = rh;
         width = w;
@@ -710,66 +736,66 @@ struct FgAmd::Impl {
             scheduler.Wait(ticks.front());
             ticks.pop_front();
         }
-        constexpr uint32_t read = FFX_API_RESOURCE_STATE_GENERIC_READ; // General layout
-        const uint32_t flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY | debug_flags;
-        const FfxApiRect2D rect{0, 0, int32_t(width), int32_t(height)};
+        const uint32_t read_state = FFX_API_RESOURCE_STATE_GENERIC_READ;
+        const uint32_t fg_flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY | debug_flags;
+        const FfxApiRect2D gen_rect{0, 0, int32_t(width), int32_t(height)};
         void* const cmdbuf = reinterpret_cast<void*>(VkCommandBuffer(f.cmdbuf));
 
         // The order 4.0.x requires: configure, prepare, generate.
-        ffxConfigureDescFrameGeneration config{};
-        config.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-        config.frameGenerationEnabled = true;
-        config.allowAsyncWorkloads = false;
+        ffxConfigureDescFrameGeneration cfg{};
+        cfg.header = {.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION};
+        cfg.frameID = f.frame_id;
+        cfg.generationRect = gen_rect;
+        cfg.flags = fg_flags;
+        cfg.allowAsyncWorkloads = false;
+        cfg.frameGenerationEnabled = true;
         if (f.hudless.image) {
-            config.HUDLessColor = Resource(f.hudless, FFX_API_RESOURCE_USAGE_READ_ONLY, read);
+            cfg.HUDLessColor =
+                Resource(f.hudless, FFX_API_RESOURCE_USAGE_READ_ONLY, read_state);
         }
-        config.flags = flags;
-        config.generationRect = rect;
-        config.frameID = f.frame_id;
-        if (const auto result = configure(&context, &config.header); result != FFX_API_RETURN_OK) {
-            problem = "ffxConfigure failed (" + std::to_string(result) + ")";
+        if (const auto status = configure(&context, &cfg.header); status != FFX_API_RETURN_OK) {
+            problem = "ffxConfigure failed (" + std::to_string(status) + ")";
             return false;
         }
 
-        ffxDispatchDescFrameGenerationPrepareV2 prepare{};
-        prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-        prepare.frameID = f.frame_id;
-        prepare.flags = flags;
-        prepare.commandList = cmdbuf;
-        prepare.renderSize = {f.depth.width, f.depth.height};
-        prepare.jitterOffset = {f.jitter[0], f.jitter[1]};
-        prepare.motionVectorScale = {1.0f, 1.0f}; // render pixels (previous - current)
-        prepare.frameTimeDelta = f.frame_ms;
-        prepare.reset = f.reset;
-        prepare.cameraNear = f.near_plane;
-        prepare.cameraFar = f.far_plane;
-        prepare.cameraFovAngleVertical = f.vertical_fov;
-        prepare.viewSpaceToMetersFactor = 1.0f;
-        prepare.depth = Resource(f.depth, FFX_API_RESOURCE_USAGE_READ_ONLY, read);
-        prepare.motionVectors = Resource(f.motion, FFX_API_RESOURCE_USAGE_READ_ONLY, read);
-        std::memcpy(prepare.cameraPosition, f.camera_position, sizeof(prepare.cameraPosition));
-        std::memcpy(prepare.cameraUp, f.camera_up, sizeof(prepare.cameraUp));
-        std::memcpy(prepare.cameraRight, f.camera_right, sizeof(prepare.cameraRight));
-        std::memcpy(prepare.cameraForward, f.camera_forward, sizeof(prepare.cameraForward));
-        if (const auto result = dispatch(&context, &prepare.header); result != FFX_API_RETURN_OK) {
+        ffxDispatchDescFrameGenerationPrepareV2 prep{};
+        prep.header = {.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2};
+        prep.motionVectors = Resource(f.motion, FFX_API_RESOURCE_USAGE_READ_ONLY, read_state);
+        prep.depth = Resource(f.depth, FFX_API_RESOURCE_USAGE_READ_ONLY, read_state);
+        prep.commandList = cmdbuf;
+        prep.flags = fg_flags;
+        prep.frameID = f.frame_id;
+        prep.renderSize = {.width = f.depth.width, .height = f.depth.height};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.jitterOffset = {f.jitter[0], f.jitter[1]};
+        prep.viewSpaceToMetersFactor = 1.0f;
+        prep.cameraFovAngleVertical = f.vertical_fov;
+        prep.cameraFar = f.far_plane;
+        prep.cameraNear = f.near_plane;
+        prep.reset = f.reset;
+        prep.frameTimeDelta = f.frame_ms;
+        std::ranges::copy(f.camera_forward, prep.cameraForward);
+        std::ranges::copy(f.camera_right, prep.cameraRight);
+        std::ranges::copy(f.camera_up, prep.cameraUp);
+        std::ranges::copy(f.camera_position, prep.cameraPosition);
+        if (const auto result = dispatch(&context, &prep.header); result != FFX_API_RETURN_OK) {
             problem = "prepare failed (" + std::to_string(result) + ")";
             return false;
         }
 
-        ffxDispatchDescFrameGeneration generate{};
-        generate.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
-        generate.commandList = cmdbuf;
-        generate.presentColor = Resource(f.color, FFX_API_RESOURCE_USAGE_READ_ONLY, read);
-        generate.outputs[0] = Resource(f.output, FFX_API_RESOURCE_USAGE_UAV,
-                                       FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-        generate.numGeneratedFrames = 1;
-        generate.reset = f.reset;
-        generate.backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
-        generate.minMaxLuminance[0] = 0.0f;
-        generate.minMaxLuminance[1] = 1.0f;
-        generate.generationRect = rect;
-        generate.frameID = f.frame_id;
-        if (const auto result = dispatch(&context, &generate.header); result != FFX_API_RETURN_OK) {
+        ffxDispatchDescFrameGeneration gen{};
+        gen.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+        gen.frameID = f.frame_id;
+        gen.generationRect = gen_rect;
+        gen.minMaxLuminance[1] = 1.0f;
+        gen.backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+        gen.reset = f.reset;
+        gen.numGeneratedFrames = 1;
+        gen.outputs[0] = Resource(f.output, FFX_API_RESOURCE_USAGE_UAV,
+                                  FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        gen.presentColor = Resource(f.color, FFX_API_RESOURCE_USAGE_READ_ONLY, read_state);
+        gen.commandList = cmdbuf;
+        if (const auto result = dispatch(&context, &gen.header); result != FFX_API_RETURN_OK) {
             problem = "generation failed (" + std::to_string(result) + ")";
             return false;
         }

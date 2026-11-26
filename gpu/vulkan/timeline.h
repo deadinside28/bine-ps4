@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport vulkan: a timeline semaphore counting submissions. Each submission signals its tick;
-// work tagged with a tick is done on the GPU once the semaphore reaches it.
+// bine vulkan: timeline semaphore tracking GPU submission ticks.
 #pragma once
 
 #include <atomic>
@@ -15,41 +14,38 @@ class Instance;
 
 class Semaphore {
 public:
-    explicit Semaphore(const Instance& bine_instance);
+    explicit Semaphore(const Instance& vk_instance);
     ~Semaphore();
 
-    /// The tick the next submission signals.
-    [[nodiscard]] u64 CurrentTick() const noexcept {
-        return current_tick.load(std::memory_order_acquire);
-    }
-    /// The newest tick known to be reached (Refresh asks the GPU).
+    void Refresh();
+    void Wait(u64 tick);
+
     [[nodiscard]] u64 KnownGpuTick() const noexcept {
         return gpu_tick.load(std::memory_order_acquire);
     }
-    [[nodiscard]] bool IsFree(u64 bine_tick) const noexcept {
-        return KnownGpuTick() >= bine_tick;
+
+    [[nodiscard]] bool IsFree(u64 tick) const noexcept {
+        return gpu_tick.load(std::memory_order_acquire) >= tick;
     }
-    /// Takes the current tick for a submission (returned) and moves on.
+
     [[nodiscard]] u64 NextTick() noexcept {
-        return current_tick.fetch_add(1, std::memory_order_release);
+        return current_tick.fetch_add(1u, std::memory_order_release);
     }
+
+    [[nodiscard]] u64 CurrentTick() const noexcept {
+        return current_tick.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] vk::Semaphore Handle() const noexcept {
         return *semaphore;
     }
 
-    /// Reads the GPU's progress. At most once per BB_TIMELINE_POLL_US (50): each read is a call into the
-    /// kernel driver (D3DKMT on Windows: half of the recording thread's time on a GTX 1050 laptop;
-    /// an ioctl on RADV: 8.6 % on the Steam Deck); a read sooner keeps the known tick.
-    void Refresh();
-    /// Returns once the GPU reached `tick` (a lost device stops the port with a report).
-    void Wait(u64 bine_tick);
-
 private:
     const Instance& instance;
-    vk::UniqueSemaphore semaphore;
-    std::atomic<u64> gpu_tick{0};
-    std::atomic<u64> current_tick{1};
-    std::atomic<s64> last_read_tsc{0}; ///< Refresh: __rdtsc() of the last read
+    vk::UniqueSemaphore semaphore{};
+    std::atomic<u64> current_tick{1u};
+    std::atomic<u64> gpu_tick{0u};
+    std::atomic<s64> last_read_tsc{0};
 };
 
 } // namespace Vulkan

@@ -50,6 +50,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "textures/texture_cache.h"
+#include "upscale/upscale_vk_helpers.h"
 #include "upscale/upscaler_internal.h"
 
 namespace Vulkan {
@@ -78,12 +79,7 @@ vk::ImageView TemporalUpscaler::CachedView(const VideoCore::Image& image, vk::Fo
         .uid = image.image_uid,
         .format = format,
         .aspect = aspect,
-        .view = Check(device.createImageView({
-            .image = handle,
-            .viewType = vk::ImageViewType::e2D,
-            .format = format,
-            .subresourceRange = {aspect, 0, 1, 0, 1},
-        })),
+        .view = UpscaleVk::CreateRawView2D(device, handle, format, aspect),
         .last_use = ++view_uses,
     };
     return oldest->view;
@@ -130,11 +126,8 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
                                 vk::PipelineStageFlagBits2::eCopy,
                                 vk::AccessFlagBits2::eTransferWrite);
                 runtime.FlushBarriers();
-                const vk::ImageCopy region{
-                    .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                    .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                    .extent = {image.info.size.width, image.info.size.height, 1},
-                };
+                const auto region =
+                    UpscaleVk::MakeCopy2D(image.info.size.width, image.info.size.height);
                 scheduler.Record([smoothed, target = image.GetImage(),
                                   region](vk::CommandBuffer cmd) {
                     cmd.copyImage(smoothed, vk::ImageLayout::eGeneral, target,
@@ -219,14 +212,8 @@ vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>&
     const vk::ImageViewUsageCreateInfo usage{
         .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment,
     };
-    auto view = Check(instance.GetDevice().createImageViewUnique({
-        .pNext = &usage,
-        .image = image,
-        .viewType = vk::ImageViewType::e2D,
-        .format = format,
-        .components = mapping,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    }));
+    auto view = UpscaleVk::CreateUniqueView2D(instance.GetDevice(), image, format,
+                                              vk::ImageAspectFlagBits::eColor, &usage, mapping);
     const vk::ImageView handle = *view;
     views.push_back({format, mapping, std::move(view)});
     return handle;
@@ -268,38 +255,23 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         display.format = image.info.pixel_format;
         display.width = ui_width;
         display.height = ui_height;
-        display.image = VideoCore::HostImage(device, instance.GetAllocator());
-        display.image.Create(vk::ImageCreateInfo{
-            .flags = vk::ImageCreateFlagBits::eMutableFormat,
-            .imageType = vk::ImageType::e2D,
-            .format = display.format,
-            .extent = {ui_width, ui_height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
-                     vk::ImageUsageFlagBits::eTransferSrc,
-            .initialLayout = vk::ImageLayout::eUndefined,
-        });
+        display.image = UpscaleVk::MakeHostImage2D<VideoCore::HostImage>(
+            device, instance.GetAllocator(), display.format, ui_width, ui_height,
+            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
+                vk::ImageUsageFlagBits::eTransferSrc,
+            vk::ImageCreateFlagBits::eMutableFormat);
         display.views.clear();
     }
     scheduler.EndRendering();
-    const vk::ImageMemoryBarrier2 b{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eNone,
-        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+    scheduler.Record([img = vk::Image(display.image)](vk::CommandBuffer cmd) {
         // The guest render pass uses LOAD, even for a full-screen display copy.
         // Its attachment load must wait for this layout transition as well.
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
-                         vk::AccessFlagBits2::eColorAttachmentWrite,
-        .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = vk::Image(display.image),
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    scheduler.Record([b](vk::CommandBuffer cmd) {
-        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        UpscaleVk::BarrierImage2(
+            cmd, img, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
+            vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eNone,
+            vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            vk::AccessFlagBits2::eColorAttachmentRead |
+                vk::AccessFlagBits2::eColorAttachmentWrite);
     });
     display.valid = true;
     target = {Mirror(vk::Image(display.image), display.views, view_info.format, {}),
@@ -328,18 +300,14 @@ bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
     if (!ui_read_barrier) {
         ui_read_barrier = true;
         scheduler.EndRendering();
-        const vk::ImageMemoryBarrier2 b{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .image = vk::Image(ui_image),
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        };
-        scheduler.Record([b](vk::CommandBuffer cmd) {
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+        scheduler.Record([img = vk::Image(ui_image)](vk::CommandBuffer cmd) {
+            UpscaleVk::BarrierImage2(cmd, img, vk::ImageAspectFlagBits::eColor,
+                                     vk::ImageLayout::eGeneral,
+                                     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                     vk::AccessFlagBits2::eColorAttachmentWrite,
+                                     vk::ImageLayout::eGeneral,
+                                     vk::PipelineStageFlagBits2::eAllCommands,
+                                     vk::AccessFlagBits2::eShaderRead);
         });
     }
     view = Mirror(vk::Image(ui_image), ui_views, info.format, info.mapping);
