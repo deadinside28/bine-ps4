@@ -520,10 +520,56 @@ private:
     /// The pair half of the v2 gate: both modules exist and are compatible with this draw, so
     /// the selection swaps them in and marks the pipeline key. Counts refusals by reason.
     void TryV2Stages(PipelineSelection& bine_sel);
+    void TryV2DepthOnly(PipelineSelection& bine_sel, const GcnV2::Spirv::VertexStageInfo& vs_state,
+                        u64 vs_state_hash, bool vs_state_ok,
+                        const GcnV2::Spirv::FloatModes& vs_float_modes,
+                        const GcnV2::Inject::Program* injection, std::span<const u32> vs_code,
+                        const std::array<u64, 6>& old_hashes,
+                        bool row_crosses_generated_tessellation);
+    void BindV2PairResult(PipelineSelection& bine_sel, const V2ProgramModule* vs_module,
+                          const V2ProgramModule* fs_module, u64 vs_key, u64 fs_key,
+                          u64 vs_state_hash, u64 fs_state_hash,
+                          const GcnV2::Inject::Program* injection,
+                          const std::array<u64, 6>& old_hashes, bool ready_pair,
+                          bool table_pair, bool table_draw_id, bool vs_pulled);
+    bool ResolveV2PairModules(PipelineSelection& bine_sel, const Shader::Info& vs,
+                              const Shader::Info& fs, std::span<const u32> vs_code,
+                              std::span<const u32> fs_code,
+                              const GcnV2::Spirv::VertexStageInfo& vs_state,
+                              const GcnV2::Spirv::FragmentStageInfo& fs_state, u64 vs_state_hash,
+                              u64 fs_state_hash, bool vs_state_ok, bool fs_state_ok,
+                              const std::string& vs_reason,
+                              const GcnV2::Spirv::FloatModes& vs_float_modes,
+                              const GcnV2::Spirv::FloatModes& fs_float_modes,
+                              const GcnV2::Inject::Program* injection, bool table,
+                              bool table_draw_id, const V2ProgramModule*& vs_module,
+                              const V2ProgramModule*& fs_module, u64& vs_key, u64& fs_key,
+                              bool& table_pair);
+    bool TryV2PairReady(PipelineSelection& bine_sel, const Shader::Info& vs,
+                        const Shader::Info& fs, std::span<const u32> vs_code,
+                        std::span<const u32> fs_code,
+                        const GcnV2::Spirv::VertexStageInfo& vs_state,
+                        const GcnV2::Spirv::FragmentStageInfo& fs_state, u64 vs_state_hash,
+                        u64 fs_state_hash, bool vs_state_ok, bool fs_state_ok,
+                        const GcnV2::Spirv::FloatModes& vs_float_modes,
+                        const GcnV2::Spirv::FloatModes& fs_float_modes,
+                        const GcnV2::Inject::Program* injection,
+                        bool row_crosses_generated_tessellation,
+                        const V2ProgramModule*& vs_module, const V2ProgramModule*& fs_module,
+                        u64& vs_key, u64& fs_key, bool& table_pair, bool& vs_pulled);
     /// BB_V2_MULTISTAGE: the whole LsHs (local+hull+domain) or EsGs (export+geometry) pipeline
     /// through the v2 translator, all stages or none. Called from TryV2Stages for those two
     /// stage configurations; `selection` is left untouched when any stage is refused.
     void TryV2MultiStage(PipelineSelection& bine_sel);
+    bool TryV2MultiStageReady(PipelineSelection& bine_sel,
+                              const std::array<u64, 6>& old_hashes, bool tess_mode,
+                              u64 pipeline_state, const GcnV2::Spirv::TessellationInfo* tess_ptr,
+                              const GcnV2::Spirv::GeometryInfo* geometry_ptr,
+                              const GcnV2::Spirv::VertexStageInfo& vs_state, u64 vs_state_hash,
+                              const GcnV2::Spirv::VertexStageInfo& hs_carrier, u64 hs_state_hash,
+                              const GcnV2::Spirv::VertexStageInfo& ds_state, u64 ds_state_hash,
+                              const GcnV2::Spirv::VertexStageInfo& gs_carrier, u64 gs_state_hash,
+                              const GcnV2::Spirv::FragmentStageInfo& fs_state, u64 fs_state_hash);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& bine_sel, Shader::HwStage bine_stage,
                                                 Shader::SwStage bine_lStage);
 
