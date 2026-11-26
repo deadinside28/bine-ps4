@@ -13,8 +13,11 @@
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
 #include "bbport_guest_hooks.h"
+#include "bbport_guest_code_hooks.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
+#include "shim/bbport_contributors.h"
+#include "shim/bine_core_api_populate.h"
 #include "shim/bine_host_bridge.h"
 #include <sys/resource.h>
 #include "bbport_free_check.h"
@@ -37,11 +40,13 @@
 #include "platform/ps4_core_api.h"
 #include "platform/videoout/videoout.h"
 #include "common/elf_info.h"
+#include "common/game_profile_file.h"
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
 #include "platform/errors.h"
 #include "platform/f16c_emulation.h"
 #include "platform/sse4a_emulation.h"
+#include "shader/core/shader_c_abi.h"
 #include "core/libraries/libs.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -146,8 +151,8 @@ BBGPU_WEAK int runtime_mods_conflict(int index, char* path, size_t path_size, ch
 
 Frontend::WindowSDL* g_window = nullptr;
 
-namespace BbGnm { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
-namespace BbAvPlayer { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+namespace BbGnm { void RegisterLib(BinePs4::SymbolsResolver* sym); }
+namespace BbAvPlayer { void RegisterLib(BinePs4::SymbolsResolver* sym); }
 
 namespace {
 struct Symbol {
@@ -156,14 +161,14 @@ struct Symbol {
 };
 std::vector<Symbol> g_symbols;
 u32 g_sdk_version;
-} // namespace
 
-namespace Core::Loader {
-void SymbolsResolver::AddSymbol(const char* nid, const char* library, const char* module, SymbolType,
-                                u64 address) {
-    g_symbols.push_back({nid, library, module, address});
-}
-} // namespace Core::Loader
+class BbSymbolsResolver final : public BinePs4::SymbolsResolver {
+public:
+    void AddSymbol(const char* nid, const char* library, const char* module, u32, u64 address) override {
+        g_symbols.push_back({nid, library, module, address});
+    }
+};
+} // namespace
 
 namespace Core {
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
@@ -606,6 +611,140 @@ static void RegisterMonolithicBridge() {
     SyncGameHintsToBridge();
     BinePs4::RegisterFrontendTables(BineHost::GuestMemory(), BineHost::GameHints(),
                                     BineHost::ModHost(), BineHost::RuntimeServices());
+
+    static BineHostSystemOps g_mono_sys_ops{};
+    bine_host_system_ops_init(&g_mono_sys_ops);
+    g_mono_sys_ops.get_user_cache_dir = +[]() -> const char* {
+        static thread_local std::string dir;
+        dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir).string();
+        return dir.c_str();
+    };
+    g_mono_sys_ops.get_game_serial = +[]() -> const char* {
+        static thread_local std::string serial;
+        serial = Common::ElfInfo::Instance().GameSerial();
+        return serial.c_str();
+    };
+    g_mono_sys_ops.get_psf_flags = +[]() -> uint32_t {
+        return Common::ElfInfo::Instance().GetPSFAttributes().support_hdr
+                   ? BINE_PSF_FLAG_SUPPORT_HDR
+                   : 0u;
+    };
+    g_mono_sys_ops.get_vblank_frequency = +[]() -> uint32_t {
+        return EmulatorSettings.GetVblankFrequency();
+    };
+    g_mono_sys_ops.get_frame_limit = +[]() -> uint32_t {
+        return EmulatorSettings.GetFrameLimit();
+    };
+    g_mono_sys_ops.get_internal_width = +[]() -> uint32_t {
+        return EmulatorSettings.GetInternalScreenWidth();
+    };
+    g_mono_sys_ops.get_internal_height = +[]() -> uint32_t {
+        return EmulatorSettings.GetInternalScreenHeight();
+    };
+    g_mono_sys_ops.get_emulator_flags = +[]() -> uint32_t {
+        uint32_t f = 0;
+        if (EmulatorSettings.IsUncappedVblank()) f |= BINE_EMU_FLAG_UNCAPPED_VBLANK;
+        if (EmulatorSettings.IsVkGuestMarkersEnabled()) f |= BINE_EMU_FLAG_VK_GUEST_MARKERS;
+        if (EmulatorSettings.IsCopyGpuBuffers()) f |= BINE_EMU_FLAG_COPY_GPU_BUFFERS;
+        return f;
+    };
+    g_mono_sys_ops.load_knowledge = +[](const char* serial, const char* profile_name) {
+        if (!serial && !profile_name) {
+            BineKnowledge::ResetKnowledge();
+        } else {
+            BineKnowledge::LoadKnowledge(serial, profile_name);
+        }
+    };
+    g_mono_sys_ops.resolve_shader_alias = +[](const char* alias, const char* stage,
+                                                uint64_t* out_hash) -> int {
+        if (!alias || !out_hash) return 0;
+        std::uint64_t h = 0;
+        if (!BineKnowledge::ResolveShaderAlias(alias, stage ? stage : "", h)) return 0;
+        *out_hash = h;
+        return 1;
+    };
+    g_mono_sys_ops.register_av_handler = +[](BineAccessViolationCallbackFn fn, uint32_t priority) {
+        if (!fn) return;
+        static BineAccessViolationCallbackFn g_av_cb[4]{};
+        using AvFn = bool (*)(void*, void*);
+        static const AvFn g_trampolines[4]{
+            [](void* ctx, void* addr) { return g_av_cb[0](ctx, addr) != 0; },
+            [](void* ctx, void* addr) { return g_av_cb[1](ctx, addr) != 0; },
+            [](void* ctx, void* addr) { return g_av_cb[2](ctx, addr) != 0; },
+            [](void* ctx, void* addr) { return g_av_cb[3](ctx, addr) != 0; },
+        };
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (g_av_cb[i] == fn) return;
+            if (g_av_cb[i] == nullptr) {
+                g_av_cb[i] = fn;
+                Core::Signals::Instance()->RegisterAccessViolationHandler(g_trampolines[i],
+                                                                          priority);
+                return;
+            }
+        }
+    };
+    g_mono_sys_ops.invalidate_gpu_memory = +[](uint64_t address, uint64_t size) {
+        if (auto* mem = Core::Memory::Instance()) {
+            mem->InvalidateMemory(static_cast<VAddr>(address), size);
+        }
+    };
+    g_mono_sys_ops.try_write_backing = +[](uint64_t address, const void* data,
+                                           uint64_t size) -> int {
+        auto* mem = Core::Memory::Instance();
+        return (mem && mem->TryWriteBacking(reinterpret_cast<void*>(uintptr_t(address)), data,
+                                            size))
+                   ? 1
+                   : 0;
+    };
+    g_mono_sys_ops.copy_sparse_memory = +[](uint64_t address, void* data, uint64_t size) -> int {
+        auto* mem = Core::Memory::Instance();
+        if (!mem) return 0;
+        mem->CopySparseMemory(address, static_cast<u8*>(data), size);
+        return 1;
+    };
+
+    static BineCoreApi g_mono_core_api{};
+    bine_core_api_init(&g_mono_core_api);
+    g_mono_core_api.system_ops = &g_mono_sys_ops;
+    g_mono_core_api.shader_core_api = bine_shader_core_get_api();
+    g_mono_core_api.spirv_header_magic = BbContributors::SpirvHeaderMagic();
+    g_mono_core_api.pm4_type3_base = BbContributors::Pm4Type3Base();
+    g_mono_core_api.orbis_vaddr_mask = BbContributors::OrbisVAddrMask();
+    BineHost::PopulateCoreApiTables(g_mono_core_api);
+    BineHost::RegisterCoreApi(&g_mono_core_api);
+    BinePs4::SetCoreApi(&g_mono_core_api);
+
+    static BineFrontendUiHooks g_mono_ui_hooks{};
+    bine_frontend_ui_hooks_init(&g_mono_ui_hooks);
+    g_mono_ui_hooks.note_gpu_write = +[](uint64_t address, uint64_t size, uint32_t tid,
+                                           uint32_t source) {
+        BbFreeCheck::NoteGpuWrite(address, size, tid, static_cast<BbFreeCheck::Source>(source));
+    };
+    g_mono_ui_hooks.note_mirror_copy = +[](uint64_t address, uint64_t size) {
+        BbWriteLog::NoteMirrorCopy(address, size);
+    };
+    g_mono_ui_hooks.apply_game_effects = +[]() { BbGuestHooks::ApplyGameEffects(); };
+    g_mono_ui_hooks.frame_rate_limit = +[]() -> int32_t { return BbFrameRate::Limit(); };
+    g_mono_ui_hooks.frame_rate_set_limit = +[](int32_t fps) { BbFrameRate::SetLimit(fps); };
+    g_mono_ui_hooks.install_guest_code_hook =
+        +[](uint64_t address, const uint8_t* expected_bytes, size_t expected_len, uint64_t tag,
+            void* hook_fn, size_t skip_bytes) -> int32_t {
+        static_assert(offsetof(Core::GuestRegisterSnapshot, rcx) == 16 &&
+                      offsetof(Core::GuestRegisterSnapshot, rdx) == 24 &&
+                      offsetof(Core::GuestRegisterSnapshot, rsi) == 32 &&
+                      offsetof(Core::GuestRegisterSnapshot, rdi) == 40 &&
+                      offsetof(Core::GuestRegisterSnapshot, r8) == 64 &&
+                      offsetof(Core::GuestRegisterSnapshot, r9) == 72);
+        if (!expected_bytes || !hook_fn) return 0;
+        return Core::InstallGuestCodeHook(
+                   reinterpret_cast<void*>(uintptr_t(address)),
+                   std::span<const std::uint8_t>(expected_bytes, expected_len), tag,
+                   reinterpret_cast<Core::GuestCodeHook>(hook_fn), nullptr, skip_bytes)
+                   ? 1
+                   : 0;
+    };
+    BineHost::RegisterFrontendUiHooks(&g_mono_ui_hooks);
+    BinePs4::RegisterFrontendUiHooks(&g_mono_ui_hooks);
 }
 
 static void RegisterShaderHostCallbacks() {
@@ -614,6 +753,14 @@ static void RegisterShaderHostCallbacks() {
     callbacks.lane_regions = []() -> bool { return Game::V2LaneRegions(); };
     callbacks.access_words = []() -> bool { return Game::V2AccessWords(); };
     callbacks.export_f16_direct = []() -> bool { return Game::V2ExportF16Direct(); };
+    callbacks.allow_image_mods = []() -> bool {
+        static const bool enabled = !bb_env_off("BB_V2_IMAGE_MODS");
+        return enabled;
+    };
+    callbacks.defer_stats = []() -> bool {
+        static const bool enabled = bb_env_on("BB_V2_DEFER_STATS") != 0;
+        return enabled;
+    };
     callbacks.enumerate_mod_folders = [](std::vector<std::string>& folders) -> bool {
         if (runtime_mods_count == nullptr || runtime_mods_root == nullptr ||
             runtime_mods_enabled == nullptr || runtime_mods_folder == nullptr) {
@@ -635,7 +782,7 @@ static void RegisterShaderHostCallbacks() {
     };
     callbacks.resolve_shader_alias = [](std::string_view alias, std::string_view stage,
                                         u64& hash) -> bool {
-        return Game::ResolveShaderAlias(alias, stage, hash);
+        return BineKnowledge::ResolveShaderAlias(alias, stage, hash);
     };
     GcnV2::SetShaderHostCallbacks(callbacks);
 }
@@ -699,7 +846,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         std::unique_lock lock{g_window_mutex};
         g_window_cv.wait(lock, [] { return g_window_ready; });
     }
-    Core::Loader::SymbolsResolver resolver;
+    BbSymbolsResolver resolver;
     // GnmDriver creates the presenter that the VideoOut present thread uses.
     BbGnm::RegisterLib(&resolver);
     BbVideoOut::RegisterLib(&resolver);
@@ -707,7 +854,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
 }
 
 extern "C" void bbgpu_register_kernel(void) {
-    Core::Loader::SymbolsResolver resolver;
+    BbSymbolsResolver resolver;
     BbKernel::RegisterEventQueue(&resolver);
     BbAvPlayer::RegisterLib(&resolver);
 }

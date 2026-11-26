@@ -37,7 +37,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "runtime_env.h"
-#include "gpu/bbgpu.h"
+#include "runtime_gpu_host.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

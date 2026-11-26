@@ -178,7 +178,7 @@ static void pad_motion_set_deadband(int on) {
 }
 static void set_sideways(int on) {
     motion.sideways=on; motion.yaw=motion.pitch=motion.prev_yaw=motion.prev_pitch=0.0f;
-    if (on) bbgpu_mouse_capture(); /* the mouse aims now: it must not leave the window */
+    if (on) runtime_gpu_mouse_capture(); /* the mouse aims now: it must not leave the window */
     printf("Pad: motion: %s\n",on ? "spray can taken (controller sideways)" : "spray can put away");
 }
 /* The aim from screen directions: the controller is held rolled 90 degrees, so the turn that

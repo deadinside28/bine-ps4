@@ -9,18 +9,18 @@ namespace GcnV2::Ir {
 void Emitter::TranslateInstruction(const GcnV2::Inst& inst) {
     switch (inst.format.inst_category) {
     case GcnV2::InstCategory::ScalarALU: {
-        const size_t before = program.unsupported.size();
+        const u32 before = unsupported_count_;
         TranslateScalar(inst);
-        if (program.unsupported.size() == before) {
-            ++program.alu_translated;
+        if (unsupported_count_ == before) {
+            ++stats_delta.alu_translated;
         }
         return;
     }
     case GcnV2::InstCategory::VectorALU: {
-        const size_t before = program.unsupported.size();
+        const u32 before = unsupported_count_;
         TranslateVector(inst);
-        if (program.unsupported.size() == before) {
-            ++program.alu_translated;
+        if (unsupported_count_ == before) {
+            ++stats_delta.alu_translated;
         }
         return;
     }
@@ -36,10 +36,10 @@ void Emitter::TranslateInstruction(const GcnV2::Inst& inst) {
         // producers and consumers race. Branch and wait state is the CFG's or ordering's
         // and stays out of the IR.
         if (std::string_view(inst.name) == "S_BARRIER") {
-            if (block != nullptr) {
-                program.AddVoid(*block, Op::Barrier, {}, 0, 0, current_pc);
+            if (block_index != NoBlock) {
+                program.AddVoid(block_index, Op::Barrier, {}, 0, 0, current_pc);
             } else {
-                ++program.control_ignored;
+                ++stats_delta.control_ignored;
             }
             return;
         }
@@ -47,8 +47,8 @@ void Emitter::TranslateInstruction(const GcnV2::Inst& inst) {
         // nibble and the GS operation the next two bits (SendMsgSimm); GS_DONE has no
         // lowering and everything else (interrupts, system messages) is outside the subset.
         if (std::string_view(inst.name) == "S_SENDMSG") {
-            if (block == nullptr) {
-                ++program.control_ignored;
+            if (block_index == NoBlock) {
+                ++stats_delta.control_ignored;
                 return;
             }
             const u32 simm = u32(u16(inst.control.sopp.simm));
@@ -56,25 +56,26 @@ void Emitter::TranslateInstruction(const GcnV2::Inst& inst) {
             const u32 operation = (simm >> 4) & 0x3u;
             if (message == 2) { // GS
                 if (operation == 2 || operation == 3) {
-                    program.AddVoid(*block, Op::EmitVertex, {}, 0, 0, current_pc);
+                    program.AddVoid(block_index, Op::EmitVertex, {}, 0, 0, current_pc);
                 }
                 if (operation == 1 || operation == 3) {
-                    program.AddVoid(*block, Op::EndPrimitive, {}, 0, 0, current_pc);
+                    program.AddVoid(block_index, Op::EndPrimitive, {}, 0, 0, current_pc);
                 }
                 return;
             }
             if (message == 3) { // GS_DONE: the program is about to end
                 return;
             }
-            program.unsupported.emplace_back(std::string(inst.name) + " message " +
-                                             std::to_string(message));
-            ++program.control_ignored;
+            const std::string msg = std::string(inst.name) + " message " + std::to_string(message);
+            program.AddUnsupported(msg.c_str());
+            ++unsupported_count_;
+            ++stats_delta.control_ignored;
             return;
         }
-        ++program.control_ignored;
+        ++stats_delta.control_ignored;
         return;
     case GcnV2::InstCategory::DebugProfile:
-        ++program.control_ignored;
+        ++stats_delta.control_ignored;
         return;
     default:
         if (inst.encoding == GcnV2::Encoding::SMRD || inst.encoding == GcnV2::Encoding::MUBUF ||
@@ -84,7 +85,7 @@ void Emitter::TranslateInstruction(const GcnV2::Inst& inst) {
             EmitMemory(inst);
             return;
         }
-        ++program.other_nodes;
+        ++stats_delta.other_nodes;
         return;
     }
 }

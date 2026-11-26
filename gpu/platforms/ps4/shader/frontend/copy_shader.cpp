@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <array>
 
-#include "common/assert.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/decoder.h"
 #include "shader/frontend/copy_shader.h"
 #include "shader/frontend/instruction.h"

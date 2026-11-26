@@ -5,10 +5,9 @@
 
 #include <algorithm>
 
-#include "common/hash.h"
-#include "render/v2_ready_gate.h"
+#include "platform/ps4_common.h"
 #include "shader/v2/decode/gcn_register_model.h"
-#include "shader/v2/ir/mem.h"
+#include "shader/v2/plan/ready_root_spans.h"
 #include "shader/v2/plan/wave32.h"
 
 namespace Vulkan::ShaderV2 {
@@ -32,15 +31,10 @@ u64 HashCodeFallback(std::span<const u32> code) noexcept {
 size_t EstimateFrontEndBytes(const GcnV2::FrontEnd& fe) noexcept {
     size_t bytes = sizeof(CachedFrontEnd) + sizeof(GcnV2::FrontEnd);
     bytes += fe.code.capacity() * sizeof(u32);
-    bytes += fe.ir.values.capacity() * sizeof(GcnV2::Ir::ValueInfo);
-    bytes += fe.ir.arg_pool.capacity() * sizeof(u32);
-    bytes += fe.ir.mem.capacity() * sizeof(GcnV2::Ir::MemInfo);
-    bytes += fe.ir.blocks.capacity() * sizeof(GcnV2::Ir::Block);
-    for (const auto& b : fe.ir.blocks) {
-        bytes += b.insts.capacity() * sizeof(GcnV2::Ir::Inst);
-        bytes += b.phis.capacity() * sizeof(GcnV2::Ir::Phi);
-    }
-    bytes += fe.cfg.blocks.capacity() * sizeof(GcnV2::Cfg::Block);
+    bytes += size_t(fe.ir.ValueCount()) * sizeof(GcnV2::Ps4Abi::ValueInfo);
+    bytes += size_t(fe.ir.MemCount()) * sizeof(GcnV2::Ps4Abi::MemInfo);
+    bytes += size_t(fe.ir.BlockCount()) * sizeof(GcnV2::Ps4Abi::IrBlockInfo);
+    bytes += size_t(fe.cfg.BlockCount()) * sizeof(GcnV2::Ps4Abi::CfgBlockInfo);
     bytes += fe.plan.resources.capacity() * sizeof(GcnV2::Plan::Resource);
     bytes += fe.plan.node_slots.capacity() * sizeof(u32);
     return bytes;
@@ -65,8 +59,10 @@ std::shared_ptr<const CachedFrontEnd> BuildCachedEntry(u64 code_hash, GcnV2::Spi
     entry->requires_wave64 = GcnV2::Plan::RequiresWave64(fe.ir, fe.plan, stage);
 
     // Collect user-data SGPR mask from entry SGPR values (slots 0..15).
-    for (const auto& val : fe.ir.values) {
-        if (val.kind != GcnV2::Ir::ValueKind::Entry || val.var == GcnV2::Ir::NoVar) {
+    const u32 val_count = fe.ir.ValueCount();
+    for (u32 vid = 0; vid < val_count; ++vid) {
+        const auto val = fe.ir.Value(vid);
+        if (val.kind != GcnV2::Ps4Abi::ValueKind::Entry || val.var == GcnV2::Ps4Abi::NoVar) {
             continue;
         }
         const u16 v = u16(val.var);
@@ -79,21 +75,33 @@ std::shared_ptr<const CachedFrontEnd> BuildCachedEntry(u64 code_hash, GcnV2::Spi
     }
 
     // Collect MRT exports and discard flag.
-    for (const auto& mem : fe.ir.mem) {
-        if (mem.kind != GcnV2::Ir::MemKind::Export) {
+    const u32 mem_count = fe.ir.MemCount();
+    for (u32 mid = 0; mid < mem_count; ++mid) {
+        const auto mem = fe.ir.Mem(mid);
+        if (mem.kind != GcnV2::Ps4Abi::MemKind::Export) {
             continue;
         }
         if (mem.exp_target < 8u && mem.exp_en != 0u) {
             entry->mrt_mask |= 1u << mem.exp_target;
         }
-        if (stage == GcnV2::Spirv::Stage::Fragment && (mem.flags & GcnV2::Ir::MemFlags::MemVm) != 0) {
+        if (stage == GcnV2::Spirv::Stage::Fragment &&
+            (mem.flags & GcnV2::Ps4Abi::MemFlags::MemVm) != 0) {
             entry->has_discard = true;
         }
     }
 
-    entry->ready_roots_ok =
-        V2Ready::RootSpans(fe.ir, entry->ready_root_mask, entry->ready_root_bytes,
-                           entry->ready_refusal_reason, &entry->ready_nested_srts, true);
+    std::vector<GcnV2::Plan::ReadyNestedSrtSpanRaw> raw_nested;
+    entry->ready_roots_ok = GcnV2::Plan::AnalyzeReadyRootSpans(
+        fe.ir, entry->ready_root_mask, entry->ready_root_bytes, entry->ready_refusal_reason,
+        &raw_nested, true);
+    entry->ready_nested_srts.reserve(raw_nested.size());
+    for (const auto& s : raw_nested) {
+        entry->ready_nested_srts.push_back(ReadyNestedSrtSpan{
+            .root = s.root,
+            .ptr_offset = s.ptr_offset,
+            .bytes = s.bytes,
+        });
+    }
     entry->approx_bytes = EstimateFrontEndBytes(fe);
     return entry;
 }
@@ -101,7 +109,7 @@ std::shared_ptr<const CachedFrontEnd> BuildCachedEntry(u64 code_hash, GcnV2::Spi
 } // namespace
 
 size_t V2FrontEndCache::KeyHash::operator()(const Key& k) const noexcept {
-    const u64 h1 = HashCombine(k.code_hash, u64(k.subgroup_size) | (u64(k.stage) << 32));
+    const u64 h1 = BinePs4::HashCombine(k.code_hash, u64(k.subgroup_size) | (u64(k.stage) << 32));
     return size_t(h1);
 }
 

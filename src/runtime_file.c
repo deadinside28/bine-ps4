@@ -9,7 +9,7 @@
 #include "runtime.h"
 #include "runtime_archive.h"
 #include "runtime_mods.h"
-#include "../gpu/bbgpu.h"
+#include "runtime_gpu_host.h"
 #include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -695,8 +695,13 @@ static int64_t do_read_caller(int fd,void *buffer,uint64_t size,uintptr_t caller
     if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     if (n>0) runtime_memory_note_cpu_write((uintptr_t)buffer,(uint64_t)n);
-    if (n>0 && bbgpu_coherence_census) bbgpu_coherence_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_COHERENCE_FILE);
-    if (n>0 && bbgpu_writer_census) bbgpu_writer_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_WRITE_FILE,caller);
+    {
+        const BineGpuHostApi *gpu = runtime_gpu_host();
+        if (n>0 && gpu && gpu->coherence_census && *gpu->coherence_census && gpu->coherence_note_write)
+            gpu->coherence_note_write((uintptr_t)buffer,(uint64_t)n,BINE_RUNTIME_COHERENCE_FILE);
+        if (n>0 && gpu && gpu->writer_census && *gpu->writer_census && gpu->writer_note_write)
+            gpu->writer_note_write((uintptr_t)buffer,(uint64_t)n,BINE_RUNTIME_WRITE_FILE,caller);
+    }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
@@ -713,8 +718,13 @@ static int64_t do_pread_caller(int fd,void *buffer,uint64_t size,int64_t offset,
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     if (n>0) runtime_memory_note_cpu_write((uintptr_t)buffer,(uint64_t)n);
-    if (n>0 && bbgpu_coherence_census) bbgpu_coherence_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_COHERENCE_FILE);
-    if (n>0 && bbgpu_writer_census) bbgpu_writer_note_write((uintptr_t)buffer,(uint64_t)n,BBGPU_WRITE_FILE,caller);
+    {
+        const BineGpuHostApi *gpu = runtime_gpu_host();
+        if (n>0 && gpu && gpu->coherence_census && *gpu->coherence_census && gpu->coherence_note_write)
+            gpu->coherence_note_write((uintptr_t)buffer,(uint64_t)n,BINE_RUNTIME_COHERENCE_FILE);
+        if (n>0 && gpu && gpu->writer_census && *gpu->writer_census && gpu->writer_note_write)
+            gpu->writer_note_write((uintptr_t)buffer,(uint64_t)n,BINE_RUNTIME_WRITE_FILE,caller);
+    }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }

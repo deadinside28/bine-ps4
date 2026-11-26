@@ -13,7 +13,7 @@
 
 #include "bine/base.h"
 #include "bine/frontend.h"
-#include "common/game_profile_file.h"
+#include "platform/ps4_common.h"
 
 namespace Game {
 
@@ -66,30 +66,6 @@ struct Profile {
     std::span<const NamedCode> mod_functions;
 };
 
-using ProfileValueType = BineKnowledge::ProfileValueType;
-using ProfileValue = BineKnowledge::ProfileValue;
-
-inline const ProfileValue* Lookup(std::string_view key) {
-    return BineKnowledge::Lookup(key);
-}
-
-inline bool ResolveShaderAlias(std::string_view name, std::string_view stage, std::uint64_t& hash) {
-    return BineKnowledge::ResolveShaderAlias(name, stage, hash);
-}
-
-inline void LoadKnowledge(const char* serial, const char* profile_name) {
-    BineKnowledge::LoadKnowledge(serial, profile_name);
-}
-
-inline void ResetKnowledge() {
-    BineKnowledge::ResetKnowledge();
-}
-
-inline bool LoadKnowledgeForTest(const char* folder, const char* serial, const char* profile_name) {
-    return BineKnowledge::LoadKnowledgeForTest(folder, serial, profile_name);
-}
-
-/// Chooses the profile for the game by its TITLE_ID (bbgpu_init / ps4 frontend).
 void Select(const char* serial);
 
 /// The active profile, or nullptr (an unknown game, or BB_GAME_PROFILE=none).

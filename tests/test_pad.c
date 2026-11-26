@@ -6,21 +6,41 @@
 #include "../src/runtime_pad.c"
 
 static int capture;
-int bbgpu_overlay_captures_input(void) { return capture; }
-void bbgpu_mouse_take(double *dx, double *dy, int *up, int *down) { *dx=*dy=0; *up=*down=0; }
-int bbgpu_mouse_captured(void) { return 0; }
-void bbgpu_mouse_look_enable(int enabled) { (void)enabled; }
-void bbgpu_mouse_capture(void) {}
-int bbgpu_camera_look(float yaw, float pitch) { (void)yaw; (void)pitch; return 0; }
-void bbgpu_filter_pad(uint32_t *buttons, const uint8_t *sticks) { (void)buttons; (void)sticks; }
-int bbgpu_pointer_wanted(void) { return 0; }
+static int stub_overlay_captures_input(void) { return capture; }
+static void stub_mouse_take(double *dx, double *dy, int *up, int *down) { *dx=*dy=0; *up=*down=0; }
+static int stub_mouse_captured(void) { return 0; }
+static void stub_mouse_look_enable(int enabled) { (void)enabled; }
+static void stub_mouse_capture(void) {}
+static int stub_camera_look(float yaw, float pitch) { (void)yaw; (void)pitch; return 0; }
+static void stub_filter_pad(uint32_t *buttons, const uint8_t *sticks) { (void)buttons; (void)sticks; }
+static int stub_pointer_wanted(void) { return 0; }
 /* The game's image is not mapped here: the mouse's auto-rotation hold leaves its code alone. */
 int runtime_memory_low_info(uintptr_t address, int *prot, uintptr_t *end) { (void)address; (void)prot; (void)end; return 0; }
-int bbgpu_video_active(void) { return 0; }
-int bbgpu_world_active(void) { return 1; }
-unsigned long long bbgpu_world_us(void) { return 0; }
-int bbgpu_video_skip(void) { return 0; }
-int bbgpu_free_camera(void) { return 0; }
+static int stub_video_active(void) { return 0; }
+static int stub_world_active(void) { return 1; }
+static uint64_t stub_world_us(void) { return 0; }
+static int stub_video_skip(void) { return 0; }
+static int stub_free_camera(void) { return 0; }
+const BineGpuHostApi *BineGetGpuHostApi(void) {
+    static const BineGpuHostApi api = {
+        .struct_size = (uint32_t)sizeof(BineGpuHostApi),
+        .abi_version = BINE_FRONTEND_ABI_VERSION,
+        .overlay_captures_input = stub_overlay_captures_input,
+        .mouse_take = stub_mouse_take,
+        .mouse_captured = stub_mouse_captured,
+        .mouse_look_enable = stub_mouse_look_enable,
+        .mouse_capture = stub_mouse_capture,
+        .camera_look = stub_camera_look,
+        .filter_pad = stub_filter_pad,
+        .pointer_wanted = stub_pointer_wanted,
+        .video_active = stub_video_active,
+        .world_active = stub_world_active,
+        .world_us = stub_world_us,
+        .video_skip = stub_video_skip,
+        .free_camera = stub_free_camera,
+    };
+    return &api;
+}
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) { (void)pad_buffer; (void)reads; }
 uintptr_t runtime_libc_base;
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {

@@ -139,7 +139,7 @@ void Emitter::TranslateVopc(const GcnV2::Inst& inst, bool demote, u32* branch_co
     }
 
     if (demote) {
-        program.AddVoid(*block, Op::Demote, {condition}, 0, 0, current_pc);
+        program.AddVoid(block_index, Op::Demote, {condition}, 0, 0, current_pc);
         return;
     }
 
@@ -171,7 +171,7 @@ void Emitter::TranslateDemote(const GcnV2::Inst& inst) {
     if (name == "S_ANDN2_B64") {
         keep = Emit(Op::Not, Type::U1, false, {keep});
     }
-    program.AddVoid(*block, Op::Demote, {keep}, 0, 0, current_pc);
+    program.AddVoid(block_index, Op::Demote, {keep}, 0, 0, current_pc);
 }
 
 } // namespace GcnV2::Ir

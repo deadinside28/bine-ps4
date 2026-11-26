@@ -11,6 +11,7 @@
 // bindings over all memory) stay right.
 
 #include <algorithm>
+#include "common/alignment.h"
 #include "shim/bb_env.h"
 #include <bit>
 #include <array>
@@ -26,10 +27,7 @@
 #include <fmt/format.h>
 #include <unordered_map>
 #include <xxhash.h>
-#include "shader/profile.h"
-#include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
-#include "bbport_write_log.h"
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
 #include "buffers/buffer_cache.h"

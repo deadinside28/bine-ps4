@@ -4,7 +4,7 @@
 // backend see it (filled from the Vulkan instance).
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include <array>
 
 namespace Shader {

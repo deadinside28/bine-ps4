@@ -9,18 +9,24 @@
 #include <unordered_map>
 
 #include "gcn/formats.h"
-#include "render/shader_v2.h"
+#include "platform/ps4_core_api.h"
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/decode/gcn_register_model.h"
-#include "shader/v2/ir/mem.h"
 #include "shader/v2/mem/common.h"
-#include "shader/v2/ir/op.h"
 #include "shader/v2/plan/wave32.h"
 
 namespace Vulkan::ShaderV2 {
 
 namespace {
+
+constexpr u32 kUserDataBindingVertex = 65534u;
+constexpr u32 kUserDataBindingFragment = 65535u;
+
+[[nodiscard]] bool BindlessAll() {
+    static const bool on = !bb_env_off("BB_V2_BINDLESS_ALL");
+    return on;
+}
 
 enum class ValueUseClass : u8 {
     None = 0,
@@ -28,8 +34,8 @@ enum class ValueUseClass : u8 {
     Int = 1u << 1,
 };
 
-u8 ClassifyOpUse(GcnV2::Ir::Op op) noexcept {
-    using Op = GcnV2::Ir::Op;
+u8 ClassifyOpUse(GcnV2::Ps4Abi::Op op) noexcept {
+    using Op = GcnV2::Ps4Abi::Op;
     switch (op) {
     case Op::FAdd:
     case Op::FSub:
@@ -110,11 +116,12 @@ u8 ClassifyOpUse(GcnV2::Ir::Op op) noexcept {
 /// Collects consumer Op classification for every Entry VGPR, propagating through trivial Copy/Phi
 /// chains so we can distinguish FragCoord (float) from FrontFacing (int/bool) and Float vs Uint
 /// vertex attributes.
-std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ir::Program& ir) {
+std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ps4Abi::IrProgram& ir) {
     std::unordered_map<u32, u32> value_to_entry_vgpr;
-    for (u32 vid = 0; vid < ir.values.size(); ++vid) {
-        const auto& val = ir.values[vid];
-        if (val.kind == GcnV2::Ir::ValueKind::Entry && val.var != GcnV2::Ir::NoVar) {
+    const u32 val_count = ir.ValueCount();
+    for (u32 vid = 0; vid < val_count; ++vid) {
+        const auto val = ir.Value(vid);
+        if (val.kind == GcnV2::Ps4Abi::ValueKind::Entry && val.var != GcnV2::Ps4Abi::NoVar) {
             const u16 v = u16(val.var);
             if (GcnV2::Ir::GcnReg::IsVgpr(v)) {
                 value_to_entry_vgpr.emplace(vid, GcnV2::Ir::GcnReg::VgprIndex(v));
@@ -123,13 +130,17 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ir::Program& ir) {
     }
 
     // One forward pass over blocks propagates Copy/Bitcast aliases.
-    for (const auto& block : ir.blocks) {
-        for (const auto& inst : block.insts) {
-            if (inst.result == GcnV2::Ir::NoValue || inst.args.empty()) {
+    const u32 block_count = ir.BlockCount();
+    for (u32 bi = 0; bi < block_count; ++bi) {
+        const u32 inst_count = ir.Block(bi).inst_count;
+        for (u32 ii = 0; ii < inst_count; ++ii) {
+            const auto inst = ir.Inst(bi, ii);
+            const auto args = ir.Args(inst);
+            if (inst.result == GcnV2::Ps4Abi::NoValue || args.empty()) {
                 continue;
             }
-            if (inst.op == GcnV2::Ir::Op::Copy || inst.op == GcnV2::Ir::Op::Bitcast) {
-                if (const auto it = value_to_entry_vgpr.find(inst.args[0]);
+            if (inst.op == GcnV2::Ps4Abi::Op::Copy || inst.op == GcnV2::Ps4Abi::Op::Bitcast) {
+                if (const auto it = value_to_entry_vgpr.find(args[0]);
                     it != value_to_entry_vgpr.end()) {
                     value_to_entry_vgpr.emplace(inst.result, it->second);
                 }
@@ -138,8 +149,10 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ir::Program& ir) {
     }
 
     std::unordered_map<u32, u8> vgpr_classes;
-    for (const auto& block : ir.blocks) {
-        for (const auto& inst : block.insts) {
+    for (u32 bi = 0; bi < block_count; ++bi) {
+        const u32 inst_count = ir.Block(bi).inst_count;
+        for (u32 ii = 0; ii < inst_count; ++ii) {
+            const auto inst = ir.Inst(bi, ii);
             const u8 cls = ClassifyOpUse(inst.op);
             if (cls == 0) {
                 continue;
@@ -155,31 +168,32 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ir::Program& ir) {
     return vgpr_classes;
 }
 
-bool IsCubeIdSelectPattern(const GcnV2::Ir::Program& ir, u32 value_id, u32 depth = 0) {
-    if (depth > 8 || value_id == GcnV2::Ir::NoValue || value_id >= ir.values.size()) {
+bool IsCubeIdSelectPattern(const GcnV2::Ps4Abi::IrProgram& ir, u32 value_id, u32 depth = 0) {
+    if (depth > 8 || value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
         return false;
     }
-    const auto& val = ir.Value(value_id);
-    if (val.kind != GcnV2::Ir::ValueKind::Inst || val.block == GcnV2::Ir::NoBlock) {
+    const auto val = ir.Value(value_id);
+    if (val.kind != GcnV2::Ps4Abi::ValueKind::Inst || val.block == GcnV2::Ps4Abi::NoBlock) {
         return false;
     }
-    const auto& inst = ir.blocks[val.block].insts[val.index];
-    if (inst.op == GcnV2::Ir::Op::Copy || inst.op == GcnV2::Ir::Op::Bitcast) {
-        return !inst.args.empty() && IsCubeIdSelectPattern(ir, inst.args[0], depth + 1);
+    const auto inst = ir.Inst(val.block, val.index);
+    const auto args = ir.Args(inst);
+    if (inst.op == GcnV2::Ps4Abi::Op::Copy || inst.op == GcnV2::Ps4Abi::Op::Bitcast) {
+        return !args.empty() && IsCubeIdSelectPattern(ir, args[0], depth + 1);
     }
-    if (inst.op != GcnV2::Ir::Op::Select || inst.args.size() < 3) {
+    if (inst.op != GcnV2::Ps4Abi::Op::Select || args.size() < 3) {
         return false;
     }
     auto is_const_f32 = [&](u32 id, float target) -> bool {
-        if (id == GcnV2::Ir::NoValue || id >= ir.values.size()) {
+        if (id == GcnV2::Ps4Abi::NoValue || id >= ir.ValueCount()) {
             return false;
         }
-        const auto& cv = ir.Value(id);
-        if (cv.kind != GcnV2::Ir::ValueKind::Inst || cv.block == GcnV2::Ir::NoBlock) {
+        const auto cv = ir.Value(id);
+        if (cv.kind != GcnV2::Ps4Abi::ValueKind::Inst || cv.block == GcnV2::Ps4Abi::NoBlock) {
             return false;
         }
-        const auto& cinst = ir.blocks[cv.block].insts[cv.index];
-        if (cinst.op != GcnV2::Ir::Op::Const) {
+        const auto cinst = ir.Inst(cv.block, cv.index);
+        if (cinst.op != GcnV2::Ps4Abi::Op::Const) {
             return false;
         }
         float f = 0.0f;
@@ -187,11 +201,11 @@ bool IsCubeIdSelectPattern(const GcnV2::Ir::Program& ir, u32 value_id, u32 depth
         return f == target;
     };
     // V_CUBEID_F32 emits Select(z < 0, 5.0f, 4.0f) in its Z-major branch.
-    if (is_const_f32(inst.args[1], 5.0f) && is_const_f32(inst.args[2], 4.0f)) {
+    if (is_const_f32(args[1], 5.0f) && is_const_f32(args[2], 4.0f)) {
         return true;
     }
-    return IsCubeIdSelectPattern(ir, inst.args[1], depth + 1) ||
-           IsCubeIdSelectPattern(ir, inst.args[2], depth + 1);
+    return IsCubeIdSelectPattern(ir, args[1], depth + 1) ||
+           IsCubeIdSelectPattern(ir, args[2], depth + 1);
 }
 
 void SynthesizeImageAndSamplerSpecs(
@@ -209,17 +223,21 @@ void SynthesizeImageAndSamplerSpecs(
     std::vector<bool> slot_cube(plan.resources.size(), false);
     std::vector<bool> slot_3d(plan.resources.size(), false);
 
-    for (const auto& block : ir.blocks) {
-        for (const auto& inst : block.insts) {
-            if (inst.imm >= ir.mem.size() || inst.imm >= plan.node_slots.size()) {
+    const u32 block_count = ir.BlockCount();
+    const u32 mem_count = ir.MemCount();
+    for (u32 bi = 0; bi < block_count; ++bi) {
+        const u32 inst_count = ir.Block(bi).inst_count;
+        for (u32 ii = 0; ii < inst_count; ++ii) {
+            const auto inst = ir.Inst(bi, ii);
+            if (inst.imm >= mem_count || inst.imm >= plan.node_slots.size()) {
                 continue;
             }
-            const auto& mem = ir.mem[inst.imm];
-            if (mem.kind != GcnV2::Ir::MemKind::ImageSample &&
-                mem.kind != GcnV2::Ir::MemKind::ImageGather &&
-                mem.kind != GcnV2::Ir::MemKind::ImageLoad &&
-                mem.kind != GcnV2::Ir::MemKind::ImageStore &&
-                mem.kind != GcnV2::Ir::MemKind::ImageAtomic) {
+            const auto mem = ir.Mem(inst.imm);
+            if (mem.kind != GcnV2::Ps4Abi::MemKind::ImageSample &&
+                mem.kind != GcnV2::Ps4Abi::MemKind::ImageGather &&
+                mem.kind != GcnV2::Ps4Abi::MemKind::ImageLoad &&
+                mem.kind != GcnV2::Ps4Abi::MemKind::ImageStore &&
+                mem.kind != GcnV2::Ps4Abi::MemKind::ImageAtomic) {
                 continue;
             }
             const u32 slot = plan.node_slots[inst.imm];
@@ -231,7 +249,7 @@ void SynthesizeImageAndSamplerSpecs(
                 continue;
             }
             const u32 coord_words = mem.address_words - mod_words;
-            if (coord_words == 3 && mem.address_arg != GcnV2::Ir::NoArg) {
+            if (coord_words == 3 && mem.address_arg != GcnV2::Ps4Abi::NoArg) {
                 const auto args = ir.Args(inst);
                 const u32 third_coord_idx = mem.address_arg + mod_words + 2u;
                 if (third_coord_idx < args.size() &&
@@ -336,8 +354,10 @@ GcnV2::Spirv::FragmentStageInfo SynthesizeCanonicalFragmentStageInfo(
     u32 max_bary_pair = 0;
     bool has_bary = false;
 
-    for (const auto& mem : front.ir.mem) {
-        if (mem.kind != GcnV2::Ir::MemKind::Interp) {
+    const u32 mem_count = front.ir.MemCount();
+    for (u32 mid = 0; mid < mem_count; ++mid) {
+        const auto mem = front.ir.Mem(mid);
+        if (mem.kind != GcnV2::Ps4Abi::MemKind::Interp) {
             continue;
         }
         if (mem.attr < 32u) {
@@ -483,8 +503,10 @@ GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(const GcnV2::FrontEnd& 
     out.tgid_enable = {true, true, true};
 
     u32 max_ud = 0;
-    for (const auto& val : front.ir.values) {
-        if (val.kind != GcnV2::Ir::ValueKind::Entry || val.var == GcnV2::Ir::NoVar) {
+    const u32 val_count = front.ir.ValueCount();
+    for (u32 vid = 0; vid < val_count; ++vid) {
+        const auto val = front.ir.Value(vid);
+        if (val.kind != GcnV2::Ps4Abi::ValueKind::Entry || val.var == GcnV2::Ps4Abi::NoVar) {
             continue;
         }
         const u16 v = u16(val.var);
@@ -496,23 +518,24 @@ GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(const GcnV2::FrontEnd& 
 
     u32 max_lds = 0;
     bool has_shared = false;
-    for (const auto& mem : front.ir.mem) {
-        if (mem.kind != GcnV2::Ir::MemKind::SharedLoad &&
-            mem.kind != GcnV2::Ir::MemKind::SharedStore &&
-            mem.kind != GcnV2::Ir::MemKind::SharedAtomic) {
+    const u32 mem_count = front.ir.MemCount();
+    for (u32 mid = 0; mid < mem_count; ++mid) {
+        const auto mem = front.ir.Mem(mid);
+        if (mem.kind != GcnV2::Ps4Abi::MemKind::SharedLoad &&
+            mem.kind != GcnV2::Ps4Abi::MemKind::SharedStore &&
+            mem.kind != GcnV2::Ps4Abi::MemKind::SharedAtomic) {
             continue;
         }
         has_shared = true;
-        const std::string_view name =
-            mem.name < front.ir.mem_names.size() ? std::string_view{front.ir.mem_names[mem.name]}
-                                                 : std::string_view{};
-        const u32 bytes = GcnV2::Ir::DsElementBytes(name, mem.size);
+        const char* raw_name = front.ir.MemName(mem.name);
+        const std::string_view name = raw_name ? std::string_view{raw_name} : std::string_view{};
+        const u32 bytes = GcnV2::Ir::DsElementBytes(name, u8(mem.size));
         const u32 elem_bytes = bytes != 0u ? bytes : 4u;
         const u32 end0 = u32(mem.ds_offset0) + elem_bytes;
-        const u32 end1 = (mem.flags & GcnV2::Ir::MemFlags::MemDual) != 0
+        const u32 end1 = (mem.flags & GcnV2::Ps4Abi::MemFlags::MemDual) != 0
                              ? (u32(mem.ds_offset1) + elem_bytes)
                              : 0u;
-        max_lds = std::max({max_lds, end0, end1, u32(mem.ds_offset) + elem_bytes});
+        max_lds = std::max<u32>({max_lds, end0, end1, u32(mem.ds_offset) + elem_bytes});
     }
     if (has_shared) {
         const u32 aligned = (std::max(max_lds, 256u) + 255u) & ~255u;
@@ -546,16 +569,18 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
 
     GcnV2::TranslateOptions options{};
     options.subgroup_size = subgroup_size;
-    options.user_data_binding = GcnV2::Spirv::IsVertexClass(stage) ? UserDataBindingVertex
-                                                                   : UserDataBindingFragment;
+    options.user_data_binding = GcnV2::Spirv::IsVertexClass(stage) ? kUserDataBindingVertex
+                                                                   : kUserDataBindingFragment;
     options.user_data_vertex = GcnV2::Spirv::IsVertexClass(stage);
     options.buffer_offsets = false;
     options.program_hash = program_hash;
     options.ready = (stage == GcnV2::Spirv::Stage::Compute) ? nullptr : &ready_info;
 
     u32 ud_mask = 0;
-    for (const auto& val : front.ir.values) {
-        if (val.kind == GcnV2::Ir::ValueKind::Entry && val.var != GcnV2::Ir::NoVar) {
+    const u32 val_count = front.ir.ValueCount();
+    for (u32 vid = 0; vid < val_count; ++vid) {
+        const auto val = front.ir.Value(vid);
+        if (val.kind == GcnV2::Ps4Abi::ValueKind::Entry && val.var != GcnV2::Ps4Abi::NoVar) {
             const u16 v = u16(val.var);
             if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
                 ud_mask |= 1u << GcnV2::Ir::GcnReg::SgprIndex(v);

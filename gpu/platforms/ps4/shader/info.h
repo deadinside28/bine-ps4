@@ -14,8 +14,7 @@
 #include <boost/container/static_vector.hpp>
 
 #include "gcn/xmacro.h"
-#include "common/assert.h"
-#include "common/types.h"
+#include "platform/ps4_common.h"
 #include "shader/frontend/copy_shader.h"
 #include "shader/backend/bindings.h"
 #include "shader/frontend/tessellation.h"
@@ -354,6 +353,6 @@ struct Info : InfoPersistent {
     void Serialize(Serialization::Archive&) const;
     bool Deserialize(Serialization::Archive&);
 };
-DECLARE_ENUM_FLAG_OPERATORS(Info::ReadConstType);
+BINE_PS4_ENUM_FLAG_OPERATORS(Info::ReadConstType)
 
 } // namespace Shader

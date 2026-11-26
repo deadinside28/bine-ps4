@@ -12,8 +12,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "common/types.h"
-#include "render/gpl_cache_key.h"
+#include "bine/shader_frontend_abi.h"
+#include "platform/ps4_core_api.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
@@ -23,6 +23,8 @@ struct Profile;
 } // namespace Shader
 
 namespace Vulkan::ShaderV2 {
+
+using GplStateCacheKey = BineGplStateCacheKey;
 
 /// Single observed stage state entry stored in `gpl_states.bin` (no (VS, PS) pairing).
 struct GplStageStateEntry {

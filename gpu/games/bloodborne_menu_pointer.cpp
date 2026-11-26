@@ -26,7 +26,6 @@
 //    confirms), 0x557fc60 the menu sound request (+8 its label: 0x49344e4 the cursor's move).
 #include "bloodborne_menu_pointer.h"
 #include "platform/ps4_core_api.h"
-#include "shim/bine_host_bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -40,9 +39,7 @@
 
 #include <SDL3/SDL.h>
 
-#include "bbgpu.h"
 #include "bbport_guest_code_hooks.h"
-#include "bbport_overlay.h"
 
 namespace BbMenuPointer {
 namespace {
@@ -82,14 +79,14 @@ bool Read(Addr address, void* out, std::size_t size) {
     }
     sigjmp_buf recover;
     if (sigsetjmp(recover, 0)) {
-        BineHost::SetFaultRecover(nullptr);
+        BinePs4::Host::SetFaultRecover(nullptr);
         return false;
     }
-    BineHost::SetFaultRecover(&recover);
+    BinePs4::Host::SetFaultRecover(&recover);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     std::memcpy(out, reinterpret_cast<const void*>(address), size);
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    BineHost::SetFaultRecover(nullptr);
+    BinePs4::Host::SetFaultRecover(nullptr);
     return true;
 }
 
@@ -498,7 +495,10 @@ void PS4_SYSV_ABI OnListUpdate(std::uint64_t, const Core::GuestRegisterSnapshot*
         return;
     }
     list_focus_ms.store(NowMs(), std::memory_order_relaxed);
-    if (BbOverlay::CapturesInput() || !pointer_in.load(std::memory_order_relaxed)) {
+    const auto* s = BinePs4::Settings();
+    const bool overlay_captures =
+        s && s->overlay_captures_input && s->overlay_captures_input() != 0;
+    if (overlay_captures || !pointer_in.load(std::memory_order_relaxed)) {
         return;
     }
     const float x = pointer_x.load(std::memory_order_relaxed);
@@ -550,7 +550,9 @@ void SetPointer(SDL_Window* window, float wx, float wy) {
     if (w <= 0 || h <= 0) {
         return;
     }
-    const float aspect = std::max(bbgpu_frame_aspect(), 0.1f);
+    const auto* g = BinePs4::GpuHost();
+    const float raw_aspect = (g && g->frame_aspect) ? g->frame_aspect() : (16.0f / 9.0f);
+    const float aspect = std::max(raw_aspect, 0.1f);
     const float frame_h = std::min(float(h), float(w) / aspect);
     const float scale = frame_h / 1080.0f;
     pointer_x.store((wx - w * 0.5f) / scale + 960.0f, std::memory_order_relaxed);
@@ -587,9 +589,13 @@ int PointerWanted() {
 int OnEvent(const void* sdl_event, void* sdl_window) {
     const auto& event = *static_cast<const SDL_Event*>(sdl_event);
     auto* window = static_cast<SDL_Window*>(sdl_window);
+    const auto* g = BinePs4::GpuHost();
+    const bool mouse_cap = g && g->mouse_captured && g->mouse_captured() != 0;
+    const auto* s = BinePs4::Settings();
+    const bool menu_open = s && s->overlay_menu_open && s->overlay_menu_open() != 0;
     switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION:
-        if (!bbgpu_mouse_captured()) {
+        if (!mouse_cap) {
             SetPointer(window, event.motion.x, event.motion.y);
         }
         return 0;
@@ -599,7 +605,7 @@ int OnEvent(const void* sdl_event, void* sdl_window) {
     default:
         break;
     }
-    const bool ours = !bbgpu_mouse_captured() && !BbOverlay::MenuOpen() && InMenu();
+    const bool ours = !mouse_cap && !menu_open && InMenu();
     if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
         left_held.store(false, std::memory_order_relaxed);
         repeat_press.store(0, std::memory_order_relaxed);
@@ -684,7 +690,9 @@ void OnPad(std::uint32_t* buttons, const std::uint8_t* sticks) {
     static std::uint32_t holding = 0;
     static std::int64_t until_ms = 0, repeat_ms = 0;
     const std::int64_t now = NowMs();
-    if (!InMenu() || BbOverlay::CapturesInput()) {
+    const auto* s = BinePs4::Settings();
+    const bool cap = s && s->overlay_captures_input && s->overlay_captures_input() != 0;
+    if (!InMenu() || cap) {
         presses.store(0, std::memory_order_relaxed);
         repeat_press.store(0, std::memory_order_relaxed);
         holding = 0;
@@ -722,9 +730,11 @@ void Install() {
         std::printf("Menu pointer: the game's list update differs (another build): off\n");
         return;
     }
-    bbgpu_add_event_filter(OnEvent);
-    bbgpu_add_pointer_query(PointerWanted);
-    bbgpu_add_pad_filter(OnPad);
+    if (const auto* g = BinePs4::GpuHost()) {
+        if (g->add_event_filter) g->add_event_filter(OnEvent);
+        if (g->add_pointer_query) g->add_pointer_query(PointerWanted);
+        if (g->add_pad_filter) g->add_pad_filter(OnPad);
+    }
     std::printf("Menu pointer: on (the mouse points and clicks in the game's menus)\n");
 }
 

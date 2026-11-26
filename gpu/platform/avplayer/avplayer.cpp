@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 #include <cctype>
 #include <chrono>
 #include <cstdarg>
@@ -10,7 +10,6 @@
 #include <mutex>
 #include <string_view>
 
-#include "core/libraries/libs.h"
 #include "platform/avplayer/avplayer.h"
 #include "platform/avplayer/player.h"
 #include "platform/errors.h"
@@ -279,7 +278,7 @@ s32 PS4_SYSV_ABI sceAvPlayerVprintf(const char*, va_list) {
 
 } // namespace
 
-void RegisterLib(Core::Loader::SymbolsResolver* sym) {
+void RegisterLib(BinePs4::SymbolsResolver* sym) {
     const auto fn = [](auto* function) { return reinterpret_cast<u64>(function); };
     const std::pair<const char*, u64> exports[] = {
         {"KMcEa+rHsIo", fn(sceAvPlayerAddSource)},
@@ -310,8 +309,7 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
         {"yN7Jhuv8g24", fn(sceAvPlayerVprintf)},
     };
     for (const auto& [nid, address] : exports) {
-        sym->AddSymbol(nid, "libSceAvPlayer", "libSceAvPlayer", Core::Loader::SymbolType::Function,
-                       address);
+        sym->AddSymbol(nid, "libSceAvPlayer", "libSceAvPlayer", 0u, address);
     }
 }
 

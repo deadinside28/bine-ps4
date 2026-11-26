@@ -4,8 +4,6 @@
 #include "gnm_lib/bbport_gnm_consts_internal.h"
 
 #include "gnm_lib/bbport_gnm_lib.h"
-#include "layer/bblayer_gpu_memory.h"
-#include "memory/chunk_epoch.h"
 #include "platform/ps4_core_api.h"
 
 #include <algorithm>
@@ -83,7 +81,9 @@ struct alignas(64) SourceCacheSlot {
     std::atomic<u64> seq{0};
     u64 chunk = ~0ull;
     u64 generation = 0;
-    const BbLayer::MemorySource* source = nullptr;
+    const void* source = nullptr;
+    u64 base = 0;
+    u64 size = 0;
     u64 chunk_offset = 0;
 };
 
@@ -117,11 +117,11 @@ constexpr u64 PackStage(u16 cur, u16 max_end, u16 wrap_tail, u8 steps, u8 flags)
            (u64(flags) << 56);
 }
 
-u32 MakeRingId(const BbLayer::MemorySource* src) {
+u32 MakeRingId(const void* src, u64 base, u64 size) {
     // Sources are allocated once and never moved; the guest range tells a reused id apart.
     u64 v = reinterpret_cast<std::uintptr_t>(src) >> 4;
-    v ^= src->base * 0x9E3779B97F4A7C15ull;
-    v ^= src->size * 0xC2B2AE3D27D4EB4Full;
+    v ^= base * 0x9E3779B97F4A7C15ull;
+    v ^= size * 0xC2B2AE3D27D4EB4Full;
     v ^= v >> 33;
     v *= 0xff51afd7ed558ccdull;
     v ^= v >> 33;
@@ -418,40 +418,50 @@ RejectReason EvaluateStageSlab(u64 slab_idx, u16 slice_lo, u16 slice_hi, u32 sub
     return RejectReason::None;
 }
 
-bool LookupChunkSource(u64 chunk, u64 generation, const BbLayer::MemorySource*& out_source,
-                       u64& out_chunk_offset) {
+bool LookupChunkSource(u64 chunk, u64 generation, const void*& out_source, u64& out_base,
+                       u64& out_size, u64& out_chunk_offset) {
     SourceCacheSlot& slot =
         g_source_cache[((chunk * 0x9E3779B97F4A7C15ull) >> 48) & kSourceCacheMask];
     const u64 s1 = slot.seq.load(std::memory_order_acquire);
     if ((s1 & 1ull) == 0) {
         const u64 c = slot.chunk;
         const u64 g = slot.generation;
-        const BbLayer::MemorySource* src = slot.source;
+        const void* src = slot.source;
+        const u64 base = slot.base;
+        const u64 sz = slot.size;
         const u64 off = slot.chunk_offset;
         const u64 s2 = slot.seq.load(std::memory_order_acquire);
         if (s1 == s2 && c == chunk && g == generation) {
             if (src != nullptr) {
                 Detail::g_chunk_cache_hits.fetch_add(1, std::memory_order_relaxed);
                 out_source = src;
+                out_base = base;
+                out_size = sz;
                 out_chunk_offset = off;
                 return true;
             }
             out_source = nullptr;
+            out_base = 0;
+            out_size = 0;
             out_chunk_offset = 0;
             return false;
         }
     }
     Detail::g_chunk_cache_misses.fetch_add(1, std::memory_order_relaxed);
-    const auto span =
-        BbLayer::GpuMemory::Get().ResolveInPlace(chunk << kChunkShift, 1ull << kChunkShift);
-    if (!span || span->size != (1ull << kChunkShift) || !span->source ||
-        span->source->buffer == VK_NULL_HANDLE) {
+    BineLayerSourceSpan span{};
+    const auto* coh = BinePs4::Coherence();
+    if (coh && coh->layer_lookup_in_place) {
+        coh->layer_lookup_in_place(chunk << kChunkShift, 1ull << kChunkShift, &span);
+    }
+    if (!span.resolved || !span.source) {
         u64 expected = s1 & ~1ull;
         if (slot.seq.compare_exchange_strong(expected, expected + 1ull, std::memory_order_acq_rel,
                                              std::memory_order_relaxed)) {
             slot.chunk = chunk;
             slot.generation = generation;
             slot.source = nullptr;
+            slot.base = 0;
+            slot.size = 0;
             slot.chunk_offset = 0;
             slot.seq.store(expected + 2ull, std::memory_order_release);
         }
@@ -462,12 +472,16 @@ bool LookupChunkSource(u64 chunk, u64 generation, const BbLayer::MemorySource*& 
                                          std::memory_order_relaxed)) {
         slot.chunk = chunk;
         slot.generation = generation;
-        slot.source = span->source;
-        slot.chunk_offset = span->offset;
+        slot.source = span.source;
+        slot.base = span.base;
+        slot.size = span.size;
+        slot.chunk_offset = span.offset;
         slot.seq.store(expected + 2ull, std::memory_order_release);
     }
-    out_source = span->source;
-    out_chunk_offset = span->offset;
+    out_source = span.source;
+    out_base = span.base;
+    out_size = span.size;
+    out_chunk_offset = span.offset;
     return true;
 }
 
@@ -480,7 +494,7 @@ bool IsChunkKnownWithoutSource(u64 chunk, u64 generation) {
     }
     const u64 c = slot.chunk;
     const u64 g = slot.generation;
-    const BbLayer::MemorySource* src = slot.source;
+    const void* src = slot.source;
     const u64 s2 = slot.seq.load(std::memory_order_acquire);
     return s1 == s2 && c == chunk && g == generation && src == nullptr;
 }
@@ -599,7 +613,7 @@ DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 c
         return out;
     }
 
-    const bool trapped = BbMem::ChunkEpoch::Trapped(address, size);
+    const bool trapped = BinePs4::ChunkEpoch::Trapped(address, size);
     bool from_hook = false;
 
     if (!trapped) {
@@ -638,25 +652,31 @@ DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 c
         from_hook = hook0;
     }
 
-    const BbLayer::MemorySource* src0 = nullptr;
-    u64 chunk_off0 = 0;
-    bool resolved = LookupChunkSource(c0, cache_generation, src0, chunk_off0);
+    const void* src0 = nullptr;
+    u64 src0_base = 0, src0_size = 0, chunk_off0 = 0;
+    bool resolved = LookupChunkSource(c0, cache_generation, src0, src0_base, src0_size, chunk_off0);
     u64 direct_offset = chunk_off0 + (address & kChunkMask);
     if (resolved && c1 != c0) {
-        const BbLayer::MemorySource* src1 = nullptr;
-        u64 chunk_off1 = 0;
-        resolved = LookupChunkSource(c1, cache_generation, src1, chunk_off1) && src1 == src0 &&
-                   chunk_off1 == chunk_off0 + (1ull << kChunkShift);
+        const void* src1 = nullptr;
+        u64 src1_base = 0, src1_size = 0, chunk_off1 = 0;
+        resolved = LookupChunkSource(c1, cache_generation, src1, src1_base, src1_size, chunk_off1) &&
+                   src1 == src0 && chunk_off1 == chunk_off0 + (1ull << kChunkShift);
     }
     if (!resolved) {
-        const auto span = BbLayer::GpuMemory::Get().ResolveInPlace(address, size);
-        if (!span || span->size != size || !span->source || span->source->buffer == VK_NULL_HANDLE) {
+        BineLayerSourceSpan span{};
+        const auto* coh = BinePs4::Coherence();
+        if (coh && coh->layer_lookup_in_place) {
+            coh->layer_lookup_in_place(address, size, &span);
+        }
+        if (!span.resolved || !span.source) {
             Detail::g_no_source_copy.fetch_add(1, std::memory_order_relaxed);
             out.reject = RejectReason::NoChunkSource;
             return out;
         }
-        src0 = span->source;
-        direct_offset = span->offset;
+        src0 = span.source;
+        src0_base = span.base;
+        src0_size = span.size;
+        direct_offset = span.offset;
     }
 
     if (storage_alignment > 1 && (direct_offset & (storage_alignment - 1ull)) != 0) {
@@ -667,7 +687,7 @@ DirectSlice TryResolveDirect(u64 address, u32 size, u64 storage_alignment, u64 c
 
     out.source = src0;
     out.offset = direct_offset;
-    out.ring_id = MakeRingId(src0);
+    out.ring_id = MakeRingId(src0, src0_base, src0_size);
     out.from_trapped = trapped;
     out.from_hook = from_hook;
     out.reject = RejectReason::None;
@@ -694,9 +714,9 @@ DirectSlice ResolveChunkOnly(u64 address, u32 size, u64 storage_alignment, u64 c
     }
     const u64 c0 = address >> kChunkShift;
     const u64 c1 = (address + size - 1u) >> kChunkShift;
-    const BbLayer::MemorySource* src0 = nullptr;
-    u64 chunk_off0 = 0;
-    if (c1 != c0 || !LookupChunkSource(c0, cache_generation, src0, chunk_off0)) {
+    const void* src0 = nullptr;
+    u64 src0_base = 0, src0_size = 0, chunk_off0 = 0;
+    if (c1 != c0 || !LookupChunkSource(c0, cache_generation, src0, src0_base, src0_size, chunk_off0)) {
         return out;
     }
     const u64 direct_offset = chunk_off0 + (address & kChunkMask);
@@ -705,7 +725,7 @@ DirectSlice ResolveChunkOnly(u64 address, u32 size, u64 storage_alignment, u64 c
     }
     out.source = src0;
     out.offset = direct_offset;
-    out.ring_id = MakeRingId(src0);
+    out.ring_id = MakeRingId(src0, src0_base, src0_size);
     out.reject = RejectReason::None;
     return out;
 }
@@ -726,6 +746,8 @@ void ResetForTest() {
         slot.chunk = ~0ull;
         slot.generation = 0;
         slot.source = nullptr;
+        slot.base = 0;
+        slot.size = 0;
         slot.chunk_offset = 0;
     }
     Detail::g_hook_notes.store(0, std::memory_order_relaxed);

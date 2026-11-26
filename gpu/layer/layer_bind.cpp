@@ -24,12 +24,10 @@
 #include <fmt/format.h>
 #include <unordered_map>
 #include <xxhash.h>
-#include "shader/profile.h"
-#include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
-#include "bbport_write_log.h"
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
+#include "shim/bine_host_bridge.h"
 #include "buffers/buffer_cache.h"
 #include "core/memory.h"
 #include "memory/dirty_tracker.h"
@@ -422,7 +420,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
     }
     const auto [buffer, offset] = *in_place;
     if (is_written) {
-        BbFreeCheck::NoteGpuWrite(address, size, 0, BbFreeCheck::InPlaceWrite);
+        BineHost::NoteGpuWrite(address, size, 0, 14u);
         NoteBindingWriteTick(address, size);
         BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);
         // What the GPU writes often moves to VRAM once its blocks are all known data
@@ -472,7 +470,7 @@ void BufferCache::NoteVsharpWritableDirect(VAddr address, u64 size) {
     const u64 first = address >> block_shift;
     const u64 end = ((address + size - 1) >> block_shift) + 1;
     MarkWritableInPlaceBlocks(first, end);
-    BbFreeCheck::NoteGpuWrite(address, size, 0, BbFreeCheck::InPlaceWrite);
+    BineHost::NoteGpuWrite(address, size, 0, 14u);
     NoteBindingWriteTick(address, size);
     BbStats::bound_in_place_bytes.fetch_add(size, std::memory_order_relaxed);
     BbStats::bound_in_place_written_bytes.fetch_add(size, std::memory_order_relaxed);

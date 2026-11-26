@@ -10,19 +10,27 @@ namespace GcnV2::Plan {
 namespace {
 
 using Ir::GcnReg;
-using Ir::Op;
-using Ir::ValueKind;
+using Ps4Abi::MemFlags;
+using Ps4Abi::MemInfo;
+using Ps4Abi::MemKind;
+using Ps4Abi::NoArg;
+using Ps4Abi::NoBlock;
+using Ps4Abi::NoValue;
+using Ps4Abi::NoVar;
+using Ps4Abi::Op;
+using Ps4Abi::ValueInfo;
+using Ps4Abi::ValueKind;
 
 /// Constant bits behind a value (a bare Const, the halves of a Make64, or a copy of one).
-bool ConstBits(const Ir::Program& program, u32 value, u64& bits) {
-    if (value == Ir::NoValue || value >= program.values.size()) {
+bool ConstBits(const Ps4Abi::IrProgram& program, u32 value, u64& bits) {
+    if (value == NoValue || value >= program.ValueCount()) {
         return false;
     }
-    const Ir::ValueInfo& info = program.Value(value);
-    if (info.kind != ValueKind::Inst || info.block == Ir::NoBlock) {
+    const ValueInfo info = program.Value(value);
+    if (info.kind != ValueKind::Inst || info.block == NoBlock) {
         return false;
     }
-    const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    const Ps4Abi::InstInfo inst = program.Inst(info.block, info.index);
     const auto args = program.Args(inst);
     switch (inst.op) {
     case Op::Const:
@@ -158,7 +166,7 @@ Origin Tracer::Combine(const Origin& first, const Origin& next, bool& ok) const 
 Origin Tracer::TraceDwords(std::span<const u32> args, u32 first, u32 count, bool& ok,
                            std::vector<Origin>* details) {
     ok = true;
-    if (count == 0 || first == Ir::NoArg || first >= args.size() ||
+    if (count == 0 || first == NoArg || first >= args.size() ||
         first + count > args.size()) {
         ok = false;
         return Dynamic(DynamicReason::Missing);
@@ -187,7 +195,7 @@ Origin Tracer::TraceDwords(std::span<const u32> args, u32 first, u32 count, bool
 }
 
 Origin Tracer::Trace(u32 value) {
-    if (value == Ir::NoValue || value >= program.values.size()) {
+    if (value == NoValue || value >= program.ValueCount()) {
         return Dynamic(DynamicReason::Missing);
     }
     switch (state[value]) {
@@ -209,14 +217,14 @@ Origin Tracer::TraceLane(u32 value, u32 lane, u32 depth) {
     // A constant-lane read of a vector built by WriteLane is a direct copy of the SGPR/constant
     // written into that lane: the common "assemble an S# in VGPRs, then read each dword back"
     // form. Anything else leaves the lane contents unknown.
-    if (depth > 64 || value == Ir::NoValue || value >= program.values.size()) {
+    if (depth > 64 || value == NoValue || value >= program.ValueCount()) {
         return Dynamic(DynamicReason::Vgpr);
     }
-    const Ir::ValueInfo& info = program.Value(value);
-    if (info.kind != ValueKind::Inst || info.block == Ir::NoBlock) {
+    const ValueInfo info = program.Value(value);
+    if (info.kind != ValueKind::Inst || info.block == NoBlock) {
         return Dynamic(DynamicReason::Vgpr);
     }
-    const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    const Ps4Abi::InstInfo inst = program.Inst(info.block, info.index);
     const auto args = program.Args(inst);
     if (inst.op == Op::Copy || inst.op == Op::Bitcast) {
         return args.empty() ? Dynamic(DynamicReason::Vgpr)
@@ -238,9 +246,9 @@ Origin Tracer::TraceLane(u32 value, u32 lane, u32 depth) {
 }
 
 Origin Tracer::TraceImpl(u32 value) {
-    const Ir::ValueInfo& info = program.Value(value);
+    const ValueInfo info = program.Value(value);
     if (info.kind == ValueKind::Entry) {
-        if (info.var == Ir::NoVar) {
+        if (info.var == NoVar) {
             return Dynamic(DynamicReason::Missing);
         }
         if (GcnReg::IsSgpr(u16(info.var))) {
@@ -252,7 +260,7 @@ Origin Tracer::TraceImpl(u32 value) {
         return Dynamic(DynamicReason::Vgpr);
     }
     if (info.kind == ValueKind::Phi) {
-        const Ir::Phi& phi = program.blocks[info.block].phis[info.index];
+        const Ps4Abi::PhiInfo phi = program.Phi(info.block, info.index);
         const auto phi_incoming = program.Incoming(phi);
         Origin result = Dynamic(DynamicReason::Missing);
         bool have = false;
@@ -261,7 +269,7 @@ Origin Tracer::TraceImpl(u32 value) {
                 continue;
             }
             const u32 incoming = phi_incoming[cfg_pred];
-            if (incoming == Ir::NoValue) {
+            if (incoming == NoValue) {
                 continue;
             }
             const Origin next = Trace(incoming);
@@ -293,10 +301,10 @@ Origin Tracer::TraceImpl(u32 value) {
         return origin;
     }
 
-    const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    const Ps4Abi::InstInfo inst = program.Inst(info.block, info.index);
     const auto args = program.Args(inst);
-    const auto arg = [args](u32 i) {
-        return i < args.size() ? args[i] : Ir::NoValue;
+    const auto arg = [&args](u32 i) {
+        return i < args.size() ? args[i] : NoValue;
     };
     switch (inst.op) {
     case Op::Copy:
@@ -432,11 +440,11 @@ Origin Tracer::TraceImpl(u32 value) {
         return Dynamic(DynamicReason::Vgpr);
     }
     case Op::ScalarLoad: {
-        const Ir::MemInfo& mem = program.mem[inst.imm];
-        if (mem.kind == Ir::MemKind::Clock) {
+        const MemInfo mem = program.Mem(inst.imm);
+        if (mem.kind == MemKind::Clock) {
             return Dynamic(DynamicReason::Missing);
         }
-        if (mem.resource_arg != Ir::NoArg) {
+        if (mem.resource_arg != NoArg) {
             // S_BUFFER_LOAD reads through a V#. The loaded dword is addressed by the V# contents,
             // not by the V#'s own user-data root plus an offset, so a descriptor built from it
             // needs a parent-resource chain the plan does not represent yet. Reporting the V#
@@ -444,7 +452,7 @@ Origin Tracer::TraceImpl(u32 value) {
             return Dynamic(DynamicReason::Chain);
         }
         Origin base = Dynamic(DynamicReason::Missing);
-        if (mem.address_arg != Ir::NoArg) {
+        if (mem.address_arg != NoArg) {
             base = Trace(arg(mem.address_arg));
         }
         if (base.kind != RefKind::UserData && base.kind != RefKind::Immediate) {
@@ -457,12 +465,12 @@ Origin Tracer::TraceImpl(u32 value) {
             return Dynamic(DynamicReason::Offset);
         }
         u32 delta = mem.offset + 4 * u32(mem.word);
-        if ((mem.flags & Ir::MemImmOffset) == 0) {
+        if ((mem.flags & MemFlags::MemImmOffset) == 0) {
             // A register offset is a byte offset. When the register holds a constant (the common
             // "s_mov sN, imm; s_load s[x:y], s[a:b], sN" form), the table entry is still known;
             // only a runtime-computed offset makes the descriptor dynamic.
             u64 offset_bits = 0;
-            if (mem.offset_arg == Ir::NoArg ||
+            if (mem.offset_arg == NoArg ||
                 !ConstBits(program, arg(mem.offset_arg), offset_bits)) {
                 return Dynamic(DynamicReason::Offset);
             }
@@ -476,18 +484,18 @@ Origin Tracer::TraceImpl(u32 value) {
                 // 2nd-level SRT: ud[root] -> SRT1[ptr_offset] -> SRT2[delta]. Verify the high
                 // 32 bits of Make64(lo, hi) come from SRT1[ptr_offset + 4] when Make64 is present.
                 u32 addr_val = arg(mem.address_arg);
-                for (u32 d = 0; d < 16 && addr_val != Ir::NoValue && addr_val < program.values.size();
-                     ++d) {
-                    const Ir::ValueInfo& ai = program.Value(addr_val);
-                    if (ai.kind != ValueKind::Inst || ai.block == Ir::NoBlock) {
+                const u32 val_count = program.ValueCount();
+                for (u32 d = 0; d < 16 && addr_val != NoValue && addr_val < val_count; ++d) {
+                    const ValueInfo ai = program.Value(addr_val);
+                    if (ai.kind != ValueKind::Inst || ai.block == NoBlock) {
                         break;
                     }
-                    const Ir::Inst& ainst = program.blocks[ai.block].insts[ai.index];
-                    if ((ainst.op == Op::Copy || ainst.op == Op::Bitcast) &&
-                        !program.Args(ainst).empty()) {
-                        addr_val = program.Args(ainst)[0];
-                    } else if (ainst.op == Op::Make64 && program.Args(ainst).size() == 2) {
-                        const Origin hi = Trace(program.Args(ainst)[1]);
+                    const Ps4Abi::InstInfo ainst = program.Inst(ai.block, ai.index);
+                    const auto aargs = program.Args(ainst);
+                    if ((ainst.op == Op::Copy || ainst.op == Op::Bitcast) && !aargs.empty()) {
+                        addr_val = aargs[0];
+                    } else if (ainst.op == Op::Make64 && aargs.size() == 2) {
+                        const Origin hi = Trace(aargs[1]);
                         if (hi.kind != RefKind::UserData || !hi.table || hi.nested_table ||
                             hi.root != base.root || hi.offset != base.offset + 4u) {
                             return Dynamic(DynamicReason::Chain);

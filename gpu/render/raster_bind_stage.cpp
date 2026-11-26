@@ -4,6 +4,7 @@
 // and the vertex/index range resolution and binding they follow.
 
 #include "bbport_button_prompts.h"
+#include "common/alignment.h"
 #include "shim/bb_env.h"
 #include "render/bindless.h"
 #include "render/inf_cam_log.h"
@@ -1312,7 +1313,7 @@ void Rasterizer::BindBuffers(const Shader::Info& bine_stage, const PreparedStage
             if (bine_ring->shadow != 0) {
                 if ((bine_ring->shadow & BbGnmConsts::ShadowIdBit) != 0) {
                     // BB_GNM_DIRECT_CONSTS=shadow: check the dry-run classification with the copy.
-                    BbGnmConsts::OnShadowBind(*memory, bine_ring->shadow, scheduler.CurrentTick(),
+                    BbGnmConsts::OnShadowBind(bine_ring->shadow, scheduler.CurrentTick(),
                                               [this](std::function<void()> bine_check) {
                                                   SignalAfterGpu(std::move(bine_check));
                                               });

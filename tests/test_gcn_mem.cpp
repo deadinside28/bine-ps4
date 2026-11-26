@@ -10,10 +10,12 @@
 #include <vector>
 
 #include "render/v2_bind_image.h"
+#include "shader/core/shader_c_abi.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/build.h"
+#include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/sampler_edits.h"
 
@@ -67,12 +69,20 @@ void Dst(GcnInst& inst, u32 index, OperandField field, u32 code,
 
 bool Build(const std::vector<GcnInst>& insts, Program& program) {
     BuildError error;
-    if (!BuildFromInstructions(insts, program, &error)) {
+    Ps4Abi::IrProgram abi;
+    if (!BuildFromInstructions(insts, abi, &error)) {
         std::printf("FAIL: build: %s at pc %u\n", error.message.c_str(), error.pc);
         ++failures;
         return false;
     }
+    program = CoreAbi::UnwrapIr(abi.Handle());
     return true;
+}
+
+Plan::Plan BuildPlanCompat(Ir::Program& program) {
+    auto wrapped = CoreAbi::WrapExternalIr(program);
+    const Ps4Abi::IrProgram abi = Ps4Abi::IrProgram::NonOwning(wrapped.get());
+    return GcnV2::Plan::BuildPlan(abi);
 }
 
 const MemInfo* FirstMemory(const Program& program, MemKind kind) {
@@ -167,7 +177,7 @@ void TestScalarAndPlan() {
            "S_LOAD reads a 64-bit pointer, not a V#");
     ExpectEq(mem == nullptr ? 0 : mem->offset, 16, "SMRD immediate offset is in bytes");
 
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Constant), 1, "plan: one constant resource");
     const Plan::Resource* resource =
         FindResource(plan, Plan::ResourceKind::Constant, 0, 16);
@@ -185,7 +195,7 @@ void TestScalarRegisterOffset() {
     if (!Build({ScalarMovImm(2, 0x10), ScalarLoadDwordX4(0, 8, false, 2)}, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     const Plan::Resource* resource =
         FindResource(plan, Plan::ResourceKind::Constant, 0, 0x10);
     Expect(resource != nullptr, "plan: register offset with constant bits is traced");
@@ -234,7 +244,7 @@ void TestBufferAndPlan() {
            "buffer: idxen alone makes VADDR the index");
     Expect(buffer_args(false, true) == std::pair<u8, u8>{NoArg, 0},
            "buffer: offen alone makes VADDR the vector offset");
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     const Plan::Resource* resource = FindResource(plan, Plan::ResourceKind::Buffer, 0, 16);
     Expect(resource != nullptr, "plan: V# traced through the s_load chain");
     if (resource != nullptr) {
@@ -252,7 +262,7 @@ void TestBufferReuse() {
                program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Buffer), 1, "plan: the same V# is one resource");
     const Plan::Resource* resource = FindResource(plan, Plan::ResourceKind::Buffer, 0, 16);
     ExpectEq(resource == nullptr ? 0 : resource->uses, 2, "plan: two uses of one V#");
@@ -291,7 +301,7 @@ void TestImageAndSampler() {
     const MemInfo* store_info = FirstMemory(program, MemKind::ImageStore);
     Expect(store_info != nullptr && store_info->data_words == 2, "store takes two DMASK values");
 
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Image), 1, "plan: one image");
     ExpectEq(plan.Count(Plan::ResourceKind::Sampler), 1, "plan: one sampler");
     const Plan::Resource* image = FindResource(plan, Plan::ResourceKind::Image, 32, 0);
@@ -322,7 +332,7 @@ void TestGatherLevelZeroUsage() {
     if (!Build({gather("IMAGE_GATHER4_LZ", level0), gather("IMAGE_GATHER4", 0)}, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     const Plan::Resource* image = FindResource(plan, Plan::ResourceKind::Image, 32, 0);
     const Plan::Resource* sampler = FindResource(plan, Plan::ResourceKind::Sampler, 40, 0);
     Expect(image != nullptr && (image->usage & Plan::UsageGatherLevelZero) != 0,
@@ -336,7 +346,7 @@ void TestGatherLevelZeroUsage() {
     if (!Build({gather("IMAGE_GATHER4", 0), gather("IMAGE_SAMPLE_LZ", level0)}, sample)) {
         return;
     }
-    const Plan::Plan sample_plan = Plan::BuildPlan(sample);
+    const Plan::Plan sample_plan = BuildPlanCompat(sample);
     const Plan::Resource* sample_image =
         FindResource(sample_plan, Plan::ResourceKind::Image, 32, 0);
     const Plan::Resource* sample_sampler =
@@ -354,7 +364,7 @@ void TestGatherLevelZeroUsage() {
     if (!Build({gather("IMAGE_GATHER4_LZ", level0), gather("IMAGE_SAMPLE", 0)}, mixed)) {
         return;
     }
-    const Plan::Plan mixed_plan = Plan::BuildPlan(mixed);
+    const Plan::Plan mixed_plan = BuildPlanCompat(mixed);
     ExpectEq(mixed_plan.Count(Plan::ResourceKind::Sampler), 2,
              "plan: LZ gather and plain sample split the sampler slots");
     u32 lz_slots = 0;
@@ -628,7 +638,7 @@ void TestShared() {
     }
     const MemInfo* atomic_info = FirstMemory(program, MemKind::SharedAtomic);
     Expect(atomic_info != nullptr && atomic_info->words == 1, "DS_ADD_RTN returns one word");
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Shared), 1, "plan: one shared slot");
     const Plan::Resource* shared =
         FindResource(plan, Plan::ResourceKind::Shared, 0, 0);
@@ -708,7 +718,7 @@ void TestExportAndInterp() {
             }
         }
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.export_nodes, 1, "plan: one export");
     ExpectEq(plan.interp_nodes, 1, "plan: one interpolation");
     ExpectEq(plan.resources.size(), 0, "plan: export/interp are not resources");
@@ -727,7 +737,7 @@ void TestDynamic() {
         insts.push_back(BufferLoadDwordX2(0, 4, 2, 12));
         Program program;
         if (Build(insts, program)) {
-            const Plan::Plan plan = Plan::BuildPlan(program);
+            const Plan::Plan plan = BuildPlanCompat(program);
             ExpectEq(plan.Count(Plan::ResourceKind::Buffer), 0, "bindless V# is not traced");
             bool saw = false;
             for (const Plan::DynamicUse& use : plan.dynamic) {
@@ -750,7 +760,7 @@ void TestDynamic() {
         Dst(load, 0, OperandField::ScalarGPR, 8);
         Program program;
         if (Build({load}, program)) {
-            const Plan::Plan plan = Plan::BuildPlan(program);
+            const Plan::Plan plan = BuildPlanCompat(program);
             ExpectEq(plan.Count(Plan::ResourceKind::Constant), 0, "dynamic offset is not traced");
             bool saw = false;
             for (const Plan::DynamicUse& use : plan.dynamic) {
@@ -771,7 +781,7 @@ void TestClock() {
     if (!Build({time}, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.clock_nodes, 1, "plan: S_MEMTIME is a clock node");
     ExpectEq(plan.Count(Plan::ResourceKind::Image), 0, "plan: clock is not an image");
     ExpectEq(plan.dynamic_uses, 0, "plan: clock produces no dynamic use");
@@ -789,7 +799,7 @@ void TestImmediateDescriptors() {
     if (!Build(insts, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Buffer), 2,
              "plan: two constant V#s stay two resources");
     bool saw_first = false;
@@ -821,7 +831,7 @@ void TestMixedPhi() {
     if (!Build(insts, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Buffer), 0,
              "plan: a phi over different roots is not traced");
     bool saw = false;
@@ -842,7 +852,7 @@ void TestMixedSelect() {
     if (!Build({select, BufferLoadDwordX2(0, 4, 2, 12)}, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Buffer), 0,
              "plan: a select over different roots is not traced");
     bool saw = false;
@@ -875,7 +885,7 @@ void TestSamplerDedup() {
     if (!Build({sample_a, sample_b}, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Image), 2, "plan: R128 T# is a separate image");
     ExpectEq(plan.Count(Plan::ResourceKind::Sampler), 1,
              "plan: R128/Array do not split the sampler");
@@ -905,7 +915,7 @@ void TestCompareSamplerDedup() {
         Expect(false, "compare dedup: program did not build");
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Sampler), 2,
              "plan: compare and plain samples of one S# split the sampler slots");
     u32 compare_slots = 0;
@@ -934,7 +944,7 @@ void TestSBufferChain() {
     if (!Build({buffer, BufferLoadDwordX2(0, 4, 3, 16)}, program)) { // V# at s12
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     bool saw_chain = false;
     for (const Plan::DynamicUse& use : plan.dynamic) {
         if (use.kind == Plan::ResourceKind::Buffer &&
@@ -962,7 +972,7 @@ void TestSamePhi() {
     if (!Build(insts, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Buffer), 1,
              "plan: a phi over equal sources is still traced");
     ExpectEq(plan.dynamic_uses, 0, "plan: equal-source phi is not dynamic");
@@ -1003,7 +1013,7 @@ void TestSwizzle() {
         }
     }
     Expect(saw_swizzle, "swizzle: a swizzle node exists");
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.swizzle_nodes, 1, "plan: swizzle is counted separately");
     ExpectEq(plan.Count(Plan::ResourceKind::Shared), 0, "plan: swizzle is not a shared resource");
     ExpectEq(plan.dynamic_uses, 0, "plan: swizzle produces no dynamic image");
@@ -1025,7 +1035,7 @@ void TestImmediateSLoad() {
     if (!Build({lo, hi, load(0, 8), load(1, 9)}, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Constant), 2,
              "plan: immediate loads with different offsets stay two resources");
     ExpectEq(plan.immediate, 2, "plan: both immediate loads are counted as immediate");
@@ -1044,7 +1054,7 @@ void TestImmediateSLoad() {
     if (Build({ScalarMovImm(0, 0x1000), ScalarMovImm(1, 1), ScalarMovImm(2, 0x1000),
                ScalarMovImm(3, 2), load_pair(0, 8), load_pair(1, 9)},
               wide2)) {
-        const Plan::Plan wide_plan = Plan::BuildPlan(wide2);
+        const Plan::Plan wide_plan = BuildPlanCompat(wide2);
         ExpectEq(wide_plan.Count(Plan::ResourceKind::Constant), 2,
                  "plan: 64-bit immediate pointers differing in the high dword stay apart");
     }
@@ -1075,7 +1085,7 @@ void TestPatchedDescriptors() {
                program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Buffer), 2,
              "plan: different and-masks are different descriptors");
 }
@@ -1089,7 +1099,7 @@ void TestZeroDmaskImage() {
     if (!Build({load}, program)) {
         return;
     }
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.memory_instructions, 1, "plan: zero-dmask image still has a typed node");
     ExpectEq(plan.Count(Plan::ResourceKind::Image), 1, "plan: zero-dmask image uses its T#");
 }
@@ -1106,7 +1116,7 @@ void TestUnsupportedShared() {
         return;
     }
     ExpectEq(program.memory_unsupported, 2, "GWS and SRC2 are explicit unsupported memory");
-    const Plan::Plan plan = Plan::BuildPlan(program);
+    const Plan::Plan plan = BuildPlanCompat(program);
     ExpectEq(plan.Count(Plan::ResourceKind::Shared), 0, "unsupported DS is not a shared resource");
 }
 

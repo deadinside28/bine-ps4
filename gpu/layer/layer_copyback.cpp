@@ -6,6 +6,7 @@
 // buffer_cache_layer.cpp (2026-10-26); shared helpers in buffer_cache_layer_internal.h.
 #include "memory/chunk_epoch.h"
 #include <algorithm>
+#include "common/alignment.h"
 #include "shim/bb_env.h"
 #include <bit>
 #include <array>
@@ -21,12 +22,10 @@
 #include <fmt/format.h>
 #include <unordered_map>
 #include <xxhash.h>
-#include "shader/profile.h"
-#include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
-#include "bbport_write_log.h"
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
+#include "shim/bine_host_bridge.h"
 #include "buffers/buffer_cache.h"
 #include "memory/dirty_tracker.h"
 #include "common/signal_context.h"
@@ -57,9 +56,9 @@ u64 BufferCache::LayerCopyBackRange(const Buffer* bine_mirror, VAddr bine_from, 
         if (bine_mirrorNotes) {
             // A copy-back of a reading binding notes these; a demotion never did (its old side
             // effects stay as they were when the flags are off).
-            BbWriteLog::NoteMirrorCopy(bine_a, bine_size);
+            BineHost::NoteMirrorCopy(bine_a, bine_size);
         }
-        BbFreeCheck::NoteGpuWrite(bine_a, bine_size, 0, BbFreeCheck::MirrorCopyBack);
+        BineHost::NoteGpuWrite(bine_a, bine_size, 0, 13u);
         runtime.CopyBuffer(bine_mirror, target->first, std::span{&copy, 1});
         if (bine_mirrorNotes) {
             BbMem::ChunkEpoch::Bump(bine_a, bine_size);

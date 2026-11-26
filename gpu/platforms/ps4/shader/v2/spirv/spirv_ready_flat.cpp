@@ -5,6 +5,8 @@
 // the ReadyFlatArgs row's BDA. This file reads a pushed root word or typed V# element straight
 // through PhysicalStorageBuffer behind a non-zero root/slot guard; a root or V# the CPU could
 // not resolve is zero, and that read keeps the page-table reader (spirv_ready.cpp).
+#include <optional>
+
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/v2/decode/gcn_register_model.h"
@@ -14,20 +16,20 @@ namespace GcnV2::Spirv {
 
 namespace {
 /// The instruction behind an IR value (as RootSpans in render/v2_ready_gate.cpp).
-const Ir::Inst* DefInst(const Ir::Program& program, u32 value) {
-    if (value == Ir::NoValue || value >= program.values.size()) {
-        return nullptr;
+std::optional<Ir::Inst> DefInst(const Ir::Program& program, u32 value) {
+    if (value == Ir::NoValue || value >= program.ValueCount()) {
+        return std::nullopt;
     }
-    const Ir::ValueInfo& info = program.Value(value);
+    const Ir::ValueInfo info = program.Value(value);
     return info.kind == Ir::ValueKind::Inst && info.block != Ir::NoBlock
-               ? &program.blocks[info.block].insts[info.index]
-               : nullptr;
+               ? std::optional<Ir::Inst>{program.Inst(info.block, info.index)}
+               : std::nullopt;
 }
 
 u32 StripValue(const Ir::Program& program, u32 value) {
     for (u32 depth = 0; depth < 32; ++depth) {
-        const Ir::Inst* inst = DefInst(program, value);
-        if (inst == nullptr || (inst->op != Ir::Op::Copy && inst->op != Ir::Op::Bitcast) ||
+        const auto inst = DefInst(program, value);
+        if (!inst.has_value() || (inst->op != Ir::Op::Copy && inst->op != Ir::Op::Bitcast) ||
             program.Args(*inst).empty()) {
             break;
         }
@@ -38,10 +40,10 @@ u32 StripValue(const Ir::Program& program, u32 value) {
 
 u32 SgprOf(const Ir::Program& program, u32 value) {
     value = StripValue(program, value);
-    if (value == Ir::NoValue || value >= program.values.size()) {
+    if (value == Ir::NoValue || value >= program.ValueCount()) {
         return ~0u;
     }
-    const Ir::ValueInfo& info = program.Value(value);
+    const Ir::ValueInfo info = program.Value(value);
     if (info.kind != Ir::ValueKind::Entry || info.var == Ir::NoVar) {
         return ~0u;
     }
@@ -50,18 +52,18 @@ u32 SgprOf(const Ir::Program& program, u32 value) {
 }
 
 bool Level1SrtLoad(const Ir::Program& program, u32 value, u32& out_root, u32& out_offset) {
-    const Ir::Inst* inst = DefInst(program, StripValue(program, value));
-    if (inst == nullptr || inst->op != Ir::Op::ScalarLoad || inst->imm >= program.mem.size()) {
+    const auto inst = DefInst(program, StripValue(program, value));
+    if (!inst.has_value() || inst->op != Ir::Op::ScalarLoad || inst->imm >= program.MemCount()) {
         return false;
     }
-    const Ir::MemInfo& m = program.mem[inst->imm];
+    const Ir::MemInfo m = program.Mem(inst->imm);
     const auto args = program.Args(*inst);
     if (m.kind != Ir::MemKind::ScalarLoad || m.resource_arg != Ir::NoArg ||
         m.address_arg == Ir::NoArg || m.address_arg >= args.size()) {
         return false;
     }
-    const Ir::Inst* ptr = DefInst(program, StripValue(program, args[m.address_arg]));
-    if (ptr == nullptr || ptr->op != Ir::Op::Make64 || program.Args(*ptr).size() != 2) {
+    const auto ptr = DefInst(program, StripValue(program, args[m.address_arg]));
+    if (!ptr.has_value() || ptr->op != Ir::Op::Make64 || program.Args(*ptr).size() != 2) {
         return false;
     }
     const auto ptr_args = program.Args(*ptr);
@@ -74,8 +76,8 @@ bool Level1SrtLoad(const Ir::Program& program, u32 value, u32& out_root, u32& ou
         if (m.offset_arg == Ir::NoArg || m.offset_arg >= args.size()) {
             return false;
         }
-        const Ir::Inst* o = DefInst(program, StripValue(program, args[m.offset_arg]));
-        if (o == nullptr || o->op != Ir::Op::Const) {
+        const auto o = DefInst(program, StripValue(program, args[m.offset_arg]));
+        if (!o.has_value() || o->op != Ir::Op::Const) {
             return false;
         }
         off += o->imm;
@@ -95,8 +97,9 @@ bool NestedSrtKey(const Ir::Program& program, const Ir::Inst& inst, const Ir::Me
         mem.address_arg == Ir::NoArg || mem.address_arg >= args.size()) {
         return false;
     }
-    const Ir::Inst* pointer = DefInst(program, StripValue(program, args[mem.address_arg]));
-    if (pointer == nullptr || pointer->op != Ir::Op::Make64 || program.Args(*pointer).size() != 2) {
+    const auto pointer = DefInst(program, StripValue(program, args[mem.address_arg]));
+    if (!pointer.has_value() || pointer->op != Ir::Op::Make64 ||
+        program.Args(*pointer).size() != 2) {
         return false;
     }
     const auto ptr_args = program.Args(*pointer);
@@ -118,8 +121,9 @@ int Ps4SpirvContext::ReadyRootIndex(const Ir::Inst& inst, const Ir::MemInfo& mem
         mem.address_arg == Ir::NoArg || mem.address_arg >= args.size()) {
         return -1;
     }
-    const Ir::Inst* pointer = DefInst(program_, StripValue(program_, args[mem.address_arg]));
-    if (pointer == nullptr || pointer->op != Ir::Op::Make64 || program_.Args(*pointer).size() != 2) {
+    const auto pointer = DefInst(program_, StripValue(program_, args[mem.address_arg]));
+    if (!pointer.has_value() || pointer->op != Ir::Op::Make64 ||
+        program_.Args(*pointer).size() != 2) {
         return -1;
     }
     const auto ptr_args = program_.Args(*pointer);
@@ -264,12 +268,16 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
     }
     ready_nested_srt_list_.clear();
     if (ready_->flat_roots) {
-        for (const Ir::Block& block : program_.blocks) {
-            for (const Ir::Inst& inst : block.insts) {
-                if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+        const u32 block_count = program_.BlockCount();
+        const u32 mem_count = program_.MemCount();
+        for (u32 b = 0; b < block_count; ++b) {
+            const Ir::Block block = program_.Block(b);
+            for (u32 idx = 0; idx < block.inst_count; ++idx) {
+                const Ir::Inst inst = program_.Inst(b, idx);
+                if (!Ir::IsMemoryOp(inst.op) || inst.imm >= mem_count) {
                     continue;
                 }
-                const Ir::MemInfo& mem = program_.mem[inst.imm];
+                const Ir::MemInfo mem = program_.Mem(inst.imm);
                 const int root = ReadyRootIndex(inst, mem);
                 if (root >= 0) {
                     roots[root] = true;

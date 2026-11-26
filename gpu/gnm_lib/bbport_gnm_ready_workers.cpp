@@ -26,8 +26,6 @@
 #include "shim/gnm_fold_record.h"
 #include "shim/gnm_record_table.h"
 
-extern "C" std::uint64_t runtime_tsc_frequency(void);
-
 namespace BbGnmReady {
 namespace {
 
@@ -580,7 +578,7 @@ void ReportAdmitWorkers() noexcept {
     if (!wanted && jobs == 0 && settles == 0) {
         return;
     }
-    const double hz = double(std::max<u64>(runtime_tsc_frequency(), 1));
+    const double hz = double(std::max<u64>(BinePs4::Host::TscFrequency(), 1));
     const unsigned threads = AdmitWorkerCount();
     Pool* const pool = g_pool;
     u64 queued = 0;

@@ -6,7 +6,6 @@
 
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
-#include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
 #include "bbport_fx_init_clear.h"
@@ -505,7 +504,8 @@ bool InstallLookHook() {
     e.Bytes({0x50, 0x51});                         // push rax; push rcx
     // The stick's turn times the menu's camera speeds (#208): (vertical, horizontal, 1, 1).
     e.Bytes({0x48, 0xb8});                         // movabs rax, &camera_speed
-    e.U64(reinterpret_cast<u64>(&BbSettings::Get().camera_speed[0]));
+    e.U64(reinterpret_cast<u64>(BinePs4::Settings() ? BinePs4::Settings()->camera_speed_ptr
+                                                     : nullptr));
     e.Bytes({0xc5, 0xf0, 0x59, 0x08});             // vmulps xmm1, xmm1, [rax]
     e.Bytes({0x48, 0xb8});                         // movabs rax, &look_delta
     e.U64(reinterpret_cast<u64>(&look_delta));

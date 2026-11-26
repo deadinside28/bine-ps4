@@ -8,9 +8,7 @@
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
 #include "cp/cp_packets.h"
-#include "memory/chunk_epoch.h"
 #include "platform/ps4_core_api.h"
-#include "shim/bine_host_bridge.h"
 
 #include <algorithm>
 #include <array>
@@ -203,21 +201,21 @@ struct ChunkList {
     u32 count = 0;
 
     bool Add(u64 address, u64 size) {
-        if (BbMem::ChunkEpoch::table == nullptr) {
+        if (BinePs4::ChunkEpoch::Table() == nullptr) {
             return true; // no per-chunk counters (BB_CHUNK_COHERENCE=0): nothing to watch
         }
         address &= kAddressMask;
         if (size == 0) {
             return true;
         }
-        if (address >= BbMem::ChunkEpoch::Limit) {
+        if (address >= BinePs4::ChunkEpoch::Limit) {
             return false; // no counter covers it: a snapshot there cannot be validated
         }
-        if (size > BbMem::ChunkEpoch::Limit - address) {
-            size = BbMem::ChunkEpoch::Limit - address;
+        if (size > BinePs4::ChunkEpoch::Limit - address) {
+            size = BinePs4::ChunkEpoch::Limit - address;
         }
-        const u32 first = u32(address >> BbMem::ChunkEpoch::Shift);
-        const u32 last = u32((address + size - 1) >> BbMem::ChunkEpoch::Shift);
+        const u32 first = u32(address >> BinePs4::ChunkEpoch::Shift);
+        const u32 last = u32((address + size - 1) >> BinePs4::ChunkEpoch::Shift);
         for (u32 chunk = first; chunk <= last; ++chunk) {
             bool seen = false;
             for (u32 i = 0; i < count; ++i) {
@@ -239,13 +237,13 @@ struct ChunkList {
 };
 
 u64 SumChunks(const u32* chunks, u32 count) {
-    auto* const table = BbMem::ChunkEpoch::table;
+    auto* const table = BinePs4::ChunkEpoch::Table();
     if (table == nullptr) {
         return 0;
     }
     u64 sum = 0;
     for (u32 i = 0; i < count; ++i) {
-        sum += table[chunks[i]].load(std::memory_order_acquire);
+        sum += __atomic_load_n(&table[chunks[i]], __ATOMIC_ACQUIRE);
     }
     return sum;
 }
@@ -257,7 +255,7 @@ bool ChunksHold(const u32* chunks, u32 count, u64 epoch) {
     if (count == 0) {
         return true;
     }
-    if (BbMem::ChunkEpoch::table == nullptr) {
+    if (BinePs4::ChunkEpoch::Table() == nullptr) {
         return false;
     }
     return SumChunks(chunks, count) == epoch;
@@ -269,12 +267,12 @@ bool ChunksTrappedAndHold(const u32* chunks, u32 count, u64 epoch) {
     if (count == 0) {
         return true; // nothing was read from guest memory
     }
-    if (BbMem::ChunkEpoch::table == nullptr) {
+    if (BinePs4::ChunkEpoch::Table() == nullptr) {
         return false;
     }
     for (u32 i = 0; i < count; ++i) {
-        if (!BbMem::ChunkEpoch::Trapped(u64(chunks[i]) << BbMem::ChunkEpoch::Shift,
-                                        u64(1) << BbMem::ChunkEpoch::Shift)) {
+        if (!BinePs4::ChunkEpoch::Trapped(u64(chunks[i]) << BinePs4::ChunkEpoch::Shift,
+                                        u64(1) << BinePs4::ChunkEpoch::Shift)) {
             return false;
         }
     }
@@ -290,7 +288,7 @@ bool RecordFlatChunks(const u32* flat, u32 words, ChunkList<N>& out) {
     out.count = 0;
     for (u32 w = 0; w + 1 < words; ++w) {
         const u64 pointer = (u64(flat[w]) | (u64(flat[w + 1]) << 32)) & kAddressMask;
-        if (pointer < 0x10000 || pointer >= BbMem::ChunkEpoch::Limit || (pointer & 3) != 0) {
+        if (pointer < 0x10000 || pointer >= BinePs4::ChunkEpoch::Limit || (pointer & 3) != 0) {
             continue;
         }
         // A table's reads stay well inside 16 KiB of its start.
@@ -555,7 +553,7 @@ bool Scan(DcbEntry& e, u64 cmd) {
 template <typename F>
 bool Guarded(F&& body) {
     sigjmp_buf recover;
-    sigjmp_buf** const slot = BineHost::FaultRecoverSlot();
+    sigjmp_buf** const slot = BinePs4::Host::FaultRecoverSlot();
     sigjmp_buf* const saved = *slot;
     if (sigsetjmp(recover, 0) != 0) {
         *slot = saved;
@@ -583,12 +581,12 @@ bool RunWalker(const StageMeta& meta, const u32* user_data, u32* flat) {
 /// only if the counters stay put across both walks. False: overflow or a second race.
 bool SnapshotFlat(const StageMeta& meta, const u32* ud, u32* flat, u32 words, u64& epoch,
                   ChunkList<kMaxStageChunks>& chunks) {
-    const u64 cpu0 = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+    const u64 cpu0 = BinePs4::ChunkEpoch::CpuChangeEpoch();
     if (!RunWalker(meta, ud, flat) || !RecordFlatChunks(flat, words, chunks)) {
         return false;
     }
     epoch = SumChunks(chunks.chunks, chunks.count);
-    if (BbMem::cpu_change_epoch.load(std::memory_order_acquire) == cpu0) {
+    if (BinePs4::ChunkEpoch::CpuChangeEpoch() == cpu0) {
         return true;
     }
     if (!RunWalker(meta, ud, flat) || !RecordFlatChunks(flat, words, chunks)) {

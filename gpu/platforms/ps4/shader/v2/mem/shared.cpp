@@ -23,12 +23,12 @@ void Emitter::EmitSharedMemory(const GcnV2::Inst& inst) {
     // fail ir-check instead of silently becoming a shared-memory access with a false address.
     if (name.starts_with("DS_GWS_")) {
         NoteUnsupported(inst, "GWS not supported");
-        ++program.memory_unsupported;
+        ++stats_delta.memory_unsupported;
         return;
     }
     if (ds.relative) {
         NoteUnsupported(inst, "SRC2 form not supported");
-        ++program.memory_unsupported;
+        ++stats_delta.memory_unsupported;
         return;
     }
 
@@ -138,7 +138,7 @@ void Emitter::EmitSharedMemory(const GcnV2::Inst& inst) {
     }
 
     if ((info.kind == MemKind::SharedAtomic || info.kind == MemKind::SharedStore) &&
-        block != nullptr && block->divergent) {
+        block_divergent) {
         // Split compute flattens lane regions into selects. Inactive lanes must not write
         // LDS with their preserved register values, including addresses from an earlier stage.
         info.exec_arg = u8(args.size());

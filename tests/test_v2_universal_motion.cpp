@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "render/v2_motion_bind.h"
+#include "shader/core/shader_c_abi.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/plan/motion_plan.h"
@@ -142,7 +143,7 @@ struct Analyzed {
 
 Analyzed Analyze(const std::vector<GcnInst>& code) {
     Analyzed result;
-    Program program;
+    Ps4Abi::IrProgram program;
     BuildError error;
     if (!BuildFromInstructions(code, program, &error)) {
         std::printf("FAIL: build: %s at pc %u\n", error.message.c_str(), error.pc);
@@ -150,7 +151,8 @@ Analyzed Analyze(const std::vector<GcnInst>& code) {
         return result;
     }
     result.plan = Plan::BuildPlan(program);
-    result.motion = Plan::AnalyzeMotionPlan(program, result.plan);
+    const auto raw_motion = Plan::AnalyzeMotionPlan(program, result.plan);
+    result.motion = CoreAbi::ToMotionPlan(raw_motion.ToAbi());
     result.ok = true;
     return result;
 }

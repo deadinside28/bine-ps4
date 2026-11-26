@@ -15,22 +15,38 @@
 #include <string>
 #include <vector>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/regs_geometry.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/bindless.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/frontend/tessellation.h"
 #include "shader/runtime_info.h"
-#include "shader/v2/cfg/dominators.h"
-#include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/mimg_modifiers.h"
-#include "shader/v2/ir/program.h"
-#include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/plan.h"
-#include "shader/v2/plan/upscale_hints.h"
-#include "shader/v2/spirv/spirv_aux.h"
-#include "shader/v2/spirv/spirv_backend.h"
+#include "shader/v2/ps4_core_proxy.h"
+
+#ifndef BINE_GCNV2_SPIRV_ERROR_DEFINED
+#define BINE_GCNV2_SPIRV_ERROR_DEFINED
+namespace GcnV2::Spirv {
+struct Error {
+    std::string reason;
+    std::string detail;
+    bool uses_flat_ud = false;
+};
+} // namespace GcnV2::Spirv
+#endif
+
+#ifndef BINE_GCNV2_AUX_TESS_KIND_DEFINED
+#define BINE_GCNV2_AUX_TESS_KIND_DEFINED
+namespace GcnV2::Spirv {
+enum class AuxTessKind : u8 {
+    QuadListTCS,
+    RectListTCS,
+    PassthroughTES,
+};
+} // namespace GcnV2::Spirv
+#endif
 
 namespace Gcn {
 struct VsOutputControl;
@@ -373,7 +389,7 @@ struct TessellationInfo {
     /// program state, not a guessed constant, because the same shader may be dispatched with
     /// different user-data layouts (the corpus has stores at s8 and s16). Ir::NoValue means
     /// "not a factor buffer": a hull buffer store is then a guest-memory write.
-    u32 factor_buffer_sgpr = Ir::NoValue;
+    u32 factor_buffer_sgpr = Ps4Abi::NoValue;
 };
 
 /// One bit of the decoded MIMG modifier set. The enum values are bit indices; using them as
@@ -659,7 +675,7 @@ struct SamplerSpecialization {
 
 [[nodiscard]] constexpr bool ResourceAppliesSceneMipBias(
     const Plan::Resource& resource, bool stage_scene_mip_bias, bool fragment_class,
-    const Plan::UpscaleHints* upscale, bool smart_mip_bias) noexcept {
+    const Ps4Abi::UpscaleHints* upscale, bool smart_mip_bias) noexcept {
     if (!stage_scene_mip_bias ||
         (resource.usage & (Plan::UsageCompare | Plan::UsageGatherLevelZero)) != 0) {
         return false;
@@ -1030,8 +1046,9 @@ struct BindlessInfo {
 /// BB_V2_READY_GEOM_TESS: true when every memory instruction referencing `slot` in `program` is
 /// lowered directly onto stage I/O (Hull tess-factor stores, Export ring stores, Geometry ring
 /// loads/stores) and never reads or writes guest memory at run time.
-[[nodiscard]] bool IsLoweredStageBufferResource(const Ir::Program& program, const Plan::Plan& plan,
-                                                Stage stage, u32 slot) noexcept;
+[[nodiscard]] bool IsLoweredStageBufferResource(const Ps4Abi::IrProgram& program,
+                                                const Plan::Plan& plan, Stage stage,
+                                                u32 slot) noexcept;
 
 /// `program_hash` is the GCN program identity the caller caches the module under. A non-zero
 /// hash is written into the debug section as the OpSource file name
@@ -1044,8 +1061,7 @@ struct BindlessInfo {
 
 [[nodiscard]] std::vector<u32> EmitDiscardFragmentShader(const Shader::OutputMaps& outputs);
 
-[[nodiscard]] bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
-                            const Cfg::Dominators& dominators, const Cfg::Tree& tree,
+[[nodiscard]] bool Generate(const Ps4Abi::IrProgram& program, const Ps4Abi::CfgState& cfg,
                             const Plan::Plan& plan, Stage stage, std::vector<u32>& out,
                             Error* error = nullptr,
                             const VertexExportMap* exports = nullptr,
@@ -1061,16 +1077,16 @@ struct BindlessInfo {
                             const BindlessInfo* bindless = nullptr, bool table = false,
                             bool table_draw_id = false, u64 program_hash = 0,
                             const ReadyInfo* ready = nullptr,
-                            Plan::VsRole vs_role = Plan::VsRole::Unknown,
-                            const Plan::UpscaleHints* upscale = nullptr);
+                            Ps4Abi::VsRole vs_role = Ps4Abi::VsRole::Unknown,
+                            const Ps4Abi::UpscaleHints* upscale = nullptr);
 
 } // namespace GcnV2::Spirv
 
 namespace GcnV2::Plan {
 
-[[nodiscard]] UpscaleHints AnalyzeUpscale(const Ir::Program& program, const Plan& plan,
-                                          Spirv::Stage stage,
-                                          const Spirv::VertexStageInfo* vertex = nullptr,
-                                          const Spirv::FragmentStageInfo* fragment = nullptr);
+[[nodiscard]] Ps4Abi::UpscaleHints AnalyzeUpscale(const Ps4Abi::IrProgram& program,
+                                                  const Plan& plan, Spirv::Stage stage,
+                                                  const Spirv::VertexStageInfo* vertex = nullptr,
+                                                  const Spirv::FragmentStageInfo* fragment = nullptr);
 
 } // namespace GcnV2::Plan

@@ -1505,7 +1505,7 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
     // only while an index module can exist (the flag off costs the publication path nothing).
     if (IndexUsable()) {
         NoteImageIndex(tsharp, spec_key, bindless_index,
-                       s.current_epoch.load(std::memory_order_relaxed), image_id);
+                       s.current_epoch.load(std::memory_order_relaxed), image_id.index);
     }
     if (s.dirty_max_seq == 0) {
         s.dirty_max_seq = NextRegSeq(s);
@@ -1992,7 +1992,7 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
     // BB_V2_READY_TSHARP_INDEX: the GPU entries above are cleared without an epoch change, so
     // the host mirror has to drop the same keys (a stale index would name another image).
     if (IndexUsable()) {
-        NoteImageIndexDeleted(image_id);
+        NoteImageIndexDeleted(image_id.index);
     }
     s.dirty_any = true;
     s.warmup_epoch.fetch_add(1, std::memory_order_release);

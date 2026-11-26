@@ -14,7 +14,7 @@
 #include <shared_mutex>
 #include <string_view>
 
-#include "core/libraries/kernel/threads.h"
+#include "platform/ps4_common.h"
 #include "platform/avplayer/avplayer.h"
 #include "platform/avplayer/source.h"
 
@@ -99,7 +99,7 @@ private:
     std::mutex event_mutex;
     std::condition_variable_any event_cv;
     std::deque<Event> events;
-    Libraries::Kernel::Thread controller;
+    BinePs4::HleThread controller;
 };
 
 } // namespace BbAvPlayer

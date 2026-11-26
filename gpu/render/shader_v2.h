@@ -492,11 +492,14 @@ struct ReadyResourceSlot {
     bool is_depth = false;     ///< True for comparison samplers (UsageCompare)
 };
 
+#ifndef BINE_READY_NESTED_SRT_SPAN_DEFINED
+#define BINE_READY_NESTED_SRT_SPAN_DEFINED
 struct ReadyNestedSrtSpan {
     u8 root = 0;       ///< user-data SGPR pair (ud[root], ud[root+1]) for SRT1
     u32 ptr_offset = 0;///< byte offset in SRT1 of the 64-bit SRT2 pointer
     u32 bytes = 0;     ///< extent in bytes read from SRT2 (<= 4096)
 };
+#endif
 
 struct Generated {
     bool ok = false;

@@ -101,7 +101,7 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
         // value the active lanes computed. The CFG analysis is a may-analysis: it can mark a
         // block whose EXEC is full (the select then passes the new value through), while a
         // block it leaves uniform has no EXEC narrowing on any path.
-        const bool masked = block != nullptr && block->divergent;
+        const bool masked = block_divergent;
         const u32 exec = masked ? Exec() : NoValue;
         const auto define_word = [&](u32 word_var, u32 word) {
             if (masked && DeferLaneSelect(word_var, ValueOfVar(word_var))) {

@@ -12,7 +12,7 @@
 #include <array>
 #include <memory>
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "shader/info.h"
 
 namespace Shader {

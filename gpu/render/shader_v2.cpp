@@ -1310,8 +1310,32 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
-    result.motion = translation.motion;
-    result.upscale = translation.upscale;
+    {
+        GcnV2::Plan::MotionPlan mp{};
+        mp.camera_layout = static_cast<GcnV2::Plan::CameraLayout>(translation.motion.camera_layout);
+        mp.camera_slot = translation.motion.camera_slot;
+        mp.camera_offset = translation.motion.camera_offset;
+        mp.projection_slot = translation.motion.projection_slot;
+        mp.projection_offset = translation.motion.projection_offset;
+        mp.has_bone_palette = translation.motion.has_bone_palette;
+        mp.bone_slot = translation.motion.bone_slot;
+        mp.bone_offset = translation.motion.bone_offset;
+        mp.bone_stride = translation.motion.bone_stride;
+        mp.has_instance_matrix = translation.motion.has_instance_matrix;
+        mp.instance_slot = translation.motion.instance_slot;
+        mp.instance_offset = translation.motion.instance_offset;
+        mp.instance_stride = translation.motion.instance_stride;
+        mp.instance_4x4 = translation.motion.instance_4x4;
+        mp.has_procedural_vertex_offset = translation.motion.has_procedural_vertex_offset;
+        result.motion = mp;
+        GcnV2::Plan::UpscaleHints uh{};
+        uh.vs_role = static_cast<GcnV2::Plan::VsRole>(translation.upscale.vs_role);
+        uh.ps_class = static_cast<GcnV2::Plan::PsMaterialClass>(translation.upscale.ps_class);
+        uh.screen_sampling = translation.upscale.screen_sampling;
+        uh.surface_uv_mask = translation.upscale.surface_uv_mask;
+        uh.sampler_surface_mask = translation.upscale.sampler_surface_mask;
+        result.upscale = uh;
+    }
     if (!translation.ok) {
         result.reason = translation.reason;
         result.detail = translation.detail;
@@ -1349,8 +1373,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         Note(false, result.reason);
         return result;
     }
-    for (const auto& mem : translation.ir.mem) {
-        if (mem.kind == GcnV2::Ir::MemKind::Interp && mem.attr < 32) {
+    const u32 mem_count = translation.ir.MemCount();
+    for (u32 mid = 0; mid < mem_count; ++mid) {
+        const auto mem = translation.ir.Mem(mid);
+        if (mem.kind == GcnV2::Ps4Abi::MemKind::Interp && mem.attr < 32) {
             result.interp.inputs |= 1u << mem.attr;
             if (fragment_info != nullptr) {
                 result.interp.locations[mem.attr] = fragment_info->inputs[mem.attr].location;
@@ -1592,7 +1618,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                           static_cast<unsigned long long>(info.pgm_hash),
                           GcnV2::Spirv::StageName(stage), static_cast<unsigned long long>(body));
             if (FILE* file = std::fopen(path, "w")) {
-                const std::string text = GcnV2::Ir::Dump(translation.ir);
+                const std::string text = translation.ir.Dump();
                 std::fwrite(text.data(), 1, text.size(), file);
                 std::fclose(file);
             }

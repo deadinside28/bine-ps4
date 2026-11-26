@@ -10,17 +10,11 @@
 #include <atomic>
 #include <filesystem>
 
-#include "common/types.h"
-#include "shader/core/shader_interfaces.h"
-#include "vulkan/vk_common.h"
+#include "platform/ps4_core_api.h"
 
 namespace Shader {
 struct Profile;
 } // namespace Shader
-
-namespace Vulkan {
-class GplManager;
-} // namespace Vulkan
 
 namespace Vulkan::ShaderV2 {
 
@@ -35,14 +29,12 @@ struct PrecompileOptions {
     std::atomic<bool>* stop_requested = nullptr;
     /// Target GPU shader profile (required for StageInfo synthesis and ReadyInfo).
     const Shader::Profile* profile = nullptr;
-    /// Optional GPL manager. When non-null and supported, VS/PS GPL libraries are compiled.
-    GplManager* gpl_manager = nullptr;
-    /// Optional archive scanner. Null uses the default PS4 OrbShdr/DCX scanner.
-    const GcnV2::Core::IShaderArchiveScanner* archive_scanner = nullptr;
-    /// Optional Vulkan device, pipeline layout (V2Ready::PipelineLayout()), and driver cache.
-    vk::Device device{};
-    vk::PipelineLayout ready_layout{};
-    vk::PipelineCache pipeline_cache{};
+    /// Optional opaque GplManager pointer. When non-null and supported, VS/PS GPL libraries are compiled.
+    void* gpl_manager = nullptr;
+    /// Optional opaque Vulkan handles (VkDevice, V2Ready::PipelineLayout(), VkPipelineCache).
+    u64 device_handle = 0;
+    u64 ready_layout_handle = 0;
+    u64 pipeline_cache_handle = 0;
     /// Maximum number of unique programs to process (0 = use BB_SHADER_PRECOMPILE_MAX or unlimited).
     u32 max_programs = 0;
     /// Worker thread count (0 = use BB_IMPORT_THREADS or min(hw_concurrency - 1, 12)).
@@ -83,9 +75,6 @@ public:
 
     /// Worker thread count from BB_IMPORT_THREADS, defaulting to clamp(hw_concurrency - 1, 1, 12).
     [[nodiscard]] static u32 WorkerThreadCount();
-
-    /// Default PS4 OrbShdr/DCX archive scanner implementing IShaderArchiveScanner.
-    [[nodiscard]] static const GcnV2::Core::IShaderArchiveScanner& Ps4ArchiveScanner();
 
     /// Fast O(1) check whether a valid `gpl_spirv_cache.bin` exists for `options`.
     [[nodiscard]] static bool HasValidWarmCache(const PrecompileOptions& options);

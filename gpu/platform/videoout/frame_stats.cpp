@@ -5,7 +5,7 @@
 // one CSV line per flip.
 
 #include <algorithm>
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -19,50 +19,24 @@
 #include <unistd.h>
 
 #include "bbport_heap_sites.h"
-#include "bbport_toggles.h"
-#include "bbport_wait_trace.h"
-#include "core/emulator_settings.h"
 #include "platform/kernel/event_queue.h"
+#include "platform/ps4_host_bridge.h"
 #include "platform/videoout/frame_stats.h"
-#include "bbport_sections.h"
 
-extern "C" uint64_t runtime_tsc_frequency(void);
-
-extern "C" int runtime_memory_pool_fd(void);
-#include "render/shader_v2.h"
-#include "render/v2_ready.h"
-#include "render/v2_ready_census.h"
-#include "render/v2_ready_cpu.h"
-#include "render/v2_ready_reads.h"
-#include "render/skip_census.h"
-#include "render/vk_breadcrumbs.h"
-#include "memory/fault_sites.h"
-#include "vulkan/instance.h"
-#include "render/scheduler.h"
-
-extern "C" void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
 #ifdef _WIN32
 extern "C" unsigned long long bb_win32_protect_calls(void); // posix_memory.cpp
 #endif
-extern "C" void runtime_memory_trap_stats(uint64_t* wait_ns, uint64_t* apply_ns, uint64_t* calls,
-                                          uint64_t* bytes);
-extern "C" void runtime_wait_report(double frames);
-
-namespace Vulkan {
-extern std::atomic<u64> g_bb_compile_ns;
-extern std::atomic<u32> g_bb_compiles;
-} // namespace Vulkan
 
 namespace BbVideoOut {
 
 bool FrameStatsEnabled() {
-    static const bool enabled = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
+    static const bool enabled = bb_env_on("BB_FRAME_STATS");
     return enabled;
 }
 
 /// bbport: memory per statistics window: the kernel's count for the game (VRAM and GTT of its
 /// DRM clients, RSS) and the parts we know of. GTT holds the game's direct memory (fixed).
-static void PrintMemory() {
+static void PrintMemory(const BineFrameStatsSnapshot& snap) {
     u64 vram_kib = 0, gtt_kib = 0;
     std::vector<u64> clients;
     if (DIR* dir = opendir("/proc/self/fdinfo")) {
@@ -103,7 +77,7 @@ static void PrintMemory() {
 #ifndef _WIN32
     // The game's memory in the runtime's memfd: allocated pages (lazy guest memory leaves the
     // ones nobody touched out; the GPU's imports pin theirs).
-    if (const int fd = runtime_memory_pool_fd(); fd >= 0) {
+    if (const int fd = BinePs4::Host::PoolFd(); fd >= 0) {
         u64 resident = 0;
         for (off_t at = 0;;) {
             const off_t data = lseek(fd, at, SEEK_DATA);
@@ -121,9 +95,8 @@ static void PrintMemory() {
                     (unsigned long long)(resident >> 20));
     }
 #endif
-    const u64 device = BbStats::device_alloc_bytes.load() - BbStats::device_free_bytes.load();
-    u64 vma_blocks = 0, vma_used = 0;
-    Vulkan::VmaDeviceUsage(vma_blocks, vma_used);
+    const u64 device = snap.device_alloc_bytes - snap.device_free_bytes;
+    const u64 vma_blocks = snap.vma_blocks, vma_used = snap.vma_used;
     std::printf("Memory: VRAM %llu MiB, GTT %llu MiB, RSS %llu MiB; Vulkan memory %llu MiB "
                 "allocated (VMA blocks %llu MiB, %llu MiB of them used); Vulkan images %llu MiB; "
                 "cached images %llu MiB in %llu; guest blocks in VRAM %llu MiB allocated, "
@@ -131,22 +104,22 @@ static void PrintMemory() {
                 (unsigned long long)(vram_kib >> 10), (unsigned long long)(gtt_kib >> 10),
                 (unsigned long long)(rss >> 20), (unsigned long long)(device >> 20),
                 (unsigned long long)(vma_blocks >> 20), (unsigned long long)(vma_used >> 20),
-                (unsigned long long)(BbStats::vk_image_bytes.load() >> 20),
-                (unsigned long long)(BbStats::live_image_bytes.load() >> 20),
-                (unsigned long long)BbStats::live_images.load(),
-                (unsigned long long)(BbStats::residency_alloc_bytes.load() >> 20),
-                (unsigned long long)(BbStats::residency_unused_bytes.load() >> 20),
-                (unsigned long long)(BbStats::vram_idle_bytes.exchange(0) >> 20),
-                (unsigned long long)(BbStats::vram_unmapped_bytes.exchange(0) >> 20),
-                (unsigned long long)(BbStats::vram_chunks_freed_bytes.exchange(0) >> 20),
-                (unsigned long long)BbStats::residency_chunk_count.load(),
-                (unsigned long long)BbStats::evacuations.exchange(0),
-                (unsigned long long)BbStats::evac_kept_gpu.exchange(0),
-                (unsigned long long)BbStats::evac_kept_other.exchange(0),
-                (unsigned long long)(BbStats::gc_used_bytes.load() >> 20),
-                (unsigned long long)(BbStats::gc_trigger_bytes.load() >> 20),
-                (unsigned long long)BbStats::gc_freed_images.exchange(0),
-                (unsigned long long)BbStats::gc_kept_images.exchange(0));
+                (unsigned long long)(snap.vk_image_bytes >> 20),
+                (unsigned long long)(snap.live_image_bytes >> 20),
+                (unsigned long long)snap.live_images,
+                (unsigned long long)(snap.residency_alloc_bytes >> 20),
+                (unsigned long long)(snap.residency_unused_bytes >> 20),
+                (unsigned long long)(snap.vram_idle_bytes >> 20),
+                (unsigned long long)(snap.vram_unmapped_bytes >> 20),
+                (unsigned long long)(snap.vram_chunks_freed_bytes >> 20),
+                (unsigned long long)snap.residency_chunk_count,
+                (unsigned long long)snap.evacuations,
+                (unsigned long long)snap.evac_kept_gpu,
+                (unsigned long long)snap.evac_kept_other,
+                (unsigned long long)(snap.gc_used_bytes >> 20),
+                (unsigned long long)(snap.gc_trigger_bytes >> 20),
+                (unsigned long long)snap.gc_freed_images,
+                (unsigned long long)snap.gc_kept_images);
 }
 
 namespace {
@@ -167,37 +140,37 @@ struct FlipCounters {
     u64 sys_us = 0, user_us = 0, preempted = 0, waits = 0;
 };
 
-FlipCounters ReadFlipCounters() {
+FlipCounters ReadFlipCounters(const BineFrameStatsSnapshot& snap) {
     FlipCounters c;
-    c.protect_calls = BbStats::protect_calls.load();
-    c.protect_pages = BbStats::protect_pages.load();
-    c.revoke_calls = BbStats::protect_revoke_calls.load();
-    c.revoke_pages = BbStats::protect_revoke_pages.load();
-    c.minor_faults = BbStats::gpu_minor_faults.load();
-    c.signal_faults = BbStats::gpu_signal_faults.load();
-    c.copy_cpu = BbStats::t_copy_cpu.load();
-    c.copy_sys = BbStats::copy_sys_us.load();
-    c.copy_faults = BbStats::copy_minflt.load();
-    c.read_faults = BbStats::read_faults.load();
-    c.read_fault_ns = BbStats::t_read_faults.load();
-    c.write_fault_ns = BbStats::t_write_faults.load();
-    c.copy_ns = BbStats::t_copy.load();
-    c.copy_bytes = BbStats::copy_bytes.load();
+    c.protect_calls = snap.protect_calls;
+    c.protect_pages = snap.protect_pages;
+    c.revoke_calls = snap.protect_revoke_calls;
+    c.revoke_pages = snap.protect_revoke_pages;
+    c.minor_faults = snap.gpu_minor_faults;
+    c.signal_faults = snap.gpu_signal_faults;
+    c.copy_cpu = snap.t_copy_cpu;
+    c.copy_sys = snap.copy_sys_us;
+    c.copy_faults = snap.copy_minflt;
+    c.read_faults = snap.read_faults;
+    c.read_fault_ns = snap.t_read_faults;
+    c.write_fault_ns = snap.t_write_faults;
+    c.copy_ns = snap.t_copy;
+    c.copy_bytes = snap.copy_bytes;
     if (rusage usage{}; getrusage(RUSAGE_SELF, &usage) == 0) {
         c.process_faults = usage.ru_minflt;
     }
-    const u64 t[6] = {BbStats::t_resident.load(), BbStats::t_protect.load(),
-                      BbStats::t_image_create.load(), BbStats::t_refresh.load(),
-                      BbStats::t_staging.load(), BbStats::t_host_wait.load()};
+    const u64 t[6] = {snap.t_resident, snap.t_protect,
+                      snap.t_image_create, snap.t_refresh,
+                      snap.t_staging, snap.t_host_wait};
     std::copy(std::begin(t), std::end(t), std::begin(c.t));
-    c.draws = BbStats::draws.load();
-    c.dispatches = BbStats::dispatches.load();
-    c.submissions = BbStats::submissions.load();
-    c.sys_us = BbStats::gpu_sys_us.load();
-    c.user_us = BbStats::gpu_user_us.load();
-    c.preempted = BbStats::gpu_invol_switches.load();
-    c.waits = BbStats::gpu_vol_switches.load();
-    if (const int clock = BbStats::gpu_thread_clock.load(); clock != -1) {
+    c.draws = snap.draws;
+    c.dispatches = snap.dispatches;
+    c.submissions = snap.submissions;
+    c.sys_us = snap.gpu_sys_us;
+    c.user_us = snap.gpu_user_us;
+    c.preempted = snap.gpu_invol_switches;
+    c.waits = snap.gpu_vol_switches;
+    if (const int clock = snap.gpu_thread_clock; clock != -1) {
         timespec ts{};
         clock_gettime(static_cast<clockid_t>(clock), &ts);
         c.gpu_ns = u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
@@ -208,23 +181,22 @@ FlipCounters ReadFlipCounters() {
                            Clock::now().time_since_epoch())
                            .count());
     }
-    c.images = BbStats::images_registered.load();
-    c.image_bytes = BbStats::image_upload_bytes.load();
-    c.buffer_bytes = BbStats::buffer_upload_bytes.load();
+    c.images = snap.images_registered;
+    c.image_bytes = snap.image_upload_bytes;
+    c.buffer_bytes = snap.buffer_upload_bytes;
     return c;
 }
 
 /// A long frame's Vulkan calls: image creation steps, VRAM, queue submissions, device memory.
 /// Called at every flip (the counts since the last one).
-void PrintVulkanStall(bool long_frame) {
+void PrintVulkanStall(bool long_frame, const BineFrameStatsSnapshot& snap) {
     static u64 stall_va, stall_vf, stall_van, stall_vfn, stall_vs, stall_vsn;
-    const u64 vs = BbStats::t_vk_submit.load(), vsn = BbStats::n_vk_submit.load();
+    const u64 vs = snap.t_vk_submit, vsn = snap.n_vk_submit;
     if (long_frame && vs - stall_vs > 5000000) {
         static u64 ic, ia, ib;
-        const u64 c = BbStats::t_img_create.load(), a = BbStats::t_img_alloc.load(), b = BbStats::t_img_bind.load();
+        const u64 c = snap.t_img_create, a = snap.t_img_alloc, b = snap.t_img_bind;
         std::printf("       image steps: create %.1f ms, memory %.1f ms, bind %.1f ms\n", (c - ic) / 1e6, (a - ia) / 1e6, (b - ib) / 1e6);
-        u64 vu = 0, vb = 0;
-        Vulkan::VmaDeviceBudget(vu, vb);
+        const u64 vu = snap.vma_budget_used, vb = snap.vma_budget_total;
         std::printf("       VRAM: %llu of %llu MiB budget\n", (unsigned long long)(vu >> 20), (unsigned long long)(vb >> 20));
         ic = c; ia = a; ib = b;
         const double submit_ms = double(vs - stall_vs) / 1e6;
@@ -233,8 +205,8 @@ void PrintVulkanStall(bool long_frame) {
     }
     stall_vs = vs;
     stall_vsn = vsn;
-    const u64 va = BbStats::t_vk_alloc.load(), vf = BbStats::t_vk_free.load(),
-              van = BbStats::n_vk_alloc.load(), vfn = BbStats::n_vk_free.load();
+    const u64 va = snap.t_vk_alloc, vf = snap.t_vk_free,
+              van = snap.n_vk_alloc, vfn = snap.n_vk_free;
     if (long_frame && (va - stall_va) + (vf - stall_vf) > 5000000) {
         std::printf("       device memory calls: %.1f ms in %llu allocations, %.1f ms in %llu frees\n",
                     (va - stall_va) / 1e6, (unsigned long long)(van - stall_van),
@@ -247,15 +219,15 @@ void PrintVulkanStall(bool long_frame) {
 }
 
 /// A long frame's layer memory work and the runtime's write traps. Called at every flip.
-void PrintLayerStall(bool long_frame) {
+void PrintLayerStall(bool long_frame, const BineFrameStatsSnapshot& snap) {
     static std::array<u64, 12> last_layer{};
     static u64 last_mprotects = 0, last_entries = 0;
     std::array<u64, 12> layer_now{};
     for (size_t i = 0; i < layer_now.size(); ++i) {
-        layer_now[i] = BbStats::t_layer[i].load(std::memory_order_relaxed);
+        layer_now[i] = snap.t_layer[i];
     }
-    const u64 mprotects = BbStats::layer_mprotects.load(std::memory_order_relaxed);
-    const u64 entries = BbStats::layer_entries_written.load(std::memory_order_relaxed);
+    const u64 mprotects = snap.layer_mprotects;
+    const u64 entries = snap.layer_entries_written;
     if (long_frame && layer_now != last_layer) {
         const auto ms = [&](size_t i) { return (layer_now[i] - last_layer[i]) / 1e6; };
         std::printf("       layer memory ms: traps set/cleared %.1f (%llu mprotect), "
@@ -271,7 +243,7 @@ void PrintLayerStall(bool long_frame) {
     // threads' fault handlers): time waiting for its locks against time protecting, and how much.
     static std::array<uint64_t, 4> last_trap{};
     std::array<uint64_t, 4> trap_now{};
-    runtime_memory_trap_stats(&trap_now[0], &trap_now[1], &trap_now[2], &trap_now[3]);
+    BinePs4::Host::TrapStats(&trap_now[0], &trap_now[1], &trap_now[2], &trap_now[3]);
     if (long_frame && trap_now[2] != last_trap[2]) {
         std::printf("       write traps (all threads): %llu calls, lock wait %.1f ms, protecting %.1f ms, %.1f MiB changed\n",
                     static_cast<unsigned long long>(trap_now[2] - last_trap[2]),
@@ -294,7 +266,8 @@ void PrintLayerStall(bool long_frame) {
 }
 
 /// What happened during a long frame (over 40 ms), from the counters and the work tallies.
-void PrintStall(double frame_ms, const FlipCounters& c, const FlipCounters& last) {
+void PrintStall(double frame_ms, const FlipCounters& c, const FlipCounters& last,
+                const BineFrameStatsSnapshot& snap) {
     const bool long_frame = frame_ms > 40.0 && last.gpu_ns != 0;
     if (long_frame) {
         std::printf("       fault handlers: %llu read faults %.1f ms, write faults %.1f ms\n",
@@ -302,7 +275,7 @@ void PrintStall(double frame_ms, const FlipCounters& c, const FlipCounters& last
                     (c.read_fault_ns - last.read_fault_ns) / 1e6,
                     (c.write_fault_ns - last.write_fault_ns) / 1e6);
     }
-    PrintVulkanStall(long_frame);
+    PrintVulkanStall(long_frame, snap);
     if (long_frame) {
         std::printf("Stall: %.1f ms frame; GPU thread on CPU %.1f ms; %llu images registered, "
                     "%.1f MB image uploads, %.1f MB buffer uploads\n",
@@ -324,7 +297,7 @@ void PrintStall(double frame_ms, const FlipCounters& c, const FlipCounters& last
                     (c.t[2] - last.t[2]) / 1e6, (c.t[3] - last.t[3]) / 1e6,
                     (c.t[4] - last.t[4]) / 1e6, (c.t[5] - last.t[5]) / 1e6);
     }
-    PrintLayerStall(long_frame);
+    PrintLayerStall(long_frame, snap);
     if (long_frame) {
         std::printf("       GPU thread page faults %llu (process %llu), protection faults %llu; "
                     "protect calls %llu (%llu pages), of which write-revoking %llu (%llu pages)\n",
@@ -349,7 +322,7 @@ void PrintStall(double frame_ms, const FlipCounters& c, const FlipCounters& last
 /// bbport: BB_FRAME_LOG=path (with BB_FRAME_STATS): one line per flip, to find what the long
 /// frames (stutter) have in common.
 void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c,
-                   const FlipCounters& last) {
+                   const FlipCounters& last, const BineFrameStatsSnapshot& snap) {
     static FILE* const frame_log = [] () -> FILE* {
         const char* path = bb_env("BB_FRAME_LOG");
         FILE* file = path && *path ? std::fopen(path, "w") : nullptr;
@@ -370,9 +343,10 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
     static u64 log_alloc, log_free;
     static u64 log_stage_a, log_stage_b;
     static u64 log_va, log_vf, log_van, log_vfn;
-    static const double stage_ms = 1e3 / double(std::max<u64>(runtime_tsc_frequency(), 1));
-    const u64 tick = BbStats::tick_wait_ns.load(), present = BbStats::present_wait_ns.load();
-    const u64 compiles_now = Vulkan::g_bb_compiles.load();
+    static const double stage_ms =
+        1e3 / double(std::max<u64>(BinePs4::Host::TscFrequency(), 1));
+    const u64 tick = snap.tick_wait_ns, present = snap.present_wait_ns;
+    const u64 compiles_now = snap.bb_compiles;
     // tick_wait_ns and the compile count are reset every stats window.
     const auto delta = [](u64 now_value, u64& last_value) {
         const u64 d = now_value >= last_value ? now_value - last_value : now_value;
@@ -397,16 +371,16 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
                  static_cast<unsigned long long>(c.submissions - last.submissions),
                  static_cast<unsigned long long>(delta(compiles_now, log_compiles)),
                  last.gpu_ns ? (c.sys_us - last.sys_us) / 1e3 : 0.0,
-                 delta(BbStats::device_alloc_bytes.load(), log_alloc) / 1e6,
-                 delta(BbStats::device_free_bytes.load(), log_free) / 1e6,
+                 delta(snap.device_alloc_bytes, log_alloc) / 1e6,
+                 delta(snap.device_free_bytes, log_free) / 1e6,
                  // BB_SECTIONS=1: the decoding (stage A) and recording (stage B) time of the
                  // frame's work, from the section timers (0 without them).
-                 delta(BbSections::cycles[BbSections::ADecode].load(), log_stage_a) * stage_ms,
-                 delta(BbSections::cycles[BbSections::Packet].load(), log_stage_b) * stage_ms,
-                 delta(BbStats::t_vk_alloc.load(), log_va) / 1e6,
-                 static_cast<unsigned long long>(delta(BbStats::n_vk_alloc.load(), log_van)),
-                 delta(BbStats::t_vk_free.load(), log_vf) / 1e6,
-                 static_cast<unsigned long long>(delta(BbStats::n_vk_free.load(), log_vfn)));
+                 delta(snap.section_a_decode_cycles, log_stage_a) * stage_ms,
+                 delta(snap.section_b_packet_cycles, log_stage_b) * stage_ms,
+                 delta(snap.t_vk_alloc, log_va) / 1e6,
+                 static_cast<unsigned long long>(delta(snap.n_vk_alloc, log_van)),
+                 delta(snap.t_vk_free, log_vf) / 1e6,
+                 static_cast<unsigned long long>(delta(snap.n_vk_free, log_vfn)));
     static u32 unflushed = 0;
     if (++unflushed >= 120) {
         std::fflush(frame_log);
@@ -415,28 +389,29 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
 }
 
 /// The window's first line: frame rate, compiles, the GPU thread's cost and what it waited for.
-void PrintFrameLine(double window, u32 frames, double worst_ms) {
-    const u32 compiles = Vulkan::g_bb_compiles.exchange(0);
-    const u64 compile_ns = Vulkan::g_bb_compile_ns.exchange(0);
-    const u64 direct = Vulkan::Scheduler::direct_recordings.exchange(0);
-    const u64 faults = BbStats::tracker_faults.exchange(0);
+void PrintFrameLine(double window, u32 frames, double worst_ms,
+                    const BineFrameStatsSnapshot& snap) {
+    const u32 compiles = static_cast<u32>(snap.bb_compiles);
+    const u64 compile_ns = snap.bb_compile_ns;
+    const u64 direct = snap.direct_recordings;
+    const u64 faults = snap.tracker_faults;
     // GPU command thread CPU time per draw: comparable between builds even when the scene
     // (and so the frame rate) differs a little.
     static u64 window_draws = 0, window_gpu_us = 0, window_v2_draws = 0,
                window_bindless_draws = 0, window_bindless_stable = 0, window_span_draws = 0;
-    static std::array<u64, sizeof(BbStats::v2_bindless_refusals) /
-                               sizeof(BbStats::v2_bindless_refusals[0])>
+    static std::array<u64, sizeof(snap.v2_bindless_refusals) /
+                               sizeof(snap.v2_bindless_refusals[0])>
         window_refusals{};
-    const u64 all_draws = BbStats::draws.load();
-    const u64 all_v2_draws = BbStats::v2_draws.load(std::memory_order_relaxed);
-    const u64 gpu_us = BbStats::gpu_user_us.load() + BbStats::gpu_sys_us.load();
+    const u64 all_draws = snap.draws;
+    const u64 all_v2_draws = snap.v2_draws;
+    const u64 gpu_us = snap.gpu_user_us + snap.gpu_sys_us;
     const double us_per_draw = all_draws > window_draws
                                    ? double(gpu_us - window_gpu_us) / (all_draws - window_draws)
                                    : 0.0;
     // BB_DRAW_STAT_SPANS: a recorded span's draws never enter Rasterizer::Draw, so the classic
     // us/draw denominator only names the fallback draws. The span line prints the real total.
     static const bool span_stat = bb_env_on("BB_DRAW_STAT_SPANS");
-    const u64 all_span_draws = BbStats::span_draws.load(std::memory_order_relaxed);
+    const u64 all_span_draws = snap.span_draws;
     const u64 span_window_draws = all_span_draws - window_span_draws;
     const u64 total_window_draws = (all_draws - window_draws) + span_window_draws;
     const double draws_per_frame = frames ? double(total_window_draws) / frames : 0.0;
@@ -446,12 +421,10 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                                 : 0.0;
     const double v2_draws_per_frame =
         frames ? double(all_v2_draws - window_v2_draws) / frames : 0.0;
-    const u64 all_bindless_draws =
-        BbStats::v2_bindless_draws.load(std::memory_order_relaxed);
-    const u64 all_bindless_stable =
-        BbStats::v2_bindless_stable_draws.load(std::memory_order_relaxed);
-    const u64 relayouts = BbStats::v2_bindless_relayouts.exchange(0);
-    const u64 pool_full = BbStats::v2_bindless_pool_full.exchange(0);
+    const u64 all_bindless_draws = snap.v2_bindless_draws;
+    const u64 all_bindless_stable = snap.v2_bindless_stable_draws;
+    const u64 relayouts = snap.v2_bindless_relayouts;
+    const u64 pool_full = snap.v2_bindless_pool_full;
     const u64 window_draw_delta = all_draws - window_draws;
     const double v2_share =
         window_draw_delta ? 100.0 * double(all_v2_draws - window_v2_draws) / window_draw_delta : 0.0;
@@ -470,7 +443,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
     std::array<u64, window_refusals.size()> refusal_delta{};
     u64 refusal_total = 0;
     for (size_t i = 0; i < window_refusals.size(); ++i) {
-        const u64 all = BbStats::v2_bindless_refusals[i].load(std::memory_order_relaxed);
+        const u64 all = snap.v2_bindless_refusals[i];
         refusal_delta[i] = all - window_refusals[i];
         window_refusals[i] = all;
         refusal_total += refusal_delta[i];
@@ -489,65 +462,57 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                 "%.1f%% (%.0f/frame, %.0f/frame not needed), copy threads %.1f%%, GPU ticks %.1f%%, "
                 "presenter frames %.1f%%, frames ahead %.1f%%, present calls %.1f%%; "
                 "reduced-size draws %.0f/frame of %.0f in the scene\n",
-                frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
+                frames / window, worst_ms, BinePs4::GetVblankFrequency(), compiles,
                 compile_ns / 1e6, static_cast<unsigned long long>(direct),
-                faults / window, static_cast<long long>(BbStats::hot_pages.load()),
+                faults / window, static_cast<long long>(snap.hot_pages),
                 us_per_draw, draws_per_frame, span_draws_per_frame, v2_draws_per_frame, v2_share,
                 bindless_per_frame, bindless_share, bindless_stable_share,
                 static_cast<unsigned long long>(relayouts),
                 static_cast<unsigned long long>(pool_full),
-                BbStats::gpu_idle_ns.exchange(0) / (window * 1e7),
-                BbStats::sync_recording_ns.exchange(0) / (window * 1e7),
-                BbStats::host_copies_wait_ns.exchange(0) / (window * 1e7),
-                frames ? double(BbStats::host_copy_waits.exchange(0)) / frames : 0.0,
-                frames ? double(BbStats::host_copy_waits_skipped.exchange(0)) / frames : 0.0,
-                BbStats::copy_threads_wait_ns.exchange(0) / (window * 1e7),
-                BbStats::tick_wait_ns.exchange(0) / (window * 1e7),
-                BbStats::frame_pool_wait_ns.exchange(0) / (window * 1e7),
+                snap.gpu_idle_ns / (window * 1e7),
+                snap.sync_recording_ns / (window * 1e7),
+                snap.host_copies_wait_ns / (window * 1e7),
+                frames ? double(snap.host_copy_waits) / frames : 0.0,
+                frames ? double(snap.host_copy_waits_skipped) / frames : 0.0,
+                snap.copy_threads_wait_ns / (window * 1e7),
+                snap.tick_wait_ns / (window * 1e7),
+                snap.frame_pool_wait_ns / (window * 1e7),
                 [&] {
                     static u64 last = 0;
-                    const u64 total = BbStats::present_wait_ns.load();
+                    const u64 total = snap.present_wait_ns;
                     const u64 d = total - last;
                     last = total;
                     return d / (window * 1e7);
                 }(),
-                BbStats::present_call_ns.exchange(0) / (window * 1e7),
-                frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
-                frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+                snap.present_call_ns / (window * 1e7),
+                frames ? double(snap.reduced_draws) / frames : 0.0,
+                frames ? double(snap.scene_draws) / frames : 0.0);
     if (span_stat) {
         std::printf("Frame span stats: %.0f span draws/frame, %.2f us/draw over all draws "
                     "(%llu span draws in the window)\n",
                     frames ? double(span_window_draws) / frames : 0.0, total_us_per_draw,
                     static_cast<unsigned long long>(span_window_draws));
     }
-    if (const u64 gpl_links = BbStats::gpl_fast_links.load(std::memory_order_relaxed);
-        gpl_links != 0 || BbStats::gpl_lib_misses.load(std::memory_order_relaxed) != 0) {
-        const u64 link_ns = BbStats::gpl_fast_link_total_ns.load(std::memory_order_relaxed);
+    if (const u64 gpl_links = snap.gpl_fast_links;
+        gpl_links != 0 || snap.gpl_lib_misses != 0) {
+        const u64 link_ns = snap.gpl_fast_link_total_ns;
         const double avg_us = gpl_links ? (double(link_ns) / double(gpl_links)) / 1000.0 : 0.0;
         std::printf("GPL stats: %llu fast links (avg %.1f us), %llu LTO links; "
                     "PreRaster %llu hits / %llu misses, FS %llu hits / %llu misses "
                     "(total %llu hits / %llu misses)\n",
                     static_cast<unsigned long long>(gpl_links), avg_us,
-                    static_cast<unsigned long long>(
-                        BbStats::gpl_optimized_links.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(
-                        BbStats::gpl_pre_raster_hits.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(
-                        BbStats::gpl_pre_raster_misses.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(
-                        BbStats::gpl_fs_hits.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(
-                        BbStats::gpl_fs_misses.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(
-                        BbStats::gpl_lib_hits.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(
-                        BbStats::gpl_lib_misses.load(std::memory_order_relaxed)));
+                    static_cast<unsigned long long>(snap.gpl_optimized_links),
+                    static_cast<unsigned long long>(snap.gpl_pre_raster_hits),
+                    static_cast<unsigned long long>(snap.gpl_pre_raster_misses),
+                    static_cast<unsigned long long>(snap.gpl_fs_hits),
+                    static_cast<unsigned long long>(snap.gpl_fs_misses),
+                    static_cast<unsigned long long>(snap.gpl_lib_hits),
+                    static_cast<unsigned long long>(snap.gpl_lib_misses));
     }
     // BB_V2_BINDLESS census: the v2 draws that did not reach set 1, by the pipeline's first
     // refusal reason. Counted in RecordDrawBindings, so a replacement draw is not counted.
     if (refusal_total != 0) {
-        static constexpr std::array<const char*, u32(Vulkan::ShaderV2::BindlessRefusal::Count)>
-            names{
+        static constexpr std::array<const char*, 11> names{
             "none",   "fragment_not_v2", "off",        "unavailable",  "injection",
             "allow",  "no_images",       "storage_image", "image_limit", "sampler_limit",
             "other"};
@@ -571,7 +536,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         std::array<u64, 6> delta{};
         u64 total = 0;
         for (size_t i = 0; i < delta.size(); ++i) {
-            const u64 all = BbStats::v2_bindless_image_misses[i].load(std::memory_order_relaxed);
+            const u64 all = snap.v2_bindless_image_misses[i];
             delta[i] = all - window_image_misses[i];
             window_image_misses[i] = all;
             total += delta[i];
@@ -595,12 +560,9 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         // A slot retired at or below the GPU's tick is collectable at the next Acquire; the
         // second counter says the Port was still recording beyond it, so a command that names
         // the slot may be in flight and read the element after its reuse.
-        const u64 img =
-            BbStats::v2_bindless_stale_retire_img.exchange(0, std::memory_order_relaxed);
-        const u64 smp =
-            BbStats::v2_bindless_stale_retire_smp.exchange(0, std::memory_order_relaxed);
-        const u64 live =
-            BbStats::v2_bindless_stale_retire_live.exchange(0, std::memory_order_relaxed);
+        const u64 img = snap.v2_bindless_stale_retire_img;
+        const u64 smp = snap.v2_bindless_stale_retire_smp;
+        const u64 live = snap.v2_bindless_stale_retire_live;
         if (img != 0 || smp != 0 || live != 0) {
             std::printf("Bindless tick check: %llu image / %llu sampler slots retired at or below "
                         "the GPU tick, %llu of them while recording was still ahead of the GPU\n",
@@ -609,22 +571,20 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
                         static_cast<unsigned long long>(live));
         }
     }
-    if (Vulkan::ShaderV2::ReadyWanted()) {
+    if (snap.ready_wanted != 0) {
         static u64 last_ready = 0;
-        const u64 ready = BbStats::v2_ready_draws.load(std::memory_order_relaxed);
+        const u64 ready = snap.v2_ready_draws;
         const u64 delta = ready - last_ready;
         std::printf("Ready draws: %.0f/frame, %.2f%% of draws (%llu)%s",
                     frames ? double(delta) / frames : 0.0,
                     window_draw_delta ? 100.0 * double(delta) / window_draw_delta : 0.0,
                     static_cast<unsigned long long>(delta),
-                    Vulkan::ShaderV2::ReadyImagesWanted() ? ", with images\n" : ", image-less\n");
+                    snap.ready_images_wanted != 0 ? ", with images\n" : ", image-less\n");
         last_ready = ready;
         static u64 last_index_pushed = 0, last_index_fallback = 0, last_index_mismatch = 0;
-        const u64 index_pushed = BbStats::v2_ready_index_pushed.load(std::memory_order_relaxed);
-        const u64 index_fallback =
-            BbStats::v2_ready_index_fallback.load(std::memory_order_relaxed);
-        const u64 index_mismatch =
-            BbStats::v2_ready_index_mismatch.load(std::memory_order_relaxed);
+        const u64 index_pushed = snap.v2_ready_index_pushed;
+        const u64 index_fallback = snap.v2_ready_index_fallback;
+        const u64 index_mismatch = snap.v2_ready_index_mismatch;
         if (index_pushed != last_index_pushed || index_fallback != last_index_fallback ||
             index_mismatch != last_index_mismatch) {
             std::printf("Ready T#/S# index: %llu pushed, %llu hash fallback, %llu mismatches\n",
@@ -635,20 +595,12 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
             last_index_fallback = index_fallback;
             last_index_mismatch = index_mismatch;
         }
-        Vulkan::V2Ready::PrintCpuSummary();
-        Vulkan::V2Ready::PrintPrepareCounters();
-        Vulkan::V2Ready::PrintPassTrace();
-        Vulkan::V2ReadyReads::PrintSummary();
-        if (Vulkan::ShaderV2::ReadyLog() || Vulkan::ShaderV2::ReadyVerifyWanted() ||
-            Vulkan::ShaderV2::ReadyGpuFlatPrepVerify() || Vulkan::V2ReadyCensus::Enabled()) {
-            Vulkan::V2Ready::PrintSummary();
-        }
     }
     // BB_V2_TABLE: the draws recorded from a set-2 row and how many resolved every V# into it
     // (a draw with a missing V# still names its row; the shader reads zero for that buffer).
-    if (const u64 table = BbStats::v2_table_draws.load(std::memory_order_relaxed)) {
+    if (const u64 table = snap.v2_table_draws) {
         static u64 last_table = 0, last_full = 0;
-        const u64 full = BbStats::v2_table_full_draws.load(std::memory_order_relaxed);
+        const u64 full = snap.v2_table_full_draws;
         const u64 delta = table - last_table;
         if (delta != 0) {
             std::printf("Table draws: %.0f/frame, %.1f%% fully table-driven of %llu\n",
@@ -660,14 +612,14 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
         last_full = full;
     }
     {
-        const u64 batches = BbStats::multi_draw_batches.exchange(0, std::memory_order_relaxed);
-        const u64 merged = BbStats::multi_draw_merged.exchange(0, std::memory_order_relaxed);
-        const u64 dpipe = BbStats::dedup_pipe.exchange(0, std::memory_order_relaxed);
-        const u64 dpush = BbStats::dedup_push.exchange(0, std::memory_order_relaxed);
-        const u64 dset0 = BbStats::dedup_set0.exchange(0, std::memory_order_relaxed);
-        const u64 dvi = BbStats::dedup_vi.exchange(0, std::memory_order_relaxed);
-        const u64 dvb = BbStats::dedup_vb.exchange(0, std::memory_order_relaxed);
-        const u64 dib = BbStats::dedup_ib.exchange(0, std::memory_order_relaxed);
+        const u64 batches = snap.multi_draw_batches;
+        const u64 merged = snap.multi_draw_merged;
+        const u64 dpipe = snap.dedup_pipe;
+        const u64 dpush = snap.dedup_push;
+        const u64 dset0 = snap.dedup_set0;
+        const u64 dvi = snap.dedup_vi;
+        const u64 dvb = snap.dedup_vb;
+        const u64 dib = snap.dedup_ib;
         if (batches || merged || dpipe || dpush || dset0 || dvi || dvb || dib) {
             const double f = frames ? double(frames) : 1.0;
             std::printf("Coalescing/frame: multi-draw %.0f merged into %.0f batches; skipped "
@@ -681,40 +633,38 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
 
 /// The window's memory lines: CPU writes over watched pages, memory use, what the draws bound
 /// and how GPU data moved.
-void PrintMemoryTraffic(double window, u32 frames) {
-    BbMem::FaultSites::Report();
-    if (const u64 notes = BbStats::cpu_write_notes.exchange(0)) {
+void PrintMemoryTraffic(double window, u32 frames, const BineFrameStatsSnapshot& snap) {
+    if (const u64 notes = snap.cpu_write_notes) {
         std::printf("Write notices: %.0f/s, %.2f MB/s (libc copies over pages the GPU side "
                     "watches)\n",
-                    notes / window, BbStats::cpu_write_note_bytes.exchange(0) / (window * 1e6));
+                    notes / window, snap.cpu_write_note_bytes / (window * 1e6));
     }
-    if (const u64 fast = BbStats::fast_writer_faults.exchange(0)) {
+    if (const u64 fast = snap.fast_writer_faults) {
         std::printf("Write faults of the game's bookkeeping without a pipeline wait: %.0f/s\n",
                     fast / window);
     }
-    Vulkan::Breadcrumbs::PrintProgress();
-    PrintMemory();
-    if (const u64 draws_n = BbStats::geometry_draws.exchange(0)) {
+    PrintMemory(snap);
+    if (const u64 draws_n = snap.geometry_draws) {
         const double f = 1e6 * double(std::max<u64>(frames, 1));
-        const u64 v0 = BbStats::vertex_bytes[0].exchange(0), v1 = BbStats::vertex_bytes[1].exchange(0);
-        const u64 i0 = BbStats::index_bytes[0].exchange(0), i1 = BbStats::index_bytes[1].exchange(0);
+        const u64 v0 = snap.vertex_bytes[0], v1 = snap.vertex_bytes[1];
+        const u64 i0 = snap.index_bytes[0], i1 = snap.index_bytes[1];
         std::printf("Geometry bound per frame (%llu indexed draws): vertex %.2f MB in VRAM, %.2f MB "
                     "in place (%.0f %%); index %.2f MB in VRAM, %.2f MB in place (%.0f %%)\n",
                     (unsigned long long)(draws_n / std::max<u64>(frames, 1)), v1 / f, v0 / f,
                     100.0 * double(v0) / double(std::max<u64>(v0 + v1, 1)), i1 / f, i0 / f,
                     100.0 * double(i0) / double(std::max<u64>(i0 + i1, 1)));
     }
-    if (const u64 in_place = BbStats::bound_in_place_bytes.exchange(0)) {
+    if (const u64 in_place = snap.bound_in_place_bytes) {
         std::printf("Buffer bindings: %.1f MB/frame in place (%.1f GPU-written), %.1f MB/frame "
                     "VRAM copies\n",
                     in_place / (frames * 1e6),
-                    BbStats::bound_in_place_written_bytes.exchange(0) / (frames * 1e6),
-                    BbStats::bound_vram_bytes.exchange(0) / (frames * 1e6));
+                    snap.bound_in_place_written_bytes / (frames * 1e6),
+                    snap.bound_vram_bytes / (frames * 1e6));
     }
-    const u64 updates = BbStats::gpu_data_updates.exchange(0);
-    const u64 copied_back = BbStats::copied_back_blocks.exchange(0);
-    const u64 readbacks = BbStats::readbacks.exchange(0);
-    const u64 late = BbStats::late_vram_writes.exchange(0);
+    const u64 updates = snap.gpu_data_updates;
+    const u64 copied_back = snap.copied_back_blocks;
+    const u64 readbacks = snap.readbacks;
+    const u64 late = snap.late_vram_writes;
     if (updates + copied_back + readbacks + late != 0) {
         std::printf("GPU data in VRAM: %.1f command writes/s put into it, %.1f exact writes/s "
                     "(labels, CPU bytes beside GPU data), %.1f blocks/s copied back, "
@@ -727,36 +677,37 @@ void PrintMemoryTraffic(double window, u32 frames) {
 /// BB_CP_CENSUS: the compute queues' work per frame and per virtual queue. Counters are exchanged
 /// here; the graphics stream's dispatches are the total minus the compute queues' (the rest of
 /// the window's dispatch count).
-void PrintComputeCensus(double window, u32 frames) {
+void PrintComputeCensus(double window, u32 frames, const BineFrameStatsSnapshot& snap) {
     static const bool on = bb_env_on("BB_CP_CENSUS");
     if (!on) {
         return;
     }
     const double f = double(std::max<u32>(frames, 1));
-    std::array<u64, BbStats::AscCensusQueues> q_subs{}, q_disp{}, q_waits{}, q_blocks{}, q_sig{}, q_semw{},
+    constexpr std::size_t kAscCensusQueues = sizeof(snap.asc_queue_submits) / sizeof(snap.asc_queue_submits[0]);
+    std::array<u64, kAscCensusQueues> q_subs{}, q_disp{}, q_waits{}, q_blocks{}, q_sig{}, q_semw{},
         rel{};
     bool any = false;
     u64 submissions = 0;
-    for (std::size_t i = 0; i < BbStats::AscCensusQueues; ++i) {
-        q_subs[i] = BbStats::asc_queue_submits[i].exchange(0, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < kAscCensusQueues; ++i) {
+        q_subs[i] = snap.asc_queue_submits[i];
         submissions += q_subs[i];
-        q_disp[i] = BbStats::asc_queue_dispatches[i].exchange(0, std::memory_order_relaxed);
-        q_waits[i] = BbStats::asc_queue_waits[i].exchange(0, std::memory_order_relaxed);
-        q_blocks[i] = BbStats::asc_queue_wait_blocks[i].exchange(0, std::memory_order_relaxed);
-        q_sig[i] = BbStats::asc_queue_sem_signals[i].exchange(0, std::memory_order_relaxed);
-        q_semw[i] = BbStats::asc_queue_sem_waits[i].exchange(0, std::memory_order_relaxed);
-        rel[i] = BbStats::asc_queue_releases[i].exchange(0, std::memory_order_relaxed);
+        q_disp[i] = snap.asc_queue_dispatches[i];
+        q_waits[i] = snap.asc_queue_waits[i];
+        q_blocks[i] = snap.asc_queue_wait_blocks[i];
+        q_sig[i] = snap.asc_queue_sem_signals[i];
+        q_semw[i] = snap.asc_queue_sem_waits[i];
+        rel[i] = snap.asc_queue_releases[i];
         any |= q_subs[i] || q_disp[i] || q_waits[i] || q_sig[i] || q_semw[i] || rel[i];
     }
-    const u64 dispatches = BbStats::asc_dispatches.exchange(0, std::memory_order_relaxed);
-    const u64 waits = BbStats::asc_waits.exchange(0, std::memory_order_relaxed);
-    const u64 blocked = BbStats::asc_wait_blocks.exchange(0, std::memory_order_relaxed);
-    const u64 signals = BbStats::asc_sem_signals.exchange(0, std::memory_order_relaxed);
-    const u64 sem_waits = BbStats::asc_sem_waits.exchange(0, std::memory_order_relaxed);
-    const u64 releases = BbStats::asc_releases.exchange(0, std::memory_order_relaxed);
-    const u64 acquires = BbStats::asc_acquires.exchange(0, std::memory_order_relaxed);
+    const u64 dispatches = snap.asc_dispatches;
+    const u64 waits = snap.asc_waits;
+    const u64 blocked = snap.asc_wait_blocks;
+    const u64 signals = snap.asc_sem_signals;
+    const u64 sem_waits = snap.asc_sem_waits;
+    const u64 releases = snap.asc_releases;
+    const u64 acquires = snap.asc_acquires;
     static u64 last_total = 0;
-    const u64 total = BbStats::dispatches.load(std::memory_order_relaxed);
+    const u64 total = snap.dispatches;
     const u64 other = total - last_total > dispatches ? total - last_total - dispatches : 0;
     last_total = total;
     std::printf("Compute census: %.1f submissions, %.1f dispatches, %.1f WAIT_REG_MEM (%.1f "
@@ -767,7 +718,7 @@ void PrintComputeCensus(double window, u32 frames) {
     // Only the queues that carried work get a field (nothing otherwise).
     if (any) {
         std::printf("Compute census queues:");
-        for (std::size_t i = 0; i < BbStats::AscCensusQueues; ++i) {
+        for (std::size_t i = 0; i < kAscCensusQueues; ++i) {
             if (!(q_subs[i] || q_disp[i] || q_waits[i] || q_sig[i] || q_semw[i] || rel[i])) {
                 continue;
             }
@@ -782,80 +733,80 @@ void PrintComputeCensus(double window, u32 frames) {
 
 /// The window's lines on the game's side: its waits, heaps, Gnm submissions and fences, sleeps
 /// and the guest memory the GPU side hands out.
-void PrintGuestSide(double window, u32 frames) {
+void PrintGuestSide(double window, u32 frames, const BineFrameStatsSnapshot& snap) {
     BbKernel::ReportEqueueWaits(frames);
     if (static int heap_reports = 0; ++heap_reports % 6 == 1) {
         BbHeapSites::Report();
     }
-    runtime_wait_report(frames);
-    for (std::size_t i = 0; i < BbStats::range_allocators.size(); ++i) {
-        if (const u64 a = BbStats::range_allocators[i].load()) {
+    BinePs4::Host::WaitReport(double(frames));
+    for (std::size_t i = 0; i < 4; ++i) {
+        if (const u64 a = snap.range_allocators[i]) {
             std::printf("%s %#llx: %llu live, %.1f MB", i ? ";" : "GPU range allocators:",
-                        (unsigned long long)a, (unsigned long long)BbStats::range_live[i].load(),
-                        BbStats::range_bytes[i].load() / 1e6);
+                        (unsigned long long)a, (unsigned long long)snap.range_live[i],
+                        snap.range_bytes[i] / 1e6);
         }
     }
-    if (BbStats::range_allocators[0].load()) {
+    if (snap.range_allocators[0]) {
         std::printf("\n");
     }
-    PrintComputeCensus(window, frames);
+    PrintComputeCensus(window, frames, snap);
     std::printf("Gnm: %.1f sceGnmSubmitDone/frame, %.1f sceGnmAreSubmitsAllowed/frame, %.1f refused/frame; "
                 "guest waited for the previous frame %.1fx %.2f ms/frame; %.1f compute queue submissions/frame\n",
-                BbStats::submit_done_calls.exchange(0) / double(frames),
-                BbStats::submits_allowed_queries.exchange(0) / double(frames),
-                BbStats::submits_refused.exchange(0) / double(frames),
-                BbStats::gnm_frame_waits.exchange(0) / double(frames),
-                BbStats::gnm_frame_wait_ns.exchange(0) / (1e6 * double(frames)),
-                BbStats::asc_submits.exchange(0) / double(frames));
+                snap.submit_done_calls / double(frames),
+                snap.submits_allowed_queries / double(frames),
+                snap.submits_refused / double(frames),
+                snap.gnm_frame_waits / double(frames),
+                snap.gnm_frame_wait_ns / (1e6 * double(frames)),
+                snap.asc_submits / double(frames));
     std::printf("EOP fences: %llu decoded, %llu labels written, %lld pending; %.1f labels/frame "
                 "written by the GPU\n",
-                (unsigned long long)BbStats::eop_decoded.load(),
-                (unsigned long long)BbStats::eop_written.load(),
-                (long long)(BbStats::eop_decoded.load() - BbStats::eop_written.load()),
-                BbStats::gpu_labels.exchange(0) / double(frames));
-    const u64 early = BbStats::idle_flushes.exchange(0);
-    const u64 draining = BbStats::drain_flushes.exchange(0);
+                (unsigned long long)snap.eop_decoded,
+                (unsigned long long)snap.eop_written,
+                (long long)(snap.eop_decoded - snap.eop_written),
+                snap.gpu_labels / double(frames));
+    const u64 early = snap.idle_flushes;
+    const u64 draining = snap.drain_flushes;
     if (early || draining) {
         std::printf("Honest labels: %.1f submissions/frame sent early (GPU idle), %.1f as the "
                     "GPU reached the last one\n",
                     early / double(frames), draining / double(frames));
     }
-    if (const u64 stream = BbStats::stream_submits.exchange(0)) {
+    if (const u64 stream = snap.stream_submits) {
         std::printf("Stream submit: %.1f submissions/frame sent mid-decode (GPU idle)\n",
                     stream / double(frames));
     }
-    if (const u64 idle = BbStats::game_vk_idle_flushes.exchange(0);
-        idle != 0 || BbStats::game_vk_idle_checks.load(std::memory_order_relaxed) != 0) {
-        const u64 caps = BbStats::game_vk_idle_caps.exchange(0);
-        const u64 checks = BbStats::game_vk_idle_checks.exchange(0);
-        const u64 busy = BbStats::game_vk_idle_busy.exchange(0);
+    if (const u64 idle = snap.game_vk_idle_flushes;
+        idle != 0 || snap.game_vk_idle_checks != 0) {
+        const u64 caps = snap.game_vk_idle_caps;
+        const u64 checks = snap.game_vk_idle_checks;
+        const u64 busy = snap.game_vk_idle_busy;
         std::printf("Game VK idle flush: %.1f submissions/frame sent mid-DCB (GPU idle) + %.1f at "
                     "the cap; %.1f checks/frame, %.1f%% found the GPU busy\n",
                     idle / double(frames), caps / double(frames), checks / double(frames),
                     checks != 0 ? 100.0 * double(busy) / double(checks) : 0.0);
     }
     uint64_t sleeps = 0, sleep_ns = 0;
-    runtime_sleep_stats(&sleeps, &sleep_ns);
+    BinePs4::Host::SleepStats(&sleeps, &sleep_ns);
     if (sleeps != 0 && frames != 0) {
         std::printf("Guest sleeps per frame: %.1f, %.2f ms\n", sleeps / double(frames),
                     sleep_ns / (frames * 1e6));
     }
-    if (const u64 copies = BbStats::shadow_copies.exchange(0)) {
+    if (const u64 copies = snap.shadow_copies) {
         std::printf("Shadow copies: %.0f/frame, %.1f MB/frame (in-place data the CPU writes, "
                     "copied into VRAM for reading)\n",
-                    copies / double(frames), BbStats::shadow_bytes.exchange(0) / (frames * 1e6));
+                    copies / double(frames), snap.shadow_bytes / (frames * 1e6));
     }
-    if (const u64 copies = BbStats::write_shadow_copies.exchange(0)) {
+    if (const u64 copies = snap.write_shadow_copies) {
         std::printf("Write shadows: %.0f/frame, %.1f KB/frame, %.0f bindings/frame read them, %.0f "
                     "small in-place reads without one (in-place GPU writes copied into VRAM after "
                     "their dispatch)\n",
-                    copies / double(frames), BbStats::write_shadow_bytes.exchange(0) / (frames * 1e3),
-                    BbStats::write_shadow_hits.exchange(0) / double(frames),
-                    BbStats::write_shadow_misses.exchange(0) / double(frames));
+                    copies / double(frames), snap.write_shadow_bytes / (frames * 1e3),
+                    snap.write_shadow_hits / double(frames),
+                    snap.write_shadow_misses / double(frames));
     }
-    if (const u64 allocs = BbStats::gpu_range_allocs.exchange(0)) {
+    if (const u64 allocs = snap.gpu_range_allocs) {
         std::printf("Guest GPU memory: %.0f ranges/s handed out, %.2f MB/s\n", allocs / window,
-                    BbStats::gpu_range_alloc_bytes.exchange(0) / (window * 1e6));
+                    snap.gpu_range_alloc_bytes / (window * 1e6));
     }
 }
 
@@ -895,9 +846,11 @@ void OnFlipStats() {
     intervals.push_back(frame_ms);
     last_flip = now;
 
-    const FlipCounters counters = ReadFlipCounters();
-    PrintStall(frame_ms, counters, last);
-    WriteFrameLog(now, frame_ms, counters, last);
+    BineFrameStatsSnapshot flip_snap{};
+    BinePs4::Telemetry()->read_frame_stats(&flip_snap, 0);
+    const FlipCounters counters = ReadFlipCounters(flip_snap);
+    PrintStall(frame_ms, counters, last, flip_snap);
+    WriteFrameLog(now, frame_ms, counters, last, flip_snap);
     last = counters;
 
     ++frames;
@@ -905,17 +858,19 @@ void OnFlipStats() {
     if (window < 5.0) {
         return;
     }
-    PrintFrameLine(window, frames, worst_ms);
-    SkipCensus::Report(frames);
-    PrintMemoryTraffic(window, frames);
-    PrintGuestSide(window, frames);
+    BineFrameStatsSnapshot window_snap{};
+    BinePs4::Telemetry()->read_frame_stats(&window_snap, 1);
+    PrintFrameLine(window, frames, worst_ms, window_snap);
+    PrintMemoryTraffic(window, frames, window_snap);
+    PrintGuestSide(window, frames, window_snap);
     // bbport: parallel Vulkan recording (vk_scheduler.h): command buffer segments.
-    if (const u64 submits = Vulkan::Scheduler::recorded_submissions.exchange(0)) {
-        const u64 segments = Vulkan::Scheduler::recorded_segments.exchange(0);
+    if (const u64 submits = window_snap.recorded_submissions) {
+        const u64 segments = window_snap.recorded_segments;
         std::printf("Recording: %.1f submissions/frame, %.2f command buffers each\n",
                     frames ? double(submits) / frames : 0.0, double(segments) / submits);
     }
-    BbWaitTrace::Report(window);
+    BinePs4::Telemetry()->print_window_reports(window, frames,
+                                               window_snap.ready_details_wanted ? 1 : 0);
     PrintPacing(intervals);
     intervals.clear();
     window_start = now;

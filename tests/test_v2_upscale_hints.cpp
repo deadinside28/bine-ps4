@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "render/v2_bind_image.h"
+#include "shader/core/shader_c_abi.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
@@ -37,8 +38,13 @@ struct Builder {
     Program program;
     Plan::Plan plan;
 
-    Builder() : program{&GcnRegisterModel()} {
+    Builder() : program{&CoreRegModel()} {
         program.blocks.emplace_back();
+    }
+    static const Ir::RegisterModel& CoreRegModel() noexcept {
+        static const Ir::RegisterModel model =
+            CoreAbi::ToRegisterModel(GcnAbiRegisterModel());
+        return model;
     }
     Block& B() {
         return program.blocks[0];
@@ -115,7 +121,10 @@ struct Builder {
                      const Spirv::FragmentStageInfo* fragment = nullptr) {
         plan.node_slots.resize(program.mem.size(), Plan::NoSlot);
         plan.node_sampler_slots.resize(program.mem.size(), Plan::NoSlot);
-        return Plan::AnalyzeUpscale(program, plan, stage, vertex, fragment);
+        auto wrapped = CoreAbi::WrapExternalIr(program);
+        const Ps4Abi::IrProgram abi_ir = Ps4Abi::IrProgram::NonOwning(wrapped.get());
+        return CoreAbi::ToUpscaleHints(
+            Plan::AnalyzeUpscale(abi_ir, plan, stage, vertex, fragment).ToAbi());
     }
 };
 

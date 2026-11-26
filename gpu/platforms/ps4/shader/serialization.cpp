@@ -4,7 +4,7 @@
 // cache (render/pipeline_store.h). Info is stored as its persistent prefix, the flattened user
 // data and the SRT walker (its machine code); a specialization field by field.
 
-#include "common/serdes.h"
+#include "platform/ps4_serdes.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/specialization.h"

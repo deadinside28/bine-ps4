@@ -11,7 +11,6 @@
 #include <fmt/format.h>
 
 #include "bbport_free_check.h"
-#include "bbport_toggles.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
@@ -19,10 +18,8 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_verify.h"
-#include "memory/chunk_epoch.h"
 #include "platform/interrupts.h"
-#include "render/vk_draw_pipe.h"
-#include "render/rasterizer.h"
+#include "platform/ps4_host_bridge.h"
 
 namespace BbCp {
 
@@ -43,11 +40,37 @@ bool CpCensus() {
     return on;
 }
 
-void NoteAsc(u32 queue, std::atomic<u64>& total,
-             std::array<std::atomic<u64>, BbStats::AscCensusQueues>& per_queue) {
-    total.fetch_add(1, std::memory_order_relaxed);
-    if (queue < per_queue.size()) {
-        per_queue[queue].fetch_add(1, std::memory_order_relaxed);
+template <typename Fn>
+void SignalAfterGpuBridge(Vulkan::Rasterizer* rast, Fn&& fn, u64 waddr = 0, u64 wval = 0,
+                          u32 wbytes = 0) {
+    if (!rast) return;
+    using Decayed = std::decay_t<Fn>;
+    auto* heap = new Decayed(std::forward<Fn>(fn));
+    BinePs4::Render()->rasterizer_signal_after_gpu(
+        rast,
+        +[](void* ctx) { (*static_cast<Decayed*>(ctx))(); },
+        heap,
+        +[](void* ctx) { delete static_cast<Decayed*>(ctx); },
+        waddr, wval, wbytes);
+}
+
+template <typename Fn>
+void ScopeMarker(Vulkan::Rasterizer* rast, fmt::string_view fmt_str, fmt::format_args args,
+                 Fn&& fn) {
+    if (BinePs4::Render()->rasterizer_host_markers_enabled(rast) != 0) {
+        const std::string formatted = fmt::vformat(fmt_str, args);
+        BinePs4::Render()->rasterizer_scope_marker_begin(rast, formatted.c_str(), 0);
+        fn();
+        BinePs4::Render()->rasterizer_scope_marker_end(rast, 0);
+    } else {
+        fn();
+    }
+}
+
+void NoteAsc(u32 queue, u32 total_id, u32 queue_id) {
+    BinePs4::Stats::Add(total_id, 1);
+    if (queue < 64) {
+        BinePs4::Stats::Add(queue_id, 1, queue);
     }
 }
 
@@ -75,8 +98,9 @@ void WriteRelease(const ReleaseMem& release, const auto& irq, Vulkan::Rasterizer
         break;
     case DataSel::GdsStore:
         ASSERT_MSG(rasterizer, "RELEASE_MEM of GDS words without the renderer");
-        rasterizer->CopyBuffer(address, release.GdsIndex(), release.GdsDwords() * sizeof(u32),
-                               false, true);
+        BinePs4::Render()->rasterizer_copy_buffer(
+            rasterizer, address, release.GdsIndex(),
+            static_cast<u32>(release.GdsDwords() * sizeof(u32)), 0, 1);
         break;
     }
     if (release.Int() != IntSel::None) {
@@ -100,23 +124,24 @@ void ReleaseMemTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const u32 pipe_id = task.pipe_id;
     const auto irq = [pipe_id] { BbIrq::Raise(static_cast<BbIrq::Line>(pipe_id)); };
     const bool interrupts = release.Int() != IntSel::None;
-    rasterizer.ProcessDownloadImages();
+    BinePs4::Render()->rasterizer_process_download_images(&rasterizer);
     if (release.Data() == DataSel::GpuClock64 && !interrupts &&
-        rasterizer.WriteTimestampOnGpu(release.Address(), true)) {
+        BinePs4::Render()->rasterizer_write_timestamp_on_gpu(&rasterizer, release.Address(), 1) !=
+            0) {
         return;
     }
     if ((release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64) && !interrupts &&
-        rasterizer.WriteLabelOnGpu(release.Address(),
-                                   release.Data() == DataSel::Data32 ? release.Value32()
-                                                                     : release.Value64(),
-                                   release.Data() == DataSel::Data32 ? 4 : 8)) {
+        BinePs4::Render()->rasterizer_write_label_on_gpu(
+            &rasterizer, release.Address(),
+            release.Data() == DataSel::Data32 ? release.Value32() : release.Value64(),
+            release.Data() == DataSel::Data32 ? 4 : 8) != 0) {
         Diagnostics::NoteLabel(Diagnostics::LabelStep::ComputeOnGpu, release.Address(),
                                release.Value64(), release.Data() == DataSel::Data32 ? 4 : 8);
         return;
     }
     const bool writes = release.Data() != DataSel::None;
-    rasterizer.SignalAfterGpu([release, irq] { WriteRelease(release, irq, nullptr); },
-                              writes ? release.Address() : 0, release.Value64());
+    SignalAfterGpuBridge(&rasterizer, [release, irq] { WriteRelease(release, irq, nullptr); },
+                         writes ? release.Address() : 0, release.Value64());
 }
 
 /// Packets that run in stream order without the draw recording thread being idle: they only
@@ -148,7 +173,7 @@ bool Pipelined(Op op, const u32* body) {
 } // namespace
 
 CommandProcessor::Status CommandProcessor::RunCompute(Work& work) {
-    auto& ring = asc_queues[Common::SlotId{work.queue - 1}];
+    auto& ring = asc_queues[BinePs4::SlotId{work.queue - 1}];
     Walk& walk = work.walk;
     if (!work.started) {
         work.started = true;
@@ -230,7 +255,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
                                                  u32 body_words) {
     const u32* body = packet + 1;
     const Op op = Header{packet[0]}.Opcode();
-    auto& ring = asc_queues[Common::SlotId{work.queue - 1}];
+    auto& ring = asc_queues[BinePs4::SlotId{work.queue - 1}];
     // BB_CP_CENSUS: a packet that returned Wait is tried again; count it once.
     const bool census = CpCensus();
     const bool retry = census && work.waiting_at == packet;
@@ -239,12 +264,12 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     }
     // BB_POST_THREAD: compute packets run after the graphics draws queued for packing.
     if (rasterizer) {
-        rasterizer->FlushPostThread();
+        BinePs4::Render()->rasterizer_flush_post_thread(rasterizer);
     }
     // The graphics queue's draws go on being recorded while compute packets are decoded (a game
     // with compute queues interleaves them every frame); only the rest waits for them.
     if (rasterizer && !Pipelined(op, body)) {
-        rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute);
+        BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, 258u /* ReasonCompute */);
     }
     switch (op) {
     case Op::Nop:
@@ -252,7 +277,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         break;
     case Op::AcquireMem:
         if (CpCensus()) {
-            BbStats::asc_acquires.fetch_add(1, std::memory_order_relaxed);
+            BinePs4::Stats::Add(BINE_STAT_ASC_ACQUIRES, 1);
         }
         break;
     case Op::IndirectBuffer: {
@@ -290,15 +315,19 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             BbGnmAdmitContracts::NoteGpuCommandWrite(dma.DstAddress(), dma.Bytes());
         }
         if (dma.SrcIsMemory()) {
-            rasterizer->NotePendingRead(dma.SrcAddress(), dma.Bytes());
+            BinePs4::Render()->rasterizer_note_pending_read(rasterizer, dma.SrcAddress(),
+                                                            dma.Bytes());
         }
-        if (rasterizer->RunInOrder(&Tasks::DmaDataTask, &dma, sizeof(dma),
-                                   BbToggle::PipelinedMemoryWrites, false) &&
+        if (BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::DmaDataTask), &dma,
+                sizeof(dma), BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0 &&
             dma.DstIsMemory()) {
-            rasterizer->NotePendingGpuWrite(dma.DstAddress(), dma.Bytes());
+            BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, dma.DstAddress(),
+                                                                 dma.Bytes());
         }
         if (dma.DstIsMemory()) {
-            rasterizer->NoteCopyIntoMemory(dma.DstAddress(), dma.Bytes());
+            BinePs4::Render()->rasterizer_note_copy_into_memory(rasterizer, dma.DstAddress(),
+                                                                  dma.Bytes());
         }
         break;
     }
@@ -336,9 +365,10 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     case Op::DispatchDirect: {
         if (const auto it = std::ranges::find(work.patches, packet, &Work::IndirectPatch::packet);
             it != work.patches.end()) {
-            rasterizer->DispatchIndirect(it->args, 0, DispatchDimsBytes);
+            BinePs4::Render()->rasterizer_dispatch_indirect(rasterizer, it->args, 0,
+                                                            DispatchDimsBytes, nullptr, 0);
             if (CpCensus()) {
-                NoteAsc(work.queue, BbStats::asc_dispatches, BbStats::asc_queue_dispatches);
+                NoteAsc(work.queue, BINE_STAT_ASC_DISPATCHES, BINE_STAT_ASC_QUEUE_DISPATCHES);
             }
             break;
         }
@@ -349,12 +379,14 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         cs.dispatch_initiator = body[3];
         if (rasterizer && (cs.dispatch_initiator & 1)) {
             if (CpCensus()) {
-                NoteAsc(work.queue, BbStats::asc_dispatches, BbStats::asc_queue_dispatches);
+                NoteAsc(work.queue, BINE_STAT_ASC_DISPATCHES, BINE_STAT_ASC_QUEUE_DISPATCHES);
             }
             const void* at = packet;
             const u32 vqid = work.queue - 1;
-            rasterizer->ScopeMarker("asc[{}]:{}:DispatchDirect", fmt::make_format_args(vqid, at),
-                                    [&] { rasterizer->DispatchDirect(); });
+            ScopeMarker(rasterizer, "asc[{}]:{}:DispatchDirect", fmt::make_format_args(vqid, at),
+                        [&] {
+                            BinePs4::Render()->rasterizer_dispatch_direct(rasterizer, nullptr, 0);
+                        });
         }
         break;
     }
@@ -363,13 +395,15 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         const VAddr args = body[0] | u64(body[1] & 0xFFFF) << 32;
         if (rasterizer && (GetCsRegs().dispatch_initiator & 1)) {
             if (CpCensus()) {
-                NoteAsc(work.queue, BbStats::asc_dispatches, BbStats::asc_queue_dispatches);
+                NoteAsc(work.queue, BINE_STAT_ASC_DISPATCHES, BINE_STAT_ASC_QUEUE_DISPATCHES);
             }
             const void* at = packet;
             const u32 vqid = work.queue - 1;
-            rasterizer->ScopeMarker("asc[{}]:{}:DispatchIndirect",
-                                    fmt::make_format_args(vqid, at),
-                                    [&] { rasterizer->DispatchIndirect(args, 0, DispatchDimsBytes); });
+            ScopeMarker(
+                rasterizer, "asc[{}]:{}:DispatchIndirect", fmt::make_format_args(vqid, at), [&] {
+                    BinePs4::Render()->rasterizer_dispatch_indirect(rasterizer, args, 0,
+                                                                    DispatchDimsBytes, nullptr, 0);
+                });
         }
         break;
     }
@@ -386,21 +420,23 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             // The same write as the graphics queue's: a BB_GAME_ASYNC snapshot over the range is
             // stale once it lands, and a publisher reading across it must not keep torn tables.
             BbGameAsync::BeginGpuMemWrite();
-            BbMem::ChunkEpoch::Bump(address, bytes);
+            BinePs4::ChunkEpoch::Bump(address, bytes);
             std::memcpy(reinterpret_cast<void*>(address), values, bytes);
             BbGameAsync::EndGpuMemWrite();
             break;
         }
         // In order with the draws and dispatches (on the recording thread when in use).
         BbGameAsync::BeginGpuMemWrite();
-        BbMem::ChunkEpoch::Bump(address, bytes);
+        BinePs4::ChunkEpoch::Bump(address, bytes);
         const bool queued =
-            rasterizer->RunInOrder(&Tasks::WriteDataTask, packet, (body_words + 1) * sizeof(u32),
-                                   BbToggle::PipelinedMemoryWrites, false);
+            BinePs4::Render()->rasterizer_run_in_order(
+                rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::WriteDataTask),
+                packet, (body_words + 1) * sizeof(u32), BinePs4::Toggle::PipelinedMemoryWrites,
+                0) != 0;
         BbGameAsync::EndGpuMemWrite();
         if (queued) {
             NotePendingWrite(address, values, bytes);
-            rasterizer->NotePendingGpuWrite(address, bytes);
+            BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, address, bytes);
         }
         break;
     }
@@ -410,28 +446,32 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(semaphore.Address()),
                                                      sizeof(u64));
             if (census) {
-                NoteAsc(work.queue, BbStats::asc_sem_signals, BbStats::asc_queue_sem_signals);
+                NoteAsc(work.queue, BINE_STAT_ASC_SEM_SIGNALS, BINE_STAT_ASC_QUEUE_SEM_SIGNALS);
             }
             // In stream order: after the dispatches recorded before it.
             if (rasterizer && MemSemaphoreInOrder()) {
-                rasterizer->RunInOrder(&Tasks::MemSemaphoreSignalTask, &semaphore,
-                                       sizeof(semaphore), BbToggle::PipelinedTasks, false);
+                BinePs4::Render()->rasterizer_run_in_order(
+                    rasterizer,
+                    reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::MemSemaphoreSignalTask),
+                    &semaphore, sizeof(semaphore), BinePs4::Toggle::PipelinedTasks, 0);
             } else {
                 semaphore.Signal();
             }
             break;
         }
         if (census && !retry) {
-            NoteAsc(work.queue, BbStats::asc_sem_waits, BbStats::asc_queue_sem_waits);
+            NoteAsc(work.queue, BINE_STAT_ASC_SEM_WAITS, BINE_STAT_ASC_QUEUE_SEM_WAITS);
         }
         while (!semaphore.Signaled()) {
             // A signal still on the recording thread (or waiting for unsubmitted work).
-            if (rasterizer && !rasterizer->DrawPipeIdle()) {
-                rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute);
+            if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
+                BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer,
+                                                              258u /* ReasonCompute */);
                 continue;
             }
-            if (rasterizer && rasterizer->HasUnsubmittedSignals()) {
-                rasterizer->Flush();
+            if (rasterizer &&
+                BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0) {
+                BinePs4::Render()->rasterizer_flush(rasterizer);
             }
             if (census) {
                 work.waiting_at = packet;
@@ -448,10 +488,10 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         const auto wait = WaitRegMem::From(body);
         ASSERT_MSG(!wait.Pfp(), "compute WAIT_REG_MEM on the PFP");
         // A fence handed to the recording thread counts as written (stream order).
-        if (u32 value; wait.Memory() && !BbToggle::Disabled(BbToggle::PendingFenceWaits) &&
+        if (u32 value; wait.Memory() && !BinePs4::Toggle::Disabled(BinePs4::Toggle::PendingFenceWaits) &&
                        PendingFenceValue(wait.Address(), value) && wait.TestValue(value)) {
             if (census && !retry) {
-                NoteAsc(work.queue, BbStats::asc_waits, BbStats::asc_queue_waits);
+                NoteAsc(work.queue, BINE_STAT_ASC_WAITS, BINE_STAT_ASC_QUEUE_WAITS);
             }
             if (census) {
                 work.waiting_at = nullptr;
@@ -459,21 +499,23 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             break;
         }
         if (census && !retry) {
-            NoteAsc(work.queue, BbStats::asc_waits, BbStats::asc_queue_waits);
+            NoteAsc(work.queue, BINE_STAT_ASC_WAITS, BINE_STAT_ASC_QUEUE_WAITS);
         }
         while (!wait.Test(regs.reg_array.data())) {
-            if (rasterizer && !rasterizer->DrawPipeIdle()) {
-                rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute);
+            if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
+                BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer,
+                                                              258u /* ReasonCompute */);
                 continue;
             }
             // The value may come from a fence waiting for work not submitted.
-            if (rasterizer && rasterizer->HasUnsubmittedSignals()) {
-                rasterizer->Flush();
+            if (rasterizer &&
+                BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0) {
+                BinePs4::Render()->rasterizer_flush(rasterizer);
             }
             if (census) {
                 work.waiting_at = packet;
                 if (!retry) {
-                    NoteAsc(work.queue, BbStats::asc_wait_blocks, BbStats::asc_queue_wait_blocks);
+                    NoteAsc(work.queue, BINE_STAT_ASC_WAIT_BLOCKS, BINE_STAT_ASC_QUEUE_WAIT_BLOCKS);
                 }
             }
             return Step::Wait;
@@ -486,7 +528,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
     case Op::ReleaseMem: {
         const auto release = ReleaseMem::From(body);
         if (census) {
-            NoteAsc(work.queue, BbStats::asc_releases, BbStats::asc_queue_releases);
+            NoteAsc(work.queue, BINE_STAT_ASC_RELEASES, BINE_STAT_ASC_QUEUE_RELEASES);
         }
         if (release.Data() != DataSel::None && release.Data() != DataSel::GdsStore) {
             // The pipelined path below never reaches ReleaseMemory().
@@ -499,8 +541,9 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         }
         if (rasterizer && Pipelined(op, body)) {
             const ReleaseTask task{release, ring.pipe};
-            if (rasterizer->RunInOrder(&ReleaseMemTask, &task, sizeof(task),
-                                       BbToggle::PipelinedTasks, false) &&
+            if (BinePs4::Render()->rasterizer_run_in_order(
+                    rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&ReleaseMemTask), &task,
+                    sizeof(task), BinePs4::Toggle::PipelinedTasks, 0) != 0 &&
                 (release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64)) {
                 DropReachedFences();
                 NotePending(release.Address(), release.Value64(),
@@ -510,8 +553,9 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             // on a compute context's counter). The work before it goes to the GPU now instead of
             // with the rest of the frame (BB_COMPUTE_RELEASE_FLUSH=0: as before).
             static const bool flush = !bb_env_off("BB_COMPUTE_RELEASE_FLUSH");
-            if (flush && release.Data() != DataSel::None && rasterizer->PipeSignals()) {
-                rasterizer->RequestSignalFlush();
+            if (flush && release.Data() != DataSel::None &&
+                BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
+                BinePs4::Render()->rasterizer_request_signal_flush(rasterizer);
             }
             break;
         }
@@ -535,30 +579,31 @@ void CommandProcessor::ReleaseMemory(const ReleaseMem& release, u32 pipe_id) {
     // Written once the GPU has finished the work before it (a GDS store needs
     // the GPU copy recorded here instead).
     if (rasterizer && release.Data() != DataSel::GdsStore) {
-        rasterizer->ProcessDownloadImages();
+        BinePs4::Render()->rasterizer_process_download_images(rasterizer);
         if (release.Data() == DataSel::GpuClock64 && !interrupts &&
-            rasterizer->WriteTimestampOnGpu(release.Address(), true)) {
+            BinePs4::Render()->rasterizer_write_timestamp_on_gpu(rasterizer, release.Address(),
+                                                                 1) != 0) {
             return;
         }
         // A label without an interrupt is written by the GPU (end of pipe).
         if ((release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64) &&
             !interrupts &&
-            rasterizer->WriteLabelOnGpu(release.Address(),
-                                        release.Data() == DataSel::Data32 ? release.Value32()
-                                                                          : release.Value64(),
-                                        release.Data() == DataSel::Data32 ? 4 : 8)) {
+            BinePs4::Render()->rasterizer_write_label_on_gpu(
+                rasterizer, release.Address(),
+                release.Data() == DataSel::Data32 ? release.Value32() : release.Value64(),
+                release.Data() == DataSel::Data32 ? 4 : 8) != 0) {
             Diagnostics::NoteLabel(Diagnostics::LabelStep::ComputeOnGpu, release.Address(),
                                    release.Value64(), release.Data() == DataSel::Data32 ? 4 : 8);
             return;
         }
         const bool writes = release.Data() != DataSel::None;
-        rasterizer->SignalAfterGpu([release, irq] { WriteRelease(release, irq, nullptr); },
-                                   writes ? release.Address() : 0, release.Value64());
+        SignalAfterGpuBridge(rasterizer, [release, irq] { WriteRelease(release, irq, nullptr); },
+                             writes ? release.Address() : 0, release.Value64());
         return;
     }
     // Copies and graphics fences deferred to the recording thread precede writes the guest sees.
     if (rasterizer) {
-        rasterizer->WaitHostCopies();
+        BinePs4::Render()->rasterizer_wait_host_copies(rasterizer);
     }
     if (release.Data() != DataSel::None && release.Data() != DataSel::GdsStore) {
         const u64 value = release.Value64();
@@ -566,7 +611,7 @@ void CommandProcessor::ReleaseMemory(const ReleaseMem& release, u32 pipe_id) {
                            BbFreeCheck::ReleaseMem);
     }
     if (rasterizer) {
-        rasterizer->ProcessDownloadImages();
+        BinePs4::Render()->rasterizer_process_download_images(rasterizer);
     }
     WriteRelease(release, irq, rasterizer);
 }

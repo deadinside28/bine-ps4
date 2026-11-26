@@ -13,10 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "bbport_toggles.h"
-#include "common/assert.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/decoder.h"
-#include "memory/chunk_epoch.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/frontend/instruction.h"
 
@@ -149,7 +147,7 @@ thread_local std::unique_ptr<FastFetchTable> fast_fetch_table;
 
 bool FastFetchOn() {
     static const bool enabled = !bb_env_off("BB_FAST_FETCH_CACHE");
-    return enabled && !BbToggle::Disabled(BbToggle::FetchShaderCache);
+    return enabled && !BinePs4::Toggle::Disabled(BinePs4::Toggle::FetchShaderCache);
 }
 
 size_t FastFetchBase(const u32* code) {
@@ -186,21 +184,21 @@ const FetchShaderData* FastFetchLookup(const u32* code) {
     // Only a chunk digest vouches for the words: a global-epoch stamp (an untrapped range, or
     // BB_CHUNK_COHERENCE off/shadow) does not see a direct store and must compare the words.
     const bool chunkStamped =
-        BbMem::ChunkEpoch::GetMode() == BbMem::ChunkEpoch::Mode::On &&
-        (entry->stamp & BbMem::ChunkEpoch::GlobalFlag) == 0;
-    if (chunkStamped && BbMem::ChunkEpoch::StampHolds(entry->stamp, address, entry->bytes)) {
+        BinePs4::ChunkEpoch::GetMode() == BinePs4::ChunkEpoch::Mode::On &&
+        (entry->stamp & BinePs4::ChunkEpoch::GlobalFlag) == 0;
+    if (chunkStamped && BinePs4::ChunkEpoch::StampHolds(entry->stamp, address, entry->bytes)) {
         return &entry->data;
     }
     // The words are still the parse's: the stamp only lagged (a trap lifted, another chunk
     // moved). Take the snapshot before the compare and bless the words only if the range did
     // not change while they were compared: a write landing between the compare and a stamp
     // taken after it would leave the parse of the old words covered by a fresh stamp.
-    const auto bine_before = BbMem::ChunkEpoch::CaptureStamp(address, entry->bytes);
+    const auto bine_before = BinePs4::ChunkEpoch::CaptureStamp(address, entry->bytes);
     if (std::memcmp(code, entry->words.data(), entry->bytes) != 0) {
         return nullptr;
     }
     const u64 bine_stamp = bine_before.Finalize(address, entry->bytes);
-    if (BbMem::ChunkEpoch::StampNow(address, entry->bytes) != bine_stamp) {
+    if (BinePs4::ChunkEpoch::StampNow(address, entry->bytes) != bine_stamp) {
         return nullptr;
     }
     entry->stamp = bine_stamp;
@@ -260,7 +258,7 @@ const FetchShaderData* ParseFetchShaderRef(const Shader::Info& info) {
             const u32 bytes = dwords * sizeof(u32);
             // Taken before the copy: a write between the two leaves the stamp stale, never fresh.
             const auto stamp =
-                BbMem::ChunkEpoch::CaptureStamp(reinterpret_cast<VAddr>(code), bytes);
+                BinePs4::ChunkEpoch::CaptureStamp(reinterpret_cast<VAddr>(code), bytes);
             std::vector<u32> words(code, code + dwords);
             // The game may rewrite the last word between the scan and the copy, making the
             // decoder take a literal past the program: zero guard dwords keep that inside the
@@ -282,7 +280,7 @@ const FetchShaderData* ParseFetchShaderRef(const Shader::Info& info) {
         };
         thread_local std::unordered_map<const u32*, CachedParse> cache;
         if (const auto it = cache.find(code);
-            !BbToggle::Disabled(BbToggle::FetchShaderCache) && it != cache.end() &&
+            !BinePs4::Toggle::Disabled(BinePs4::Toggle::FetchShaderCache) && it != cache.end() &&
             std::memcmp(code, it->second.code.data(), it->second.code.size() * sizeof(u32)) == 0) {
             return &it->second.data;
         }

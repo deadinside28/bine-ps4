@@ -61,9 +61,36 @@ inline constinit std::atomic<const BineGuestMemoryOps*> g_guest_memory{nullptr};
 inline constinit std::atomic<const BineGameHints*> g_game_hints{nullptr};
 inline constinit std::atomic<const BineModHostOps*> g_mod_host{nullptr};
 inline constinit std::atomic<const BineRuntimeServices*> g_runtime_services{nullptr};
+inline constinit std::atomic<const BineCoherenceOps*> g_coherence_ops{nullptr};
+inline constinit std::atomic<const BineTelemetryOps*> g_telemetry_ops{nullptr};
+inline constinit std::atomic<const BineSettingsOps*> g_settings_ops{nullptr};
+inline constinit std::atomic<const BineReadyOps*> g_ready_ops{nullptr};
+inline constinit std::atomic<const BineGameVkDirectOps*> g_game_vk_ops{nullptr};
+inline constinit std::atomic<const BineRenderHostOps*> g_render_ops{nullptr};
+inline constinit std::atomic<const BineGpuHostApi*> g_gpu_host{nullptr};
+inline constinit std::atomic<const BinePs4RuntimeOps*> g_ps4_runtime_ops{nullptr};
+inline constinit std::atomic<const BineFrontendUiHooks*> g_frontend_ui_hooks{nullptr};
+
+inline void RegisterFrontendUiHooks(const BineFrontendUiHooks* hooks) noexcept {
+    if (hooks) {
+        g_frontend_ui_hooks.store(hooks, std::memory_order_release);
+    }
+}
 
 inline void SetCoreApi(const BineCoreApi* api) noexcept {
     g_core_api.store(api, std::memory_order_release);
+    if (api && api->struct_size >= sizeof(BineCoreApi)) {
+        if (api->coherence_ops) g_coherence_ops.store(api->coherence_ops, std::memory_order_release);
+        if (api->telemetry_ops) g_telemetry_ops.store(api->telemetry_ops, std::memory_order_release);
+        if (api->settings_ops) g_settings_ops.store(api->settings_ops, std::memory_order_release);
+        if (api->ready_ops) g_ready_ops.store(api->ready_ops, std::memory_order_release);
+        if (api->game_vk_ops) g_game_vk_ops.store(api->game_vk_ops, std::memory_order_release);
+        if (api->render_ops) g_render_ops.store(api->render_ops, std::memory_order_release);
+        if (api->gpu_host) g_gpu_host.store(api->gpu_host, std::memory_order_release);
+        if (api->ps4_runtime_ops) {
+            g_ps4_runtime_ops.store(api->ps4_runtime_ops, std::memory_order_release);
+        }
+    }
 }
 
 [[nodiscard]] inline const BineCoreApi* CoreApi() noexcept {
@@ -90,6 +117,29 @@ inline void RegisterFrontendTables(const BineGuestMemoryOps* mem, const BineGame
 [[nodiscard]] inline const BineEnvOps* EnvOps() noexcept {
     const BineCoreApi* api = CoreApi();
     return api ? api->env_ops : nullptr;
+}
+
+[[nodiscard]] inline uint32_t SpirvHeaderMagic() noexcept {
+    const BineCoreApi* api = CoreApi();
+    return (api != nullptr && api->struct_size >= sizeof(BineCoreApi) &&
+            api->spirv_header_magic != 0u)
+               ? api->spirv_header_magic
+               : 0x07230203u;
+}
+
+[[nodiscard]] inline uint32_t Pm4Type3Base() noexcept {
+    const BineCoreApi* api = CoreApi();
+    return (api != nullptr && api->struct_size >= sizeof(BineCoreApi) && api->pm4_type3_base != 0u)
+               ? api->pm4_type3_base
+               : 0xC0000000u;
+}
+
+[[nodiscard]] inline uint64_t OrbisVAddrMask() noexcept {
+    const BineCoreApi* api = CoreApi();
+    return (api != nullptr && api->struct_size >= sizeof(BineCoreApi) &&
+            api->orbis_vaddr_mask != 0ull)
+               ? api->orbis_vaddr_mask
+               : 0x0000FFFFFFFFFFFFull;
 }
 
 [[nodiscard]] inline bool FallbackShouldLog(BineLogLevel level) noexcept {
@@ -286,5 +336,24 @@ inline double MillisecondsSince(std::chrono::steady_clock::time_point start) {
 }
 
 } // namespace BbTime
+
+#include "platform/ps4_host_bridge.h"
+
+namespace BinePs4 {
+
+[[nodiscard]] inline const BineGuestMemoryOps* HostGuestMemory() noexcept {
+    return g_guest_memory.load(std::memory_order_acquire);
+}
+[[nodiscard]] inline const BineGameHints* HostGameHints() noexcept {
+    return g_game_hints.load(std::memory_order_acquire);
+}
+[[nodiscard]] inline const BineModHostOps* HostMods() noexcept {
+    return g_mod_host.load(std::memory_order_acquire);
+}
+[[nodiscard]] inline const BineRuntimeServices* HostRuntimeServices() noexcept {
+    return g_runtime_services.load(std::memory_order_acquire);
+}
+
+} // namespace BinePs4
 
 #endif // BINE_TIME_DEFINED

@@ -3,8 +3,7 @@
 #include "gnm_lib/bbport_gnm_consts.h"
 #include "gnm_lib/bbport_gnm_consts_internal.h"
 
-#include "core/memory.h"
-#include "platform/ps4_core_api.h"
+#include "platform/ps4_common.h"
 
 #include <array>
 #include <atomic>
@@ -18,6 +17,14 @@
 #include <vector>
 
 namespace BbGnmConsts {
+namespace {
+void CopyShadowBytes(u64 address, void* out, u64 size) {
+    const auto* sys = BinePs4::SystemOps();
+    if (sys && sys->copy_sparse_memory) {
+        (void)sys->copy_sparse_memory(address, out, size);
+    }
+}
+} // namespace
 
 namespace Detail {
 std::atomic<std::uint64_t> g_shadow_checked{0};
@@ -72,8 +79,7 @@ void MaybeReportShadow() {
 
 } // namespace
 
-u64 CaptureShadow(Core::MemoryManager& memory, u64 address, u32 size, bool direct_approved,
-                  const u8** out_bytes) {
+u64 CaptureShadow(u64 address, u32 size, bool direct_approved, const u8** out_bytes) {
     static const u32 every = [] {
         const char* env = bb_env("BB_SUBM_CONSTS_SAMPLE");
         const int n = env ? std::atoi(env) : 8;
@@ -87,7 +93,7 @@ u64 CaptureShadow(Core::MemoryManager& memory, u64 address, u32 size, bool direc
     sample->address = address;
     sample->direct_approved = direct_approved;
     sample->bytes.resize(size);
-    memory.CopySparseMemory(address, sample->bytes.data(), size);
+    CopyShadowBytes(address, sample->bytes.data(), size);
     *out_bytes = sample->bytes.data();
 
     std::scoped_lock lk{g_shadow_mutex};
@@ -104,7 +110,7 @@ void DiscardShadow(u64 id) {
     g_shadow_live.erase(id & ~ShadowIdBit);
 }
 
-void OnShadowBind(Core::MemoryManager& memory, u64 id, u64 tick,
+void OnShadowBind(u64 id, u64 tick,
                   const std::function<void(std::function<void()>)>& signal_after_gpu) {
     ShadowSample sample;
     bool new_batch = false;
@@ -126,7 +132,7 @@ void OnShadowBind(Core::MemoryManager& memory, u64 id, u64 tick,
     }
 
     std::array<u8, kMaxConstBytes> now_buf{};
-    memory.CopySparseMemory(sample.address, now_buf.data(), sample.bytes.size());
+    CopyShadowBytes(sample.address, now_buf.data(), sample.bytes.size());
     if (sample.direct_approved) {
         Detail::g_shadow_checked.fetch_add(1, std::memory_order_relaxed);
         if (std::memcmp(now_buf.data(), sample.bytes.data(), sample.bytes.size()) != 0) {
@@ -140,11 +146,11 @@ void OnShadowBind(Core::MemoryManager& memory, u64 id, u64 tick,
         batch->samples.push_back(std::move(sample));
     }
     if (new_batch) {
-        signal_after_gpu([batch, &memory] {
+        signal_after_gpu([batch] {
             std::scoped_lock lk{batch->mutex};
             std::array<u8, kMaxConstBytes> eop_buf{};
             for (const ShadowSample& s : batch->samples) {
-                memory.CopySparseMemory(s.address, eop_buf.data(), s.bytes.size());
+                CopyShadowBytes(s.address, eop_buf.data(), s.bytes.size());
                 if (std::memcmp(eop_buf.data(), s.bytes.data(), s.bytes.size()) != 0) {
                     if (s.direct_approved) {
                         Detail::g_shadow_changed_eop.fetch_add(1, std::memory_order_relaxed);

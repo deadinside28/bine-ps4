@@ -54,7 +54,7 @@ public:
 
 private:
     struct Request {
-        Vulkan::Frame* frame = nullptr;
+        void* frame = nullptr;
         Port* port = nullptr;
         s64 flip_arg = 0;
         s32 index = -1;

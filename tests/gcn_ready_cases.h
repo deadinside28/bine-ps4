@@ -1368,12 +1368,12 @@ void TestReadyModules() {
         Ir::Program ir;
         if (BuildPipeline(std::vector<GcnInst>{scalar, second_table, buffer, end},
                            cfg, dom, tree, ir)) {
-            auto plan = Plan::BuildPlan(ir);
+            auto plan = BuildPlanCompat(ir);
             const Spirv::ReadyInfo mode{16};
             std::vector<u32> before, after;
             Spirv::Error error;
             const auto emit = [&](std::vector<u32>& out) {
-                return Spirv::Generate(ir, cfg, dom, tree, plan, Spirv::Stage::Vertex, out,
+                return GenerateSpirvCompat(ir, cfg, dom, tree, plan, Spirv::Stage::Vertex, out,
                     &error, nullptr, 64, nullptr, nullptr, nullptr, 65535, nullptr, nullptr,
                     0, false, true, nullptr, nullptr, nullptr, false, false, 0, &mode);
             };
@@ -1864,14 +1864,14 @@ void TestReadyModules() {
                             }
                         }
                     }
-                    const Plan::Plan plan = Plan::BuildPlan(mutated);
+                    const Plan::Plan plan = BuildPlanCompat(mutated);
                     std::vector<u32> mutated_words;
                     Spirv::Error mutated_error;
-                    const bool mutated_ok = Spirv::Generate(
+                    const bool mutated_ok = GenerateSpirvCompat(
                         mutated, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
                         mutated_words, &mutated_error, nullptr, 64, nullptr, nullptr, nullptr,
                         65535, nullptr, nullptr, 0, false, true, nullptr, nullptr, nullptr,
-                        false, false, 0, &mode, Plan::VsRole::Unknown, nullptr);
+                        false, false, 0, &mode, Ps4Abi::VsRole::Unknown, nullptr);
                     Expect(mutated_ok, "lazy sharp: a non-uniform sharp still generates: " +
                                            mutated_error.reason + " " + mutated_error.detail);
                     if (mutated_ok) {
@@ -2962,7 +2962,7 @@ void TestReadyNestedSrt() {
     Cfg::Tree tree;
     Ir::Program ir;
     Expect(BuildPipeline(insts, cfg, dom, tree, ir), "nested SRT pipeline builds");
-    const auto plan = Plan::BuildPlan(ir);
+    const auto plan = BuildPlanCompat(ir);
     const Plan::Resource* buf_res = nullptr;
     for (const auto& r : plan.resources) {
         if (r.kind == Plan::ResourceKind::Buffer) {

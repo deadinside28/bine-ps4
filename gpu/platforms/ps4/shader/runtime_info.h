@@ -10,7 +10,7 @@
 #include <cstring>
 #include <span>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/formats.h"
 #include "gcn/regs_geometry.h"
 #include "gcn/regs_shader.h"

@@ -15,7 +15,11 @@
 
 #include <unistd.h>
 
-#include "games/game_profile.h"
+#include "common/game_profile_file.h"
+
+namespace Game {
+using namespace BineKnowledge;
+}
 #include "shader/v2/inject.h"
 
 namespace {
