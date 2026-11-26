@@ -56,6 +56,7 @@ struct Program;
 namespace Vulkan {
 
 class Instance;
+class GplManager;
 class Scheduler;
 namespace DriverPcache {
 class Saver;
@@ -219,7 +220,15 @@ public:
     /// addresses decide whether cached motion shaders are valid).
     void Preload() {
         WarmUp();
+        RunStartupGplPrecompile();
         StartShaderImport();
+    }
+
+    [[nodiscard]] GplManager* Gpl() noexcept {
+        return gpl_manager.get();
+    }
+    [[nodiscard]] const GplManager* Gpl() const noexcept {
+        return gpl_manager.get();
     }
 
     /// bb-probe --shader-stats: opens the cache directory and creates its pipelines (WarmUp), no
@@ -597,6 +606,9 @@ private:
     vk::UniquePipelineCache pipeline_cache;
     /// The driver cache's file (driver_pcache.h): destroyed before the cache it snapshots.
     std::unique_ptr<DriverPcache::Saver> driver_pcache;
+    std::unique_ptr<GplManager> gpl_manager;
+    u64 gpl_scan_fingerprint = 0;
+    void RunStartupGplPrecompile();
     Shader::Profile profile{};
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     std::function<void(VAddr, u64)> program_memory_sync;

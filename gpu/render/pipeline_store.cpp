@@ -22,9 +22,12 @@
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"
 #include "render/driver_pcache.h"
+#include "render/gpl_state_cache.h"
+#include "render/pipeline_gpl.h"
 #include "render/pipeline_motion.h"
 #include "render/pipeline_store.h"
 #include "render/shader_v2.h"
+#include "render/v2_stage_synth.h"
 #include "render/v2_table.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
@@ -951,6 +954,12 @@ void PipelineCache::WarmUp() {
 }
 
 void PipelineCache::Sync() {
+    if (GplManager::IsEnabledByEnv()) {
+        const auto ready_info = ShaderV2::MakeCanonicalReadyInfo(profile);
+        ShaderV2::GplStateCache::Global().SaveIfDirty(
+            ShaderV2::GplStateCache::DefaultPath(),
+            ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile, gpl_scan_fingerprint));
+    }
     if (driver_pcache) {
         driver_pcache->SaveNow();
     }
