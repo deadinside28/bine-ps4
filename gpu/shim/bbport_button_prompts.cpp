@@ -22,14 +22,9 @@
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "imstb_truetype.h"
+#include "shim/bine_host_bridge.h"
 
 extern "C" {
-// runtime_file.c / runtime_pad.c
-int runtime_file_host_path(const char* guest, char* out, std::size_t size);
-int runtime_pad_prompt(const char* name, int prefer_mouse, char* label, int size);
-unsigned runtime_pad_prompt_generation(void);
-int runtime_pad_prompt_device(void);
-int runtime_pad_mouse_look(void);
 // bbport_overlay.cpp: DejaVu Sans, embedded.
 extern const unsigned char bb_font_ttf[];
 }
@@ -119,7 +114,7 @@ u32 Le32(const u8* p) {
 void LoadTable() {
     char path[1024];
     constexpr const char* Guest = "/app0/dvdroot_ps4/menu/common.tpf.dcx";
-    if (runtime_file_host_path(Guest, path, sizeof(path)) != 0) {
+    if (BineHost::FileHostPath(Guest, path, sizeof(path)) != 0) {
         std::printf("Button prompts: %s not found: the game's icons stay\n", Guest);
         return;
     }
@@ -482,11 +477,11 @@ bool Draw(const IconDef& icon, Canvas& c) {
     int kinds[4] = {};
     const bool single = icon.layout == Layout::Single;
     for (int i = 0; i < 4 && icon.inputs[i]; ++i) {
-        kinds[i] = runtime_pad_prompt(icon.inputs[i], single ? 1 : 0, labels[i], sizeof(labels[i]));
+        kinds[i] = BineHost::PadPrompt(icon.inputs[i], single ? 1 : 0, labels[i], sizeof(labels[i]));
     }
-    const int device = runtime_pad_prompt_device();
+    const int device = BineHost::PadPromptDevice();
     if (icon.layout == Layout::Stick && device == 2) {
-        if (icon.inputs[0] == std::string_view{"look_up"} && runtime_pad_mouse_look()) {
+        if (icon.inputs[0] == std::string_view{"look_up"} && BineHost::PadMouseLook()) {
             Mouse(c, "Move");
             return true;
         }
@@ -611,7 +606,7 @@ bool Update(u32 generation, Set& out) {
     if (!Switch()) {
         return false;
     }
-    const u32 now = runtime_pad_prompt_generation();
+    const u32 now = BineHost::PadPromptGeneration();
     if (now == generation) {
         return false;
     }
@@ -627,7 +622,7 @@ bool Update(u32 generation, Set& out) {
         }
     }
     static const char* const devices[] = {"the game's (PlayStation pad)", "the gamepad's", "the keyboard's and mouse's"};
-    const int device = runtime_pad_prompt_device();
+    const int device = BineHost::PadPromptDevice();
     std::printf("Button prompts: %s\n", device >= 0 && device <= 2 ? devices[device] : "?");
     return true;
 }

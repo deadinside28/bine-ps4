@@ -10,9 +10,9 @@
 #include <utility>
 
 #include "buffers/buffer.h"
-#include "games/game_profile.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
+#include "shim/bine_host_bridge.h"
 #include "vulkan/instance.h"
 
 namespace Vulkan::ShaderReplace {
@@ -37,18 +37,14 @@ std::atomic<u64> replaced_hash{0};
 std::atomic<u64> verify_hash{0};
 u32 last_printed[5] = {};
 
-bool EntryOn(const Game::ReplacementShader& entry) {
+bool EntryOn(const BineReplacementShaderDesc& entry) {
     return entry.env && bb_env_on(entry.env);
 }
 
 } // namespace
 
-const Game::ReplacementShader* Find(u64 pgm_hash) {
-    const Game::Profile* profile = Game::Active();
-    if (!profile) {
-        return nullptr;
-    }
-    for (const auto& entry : profile->replacement_shaders) {
+const BineReplacementShaderDesc* Find(u64 pgm_hash) {
+    for (const auto& entry : BineHost::ReplacementShaders()) {
         if (entry.pgm_hash == pgm_hash && EntryOn(entry)) {
             return &entry;
         }
@@ -56,11 +52,11 @@ const Game::ReplacementShader* Find(u64 pgm_hash) {
     return nullptr;
 }
 
-bool VerifyVariant(const Game::ReplacementShader& entry) {
+bool VerifyVariant(const BineReplacementShaderDesc& entry) {
     return entry.verify_env && entry.verify_spirv && bb_env_on(entry.verify_env);
 }
 
-vk::UniqueShaderModule CreateModule(vk::Device device, const Game::ReplacementShader& entry,
+vk::UniqueShaderModule CreateModule(vk::Device device, const BineReplacementShaderDesc& entry,
                                     bool verify) {
     const u32* code = verify ? entry.verify_spirv : entry.spirv;
     const size_t words = verify ? entry.verify_words : entry.spirv_words;

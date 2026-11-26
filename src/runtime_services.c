@@ -8,7 +8,7 @@
  * Every entry here is an explicit contract; unknown functions still stop. */
 #define _GNU_SOURCE
 #include "runtime.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include "runtime_trophy.h"
 #include "gpu/bbgpu.h"
 #include <stdio.h>

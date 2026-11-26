@@ -3,7 +3,7 @@
 // bbport: error codes the PS4 system libraries return (the values games compare against).
 #pragma once
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbErr {
 

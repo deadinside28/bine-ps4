@@ -3,7 +3,7 @@
 /* runtime_pad.c part: motion for controllers without sensors (the spray can held sideways, shaking, aiming).
  * #included by runtime_pad.c in order (one translation unit: it shares that file's
  * statics); not compiled on its own. */
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include "imu_math.h"
 static void quat_mul(const float a[4], const float b[4], float out[4]) { /* x y z w */
     out[0]=a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1];

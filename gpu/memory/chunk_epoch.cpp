@@ -9,11 +9,7 @@
 #include <cstring>
 
 #include "shim/bb_env.h"
-
-extern "C" {
-void runtime_memory_set_chunk_bump_hook(void (*hook)(std::uintptr_t, std::uint64_t));
-int runtime_memory_trap_covered(std::uintptr_t address, std::uint64_t size);
-}
+#include "shim/bine_host_bridge.h"
 
 namespace BbMem::ChunkEpoch {
 
@@ -42,15 +38,15 @@ void Init() {
         return;
     }
     table = static_cast<std::atomic<u32>*>(memory);
-    runtime_memory_set_chunk_bump_hook(
-        [](std::uintptr_t address, std::uint64_t size) { Bump(address, size); });
+    BineHost::SetChunkBumpHook(
+        [](std::uint64_t address, std::uint64_t size) { Bump(std::uintptr_t(address), size); });
     if (GetMode() == Mode::Shadow) {
         std::atexit([] { PrintShadow("exit"); });
     }
 }
 
 bool Trapped(VAddr address, u64 size) {
-    return runtime_memory_trap_covered(address, size) != 0;
+    return BineHost::TrapCovered(address, size) != 0;
 }
 
 ShadowStats& Shadow() {

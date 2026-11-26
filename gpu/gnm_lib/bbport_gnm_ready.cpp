@@ -45,9 +45,9 @@
 #include "resources/ready_value_shadow.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/plan/sampler_edits.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/gnm_fold_profile.h"
-#include "shim/bbport_toggles.h"
 #include "shim/gnm_state.h"
 
 // runtime_memory.c: the guest mapping table's clamped length (gpu_traps.c). The record's V#
@@ -416,14 +416,11 @@ bool TraceSlotWanted() {
 template <typename F>
 bool Guarded(F&& body) noexcept {
     sigjmp_buf recover;
-    sigjmp_buf* const saved = runtime_fault_recover;
+    BineHost::ScopedFaultRecover fault_guard(&recover);
     if (sigsetjmp(recover, 0) != 0) {
-        runtime_fault_recover = saved;
         return false;
     }
-    runtime_fault_recover = &recover;
     body();
-    runtime_fault_recover = saved;
     return true;
 }
 

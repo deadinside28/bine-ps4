@@ -14,7 +14,7 @@
 #include "runtime_mods.h"
 #include "bine/mod_api.h"
 #include "runtime_hks.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>

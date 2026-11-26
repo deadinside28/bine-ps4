@@ -14,7 +14,7 @@
 
 #include "bblayer_write_traps.h"
 #include "bbport_toggles.h"
-#include "games/game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "common/assert.h"
 #include "common/error.h"
 #include "common/logging/log.h"
@@ -29,9 +29,7 @@
 #include "buffers/buffer.h"
 #include "render/rasterizer.h"
 #include "render/v2_ready_table_traps.h"
-
-extern "C" void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch);
-extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
+#include "shim/bine_host_bridge.h"
 
 namespace BbMem {
 
@@ -269,7 +267,7 @@ struct SignalWatch final : PageWatch::Impl {
     }
 
     void Protect(VAddr address, u64 size, MemoryPermission perms) override {
-        runtime_memory_set_write_watch(address, size, !True(perms & MemoryPermission::Write));
+        BineHost::SetWriteWatch(address, size, !True(perms & MemoryPermission::Write));
         if (!VideoCore::WriteVerify()) {
             return;
         }
@@ -323,7 +321,7 @@ bool PageWatch::Impl::OnFault(void* context, void* fault_address) {
         // meanwhile (the write runs again), or a write the game may not do.
         int prot = 0, type = -1;
         uintptr_t end = 0;
-        return runtime_memory_vma_info(address, &prot, &type, &end) && (prot & 0x2);
+        return BineHost::VmaInfo(address, &prot, &type, &end) && (prot & 0x2);
     }
     // The game's own bookkeeping (Profile::dynamic_writers: its heap's headers among GPU data) as
     // an announced write: the traps of the whole 64 KiB lifted at once and the GPU side told, without
@@ -336,7 +334,7 @@ bool PageWatch::Impl::OnFault(void* context, void* fault_address) {
         return bb_env_on("BB_FAST_WRITER_FAULTS");
     }();
     thread_local VAddr last_fast = 0;
-    if (fast_writers && !gpu_thread && last_fast != address && Game::IsDynamicWriter(rip)) {
+    if (fast_writers && !gpu_thread && last_fast != address && BineHost::IsDynamicWriter(rip)) {
         last_fast = address;
         BbStats::fast_writer_faults.fetch_add(1, std::memory_order_relaxed);
         rasterizer->OnCpuWrite(address & ~VAddr{0xffff}, 0x10000);

@@ -10,7 +10,7 @@
 
 #include "cp/cp_pm4.h"
 #include "gcn/regs.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 namespace BbGnmBuildCensus {
 namespace {

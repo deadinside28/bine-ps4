@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gcn/regs.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #include <atomic>
 #include <bit>

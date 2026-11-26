@@ -14,7 +14,7 @@
 //   ahead: sceGnmSubmitDone(F) waits for frame F-1 only (an experiment).
 
 #include <algorithm>
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include <array>
 #include <atomic>
 #include <bit>
@@ -33,14 +33,12 @@
 #include "bbport_heap_sites.h"
 #include "bbport_timeline.h"
 #include "bbport_toggles.h"
-#include "common/assert.h"
-#include "common/logging/log.h"
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
 #include "core/libraries/libs.h"
 #include "platform/videoout/videoout.h"
 #include "platform/errors.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "platform/gnm/gnm.h"
 #include "platform/gnm/gnm_init_state.h"
 #include "platform/gnm/gnm_pm4.h"
@@ -166,7 +164,7 @@ void WaitAfterSubmit() {
 /// seen (or the heap asking the system for more memory) stops the overlap for the session.
 void WatchOverlapLeak() {
     // The live allocations are counted in Bloodborne's libc (BbHeapSites): its profile only.
-    if (SubmitsAhead() == 0 || !Game::Active()) {
+    if (SubmitsAhead() == 0 || !BineHost::HasActiveGame()) {
         return;
     }
     if (!BbHeapSites::Counting()) {

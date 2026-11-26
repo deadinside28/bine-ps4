@@ -3,7 +3,7 @@
 /* runtime_memory.c part: the sceKernel* memory functions the game calls (direct/flexible memory, protection, queries, batch maps) and their resolver.
  * #included by runtime_memory.c in order (one translation unit: it shares that file's
  * statics); not compiled on its own. */
-#include "../../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 static ABI uint64_t direct_size(void) { return GAME_POOL_SIZE; }
 static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
                                   uint64_t alignment, int type, int64_t *out) {

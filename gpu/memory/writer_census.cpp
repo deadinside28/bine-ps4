@@ -251,7 +251,7 @@ void TakeSamplePage(u64 page) {
     // Forget first: between lifting the trap and forgetting, Arm could pick the page again and
     // forget would drop the fresh slot, leaving its trap armed.
     ForgetSamplePage(page);
-    runtime_memory_trap(page, kPageSize, kSampleReason, 0);
+    BineHost::SetTrap(page, kPageSize, kSampleReason, 0);
 }
 
 u32 SamplePeriod() {
@@ -296,7 +296,7 @@ void Disarm() {
     for (u32 i = 0; i < count; ++i) {
         const u64 page = g_batch[i].exchange(0, std::memory_order_acq_rel);
         if (page) {
-            runtime_memory_trap(page, kPageSize, kSampleReason, 0);
+            BineHost::SetTrap(page, kPageSize, kSampleReason, 0);
         }
     }
 }
@@ -334,7 +334,7 @@ void Arm(u64 frame) {
         // a store after the trap could race that lookup.
         g_batch[count].store(page, std::memory_order_release);
         g_batch_count.store(count + 1, std::memory_order_release);
-        runtime_memory_trap(page, kPageSize, kSampleReason, 1);
+        BineHost::SetTrap(page, kPageSize, kSampleReason, 1);
         ++count;
         g_armed.fetch_add(1, std::memory_order_relaxed);
     }

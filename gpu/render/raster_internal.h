@@ -30,7 +30,6 @@
 #include "core/memory.h"
 #include "cp/command_processor.h"
 #include "cp/cp_diagnostics.h"
-#include "game_profile.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_cache.h"
 #include "render/rasterizer.h"

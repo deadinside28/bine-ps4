@@ -25,7 +25,7 @@
 
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "bbgpu/shaders/fsr1_easu_comp.h"
 #include "bbgpu/shaders/inf_fsr1_rcas_comp.h"
 #include "render/runtime.h"
@@ -40,11 +40,10 @@ InfDisplayFsr1::InfDisplayFsr1(const Instance& instance_, Scheduler& scheduler_,
                                VideoCore::TextureCache& texture_cache_, Runtime& runtime_)
     : instance{instance_}, scheduler{scheduler_}, texture_cache{texture_cache_},
       runtime{runtime_} {
-    const Game::Profile* profile = Game::Active();
-    wanted = profile && profile->display_fsr1 && bb_env_on("BB_INF_FSR1");
-    bgra_output = profile && profile->display_bgra;
+    wanted = BineHost::DisplayFsr1() && bb_env_on("BB_INF_FSR1");
+    bgra_output = BineHost::DisplayBgra();
     if (wanted) {
-        std::printf("Inf display FSR1: on (%s, %s output)\n", profile->name,
+        std::printf("Inf display FSR1: on (%s, %s output)\n", BineHost::GameProfileName(),
                     bgra_output ? "BGRA" : "RGBA");
     }
 }

@@ -11,9 +11,7 @@
 #include <chrono>
 #include <cstring>
 
-#include "common/assert.h"
-#include "common/time_points.h"
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "cp_pm4.h"
 
 namespace BbCp {

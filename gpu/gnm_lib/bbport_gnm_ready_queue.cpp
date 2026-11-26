@@ -13,7 +13,7 @@
 
 #include <pthread.h>
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>

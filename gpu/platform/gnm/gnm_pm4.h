@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstring>
 
-#include "common/types.h"
+#include "platform/ps4_core_api.h"
 #include "cp/cp_pm4.h"
 #include "shim/bbport_contributors.h"
 

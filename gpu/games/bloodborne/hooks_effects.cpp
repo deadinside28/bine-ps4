@@ -4,13 +4,11 @@
 // aberration, depth of field, bloom, FXAA2_GS), the FX initialization clear and the
 // blur-kernel sample clamp. Split out of gpu/shim/bbport_guest_hooks.cpp (2026-10-26).
 
-#include "common/types.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_settings.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
-#include "bbport_toggles.h"
 #include "bbport_fx_init_clear.h"
 #include "bbport_effect_flags.h"
 #include "platform/gnm/gnm.h"

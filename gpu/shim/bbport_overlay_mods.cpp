@@ -9,46 +9,23 @@
 #include <string>
 
 #include "imgui.h"
-
-// bb-probe exports the runtime (src/runtime_mods.c) as a shared library does; weak so the GPU
-// tools and tests that link libbbgpu without the runtime still load.
-extern "C" {
-__attribute__((weak)) int runtime_mods_count(void);
-__attribute__((weak)) const char* runtime_mods_root(void);
-__attribute__((weak)) const char* runtime_mods_name(int index);
-__attribute__((weak)) const char* runtime_mods_version(int index);
-__attribute__((weak)) const char* runtime_mods_author(int index);
-__attribute__((weak)) const char* runtime_mods_description(int index);
-__attribute__((weak)) const char* runtime_mods_status(int index);
-__attribute__((weak)) int runtime_mods_enabled(int index);
-__attribute__((weak)) int runtime_mods_priority(int index);
-__attribute__((weak)) int runtime_mods_files(int index);
-__attribute__((weak)) int runtime_mods_locked(int index);
-__attribute__((weak)) int runtime_mods_movable(int index);
-__attribute__((weak)) int runtime_mods_conflict_count(void);
-__attribute__((weak)) int runtime_mods_conflict(int index, char* path, size_t path_size,
-                                                char* loser, size_t loser_size, char* winner,
-                                                size_t winner_size);
-__attribute__((weak)) int runtime_mods_set_enabled(int index, int enabled);
-__attribute__((weak)) int runtime_mods_move(int index, int delta);
-__attribute__((weak)) int runtime_mods_changed(void);
-}
+#include "shim/bine_host_bridge.h"
 
 namespace BbOverlay::detail {
 
 void ModsSection() {
-    if (!runtime_mods_count) return;
+    if (!BineHost::HasModHost()) return;
     ImGui::SeparatorText(BbSettings::MenuText("Mods", "Моды"));
-    ImGui::TextDisabled("%s", runtime_mods_root ? runtime_mods_root() : "");
+    ImGui::TextDisabled("%s", BineHost::ModsRoot());
     ImGui::TextWrapped("%s", BbSettings::MenuText(
         "Changes are saved to enabled.toml and apply after the game restarts.",
         "Изменения сохраняются в enabled.toml и применяются после перезапуска игры."));
-    if (runtime_mods_changed && runtime_mods_changed()) {
+    if (BineHost::ModsChanged()) {
         ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f), "%s",
                            BbSettings::MenuText("Restart the game to apply the changes.",
                                                 "Перезапустите игру, чтобы применить изменения."));
     }
-    const int count = runtime_mods_count();
+    const int count = BineHost::ModsCount();
     if (!count) {
         ImGui::TextDisabled("%s", BbSettings::MenuText(
             "No mods. Put a folder with mod.toml into the mods folder (docs/MODDING.md).",
@@ -67,18 +44,19 @@ void ModsSection() {
         ImGui::TableHeadersRow();
         for (int i = 0; i < count; ++i) {
             ImGui::PushID(i);
-            const bool locked = runtime_mods_locked && runtime_mods_locked(i);
-            const bool movable = runtime_mods_movable ? runtime_mods_movable(i) != 0 : false;
-            const char* status = runtime_mods_status ? runtime_mods_status(i) : "";
-            bool enabled = runtime_mods_enabled && runtime_mods_enabled(i);
+            const bool locked = BineHost::ModsLocked(i) != 0;
+            const bool movable = BineHost::ModsMovable(i) != 0;
+            const char* status = BineHost::ModsStatus(i);
+            bool enabled = BineHost::ModsEnabled(i) != 0;
+            const bool can_toggle = BineHost::CanSetModEnabled();
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            ImGui::BeginDisabled(!movable || !runtime_mods_set_enabled);
-            if (ImGui::Checkbox("##enabled", &enabled) && runtime_mods_set_enabled)
-                runtime_mods_set_enabled(i, enabled ? 1 : 0);
+            ImGui::BeginDisabled(!movable || !can_toggle);
+            if (ImGui::Checkbox("##enabled", &enabled) && can_toggle)
+                BineHost::ModsSetEnabled(i, enabled ? 1 : 0);
             ImGui::EndDisabled();
             ImGui::TableSetColumnIndex(1);
-            const char* name = runtime_mods_name ? runtime_mods_name(i) : "";
+            const char* name = BineHost::ModsName(i);
             ImGui::TextUnformatted(name[0] ? name : "?");
             if (locked) {
                 ImGui::SameLine();
@@ -87,9 +65,9 @@ void ModsSection() {
                 ImGui::SameLine();
                 ImGui::TextDisabled("(%s)", status);
             }
-            const char* version = runtime_mods_version ? runtime_mods_version(i) : "";
-            const char* author = runtime_mods_author ? runtime_mods_author(i) : "";
-            const char* description = runtime_mods_description ? runtime_mods_description(i) : "";
+            const char* version = BineHost::ModsVersion(i);
+            const char* author = BineHost::ModsAuthor(i);
+            const char* description = BineHost::ModsDescription(i);
             if (version[0] || author[0] || description[0]) {
                 if (ImGui::BeginItemTooltip()) {
                     if (version[0]) ImGui::Text("v%s", version);
@@ -103,28 +81,27 @@ void ModsSection() {
                 }
             }
             ImGui::TableSetColumnIndex(2);
-            ImGui::Text("%d", runtime_mods_priority ? runtime_mods_priority(i) : 0);
+            ImGui::Text("%d", BineHost::ModsPriority(i));
             ImGui::TableSetColumnIndex(3);
-            ImGui::Text("%d", runtime_mods_files ? runtime_mods_files(i) : 0);
+            ImGui::Text("%d", BineHost::ModsFiles(i));
             ImGui::TableSetColumnIndex(4);
-            const bool can_up = movable && i > 0 &&
-                                (!runtime_mods_movable || runtime_mods_movable(i - 1));
-            const bool can_down = movable && i + 1 < count &&
-                                  (!runtime_mods_movable || runtime_mods_movable(i + 1));
-            ImGui::BeginDisabled(!can_up || !runtime_mods_move);
-            if (ImGui::SmallButton(BbSettings::MenuText("Up", "Выше")) && runtime_mods_move)
-                runtime_mods_move(i, -1);
+            const bool can_move = BineHost::CanMoveMod();
+            const bool can_up = movable && i > 0 && BineHost::ModsMovable(i - 1);
+            const bool can_down = movable && i + 1 < count && BineHost::ModsMovable(i + 1);
+            ImGui::BeginDisabled(!can_up || !can_move);
+            if (ImGui::SmallButton(BbSettings::MenuText("Up", "Выше")) && can_move)
+                BineHost::ModsMove(i, -1);
             ImGui::EndDisabled();
             ImGui::SameLine();
-            ImGui::BeginDisabled(!can_down || !runtime_mods_move);
-            if (ImGui::SmallButton(BbSettings::MenuText("Down", "Ниже")) && runtime_mods_move)
-                runtime_mods_move(i, 1);
+            ImGui::BeginDisabled(!can_down || !can_move);
+            if (ImGui::SmallButton(BbSettings::MenuText("Down", "Ниже")) && can_move)
+                BineHost::ModsMove(i, 1);
             ImGui::EndDisabled();
             ImGui::PopID();
         }
         ImGui::EndTable();
     }
-    const int conflicts = runtime_mods_conflict_count ? runtime_mods_conflict_count() : 0;
+    const int conflicts = BineHost::ModsConflictCount();
     char label[64];
     std::snprintf(label, sizeof(label), BbSettings::MenuText("Conflicts (%d)", "Конфликты (%d)"),
                   conflicts);
@@ -144,8 +121,8 @@ void ModsSection() {
         ImGui::TableHeadersRow();
         for (int i = 0; i < conflicts; ++i) {
             char path[512], loser[160], winner[160];
-            if (!runtime_mods_conflict || !runtime_mods_conflict(i, path, sizeof(path), loser,
-                                                                 sizeof(loser), winner, sizeof(winner)))
+            if (!BineHost::ModsConflict(i, path, sizeof(path), loser, sizeof(loser), winner,
+                                        sizeof(winner)))
                 continue;
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);

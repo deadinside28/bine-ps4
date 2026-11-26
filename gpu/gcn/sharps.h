@@ -12,7 +12,7 @@
 #include <fmt/format.h>
 
 #include "common/alignment.h"
-#include "common/assert.h"
+#include "platform/ps4_core_api.h"
 #include "gcn/formats.h"
 #include "gcn/tiling.h"
 #include "gcn/xmacro.h"

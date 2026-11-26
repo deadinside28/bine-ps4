@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/assert.h"
+#include "platform/ps4_core_api.h"
 #include "platform/interrupts.h"
 
 namespace BbIrq {

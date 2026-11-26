@@ -17,7 +17,7 @@
 #include "bbport_sections.h"
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "bblayer_gpu_memory.h"
 #include "bblayer_write_traps.h"
 #include "common/alignment.h"
@@ -56,7 +56,7 @@
 /// The layer's memory module asks the runtime where direct memory is mapped.
 static bool LayerTranslate(uint64_t bine_va, uint64_t* bine_phys, uint64_t* bine_end) {
     uintptr_t bine_mapEnd = 0;
-    if (!runtime_memory_direct_phys(bine_va, bine_phys, &bine_mapEnd)) {
+    if (!BineHost::DirectPhys(bine_va, bine_phys, &bine_mapEnd)) {
         return false;
     }
     *bine_end = bine_mapEnd;
@@ -179,19 +179,20 @@ BufferCache::BufferCache(const Vulkan::Instance& bine_instance, Vulkan::Schedule
     }
     // Hooks in the game's own code, from its profile (games/). BB_GUEST_HOOKS=0: none, as for a
     // game the port knows nothing about.
-    const Game::Profile* bine_game = Game::Active();
-    if (bine_game && bine_game->install_hooks && !bb_env_off("BB_GUEST_HOOKS")) {
+    const bool has_hooks = BineHost::HasInstallHooks();
+    if (has_hooks && !bb_env_off("BB_GUEST_HOOKS")) {
         static BufferCache* bine_hookedCache = this;
-        bine_game->install_hooks(Game::CoreServices{
-            .fresh_range = +[](u64 bine_address, u64 bine_size) {
+        BineHost::InstallGameHooks(
+            +[](u64 bine_address, u64 bine_size) {
                 bine_hookedCache->NoteFreshRange(bine_address, bine_size);
             },
-            .dead_range = +[](u64 bine_address, u64 bine_size) {
+            +[](u64 bine_address, u64 bine_size) {
                 bine_hookedCache->LayerDomainDead(bine_address, bine_size); // queued: the GPU thread forgets it
             },
-            .live_range = +[](u64 bine_address, u64 bine_size) { bine_hookedCache->LayerDomainAdd(bine_address, bine_size); },
-        });
-    } else if (bine_game && bine_game->install_hooks) {
+            +[](u64 bine_address, u64 bine_size) {
+                bine_hookedCache->LayerDomainAdd(bine_address, bine_size);
+            });
+    } else if (has_hooks) {
         std::printf("Guest hooks: off (BB_GUEST_HOOKS=0): nothing in the game's own code is hooked\n");
     }
     if (LayerMode()) {

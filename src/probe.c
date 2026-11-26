@@ -3,7 +3,7 @@
 /* Minimal x86-64 native loader experiment. Not a PS4 emulator or game port. */
 #define _GNU_SOURCE
 #include <stdint.h>
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,17 +64,10 @@ static int name_has(const char *entry, size_t length, const char *part) {
     return at && (size_t)(at - entry) < length;
 }
 
-enum { BB_ENV_SETTING, BB_ENV_TUNING, BB_ENV_DEBUG, BB_ENV_INTERNAL, BB_ENV_BUILD,
-       BB_ENV_EXPERIMENTAL };
 static void print_environment(void) {
     /* BB_V2_READY=full expands into its switches here, before the list is read: the run's log
      * then shows the whole set, and the explicitly set overrides next to it. */
-    bb_env_apply_ready_preset();
-    static const struct { const char *name; int kind; } known[] = {
-#define BB_ENV(name, kind, text) {#name, BB_ENV_##kind},
-#include "../gpu/shim/bb_env_vars.def"
-#undef BB_ENV
-    };
+    bbgpu_apply_ready_preset();
 #ifdef _WIN32
     char **env = _environ;
 #else
@@ -86,19 +79,13 @@ static void print_environment(void) {
         const char *entry = *env, *eq = strchr(entry, '=');
         if (strncmp(entry, "BB_", 3) || !eq) continue;
         const size_t length = (size_t)(eq - entry);
-        int kind = -1;
-        for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
-            if (strlen(known[i].name) == length && !strncmp(known[i].name, entry, length)) {
-                kind = known[i].kind;
-                break;
-            }
-        }
+        const int kind = bbgpu_env_var_kind(entry, length);
         if (kind < 0) {
             printf("Environment: %.*s is not a bbport variable (a typo? docs/ENVIRONMENT.md)\n",
                    (int)length, entry);
             continue;
         }
-        if (kind == BB_ENV_INTERNAL || kind == BB_ENV_BUILD) continue;
+        if (kind == BINE_ENV_VAR_INTERNAL || kind == BINE_ENV_VAR_BUILD) continue;
         const int secret = name_has(entry, length, "PASSWORD") || name_has(entry, length, "TOKEN") ||
                            name_has(entry, length, "_KEY");
         printf("%s %.*s=%s", printed++ ? "" : "Environment:", (int)length, entry, secret ? "(set)" : eq + 1);

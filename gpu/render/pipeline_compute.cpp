@@ -6,7 +6,6 @@
 #include <cstdio>
 
 #include "common/assert.h"
-#include "games/game_profile.h"
 #include "render/driver_pcache.h"
 #include "render/pipeline.h"
 #include "render/pipeline_common.h"

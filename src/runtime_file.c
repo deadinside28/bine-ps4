@@ -10,7 +10,7 @@
 #include "runtime_archive.h"
 #include "runtime_mods.h"
 #include "../gpu/bbgpu.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

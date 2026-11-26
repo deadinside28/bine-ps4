@@ -17,7 +17,7 @@
  * BB_TOYPAD=0: no device, as before (sceUsbd finds nothing). */
 #define _GNU_SOURCE
 #include "runtime.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -23,7 +23,7 @@
 #include <vk_mem_alloc.h>
 
 #include "bbport_guest_hooks.h"
-#include "game_profile.h"
+#include "shim/bine_host_bridge.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "ffx_vk_portable.h"
@@ -239,7 +239,7 @@ bool TemporalUpscaler::OnFrameStart() {
     if (!settings.scene_proxies.load(std::memory_order_relaxed) && startup_output != 0) {
         output_size = BbSettings::UnpackSize(startup_output);
     }
-    if (!Game::CameraAspect() && output_size.width * 9 != output_size.height * 16) {
+    if (!BineHost::CameraAspect() && output_size.width * 9 != output_size.height * 16) {
         // A game whose camera keeps 16:9: its picture at that shape, as high (wide) as the output
         // allows; the presenter puts it in the middle.
         if (output_size.width * 9 > output_size.height * 16) {

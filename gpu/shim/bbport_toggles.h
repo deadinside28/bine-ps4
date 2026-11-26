@@ -5,18 +5,13 @@
 #pragma once
 #include <array>
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 #include <atomic>
 #include <csetjmp>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-
-extern "C" std::uint64_t runtime_disabled_optimizations;
-/// Temporary experiment bits: the second number in BB_TOGGLE_FILE (runtime_memory.c).
-extern "C" std::uint64_t runtime_experiment_bits;
-/// Recovery point for speculative guest memory reads on this thread (runtime_memory.c).
-extern "C" __thread sigjmp_buf* runtime_fault_recover;
 
 namespace Toggles {
 /// BB_FAST_DRAW_STATE (default on): Stage B reuses the draw's dynamic state (viewports,
@@ -125,7 +120,7 @@ enum : std::uint64_t {
     // Bits 20-29 are used as raw debug toggles by the camera/object motion and the upscaler.
 };
 inline bool Disabled(std::uint64_t bit) {
-    return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
+    return (BineHost::DisabledOptimizations() & bit) != 0;
 }
 /// BB_V2_PUSH_DEDUP (=1; default off): a v2 draw records only the set-0 descriptors and
 /// push-constant words its command buffer does not already hold for the same pipeline layout.
@@ -156,7 +151,7 @@ inline bool V2FlatResolver() {
 }
 /// A temporary experiment switched on by bit `bit` of the second number in BB_TOGGLE_FILE.
 inline bool Experiment(std::uint64_t bit) {
-    return (__atomic_load_n(&runtime_experiment_bits, __ATOMIC_RELAXED) & bit) != 0;
+    return (BineHost::ExperimentBits() & bit) != 0;
 }
 } // namespace BbToggle
 

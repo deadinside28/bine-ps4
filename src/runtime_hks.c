@@ -14,7 +14,7 @@
 #define _GNU_SOURCE
 #include "runtime_hks.h"
 #include "runtime_mods.h"
-#include "../gpu/shim/bb_env.h"
+#include "runtime_env.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>

@@ -25,7 +25,8 @@
 //    blocked), 0x5562878 another input block (+0x2e4), 0x5128948 the region (5: Japan, circle
 //    confirms), 0x557fc60 the menu sound request (+8 its label: 0x49344e4 the cursor's move).
 #include "bloodborne_menu_pointer.h"
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
+#include "shim/bine_host_bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,9 +43,6 @@
 #include "bbgpu.h"
 #include "bbport_guest_code_hooks.h"
 #include "bbport_overlay.h"
-#include "bbport_toggles.h"
-#include "common/time_points.h"
-#include "common/types.h"
 
 namespace BbMenuPointer {
 namespace {
@@ -84,14 +82,14 @@ bool Read(Addr address, void* out, std::size_t size) {
     }
     sigjmp_buf recover;
     if (sigsetjmp(recover, 0)) {
-        runtime_fault_recover = nullptr;
+        BineHost::SetFaultRecover(nullptr);
         return false;
     }
-    runtime_fault_recover = &recover;
+    BineHost::SetFaultRecover(&recover);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     std::memcpy(out, reinterpret_cast<const void*>(address), size);
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    runtime_fault_recover = nullptr;
+    BineHost::SetFaultRecover(nullptr);
     return true;
 }
 

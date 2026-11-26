@@ -7,8 +7,7 @@
 #include <stop_token>
 #include <thread>
 #include "common/types.h"
-
-extern "C" void runtime_thread_attach_host(const char* name);
+#include "shim/bine_host_bridge.h"
 
 namespace Libraries::Kernel {
 class Thread {
@@ -17,7 +16,7 @@ public:
     ~Thread() { Stop(); }
     void Run(std::function<void(std::stop_token)>&& func) {
         thread = std::jthread([func = std::move(func)](std::stop_token stop) {
-            runtime_thread_attach_host("bb:hle");
+            BineHost::ThreadAttachHost("bb:hle");
             func(stop);
         });
     }

@@ -15,7 +15,7 @@
 
 #include "platform/sse4a_emulation.h"
 
-#include "shim/bb_env.h"
+#include "platform/ps4_core_api.h"
 #ifndef BB_SSE4A_TEST
 #include "shim/bbport_guest_code_hooks.h"
 #endif
