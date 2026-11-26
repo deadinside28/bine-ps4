@@ -264,7 +264,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // (the batch path handles it inside MultiDrawEmitDraw).
     MultiDrawEnsureTableRow(scheduler, *pipe, ctx.table_row);
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
+        const vk::Pipeline handle = pipe->Handle();
+        if (!handle) {
+            return;
+        }
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         if (is_indexed) {
             if (counts) {
                 cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,

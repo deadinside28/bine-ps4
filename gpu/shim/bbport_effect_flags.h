@@ -30,4 +30,20 @@ inline bool SsaoEnabled(std::span<const std::uint8_t> context, bool requested) {
     return resource != 0;
 }
 
+// Based on bloodborne-native/bloodborne-runtime@e8e14a3 by Pablo Souza: a secondary renderer
+// attaches its owner at +0x1b90 and clears dynamic shadows; re-enabling them there leaves its
+// GX worker without a shadow context.
+inline bool DynamicShadowsEnabled(std::span<const std::uint8_t> context, bool requested) {
+    constexpr std::size_t owner_offset = 0x1b90;
+    if (!requested) {
+        return false;
+    }
+    if (context.size() < owner_offset + sizeof(std::uint64_t)) {
+        return true;
+    }
+    std::uint64_t owner = 0;
+    std::memcpy(&owner, context.data() + owner_offset, sizeof(owner));
+    return owner == 0;
+}
+
 } // namespace BbEffectFlags

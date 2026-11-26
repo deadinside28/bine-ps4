@@ -324,6 +324,9 @@ void BufferCache::ProcessLateWrites() {
             continue; // the GPU reads the game's memory there (or nothing yet)
         }
         const auto* arena = GetArena(first, last);
+        if (!arena) {
+            continue;
+        }
         runtime.UpdateBuffer(arena, arena->Offset(addr), bytes);
         BbStats::late_vram_writes.fetch_add(1, std::memory_order_relaxed);
     }
@@ -342,6 +345,9 @@ void BufferCache::ProcessLateWrites() {
                 (chunk = BbGuestMemory::Find(phys)) != nullptr &&
                 phys + (to - at) <= chunk->phys + chunk->size) {
                 const auto* arena = GetArena(block, block);
+                if (!arena) {
+                    continue;
+                }
                 const vk::BufferCopy copy{phys - chunk->phys, at - arena->cpu_addr, to - at};
                 runtime.CopyFromGuestChunk(chunk->buffer, arena, std::span{&copy, 1});
                 BbStats::late_vram_writes.fetch_add(1, std::memory_order_relaxed);
@@ -646,6 +652,9 @@ bool BufferCache::UpdateGpuWritten(VAddr addr, std::span<const u8> data) {
         return false;
     }
     const auto* arena = GetArena(first, last);
+    if (!arena) {
+        return false;
+    }
     runtime.UpdateBuffer(arena, arena->Offset(addr), data);
     BbStats::gpu_data_updates.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -737,6 +746,9 @@ void BufferCache::QueueCopyBacks(u64 submitted) {
         // What the GPU wrote there since the block was handed out (not the bytes handed out
         // again: the CPU may be writing them now), copied at the end of this submission.
         const auto* arena = GetArena(block, block);
+        if (!arena) {
+            continue;
+        }
         boost::container::small_vector<vk::BufferCopy, 8> copies;
         gpu_written_bytes.ForEachInRange(address, address + block_size, [&](const Interval& iv) {
             const VAddr from = std::max<VAddr>(iv.start, address);
