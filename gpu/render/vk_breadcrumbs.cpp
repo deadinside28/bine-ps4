@@ -15,10 +15,9 @@
 #include <unistd.h>
 #include "render/vk_breadcrumbs.h"
 #include "render/vk_submit_sync.h"
+#include "shim/bine_host_bridge.h"
 #include "textures/texture_view_trace.h"
 #include "vulkan/instance.h"
-
-extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
 
 #include <vk_mem_alloc.h>
 
@@ -126,7 +125,7 @@ void Init(const Instance& instance) {
 size_t ReadGuest(u64 address, void* out, size_t size) {
     int prot = 0, type = 0;
     uintptr_t end = 0;
-    if (!address || !runtime_memory_vma_info(address, &prot, &type, &end) || end <= address) {
+    if (!address || !BineHost::VmaInfo(address, &prot, &type, &end) || end <= address) {
         return 0;
     }
     size = std::min<size_t>(size, end - address);
@@ -358,7 +357,7 @@ void PrintEntry(const Stream& stream, u64 id, const char* label) {
         for (u32 i = 0; i < Crumb::MaxReads && c.reads[i]; ++i) {
             int prot = 0, type = 0;
             uintptr_t end = 0;
-            const bool mapped = runtime_memory_vma_info(c.reads[i], &prot, &type, &end) && end > c.reads[i];
+            const bool mapped = BineHost::VmaInfo(c.reads[i], &prot, &type, &end) && end > c.reads[i];
             std::printf(" %c %#llx", c.read_kinds[i], (unsigned long long)c.reads[i]);
             if (c.read_sizes[i]) {
                 std::printf("+%#x", c.read_sizes[i]);

@@ -17,6 +17,7 @@
 #include <sstream>
 
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 #include "vulkan/platform.h"
 #include "vulkan/shader_module.h"
 
@@ -27,22 +28,6 @@
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
 #endif
-
-extern "C" {
-#if defined(__GNUC__) && !defined(_WIN32)
-__attribute__((weak)) int runtime_mods_count(void);
-__attribute__((weak)) const char* runtime_mods_root(void);
-__attribute__((weak)) int runtime_mods_enabled(int index);
-__attribute__((weak)) int runtime_mods_usable(int index);
-__attribute__((weak)) const char* runtime_mods_folder(int index);
-#else
-int runtime_mods_count(void);
-const char* runtime_mods_root(void);
-int runtime_mods_enabled(int index);
-int runtime_mods_usable(int index);
-const char* runtime_mods_folder(int index);
-#endif
-}
 
 namespace Vulkan {
 namespace {
@@ -235,18 +220,16 @@ std::vector<ParsedPass> ParseManifest(std::string_view manifest) {
 
 std::vector<std::filesystem::path> ModFolders() {
     std::vector<std::filesystem::path> folders;
-    if (runtime_mods_count != nullptr && runtime_mods_root != nullptr &&
-        runtime_mods_enabled != nullptr && runtime_mods_folder != nullptr) {
-        const int count = runtime_mods_count();
+    if (BineHost::HasModHost()) {
+        const int count = BineHost::ModsCount();
+        const char* mod_root = BineHost::ModsRoot();
         for (int i = 0; i < count; ++i) {
-            // The manifest layer may have refused the mod (API range, dependencies, conflicts):
-            // do not apply its passes then.  Without that layer (a GPU tool) `enabled` is all.
-            if (runtime_mods_usable ? !runtime_mods_usable(i) : !runtime_mods_enabled(i)) {
+            if (!BineHost::ModsUsable(i)) {
                 continue;
             }
-            const char* folder = runtime_mods_folder(i);
-            if (folder != nullptr && folder[0] != '\0') {
-                folders.emplace_back(std::filesystem::path{runtime_mods_root()} / folder);
+            const char* folder = BineHost::ModsFolder(i);
+            if (folder != nullptr && folder[0] != '\0' && mod_root != nullptr) {
+                folders.emplace_back(std::filesystem::path{mod_root} / folder);
             }
         }
         return folders;

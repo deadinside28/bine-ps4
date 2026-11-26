@@ -308,23 +308,23 @@ PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
     info.user_data = params.user_data;
     // The walk of resource tables and the fetch shader parse read guest memory through pointers
     // in the registers; ahead of the GPU thread that memory may already be reused. A fault
-    // returns here (runtime_fault_recover) and the draw is left to the GPU thread. A jump out of
+    // returns here (fault_recover) and the draw is left to the GPU thread. A jump out of
     // the specialization leaks its partial allocations (rare).
     sigjmp_buf recover;
     if (sigsetjmp(recover, 0)) {
         worker.failed = true;
         return {};
     }
-    runtime_fault_recover = &recover;
+    BineHost::SetFaultRecover(&recover);
     info.RefreshFlatBuf();
     if (info.has_fetch_shader &&
         !FetchCodeDecodes(Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base))) {
-        runtime_fault_recover = nullptr;
+        BineHost::SetFaultRecover(nullptr);
         worker.failed = true; // the GPU thread reads back what the GPU wrote, or skips the draw
         return {};
     }
     const auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-    runtime_fault_recover = nullptr;
+    BineHost::SetFaultRecover(nullptr);
     const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
     if (it == program->modules.end()) {
         worker.failed = true;

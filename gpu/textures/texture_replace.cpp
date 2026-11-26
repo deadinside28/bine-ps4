@@ -4,6 +4,7 @@
 // The upload/dump side is texture_replace_apply.cpp; the cache hook is texture_cache_replace.cpp.
 #include "textures/texture_replace.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 #include "textures/image_info.h"
 
 #include <algorithm>
@@ -23,16 +24,6 @@
 #include <fmt/format.h>
 #include <miniz.h>
 #include <xxhash.h>
-
-extern "C" {
-#if defined(__GNUC__)
-// The mods layer (src/runtime_mods.c) is in the game binary, not in a GPU-only tool.
-__attribute__((weak)) int runtime_mods_count(void);
-__attribute__((weak)) int runtime_mods_locked(int index);
-__attribute__((weak)) int runtime_mods_usable(int index);
-__attribute__((weak)) const char* runtime_mods_folder(int index);
-#endif
-}
 
 namespace VideoCore::TextureReplace {
 
@@ -417,15 +408,15 @@ std::filesystem::path ModsDir() {
 /// A manifest mod the mods layer refused (API range, dependencies, conflicts) must not replace
 /// textures either; a folder that layer does not know (a loose overlay) keeps the old rule.
 bool ModTexturesAllowed(const std::filesystem::path& folder) {
-    if (runtime_mods_count == nullptr || runtime_mods_folder == nullptr ||
-        runtime_mods_usable == nullptr) {
+    if (!BineHost::HasModHost()) {
         return true;
     }
     const std::string name = folder.filename().string();
-    for (int i = 0; i < runtime_mods_count(); ++i) {
-        if (name != runtime_mods_folder(i)) continue;
-        return runtime_mods_usable(i) != 0 ||
-               (runtime_mods_locked != nullptr && runtime_mods_locked(i) != 0);
+    const int count = BineHost::ModsCount();
+    for (int i = 0; i < count; ++i) {
+        const char* mod_folder = BineHost::ModsFolder(i);
+        if (!mod_folder || name != mod_folder) continue;
+        return BineHost::ModsUsable(i) != 0 || BineHost::ModsLocked(i) != 0;
     }
     return true;
 }

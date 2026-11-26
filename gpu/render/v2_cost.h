@@ -14,10 +14,9 @@
 #include <x86intrin.h>
 
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 
 namespace Vulkan::V2Cost {
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 enum Id : std::uint32_t {
     Prepare,   ///< Rasterizer::BindResources (both paths)
@@ -117,7 +116,7 @@ inline void Draw() {
     ++draws;
     ++window_draws;
     const std::uint64_t now = __rdtsc();
-    const double hz = double(runtime_tsc_frequency() ? runtime_tsc_frequency() : 1);
+    const double hz = double(BineHost::TscFrequency());
     if (double(now - window_start) < 5.0 * hz) {
         return;
     }

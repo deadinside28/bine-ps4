@@ -314,6 +314,8 @@ typedef void (*BineRtTrapStatsFn)(uint64_t *wait_ns, uint64_t *apply_ns, uint64_
                                   uint64_t *bytes);
 typedef void (*BineRtWaitReportFn)(double frames);
 typedef const uint64_t *(*BineRtU64PtrFn)(void);
+typedef void *(*BineRtLowMapFn)(size_t size, int prot);
+typedef void (*BineRtToypadLightsFn)(uint32_t out[3]);
 
 /* Runtime auxiliary services shared across the host/frontend boundary. */
 typedef struct BineRuntimeServices {
@@ -339,14 +341,17 @@ typedef struct BineRuntimeServices {
     BINE_PTR_FIELD(BineRtWaitReportFn, wait_report);
     BINE_PTR_FIELD(BineRtU64PtrFn, disabled_optimizations_ptr);
     BINE_PTR_FIELD(BineRtU64PtrFn, experiment_bits_ptr);
+    BINE_PTR_FIELD(BineRtLowMapFn, low_map);
+    BINE_PTR_FIELD(BineRtVoidFn, restart);
+    BINE_PTR_FIELD(BineRtToypadLightsFn, toypad_lights);
     BINE_PTR_FIELD(void *, user_data);
 } BineRuntimeServices;
 
-BINE_STATIC_ASSERT(sizeof(BineRuntimeServices) == 176u, "BineRuntimeServices must be 176 bytes");
+BINE_STATIC_ASSERT(sizeof(BineRuntimeServices) == 200u, "BineRuntimeServices must be 200 bytes");
 BINE_STATIC_ASSERT(offsetof(BineRuntimeServices, process_time_us) == 8u,
                    "BineRuntimeServices::process_time_us must be at offset 8");
-BINE_STATIC_ASSERT(offsetof(BineRuntimeServices, user_data) == 168u,
-                   "BineRuntimeServices::user_data must be at offset 168");
+BINE_STATIC_ASSERT(offsetof(BineRuntimeServices, user_data) == 192u,
+                   "BineRuntimeServices::user_data must be at offset 192");
 
 typedef void (*BineCoreLogMessageFn)(uint32_t level, const char *category, const char *file,
                                      uint32_t line, const char *message);

@@ -16,6 +16,7 @@
 #include "upscale/v2_camera_tracker.h"
 
 #include "bine/mod_api.h"
+#include "shim/bine_host_bridge.h"
 
 // Lua's headers have no extern "C" guards of their own (lua.h is a C header).
 extern "C" {
@@ -42,19 +43,6 @@ extern "C" {
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-extern "C" {
-// runtime_memory.c: the game's memory, as the GPU side queries it.
-int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
-void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
-// runtime_mods.c: the applied mods and their folders. Weak: GPU tools link libbbgpu alone.
-__attribute__((weak)) int runtime_mods_count(void);
-__attribute__((weak)) int runtime_mods_enabled(int index);
-__attribute__((weak)) int runtime_mods_usable(int index);
-__attribute__((weak)) const char* runtime_mods_root(void);
-__attribute__((weak)) const char* runtime_mods_name(int index);
-__attribute__((weak)) const char* runtime_mods_content_root(int index);
-}
 
 namespace BbModLua {
 namespace {
@@ -361,14 +349,14 @@ int LuaLog(lua_State* L) {
 int LuaReadU32(lua_State* L) {
     const lua_Integer address = luaL_checkinteger(L, 1);
     const u64 at = static_cast<u64>(address);
-    if (!runtime_memory_is_mapped(at, sizeof(std::uint32_t))) {
+    if (!BineHost::IsMapped(at, sizeof(std::uint32_t))) {
         char text[96];
         std::snprintf(text, sizeof(text), "read_u32: the game address 0x%llx is not mapped",
                       static_cast<unsigned long long>(at));
         return luaL_error(L, "%s", text);
     }
     std::uint32_t value = 0;
-    runtime_memory_read_backing(at, &value, sizeof(value));
+    BineHost::ReadBacking(at, &value, sizeof(value));
     lua_pushinteger(L, static_cast<lua_Integer>(value));
     return 1;
 }
@@ -376,7 +364,7 @@ int LuaReadU32(lua_State* L) {
 int LuaReadF32(lua_State* L) {
     const lua_Integer address = luaL_checkinteger(L, 1);
     const u64 at = static_cast<u64>(address);
-    if (!runtime_memory_is_mapped(at, sizeof(std::uint32_t))) {
+    if (!BineHost::IsMapped(at, sizeof(std::uint32_t))) {
         char text[96];
         std::snprintf(text, sizeof(text), "read_f32: the game address 0x%llx is not mapped",
                       static_cast<unsigned long long>(at));
@@ -384,7 +372,7 @@ int LuaReadF32(lua_State* L) {
     }
     std::uint32_t bits = 0;
     float value = 0.0f;
-    runtime_memory_read_backing(at, &bits, sizeof(bits));
+    BineHost::ReadBacking(at, &bits, sizeof(bits));
     std::memcpy(&value, &bits, sizeof(value));
     lua_pushnumber(L, static_cast<lua_Number>(value));
     return 1;
@@ -881,8 +869,8 @@ void LoadMod(Mod* mod) {
 }
 
 void OpenJournal() {
-    if (!runtime_mods_root) return;
-    const char* root = runtime_mods_root();
+    if (!BineHost::HasModHost()) return;
+    const char* root = BineHost::ModsRoot();
     if (!root || !*root) return;
     const std::string path = std::string(root) + "/lua.log";
     journal = std::fopen(path.c_str(), "w");
@@ -899,19 +887,19 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         return;
     }
     OpenJournal();
-    if (!runtime_mods_count || !runtime_mods_enabled || !runtime_mods_content_root) {
+    if (!BineHost::HasModHost()) {
         std::printf("Mods: lua: no mods layer in this build\n");
         return;
     }
     reload_ns.store(std::max(0ll, bb_env_int("BB_MOD_LUA_RELOAD_MS", 1000)) * 1'000'000ll,
                     std::memory_order_relaxed);
     int scripts = 0;
-    const int count = runtime_mods_count();
+    const int count = BineHost::ModsCount();
     int slot = 0;
     for (int i = 0; i < count; ++i) {
-        if (runtime_mods_usable ? !runtime_mods_usable(i) : !runtime_mods_enabled(i)) continue;
-        const char* root = runtime_mods_content_root(i);
-        const char* name = runtime_mods_name ? runtime_mods_name(i) : "";
+        if (!BineHost::ModsUsable(i)) continue;
+        const char* root = BineHost::ModsContentRoot(i);
+        const char* name = BineHost::ModsName(i);
         if (!root || !*root) continue;
         if (slot >= MaxMods) {
             LogF(name, "not loaded: more than %d Lua mods", MaxMods);

@@ -84,14 +84,14 @@ bool Read(Addr address, void* out, std::size_t size) {
     }
     sigjmp_buf recover;
     if (sigsetjmp(recover, 0)) {
-        runtime_fault_recover = nullptr;
+        BineHost::SetFaultRecover(nullptr);
         return false;
     }
-    runtime_fault_recover = &recover;
+    BineHost::SetFaultRecover(&recover);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     std::memcpy(out, reinterpret_cast<const void*>(address), size);
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    runtime_fault_recover = nullptr;
+    BineHost::SetFaultRecover(nullptr);
     return true;
 }
 

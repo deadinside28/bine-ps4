@@ -158,7 +158,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* bine_arena, VAddr bine_deviceA
                     u64 bine_phys = 0;
                     uintptr_t bine_mappingEnd = 0;
                     const BbGuestMemory::Chunk* bine_chunk = nullptr;
-                    if (runtime_memory_direct_phys(bine_address, &bine_phys, &bine_mappingEnd) &&
+                    if (BineHost::DirectPhys(bine_address, &bine_phys, &bine_mappingEnd) &&
                         bine_address + bine_copy.size <= bine_mappingEnd &&
                         (bine_chunk = BbGuestMemory::Find(bine_phys)) != nullptr &&
                         bine_phys + bine_copy.size <= bine_chunk->phys + bine_chunk->size) {

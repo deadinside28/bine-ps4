@@ -13,9 +13,8 @@
 #include "common/assert.h"
 #include "render/vk_breadcrumbs.h"
 #include "render/vk_submit_sync.h"
+#include "shim/bine_host_bridge.h"
 #include "vulkan/instance.h"
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan {
 
@@ -47,7 +46,7 @@ void Semaphore::Refresh() {
     }();
     // In time stamp counter ticks: a clock read through libc was ~1.6 % of the Deck's recording
     // thread (callers check the GPU's progress thousands of times a frame).
-    static const s64 poll_ticks = s64(double(poll_ns) * double(runtime_tsc_frequency()) / 1e9);
+    static const s64 poll_ticks = s64(double(poll_ns) * double(BineHost::TscFrequency()) / 1e9);
     if (poll_ticks > 0) {
         const s64 now = s64(__rdtsc());
         s64 last = last_read_tsc.load(std::memory_order_relaxed);

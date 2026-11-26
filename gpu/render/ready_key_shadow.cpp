@@ -37,8 +37,7 @@
 #include "shader/runtime_info.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_settings.h"
-
-extern "C" uint64_t runtime_tsc_frequency(void);
+#include "shim/bine_host_bridge.h"
 
 namespace Vulkan::ReadyKeyShadow {
 namespace {
@@ -771,7 +770,7 @@ void Report() {
     if (!Enabled() || counters.joined == 0) {
         return;
     }
-    const double hz = double(runtime_tsc_frequency());
+    const double hz = double(BineHost::TscFrequency());
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };

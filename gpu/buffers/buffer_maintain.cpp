@@ -244,7 +244,7 @@ void BufferCache::ReportInPlaceBlocks() {
             whole += missing == block_size;
             int prot = 0, type = -1;
             uintptr_t vma_end = 0;
-            runtime_memory_vma_info(address, &prot, &type, &vma_end);
+            BineHost::VmaInfo(address, &prot, &type, &vma_end);
             ++unknown_by_type[type];
             if (samples.size() < 16) {
                 samples.emplace_back(address, missing);

@@ -416,14 +416,11 @@ bool TraceSlotWanted() {
 template <typename F>
 bool Guarded(F&& body) noexcept {
     sigjmp_buf recover;
-    sigjmp_buf* const saved = runtime_fault_recover;
+    BineHost::ScopedFaultRecover fault_guard(&recover);
     if (sigsetjmp(recover, 0) != 0) {
-        runtime_fault_recover = saved;
         return false;
     }
-    runtime_fault_recover = &recover;
     body();
-    runtime_fault_recover = saved;
     return true;
 }
 

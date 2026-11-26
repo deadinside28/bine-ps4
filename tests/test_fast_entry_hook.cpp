@@ -6,6 +6,7 @@
 // flags or r10/r11 is refused, and the full hook's per-call skip answer (skip_in_snapshot).
 #include "shim/bbport_guest_code_hooks.h"
 #include "shim/fast_entry_hook.h"
+#include "shim/bine_host_bridge.h"
 
 #include <sys/mman.h>
 
@@ -20,9 +21,18 @@
 
 #include <xbyak/xbyak.h>
 
-extern "C" void* runtime_low_map(size_t, int) {
+namespace {
+void* NullLowMap(size_t, int) {
     return nullptr; // the hooks find room under the generated code
 }
+const bool g_register_test_low_map = [] {
+    static BineRuntimeServices svc{};
+    bine_runtime_services_init(&svc);
+    svc.low_map = NullLowMap;
+    BineHost::RegisterRuntimeServices(&svc);
+    return true;
+}();
+} // namespace
 
 #define CHECK(cond)                                                                        \
     do {                                                                                   \

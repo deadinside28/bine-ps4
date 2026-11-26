@@ -285,12 +285,12 @@ bool Rasterizer::OnVramDataAccess(VAddr addr, bool gpu_thread) {
         std::printf("Layer read trap: %#llx read by thread %s (%s)\n", (unsigned long long)addr,
                     name,
                     gpu_thread ? (OnStageA() ? "GPU command thread" : "recording thread")
-                    : runtime_fault_recover ? "speculative reader"
+                    : BineHost::GetFaultRecover() ? "speculative reader"
                     : BbCopy::OnCopyThread() || BbThreads::gpu_side_helper ? "GPU-side helper"
                                              : "guest or other");
     }
     if (!gpu_thread) {
-        if (runtime_fault_recover) {
+        if (BineHost::GetFaultRecover()) {
             // A speculative reader (draw preparation) gives up at its recovery point; the draw
             // is prepared by the GPU command thread. It must not wait for that thread.
             return false;

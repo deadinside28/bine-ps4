@@ -13,6 +13,7 @@
 #include "render/ready_trap_memo.h"
 #include "render/v2_ready_table_traps.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 
 namespace Vulkan::V2ReadyHookTraps {
 namespace {
@@ -22,8 +23,6 @@ constexpr u64 kAddressMask = 0xFFFFFFFFFFFFull;
 /// One table lives inside a 64 KiB chunk; reading past the next chunk is not a table read.
 constexpr u64 kMaxSpan = kChunk;
 constexpr u32 kCycleSample = 64;
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 std::atomic<u64> g_requests{0}, g_chunks{0}, g_memo_hits{0}, g_arms{0}, g_clamped{0},
     g_cycles{0};
@@ -233,7 +232,7 @@ void Report() {
     const u64 before_max = g_before_max.load(std::memory_order_relaxed);
     const u64 span = g_published_span.load(std::memory_order_relaxed);
     const u64 published = g_published_count.load(std::memory_order_relaxed);
-    const double hz = double(std::max<u64>(1, runtime_tsc_frequency()));
+    const double hz = double(BineHost::TscFrequency());
     const auto us = [hz](u64 value, u64 count) {
         return count == 0 ? 0.0 : double(value) * 1e6 / hz / double(count);
     };

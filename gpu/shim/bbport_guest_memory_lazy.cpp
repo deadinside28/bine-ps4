@@ -105,23 +105,23 @@ bool ImportRange(u64 start, u64 size) {
     bool ok = false;
     // Before its pages are taken: a release meanwhile clears them instead of punching them out of
     // the memfd (the import would keep the old pages, the game the new ones).
-    runtime_memory_note_pinned(start, size);
+    BineHost::NotePinned(start, size);
     if (lazy_udmabuf) {
         // Its pages allocated through the backing view first, which the runtime advised as huge
         // pages: udmabuf alone would take 4 KiB ones (no mapping to advise), and the GPU reading
         // the game's memory in place lost 0.8 ms a frame to them on a Steam Deck.
 #ifdef MADV_POPULATE_WRITE
-        if (void* view = runtime_memory_backing_pointer(start)) {
+        if (void* view = BineHost::BackingPointer(start)) {
             (void)madvise(view, size, MADV_POPULATE_WRITE);
         }
 #endif
-        const int fd = MakeUdmabuf(runtime_memory_pool_fd(), start, size);
+        const int fd = MakeUdmabuf(BineHost::PoolFd(), start, size);
         ok = fd >= 0 && ImportDmaBuf(fd, size, buffer, memory, error);
         if (fd >= 0 && !ok) {
             close(fd);
         }
     } else {
-        void* pointer = runtime_memory_backing_pointer(start);
+        void* pointer = BineHost::BackingPointer(start);
         ok = pointer && ImportHost(pointer, size, buffer, memory, error);
     }
     if (!ok) {
@@ -155,7 +155,7 @@ bool ImportRange(u64 start, u64 size) {
     if (start >= trace.first && start < trace.second) {
         static std::atomic<int> traced{0};
         if (traced.fetch_add(1) < 12) {
-            const off_t data = lseek(runtime_memory_pool_fd(), off_t(start), SEEK_DATA);
+            const off_t data = lseek(BineHost::PoolFd(), off_t(start), SEEK_DATA);
             std::fprintf(stderr, "Guest memory: import %#llx+%llu MiB (paged read %d, first data at "
                          "%#llx) asked by:\n",
                          (unsigned long long)start, (unsigned long long)(size >> 20), int(paged_read),
@@ -197,7 +197,7 @@ bool CoveredLocked(u64 start, u64 end) {
 u64 PoolBytes() {
     static const u64 bytes = [] {
         struct stat st {};
-        return fstat(runtime_memory_pool_fd(), &st) == 0 ? u64(st.st_size) : ~u64{0};
+        return fstat(BineHost::PoolFd(), &st) == 0 ? u64(st.st_size) : ~u64{0};
     }();
     return bytes;
 }
@@ -299,7 +299,7 @@ bool GranuleHole(u64 start, u64 end) {
 #ifdef _WIN32
     return false;
 #else
-    const off_t data = lseek(runtime_memory_pool_fd(), off_t(start), SEEK_DATA);
+    const off_t data = lseek(BineHost::PoolFd(), off_t(start), SEEK_DATA);
     const bool hole = (data < 0 && errno == ENXIO) || (data >= 0 && u64(data) >= end);
     if (hole) {
         hole_seen[g].store(frame, std::memory_order_relaxed);

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <csetjmp>
 #include "common/polyfill_thread.h"
 #include <cstring>
 #include <filesystem>
@@ -110,6 +111,12 @@ BBGPU_WEAK int runtime_pad_steam_only(void);
 BBGPU_WEAK uint64_t runtime_heap_growths(void);
 BBGPU_WEAK void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
 BBGPU_WEAK void runtime_wait_report(double frames);
+BBGPU_WEAK void* runtime_low_map(size_t size, int prot);
+BBGPU_WEAK void runtime_restart(void);
+BBGPU_WEAK void runtime_toypad_lights(uint32_t out[3]);
+extern std::uint64_t runtime_disabled_optimizations;
+extern std::uint64_t runtime_experiment_bits;
+extern __thread sigjmp_buf* runtime_fault_recover;
 // runtime_mods.c
 BBGPU_WEAK int runtime_mods_count(void);
 BBGPU_WEAK const char* runtime_mods_root(void);
@@ -589,6 +596,9 @@ static void RegisterMonolithicBridge() {
     svc.experiment_bits_ptr = +[]() -> const uint64_t* {
         return &runtime_experiment_bits;
     };
+    svc.low_map = runtime_low_map;
+    svc.restart = runtime_restart;
+    svc.toypad_lights = runtime_toypad_lights;
     BineHost::RegisterRuntimeServices(&svc);
     BineHost::RegisterGameProfileSelector(SelectGameProfileBridge);
     SyncGameHintsToBridge();

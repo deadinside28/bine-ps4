@@ -56,7 +56,7 @@
 /// The layer's memory module asks the runtime where direct memory is mapped.
 static bool LayerTranslate(uint64_t bine_va, uint64_t* bine_phys, uint64_t* bine_end) {
     uintptr_t bine_mapEnd = 0;
-    if (!runtime_memory_direct_phys(bine_va, bine_phys, &bine_mapEnd)) {
+    if (!BineHost::DirectPhys(bine_va, bine_phys, &bine_mapEnd)) {
         return false;
     }
     *bine_end = bine_mapEnd;

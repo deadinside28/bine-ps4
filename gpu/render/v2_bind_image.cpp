@@ -174,12 +174,11 @@ FlatMemo& FlatMemoSlot(const XXH128_hash_t& hash) {
     return (*slots)[hash.low64 & (FlatMemoSlots - 1)];
 }
 
-extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
-
 inline bool IsRangeMappedFast(VAddr address, u32 bytes) {
     if (address == 0 || bytes == 0) {
         return false;
     }
+    static const BineGuestMemoryOps* const mem = BineHost::GuestMemory();
     static thread_local std::array<uintptr_t, 4> cached_pages{~uintptr_t(0), ~uintptr_t(0),
                                                               ~uintptr_t(0), ~uintptr_t(0)};
     const uintptr_t p0 = uintptr_t(address) & ~uintptr_t(0xFFF);
@@ -189,13 +188,13 @@ inline bool IsRangeMappedFast(VAddr address, u32 bytes) {
         if (cached_pages[idx] == p0) [[likely]] {
             return true;
         }
-        if (!runtime_memory_is_mapped(address, bytes)) [[unlikely]] {
+        if (!mem->is_mapped || !mem->is_mapped(address, bytes)) [[unlikely]] {
             return false;
         }
         cached_pages[idx] = p0;
         return true;
     }
-    return runtime_memory_is_mapped(address, bytes) != 0;
+    return mem->is_mapped && mem->is_mapped(address, bytes) != 0;
 }
 
 struct TableMemo {

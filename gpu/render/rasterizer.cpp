@@ -1607,11 +1607,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 if (info->srt_info.walker_func && snap.user_data != nullptr) {
                     sigjmp_buf recover;
                     if (sigsetjmp(recover, 0) == 0) {
-                        runtime_fault_recover = &recover;
+                        BineHost::SetFaultRecover(&recover);
                         info->srt_info.walker_func(snap.user_data, dst.data());
-                        runtime_fault_recover = nullptr;
+                        BineHost::SetFaultRecover(nullptr);
                     } else {
-                        runtime_fault_recover = nullptr;
+                        BineHost::SetFaultRecover(nullptr);
                         std::fill(dst.begin() + copy_dw, dst.end(), 0u);
                     }
                 }

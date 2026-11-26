@@ -14,6 +14,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_set_skip.h"
 #include "shader/resource.h"
+#include "shim/bine_host_bridge.h"
 
 namespace {
 
@@ -144,16 +145,21 @@ void TestMemoRing() {
 
 } // namespace
 
-extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
-    return address >= guest_begin && address + size <= guest_end;
-}
-
-extern "C" const uint64_t* runtime_memory_generation() {
-    static const uint64_t generation = 0;
-    return &generation;
+void RegisterMockGuestMemory() {
+    BineGuestMemoryOps ops{};
+    bine_guest_memory_ops_init(&ops);
+    ops.is_mapped = +[](std::uint64_t address, std::uint64_t size) -> int {
+        return address >= guest_begin && address + size <= guest_end;
+    };
+    ops.memory_generation = +[]() -> const std::uint64_t* {
+        static const std::uint64_t generation = 0;
+        return &generation;
+    };
+    BineHost::RegisterGuestMemory(&ops);
 }
 
 int main() {
+    RegisterMockGuestMemory();
     guest_begin = reinterpret_cast<std::uintptr_t>(guest.data());
     guest_end = guest_begin + guest.size() * sizeof(u32);
     TestTableWords();

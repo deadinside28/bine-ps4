@@ -206,7 +206,7 @@ bool ImportHost(void* pointer, u64 size, vk::Buffer& buffer, vk::DeviceMemory& m
 /// The runtime's chunk allocator in host import mode: CHUNK_IMPORTED (-3, the chunk stays in the
 /// memfd) once its backing view is imported, or -1.
 int AllocImported(u64 phys, u64 size) {
-    return RegisterImported(phys, size, runtime_memory_backing_pointer(phys)) ? -3 : -1;
+    return RegisterImported(phys, size, BineHost::BackingPointer(phys)) ? -3 : -1;
 }
 
 /// The runtime's importer for private regions: 0 once the GPU imported [pointer, +size).
@@ -231,7 +231,7 @@ bool RegisterImported(u64 phys, u64 size, void* pointer) {
     bool imported = false;
     if (host_sim && !private_regions) {
         // The pages the backing view shows, as NVIDIA's import of it would take them.
-        const int fd = MakeUdmabuf(runtime_memory_pool_fd(), phys, size);
+        const int fd = MakeUdmabuf(BineHost::PoolFd(), phys, size);
         imported = fd >= 0 && ImportDmaBuf(fd, size, buffer, memory, error);
         if (fd < 0) {
             error = vk::Result::eErrorInvalidExternalHandle;

@@ -13,10 +13,9 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "shader/draw_sharps.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 
 #include <chrono>
-
-extern "C" uint64_t runtime_tsc_frequency(void);
 
 namespace Vulkan {
 
@@ -239,7 +238,7 @@ void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
                         "time\n",
                         double(records) / seconds, double(flushes - last_flushes) / seconds,
                         100.0 * double(waits - last_waits) /
-                            (seconds * double(std::max<u64>(runtime_tsc_frequency(), 1))));
+                            (seconds * double(std::max<u64>(BineHost::TscFrequency(), 1))));
             records = 0;
             last_flushes = flushes;
             last_waits = waits;
