@@ -22,9 +22,7 @@
 #include <tsl/robin_map.h>
 
 #include "common/types.h"
-#include "gcn/regs_targets.h"
-#include "shader/abi_v2/spec_constants.h"
-#include "shader/ir/attribute.h"
+#include "render/gpl_cache_key.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -93,17 +91,17 @@ struct GplFragmentShaderKeyHash {
     std::size_t operator()(const GplFragmentShaderKey& key) const noexcept;
 };
 
-/// Non-key shader handle and optional AbiV2 specialization constants used on cache miss.
+/// Non-key shader handle and optional specialization constants used on cache miss.
 struct GplFragmentShaderDesc {
     vk::ShaderModule fs_module{};
     std::optional<u32> fs_subgroup_size = std::nullopt;
-    std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
+    std::array<u32, ShaderV2::GplMaxSpecConstants> spec_values{};
 };
 
 /// Key for the Fragment Output Interface GPL library (Part 4).
 struct GplFragmentOutputKey {
     u32 num_color_attachments = 0;
-    std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats{};
+    std::array<vk::Format, ShaderV2::GplMaxColorAttachments> color_formats{};
     vk::Format depth_format = vk::Format::eUndefined;
     vk::Format stencil_format = vk::Format::eUndefined;
     vk::SampleCountFlagBits rasterization_samples = vk::SampleCountFlagBits::e1;
@@ -119,10 +117,11 @@ struct GplFragmentOutputKeyHash {
 
 /// Non-key blend/sample details used on cache miss when building Part 4.
 struct GplFragmentOutputDesc {
-    std::array<vk::PipelineColorBlendAttachmentState, Gcn::NUM_COLOR_BUFFERS> blend_attachments{};
+    std::array<vk::PipelineColorBlendAttachmentState, ShaderV2::GplMaxColorAttachments>
+        blend_attachments{};
     bool logic_op_enable = false;
     vk::LogicOp logic_op = vk::LogicOp::eCopy;
-    std::array<vk::SampleCountFlagBits, Gcn::NUM_COLOR_BUFFERS> color_samples{};
+    std::array<vk::SampleCountFlagBits, ShaderV2::GplMaxColorAttachments> color_samples{};
     vk::SampleCountFlagBits depth_samples = vk::SampleCountFlagBits::e1;
     bool mixed_depth_samples = false;
 };
@@ -168,9 +167,9 @@ public:
         return retain_lto;
     }
 
-    /// Computes a deterministic hash for 56 AbiV2 color specialization constants.
+    /// Computes a deterministic hash for color specialization constants.
     [[nodiscard]] static u64 HashColorSpecConstants(
-        const std::array<u32, Shader::AbiV2::SpecConstantCount>& values) noexcept;
+        const std::array<u32, ShaderV2::GplMaxSpecConstants>& values) noexcept;
 
     /// Computes a deterministic hash for FragmentOutput blend attachments and logic op.
     [[nodiscard]] static u64 HashBlendState(const GplFragmentOutputDesc& desc,
