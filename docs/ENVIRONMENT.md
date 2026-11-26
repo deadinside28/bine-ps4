@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (103)
+## Settings (104)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -93,6 +93,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_OBJECT_MOTION` | =0 / 1: motion vectors of moving objects (the menu's) |
 | `BB_PAD_DEADZONE` | =N (default 5): stick inner dead zone |
 | `BB_PAD_DEADZONE_OUTER` | =N (default 127): stick outer limit |
+| `BB_PAD_DEADZONE_RADIAL` | =0: stick dead zone per axis instead of round |
 | `BB_PAD_MOTION` | =0 / 1: motion sensor emulation (over bbport.ini pad_motion) |
 | `BB_PAD_SENSORS` | =auto / 0 / 1: the controller's real motion sensors (over bbport.ini pad_sensors) |
 | `BB_PAD_TOUCH_SPLIT` | =auto / half / full: two touchpads as the DS4 panel (over bbport.ini pad_touch_split) |
@@ -117,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (437)
+## Tuning (440)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -137,6 +138,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_BIND_MEMO_FAST` | =0: a reading binding's in-place answer is reused only while the global CPU-change epoch holds (as before); =verify: same-frame in-place hits are checked against the full path (mismatches must be 0) |
 | `BB_BIND_MEMO_SLOTS` | =2^n: slots of the reading-binding memo per thread (default 32768) |
 | `BB_BREADCRUMBS` | =0: no GPU breadcrumbs (what the GPU was drawing at a hang) |
+| `BB_CAMERA_CUT` | =<distance>,<degrees> (default 2,45): camera jump that resets upscaler history; 0: off |
 | `BB_CE_LAZY_ROOTS` | =1 (default 0): resolve v2 SRT root tables from live guest memory in a game whose constant engine never dumps (no packet blob and no private snapshot until the first DumpConstRam, which waits and switches the snapshots back on) |
 | `BB_CHUNK_COHERENCE` | =1 (default) / 0 / shadow: reading binding, constant-ring and v2 buffer memos keep the digest of their own 64 KiB chunks' change counters instead of the global CPU-change epoch, for ranges whose pages all have write traps (others stay on the global epoch); =0: global epoch everywhere; =shadow: counts the extra hits on BB_BIND_MEMO and checks each against the full path (mismatches must be 0) |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
@@ -186,6 +188,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FIXED_ARENA` | =1 / 0: force the fixed arena on or off (tests) |
 | `BB_FIX_CHARA_ID` | =0: without the character id guard fix |
 | `BB_FIX_HIT_COLLECTOR` | =0: without the hit collector overflow fix |
+| `BB_FIX_ONLINE_EVENT` | =0: without the online event guard (an event without data) |
 | `BB_FIX_PLAY_TIME` | =0: without the play time fix at high frame rates |
 | `BB_FLIP_AHEAD` | =N (default 1, 0 off): the buffer shown before a flip goes back to the game that many flips early |
 | `BB_FLIP_RATE` | =N: the flip rate the game asks for replaced (0: every vblank; games without frame rate hooks) |
@@ -407,6 +410,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RING_MEMO` | =1/0: force on/off (default: on discrete GPUs, off integrated): a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
 | `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
+| `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
 | `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
@@ -561,7 +565,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (419)
+## Diagnostics (422)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -593,7 +597,9 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_CE_STATS` | =1: what the constant engine's dumps feed |
 | `BB_CE_WAIT_LOG` | set: constant engine waits that were not satisfied |
 | `BB_CE_WATCH` | =hex address: constant RAM dumps and WRITE_DATA packets over that address |
+| `BB_CLOTH_DAMPING` | =0: cloth damping and time-corrected Verlet as the frame's, not as at 60/30 FPS |
 | `BB_CLOTH_STIFFNESS` | =value: cloth stiffness bound at any frame rate |
+| `BB_CLOTH_TIME` | =0: the cloth's and plants' step follows the frame's time at once, not a steady one |
 | `BB_COHERENCE_CENSUS` | =1: memory coherence census (with BB_GNM_LIB): object classes, write paths and the cost of write tracking, printed with the registry report |
 | `BB_COMPILE_TRACE` | =1: every shader and pipeline compiled during the session |
 | `BB_CONSTRAM_WAIT_LOG` | set: constant RAM dumps that waited for the GPU, sampled |
@@ -633,6 +639,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DYNAMIC_STATE_ALWAYS` | =1: all dynamic state set again at every draw |
 | `BB_DYNSTATE_CHECK` | =1: the scissor each command buffer really has, and who set it |
 | `BB_EFFECT_DUMP` | set: the game's effect options objects every 10 s |
+| `BB_EFFECT_TIME` | =0: effects step by the frame's time, not in whole 1/60 s steps |
 | `BB_EMULATE_NV_LIMITS` | =1 (Pascal, tests on AMD) / =turing (Turing and later): BB_IMITATE_NVIDIA plus NVIDIA's 32-lane subgroups (required where the driver lists the stage) and no VK_AMD_* device extensions except VK_AMD_device_coherent_memory; =turing also keeps VK_KHR_fragment_shader_barycentric |
 | `BB_EXPERIMENT_CYCLE` | =bits,bits,...:seconds: the experiment bits step through the list, over and over (test builds) |
 | `BB_EXP_BARRIER_ALL` | set (experiment): a full memory barrier before every draw and dispatch |

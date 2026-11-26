@@ -211,7 +211,10 @@ u32 CurrentShaderBinaryVersion() {
 }
 
 bool MotionPossibleFromRegs(const Gcn::Regs& regs) noexcept {
-    // Not for FSR 1 (spatial: no motion vectors).
+    // Not for FSR 1 (spatial: no motion vectors) — unless frame generation runs: it needs them
+    // even with a spatial upscaler (SrShadowy/bloodborne_pc@a5bdf0c).
+    const auto upscaler = BbSettings::Get().upscaler.load(std::memory_order_relaxed);
+    const auto frame_generation = BbSettings::Get().frame_generation.load(std::memory_order_relaxed);
     const auto& db = regs.depth_buffer;
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
@@ -220,7 +223,7 @@ bool MotionPossibleFromRegs(const Gcn::Regs& regs) noexcept {
         num_bound += !color_disabled && regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb);
     }
     return Shader::MotionVectors::positions_address != 0 && num_bound >= 5 &&
-           !BbSettings::IsSpatial(BbSettings::Get().upscaler.load(std::memory_order_relaxed)) &&
+           (!BbSettings::IsSpatial(upscaler) || frame_generation != BbSettings::FrameGenOff) &&
            !regs.color_buffers[Shader::MotionVectors::Output] && db.DepthValid() &&
            db.NumSamples() == 1 && !regs.IsClipDisabled() &&
            regs.stage_enable.raw == Gcn::ShaderStageEnable::VgtStages::Vs;

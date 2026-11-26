@@ -394,7 +394,7 @@ GraphicsPipeline::GraphicsPipeline(
         Build(std::span<const Shader::RuntimeInfo, MaxShaderStages>{
                   stage_runtime_infos.data(), MaxShaderStages},
               stage_modules, deferred_data, pcache, false);
-        if (on_compiled) {
+        if (on_compiled && (pipeline || active_handle.load(std::memory_order_acquire))) {
             on_compiled(deferred_data);
         }
     });
@@ -584,8 +584,28 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     pipeline_ci.pDynamicState = &dynamic_info;
     pipeline_ci.layout = GetLayout();
     DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    pipeline = Pipelines::Check(device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci),
-                                preloading, "graphics");
+    // Based on bloodborne-native/bloodborne-runtime@332a775 by Pablo Souza: some drivers
+    // (MoltenVK) reject a pipeline their shaders compiled for. Keep the empty pipeline and let the
+    // cache return no pipeline (the draw is skipped) instead of stopping the game. A preloaded
+    // cache entry that is rejected is still a damaged entry: WarmUp rebuilds the cache.
+    auto result = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci);
+    if (result.result != vk::Result::eSuccess) {
+        if (preloading) {
+            throw Serialization::CorruptData{
+                fmt::format("cached graphics pipeline rejected by the driver: {}",
+                            vk::to_string(result.result))};
+        }
+        static std::atomic<u64> rejected{0};
+        const u64 n = rejected.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || n % 256 == 0) {
+            LOG_ERROR(Render_Vulkan,
+                      "Failed to create graphics pipeline {}: {}; its draws are skipped "
+                      "({} rejected so far)",
+                      debug_name, vk::to_string(result.result), n);
+        }
+        return;
+    }
+    pipeline = std::move(result.value);
     if (key.v2_stages != 0) {
         ShaderV2::NotePipelineSubgroupSize(any_wave32);
     }
