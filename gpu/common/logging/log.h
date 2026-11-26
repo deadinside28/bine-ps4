@@ -1,42 +1,75 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: the GPU library's log: one line per message on stderr,
-// "gpu <level> (<class>): <message> [<file>:<line>]". BB_GPU_LOG=trace|debug|info|warning|error|
-// critical sets the threshold (default warning). Formatting happens only for messages that pass.
+// bine: GPU library diagnostic logger (stderr output controlled by BB_GPU_LOG).
 #pragma once
-
-#include <algorithm>
-#include <array>
-#include <cstring>
-#include <memory>
-#include <mutex>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
-
-#include <fmt/format.h>
-#include <fmt/ranges.h>
-#include <fmt/std.h>
 
 #include "common/logging/classes.h"
 #include "common/logging/formatter.h"
-// Callers have used these through the log header.
-#include "common/path_util.h"
 #include "common/thread.h"
+#include "common/path_util.h"
+
+#include <fmt/std.h>
+#include <fmt/ranges.h>
+#include <fmt/format.h>
+
+#include <utility>
+#include <string_view>
+#include <string>
+#include <mutex>
+#include <vector>
+#include <unordered_map>
+#include <memory>
+#include <cstring>
+#include <array>
+#include <algorithm>
 
 namespace Common::Log {
 
-enum class Level : int { trace, debug, info, warn, err, critical, off };
+enum class Level : int {
+    off = 6,
+    critical = 5,
+    err = 4,
+    warn = 3,
+    info = 2,
+    debug = 1,
+    trace = 0,
+};
 
-[[nodiscard]] bool ShouldLog(Level bine_level);
-void Write(std::string_view bine_logClass, Level bine_level, const char* bine_file, int bine_line,
-           std::string&& bine_message);
+struct SourceLocation {
+    const char* file_name;
+    int line_number;
+};
+
+[[nodiscard]] bool ShouldLog(Level severity);
+void Write(std::string_view category, Level severity, const char* source_file, int source_line,
+           std::string&& text);
 inline void Flush() {}
+
+template <typename... Args>
+void DispatchFormatted(Level severity, std::string_view category, SourceLocation loc,
+                       fmt::format_string<Args...> pattern, Args&&... args) {
+    Write(category, severity, loc.file_name, loc.line_number,
+          fmt::format(pattern, std::forward<Args>(args)...));
+}
+
+inline void DispatchLiteral(Level severity, std::string_view category, SourceLocation loc,
+                            const char* literal_msg) {
+    Write(category, severity, loc.file_name, loc.line_number, std::string{literal_msg});
+}
+
+template <typename... Args>
+void DispatchAny(Level severity, std::string_view category, SourceLocation loc,
+                 fmt::format_string<Args...> pattern, Args&&... args) {
+    DispatchFormatted(severity, category, loc, pattern, std::forward<Args>(args)...);
+}
+
+inline void DispatchAny(Level severity, std::string_view category, SourceLocation loc,
+                        const char* literal_msg) {
+    DispatchLiteral(severity, category, loc, literal_msg);
+}
 
 } // namespace Common::Log
 
-// The level's old spelling (vendored callers pick a level at run time).
 namespace spdlog {
 using level = Common::Log::Level;
 }
@@ -44,25 +77,23 @@ using level = Common::Log::Level;
 #ifndef BINE_LOG_MACROS_DEFINED
 #define BINE_LOG_MACROS_DEFINED
 
-#define LOG_GENERIC(log_class, log_level, fmt_str, ...)                                            \
+#define LOG_GENERIC(cat_val, lvl_val, ...)                                                         \
     do {                                                                                           \
-        if (::Common::Log::ShouldLog(log_level)) {                                                 \
-            ::Common::Log::Write(log_class, log_level, __FILE__, __LINE__,                         \
-                                 fmt::format(fmt_str __VA_OPT__(, ) __VA_ARGS__));                 \
+        if (::Common::Log::ShouldLog(lvl_val)) [[unlikely]] {                                      \
+            ::Common::Log::DispatchAny((lvl_val), (cat_val),                                       \
+                                       ::Common::Log::SourceLocation{__FILE__, __LINE__},          \
+                                       __VA_ARGS__);                                               \
         }                                                                                          \
     } while (false)
 
-#define LOG_TRACE(cls, ...)                                                                        \
-    LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::trace, __VA_ARGS__)
-#define LOG_DEBUG(cls, ...)                                                                        \
-    LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::debug, __VA_ARGS__)
-#define LOG_INFO(cls, ...)                                                                         \
-    LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::info, __VA_ARGS__)
-#define LOG_WARNING(cls, ...)                                                                      \
-    LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::warn, __VA_ARGS__)
-#define LOG_ERROR(cls, ...)                                                                        \
-    LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::err, __VA_ARGS__)
-#define LOG_CRITICAL(cls, ...)                                                                     \
-    LOG_GENERIC(::Common::Log::Class::cls, ::Common::Log::Level::critical, __VA_ARGS__)
+#define BINE_LOG_EMIT(lvl_id, cat_id, ...)                                                         \
+    LOG_GENERIC(::Common::Log::Class::cat_id, ::Common::Log::Level::lvl_id, __VA_ARGS__)
+
+#define LOG_TRACE(cat_id, ...) BINE_LOG_EMIT(trace, cat_id, __VA_ARGS__)
+#define LOG_INFO(cat_id, ...) BINE_LOG_EMIT(info, cat_id, __VA_ARGS__)
+#define LOG_ERROR(cat_id, ...) BINE_LOG_EMIT(err, cat_id, __VA_ARGS__)
+#define LOG_DEBUG(cat_id, ...) BINE_LOG_EMIT(debug, cat_id, __VA_ARGS__)
+#define LOG_WARNING(cat_id, ...) BINE_LOG_EMIT(warn, cat_id, __VA_ARGS__)
+#define LOG_CRITICAL(cat_id, ...) BINE_LOG_EMIT(critical, cat_id, __VA_ARGS__)
 
 #endif // BINE_LOG_MACROS_DEFINED

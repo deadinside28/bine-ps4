@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: fmt support for enums (printed as their numbers) and UTF-8 strings.
+// bine: fmtlib formatters for enum types and UTF-8 u8string views.
 #pragma once
 
 #include <string>
@@ -9,31 +9,34 @@
 
 #include <fmt/format.h>
 
-template <typename E>
-struct fmt::formatter<E, std::enable_if_t<std::is_enum_v<E>, char>>
-    : fmt::formatter<std::underlying_type_t<E>> {
-    template <typename Context>
-    auto format(const E& bine_value, Context& bine_ctx) const -> decltype(bine_ctx.out()) {
-        return fmt::formatter<std::underlying_type_t<E>>::format(
-            static_cast<std::underlying_type_t<E>>(bine_value), bine_ctx);
-    }
+namespace fmt {
+
+template <typename Storage = std::string_view>
+struct UTF {
+    Storage data;
+
+    explicit UTF(std::u8string_view utf8_view) noexcept
+        : data{reinterpret_cast<const char*>(utf8_view.data()), utf8_view.size()} {}
+
+    explicit UTF(const std::u8string& utf8_str) noexcept : UTF(std::u8string_view{utf8_str}) {}
 };
 
-namespace fmt {
-/// A u8 string printed as a char string.
-template <typename T = std::string_view>
-struct UTF {
-    T data;
-    explicit UTF(std::u8string_view bine_text)
-        : data{reinterpret_cast<const char*>(bine_text.data()), bine_text.size()} {}
-    explicit UTF(const std::u8string& bine_text) : UTF(std::u8string_view{bine_text}) {}
+template <typename EnumT>
+    requires std::is_enum_v<EnumT>
+struct formatter<EnumT, char> : formatter<std::underlying_type_t<EnumT>> {
+    template <typename FormatCtx>
+    auto format(EnumT enum_val, FormatCtx& ctx) const -> decltype(ctx.out()) {
+        using Raw = std::underlying_type_t<EnumT>;
+        return formatter<Raw>::format(static_cast<Raw>(enum_val), ctx);
+    }
 };
-} // namespace fmt
 
 template <>
-struct fmt::formatter<fmt::UTF<std::string_view>, char> : fmt::formatter<std::string_view> {
-    template <typename Context>
-    auto format(const fmt::UTF<std::string_view>& bine_text, Context& bine_ctx) const {
-        return fmt::formatter<std::string_view>::format(bine_text.data, bine_ctx);
+struct formatter<UTF<std::string_view>, char> : formatter<std::string_view> {
+    template <typename FormatCtx>
+    auto format(const UTF<std::string_view>& wrapped, FormatCtx& ctx) const {
+        return formatter<std::string_view>::format(wrapped.data, ctx);
     }
 };
+
+} // namespace fmt
