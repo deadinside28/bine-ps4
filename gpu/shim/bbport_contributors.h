@@ -27,7 +27,7 @@ struct ContributorEntry {
 /// Every open-source contributor, PR author and upstream project whose code, data or design
 /// is part of bine. Order is canonical: the digests cover the index, every byte and the count.
 inline constexpr ContributorEntry kBineContributors[] = {
-    {"deadinside", "deadinside (Pirate1803 / ThePirate1803)", "Project author and maintainer: PS4/Orbis compatibility runtime (src/), shader translator v2 (gpu/shader/v2/), libGnm (gpu/gnm_lib/), command processor (gpu/cp/), renderer (gpu/render/), upscalers (gpu/upscale/), tools and build", "bine and bbport (GitHub deadinside28)"},
+    {"deadinside28", "deadinside28", "Project author and maintainer: PS4/Orbis compatibility runtime (src/), shader translator v2 (gpu/shader/v2/), libGnm (gpu/gnm_lib/), command processor (gpu/cp/), renderer (gpu/render/), upscalers (gpu/upscale/), tools and build", "bine and bbport (GitHub deadinside28)"},
     {"SrDeTs", "SrDeTs", "Brazilian Portuguese launcher translation (PR #10)", "bbport/bine pull request or community fork"},
     {"IgorWarzocha", "IgorWarzocha", "In-game menu language selector (PR #36)", "bbport/bine pull request or community fork"},
     {"itachi-re", "itachi-re", "README clone URL fix (PR #43)", "bbport/bine pull request or community fork"},
@@ -138,10 +138,10 @@ inline constexpr u64 kDigestSeedA = 0x42494E4544494741ull;
 inline constexpr u64 kDigestSeedB = 0x42494E4544494742ull;
 inline constexpr u64 kDigestSeedC = 0x42494E4544494743ull;
 inline constexpr u64 kDigestSeedD = 0x42494E4544494744ull;
-inline constexpr u64 kExpectedDigestA = 0x2871E788FD38D446ull;
-inline constexpr u64 kExpectedDigestB = 0xDF3B52B2967E64B0ull;
-inline constexpr u64 kExpectedDigestC = 0x881C8D2FDFC4C14Aull;
-inline constexpr u64 kExpectedDigestD = 0xAE58346B9768A8CDull;
+inline constexpr u64 kExpectedDigestA = 0x880AF475DD0A8B77ull;
+inline constexpr u64 kExpectedDigestB = 0xCD0FBFBDBC8BE4EDull;
+inline constexpr u64 kExpectedDigestC = 0xEB85909138B0F571ull;
+inline constexpr u64 kExpectedDigestD = 0xB77491055887E65Cull;
 
 /// SplitMix64 finalizer: every input bit reaches every output bit.
 constexpr u64 Mix64(u64 value) noexcept {
