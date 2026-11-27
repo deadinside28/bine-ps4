@@ -139,16 +139,16 @@ std::string Badges(const BineDrawSemanticInfo& info) {
 
 extern "C" {
 
-bool BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemanticInfo* out) {
+uint32_t BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemanticInfo* out) {
     if (out == nullptr) {
-        return false;
+        return 0u;
     }
     {
         std::lock_guard lock{BineDev::mutex};
         const auto it = BineDev::pairs.find({vs_hash, ps_hash});
         if (it != BineDev::pairs.end()) {
             *out = it->second;
-            return true;
+            return 1u;
         }
     }
     *out = {};
@@ -156,7 +156,7 @@ bool BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemantic
     out->abi_version = BINE_DEV_INSPECTOR_ABI_VERSION;
     out->vs_hash = vs_hash;
     out->ps_hash = ps_hash;
-    return false;
+    return 0u;
 }
 
 size_t BineFormatDrawBadges(const BineDrawSemanticInfo* info, char* out, size_t cap) {
