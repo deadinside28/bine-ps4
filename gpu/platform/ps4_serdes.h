@@ -121,8 +121,9 @@ struct Archive {
         offset += size;
     }
 
-    std::size_t offset = 0;
+    // Keep field order identical to Serialization::Archive in gpu/common/serdes.h (buffer, cursor).
     std::vector<u8> bytes;
+    std::size_t offset = 0;
 };
 
 struct Writer {
