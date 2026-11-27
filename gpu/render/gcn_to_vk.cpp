@@ -50,71 +50,66 @@ vk::CompareOp CompareOp(Gcn::CompareFunc func) {
 }
 
 bool IsPrimitiveCulled(Gcn::PrimitiveType type) {
-    using enum Gcn::PrimitiveType;
     switch (type) {
-    case TriangleList:
-    case TriangleFan:
-    case TriangleStrip:
-    case PatchPrimitive:
-    case AdjTriangleList:
-    case AdjTriangleStrip:
-    case QuadList:
-    case QuadStrip:
-    case Polygon:
-        return true;
-    case None:
-    case PointList:
-    case LineList:
-    case LineStrip:
-    case AdjLineList:
-    case AdjLineStrip:
-    case RectList: // screen-aligned, never culled
-    case LineLoop:
+    case Gcn::PrimitiveType::None:
+    case Gcn::PrimitiveType::PointList:
+    case Gcn::PrimitiveType::LineList:
+    case Gcn::PrimitiveType::LineStrip:
+    case Gcn::PrimitiveType::AdjLineList:
+    case Gcn::PrimitiveType::AdjLineStrip:
+    case Gcn::PrimitiveType::RectList:
+    case Gcn::PrimitiveType::LineLoop:
         return false;
+    case Gcn::PrimitiveType::TriangleList:
+    case Gcn::PrimitiveType::TriangleFan:
+    case Gcn::PrimitiveType::TriangleStrip:
+    case Gcn::PrimitiveType::PatchPrimitive:
+    case Gcn::PrimitiveType::AdjTriangleList:
+    case Gcn::PrimitiveType::AdjTriangleStrip:
+    case Gcn::PrimitiveType::QuadList:
+    case Gcn::PrimitiveType::QuadStrip:
+    case Gcn::PrimitiveType::Polygon:
+        return true;
     default:
         UNREACHABLE_MSG("primitive type {}", u32(type));
     }
 }
 
 vk::PrimitiveTopology PrimitiveType(Gcn::PrimitiveType type) {
-    using enum Gcn::PrimitiveType;
+    using G = Gcn::PrimitiveType;
     using T = vk::PrimitiveTopology;
-    switch (type) {
-    case PointList:
-        return T::ePointList;
-    case LineList:
-        return T::eLineList;
-    case LineStrip:
-        return T::eLineStrip;
-    case TriangleList:
-        return T::eTriangleList;
-    case TriangleFan:
-    case Polygon:
-        return T::eTriangleFan;
-    case TriangleStrip:
-        return T::eTriangleStrip;
-    case QuadStrip: {
+    struct Entry {
+        G gcn;
+        T vk;
+    };
+    static constexpr std::array<Entry, 14> table = {{
+        {G::PointList, T::ePointList},
+        {G::LineList, T::eLineList},
+        {G::LineStrip, T::eLineStrip},
+        {G::TriangleList, T::eTriangleList},
+        {G::TriangleFan, T::eTriangleFan},
+        {G::Polygon, T::eTriangleFan},
+        {G::TriangleStrip, T::eTriangleStrip},
+        {G::AdjLineList, T::eLineListWithAdjacency},
+        {G::AdjLineStrip, T::eLineStripWithAdjacency},
+        {G::AdjTriangleList, T::eTriangleListWithAdjacency},
+        {G::AdjTriangleStrip, T::eTriangleStripWithAdjacency},
+        {G::PatchPrimitive, T::ePatchList},
+        {G::QuadList, T::ePatchList},
+        {G::RectList, T::ePatchList},
+    }};
+    if (type == G::QuadStrip) {
         static RateLimitedLog report{std::chrono::seconds{10}};
-        LOG_WARNING_RATE(report, Render_Vulkan, "Unimplemented primitive type, using "
-                                                 "TriangleStrip.");
+        LOG_WARNING_RATE(report, Render_Vulkan,
+                         "Unimplemented primitive type, using TriangleStrip.");
         return T::eTriangleStrip;
     }
-    case AdjLineList:
-        return T::eLineListWithAdjacency;
-    case AdjLineStrip:
-        return T::eLineStripWithAdjacency;
-    case AdjTriangleList:
-        return T::eTriangleListWithAdjacency;
-    case AdjTriangleStrip:
-        return T::eTriangleStripWithAdjacency;
-    // Quads and rectangles are expanded by a tessellation stage from patches.
-    case PatchPrimitive:
-    case QuadList:
-    case RectList:
-        return T::ePatchList;
-    default:
-        UNREACHABLE_MSG("Unimplemented primitive type: {}", u32(type));
+    for (const auto& entry : table) {
+        if (entry.gcn == type) {
+            return entry.vk;
+        }
     }
+    UNREACHABLE_MSG("Unimplemented primitive type: {}", u32(type));
 }
 
 vk::PolygonMode PolygonMode(Gcn::PolygonMode mode) {
@@ -169,23 +164,23 @@ vk::LogicOp LogicOp(Gcn::ColorControl::LogicOp op) {
         vk::LogicOp op;
     };
     static constexpr std::array<Entry, 17> table = {{
-        {G::Clear, eClear},
-        {G::Nor, eNor},
-        {G::AndInverted, eAndInverted},
-        {G::CopyInverted, eCopyInverted},
-        {G::AndReverse, eAndReverse},
-        {G::Invert, eInvert},
-        {G::BrushXor, eXor},
-        {G::Xor, eXor},
-        {G::Nand, eNand},
-        {G::And, eAnd},
-        {G::Equiv, eEquivalent},
-        {G::Noop, eNoOp},
-        {G::OrInverted, eOrInverted},
-        {G::Copy, eCopy},
-        {G::OrReverse, eOrReverse},
-        {G::Or, eOr},
         {G::Set, eSet},
+        {G::Or, eOr},
+        {G::OrReverse, eOrReverse},
+        {G::Copy, eCopy},
+        {G::OrInverted, eOrInverted},
+        {G::Noop, eNoOp},
+        {G::Equiv, eEquivalent},
+        {G::And, eAnd},
+        {G::Nand, eNand},
+        {G::Xor, eXor},
+        {G::BrushXor, eXor},
+        {G::Invert, eInvert},
+        {G::AndReverse, eAndReverse},
+        {G::CopyInverted, eCopyInverted},
+        {G::AndInverted, eAndInverted},
+        {G::Nor, eNor},
+        {G::Clear, eClear},
     }};
     if (op == G::BrushXor) {
         static RateLimitedLog report{std::chrono::seconds{10}};
@@ -248,11 +243,14 @@ vk::BorderColor BorderColor(Gcn::BorderColor color) {
 
 vk::ComponentSwizzle ComponentSwizzle(Gcn::CompSwizzle swizzle) {
     using enum vk::ComponentSwizzle;
+    static constexpr std::array<vk::ComponentSwizzle, 6> table = {
+        eZero, eOne, eIdentity, eIdentity, eR, eG,
+    };
     switch (swizzle) {
     case Gcn::CompSwizzle::Zero:
-        return eZero;
+        return table[0];
     case Gcn::CompSwizzle::One:
-        return eOne;
+        return table[1];
     case Gcn::CompSwizzle::Red:
         return eR;
     case Gcn::CompSwizzle::Green:
@@ -267,12 +265,12 @@ vk::ComponentSwizzle ComponentSwizzle(Gcn::CompSwizzle swizzle) {
 }
 
 vk::ComponentMapping ComponentMapping(Gcn::CompMapping mapping) {
-    return {
-        .r = ComponentSwizzle(mapping.r),
-        .g = ComponentSwizzle(mapping.g),
-        .b = ComponentSwizzle(mapping.b),
-        .a = ComponentSwizzle(mapping.a),
-    };
+    vk::ComponentMapping out{};
+    out.r = ComponentSwizzle(mapping.r);
+    out.g = ComponentSwizzle(mapping.g);
+    out.b = ComponentSwizzle(mapping.b);
+    out.a = ComponentSwizzle(mapping.a);
+    return out;
 }
 
 namespace {
@@ -281,56 +279,46 @@ namespace {
 // buffer reads (vertex fetch), image reads, storage writes, render targets. Texel buffers need
 // nothing: the shaders interpret their format.
 constexpr vk::FormatFeatureFlags2 BufferRead = vk::FormatFeatureFlagBits2::eVertexBuffer;
-constexpr vk::FormatFeatureFlags2 ImageRead = vk::FormatFeatureFlagBits2::eTransferSrc |
+constexpr vk::FormatFeatureFlags2 ImageRead = vk::FormatFeatureFlagBits2::eSampledImage |
                                               vk::FormatFeatureFlagBits2::eTransferDst |
-                                              vk::FormatFeatureFlagBits2::eSampledImage;
+                                              vk::FormatFeatureFlagBits2::eTransferSrc;
 constexpr vk::FormatFeatureFlags2 ImageWrite =
-    vk::FormatFeatureFlagBits2::eStorageImage |
+    vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat |
     vk::FormatFeatureFlagBits2::eStorageReadWithoutFormat |
-    vk::FormatFeatureFlagBits2::eStorageWriteWithoutFormat;
+    vk::FormatFeatureFlagBits2::eStorageImage;
 constexpr vk::FormatFeatureFlags2 RenderTarget = vk::FormatFeatureFlagBits2::eColorAttachment;
-constexpr vk::FormatFeatureFlags2 AllUses = BufferRead | ImageRead | ImageWrite | RenderTarget;
+constexpr vk::FormatFeatureFlags2 AllUses = RenderTarget | ImageWrite | ImageRead | BufferRead;
 
-constexpr vk::FormatFeatureFlags2 DataFormatUses(Gcn::DataFormat format) {
+constexpr vk::FormatFeatureFlags2 DataFormatUses(Gcn::DataFormat fmt) {
     using enum Gcn::DataFormat;
-    switch (format) {
-    case Format32_32_32:
+    if (fmt == Format32_32_32) {
         return BufferRead | ImageRead;
-    case Format5_6_5:
-    case Format1_5_5_5:
-    case Format5_5_5_1:
-    case Format4_4_4_4:
-        return ImageRead | ImageWrite | RenderTarget;
-    case Format8_24:
-    case Format24_8:
-    case FormatX24_8_32:
-        return ImageRead | RenderTarget;
-    default:
-        if (format <= Format32_32_32_32) {
-            return AllUses; // the plain formats up to 32_32_32_32
-        }
-        return Gcn::IsFmask(format) ? ImageRead | ImageWrite : ImageRead;
     }
+    if (fmt == Format5_6_5 || fmt == Format1_5_5_5 || fmt == Format5_5_5_1 ||
+        fmt == Format4_4_4_4) {
+        return ImageRead | ImageWrite | RenderTarget;
+    }
+    if (fmt == Format8_24 || fmt == Format24_8 || fmt == FormatX24_8_32) {
+        return ImageRead | RenderTarget;
+    }
+    if (fmt <= Format32_32_32_32) {
+        return AllUses;
+    }
+    return Gcn::IsFmask(fmt) ? (ImageRead | ImageWrite) : ImageRead;
 }
 
-constexpr vk::FormatFeatureFlags2 NumberFormatUses(Gcn::NumberFormat format) {
+constexpr vk::FormatFeatureFlags2 NumberFormatUses(Gcn::NumberFormat num) {
     using enum Gcn::NumberFormat;
-    switch (format) {
-    case Unorm:
-    case Snorm:
-    case Uint:
-    case Sint:
-    case Float:
+    if (num == Unorm || num == Snorm || num == Uint || num == Sint || num == Float) {
         return AllUses;
-    case Uscaled:
-    case Sscaled:
-    case SnormNz:
-        return BufferRead | ImageRead;
-    case Srgb:
-        return ImageRead | RenderTarget;
-    default:
-        return ImageRead;
     }
+    if (num == Uscaled || num == Sscaled || num == SnormNz) {
+        return BufferRead | ImageRead;
+    }
+    if (num == Srgb) {
+        return ImageRead | RenderTarget;
+    }
+    return ImageRead;
 }
 
 constexpr SurfaceFormatInfo Surface(Gcn::DataFormat data, Gcn::NumberFormat number,

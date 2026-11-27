@@ -14,16 +14,16 @@
 
 #pragma once
 
-#include <array>
-#include <atomic>
-#include <condition_variable>
-#include <cstring>
-#include <deque>
 #include <memory>
-#include <mutex>
-#include <span>
-#include <thread>
 #include <vector>
+#include <array>
+#include <span>
+#include <deque>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <cstring>
 
 #include "common/types.h"
 #include "gcn/regs.h"
@@ -50,15 +50,15 @@ struct PreparedStage {
 
 /// Key of Rasterizer's texture description cache for a T# bound through `res`.
 inline u64 ImageDescHash(const Gcn::Image& sharp, const Shader::ImageResource& res) {
-    std::array<u64, 4> key;
-    std::memcpy(key.data(), &sharp, sizeof(key));
-    const u32 flags = u32(res.is_written) | u32(res.is_depth) << 1 | u32(res.is_array) << 2;
-    u64 hash = flags * 0x9E3779B97F4A7C15ull;
-    for (const u64 word : key) {
-        hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
-        hash ^= hash >> 32;
+    std::array<u64, 4> words{};
+    std::memcpy(words.data(), &sharp, sizeof(words));
+    u64 h = static_cast<u64>(res.is_written) | (static_cast<u64>(res.is_depth) << 1) |
+            (static_cast<u64>(res.is_array) << 2);
+    h = (h + 1ULL) * 0x9E3779B97F4A7C15ull;
+    for (size_t i = 0; i < words.size(); ++i) {
+        h ^= words[i] + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
     }
-    return hash;
+    return h ^ (h >> 33);
 }
 
 /// Vertex inputs of a draw (the dynamic vertex input path): the attribute and binding
@@ -163,9 +163,9 @@ private:
     std::vector<std::shared_ptr<Submission>> intake;
     static constexpr u32 RecentSlots = 128;
     std::array<std::shared_ptr<Submission>, RecentSlots> recent;
-    bool gpu_baseline_sent = false; ///< GPU thread only
+    bool gpu_baseline_sent{false}; ///< GPU thread only
     std::atomic<u64> gpu_seq{0};
-    std::shared_ptr<Submission> current;
+    std::shared_ptr<Submission> current{};
 
 public:
     /// bbport: the current submission (prepared draws), for the draw recording thread to keep
@@ -175,10 +175,11 @@ public:
     }
 
 private:
-    u32 current_draw = 0;
-    u64 used = 0, unused = 0;
+    u32 worker_count{0}; ///< fixed before the worker threads start
+    u32 current_draw{0};
     std::array<u64, MissCount> misses{};
-    u32 worker_count = 0; ///< fixed before the worker threads start
+    u64 used{0};
+    u64 unused{0};
     std::jthread scanner;
     std::vector<std::jthread> workers;
 };

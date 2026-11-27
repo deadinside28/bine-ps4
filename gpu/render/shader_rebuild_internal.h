@@ -5,21 +5,21 @@
 // (defined in shader_rebuild.cpp). Only those two files include it.
 #pragma once
 
-#include <algorithm>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <map>
-#include <optional>
-#include <span>
-#include <string>
-#include <tuple>
+#include <vector>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
+#include <map>
+#include <string>
+#include <span>
+#include <optional>
+#include <tuple>
+#include <filesystem>
+#include <fstream>
+#include <algorithm>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <chrono>
 
 #include <miniz.h>
 
@@ -63,60 +63,73 @@ std::string HexName(u64 value);
 class GuestMemory {
 public:
     bool Map(const std::vector<BbShaderCapture::Input::Region>& regions) {
-        std::map<u64, u64> pages;
-        for (const auto& region : regions) {
-            // Windows places memory in 64 KiB units.
-            const u64 first = region.address & ~(Granule - 1);
-            const u64 end = (region.address + region.bytes.size() + Granule - 1) & ~(Granule - 1);
-            pages[first] = std::max(pages[first], end);
+        std::vector<std::pair<u64, u64>> raw_spans;
+        raw_spans.reserve(regions.size());
+        for (const auto& reg : regions) {
+            const u64 page_lo = reg.address & ~(Granule - 1);
+            const u64 page_hi = (reg.address + reg.bytes.size() + Granule - 1) & ~(Granule - 1);
+            raw_spans.emplace_back(page_lo, page_hi);
         }
-        std::vector<std::pair<u64, u64>> spans;
-        for (const auto& [first, end] : pages) {
-            if (!spans.empty() && first <= spans.back().second) {
-                spans.back().second = std::max(spans.back().second, end);
+        std::sort(raw_spans.begin(), raw_spans.end());
+        std::vector<std::pair<u64, u64>> coalesced;
+        for (const auto& [page_lo, page_hi] : raw_spans) {
+            if (!coalesced.empty() && page_lo <= coalesced.back().second) {
+                coalesced.back().second = std::max(coalesced.back().second, page_hi);
             } else {
-                spans.emplace_back(first, end);
+                coalesced.emplace_back(page_lo, page_hi);
             }
         }
-        for (const auto& [first, end] : spans) {
-#ifdef _WIN32
-            void* at = VirtualAlloc(reinterpret_cast<void*>(first), end - first,
-                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (at != reinterpret_cast<void*>(first)) {
-                if (at) {
-                    VirtualFree(at, 0, MEM_RELEASE);
-                }
+        for (const auto& [page_lo, page_hi] : coalesced) {
+            const u64 len = page_hi - page_lo;
+            if (!ReserveSpan(page_lo, len)) {
                 return false;
             }
-#else
-            void* at = mmap(reinterpret_cast<void*>(first), end - first, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-            if (at != reinterpret_cast<void*>(first)) {
-                if (at != MAP_FAILED) {
-                    munmap(at, end - first);
-                }
-                return false;
-            }
-#endif
-            mapped.emplace_back(first, end - first);
+            mapped.emplace_back(page_lo, len);
         }
-        for (const auto& region : regions) {
-            std::memcpy(reinterpret_cast<void*>(region.address), region.bytes.data(),
-                        region.bytes.size());
+        for (const auto& reg : regions) {
+            std::memcpy(reinterpret_cast<void*>(reg.address), reg.bytes.data(), reg.bytes.size());
         }
         return true;
     }
     ~GuestMemory() {
-        for (const auto& [address, size] : mapped) {
-#ifdef _WIN32
-            VirtualFree(reinterpret_cast<void*>(address), 0, MEM_RELEASE);
-#else
-            munmap(reinterpret_cast<void*>(address), size);
-#endif
+        for (const auto& [addr, len] : mapped) {
+            ReleaseSpan(addr, len);
         }
     }
 
 private:
+    static bool ReserveSpan(u64 addr, u64 len) {
+        void* target = reinterpret_cast<void*>(addr);
+#ifdef _WIN32
+        void* got = VirtualAlloc(target, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (got == target) {
+            return true;
+        }
+        if (got != nullptr) {
+            VirtualFree(got, 0, MEM_RELEASE);
+        }
+        return false;
+#else
+        void* got = mmap(target, len, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == target) {
+            return true;
+        }
+        if (got != MAP_FAILED) {
+            munmap(got, len);
+        }
+        return false;
+#endif
+    }
+
+    static void ReleaseSpan(u64 addr, u64 len) {
+        void* target = reinterpret_cast<void*>(addr);
+#ifdef _WIN32
+        VirtualFree(target, 0, MEM_RELEASE);
+#else
+        munmap(target, len);
+#endif
+    }
 #ifdef _WIN32
     static constexpr u64 Granule = 0x10000;
 #else

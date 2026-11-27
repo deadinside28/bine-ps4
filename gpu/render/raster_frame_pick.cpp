@@ -42,16 +42,16 @@ vk::ImageMemoryBarrier2 PickBarrier(vk::Image image, vk::ImageLayout old_layout,
                                     vk::ImageLayout new_layout, vk::PipelineStageFlags2 src_stage,
                                     vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
                                     vk::AccessFlags2 dst_access) {
-    return {
-        .srcStageMask = src_stage,
-        .srcAccessMask = src_access,
-        .dstStageMask = dst_stage,
-        .dstAccessMask = dst_access,
-        .oldLayout = old_layout,
-        .newLayout = new_layout,
-        .image = image,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
+    vk::ImageMemoryBarrier2 b{};
+    b.srcStageMask = src_stage;
+    b.srcAccessMask = src_access;
+    b.dstStageMask = dst_stage;
+    b.dstAccessMask = dst_access;
+    b.oldLayout = old_layout;
+    b.newLayout = new_layout;
+    b.image = image;
+    b.subresourceRange = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    return b;
 }
 
 } // namespace
@@ -79,21 +79,19 @@ void Rasterizer::RecordPickDraw(const GraphicsPipeline* pipeline, const RenderSt
     auto& p = *pick_state;
     const vk::Device device = instance.GetDevice();
     if (!p.image) {
-        const VkImageCreateInfo image_ci = vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = vk::Format::eR32Uint,
-            .extent = {p.width, p.height, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment |
-                     vk::ImageUsageFlagBits::eTransferSrc,
-        };
-        const VmaAllocationCreateInfo alloc_ci{
-            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-        };
+        vk::ImageCreateInfo img_ci{};
+        img_ci.imageType = vk::ImageType::e2D;
+        img_ci.format = vk::Format::eR32Uint;
+        img_ci.extent = vk::Extent3D{p.width, p.height, 1};
+        img_ci.mipLevels = 1;
+        img_ci.arrayLayers = 1;
+        img_ci.samples = vk::SampleCountFlagBits::e1;
+        img_ci.usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc;
+        const VkImageCreateInfo raw_ci = img_ci;
+        VmaAllocationCreateInfo alloc_ci{};
+        alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         VkImage image{};
-        if (vmaCreateImage(instance.GetAllocator(), &image_ci, &alloc_ci, &image, &p.allocation,
+        if (vmaCreateImage(instance.GetAllocator(), &raw_ci, &alloc_ci, &image, &p.allocation,
                            nullptr) != VK_SUCCESS) {
             static bool told = false;
             if (!told) {
@@ -103,12 +101,13 @@ void Rasterizer::RecordPickDraw(const GraphicsPipeline* pipeline, const RenderSt
             return;
         }
         p.image = image;
-        p.view = Check(device.createImageView({
-            .image = image,
-            .viewType = vk::ImageViewType::e2D,
-            .format = vk::Format::eR32Uint,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        }));
+        vk::ImageViewCreateInfo view_ci{};
+        view_ci.image = image;
+        view_ci.viewType = vk::ImageViewType::e2D;
+        view_ci.format = vk::Format::eR32Uint;
+        view_ci.subresourceRange =
+            vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        p.view = Check(device.createImageView(view_ci));
         SetObjectName(device, vk::Image(image), "Frame picker ID {}x{}", p.width, p.height);
         p.init = true;
     }
@@ -146,47 +145,45 @@ void Rasterizer::RecordPickDraw(const GraphicsPipeline* pipeline, const RenderSt
             init ? vk::AccessFlags2{} : vk::AccessFlagBits2::eColorAttachmentWrite,
             vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite);
-        // The real draw wrote its colour and depth; the ID pass reads the depth (load).
-        const vk::MemoryBarrier2 to_depth{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
-                            vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                            vk::PipelineStageFlagBits2::eLateFragmentTests,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
-                             vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                            vk::PipelineStageFlagBits2::eLateFragmentTests |
-                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-                             vk::AccessFlagBits2::eColorAttachmentWrite,
-        };
-        cmd.pipelineBarrier2({
-            .memoryBarrierCount = 1,
-            .pMemoryBarriers = &to_depth,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &barrier,
-        });
-        const vk::RenderingAttachmentInfo attachment{
-            .imageView = view,
-            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .loadOp = clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-            .storeOp = vk::AttachmentStoreOp::eStore,
-            .clearValue = {.color = {.uint32 = std::array<u32, 4>{0, 0, 0, 0}}},
-        };
-        const vk::RenderingAttachmentInfo depth_attachment{
-            .imageView = depth_view,
-            .imageLayout = depth_layout,
-            .loadOp = vk::AttachmentLoadOp::eLoad,
-            .storeOp = vk::AttachmentStoreOp::eStore,
-        };
-        const vk::RenderingInfo info{
-            .renderArea = {{0, 0}, {width, height}},
-            .layerCount = 1,
-            .colorAttachmentCount = 1,
-            .pColorAttachments = &attachment,
-            .pDepthAttachment = &depth_attachment,
-            .pStencilAttachment = has_stencil ? &depth_attachment : nullptr,
-        };
-        cmd.beginRendering(info);
+        vk::MemoryBarrier2 to_depth{};
+        to_depth.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                vk::PipelineStageFlagBits2::eLateFragmentTests;
+        to_depth.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        to_depth.dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                vk::PipelineStageFlagBits2::eLateFragmentTests |
+                                vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+        to_depth.dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite;
+        vk::DependencyInfo pre_dep{};
+        pre_dep.memoryBarrierCount = 1;
+        pre_dep.pMemoryBarriers = &to_depth;
+        pre_dep.imageMemoryBarrierCount = 1;
+        pre_dep.pImageMemoryBarriers = &barrier;
+        cmd.pipelineBarrier2(pre_dep);
+
+        vk::RenderingAttachmentInfo color_att{};
+        color_att.imageView = view;
+        color_att.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+        color_att.loadOp = clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
+        color_att.storeOp = vk::AttachmentStoreOp::eStore;
+        color_att.clearValue.color.uint32 = std::array<u32, 4>{0, 0, 0, 0};
+
+        vk::RenderingAttachmentInfo depth_att{};
+        depth_att.imageView = depth_view;
+        depth_att.imageLayout = depth_layout;
+        depth_att.loadOp = vk::AttachmentLoadOp::eLoad;
+        depth_att.storeOp = vk::AttachmentStoreOp::eStore;
+
+        vk::RenderingInfo render_info{};
+        render_info.renderArea = vk::Rect2D{{0, 0}, {width, height}};
+        render_info.layerCount = 1;
+        render_info.colorAttachmentCount = 1;
+        render_info.pColorAttachments = &color_att;
+        render_info.pDepthAttachment = &depth_att;
+        render_info.pStencilAttachment = has_stencil ? &depth_att : nullptr;
+        cmd.beginRendering(render_info);
         cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pick);
         // EQUAL against the depth the real draw left keeps the replay to the pixels that draw
         // wrote; a fragment hidden behind another surface keeps that surface's depth and is

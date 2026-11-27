@@ -1041,24 +1041,23 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             // Without it the prep lookup misses by the edited dword 0 and the module reads
             // NoIndex (a default sampler: wrong wrap/clamp, the HUD's clamp-last-texel cases).
             if (resource.sampler_edits != 0) {
-                const u32 edited0 =
+                const u32 patched0 =
                     GcnV2::Plan::ApplySamplerEdits(raw4[0], resource.sampler_edits);
-                if (edited0 != raw4[0]) {
-                    const std::array<u32, 4> edited4{edited0, raw4[1], raw4[2], raw4[3]};
-                    const V2Ready::ReadyRegisterResult edit_result =
-                        V2Ready::PreRegisterSamplerSlot(edited4, spec_key);
-                    if (edit_result.status != V2Ready::RegStatus::PublishedEligible &&
-                        edit_result.status != V2Ready::RegStatus::Pending) {
+                if (patched0 != raw4[0]) {
+                    const std::array<u32, 4> patched4{patched0, raw4[1], raw4[2], raw4[3]};
+                    const auto edit_res = V2Ready::PreRegisterSamplerSlot(patched4, spec_key);
+                    if (edit_res.status != V2Ready::RegStatus::PublishedEligible &&
+                        edit_res.status != V2Ready::RegStatus::Pending) {
                         return WitnessCheck::Mismatch;
                     }
-                    sampler_req_seq = std::max(sampler_req_seq, edit_result.required_seq);
+                    sampler_req_seq = std::max(sampler_req_seq, edit_res.required_seq);
                 }
             }
             required_seq = std::max(required_seq, sampler_req_seq);
-            if (res_cache != nullptr) {
-                res_cache->StoreSampler(cache_key, res_epoch, sampler_req_seq,
-                                        sampler_published ? sampler_slot
-                                                          : Shader::AbiV2::ReadyNoIndex);
+            if (res_cache) {
+                const u16 slot_val =
+                    sampler_published ? sampler_slot : Shader::AbiV2::ReadyNoIndex;
+                res_cache->StoreSampler(cache_key, res_epoch, sampler_req_seq, slot_val);
             }
             if (host_indices != nullptr) {
                 if (!sampler_published) {

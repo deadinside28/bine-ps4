@@ -89,21 +89,22 @@ u32 ReadU32(const u8* data) {
 
 /// Whether the file holds a pipeline cache of this device (the checks the driver's own loader
 /// makes): the Vulkan header and our data size and checksum.
-bool MatchesDevice(std::span<const u8> data, const vk::PhysicalDeviceProperties& properties) {
-    if (data.size() < VulkanHeaderSize) {
+bool MatchesDevice(std::span<const u8> blob, const vk::PhysicalDeviceProperties& props) {
+    if (blob.size() < VulkanHeaderSize) {
         return false;
     }
-    const u32 header_size = ReadU32(data.data());
-    const u32 header_version = ReadU32(data.data() + 4);
-    if (header_size < VulkanHeaderSize || header_size > data.size() ||
-        header_version != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
+    const u32 hdr_sz = ReadU32(blob.data());
+    const u32 hdr_ver = ReadU32(blob.data() + 4);
+    if (hdr_sz < VulkanHeaderSize || hdr_sz > blob.size() ||
+        hdr_ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
         return false;
     }
-    if (ReadU32(data.data() + 8) != properties.vendorID ||
-        ReadU32(data.data() + 12) != properties.deviceID) {
+    const u32 vendor = ReadU32(blob.data() + 8);
+    const u32 dev = ReadU32(blob.data() + 12);
+    if (vendor != props.vendorID || dev != props.deviceID) {
         return false;
     }
-    return std::memcmp(data.data() + 16, properties.pipelineCacheUUID.data(), VK_UUID_SIZE) == 0;
+    return std::memcmp(blob.data() + 16, props.pipelineCacheUUID.data(), VK_UUID_SIZE) == 0;
 }
 
 std::vector<u8> LoadFile(const std::filesystem::path& path, u64 max_bytes,
@@ -176,11 +177,13 @@ bool WriteFile(const std::filesystem::path& path, std::span<const u8> data) {
     }
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    FileHeader header{.magic = FileMagic,
-                      .version = FileVersion,
-                      .reserved = 0,
-                      .data_size = u32(data.size()),
-                      .data_hash = XXH3_64bits(data.data(), data.size())};
+    FileHeader header{};
+    header.magic = FileMagic;
+    header.version = FileVersion;
+    header.reserved = 0;
+    header.data_size = static_cast<u32>(data.size());
+    header.stack_tag = StackTag;
+    header.data_hash = XXH3_64bits(data.data(), data.size());
     std::vector<u8> bytes(sizeof(header) + data.size());
     std::memcpy(bytes.data(), &header, sizeof(header));
     std::memcpy(bytes.data() + sizeof(header), data.data(), data.size());
@@ -238,25 +241,25 @@ vk::UniquePipelineCache Create(const Instance& instance) {
         }
         return device.createPipelineCacheUnique(create_info);
     };
-    auto created = make(!data.empty());
-    bool loaded = !data.empty();
-    if (created.result != vk::Result::eSuccess && loaded) {
-        // A file the driver rejects must not stop the game: an empty cache is still a cache.
+    bool has_loaded = !data.empty();
+    auto created = make(has_loaded);
+    if (created.result != vk::Result::eSuccess && has_loaded) {
         LOG_WARNING(Render, "Driver pipeline cache: the driver refused the file ({}); an empty one "
                             "is made",
                     vk::to_string(created.result));
-        loaded = false;
+        has_loaded = false;
         created = make(false);
     }
-    ASSERT_MSG(created.result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-               vk::to_string(created.result));
-    if (!enabled) {
-        LOG_INFO(Render, "Driver pipeline cache off (BB_DRIVER_PCACHE=0)");
-    } else if (loaded) {
+    if (created.result != vk::Result::eSuccess) {
+        UNREACHABLE_MSG("createPipelineCacheUnique failed: {}", vk::to_string(created.result));
+    }
+    if (enabled && has_loaded) {
         LOG_INFO(Render, "Driver pipeline cache: {} MiB loaded from {}", data.size() >> 20,
                  CachePath().string());
-    } else {
+    } else if (enabled) {
         LOG_INFO(Render, "Driver pipeline cache: starting empty ({})", CachePath().string());
+    } else {
+        LOG_INFO(Render, "Driver pipeline cache off (BB_DRIVER_PCACHE=0)");
     }
     return std::move(created.value);
 }

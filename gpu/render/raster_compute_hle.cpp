@@ -118,21 +118,18 @@ std::vector<u8> DownloadImageBytes(Rasterizer& rasterizer, VideoCore::Image& ima
         runtime.GetStagingPool().FreeDeferred(staging);
         return {};
     }
-    const vk::BufferImageCopy copy{
-        .bufferOffset = staging.offset,
-        .bufferRowLength = info.pitch,
-        .bufferImageHeight = info.size.height,
-        .imageSubresource{
-            .aspectMask = info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
-                                              : vk::ImageAspectFlagBits::eColor,
-            .mipLevel = 0,
-            .baseArrayLayer = 0,
-            .layerCount = info.resources.layers,
-        },
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {info.size.width, info.size.height, info.size.depth},
+    vk::BufferImageCopy copy_desc{};
+    copy_desc.bufferOffset = staging.offset;
+    copy_desc.bufferRowLength = info.pitch;
+    copy_desc.bufferImageHeight = info.size.height;
+    copy_desc.imageExtent = vk::Extent3D{info.size.width, info.size.height, info.size.depth};
+    copy_desc.imageSubresource = vk::ImageSubresourceLayers{
+        info.props.is_depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
+        0,
+        0,
+        info.resources.layers,
     };
-    runtime.DownloadImage(&image, staging.buffer, {&copy, 1});
+    runtime.DownloadImage(&image, staging.buffer, std::span{&copy_desc, 1});
     runtime.GetScheduler().Finish();
     staging.Invalidate();
     std::vector<u8> out(bytes);
@@ -206,58 +203,60 @@ u32 EncodeUfloat5(float value, u32 mantissa_bits) {
 }
 
 std::optional<u32> ExpectedClearWord(vk::Format format, const float* color) {
-    const auto unorm = [](float v) {
-        return static_cast<u32>(std::clamp(std::nearbyint(v * 255.0f), 0.0f, 255.0f));
+    auto pack_unorm8 = [](float ch) -> u32 {
+        const float clamped = std::clamp(std::nearbyint(ch * 255.0f), 0.0f, 255.0f);
+        return static_cast<u32>(clamped);
     };
-    switch (format) {
-    case vk::Format::eB10G11R11UfloatPack32:
-        return EncodeUfloat5(color[0], 6) | (EncodeUfloat5(color[1], 6) << 11) |
-               (EncodeUfloat5(color[2], 5) << 22);
-    case vk::Format::eR32Sfloat:
-        return std::bit_cast<u32>(color[0]);
-    case vk::Format::eR8G8B8A8Unorm:
-        return unorm(color[0]) | (unorm(color[1]) << 8) | (unorm(color[2]) << 16) |
-               (unorm(color[3]) << 24);
-    case vk::Format::eB8G8R8A8Unorm:
-        return unorm(color[2]) | (unorm(color[1]) << 8) | (unorm(color[0]) << 16) |
-               (unorm(color[3]) << 24);
-    default:
-        return std::nullopt;
+    if (format == vk::Format::eR8G8B8A8Unorm) {
+        return pack_unorm8(color[0]) | (pack_unorm8(color[1]) << 8) |
+               (pack_unorm8(color[2]) << 16) | (pack_unorm8(color[3]) << 24);
     }
+    if (format == vk::Format::eB8G8R8A8Unorm) {
+        return pack_unorm8(color[2]) | (pack_unorm8(color[1]) << 8) |
+               (pack_unorm8(color[0]) << 16) | (pack_unorm8(color[3]) << 24);
+    }
+    if (format == vk::Format::eR32Sfloat) {
+        return std::bit_cast<u32>(color[0]);
+    }
+    if (format == vk::Format::eB10G11R11UfloatPack32) {
+        const u32 b = EncodeUfloat5(color[2], 5) << 22;
+        const u32 g = EncodeUfloat5(color[1], 6) << 11;
+        const u32 r = EncodeUfloat5(color[0], 6);
+        return r | g | b;
+    }
+    return std::nullopt;
 }
 
 } // namespace
 
-bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
-    if (!pipeline->IsCompute()) {
+bool Rasterizer::IsComputeMetaClear(const Pipeline* pipe) {
+    if (!pipe || !pipe->IsCompute()) {
         return false;
     }
-    // A shader writing metadata almost always clears it: the dispatch is skipped and the
-    // tracked state updated (reading cleared metadata, as HTILE introspection would, needs the
-    // full emulation anyway).
-    const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-    for (const auto& desc : info.buffers) {
-        if (!desc.IsSpecial() && !desc.is_written &&
-            texture_cache.IsMeta(desc.GetSharp(info).base_address)) {
-            return false; // reads metadata: a copy
+    const auto& cs_info = pipe->GetStage(Shader::SwStage::Compute);
+    if (cs_info.has_bitwise_xor) {
+        return false;
+    }
+    for (const auto& buf_desc : cs_info.buffers) {
+        if (!buf_desc.IsSpecial() && !buf_desc.is_written &&
+            texture_cache.IsMeta(buf_desc.GetSharp(cs_info).base_address)) {
+            return false;
         }
     }
-    // Encoding tiled metadata (HTILE from a depth image) computes tile addresses with an xor:
-    // such a shader is not a clear.
-    if (info.has_bitwise_xor) {
-        return false;
-    }
-    for (const auto& desc : info.buffers) {
-        if (!desc.IsSpecial() && desc.is_written &&
-            texture_cache.ClearMeta(desc.GetSharp(info).base_address)) {
+    for (const auto& buf_desc : cs_info.buffers) {
+        if (buf_desc.IsSpecial() || !buf_desc.is_written) {
+            continue;
+        }
+        const auto sharp = buf_desc.GetSharp(cs_info);
+        if (texture_cache.ClearMeta(sharp.base_address)) {
             if (FrameCapture::Active()) {
-                char note[128];
-                std::snprintf(note, sizeof(note), "\n  compute meta clear %#llx size %u",
-                              (unsigned long long)desc.GetSharp(info).base_address,
-                              u32(desc.GetSharp(info).GetSize()));
-                FrameCapture::Note(note);
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "\n  compute meta clear %#llx size %u",
+                              static_cast<unsigned long long>(sharp.base_address),
+                              static_cast<u32>(sharp.GetSize()));
+                FrameCapture::Note(msg);
             }
-            return true; // all slices taken as cleared
+            return true;
         }
     }
     return false;
@@ -292,54 +291,47 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
     if (!TakeFlatbufCandidate(*data, flatbuf_reason, true)) {
         return reject(int(flatbuf_reason), 0, 0, 0);
     }
-    const auto& desc0 = info.buffers[data->first];
-    const auto& desc1 = info.buffers[data->second];
-    if (!desc0.is_formatted || !desc1.is_formatted || desc0.is_written == desc1.is_written) {
+    const auto& b0 = info.buffers[data->first];
+    const auto& b1 = info.buffers[data->second];
+    if (!(b0.is_formatted && b1.is_formatted) || (b0.is_written == b1.is_written)) {
         return false;
     }
-    const Gcn::Buffer buf0 = desc0.GetSharp(info);
-    const Gcn::Buffer buf1 = desc1.GetSharp(info);
-    if (buf0.GetSize() != buf1.GetSize() || cs.dim_x != buf0.GetSize() / 256) {
-        return reject(1, buf0.base_address, buf1.base_address, buf0.GetSize());
+    const Gcn::Buffer sharp0 = b0.GetSharp(info);
+    const Gcn::Buffer sharp1 = b1.GetSharp(info);
+    const u64 sz0 = sharp0.GetSize();
+    if (sz0 != sharp1.GetSize() || cs.dim_x != sz0 / 256u) {
+        return reject(1, sharp0.base_address, sharp1.base_address, sz0);
     }
-    const auto image0_id = texture_cache.FindImageFromRange(buf0.base_address, buf0.GetSize());
-    if (!image0_id) {
-        return reject(2, buf0.base_address, buf1.base_address, buf0.GetSize());
+    const auto img0_id = texture_cache.FindImageFromRange(sharp0.base_address, sz0);
+    if (!img0_id) {
+        return reject(2, sharp0.base_address, sharp1.base_address, sz0);
     }
-    auto image1_id = texture_cache.FindImageFromRange(buf1.base_address, buf1.GetSize(), false);
-    if (!image1_id && !desc1.is_written) {
-        return reject(3, buf0.base_address, buf1.base_address, buf0.GetSize());
+    auto img1_id = texture_cache.FindImageFromRange(sharp1.base_address, sharp1.GetSize(), false);
+    if (!img1_id && !b1.is_written) {
+        return reject(3, sharp0.base_address, sharp1.base_address, sz0);
     }
-    if (!image1_id) {
-        // The destination is no image yet (the game reads it as a texture later: its previous
-        // frame's targets): one like the source is made there. The shader through memory meant
-        // tiling the target into the game's memory and uploading it again every frame, and with
-        // a reduced preset resolving its proxy first (live preset changes).
-        const auto& source = texture_cache.GetImage(image0_id);
-        if (source.info.guest_size > buf1.GetSize() || source.info.num_samples != 1 ||
+    if (!img1_id) {
+        const auto& source = texture_cache.GetImage(img0_id);
+        if (source.info.guest_size > sharp1.GetSize() || source.info.num_samples != 1 ||
             BbToggle::Disabled(BbToggle::ComputeCopyNewImage)) {
-            return reject(3, buf0.base_address, buf1.base_address, buf0.GetSize());
+            return reject(3, sharp0.base_address, sharp1.base_address, sz0);
         }
         VideoCore::TextureCache::ImageDesc desc{};
         desc.info = source.info;
-        desc.info.guest_address = buf1.base_address;
+        desc.info.guest_address = sharp1.base_address;
         desc.type = VideoCore::TextureCache::BindingType::Texture;
-        image1_id = texture_cache.FindImage(desc, true);
-        if (!image1_id) {
-            return reject(5, buf0.base_address, buf1.base_address, buf0.GetSize());
+        img1_id = texture_cache.FindImage(desc, true);
+        if (!img1_id) {
+            return reject(5, sharp0.base_address, sharp1.base_address, sz0);
         }
     }
-    auto& image0 = texture_cache.GetImage(image0_id);
-    auto& image1 = texture_cache.GetImage(image1_id);
-    // The buffers may run past the images (padding up to the next one: the light shafts' 960x540
-    // targets are copied as 0x241800 bytes of 0x240000): those bytes are copied as a buffer.
-    // A depth image with stencil is copied with its stencil plane after it: the destination
-    // (a colour image of the depth, R32F) takes the depth; the stencil bytes go as a buffer.
+    auto& image0 = texture_cache.GetImage(img0_id);
+    auto& image1 = texture_cache.GetImage(img1_id);
     const bool stencil_plane = image0.info.props.has_stencil || image1.info.props.has_stencil;
     const u64 MaxTail = stencil_plane ? image0.info.guest_size / 2 : 64_KB;
     const u64 image_size = image0.info.guest_size;
     if (image_size != image1.info.guest_size || image0.info.pitch != image1.info.pitch ||
-        buf0.GetSize() < image_size || buf0.GetSize() - image_size > MaxTail ||
+        sz0 < image_size || sz0 - image_size > MaxTail ||
         image0.info.num_bits != image1.info.num_bits) {
         if (reject_log) {
             static std::atomic<u32> told{0};
@@ -349,13 +341,13 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
                             (unsigned long long)image0.info.guest_size, image0.info.pitch, image0.info.num_bits,
                             image1.info.size.width, image1.info.size.height, u32(image1.info.pixel_format),
                             (unsigned long long)image1.info.guest_size, image1.info.pitch, image1.info.num_bits,
-                            (unsigned long long)buf0.GetSize());
+                            (unsigned long long)sz0);
             }
         }
         return false;
     }
-    auto& src = desc0.is_written ? image1 : image0;
-    auto& dst = desc0.is_written ? image0 : image1;
+    auto& src = b0.is_written ? image1 : image0;
+    auto& dst = b0.is_written ? image0 : image1;
     // BB_IMAGE_COPY_LOG=1 (diagnostics): the copies recognized.
     static const bool copy_log = bb_env("BB_IMAGE_COPY_LOG") != nullptr;
     if (copy_log) {
@@ -367,15 +359,15 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
                         src.info.size.height, u32(src.info.pixel_format), u32(src.Content().flags),
                         (unsigned long long)dst.info.guest_address, dst.info.size.width,
                         dst.info.size.height, u32(dst.info.pixel_format), u32(dst.Content().flags),
-                        u32(buf0.GetSize()));
+                        u32(sz0));
         }
     }
     if (dry_run) {
         return false;
     }
     // Reduced presets: the proxies are copied, not the native images (a resolve each).
-    const auto src_id = desc0.is_written ? image1_id : image0_id;
-    const auto dst_id = desc0.is_written ? image0_id : image1_id;
+    const auto src_id = b0.is_written ? img1_id : img0_id;
+    const auto dst_id = b0.is_written ? img0_id : img1_id;
     // BB_HLE_FLATBUF_VERIFY=N (diagnostics): the source and destination bytes of the first N
     // flatbuf copies, after each image is downloaded, must be equal (the shader is dst[i] =
     // src[i]; the flat buffer only carries constants).
@@ -424,7 +416,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
     // Before: the shader ran (5 times a frame over the light shafts), writing 2.3 MiB into the
     // game's memory each time (in place: those blocks are dynamic), the target then uploaded
     // from there again: 3.4 ms of GPU time a frame with BB_GUEST_UNCACHED on an RX 7800 XT.
-    if (const u64 tail = buf0.GetSize() - image_size) {
+    if (const u64 tail = sz0 - image_size) {
         const VAddr src_tail = src.info.guest_address + image_size;
         const VAddr dst_tail = dst.info.guest_address + image_size;
         const auto [src_buffer, src_offset] = buffer_cache.ObtainBuffer(src_tail, u32(tail), false);
@@ -528,22 +520,23 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     if (verdict != Verdict::Replace && verdict != Verdict::ReplaceMismatch) {
         return RejectClear(7, cs.dim_x); // the shader runs, as with BB_HLE_OFF=4
     }
-    const auto* color = reinterpret_cast<const float*>(value.base_address);
-    const vk::ClearValue clear{
-        .color = {.float32 = std::array<float, 4>{color[0], color[1], color[2], color[3]}},
-    };
-    const VideoCore::SubresourceRange range =
-        one_layer ? VideoCore::SubresourceRange{.base = {.level = 0, .layer = layer},
-                                                .extent = {.levels = 1, .layers = 1}}
-                  : VideoCore::SubresourceRange{.base = {.level = 0, .layer = 0},
-                                                .extent = image.info.resources};
+    const auto* rgba = reinterpret_cast<const float*>(value.base_address);
+    vk::ClearValue clear_val{};
+    clear_val.color.float32 = std::array<float, 4>{rgba[0], rgba[1], rgba[2], rgba[3]};
+    VideoCore::SubresourceRange subres{};
+    subres.base.level = 0;
+    subres.base.layer = one_layer ? layer : 0u;
+    subres.extent = one_layer ? VideoCore::SubresourceExtent{1, 1} : image.info.resources;
     if (FrameCapture::Active()) {
         char note[96];
         std::snprintf(note, sizeof(note), "\n  clear shader: %s %u cleared",
-                      one_layer ? "layer" : "image, layers", one_layer ? layer : range.extent.layers);
+                      one_layer ? "layer" : "image, layers",
+                      one_layer ? layer : subres.extent.layers);
         FrameCapture::Note(note);
     }
-    runtime.ClearImage(&image, range, clear);
+    runtime.ClearImage(&image, subres, clear_val);
+    const auto* color = rgba;
+    const auto& range = subres;
     if (data->flatbuf && FlatbufVerifyLimit() != 0) {
         static std::atomic<u32> checked{0};
         if (checked.fetch_add(1, std::memory_order_relaxed) < FlatbufVerifyLimit()) {

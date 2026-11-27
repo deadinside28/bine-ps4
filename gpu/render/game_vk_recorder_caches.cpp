@@ -374,14 +374,13 @@ vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept {
         return {};
     }
     constexpr u32 kBatch = 4;
-    const vk::CommandBufferAllocateInfo info{
-        .commandPool = ctx.pool.get(),
-        .level = vk::CommandBufferLevel::eSecondary,
-        .commandBufferCount = kBatch,
-    };
+    vk::CommandBufferAllocateInfo alloc_info{};
+    alloc_info.commandPool = ctx.pool.get();
+    alloc_info.level = vk::CommandBufferLevel::eSecondary;
+    alloc_info.commandBufferCount = kBatch;
     vk::Device device = g_instance->GetDevice();
     vk::ResultValue<std::vector<vk::CommandBuffer>> allocated =
-        device.allocateCommandBuffers(info);
+        device.allocateCommandBuffers(alloc_info);
     if (allocated.result != vk::Result::eSuccess || allocated.value.empty()) {
         return {};
     }
@@ -1068,24 +1067,26 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     u64 fetch_addr = 0;
     if (fetch_sgpr_base >= 0 && u32(fetch_sgpr_base) + 1 < Gcn::NUM_USER_DATA) {
         const auto& ud = progs.vertex_prog->user_data;
-        fetch_addr =
-            (u64(ud[u32(fetch_sgpr_base)]) | (u64(ud[u32(fetch_sgpr_base) + 1]) << 32)) &
-            kFetchAddressMask;
+        const u64 lo = ud[u32(fetch_sgpr_base)];
+        const u64 hi = ud[u32(fetch_sgpr_base) + 1];
+        fetch_addr = (lo | (hi << 32)) & kFetchAddressMask;
     }
     const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
     const u64 dynamic_base_hash = HashDynamicBaseState(regs);
-    const auto stage_ud = [](const Gcn::ShaderProgram* prog) -> std::span<const u32> {
-        return prog != nullptr ? std::span<const u32>{prog->user_data} : std::span<const u32>{};
+    auto stage_ud = [](const Gcn::ShaderProgram* prog) -> std::span<const u32> {
+        return prog ? std::span<const u32>{prog->user_data} : std::span<const u32>{};
     };
     u64 pre_witness = 0;
     bool pre_witness_ok = !(WitnessEnabled() && WitnessKeyEnabled());
     if (!pre_witness_ok) {
-        pre_witness_ok =
-            TryComputeDrawWitness(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr,
-                                  fetch_addr, progs.vertex_prog->user_data,
-                                  stage_ud(progs.ps_prog), stage_ud(progs.hs_prog),
-                                  stage_ud(progs.ds_prog), stage_ud(progs.gs_prog), nullptr,
-                                  pre_witness) == WitnessCheck::Match;
+        const auto ps_ud = stage_ud(progs.ps_prog);
+        const auto hs_ud = stage_ud(progs.hs_prog);
+        const auto ds_ud = stage_ud(progs.ds_prog);
+        const auto gs_ud = stage_ud(progs.gs_prog);
+        const auto check = TryComputeDrawWitness(
+            vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr, fetch_addr,
+            progs.vertex_prog->user_data, ps_ud, hs_ud, ds_ud, gs_ud, nullptr, pre_witness);
+        pre_witness_ok = (check == WitnessCheck::Match);
     }
     // The GPU thread calls this for every draw of the pipeline. While an eligible entry already
     // describes this draw's static state and either its dynamic state or the bounded refresh
@@ -1291,28 +1292,30 @@ const PublishedPipeline* FindPublishedForGraphics(const GraphicsPipeline& graphi
     u64 fetch_addr = 0;
     if (fetch_sgpr_base >= 0 && u32(fetch_sgpr_base) + 1 < Gcn::NUM_USER_DATA) {
         const auto& ud = progs.vertex_prog->user_data;
-        fetch_addr =
-            (u64(ud[u32(fetch_sgpr_base)]) | (u64(ud[u32(fetch_sgpr_base) + 1]) << 32)) &
-            kFetchAddressMask;
+        const u64 lo = ud[u32(fetch_sgpr_base)];
+        const u64 hi = ud[u32(fetch_sgpr_base) + 1];
+        fetch_addr = (lo | (hi << 32)) & kFetchAddressMask;
     }
     const u64 static_regs_hash = HashGamePipelineStaticState(regs, prim);
     u64 witness = 0;
     if (WitnessEnabled() && WitnessKeyEnabled()) {
-        const auto stage_ud = [](const Gcn::ShaderProgram* prog) -> std::span<const u32> {
-            return prog != nullptr ? std::span<const u32>{prog->user_data}
-                                   : std::span<const u32>{};
+        auto stage_ud = [](const Gcn::ShaderProgram* prog) -> std::span<const u32> {
+            return prog ? std::span<const u32>{prog->user_data} : std::span<const u32>{};
         };
-        if (TryComputeDrawWitness(progs.vertex_pgm, progs.ps_pgm, progs.hs_pgm, progs.ds_pgm,
-                                  progs.gs_pgm, fetch_addr, progs.vertex_prog->user_data,
-                                  stage_ud(progs.ps_prog), stage_ud(progs.hs_prog),
-                                  stage_ud(progs.ds_prog), stage_ud(progs.gs_prog), nullptr,
-                                  witness) != WitnessCheck::Match) {
+        const auto ps_ud = stage_ud(progs.ps_prog);
+        const auto hs_ud = stage_ud(progs.hs_prog);
+        const auto ds_ud = stage_ud(progs.ds_prog);
+        const auto gs_ud = stage_ud(progs.gs_prog);
+        const auto check = TryComputeDrawWitness(
+            progs.vertex_pgm, progs.ps_pgm, progs.hs_pgm, progs.ds_pgm, progs.gs_pgm, fetch_addr,
+            progs.vertex_prog->user_data, ps_ud, hs_ud, ds_ud, gs_ud, nullptr, witness);
+        if (check != WitnessCheck::Match) {
             return nullptr;
         }
     }
-    return FindPipeline(progs.vertex_pgm, progs.ps_pgm, static_regs_hash, fetch_addr,
-                        graphics.GetGraphicsKey().motion_vectors != 0, progs.hs_pgm, progs.ds_pgm,
-                        progs.gs_pgm, witness);
+    const bool has_motion = graphics.GetGraphicsKey().motion_vectors != 0;
+    return FindPipeline(progs.vertex_pgm, progs.ps_pgm, static_regs_hash, fetch_addr, has_motion,
+                        progs.hs_pgm, progs.ds_pgm, progs.gs_pgm, witness);
 }
 
 } // namespace

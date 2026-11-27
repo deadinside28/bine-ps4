@@ -67,34 +67,35 @@ Attribution& GetAttribution() {
     return enabled;
 }
 
+bool RecordExistingThreadWait(Attribution& attr, pthread_t self, u32 count, u64 cycles) noexcept {
+    for (u32 idx = 0; idx < count; ++idx) {
+        if (pthread_equal(attr.threads[idx].id, self)) {
+            attr.threads[idx].calls.fetch_add(1, std::memory_order_relaxed);
+            attr.threads[idx].cycles.fetch_add(cycles, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+
 void NoteThreadWait(u64 cycles) noexcept {
-    Attribution& a = GetAttribution();
+    Attribution& attr = GetAttribution();
     const pthread_t self = pthread_self();
-    u32 count = a.thread_count.load(std::memory_order_acquire);
-    for (u32 i = 0; i < count; ++i) {
-        if (pthread_equal(a.threads[i].id, self)) {
-            a.threads[i].calls.fetch_add(1, std::memory_order_relaxed);
-            a.threads[i].cycles.fetch_add(cycles, std::memory_order_relaxed);
-            return;
-        }
-    }
-    std::scoped_lock lk{a.thread_mutex};
-    count = a.thread_count.load(std::memory_order_relaxed);
-    for (u32 i = 0; i < count; ++i) {
-        if (pthread_equal(a.threads[i].id, self)) {
-            a.threads[i].calls.fetch_add(1, std::memory_order_relaxed);
-            a.threads[i].cycles.fetch_add(cycles, std::memory_order_relaxed);
-            return;
-        }
-    }
-    if (count >= a.threads.size()) {
+    const u32 observed = attr.thread_count.load(std::memory_order_acquire);
+    if (RecordExistingThreadWait(attr, self, observed, cycles)) {
         return;
     }
-    a.threads[count].id = self;
-    pthread_getname_np(self, a.threads[count].name, sizeof(a.threads[count].name));
-    a.threads[count].calls.fetch_add(1, std::memory_order_relaxed);
-    a.threads[count].cycles.fetch_add(cycles, std::memory_order_relaxed);
-    a.thread_count.store(count + 1, std::memory_order_release);
+    std::scoped_lock lk{attr.thread_mutex};
+    const u32 count = attr.thread_count.load(std::memory_order_relaxed);
+    if (RecordExistingThreadWait(attr, self, count, cycles) || count >= attr.threads.size()) {
+        return;
+    }
+    auto& slot = attr.threads[count];
+    slot.id = self;
+    pthread_getname_np(self, slot.name, sizeof(slot.name));
+    slot.calls.fetch_add(1, std::memory_order_relaxed);
+    slot.cycles.fetch_add(cycles, std::memory_order_relaxed);
+    attr.thread_count.store(count + 1, std::memory_order_release);
 }
 
 [[nodiscard]] bool PageGuard() {

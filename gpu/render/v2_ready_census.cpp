@@ -736,23 +736,24 @@ void Report() {
         return;
     }
     last_print_ms.store(now_ms, std::memory_order_relaxed);
-    const u64 first = g_first_frame.load(std::memory_order_relaxed);
-    const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
-    const u64 frames = first == ~u64{0} || frame < first ? 1 : (frame - first + 1);
+    const u64 first_f = g_first_frame.load(std::memory_order_relaxed);
+    const u64 cur_f = BbStats::frame_number.load(std::memory_order_relaxed);
+    const u64 frames = (first_f == ~u64{0} || cur_f < first_f) ? 1ULL : (cur_f - first_f + 1ULL);
     const u64 draws = g_draws_total.load(std::memory_order_relaxed);
     const u64 ready = g_draws_ready.load(std::memory_order_relaxed);
     const u64 no_stage = g_cp_no_stage.load(std::memory_order_relaxed);
     const u64 no_cand = g_cp_no_candidate.load(std::memory_order_relaxed);
-    const auto pct = [](u64 n, u64 total) {
-        return total == 0 ? 0.0 : 100.0 * double(n) / double(total);
+    const auto pct = [](u64 part, u64 whole) {
+        return whole != 0 ? (100.0 * static_cast<double>(part) / static_cast<double>(whole)) : 0.0;
     };
 
     std::printf("BbGnmReadyCensus: nonready=%llu ready=%llu total=%llu frames=%llu "
                 "(%.1f/frame); cp_no_stage=%llu cp_no_candidate=%llu (%.1f/frame)\n",
                 (unsigned long long)draws, (unsigned long long)ready,
                 (unsigned long long)(draws + ready), (unsigned long long)frames,
-                double(draws) / double(frames), (unsigned long long)no_stage,
-                (unsigned long long)no_cand, double(no_cand) / double(frames));
+                static_cast<double>(draws) / static_cast<double>(frames),
+                (unsigned long long)no_stage, (unsigned long long)no_cand,
+                static_cast<double>(no_cand) / static_cast<double>(frames));
 
     std::array<u32, kReasonCount> order{};
     for (u32 i = 0; i < kReasonCount; ++i) order[i] = i;

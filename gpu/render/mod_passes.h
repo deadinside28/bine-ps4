@@ -7,11 +7,11 @@
 // game's UI, before the frame is presented; with no pass the presenter's path is unchanged.
 #pragma once
 
-#include <array>
-#include <memory>
-#include <string>
-#include <string_view>
 #include <vector>
+#include <string_view>
+#include <string>
+#include <memory>
+#include <array>
 
 #include "common/types.h"
 #include "vulkan/vk_common.h"
@@ -53,20 +53,19 @@ public:
 
 private:
     struct Entry;
+    struct State;
     using EntryList = std::vector<std::unique_ptr<Entry>>;
 
-    void Poll();
     [[nodiscard]] bool Build(Entry& entry, vk::Format format);
+    void Poll();
 
+    std::unique_ptr<State> state;
     vk::Device device;
     vk::UniqueSampler sampler;
     vk::UniqueDescriptorSetLayout set_layout;
     vk::UniquePipelineLayout layout;
     vk::DescriptorSetLayout set_layout_handle{};
     vk::PipelineLayout layout_handle{};
-
-    struct State;
-    std::unique_ptr<State> state;
 };
 
 } // namespace Vulkan

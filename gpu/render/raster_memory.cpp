@@ -23,6 +23,20 @@ namespace Vulkan {
 
 namespace {
 using BufferSlice = std::pair<const VideoCore::Buffer*, u64>;
+
+inline auto MakeMappedInterval(VAddr addr, u64 size) {
+    return boost::icl::interval<VAddr>::right_open(addr, addr + size);
+}
+
+void RecordCpuDmaSideEffects(VAddr dst, u32 num_bytes) {
+    BbWriteLog::Note(dst, std::bit_cast<const void*>(dst), num_bytes, BbWriteLog::Dma);
+    BbGnmCensus::NoteWrite(dst, num_bytes, BbGnmCensus::Dma);
+    if (BbMem::WriterCensus::Enabled()) {
+        BbMem::WriterCensus::NoteWrite(
+            dst, num_bytes, BBGPU_WRITE_DMA,
+            reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+    }
+}
 } // namespace
 
 /// Whether the GPU's view of [address, address + size) is not the game's memory alone: used in
@@ -40,13 +54,11 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
         BbGnmAdmitContracts::NoteGpuCommandWrite(address, num_bytes);
-    }
-    if (!is_gds) {
         const bool meta = texture_cache.ClearMeta(address);
         if (FrameCapture::Active()) {
             char note[128];
             std::snprintf(note, sizeof(note), "\n  fill %#llx size %u value %#x meta %u",
-                          (unsigned long long)address, num_bytes, value, u32(meta));
+                          static_cast<unsigned long long>(address), num_bytes, value, u32(meta));
             FrameCapture::Note(note);
         }
         if (!GpuHolds(buffer_cache, address, num_bytes)) {
@@ -59,18 +71,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             // its chunk counters become visible as one write they can check against.
             BbGameAsync::BeginGpuMemWrite();
             u32* words = std::bit_cast<u32*>(address);
-            std::fill(words, words + num_bytes / sizeof(u32), value);
+            std::fill_n(words, num_bytes / sizeof(u32), value);
             // The GPU thread wrote guest memory that may hold a draw's tables: any snapshot the
             // game's threads published before this is stale (BB_GAME_ASYNC).
             BbMem::ChunkEpoch::Bump(address, num_bytes);
             BbGameAsync::EndGpuMemWrite();
-            BbWriteLog::Note(address, words, num_bytes, BbWriteLog::Dma);
-            BbGnmCensus::NoteWrite(address, num_bytes, BbGnmCensus::Dma);
-            if (BbMem::WriterCensus::Enabled()) {
-                BbMem::WriterCensus::NoteWrite(
-                    address, num_bytes, BBGPU_WRITE_DMA,
-                    reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
-            }
+            RecordCpuDmaSideEffects(address, num_bytes);
             NoteAssetWrite(address, num_bytes);
             return;
         }
@@ -109,43 +115,43 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
         BbMem::ChunkEpoch::Bump(dst, num_bytes);
         BbGameAsync::EndGpuMemWrite();
-        BbWriteLog::Note(dst, std::bit_cast<const void*>(dst), num_bytes, BbWriteLog::Dma);
-        BbGnmCensus::NoteWrite(dst, num_bytes, BbGnmCensus::Dma);
-        if (BbMem::WriterCensus::Enabled()) {
-            BbMem::WriterCensus::NoteWrite(
-                dst, num_bytes, BBGPU_WRITE_DMA,
-                reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
-        }
+        RecordCpuDmaSideEffects(dst, num_bytes);
         NoteAssetWrite(dst, num_bytes);
         return;
     }
     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
-    const auto* gds = buffer_cache.GetGdsBuffer();
-    const auto [src_buffer, src_offset] =
-        src_gds ? BufferSlice{gds, src} : buffer_cache.ObtainBuffer(src, num_bytes, false, true);
-    const auto [dst_buffer, dst_offset] =
-        dst_gds ? BufferSlice{gds, dst} : buffer_cache.ObtainBuffer(dst, num_bytes, true, true);
-    const vk::BufferCopy copy{.srcOffset = src_offset, .dstOffset = dst_offset, .size = num_bytes};
-    runtime.CopyBuffer(src_buffer, dst_buffer, std::span{&copy, 1});
+    auto resolve = [&](VAddr addr, bool for_write, bool gds) -> BufferSlice {
+        if (gds) {
+            return {buffer_cache.GetGdsBuffer(), addr};
+        }
+        return buffer_cache.ObtainBuffer(addr, num_bytes, for_write, true);
+    };
+    const auto [src_buf, src_off] = resolve(src, false, src_gds);
+    const auto [dst_buf, dst_off] = resolve(dst, true, dst_gds);
+    vk::BufferCopy region{};
+    region.srcOffset = src_off;
+    region.dstOffset = dst_off;
+    region.size = num_bytes;
+    runtime.CopyBuffer(src_buf, dst_buf, std::span{&region, 1});
 }
 
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     V2ReadyCeRing::InvalidateRange(addr, size);
     FlushPendingGameVkSpans();
     DrainDrawPipe();
-    if (!IsMapped(addr, size)) {
-        return false; // the GPU does not use it
+    if (IsMapped(addr, size)) {
+        buffer_cache.InvalidateMemory(addr, size, assume_locks);
+        texture_cache.InvalidateMemory(addr, size);
+        return true;
     }
-    buffer_cache.InvalidateMemory(addr, size, assume_locks);
-    texture_cache.InvalidateMemory(addr, size);
-    return true;
+    return false;
 }
 
 void Rasterizer::NoteAssetWrite(VAddr addr, u64 size) {
-    const u64 census = BbGnmCensus::BeginAccounting();
+    const u64 acc = BbGnmCensus::BeginAccounting();
     buffer_cache.NoteAssetWrite(addr, size);
     InvalidateAfterWrite(addr, size);
-    BbGnmCensus::EndAccounting(census, addr, size);
+    BbGnmCensus::EndAccounting(acc, addr, size);
 }
 
 void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
@@ -154,9 +160,6 @@ void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
         InvalidateMemory(addr, size);
         return;
     }
-    // GPU data beside the bytes the CPU wrote lives in VRAM: an invalidation would read it back
-    // (a 512 KiB window, whole pages) and upload pages over what the GPU writes meanwhile.
-    // Exactly the CPU's bytes go into VRAM instead; images over them are refreshed.
     DrainDrawPipe();
     buffer_cache.NotePreciseUpload(addr, size);
     texture_cache.InvalidateMemory(addr, size);
@@ -165,15 +168,15 @@ void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
 void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool recording_thread) {
     V2ReadyCeRing::InvalidateRange(addr, size);
     if (!IsMapped(addr, size)) {
-        return; // the GPU does not use it
+        return;
     }
     BbGnmCensus::NoteWrite(addr, size, BbGnmCensus::Command);
     if (!recording_thread) {
         DrainDrawPipe();
     }
     buffer_cache.DropShadows(addr, size);
-    // An invalidation would read the GPU's data back over these bytes first (a readback).
-    if (!buffer_cache.UpdateGpuWritten(addr, std::span{static_cast<const u8*>(data), size})) {
+    const std::span<const u8> bytes{static_cast<const u8*>(data), size};
+    if (!buffer_cache.UpdateGpuWritten(addr, bytes)) {
         buffer_cache.InvalidateMemory(addr, size, recording_thread);
     }
     texture_cache.InvalidateMemory(addr, size);
@@ -181,36 +184,35 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
 
 void Rasterizer::OnCpuWrite(VAddr addr, u64 size) {
     V2ReadyTableTraps::BeforeAnnouncedWrite(*this, addr, size);
-    const u64 census = BbGnmCensus::BeginAccounting();
+    const u64 census_acc = BbGnmCensus::BeginAccounting();
     BbStats::cpu_write_notes.fetch_add(1, std::memory_order_relaxed);
     BbStats::cpu_write_note_bytes.fetch_add(size, std::memory_order_relaxed);
     if (IsMapped(addr, size)) {
-        InvalidateAfterWrite(addr, size);
         buffer_cache.NoteCpuWriteRange(addr, size);
+        InvalidateAfterWrite(addr, size);
     }
-    BbGnmCensus::EndAccounting(census, addr, size);
+    BbGnmCensus::EndAccounting(census_acc, addr, size);
 }
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
-    const u64 census = BbGnmCensus::BeginAccounting();
+    const u64 census_acc = BbGnmCensus::BeginAccounting();
     DrainDrawPipe();
-    if (!InvalidateMemory(addr, 8, assume_locks)) {
-        BbGnmCensus::EndAccounting(census, addr, 8);
-        return false;
+    const bool fault_hit = InvalidateMemory(addr, 8, assume_locks);
+    if (fault_hit) {
+        BbGnmCensus::NoteWrite(addr, 8, BbGnmCensus::Direct);
+        buffer_cache.ExtendWriteFault(addr, guest_rip);
     }
-    buffer_cache.ExtendWriteFault(addr, guest_rip);
-    BbGnmCensus::NoteWrite(addr, 8, BbGnmCensus::Direct);
-    BbGnmCensus::EndAccounting(census, addr, 8);
-    return true;
+    BbGnmCensus::EndAccounting(census_acc, addr, 8);
+    return fault_hit;
 }
 
 bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     DrainDrawPipe();
-    if (!IsMapped(addr, size)) {
-        return false; // the GPU does not use it
+    const bool mapped = IsMapped(addr, size);
+    if (mapped) {
+        buffer_cache.ReadMemory(addr, size, false, assume_locks);
     }
-    buffer_cache.ReadMemory(addr, size, false, assume_locks);
-    return true;
+    return mapped;
 }
 
 void Rasterizer::ProcessDownloadImages() {
@@ -224,19 +226,22 @@ void Rasterizer::ProcessDownloadImages() {
 }
 
 bool Rasterizer::IsMapped(VAddr addr, u64 size) {
-    // Empty ranges and ranges wrapping the address space are never mapped.
-    if (size == 0 || addr > std::numeric_limits<u64>::max() - size) {
+    if (!size) {
         return false;
     }
-    const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+    const u64 max_addr = std::numeric_limits<VAddr>::max();
+    if (addr > max_addr - size) {
+        return false;
+    }
     Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-    return boost::icl::contains(mapped_ranges, range);
+    const auto span = boost::icl::interval<VAddr>::right_open(addr, addr + size);
+    return boost::icl::contains(mapped_ranges, span);
 }
 
 void Rasterizer::MapMemory(VAddr addr, u64 size) {
-    {
+    if (size) {
         std::scoped_lock lock{mapped_ranges_mutex};
-        mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        mapped_ranges += boost::icl::interval<VAddr>::right_open(addr, addr + size);
     }
     buffer_cache.LayerNoteReadyMap(addr, size);
 }
@@ -248,8 +253,10 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     DrainDrawPipe();
     buffer_cache.InvalidateMemory(addr, size);
     texture_cache.UnmapMemory(addr, size);
-    std::scoped_lock lock{mapped_ranges_mutex};
-    mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+    {
+        std::scoped_lock lock{mapped_ranges_mutex};
+        mapped_ranges -= boost::icl::interval<VAddr>::right_open(addr, addr + size);
+    }
 }
 
 } // namespace Vulkan

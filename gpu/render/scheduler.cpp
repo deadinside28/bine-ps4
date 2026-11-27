@@ -1544,15 +1544,13 @@ void Scheduler::AllocateWorkerCommandBuffers() {
         current_cmdbuf = vk::CommandBuffer{};
         direct_mode = false;
     } else {
-        const vk::CommandBufferBeginInfo begin_info = {
-            .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
-        };
+        vk::CommandBufferBeginInfo cmd_begin{};
+        cmd_begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
         current_cmdbuf = command_pool.Commit();
-        Check(current_cmdbuf.begin(begin_info));
+        Check(current_cmdbuf.begin(cmd_begin));
         if (DynCheck::Enabled()) {
             DynCheck::Begin(current_cmdbuf);
         }
-        // The first segment (worker 0, whose pool this is) of the next submission.
         if (!batch) {
             batch = AcquireBatch();
         }

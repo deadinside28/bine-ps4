@@ -506,9 +506,7 @@ void PipelineCache::MergeShaderImport(bool at_start) {
                     "the game meanwhile, %u of their permutations joined theirs), %u graphics and "
                     "%u compute pipelines compiling in the background (%.0f ms)\n",
                     state.merged, state.skipped, state.adopted, state.queued, state.compute,
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                              state.start)
-                        .count());
+                    static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - state.start).count()));
     }
 }
 
@@ -647,9 +645,8 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
         }
         // By name, not position: the Ready fields sit between table_draw_id and
         // elided_tcs_factors, so a tenth positional value would land in `ready`.
-        V2ProgramModule imported{module, std::move(loaded.descriptors), loaded.interp,
-                                 loaded.motion, loaded.table, loaded.uses_flat_ud, loaded.upscale,
-                                 loaded.table_draw_id};
+        V2ProgramModule imported{module, std::move(loaded.descriptors), loaded.interp, loaded.motion,
+                                 loaded.table, loaded.uses_flat_ud, loaded.upscale, loaded.table_draw_id};
         imported.elided_tcs_factors = loaded.elided_tcs_factors;
         imported.subgroup_size = loaded.wave32 ? 32u : profile.SubgroupSize(loaded.sw_stage);
         imported.auto_wave32 = loaded.wave32;
@@ -665,29 +662,30 @@ void PipelineCache::MergeImportedV2(ShaderImport& state, size_t index) {
 void PipelineCache::QueueImportedCompute(ShaderImport& state, Serialization::Archive& ar) {
     ComputePipelineKey key{};
     key.Deserialize(ar);
-    ComputePipeline::SerializationSupport sdata{};
-    sdata.Deserialize(ar);
-    std::vector<u8> meta;
-    BbCache::BlobStore::Instance().Load(BbCache::BlobType::ShaderMeta, Hex(key.value), meta);
-    bool loaded = false;
-    if (!meta.empty() && !compute_pipelines.contains(key)) {
-        Serialization::Archive meta_ar{std::move(meta)};
-        std::unique_lock lk{programs_mutex};
-        loaded = LoadPipelineStage(meta_ar, 0);
-    }
-    if (!loaded) {
+    ComputePipeline::SerializationSupport ser{};
+    ser.Deserialize(ar);
+    std::vector<u8> meta_bytes;
+    BbCache::BlobStore::Instance().Load(BbCache::BlobType::ShaderMeta, Hex(key.value), meta_bytes);
+    if (meta_bytes.empty() || compute_pipelines.contains(key)) {
         return;
+    }
+    {
+        Serialization::Archive meta_ar{std::move(meta_bytes)};
+        std::unique_lock lk{programs_mutex};
+        if (!LoadPipelineStage(meta_ar, 0)) {
+            return;
+        }
     }
     const Shader::Info* info = sel.infos[0];
     const vk::ShaderModule module = sel.modules[0];
     ++state.compute;
     state.compute_queued.fetch_add(1, std::memory_order_relaxed);
-    Compiler().Submit([this, &state, key, info, module, sdata]() mutable {
+    Compiler().Submit([this, &state, key, info, module, ser]() mutable {
         std::unique_ptr<ComputePipeline> pipeline;
         try {
             pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                          *pipeline_cache, key, *info, module,
-                                                         sdata, true);
+                                                         ser, true);
         } catch (const std::exception&) {
             // created at its first use instead
         }
