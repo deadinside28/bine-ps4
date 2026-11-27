@@ -168,6 +168,7 @@ class ModTests(unittest.TestCase):
             'enabled = ["B"]\ndisabled = ["C"]\n')
         self.assertEqual(mods.manifest_selected(self.moddir), ['A', 'B'])
 
+    @unittest.skipUnless((ROOT / 'run.sh').exists(), 'run.sh is in bine-ps4')
     def test_run_uses_overlay_propagates_exit_and_cleans_view(self):
         self.mod('A')
         python = self.root / 'python'
