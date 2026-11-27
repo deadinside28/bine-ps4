@@ -47,6 +47,7 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         pages.append(("pc_games", tr("ПК-игры"), "applications-games-symbolic", self.build_pc_games_page(),
                       tr("Профили универсального Vulkan-слоя для ПК-игр (~/.config/bine/games)")))
         pages.append(("trophies", tr("Трофеи"), "starred-symbolic", self.build_trophies_page(), ""))
+        pages.append(("about", tr("О программе"), "help-about-symbolic", self.build_about_page(), ""))
         pages.append(("log", tr("Журнал"), "utilities-terminal-symbolic", self.build_log_page(), ""))
         for name, title, icon, page, description in pages:
             if description and isinstance(page, Adw.PreferencesPage):
@@ -132,6 +133,32 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
             self.fsr412_button.set_sensitive(not running)
 
     # --- settings page -------------------------------------------------------------------
+
+    def build_about_page(self):
+        page = Adw.PreferencesPage()
+        info = Adw.PreferencesGroup(title="bine")
+        info.add(Adw.ActionRow(title=tr("Версия"), subtitle=APP_VERSION))
+        info.add(Adw.ActionRow(title=tr("Лицензия"), subtitle="LGPL-3.0-or-later + Mod Exception"))
+        info.add(Adw.ActionRow(
+            title=tr("Описание"),
+            subtitle=tr("Нативный запуск PS4-игр на ПК без эмуляции CPU (x86-64 + Vulkan)")))
+        link_row = Adw.ActionRow(title=tr("Проект"), subtitle="https://github.com/deadinside28/bine")
+        link_btn = Gtk.Button(label=tr("Открыть"), valign=Gtk.Align.CENTER)
+        link_btn.connect("clicked", lambda *_: open_url("https://github.com/deadinside28/bine"))
+        link_row.add_suffix(link_btn)
+        link_row.set_activatable_widget(link_btn)
+        info.add(link_row)
+        page.add(info)
+
+        contrib_group = Adw.PreferencesGroup(title=tr("Контрибьюторы и upstream-проекты"))
+        for handle, name, scope, origin in load_contributors():
+            title = name if handle == name else f"{name} ({handle})"
+            subtitle = f"{scope} — {origin}" if origin else scope
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title),
+                                subtitle=GLib.markup_escape_text(subtitle))
+            contrib_group.add(row)
+        page.add(contrib_group)
+        return page
 
     def build_settings_page(self):
         """The settings, one page per section of launcher/settings_schema.json (in its order)."""
@@ -414,9 +441,6 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
             subtitle=tr("Меньше гостинга на персонажах; стоит около 10% FPS"),
             active=self.ini.get("object_motion") == "1")
         quality.add(self.motion_row)
-        self.show_fps_row = Adw.SwitchRow(title=tr("Показывать FPS"),
-                                          active=self.ini.get("show_fps") == "1")
-        quality.add(self.show_fps_row)
         self.vbao_row = Adw.SwitchRow(title=tr("Затенение GT-VBAO"),
                                       subtitle=tr("Вместо SSAO игры (нужно затенение SSAO)"),
                                       active=self.ini.get("vbao") == "1")
@@ -436,6 +460,7 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         self.texture_row = combo_row(tr("Качество текстур"), tr("Крупные текстуры в видеопамяти"),
                                      TEXTURE_QUALITY, self.ini.get("texture_quality", "auto"))
         quality.add(self.texture_row)
+        dev_game = Adw.PreferencesGroup(title=tr("Отладка игры"))
         self.effect_rows = {}
         for key, title, default in EFFECTS:
             row = Adw.SwitchRow(title=tr(title),
@@ -444,7 +469,12 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
                 row.set_subtitle(tr("Нужна папка adhoc из мода Nexus #253 (шрифты adhoc/font) — в "
                                     "dvdroot_ps4 игры или модом; без неё патч не применяется"))
             self.effect_rows[key] = row
-            effects.add(row)
+            if key == "skip_intro":
+                game.add(row)
+            elif key in ("debug_camera", "debug_menu"):
+                dev_game.add(row)
+            else:
+                effects.add(row)
         # The title's "play online / play offline": the port has no PSN.
         self.skip_network_row = Adw.SwitchRow(
             title=tr("Пропускать выбор «по сети / вне сети»"),
@@ -465,18 +495,33 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         sec["performance"].add(frames)
 
         perf = Adw.PreferencesGroup(title=tr("Задержка и конвейер"))
-        self.pipe_row = combo_row(
-            tr("Двухстадийный конвейер GPU"),
-            tr("Быстрее на 20–30%; при нестабильности выключите"), DRAW_PIPE,
-            self.settings["draw_pipe"])
         perf.add(self.low_latency_row)
-        perf.add(self.pipe_row)
         sec["performance"].add(perf)
+
+        shaders = Adw.PreferencesGroup(title=tr("Шейдеры"))
+        self.gpl_row = combo_row(
+            tr("Прекомпиляция шейдеров (GPL)"),
+            tr("Убирает фризы от компиляции шейдеров во время игры"),
+            [
+                ("async", "Фоновая (по умолчанию)"),
+                ("sync", "Дождаться при запуске"),
+                ("off", "Выключена"),
+            ],
+            self.settings.get("shader_precompile_gpl", "async"))
+        shaders.add(self.gpl_row)
+        sec["performance"].add(shaders)
+
+        monitoring = Adw.PreferencesGroup(title=tr("Мониторинг"))
+        self.show_fps_row = Adw.SwitchRow(title=tr("Показывать FPS"),
+                                          active=self.ini.get("show_fps") == "1")
+        monitoring.add(self.show_fps_row)
+        self.mangohud_row = Adw.SwitchRow(title="MangoHud", active=self.settings["mangohud"])
+        monitoring.add(self.mangohud_row)
+        sec["performance"].add(monitoring)
         sec["performance"].add(mode)
 
         dev = Adw.PreferencesGroup(title=tr("Для разработчика"))
-        self.mangohud_row = Adw.SwitchRow(title="MangoHud", active=self.settings["mangohud"])
-        dev.add(self.mangohud_row)
+        sec["developer"].add(dev_game)
         self.save_log_row = Adw.SwitchRow(
             title=tr("Сохранять журнал и статистику в файл"),
             subtitle=tr("В папку logs в каталоге данных: для разбора рывков и вылетов"),
@@ -520,7 +565,7 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
             "object_motion": self.motion_row, "vbao": self.vbao_row,
             "frame_generation": self.frame_gen_row, "show_fps": self.show_fps_row,
             "fps_mode": self.fps_row, "fps_limit": self.limit_row, "low_latency": self.low_latency_row,
-            "gpu": self.gpu_row, "draw_pipe": self.pipe_row, "gamepad": self.gamepad_row,
+            "gpu": self.gpu_row, "shader_precompile_gpl": self.gpl_row, "gamepad": self.gamepad_row,
             "mouse_look": self.mouse_look_row, "mouse_sensitivity": self.mouse_sensitivity_row,
             "mouse_invert_y": self.mouse_invert_row, "mouse_invert_x": self.mouse_invert_x_row, "button_prompts": self.prompts_row,
             "mods_enabled": self.mods_enabled_row, "mangohud": self.mangohud_row,
@@ -839,7 +884,7 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         s["hdr"] = self.hdr_row.get_active()
         s["fps_mode"] = combo_value(self.fps_row)
         s["fps_limit"] = int(self.limit_row.get_value())
-        s["draw_pipe"] = combo_value(self.pipe_row)
+        s["shader_precompile_gpl"] = combo_value(self.gpl_row)
         s["mangohud"] = self.mangohud_row.get_active()
         s["frame_stats"] = self.stats_row.get_active()
         s["save_log"] = self.save_log_row.get_active()

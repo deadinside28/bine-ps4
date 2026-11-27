@@ -1648,6 +1648,79 @@ def system_language():
     return "en"
 
 
+EN.update({
+    "О программе": "About",
+    "Версия": "Version",
+    "Лицензия": "License",
+    "Описание": "Description",
+    "Нативный запуск PS4-игр на ПК без эмуляции CPU (x86-64 + Vulkan)": "Native PS4 game runner on PC without CPU emulation (x86-64 + Vulkan)",
+    "Проект": "Project",
+    "Открыть": "Open",
+    "Контрибьюторы и upstream-проекты": "Contributors and upstream projects",
+    "Отладка игры": "Game debugging",
+    "Шейдеры": "Shaders",
+    "Прекомпиляция шейдеров (GPL)": "Shader precompilation (GPL)",
+    "Убирает фризы от компиляции шейдеров во время игры": "Reduces stuttering from shader compilation during gameplay",
+    "Фоновая (по умолчанию)": "Background (default)",
+    "Дождаться при запуске": "Wait at startup",
+    "Выключена": "Off",
+    "Мониторинг": "Monitoring",
+})
+PT_BR.update({
+    "О программе": "Sobre",
+    "Версия": "Versão",
+    "Лицензия": "Licença",
+    "Описание": "Descrição",
+    "Нативный запуск PS4-игр на ПК без эмуляции CPU (x86-64 + Vulkan)": "Execução nativa de jogos de PS4 no PC sem emulação de CPU (x86-64 + Vulkan)",
+    "Проект": "Projeto",
+    "Открыть": "Abrir",
+    "Контрибьюторы и upstream-проекты": "Contribuidores e projetos upstream",
+    "Отладка игры": "Depuração do jogo",
+    "Шейдеры": "Shaders",
+    "Прекомпиляция шейдеров (GPL)": "Pré-compilação de shaders (GPL)",
+    "Убирает фризы от компиляции шейдеров во время игры": "Reduz engasgos da compilação de shaders durante o jogo",
+    "Фоновая (по умолчанию)": "Em segundo plano (padrão)",
+    "Дождаться при запуске": "Aguardar na inicialização",
+    "Выключена": "Desligada",
+    "Мониторинг": "Monitoramento",
+})
+ZH_CN.update({
+    "О программе": "关于",
+    "Версия": "版本",
+    "Лицензия": "许可证",
+    "Описание": "简介",
+    "Нативный запуск PS4-игр на ПК без эмуляции CPU (x86-64 + Vulkan)": "在 PC 上原生运行 PS4 游戏，无需 CPU 模拟（x86-64 + Vulkan）",
+    "Проект": "项目主页",
+    "Открыть": "打开",
+    "Контрибьюторы и upstream-проекты": "贡献者与上游项目",
+    "Отладка игры": "游戏调试",
+    "Шейдеры": "着色器",
+    "Прекомпиляция шейдеров (GPL)": "着色器预编译 (GPL)",
+    "Убирает фризы от компиляции шейдеров во время игры": "减少游戏过程中着色器编译引起的卡顿",
+    "Фоновая (по умолчанию)": "后台编译（默认）",
+    "Дождаться при запуске": "启动时等待完成",
+    "Выключена": "关闭",
+    "Мониторинг": "性能监控",
+})
+FR_FR.update({
+    "О программе": "À propos",
+    "Версия": "Version",
+    "Лицензия": "Licence",
+    "Описание": "Description",
+    "Нативный запуск PS4-игр на ПК без эмуляции CPU (x86-64 + Vulkan)": "Exécution native de jeux PS4 sur PC sans émulation CPU (x86-64 + Vulkan)",
+    "Проект": "Projet",
+    "Открыть": "Ouvrir",
+    "Контрибьюторы и upstream-проекты": "Contributeurs et projets amont",
+    "Отладка игры": "Débogage du jeu",
+    "Шейдеры": "Shaders",
+    "Прекомпиляция шейдеров (GPL)": "Précompilation des shaders (GPL)",
+    "Убирает фризы от компиляции шейдеров во время игры": "Réduit les saccades liées à la compilation des shaders en jeu",
+    "Фоновая (по умолчанию)": "En arrière-plan (par défaut)",
+    "Дождаться при запуске": "Attendre au démarrage",
+    "Выключена": "Désactivée",
+    "Мониторинг": "Surveillance",
+})
+
 _language = "ru"
 
 

@@ -31,13 +31,14 @@ public partial class MainWindow : Window
     {
         ["game"] = "", ["display"] = "", ["graphics"] = "", ["effects"] = "",
         ["performance"] = "", ["controls"] = "", ["mods"] = "", ["developer"] = "",
-        ["log"] = "", ["trophies"] = "\uE734",
+        ["log"] = "", ["trophies"] = "\uE734", ["about"] = "\uE946",
     };
 
     private static readonly Dictionary<string, (string Ru, string En)> Texts = new()
     {
         ["play"] = ("Играть", "Play"),
         ["stop"] = ("Остановить", "Stop"),
+        ["about"] = ("О программе", "About"),
         ["log"] = ("Журнал", "Log"),
         ["log_description"] = ("Вывод последнего запуска. Полные журналы — в папке logs.",
                                "The output of the last run. Full logs are in the logs folder."),
@@ -166,6 +167,7 @@ public partial class MainWindow : Window
             Sections.Items.Add(SectionEntry(id, S(section["title"])));
         }
         Sections.Items.Add(SectionEntry("trophies", TT("trophies"))); // Trophies.cs
+        Sections.Items.Add(SectionEntry("about", T("about")));
         Sections.Items.Add(SectionEntry("log", T("log")));
         OpenLogsButton.Content = T("open_logs");
         CopyLogButton.Content = T("copy_log");
@@ -219,6 +221,12 @@ public partial class MainWindow : Window
         if (id == "trophies")
         {
             BuildTrophies(); // Trophies.cs: read again each time (the game may have unlocked some)
+            Scroller.ScrollToTop();
+            return;
+        }
+        if (id == "about")
+        {
+            BuildAbout();
             Scroller.ScrollToTop();
             return;
         }
@@ -1060,4 +1068,64 @@ public partial class MainWindow : Window
     }
 
     private void OnCopyLog(object sender, RoutedEventArgs e) => Clipboard.SetText(log.ToString());
+
+    private void BuildAbout()
+    {
+        SectionTitle.Text = T("about");
+        SectionDescription.Text = "bine — LGPL-3.0-or-later + Mod Exception";
+        Items.Children.Clear();
+        var info = new StackPanel { Margin = new Thickness(0, 0, 0, 16) };
+        void AddLine(string label, string value)
+        {
+            info.Children.Add(new TextBlock
+            {
+                Text = $"{label}: {value}",
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 2)
+            });
+        }
+        AddLine("bine", VersionText.Text);
+        AddLine(store.Language == "ru" ? "Лицензия" : "License", "LGPL-3.0-or-later + Mod Exception");
+        AddLine(store.Language == "ru" ? "Проект" : "Project", "https://github.com/deadinside28/bine");
+        Items.Children.Add(info);
+
+        var headerPath = Path.Combine(Store.BaseDir, "gpu", "shim", "bbport_contributors.h");
+        var entries = new List<(string Handle, string Name, string Scope, string Origin)>();
+        if (File.Exists(headerPath))
+        {
+            var text = File.ReadAllText(headerPath);
+            var start = text.IndexOf("kBineContributors[]", StringComparison.Ordinal);
+            var end = start >= 0 ? text.IndexOf("};", start, StringComparison.Ordinal) : -1;
+            if (start >= 0 && end > start)
+            {
+                var re = new System.Text.RegularExpressions.Regex(
+                    "\\{\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\}");
+                foreach (System.Text.RegularExpressions.Match m in re.Matches(text[start..end]))
+                    entries.Add((m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Value, m.Groups[4].Value));
+            }
+        }
+        if (entries.Count == 0)
+        {
+            entries.Add(("deadinside28", "deadinside28", "Project author and maintainer", "bine and bbport (GitHub deadinside28)"));
+            entries.Add(("georgemoralis", "George Moralis", "shadPS4 project lead; Orbis HLE and GPU foundations", "shadPS4 Emulator Project (GPL-2.0-or-later)"));
+            entries.Add(("diegolix29", "diegolix29 (Diegolix29)", "Bloodborne-specific GPU, shader and audio workarounds", "BBFork / shadPS4 Bloodborne fork"));
+        }
+        foreach (var (handle, name, scope, origin) in entries)
+        {
+            var title = handle == name ? name : $"{name} ({handle})";
+            Items.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 6, 0, 0)
+            });
+            Items.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrEmpty(origin) ? scope : $"{scope} — {origin}",
+                TextWrapping = TextWrapping.Wrap,
+                Opacity = 0.75,
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+        }
+    }
 }
