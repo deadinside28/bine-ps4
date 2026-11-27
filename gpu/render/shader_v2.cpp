@@ -2,24 +2,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/shader_v2.h"
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cctype>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <set>
-#include <shared_mutex>
-#include <string_view>
-#include <tuple>
-#include <unordered_map>
-#include <utility>
 #include <vector>
+#include <unordered_map>
+#include <map>
+#include <set>
+#include <array>
+#include <tuple>
+#include <utility>
+#include <string_view>
+#include <memory>
+#include <algorithm>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cctype>
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
+#include <chrono>
 
 #include "gcn/formats.h"
 #include "gcn/regs_raster.h"
@@ -69,23 +69,26 @@ HashList ParseHashList(const char* name) {
         if (token.empty()) {
             return;
         }
-        std::string lower;
-        lower.reserve(token.size());
-        for (const char c : token) {
-            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        std::string norm;
+        norm.resize(token.size());
+        for (size_t idx = 0; idx < token.size(); ++idx) {
+            const unsigned char ch = static_cast<unsigned char>(token[idx]);
+            norm[idx] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A'))
+                                                 : static_cast<char>(ch);
         }
-        if (lower == "all") {
+        if (norm == "all") {
             list.all = true;
-        } else if (lower == "none") {
+        } else if (norm == "none") {
             list.none = true;
         } else {
-            if (lower.starts_with("0x")) {
-                lower.erase(0, 2);
+            const char* digits = norm.c_str();
+            if (norm.size() >= 2 && digits[0] == '0' && digits[1] == 'x') {
+                digits += 2;
             }
-            char* end = nullptr;
-            const unsigned long long value = std::strtoull(lower.c_str(), &end, 16);
-            if (end != lower.c_str() && *end == '\0') {
-                list.hashes.push_back(value);
+            char* stop_ptr = nullptr;
+            const u64 parsed = std::strtoull(digits, &stop_ptr, 16);
+            if (stop_ptr != digits && *stop_ptr == '\0') {
+                list.hashes.push_back(parsed);
             }
         }
         token.clear();
@@ -1882,52 +1885,32 @@ GcnV2::Spirv::VertexExportMap ExportMapFromRuntimeInfo(const Shader::RuntimeInfo
     GcnV2::Spirv::VertexExportMap map;
     const auto& outputs = runtime_info.hw.vs.outputs;
     const u32 vectors = std::min<u32>(runtime_info.hw.vs.num_outputs, outputs.size());
-    for (u32 vector = 0; vector < vectors; ++vector) {
-        for (u32 component = 0; component < outputs[vector].size(); ++component) {
-            const Output output = outputs[vector][component];
-            GcnV2::Spirv::ExportSlot slot;
-            switch (output) {
-            case Output::None:
-            case Output::EdgeFlag:
-            case Output::KillFlag:
-            case Output::GsCutFlag:
-                // GCN-only flags: no Vulkan output carries them.
-                break;
-            case Output::PointSize:
-                slot = {ExportOutput::PointSize, 0};
-                break;
-            case Output::RenderTargetIndex:
-                slot = {ExportOutput::Layer, 0};
-                break;
-            case Output::ViewportIndex:
-                slot = {ExportOutput::ViewportIndex, 0};
-                break;
-            case Output::CullDist0:
-            case Output::CullDist1:
-            case Output::CullDist2:
-            case Output::CullDist3:
-            case Output::CullDist4:
-            case Output::CullDist5:
-            case Output::CullDist6:
-            case Output::CullDist7:
-                slot = {ExportOutput::CullDistance,
-                        u8(u32(output) - u32(Output::CullDist0))};
-                break;
-            case Output::ClipDist0:
-            case Output::ClipDist1:
-            case Output::ClipDist2:
-            case Output::ClipDist3:
-            case Output::ClipDist4:
-            case Output::ClipDist5:
-            case Output::ClipDist6:
-            case Output::ClipDist7:
-                slot = {ExportOutput::ClipDistance,
-                        u8(u32(output) - u32(Output::ClipDist0))};
-                break;
-            default:
-                break;
-            }
-            map.position[vector][component] = slot;
+    const auto map_output = [](Output out) -> GcnV2::Spirv::ExportSlot {
+        const u32 raw = static_cast<u32>(out);
+        if (raw >= static_cast<u32>(Output::CullDist0) &&
+            raw <= static_cast<u32>(Output::CullDist7)) {
+            return {ExportOutput::CullDistance,
+                    static_cast<u8>(raw - static_cast<u32>(Output::CullDist0))};
+        }
+        if (raw >= static_cast<u32>(Output::ClipDist0) &&
+            raw <= static_cast<u32>(Output::ClipDist7)) {
+            return {ExportOutput::ClipDistance,
+                    static_cast<u8>(raw - static_cast<u32>(Output::ClipDist0))};
+        }
+        if (out == Output::PointSize) {
+            return {ExportOutput::PointSize, 0};
+        }
+        if (out == Output::RenderTargetIndex) {
+            return {ExportOutput::Layer, 0};
+        }
+        if (out == Output::ViewportIndex) {
+            return {ExportOutput::ViewportIndex, 0};
+        }
+        return {};
+    };
+    for (u32 vec = 0; vec < vectors; ++vec) {
+        for (u32 comp = 0; comp < outputs[vec].size(); ++comp) {
+            map.position[vec][comp] = map_output(outputs[vec][comp]);
         }
     }
     return map;

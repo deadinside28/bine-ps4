@@ -9,20 +9,20 @@
 
 #include "render/v2_bind_compute.h"
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <functional>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <optional>
-#include <string>
-#include <unordered_map>
 #include <vector>
+#include <unordered_map>
+#include <map>
+#include <string>
+#include <array>
+#include <optional>
+#include <memory>
+#include <functional>
+#include <algorithm>
+#include <cstring>
+#include <cstdio>
+#include <atomic>
+#include <mutex>
+#include <chrono>
 
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
@@ -582,44 +582,32 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
         GcnV2::Spirv::ImageSpecialization spec{};
         spec.slot = resource.slot;
         const bool arrayed = (resource.usage & GcnV2::Plan::UsageArray) != 0;
-        switch (sharp.GetViewType(arrayed)) {
-        case Gcn::ImageType::Color1D:
-            spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
-            break;
-        case Gcn::ImageType::Color1DArray:
-            spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
-            spec.arrayed = true;
-            break;
-        case Gcn::ImageType::Color2D:
-            spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
-            break;
-        case Gcn::ImageType::Color2DArray:
-            spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
-            spec.arrayed = true;
-            break;
-        case Gcn::ImageType::Color3D:
-            spec.dim = GcnV2::Spirv::ImageDim::Dim3D;
-            break;
-        case Gcn::ImageType::Color2DMsaa:
-        case Gcn::ImageType::Color2DMsaaArray:
+        const auto view_type = sharp.GetViewType(arrayed);
+        if (view_type == Gcn::ImageType::Color2DMsaa ||
+            view_type == Gcn::ImageType::Color2DMsaaArray) {
             reason = "image_msaa";
             return false;
-        default:
+        }
+        if (view_type == Gcn::ImageType::Color1D || view_type == Gcn::ImageType::Color1DArray) {
+            spec.dim = GcnV2::Spirv::ImageDim::Dim1D;
+            spec.arrayed = (view_type == Gcn::ImageType::Color1DArray);
+        } else if (view_type == Gcn::ImageType::Color2D ||
+                   view_type == Gcn::ImageType::Color2DArray) {
+            spec.dim = GcnV2::Spirv::ImageDim::Dim2D;
+            spec.arrayed = (view_type == Gcn::ImageType::Color2DArray);
+        } else if (view_type == Gcn::ImageType::Color3D) {
+            spec.dim = GcnV2::Spirv::ImageDim::Dim3D;
+        } else {
             reason = "image_dim";
             return false;
         }
         spec.cube = sharp.IsCube();
-        switch (Gcn::GetNumberClass(sharp.GetNumberFmt())) {
-        case Gcn::NumberClass::Uint:
-            spec.sample = GcnV2::Spirv::ImageSampleClass::UInt;
-            break;
-        case Gcn::NumberClass::Sint:
-            spec.sample = GcnV2::Spirv::ImageSampleClass::SInt;
-            break;
-        default:
-            spec.sample = GcnV2::Spirv::ImageSampleClass::Float;
-            break;
-        }
+        const auto num_cls = Gcn::GetNumberClass(sharp.GetNumberFmt());
+        spec.sample = num_cls == Gcn::NumberClass::Uint
+                          ? GcnV2::Spirv::ImageSampleClass::UInt
+                      : num_cls == Gcn::NumberClass::Sint
+                          ? GcnV2::Spirv::ImageSampleClass::SInt
+                          : GcnV2::Spirv::ImageSampleClass::Float;
         spec.is_srgb = force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
         if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
             // The view carries no swizzle for storage use: the module applies the T#'s selects.
@@ -1010,6 +998,16 @@ void PrintSummary() {
 
 } // namespace ShaderV2Compute
 
+static inline vk::WriteDescriptorSet MakeComputeStorageWrite(
+    u32 binding, const vk::DescriptorBufferInfo* buf_info) {
+    vk::WriteDescriptorSet w{};
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = vk::DescriptorType::eStorageBuffer;
+    w.pBufferInfo = buf_info;
+    return w;
+}
+
 void Rasterizer::BindV2GdsBuffer(const ShaderV2::DescriptorBinding& resource,
                                  u32& set_write_index, DrawBindingContext& ctx) {
     auto& set_writes = ctx.set_writes;
@@ -1020,13 +1018,8 @@ void Rasterizer::BindV2GdsBuffer(const ShaderV2::DescriptorBinding& resource,
     buffer_infos.emplace_back(gds->Handle(), 0, gds->SizeBytes());
     ctx.needs_barrier |= runtime.IsBufferAccessed(gds, 0, gds->SizeBytes());
     ctx.bound_buffers.emplace_back(gds, 0, gds->SizeBytes(), true, 0);
-    set_writes[set_write_index++] = vk::WriteDescriptorSet{
-        .dstBinding = resource.binding,
-        .dstArrayElement = 0,
-        .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .pBufferInfo = &buffer_infos.back(),
-    };
+    set_writes[set_write_index++] =
+        MakeComputeStorageWrite(resource.binding, &buffer_infos.back());
 }
 
 void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const u32> flat,
@@ -1084,13 +1077,8 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
         }
         buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
                                   copy_control.size);
-        set_writes[set_write_index++] = vk::WriteDescriptorSet{
-            .dstBinding = resource.binding,
-            .dstArrayElement = 0,
-            .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eStorageBuffer,
-            .pBufferInfo = &buffer_infos.back(),
-        };
+        set_writes[set_write_index++] =
+            MakeComputeStorageWrite(resource.binding, &buffer_infos.back());
         return;
     }
     const VideoCore::Buffer* bound = nullptr;
@@ -1116,13 +1104,8 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
             }
             ctx.needs_barrier |=
                 written || runtime.PagedReadNeedsBarrier(base, guest_size);
-            set_writes[set_write_index++] = vk::WriteDescriptorSet{
-                .dstBinding = resource.binding,
-                .dstArrayElement = 0,
-                .descriptorCount = 1,
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
-                .pBufferInfo = &buffer_infos.back(),
-            };
+            set_writes[set_write_index++] =
+                MakeComputeStorageWrite(resource.binding, &buffer_infos.back());
             return;
         }
     }
@@ -1209,41 +1192,31 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
             }
         }
     }
-    const bool null_vsharp = !readable || base == 0 || sharp.GetSize() == 0 || guest_size == 0;
-    const bool bind_set0_null = null_vsharp && VsharpBind::CanBindSet0Null(instance);
-    if (bound == nullptr) {
-        if (null_vsharp && count_classes) {
-            VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, bind_set0_null);
+    const bool null_desc = !readable || base == 0 || !sharp.GetSize() || !guest_size;
+    const bool use_set0_null = null_desc && VsharpBind::CanBindSet0Null(instance);
+    if (!bound) {
+        if (null_desc && count_classes) {
+            VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null, use_set0_null);
         }
-        if (bind_set0_null) {
+        if (use_set0_null) {
             buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
         } else {
-            // No sharp (or an unusable offset): a zero dword keeps the
-            // descriptor valid; the old path binds what the sharp names.
-            static constexpr u32 zero = 0;
-            auto& stream = buffer_cache.GetStreamBuffer();
-            const u64 zero_offset =
-                stream.Copy(&zero, sizeof(zero), instance.StorageMinAlignment());
-            buffer_infos.emplace_back(stream.Handle(), zero_offset, sizeof(zero));
+            static constexpr u32 kZeroWord = 0;
+            auto& stream_buf = buffer_cache.GetStreamBuffer();
+            const u64 zero_off =
+                stream_buf.Copy(&kZeroWord, sizeof(kZeroWord), instance.StorageMinAlignment());
+            buffer_infos.emplace_back(stream_buf.Handle(), zero_off, sizeof(kZeroWord));
         }
     } else {
         buffer_infos.emplace_back(bound->Handle(), bound_offset, bound_size);
-        // The guest range, not the aligned descriptor: the old BindGuestBuffer records the same
-        // pair, and the access trace is what orders the previous GPU writes before this
-        // dispatch (the v2 draw binder does this too).
         ctx.bound_buffers.emplace_back(bound, guest_offset, u32(guest_size), written, base);
         ctx.needs_barrier |= runtime.IsBufferAccessed(bound, guest_offset, guest_size, written);
         if (written) {
             texture_cache.InvalidateMemoryFromGPU(base, guest_size);
         }
     }
-    set_writes[set_write_index++] = vk::WriteDescriptorSet{
-        .dstBinding = resource.binding,
-        .dstArrayElement = 0,
-        .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .pBufferInfo = &buffer_infos.back(),
-    };
+    set_writes[set_write_index++] =
+        MakeComputeStorageWrite(resource.binding, &buffer_infos.back());
 }
 
 } // namespace Vulkan

@@ -107,15 +107,15 @@ const char* KindName(SubmitKind kind) noexcept {
     return "?";
 }
 
-void CurrentThreadName(char (&name)[16]) noexcept {
-    std::memset(name, 0, sizeof(name));
+void CurrentThreadName(char (&out)[16]) noexcept {
+    std::fill_n(out, sizeof(out), '\0');
 #ifndef _WIN32
-    if (pthread_getname_np(pthread_self(), name, sizeof(name)) != 0) {
-        std::snprintf(name, sizeof(name), "tid %ld", long(::gettid()));
+    if (pthread_getname_np(pthread_self(), out, sizeof(out)) != 0) {
+        std::snprintf(out, sizeof(out), "tid %ld", static_cast<long>(::gettid()));
     }
 #else
-    const auto id = std::hash<std::thread::id>{}(std::this_thread::get_id());
-    std::snprintf(name, sizeof(name), "tid %llx", (unsigned long long)id);
+    const auto tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    std::snprintf(out, sizeof(out), "tid %llx", static_cast<unsigned long long>(tid_hash));
 #endif
 }
 
@@ -145,24 +145,28 @@ bool CounterValue(vk::Device device, VkSemaphore semaphore, u64& value) {
     if (!device || !semaphore) {
         return false;
     }
-    const auto [result, read] = device.getSemaphoreCounterValue(semaphore);
-    if (result != vk::Result::eSuccess) {
+    u64 counter = 0;
+    const vk::Result rc = device.getSemaphoreCounterValue(semaphore, &counter);
+    if (rc != vk::Result::eSuccess) {
         return false;
     }
-    value = read;
+    value = counter;
     return true;
 }
 
-u8 CaptureStack(u64* frames) noexcept {
+u8 CaptureStack(u64* out_frames) noexcept {
 #ifndef _WIN32
-    void* raw[MaxStack];
-    const int depth = ::backtrace(raw, MaxStack);
-    for (int i = 0; i < depth; ++i) {
-        frames[i] = reinterpret_cast<u64>(raw[i]);
+    void* addrs[MaxStack]{};
+    const int n = ::backtrace(addrs, MaxStack);
+    if (n <= 0) {
+        return 0;
     }
-    return u8(depth > 0 ? depth : 0);
+    for (int i = 0; i < n; ++i) {
+        out_frames[i] = reinterpret_cast<u64>(addrs[i]);
+    }
+    return static_cast<u8>(n);
 #else
-    (void)frames;
+    (void)out_frames;
     return 0;
 #endif
 }
@@ -172,18 +176,18 @@ void PrintStack(const u64* frames, u8 depth) {
     if (depth == 0) {
         return;
     }
-    void* raw[MaxStack];
+    void* addrs[MaxStack]{};
     for (u8 i = 0; i < depth; ++i) {
-        raw[i] = reinterpret_cast<void*>(frames[i]);
+        addrs[i] = reinterpret_cast<void*>(frames[i]);
     }
-    char** symbols = ::backtrace_symbols(raw, depth);
-    if (symbols == nullptr) {
+    char** names = ::backtrace_symbols(addrs, depth);
+    if (!names) {
         return;
     }
     for (u8 i = 0; i < depth; ++i) {
-        std::printf("        %s\n", symbols[i] != nullptr ? symbols[i] : "?");
+        std::printf("        %s\n", names[i] ? names[i] : "?");
     }
-    std::free(symbols);
+    std::free(names);
 #else
     (void)frames;
     (void)depth;
@@ -572,16 +576,16 @@ void SubmitSync::Report(const char* reason) {
             bool incomplete = false;
             bool unreadable = false;
             bool any_timeline = false;
-            for (u32 i = 0; i < entry.num_signals; ++i) {
-                if (!IsTimeline(entry.signals[i].semaphore) ||
-                    IsBindSignal(entry.signals[i].semaphore)) {
+            for (u32 sig_idx = 0; sig_idx < entry.num_signals; ++sig_idx) {
+                const VkSemaphore sem = entry.signals[sig_idx].semaphore;
+                if (!IsTimeline(sem) || IsBindSignal(sem)) {
                     continue;
                 }
                 any_timeline = true;
-                const Known* value = known_value(entry.signals[i].semaphore);
-                if (value == nullptr || !value->known) {
+                const Known* known = known_value(sem);
+                if (!known || !known->known) {
                     unreadable = true;
-                } else if (value->value < entry.signals[i].value) {
+                } else if (known->value < entry.signals[sig_idx].value) {
                     incomplete = true;
                 }
             }

@@ -78,34 +78,36 @@ extern char** environ;
 namespace Vulkan {
 
 namespace {
-void AddCompileTime(std::chrono::steady_clock::time_point start) {
-    g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now() - start)
-                               .count());
+void AddCompileTime(std::chrono::steady_clock::time_point start_tp) {
+    const auto delta = std::chrono::steady_clock::now() - start_tp;
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(delta).count();
+    g_bb_compile_ns += static_cast<u64>(ns);
 }
 
-/// BB_COMPILE_TRACE=1: every shader and pipeline compiled during the session is printed.
 bool CompileTrace() {
-    static const bool on = bb_env_on("BB_COMPILE_TRACE");
-    return on;
+    static const bool enabled = bb_env_on("BB_COMPILE_TRACE");
+    return enabled;
 }
 
 struct CompileTimer {
-    BbCompileLog::Kind kind;
     u64 hash;
-    u8 stage = 0;
-    u16 permutation = 0;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    BbCompileLog::Kind kind;
+    u16 permutation = 0;
+    u8 stage = 0;
     ~CompileTimer() {
         AddCompileTime(start);
         if (CompileTrace()) {
-            static constexpr const char* kinds[] = {"shader", "graphics", "compute", "background"};
-            const u32 k = u32(kind);
-            std::printf("Compile time: %s %#llx %.2f ms\n", k < 4 ? kinds[k] : "other",
-                        (unsigned long long)hash,
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - start)
-                            .count());
+            static constexpr std::array<const char*, 4> kKindNames{
+                "shader", "graphics", "compute", "background"};
+            const u32 idx = static_cast<u32>(kind);
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - start)
+                                        .count();
+            const double elapsed_ms = static_cast<double>(elapsed_us) * 0.001;
+            std::printf("Compile time: %s %#llx %.2f ms\n",
+                        idx < kKindNames.size() ? kKindNames[idx] : "other",
+                        static_cast<unsigned long long>(hash), elapsed_ms);
         }
         BbCompileLog::Record(kind, hash, start, stage, permutation);
         ++g_bb_compiles;
@@ -117,9 +119,9 @@ struct CompileTimer {
 /// else 0.
 u64 DrawTarget(const Gcn::Regs& regs) {
     if (regs.color_control.mode != Gcn::ColorControl::OperationMode::Disable) {
-        for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-            if (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) {
-                return regs.color_buffers[cb].Address();
+        for (u32 slot = 0; slot < Gcn::NUM_COLOR_BUFFERS; ++slot) {
+            if (regs.color_target_mask.GetMask(slot) && regs.color_buffers[slot]) {
+                return regs.color_buffers[slot].Address();
             }
         }
     }
@@ -535,7 +537,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
                     (unsigned long long)sel.graphics_key.stage_hashes[4],
                     sel.graphics_key.motion_vectors, sel.graphics_key.mrt_mask);
     }
-    CompileTimer timer{BbCompileLog::Kind::Graphics, pipeline_hash};
+    CompileTimer timer{pipeline_hash, std::chrono::steady_clock::now(), BbCompileLog::Kind::Graphics};
     GraphicsPipeline::SerializationSupport sdata{};
     // The old permutations behind the v2 stages: the preload restores their Program::info.
     sdata.v2_backing = sel.v2_backing;
@@ -607,39 +609,42 @@ void PipelineCache::QueuePreloaded(std::vector<PreloadJob>& jobs) {
                 g_bb_background_pipelines_done.fetch_add(1, std::memory_order_relaxed);
             };
             if (!job->started.exchange(true)) {
-                std::unique_ptr<GraphicsPipeline> pipeline;
+                std::unique_ptr<GraphicsPipeline> built;
                 try {
-                    pipeline = job->make();
+                    built = job->make();
                 } catch (const std::exception&) {
                     // compiled again when the game asks for it
                 }
-                std::scoped_lock lk{job->mutex};
-                job->pipeline = std::move(pipeline);
-                job->done = true;
+                {
+                    std::scoped_lock guard{job->mutex};
+                    job->done = true;
+                    job->pipeline = std::move(built);
+                }
                 job->cv.notify_all();
             }
             if (preload_done.fetch_add(1) + 1 == preload_total) {
+                const auto preload_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - preload_start)
+                                            .count();
+                const double preload_ms = static_cast<double>(preload_us) * 0.001;
                 std::printf("Pipeline cache: %u preloaded pipelines created in the background in "
                             "%.0f ms\n",
-                            preload_total,
-                            std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - preload_start)
-                                .count());
+                            preload_total, preload_ms);
             }
         });
     }
 }
 
 const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelection& selection) {
-    auto job = std::make_shared<PendingPipeline>();
-    pending_graphics.emplace(selection.graphics_key, job);
+    auto pending = std::make_shared<PendingPipeline>();
+    pending_graphics.emplace(selection.graphics_key, pending);
     ++async_started;
     ++g_bb_compiles;
     g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
-    Compiler().Submit([this, job, key = selection.graphics_key, infos = selection.infos,
-                      runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
-                      modules = selection.modules,
-                      v2_descriptors = selection.v2_descriptors,
+    Compiler().Submit([this, job = std::move(pending), key = selection.graphics_key,
+                       modules = selection.modules, infos = selection.infos,
+                       runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
+                       v2_descriptors = selection.v2_descriptors,
                       v2_motion = selection.v2_motion,
                       v2_upscale = selection.v2_upscale,
                       v2_backing = selection.v2_backing,
@@ -762,22 +767,24 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     if (!RefreshComputeKey()) {
         return nullptr;
     }
-    const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
-    if (is_new) {
-        LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}",
-                 std::hash<ComputePipelineKey>{}(compute_key));
-        if (CompileTrace()) std::printf("Compile: compute pipeline %#llx\n", (unsigned long long)std::hash<ComputePipelineKey>{}(compute_key));
-        CompileTimer timer{BbCompileLog::Kind::Compute, std::hash<ComputePipelineKey>{}(compute_key)};
-        ComputePipeline::SerializationSupport sdata{};
-        const auto* v2_descriptors = sel.v2_descriptors[u32(Shader::SwStage::Compute)];
-        it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
-                                                       *pipeline_cache, compute_key, *sel.infos[0],
-                                                       sel.modules[0], sdata, false, Deferral(),
-                                                       v2_descriptors);
-        // v2 modules live in memory only (like the draw ones): a stored pipeline would be rebuilt
-        // from the driver cache with the backend's layout and no v2 module.
-        if (v2_descriptors == nullptr) {
-            PipelineStore::SaveCompute(compute_key, sdata);
+    const auto [it, inserted] = compute_pipelines.try_emplace(compute_key);
+    if (inserted) {
+        const auto key_hash = std::hash<ComputePipelineKey>{}(compute_key);
+        LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", key_hash);
+        if (CompileTrace()) {
+            std::printf("Compile: compute pipeline %#llx\n",
+                        static_cast<unsigned long long>(key_hash));
+        }
+        CompileTimer timer{key_hash, std::chrono::steady_clock::now(), BbCompileLog::Kind::Compute};
+        ComputePipeline::SerializationSupport ser_data{};
+        const auto* v2_descs = sel.v2_descriptors[static_cast<u32>(Shader::SwStage::Compute)];
+        const auto* cs_info = sel.infos[0];
+        const auto cs_mod = sel.modules[0];
+        it.value() = std::make_unique<ComputePipeline>(
+            instance, scheduler, desc_heap, profile, *pipeline_cache, compute_key, *cs_info,
+            cs_mod, ser_data, false, Deferral(), v2_descs);
+        if (!v2_descs) {
+            PipelineStore::SaveCompute(compute_key, ser_data);
         }
     }
     return it->second.get();

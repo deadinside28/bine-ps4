@@ -6,10 +6,9 @@
 // (FSR 1's robust contrast-adaptive sharpening) over the source's texel and its 4 neighbours.
 #version 450
 
-layout(location = 0) in vec2 uv;
-layout(location = 0) out vec4 color;
-
 layout(binding = 0) uniform sampler2D source;
+layout(location = 0) out vec4 color;
+layout(location = 0) in vec2 uv;
 
 layout(push_constant) uniform Settings {
     float gamma;
@@ -18,22 +17,18 @@ layout(push_constant) uniform Settings {
     float sharpen;
 } settings;
 
-// The sRGB curve's constants: linear below the knee, a power above it.
-const float Knee = 0.0031308;
-const float Scale = 1.055;
-const float Offset = 0.055;
-const float Slope = 12.92;
-
-vec3 Encode(vec3 linear) {
-    const float exponent = 1.0 / (3.4 - settings.gamma);
-    const vec3 curve = Scale * pow(linear, vec3(exponent)) - Offset;
-    return mix(curve, Slope * linear / settings.gamma, lessThan(linear, vec3(Knee)));
+vec3 Encode(vec3 lin) {
+    const float slope = 12.92 / settings.gamma;
+    const vec3 lo = lin * slope;
+    const vec3 hi = pow(lin, vec3(1.0 / (3.4 - settings.gamma))) * 1.055 - vec3(0.055);
+    return mix(lo, hi, step(vec3(0.0031308), lin));
 }
 
-// The inverse of Encode at gamma 1.
-vec3 Decode(vec3 encoded) {
-    const vec3 curve = pow(max(encoded + Offset, 0.0) / Scale, vec3(2.4));
-    return mix(curve, encoded / Slope, lessThan(encoded, vec3(Slope * Knee)));
+vec3 Decode(vec3 enc) {
+    const vec3 lo = enc * (1.0 / 12.92);
+    const vec3 scaled = max(enc + vec3(0.055), vec3(0.0)) / 1.055;
+    const vec3 hi = pow(scaled, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), enc));
 }
 
 vec3 Linear(vec3 rgb) {
@@ -43,19 +38,19 @@ vec3 Linear(vec3 rgb) {
 // RCAS: the most negative lobe that keeps the result within the neighbours' range (no ringing),
 // at most 3/16, scaled by the strength (1: AMD's strongest).
 vec3 Rcas(vec3 e) {
-    const vec2 texel_size = 1.0 / vec2(textureSize(source, 0));
-    const vec3 b = clamp(Linear(texture(source, uv + vec2(0.0, -texel_size.y)).rgb), 0.0, 1.0);
-    const vec3 d = clamp(Linear(texture(source, uv + vec2(-texel_size.x, 0.0)).rgb), 0.0, 1.0);
-    const vec3 f = clamp(Linear(texture(source, uv + vec2(texel_size.x, 0.0)).rgb), 0.0, 1.0);
-    const vec3 h = clamp(Linear(texture(source, uv + vec2(0.0, texel_size.y)).rgb), 0.0, 1.0);
-    const vec3 mn4 = min(min(b, d), min(f, h));
-    const vec3 mx4 = max(max(b, d), max(f, h));
-    const vec3 hit_min = mn4 / max(4.0 * mx4, 1e-4);
-    const vec3 hit_max = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -1e-4);
-    const vec3 lobe_rgb = max(-hit_min, hit_max);
-    const float lobe = max(-0.1875, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) *
-                       min(settings.sharpen, 1.0);
-    return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    const vec2 inv_dim = 1.0 / vec2(textureSize(source, 0));
+    const vec3 n = clamp(Linear(texture(source, uv + vec2(0.0, -inv_dim.y)).rgb), 0.0, 1.0);
+    const vec3 w = clamp(Linear(texture(source, uv + vec2(-inv_dim.x, 0.0)).rgb), 0.0, 1.0);
+    const vec3 ea = clamp(Linear(texture(source, uv + vec2(inv_dim.x, 0.0)).rgb), 0.0, 1.0);
+    const vec3 s = clamp(Linear(texture(source, uv + vec2(0.0, inv_dim.y)).rgb), 0.0, 1.0);
+    const vec3 lo = min(n, min(w, min(ea, s)));
+    const vec3 hi = max(n, max(w, max(ea, s)));
+    const vec3 bound_lo = -lo / max(4.0 * hi, 1e-4);
+    const vec3 bound_hi = (1.0 - hi) / min(4.0 * lo - 4.0, -1e-4);
+    const vec3 weight_rgb = max(bound_lo, bound_hi);
+    const float peak = max(weight_rgb.r, max(weight_rgb.g, weight_rgb.b));
+    const float weight = clamp(peak, -0.1875, 0.0) * min(settings.sharpen, 1.0);
+    return (e + weight * (n + w + ea + s)) / (1.0 + 4.0 * weight);
 }
 
 void main() {

@@ -1211,28 +1211,37 @@ SecondaryPlan PlanSecondaries(const PassSlot& pass, u32 limit, Rasterizer& raste
     if (buffer_cache.HasPendingMaintenanceForSecondary()) {
         return refuse();
     }
-    const auto* first = reinterpret_cast<const GraphicsPipeline*>(pass.draws[0].pipeline);
-    if (first == nullptr || !first->UsesReady() || !first->VertexPulled() ||
-        !ReplayableStages(*first) || !rasterizer.FastPassBeginUsable(first) ||
+    const auto* first_pipe = reinterpret_cast<const GraphicsPipeline*>(pass.draws[0].pipeline);
+    if (!first_pipe || !first_pipe->UsesReady() || !first_pipe->VertexPulled()) {
+        return refuse();
+    }
+    const auto* first = first_pipe;
+    if (!ReplayableStages(*first) || !rasterizer.FastPassBeginUsable(first) ||
         !V2Ready::RecordAllowed(*first, pass.draws[0].ready_inv_epoch,
                                 pass.draws[0].ready_req_seq)) {
         return refuse();
     }
+    const bool has_cb0 = static_cast<bool>(regs.color_buffers[0]);
+    if (has_cb0 && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+        return refuse();
+    }
     if (regs.color_control.degamma_enable || regs.depth_render_control.depth_clear_enable ||
-        regs.depth_render_control.stencil_clear_enable ||
-        (regs.color_buffers[0] &&
-         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address()))) {
+        regs.depth_render_control.stencil_clear_enable) {
         return refuse();
     }
     const u32 published_epoch = V2Ready::PublishedEpoch();
     const u64 index_generation = V2Ready::IndexGeneration();
     const bool gpu_prep_usable = V2Ready::GpuFlatPrepUsable();
     const bool index_usable = V2Ready::IndexUsable();
-    const auto* const reg_base = reinterpret_cast<const u8*>(regs.reg_array.data());
-    const size_t index_type_word =
-        size_t(reinterpret_cast<const u8*>(&regs.index_buffer_type) - reg_base) / sizeof(u32);
-    const size_t index_base_word =
-        size_t(reinterpret_cast<const u8*>(&regs.index_base_address) - reg_base) / sizeof(u32);
+    const auto* const reg_words = reinterpret_cast<const u8*>(regs.reg_array.data());
+    const size_t idx_type_word =
+        static_cast<size_t>(reinterpret_cast<const u8*>(&regs.index_buffer_type) - reg_words) /
+        sizeof(u32);
+    const size_t idx_base_word =
+        static_cast<size_t>(reinterpret_cast<const u8*>(&regs.index_base_address) - reg_words) /
+        sizeof(u32);
+    const size_t index_type_word = idx_type_word;
+    const size_t index_base_word = idx_base_word;
     Gcn::IndexBufferType index_buffer_type = regs.index_buffer_type;
     Gcn::IndexBufferBase index_base_address = regs.index_base_address;
     const DynamicStateWordMask& target_words = FastPassTargetWords();
@@ -1738,27 +1747,26 @@ void InsertRecorded(const PassDraw& draw, const ReadyKeyShadow::RecordKey& key, 
         entry.draw_class = ClassNotPlain;
     } else {
         entry.key_hash = std::hash<GraphicsPipelineKey>{}(key.key);
-        PipelineCache* const pipeline_cache = cache.load(std::memory_order_acquire);
-        if (pipeline_cache == nullptr) {
+        PipelineCache* const pcache = cache.load(std::memory_order_acquire);
+        if (!pcache) {
             entry.draw_class = ClassNoCache;
         } else {
             bool busy = false;
-            const u64 t1 = __rdtsc();
-            const GraphicsPipeline* const found =
-                pipeline_cache->FindGraphicsPipeline(key.key, &busy);
-            counters.search_cycles += __rdtsc() - t1;
+            const u64 t_begin = __rdtsc();
+            const GraphicsPipeline* const hit = pcache->FindGraphicsPipeline(key.key, &busy);
+            counters.search_cycles += __rdtsc() - t_begin;
             ++counters.search_calls;
             if (busy) {
                 entry.draw_class = ClassBusy;
-            } else if (found == nullptr || found->NonReadyFallback() == nullptr) {
+            } else if (!hit || !hit->NonReadyFallback()) {
                 entry.draw_class = ClassMissing;
-            } else if (!found->UsesReady()) {
+            } else if (!hit->UsesReady()) {
                 entry.draw_class = ClassNotReadyPipeline;
-            } else if (!ReplayableStages(*found)) {
+            } else if (!ReplayableStages(*hit)) {
                 plain_refusals[PlainStages].fetch_add(1, std::memory_order_relaxed);
                 entry.draw_class = ClassNotPlain;
             } else {
-                entry.pipeline = reinterpret_cast<u64>(found);
+                entry.pipeline = reinterpret_cast<u64>(hit);
             }
         }
     }
@@ -1914,15 +1922,15 @@ void NoteStageBDraw(u64 pipeline, u64 key_hash, bool has_key, bool b_ready, u64 
                 }
             }
         }
-        if (owner != nullptr) {
-            owner->special = true;
+        if (owner) {
             owner->certified = false;
+            owner->special = true;
             stamp_pass.last_pass = owner->number;
         } else if (begins) {
             stamp_pass.special_pending = true;
-        } else if (PassSlot* const pass = PassOf(stamp_pass.last_pass)) {
-            pass->special = true;
-            pass->certified = false;
+        } else if (PassSlot* const prev_pass = PassOf(stamp_pass.last_pass)) {
+            prev_pass->certified = false;
+            prev_pass->special = true;
         } else {
             ++counters.b_special_unresolved;
         }
@@ -1995,23 +2003,49 @@ void Report() {
     const auto pct = [](u64 part, u64 whole) {
         return whole ? 100.0 * double(part) / double(whole) : 0.0;
     };
-    u64 classes[ClassCount]{};
-    u64 passes_seen = 0, passes_sound = 0, passes_open = 0, passes_excluded = 0;
-    u64 passes_incomplete = 0, passes_late = 0, passes_overflow = 0;
-    u64 sound_draws = 0, sound_joined = 0, sound_equal = 0, sound_key_equal = 0;
-    u64 samples = 0;
+    struct ReportTotals {
+        u64 classes[ClassCount]{};
+        u64 passes_seen = 0;
+        u64 passes_sound = 0;
+        u64 passes_open = 0;
+        u64 passes_excluded = 0;
+        u64 passes_incomplete = 0;
+        u64 passes_late = 0;
+        u64 passes_overflow = 0;
+        u64 sound_draws = 0;
+        u64 sound_joined = 0;
+        u64 sound_equal = 0;
+        u64 sound_key_equal = 0;
+        u64 samples = 0;
+    } totals{};
+    auto& classes = totals.classes;
+    auto& passes_seen = totals.passes_seen;
+    auto& passes_sound = totals.passes_sound;
+    auto& passes_open = totals.passes_open;
+    auto& passes_excluded = totals.passes_excluded;
+    auto& passes_incomplete = totals.passes_incomplete;
+    auto& passes_late = totals.passes_late;
+    auto& passes_overflow = totals.passes_overflow;
+    auto& sound_draws = totals.sound_draws;
+    auto& sound_joined = totals.sound_joined;
+    auto& sound_equal = totals.sound_equal;
+    auto& sound_key_equal = totals.sound_key_equal;
+    auto& samples = totals.samples;
     const auto sample = [&](const PassSlot& pass, u32 index, u8 cls) {
         if (samples >= 4) {
             return;
         }
         ++samples;
         const DrawEntry& entry = pass.draws[index];
+        const bool has_pipe = entry.pipeline != 0;
+        const bool is_first = index == 0;
         std::printf("Pass record exception: draw %#llx stamp %llu pass %llu class %s (ready %u, "
                     "found %u, pipeline %#llx, stage B %#llx, begins %u/%u)\n",
-                    (unsigned long long)entry.packet, (unsigned long long)entry.stamp,
-                    (unsigned long long)pass.number, ClassName(cls), entry.ready,
-                    entry.pipeline != 0, (unsigned long long)entry.pipeline,
-                    (unsigned long long)entry.b_pipeline, index == 0, entry.b_begins);
+                    static_cast<unsigned long long>(entry.packet),
+                    static_cast<unsigned long long>(entry.stamp),
+                    static_cast<unsigned long long>(pass.number), ClassName(cls), entry.ready,
+                    has_pipe, static_cast<unsigned long long>(entry.pipeline),
+                    static_cast<unsigned long long>(entry.b_pipeline), is_first, entry.b_begins);
     };
     for (u32 i = 0; i < kPassSlots; ++i) {
         const PassSlot& pass = g_passes[i];
@@ -2116,17 +2150,15 @@ void Report() {
                 (unsigned long long)counters.b_pointer_diff,
                 (unsigned long long)counters.b_double_join);
     std::printf("  no key:");
-    for (u8 reason = 0; reason < NoKeyReasonCount; ++reason) {
-        const u64 n = no_key_reasons[reason].load(std::memory_order_relaxed);
-        if (n != 0) {
-            std::printf(" %s %llu;", NoKeyReasonName(reason), (unsigned long long)n);
+    for (u8 idx = 0; idx < NoKeyReasonCount; ++idx) {
+        if (const u64 cnt = no_key_reasons[idx].load(std::memory_order_relaxed); cnt != 0) {
+            std::printf(" %s %llu;", NoKeyReasonName(idx), (unsigned long long)cnt);
         }
     }
     std::printf(" not Ready:");
-    for (u8 reason = 0; reason < NotReadyReasonCount; ++reason) {
-        const u64 n = not_ready_reasons[reason].load(std::memory_order_relaxed);
-        if (n != 0) {
-            std::printf(" %s %llu;", NotReadyReasonName(reason), (unsigned long long)n);
+    for (u8 idx = 0; idx < NotReadyReasonCount; ++idx) {
+        if (const u64 cnt = not_ready_reasons[idx].load(std::memory_order_relaxed); cnt != 0) {
+            std::printf(" %s %llu;", NotReadyReasonName(idx), (unsigned long long)cnt);
         }
     }
     std::printf("\n");

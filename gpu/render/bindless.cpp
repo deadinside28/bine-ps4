@@ -99,37 +99,31 @@ void NotePoolFull(const char* what, u32 capacity) {
 
 void WriteImage(State& s, BindlessImageKind kind, u32 index, vk::ImageView view,
                 vk::ImageLayout layout) {
-    const vk::DescriptorImageInfo info{
-        .sampler = VK_NULL_HANDLE,
-        .imageView = view,
-        .imageLayout = layout,
-    };
-    const vk::WriteDescriptorSet write{
-        .dstSet = s.set,
-        .dstBinding = Shader::AbiV2::BindlessImageBinding(kind),
-        .dstArrayElement = index,
-        .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .pImageInfo = &info,
-    };
-    s.device.updateDescriptorSets(write, {});
+    vk::DescriptorImageInfo img_info{};
+    img_info.imageView = view;
+    img_info.imageLayout = layout;
+    vk::WriteDescriptorSet desc_write{};
+    desc_write.dstSet = s.set;
+    desc_write.dstBinding = Shader::AbiV2::BindlessImageBinding(kind);
+    desc_write.dstArrayElement = index;
+    desc_write.descriptorCount = 1;
+    desc_write.descriptorType = vk::DescriptorType::eSampledImage;
+    desc_write.pImageInfo = &img_info;
+    s.device.updateDescriptorSets(desc_write, {});
 }
 
 void WriteSampler(State& s, u32 index, vk::Sampler sampler) {
-    const vk::DescriptorImageInfo info{
-        .sampler = sampler,
-        .imageView = VK_NULL_HANDLE,
-        .imageLayout = vk::ImageLayout::eUndefined,
-    };
-    const vk::WriteDescriptorSet write{
-        .dstSet = s.set,
-        .dstBinding = Shader::AbiV2::BindlessSamplerBinding,
-        .dstArrayElement = index,
-        .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eSampler,
-        .pImageInfo = &info,
-    };
-    s.device.updateDescriptorSets(write, {});
+    vk::DescriptorImageInfo img_info{};
+    img_info.sampler = sampler;
+    img_info.imageLayout = vk::ImageLayout::eUndefined;
+    vk::WriteDescriptorSet desc_write{};
+    desc_write.dstSet = s.set;
+    desc_write.dstBinding = Shader::AbiV2::BindlessSamplerBinding;
+    desc_write.dstArrayElement = index;
+    desc_write.descriptorCount = 1;
+    desc_write.descriptorType = vk::DescriptorType::eSampler;
+    desc_write.pImageInfo = &img_info;
+    s.device.updateDescriptorSets(desc_write, {});
 }
 
 /// Slots the GPU is done with become free; their descriptors were already cleared when the
@@ -262,16 +256,16 @@ bool Initialize(const Instance& instance) {
     created->samplers = std::make_unique<IndexPool>(Shader::AbiV2::BindlessSamplerCapacity);
     // Slot 0 is the fallback an unreadable T#/S# names: a null image view is the robustness2
     // null descriptor, but RADV dereferences a null VkSampler in a SAMPLER descriptor.
-    const auto [sampler_result, fallback] = created->device.createSampler({
-        .magFilter = vk::Filter::eNearest,
-        .minFilter = vk::Filter::eNearest,
-        .mipmapMode = vk::SamplerMipmapMode::eNearest,
-        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-        .minLod = 0.0f,
-        .maxLod = 0.0f,
-    });
+    vk::SamplerCreateInfo samp_info{};
+    samp_info.magFilter = vk::Filter::eNearest;
+    samp_info.minFilter = vk::Filter::eNearest;
+    samp_info.mipmapMode = vk::SamplerMipmapMode::eNearest;
+    samp_info.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+    samp_info.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+    samp_info.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+    samp_info.minLod = 0.0f;
+    samp_info.maxLod = 0.0f;
+    const auto [sampler_result, fallback] = created->device.createSampler(samp_info);
     if (sampler_result != vk::Result::eSuccess) {
         std::printf("V2 bindless: fallback sampler: %s\n", vk::to_string(sampler_result).c_str());
         return false;

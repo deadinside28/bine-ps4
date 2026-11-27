@@ -1067,33 +1067,35 @@ void Rasterizer::V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stag
                     texture_cache.MarkFound(use.id);
                     ctx.bound_images.emplace_back(use.id);
                     const bool depth = image.info.props.is_depth;
-                    bool barrier = false;
-                    if ((image.BindingState().force_general || image.BindingState().is_target) && !depth) {
-                        if (instance.IsAttachmentFeedbackLoopLayoutSupported() &&
-                            image.BindingState().is_target &&
+                    bool need_sync = false;
+                    auto& bstate = image.BindingState();
+                    const bool target_or_gen = !depth && (bstate.force_general || bstate.is_target);
+                    if (target_or_gen) {
+                        const bool use_fb_loop =
+                            bstate.is_target && instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                             runtime.EnsureBackingUsage(
-                                &image, vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
-                            barrier = runtime.Transit(
-                                &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
-                                vk::PipelineStageFlagBits2::eAllGraphics,
-                                vk::AccessFlagBits2::eShaderRead);
-                        } else {
-                            barrier = runtime.Transit(&image, vk::ImageLayout::eGeneral,
-                                                      vk::PipelineStageFlagBits2::eAllCommands,
-                                                      vk::AccessFlagBits2::eShaderRead |
-                                                          vk::AccessFlagBits2::eShaderWrite);
-                        }
+                                &image, vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT);
+                        const auto dst_layout =
+                            use_fb_loop ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                                        : vk::ImageLayout::eGeneral;
+                        const auto dst_stage = use_fb_loop
+                                                   ? vk::PipelineStageFlagBits2::eAllGraphics
+                                                   : vk::PipelineStageFlagBits2::eAllCommands;
+                        const auto dst_access =
+                            use_fb_loop ? vk::AccessFlags2{vk::AccessFlagBits2::eShaderRead}
+                                        : (vk::AccessFlagBits2::eShaderRead |
+                                           vk::AccessFlagBits2::eShaderWrite);
+                        need_sync = runtime.Transit(&image, dst_layout, dst_stage, dst_access);
                     } else {
                         scene_targets->sampled_access = true;
-                        barrier = runtime.Transit(
-                            &image,
-                            depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                  : vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::PipelineStageFlagBits2::eAllCommands,
-                            vk::AccessFlagBits2::eShaderRead, use.range);
+                        const auto ro_layout = depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
+                        need_sync = runtime.Transit(&image, ro_layout,
+                                                    vk::PipelineStageFlagBits2::eAllCommands,
+                                                    vk::AccessFlagBits2::eShaderRead, use.range);
                         scene_targets->sampled_access = false;
                     }
-                    ctx.needs_barrier |= barrier;
+                    ctx.needs_barrier |= need_sync;
                     image.Content().usage.texture |= 1u;
                     info.imageLayout = image.backing->state.layout;
                 }

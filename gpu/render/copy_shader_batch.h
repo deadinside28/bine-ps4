@@ -39,12 +39,12 @@ struct CopyShaderBatch {
     }
 
     static bool AnyOverlap(std::span<const Range> lhs, const std::vector<Range>& rhs) noexcept {
-        for (const auto& a : lhs) {
-            if (a.second == 0) {
+        for (const auto& [l_addr, l_len] : lhs) {
+            if (!l_len) {
                 continue;
             }
-            for (const auto& b : rhs) {
-                if (RangesOverlap(a, b)) {
+            for (const auto& [r_addr, r_len] : rhs) {
+                if (RangesOverlap({l_addr, l_len}, {r_addr, r_len})) {
                     return true;
                 }
             }
@@ -60,19 +60,21 @@ struct CopyShaderBatch {
         if (!active) {
             return false;
         }
-        if (writes.size() + next_writes.size() > MaxTrackedRanges ||
-            reads.size() + next_reads.size() + (ctl_range.second ? 1u : 0u) > MaxTrackedRanges) {
+        const size_t total_w = writes.size() + next_writes.size();
+        const size_t total_r = reads.size() + next_reads.size() + (ctl_range.second ? 1u : 0u);
+        if (total_w > MaxTrackedRanges || total_r > MaxTrackedRanges) {
             return false;
         }
-        if (AnyOverlap(next_writes, writes) || AnyOverlap(next_writes, reads)) {
+        if (AnyOverlap(next_writes, writes) || AnyOverlap(next_writes, reads) ||
+            AnyOverlap(next_reads, writes)) {
             return false;
         }
-        if (AnyOverlap(next_reads, writes)) {
-            return false;
-        }
-        if (ctl_range.second != 0 &&
-            std::ranges::any_of(writes, [&](const Range& w) { return RangesOverlap(ctl_range, w); })) {
-            return false;
+        if (ctl_range.second) {
+            for (const auto& w_span : writes) {
+                if (RangesOverlap(ctl_range, w_span)) {
+                    return false;
+                }
+            }
         }
         return true;
     }

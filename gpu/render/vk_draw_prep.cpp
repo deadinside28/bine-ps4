@@ -184,22 +184,26 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
             out.valid = false;
             return;
         }
-        attributes.push_back({
-            .location = attrib.semantic,
-            .binding = attrib.semantic,
-            .format = format,
-            .offset = 0,
-        });
-        bindings.push_back({
-            .binding = attrib.semantic,
-            .stride = buffer.GetStride(),
-            .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
-                                                           : vk::VertexInputRate::eInstance,
-            .divisor = step_rate == InstanceIdType::OverStepRate0 ? regs.vgt_instance_step_rate_0
-                       : step_rate == InstanceIdType::OverStepRate1
-                           ? regs.vgt_instance_step_rate_1
-                           : 1u,
-        });
+        vk::VertexInputAttributeDescription2EXT attr_desc{};
+        attr_desc.location = attrib.semantic;
+        attr_desc.binding = attrib.semantic;
+        attr_desc.format = format;
+        attr_desc.offset = 0;
+        attributes.push_back(attr_desc);
+
+        vk::VertexInputBindingDescription2EXT bind_desc{};
+        bind_desc.binding = attrib.semantic;
+        bind_desc.stride = buffer.GetStride();
+        bind_desc.inputRate = (step_rate == InstanceIdType::None) ? vk::VertexInputRate::eVertex
+                                                                  : vk::VertexInputRate::eInstance;
+        if (step_rate == InstanceIdType::OverStepRate0) {
+            bind_desc.divisor = regs.vgt_instance_step_rate_0;
+        } else if (step_rate == InstanceIdType::OverStepRate1) {
+            bind_desc.divisor = regs.vgt_instance_step_rate_1;
+        } else {
+            bind_desc.divisor = 1u;
+        }
+        bindings.push_back(bind_desc);
         buffers.push_back(buffer);
         if (buffer.base_address != 0 && buffer.GetSize() > 0) {
             ranges.push_back({buffer.base_address, buffer.base_address + buffer.GetSize()});

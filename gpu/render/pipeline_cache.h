@@ -516,20 +516,21 @@ private:
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
     [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;
-    const V2ProgramModule* ReadyModule(const Shader::Info& info, std::span<const u32> code,
-        u64 state, const GcnV2::Spirv::VertexStageInfo* vertex,
-        const GcnV2::Spirv::FragmentStageInfo* fragment,
-        const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key,
-        ShaderV2::ReadyRefusal* refusal = nullptr, bool pulled = false,
-        const GcnV2::Spirv::TessellationInfo* tess = nullptr,
-        const GcnV2::Spirv::GeometryInfo* geometry = nullptr,
-        bool multistage = false);
+    const V2ProgramModule* ReadyModule(
+        const Shader::Info& stage_info, std::span<const u32> spirv_words, u64 stage_state,
+        const GcnV2::Spirv::VertexStageInfo* vs_info,
+        const GcnV2::Spirv::FragmentStageInfo* fs_info,
+        const GcnV2::Spirv::FloatModes& fp_modes, bool is_worker, u64& out_key,
+        ShaderV2::ReadyRefusal* out_refusal = nullptr, bool is_pulled = false,
+        const GcnV2::Spirv::TessellationInfo* tess_info = nullptr,
+        const GcnV2::Spirv::GeometryInfo* geom_info = nullptr, bool is_multistage = false);
     /// ReadyModule of a vertex program, as its pulled form first (BB_V2_READY_VERTEX_PULL,
     /// pipeline_compile_ready.cpp); `pulled` says which one was found.
-    const V2ProgramModule* ReadyVertexModule(const Shader::Info& info, std::span<const u32> code,
-        u64 state, const GcnV2::Spirv::VertexStageInfo& vertex,
-        const GcnV2::Spirv::FloatModes& modes, bool worker, u64& key, bool& pulled,
-        ShaderV2::ReadyRefusal* refusal = nullptr);
+    const V2ProgramModule* ReadyVertexModule(
+        const Shader::Info& stage_info, std::span<const u32> spirv_words, u64 stage_state,
+        const GcnV2::Spirv::VertexStageInfo& vs_info,
+        const GcnV2::Spirv::FloatModes& fp_modes, bool is_worker, u64& out_key, bool& out_pulled,
+        ShaderV2::ReadyRefusal* out_refusal = nullptr);
     /// The pair half of the v2 gate: both modules exist and are compatible with this draw, so
     /// the selection swaps them in and marks the pipeline key. Counts refusals by reason.
     void TryV2Stages(PipelineSelection& bine_sel);
@@ -576,32 +577,28 @@ private:
     void TryV2MultiStage(PipelineSelection& bine_sel);
     bool TryV2MultiStageReady(PipelineSelection& bine_sel,
                               const std::array<u64, 6>& old_hashes, bool tess_mode,
-                              u64 pipeline_state, const GcnV2::Spirv::TessellationInfo* tess_ptr,
-                              const GcnV2::Spirv::GeometryInfo* geometry_ptr,
-                              const GcnV2::Spirv::VertexStageInfo& vs_state, u64 vs_state_hash,
-                              const GcnV2::Spirv::VertexStageInfo& hs_carrier, u64 hs_state_hash,
-                              const GcnV2::Spirv::VertexStageInfo& ds_state, u64 ds_state_hash,
-                              const GcnV2::Spirv::VertexStageInfo& gs_carrier, u64 gs_state_hash,
-                              const GcnV2::Spirv::FragmentStageInfo& fs_state, u64 fs_state_hash);
+                              u64 state_hash, const GcnV2::Spirv::TessellationInfo* tess_info,
+                              const GcnV2::Spirv::GeometryInfo* geom_info,
+                              const GcnV2::Spirv::VertexStageInfo& vs_info, u64 vs_hash,
+                              const GcnV2::Spirv::VertexStageInfo& hs_info, u64 hs_hash,
+                              const GcnV2::Spirv::VertexStageInfo& ds_info, u64 ds_hash,
+                              const GcnV2::Spirv::VertexStageInfo& gs_info, u64 gs_hash,
+                              const GcnV2::Spirv::FragmentStageInfo& fs_info, u64 fs_hash);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& bine_sel, Shader::HwStage bine_stage,
                                                 Shader::SwStage bine_lStage);
 
     // The pipeline cache on disk (pipeline_store.cpp).
     void WarmUp();
-    /// BB_SHADER_V2=on: the v2 modules the pipeline keys name, loaded before the keys; returns
-    /// the number of damaged entries (WarmUp rebuilds the cache for them).
     u32 LoadShaderV2Modules();
     void SaveProfile();
     void DropPreloaded();
-    bool LoadComputePipeline(Serialization::Archive& bine_ar);
-    /// A preloaded graphics pipeline still to create (WarmUp creates them on several threads).
-    using PreloadJob = std::pair<GraphicsPipelineKey, std::function<std::unique_ptr<GraphicsPipeline>()>>;
-    bool LoadGraphicsPipeline(Serialization::Archive& bine_ar, std::vector<PreloadJob>& bine_jobs);
-    /// `binary`: load the legacy SPIR-V module a meta was written with. False for a v2 stage's
-    /// backing meta (its module comes from the v2 cache; the .spv is not part of a 14C cache).
-    bool LoadPipelineStage(Serialization::Archive& bine_ar, size_t bine_stage,
-                           const Shader::StageSpecialization** bine_spec = nullptr,
-                           bool bine_binary = true);
+    bool LoadComputePipeline(Serialization::Archive& archive);
+    using PreloadJob =
+        std::pair<GraphicsPipelineKey, std::function<std::unique_ptr<GraphicsPipeline>()>>;
+    bool LoadGraphicsPipeline(Serialization::Archive& archive, std::vector<PreloadJob>& out_jobs);
+    bool LoadPipelineStage(Serialization::Archive& archive, size_t stage_idx,
+                           const Shader::StageSpecialization** out_spec = nullptr,
+                           bool load_binary = true);
 
     const Instance& instance;
     Scheduler& scheduler;

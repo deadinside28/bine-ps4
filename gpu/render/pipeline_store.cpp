@@ -136,55 +136,54 @@ std::string BinaryName(u64 pgm_hash, size_t perm_idx) {
 /// Pipeline entries: the version, graphics (0) or compute (1), the key, the support data.
 template <typename Key, typename Support>
 void SavePipeline(const Key& key, const Support& sdata, u32 is_compute, const std::string& name) {
-    if (!Store().IsOpened()) {
+    auto& blob_store = Store();
+    if (!blob_store.IsOpened()) {
         return;
     }
-    Serialization::Archive ar{};
-    Serialization::Writer writer{ar};
-    writer.Write(PipelineStore::PipelineKeyVersion);
-    writer.Write(is_compute);
-    key.Serialize(ar);
-    sdata.Serialize(ar);
-    Store().Save(BbCache::BlobType::PipelineKey, name, ar.TakeOff());
+    Serialization::Archive buf{};
+    Serialization::Writer{buf}.Write(PipelineStore::PipelineKeyVersion);
+    Serialization::Writer{buf}.Write(is_compute);
+    key.Serialize(buf);
+    sdata.Serialize(buf);
+    blob_store.Save(BbCache::BlobType::PipelineKey, name, buf.TakeOff());
 }
 
-/// A permutation's metadata. False when it is from another build, or a motion vertex shader:
-/// those embed session-local buffer device addresses and are translated again.
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
                     Shader::StageSpecialization& spec, size_t& perm_idx) {
-    Serialization::Reader reader{ar};
-    u32 meta_version{}, binary_version{};
-    reader.Read(meta_version);
-    if (meta_version != PipelineStore::ShaderMetaVersion) {
+    Serialization::Reader in{ar};
+    u32 meta_ver = 0;
+    in.Read(meta_ver);
+    if (meta_ver != PipelineStore::ShaderMetaVersion) {
         if (CacheTrace()) {
-            std::printf("Cache trace: meta version %u != %u\n", meta_version,
+            std::printf("Cache trace: meta version %u != %u\n", meta_ver,
                         PipelineStore::ShaderMetaVersion);
         }
         return false;
     }
-    reader.Read(binary_version);
-    if (binary_version != PipelineStore::CurrentShaderBinaryVersion()) {
+    u32 bin_ver = 0;
+    in.Read(bin_ver);
+    if (bin_ver != PipelineStore::CurrentShaderBinaryVersion()) {
         if (CacheTrace()) {
-            std::printf("Cache trace: binary version %#x != %#x\n", binary_version,
+            std::printf("Cache trace: binary version %#x != %#x\n", bin_ver,
                         PipelineStore::CurrentShaderBinaryVersion());
         }
         return false;
     }
     u64 perm_hash{};
-    reader.Read(perm_hash);
-    reader.Read(perm_idx);
-    u64 motion_params{}, motion_positions{};
-    reader.Read(motion_params);
-    reader.Read(motion_positions);
+    u64 motion_params{};
+    u64 motion_positions{};
+    in.Read(perm_hash);
+    in.Read(perm_idx);
+    in.Read(motion_params);
+    in.Read(motion_positions);
     spec.Deserialize(ar);
     info.Deserialize(ar);
-    // A motion vertex shader embeds the object motion buffers' addresses: kept when this session
-    // has them at the same addresses (vk_object_motion.cpp replays them).
-    const bool motion = info.hw_stage == Shader::HwStage::Vertex &&
-                        spec.runtime_info.hw.vs.motion_vectors;
-    const bool usable = !motion || (motion_params == Shader::MotionVectors::params_address &&
-                                    motion_positions == Shader::MotionVectors::positions_address &&
-                                    motion_params != 0);
+    const bool is_motion_vs = info.hw_stage == Shader::HwStage::Vertex &&
+                              spec.runtime_info.hw.vs.motion_vectors;
+    const bool usable = !is_motion_vs ||
+                        (motion_params != 0 &&
+                         motion_params == Shader::MotionVectors::params_address &&
+                         motion_positions == Shader::MotionVectors::positions_address);
     if (!usable && CacheTrace()) {
         std::printf("Cache trace: meta %#llx (program %#llx stage %u idx %zu) is a motion shader "
                     "of addresses %#llx/%#llx, now %#llx/%#llx\n",
@@ -344,146 +343,142 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive&)
 }
 
 void GraphicsPipelineKey::Serialize(Serialization::Archive& ar) const {
-    Serialization::Writer{ar}.Write(this, sizeof(*this));
+    Serialization::Writer out{ar};
+    out.Write(this, sizeof(GraphicsPipelineKey));
 }
 
 bool GraphicsPipelineKey::Deserialize(Serialization::Archive& ar) {
-    Serialization::Reader{ar}.Read(this, sizeof(*this));
+    Serialization::Reader in{ar};
+    in.Read(this, sizeof(GraphicsPipelineKey));
     return true;
 }
 
 void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& ar) const {
-    Serialization::Writer writer{ar};
-    writer.Write(&vertex_attributes, sizeof(vertex_attributes));
-    writer.Write(&vertex_bindings, sizeof(vertex_bindings));
-    writer.Write(&divisors, sizeof(divisors));
-    writer.Write(multisampling);
-    writer.Write(tcs);
-    writer.Write(tes);
-    writer.Write(fragment);
-    writer.Write(v2_backing.data(), sizeof(v2_backing));
+    Serialization::Writer out{ar};
+    out.Write(&vertex_attributes, sizeof(vertex_attributes));
+    out.Write(&vertex_bindings, sizeof(vertex_bindings));
+    out.Write(&divisors, sizeof(divisors));
+    out.Write(multisampling);
+    out.Write(tcs);
+    out.Write(tes);
+    out.Write(fragment);
+    out.Write(v2_backing.data(), sizeof(v2_backing));
 }
 
 bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
-    Serialization::Reader reader{ar};
-    reader.Read(&vertex_attributes, sizeof(vertex_attributes));
-    reader.Read(&vertex_bindings, sizeof(vertex_bindings));
-    reader.Read(&divisors, sizeof(divisors));
-    reader.Read(multisampling);
-    reader.Read(tcs);
-    reader.Read(tes);
-    // The clip distance discard shader is stored since 2026-10-13; older entries end before it
-    // (their pipelines are recreated without it, as they were before).
+    Serialization::Reader in{ar};
+    in.Read(&vertex_attributes, sizeof(vertex_attributes));
+    in.Read(&vertex_bindings, sizeof(vertex_bindings));
+    in.Read(&divisors, sizeof(divisors));
+    in.Read(multisampling);
+    in.Read(tcs);
+    in.Read(tes);
     if (!ar.IsEoS()) {
-        reader.Read(fragment);
+        in.Read(fragment);
     }
-    // Version 8: the old permutation behind each v2 stage (PipelineKeyVersion 8).
     if (!ar.IsEoS()) {
-        reader.Read(v2_backing.data(), sizeof(v2_backing));
+        in.Read(v2_backing.data(), sizeof(v2_backing));
     }
     return true;
 }
 
-/// Loads one stage of a cached pipeline key: its meta (Info and specialization) and, unless
-/// `binary` is false, the v2 backing's old SPIR-V module. A v2 stage's backing meta only restores
-/// the Program::info and draw state the rasterizer reads; its module comes from the v2 cache and
-/// the legacy `<perm_hash>.spv` no longer exists (a 14C cache), so requiring it would refuse
-/// every preloaded v2 pipeline.
+namespace {
+vk::ShaderModule CreateValidatedShaderModule(vk::Device device, std::span<const u32> spv) {
+    if (spv.size() < 5 || spv[0] != 0x07230203u) {
+        if (!spv.empty()) {
+            throw Serialization::CorruptData{"damaged SPIR-V in the shader cache"};
+        }
+        return {};
+    }
+    vk::ShaderModuleCreateInfo sm_info{};
+    sm_info.codeSize = spv.size() * sizeof(u32);
+    sm_info.pCode = spv.data();
+    auto [rc, mod] = device.createShaderModule(sm_info);
+    if (rc != vk::Result::eSuccess) {
+        throw Serialization::CorruptData{"cached SPIR-V rejected by the driver"};
+    }
+    return mod;
+}
+} // namespace
+
 bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
                                       const Shader::StageSpecialization** spec_out, bool binary) {
-    auto program = std::make_unique<Program>();
+    auto loaded_pgm = std::make_unique<Program>();
     Shader::StageSpecialization spec{};
-    spec.info = &program->info;
+    spec.info = &loaded_pgm->info;
     size_t perm_idx{};
-    if (!LoadShaderMeta(ar, program->info, spec, perm_idx)) {
+    if (!LoadShaderMeta(ar, loaded_pgm->info, spec, perm_idx)) {
         if (CacheTrace()) {
             std::printf("Cache trace: stage %zu meta failed to load\n", stage);
         }
         return false;
     }
     if (spec.fetch_shader_data) {
-        sel.fetch_shader = spec.fetch_shader_data; // the vertex stage's (as when selected)
+        sel.fetch_shader = spec.fetch_shader_data;
     }
 
-    // A module the driver rejects is a damaged entry (the cache is rebuilt), not a fatal error.
-    const auto compile = [&] {
+    auto load_spv_module = [&] {
         std::vector<u32> spv{};
-        Store().Load(BbCache::BlobType::ShaderBinary, BinaryName(program->info.pgm_hash, perm_idx),
-                     spv);
-        // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged
-        // file (a crash or power loss while it was written) the driver must not see.
-        if (spv.size() < 5 || spv[0] != 0x07230203u) {
-            if (!spv.empty()) {
-                throw Serialization::CorruptData{"damaged SPIR-V in the shader cache"};
-            }
-            return vk::ShaderModule{};
-        }
-        auto [result, created] = instance.GetDevice().createShaderModule(
-            {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
-        if (result != vk::Result::eSuccess) {
-            throw Serialization::CorruptData{"cached SPIR-V rejected by the driver"};
-        }
-        return created;
+        Store().Load(BbCache::BlobType::ShaderBinary,
+                     BinaryName(loaded_pgm->info.pgm_hash, perm_idx), spv);
+        return CreateValidatedShaderModule(instance.GetDevice(), spv);
     };
 
-    vk::ShaderModule module{};
-    auto it_pgm = program_cache.find(program->info.pgm_hash);
-    if (it_pgm == program_cache.end()) {
+    vk::ShaderModule shader_mod{};
+    auto pgm_it = program_cache.find(loaded_pgm->info.pgm_hash);
+    if (pgm_it == program_cache.end()) {
         if (binary) {
-            module = compile();
-            if (!module) {
+            shader_mod = load_spv_module();
+            if (!shader_mod) {
                 return false;
             }
         }
-        const u64 pgm_hash = program->info.pgm_hash;
-        it_pgm = program_cache.emplace(pgm_hash, std::move(program)).first;
+        const u64 pgm_hash = loaded_pgm->info.pgm_hash;
+        pgm_it = program_cache.emplace(pgm_hash, std::move(loaded_pgm)).first;
     } else {
-        auto& modules = it_pgm.value()->modules;
-        const auto it = std::ranges::find_if(
-            modules, [&](const Program::Module& module) { return SameCachedSpec(module.spec, spec); });
-        if (it == modules.end()) {
+        auto& mods = pgm_it.value()->modules;
+        const auto mod_it = std::ranges::find_if(
+            mods, [&](const Program::Module& m) { return SameCachedSpec(m.spec, spec); });
+        if (mod_it == mods.end()) {
             if (binary) {
-                module = compile();
-                if (!module) {
+                shader_mod = load_spv_module();
+                if (!shader_mod) {
                     return false;
                 }
             }
         } else {
-            // A permutation is valid only at its original index (its hash includes it): another
-            // index means entries of more than one cache generation, so the pipeline is left to
-            // compile at run time. BB_SPEC_CONST makes this normal: permutations that differed
-            // only in color-export state now share one module, and the cache keeps their indices
-            // (their pipeline keys point at them).
-            const size_t idx = std::distance(modules.begin(), it);
-            if (perm_idx != idx && !Shader::AbiV2::Enabled()) {
-                static u32 reported = 0; // old caches hold many: the first few tell the story
-                if (reported++ < 3) LOG_WARNING(Render_Vulkan,
-                            "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
-                            "preload",
-                            perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
+            const size_t found_idx = static_cast<size_t>(std::distance(mods.begin(), mod_it));
+            if (perm_idx != found_idx && !Shader::AbiV2::Enabled()) {
+                static u32 warned = 0;
+                if (warned++ < 3) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
+                                "preload",
+                                perm_idx, loaded_pgm->info.hw_stage, loaded_pgm->info.pgm_hash,
+                                found_idx);
+                }
                 if (CacheTrace()) {
                     std::printf("Cache trace: conflict %#llx stage %s perm %zu (meta idx) vs "
                                 "loaded %zu: modules from different indices compare equal\n",
-                                (unsigned long long)program->info.pgm_hash,
-                                fmt::format("{}", program->info.hw_stage).c_str(), perm_idx, idx);
-                    TraceSpecDiff(modules[idx].spec, spec);
+                                (unsigned long long)loaded_pgm->info.pgm_hash,
+                                fmt::format("{}", loaded_pgm->info.hw_stage).c_str(), perm_idx,
+                                found_idx);
+                    TraceSpecDiff(mods[found_idx].spec, spec);
                 }
                 return false;
             }
             if (binary) {
-                module = it->module;
+                shader_mod = mod_it->module;
             }
         }
     }
-    spec.info = &it_pgm.value()->info; // not the loaded program's temporary Info
-    it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
+    spec.info = &pgm_it.value()->info;
+    pgm_it.value()->InsertPermut(shader_mod, std::move(spec), perm_idx);
     if (spec_out) {
-        // The specialization this key's stage resolves to; equal specializations share a module,
-        // so the stored one describes the module whichever index it was first loaded at.
-        *spec_out = &it_pgm.value()->modules[perm_idx].spec;
+        *spec_out = &pgm_it.value()->modules[perm_idx].spec;
     }
-    sel.infos[stage] = &it_pgm.value()->info;
-    sel.modules[stage] = module;
+    sel.infos[stage] = &pgm_it.value()->info;
+    sel.modules[stage] = shader_mod;
     return true;
 }
 
@@ -512,60 +507,68 @@ std::optional<size_t> PipelineCache::AdoptImportedPermutation(std::vector<u8>&& 
         found != modules.end()) {
         return size_t(std::distance(modules.begin(), found));
     }
-    vk::ShaderModule module{};
+    vk::ShaderModule vk_mod{};
     if (!metadata_only) {
-        if (spv.size() < 5 || spv[0] != 0x07230203u) return std::nullopt;
-        auto [result, made] = instance.GetDevice().createShaderModule(
-            {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
-        if (result != vk::Result::eSuccess) return std::nullopt;
-        module = made;
+        constexpr u32 kSpirvMagic = 0x07230203u;
+        if (spv.size() < 5 || spv.front() != kSpirvMagic) {
+            return std::nullopt;
+        }
+        vk::ShaderModuleCreateInfo ci{};
+        ci.codeSize = spv.size() * sizeof(u32);
+        ci.pCode = spv.data();
+        const auto [rc, handle] = instance.GetDevice().createShaderModule(ci);
+        if (rc != vk::Result::eSuccess) {
+            return std::nullopt;
+        }
+        vk_mod = handle;
     }
-    // As the game numbers a new permutation (GetProgram): the next index, saved under it.
-    const size_t idx = modules.size();
-    PipelineStore::SaveShaderMeta(info, spec, HashCombine(info.pgm_hash, idx), idx);
-    if (!metadata_only) PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, idx);
+    const size_t perm_idx = modules.size();
+    PipelineStore::SaveShaderMeta(info, spec, HashCombine(info.pgm_hash, perm_idx), perm_idx);
+    if (!metadata_only) {
+        PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    }
     if (!input.empty()) {
-        PipelineStore::SaveShaderInput(std::move(input), info.pgm_hash, idx);
+        PipelineStore::SaveShaderInput(std::move(input), info.pgm_hash, perm_idx);
     }
     spec.info = &program.info;
-    program.InsertPermut(module, std::move(spec), idx);
-    return idx;
+    program.InsertPermut(vk_mod, std::move(spec), perm_idx);
+    return perm_idx;
 }
 
 bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
-    sel.infos.fill(nullptr);
-    sel.modules.fill(nullptr);
+    std::ranges::fill(sel.infos, nullptr);
+    std::ranges::fill(sel.modules, nullptr);
     compute_key.Deserialize(ar);
-    ComputePipeline::SerializationSupport sdata{};
-    sdata.Deserialize(ar);
-
-    std::vector<u8> meta;
-    Store().Load(BbCache::BlobType::ShaderMeta, MetaName(compute_key.value), meta);
-    if (meta.empty()) {
+    ComputePipeline::SerializationSupport ser{};
+    ser.Deserialize(ar);
+    std::vector<u8> meta_bytes;
+    const auto meta_key = MetaName(compute_key.value);
+    Store().Load(BbCache::BlobType::ShaderMeta, meta_key, meta_bytes);
+    if (meta_bytes.empty()) {
         if (CacheTrace()) {
             std::printf("Cache trace: compute key %#llx stale: meta %s missing\n",
                         compute_key.value, MetaName(compute_key.value).c_str());
         }
         return false;
     }
-    Serialization::Archive meta_ar{std::move(meta)};
-    if (!LoadPipelineStage(meta_ar, 0)) {
+    Serialization::Archive meta_archive{std::move(meta_bytes)};
+    if (!LoadPipelineStage(meta_archive, 0)) {
         if (CacheTrace()) {
             std::printf("Cache trace: compute key %#llx stale: meta %s unloadable\n",
                         compute_key.value, MetaName(compute_key.value).c_str());
         }
         return false;
     }
-    // Built before it is inserted: a pipeline the driver rejects throws
-    // (Serialization::CorruptData) and leaves no empty entry behind.
-    auto pipeline =
-        std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *sel.infos[0], sel.modules[0], sdata, true);
-    const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
-    ASSERT(is_new);
-    it.value() = std::move(pipeline);
-    sel.infos.fill(nullptr);
-    sel.modules.fill(nullptr);
+    const auto* cs_info = sel.infos[0];
+    const auto cs_mod = sel.modules[0];
+    auto built = std::make_unique<ComputePipeline>(
+        instance, scheduler, desc_heap, profile, *pipeline_cache, compute_key, *cs_info, cs_mod,
+        ser, true);
+    const auto [slot_it, inserted] = compute_pipelines.try_emplace(compute_key);
+    ASSERT(inserted);
+    slot_it.value() = std::move(built);
+    std::ranges::fill(sel.modules, nullptr);
+    std::ranges::fill(sel.infos, nullptr);
     return true;
 }
 
@@ -935,19 +938,22 @@ void PipelineCache::WarmUp() {
         }
     }
 
-    if (num_damaged) {
+    if (num_damaged != 0) {
         LOG_WARNING(Render, "Pipeline cache: {} damaged entries, rebuilding it", num_damaged);
         DropPreloaded();
         rebuild();
         return;
     }
+    const double warm_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_start)
+            .count();
     std::printf("Pipeline cache: %u pipelines, %u shader permutations preloaded in %.0f ms%s\n",
-                num_pipelines, num_stages,
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_start).count(),
+                num_pipelines, num_stages, warm_ms,
                 preload_total ? " (graphics pipelines created in the background)" : "");
     if (num_total > num_pipelines) {
+        const u32 stale_cnt = num_total - num_pipelines;
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
-                    num_total - num_pipelines);
+                    stale_cnt);
     }
     Store().FinishPreload();
 }
@@ -956,9 +962,10 @@ void PipelineCache::Sync() {
     StopGplBackgroundTasks();
     if (GplManager::IsEnabledByEnv()) {
         const auto ready_info = ShaderV2::MakeCanonicalReadyInfo(profile);
-        ShaderV2::GplStateCache::Global().SaveIfDirty(
-            ShaderV2::GplStateCache::DefaultPath(),
-            ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile, gpl_scan_fingerprint));
+        const auto gpl_key =
+            ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile, gpl_scan_fingerprint);
+        ShaderV2::GplStateCache::Global().SaveIfDirty(ShaderV2::GplStateCache::DefaultPath(),
+                                                      gpl_key);
     }
     if (driver_pcache) {
         driver_pcache->SaveNow();

@@ -460,17 +460,19 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
                 }
             }
         }
-        // attrib carries the fragment/sample counts; formats are part of the pipeline.
-        if (writes(base + 5) && snap_bound && bool(shadow.color_buffers[i])) {
-            const u32 attrib_mask = statics_ext ? 0x0001F000u : ~0u;
-            if (((shadow.reg_array[base + 5] ^ SnapshotWord(snap, base + 5)) & attrib_mask) != 0) {
+        if (writes(base + 5) && snap_bound && static_cast<bool>(shadow.color_buffers[i])) {
+            const u32 mask = statics_ext ? 0x0001F000u : ~0u;
+            const u32 diff = shadow.reg_array[base + 5] ^ SnapshotWord(snap, base + 5);
+            if ((diff & mask) != 0) {
                 return fail(StaticsMismatchKind::ColorAttrib);
             }
         }
-        // A written base address changes only `bound`: the address itself is inherited state.
-        if (writes(base) && snap_target_enabled &&
-            (shadow.color_buffers[i].base_address != 0) != (snap_base != 0)) {
-            return fail(StaticsMismatchKind::ColorBaseBound);
+        if (writes(base) && snap_target_enabled) {
+            const bool shadow_nonnull = shadow.color_buffers[i].base_address != 0;
+            const bool snap_nonnull = snap_base != 0;
+            if (shadow_nonnull != snap_nonnull) {
+                return fail(StaticsMismatchKind::ColorBaseBound);
+            }
         }
     }
     const u32 snap_z_info = SnapshotWord(snap, 0xA010);
@@ -479,16 +481,16 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     const u32 snap_s_base = SnapshotWord(snap, 0xA013);
     const u32 eff_z_base = writes(0xA012) ? shadow.depth_buffer.z_read_base : snap_z_base;
     const u32 eff_s_base = writes(0xA013) ? shadow.depth_buffer.stencil_read_base : snap_s_base;
-    const bool snap_depth_valid = (snap_z_info & 0x3) != 0 && snap_z_base != 0;
-    const bool eff_depth_valid = (shadow.reg_array[0xA010] & 0x3) != 0 && eff_z_base != 0;
-    const bool snap_stencil_valid = (snap_s_info & 0x1) != 0 && snap_s_base != 0;
-    const bool eff_stencil_valid = (shadow.reg_array[0xA011] & 0x1) != 0 && eff_s_base != 0;
+    const bool snap_z_on = (snap_z_info & 0x3u) != 0 && snap_z_base != 0;
+    const bool eff_z_on = (shadow.reg_array[0xA010] & 0x3u) != 0 && eff_z_base != 0;
+    const bool snap_s_on = (snap_s_info & 0x1u) != 0 && snap_s_base != 0;
+    const bool eff_s_on = (shadow.reg_array[0xA011] & 0x1u) != 0 && eff_s_base != 0;
     if (writes(0xA010)) { // DB_Z_INFO
         const u32 z_mask = statics_ext ? 0xFu : ~0u;
         if ((shadow.reg_array[0xA010] & z_mask) != (snap_z_info & z_mask)) {
-            const bool samples_matter = (snap_stencil_valid || eff_stencil_valid) &&
+            const bool samples_matter = (snap_s_on || eff_s_on) &&
                                         ((shadow.reg_array[0xA010] & 0xC) != (snap_z_info & 0xC));
-            if (snap_depth_valid || eff_depth_valid || samples_matter) {
+            if (snap_z_on || eff_z_on || samples_matter) {
                 return fail(StaticsMismatchKind::DbZInfoActive);
             }
             if (!eff_mask) {
@@ -499,7 +501,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     if (writes(0xA011)) { // DB_STENCIL_INFO
         const u32 s_mask = statics_ext ? 0xFu : ~0u;
         if ((shadow.reg_array[0xA011] & s_mask) != (snap_s_info & s_mask)) {
-            if (snap_stencil_valid || eff_stencil_valid) {
+            if (snap_s_on || eff_s_on) {
                 return fail(StaticsMismatchKind::DbStencilInfoActive);
             }
             if (!eff_mask) {
@@ -1377,25 +1379,31 @@ u32 ComputeViewportsAndScissors(const Gcn::Regs& regs, const float target_scale[
                 std::min(Gcn::Scissor::Clamp(scissor.bottom_right_y), own.bottom_right_y);
         }
         if (scaled) {
-            const auto scale = [](s32 v, float f) { return s32(std::lround(float(v) * f)); };
-            const s32 x0 = scale(scissor.top_left_x, target_scale[0]);
-            const s32 y0 = scale(scissor.top_left_y, target_scale[1]);
-            const s32 x1 = scale(scissor.top_left_x + s32(scissor.GetWidth()), target_scale[0]);
-            const s32 y1 = scale(scissor.top_left_y + s32(scissor.GetHeight()), target_scale[1]);
-            scissors[count] =
-                vk::Rect2D{.offset = {x0, y0},
-                           .extent = {u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))}};
+            auto scale_coord = [](s32 coord, float factor) {
+                return static_cast<s32>(std::lround(static_cast<float>(coord) * factor));
+            };
+            const s32 left = scale_coord(scissor.top_left_x, target_scale[0]);
+            const s32 top = scale_coord(scissor.top_left_y, target_scale[1]);
+            const s32 right =
+                scale_coord(scissor.top_left_x + static_cast<s32>(scissor.GetWidth()), target_scale[0]);
+            const s32 bottom = scale_coord(
+                scissor.top_left_y + static_cast<s32>(scissor.GetHeight()), target_scale[1]);
+            vk::Rect2D rect{};
+            rect.offset = vk::Offset2D{left, top};
+            rect.extent = vk::Extent2D{static_cast<u32>(std::max(right - left, 0)),
+                                       static_cast<u32>(std::max(bottom - top, 0))};
+            scissors[count] = rect;
         } else {
-            scissors[count] =
-                vk::Rect2D{.offset = {scissor.top_left_x, scissor.top_left_y},
-                           .extent = {scissor.GetWidth(), scissor.GetHeight()}};
+            vk::Rect2D rect{};
+            rect.offset = vk::Offset2D{scissor.top_left_x, scissor.top_left_y};
+            rect.extent = vk::Extent2D{scissor.GetWidth(), scissor.GetHeight()};
+            scissors[count] = rect;
         }
         ++count;
     }
-    if (count == 0) {
-        viewports[0] = vk::Viewport{.x = -1.0f, .y = -1.0f, .width = 1.0f, .height = 1.0f,
-                                    .minDepth = 0.0f, .maxDepth = 1.0f};
-        scissors[0] = vk::Rect2D{.offset = {0, 0}, .extent = {1, 1}};
+    if (!count) {
+        viewports[0] = vk::Viewport{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+        scissors[0] = vk::Rect2D{vk::Offset2D{0, 0}, vk::Extent2D{1, 1}};
         count = 1;
     }
     return count;

@@ -1657,24 +1657,23 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
                                                        std::memory_order_relaxed);
         }
         if (!candidates.empty() && SubmitCloseOthersEnabled()) {
-            for (const std::shared_ptr<GameThreadCtx>& other : candidates) {
-                std::scoped_lock other_lk{other->ctx_mutex};
-                if (g_recorder_shutting_down.load(std::memory_order_acquire) ||
-                    !other->live.load(std::memory_order_acquire) || !other->build.open) {
+            for (const auto& peer : candidates) {
+                std::scoped_lock peer_lk{peer->ctx_mutex};
+                const bool peer_live = peer->live.load(std::memory_order_acquire);
+                if (g_recorder_shutting_down.load(std::memory_order_acquire) || !peer_live ||
+                    !peer->build.open) {
                     continue;
                 }
-                // Re-check the authoritative span under the context's lock: the atomic hint may
-                // be stale by a publication in between.
-                const u64 start = other->build.span.start_addr;
-                const u32 span_dwords = other->build.span.dwords;
-                if (intersect ? !SpanIntersectsSubmitRange(start, span_dwords, guest_dcb_addr,
-                                                           dwords)
-                              : (start < guest_dcb_addr || start >= end_addr)) {
+                const u64 span_start = peer->build.span.start_addr;
+                const u32 span_words = peer->build.span.dwords;
+                const bool in_range =
+                    intersect ? SpanIntersectsSubmitRange(span_start, span_words, guest_dcb_addr,
+                                                          dwords)
+                              : (span_start >= guest_dcb_addr && span_start < end_addr);
+                if (!in_range) {
                     continue;
                 }
-                // No WalkTo on `other`: its worker walked every draw it emitted, and the trailing
-                // packets in the DCB belong to this submission's context.
-                CloseSpan(*other, CloseReason::Submit);
+                CloseSpan(*peer, CloseReason::Submit);
                 g_count.other_ctx_closed_at_submit.fetch_add(1, std::memory_order_relaxed);
             }
         }
