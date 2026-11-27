@@ -54,8 +54,11 @@
 
 /* PS4 guest code calls host functions with the System V AMD64 ABI. On x86-64 GCC/Clang
  * the attribute makes that explicit; MSVC (which lacks sysv_abi) and non-x86_64 targets
- * fall back to an empty macro so headers remain parseable everywhere. */
+ * fall back to an empty macro so headers remain parseable everywhere.
+ * Note: building a real PS4 guest-callable dev module on Windows x64 requires Clang/MinGW
+ * with sysv_abi support; MSVC builds will compile but cannot match SysV register args. */
 #if defined(_MSC_VER)
+#pragma message("bine/dev_module.h: MSVC lacks sysv_abi; BINE_SYSV is empty (use Clang/MinGW for SysV guest modules)")
 #define BINE_SYSV
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #define BINE_SYSV __attribute__((sysv_abi))
@@ -63,17 +66,32 @@
 #define BINE_SYSV
 #endif
 
+#ifndef BINE_PTR_FIELD
+#if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__)) || \
+    defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64)
+#define BINE_PTR_FIELD(type, name) type name
+#else
+#define BINE_PTR_FIELD(type, name) \
+    type name; \
+    uint32_t name##_pad32_
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef void (*BineDevRegisterModuleFn)(const char *name, uint32_t version);
+typedef void (*BineDevRegisterExportFn)(const char *module, const char *symbol, void *function);
+typedef void (*BineDevLogStubFn)(const char *module, const char *symbol);
 
 /* Host registration table handed to BineDevModuleEntry() on module load. */
 typedef struct BineDevHostApi {
     uint32_t struct_size;
     uint32_t abi_version;
-    void (*register_module)(const char *name, uint32_t version);
-    void (*register_export)(const char *module, const char *symbol, void *function);
-    void (*log_stub)(const char *module, const char *symbol);
+    BINE_PTR_FIELD(BineDevRegisterModuleFn, register_module);
+    BINE_PTR_FIELD(BineDevRegisterExportFn, register_export);
+    BINE_PTR_FIELD(BineDevLogStubFn, log_stub);
 } BineDevHostApi;
 
 typedef int (*BineDevModuleEntryFn)(const BineDevHostApi *host);
@@ -91,8 +109,8 @@ typedef int (*BineDevModuleEntryFn)(const BineDevHostApi *host);
 
 BINE_DEV_MOD_STATIC_ASSERT(offsetof(BineDevHostApi, register_module) == 8u,
                            "BineDevHostApi::register_module must follow struct_size/abi_version");
-BINE_DEV_MOD_STATIC_ASSERT(sizeof(BineDevHostApi) == 8u + 3u * sizeof(void *),
-                           "BineDevHostApi must have no hidden padding");
+BINE_DEV_MOD_STATIC_ASSERT(sizeof(BineDevHostApi) == 32u,
+                           "BineDevHostApi must be 32 bytes without hidden padding");
 
 #undef BINE_DEV_MOD_STATIC_ASSERT
 

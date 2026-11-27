@@ -501,7 +501,7 @@ int32_t SetGetI32(uint32_t key) {
     case BINE_SET_LOW_LATENCY_BACKEND: return s.low_latency_backend.load();
     case BINE_SET_FRAME_GEN_NOW: return s.frame_gen_now.load();
     case BINE_SET_FSR4_SUPPORTED: return s.fsr4_supported.load() ? 1 : 0;
-    case BINE_SET_FSR411_SUPPORTED: return s.fsr411_supported.load() ? 1 : 0;
+    case BINE_SET_UPSCALER_EXTENDED_CAP: return s.fsr411_supported.load() ? 1 : 0;
     case BINE_SET_FSR_AMD_SUPPORTED: return s.fsr_amd_supported.load() ? 1 : 0;
     case BINE_SET_FG_AMD_SUPPORTED: return s.fg_amd_supported.load() ? 1 : 0;
     case BINE_SET_DLSS_SUPPORTED: return s.dlss_supported.load() ? 1 : 0;
