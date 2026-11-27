@@ -85,17 +85,26 @@ UserPathStore& PathStore() {
     return store;
 }
 
-std::optional<fs::path> ProbeUnpackedTitle(const fs::path& dir) {
+std::optional<fs::path> ProbeUnpackedTitle(const fs::path& dir, std::string_view marker_rel = {},
+                                         std::string_view entry_rel = {}) {
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
         return std::nullopt;
     }
-    const fs::path sfo = dir / "sce_sys" / "param.sfo";
-    const fs::path eboot = dir / "eboot.bin";
-    if (fs::exists(sfo, ec) && fs::exists(eboot, ec)) {
-        return eboot;
+    if (marker_rel.empty() && entry_rel.empty()) {
+        return dir;
     }
-    return std::nullopt;
+    if (!marker_rel.empty() && !fs::exists(dir / marker_rel, ec)) {
+        return std::nullopt;
+    }
+    if (!entry_rel.empty()) {
+        const fs::path entry = dir / entry_rel;
+        if (!fs::exists(entry, ec)) {
+            return std::nullopt;
+        }
+        return entry;
+    }
+    return dir;
 }
 
 } // namespace
