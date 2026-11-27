@@ -250,9 +250,8 @@ void NoteCondExecForm(u32 body_words, const u32* packet, const u32* body) {
         other.fetch_add(1, std::memory_order_relaxed);
     }
     static std::atomic<u64> last_ms{0};
-    const u64 now = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count());
+    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+    const u64 now = static_cast<u64>(std::chrono::duration<double, std::milli>(elapsed).count());
     u64 last = last_ms.load(std::memory_order_relaxed);
     if (now >= last + 5000 && last_ms.compare_exchange_strong(last, now)) {
         std::fprintf(stderr, "COND_EXEC forms so far: 3-word %llu, 4-word %llu, other %llu\n",
@@ -1420,9 +1419,9 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
                 if (!became_packet) {
                     const u64 n = bad_targets.fetch_add(1, std::memory_order_relaxed) + 1;
                     static std::atomic<u64> last_report_ms{0};
-                    const u64 now = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::steady_clock::now().time_since_epoch())
-                                            .count());
+                    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+                    const u64 now =
+                        static_cast<u64>(std::chrono::duration<double, std::milli>(elapsed).count());
                     u64 last = last_report_ms.load(std::memory_order_relaxed);
                     if (n <= 16 ||
                         (now >= last + 5000 &&

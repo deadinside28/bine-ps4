@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/shader_scanner.h"
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <mutex>
-#include <optional>
-#include <string>
-#include <thread>
-#include <unordered_map>
 #include <vector>
+#include <unordered_map>
+#include <thread>
+#include <string>
+#include <optional>
+#include <mutex>
+#include <fstream>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <chrono>
+#include <atomic>
+#include <algorithm>
 
 #include "platform/ps4_core_api.h"
 #include "platform/ps4_host_bridge.h"
@@ -42,46 +42,30 @@ u64 SplitMix64(u64 x) noexcept {
 }
 
 std::optional<GcnV2::Spirv::Stage> MapOrbShdrStage(u32 orb_type) noexcept {
-    switch (orb_type) {
-    case 0:
-        return GcnV2::Spirv::Stage::Fragment;
-    case 1:
-        return GcnV2::Spirv::Stage::Vertex;
-    case 2:
-        return GcnV2::Spirv::Stage::Export;
-    case 3:
-        return GcnV2::Spirv::Stage::Local;
-    case 4:
-        return GcnV2::Spirv::Stage::Compute;
-    case 5:
-        return GcnV2::Spirv::Stage::Geometry;
-    case 7:
-        return GcnV2::Spirv::Stage::Hull;
-    case 8:
-        return GcnV2::Spirv::Stage::Domain;
-    default:
-        return std::nullopt;
-    }
+    using S = GcnV2::Spirv::Stage;
+    constexpr std::array<std::optional<S>, 9> kMap{{
+        S::Fragment,
+        S::Vertex,
+        S::Export,
+        S::Local,
+        S::Compute,
+        S::Geometry,
+        std::nullopt,
+        S::Hull,
+        S::Domain,
+    }};
+    return orb_type < kMap.size() ? kMap[orb_type] : std::nullopt;
 }
 
 Shader::SwStage SwStageOf(GcnV2::Spirv::Stage stage) noexcept {
-    switch (stage) {
-    case GcnV2::Spirv::Stage::Fragment:
-        return Shader::SwStage::Fragment;
-    case GcnV2::Spirv::Stage::Compute:
-        return Shader::SwStage::Compute;
-    case GcnV2::Spirv::Stage::Geometry:
-        return Shader::SwStage::Geometry;
-    case GcnV2::Spirv::Stage::Hull:
-        return Shader::SwStage::TessellationControl;
-    case GcnV2::Spirv::Stage::Domain:
-        return Shader::SwStage::TessellationEval;
-    case GcnV2::Spirv::Stage::Vertex:
-    case GcnV2::Spirv::Stage::Export:
-    case GcnV2::Spirv::Stage::Local:
-    default:
-        return Shader::SwStage::Vertex;
-    }
+    using S = GcnV2::Spirv::Stage;
+    using Sw = Shader::SwStage;
+    if (stage == S::Fragment) return Sw::Fragment;
+    if (stage == S::Compute) return Sw::Compute;
+    if (stage == S::Geometry) return Sw::Geometry;
+    if (stage == S::Hull) return Sw::TessellationControl;
+    if (stage == S::Domain) return Sw::TessellationEval;
+    return Sw::Vertex;
 }
 
 u32 ReadPrecompileMaxEnv() noexcept {
@@ -465,14 +449,16 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 }
             };
 
-            std::vector<std::thread> pool;
-            pool.reserve(num_threads > 0 ? num_threads - 1 : 0);
-            for (u32 t = 1; t < num_threads; ++t) {
-                pool.emplace_back(warm_worker);
+            std::vector<std::thread> workers;
+            if (num_threads > 1) {
+                workers.reserve(num_threads - 1);
+                for (u32 worker_id = 1; worker_id < num_threads; ++worker_id) {
+                    workers.emplace_back(warm_worker);
+                }
             }
             warm_worker();
-            for (auto& t : pool) {
-                t.join();
+            for (auto& w : workers) {
+                w.join();
             }
 
             stats.pre_raster_compiled = pre_raster_compiled.load(std::memory_order_relaxed);
@@ -481,9 +467,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             stats.stopped = stopped.load(std::memory_order_relaxed);
         }
 
-        stats.wall_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
-                .count();
+        stats.wall_ms = BbTime::MillisecondsSince(t_start);
         LOG_INFO(Render,
                  "ShaderScanner: cache_hit=1, loaded {} entries from gpl_spirv_cache.bin "
                  "(VS PreRaster: {}, PS Fragment: {}), gpl_states.bin loaded {} in {:.1f} ms",
@@ -522,9 +506,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
 
     if (scanned_programs.empty() || StopRequested(options)) {
         stats.stopped = StopRequested(options);
-        stats.wall_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
-                .count();
+        stats.wall_ms = BbTime::MillisecondsSince(t_start);
         return stats;
     }
 
@@ -702,14 +684,16 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         }
     };
 
-    std::vector<std::thread> pool;
-    pool.reserve(num_threads > 0 ? num_threads - 1 : 0);
-    for (u32 t = 1; t < num_threads; ++t) {
-        pool.emplace_back(worker);
+    std::vector<std::thread> workers;
+    if (num_threads > 1) {
+        workers.reserve(num_threads - 1);
+        for (u32 worker_id = 1; worker_id < num_threads; ++worker_id) {
+            workers.emplace_back(worker);
+        }
     }
     worker();
-    for (auto& t : pool) {
-        t.join();
+    for (auto& w : workers) {
+        w.join();
     }
 
     stats.frontend_warmed = frontend_warmed.load(std::memory_order_relaxed);
@@ -730,9 +714,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         }
     }
 
-    stats.wall_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start)
-            .count();
+    stats.wall_ms = BbTime::MillisecondsSince(t_start);
 
     LOG_INFO(Render,
              "ShaderScanner: cache_hit=0, {} programs scanned, {} FrontEnd warmed ({} Ready-eligible), "

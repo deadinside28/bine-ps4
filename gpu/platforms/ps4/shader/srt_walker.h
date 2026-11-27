@@ -27,17 +27,17 @@ PFN_SrtWalker RegisterWalkerCode(const u8* bine_ptr, size_t bine_size);
 struct PersistentSrtInfo {
     /// A fetch shader's vertex buffer descriptors kept in place (instance step rates).
     struct SrtSharpReservation {
-        u32 sgpr_base;
-        u32 dword_offset;
-        u32 num_dwords;
+        u32 sgpr_base = 0;
+        u32 dword_offset = 0;
+        u32 num_dwords = 0;
     };
 
-    PFN_SrtWalker walker_func{};
-    size_t walker_func_size{};
+    PFN_SrtWalker walker_func = nullptr;
+    size_t walker_func_size = 0;
     u32 flattened_bufsize_dw = 16; ///< the user data registers, then the walked descriptors
 
-    void Serialize(Serialization::Archive& bine_ar) const;
     bool Deserialize(Serialization::Archive& bine_ar);
+    void Serialize(Serialization::Archive& bine_ar) const;
 };
 
 /// Appends walker code in place to the executable arena shared with `RegisterWalkerCode`. Locks

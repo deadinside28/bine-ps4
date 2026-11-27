@@ -25,31 +25,31 @@
 #ifndef BINE_FIXED_WIDTH_TYPES_DEFINED
 #define BINE_FIXED_WIDTH_TYPES_DEFINED
 
-using u8 = std::uint8_t;
-using u16 = std::uint16_t;
-using u32 = std::uint32_t;
-using u64 = std::uint64_t;
-using s8 = std::int8_t;
-using s16 = std::int16_t;
-using s32 = std::int32_t;
-using s64 = std::int64_t;
 using f32 = float;
 using f64 = double;
+using s64 = std::int64_t;
+using s32 = std::int32_t;
+using s16 = std::int16_t;
+using s8 = std::int8_t;
+using u64 = std::uint64_t;
+using u32 = std::uint32_t;
+using u16 = std::uint16_t;
+using u8 = std::uint8_t;
 using u128 = std::array<u64, 2>;
 
-using VAddr = std::uintptr_t;
 using PAddr = std::uintptr_t;
+using VAddr = std::uintptr_t;
 
 #define PS4_SYSV_ABI __attribute__((sysv_abi))
 
-constexpr unsigned long long operator""_KB(unsigned long long bine_n) {
-    return bine_n << 10;
+constexpr unsigned long long operator""_KB(unsigned long long n) {
+    return n * 1024ULL;
 }
-constexpr unsigned long long operator""_MB(unsigned long long bine_n) {
-    return bine_n << 20;
+constexpr unsigned long long operator""_MB(unsigned long long n) {
+    return n * 1024ULL * 1024ULL;
 }
-constexpr unsigned long long operator""_GB(unsigned long long bine_n) {
-    return bine_n << 30;
+constexpr unsigned long long operator""_GB(unsigned long long n) {
+    return n * 1024ULL * 1024ULL * 1024ULL;
 }
 
 #endif // BINE_FIXED_WIDTH_TYPES_DEFINED
@@ -148,12 +148,21 @@ inline void RegisterFrontendTables(const BineGuestMemoryOps* mem, const BineGame
         if (!env || !*env) {
             return BINE_LOG_WARN;
         }
-        if (std::strcmp(env, "trace") == 0) return BINE_LOG_TRACE;
-        if (std::strcmp(env, "debug") == 0) return BINE_LOG_DEBUG;
-        if (std::strcmp(env, "info") == 0) return BINE_LOG_INFO;
-        if (std::strcmp(env, "warning") == 0 || std::strcmp(env, "warn") == 0) return BINE_LOG_WARN;
-        if (std::strcmp(env, "error") == 0) return BINE_LOG_ERROR;
-        if (std::strcmp(env, "critical") == 0) return BINE_LOG_CRITICAL;
+        struct Entry {
+            const char* name;
+            uint32_t lvl;
+        };
+        static constexpr Entry kTable[] = {
+            {"trace", BINE_LOG_TRACE},       {"debug", BINE_LOG_DEBUG},
+            {"info", BINE_LOG_INFO},         {"warning", BINE_LOG_WARN},
+            {"warn", BINE_LOG_WARN},         {"error", BINE_LOG_ERROR},
+            {"critical", BINE_LOG_CRITICAL},
+        };
+        for (const auto& e : kTable) {
+            if (std::strcmp(env, e.name) == 0) {
+                return e.lvl;
+            }
+        }
         return BINE_LOG_OFF;
     }();
     return static_cast<uint32_t>(level) >= threshold;
@@ -259,7 +268,8 @@ static inline double bb_env_float(const char* name, double fallback) {
 
 #define ASSERT(cond)                                                                               \
     do {                                                                                           \
-        if (!(cond)) [[unlikely]] {                                                                \
+        if (cond) [[likely]] {                                                                     \
+        } else {                                                                                   \
             LOG_CRITICAL(Debug, "Assertion Failed! ({})", #cond);                                  \
             ::BinePs4::FailImpl();                                                                 \
         }                                                                                          \
@@ -267,7 +277,8 @@ static inline double bb_env_float(const char* name, double fallback) {
 
 #define ASSERT_MSG(cond, ...)                                                                      \
     do {                                                                                           \
-        if (!(cond)) [[unlikely]] {                                                                \
+        if (cond) [[likely]] {                                                                     \
+        } else {                                                                                   \
             LOG_CRITICAL(Debug, "Assertion Failed!\n" __VA_ARGS__);                                \
             ::BinePs4::FailImpl();                                                                 \
         }                                                                                          \
@@ -285,30 +296,28 @@ static inline double bb_env_float(const char* name, double fallback) {
         ::BinePs4::FailImpl();                                                                     \
     } while (false)
 
-#define DEBUG_ASSERT(cond)                                                                         \
-    do {                                                                                           \
-    } while (false)
-#define DEBUG_ASSERT_MSG(cond, ...)                                                                \
-    do {                                                                                           \
-    } while (false)
+#define DEBUG_ASSERT(cond) ((void)0)
+#define DEBUG_ASSERT_MSG(cond, ...) ((void)0)
 
-#define UNIMPLEMENTED() ASSERT_MSG(false, "Unimplemented code!")
+#define UNIMPLEMENTED() ASSERT_MSG(false, "Unimplemented")
 #define UNIMPLEMENTED_MSG(...) ASSERT_MSG(false, __VA_ARGS__)
-#define UNIMPLEMENTED_IF(cond) ASSERT_MSG(!(cond), "Unimplemented code!")
+#define UNIMPLEMENTED_IF(cond) ASSERT_MSG(!(cond), "Unimplemented")
 #define UNIMPLEMENTED_IF_MSG(cond, ...) ASSERT_MSG(!(cond), __VA_ARGS__)
 
 #define ASSERT_OR_EXECUTE(cond, otherwise)                                                         \
     do {                                                                                           \
-        ASSERT(cond);                                                                              \
         if (!(cond)) [[unlikely]] {                                                                \
+            LOG_CRITICAL(Debug, "Assertion Failed! ({})", #cond);                                  \
+            ::BinePs4::FailImpl();                                                                 \
             otherwise                                                                              \
         }                                                                                          \
     } while (false)
 
 #define ASSERT_OR_EXECUTE_MSG(cond, otherwise, ...)                                                \
     do {                                                                                           \
-        ASSERT_MSG(cond, __VA_ARGS__);                                                             \
         if (!(cond)) [[unlikely]] {                                                                \
+            LOG_CRITICAL(Debug, "Assertion Failed!\n" __VA_ARGS__);                                \
+            ::BinePs4::FailImpl();                                                                 \
             otherwise                                                                              \
         }                                                                                          \
     } while (false)
@@ -321,18 +330,18 @@ static inline double bb_env_float(const char* name, double fallback) {
 namespace BbTime {
 
 inline s64 WallSeconds() {
-    const auto since_epoch = std::chrono::system_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::seconds>(since_epoch).count();
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::seconds>(now).count();
 }
 
 inline s64 MonotonicMs() {
-    const auto since_epoch = std::chrono::steady_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(since_epoch).count();
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
 inline double MillisecondsSince(std::chrono::steady_clock::time_point start) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-        .count();
+    const auto delta = std::chrono::steady_clock::now() - start;
+    return std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(delta).count();
 }
 
 } // namespace BbTime
@@ -341,17 +350,17 @@ inline double MillisecondsSince(std::chrono::steady_clock::time_point start) {
 
 namespace BinePs4 {
 
-[[nodiscard]] inline const BineGuestMemoryOps* HostGuestMemory() noexcept {
-    return g_guest_memory.load(std::memory_order_acquire);
-}
-[[nodiscard]] inline const BineGameHints* HostGameHints() noexcept {
-    return g_game_hints.load(std::memory_order_acquire);
+[[nodiscard]] inline const BineRuntimeServices* HostRuntimeServices() noexcept {
+    return g_runtime_services.load(std::memory_order_acquire);
 }
 [[nodiscard]] inline const BineModHostOps* HostMods() noexcept {
     return g_mod_host.load(std::memory_order_acquire);
 }
-[[nodiscard]] inline const BineRuntimeServices* HostRuntimeServices() noexcept {
-    return g_runtime_services.load(std::memory_order_acquire);
+[[nodiscard]] inline const BineGameHints* HostGameHints() noexcept {
+    return g_game_hints.load(std::memory_order_acquire);
+}
+[[nodiscard]] inline const BineGuestMemoryOps* HostGuestMemory() noexcept {
+    return g_guest_memory.load(std::memory_order_acquire);
 }
 
 } // namespace BinePs4

@@ -58,20 +58,28 @@ bool FastEntryPrologueSafe(const std::uint8_t* code, std::size_t span) {
         bool writes_r10 = false;
         bool writes_r11 = false;
         for (std::uint8_t i = 0; i < instruction.operand_count; ++i) {
-            const auto& operand = operands[i];
-            if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
-                const bool read = (operand.actions & ZYDIS_OPERAND_ACTION_READ) != 0;
+            const auto& op = operands[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                if (ReadsOrWrites(op.mem.base, ZYDIS_REGISTER_R10) ||
+                    ReadsOrWrites(op.mem.index, ZYDIS_REGISTER_R10)) {
+                    reads_r10 = true;
+                }
+                if (ReadsOrWrites(op.mem.base, ZYDIS_REGISTER_R11) ||
+                    ReadsOrWrites(op.mem.index, ZYDIS_REGISTER_R11)) {
+                    reads_r11 = true;
+                }
+            } else if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                const bool is_read = (op.actions & ZYDIS_OPERAND_ACTION_READ) != 0;
                 // Only a write of 32 bits or more replaces the whole register.
-                const bool write = (operand.actions & ZYDIS_OPERAND_ACTION_WRITE) != 0 &&
-                                   operand.size >= 32;
-                reads_r10 |= read && ReadsOrWrites(operand.reg.value, ZYDIS_REGISTER_R10);
-                reads_r11 |= read && ReadsOrWrites(operand.reg.value, ZYDIS_REGISTER_R11);
-                writes_r10 |= write && ReadsOrWrites(operand.reg.value, ZYDIS_REGISTER_R10);
-                writes_r11 |= write && ReadsOrWrites(operand.reg.value, ZYDIS_REGISTER_R11);
-            } else if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-                for (const ZydisRegister reg : {operand.mem.base, operand.mem.index}) {
-                    reads_r10 |= ReadsOrWrites(reg, ZYDIS_REGISTER_R10);
-                    reads_r11 |= ReadsOrWrites(reg, ZYDIS_REGISTER_R11);
+                const bool is_full_write =
+                    (op.actions & ZYDIS_OPERAND_ACTION_WRITE) != 0 && op.size >= 32;
+                if (ReadsOrWrites(op.reg.value, ZYDIS_REGISTER_R10)) {
+                    reads_r10 |= is_read;
+                    writes_r10 |= is_full_write;
+                }
+                if (ReadsOrWrites(op.reg.value, ZYDIS_REGISTER_R11)) {
+                    reads_r11 |= is_read;
+                    writes_r11 |= is_full_write;
                 }
             }
         }
@@ -90,14 +98,14 @@ bool FastEntryPrologueSafe(const std::uint8_t* code, std::size_t span) {
             r11_written = true;
             continue;
         }
-        if (category == ZYDIS_CATEGORY_RET || category == ZYDIS_CATEGORY_UNCOND_BR ||
-            category == ZYDIS_CATEGORY_COND_BR) {
+        if (category == ZYDIS_CATEGORY_COND_BR || category == ZYDIS_CATEGORY_UNCOND_BR ||
+            category == ZYDIS_CATEGORY_RET) {
             // The linear path ends here; a branch is refused by WholeAndAbsolute at the install,
             // so only the instructions before it can run.
             return true;
         }
     }
-    return offset >= span;
+    return span <= offset;
 }
 
 bool InstallFastGuestEntryHook(void* address, std::span<const std::uint8_t> expected,
@@ -119,16 +127,20 @@ bool InstallFastGuestEntryHook(void* address, std::span<const std::uint8_t> expe
         return false;
     }
     return InstallTrampoline(address, expected, 0, [&](Xbyak::CodeGenerator& t) {
-        const auto slot = [](int offset) { return qword[rsp + offset]; };
+        const std::array<std::pair<Xbyak::Reg64, int>, 7> saved_regs{{
+            {rdi, ArgsOffset + int(offsetof(FastEntryArgs, rdi))},
+            {rsi, ArgsOffset + int(offsetof(FastEntryArgs, rsi))},
+            {rdx, ArgsOffset + int(offsetof(FastEntryArgs, rdx))},
+            {rcx, ArgsOffset + int(offsetof(FastEntryArgs, rcx))},
+            {r8, ArgsOffset + int(offsetof(FastEntryArgs, r8))},
+            {r9, ArgsOffset + int(offsetof(FastEntryArgs, r9))},
+            {rax, RaxOffset},
+        }};
         // lea, not sub: the flags are not live here, but nothing needs to touch them.
         t.lea(rsp, ptr[rsp - Frame]);
-        t.mov(slot(ArgsOffset + int(offsetof(FastEntryArgs, rdi))), rdi);
-        t.mov(slot(ArgsOffset + int(offsetof(FastEntryArgs, rsi))), rsi);
-        t.mov(slot(ArgsOffset + int(offsetof(FastEntryArgs, rdx))), rdx);
-        t.mov(slot(ArgsOffset + int(offsetof(FastEntryArgs, rcx))), rcx);
-        t.mov(slot(ArgsOffset + int(offsetof(FastEntryArgs, r8))), r8);
-        t.mov(slot(ArgsOffset + int(offsetof(FastEntryArgs, r9))), r9);
-        t.mov(slot(RaxOffset), rax);
+        for (const auto& [reg, off] : saved_regs) {
+            t.mov(qword[rsp + off], reg);
+        }
         for (int i = 0; i < 8; ++i) {
             t.movaps(xword[rsp + i * 16], Xbyak::Xmm(i));
         }
@@ -139,13 +151,9 @@ bool InstallFastGuestEntryHook(void* address, std::span<const std::uint8_t> expe
         for (int i = 0; i < 8; ++i) {
             t.movaps(Xbyak::Xmm(i), xword[rsp + i * 16]);
         }
-        t.mov(rdi, slot(ArgsOffset + int(offsetof(FastEntryArgs, rdi))));
-        t.mov(rsi, slot(ArgsOffset + int(offsetof(FastEntryArgs, rsi))));
-        t.mov(rdx, slot(ArgsOffset + int(offsetof(FastEntryArgs, rdx))));
-        t.mov(rcx, slot(ArgsOffset + int(offsetof(FastEntryArgs, rcx))));
-        t.mov(r8, slot(ArgsOffset + int(offsetof(FastEntryArgs, r8))));
-        t.mov(r9, slot(ArgsOffset + int(offsetof(FastEntryArgs, r9))));
-        t.mov(rax, slot(RaxOffset));
+        for (const auto& [reg, off] : saved_regs) {
+            t.mov(reg, qword[rsp + off]);
+        }
         t.lea(rsp, ptr[rsp + Frame]);
     });
 }

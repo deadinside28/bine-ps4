@@ -245,38 +245,44 @@ void DecodeMUBUF(GcnInst& inst, u64 word) {
     SetBufferOperands(inst, word);
     auto& mubuf = inst.control.mubuf;
     mubuf = ControlOf<InstControlMUBUF>(word);
-    const auto in = [op](Opcode first, Opcode last) {
-        return op >= Number(first, OpcodeBase::MUBUF) && op <= Number(last, OpcodeBase::MUBUF);
+    const auto range_match = [op](Opcode lo, Opcode hi) {
+        return op >= Number(lo, OpcodeBase::MUBUF) && op <= Number(hi, OpcodeBase::MUBUF);
     };
-    const auto number = [](Opcode opcode) { return Number(opcode, OpcodeBase::MUBUF); };
-    const auto set = [&mubuf](u32 count, u32 size) {
+    const auto op_num = [](Opcode opcode) { return Number(opcode, OpcodeBase::MUBUF); };
+    u32 count = 0;
+    u32 size = 0;
+    if (range_match(Opcode::BUFFER_LOAD_FORMAT_X, Opcode::BUFFER_LOAD_FORMAT_XYZW)) {
+        count = op - op_num(Opcode::BUFFER_LOAD_FORMAT_X) + 1;
+        size = count * 4;
+    } else if (range_match(Opcode::BUFFER_STORE_FORMAT_X, Opcode::BUFFER_STORE_FORMAT_XYZW)) {
+        count = op - op_num(Opcode::BUFFER_STORE_FORMAT_X) + 1;
+        size = count * 4;
+    } else if (range_match(Opcode::BUFFER_LOAD_DWORD, Opcode::BUFFER_LOAD_DWORDX3)) {
+        count = op == op_num(Opcode::BUFFER_LOAD_DWORDX3)
+                    ? 3
+                    : 1u << (op - op_num(Opcode::BUFFER_LOAD_DWORD));
+        size = count * 4;
+    } else if (range_match(Opcode::BUFFER_STORE_DWORD, Opcode::BUFFER_STORE_DWORDX3)) {
+        count = op == op_num(Opcode::BUFFER_STORE_DWORDX3)
+                    ? 3
+                    : 1u << (op - op_num(Opcode::BUFFER_STORE_DWORD));
+        size = count * 4;
+    } else if (range_match(Opcode::BUFFER_LOAD_UBYTE, Opcode::BUFFER_LOAD_SSHORT)) {
+        count = 1;
+        size = range_match(Opcode::BUFFER_LOAD_UBYTE, Opcode::BUFFER_LOAD_SBYTE) ? 1 : 2;
+    } else if (range_match(Opcode::BUFFER_STORE_BYTE, Opcode::BUFFER_STORE_SHORT)) {
+        count = 1;
+        size = op == op_num(Opcode::BUFFER_STORE_BYTE) ? 1 : 2;
+    } else if (range_match(Opcode::BUFFER_ATOMIC_SWAP, Opcode::BUFFER_ATOMIC_FMAX)) {
+        count = 1;
+        size = 4;
+    } else if (range_match(Opcode::BUFFER_ATOMIC_SWAP_X2, Opcode::BUFFER_ATOMIC_FMAX_X2)) {
+        count = 2;
+        size = 8;
+    }
+    if (size != 0) {
         mubuf.count = count;
         mubuf.size = size;
-    };
-    if (in(Opcode::BUFFER_LOAD_FORMAT_X, Opcode::BUFFER_LOAD_FORMAT_XYZW)) {
-        const u32 count = op - number(Opcode::BUFFER_LOAD_FORMAT_X) + 1;
-        set(count, count * 4);
-    } else if (in(Opcode::BUFFER_STORE_FORMAT_X, Opcode::BUFFER_STORE_FORMAT_XYZW)) {
-        const u32 count = op - number(Opcode::BUFFER_STORE_FORMAT_X) + 1;
-        set(count, count * 4);
-    } else if (in(Opcode::BUFFER_LOAD_DWORD, Opcode::BUFFER_LOAD_DWORDX3)) {
-        const u32 count = op == number(Opcode::BUFFER_LOAD_DWORDX3)
-                              ? 3
-                              : 1u << (op - number(Opcode::BUFFER_LOAD_DWORD));
-        set(count, count * 4);
-    } else if (in(Opcode::BUFFER_STORE_DWORD, Opcode::BUFFER_STORE_DWORDX3)) {
-        const u32 count = op == number(Opcode::BUFFER_STORE_DWORDX3)
-                              ? 3
-                              : 1u << (op - number(Opcode::BUFFER_STORE_DWORD));
-        set(count, count * 4);
-    } else if (in(Opcode::BUFFER_LOAD_UBYTE, Opcode::BUFFER_LOAD_SSHORT)) {
-        set(1, in(Opcode::BUFFER_LOAD_UBYTE, Opcode::BUFFER_LOAD_SBYTE) ? 1 : 2);
-    } else if (in(Opcode::BUFFER_STORE_BYTE, Opcode::BUFFER_STORE_SHORT)) {
-        set(1, op == number(Opcode::BUFFER_STORE_BYTE) ? 1 : 2);
-    } else if (in(Opcode::BUFFER_ATOMIC_SWAP, Opcode::BUFFER_ATOMIC_FMAX)) {
-        set(1, 4);
-    } else if (in(Opcode::BUFFER_ATOMIC_SWAP_X2, Opcode::BUFFER_ATOMIC_FMAX_X2)) {
-        set(2, 8);
     }
 }
 
@@ -439,19 +445,18 @@ void ReadSdwa(GcnInst& inst, InstEncoding encoding, const u32*& code) {
     const u32 word = *code++;
     inst.src[0].code = word;
     inst.length += 4;
-    if (encoding == InstEncoding::VOPC) {
+    if (encoding == InstEncoding::VOP1 || encoding == InstEncoding::VOP2) {
+        const auto sdwa = ControlOf<SdwaVop12>(word);
+        SetSdwaSources(inst, sdwa);
+        inst.dst[0].sdwa_sel = SdwaSelector(sdwa.dst_sel);
+        inst.dst[0].sdwa_dst = SdwaDstUnused(sdwa.dst_u);
+        inst.dst[0].output_modifier.clamp = sdwa.clamp;
+        inst.dst[0].output_modifier.multiplier = OutputMultiplier(sdwa.omod);
+    } else if (encoding == InstEncoding::VOPC) {
         const auto sdwa = ControlOf<SdwaVopc>(word);
         SetSdwaSources(inst, sdwa);
         inst.dst[0].field = sdwa.sd ? OperandField::ScalarGPR : OperandField::VccLo;
         inst.dst[0].code = sdwa.sdst;
-    } else if (encoding == InstEncoding::VOP1 || encoding == InstEncoding::VOP2) {
-        const auto sdwa = ControlOf<SdwaVop12>(word);
-        SetSdwaSources(inst, sdwa);
-        auto& dst = inst.dst[0];
-        dst.sdwa_sel = SdwaSelector(sdwa.dst_sel);
-        dst.sdwa_dst = SdwaDstUnused(sdwa.dst_u);
-        dst.output_modifier.clamp = sdwa.clamp;
-        dst.output_modifier.multiplier = OutputMultiplier(sdwa.omod);
     } else {
         LOG_WARNING(Render_Recompiler, "illegal instruction: SDWA outside VOP1/VOP2/VOPC");
     }
@@ -467,15 +472,16 @@ void ReadDpp(GcnInst& inst, const u32*& code) {
     const auto dpp = ControlOf<Dpp>(word);
     inst.src[0].field = OperandField::VectorGPR;
     inst.src[0].code = dpp.src0;
-    inst.src[0].input_modifier.abs |= bool(dpp.src0_abs);
-    inst.src[0].input_modifier.neg |= bool(dpp.src0_neg);
-    inst.src[1].input_modifier.abs |= bool(dpp.src1_abs);
-    inst.src[1].input_modifier.neg |= bool(dpp.src1_neg);
-    const auto op = dpp.GetOperation();
+    inst.src[0].input_modifier.abs |= static_cast<bool>(dpp.src0_abs);
+    inst.src[0].input_modifier.neg |= static_cast<bool>(dpp.src0_neg);
+    inst.src[1].input_modifier.abs |= static_cast<bool>(dpp.src1_abs);
+    inst.src[1].input_modifier.neg |= static_cast<bool>(dpp.src1_neg);
+    const DppOperation op = dpp.GetOperation();
+    inst.src[0].dpp = op;
     LOG_ERROR(Render_Recompiler,
               "unhandled DPP operation: {:#x}, value {}, bc {}, row_mask {:#b}, bank_mask {:#b}",
-              u32(op.op), op.value, bool(dpp.bc), u8(dpp.row_mask), u8(dpp.bank_mask));
-    inst.src[0].dpp = op;
+              static_cast<u32>(op.op), op.value, static_cast<bool>(dpp.bc),
+              static_cast<u8>(dpp.row_mask), static_cast<u8>(dpp.bank_mask));
 }
 
 /// Operand types the format table does not express.

@@ -2068,16 +2068,16 @@ std::vector<u32> EmitAuxTessShader(AuxTessKind kind, const Shader::HwFragmentRun
 }
 
 std::vector<u32> EmitDiscardFragmentShader(const Shader::OutputMaps& outputs) {
-    std::vector<std::pair<u8, u8>> clip_components;
-    for (u8 location = 0; location < 3; ++location) {
-        for (u8 elem = 0; elem < 4; ++elem) {
-            const auto out = outputs[location][elem];
-            if (out >= Shader::Output::ClipDist0 && out <= Shader::Output::ClipDist7) {
-                clip_components.emplace_back(location, elem);
-            }
+    std::vector<std::pair<u8, u8>> clips;
+    for (u8 idx = 0; idx < 12; ++idx) {
+        const u8 loc = idx >> 2;
+        const u8 comp = idx & 3;
+        const auto out = outputs[loc][comp];
+        if (out >= Shader::Output::ClipDist0 && out <= Shader::Output::ClipDist7) {
+            clips.emplace_back(loc, comp);
         }
     }
-    return Ps4Abi::EmitDiscardWords(std::span<const std::pair<u8, u8>>(clip_components));
+    return Ps4Abi::EmitDiscardWords(std::span<const std::pair<u8, u8>>(clips));
 }
 
 BineSpirvCustomEmitterVtable Ps4SpirvContext::MakeVtable() noexcept {
