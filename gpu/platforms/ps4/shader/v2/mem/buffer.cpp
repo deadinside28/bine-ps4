@@ -11,6 +11,38 @@
 
 namespace GcnV2::Ir {
 
+namespace {
+
+AtomicOp DecodeBufferAtomicOp(std::string_view name) noexcept {
+    constexpr std::string_view prefix = "BUFFER_ATOMIC_";
+    if (!name.starts_with(prefix)) {
+        return AtomicOp::None;
+    }
+    const std::string_view token = name.substr(prefix.size());
+    if (token.find('_') != std::string_view::npos) {
+        return AtomicOp::None; // _X2 / 64-bit forms
+    }
+    if (token == "SWAP") return AtomicOp::Swap;
+    if (token == "CMPSWAP") return AtomicOp::CmpSwap;
+    if (token == "ADD") return AtomicOp::Add;
+    if (token == "SUB") return AtomicOp::Sub;
+    if (token == "SMIN") return AtomicOp::SMin;
+    if (token == "UMIN") return AtomicOp::UMin;
+    if (token == "SMAX") return AtomicOp::SMax;
+    if (token == "UMAX") return AtomicOp::UMax;
+    if (token == "AND") return AtomicOp::And;
+    if (token == "OR") return AtomicOp::Or;
+    if (token == "XOR") return AtomicOp::Xor;
+    if (token == "INC") return AtomicOp::Inc;
+    if (token == "DEC") return AtomicOp::Dec;
+    if (token == "FMIN") return AtomicOp::FMin;
+    if (token == "FMAX") return AtomicOp::FMax;
+    if (token == "FADD") return AtomicOp::FAdd;
+    return AtomicOp::None;
+}
+
+} // namespace
+
 void Emitter::EmitBufferMemory(const GcnV2::Inst& inst) {
     const std::string_view name{inst.name};
     const bool mtbuf = inst.encoding == GcnV2::Encoding::MTBUF;
@@ -43,6 +75,10 @@ void Emitter::EmitBufferMemory(const GcnV2::Inst& inst) {
     const u32 result_words = atomic ? (glc ? words : 0) : (store || lds ? 0 : MemoryWordCount(inst));
     info.kind = atomic ? MemKind::BufferAtomic : (store ? MemKind::BufferStore : MemKind::BufferLoad);
     info.access = atomic ? u8(MemAtomic | MemRead | MemWrite) : (store ? MemWrite : u8(MemRead));
+    if (atomic) {
+        info.atomic_op = DecodeBufferAtomicOp(name);
+        info.return_old = glc != 0;
+    }
     info.words = u8(result_words);
     info.data_words = u8(atomic ? (name.find("CMPSWAP") != std::string_view::npos ? 2 * words : words)
                                 : (store ? words : (lds ? 1 : 0)));
