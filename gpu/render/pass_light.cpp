@@ -493,11 +493,13 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
                                        const GraphicsPipeline* bine_pipeline, bool bine_targets_resolved) {
     auto& pass = PassLight::tls.pass_state;
     const auto& regs = Regs();
-    if (regs.color_control.degamma_enable ||
-        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable ||
-        regs.depth_render_control.depth_clear_enable ||
-        regs.depth_render_control.stencil_clear_enable || ctx.attachment_feedback_loop ||
-        FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify) {
+    const bool disabled_cc =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool clear_depth = regs.depth_render_control.depth_clear_enable ||
+                             regs.depth_render_control.stencil_clear_enable;
+    if (regs.color_control.degamma_enable || disabled_cc || clear_depth ||
+        ctx.attachment_feedback_loop || FrameCapture::Active() || BbGnmObjects::Enabled() ||
+        draw_split_verify) {
         return false;
     }
     // BB_FAST_PASS_TARGETS fills only the target ids (the descriptions are the previous draw's):
@@ -507,23 +509,23 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
     }
     const auto& bine_key = bine_pipeline->GetGraphicsKey();
     pass = {};
+    pass.depth_htile = regs.depth_htile_data_base.GetAddress();
+    pass.depth_view = regs.depth_view;
+    pass.depth_control = regs.depth_control;
+    pass.color_samples = bine_key.color_samples;
+    pass.num_samples = bine_key.num_samples;
+    pass.mrt_mask = bine_key.mrt_mask;
+    pass.feedback_loop = ctx.attachment_feedback_loop;
+    pass.scene_size = ctx.push_data.scene_size;
+    pass.memo_epoch = W().begin_memo_epoch;
+    pass.generation = texture_cache.RegistryGeneration();
+    pass.db_extent = W().pipe_db_extent;
+    pass.cb_extent = W().pipe_cb_extent;
     pass.signature = PassPool::TargetSignatureRecorded(regs);
     pass.state = state;
-    pass.generation = texture_cache.RegistryGeneration();
-    pass.cb_extent = W().pipe_cb_extent;
-    pass.db_extent = W().pipe_db_extent;
-    pass.memo_epoch = W().begin_memo_epoch;
-    pass.scene_size = ctx.push_data.scene_size;
-    pass.feedback_loop = ctx.attachment_feedback_loop;
-    pass.mrt_mask = bine_key.mrt_mask;
-    pass.num_samples = bine_key.num_samples;
-    pass.color_samples = bine_key.color_samples;
-    pass.depth_control = regs.depth_control;
-    pass.depth_view = regs.depth_view;
-    pass.depth_htile = regs.depth_htile_data_base.GetAddress();
-    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-        pass.cb_ids[cb] = ctx.cb_descs[cb].first;
-        pass.cb_descs[cb] = ctx.cb_descs[cb].second;
+    for (u32 slot = 0; slot < Gcn::NUM_COLOR_BUFFERS; ++slot) {
+        pass.cb_ids[slot] = ctx.cb_descs[slot].first;
+        pass.cb_descs[slot] = ctx.cb_descs[slot].second;
     }
     if (ctx.db_desc.first && !PassLight::DescribesDepth(ctx.db_desc.second)) {
         // A pass whose depth binding would be a colour view is never certified: the bind guard
@@ -533,9 +535,9 @@ bool Rasterizer::CapturePassLightState(const RenderState& state, const DrawBindi
     }
     pass.db_id = ctx.db_desc.first;
     pass.db_desc = ctx.db_desc.second;
-    pass.db_written = regs.depth_control.depth_write_enable ||
-                      (ctx.db_desc.second.info.props.has_stencil &&
-                       regs.depth_control.stencil_enable);
+    const bool writes_stencil =
+        ctx.db_desc.second.info.props.has_stencil && regs.depth_control.stencil_enable;
+    pass.db_written = regs.depth_control.depth_write_enable || writes_stencil;
     pass.valid = true;
     return true;
 }

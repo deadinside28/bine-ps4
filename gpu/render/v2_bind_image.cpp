@@ -400,6 +400,26 @@ bool ResolveFlat(const ShaderV2::DescriptorBinding& binding, std::span<const u32
     return readable;
 }
 
+inline vk::WriteDescriptorSet MakeBufferDescWrite(u32 binding,
+                                                  const vk::DescriptorBufferInfo* info) {
+    vk::WriteDescriptorSet w{};
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = vk::DescriptorType::eStorageBuffer;
+    w.pBufferInfo = info;
+    return w;
+}
+
+inline vk::WriteDescriptorSet MakeImageDescWrite(u32 binding, vk::DescriptorType type,
+                                                 const vk::DescriptorImageInfo* info) {
+    vk::WriteDescriptorSet w{};
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = type;
+    w.pImageInfo = info;
+    return w;
+}
+
 } // namespace
 
 Rasterizer::V2FlatBinding Rasterizer::PrepareV2Flat(const Shader::Info& stage, u32 stage_index,
@@ -562,13 +582,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         } else {
             set_writes.resize(set_writes.size() + 1);
             buffer_infos.emplace_back(flat_binding.buffer, flat_binding.offset, flat_binding.size);
-            set_writes[write_index++] = vk::WriteDescriptorSet{
-                .dstBinding = ShaderV2::UserDataBinding(stage_index),
-                .dstArrayElement = 0,
-                .descriptorCount = 1,
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
-                .pBufferInfo = &buffer_infos.back(),
-            };
+            set_writes[write_index++] =
+                MakeBufferDescWrite(ShaderV2::UserDataBinding(stage_index), &buffer_infos.back());
         }
     } else {
         // No record: no stage-A copy, no descriptor write, and the table's flat entry stays
@@ -669,14 +684,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             ctx.constant_table_infos.emplace_back(table_stream.Handle(), table_stream_offset,
                                                   bytes);
         }
-        set_writes[write_index++] = vk::WriteDescriptorSet{
-            .dstBinding = Shader::AbiV2::ConstantTableBindingForSlot(
-                ShaderV2::StageSlot(stage_index), root),
-            .dstArrayElement = 0,
-            .descriptorCount = 1,
-            .descriptorType = vk::DescriptorType::eStorageBuffer,
-            .pBufferInfo = &ctx.constant_table_infos.back(),
-        };
+        set_writes[write_index++] = MakeBufferDescWrite(
+            Shader::AbiV2::ConstantTableBindingForSlot(ShaderV2::StageSlot(stage_index), root),
+            &ctx.constant_table_infos.back());
     }
 
     static const bool tex_set_memo_env = !bb_env_off("BB_V2_TEX_SET_MEMO");
@@ -698,13 +708,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             const auto* table = buffer_cache.GetBdaPageTableBuffer();
             if (table != nullptr) {
                 buffer_infos.emplace_back(table->Handle(), 0, table->SizeBytes());
-                set_writes[write_index++] = vk::WriteDescriptorSet{
-                    .dstBinding = resource.binding,
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eStorageBuffer,
-                    .pBufferInfo = &buffer_infos.back(),
-                };
+                set_writes[write_index++] =
+                    MakeBufferDescWrite(resource.binding, &buffer_infos.back());
             }
             return;
         }
@@ -742,13 +747,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             if (root_staged) {
                 buffer_infos.emplace_back(RingHandle(root_view.binding->ring),
                                           root_view.binding->offset, root_view.binding->size);
-                set_writes[write_index++] = vk::WriteDescriptorSet{
-                    .dstBinding = resource.binding,
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eStorageBuffer,
-                    .pBufferInfo = &buffer_infos.back(),
-                };
+                set_writes[write_index++] =
+                    MakeBufferDescWrite(resource.binding, &buffer_infos.back());
                 return;
             }
             static const bool table_live = bb_env_on("BB_SHADER_V2_TABLE_LIVE") != 0;
@@ -765,13 +765,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     ctx.needs_barrier |=
                         runtime.IsBufferAccessed(live_buffer, live_offset, table_size, false) ||
                         runtime.PagedReadNeedsBarrier(address, table_size);
-                    set_writes[write_index++] = vk::WriteDescriptorSet{
-                        .dstBinding = resource.binding,
-                        .dstArrayElement = 0,
-                        .descriptorCount = 1,
-                        .descriptorType = vk::DescriptorType::eStorageBuffer,
-                        .pBufferInfo = &buffer_infos.back(),
-                    };
+                    set_writes[write_index++] =
+                        MakeBufferDescWrite(resource.binding, &buffer_infos.back());
                     static std::atomic<u32> live_notes{0};
                     if (live_notes.fetch_add(1, std::memory_order_relaxed) < 8) {
                         std::printf("V2 table live: %#llx+%u gpu-mod %d offset %llu\n",
@@ -784,17 +779,14 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 if (live_buffer != nullptr) {
                     auto& live_stream = buffer_cache.GetStreamBuffer();
                     if (const auto dst = live_stream.Reserve(table_size, alignment)) {
-                        const vk::BufferCopy copy{.srcOffset = live_offset, .dstOffset = *dst,
-                                                  .size = table_size};
+                        vk::BufferCopy copy{};
+                        copy.srcOffset = live_offset;
+                        copy.dstOffset = *dst;
+                        copy.size = table_size;
                         runtime.CopyBuffer(live_buffer, &live_stream, std::span{&copy, 1});
                         buffer_infos.emplace_back(live_stream.Handle(), *dst, table_size);
-                        set_writes[write_index++] = vk::WriteDescriptorSet{
-                            .dstBinding = resource.binding,
-                            .dstArrayElement = 0,
-                            .descriptorCount = 1,
-                            .descriptorType = vk::DescriptorType::eStorageBuffer,
-                            .pBufferInfo = &buffer_infos.back(),
-                        };
+                        set_writes[write_index++] =
+                            MakeBufferDescWrite(resource.binding, &buffer_infos.back());
                         return;
                     }
                 }
@@ -808,13 +800,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                                       scheduler.CurrentTick(), draw_serial, address, table_size,
                                       hint_bytes, StreamStats());
             buffer_infos.emplace_back(stream.Handle(), stream_offset, table_size);
-            set_writes[write_index++] = vk::WriteDescriptorSet{
-                .dstBinding = resource.binding,
-                .dstArrayElement = 0,
-                .descriptorCount = 1,
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
-                .pBufferInfo = &buffer_infos.back(),
-            };
+            set_writes[write_index++] =
+                MakeBufferDescWrite(resource.binding, &buffer_infos.back());
             return;
         }
         if (resource.kind == ShaderV2::DescriptorKind::GdsBuffer) {
@@ -939,29 +926,30 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         holds = false;
                         break;
                     }
-                    const VideoCore::ImageId raw_id = entry->images[k].raw_id;
-                    auto& raw = texture_cache.GetImage(raw_id);
-                    const VideoCore::ImageId image_id = raw.depth_id ? associate(raw_id) : raw_id;
-                    if (image_id != entry->images[k].image_id) {
+                    const VideoCore::ImageId raw_id = cached.raw_id;
+                    auto& raw_img = texture_cache.GetImage(raw_id);
+                    const VideoCore::ImageId resolved_id =
+                        raw_img.depth_id ? associate(raw_id) : raw_id;
+                    if (resolved_id != cached.image_id) {
                         holds = false;
                         break;
                     }
-                    auto& image = raw_id == image_id ? raw : texture_cache.GetImage(image_id);
-                    const vk::ImageLayout expected =
-                        image.info.props.is_depth
-                            ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                            : vk::ImageLayout::eShaderReadOnlyOptimal;
-                    // The bundle only holds while the exact state the full bind would leave is
-                    // still there: no upload owed, no target/storage feedback, no prompt or
-                    // upscaler replacement view, and the sampled layout untouched since.
-                    if (image.Content().resident_level != 0 || image.scene_proxy ||
-                        image.BindingState().force_general || image.BindingState().is_target ||
-                        image.MaybePromptIcon() || image.Content().prompt_atlas || image.Content().prompt_icon ||
-                        upscaler->RedirectsSampled(image_id) ||
-                        inf_taa_fsr->RedirectsSampled(image_id) ||
-                        !image.WholeInState(expected, vk::AccessFlagBits2::eShaderRead,
-                                            vk::PipelineStageFlagBits2::eAllCommands) ||
-                        !texture_cache.IsUpToDate(image_id)) {
+                    auto& img =
+                        (raw_id == resolved_id) ? raw_img : texture_cache.GetImage(resolved_id);
+                    const auto ro_layout = img.info.props.is_depth
+                                               ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                               : vk::ImageLayout::eShaderReadOnlyOptimal;
+                    const auto& img_content = img.Content();
+                    const auto& img_bind = img.BindingState();
+                    const bool state_ok = img.WholeInState(
+                        ro_layout, vk::AccessFlagBits2::eShaderRead,
+                        vk::PipelineStageFlagBits2::eAllCommands);
+                    if (!state_ok || img_content.resident_level != 0 || img.scene_proxy ||
+                        img_bind.force_general || img_bind.is_target ||
+                        img.MaybePromptIcon() || img_content.prompt_atlas ||
+                        img_content.prompt_icon || upscaler->RedirectsSampled(resolved_id) ||
+                        inf_taa_fsr->RedirectsSampled(resolved_id) ||
+                        !texture_cache.IsUpToDate(resolved_id)) {
                         holds = false;
                     }
                 }
@@ -1073,13 +1061,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     }
                     for (u32 k = 0; k < sm.non_bindless_count; ++k) {
                         image_infos.push_back(sm.infos[k]);
-                        set_writes[write_index++] = vk::WriteDescriptorSet{
-                            .dstBinding = sm.bindings[k],
-                            .dstArrayElement = 0,
-                            .descriptorCount = 1,
-                            .descriptorType = sm.types[k],
-                            .pImageInfo = &image_infos.back(),
-                        };
+                        set_writes[write_index++] =
+                            MakeImageDescWrite(sm.bindings[k], sm.types[k], &image_infos.back());
                     }
                     set_writes.resize(write_index);
                     return;
@@ -1139,13 +1122,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     // and must be replayed whether or not the stage is bindless.
                     for (u32 k = 0; k < sm.non_bindless_count; ++k) {
                         image_infos.push_back(sm.infos[k]);
-                        set_writes[write_index++] = vk::WriteDescriptorSet{
-                            .dstBinding = sm.bindings[k],
-                            .dstArrayElement = 0,
-                            .descriptorCount = 1,
-                            .descriptorType = sm.types[k],
-                            .pImageInfo = &image_infos.back(),
-                        };
+                        set_writes[write_index++] =
+                            MakeImageDescWrite(sm.bindings[k], sm.types[k], &image_infos.back());
                     }
                     set_writes.resize(write_index);
                     return;
@@ -1320,13 +1298,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 ++set_non_bindless;
             }
             ++bindless_sampler;
-            set_writes[write_index++] = vk::WriteDescriptorSet{
-                .dstBinding = resource.binding,
-                .dstArrayElement = 0,
-                .descriptorCount = 1,
-                .descriptorType = vk::DescriptorType::eSampler,
-                .pImageInfo = &image_infos.back(),
-            };
+            set_writes[write_index++] = MakeImageDescWrite(
+                resource.binding, vk::DescriptorType::eSampler, &image_infos.back());
             continue;
         }
         Gcn::Image sharp{};
@@ -1355,13 +1328,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 ++set_non_bindless;
             }
             ++bindless_image;
-            set_writes[write_index++] = vk::WriteDescriptorSet{
-                .dstBinding = resource.binding,
-                .dstArrayElement = 0,
-                .descriptorCount = 1,
-                .descriptorType = image_type,
-                .pImageInfo = &image_infos.back(),
-            };
+            set_writes[write_index++] =
+                MakeImageDescWrite(resource.binding, image_type, &image_infos.back());
             continue;
         }
         Shader::ImageResource descriptor{};
@@ -1467,13 +1435,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     ++set_non_bindless;
                 }
                 ++bindless_image;
-                set_writes[write_index++] = vk::WriteDescriptorSet{
-                    .dstBinding = resource.binding,
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = image_type,
-                    .pImageInfo = &image_infos.back(),
-                };
+                set_writes[write_index++] =
+                    MakeImageDescWrite(resource.binding, image_type, &image_infos.back());
                 continue;
             }
             raw_image_id = resolve();
@@ -1549,35 +1512,42 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     }
                 }
                 if (reuse_view) {
-                    if ((image.BindingState().force_general || image.BindingState().is_target) &&
-                        !image.info.props.is_depth) {
-                        if (instance.IsAttachmentFeedbackLoopLayoutSupported() &&
-                            image.BindingState().is_target &&
+                    auto& bstate = image.BindingState();
+                    if (!image.info.props.is_depth && (bstate.force_general || bstate.is_target)) {
+                        const bool use_fb_loop =
+                            bstate.is_target && instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                             runtime.EnsureBackingUsage(
-                                &image, vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
-                            ctx.needs_barrier |= runtime.Transit(
-                                &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
-                                vk::PipelineStageFlagBits2::eAllGraphics,
-                                vk::AccessFlagBits2::eShaderRead);
-                        } else {
-                            ctx.needs_barrier |= runtime.Transit(
-                                &image, vk::ImageLayout::eGeneral,
-                                vk::PipelineStageFlagBits2::eAllCommands,
-                                vk::AccessFlagBits2::eShaderRead |
-                                    vk::AccessFlagBits2::eShaderWrite);
-                        }
+                                &image, vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT);
+                        const auto dst_layout =
+                            use_fb_loop ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                                        : vk::ImageLayout::eGeneral;
+                        const auto dst_stage = use_fb_loop
+                                                   ? vk::PipelineStageFlagBits2::eAllGraphics
+                                                   : vk::PipelineStageFlagBits2::eAllCommands;
+                        const auto dst_access =
+                            use_fb_loop ? vk::AccessFlags2{vk::AccessFlagBits2::eShaderRead}
+                                        : (vk::AccessFlagBits2::eShaderRead |
+                                           vk::AccessFlagBits2::eShaderWrite);
+                        ctx.needs_barrier |=
+                            runtime.Transit(&image, dst_layout, dst_stage, dst_access);
                     } else {
-                        const auto new_layout = image.info.props.is_depth
-                                                    ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
-                        if (image.scene_proxy ||
-                            !image.WholeInState(new_layout, vk::AccessFlagBits2::eShaderRead,
-                                                vk::PipelineStageFlagBits2::eAllCommands)) {
+                        using Stage2 = vk::PipelineStageFlagBits2;
+                        using Access2 = vk::AccessFlagBits2;
+                        const auto ro_layout = image.info.props.is_depth
+                                                   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                                   : vk::ImageLayout::eShaderReadOnlyOptimal;
+                        const bool need_transit =
+                            image.scene_proxy ||
+                            !image.WholeInState(ro_layout, Access2::eShaderRead,
+                                                Stage2::eAllCommands);
+                        if (need_transit) {
+                            const auto& view_rng = resolved_view_info->range;
                             scene_targets->sampled_access = true;
-                            ctx.needs_barrier |= runtime.Transit(
-                                &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                                vk::AccessFlagBits2::eShaderRead, resolved_view_info->range);
+                            const bool added =
+                                runtime.Transit(&image, ro_layout, Stage2::eAllCommands,
+                                                Access2::eShaderRead, view_rng);
                             scene_targets->sampled_access = false;
+                            ctx.needs_barrier |= added;
                         }
                     }
                 } else {
@@ -1645,14 +1615,14 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                                          ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                          : vk::ImageLayout::eShaderReadOnlyOptimal;
         if (material_populate) {
-            // Only the exact bind a hit would leave is cacheable: the same conditions the set
-            // memo uses, plus the resource really being a set-1 index.
-            if (storage || !resource.bindless || choice.overridden || used_proxy ||
-                image.Content().resident_level != 0 || image.scene_proxy ||
-                image.BindingState().force_general || image.BindingState().is_target ||
-                image.MaybePromptIcon() || image.Content().prompt_atlas || image.Content().prompt_icon ||
-                choice.layout != expected_layout ||
-                material_image_count >= material_images.size()) {
+            const bool is_valid_mat =
+                !storage && resource.bindless && !choice.overridden && !used_proxy &&
+                !image.scene_proxy && !image.MaybePromptIcon() &&
+                image.Content().resident_level == 0 && !image.Content().prompt_atlas &&
+                !image.Content().prompt_icon && !image.BindingState().force_general &&
+                !image.BindingState().is_target && choice.layout == expected_layout &&
+                material_image_count < material_images.size();
+            if (!is_valid_mat) {
                 material_populate = false;
             } else {
                 const auto& material_raw = texture_cache.GetImage(raw_image_id);
@@ -1734,13 +1704,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             ++set_non_bindless;
         }
         ++bindless_image;
-        set_writes[write_index++] = vk::WriteDescriptorSet{
-            .dstBinding = resource.binding,
-            .dstArrayElement = 0,
-            .descriptorCount = 1,
-            .descriptorType = image_type,
-            .pImageInfo = &image_infos.back(),
-        };
+        set_writes[write_index++] =
+            MakeImageDescWrite(resource.binding, image_type, &image_infos.back());
     }
     // The same capture the old path makes in BindTextures: the LUT view, its sampler and the
     // layout it was transitioned to (frame generation compares the finished frame through it).

@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/mod_passes.h"
 
-#include <algorithm>
-#include <atomic>
-#include <cctype>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <mutex>
-#include <set>
 #include <sstream>
+#include <map>
+#include <set>
+#include <algorithm>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cctype>
+#include <atomic>
+#include <mutex>
+#include <chrono>
 
 #include "shim/bb_env.h"
 #include "shim/bine_host_bridge.h"
@@ -354,40 +354,42 @@ struct ModPasses::State {
 };
 
 ModPasses::ModPasses(vk::Device device_)
-    : device{device_}, state{std::make_unique<State>()} {
-    const vk::DescriptorSetLayoutBinding binding{
-        .binding = 0,
-        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eFragment,
-    };
-    set_layout = Check<"create mod pass set layout">(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = 1,
-        .pBindings = &binding,
-    }));
-    sampler = Check<"create mod pass sampler">(device.createSamplerUnique({
-        .magFilter = vk::Filter::eLinear,
-        .minFilter = vk::Filter::eLinear,
-        .mipmapMode = vk::SamplerMipmapMode::eNearest,
-        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-        .maxAnisotropy = 1.0f,
-        .minLod = -1000.0f,
-        .maxLod = 1000.0f,
-    }));
-    const vk::PushConstantRange constants{
-        .stageFlags = vk::ShaderStageFlagBits::eFragment,
-        .size = sizeof(PassPush),
-    };
+    : state{std::make_unique<State>()}, device{device_} {
+    vk::SamplerCreateInfo samp_ci{};
+    samp_ci.magFilter = vk::Filter::eLinear;
+    samp_ci.minFilter = vk::Filter::eLinear;
+    samp_ci.mipmapMode = vk::SamplerMipmapMode::eNearest;
+    samp_ci.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+    samp_ci.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+    samp_ci.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+    samp_ci.maxAnisotropy = 1.0f;
+    samp_ci.minLod = -1000.0f;
+    samp_ci.maxLod = 1000.0f;
+    sampler = Check<"create mod pass sampler">(device.createSamplerUnique(samp_ci));
+
+    vk::DescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorCount = 1;
+    binding.descriptorType = vk::DescriptorType::eCombinedImageSampler;
+    binding.stageFlags = vk::ShaderStageFlagBits::eFragment;
+
+    vk::DescriptorSetLayoutCreateInfo dsl_ci{};
+    dsl_ci.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+    dsl_ci.bindingCount = 1;
+    dsl_ci.pBindings = &binding;
+    set_layout = Check<"create mod pass set layout">(device.createDescriptorSetLayoutUnique(dsl_ci));
     set_layout_handle = *set_layout;
-    layout = Check<"create mod pass layout">(device.createPipelineLayoutUnique({
-        .setLayoutCount = 1,
-        .pSetLayouts = &set_layout_handle,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &constants,
-    }));
+
+    vk::PushConstantRange pc_range{};
+    pc_range.size = sizeof(PassPush);
+    pc_range.stageFlags = vk::ShaderStageFlagBits::eFragment;
+
+    vk::PipelineLayoutCreateInfo pl_ci{};
+    pl_ci.setLayoutCount = 1;
+    pl_ci.pSetLayouts = &set_layout_handle;
+    pl_ci.pushConstantRangeCount = 1;
+    pl_ci.pPushConstantRanges = &pc_range;
+    layout = Check<"create mod pass layout">(device.createPipelineLayoutUnique(pl_ci));
     layout_handle = *layout;
 }
 
@@ -553,72 +555,71 @@ bool ModPasses::Build(Entry& entry, vk::Format format) {
     if (entry.pass && entry.pass_format == format) {
         return true;
     }
-    const vk::ShaderModule vertex = CompileSPV(FULLSCREEN_VERT, device);
-    const auto [module_result, module] = device.createShaderModule({
-        .codeSize = entry.spirv.size() * sizeof(u32),
-        .pCode = entry.spirv.data(),
-    });
-    if (module_result != vk::Result::eSuccess) {
-        device.destroyShaderModule(vertex);
+    const vk::ShaderModule vs_mod = CompileSPV(FULLSCREEN_VERT, device);
+    vk::ShaderModuleCreateInfo sm_info{};
+    sm_info.codeSize = entry.spirv.size() * sizeof(u32);
+    sm_info.pCode = entry.spirv.data();
+    const auto [mod_rc, fs_mod] = device.createShaderModule(sm_info);
+    if (mod_rc != vk::Result::eSuccess) {
+        device.destroyShaderModule(vs_mod);
         entry.valid = false;
-        entry.error = "the SPIR-V module was refused: " + vk::to_string(module_result);
+        entry.error = "the SPIR-V module was refused: " + vk::to_string(mod_rc);
         std::printf("Mod pass: %s: %s\n", entry.path.c_str(), entry.error.c_str());
         return false;
     }
-    const std::array stages{
-        vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eVertex,
-            .module = vertex,
-            .pName = "main",
-        },
-        vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = module,
-            .pName = "main",
-        },
+    std::array<vk::PipelineShaderStageCreateInfo, 2> stages{};
+    stages[0].stage = vk::ShaderStageFlagBits::eVertex;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+    stages[1].stage = vk::ShaderStageFlagBits::eFragment;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    vk::PipelineRenderingCreateInfo rendering_ci{};
+    rendering_ci.colorAttachmentCount = 1;
+    rendering_ci.pColorAttachmentFormats = &format;
+
+    vk::PipelineVertexInputStateCreateInfo vi_ci{};
+    vk::PipelineInputAssemblyStateCreateInfo ia_ci{};
+    ia_ci.topology = vk::PrimitiveTopology::eTriangleList;
+    vk::PipelineViewportStateCreateInfo vp_ci{};
+    vp_ci.viewportCount = 1;
+    vp_ci.scissorCount = 1;
+    vk::PipelineRasterizationStateCreateInfo rs_ci{};
+    rs_ci.lineWidth = 1.0f;
+    vk::PipelineMultisampleStateCreateInfo ms_ci{};
+    ms_ci.rasterizationSamples = vk::SampleCountFlagBits::e1;
+
+    vk::PipelineColorBlendAttachmentState cb_att{};
+    cb_att.colorWriteMask = vk::ColorComponentFlagBits::eA | vk::ColorComponentFlagBits::eB |
+                            vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eR;
+    vk::PipelineColorBlendStateCreateInfo cb_ci{};
+    cb_ci.pAttachments = &cb_att;
+    cb_ci.attachmentCount = 1;
+
+    const std::array<vk::DynamicState, 2> dyn_states{
+        vk::DynamicState::eScissor,
+        vk::DynamicState::eViewport,
     };
-    const vk::PipelineRenderingCreateInfo rendering{
-        .colorAttachmentCount = 1,
-        .pColorAttachmentFormats = &format,
-    };
-    const vk::PipelineVertexInputStateCreateInfo vertex_input{};
-    const vk::PipelineInputAssemblyStateCreateInfo assembly{
-        .topology = vk::PrimitiveTopology::eTriangleList,
-    };
-    const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
-    const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.0f};
-    const vk::PipelineMultisampleStateCreateInfo multisample{
-        .rasterizationSamples = vk::SampleCountFlagBits::e1,
-    };
-    const vk::PipelineColorBlendAttachmentState write_all{
-        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
-    };
-    const vk::PipelineColorBlendStateCreateInfo blend{
-        .attachmentCount = 1,
-        .pAttachments = &write_all,
-    };
-    const std::array dynamic_states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
-    const vk::PipelineDynamicStateCreateInfo dynamic{
-        .dynamicStateCount = u32(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
-    const auto result = device.createGraphicsPipeline(
-        nullptr, vk::GraphicsPipelineCreateInfo{
-                     .pNext = &rendering,
-                     .stageCount = u32(stages.size()),
-                     .pStages = stages.data(),
-                     .pVertexInputState = &vertex_input,
-                     .pInputAssemblyState = &assembly,
-                     .pViewportState = &viewport,
-                     .pRasterizationState = &raster,
-                     .pMultisampleState = &multisample,
-                     .pColorBlendState = &blend,
-                     .pDynamicState = &dynamic,
-                     .layout = layout_handle,
-                 });
-    device.destroyShaderModule(vertex);
-    device.destroyShaderModule(module);
+    vk::PipelineDynamicStateCreateInfo dyn_ci{};
+    dyn_ci.pDynamicStates = dyn_states.data();
+    dyn_ci.dynamicStateCount = static_cast<u32>(dyn_states.size());
+
+    vk::GraphicsPipelineCreateInfo gp_info{};
+    gp_info.pNext = &rendering_ci;
+    gp_info.stageCount = u32(stages.size());
+    gp_info.pStages = stages.data();
+    gp_info.pVertexInputState = &vi_ci;
+    gp_info.pInputAssemblyState = &ia_ci;
+    gp_info.pViewportState = &vp_ci;
+    gp_info.pRasterizationState = &rs_ci;
+    gp_info.pMultisampleState = &ms_ci;
+    gp_info.pColorBlendState = &cb_ci;
+    gp_info.pDynamicState = &dyn_ci;
+    gp_info.layout = layout_handle;
+    const auto result = device.createGraphicsPipeline(nullptr, gp_info);
+    device.destroyShaderModule(vs_mod);
+    device.destroyShaderModule(fs_mod);
     if (result.result != vk::Result::eSuccess) {
         entry.valid = false;
         entry.error = "the pipeline was refused: " + vk::to_string(result.result);
@@ -667,70 +668,75 @@ void ModPasses::Render(vk::CommandBuffer cmdbuf, const Pass& pass, vk::Image inp
                        vk::ImageView input_view, vk::ImageLayout input_layout,
                        vk::Image output_image, vk::ImageView output_view,
                        vk::ImageLayout output_layout, vk::Extent2D size) const {
+    auto emit_barrier = [&](vk::Image img, vk::PipelineStageFlags2 src_st,
+                            vk::AccessFlags2 src_ac, vk::PipelineStageFlags2 dst_st,
+                            vk::AccessFlags2 dst_ac, vk::ImageLayout old_l,
+                            vk::ImageLayout new_l) {
+        vk::ImageMemoryBarrier2 barrier{};
+        barrier.srcStageMask = src_st;
+        barrier.srcAccessMask = src_ac;
+        barrier.dstStageMask = dst_st;
+        barrier.dstAccessMask = dst_ac;
+        barrier.oldLayout = old_l;
+        barrier.newLayout = new_l;
+        barrier.image = img;
+        barrier.subresourceRange = ColorRange;
+        vk::DependencyInfo dep{};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &barrier;
+        cmdbuf.pipelineBarrier2(dep);
+    };
     if (input_layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
-        const vk::ImageMemoryBarrier2 to_read{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            .oldLayout = input_layout,
-            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-            .image = input_image,
-            .subresourceRange = ColorRange,
-        };
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+        emit_barrier(input_image, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                     vk::AccessFlagBits2::eColorAttachmentWrite,
+                     vk::PipelineStageFlagBits2::eFragmentShader,
+                     vk::AccessFlagBits2::eShaderRead, input_layout,
+                     vk::ImageLayout::eShaderReadOnlyOptimal);
     }
     if (output_layout != vk::ImageLayout::eColorAttachmentOptimal) {
-        const vk::ImageMemoryBarrier2 to_attachment{
-            .srcStageMask = output_layout == vk::ImageLayout::eUndefined
-                                ? vk::PipelineStageFlagBits2::eNone
+        const bool from_undef = output_layout == vk::ImageLayout::eUndefined;
+        emit_barrier(output_image,
+                     from_undef ? vk::PipelineStageFlagBits2::eNone
                                 : vk::PipelineStageFlagBits2::eFragmentShader,
-            .srcAccessMask = output_layout == vk::ImageLayout::eUndefined
-                                 ? vk::AccessFlagBits2::eNone
-                                 : vk::AccessFlagBits2::eShaderRead,
-            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .oldLayout = output_layout,
-            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .image = output_image,
-            .subresourceRange = ColorRange,
-        };
-        cmdbuf.pipelineBarrier2(
-            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_attachment});
+                     from_undef ? vk::AccessFlagBits2::eNone : vk::AccessFlagBits2::eShaderRead,
+                     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                     vk::AccessFlagBits2::eColorAttachmentWrite, output_layout,
+                     vk::ImageLayout::eColorAttachmentOptimal);
     }
-    const vk::DescriptorImageInfo source{
-        .sampler = *sampler,
-        .imageView = input_view,
-        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-    };
-    const vk::WriteDescriptorSet write{
-        .dstBinding = 0,
-        .descriptorCount = 1,
-        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-        .pImageInfo = &source,
-    };
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pass.pipeline);
-    cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, float(size.width), float(size.height), 0.0f, 1.0f});
+    cmdbuf.setViewport(0, vk::Viewport{0.0f, 0.0f, static_cast<float>(size.width),
+                                       static_cast<float>(size.height), 0.0f, 1.0f});
     cmdbuf.setScissor(0, vk::Rect2D{{0, 0}, size});
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout_handle, 0, write);
+
+    vk::DescriptorImageInfo img_info{};
+    img_info.sampler = *sampler;
+    img_info.imageView = input_view;
+    img_info.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    vk::WriteDescriptorSet desc_write{};
+    desc_write.dstBinding = 0;
+    desc_write.descriptorCount = 1;
+    desc_write.descriptorType = vk::DescriptorType::eCombinedImageSampler;
+    desc_write.pImageInfo = &img_info;
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout_handle, 0, desc_write);
+
     PassPush push{};
     std::memcpy(push.params, pass.params.data(), sizeof(push.params));
-    push.width = float(size.width);
-    push.height = float(size.height);
+    push.width = static_cast<float>(size.width);
+    push.height = static_cast<float>(size.height);
     push.time = PassSeconds();
     cmdbuf.pushConstants(layout_handle, vk::ShaderStageFlagBits::eFragment, 0, sizeof(push), &push);
-    const vk::RenderingAttachmentInfo attachment{
-        .imageView = output_view,
-        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .loadOp = vk::AttachmentLoadOp::eDontCare,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-    };
-    cmdbuf.beginRendering({
-        .renderArea = {{0, 0}, size},
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &attachment,
-    });
+
+    vk::RenderingAttachmentInfo color_att{};
+    color_att.imageView = output_view;
+    color_att.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+    color_att.loadOp = vk::AttachmentLoadOp::eDontCare;
+    color_att.storeOp = vk::AttachmentStoreOp::eStore;
+    vk::RenderingInfo render_info{};
+    render_info.renderArea = vk::Rect2D{{0, 0}, size};
+    render_info.layerCount = 1;
+    render_info.colorAttachmentCount = 1;
+    render_info.pColorAttachments = &color_att;
+    cmdbuf.beginRendering(render_info);
     cmdbuf.draw(3, 1, 0, 0);
     cmdbuf.endRendering();
 }

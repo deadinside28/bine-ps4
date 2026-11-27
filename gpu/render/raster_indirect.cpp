@@ -209,19 +209,21 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         std::tie(checked_args, checked_offset) =
             indirect_guard->CheckDrawArgs(*buffer, base, stride, max_count, is_indexed);
     }
-    const auto& state = BeginRendering(pipeline, ctx);
-    CutPendingPassBefore(state);
+    const auto& render_state = BeginRendering(pipeline, ctx);
+    CutPendingPassBefore(render_state);
 
     BindVertexBuffers(pipeline, ctx);
     if (is_indexed) {
         BindIndexBuffer(0, ctx);
     }
 
-    const VideoCore::Buffer* count_buffer;
-    u64 count_offset;
+    const VideoCore::Buffer* count_buf = nullptr;
+    u64 count_off = 0;
     if (count_address != 0) {
-        std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4, false);
-        ctx.needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
+        const auto [buf, off] = buffer_cache.ObtainBuffer(count_address, 4, false);
+        count_buf = buf;
+        count_off = off;
+        ctx.needs_barrier |= runtime.IsBufferAccessed(count_buf, count_off, 4);
     }
 
     if (ctx.needs_barrier) {
@@ -230,15 +232,16 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
 
     ScaleToTarget(pipeline, ctx);
-    BeginDraw(pipeline, state, is_indexed, true, ctx);
+    BeginDraw(pipeline, render_state, is_indexed, true, ctx);
 
-    ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
-                                 : sizeof(VkDrawIndirectCommand)));
-    const Pipeline* const pipe = pipeline; // its handle taken where recorded
+    const u32 expected_stride =
+        is_indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+    ASSERT(stride == expected_stride);
+    const Pipeline* const pipe = pipeline;
     const vk::Buffer args = checked_args;
     const u64 args_offset = checked_offset;
-    const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
-    const u64 counts_offset = count_address != 0 ? count_offset : 0;
+    const vk::Buffer counts = count_address != 0 ? count_buf->Handle() : vk::Buffer{};
+    const u64 counts_offset = count_address != 0 ? count_off : 0;
     const auto* vs_crumb = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
     const auto* ps_crumb = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const Breadcrumbs::Crumb crumb{

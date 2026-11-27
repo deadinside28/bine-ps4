@@ -618,44 +618,35 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
         }
         // Bounded waits: the tick may not be submitted yet (the GPU command thread submits it
         // when it runs out of work), and a stop request must be seen.
-        const vk::SemaphoreWaitInfo wait_info = {
-            .semaphoreCount = 1,
-            .pSemaphores = &handle,
-            .pValues = &tick,
-        };
-        // bbport: a lost device ends the wait with a report (it spun here forever: the game froze
-        // with its sound playing, Steam Deck); 10 s without progress prints what is stuck once.
+        vk::SemaphoreWaitInfo wait_info{};
+        wait_info.semaphoreCount = 1;
+        wait_info.pSemaphores = &handle;
+        wait_info.pValues = &tick;
         const auto wait_start = std::chrono::steady_clock::now();
-        bool watched = false;
-        auto asked_at = wait_start - std::chrono::seconds(1);
+        bool watchdog_ran = false;
+        auto last_poke = wait_start - std::chrono::seconds(1);
         while (!token.stop_requested()) {
-            // Short waits first: a tick not handed to the GPU yet is asked for (below).
-            const vk::Result result = instance.GetDevice().waitSemaphores(&wait_info, 2'000'000);
-            if (result == vk::Result::eSuccess) {
+            constexpr u64 kPollNs = 2'000'000;
+            const vk::Result wait_rc = instance.GetDevice().waitSemaphores(&wait_info, kPollNs);
+            if (wait_rc == vk::Result::eSuccess) {
                 break;
             }
-            // The fence waits for work still being recorded, and the GPU command thread may be
-            // idle already (it submits for fences once when it runs out of work; a fence queued
-            // after that waited forever: a black screen, the guest polling the label). Ask it to
-            // submit, every 50 ms while this lasts.
-            if (result == vk::Result::eTimeout && !scheduler.IsSubmitted(tick) &&
-                std::chrono::steady_clock::now() - asked_at >= std::chrono::milliseconds(50)) {
-                asked_at = std::chrono::steady_clock::now();
-                // The signal thread (never stage A): PipeSignals() was always false here, and
-                // every request drained the draw pipe (~55/s with the pass pool).
+            const auto now = std::chrono::steady_clock::now();
+            if (wait_rc == vk::Result::eTimeout && !scheduler.IsSubmitted(tick) &&
+                now - last_poke >= std::chrono::milliseconds(50)) {
+                last_poke = now;
                 if (PipeSignalsEnabled()) {
-                    // An ordered task: the draw pipe need not be drained for it.
                     liverpool->SendLightCommand([this] { RequestSignalFlush(); });
                 } else {
                     liverpool->SendCommand([this] { Flush(); });
                 }
             }
-            if (result == vk::Result::eErrorDeviceLost) {
+            if (wait_rc == vk::Result::eErrorDeviceLost) {
                 Breadcrumbs::ReportDeviceLost("waiting for the GPU");
-                ASSERT_MSG(false, "Device lost while waiting for the GPU");
+                UNREACHABLE_MSG("GPU device lost during semaphore wait");
             }
-            if (!watched && std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(10)) {
-                watched = true;
+            if (!watchdog_ran && now - wait_start > std::chrono::seconds(10)) {
+                watchdog_ran = true;
                 GpuWatchdog(tick);
             }
         }

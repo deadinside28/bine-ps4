@@ -156,27 +156,26 @@ void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
 
     u8* const start = post_thread->Begin(size);
     u8* out = start;
-    auto& record = *reinterpret_cast<PostRecord*>(out);
-    record.pipeline = pipeline;
-    record.used_prepared = used_prepared;
-    record.ready_inv_epoch = ready_inv_epoch;
-    record.ready_req_seq = ready_req_seq;
-    record.index_offset = index_offset;
-    record.is_indexed = is_indexed ? 1 : 0;
-    record.full_regs = full_regs ? 1 : 0;
-    record.num_blocks = static_cast<u16>(num_blocks);
-    record.num_stages = num_stages;
-    record.num_sharp_stages = num_sharp_stages;
-    const bool attributes = sharps && sharps->vertex_attributes.valid;
-    record.attributes_info = attributes ? sharps->vertex_attributes.info : nullptr;
-    record.attribute_count = attributes ? sharps->vertex_attributes.count : 0;
-    record.guest_draw_addr = guest_draw_addr;
-    record.submit_stamp = submit_stamp;
-    record.ready_index =
-        ready_index != nullptr ? *ready_index : Vulkan::V2Ready::IndexBlock{};
-    record.dirty = dirty;
-    record.cb_extent = liverpool->last_cb_extent;
-    record.db_extent = liverpool->last_db_extent;
+    auto& rec = *reinterpret_cast<PostRecord*>(out);
+    rec.pipeline = pipeline;
+    rec.used_prepared = used_prepared;
+    rec.ready_inv_epoch = ready_inv_epoch;
+    rec.ready_req_seq = ready_req_seq;
+    rec.index_offset = index_offset;
+    rec.is_indexed = static_cast<u8>(is_indexed);
+    rec.full_regs = static_cast<u8>(full_regs);
+    rec.num_blocks = static_cast<u16>(num_blocks);
+    rec.num_stages = num_stages;
+    rec.num_sharp_stages = num_sharp_stages;
+    const bool has_attrs = sharps && sharps->vertex_attributes.valid;
+    rec.attributes_info = has_attrs ? sharps->vertex_attributes.info : nullptr;
+    rec.attribute_count = has_attrs ? sharps->vertex_attributes.count : 0;
+    rec.guest_draw_addr = guest_draw_addr;
+    rec.submit_stamp = submit_stamp;
+    rec.ready_index = ready_index ? *ready_index : Vulkan::V2Ready::IndexBlock{};
+    rec.dirty = dirty;
+    rec.cb_extent = liverpool->last_cb_extent;
+    rec.db_extent = liverpool->last_db_extent;
     out += sizeof(PostRecord);
     std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
     out += Align8(num_blocks * sizeof(u16));
@@ -184,10 +183,12 @@ void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
         std::memcpy(out, &regs, sizeof(Gcn::Regs));
         out += sizeof(Gcn::Regs);
     } else {
-        for (u32 i = 0; i < num_blocks; ++i) {
-            std::memcpy(out, regs.reg_array.data() + blocks[i] * Gcn::RegDirty::BlockWords,
-                        Gcn::RegDirty::BlockWords * sizeof(u32));
-            out += Gcn::RegDirty::BlockWords * sizeof(u32);
+        constexpr size_t kBlockBytes = Gcn::RegDirty::BlockWords * sizeof(u32);
+        for (u32 idx = 0; idx < num_blocks; ++idx) {
+            const u32* src_words =
+                regs.reg_array.data() + size_t(blocks[idx]) * Gcn::RegDirty::BlockWords;
+            std::memcpy(out, src_words, kBlockBytes);
+            out += kBlockBytes;
         }
     }
     for (const auto* stage : stages) {
@@ -214,10 +215,10 @@ void Rasterizer::EnqueuePostDraw(const GraphicsPipeline* pipeline,
             std::memcpy(out, entry.sharps.data(), entry.count * sizeof(Gcn::Buffer));
             out += entry.count * sizeof(Gcn::Buffer);
         }
-        if (attributes) {
+        if (has_attrs) {
             std::memcpy(out, sharps->vertex_attributes.sharps.data(),
-                        record.attribute_count * sizeof(Gcn::Buffer));
-            out += record.attribute_count * sizeof(Gcn::Buffer);
+                        rec.attribute_count * sizeof(Gcn::Buffer));
+            out += rec.attribute_count * sizeof(Gcn::Buffer);
         }
     }
     ASSERT(u32(out - start) <= size);

@@ -8,13 +8,13 @@
 // =0 turns it off; BB_DRIVER_PCACHE_MAX_MB (512 by default) bounds the loaded and saved size.
 #pragma once
 
-#include <condition_variable>
 #include <filesystem>
 #include <memory>
+#include <thread>
+#include <stop_token>
 #include <mutex>
 #include <shared_mutex>
-#include <stop_token>
-#include <thread>
+#include <condition_variable>
 
 #include "common/types.h"
 #include "vulkan/vk_common.h"
@@ -44,19 +44,11 @@ namespace DriverPcache {
 /// pSpecializationInfo-06849), which is not thread-safe: concurrent creations race and crash.
 class PipelineCreateLock {
 public:
-    explicit PipelineCreateLock(bool serialize) : serialize{serialize} {
-        if (serialize) {
-            CacheMutex().lock();
-        } else {
-            CacheMutex().lock_shared();
-        }
+    explicit PipelineCreateLock(bool exclusive) : exclusive_{exclusive} {
+        exclusive_ ? CacheMutex().lock() : CacheMutex().lock_shared();
     }
     ~PipelineCreateLock() {
-        if (serialize) {
-            CacheMutex().unlock();
-        } else {
-            CacheMutex().unlock_shared();
-        }
+        exclusive_ ? CacheMutex().unlock() : CacheMutex().unlock_shared();
     }
 
     PipelineCreateLock(const PipelineCreateLock&) = delete;
@@ -65,7 +57,7 @@ public:
     PipelineCreateLock& operator=(PipelineCreateLock&&) = delete;
 
 private:
-    bool serialize;
+    bool exclusive_;
 };
 
 /// Copies the cache to disk periodically and on destruction. The device and the cache must

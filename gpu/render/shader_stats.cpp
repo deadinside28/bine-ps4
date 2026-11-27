@@ -79,21 +79,19 @@ const char* StageName(u32 sw_stage) {
 }
 
 vk::ShaderStageFlags StageBit(u32 sw_stage) {
-    switch (static_cast<Shader::SwStage>(sw_stage)) {
-    case Shader::SwStage::Fragment:
-        return vk::ShaderStageFlagBits::eFragment;
-    case Shader::SwStage::TessellationControl:
-        return vk::ShaderStageFlagBits::eTessellationControl;
-    case Shader::SwStage::TessellationEval:
-        return vk::ShaderStageFlagBits::eTessellationEvaluation;
-    case Shader::SwStage::Vertex:
-        return vk::ShaderStageFlagBits::eVertex;
-    case Shader::SwStage::Geometry:
-        return vk::ShaderStageFlagBits::eGeometry;
-    case Shader::SwStage::Compute:
-        return vk::ShaderStageFlagBits::eCompute;
-    case Shader::SwStage::NumLogicalStages:
-        break;
+    static constexpr std::pair<Shader::SwStage, vk::ShaderStageFlagBits> map[] = {
+        {Shader::SwStage::Compute, vk::ShaderStageFlagBits::eCompute},
+        {Shader::SwStage::Geometry, vk::ShaderStageFlagBits::eGeometry},
+        {Shader::SwStage::Vertex, vk::ShaderStageFlagBits::eVertex},
+        {Shader::SwStage::TessellationEval, vk::ShaderStageFlagBits::eTessellationEvaluation},
+        {Shader::SwStage::TessellationControl, vk::ShaderStageFlagBits::eTessellationControl},
+        {Shader::SwStage::Fragment, vk::ShaderStageFlagBits::eFragment},
+    };
+    const auto target = static_cast<Shader::SwStage>(sw_stage);
+    for (const auto& [sw, vk_bit] : map) {
+        if (sw == target) {
+            return vk_bit;
+        }
     }
     return {};
 }
@@ -308,48 +306,53 @@ void LoadGcnOriginals(const fs::path& dir) {
             ++failed;
             continue;
         }
-        const u32* pc = input.code.data();
-        const u32* end = pc + input.code.size();
-        u32 instructions = 0;
-        while (pc < end) {
-            const u32* before = pc;
-            GcnIsa::Decode(pc);
-            if (pc <= before) {
+        const u32* cur = input.code.data();
+        const u32* finish = cur + input.code.size();
+        u32 insn_cnt = 0;
+        while (cur < finish) {
+            const u32* prev = cur;
+            GcnIsa::Decode(cur);
+            if (cur <= prev) {
                 break;
             }
-            ++instructions;
+            ++insn_cnt;
         }
-        const u64 permutation = HashCombine(input.pgm_hash, u64(input.perm_idx));
-        gcn_originals[{input.pgm_hash, permutation}] = {
-            .instructions = instructions,
-            .vgprs = input.runtime_info.props.num_allocated_vgprs,
-        };
+        const u64 perm_key = HashCombine(input.pgm_hash, static_cast<u64>(input.perm_idx));
+        gcn_originals.insert_or_assign(
+            std::pair{input.pgm_hash, perm_key},
+            GcnOriginal{
+                .instructions = insn_cnt,
+                .vgprs = input.runtime_info.props.num_allocated_vgprs,
+            });
         ++loaded;
     }
     std::printf("Shader stats: GCN originals: %u loaded, %u without code\n", loaded, failed);
 }
 
 bool WriteAll(const fs::path& path, std::span<const u8> bytes) {
-    std::ofstream file{path, std::ios::binary | std::ios::trunc};
-    file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
-    return bool(file);
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    if (!out) {
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return out.good();
 }
 
 bool IsWithin(const fs::path& child, const fs::path& parent) {
-    std::error_code ec;
-    auto c = fs::weakly_canonical(fs::absolute(child), ec);
-    if (ec) {
-        c = fs::absolute(child).lexically_normal();
-    }
-    auto p = fs::weakly_canonical(fs::absolute(parent), ec);
-    if (ec) {
-        p = fs::absolute(parent).lexically_normal();
-    }
+    auto canonical_or_norm = [](const fs::path& path) {
+        std::error_code ec;
+        const fs::path abs_path = fs::absolute(path);
+        const fs::path canon = fs::weakly_canonical(abs_path, ec);
+        return ec ? abs_path.lexically_normal() : canon;
+    };
+    const fs::path c = canonical_or_norm(child);
+    const fs::path p = canonical_or_norm(parent);
     auto ci = c.begin();
-    for (auto pi = p.begin(); pi != p.end(); ++pi, ++ci) {
-        if (ci == c.end() || *ci != *pi) {
+    for (const auto& seg : p) {
+        if (ci == c.end() || *ci != seg) {
             return false;
         }
+        ++ci;
     }
     return true;
 }

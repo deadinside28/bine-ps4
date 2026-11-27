@@ -89,21 +89,21 @@ struct HookDirectStateView {
     SpanDeltaTracker* delta = nullptr;
 };
 
-void ApplyHookWriteReg(HookDirectStateView& dst, u32 reg_word, u32 value) noexcept;
-void ApplyHookWriteRegRange(HookDirectStateView& dst, u32 first_word, u32 count,
-                            const u32* values) noexcept;
-void ApplyHookWriteUserData(HookDirectStateView& dst, u32 stage, u32 start_slot, u32 count,
-                            const u32* values, u32 hook_id) noexcept;
-void ApplyHookSetVsShader(HookDirectStateView& dst, const u32* vs_regs, u32 modifier) noexcept;
-void ApplyHookSetPsShader(HookDirectStateView& dst, const u32* ps_regs, bool sdk350) noexcept;
-void ApplyHookSetLsShader(HookDirectStateView& dst, const u32* ls_regs, u32 modifier) noexcept;
-void ApplyHookSetEsShader(HookDirectStateView& dst, const u32* es_regs, u32 modifier) noexcept;
-void ApplyHookSetGsShader(HookDirectStateView& dst, const u32* gs_regs) noexcept;
-void ApplyHookSetIndexBuffer(HookDirectStateView& dst, u64 index_addr) noexcept;
-void ApplyHookSetIndexSize(HookDirectStateView& dst, u32 index_size) noexcept;
-void ApplyHookSetNumInstances(HookDirectStateView& dst, u32 count) noexcept;
-void ApplyHookSetViewport(HookDirectStateView& dst, u32 vp_id, u32 dmin_bits, u32 dmax_bits,
-                          const u32* scale, const u32* offset) noexcept;
+void ApplyHookWriteReg(HookDirectStateView& view, u32 word_idx, u32 val) noexcept;
+void ApplyHookWriteRegRange(HookDirectStateView& view, u32 start_word, u32 num_words,
+                            const u32* vals) noexcept;
+void ApplyHookWriteUserData(HookDirectStateView& view, u32 sw_stage, u32 first_slot, u32 num_slots,
+                            const u32* vals, u32 hook_id) noexcept;
+void ApplyHookSetVsShader(HookDirectStateView& view, const u32* vs_words, u32 modifier) noexcept;
+void ApplyHookSetPsShader(HookDirectStateView& view, const u32* ps_words, bool is_sdk350) noexcept;
+void ApplyHookSetLsShader(HookDirectStateView& view, const u32* ls_words, u32 modifier) noexcept;
+void ApplyHookSetEsShader(HookDirectStateView& view, const u32* es_words, u32 modifier) noexcept;
+void ApplyHookSetGsShader(HookDirectStateView& view, const u32* gs_words) noexcept;
+void ApplyHookSetIndexBuffer(HookDirectStateView& view, u64 ib_addr) noexcept;
+void ApplyHookSetIndexSize(HookDirectStateView& view, u32 idx_bytes) noexcept;
+void ApplyHookSetNumInstances(HookDirectStateView& view, u32 inst_count) noexcept;
+void ApplyHookSetViewport(HookDirectStateView& view, u32 vp_idx, u32 dmin_raw, u32 dmax_raw,
+                          const u32* scale_words, const u32* offset_words) noexcept;
 /// Returns packet_bytes (0 if variable/unknown SDK and caller should leave cursor for WalkTo).
 [[nodiscard]] inline u32 RenderTargetPacketBytes(const u32* target, u32 sdk) noexcept {
     if (target == nullptr) {

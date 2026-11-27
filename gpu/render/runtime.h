@@ -51,20 +51,20 @@ public:
     /// The upscaler's scene targets: told about native accesses of the images they stand for.
     SceneTargets* scene_targets = nullptr;
 
-    void CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
-                    std::span<const vk::BufferCopy> copies);
-    void FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value);
+    void CopyBuffer(const VideoCore::Buffer* source, const VideoCore::Buffer* target,
+                    std::span<const vk::BufferCopy> regions);
+    void FillBuffer(const VideoCore::Buffer* target, u64 byte_offset, u64 byte_size, u32 fill_word);
     /// Copies from the game's memory itself (a guest memory chunk's buffer, written by the CPU)
-    /// into `dst`: uploads without a CPU copy.
-    void CopyFromGuestChunk(vk::Buffer src, const VideoCore::Buffer* dst,
-                            std::span<const vk::BufferCopy> copies);
-    /// `data` written into `dst` by the GPU in stream order (vkCmdUpdateBuffer pieces).
-    void UpdateBuffer(const VideoCore::Buffer* dst, u64 offset, std::span<const u8> data);
+    /// into `target`: uploads without a CPU copy.
+    void CopyFromGuestChunk(vk::Buffer source, const VideoCore::Buffer* target,
+                            std::span<const vk::BufferCopy> regions);
+    /// `bytes` written into `target` by the GPU in stream order (vkCmdUpdateBuffer pieces).
+    void UpdateBuffer(const VideoCore::Buffer* target, u64 byte_offset, std::span<const u8> bytes);
 
     /// Queues `image`'s transition for an access (true if a barrier was added).
-    bool Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
-                 vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
-                 std::optional<VideoCore::SubresourceRange> range = {},
+    bool Transit(VideoCore::Image* target, vk::ImageLayout new_layout,
+                 vk::PipelineStageFlags2 dst_stage_mask, vk::AccessFlags2 dst_access_mask,
+                 std::optional<VideoCore::SubresourceRange> sub_range = {},
                  std::source_location caller = std::source_location::current());
 
     /// BB_GPU_PROFILE: a profiler segment for a transfer of `image` while it lives; the
@@ -83,24 +83,24 @@ public:
 
     /// `format` (when not undefined) is the format of `copies`' image, which may differ from the
     /// guest's (texture replacement): the staging-buffer range tracking needs the copy's own.
-    void UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
-                     std::span<const vk::BufferImageCopy> copies,
-                     vk::Format format = vk::Format::eUndefined);
-    void DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
-                       std::span<const vk::BufferImageCopy> copies);
-    /// All common levels (and layers or depth slices) of `src` into `dst`.
-    void CopyImage(VideoCore::Image* src, VideoCore::Image* dst);
-    /// `src` (one level) into level `mip`, layer `slice` of `dst`.
-    void CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice);
+    void UploadImage(VideoCore::Image* target, const VideoCore::Buffer* source,
+                     std::span<const vk::BufferImageCopy> regions,
+                     vk::Format override_format = vk::Format::eUndefined);
+    void DownloadImage(VideoCore::Image* source, const VideoCore::Buffer* target,
+                       std::span<const vk::BufferImageCopy> regions);
+    /// All common levels (and layers or depth slices) of `source` into `target`.
+    void CopyImage(VideoCore::Image* source, VideoCore::Image* target);
+    /// `source` (one level) into level `mip_level`, layer `array_slice` of `target`.
+    void CopyMip(VideoCore::Image* source, VideoCore::Image* target, u32 mip_level, u32 array_slice);
     /// Between color and depth images (one of them may be multisampled depth).
-    void CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst);
-    void CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
-                          const VideoCore::SubresourceRange& range);
-    void ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
-                      const VideoCore::SubresourceRange& src_range,
-                      const VideoCore::SubresourceRange& dst_range);
-    void ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
-                    const vk::ClearValue& value);
+    void CopyColorAndDepth(VideoCore::Image* source, VideoCore::Image* target);
+    void CopyDepthStencil(VideoCore::Image* source, VideoCore::Image* target,
+                          const VideoCore::SubresourceRange& sub_range);
+    void ResolveImage(VideoCore::Image* source, VideoCore::Image* target,
+                      const VideoCore::SubresourceRange& src_sub_range,
+                      const VideoCore::SubresourceRange& dst_sub_range);
+    void ClearImage(VideoCore::Image* target, const VideoCore::SubresourceRange& sub_range,
+                    const vk::ClearValue& clear_val);
 
     /// Switches `image` to its backing with `num_samples` (made on first use), copying the
     /// contents over when `copy_backing`.
@@ -111,12 +111,12 @@ public:
     bool EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags add_usage,
                             bool need_mutable_any = false);
 
-    /// Records an access of [offset, offset + size) of `buffer` by commands just recorded.
-    void AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
-                      vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
-    /// Whether a barrier must come before reading (or with `check_read`, writing) the range.
-    bool IsBufferAccessed(const VideoCore::Buffer* buffer, u64 offset, u64 size,
-                          bool check_read = false);
+    /// Records an access of [byte_offset, byte_offset + byte_size) of `buf` by commands just recorded.
+    void AccessBuffer(const VideoCore::Buffer* buf, u64 byte_offset, u64 byte_size,
+                      vk::PipelineStageFlags2 stage_mask, vk::AccessFlags2 access_mask);
+    /// Whether a barrier must come before reading (or with `include_reads`, writing) the range.
+    bool IsBufferAccessed(const VideoCore::Buffer* buf, u64 byte_offset, u64 byte_size,
+                          bool include_reads = false);
     /// BB_LAYER_MEMORY: a shader reached memory through the page table (any buffer of the
     /// game's memory). A write there makes every later access wait for a barrier.
     void AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
@@ -182,10 +182,10 @@ private:
 public:
     /// A buffer range a command moved into the prelude reads or writes.
     struct PreludeRange {
-        const VideoCore::Buffer* buffer;
-        u64 offset;
-        u64 size;
-        bool write;
+        const VideoCore::Buffer* buffer{};
+        u64 offset{};
+        u64 size{};
+        bool write{};
     };
     /// BB_PASS_PRELUDE: whether a whole command touching only these buffer ranges (a dispatch with
     /// no image and no paged binding) may run before the open pass: no write overlaps anything

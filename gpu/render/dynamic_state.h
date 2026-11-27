@@ -7,21 +7,21 @@
 // turned on).
 #pragma once
 
-#include <algorithm>
-#include <array>
 #include <bit>
+#include <array>
+#include <algorithm>
 
 #include <boost/container/static_vector.hpp>
 
-#include "common/types.h"
-#include "gcn/regs_raster.h"
-#include "gcn/regs_targets.h"
 #include "vulkan/vk_common.h"
+#include "gcn/regs_targets.h"
+#include "gcn/regs_raster.h"
+#include "common/types.h"
 
 namespace Vulkan {
 
-using Viewports = boost::container::static_vector<vk::Viewport, Gcn::NUM_VIEWPORTS>;
 using Scissors = boost::container::static_vector<vk::Rect2D, Gcn::NUM_VIEWPORTS>;
+using Viewports = boost::container::static_vector<vk::Viewport, Gcn::NUM_VIEWPORTS>;
 using ColorWriteMasks = std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS>;
 
 /// BB_DYNSTATE_CHECK=1 (diagnostics): the scissor each command buffer really has, set by whom;
@@ -35,12 +35,15 @@ void Draw(vk::CommandBuffer cmd, const Viewports& viewports, const Scissors& sci
 } // namespace DynCheck
 
 struct StencilOps {
-    vk::StencilOp fail_op{};
-    vk::StencilOp pass_op{};
-    vk::StencilOp depth_fail_op{};
-    vk::CompareOp compare_op{};
+    vk::StencilOp fail{};
+    vk::StencilOp pass{};
+    vk::StencilOp zfail{};
+    vk::CompareOp compare{};
 
-    bool operator==(const StencilOps&) const = default;
+    friend bool operator==(const StencilOps& lhs, const StencilOps& rhs) noexcept {
+        return lhs.fail == rhs.fail && lhs.pass == rhs.pass && lhs.zfail == rhs.zfail &&
+               lhs.compare == rhs.compare;
+    }
 };
 
 class DynamicState {
@@ -96,101 +99,117 @@ public:
                 }
             });
         }
-        if (changed(DepthTestBit)) {
-            emit([v = depth_test](vk::CommandBuffer c) { c.setDepthTestEnable(v); });
-        }
-        if (changed(DepthWriteBit)) {
+        const auto emit_val = [&](Bit bit, const auto& val, auto fn) {
+            if (changed(bit)) {
+                emit([val, fn](vk::CommandBuffer c) { fn(c, val); });
+            }
+        };
+        emit_val(DepthTestBit, depth_test, [](vk::CommandBuffer c, bool v) {
+            c.setDepthTestEnable(v);
+        });
+        emit_val(DepthWriteBit, depth_write, [](vk::CommandBuffer c, bool v) {
             // Set even with the test off: a command buffer must have it.
-            emit([v = depth_write](vk::CommandBuffer c) { c.setDepthWriteEnable(v); });
-        }
-        if (changed(DepthCompareBit)) {
-            emit([v = depth_compare](vk::CommandBuffer c) { c.setDepthCompareOp(v); });
-        }
-        if (changed(DepthBoundsTestBit) && depth_bounds_supported) {
-            emit([v = depth_bounds_test](vk::CommandBuffer c) { c.setDepthBoundsTestEnable(v); });
-        }
-        if (changed(DepthBoundsBit) && depth_bounds_supported) {
-            emit([lo = depth_bounds[0], hi = depth_bounds[1]](vk::CommandBuffer c) {
-                c.setDepthBounds(lo, hi);
+            c.setDepthWriteEnable(v);
+        });
+        emit_val(DepthCompareBit, depth_compare, [](vk::CommandBuffer c, vk::CompareOp v) {
+            c.setDepthCompareOp(v);
+        });
+        if (depth_bounds_supported) {
+            emit_val(DepthBoundsTestBit, depth_bounds_test, [](vk::CommandBuffer c, bool v) {
+                c.setDepthBoundsTestEnable(v);
             });
+            if (changed(DepthBoundsBit)) {
+                emit([lo = depth_bounds[0], hi = depth_bounds[1]](vk::CommandBuffer c) {
+                    c.setDepthBounds(lo, hi);
+                });
+            }
         }
-        if (changed(DepthBiasEnableBit)) {
-            emit([v = depth_bias_enable](vk::CommandBuffer c) { c.setDepthBiasEnable(v); });
-        }
+        emit_val(DepthBiasEnableBit, depth_bias_enable, [](vk::CommandBuffer c, bool v) {
+            c.setDepthBiasEnable(v);
+        });
         if (changed(DepthBiasBit)) {
             emit([b = depth_bias](vk::CommandBuffer c) { c.setDepthBias(b[0], b[1], b[2]); });
         }
-        if (changed(StencilTestBit)) {
-            emit([v = stencil_test](vk::CommandBuffer c) { c.setStencilTestEnable(v); });
-        }
+        emit_val(StencilTestBit, stencil_test, [](vk::CommandBuffer c, bool v) {
+            c.setStencilTestEnable(v);
+        });
         // Per face, both faces in one command when both changed to the same value.
-        const auto per_face = [&](Bit front_bit, Bit back_bit, const auto& front,
-                                  const auto& back, auto set) {
-            const bool f = changed(front_bit);
-            const bool b = changed(back_bit);
-            if (f && b && front == back) {
-                emit([v = front, set](vk::CommandBuffer c) { set(c, Face::eFrontAndBack, v); });
+        auto emit_face_state = [&](Bit fbit, Bit bbit, const auto& fval, const auto& bval,
+                                   auto setter) {
+            const bool f_dirty = changed(fbit);
+            const bool b_dirty = changed(bbit);
+            if (f_dirty && b_dirty && fval == bval) {
+                emit([val = fval, setter](vk::CommandBuffer cb) {
+                    setter(cb, Face::eFrontAndBack, val);
+                });
                 return;
             }
-            if (f) {
-                emit([v = front, set](vk::CommandBuffer c) { set(c, Face::eFront, v); });
+            if (f_dirty) {
+                emit([val = fval, setter](vk::CommandBuffer cb) {
+                    setter(cb, Face::eFront, val);
+                });
             }
-            if (b) {
-                emit([v = back, set](vk::CommandBuffer c) { set(c, Face::eBack, v); });
+            if (b_dirty) {
+                emit([val = bval, setter](vk::CommandBuffer cb) {
+                    setter(cb, Face::eBack, val);
+                });
             }
         };
-        per_face(StencilFrontOpsBit, StencilBackOpsBit, stencil_ops[0], stencil_ops[1],
-                 [](vk::CommandBuffer c, Face face, const StencilOps& o) {
-                     c.setStencilOp(face, o.fail_op, o.pass_op, o.depth_fail_op, o.compare_op);
-                 });
-        per_face(StencilFrontRefBit, StencilBackRefBit, stencil_reference[0],
-                 stencil_reference[1],
-                 [](vk::CommandBuffer c, Face face, u32 v) { c.setStencilReference(face, v); });
-        per_face(StencilFrontWriteBit, StencilBackWriteBit, stencil_write_mask[0],
-                 stencil_write_mask[1],
-                 [](vk::CommandBuffer c, Face face, u32 v) { c.setStencilWriteMask(face, v); });
-        per_face(StencilFrontCompareBit, StencilBackCompareBit, stencil_compare_mask[0],
-                 stencil_compare_mask[1],
-                 [](vk::CommandBuffer c, Face face, u32 v) { c.setStencilCompareMask(face, v); });
-        if (changed(PrimitiveRestartBit)) {
-            emit([v = primitive_restart](vk::CommandBuffer c) { c.setPrimitiveRestartEnable(v); });
+        if (changed(StencilFrontOpsBit) || changed(StencilBackOpsBit)) {
+            emit_face_state(
+                StencilFrontOpsBit, StencilBackOpsBit, stencil_ops[0], stencil_ops[1],
+                [](vk::CommandBuffer cb, Face f, const StencilOps& op) {
+                    cb.setStencilOp(f, op.fail, op.pass, op.zfail, op.compare);
+                });
         }
-        if (changed(RasterizerDiscardBit)) {
-            emit([v = rasterizer_discard](vk::CommandBuffer c) {
-                c.setRasterizerDiscardEnable(v);
-            });
-        }
-        if (changed(CullModeBit)) {
-            emit([v = cull_mode](vk::CommandBuffer c) { c.setCullMode(v); });
-        }
-        if (changed(FrontFaceBit)) {
-            emit([v = front_face](vk::CommandBuffer c) { c.setFrontFace(v); });
-        }
+        emit_face_state(
+            StencilFrontRefBit, StencilBackRefBit, stencil_reference[0], stencil_reference[1],
+            [](vk::CommandBuffer cb, Face f, u32 ref) { cb.setStencilReference(f, ref); });
+        emit_face_state(
+            StencilFrontWriteBit, StencilBackWriteBit, stencil_write_mask[0], stencil_write_mask[1],
+            [](vk::CommandBuffer cb, Face f, u32 mask) { cb.setStencilWriteMask(f, mask); });
+        emit_face_state(
+            StencilFrontCompareBit, StencilBackCompareBit, stencil_compare_mask[0],
+            stencil_compare_mask[1],
+            [](vk::CommandBuffer cb, Face f, u32 mask) { cb.setStencilCompareMask(f, mask); });
+        emit_val(PrimitiveRestartBit, primitive_restart, [](vk::CommandBuffer c, bool v) {
+            c.setPrimitiveRestartEnable(v);
+        });
+        emit_val(RasterizerDiscardBit, rasterizer_discard, [](vk::CommandBuffer c, bool v) {
+            c.setRasterizerDiscardEnable(v);
+        });
+        emit_val(CullModeBit, cull_mode, [](vk::CommandBuffer c, vk::CullModeFlags v) {
+            c.setCullMode(v);
+        });
+        emit_val(FrontFaceBit, front_face, [](vk::CommandBuffer c, vk::FrontFace v) {
+            c.setFrontFace(v);
+        });
         if (changed(BlendConstantsBit)) {
             emit([v = blend_constants](vk::CommandBuffer c) { c.setBlendConstants(v.data()); });
         }
         if (changed(ColorWriteMasksBit) && color_write_mask_supported) {
             emit([v = color_write_masks](vk::CommandBuffer c) { c.setColorWriteMaskEXT(0, v); });
         }
-        if (changed(LineWidthBit)) {
-            emit([v = line_width](vk::CommandBuffer c) { c.setLineWidth(v); });
-        }
+        emit_val(LineWidthBit, line_width, [](vk::CommandBuffer c, float v) { c.setLineWidth(v); });
         if (changed(FeedbackLoopBit) && feedback_loop_supported) {
             emit([v = feedback_loop](vk::CommandBuffer c) {
                 c.setAttachmentFeedbackLoopEnableEXT(v ? vk::ImageAspectFlagBits::eColor
                                                        : vk::ImageAspectFlagBits::eNone);
             });
         }
-        if (changed(DepthClipEnableBit) && depth_clip_enable_supported) {
-            emit([v = depth_clip_enable](vk::CommandBuffer c) { c.setDepthClipEnableEXT(v); });
-        }
-        if (changed(DepthClipNegativeOneToOneBit) && depth_clip_neg_one_to_one_supported) {
-            emit([v = depth_clip_negative_one_to_one](vk::CommandBuffer c) {
-                c.setDepthClipNegativeOneToOneEXT(v);
+        if (depth_clip_enable_supported) {
+            emit_val(DepthClipEnableBit, depth_clip_enable, [](vk::CommandBuffer c, bool v) {
+                c.setDepthClipEnableEXT(v);
             });
         }
-        if (changed(DepthClampEnableBit) && depth_clamp_enable_supported) {
-            emit([v = depth_clamp_enable](vk::CommandBuffer c) { c.setDepthClampEnableEXT(v); });
+        if (depth_clip_neg_one_to_one_supported) {
+            emit_val(DepthClipNegativeOneToOneBit, depth_clip_negative_one_to_one,
+                     [](vk::CommandBuffer c, bool v) { c.setDepthClipNegativeOneToOneEXT(v); });
+        }
+        if (depth_clamp_enable_supported) {
+            emit_val(DepthClampEnableBit, depth_clamp_enable, [](vk::CommandBuffer c, bool v) {
+                c.setDepthClampEnableEXT(v);
+            });
         }
         dirty &= ~pending;
     }
@@ -370,8 +389,8 @@ public:
         mix_f(depth_bias[1]);
         mix_f(depth_bias[2]);
         for (const auto& ops : stencil_ops) {
-            mix(u64(ops.fail_op) | (u64(ops.pass_op) << 8) | (u64(ops.depth_fail_op) << 16) |
-                (u64(ops.compare_op) << 24));
+            mix(u64(ops.fail) | (u64(ops.pass) << 8) | (u64(ops.zfail) << 16) |
+                (u64(ops.compare) << 24));
         }
         for (u32 i = 0; i < 2; ++i) {
             mix(stencil_reference[i]);
@@ -398,32 +417,32 @@ public:
     }
 
 private:
-    u32 dirty = 0;
+    u32 dirty{0};
+    float line_width{0.0f};
     Viewports viewports{};
     Scissors scissors{};
-    bool depth_test = false;
-    bool depth_write = false;
     vk::CompareOp depth_compare{};
-    bool depth_bounds_test = false;
+    vk::CullModeFlags cull_mode{};
+    vk::FrontFace front_face{};
     std::array<float, 2> depth_bounds{};
-    bool depth_bias_enable = false;
     std::array<float, 3> depth_bias{}; ///< constant, clamp, slope
-    bool stencil_test = false;
+    std::array<float, 4> blend_constants{};
+    ColorWriteMasks color_write_masks{};
     std::array<StencilOps, 2> stencil_ops{}; ///< front, back
     std::array<u32, 2> stencil_reference{};
     std::array<u32, 2> stencil_write_mask{};
     std::array<u32, 2> stencil_compare_mask{};
-    bool primitive_restart = false;
-    bool rasterizer_discard = false;
-    vk::CullModeFlags cull_mode{};
-    vk::FrontFace front_face{};
-    std::array<float, 4> blend_constants{};
-    ColorWriteMasks color_write_masks{};
-    float line_width = 0.0f;
-    bool feedback_loop = false;
-    bool depth_clip_enable = false;
-    bool depth_clip_negative_one_to_one = false;
-    bool depth_clamp_enable = false;
+    bool depth_test{false};
+    bool depth_write{false};
+    bool depth_bounds_test{false};
+    bool depth_bias_enable{false};
+    bool stencil_test{false};
+    bool primitive_restart{false};
+    bool rasterizer_discard{false};
+    bool feedback_loop{false};
+    bool depth_clip_enable{false};
+    bool depth_clip_negative_one_to_one{false};
+    bool depth_clamp_enable{false};
 };
 
 } // namespace Vulkan

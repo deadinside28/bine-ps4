@@ -65,27 +65,29 @@ void BlobStore::Close() {
     LOG_INFO(Render, "Pipeline cache written");
 }
 
-std::filesystem::path BlobStore::PathOf(BlobType type, const std::string& name) const {
-    return dir / (name + Extension(type));
+std::filesystem::path BlobStore::PathOf(BlobType kind, const std::string& key) const {
+    return dir / (key + Extension(kind));
 }
 
-bool BlobStore::Save(BlobType type, const std::string& name, std::vector<u8>&& data) {
-    return opened && Queue(PathOf(type, name), {}, &data);
+bool BlobStore::Save(BlobType kind, const std::string& key, std::vector<u8>&& payload) {
+    return opened && Queue(PathOf(kind, key), {}, &payload);
 }
 
-bool BlobStore::Save(BlobType type, const std::string& name, std::vector<u32>&& data) {
-    return opened && Queue(PathOf(type, name),
-                           {reinterpret_cast<const u8*>(data.data()), data.size() * sizeof(u32)},
-                           nullptr);
+bool BlobStore::Save(BlobType kind, const std::string& key, std::vector<u32>&& payload) {
+    const std::span<const u8> raw_bytes{reinterpret_cast<const u8*>(payload.data()),
+                                        payload.size() * sizeof(u32)};
+    return opened && Queue(PathOf(kind, key), raw_bytes, nullptr);
 }
 
 bool BlobStore::Queue(std::filesystem::path path, std::span<const u8> bytes,
                       std::vector<u8>* owned) {
-    Write write{std::move(path), owned ? std::move(*owned)
-                                       : std::vector<u8>(bytes.begin(), bytes.end())};
+    Write entry{
+        owned ? std::move(*owned) : std::vector<u8>(bytes.begin(), bytes.end()),
+        std::move(path),
+    };
     {
-        std::scoped_lock lk{mutex};
-        queue.push_back(std::move(write));
+        std::scoped_lock guard{mutex};
+        queue.push_back(std::move(entry));
     }
     cv.notify_one();
     return true;
@@ -93,36 +95,35 @@ bool BlobStore::Queue(std::filesystem::path path, std::span<const u8> bytes,
 
 void BlobStore::Writer(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:PipeCacheIO");
-    std::unique_lock lk{mutex};
-    for (;;) {
-        cv.wait(lk, [&] { return !queue.empty() || stop.stop_requested(); });
+    std::unique_lock guard{mutex};
+    while (true) {
+        cv.wait(guard, [&] { return stop.stop_requested() || !queue.empty(); });
         if (queue.empty()) {
-            return; // stopping with nothing left to write
+            return;
         }
-        Write write = std::move(queue.front());
+        Write next = std::move(queue.front());
         queue.pop_front();
-        lk.unlock();
-        WriteFile(write);
-        lk.lock();
+        guard.unlock();
+        WriteFile(next);
+        guard.lock();
     }
 }
 
 void BlobStore::WriteFile(const Write& write) {
-    using namespace Common::FS;
-    auto temp = write.path;
-    temp += ".tmp";
-    bool written = false;
+    auto tmp_path = write.path;
+    tmp_path += ".tmp";
+    bool ok = false;
     {
-        const IOFile file{temp, FileAccessMode::Create};
-        written = file.IsOpen() && file.Write(write.bytes) == write.bytes.size();
+        const Common::FS::IOFile out{tmp_path, Common::FS::FileAccessMode::Create};
+        ok = out.IsOpen() && out.Write(write.bytes) == write.bytes.size();
     }
     std::error_code ec;
-    if (written) {
-        std::filesystem::rename(temp, write.path, ec);
+    if (ok) {
+        std::filesystem::rename(tmp_path, write.path, ec);
     }
-    if (!written || ec) {
+    if (!ok || ec) {
         LOG_ERROR(Render, "Failed to write {}", write.path.string());
-        std::filesystem::remove(temp, ec);
+        std::filesystem::remove(tmp_path, ec);
     }
 }
 
@@ -131,14 +132,13 @@ void BlobStore::LoadInto(BlobType type, const std::string& name, std::vector<T>&
     if (!opened) {
         return;
     }
-    using namespace Common::FS;
-    const IOFile file{PathOf(type, name), FileAccessMode::Read};
-    if (!file.IsOpen()) {
+    const Common::FS::IOFile in{PathOf(type, name), Common::FS::FileAccessMode::Read};
+    if (!in.IsOpen()) {
         data.clear();
         return;
     }
-    data.resize(file.GetSize() / sizeof(T));
-    file.Read(data);
+    data.resize(in.GetSize() / sizeof(T));
+    in.Read(data);
 }
 
 void BlobStore::Load(BlobType type, const std::string& name, std::vector<u8>& data) {
@@ -151,19 +151,19 @@ void BlobStore::Load(BlobType type, const std::string& name, std::vector<u32>& d
 
 void BlobStore::ForEachBlob(BlobType type,
                             const std::function<void(std::vector<u8>&& data)>& func) {
-    const std::string ext = Extension(type);
+    const std::string target_ext = Extension(type);
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator{dir, ec}) {
-        if (entry.path().extension() != ext) {
+    for (const auto& item : std::filesystem::directory_iterator{dir, ec}) {
+        if (item.path().extension() != target_ext) {
             continue;
         }
-        using namespace Common::FS;
-        const IOFile file{entry.path(), FileAccessMode::Read};
-        if (file.IsOpen()) {
-            std::vector<u8> data(file.GetSize());
-            file.Read(data);
-            func(std::move(data));
+        const Common::FS::IOFile in{item.path(), Common::FS::FileAccessMode::Read};
+        if (!in.IsOpen()) {
+            continue;
         }
+        std::vector<u8> buf(in.GetSize());
+        in.Read(buf);
+        func(std::move(buf));
     }
 }
 
