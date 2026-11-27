@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -19,6 +20,7 @@
 #include <xxhash.h>
 
 #include "bbport_button_prompts.h"
+#include "shim/bb_env.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
@@ -489,14 +491,24 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     const u32 buffer_begin = buffer_infos.size();
     const u32 write_begin = write_index;
     const auto flat = stage.FlatUserData();
-    // Bloodborne's display pass (fragment shader 0x38d65b32): image 1 is the LUT every byte of
+    // Display LUT pass (configured via BB_DISPLAY_LUT_HASH): image 1 is the LUT every byte of
     // the finished frame goes through, sampler 0 reads it. The old path notes it in
     // Rasterizer::NoteDisplayLut from its image_infos; the v2 plan orders its slots by first
     // use, not by the old info's index, so the LUT is matched by its T# type (the stage's only
     // 1-D array image) and its only sampler. The sharp words themselves are not compared: the
     // old info's GetSharp applies the sharp post ops, which the resolved dwords do not have.
-    constexpr u64 display_lut_program = 0x38d65b32ull;
-    const bool note_display_lut = stage.pgm_hash == display_lut_program &&
+    static const u64 display_lut_program = [] {
+        if (const char* env = bb_env("BB_DISPLAY_LUT_HASH"); env && *env) {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(env, &end, 0);
+            if (end != env) {
+                return static_cast<u64>(parsed);
+            }
+        }
+        return u64{0};
+    }();
+    const bool note_display_lut = display_lut_program != 0 &&
+                                  stage.pgm_hash == display_lut_program &&
                                   stage.images.size() == 2 && stage.samplers.size() == 1;
     vk::ImageView display_lut_view{};
     vk::Sampler display_lut_sampler_handle{};

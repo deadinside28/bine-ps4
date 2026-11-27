@@ -116,13 +116,8 @@ const HashList& AllowedHashes() {
     return list;
 }
 
-/// Bloodborne programs whose v2 modules corrupt the frame. The fragment programs of the
-/// 2026-11-04 bisection (1616-1794 draws of the Hunter's Dream) are fixed by the merged
-/// VM-export discard and EXEC-masked writeback: with every one of the scene's 48 fragment
-/// programs on v2 the frame matches the old path. The copy compute program (fefebf9f) needed
-/// BB_SHADER_V2_COMPUTE=1 to corrupt it; its paged bindings now refuse it per dispatch (the
-/// module cache key includes the paged state, v2_bind_compute.cpp), so nothing is denied here.
-/// An explicit BB_SHADER_V2_DENY list still lets one program be held back for a bisection.
+/// Programs whose v2 modules are built-in denied. Currently empty: an explicit
+/// BB_SHADER_V2_DENY list still lets individual programs be held back for bisection.
 constexpr std::array<u64, 0> BuiltinDenyHashes = {};
 
 const HashList& DeniedHashes() {

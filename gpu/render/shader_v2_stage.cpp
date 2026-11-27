@@ -460,10 +460,10 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     }
     // The module's set-1 arrays: every sampled kind with BB_V2_BINDLESS_ALL (default 1).
     out.bindless_all = ShaderV2::BindlessAll();
-    // Bloodborne's display LUT pass (0x38d65b32: a 1025x3 1D-array LUT plus the
-    // FrameGeneration::NoteDisplayLut capture in the binder) needs no refusal of its own any
-    // more: the LUT is an ImageSpecialization (Dim1D, arrayed) and v2_bind_image.cpp notes it
-    // like the old path. BB_V2_EXTENDED_IMAGES=0 keeps the whole class on the old module.
+    // Display LUT passes (1D-array LUT plus FrameGeneration::NoteDisplayLut capture in the
+    // binder) need no refusal of their own any more: the LUT is an ImageSpecialization (Dim1D,
+    // arrayed) and v2_bind_image.cpp notes it like the old path. BB_V2_EXTENDED_IMAGES=0 keeps
+    // the whole class on the old module.
     // A host without fragment-shader barycentrics (Pascal) cannot interpolate an integer
     // attribute exactly: the IR pass scales its truncations (interpolated_integer_pass in the old
     // backend). The stage flag is module content, so the hash below separates the two modules.

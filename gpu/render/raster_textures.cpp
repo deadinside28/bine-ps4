@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include "shim/bb_env.h"
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <chrono>
@@ -111,14 +112,24 @@ bool Rasterizer::TransitSampled(VideoCore::Image& bine_image,
     return bine_result;
 }
 
-/// Bloodborne's display pass (fragment shader 0x38d65b32): image 1 is the LUT each byte of the
-/// finished frame goes through, sampler 0 reads it. Noted for frame generation's frames.
+/// Display LUT pass: image 1 is the LUT each byte of the finished frame goes through, sampler 0
+/// reads it. Noted for frame generation's frames when BB_DISPLAY_LUT_HASH matches.
 void Rasterizer::NoteDisplayLut(const Shader::Info& bine_stage, u32 bine_firstImageIdx,
                                 const DrawBindingContext& bine_ctx) {
     const auto& bine_imageInfos = bine_ctx.image_infos;
-    constexpr u64 bine_displayLutShader = 0x38d65b32;
-    if (bine_stage.pgm_hash != bine_displayLutShader || bine_stage.images.size() != 2 ||
-        bine_stage.samplers.size() != 1 || bine_imageInfos.size() < bine_firstImageIdx + 3) {
+    static const u64 bine_displayLutShader = [] {
+        if (const char* env = bb_env("BB_DISPLAY_LUT_HASH"); env && *env) {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(env, &end, 0);
+            if (end != env) {
+                return static_cast<u64>(parsed);
+            }
+        }
+        return u64{0};
+    }();
+    if (bine_displayLutShader == 0 || bine_stage.pgm_hash != bine_displayLutShader ||
+        bine_stage.images.size() != 2 || bine_stage.samplers.size() != 1 ||
+        bine_imageInfos.size() < bine_firstImageIdx + 3) {
         return;
     }
     static bool bine_told = false;

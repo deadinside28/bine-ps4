@@ -1017,7 +1017,8 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& bine_desc, const 
         BbGnmObjects::CountVsharp(bine_address, u32(bine_vsharp.GetDataFmt()), bine_vsharp.GetStride(),
                                   bine_vsharp.num_records);
     }
-    if (bine_vsharp.GetSize() == 864 && gbuffer_draw &&
+    const u32 camera_ubo_size = camera_motion ? camera_motion->CameraUboSize() : 0;
+    if (camera_ubo_size != 0 && bine_vsharp.GetSize() == camera_ubo_size && gbuffer_draw &&
         (!V2JitterShader::Enabled() ||
          (!camera_motion->HasPassCamera() && !camera_motion->IsSidePass())) &&
         memory->IsValidGpuMapping(bine_address, 0)) {
@@ -1256,7 +1257,8 @@ void Rasterizer::BindBuffers(const Shader::Info& bine_stage, const PreparedStage
                                            : bine_ring->offset;
             const u64 bine_adjust = bine_ring->direct != nullptr ? bine_ring->direct_offset - bine_offsetAligned : 0;
             if (!bine_desc.IsSpecial()) {
-                if (bine_ring->size == 864 && gbuffer_draw &&
+                const u32 camera_ubo_size = camera_motion ? camera_motion->CameraUboSize() : 0;
+                if (camera_ubo_size != 0 && bine_ring->size == camera_ubo_size && gbuffer_draw &&
                     (!V2JitterShader::Enabled() ||
                      (!camera_motion->HasPassCamera() && !camera_motion->IsSidePass())) &&
                     memory->IsValidGpuMapping(bine_ring->address, 0)) {

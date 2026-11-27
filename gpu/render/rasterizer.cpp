@@ -45,7 +45,7 @@
 #include "render/pass_pool.h"
 #include "render/pass_record.h"
 #include "gnm_lib/bbport_game_async.h"
-#include "upscale/inf_display_fsr1.h"
+#include "platforms/ps4/render/inf_display_fsr1.h"
 #include "upscale/upscaler_hints.h"
 #include <vk_mem_alloc.h>
 

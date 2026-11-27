@@ -5,7 +5,9 @@
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
+#include "shim/bb_env.h"
 #include "cp/command_processor.h"
 #include "gcn/regs.h"
 #include "gnm_lib/bbport_gnm_ready.h"
@@ -24,6 +26,20 @@
 
 namespace Vulkan {
 namespace {
+
+[[nodiscard]] u64 DisplayLutProgramHash() noexcept {
+    static const u64 hash = [] {
+        if (const char* env = bb_env("BB_DISPLAY_LUT_HASH"); env && *env) {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(env, &end, 0);
+            if (end != env) {
+                return static_cast<u64>(parsed);
+            }
+        }
+        return u64{0};
+    }();
+    return hash;
+}
 
 [[nodiscard]] BineReadyDescriptorBinding ToBineDescriptor(
     const ShaderV2::DescriptorBinding& d) noexcept {
@@ -85,8 +101,10 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     }
     const bool multistage_unavailable =
         multistage && (!ShaderV2::ReadyGeomTessWanted() || !V2Ready::FlatRootsUsable());
+    const u64 display_lut_hash = DisplayLutProgramHash();
     if (suppress_ready_ || !V2Ready::Available() || multistage_unavailable ||
-        !ShaderV2::Allowed(info.pgm_hash) || info.pgm_hash == 0x38d65b32ull) {
+        !ShaderV2::Allowed(info.pgm_hash) ||
+        (display_lut_hash != 0 && info.pgm_hash == display_lut_hash)) {
         if (out_reason != nullptr) {
             *out_reason = (!V2Ready::Available() || multistage_unavailable)
                             ? ShaderV2::ReadyRefusal::ReadyUnavailable
