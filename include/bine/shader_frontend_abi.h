@@ -61,6 +61,75 @@ typedef enum BineShaderResourceKind {
     BINE_SHADER_RESOURCE_GDS           = 8
 } BineShaderResourceKind;
 
+/* Resource usage bitmask matching `GcnV2::Core::ResourceUsage`. */
+typedef enum BineShaderResourceUsage {
+    BINE_SHADER_USAGE_READ              = 0x0001u,
+    BINE_SHADER_USAGE_WRITE             = 0x0002u,
+    BINE_SHADER_USAGE_ATOMIC            = 0x0004u,
+    BINE_SHADER_USAGE_SAMPLE            = 0x0008u,
+    BINE_SHADER_USAGE_GATHER            = 0x0010u,
+    BINE_SHADER_USAGE_LOAD              = 0x0020u,
+    BINE_SHADER_USAGE_STORE             = 0x0040u,
+    BINE_SHADER_USAGE_QUERY             = 0x0080u,
+    BINE_SHADER_USAGE_COMPARE           = 0x0100u,
+    BINE_SHADER_USAGE_FORMATTED         = 0x0200u,
+    BINE_SHADER_USAGE_TYPED             = 0x0400u,
+    BINE_SHADER_USAGE_R128              = 0x0800u,
+    BINE_SHADER_USAGE_ARRAY             = 0x1000u,
+    BINE_SHADER_USAGE_GATHER_LEVEL_ZERO = 0x2000u
+} BineShaderResourceUsage;
+
+/* Image dimensionality matching `GcnV2::Core::ImageDim`. */
+typedef enum BineShaderImageDim {
+    BINE_SHADER_IMAGE_DIM_1D = 0,
+    BINE_SHADER_IMAGE_DIM_2D = 1,
+    BINE_SHADER_IMAGE_DIM_3D = 2
+} BineShaderImageDim;
+
+/* Sampled texel numeric class matching `GcnV2::Core::SampleClass`. */
+typedef enum BineShaderSampleClass {
+    BINE_SHADER_SAMPLE_CLASS_FLOAT = 0,
+    BINE_SHADER_SAMPLE_CLASS_UINT  = 1,
+    BINE_SHADER_SAMPLE_CLASS_SINT  = 2
+} BineShaderSampleClass;
+
+/* Component swizzle mapping matching `GcnV2::Core::ComponentSwizzle`. */
+typedef enum BineShaderComponentSwizzle {
+    BINE_SHADER_SWIZZLE_ZERO  = 0,
+    BINE_SHADER_SWIZZLE_ONE   = 1,
+    BINE_SHADER_SWIZZLE_RED   = 4,
+    BINE_SHADER_SWIZZLE_GREEN = 5,
+    BINE_SHADER_SWIZZLE_BLUE  = 6,
+    BINE_SHADER_SWIZZLE_ALPHA = 7
+} BineShaderComponentSwizzle;
+
+/* System value kind matching `GcnV2::Core::SystemValueKind`. */
+typedef enum BineShaderSystemValueKind {
+    BINE_SHADER_SYSVAL_NONE                   = 0,
+    BINE_SHADER_SYSVAL_POSITION               = 1,
+    BINE_SHADER_SYSVAL_FRAG_COORD             = 2,
+    BINE_SHADER_SYSVAL_FRONT_FACING           = 3,
+    BINE_SHADER_SYSVAL_INVOCATION_ID          = 4,
+    BINE_SHADER_SYSVAL_VERTEX_ID              = 5,
+    BINE_SHADER_SYSVAL_INSTANCE_ID            = 6,
+    BINE_SHADER_SYSVAL_PRIMITIVE_ID           = 7,
+    BINE_SHADER_SYSVAL_TESS_COORD             = 8,
+    BINE_SHADER_SYSVAL_POINT_SIZE             = 9,
+    BINE_SHADER_SYSVAL_LAYER                  = 10,
+    BINE_SHADER_SYSVAL_VIEWPORT_INDEX         = 11,
+    BINE_SHADER_SYSVAL_CLIP_DISTANCE          = 12,
+    BINE_SHADER_SYSVAL_CULL_DISTANCE          = 13,
+    BINE_SHADER_SYSVAL_SAMPLE_ID              = 14,
+    BINE_SHADER_SYSVAL_SAMPLE_MASK            = 15,
+    BINE_SHADER_SYSVAL_LOCAL_INVOCATION_ID    = 16,
+    BINE_SHADER_SYSVAL_WORKGROUP_ID           = 17,
+    BINE_SHADER_SYSVAL_LOCAL_INVOCATION_INDEX = 18,
+    BINE_SHADER_SYSVAL_SUBGROUP_LANE          = 19,
+    BINE_SHADER_SYSVAL_BASE_VERTEX            = 20,
+    BINE_SHADER_SYSVAL_BASE_INSTANCE          = 21,
+    BINE_SHADER_SYSVAL_ANCILLARY              = 22
+} BineShaderSystemValueKind;
+
 /* Flat register bank description compatible with `GcnV2::Ir::RegBankDesc`. */
 typedef struct BineShaderRegBankDesc {
     uint8_t id;
@@ -202,6 +271,37 @@ static inline void bine_shader_resource_desc_init(BineShaderResourceDesc *desc) 
     bine_base_zero(desc, sizeof(*desc));
     desc->struct_size = (uint32_t)sizeof(*desc);
     desc->abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+}
+
+/* Optional packed metadata inside `BineShaderResourceDesc` (preserves 56-byte ABI layout). */
+#define BINE_SHADER_RES_DIM_MASK           0xFFu
+#define BINE_SHADER_RES_STORAGE_FMT_SHIFT  8u
+#define BINE_SHADER_RES_STORAGE_FMT_MASK   0xFFu
+#define BINE_SHADER_RES_SET_SHIFT          16u
+#define BINE_SHADER_RES_SET_MASK           0xFFu
+#define BINE_SHADER_RES_HAS_SET_BIT        (1u << 24u)
+#define BINE_SHADER_RES_ARRAYED_BIT        (1u << 25u)
+#define BINE_SHADER_RES_CUBE_COORDS_BIT    (1u << 26u)
+#define BINE_SHADER_RES_IS_SRGB_BIT        (1u << 27u)
+
+#define BINE_SHADER_RES_SAMPLE_CLASS_MASK  0xFFu
+#define BINE_SHADER_RES_BINDING_SHIFT      8u
+#define BINE_SHADER_RES_BINDING_MASK       0xFFFFu
+#define BINE_SHADER_RES_HAS_BINDING_BIT    (1u << 24u)
+
+static inline void bine_shader_resource_desc_set_binding(BineShaderResourceDesc *desc,
+                                                         uint32_t descriptor_set,
+                                                         uint32_t binding) {
+    if (desc == NULL) {
+        return;
+    }
+    desc->image_dim = (desc->image_dim & ~(BINE_SHADER_RES_SET_MASK << BINE_SHADER_RES_SET_SHIFT)) |
+                      ((descriptor_set & BINE_SHADER_RES_SET_MASK) << BINE_SHADER_RES_SET_SHIFT) |
+                      BINE_SHADER_RES_HAS_SET_BIT;
+    desc->sample_class =
+        (desc->sample_class & ~(BINE_SHADER_RES_BINDING_MASK << BINE_SHADER_RES_BINDING_SHIFT)) |
+        ((binding & BINE_SHADER_RES_BINDING_MASK) << BINE_SHADER_RES_BINDING_SHIFT) |
+        BINE_SHADER_RES_HAS_BINDING_BIT;
 }
 
 static inline void bine_shader_stage_desc_init(BineShaderStageDesc *desc) {
@@ -731,9 +831,9 @@ typedef struct BineShaderMemInfo {
     uint8_t dmask;
     uint8_t atomic_op;      /* BineShaderAtomicOp */
     uint8_t image_query_op; /* BineShaderImageQueryOp */
-    uint8_t return_old;     /* non-zero if atomic returns previous value */
-    uint8_t reserved0;
-    uint8_t reserved1;
+    uint8_t return_old;          /* non-zero if atomic returns previous value */
+    uint8_t resource_slot_plus1; /* 0 = unspecified; (slot + 1) binds BineShaderResourceDesc::slot */
+    uint8_t sampler_slot_plus1;  /* 0 = unspecified; (slot + 1) binds sampler ResourceDesc::slot */
     uint16_t ds_offset;
     uint16_t dfmt;
     uint16_t nfmt;
