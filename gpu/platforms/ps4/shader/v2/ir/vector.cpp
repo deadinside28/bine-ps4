@@ -551,7 +551,12 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
                       : name.find("SIN") != std::string_view::npos   ? Op::FSin
                       : name.find("COS") != std::string_view::npos   ? Op::FCos
                                                                     : Op::FRcp;
-        write(Emit(op, type, false, {wide ? srcf64(0) : srcf32(0)}));
+        u32 arg = wide ? srcf64(0) : srcf32(0);
+        if (op == Op::FSin || op == Op::FCos) {
+            // GCN V_SIN_F32 / V_COS_F32 take revolutions; neutral IR FSin/FCos take radians.
+            arg = Emit(Op::FMul, Type::F32, false, {ConstF32(6.28318548f), arg});
+        }
+        write(Emit(op, type, false, {arg}));
         return;
     }
     if (name == "V_RCP_LEGACY_F32") {

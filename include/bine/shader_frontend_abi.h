@@ -19,6 +19,7 @@ BINE_EXTERN_C_BEGIN
 #define BINE_SHADER_FRONTEND_ABI_VERSION 1u
 #define BINE_SHADER_FRONTEND_MAX_REG_BANKS 8u
 #define BINE_SHADER_FRONTEND_INVALID_VAR 0xFFFFu
+#define BINE_SHADER_FRONTEND_ENTRY_SYMBOL "BineShaderFrontendGetVtable"
 
 /* Shader IR value types matching `Ir::Type` in the neutral shader core. */
 typedef enum BineShaderIrType {
@@ -30,10 +31,12 @@ typedef enum BineShaderIrType {
     BINE_SHADER_TYPE_U64       = 5,
     BINE_SHADER_TYPE_B32       = 6,
     BINE_SHADER_TYPE_B64       = 7,
-    BINE_SHADER_FRONTEND_F16   = 8,
+    BINE_SHADER_TYPE_F16       = 8,
     BINE_SHADER_TYPE_F32       = 9,
     BINE_SHADER_TYPE_F64       = 10
 } BineShaderIrType;
+
+#define BINE_SHADER_FRONTEND_F16 BINE_SHADER_TYPE_F16
 
 /* Logical shader stage matching platform-neutral pipeline stages. */
 typedef enum BineShaderStageKind {
@@ -669,6 +672,35 @@ typedef struct BineShaderValueInfo {
 
 BINE_STATIC_ASSERT(sizeof(BineShaderValueInfo) == 24u, "BineShaderValueInfo must be 24 bytes");
 
+/* Neutral atomic operation kind (replaces string mnemonic parsing in core SPIR-V emitter). */
+typedef enum BineShaderAtomicOp {
+    BINE_SHADER_ATOMIC_NONE     = 0,
+    BINE_SHADER_ATOMIC_ADD      = 1,
+    BINE_SHADER_ATOMIC_SUB      = 2,
+    BINE_SHADER_ATOMIC_SWAP     = 3,
+    BINE_SHADER_ATOMIC_CMP_SWAP = 4,
+    BINE_SHADER_ATOMIC_SMIN     = 5,
+    BINE_SHADER_ATOMIC_UMIN     = 6,
+    BINE_SHADER_ATOMIC_SMAX     = 7,
+    BINE_SHADER_ATOMIC_UMAX     = 8,
+    BINE_SHADER_ATOMIC_AND      = 9,
+    BINE_SHADER_ATOMIC_OR       = 10,
+    BINE_SHADER_ATOMIC_XOR      = 11,
+    BINE_SHADER_ATOMIC_INC      = 12,
+    BINE_SHADER_ATOMIC_DEC      = 13,
+    BINE_SHADER_ATOMIC_FMIN     = 14,
+    BINE_SHADER_ATOMIC_FMAX     = 15,
+    BINE_SHADER_ATOMIC_FADD     = 16
+} BineShaderAtomicOp;
+
+/* Neutral image/counter query kind (replaces string mnemonic parsing in core SPIR-V emitter). */
+typedef enum BineShaderImageQueryOp {
+    BINE_SHADER_IMAGE_QUERY_NONE          = 0,
+    BINE_SHADER_IMAGE_QUERY_RESINFO       = 1,
+    BINE_SHADER_IMAGE_QUERY_LOD           = 2,
+    BINE_SHADER_IMAGE_QUERY_ORDERED_COUNT = 3
+} BineShaderImageQueryOp;
+
 typedef struct BineShaderMemInfo {
     uint8_t kind;  /* BineShaderMemKind */
     uint8_t space; /* BineShaderMemSpace */
@@ -697,7 +729,11 @@ typedef struct BineShaderMemInfo {
     uint8_t exp_en;
     uint8_t exp_target;
     uint8_t dmask;
+    uint8_t atomic_op;      /* BineShaderAtomicOp */
+    uint8_t image_query_op; /* BineShaderImageQueryOp */
+    uint8_t return_old;     /* non-zero if atomic returns previous value */
     uint8_t reserved0;
+    uint8_t reserved1;
     uint16_t ds_offset;
     uint16_t dfmt;
     uint16_t nfmt;
@@ -709,7 +745,7 @@ typedef struct BineShaderMemInfo {
     uint32_t platform_flags;
 } BineShaderMemInfo;
 
-BINE_STATIC_ASSERT(sizeof(BineShaderMemInfo) == 56u, "BineShaderMemInfo must be 56 bytes");
+BINE_STATIC_ASSERT(sizeof(BineShaderMemInfo) == 60u, "BineShaderMemInfo must be 60 bytes");
 
 typedef struct BineShaderInstInfo {
     uint16_t op;  /* BineShaderIrOp */
@@ -1056,6 +1092,20 @@ BINE_STATIC_ASSERT(offsetof(BineShaderStageInterface, inputs) % 8u == 0u,
                    "inputs must be 8-byte aligned");
 BINE_STATIC_ASSERT(sizeof(BineShaderStageInterface) % 8u == 0u,
                    "BineShaderStageInterface must be 8-byte aligned");
+
+static inline void bine_shader_stage_interface_init(BineShaderStageInterface *iface) {
+    if (iface == NULL) {
+        return;
+    }
+    bine_base_zero(iface, sizeof(*iface));
+    iface->struct_size = (uint32_t)sizeof(*iface);
+    iface->abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+    iface->export_null_target = 9u;
+    iface->export_pos0_target = 12u;
+    iface->export_first_param_target = 32u;
+    iface->num_color_exports = BINE_GPL_MAX_COLOR_ATTACHMENTS;
+    iface->user_data_reg_count = 16u;
+}
 
 typedef struct BineGplStateCacheKey {
     uint32_t v2_module_version;
@@ -1618,7 +1668,46 @@ typedef struct BineShaderCoreApi {
 BINE_STATIC_ASSERT(sizeof(BineShaderCoreApi) % 8u == 0u,
                    "BineShaderCoreApi must be 8-byte aligned");
 
+static inline void bine_shader_core_api_init(BineShaderCoreApi *api) {
+    if (api == NULL) {
+        return;
+    }
+    bine_base_zero(api, sizeof(*api));
+    api->struct_size = (uint32_t)sizeof(*api);
+    api->abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+}
+
+typedef struct BineShaderFrontendBuildContext {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    BINE_PTR_FIELD(const BineShaderCoreApi *, api);
+    BINE_PTR_FIELD(BineShaderCfgHandle, cfg);
+    BINE_PTR_FIELD(BineShaderIrHandle, ir);
+    BINE_PTR_FIELD(const BineShaderRegisterModel *, reg_model);
+    BINE_PTR_FIELD(BineShaderStageInterface *, stage_iface);
+} BineShaderFrontendBuildContext;
+
+static inline void bine_shader_frontend_build_context_init(BineShaderFrontendBuildContext *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    bine_base_zero(ctx, sizeof(*ctx));
+    ctx->struct_size = (uint32_t)sizeof(*ctx);
+    ctx->abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+}
+
 typedef const BineShaderCoreApi *(*BineShaderCoreGetApiFn)(void);
+typedef const BineShaderFrontendVtable *(*BineShaderFrontendGetVtableFn)(void);
+
+const BineShaderCoreApi *bine_shader_core_get_api(void);
+const BineShaderFrontendVtable *BineShaderFrontendGetVtable(void);
+
+int bine_shader_core_compile_with_frontend(
+    const BineShaderCoreApi *core_api, const BineShaderFrontendVtable *frontend,
+    const void *code_bytes, uint64_t code_size, uint32_t stage_hint,
+    const BineShaderStageInterface *stage_iface, const BineSpirvEmitOptions *options,
+    BineSpvWordsSinkFn spirv_sink, void *spirv_ctx, char *err_reason, uint32_t err_reason_cap,
+    char *err_detail, uint32_t err_detail_cap);
 
 BINE_EXTERN_C_END
 
