@@ -34,6 +34,7 @@ union Regs {
     static constexpr u32 ContextRegWordOffset = 0xA000;
     static constexpr u32 UconfigRegWordOffset = 0xC000;
 
+    std::array<u32, NumRegs> reg_array;
     struct {
         // SH registers: the graphics stages (20 words each), then compute (80).
         GCN_SKIP(0, 0x2C08);
@@ -177,17 +178,20 @@ union Regs {
         GCN_SKIP(0xC24E, 0xC250);
         TessFactorMemoryBase vgt_tf_memory_base; // VGT_TF_MEMORY_BASE
     };
-    std::array<u32, NumRegs> reg_array;
 
     /// The stage's program: 0 pixel, 1 vertex, 2 geometry, 3 export, 4 hull, 5 local.
     const ShaderProgram* ProgramForStage(u32 index) const {
-        const ShaderProgram* const programs[] = {&ps_program, &vs_program, &gs_program,
-                                                 &es_program, &hs_program, &ls_program};
-        return index < std::size(programs) ? programs[index] : nullptr;
+        if (index == 0) return &ps_program;
+        if (index == 1) return &vs_program;
+        if (index == 2) return &gs_program;
+        if (index == 3) return &es_program;
+        if (index == 4) return &hs_program;
+        if (index == 5) return &ls_program;
+        return nullptr;
     }
 
     bool IsClipDisabled() const {
-        return clipper_control.clip_disable || primitive_type == PrimitiveType::RectList;
+        return primitive_type == PrimitiveType::RectList || clipper_control.clip_disable;
     }
 
     /// The state after CLEAR_STATE.

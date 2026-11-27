@@ -122,17 +122,17 @@ Table* MakeTable(u32 capacity) {
 }
 
 Table* EnsureTable() {
-    Table* table = g_table.load(std::memory_order_acquire);
-    if (table != nullptr) {
-        return table;
+    Table* cur = g_table.load(std::memory_order_acquire);
+    if (cur != nullptr) {
+        return cur;
     }
     std::scoped_lock lock{g_grow_mutex};
-    table = g_table.load(std::memory_order_relaxed);
-    if (table == nullptr) {
-        table = MakeTable(g_initial_slots);
-        g_table.store(table, std::memory_order_release);
+    cur = g_table.load(std::memory_order_relaxed);
+    if (cur == nullptr) {
+        cur = MakeTable(g_initial_slots);
+        g_table.store(cur, std::memory_order_release);
     }
-    return table;
+    return cur;
 }
 
 /// The writer is the only caller inside one publish (`g_publish_mutex` makes that true across
@@ -141,9 +141,8 @@ Table* EnsureTable() {
 /// was copied to the new table before the release store.
 Table* Grow(Table* old) {
     std::scoped_lock lock{g_grow_mutex};
-    Table* current = g_table.load(std::memory_order_relaxed);
-    if (current != old) {
-        return current;
+    if (Table* latest = g_table.load(std::memory_order_relaxed); latest != old) {
+        return latest;
     }
     if (old->capacity >= g_max_slots) {
         return nullptr;

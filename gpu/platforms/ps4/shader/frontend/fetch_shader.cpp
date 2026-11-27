@@ -53,64 +53,62 @@ bool IsPs4FetchWord(const u32* pc, InstEncoding encoding) {
 
 /// The parse proper, on a validated copy of the code (no Decode can stop the port).
 std::optional<FetchShaderData> Parse(std::span<const u32> code) {
-    FetchShaderData data{};
-    // Where each SGPR quad's V# was loaded from.
-    struct VsharpLoad {
-        u32 dword_offset{};
-        u32 base_sgpr{};
+    FetchShaderData parsed{};
+    struct VsharpSlot {
+        u32 dword_off = 0;
+        u32 base_sgpr = 0;
     };
-    std::array<VsharpLoad, 104> loads{};
-    u32 semantic = 0;
-    const u32* pc = code.data();
-    const u32* const end = pc + code.size();
-    while (pc < end) {
+    std::array<VsharpSlot, 104> vsharps{};
+    u32 next_semantic = 0;
+    const u32* cursor = code.data();
+    const u32* const limit = cursor + code.size();
+    while (cursor < limit) {
         GcnIsa::GcnInst inst;
-        if (!GcnIsa::TryDecode(pc, inst)) {
+        if (!GcnIsa::TryDecode(cursor, inst)) {
             return std::nullopt;
         }
-        data.size += inst.length;
+        parsed.size += inst.length;
         if (inst.opcode == Opcode::S_SETPC_B64) {
-            return data;
+            return parsed;
         }
         if (inst.inst_class == InstClass::ScalarMemRd) {
-            if (inst.dst[0].code >= loads.size()) {
-                return std::nullopt; // an SGPR the fetch shader's V# table does not have
+            const u32 dst_sgpr = inst.dst[0].code;
+            if (dst_sgpr >= vsharps.size()) {
+                return std::nullopt;
             }
-            loads[inst.dst[0].code] = VsharpLoad{inst.control.smrd.offset, inst.src[0].code * 2};
+            vsharps[dst_sgpr] = {inst.control.smrd.offset, inst.src[0].code * 2u};
             continue;
         }
         if (inst.opcode == Opcode::V_ADD_I32) {
-            const auto sgpr = s8(inst.src[0].code);
-            switch (inst.dst[0].code) {
-            case 0:
-                data.vertex_offset_sgpr = sgpr;
-                break;
-            case 3:
-                data.instance_offset_sgpr = sgpr;
-                break;
-            default:
-                return std::nullopt; // not the base vertex/instance the fetch shader adds
+            const s8 src_sgpr = static_cast<s8>(inst.src[0].code);
+            if (inst.dst[0].code == 0) {
+                parsed.vertex_offset_sgpr = src_sgpr;
+            } else if (inst.dst[0].code == 3) {
+                parsed.instance_offset_sgpr = src_sgpr;
+            } else {
+                return std::nullopt;
             }
         }
         if (inst.inst_class == InstClass::VectorMemBufFmt) {
             // SRSRC counts SGPR quads, SBASE pairs.
-            const u32 vsharp_index = inst.src[2].code * 4;
-            if (vsharp_index >= loads.size()) {
+            const u32 vsharp_idx = inst.src[2].code * 4u;
+            if (vsharp_idx >= vsharps.size()) {
                 return std::nullopt;
             }
-            const VsharpLoad& vsharp = loads[vsharp_index];
-            auto& attrib = data.attributes.emplace_back();
-            attrib.semantic = semantic++;
-            attrib.dest_vgpr = inst.src[1].code;
-            attrib.num_elements = inst.control.mubuf.count;
-            attrib.sgpr_base = vsharp.base_sgpr;
-            attrib.dword_offset = vsharp.dword_offset;
-            attrib.inst_offset = inst.control.mtbuf.offset;
-            attrib.instance_data = inst.src[0].code;
+            const VsharpSlot& slot = vsharps[vsharp_idx];
+            VertexAttribute attr{};
+            attr.semantic = next_semantic++;
+            attr.dest_vgpr = inst.src[1].code;
+            attr.num_elements = inst.control.mubuf.count;
+            attr.sgpr_base = slot.base_sgpr;
+            attr.dword_offset = slot.dword_off;
+            attr.inst_offset = inst.control.mtbuf.offset;
+            attr.instance_data = inst.src[0].code;
             if (IsTypedBufferLoad(inst.opcode)) {
-                attrib.data_format = inst.control.mtbuf.dfmt;
-                attrib.num_format = inst.control.mtbuf.nfmt;
+                attr.data_format = inst.control.mtbuf.dfmt;
+                attr.num_format = inst.control.mtbuf.nfmt;
             }
+            parsed.attributes.push_back(attr);
         }
     }
     return std::nullopt; // no s_setpc_b64

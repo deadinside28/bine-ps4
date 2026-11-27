@@ -84,10 +84,12 @@ bool WholeAndAbsolute(const std::uint8_t* code, std::size_t size) {
             return false;
         }
         for (std::uint8_t i = 0; i < instruction.operand_count; ++i) {
-            const auto& operand = operands[i];
-            if ((operand.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && operand.imm.is_relative) ||
-                (operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
-                 (operand.mem.base == ZYDIS_REGISTER_RIP || operand.mem.base == ZYDIS_REGISTER_EIP))) {
+            const auto& op = operands[i];
+            const bool rel_imm = op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative;
+            const bool rip_mem = op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                                 (op.mem.base == ZYDIS_REGISTER_EIP ||
+                                  op.mem.base == ZYDIS_REGISTER_RIP);
+            if (rel_imm || rip_mem) {
                 std::fprintf(stderr, "Guest code hook at %p: relative addressing\n",
                              static_cast<const void*>(code));
                 return false;
@@ -199,20 +201,25 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
         t->mov(qword[rsp + ScratchRflagsOffset], r11);
         t->mov(r11, rsp);
         t->and_(rsp, -16);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, rax)), rax);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, rbx)), rbx);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, rcx)), rcx);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, rdx)), rdx);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, rsi)), rsi);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, rdi)), rdi);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, rbp)), rbp);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, r8)), r8);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, r9)), r9);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, r10)), r10);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, r12)), r12);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, r13)), r13);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, r14)), r14);
-        t->mov(snapshot(offsetof(GuestRegisterSnapshot, r15)), r15);
+        const std::array<std::pair<Xbyak::Reg64, std::size_t>, 14> gprs{{
+            {rax, offsetof(GuestRegisterSnapshot, rax)},
+            {rbx, offsetof(GuestRegisterSnapshot, rbx)},
+            {rcx, offsetof(GuestRegisterSnapshot, rcx)},
+            {rdx, offsetof(GuestRegisterSnapshot, rdx)},
+            {rsi, offsetof(GuestRegisterSnapshot, rsi)},
+            {rdi, offsetof(GuestRegisterSnapshot, rdi)},
+            {rbp, offsetof(GuestRegisterSnapshot, rbp)},
+            {r8, offsetof(GuestRegisterSnapshot, r8)},
+            {r9, offsetof(GuestRegisterSnapshot, r9)},
+            {r10, offsetof(GuestRegisterSnapshot, r10)},
+            {r12, offsetof(GuestRegisterSnapshot, r12)},
+            {r13, offsetof(GuestRegisterSnapshot, r13)},
+            {r14, offsetof(GuestRegisterSnapshot, r14)},
+            {r15, offsetof(GuestRegisterSnapshot, r15)},
+        }};
+        for (const auto& [reg, off] : gprs) {
+            t->mov(snapshot(off), reg);
+        }
         t->mov(rax, qword[r11 + ScratchR11Offset]);
         t->mov(snapshot(offsetof(GuestRegisterSnapshot, r11)), rax);
         t->mov(rax, qword[r11 + ScratchRflagsOffset]);
@@ -240,20 +247,10 @@ bool InstallGuestCodeHook(void* address, std::span<const std::uint8_t> expected,
                        yword[rsp + SnapshotOffset + offsetof(GuestRegisterSnapshot, ymm) + i * 32]);
         }
         t->ldmxcsr(dword[rsp + SnapshotOffset + offsetof(GuestRegisterSnapshot, mxcsr)]);
-        t->mov(rbx, snapshot(offsetof(GuestRegisterSnapshot, rbx)));
-        t->mov(rcx, snapshot(offsetof(GuestRegisterSnapshot, rcx)));
-        t->mov(rdx, snapshot(offsetof(GuestRegisterSnapshot, rdx)));
-        t->mov(rsi, snapshot(offsetof(GuestRegisterSnapshot, rsi)));
-        t->mov(rdi, snapshot(offsetof(GuestRegisterSnapshot, rdi)));
-        t->mov(rbp, snapshot(offsetof(GuestRegisterSnapshot, rbp)));
-        t->mov(r8, snapshot(offsetof(GuestRegisterSnapshot, r8)));
-        t->mov(r9, snapshot(offsetof(GuestRegisterSnapshot, r9)));
-        t->mov(r10, snapshot(offsetof(GuestRegisterSnapshot, r10)));
+        for (std::size_t idx = 1; idx < gprs.size(); ++idx) {
+            t->mov(gprs[idx].first, snapshot(gprs[idx].second));
+        }
         t->mov(r11, snapshot(offsetof(GuestRegisterSnapshot, r11)));
-        t->mov(r12, snapshot(offsetof(GuestRegisterSnapshot, r12)));
-        t->mov(r13, snapshot(offsetof(GuestRegisterSnapshot, r13)));
-        t->mov(r14, snapshot(offsetof(GuestRegisterSnapshot, r14)));
-        t->mov(r15, snapshot(offsetof(GuestRegisterSnapshot, r15)));
         if (skip_in_snapshot) {
             // r11 is not live at a function entry; it carries the hook's answer past the frame.
             t->movzx(r11d, byte[rsp + SkipOffset]);

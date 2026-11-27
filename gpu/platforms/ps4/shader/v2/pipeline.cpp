@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/v2/pipeline.h"
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <list>
-#include <mutex>
 #include <unordered_map>
+#include <mutex>
+#include <list>
+#include <cstring>
+#include <cstdio>
+#include <chrono>
+#include <atomic>
+#include <algorithm>
 
 #include "platform/ps4_common.h"
 #include "shader/v2/decode/decode.h"
@@ -94,36 +94,43 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.cfg.LiftExec(flow_insts, Ir::GcnAbiRegisterModel(), structured_exec,
                          structured_exec_loop, lift_stats ? &stats : nullptr);
         if (lift_stats) {
-            static std::atomic<u64> g_cand{0}, g_if{0}, g_ifelse{0}, g_demote{0}, g_lcand{0},
-                g_loop{0}, g_xlane{0}, g_sgpr{0}, g_wqm{0}, g_execrd{0}, g_unbal{0}, g_shape{0};
+            enum StatIdx : size_t {
+                Cand, If, IfElse, Demote, LCand, Loop, XLane, Sgpr, Wqm, ExecRd, Unbal, Shape,
+                StatCount
+            };
+            static std::array<std::atomic<u64>, StatCount> g_stats{};
             static const bool reg = [] {
                 std::atexit([] {
                     std::printf(
                         "V2 exec_lift: cand=%llu if=%llu if_else=%llu demote=%llu "
                         "loop_cand=%llu loop=%llu "
                         "rej(xlane=%llu sgpr=%llu wqm=%llu exec_rd=%llu unbal=%llu shape=%llu)\n",
-                        (unsigned long long)g_cand.load(), (unsigned long long)g_if.load(),
-                        (unsigned long long)g_ifelse.load(), (unsigned long long)g_demote.load(),
-                        (unsigned long long)g_lcand.load(), (unsigned long long)g_loop.load(),
-                        (unsigned long long)g_xlane.load(), (unsigned long long)g_sgpr.load(),
-                        (unsigned long long)g_wqm.load(), (unsigned long long)g_execrd.load(),
-                        (unsigned long long)g_unbal.load(), (unsigned long long)g_shape.load());
+                        (unsigned long long)g_stats[Cand].load(),
+                        (unsigned long long)g_stats[If].load(),
+                        (unsigned long long)g_stats[IfElse].load(),
+                        (unsigned long long)g_stats[Demote].load(),
+                        (unsigned long long)g_stats[LCand].load(),
+                        (unsigned long long)g_stats[Loop].load(),
+                        (unsigned long long)g_stats[XLane].load(),
+                        (unsigned long long)g_stats[Sgpr].load(),
+                        (unsigned long long)g_stats[Wqm].load(),
+                        (unsigned long long)g_stats[ExecRd].load(),
+                        (unsigned long long)g_stats[Unbal].load(),
+                        (unsigned long long)g_stats[Shape].load());
                 });
                 return true;
             }();
             (void)reg;
-            g_cand.fetch_add(stats.if_candidates, std::memory_order_relaxed);
-            g_if.fetch_add(stats.if_lifted, std::memory_order_relaxed);
-            g_ifelse.fetch_add(stats.if_else_lifted, std::memory_order_relaxed);
-            g_demote.fetch_add(stats.demote_lifted, std::memory_order_relaxed);
-            g_lcand.fetch_add(stats.loop_candidates, std::memory_order_relaxed);
-            g_loop.fetch_add(stats.loop_lifted, std::memory_order_relaxed);
-            g_xlane.fetch_add(stats.rejected_cross_lane, std::memory_order_relaxed);
-            g_sgpr.fetch_add(stats.rejected_live_out_sgpr, std::memory_order_relaxed);
-            g_wqm.fetch_add(stats.rejected_wqm_sample, std::memory_order_relaxed);
-            g_execrd.fetch_add(stats.rejected_exec_read, std::memory_order_relaxed);
-            g_unbal.fetch_add(stats.rejected_exec_unbalanced, std::memory_order_relaxed);
-            g_shape.fetch_add(stats.rejected_shape, std::memory_order_relaxed);
+            const std::array<u64, StatCount> deltas{
+                stats.if_candidates, stats.if_lifted, stats.if_else_lifted,
+                stats.demote_lifted, stats.loop_candidates, stats.loop_lifted,
+                stats.rejected_cross_lane, stats.rejected_live_out_sgpr,
+                stats.rejected_wqm_sample, stats.rejected_exec_read,
+                stats.rejected_exec_unbalanced, stats.rejected_shape,
+            };
+            for (size_t i = 0; i < StatCount; ++i) {
+                g_stats[i].fetch_add(deltas[i], std::memory_order_relaxed);
+            }
         }
     }
     Ir::BuildError ir_error;

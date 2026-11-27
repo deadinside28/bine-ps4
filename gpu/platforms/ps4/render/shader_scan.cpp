@@ -4,21 +4,21 @@
 // it runs. See shader_scan.h for the format; shader_rebuild_internal.h shares the parser.
 #include "render/shader_scan.h"
 
-#include <algorithm>
-#include <atomic>
-#include <cctype>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <map>
-#include <mutex>
-#include <string>
-#include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
+#include <unordered_set>
+#include <unordered_map>
+#include <thread>
+#include <string>
+#include <mutex>
+#include <map>
+#include <fstream>
+#include <filesystem>
+#include <cstring>
+#include <cstdio>
+#include <chrono>
+#include <cctype>
+#include <atomic>
+#include <algorithm>
 
 #include <fmt/format.h>
 #include <miniz.h>
@@ -444,26 +444,10 @@ void ScanFile(const fs::path& path, const ScanContext& context) {
 } // namespace
 
 const char* StageName(u32 type) {
-    switch (type) {
-    case 0:
-        return "ps";
-    case 1:
-        return "vs";
-    case 2:
-        return "es";
-    case 3:
-        return "ls";
-    case 4:
-        return "cs";
-    case 5:
-        return "gs";
-    case 7:
-        return "hs";
-    case 8:
-        return "ds";
-    default:
-        return "unknown";
-    }
+    static constexpr std::array<const char*, 9> kNames{
+        "ps", "vs", "es", "ls", "cs", "gs", "unknown", "hs", "ds",
+    };
+    return type < kNames.size() ? kNames[type] : "unknown";
 }
 
 std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
@@ -517,33 +501,39 @@ void ScanBuffer(std::span<const u8> data, std::vector<Program>& out) {
 
 bool InflateDcx(std::span<const u8> dcx, std::vector<u8>& out, size_t max_size) {
     out.clear();
-    const auto find = [&](const char* tag) -> size_t {
-        const size_t limit = std::min<size_t>(dcx.size(), 0x100);
-        for (size_t i = 0; i + 4 <= limit; ++i) {
-            if (std::memcmp(dcx.data() + i, tag, 4) == 0) {
-                return i;
+    if (dcx.size() < 0x4c || std::memcmp(dcx.data(), "DCX", 4) != 0) {
+        return false;
+    }
+    const auto find_tag = [&](const char* tag) -> size_t {
+        const size_t scan_end = std::min<size_t>(dcx.size(), 0x100);
+        for (size_t pos = 0; pos + 4 <= scan_end; ++pos) {
+            if (std::memcmp(dcx.data() + pos, tag, 4) == 0) {
+                return pos;
             }
         }
         return dcx.size();
     };
-    const size_t dcs = find("DCS"), dca = find("DCA");
-    if (dcx.size() < 0x4c || std::memcmp(dcx.data(), "DCX", 4) != 0 || dcs + 8 > dcx.size() ||
-        dca + 8 > dcx.size()) {
+    const size_t dcs_pos = find_tag("DCS");
+    const size_t dca_pos = find_tag("DCA");
+    if (dcs_pos + 8 > dcx.size() || dca_pos + 8 > dcx.size()) {
         return false;
     }
-    const u32 size = u32(dcx[dcs + 4]) << 24 | u32(dcx[dcs + 5]) << 16 |
-                     u32(dcx[dcs + 6]) << 8 | u32(dcx[dcs + 7]);
-    if (size == 0 || (max_size != 0 && size > max_size)) {
+    const u32 unpacked_size = (static_cast<u32>(dcx[dcs_pos + 4]) << 24) |
+                              (static_cast<u32>(dcx[dcs_pos + 5]) << 16) |
+                              (static_cast<u32>(dcx[dcs_pos + 6]) << 8) |
+                              static_cast<u32>(dcx[dcs_pos + 7]);
+    if (unpacked_size == 0 || (max_size != 0 && unpacked_size > max_size)) {
         return false;
     }
-    out.resize(size);
-    mz_ulong out_size = size;
-    if (mz_uncompress(out.data(), &out_size, dcx.data() + dca + 8, dcx.size() - dca - 8) !=
-        MZ_OK) {
+    out.resize(unpacked_size);
+    mz_ulong dst_len = unpacked_size;
+    const int rc = mz_uncompress(out.data(), &dst_len, dcx.data() + dca_pos + 8,
+                                 dcx.size() - dca_pos - 8);
+    if (rc != MZ_OK) {
         out.clear();
         return false;
     }
-    out.resize(out_size);
+    out.resize(dst_len);
     return true;
 }
 

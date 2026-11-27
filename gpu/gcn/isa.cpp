@@ -31,86 +31,38 @@ struct Tables {
     std::array<InstFormat, OpcodeRange::VOP3P> vop3p{};
     std::array<std::string_view, OpcodeBase::End> names{};
 
-    constexpr std::span<InstFormat> Of(InstEncoding encoding) noexcept {
+    template <typename Self>
+    static constexpr auto OfImpl(Self& self, InstEncoding encoding) noexcept {
+        using SpanT = std::conditional_t<std::is_const_v<Self>, std::span<const InstFormat>,
+                                         std::span<InstFormat>>;
         switch (encoding) {
-        case InstEncoding::SOP2:
-            return sop2;
-        case InstEncoding::SOPK:
-            return sopk;
-        case InstEncoding::SOP1:
-            return sop1;
-        case InstEncoding::SOPC:
-            return sopc;
-        case InstEncoding::SOPP:
-            return sopp;
-        case InstEncoding::VOPC:
-            return vopc;
-        case InstEncoding::VOP2:
-            return vop2;
-        case InstEncoding::VOP1:
-            return vop1;
-        case InstEncoding::VOP3:
-            return vop3;
-        case InstEncoding::VINTRP:
-            return vintrp;
-        case InstEncoding::SMRD:
-            return smrd;
-        case InstEncoding::DS:
-            return ds;
-        case InstEncoding::MUBUF:
-            return mubuf;
-        case InstEncoding::MTBUF:
-            return mtbuf;
-        case InstEncoding::MIMG:
-            return mimg;
-        case InstEncoding::EXP:
-            return exp;
-        case InstEncoding::VOP3P:
-            return vop3p;
-        default:
-            return {};
+        case InstEncoding::SOP2:   return SpanT(self.sop2);
+        case InstEncoding::SOPK:   return SpanT(self.sopk);
+        case InstEncoding::SOP1:   return SpanT(self.sop1);
+        case InstEncoding::SOPC:   return SpanT(self.sopc);
+        case InstEncoding::SOPP:   return SpanT(self.sopp);
+        case InstEncoding::VOPC:   return SpanT(self.vopc);
+        case InstEncoding::VOP2:   return SpanT(self.vop2);
+        case InstEncoding::VOP1:   return SpanT(self.vop1);
+        case InstEncoding::VOP3:   return SpanT(self.vop3);
+        case InstEncoding::VINTRP: return SpanT(self.vintrp);
+        case InstEncoding::SMRD:   return SpanT(self.smrd);
+        case InstEncoding::DS:     return SpanT(self.ds);
+        case InstEncoding::MUBUF:  return SpanT(self.mubuf);
+        case InstEncoding::MTBUF:  return SpanT(self.mtbuf);
+        case InstEncoding::MIMG:   return SpanT(self.mimg);
+        case InstEncoding::EXP:    return SpanT(self.exp);
+        case InstEncoding::VOP3P:  return SpanT(self.vop3p);
+        default:                   return SpanT{};
         }
     }
 
+    constexpr std::span<InstFormat> Of(InstEncoding encoding) noexcept {
+        return OfImpl(*this, encoding);
+    }
+
     constexpr std::span<const InstFormat> Of(InstEncoding encoding) const noexcept {
-        switch (encoding) {
-        case InstEncoding::SOP2:
-            return sop2;
-        case InstEncoding::SOPK:
-            return sopk;
-        case InstEncoding::SOP1:
-            return sop1;
-        case InstEncoding::SOPC:
-            return sopc;
-        case InstEncoding::SOPP:
-            return sopp;
-        case InstEncoding::VOPC:
-            return vopc;
-        case InstEncoding::VOP2:
-            return vop2;
-        case InstEncoding::VOP1:
-            return vop1;
-        case InstEncoding::VOP3:
-            return vop3;
-        case InstEncoding::VINTRP:
-            return vintrp;
-        case InstEncoding::SMRD:
-            return smrd;
-        case InstEncoding::DS:
-            return ds;
-        case InstEncoding::MUBUF:
-            return mubuf;
-        case InstEncoding::MTBUF:
-            return mtbuf;
-        case InstEncoding::MIMG:
-            return mimg;
-        case InstEncoding::EXP:
-            return exp;
-        case InstEncoding::VOP3P:
-            return vop3p;
-        default:
-            return {};
-        }
+        return OfImpl(*this, encoding);
     }
 
     constexpr Tables() {
@@ -132,44 +84,27 @@ struct Tables {
 constinit const Tables tables{};
 
 constexpr u32 BaseOf(InstEncoding encoding) noexcept {
-    switch (encoding) {
-    case InstEncoding::SOP2:
-        return OpcodeBase::SOP2;
-    case InstEncoding::SOPK:
-        return OpcodeBase::SOPK;
-    case InstEncoding::SOP1:
-        return OpcodeBase::SOP1;
-    case InstEncoding::SOPC:
-        return OpcodeBase::SOPC;
-    case InstEncoding::SOPP:
-        return OpcodeBase::SOPP;
-    case InstEncoding::VOPC:
-        return OpcodeBase::VOPC;
-    case InstEncoding::VOP2:
-        return OpcodeBase::VOP2;
-    case InstEncoding::VOP1:
-        return OpcodeBase::VOP1;
-    case InstEncoding::VOP3:
-        return OpcodeBase::VOP3;
-    case InstEncoding::VINTRP:
-        return OpcodeBase::VINTRP;
-    case InstEncoding::SMRD:
-        return OpcodeBase::SMRD;
-    case InstEncoding::DS:
-        return OpcodeBase::DS;
-    case InstEncoding::MUBUF:
-        return OpcodeBase::MUBUF;
-    case InstEncoding::MTBUF:
-        return OpcodeBase::MTBUF;
-    case InstEncoding::MIMG:
-        return OpcodeBase::MIMG;
-    case InstEncoding::EXP:
-        return OpcodeBase::EXP;
-    case InstEncoding::VOP3P:
-        return OpcodeBase::VOP3P;
-    default:
-        return 0;
+    struct Entry {
+        InstEncoding enc;
+        u32 base;
+    };
+    constexpr Entry kBases[] = {
+        {InstEncoding::SOP2, OpcodeBase::SOP2},     {InstEncoding::SOPK, OpcodeBase::SOPK},
+        {InstEncoding::SOP1, OpcodeBase::SOP1},     {InstEncoding::SOPC, OpcodeBase::SOPC},
+        {InstEncoding::SOPP, OpcodeBase::SOPP},     {InstEncoding::VOPC, OpcodeBase::VOPC},
+        {InstEncoding::VOP2, OpcodeBase::VOP2},     {InstEncoding::VOP1, OpcodeBase::VOP1},
+        {InstEncoding::VOP3, OpcodeBase::VOP3},     {InstEncoding::VINTRP, OpcodeBase::VINTRP},
+        {InstEncoding::SMRD, OpcodeBase::SMRD},     {InstEncoding::DS, OpcodeBase::DS},
+        {InstEncoding::MUBUF, OpcodeBase::MUBUF},   {InstEncoding::MTBUF, OpcodeBase::MTBUF},
+        {InstEncoding::MIMG, OpcodeBase::MIMG},     {InstEncoding::EXP, OpcodeBase::EXP},
+        {InstEncoding::VOP3P, OpcodeBase::VOP3P},
+    };
+    for (const auto& entry : kBases) {
+        if (entry.enc == encoding) {
+            return entry.base;
+        }
     }
+    return 0;
 }
 
 constexpr InstFormat UndefinedFormat{};
@@ -204,35 +139,37 @@ u32 NumberIn(InstEncoding encoding, Opcode opcode) noexcept {
 }
 
 bool GcnInst::IsConditionalBranch() const {
-    switch (opcode) {
-    case Opcode::S_CBRANCH_SCC0:
-    case Opcode::S_CBRANCH_SCC1:
-    case Opcode::S_CBRANCH_VCCZ:
-    case Opcode::S_CBRANCH_VCCNZ:
-    case Opcode::S_CBRANCH_EXECZ:
-    case Opcode::S_CBRANCH_EXECNZ:
+    if (opcode == Opcode::S_CBRANCH_SCC0 || opcode == Opcode::S_CBRANCH_SCC1 ||
+        opcode == Opcode::S_CBRANCH_VCCZ || opcode == Opcode::S_CBRANCH_VCCNZ ||
+        opcode == Opcode::S_CBRANCH_EXECZ || opcode == Opcode::S_CBRANCH_EXECNZ) {
         return true;
-    case Opcode::S_CBRANCH_CDBGSYS:
-    case Opcode::S_CBRANCH_CDBGUSER:
-    case Opcode::S_CBRANCH_CDBGSYS_OR_USER:
-    case Opcode::S_CBRANCH_CDBGSYS_AND_USER:
+    }
+    if (opcode == Opcode::S_CBRANCH_CDBGSYS || opcode == Opcode::S_CBRANCH_CDBGUSER ||
+        opcode == Opcode::S_CBRANCH_CDBGSYS_OR_USER ||
+        opcode == Opcode::S_CBRANCH_CDBGSYS_AND_USER) {
         UNIMPLEMENTED_MSG("debugger branches");
         return true;
-    default:
-        return false;
     }
+    return false;
 }
 
 bool GcnInst::IsCmpx() const {
-    const auto in = [this](Opcode first, Opcode last) { return opcode >= first && opcode <= last; };
-    return in(Opcode::V_CMPX_F_F32, Opcode::V_CMPX_T_F32) ||
-           in(Opcode::V_CMPX_F_F64, Opcode::V_CMPX_T_F64) ||
-           in(Opcode::V_CMPSX_F_F32, Opcode::V_CMPSX_T_F32) ||
-           in(Opcode::V_CMPSX_F_F64, Opcode::V_CMPSX_T_F64) ||
-           in(Opcode::V_CMPX_F_I32, Opcode::V_CMPX_CLASS_F32) ||
-           in(Opcode::V_CMPX_F_I64, Opcode::V_CMPX_CLASS_F64) ||
-           in(Opcode::V_CMPX_F_U32, Opcode::V_CMPX_T_U32) ||
-           in(Opcode::V_CMPX_F_U64, Opcode::V_CMPX_T_U64);
+    constexpr std::array<std::pair<Opcode, Opcode>, 8> ranges{{
+        {Opcode::V_CMPX_F_F32, Opcode::V_CMPX_T_F32},
+        {Opcode::V_CMPX_F_F64, Opcode::V_CMPX_T_F64},
+        {Opcode::V_CMPSX_F_F32, Opcode::V_CMPSX_T_F32},
+        {Opcode::V_CMPSX_F_F64, Opcode::V_CMPSX_T_F64},
+        {Opcode::V_CMPX_F_I32, Opcode::V_CMPX_CLASS_F32},
+        {Opcode::V_CMPX_F_I64, Opcode::V_CMPX_CLASS_F64},
+        {Opcode::V_CMPX_F_U32, Opcode::V_CMPX_T_U32},
+        {Opcode::V_CMPX_F_U64, Opcode::V_CMPX_T_U64},
+    }};
+    for (const auto& [lo, hi] : ranges) {
+        if (opcode >= lo && opcode <= hi) {
+            return true;
+        }
+    }
+    return false;
 }
 
 DppOperation Dpp::GetOperation() const {
