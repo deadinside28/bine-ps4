@@ -481,7 +481,7 @@ bool UpscalerAvailable(int i) {
     const auto* s = BinePs4::Settings();
     if (!s || !s->get_i32) return i == Sh::UpscalerOff || i == Sh::UpscalerFsr3 || i == Sh::UpscalerTaa || i == Sh::UpscalerFsr1;
     return i == Sh::UpscalerFsr4     ? s->get_i32(BINE_SET_FSR4_SUPPORTED) != 0
-           : i == Sh::UpscalerFsr411 ? s->get_i32(BINE_SET_FSR411_SUPPORTED) != 0
+           : i == Sh::UpscalerFsr411 ? s->get_i32(BINE_SET_UPSCALER_EXTENDED_CAP) != 0
            : i == Sh::UpscalerDlss   ? s->get_i32(BINE_SET_DLSS_SUPPORTED) != 0
            : i == Sh::UpscalerFsrAmd ? s->get_i32(BINE_SET_FSR_AMD_SUPPORTED) != 0
                                      : true;

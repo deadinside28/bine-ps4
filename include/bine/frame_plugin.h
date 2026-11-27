@@ -19,6 +19,12 @@
  * enum/bitmask values in fixed-width uint32_t fields, pad pointer/handle slots
  * to identical 8-byte boundaries on 32-bit and 64-bit targets (Linux i386,
  * Windows x86, x86-64), and grow append-only.
+ *
+ * Host loading: set `BINE_FRAME_PIPELINE_PLUGIN=/path/to/plugin.so` (or the
+ * `plugin=/path/to/plugin.so` profile key) to load an external frame plugin
+ * via `BineFramePluginGetVtable`. Define `BINE_FRAME_PLUGIN_IMPLEMENTATION`
+ * before including this header in a plugin to mark `BineFramePluginGetVtable`
+ * with `BINE_FRAME_PLUGIN_EXPORT`.
  */
 #ifndef BINE_FRAME_PLUGIN_H
 #define BINE_FRAME_PLUGIN_H
@@ -381,6 +387,15 @@ typedef struct BineFrameHostInfo {
     BINE_FRAME_PTR_FIELD(const char *, upscaler_assets_dir);
 } BineFrameHostInfo;
 
+typedef struct BineFramePluginVkExtensions {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t instance_extension_count; /* in: capacity of instance_extensions; out: required count */
+    uint32_t device_extension_count;   /* in: capacity of device_extensions; out: required count */
+    BINE_FRAME_PTR_FIELD(const char **, instance_extensions);
+    BINE_FRAME_PTR_FIELD(const char **, device_extensions);
+} BineFramePluginVkExtensions;
+
 typedef int32_t (*BineFramePluginInitFn)(const BineFrameHostInfo *host, void **out_user_ctx);
 typedef void (*BineFramePluginShutdownFn)(void *user_ctx);
 typedef int32_t (*BineFramePluginQueryCapsFn)(BineFramePluginCaps *out_caps);
@@ -390,6 +405,7 @@ typedef BineFrameEvalStatus (*BineFramePluginDispatchDenoiserFn)(
     void *user_ctx, const BineRtDenoiserDispatchDesc *desc);
 typedef BineFrameEvalStatus (*BineFramePluginDispatchFrameGenFn)(
     void *user_ctx, const BineFrameGenDispatchDesc *desc);
+typedef int32_t (*BineFramePluginQueryVkExtensionsFn)(BineFramePluginVkExtensions *out_extensions);
 
 typedef struct BineFramePluginVtable {
     uint32_t struct_size;
@@ -403,12 +419,22 @@ typedef struct BineFramePluginVtable {
     BINE_FRAME_PTR_FIELD(BineFramePluginDispatchUpscalerFn, dispatch_upscaler);
     BINE_FRAME_PTR_FIELD(BineFramePluginDispatchDenoiserFn, dispatch_denoiser);
     BINE_FRAME_PTR_FIELD(BineFramePluginDispatchFrameGenFn, dispatch_frame_gen);
+    /* Optional append-only v1 hook (present when struct_size >= sizeof(BineFramePluginVtable)). */
+    BINE_FRAME_PTR_FIELD(BineFramePluginQueryVkExtensionsFn, query_required_vk_extensions);
 } BineFramePluginVtable;
+
+#define BINE_FRAME_PLUGIN_VTABLE_MIN_V1_SIZE \
+    ((uint32_t)(offsetof(BineFramePluginVtable, dispatch_frame_gen) + 8u))
 
 typedef const BineFramePluginVtable *(*BineFramePluginGetVtableFn)(void);
 
+#if defined(BINE_FRAME_PLUGIN_IMPLEMENTATION)
 /* Exported symbol implemented by every frame plugin shared library. */
 BINE_FRAME_PLUGIN_EXPORT const BineFramePluginVtable *BineFramePluginGetVtable(void);
+#else
+/* Host side: resolve BINE_FRAME_PLUGIN_ENTRY_POINT via dlsym / GetProcAddress; do not dllexport. */
+const BineFramePluginVtable *BineFramePluginGetVtable(void);
+#endif
 
 /* --- Layout stability checks (identical on x86-64, Linux i386, Windows x86) --- */
 #if defined(__cplusplus)
@@ -510,14 +536,20 @@ BINE_FRAME_STATIC_ASSERT(offsetof(BineFrameHostInfo, get_instance_proc_addr) == 
 BINE_FRAME_STATIC_ASSERT(offsetof(BineFrameHostInfo, upscaler_assets_dir) == 88u,
                          "BineFrameHostInfo::upscaler_assets_dir must be at offset 88");
 
-BINE_FRAME_STATIC_ASSERT(sizeof(BineFramePluginVtable) == 72u,
-                         "BineFramePluginVtable must be 72 bytes");
+BINE_FRAME_STATIC_ASSERT(sizeof(BineFramePluginVkExtensions) == 32u,
+                         "BineFramePluginVkExtensions must be 32 bytes");
+BINE_FRAME_STATIC_ASSERT(offsetof(BineFramePluginVkExtensions, instance_extensions) == 16u,
+                         "BineFramePluginVkExtensions::instance_extensions must be at offset 16");
+BINE_FRAME_STATIC_ASSERT(sizeof(BineFramePluginVtable) == 80u,
+                         "BineFramePluginVtable must be 80 bytes");
 BINE_FRAME_STATIC_ASSERT(offsetof(BineFramePluginVtable, name) == 8u,
                          "BineFramePluginVtable::name must be at offset 8");
 BINE_FRAME_STATIC_ASSERT(offsetof(BineFramePluginVtable, init) == 24u,
                          "BineFramePluginVtable::init must be at offset 24");
 BINE_FRAME_STATIC_ASSERT(offsetof(BineFramePluginVtable, dispatch_frame_gen) == 64u,
                          "BineFramePluginVtable::dispatch_frame_gen must be at offset 64");
+BINE_FRAME_STATIC_ASSERT(offsetof(BineFramePluginVtable, query_required_vk_extensions) == 72u,
+                         "BineFramePluginVtable::query_required_vk_extensions must be at offset 72");
 
 #undef BINE_FRAME_STATIC_ASSERT
 
@@ -561,6 +593,15 @@ static inline void bine_frame_plugin_caps_vtable_init(BineFramePluginCaps *caps)
     bine_frame_zero(caps, sizeof(*caps));
     caps->struct_size = (uint32_t)sizeof(*caps);
     caps->abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+}
+
+static inline void bine_frame_plugin_vk_extensions_init(BineFramePluginVkExtensions *ext) {
+    if (ext == NULL) {
+        return;
+    }
+    bine_frame_zero(ext, sizeof(*ext));
+    ext->struct_size = (uint32_t)sizeof(*ext);
+    ext->abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
 }
 
 static inline void bine_frame_host_info_init(BineFrameHostInfo *host) {
