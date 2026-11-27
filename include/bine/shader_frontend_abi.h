@@ -130,6 +130,145 @@ typedef enum BineShaderSystemValueKind {
     BINE_SHADER_SYSVAL_ANCILLARY              = 22
 } BineShaderSystemValueKind;
 
+/* Numeric format matching `GcnV2::Core::NumericFormat`. */
+typedef enum BineShaderNumericFormat {
+    BINE_SHADER_NUMERIC_FORMAT_UNKNOWN  = 0,
+    BINE_SHADER_NUMERIC_FORMAT_UNORM    = 1,
+    BINE_SHADER_NUMERIC_FORMAT_SNORM    = 2,
+    BINE_SHADER_NUMERIC_FORMAT_USCALED  = 3,
+    BINE_SHADER_NUMERIC_FORMAT_SSCALED  = 4,
+    BINE_SHADER_NUMERIC_FORMAT_UINT     = 5,
+    BINE_SHADER_NUMERIC_FORMAT_SINT     = 6,
+    BINE_SHADER_NUMERIC_FORMAT_SRGB     = 7,
+    BINE_SHADER_NUMERIC_FORMAT_FLOAT    = 8,
+    BINE_SHADER_NUMERIC_FORMAT_SNORM_NZ = 9
+} BineShaderNumericFormat;
+
+/* Number conversion mode matching `GcnV2::Core::NumberConversion`. */
+typedef enum BineShaderNumberConversion {
+    BINE_SHADER_NUM_CONV_NONE             = 0,
+    BINE_SHADER_NUM_CONV_UINT_TO_USCALED  = 1,
+    BINE_SHADER_NUM_CONV_SINT_TO_SSCALED  = 2,
+    BINE_SHADER_NUM_CONV_UNORM_TO_UBNORM  = 3,
+    BINE_SHADER_NUM_CONV_SINT8_TO_SNORM_NZ  = 4,
+    BINE_SHADER_NUM_CONV_SINT16_TO_SNORM_NZ = 5,
+    BINE_SHADER_NUM_CONV_UINT32_TO_UNORM  = 6,
+    BINE_SHADER_NUM_CONV_SRGB_TO_NORM     = 7
+} BineShaderNumberConversion;
+
+/* Storage image format class matching `GcnV2::Core::ImageFormatClass`. */
+typedef enum BineShaderImageFormatClass {
+    BINE_SHADER_IMAGE_FMT_UNKNOWN   = 0,
+    BINE_SHADER_IMAGE_FMT_R32_UINT  = 1,
+    BINE_SHADER_IMAGE_FMT_R32_SINT  = 2,
+    BINE_SHADER_IMAGE_FMT_R32_FLOAT = 3
+} BineShaderImageFormatClass;
+
+/* Bindless image class matching `GcnV2::Core::BindlessImageClass`. */
+typedef enum BineShaderBindlessImageClass {
+    BINE_SHADER_BINDLESS_PLAIN_2D       = 0x00u,
+    BINE_SHADER_BINDLESS_ARRAY_2D       = 0x01u,
+    BINE_SHADER_BINDLESS_DEPTH_2D       = 0x02u,
+    BINE_SHADER_BINDLESS_DEPTH_2D_ARRAY = 0x03u,
+    BINE_SHADER_BINDLESS_UINT_2D        = 0x04u,
+    BINE_SHADER_BINDLESS_UINT_2D_ARRAY  = 0x05u,
+    BINE_SHADER_BINDLESS_SINT_2D        = 0x06u,
+    BINE_SHADER_BINDLESS_SINT_2D_ARRAY  = 0x07u,
+    BINE_SHADER_BINDLESS_FLOAT_1D       = 0x08u,
+    BINE_SHADER_BINDLESS_FLOAT_1D_ARRAY = 0x09u,
+    BINE_SHADER_BINDLESS_UINT_1D        = 0x0Au,
+    BINE_SHADER_BINDLESS_UINT_1D_ARRAY  = 0x0Bu,
+    BINE_SHADER_BINDLESS_SINT_1D        = 0x0Cu,
+    BINE_SHADER_BINDLESS_SINT_1D_ARRAY  = 0x0Du,
+    BINE_SHADER_BINDLESS_FLOAT_3D       = 0x0Eu,
+    BINE_SHADER_BINDLESS_UINT_3D        = 0x0Fu,
+    BINE_SHADER_BINDLESS_SINT_3D        = 0x10u,
+    BINE_SHADER_BINDLESS_COUNT          = 0x11u
+} BineShaderBindlessImageClass;
+
+/* Stage input interpolation mode matching `GcnV2::Core::InterpMode`. */
+typedef enum BineShaderInterpMode {
+    BINE_SHADER_INTERP_SMOOTH         = 0,
+    BINE_SHADER_INTERP_NO_PERSPECTIVE = 1,
+    BINE_SHADER_INTERP_FLAT           = 2,
+    BINE_SHADER_INTERP_PER_VERTEX     = 3
+} BineShaderInterpMode;
+
+/* Stage input interpolation location matching `GcnV2::Core::InterpLocation`. */
+typedef enum BineShaderInterpLocation {
+    BINE_SHADER_INTERP_LOC_CENTER   = 0,
+    BINE_SHADER_INTERP_LOC_NONE     = 0,
+    BINE_SHADER_INTERP_LOC_CENTROID = 1,
+    BINE_SHADER_INTERP_LOC_SAMPLE   = 2
+} BineShaderInterpLocation;
+
+/* Attribute numeric class matching `GcnV2::Core::NumericClass`. */
+typedef enum BineShaderNumericClass {
+    BINE_SHADER_NUMERIC_CLASS_FLOAT = 0,
+    BINE_SHADER_NUMERIC_CLASS_SINT  = 1,
+    BINE_SHADER_NUMERIC_CLASS_UINT  = 2
+} BineShaderNumericClass;
+
+/* Color export format matching `GcnV2::Core::ColorExportFormat`. */
+typedef enum BineShaderColorExportFormat {
+    BINE_SHADER_COLOR_EXPORT_ZERO         = 0,
+    BINE_SHADER_COLOR_EXPORT_R32          = 1,
+    BINE_SHADER_COLOR_EXPORT_GR32         = 2,
+    BINE_SHADER_COLOR_EXPORT_AR32         = 3,
+    BINE_SHADER_COLOR_EXPORT_ABGR_FP16    = 4,
+    BINE_SHADER_COLOR_EXPORT_ABGR_UNORM16 = 5,
+    BINE_SHADER_COLOR_EXPORT_ABGR_SNORM16 = 6,
+    BINE_SHADER_COLOR_EXPORT_ABGR_UINT16  = 7,
+    BINE_SHADER_COLOR_EXPORT_ABGR_SINT16  = 8,
+    BINE_SHADER_COLOR_EXPORT_ABGR_32      = 9
+} BineShaderColorExportFormat;
+
+/* Export slot output kind matching `GcnV2::Core::ExportOutputKind`. */
+typedef enum BineShaderExportOutputKind {
+    BINE_SHADER_EXPORT_OUTPUT_NONE           = 0,
+    BINE_SHADER_EXPORT_OUTPUT_POINT_SIZE     = 1,
+    BINE_SHADER_EXPORT_OUTPUT_LAYER          = 2,
+    BINE_SHADER_EXPORT_OUTPUT_VIEWPORT_INDEX = 3,
+    BINE_SHADER_EXPORT_OUTPUT_CLIP_DISTANCE  = 4,
+    BINE_SHADER_EXPORT_OUTPUT_CULL_DISTANCE  = 5
+} BineShaderExportOutputKind;
+
+/* Tessellation primitive domain matching `GcnV2::Core::TessPrimitive`. */
+typedef enum BineShaderTessPrimitive {
+    BINE_SHADER_TESS_PRIM_ISOLINE  = 0,
+    BINE_SHADER_TESS_PRIM_TRIANGLE = 1,
+    BINE_SHADER_TESS_PRIM_QUAD     = 2
+} BineShaderTessPrimitive;
+
+/* Tessellation spacing mode matching `GcnV2::Core::TessSpacing`. */
+typedef enum BineShaderTessSpacing {
+    BINE_SHADER_TESS_SPACING_EQUAL           = 0,
+    BINE_SHADER_TESS_SPACING_FRACTIONAL_ODD  = 1,
+    BINE_SHADER_TESS_SPACING_FRACTIONAL_EVEN = 2
+} BineShaderTessSpacing;
+
+/* Tessellation winding order matching `GcnV2::Core::TessWinding`. */
+typedef enum BineShaderTessWinding {
+    BINE_SHADER_TESS_WINDING_CCW = 0,
+    BINE_SHADER_TESS_WINDING_CW  = 1
+} BineShaderTessWinding;
+
+/* Geometry shader input primitive matching `GcnV2::Core::GeomInputPrim`. */
+typedef enum BineShaderGeomInputPrim {
+    BINE_SHADER_GEOM_IN_POINTS              = 0,
+    BINE_SHADER_GEOM_IN_LINES               = 1,
+    BINE_SHADER_GEOM_IN_LINES_ADJACENCY     = 2,
+    BINE_SHADER_GEOM_IN_TRIANGLES           = 3,
+    BINE_SHADER_GEOM_IN_TRIANGLES_ADJACENCY = 4
+} BineShaderGeomInputPrim;
+
+/* Geometry shader output primitive matching `GcnV2::Core::GeomOutputPrim`. */
+typedef enum BineShaderGeomOutputPrim {
+    BINE_SHADER_GEOM_OUT_POINTS         = 0,
+    BINE_SHADER_GEOM_OUT_LINE_STRIP     = 1,
+    BINE_SHADER_GEOM_OUT_TRIANGLE_STRIP = 2
+} BineShaderGeomOutputPrim;
+
 /* Flat register bank description compatible with `GcnV2::Ir::RegBankDesc`. */
 typedef struct BineShaderRegBankDesc {
     uint8_t id;
