@@ -30,11 +30,6 @@
 namespace BbResources {
 namespace {
 
-using u8 = std::uint8_t;
-using u16 = std::uint16_t;
-using u32 = std::uint32_t;
-using u64 = std::uint64_t;
-
 constexpr u32 kMaxChunks = 32;
 constexpr u32 kIndexWords = 8;
 constexpr u32 kIndexPerStage = 8;
@@ -759,15 +754,15 @@ AdmissionVerdict Admit(const RecordedDrawState& draw, const StageVariantSource& 
     collect.chunks = &chunks;
     collect.profile = BbGnmShadow::FoldProfileOn();
     collect.fast = ReadyValues::AdmitFastPath();
-    for (const Stage& s : stages) {
-        if (s.pgm == 0) {
-            continue;
+    for (u32 idx = 0; idx < stage_count; ++idx) {
+        const Stage& st = stages[idx];
+        if (st.pgm != 0) {
+            collect.ud = *st.ud;
+            collect.valid = st.valid;
+            collect.lib = st.lib;
+            const PartTimer visit_timer(collect.profile, BbGnmShadow::kFoldAdmitVisit);
+            source.visit(st.pgm, st.sw_stage, &CollectVariant, &collect);
         }
-        collect.ud = *s.ud;
-        collect.valid = s.valid;
-        collect.lib = s.lib;
-        const PartTimer visit_timer(collect.profile, BbGnmShadow::kFoldAdmitVisit);
-        source.visit(s.pgm, s.sw_stage, &CollectVariant, &collect);
     }
     if (collect.seen == 0) {
         verdict.reason = AdmitReason::NoCandidate;

@@ -142,13 +142,15 @@ u32 SetPcTarget(std::span<const Inst> insts, std::span<const u32> pc_of, u32 ind
         arith.src_count < 2) {
         return BINE_SHADER_NO_BLOCK;
     }
-    if (getpc.dst[0].field != OperandField::ScalarGPR ||
-        arith.dst[0].field != OperandField::ScalarGPR ||
-        setpc.src[0].field != OperandField::ScalarGPR ||
-        arith.src[0].field != OperandField::ScalarGPR ||
-        getpc.dst[0].code != setpc.src[0].code || arith.dst[0].code != setpc.src[0].code ||
-        arith.src[0].code != getpc.dst[0].code ||
-        arith.src[1].field != OperandField::LiteralConst) {
+    const auto is_sgpr = [](const InstOperand& op) {
+        return op.field == OperandField::ScalarGPR;
+    };
+    if (!is_sgpr(getpc.dst[0]) || !is_sgpr(arith.dst[0]) || !is_sgpr(setpc.src[0]) ||
+        !is_sgpr(arith.src[0]) || arith.src[1].field != OperandField::LiteralConst) {
+        return BINE_SHADER_NO_BLOCK;
+    }
+    const u32 reg = setpc.src[0].code;
+    if (getpc.dst[0].code != reg || arith.dst[0].code != reg || arith.src[0].code != reg) {
         return BINE_SHADER_NO_BLOCK;
     }
     // The literal is a signed 32-bit offset; s64(u32) would turn -16 into 4294967280.
@@ -199,68 +201,48 @@ FlowOperandTmp TranslateOperand(const InstOperand& op) {
     return out;
 }
 
+bool AddSpecialFieldMask(OperandField field, uint64_t (&mask)[4]) {
+    if (field == OperandField::VccLo || field == OperandField::VccHi) {
+        SetMaskBit(mask, kCarryBit);
+        return true;
+    }
+    if (field == OperandField::Scc) {
+        SetMaskBit(mask, kCondBit);
+        return true;
+    }
+    if (field == OperandField::M0) {
+        SetMaskBit(mask, kAuxBit);
+        return true;
+    }
+    return false;
+}
+
 void AddOperandUse(const Inst& inst, const InstOperand& op, uint64_t (&uses)[4]) {
-    switch (op.field) {
-    case OperandField::ScalarGPR: {
-        if (IsMemoryOrResourceOp(inst)) {
-            // Resource descriptors (T#/V#/S#) span up to 8 SGPRs; mark conservatively.
-            const u32 end = std::min(op.code + 8u, u32(Ir::GcnReg::SgprCount));
-            for (u32 r = op.code; r < end; ++r) {
-                SetMaskBit(uses, r);
-            }
-        } else if (op.code < Ir::GcnReg::SgprCount) {
-            SetMaskBit(uses, op.code);
-            if (Is64BitType(op.type) && op.code + 1 < Ir::GcnReg::SgprCount) {
-                SetMaskBit(uses, op.code + 1);
-            }
+    if (op.field == OperandField::ScalarGPR) {
+        const u32 span = IsMemoryOrResourceOp(inst)
+                             ? 8u
+                             : (Is64BitType(op.type) ? 2u : 1u);
+        const u32 end = std::min(op.code + span, u32(Ir::GcnReg::SgprCount));
+        for (u32 r = op.code; r < end; ++r) {
+            SetMaskBit(uses, r);
         }
-        break;
+        return;
     }
-    case OperandField::VccLo:
-    case OperandField::VccHi:
-        SetMaskBit(uses, kCarryBit);
-        break;
-    case OperandField::Scc:
-        SetMaskBit(uses, kCondBit);
-        break;
-    case OperandField::M0:
-        SetMaskBit(uses, kAuxBit);
-        break;
-    default:
-        break;
-    }
+    AddSpecialFieldMask(op.field, uses);
 }
 
 void AddOperandDef(const Inst& inst, const InstOperand& dst, uint64_t (&defs)[4]) {
-    switch (dst.field) {
-    case OperandField::ScalarGPR: {
-        if (Ir::MemoryHasDestination(inst)) {
-            const u32 words = Ir::MemoryWordCount(inst);
-            const u32 end = std::min(dst.code + words, u32(Ir::GcnReg::SgprCount));
-            for (u32 r = dst.code; r < end; ++r) {
-                SetMaskBit(defs, r);
-            }
-        } else if (dst.code < Ir::GcnReg::SgprCount) {
-            SetMaskBit(defs, dst.code);
-            if (Is64BitType(dst.type) && dst.code + 1 < Ir::GcnReg::SgprCount) {
-                SetMaskBit(defs, dst.code + 1);
-            }
+    if (dst.field == OperandField::ScalarGPR) {
+        const u32 span = Ir::MemoryHasDestination(inst)
+                             ? Ir::MemoryWordCount(inst)
+                             : (Is64BitType(dst.type) ? 2u : 1u);
+        const u32 end = std::min(dst.code + span, u32(Ir::GcnReg::SgprCount));
+        for (u32 r = dst.code; r < end; ++r) {
+            SetMaskBit(defs, r);
         }
-        break;
+        return;
     }
-    case OperandField::VccLo:
-    case OperandField::VccHi:
-        SetMaskBit(defs, kCarryBit);
-        break;
-    case OperandField::Scc:
-        SetMaskBit(defs, kCondBit);
-        break;
-    case OperandField::M0:
-        SetMaskBit(defs, kAuxBit);
-        break;
-    default:
-        break;
-    }
+    AddSpecialFieldMask(dst.field, defs);
 }
 
 } // namespace

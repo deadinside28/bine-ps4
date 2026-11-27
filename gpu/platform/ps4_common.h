@@ -29,34 +29,23 @@
 
 #include "platform/ps4_core_api.h"
 
+#define BINE_PS4_ENUM_BITOP(EnumType, Op)                                                          \
+    constexpr EnumType operator Op(EnumType lhs, EnumType rhs) noexcept {                          \
+        using Underlying = typename std::underlying_type<EnumType>::type;                          \
+        return static_cast<EnumType>(static_cast<Underlying>(lhs) Op static_cast<Underlying>(rhs)); \
+    }                                                                                              \
+    constexpr EnumType& operator Op##=(EnumType& lhs, EnumType rhs) noexcept {                     \
+        lhs = lhs Op rhs;                                                                          \
+        return lhs;                                                                                \
+    }
+
 #define BINE_PS4_ENUM_FLAG_OPERATORS(EnumType)                                                     \
-    constexpr EnumType operator|(EnumType a, EnumType b) noexcept {                                \
-        using U = std::underlying_type_t<EnumType>;                                                \
-        return static_cast<EnumType>(static_cast<U>(a) | static_cast<U>(b));                       \
-    }                                                                                              \
-    constexpr EnumType operator&(EnumType a, EnumType b) noexcept {                                \
-        using U = std::underlying_type_t<EnumType>;                                                \
-        return static_cast<EnumType>(static_cast<U>(a) & static_cast<U>(b));                       \
-    }                                                                                              \
-    constexpr EnumType operator^(EnumType a, EnumType b) noexcept {                                \
-        using U = std::underlying_type_t<EnumType>;                                                \
-        return static_cast<EnumType>(static_cast<U>(a) ^ static_cast<U>(b));                       \
-    }                                                                                              \
-    constexpr EnumType operator~(EnumType a) noexcept {                                            \
-        using U = std::underlying_type_t<EnumType>;                                                \
-        return static_cast<EnumType>(~static_cast<U>(a));                                          \
-    }                                                                                              \
-    constexpr EnumType& operator|=(EnumType& a, EnumType b) noexcept {                             \
-        a = a | b;                                                                                 \
-        return a;                                                                                  \
-    }                                                                                              \
-    constexpr EnumType& operator&=(EnumType& a, EnumType b) noexcept {                             \
-        a = a & b;                                                                                 \
-        return a;                                                                                  \
-    }                                                                                              \
-    constexpr EnumType& operator^=(EnumType& a, EnumType b) noexcept {                             \
-        a = a ^ b;                                                                                 \
-        return a;                                                                                  \
+    BINE_PS4_ENUM_BITOP(EnumType, |)                                                               \
+    BINE_PS4_ENUM_BITOP(EnumType, &)                                                               \
+    BINE_PS4_ENUM_BITOP(EnumType, ^)                                                               \
+    constexpr EnumType operator~(EnumType val) noexcept {                                          \
+        using Underlying = typename std::underlying_type<EnumType>::type;                          \
+        return static_cast<EnumType>(~static_cast<Underlying>(val));                               \
     }
 
 namespace BinePs4 {
@@ -130,31 +119,23 @@ public:
     [[nodiscard]] constexpr bool operator[](Enum bit) const noexcept {
         return test(bit);
     }
-    [[nodiscard]] constexpr bool any() const noexcept {
-        return value != 0;
-    }
-    [[nodiscard]] constexpr bool none() const noexcept {
-        return value == 0;
-    }
-    [[nodiscard]] constexpr Storage raw() const noexcept {
-        return value;
-    }
+    [[nodiscard]] constexpr Storage raw() const noexcept { return value; }
+    [[nodiscard]] constexpr bool none() const noexcept { return value == 0; }
+    [[nodiscard]] constexpr bool any() const noexcept { return value != 0; }
+    [[nodiscard]] constexpr operator bool() const noexcept { return value != 0; }
 
 private:
     Storage value{};
 };
 
 struct SlotId {
-    static constexpr u32 INVALID_INDEX = (std::numeric_limits<u32>::max)();
-
-    SlotId() noexcept = default;
-    constexpr SlotId(u32 index_) noexcept : index{index_} {}
-    constexpr auto operator<=>(const SlotId&) const noexcept = default;
-    constexpr explicit operator bool() const noexcept {
-        return index != INVALID_INDEX;
-    }
-
+    static constexpr u32 INVALID_INDEX = ~0u;
     u32 index = INVALID_INDEX;
+
+    constexpr SlotId() noexcept = default;
+    constexpr SlotId(u32 id) noexcept : index{id} {}
+    constexpr explicit operator bool() const noexcept { return index != INVALID_INDEX; }
+    constexpr auto operator<=>(const SlotId&) const noexcept = default;
 };
 
 template <class T>

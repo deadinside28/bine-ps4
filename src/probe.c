@@ -780,18 +780,18 @@ int bb_probe_main(int argc, char **argv) {
         return runtime_gpu_host()->meta_reconstruct_test(argv[2], argv[3], argv[4]);
     }
     if (!strcmp(argv[1], "--spec-census")) {
-        if (argc != 3) {
-            fprintf(stderr, "Usage: %s --spec-census <cache_dir>\n", argv[0]);
-            return 1;
+        if (argc == 3) {
+            return runtime_gpu_host()->spec_census(argv[2]);
         }
-        return runtime_gpu_host()->spec_census(argv[2]);
+        fprintf(stderr, "Usage: %s --spec-census <cache_dir>\n", argv[0]);
+        return 1;
     }
     if (!strcmp(argv[1], "--scan-shaders")) {
-        if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "--out"))) {
-            fprintf(stderr, "Usage: %s --scan-shaders <game_dir> [--out <out_path>]\n", argv[0]);
-            return 1;
+        if (argc == 3 || (argc == 5 && !strcmp(argv[3], "--out"))) {
+            return runtime_gpu_host()->scan_shaders(argv[2], argc == 5 ? argv[4] : NULL);
         }
-        return runtime_gpu_host()->scan_shaders(argv[2], argc == 5 ? argv[4] : NULL);
+        fprintf(stderr, "Usage: %s --scan-shaders <game_dir> [--out <out_path>]\n", argv[0]);
+        return 1;
     }
     if (!strcmp(argv[1], "--precompile")) {
         if (argc != 3 && argc != 4) {
