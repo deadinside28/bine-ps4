@@ -283,7 +283,6 @@ const BineRuntimeServices* StandaloneRuntimeServices() {
         };
         s.low_map = runtime_low_map;
         s.restart = runtime_restart;
-        s.toypad_lights = runtime_toypad_lights;
 #endif
         return s;
     }();
