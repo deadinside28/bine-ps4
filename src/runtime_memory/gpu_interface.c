@@ -23,6 +23,8 @@
 uint64_t runtime_disabled_optimizations;
 /* bbport: a second number in BB_TOGGLE_FILE: temporary experiment bits (BbToggle::Experiment). */
 uint64_t runtime_experiment_bits;
+/* Registered host GPU API pointer (used in dlopen frontend mode when libbbgpu.so is not linked). */
+const void *g_runtime_gpu_host_api;
 /* Speculative readers of guest memory (GPU draw-preparation workers) register a recovery
  * point: a fault on that thread jumps back to it instead of terminating (probe.c). */
 __thread sigjmp_buf *runtime_fault_recover;
