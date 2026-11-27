@@ -79,7 +79,7 @@ enum class Type : uint8_t {
     U1 = BINE_SHADER_TYPE_U1,
     B32 = BINE_SHADER_TYPE_B32,
     B64 = BINE_SHADER_TYPE_B64,
-    F16 = BINE_SHADER_FRONTEND_F16,
+    F16 = BINE_SHADER_TYPE_F16,
     F32 = BINE_SHADER_TYPE_F32,
     F64 = BINE_SHADER_TYPE_F64,
 };
@@ -434,6 +434,33 @@ struct ValueInfo {
     uint64_t entry_bits = 0;
 };
 
+enum class ImageQueryOp : uint8_t {
+    None = BINE_SHADER_IMAGE_QUERY_NONE,
+    ResInfo = BINE_SHADER_IMAGE_QUERY_RESINFO,
+    Lod = BINE_SHADER_IMAGE_QUERY_LOD,
+    OrderedCount = BINE_SHADER_IMAGE_QUERY_ORDERED_COUNT,
+};
+
+enum class AtomicOp : uint8_t {
+    None = BINE_SHADER_ATOMIC_NONE,
+    Add = BINE_SHADER_ATOMIC_ADD,
+    Sub = BINE_SHADER_ATOMIC_SUB,
+    Swap = BINE_SHADER_ATOMIC_SWAP,
+    CmpSwap = BINE_SHADER_ATOMIC_CMP_SWAP,
+    SMin = BINE_SHADER_ATOMIC_SMIN,
+    UMin = BINE_SHADER_ATOMIC_UMIN,
+    SMax = BINE_SHADER_ATOMIC_SMAX,
+    UMax = BINE_SHADER_ATOMIC_UMAX,
+    And = BINE_SHADER_ATOMIC_AND,
+    Or = BINE_SHADER_ATOMIC_OR,
+    Xor = BINE_SHADER_ATOMIC_XOR,
+    Inc = BINE_SHADER_ATOMIC_INC,
+    Dec = BINE_SHADER_ATOMIC_DEC,
+    FMin = BINE_SHADER_ATOMIC_FMIN,
+    FMax = BINE_SHADER_ATOMIC_FMAX,
+    FAdd = BINE_SHADER_ATOMIC_FADD,
+};
+
 struct MemInfo {
     MemKind kind = MemKind::ScalarLoad;
     MemSpace space = MemSpace::Constant;
@@ -470,6 +497,9 @@ struct MemInfo {
     uint32_t image_mods = 0;
     uint32_t platform_flags = 0;
     uint8_t dmask = 0;
+    AtomicOp atomic_op = AtomicOp::None;
+    ImageQueryOp image_query_op = ImageQueryOp::None;
+    bool return_old = false;
     uint16_t name = 0;
 
     [[nodiscard]] BineShaderMemInfo ToAbi() const noexcept {
@@ -509,6 +539,9 @@ struct MemInfo {
         o.image_mods = image_mods;
         o.platform_flags = platform_flags;
         o.dmask = dmask;
+        o.atomic_op = uint8_t(atomic_op);
+        o.image_query_op = uint8_t(image_query_op);
+        o.return_old = return_old ? 1u : 0u;
         o.name = name;
         return o;
     }
@@ -550,6 +583,9 @@ struct MemInfo {
         m.image_mods = i.image_mods;
         m.platform_flags = i.platform_flags;
         m.dmask = i.dmask;
+        m.atomic_op = static_cast<AtomicOp>(i.atomic_op);
+        m.image_query_op = static_cast<ImageQueryOp>(i.image_query_op);
+        m.return_old = i.return_old != 0;
         m.name = i.name;
         return m;
     }
@@ -652,28 +688,44 @@ public:
         }
         return *this;
     }
-    CfgState(CfgState&& other) noexcept : handle_{other.handle_} { other.handle_ = nullptr; }
+    CfgState(CfgState&& other) noexcept : handle_{other.handle_}, owns_{other.owns_} {
+        other.handle_ = nullptr;
+        other.owns_ = true;
+    }
     CfgState& operator=(CfgState&& other) noexcept {
         if (this == &other) return *this;
         Reset();
         handle_ = other.handle_;
+        owns_ = other.owns_;
         other.handle_ = nullptr;
+        other.owns_ = true;
         return *this;
+    }
+
+    static CfgState NonOwning(BineShaderCfgHandle h) noexcept {
+        CfgState s;
+        s.handle_ = h;
+        s.owns_ = false;
+        return s;
     }
 
     void EnsureCreated() {
         if (handle_ == nullptr) {
             if (const auto* api = CoreApi(); api != nullptr && api->cfg_create != nullptr) {
                 handle_ = api->cfg_create();
+                owns_ = true;
             }
         }
     }
     void Reset() noexcept {
         if (handle_ != nullptr) {
-            if (const auto* api = CoreApi(); api != nullptr && api->cfg_destroy != nullptr) {
-                api->cfg_destroy(handle_);
+            if (owns_) {
+                if (const auto* api = CoreApi(); api != nullptr && api->cfg_destroy != nullptr) {
+                    api->cfg_destroy(handle_);
+                }
             }
             handle_ = nullptr;
+            owns_ = true;
         }
     }
     [[nodiscard]] BineShaderCfgHandle Handle() const noexcept { return handle_; }
@@ -845,6 +897,7 @@ public:
 
 private:
     BineShaderCfgHandle handle_ = nullptr;
+    bool owns_ = true;
 };
 
 class IrProgram {

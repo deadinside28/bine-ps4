@@ -12,6 +12,58 @@
 
 namespace GcnV2::Ir {
 
+namespace {
+
+AtomicOp DecodeSharedAtomicOp(std::string_view name) noexcept {
+    constexpr std::string_view prefix = "DS_";
+    if (!name.starts_with(prefix)) {
+        return AtomicOp::None;
+    }
+    std::string_view token = name.substr(prefix.size());
+    bool is_signed = false;
+    bool is_float = false;
+    if (token.ends_with("_U32")) {
+        token.remove_suffix(4);
+    } else if (token.ends_with("_I32")) {
+        token.remove_suffix(4);
+        is_signed = true;
+    } else if (token.ends_with("_B32")) {
+        token.remove_suffix(4);
+    } else if (token.ends_with("_F32")) {
+        token.remove_suffix(4);
+        is_float = true;
+    } else {
+        return AtomicOp::None;
+    }
+    if (token.ends_with("_RTN")) {
+        token.remove_suffix(4);
+    }
+    if (is_float) {
+        if (token == "MIN") return AtomicOp::FMin;
+        if (token == "MAX") return AtomicOp::FMax;
+        if (token == "ADD") return AtomicOp::FAdd;
+        return AtomicOp::None;
+    }
+    if (token == "SWAP" || token == "WRXCHG") return AtomicOp::Swap;
+    if (token == "CMPSWAP" || token == "CMPST") return AtomicOp::CmpSwap;
+    if (token == "ADD") return AtomicOp::Add;
+    if (token == "SUB") return AtomicOp::Sub;
+    if (token == "MIN" || token == "SMIN" || token == "UMIN") {
+        return (is_signed || token == "SMIN") ? AtomicOp::SMin : AtomicOp::UMin;
+    }
+    if (token == "MAX" || token == "SMAX" || token == "UMAX") {
+        return (is_signed || token == "SMAX") ? AtomicOp::SMax : AtomicOp::UMax;
+    }
+    if (token == "AND") return AtomicOp::And;
+    if (token == "OR") return AtomicOp::Or;
+    if (token == "XOR") return AtomicOp::Xor;
+    if (token == "INC") return AtomicOp::Inc;
+    if (token == "DEC") return AtomicOp::Dec;
+    return AtomicOp::None;
+}
+
+} // namespace
+
 void Emitter::EmitSharedMemory(const GcnV2::Inst& inst) {
     const std::string_view name{inst.name};
     const auto& ds = inst.control.ds;
@@ -69,6 +121,9 @@ void Emitter::EmitSharedMemory(const GcnV2::Inst& inst) {
         // the operation (subtract) and in what the game does with the returned counter.
         info.kind = MemKind::DataConsume;
         info.access = u8(MemAtomic | MemRead | MemWrite);
+        if (name == "DS_ORDERED_COUNT") {
+            info.image_query_op = ImageQueryOp::OrderedCount;
+        }
     } else if (append) {
         info.kind = MemKind::DataAppend;
         info.access = u8(MemAtomic | MemRead | MemWrite);
@@ -81,6 +136,8 @@ void Emitter::EmitSharedMemory(const GcnV2::Inst& inst) {
     } else {
         info.kind = MemKind::SharedAtomic;
         info.access = u8(MemAtomic | MemRead | MemWrite);
+        info.atomic_op = DecodeSharedAtomicOp(name);
+        info.return_old = rtn;
     }
 
     const u32 element_bytes = DsElementBytes(name, u8(ds.size));
