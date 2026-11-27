@@ -81,36 +81,43 @@ IndirectGuard::IndirectGuard(const Instance& instance_, Scheduler& scheduler_)
     const char* max = bb_env("BB_INDIRECT_GUARD_MAX");
     max_total = max && *max ? static_cast<u32>(std::strtoul(max, nullptr, 0)) : 1u << 22;
 
-    std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
-    for (u32 i = 0; i < bindings.size(); ++i) {
-        bindings[i] = {.binding = i,
-                       .descriptorType = vk::DescriptorType::eStorageBuffer,
-                       .descriptorCount = 1,
-                       .stageFlags = vk::ShaderStageFlagBits::eCompute};
+    std::array<vk::DescriptorSetLayoutBinding, 3> dsl_bindings{};
+    for (u32 idx = 0; idx < dsl_bindings.size(); ++idx) {
+        dsl_bindings[idx].binding = idx;
+        dsl_bindings[idx].descriptorType = vk::DescriptorType::eStorageBuffer;
+        dsl_bindings[idx].descriptorCount = 1;
+        dsl_bindings[idx].stageFlags = vk::ShaderStageFlagBits::eCompute;
     }
-    set_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = static_cast<u32>(bindings.size()),
-        .pBindings = bindings.data(),
-    }));
-    const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                      .offset = 0,
-                                      .size = u32(std::max(sizeof(Push), sizeof(DrawPush)))};
-    pipeline_layout = Check(device.createPipelineLayoutUnique({
-        .setLayoutCount = 1,
-        .pSetLayouts = &*set_layout,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &range,
-    }));
-    const auto module = CompileSPV(INDIRECT_GUARD_COMP, device);
-    pipeline = Check(device.createComputePipelineUnique(
-        {}, vk::ComputePipelineCreateInfo{
-                .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                          .module = module,
-                          .pName = "main"},
-                .layout = *pipeline_layout,
-            }));
-    device.destroyShaderModule(module);
+    vk::DescriptorSetLayoutCreateInfo dsl_info{};
+    dsl_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+    dsl_info.bindingCount = u32(dsl_bindings.size());
+    dsl_info.pBindings = dsl_bindings.data();
+    set_layout = Check(device.createDescriptorSetLayoutUnique(dsl_info));
+
+    vk::PushConstantRange pc_range{};
+    pc_range.stageFlags = vk::ShaderStageFlagBits::eCompute;
+    pc_range.offset = 0;
+    pc_range.size = static_cast<u32>(std::max(sizeof(Push), sizeof(DrawPush)));
+    const vk::DescriptorSetLayout raw_dsl = *set_layout;
+    vk::PipelineLayoutCreateInfo pl_info{};
+    pl_info.setLayoutCount = 1;
+    pl_info.pSetLayouts = &raw_dsl;
+    pl_info.pushConstantRangeCount = 1;
+    pl_info.pPushConstantRanges = &pc_range;
+    pipeline_layout = Check(device.createPipelineLayoutUnique(pl_info));
+
+    auto make_compute_pipe = [&](std::span<const u32> spv) {
+        const auto cs_mod = CompileSPV(spv, device);
+        vk::ComputePipelineCreateInfo cp_info{};
+        cp_info.stage.stage = vk::ShaderStageFlagBits::eCompute;
+        cp_info.stage.module = cs_mod;
+        cp_info.stage.pName = "main";
+        cp_info.layout = *pipeline_layout;
+        auto built = Check(device.createComputePipelineUnique({}, cp_info));
+        device.destroyShaderModule(cs_mod);
+        return built;
+    };
+    pipeline = make_compute_pipe(INDIRECT_GUARD_COMP);
 
     // The draws' check: the same bindings, a larger push block.
     checked_draws = std::make_unique<VideoCore::Buffer>(instance, 0, NumDrawSlots * 20,
@@ -118,15 +125,7 @@ IndirectGuard::IndirectGuard(const Instance& instance_, Scheduler& scheduler_)
                                                         "Indirect draw arguments");
     const char* max_v = bb_env("BB_INDIRECT_GUARD_MAX_VERTICES");
     max_vertices = max_v && *max_v ? static_cast<u32>(std::strtoul(max_v, nullptr, 0)) : 1u << 26;
-    const auto draw_module = CompileSPV(INDIRECT_DRAW_GUARD_COMP, device);
-    draw_pipeline = Check(device.createComputePipelineUnique(
-        {}, vk::ComputePipelineCreateInfo{
-                .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                          .module = draw_module,
-                          .pName = "main"},
-                .layout = *pipeline_layout,
-            }));
-    device.destroyShaderModule(draw_module);
+    draw_pipeline = make_compute_pipe(INDIRECT_DRAW_GUARD_COMP);
     last_report_ns = NowNs();
 }
 
@@ -146,44 +145,50 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckArgs(const VideoCore::Buffer& arg
     const u32 first = static_cast<u32>((offset - bind_offset) / sizeof(u32));
     const u64 bind_size = (offset - bind_offset) + 3 * sizeof(u32);
     const u32 slot = next_slot.fetch_add(1, std::memory_order_relaxed) % NumSlots;
-    const Push push{{max_count[0], max_count[1], max_count[2]}, first, max_total, slot * 4};
-    scheduler.RecordInternal("internal dispatch: indirect guard", 0, 1, [this, source = args.Handle(), bind_offset, bind_size,
-                      push](vk::CommandBuffer cmdbuf) {
-        const vk::MemoryBarrier2 before{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                             vk::AccessFlagBits2::eShaderStorageWrite,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
-        const std::array<vk::DescriptorBufferInfo, 3> infos{{
-            {source, bind_offset, bind_size},
-            {checked->Handle(), 0, NumSlots * 16},
-            {skipped->Handle(), 0, sizeof(Skipped)},
-        }};
-        std::array<vk::WriteDescriptorSet, 3> writes{};
-        for (u32 i = 0; i < writes.size(); ++i) {
-            writes[i] = {.dstBinding = i,
-                         .descriptorCount = 1,
-                         .descriptorType = vk::DescriptorType::eStorageBuffer,
-                         .pBufferInfo = &infos[i]};
-        }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, writes);
-        cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
-                             &push);
-        cmdbuf.dispatch(1, 1, 1);
-        const vk::MemoryBarrier2 after{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                            vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-                             vk::AccessFlagBits2::eShaderStorageRead,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
-    });
+    const Push push_data{{max_count[0], max_count[1], max_count[2]}, first, max_total, slot * 4};
+    scheduler.RecordInternal(
+        "internal dispatch: indirect guard", 0, 1,
+        [this, src_buf = args.Handle(), bind_offset, bind_size, push_data](vk::CommandBuffer cmd) {
+            vk::MemoryBarrier2 pre_dep{};
+            pre_dep.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+            pre_dep.dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                    vk::AccessFlagBits2::eShaderStorageWrite;
+            pre_dep.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+            pre_dep.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+            vk::DependencyInfo dep{};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &pre_dep;
+            cmd.pipelineBarrier2(dep);
+
+            const std::array<vk::DescriptorBufferInfo, 3> buf_infos{{
+                {src_buf, bind_offset, bind_size},
+                {checked->Handle(), 0, NumSlots * 16},
+                {skipped->Handle(), 0, sizeof(Skipped)},
+            }};
+            std::array<vk::WriteDescriptorSet, 3> desc_writes{};
+            for (u32 idx = 0; idx < desc_writes.size(); ++idx) {
+                desc_writes[idx].dstBinding = idx;
+                desc_writes[idx].descriptorCount = 1;
+                desc_writes[idx].descriptorType = vk::DescriptorType::eStorageBuffer;
+                desc_writes[idx].pBufferInfo = &buf_infos[idx];
+            }
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
+            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0,
+                                     desc_writes);
+            cmd.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                              sizeof(push_data), &push_data);
+            cmd.dispatch(1, 1, 1);
+
+            vk::MemoryBarrier2 post_dep{};
+            post_dep.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+            post_dep.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite;
+            post_dep.dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                                    vk::PipelineStageFlagBits2::eComputeShader;
+            post_dep.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+                                     vk::AccessFlagBits2::eShaderStorageRead;
+            dep.pMemoryBarriers = &post_dep;
+            cmd.pipelineBarrier2(dep);
+        });
     Report();
     return {checked->Handle(), u64(slot) * 16};
 }
@@ -207,43 +212,50 @@ std::pair<vk::Buffer, u64> IndirectGuard::CheckDrawArgs(const VideoCore::Buffer&
     const u32 slot = next_draw_slot;
     next_draw_slot += num_draws;
     draws_checked.fetch_add(num_draws, std::memory_order_relaxed);
-    const DrawPush push{first, stride / 4, num_draws, words, slot * words, max_vertices};
-    scheduler.RecordInternal("internal dispatch: indirect draw guard", 0, (num_draws + 63) / 64,
-                            [this, source = args.Handle(), bind_offset, bind_size, push,
-                      num_draws](vk::CommandBuffer cmdbuf) {
-        const vk::MemoryBarrier2 before{
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
-                             vk::AccessFlagBits2::eShaderStorageWrite,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
-        const std::array<vk::DescriptorBufferInfo, 3> infos{{
-            {source, bind_offset, bind_size},
-            {checked_draws->Handle(), 0, NumDrawSlots * 20},
-            {skipped->Handle(), 0, sizeof(Skipped)},
-        }};
-        std::array<vk::WriteDescriptorSet, 3> writes{};
-        for (u32 i = 0; i < writes.size(); ++i) {
-            writes[i] = {.dstBinding = i,
-                         .descriptorCount = 1,
-                         .descriptorType = vk::DescriptorType::eStorageBuffer,
-                         .pBufferInfo = &infos[i]};
-        }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *draw_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, writes);
-        cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
-                             &push);
-        cmdbuf.dispatch((num_draws + 63) / 64, 1, 1);
-        const vk::MemoryBarrier2 after{
-            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
-            .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
-    });
+    const DrawPush push_data{first, stride / 4, num_draws, words, slot * words, max_vertices};
+    const u32 groups = (num_draws + 63) / 64;
+    scheduler.RecordInternal(
+        "internal dispatch: indirect draw guard", 0, groups,
+        [this, src_buf = args.Handle(), bind_offset, bind_size, push_data,
+         groups](vk::CommandBuffer cmd) {
+            vk::MemoryBarrier2 pre_dep{};
+            pre_dep.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+            pre_dep.dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead |
+                                    vk::AccessFlagBits2::eShaderStorageWrite;
+            pre_dep.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+            pre_dep.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+            vk::DependencyInfo dep{};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &pre_dep;
+            cmd.pipelineBarrier2(dep);
+
+            const std::array<vk::DescriptorBufferInfo, 3> buf_infos{{
+                {src_buf, bind_offset, bind_size},
+                {checked_draws->Handle(), 0, NumDrawSlots * 20},
+                {skipped->Handle(), 0, sizeof(Skipped)},
+            }};
+            std::array<vk::WriteDescriptorSet, 3> desc_writes{};
+            for (u32 idx = 0; idx < desc_writes.size(); ++idx) {
+                desc_writes[idx].dstBinding = idx;
+                desc_writes[idx].descriptorCount = 1;
+                desc_writes[idx].descriptorType = vk::DescriptorType::eStorageBuffer;
+                desc_writes[idx].pBufferInfo = &buf_infos[idx];
+            }
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *draw_pipeline);
+            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0,
+                                     desc_writes);
+            cmd.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                              sizeof(push_data), &push_data);
+            cmd.dispatch(groups, 1, 1);
+
+            vk::MemoryBarrier2 post_dep{};
+            post_dep.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
+            post_dep.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite;
+            post_dep.dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect;
+            post_dep.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead;
+            dep.pMemoryBarriers = &post_dep;
+            cmd.pipelineBarrier2(dep);
+        });
     Report();
     return {checked_draws->Handle(), u64(slot) * words * 4};
 }

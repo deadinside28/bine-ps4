@@ -96,86 +96,80 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
     const auto& bine_vk12 = bine_instance.GetVk12Properties();
     const auto bine_driver = bine_instance.GetDriverID();
     const bool bine_nvidia = bine_driver == vk::DriverId::eNvidiaProprietary;
-    Shader::Profile bine_profile{
-        .max_viewport_width = bine_instance.GetMaxViewportWidth(),
-        .max_viewport_height = bine_instance.GetMaxViewportHeight(),
-        .max_shared_memory_size = bine_instance.MaxComputeSharedMemorySize(),
-        .supported_spirv = SpirvVersion1_6,
-        .subgroup_size = bine_instance.SubgroupSize(),
-        .sparse_page_shift = bine_sparsePageShift,
-        .support_int8 = bine_instance.IsShaderInt8Supported(),
-        .support_int16 = bine_instance.IsShaderInt16Supported(),
-        .support_int64 = bine_instance.IsShaderInt64Supported(),
-        .support_float16 = bine_instance.IsShaderFloat16Supported(),
-        .support_float64 = bine_instance.IsShaderFloat64Supported(),
-        .supports_denorm_behavior_independence =
-            bine_vk12.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone,
-        .supports_rounding_mode_independence =
-            bine_vk12.roundingModeIndependence != vk::ShaderFloatControlsIndependence::eNone,
-        .support_fp16_denorm_preserve = bool(bine_vk12.shaderDenormPreserveFloat16),
-        .support_fp16_denorm_flush = bool(bine_vk12.shaderDenormFlushToZeroFloat16),
-        .support_fp16_round_to_zero = bool(bine_vk12.shaderRoundingModeRTZFloat16),
-        .support_fp32_denorm_preserve = bool(bine_vk12.shaderDenormPreserveFloat32),
-        .support_fp32_denorm_flush = bool(bine_vk12.shaderDenormFlushToZeroFloat32),
-        .support_fp32_round_to_zero = bool(bine_vk12.shaderRoundingModeRTZFloat32),
-        .support_fp64_denorm_preserve = bool(bine_vk12.shaderDenormPreserveFloat64),
-        .support_fp64_denorm_flush = bool(bine_vk12.shaderDenormFlushToZeroFloat64),
-        .support_fp64_round_to_zero = bool(bine_vk12.shaderRoundingModeRTZFloat64),
-        .support_fp16_signed_zero_inf_nan_preserve =
-            bool(bine_vk12.shaderSignedZeroInfNanPreserveFloat16),
-        .support_fp32_signed_zero_inf_nan_preserve =
-            bool(bine_vk12.shaderSignedZeroInfNanPreserveFloat32),
-        .support_fp64_signed_zero_inf_nan_preserve =
-            bool(bine_vk12.shaderSignedZeroInfNanPreserveFloat64),
-        .supports_image_load_store_lod = bine_instance.IsImageLoadStoreLodSupported(),
-        .supports_native_cube_calc = bine_instance.IsAmdGcnShaderSupported(),
-        .supports_trinary_minmax = bine_instance.IsAmdShaderTrinaryMinMaxSupported(),
-        .supports_buffer_fp32_atomic_min_max =
-            bine_instance.IsShaderAtomicFloatBuffer32MinMaxSupported(),
-        .supports_image_fp32_atomic_min_max = bine_instance.IsShaderAtomicFloatImage32MinMaxSupported(),
-        .supports_buffer_int64_atomics = bine_instance.IsBufferInt64AtomicsSupported(),
-        .supports_shared_int64_atomics = bine_instance.IsSharedInt64AtomicsSupported(),
-        .supports_workgroup_explicit_memory_layout =
-            bine_instance.IsWorkgroupMemoryExplicitLayoutSupported(),
-        .supports_amd_shader_explicit_vertex_parameter =
-            bine_instance.IsAmdShaderExplicitVertexParameterSupported(),
-        .supports_fragment_shader_barycentric = bine_instance.IsFragmentShaderBarycentricSupported(),
-        .supports_shader_subgroup_clock = bine_instance.IsShaderSubgroupClockSupported(),
-        .needs_manual_interpolation = bine_instance.IsFragmentShaderBarycentricSupported() && bine_nvidia,
-        // Older NVIDIA (Pascal) has no barycentrics; BB_INTERP_INT_FIX=0/1 overrides.
-        .needs_integer_interpolation_fix = [&] {
-            if (const char* bine_env = bb_env("BB_INTERP_INT_FIX")) {
-                return bine_env[0] == '1';
-            }
-            return !bine_instance.IsFragmentShaderBarycentricSupported() && bine_nvidia;
-        }(),
-        .needs_lds_barriers = bine_nvidia || bine_driver == vk::DriverId::eMesaKosmickrisp,
-        .needs_buffer_offsets = bine_instance.StorageMinAlignment() > 4,
-        .needs_unorm_fixup = bine_driver == vk::DriverId::eMesaKosmickrisp,
-        .needs_clip_distance_emulation = bine_nvidia,
-        .supports_shader_stencil_export = bine_instance.IsShaderStencilExportSupported(),
-        // BB_GCN_NAN=1: the PS4 GPU's NaN and infinity rules in translated shaders (off: the
-        // IEEE/undefined translations this port started with).
-        .gcn_nan = bb_env_on("BB_GCN_NAN") != 0,
-        // BB_LAYER_MEMORY: buffers over nearly all memory go through the page table.
-        .paged_buffers = VideoCore::BufferCache::LayerPagedActive(),
-        // The game's buffer copy shader, from its profile (games/).
-        .buffer_copy_shader_hash = (Shader::paged_crossing_exclude =
-                                        bb_env_off("BB_PAGED_COPY_CROSSING")
-                                            ? BineHost::BufferCopyShader()
-                                            : 0,
-                                    BineHost::BufferCopyShader()),
-        // BB_V2_TABLE_DRAW_ID: a table module reads gl_DrawID; without the feature the modules
-        // keep the push-constant row.
-        .supports_shader_draw_parameters = bine_instance.SupportsShaderDrawParameters(),
-        .stage_subgroup_sizes = {
-            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eFragment),
-            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eTessellationControl),
-            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eTessellationEvaluation),
-            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eVertex),
-            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eGeometry),
-            bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute),
-        },
+    Shader::Profile bine_profile{};
+    bine_profile.max_viewport_width = bine_instance.GetMaxViewportWidth();
+    bine_profile.max_viewport_height = bine_instance.GetMaxViewportHeight();
+    bine_profile.max_shared_memory_size = bine_instance.MaxComputeSharedMemorySize();
+    bine_profile.supported_spirv = SpirvVersion1_6;
+    bine_profile.subgroup_size = bine_instance.SubgroupSize();
+    bine_profile.sparse_page_shift = bine_sparsePageShift;
+    bine_profile.support_int8 = bine_instance.IsShaderInt8Supported();
+    bine_profile.support_int16 = bine_instance.IsShaderInt16Supported();
+    bine_profile.support_int64 = bine_instance.IsShaderInt64Supported();
+    bine_profile.support_float16 = bine_instance.IsShaderFloat16Supported();
+    bine_profile.support_float64 = bine_instance.IsShaderFloat64Supported();
+    bine_profile.supports_denorm_behavior_independence =
+        bine_vk12.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
+    bine_profile.supports_rounding_mode_independence =
+        bine_vk12.roundingModeIndependence != vk::ShaderFloatControlsIndependence::eNone;
+    bine_profile.support_fp16_denorm_preserve = bool(bine_vk12.shaderDenormPreserveFloat16);
+    bine_profile.support_fp16_denorm_flush = bool(bine_vk12.shaderDenormFlushToZeroFloat16);
+    bine_profile.support_fp16_round_to_zero = bool(bine_vk12.shaderRoundingModeRTZFloat16);
+    bine_profile.support_fp32_denorm_preserve = bool(bine_vk12.shaderDenormPreserveFloat32);
+    bine_profile.support_fp32_denorm_flush = bool(bine_vk12.shaderDenormFlushToZeroFloat32);
+    bine_profile.support_fp32_round_to_zero = bool(bine_vk12.shaderRoundingModeRTZFloat32);
+    bine_profile.support_fp64_denorm_preserve = bool(bine_vk12.shaderDenormPreserveFloat64);
+    bine_profile.support_fp64_denorm_flush = bool(bine_vk12.shaderDenormFlushToZeroFloat64);
+    bine_profile.support_fp64_round_to_zero = bool(bine_vk12.shaderRoundingModeRTZFloat64);
+    bine_profile.support_fp16_signed_zero_inf_nan_preserve =
+        bool(bine_vk12.shaderSignedZeroInfNanPreserveFloat16);
+    bine_profile.support_fp32_signed_zero_inf_nan_preserve =
+        bool(bine_vk12.shaderSignedZeroInfNanPreserveFloat32);
+    bine_profile.support_fp64_signed_zero_inf_nan_preserve =
+        bool(bine_vk12.shaderSignedZeroInfNanPreserveFloat64);
+    bine_profile.supports_image_load_store_lod = bine_instance.IsImageLoadStoreLodSupported();
+    bine_profile.supports_native_cube_calc = bine_instance.IsAmdGcnShaderSupported();
+    bine_profile.supports_trinary_minmax = bine_instance.IsAmdShaderTrinaryMinMaxSupported();
+    bine_profile.supports_buffer_fp32_atomic_min_max =
+        bine_instance.IsShaderAtomicFloatBuffer32MinMaxSupported();
+    bine_profile.supports_image_fp32_atomic_min_max =
+        bine_instance.IsShaderAtomicFloatImage32MinMaxSupported();
+    bine_profile.supports_buffer_int64_atomics = bine_instance.IsBufferInt64AtomicsSupported();
+    bine_profile.supports_shared_int64_atomics = bine_instance.IsSharedInt64AtomicsSupported();
+    bine_profile.supports_workgroup_explicit_memory_layout =
+        bine_instance.IsWorkgroupMemoryExplicitLayoutSupported();
+    bine_profile.supports_amd_shader_explicit_vertex_parameter =
+        bine_instance.IsAmdShaderExplicitVertexParameterSupported();
+    bine_profile.supports_fragment_shader_barycentric =
+        bine_instance.IsFragmentShaderBarycentricSupported();
+    bine_profile.supports_shader_subgroup_clock = bine_instance.IsShaderSubgroupClockSupported();
+    bine_profile.needs_manual_interpolation =
+        bine_instance.IsFragmentShaderBarycentricSupported() && bine_nvidia;
+    bine_profile.needs_integer_interpolation_fix = [&] {
+        if (const char* bine_env = bb_env("BB_INTERP_INT_FIX")) {
+            return bine_env[0] == '1';
+        }
+        return !bine_instance.IsFragmentShaderBarycentricSupported() && bine_nvidia;
+    }();
+    bine_profile.needs_lds_barriers =
+        bine_nvidia || bine_driver == vk::DriverId::eMesaKosmickrisp;
+    bine_profile.needs_buffer_offsets = bine_instance.StorageMinAlignment() > 4;
+    bine_profile.needs_unorm_fixup = bine_driver == vk::DriverId::eMesaKosmickrisp;
+    bine_profile.needs_clip_distance_emulation = bine_nvidia;
+    bine_profile.supports_shader_stencil_export = bine_instance.IsShaderStencilExportSupported();
+    bine_profile.gcn_nan = bb_env_on("BB_GCN_NAN") != 0;
+    bine_profile.paged_buffers = VideoCore::BufferCache::LayerPagedActive();
+    Shader::paged_crossing_exclude =
+        bb_env_off("BB_PAGED_COPY_CROSSING") ? BineHost::BufferCopyShader() : 0;
+    bine_profile.buffer_copy_shader_hash = BineHost::BufferCopyShader();
+    bine_profile.supports_shader_draw_parameters = bine_instance.SupportsShaderDrawParameters();
+    bine_profile.stage_subgroup_sizes = {
+        bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eFragment),
+        bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eTessellationControl),
+        bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eTessellationEvaluation),
+        bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eVertex),
+        bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eGeometry),
+        bine_instance.SubgroupSize(vk::ShaderStageFlagBits::eCompute),
     };
     // BB_V2_INTERP (diagnostic, for isolating a fragment defect from the 32-lane path):
     // `khr` forces the KHR barycentrics and the hand-written per-vertex interpolation (the
@@ -218,18 +212,21 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
         std::printf("GPU: BB_V2_CLIP_EMULATION=%d override\n",
                     bine_profile.needs_clip_distance_emulation ? 1 : 0);
     }
-    constexpr std::array<vk::ShaderStageFlagBits, 6> bine_vk_stages{
-        vk::ShaderStageFlagBits::eFragment,
-        vk::ShaderStageFlagBits::eTessellationControl,
-        vk::ShaderStageFlagBits::eTessellationEvaluation,
-        vk::ShaderStageFlagBits::eVertex,
-        vk::ShaderStageFlagBits::eGeometry,
-        vk::ShaderStageFlagBits::eCompute,
-    };
     u32 bine_auto_wave32_mask = 0;
-    for (u32 s = 0; s < bine_vk_stages.size(); ++s) {
-        if (bine_instance.CanAutoWave32(bine_vk_stages[s])) {
-            bine_auto_wave32_mask |= 1u << s;
+    {
+        using Stage = vk::ShaderStageFlagBits;
+        const std::pair<Stage, u32> stage_bits[] = {
+            {Stage::eCompute, 5},
+            {Stage::eGeometry, 4},
+            {Stage::eVertex, 3},
+            {Stage::eTessellationEvaluation, 2},
+            {Stage::eTessellationControl, 1},
+            {Stage::eFragment, 0},
+        };
+        for (const auto& [vk_stage, sw_idx] : stage_bits) {
+            if (bine_instance.CanAutoWave32(vk_stage)) {
+                bine_auto_wave32_mask |= 1u << sw_idx;
+            }
         }
     }
     ShaderV2::SetAutoWave32Stages(bine_auto_wave32_mask);

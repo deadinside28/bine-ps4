@@ -954,10 +954,10 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
     }};
     {
-        auto [res, layout] = device.createDescriptorSetLayoutUnique({
-            .bindingCount = static_cast<u32>(bindings.size()),
-            .pBindings = bindings.data(),
-        });
+        vk::DescriptorSetLayoutCreateInfo dsl_ci{};
+        dsl_ci.bindingCount = static_cast<u32>(bindings.size());
+        dsl_ci.pBindings = bindings.data();
+        auto [res, layout] = device.createDescriptorSetLayoutUnique(dsl_ci);
         ASSERT_MSG(res == vk::Result::eSuccess, "V2 ready: set 2 layout: {}", vk::to_string(res));
         created->layout = std::move(layout);
     }
@@ -967,17 +967,14 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         Bindless::Available() ? Bindless::Layout() : *created->empty_set0_layout,
         *created->layout,
     };
-    // The compute prep has its own layout and 32-byte range (GpuPrepInitialize): a single range
-    // with eCompute here made every graphics push exceed the compute range and trip
-    // VUID-vkCmdPushConstants-offset-01796.
-    const vk::PushConstantRange push_range{
-        .stageFlags = AllGraphicsStageBits,
-        .offset = 0,
-        .size = created->flat_usable
-                    ? u32(Shader::AbiV2::ReadyFlatPushBytes)
-                    : created->index_usable ? u32(Shader::AbiV2::ReadyIndexPushBytes)
-                                            : u32(Shader::AbiV2::ReadyBasePushBytes),
-    };
+    const u32 push_bytes = created->flat_usable
+                               ? u32(Shader::AbiV2::ReadyFlatPushBytes)
+                               : (created->index_usable ? u32(Shader::AbiV2::ReadyIndexPushBytes)
+                                                        : u32(Shader::AbiV2::ReadyBasePushBytes));
+    vk::PushConstantRange push_range{};
+    push_range.size = push_bytes;
+    push_range.offset = 0;
+    push_range.stageFlags = AllGraphicsStageBits;
     {
         auto [res, pipe_layout] = device.createPipelineLayoutUnique({
             .setLayoutCount = static_cast<u32>(set_layouts.size()),

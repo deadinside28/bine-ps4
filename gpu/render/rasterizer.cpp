@@ -17,20 +17,20 @@
 #include "render/pass_pool_caches_lock.h"
 #include "render/pass_runner.h"
 #include "render/raster_internal.h"
-#include "render/ready_pass_shadow.h"
 #include "render/ready_draw_pool.h"
+#include "render/ready_pass_shadow.h"
 #include "render/bindless.h"
 #include "render/multi_draw.h"
 #include "memory/writer_census.h"
 #include "render/shader_v2.h"
 #include "render/skip_census.h"
-#include "render/v2_jitter_shader.h"
 #include "render/v2_set_skip.h"
+#include "render/v2_jitter_shader.h"
 #include "render/v2_table.h"
 #include "render/v2_vertex_pull.h"
-#include "render/v2_ready.h"
 #include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_reads.h"
+#include "render/v2_ready.h"
 #include "render/game_vk_execute.h"
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_prep_arena.h"
@@ -58,16 +58,15 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       texture_cache{instance, scheduler, runtime, liverpool_, buffer_cache, page_watch},
       liverpool{liverpool_}, memory{Core::Memory::Instance()},
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
-      host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
-      guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
-    // BB_GNM_DIRECT_CONSTS: the libGnm observers journal constant slices only where the mode can
-    // bind them. UMA on a discrete GPU can never take the direct path, and the journal is not
-    // free on the guest thread that calls setVsharp/initAsConstantBuffer for every draw.
-    const BbGnmConsts::Mode const_mode = BbGnmConsts::GetMode();
-    BbGnmConsts::SetSliceTracking(
-        const_mode == BbGnmConsts::Mode::On || const_mode == BbGnmConsts::Mode::Shadow ||
-        (const_mode == BbGnmConsts::Mode::Uma &&
-         VideoCore::SmallReadsInPlace(instance.IsIntegrated())));
+      guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()},
+      host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()} {
+    const BbGnmConsts::Mode direct_const_mode = BbGnmConsts::GetMode();
+    const bool track_small_uma =
+        direct_const_mode == BbGnmConsts::Mode::Uma &&
+        VideoCore::SmallReadsInPlace(instance.IsIntegrated());
+    BbGnmConsts::SetSliceTracking(direct_const_mode == BbGnmConsts::Mode::On ||
+                                  direct_const_mode == BbGnmConsts::Mode::Shadow ||
+                                  track_small_uma);
     // BB_V2_BINDLESS: the set-1 arrays exist before the first v2 module is compiled (the
     // selection asks Bindless::Available()).
     if (Bindless::Requested() || ShaderV2::ReadyWanted()) {
@@ -1922,34 +1921,30 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     read_draw = {};
     ctx.emit_index_offset = ~0ull;
     u32 draw_first_index = 0;
-    if (is_indexed && !FrameCapture::Active() &&
-        IndexRebaseEnabled()) {
-        const u32 idx_sz = ctx.index_bind.type == vk::IndexType::eUint16 ? 2u : 4u;
-        const u64 first_idx64 = ctx.index_bind.offset / idx_sz;
-        if ((ctx.index_bind.offset & (idx_sz - 1u)) == 0 &&
-            first_idx64 + u64(regs.num_indices) <= 0x7fffffffull) {
-            draw_first_index = static_cast<u32>(first_idx64);
-            ctx.emit_index_offset = 0;
+    if (is_indexed && IndexRebaseEnabled() && !FrameCapture::Active()) {
+        const u32 elem_bytes = (ctx.index_bind.type == vk::IndexType::eUint16) ? 2u : 4u;
+        if ((ctx.index_bind.offset & (elem_bytes - 1u)) == 0) {
+            const u64 base_idx = ctx.index_bind.offset / elem_bytes;
+            if (base_idx + static_cast<u64>(regs.num_indices) <= 0x7fffffffull) {
+                draw_first_index = static_cast<u32>(base_idx);
+                ctx.emit_index_offset = 0;
+            }
         }
     }
-    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
+    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
     u32 first_vertex = vertex_offset;
     if (instance.IsVertexInputDynamicState() && pipeline->CanRebaseFirstVertex()) {
-        // BB_VERTEX_REBASE: the submeshes of one mesh start at consecutive element offsets of
-        // the same buffer. Binding that buffer once at zero and carrying the step in firstVertex
-        // keeps the vertex binds of a run identical (they dedup, and a series can merge). The
-        // pipeline's check keeps the shift away from a vertex id the module could read.
-        auto& bine_v = ctx.vertex_binds;
-        const u32 bine_n = bine_v.num_buffers;
-        std::span<vk::Buffer> bine_buffers{bine_v.host_buffers.data(), bine_n};
-        std::span<vk::DeviceSize> bine_offsets{bine_v.host_offsets.data(), bine_n};
-        std::span<vk::DeviceSize> bine_sizes{bine_v.host_sizes.data(), bine_n};
-        const std::span<const vk::DeviceSize> bine_strides{bine_v.host_strides.data(), bine_n};
+        auto& vb = ctx.vertex_binds;
+        const u32 n_bufs = vb.num_buffers;
+        std::span<vk::Buffer> bufs{vb.host_buffers.data(), n_bufs};
+        std::span<vk::DeviceSize> offs{vb.host_offsets.data(), n_bufs};
+        std::span<vk::DeviceSize> szs{vb.host_sizes.data(), n_bufs};
+        const std::span<const vk::DeviceSize> strides{vb.host_strides.data(), n_bufs};
         first_vertex += MultiDrawVertexRebase(
-            bine_buffers, bine_offsets, bine_sizes, bine_strides,
-            {bine_v.bindings.data(), bine_v.bindings.size()}, first_vertex);
+            bufs, offs, szs, strides, std::span{vb.bindings.data(), vb.bindings.size()},
+            first_vertex);
     }
     if (vertex_pulled) {
         V2VertexPull::NoteDraw();

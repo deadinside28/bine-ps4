@@ -253,15 +253,18 @@ bool IsNoopDraw(const Gcn::Regs& regs, const Vulkan::GraphicsPipeline* pipeline)
     }
     const auto& key = pipeline->GetGraphicsKey();
     if (regs.color_control.mode != Gcn::ColorControl::OperationMode::Disable) {
-        for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
-            if (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb) &&
-                (key.mrt_mask & (1u << cb)) != 0) {
+        const s32 limit = std::bit_width(key.mrt_mask);
+        for (s32 slot = 0; slot < limit; ++slot) {
+            const bool active = (key.mrt_mask & (1u << slot)) != 0;
+            if (active && regs.color_target_mask.GetMask(slot) && regs.color_buffers[slot]) {
                 return false;
             }
         }
     }
-    if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
+    const bool depth_active = regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
+    const bool stencil_active =
+        regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
+    if (depth_active || stencil_active) {
         return false;
     }
     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);

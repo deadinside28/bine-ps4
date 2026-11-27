@@ -54,27 +54,27 @@ public:
     /// Removes every blob: an incompatible cache is rebuilt, not ignored.
     void Clear();
 
-    bool Save(BlobType type, const std::string& name, std::vector<u8>&& data);
-    bool Save(BlobType type, const std::string& name, std::vector<u32>&& data);
-    void Load(BlobType type, const std::string& name, std::vector<u8>& data);
-    void Load(BlobType type, const std::string& name, std::vector<u32>& data);
-    void ForEachBlob(BlobType type, const std::function<void(std::vector<u8>&& data)>& func);
+    bool Save(BlobType kind, const std::string& key, std::vector<u8>&& payload);
+    bool Save(BlobType kind, const std::string& key, std::vector<u32>&& payload);
+    void Load(BlobType kind, const std::string& key, std::vector<u8>& payload);
+    void Load(BlobType kind, const std::string& key, std::vector<u32>& payload);
+    void ForEachBlob(BlobType kind, const std::function<void(std::vector<u8>&& payload)>& callback);
 
 private:
     struct Write {
-        std::filesystem::path path;
         std::vector<u8> bytes;
+        std::filesystem::path path;
     };
 
-    std::filesystem::path PathOf(BlobType type, const std::string& name) const;
-    bool Queue(std::filesystem::path path, std::span<const u8> bytes, std::vector<u8>* owned);
-    void Writer(std::stop_token stop);
-    static void WriteFile(const Write& write);
     template <typename T>
-    void LoadInto(BlobType type, const std::string& name, std::vector<T>& data);
+    void LoadInto(BlobType kind, const std::string& key, std::vector<T>& payload);
+    static void WriteFile(const Write& entry);
+    std::filesystem::path PathOf(BlobType kind, const std::string& key) const;
+    bool Queue(std::filesystem::path dst_path, std::span<const u8> bytes, std::vector<u8>* owned);
+    void Writer(std::stop_token stop_tok);
 
-    std::filesystem::path dir;
-    bool opened = false;
+    std::filesystem::path dir{};
+    bool opened{false};
     std::mutex mutex;
     std::condition_variable_any cv;
     std::deque<Write> queue;

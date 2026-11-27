@@ -223,39 +223,33 @@ vk::Pipeline GplManager::GetOrCreateFragmentOutput(const GplFragmentOutputKey& k
 vk::Pipeline GplManager::BuildVertexInput(const GplVertexInputKey& key,
                                           vk::PipelineCache cache) const {
     const vk::Device device = instance.GetDevice();
-    const vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{
-        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eVertexInputInterface,
-    };
+    vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{};
+    gpl_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eVertexInputInterface;
 
-    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
-        .topology = key.topology,
-        .primitiveRestartEnable = key.primitive_restart_enable,
-    };
+    vk::PipelineInputAssemblyStateCreateInfo ia_state{};
+    ia_state.topology = key.topology;
+    ia_state.primitiveRestartEnable = key.primitive_restart_enable;
 
-    constexpr vk::PipelineVertexInputStateCreateInfo empty_vertex_input{};
-    boost::container::static_vector<vk::DynamicState, 4> dynamic_states;
-    dynamic_states.push_back(vk::DynamicState::ePrimitiveRestartEnable);
-    if (key.vertex_input_dynamic_state && instance.IsVertexInputDynamicState()) {
-        dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
+    const vk::PipelineVertexInputStateCreateInfo empty_vi{};
+    const bool dyn_vi = key.vertex_input_dynamic_state && instance.IsVertexInputDynamicState();
+    boost::container::static_vector<vk::DynamicState, 4> dyn_states;
+    dyn_states.push_back(vk::DynamicState::ePrimitiveRestartEnable);
+    if (dyn_vi) {
+        dyn_states.push_back(vk::DynamicState::eVertexInputEXT);
     }
-    const vk::PipelineDynamicStateCreateInfo dynamic_info{
-        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
+    vk::PipelineDynamicStateCreateInfo dyn_info{};
+    dyn_info.dynamicStateCount = u32(dyn_states.size());
+    dyn_info.pDynamicStates = dyn_states.data();
 
-    const vk::GraphicsPipelineCreateInfo ci{
-        .pNext = &gpl_info,
-        .flags = LibraryFlags(),
-        .pVertexInputState =
-            (key.vertex_input_dynamic_state && instance.IsVertexInputDynamicState())
-                ? nullptr
-                : &empty_vertex_input,
-        .pInputAssemblyState = &input_assembly,
-        .pDynamicState = &dynamic_info,
-    };
+    vk::GraphicsPipelineCreateInfo gp_info{};
+    gp_info.pNext = &gpl_info;
+    gp_info.flags = LibraryFlags();
+    gp_info.pVertexInputState = dyn_vi ? nullptr : &empty_vi;
+    gp_info.pInputAssemblyState = &ia_state;
+    gp_info.pDynamicState = &dyn_info;
 
     DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, ci);
+    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
     ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create VertexInput GPL library: {}",
                vk::to_string(res));
     return pipe;
@@ -264,9 +258,8 @@ vk::Pipeline GplManager::BuildVertexInput(const GplVertexInputKey& key,
 vk::Pipeline GplManager::BuildPreRaster(const GplPreRasterKey& key, const GplPreRasterDesc& desc,
                                         vk::PipelineCache cache) const {
     const vk::Device device = instance.GetDevice();
-    const vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{
-        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders,
-    };
+    vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{};
+    gpl_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
 
     boost::container::static_vector<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo, 4>
         subgroup_infos;
@@ -278,15 +271,17 @@ vk::Pipeline GplManager::BuildPreRaster(const GplPreRasterKey& key, const GplPre
         }
         const void* pnext = nullptr;
         if (subgroup_size.has_value()) {
-            subgroup_infos.push_back({.requiredSubgroupSize = *subgroup_size});
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo sg{};
+            sg.requiredSubgroupSize = *subgroup_size;
+            subgroup_infos.push_back(sg);
             pnext = &subgroup_infos.back();
         }
-        stages.push_back({
-            .pNext = pnext,
-            .stage = stage,
-            .module = module,
-            .pName = "main",
-        });
+        vk::PipelineShaderStageCreateInfo st{};
+        st.pNext = pnext;
+        st.stage = stage;
+        st.module = module;
+        st.pName = "main";
+        stages.push_back(st);
     };
     add_stage(vk::ShaderStageFlagBits::eVertex, desc.vs_module, desc.vs_subgroup_size);
     add_stage(vk::ShaderStageFlagBits::eTessellationControl, desc.tcs_module,
@@ -295,19 +290,17 @@ vk::Pipeline GplManager::BuildPreRaster(const GplPreRasterKey& key, const GplPre
               desc.tes_subgroup_size);
     add_stage(vk::ShaderStageFlagBits::eGeometry, desc.gs_module, desc.gs_subgroup_size);
 
-    const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control{
-        .negativeOneToOne = key.negative_one_to_one,
-    };
-    const vk::PipelineViewportStateCreateInfo viewport_info{
-        .pNext = instance.IsDepthClipControlSupported() ? &clip_control : nullptr,
-    };
+    vk::PipelineViewportDepthClipControlCreateInfoEXT clip_ctrl{};
+    clip_ctrl.negativeOneToOne = key.negative_one_to_one;
+    vk::PipelineViewportStateCreateInfo vp_state{};
+    if (instance.IsDepthClipControlSupported()) {
+        vp_state.pNext = &clip_ctrl;
+    }
 
-    vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_info{
-        .provokingVertexMode = key.provoking_vertex,
-    };
-    vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip_info{
-        .depthClipEnable = key.depth_clip_enable,
-    };
+    vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_info{};
+    provoking_info.provokingVertexMode = key.provoking_vertex;
+    vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip_info{};
+    depth_clip_info.depthClipEnable = key.depth_clip_enable;
     void* raster_pnext = nullptr;
     if (instance.IsProvokingVertexSupported()) {
         provoking_info.pNext = raster_pnext;
@@ -319,19 +312,17 @@ vk::Pipeline GplManager::BuildPreRaster(const GplPreRasterKey& key, const GplPre
         raster_pnext = &depth_clip_info;
     }
 
-    const vk::PipelineRasterizationStateCreateInfo raster_info{
-        .pNext = raster_pnext,
-        .depthClampEnable = key.depth_clamp_enable,
-        .polygonMode = key.polygon_mode,
-        .lineWidth = 1.0f,
-    };
+    vk::PipelineRasterizationStateCreateInfo rs_state{};
+    rs_state.pNext = raster_pnext;
+    rs_state.depthClampEnable = key.depth_clamp_enable;
+    rs_state.polygonMode = key.polygon_mode;
+    rs_state.lineWidth = 1.0f;
 
     const bool has_tess = desc.tcs_module || desc.tes_module;
-    const vk::PipelineTessellationStateCreateInfo tess_info{
-        .patchControlPoints = key.patch_control_points > 0 ? key.patch_control_points : 3u,
-    };
+    vk::PipelineTessellationStateCreateInfo tess_state{};
+    tess_state.patchControlPoints = key.patch_control_points > 0 ? key.patch_control_points : 3u;
 
-    boost::container::static_vector<vk::DynamicState, 16> dynamic_states = {
+    boost::container::static_vector<vk::DynamicState, 16> dyn_states = {
         vk::DynamicState::eViewportWithCount,
         vk::DynamicState::eScissorWithCount,
         vk::DynamicState::eCullMode,
@@ -343,34 +334,32 @@ vk::Pipeline GplManager::BuildPreRaster(const GplPreRasterKey& key, const GplPre
     };
     if (GameVkDirect::StaticsExtEnabled()) {
         if (instance.IsDynamicDepthClipEnableSupported()) {
-            dynamic_states.push_back(vk::DynamicState::eDepthClipEnableEXT);
+            dyn_states.push_back(vk::DynamicState::eDepthClipEnableEXT);
         }
         if (instance.IsDynamicDepthClipNegativeOneToOneSupported()) {
-            dynamic_states.push_back(vk::DynamicState::eDepthClipNegativeOneToOneEXT);
+            dyn_states.push_back(vk::DynamicState::eDepthClipNegativeOneToOneEXT);
         }
         if (instance.IsDynamicDepthClampEnableSupported()) {
-            dynamic_states.push_back(vk::DynamicState::eDepthClampEnableEXT);
+            dyn_states.push_back(vk::DynamicState::eDepthClampEnableEXT);
         }
     }
-    const vk::PipelineDynamicStateCreateInfo dynamic_info{
-        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
+    vk::PipelineDynamicStateCreateInfo dyn_info{};
+    dyn_info.dynamicStateCount = u32(dyn_states.size());
+    dyn_info.pDynamicStates = dyn_states.data();
 
-    const vk::GraphicsPipelineCreateInfo ci{
-        .pNext = &gpl_info,
-        .flags = LibraryFlags(),
-        .stageCount = static_cast<u32>(stages.size()),
-        .pStages = stages.data(),
-        .pTessellationState = has_tess ? &tess_info : nullptr,
-        .pViewportState = &viewport_info,
-        .pRasterizationState = &raster_info,
-        .pDynamicState = &dynamic_info,
-        .layout = key.layout,
-    };
+    vk::GraphicsPipelineCreateInfo gp_info{};
+    gp_info.pNext = &gpl_info;
+    gp_info.flags = LibraryFlags();
+    gp_info.stageCount = u32(stages.size());
+    gp_info.pStages = stages.data();
+    gp_info.pTessellationState = has_tess ? &tess_state : nullptr;
+    gp_info.pViewportState = &vp_state;
+    gp_info.pRasterizationState = &rs_state;
+    gp_info.pDynamicState = &dyn_info;
+    gp_info.layout = key.layout;
 
     DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, ci);
+    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
     ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create PreRaster GPL library: {}",
                vk::to_string(res));
     return pipe;
@@ -380,9 +369,8 @@ vk::Pipeline GplManager::BuildFragmentShader(const GplFragmentShaderKey& key,
                                              const GplFragmentShaderDesc& desc,
                                              vk::PipelineCache cache) const {
     const vk::Device device = instance.GetDevice();
-    const vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{
-        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader,
-    };
+    vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{};
+    gpl_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
 
     std::array<vk::SpecializationMapEntry, ShaderV2::GplMaxSpecConstants> spec_entries{};
     vk::SpecializationInfo spec_info{};
@@ -391,12 +379,10 @@ vk::Pipeline GplManager::BuildFragmentShader(const GplFragmentShaderKey& key,
             spec_entries[id] =
                 vk::SpecializationMapEntry{id, id * u32(sizeof(u32)), u32(sizeof(u32))};
         }
-        spec_info = vk::SpecializationInfo{
-            ShaderV2::GplMaxSpecConstants,
-            spec_entries.data(),
-            ShaderV2::GplMaxSpecConstants * sizeof(u32),
-            desc.spec_values.data(),
-        };
+        spec_info.mapEntryCount = u32(spec_entries.size());
+        spec_info.pMapEntries = spec_entries.data();
+        spec_info.dataSize = ShaderV2::GplMaxSpecConstants * sizeof(u32);
+        spec_info.pData = desc.spec_values.data();
     }
 
     vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_info{};
@@ -406,21 +392,19 @@ vk::Pipeline GplManager::BuildFragmentShader(const GplFragmentShaderKey& key,
         stage_pnext = &subgroup_info;
     }
 
-    const vk::PipelineShaderStageCreateInfo stage_info{
-        .pNext = stage_pnext,
-        .stage = vk::ShaderStageFlagBits::eFragment,
-        .module = desc.fs_module,
-        .pName = "main",
-        .pSpecializationInfo = key.has_spec_constants ? &spec_info : nullptr,
-    };
+    vk::PipelineShaderStageCreateInfo stage_info{};
+    stage_info.pNext = stage_pnext;
+    stage_info.stage = vk::ShaderStageFlagBits::eFragment;
+    stage_info.module = desc.fs_module;
+    stage_info.pName = "main";
+    stage_info.pSpecializationInfo = key.has_spec_constants ? &spec_info : nullptr;
 
-    const vk::PipelineMultisampleStateCreateInfo multisample_info{
-        .rasterizationSamples = key.rasterization_samples,
-        .sampleShadingEnable = key.sample_shading_enable,
-    };
-    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info{};
+    vk::PipelineMultisampleStateCreateInfo ms_state{};
+    ms_state.rasterizationSamples = key.rasterization_samples;
+    ms_state.sampleShadingEnable = key.sample_shading_enable;
+    const vk::PipelineDepthStencilStateCreateInfo ds_state{};
 
-    boost::container::static_vector<vk::DynamicState, 12> dynamic_states = {
+    boost::container::static_vector<vk::DynamicState, 12> dyn_states = {
         vk::DynamicState::eDepthTestEnable,
         vk::DynamicState::eDepthWriteEnable,
         vk::DynamicState::eDepthCompareOp,
@@ -431,27 +415,25 @@ vk::Pipeline GplManager::BuildFragmentShader(const GplFragmentShaderKey& key,
         vk::DynamicState::eStencilOp,
     };
     if (instance.IsDepthBoundsSupported()) {
-        dynamic_states.push_back(vk::DynamicState::eDepthBounds);
-        dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
+        dyn_states.push_back(vk::DynamicState::eDepthBounds);
+        dyn_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
     }
-    const vk::PipelineDynamicStateCreateInfo dynamic_info{
-        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
+    vk::PipelineDynamicStateCreateInfo dyn_info{};
+    dyn_info.dynamicStateCount = u32(dyn_states.size());
+    dyn_info.pDynamicStates = dyn_states.data();
 
-    const vk::GraphicsPipelineCreateInfo ci{
-        .pNext = &gpl_info,
-        .flags = LibraryFlags(),
-        .stageCount = 1,
-        .pStages = &stage_info,
-        .pMultisampleState = &multisample_info,
-        .pDepthStencilState = &depth_stencil_info,
-        .pDynamicState = &dynamic_info,
-        .layout = key.layout,
-    };
+    vk::GraphicsPipelineCreateInfo gp_info{};
+    gp_info.pNext = &gpl_info;
+    gp_info.flags = LibraryFlags();
+    gp_info.stageCount = 1;
+    gp_info.pStages = &stage_info;
+    gp_info.pMultisampleState = &ms_state;
+    gp_info.pDepthStencilState = &ds_state;
+    gp_info.pDynamicState = &dyn_info;
+    gp_info.layout = key.layout;
 
     DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, ci);
+    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
     ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create FragmentShader GPL library: {}",
                vk::to_string(res));
     return pipe;
@@ -478,39 +460,35 @@ vk::Pipeline GplManager::BuildFragmentOutput(const GplFragmentOutputKey& key,
         .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentOutputInterface,
     };
 
-    const vk::PipelineMultisampleStateCreateInfo multisample_info{
-        .rasterizationSamples = key.rasterization_samples,
-        .sampleShadingEnable = key.sample_shading_enable,
-    };
-    const vk::PipelineColorBlendStateCreateInfo blend_info{
-        .logicOpEnable = desc.logic_op_enable,
-        .logicOp = desc.logic_op,
-        .attachmentCount = key.num_color_attachments,
-        .pAttachments = desc.blend_attachments.data(),
-        .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
-    };
+    vk::PipelineMultisampleStateCreateInfo ms_state{};
+    ms_state.rasterizationSamples = key.rasterization_samples;
+    ms_state.sampleShadingEnable = key.sample_shading_enable;
+    vk::PipelineColorBlendStateCreateInfo cb_state{};
+    cb_state.logicOpEnable = desc.logic_op_enable;
+    cb_state.logicOp = desc.logic_op;
+    cb_state.attachmentCount = key.num_color_attachments;
+    cb_state.pAttachments = desc.blend_attachments.data();
+    cb_state.blendConstants = std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
 
-    boost::container::static_vector<vk::DynamicState, 4> dynamic_states = {
+    boost::container::static_vector<vk::DynamicState, 4> dyn_states = {
         vk::DynamicState::eBlendConstants,
     };
     if (instance.IsDynamicColorWriteMaskSupported()) {
-        dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
+        dyn_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
     }
-    const vk::PipelineDynamicStateCreateInfo dynamic_info{
-        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
-        .pDynamicStates = dynamic_states.data(),
-    };
+    vk::PipelineDynamicStateCreateInfo dyn_info{};
+    dyn_info.dynamicStateCount = u32(dyn_states.size());
+    dyn_info.pDynamicStates = dyn_states.data();
 
-    const vk::GraphicsPipelineCreateInfo ci{
-        .pNext = &gpl_info,
-        .flags = LibraryFlags(),
-        .pMultisampleState = &multisample_info,
-        .pColorBlendState = &blend_info,
-        .pDynamicState = &dynamic_info,
-    };
+    vk::GraphicsPipelineCreateInfo gp_info{};
+    gp_info.pNext = &gpl_info;
+    gp_info.flags = LibraryFlags();
+    gp_info.pMultisampleState = &ms_state;
+    gp_info.pColorBlendState = &cb_state;
+    gp_info.pDynamicState = &dyn_info;
 
     DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, ci);
+    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
     ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create FragmentOutput GPL library: {}",
                vk::to_string(res));
     return pipe;

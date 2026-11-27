@@ -230,60 +230,60 @@ void Rasterizer::UpdateDynamicStateWithoutMasks(const bool is_indexed,
 
 void Rasterizer::CommitDynamicState() const {
     const bool ext = GameVkDirect::StaticsExtEnabled();
+    const bool clip_en = ext && instance.IsDynamicDepthClipEnableSupported();
+    const bool clip_neg = ext && instance.IsDynamicDepthClipNegativeOneToOneSupported();
+    const bool clamp_en = ext && instance.IsDynamicDepthClampEnableSupported();
     scheduler.GetDynamicState().CommitWith(
         instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
-        instance.IsAttachmentFeedbackLoopLayoutSupported(),
-        ext && instance.IsDynamicDepthClipEnableSupported(),
-        ext && instance.IsDynamicDepthClipNegativeOneToOneSupported(),
-        ext && instance.IsDynamicDepthClampEnableSupported(),
-        [&](auto&& command) { scheduler.Record(std::move(command)); });
+        instance.IsAttachmentFeedbackLoopLayoutSupported(), clip_en, clip_neg, clamp_en,
+        [&](auto&& cmd_fn) { scheduler.Record(std::move(cmd_fn)); });
 }
 
 void Rasterizer::UpdateViewportScissorState() const {
     const auto& regs = Regs();
+    const auto& win_off = regs.window_offset;
     if (regs.polygon_control.enable_window_offset &&
-        (regs.window_offset.window_x_offset != 0 || regs.window_offset.window_y_offset != 0)) {
+        (win_off.window_x_offset != 0 || win_off.window_y_offset != 0)) {
         LOG_ERROR(Render_Vulkan,
                   "PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE support is not yet implemented.");
     }
+    const bool scaled = (target_scale[0] != 1.0f) || (target_scale[1] != 1.0f);
     const Gcn::Scissor combined = CombinedScissor(regs);
     const auto& ctl = regs.viewport_control;
-    const bool scaled = target_scale[0] != 1.0f || target_scale[1] != 1.0f;
 
     boost::container::static_vector<vk::Viewport, Gcn::NUM_VIEWPORTS> viewports;
     boost::container::static_vector<vk::Rect2D, Gcn::NUM_VIEWPORTS> scissors;
-    for (u32 i = 0; i < Gcn::NUM_VIEWPORTS; i++) {
-        const auto& vp = regs.viewports[i];
-        if (vp.xscale == 0) {
+    for (u32 vp_idx = 0; vp_idx < Gcn::NUM_VIEWPORTS; ++vp_idx) {
+        const auto& vp_reg = regs.viewports[vp_idx];
+        if (vp_reg.xscale == 0) {
             continue;
         }
-        vk::Viewport viewport{};
-        std::tie(viewport.minDepth, viewport.maxDepth) =
-            DepthRange(regs, vp, instance.IsDepthRangeUnrestrictedSupported());
+        vk::Viewport out_vp{};
+        const auto [z_min, z_max] =
+            DepthRange(regs, vp_reg, instance.IsDepthRangeUnrestrictedSupported());
+        out_vp.minDepth = z_min;
+        out_vp.maxDepth = z_max;
         if (regs.IsClipDisabled()) {
-            // Screen-space positions: the translated vertex shader maps the hardware's whole
-            // window range [0, 16383] to NDC, the viewport covers it.
-            viewport.width = float(std::min<u32>(instance.GetMaxViewportWidth(), 16_KB));
-            viewport.height = float(std::min<u32>(instance.GetMaxViewportHeight(), 16_KB));
+            out_vp.width = static_cast<float>(std::min<u32>(instance.GetMaxViewportWidth(), 16_KB));
+            out_vp.height =
+                static_cast<float>(std::min<u32>(instance.GetMaxViewportHeight(), 16_KB));
         } else {
-            const float xoffset = ctl.xoffset_enable ? vp.xoffset : 0.f;
-            const float xscale = ctl.xscale_enable ? vp.xscale : 1.f;
-            const float yoffset = ctl.yoffset_enable ? vp.yoffset : 0.f;
-            const float yscale = ctl.yscale_enable ? vp.yscale : 1.f;
-            // Scaled to the target drawn into (the upscaler's output-size images); the sub-pixel
-            // jitter of scene geometry is the same shift as jittering the projection.
-            viewport.x = (xoffset - xscale) * target_scale[0] + draw_jitter[0];
-            viewport.y = (yoffset - yscale) * target_scale[1] + draw_jitter[1];
-            viewport.width = xscale * 2.0f * target_scale[0];
-            viewport.height = yscale * 2.0f * target_scale[1];
+            const float x_off = ctl.xoffset_enable ? vp_reg.xoffset : 0.f;
+            const float x_scale = ctl.xscale_enable ? vp_reg.xscale : 1.f;
+            const float y_off = ctl.yoffset_enable ? vp_reg.yoffset : 0.f;
+            const float y_scale = ctl.yscale_enable ? vp_reg.yscale : 1.f;
+            out_vp.x = (x_off - x_scale) * target_scale[0] + draw_jitter[0];
+            out_vp.y = (y_off - y_scale) * target_scale[1] + draw_jitter[1];
+            out_vp.width = x_scale * 2.0f * target_scale[0];
+            out_vp.height = y_scale * 2.0f * target_scale[1];
         }
         // BB_INF_JITTER_LOG_TARGETS=1 (diagnostics): the viewport a scene draw actually gets.
         static const bool log_vp = bb_env_on("BB_INF_JITTER_LOG_TARGETS");
         if (log_vp && (draw_jitter[0] != 0.0f || draw_jitter[1] != 0.0f)) {
             static std::array<std::array<float, 6>, 8> seen{};
             static u32 seen_count = 0;
-            const std::array<float, 6> now{draw_jitter[0], draw_jitter[1], viewport.x,
-                                           viewport.y, viewport.width, viewport.height};
+            const std::array<float, 6> now{draw_jitter[0], draw_jitter[1], out_vp.x,
+                                           out_vp.y, out_vp.width, out_vp.height};
             bool known = false;
             for (u32 s = 0; s < seen_count; ++s) {
                 known |= seen[s] == now;
@@ -291,19 +291,19 @@ void Rasterizer::UpdateViewportScissorState() const {
             if (!known && seen_count < seen.size()) {
                 seen[seen_count++] = now;
                 std::printf("Inf viewport: jitter %g,%g vp %g,%g %gx%g color0 %#llx depth %#llx\n",
-                            draw_jitter[0], draw_jitter[1], viewport.x, viewport.y,
-                            viewport.width, viewport.height,
+                            draw_jitter[0], draw_jitter[1], out_vp.x, out_vp.y,
+                            out_vp.width, out_vp.height,
                             (unsigned long long)(regs.color_buffers[0]
                                                      ? regs.color_buffers[0].Address()
                                                      : 0),
                             (unsigned long long)regs.depth_buffer.DepthAddress());
             }
         }
-        viewports.push_back(viewport);
+        viewports.push_back(out_vp);
 
         Gcn::Scissor scissor = combined;
         if (regs.mode_control.vport_scissor_enable) {
-            const auto& own = regs.viewport_scissors[i];
+            const auto& own = regs.viewport_scissors[vp_idx];
             scissor.top_left_x = std::max(scissor.top_left_x, s16(own.top_left_x));
             scissor.top_left_y = std::max(scissor.top_left_y, s16(own.top_left_y));
             scissor.bottom_right_x =
@@ -312,27 +312,27 @@ void Rasterizer::UpdateViewportScissorState() const {
                 std::min(Gcn::Scissor::Clamp(scissor.bottom_right_y), own.bottom_right_y);
         }
         if (scaled) {
-            const auto scale = [](s32 v, float f) { return s32(std::lround(float(v) * f)); };
-            const s32 x0 = scale(scissor.top_left_x, target_scale[0]);
-            const s32 y0 = scale(scissor.top_left_y, target_scale[1]);
-            const s32 x1 = scale(scissor.top_left_x + s32(scissor.GetWidth()), target_scale[0]);
-            const s32 y1 = scale(scissor.top_left_y + s32(scissor.GetHeight()), target_scale[1]);
-            scissors.push_back({
-                .offset = {x0, y0},
-                .extent = {u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))},
-            });
+            const auto scale_i = [](s32 v, float f) { return s32(std::lround(float(v) * f)); };
+            const s32 x0 = scale_i(scissor.top_left_x, target_scale[0]);
+            const s32 y0 = scale_i(scissor.top_left_y, target_scale[1]);
+            const s32 x1 = scale_i(scissor.top_left_x + s32(scissor.GetWidth()), target_scale[0]);
+            const s32 y1 = scale_i(scissor.top_left_y + s32(scissor.GetHeight()), target_scale[1]);
+            vk::Rect2D rect{};
+            rect.offset = vk::Offset2D{x0, y0};
+            rect.extent = vk::Extent2D{u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))};
+            scissors.push_back(rect);
         } else {
-            scissors.push_back({
-                .offset = {scissor.top_left_x, scissor.top_left_y},
-                .extent = {scissor.GetWidth(), scissor.GetHeight()},
-            });
+            vk::Rect2D rect{};
+            rect.offset = vk::Offset2D{scissor.top_left_x, scissor.top_left_y};
+            rect.extent = vk::Extent2D{scissor.GetWidth(), scissor.GetHeight()};
+            scissors.push_back(rect);
         }
     }
     if (viewports.empty()) {
         // Vulkan needs one: an empty one outside the target.
-        viewports.push_back({.x = -1.0f, .y = -1.0f, .width = 1.0f, .height = 1.0f,
-                             .minDepth = 0.0f, .maxDepth = 1.0f});
-        scissors.push_back({.offset = {0, 0}, .extent = {1, 1}});
+        vk::Viewport fallback_vp{-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+        viewports.push_back(fallback_vp);
+        scissors.push_back(vk::Rect2D{{0, 0}, {1, 1}});
     }
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetViewports(viewports);
@@ -407,17 +407,19 @@ void Rasterizer::UpdateDepthStencilState() const {
     const auto& sc = regs.stencil_control;
     const bool two_sided = depth.backface_enable;
     const StencilOps front_ops{
-        .fail_op = GcnToVk::StencilOp(sc.stencil_fail_front),
-        .pass_op = GcnToVk::StencilOp(sc.stencil_zpass_front),
-        .depth_fail_op = GcnToVk::StencilOp(sc.stencil_zfail_front),
-        .compare_op = GcnToVk::CompareOp(depth.stencil_ref_func),
+        GcnToVk::StencilOp(sc.stencil_fail_front),
+        GcnToVk::StencilOp(sc.stencil_zpass_front),
+        GcnToVk::StencilOp(sc.stencil_zfail_front),
+        GcnToVk::CompareOp(depth.stencil_ref_func),
     };
-    const StencilOps back_ops = two_sided ? StencilOps{
-        .fail_op = GcnToVk::StencilOp(sc.stencil_fail_back),
-        .pass_op = GcnToVk::StencilOp(sc.stencil_zpass_back),
-        .depth_fail_op = GcnToVk::StencilOp(sc.stencil_zfail_back),
-        .compare_op = GcnToVk::CompareOp(depth.stencil_bf_func),
-    } : front_ops;
+    const StencilOps back_ops =
+        two_sided ? StencilOps{
+                        GcnToVk::StencilOp(sc.stencil_fail_back),
+                        GcnToVk::StencilOp(sc.stencil_zpass_back),
+                        GcnToVk::StencilOp(sc.stencil_zfail_back),
+                        GcnToVk::CompareOp(depth.stencil_bf_func),
+                    }
+                  : front_ops;
     dynamic_state.SetStencilOps(front_ops, back_ops);
 
     const auto front = regs.stencil_ref_front;
@@ -510,25 +512,24 @@ enum class MarkerOp { Begin, End, Insert };
 /// Records a debug label (BB_VK_MARKERS=1). The guest's labels are not NUL-terminated.
 void RecordMarker(Scheduler& scheduler, MarkerOp op, std::string_view text,
                   std::optional<u32> color = {}) {
+    const auto cmdbuf = scheduler.CommandBuffer();
+    if (op == MarkerOp::End) {
+        cmdbuf.endDebugUtilsLabelEXT();
+        return;
+    }
     const std::string label{text};
-    vk::DebugUtilsLabelEXT info{.pLabelName = label.c_str()};
+    vk::DebugUtilsLabelEXT info{};
+    info.pLabelName = label.c_str();
     if (color) {
         const u32 c = *color;
         info.color = std::array<f32, 4>{f32((c >> 16) & 0xff) / 255.0f,
                                         f32((c >> 8) & 0xff) / 255.0f, f32(c & 0xff) / 255.0f,
                                         f32((c >> 24) & 0xff) / 255.0f};
     }
-    const auto cmdbuf = scheduler.CommandBuffer();
-    switch (op) {
-    case MarkerOp::Begin:
+    if (op == MarkerOp::Begin) {
         cmdbuf.beginDebugUtilsLabelEXT(info);
-        break;
-    case MarkerOp::End:
-        cmdbuf.endDebugUtilsLabelEXT();
-        break;
-    case MarkerOp::Insert:
+    } else {
         cmdbuf.insertDebugUtilsLabelEXT(info);
-        break;
     }
 }
 

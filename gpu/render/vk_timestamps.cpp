@@ -34,16 +34,15 @@ void Split(u64 value, u32 (&out)[2]) {
 
 /// Everything before it before everything after it (a few timestamps a frame).
 void FullBarrier(vk::CommandBuffer cmdbuf) {
-    const vk::MemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
-    };
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .memoryBarrierCount = 1,
-        .pMemoryBarriers = &barrier,
-    });
+    vk::MemoryBarrier2 mem_barrier{};
+    mem_barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+    mem_barrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead;
+    mem_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+    mem_barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead;
+    vk::DependencyInfo dep_info{};
+    dep_info.memoryBarrierCount = 1;
+    dep_info.pMemoryBarriers = &mem_barrier;
+    cmdbuf.pipelineBarrier2(dep_info);
 }
 } // namespace
 
@@ -62,42 +61,45 @@ GpuTimestamps::GpuTimestamps(const Instance& instance_, Scheduler& scheduler_,
         return;
     }
     const auto device = instance.GetDevice();
-    pool = Check(device.createQueryPoolUnique({
-        .queryType = vk::QueryType::eTimestamp,
-        .queryCount = NumSlots,
-    }));
+    vk::QueryPoolCreateInfo qp_info{};
+    qp_info.queryType = vk::QueryType::eTimestamp;
+    qp_info.queryCount = NumSlots;
+    pool = Check(device.createQueryPoolUnique(qp_info));
+
     results = std::make_unique<VideoCore::Buffer>(instance, 0, NumSlots * sizeof(u64),
                                                   VideoCore::MemoryType::DeviceLocal,
                                                   "GPU timestamps");
-    const vk::DescriptorSetLayoutBinding binding{
-        .binding = 0,
-        .descriptorType = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 1,
-        .stageFlags = vk::ShaderStageFlagBits::eCompute,
-    };
-    set_layout = Check(device.createDescriptorSetLayoutUnique({
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-        .bindingCount = 1,
-        .pBindings = &binding,
-    }));
-    const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                      .offset = 0,
-                                      .size = sizeof(Push)};
-    pipeline_layout = Check(device.createPipelineLayoutUnique({
-        .setLayoutCount = 1,
-        .pSetLayouts = &*set_layout,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &range,
-    }));
-    const auto module = CompileSPV(GPU_TIMESTAMP_COMP, device);
-    pipeline = Check(device.createComputePipelineUnique(
-        {}, vk::ComputePipelineCreateInfo{
-                .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                          .module = module,
-                          .pName = "main"},
-                .layout = *pipeline_layout,
-            }));
-    device.destroyShaderModule(module);
+    vk::DescriptorSetLayoutBinding dsl_binding{};
+    dsl_binding.binding = 0;
+    dsl_binding.descriptorType = vk::DescriptorType::eStorageBuffer;
+    dsl_binding.descriptorCount = 1;
+    dsl_binding.stageFlags = vk::ShaderStageFlagBits::eCompute;
+    vk::DescriptorSetLayoutCreateInfo dsl_info{};
+    dsl_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+    dsl_info.bindingCount = 1;
+    dsl_info.pBindings = &dsl_binding;
+    set_layout = Check(device.createDescriptorSetLayoutUnique(dsl_info));
+
+    vk::PushConstantRange pc_range{};
+    pc_range.stageFlags = vk::ShaderStageFlagBits::eCompute;
+    pc_range.offset = 0;
+    pc_range.size = sizeof(Push);
+    const vk::DescriptorSetLayout raw_dsl = *set_layout;
+    vk::PipelineLayoutCreateInfo pl_info{};
+    pl_info.setLayoutCount = 1;
+    pl_info.pSetLayouts = &raw_dsl;
+    pl_info.pushConstantRangeCount = 1;
+    pl_info.pPushConstantRanges = &pc_range;
+    pipeline_layout = Check(device.createPipelineLayoutUnique(pl_info));
+
+    const auto cs_mod = CompileSPV(GPU_TIMESTAMP_COMP, device);
+    vk::ComputePipelineCreateInfo cp_info{};
+    cp_info.stage.stage = vk::ShaderStageFlagBits::eCompute;
+    cp_info.stage.module = cs_mod;
+    cp_info.stage.pName = "main";
+    cp_info.layout = *pipeline_layout;
+    pipeline = Check(device.createComputePipelineUnique({}, cp_info));
+    device.destroyShaderModule(cs_mod);
 }
 
 GpuTimestamps::~GpuTimestamps() = default;
@@ -172,13 +174,15 @@ bool GpuTimestamps::Write(VAddr address, bool end_of_pipe) {
                                     sizeof(u64),
                                     vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
         FullBarrier(cmdbuf);
-        const vk::DescriptorBufferInfo info{results->Handle(), 0, NumSlots * sizeof(u64)};
-        const vk::WriteDescriptorSet write{.dstBinding = 0,
-                                           .descriptorCount = 1,
-                                           .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                           .pBufferInfo = &info};
+        vk::DescriptorBufferInfo buf_info{results->Handle(), 0, NumSlots * sizeof(u64)};
+        vk::WriteDescriptorSet desc_write{};
+        desc_write.dstBinding = 0;
+        desc_write.descriptorCount = 1;
+        desc_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+        desc_write.pBufferInfo = &buf_info;
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, write);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0,
+                                    desc_write);
         cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                              &push);
         cmdbuf.dispatch(1, 1, 1);

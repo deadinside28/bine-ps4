@@ -19,12 +19,12 @@
 #include "shim/bine_host_bridge.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
-#include "render/shader_hle.h"
-#include "render/vk_gpu_profiler.h"
-#include "shader/info.h"
-#include "render/rasterizer.h"
-#include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
+#include "vulkan/instance.h"
+#include "render/rasterizer.h"
+#include "shader/info.h"
+#include "render/vk_gpu_profiler.h"
+#include "render/shader_hle.h"
 
 extern std::unique_ptr<BbCp::CommandProcessor> liverpool;
 
@@ -35,18 +35,23 @@ namespace Vulkan {
 // frame) plus the recording; buffer_multi_copy.comp copies all ranges in one dispatch.
 static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
                       const VideoCore::Buffer* dst, std::span<const vk::BufferCopy> copies) {
-    if (copies.size() < 8 || BbToggle::Disabled(BbToggle::MultiCopyShader)) {
+    if (BbToggle::Disabled(BbToggle::MultiCopyShader) || copies.size() < 8) {
         return false;
     }
-    u64 src_min = ~0ull, src_max = 0, dst_min = ~0ull, dst_max = 0;
-    for (const auto& copy : copies) {
-        if ((copy.srcOffset | copy.dstOffset | copy.size) & 3) {
-            return false; // dword copies only
+    u64 src_min = ~0ull;
+    u64 src_max = 0;
+    u64 dst_min = ~0ull;
+    u64 dst_max = 0;
+    for (const auto& entry : copies) {
+        if (((entry.srcOffset | entry.dstOffset | entry.size) & 3u) != 0) {
+            return false;
         }
-        src_min = std::min(src_min, copy.srcOffset);
-        src_max = std::max(src_max, copy.srcOffset + copy.size);
-        dst_min = std::min(dst_min, copy.dstOffset);
-        dst_max = std::max(dst_max, copy.dstOffset + copy.size);
+        const u64 s_end = entry.srcOffset + entry.size;
+        const u64 d_end = entry.dstOffset + entry.size;
+        src_min = std::min(src_min, entry.srcOffset);
+        dst_min = std::min(dst_min, entry.dstOffset);
+        src_max = std::max(src_max, s_end);
+        dst_max = std::max(dst_max, d_end);
     }
     auto& runtime = rasterizer.GetRuntime();
     auto& scheduler = runtime.GetScheduler();
@@ -68,38 +73,41 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     };
     static Pipeline pipe = [&] {
         const auto device = instance.GetDevice();
-        Pipeline p;
-        std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
-        for (u32 i = 0; i < 3; ++i) {
-            bindings[i] = {.binding = i,
-                           .descriptorType = vk::DescriptorType::eStorageBuffer,
-                           .descriptorCount = 1,
-                           .stageFlags = vk::ShaderStageFlagBits::eCompute};
+        Pipeline created;
+        std::array<vk::DescriptorSetLayoutBinding, 3> dsl_bindings{};
+        for (u32 idx = 0; idx < 3; ++idx) {
+            dsl_bindings[idx].binding = idx;
+            dsl_bindings[idx].descriptorType = vk::DescriptorType::eStorageBuffer;
+            dsl_bindings[idx].descriptorCount = 1;
+            dsl_bindings[idx].stageFlags = vk::ShaderStageFlagBits::eCompute;
         }
-        p.set_layout = Check(device.createDescriptorSetLayoutUnique({
-            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
-            .bindingCount = static_cast<u32>(bindings.size()),
-            .pBindings = bindings.data(),
-        }));
-        const vk::PushConstantRange range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                                          .offset = 0,
-                                          .size = sizeof(u32)};
-        p.layout = Check(device.createPipelineLayoutUnique({
-            .setLayoutCount = 1,
-            .pSetLayouts = &*p.set_layout,
-            .pushConstantRangeCount = 1,
-            .pPushConstantRanges = &range,
-        }));
-        const auto module = CompileSPV(BUFFER_MULTI_COPY_COMP, device);
-        p.pipeline = Check(device.createComputePipelineUnique(
-            {}, vk::ComputePipelineCreateInfo{
-                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
-                              .module = module,
-                              .pName = "main"},
-                    .layout = *p.layout,
-                }));
-        device.destroyShaderModule(module);
-        return p;
+        vk::DescriptorSetLayoutCreateInfo dsl_info{};
+        dsl_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+        dsl_info.bindingCount = u32(dsl_bindings.size());
+        dsl_info.pBindings = dsl_bindings.data();
+        created.set_layout = Check(device.createDescriptorSetLayoutUnique(dsl_info));
+
+        vk::PushConstantRange pc_range{};
+        pc_range.stageFlags = vk::ShaderStageFlagBits::eCompute;
+        pc_range.offset = 0;
+        pc_range.size = sizeof(u32);
+        const vk::DescriptorSetLayout raw_dsl = *created.set_layout;
+        vk::PipelineLayoutCreateInfo pl_info{};
+        pl_info.setLayoutCount = 1;
+        pl_info.pSetLayouts = &raw_dsl;
+        pl_info.pushConstantRangeCount = 1;
+        pl_info.pPushConstantRanges = &pc_range;
+        created.layout = Check(device.createPipelineLayoutUnique(pl_info));
+
+        const auto cs_mod = CompileSPV(BUFFER_MULTI_COPY_COMP, device);
+        vk::ComputePipelineCreateInfo cp_info{};
+        cp_info.stage.stage = vk::ShaderStageFlagBits::eCompute;
+        cp_info.stage.module = cs_mod;
+        cp_info.stage.pName = "main";
+        cp_info.layout = *created.layout;
+        created.pipeline = Check(device.createComputePipelineUnique({}, cp_info));
+        device.destroyShaderModule(cs_mod);
+        return created;
     }();
 
     // The region table goes into the stream buffer (host writes, visible at submission).
@@ -125,23 +133,24 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
         runtime.FlushBarriers();
     }
     const u32 count = static_cast<u32>(copies.size());
-    scheduler.RecordCrumb({.name = "HLE copy shader"}, [src = src->Handle(), dst = dst->Handle(), table = stream.Handle(), src_min,
-                      src_size, dst_min, dst_size, table_offset, table_size,
-                      count](vk::CommandBuffer cmdbuf) {
-        const std::array<vk::DescriptorBufferInfo, 3> infos{{
-            {src, src_min, src_size},
-            {dst, dst_min, dst_size},
-            {table, table_offset, table_size},
+    scheduler.RecordCrumb({.name = "HLE copy shader"}, [src_h = src->Handle(), dst_h = dst->Handle(),
+                                                       tbl_h = stream.Handle(), src_min, src_size,
+                                                       dst_min, dst_size, table_offset, table_size,
+                                                       count](vk::CommandBuffer cmdbuf) {
+        const std::array<vk::DescriptorBufferInfo, 3> buf_infos{{
+            {src_h, src_min, src_size},
+            {dst_h, dst_min, dst_size},
+            {tbl_h, table_offset, table_size},
         }};
-        std::array<vk::WriteDescriptorSet, 3> writes{};
-        for (u32 i = 0; i < 3; ++i) {
-            writes[i] = {.dstBinding = i,
-                         .descriptorCount = 1,
-                         .descriptorType = vk::DescriptorType::eStorageBuffer,
-                         .pBufferInfo = &infos[i]};
+        std::array<vk::WriteDescriptorSet, 3> desc_writes{};
+        for (u32 idx = 0; idx < 3; ++idx) {
+            desc_writes[idx].dstBinding = idx;
+            desc_writes[idx].descriptorCount = 1;
+            desc_writes[idx].descriptorType = vk::DescriptorType::eStorageBuffer;
+            desc_writes[idx].pBufferInfo = &buf_infos[idx];
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipe.pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipe.layout, 0, writes);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipe.layout, 0, desc_writes);
         cmdbuf.pushConstants(*pipe.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(count),
                              &count);
         cmdbuf.dispatch(count, 1, 1);
@@ -165,119 +174,134 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const Gcn::ComputePro
         return true;
     }
 
-    const auto ctl_buf_sharp = info.buffers[0].GetSharp(info);
-    const auto src_buf_sharp = info.buffers[1].GetSharp(info);
-    const auto dst_buf_sharp = info.buffers[2].GetSharp(info);
-    const auto buf_stride = src_buf_sharp.GetStride();
-    ASSERT(buf_stride == dst_buf_sharp.GetStride());
+    std::array<Gcn::Buffer, 3> buf_sharps{};
+    for (u32 b_idx = 0; b_idx < buf_sharps.size(); ++b_idx) {
+        buf_sharps[b_idx] = info.buffers[b_idx].GetSharp(info);
+    }
+    const Gcn::Buffer& ctl_sharp = buf_sharps[0];
+    const Gcn::Buffer& src_sharp = buf_sharps[1];
+    const Gcn::Buffer& dst_sharp = buf_sharps[2];
+    const u32 elem_stride = src_sharp.GetStride();
+    ASSERT(elem_stride == dst_sharp.GetStride());
 
-    struct CopyShaderControl {
-        u32 dst_idx;
-        u32 src_idx;
-        u32 end;
+    struct CtrlRec {
+        u32 dst;
+        u32 src;
+        u32 last;
     };
-    static_assert(sizeof(CopyShaderControl) == 12);
-    ASSERT(ctl_buf_sharp.GetStride() == sizeof(CopyShaderControl));
-    const auto ctl_buf = reinterpret_cast<const CopyShaderControl*>(ctl_buf_sharp.base_address);
+    static_assert(sizeof(CtrlRec) == 12);
+    const u32 ctl_stride = ctl_sharp.GetStride();
+    ASSERT(ctl_stride == sizeof(CtrlRec));
+    const auto* records = reinterpret_cast<const CtrlRec*>(ctl_sharp.base_address);
 
     static std::vector<vk::BufferCopy> copies;
-    copies.clear();
-    copies.reserve(cs_program.dim_x);
-    // BB_COPY_SHADER_TRACE=1 (diagnostics): the copy shader's buffers, every 2 s.
-    static const bool trace = bb_env("BB_COPY_SHADER_TRACE") != nullptr;
-    if (trace) {
-        static auto last = std::chrono::steady_clock::now();
+    copies.resize(0);
+    if (copies.capacity() < cs_program.dim_x) {
+        copies.reserve(cs_program.dim_x);
+    }
+    static const bool trace_on = bb_env("BB_COPY_SHADER_TRACE") != nullptr;
+    if (trace_on) {
+        static auto prev_log = std::chrono::steady_clock::now();
         static u32 calls = 0;
         ++calls;
-        if (std::chrono::steady_clock::now() - last > std::chrono::seconds(2)) {
-            last = std::chrono::steady_clock::now();
-            u64 bytes = 0, lo = ~0ull, hi = 0;
-            for (u32 i = 0; i < cs_program.dim_x; ++i) {
-                bytes += u64(ctl_buf[i].end + 1) * buf_stride;
-                lo = std::min<u64>(lo, u64(ctl_buf[i].dst_idx) * buf_stride);
-                hi = std::max<u64>(hi, u64(ctl_buf[i].dst_idx + ctl_buf[i].end + 1) * buf_stride);
+        const auto cur_time = std::chrono::steady_clock::now();
+        if (cur_time - prev_log > std::chrono::seconds(2)) {
+            prev_log = cur_time;
+            u64 total_bytes = 0;
+            u64 lo = ~0ull;
+            u64 hi = 0;
+            for (u32 idx = 0; idx < cs_program.dim_x; ++idx) {
+                const u64 cnt = static_cast<u64>(records[idx].last) + 1ULL;
+                total_bytes += cnt * elem_stride;
+                const u64 lo_addr = static_cast<u64>(records[idx].dst) * elem_stride;
+                const u64 hi_addr = lo_addr + cnt * elem_stride;
+                lo = std::min(lo, lo_addr);
+                hi = std::max(hi, hi_addr);
             }
             std::printf("Copy shader: %u calls; this one %u ranges %llu bytes; ctl %#llx size %u; "
                         "src %#llx size %u stride %u fmt %u/%u; dst %#llx size %u stride %u fmt "
                         "%u/%u; dst touched %#llx..%#llx; threads %u x %u, user data %u regs\n",
-                        calls, cs_program.dim_x, (unsigned long long)bytes,
-                        (unsigned long long)ctl_buf_sharp.base_address, u32(ctl_buf_sharp.GetSize()),
-                        (unsigned long long)src_buf_sharp.base_address, u32(src_buf_sharp.GetSize()),
-                        u32(buf_stride), u32(src_buf_sharp.GetDataFmt()),
-                        u32(src_buf_sharp.GetNumberFmt()),
-                        (unsigned long long)dst_buf_sharp.base_address, u32(dst_buf_sharp.GetSize()),
-                        u32(dst_buf_sharp.GetStride()), u32(dst_buf_sharp.GetDataFmt()),
-                        u32(dst_buf_sharp.GetNumberFmt()), (unsigned long long)lo,
+                        calls, cs_program.dim_x, (unsigned long long)total_bytes,
+                        (unsigned long long)ctl_sharp.base_address, u32(ctl_sharp.GetSize()),
+                        (unsigned long long)src_sharp.base_address, u32(src_sharp.GetSize()),
+                        u32(elem_stride), u32(src_sharp.GetDataFmt()),
+                        u32(src_sharp.GetNumberFmt()),
+                        (unsigned long long)dst_sharp.base_address, u32(dst_sharp.GetSize()),
+                        u32(dst_sharp.GetStride()), u32(dst_sharp.GetDataFmt()),
+                        u32(dst_sharp.GetNumberFmt()), (unsigned long long)lo,
                         (unsigned long long)hi, cs_program.num_thread_x.full,
                         cs_program.num_thread_y.full, u32(info.UserData().size()));
             calls = 0;
         }
     }
 
-    for (u32 i = 0; i < cs_program.dim_x; i++) {
-        const auto& [dst_idx, src_idx, end] = ctl_buf[i];
-        const u32 local_dst_offset = dst_idx * buf_stride;
-        const u32 local_src_offset = src_idx * buf_stride;
-        const u32 local_size = (end + 1) * buf_stride;
-        copies.emplace_back(local_src_offset, local_dst_offset, local_size);
+    for (u32 idx = 0; idx < cs_program.dim_x; ++idx) {
+        const auto& rec = records[idx];
+        const vk::DeviceSize byte_count = static_cast<vk::DeviceSize>(rec.last + 1) * elem_stride;
+        copies.emplace_back(static_cast<vk::DeviceSize>(rec.src) * elem_stride,
+                            static_cast<vk::DeviceSize>(rec.dst) * elem_stride, byte_count);
     }
 
     // Grouping distance: 64 KiB. The copies are a few KiB spread over up to 57 MiB, and
     // each batch synchronizes (uploads, marks GPU-modified) its whole range: GPU time of the copy
     // shader 1.5 -> 0.6 ms/frame, GPU busy 85% -> 77%, frame rate no lower.
     // BB_COPY_MERGE_KB overrides it.
-    static const vk::DeviceSize MaxDistanceForMerge = [] {
+    static const vk::DeviceSize merge_limit = [] {
         const char* env = bb_env("BB_COPY_MERGE_KB");
         return env ? vk::DeviceSize(std::strtoull(env, nullptr, 10)) * 1024 : vk::DeviceSize(64_KB);
     }();
     // Groups: copies are added while the group's source and destination spans stay within the
     // merge distance.
-    for (u32 batch_start = 0, batch_end = 0; batch_end < copies.size(); batch_start = batch_end) {
-        const auto& first = copies[batch_start];
-        auto src_min = first.srcOffset;
-        auto src_max = first.srcOffset + first.size;
-        auto dst_min = first.dstOffset;
-        auto dst_max = first.dstOffset + first.size;
-        for (++batch_end; batch_end < copies.size(); batch_end++) {
-            const auto& [src_offset, dst_offset, size] = copies[batch_end];
-            const auto new_src_min = std::min(src_min, src_offset);
-            const auto new_src_max = std::max(src_max, src_offset + size);
-            const auto new_dst_min = std::min(dst_min, dst_offset);
-            const auto new_dst_max = std::max(dst_max, dst_offset + size);
-            if (new_src_max - new_src_min > MaxDistanceForMerge ||
-                new_dst_max - new_dst_min > MaxDistanceForMerge) {
+    u32 group_lo = 0;
+    while (group_lo < copies.size()) {
+        auto src_lo = copies[group_lo].srcOffset;
+        auto src_hi = src_lo + copies[group_lo].size;
+        auto dst_lo = copies[group_lo].dstOffset;
+        auto dst_hi = dst_lo + copies[group_lo].size;
+        u32 group_hi = group_lo + 1;
+        while (group_hi < copies.size()) {
+            const auto& next = copies[group_hi];
+            const auto next_src_lo = std::min(src_lo, next.srcOffset);
+            const auto next_src_hi = std::max(src_hi, next.srcOffset + next.size);
+            const auto next_dst_lo = std::min(dst_lo, next.dstOffset);
+            const auto next_dst_hi = std::max(dst_hi, next.dstOffset + next.size);
+            if (next_src_hi - next_src_lo > merge_limit ||
+                next_dst_hi - next_dst_lo > merge_limit) {
                 break;
             }
-            src_min = new_src_min;
-            src_max = new_src_max;
-            dst_min = new_dst_min;
-            dst_max = new_dst_max;
+            src_lo = next_src_lo;
+            src_hi = next_src_hi;
+            dst_lo = next_dst_lo;
+            dst_hi = next_dst_hi;
+            ++group_hi;
         }
-        auto [src_buf, src_buf_offset] = buffer_cache.ObtainBuffer(
-            src_buf_sharp.base_address + src_min, src_max - src_min, false);
+        auto [src_buf, src_buf_offset] =
+            buffer_cache.ObtainBuffer(src_sharp.base_address + src_lo, src_hi - src_lo, false);
         // BB_EXP_COPY_SRC_SNAPSHOT=1 (experiment): the source bytes as they are now, in the stream
         // buffer (what the old memory model did), not read in place when the GPU gets there.
         static const bool snapshot = bb_env("BB_EXP_COPY_SRC_SNAPSHOT") != nullptr;
-        if (snapshot && src_max - src_min <= 256_KB &&
-            !buffer_cache.IsRegionGpuModified(src_buf_sharp.base_address + src_min, src_max - src_min)) {
+        if (snapshot && src_hi - src_lo <= 256_KB &&
+            !buffer_cache.IsRegionGpuModified(src_sharp.base_address + src_lo,
+                                              src_hi - src_lo)) {
             auto& stream = buffer_cache.GetStreamBuffer();
             src_buf_offset = stream.Copy(
-                reinterpret_cast<const void*>(src_buf_sharp.base_address + src_min), src_max - src_min,
+                reinterpret_cast<const void*>(src_sharp.base_address + src_lo), src_hi - src_lo,
                 runtime.GetInstance().StorageMinAlignment());
             src_buf = &stream;
         }
-        const auto [dst_buf, dst_buf_offset] = buffer_cache.ObtainBuffer(
-            dst_buf_sharp.base_address + dst_min, dst_max - dst_min, true);
-        const auto group = std::span{copies}.subspan(batch_start, batch_end - batch_start);
-        for (auto& copy : group) {
-            copy.srcOffset = copy.srcOffset - src_min + src_buf_offset;
-            copy.dstOffset = copy.dstOffset - dst_min + dst_buf_offset;
+        const auto [dst_buf, dst_buf_offset] =
+            buffer_cache.ObtainBuffer(dst_sharp.base_address + dst_lo, dst_hi - dst_lo, true);
+        const auto group = std::span{copies}.subspan(group_lo, group_hi - group_lo);
+        for (auto& entry : group) {
+            entry.srcOffset = entry.srcOffset - src_lo + src_buf_offset;
+            entry.dstOffset = entry.dstOffset - dst_lo + dst_buf_offset;
         }
-        LOG_TRACE(Render_Vulkan, "HLE buffer copy: src_size = {}, dst_size = {}", src_max - src_min,
-                  dst_max - dst_min);
+        LOG_TRACE(Render_Vulkan, "HLE buffer copy: src_size = {}, dst_size = {}", src_hi - src_lo,
+                  dst_hi - dst_lo);
         if (!MultiCopy(rasterizer, src_buf, dst_buf, group)) {
             runtime.CopyBuffer(src_buf, dst_buf, group);
         }
+        group_lo = group_hi;
     }
 
     return true;
@@ -420,74 +444,71 @@ void BuildRanges(std::vector<std::pair<unsigned long long, unsigned long long>>&
 }
 } // namespace
 
+static bool ValidateCopyShaderCtrl(const Shader::Info& info, u32 groups,
+                                   Gcn::Buffer& ctl_sharp) {
+    const u64 hle_hash = BineHost::BufferCopyShader();
+    if (!hle_hash || info.pgm_hash != hle_hash || info.buffers.size() < 3 || groups == 0) {
+        return false;
+    }
+    ctl_sharp = info.buffers[0].GetSharp(info);
+    return ctl_sharp.GetStride() == sizeof(CopyControl) && ctl_sharp.base_address != 0 &&
+           u64(groups) * sizeof(CopyControl) <= ctl_sharp.GetSize();
+}
+
 bool CopyShaderRanges(const Shader::Info& info, u32 groups, int which, u64 gap, u64& base,
                       std::vector<std::pair<unsigned long long, unsigned long long>>& out) {
-    const u64 copy_shader = BineHost::BufferCopyShader();
-    if (copy_shader == 0 || info.pgm_hash != copy_shader || info.buffers.size() < 3 || groups == 0 ||
-        (which != 1 && which != 2)) {
+    if (which != 1 && which != 2) {
         return false;
     }
-    const auto ctl_sharp = info.buffers[0].GetSharp(info);
-    const auto sharp = info.buffers[which].GetSharp(info);
-    const u64 stride = sharp.GetStride();
-    if (ctl_sharp.GetStride() != 12 || stride == 0 || ctl_sharp.base_address == 0 ||
-        u64(groups) * 12 > ctl_sharp.GetSize()) {
+    Gcn::Buffer ctl_sharp{};
+    if (!ValidateCopyShaderCtrl(info, groups, ctl_sharp)) {
         return false;
     }
-    const auto* ctl = reinterpret_cast<const CopyControl*>(ctl_sharp.base_address);
-    base = sharp.base_address;
-    const size_t first = out.size();
-    BuildRanges(out, ctl, groups, which == 2, sharp.base_address, stride, gap);
-    for (size_t i = first; i < out.size(); ++i) {
-        out[i].second -= out[i].first;
+    const auto data_sharp = info.buffers[which].GetSharp(info);
+    const u64 elem_stride = data_sharp.GetStride();
+    if (!elem_stride) {
+        return false;
+    }
+    const auto* ctrl_ptr = reinterpret_cast<const CopyControl*>(ctl_sharp.base_address);
+    base = data_sharp.base_address;
+    const size_t start_idx = out.size();
+    BuildRanges(out, ctrl_ptr, groups, which == 2, base, elem_stride, gap);
+    for (size_t idx = start_idx; idx < out.size(); ++idx) {
+        out[idx].second -= out[idx].first;
     }
     return true;
 }
 
 bool CopyShaderEntries(const Shader::Info& info, u32 groups, std::vector<CopyEntry>& out) {
-    const u64 copy_shader = BineHost::BufferCopyShader();
-    if (copy_shader == 0 || info.pgm_hash != copy_shader || info.buffers.size() < 3 || groups == 0) {
+    Gcn::Buffer ctl_sharp{};
+    if (!ValidateCopyShaderCtrl(info, groups, ctl_sharp)) {
         return false;
     }
-    const auto ctl_sharp = info.buffers[0].GetSharp(info);
-    const auto src_sharp = info.buffers[1].GetSharp(info);
-    const auto dst_sharp = info.buffers[2].GetSharp(info);
-    const u64 src_stride = src_sharp.GetStride(), dst_stride = dst_sharp.GetStride();
-    if (ctl_sharp.GetStride() != 12 || src_stride == 0 || src_stride != dst_stride ||
-        ctl_sharp.base_address == 0 || u64(groups) * 12 > ctl_sharp.GetSize()) {
+    const auto src_buf = info.buffers[1].GetSharp(info);
+    const auto dst_buf = info.buffers[2].GetSharp(info);
+    const u64 src_step = src_buf.GetStride();
+    const u64 dst_step = dst_buf.GetStride();
+    if (!src_step || src_step != dst_step) {
         return false;
     }
-    const auto* ctl = reinterpret_cast<const CopyControl*>(ctl_sharp.base_address);
-    for (u32 i = 0; i < groups; ++i) {
-        out.push_back({src_sharp.base_address + u64(ctl[i].src_idx) * src_stride,
-                       dst_sharp.base_address + u64(ctl[i].dst_idx) * dst_stride,
-                       (u64(ctl[i].end) + 1) * dst_stride,
-                       ctl_sharp.base_address + u64(i) * sizeof(CopyControl)});
+    const auto* ctrl_ptr = reinterpret_cast<const CopyControl*>(ctl_sharp.base_address);
+    for (u32 idx = 0; idx < groups; ++idx) {
+        const u64 count = u64(ctrl_ptr[idx].end) + 1ULL;
+        const u64 ctl_addr = ctl_sharp.base_address + u64(idx) * sizeof(CopyControl);
+        out.push_back(CopyEntry{
+            src_buf.base_address + u64(ctrl_ptr[idx].src_idx) * src_step,
+            dst_buf.base_address + u64(ctrl_ptr[idx].dst_idx) * dst_step,
+            count * dst_step,
+            ctl_addr,
+        });
     }
     return true;
 }
 
 bool CopyShaderDestinations(const Shader::Info& info, u32 groups, u64 gap,
                             std::vector<std::pair<unsigned long long, unsigned long long>>& out) {
-    const u64 copy_shader = BineHost::BufferCopyShader();
-    if (copy_shader == 0 || info.pgm_hash != copy_shader || info.buffers.size() < 3 || groups == 0) {
-        return false;
-    }
-    const auto ctl_sharp = info.buffers[0].GetSharp(info);
-    const auto dst_sharp = info.buffers[2].GetSharp(info);
-    const u64 stride = dst_sharp.GetStride();
-    if (ctl_sharp.GetStride() != 12 || stride == 0 || ctl_sharp.base_address == 0 ||
-        u64(groups) * 12 > ctl_sharp.GetSize()) {
-        return false;
-    }
-    const auto* ctl = reinterpret_cast<const CopyControl*>(ctl_sharp.base_address);
-    const size_t first = out.size();
-    BuildRanges(out, ctl, groups, true, dst_sharp.base_address, stride, gap);
-    // As sizes from here on.
-    for (size_t i = first; i < out.size(); ++i) {
-        out[i].second -= out[i].first;
-    }
-    return true;
+    u64 unused_base = 0;
+    return CopyShaderRanges(info, groups, 2, gap, unused_base, out);
 }
 
 } // namespace Vulkan

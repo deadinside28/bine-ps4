@@ -259,26 +259,24 @@ bool PipelineCache::ProgramDecodes(const Shader::ShaderParams& params, HwStage s
             return false;
         }
     }
-    if (fetch_pointer_bad || (fetch != nullptr && !FetchCodeDecodes(fetch))) {
-        if (fetch != nullptr) {
-            // A copy into place still on the GPU: read back what the GPU wrote, the parse is
-            // tried again on the next draw.
+    if (fetch_pointer_bad || (fetch && !FetchCodeDecodes(fetch))) {
+        if (fetch) {
             SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
         }
         if (fetch_pointer_bad || !FetchCodeDecodes(fetch)) {
-            const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (count <= 8) {
+            const u64 skip_cnt = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (skip_cnt <= 8) {
                 if (fetch_pointer_bad) {
                     LOG_WARNING(Render_Vulkan,
                                 "vertex program {:#x}: its S_SWAPPC_B64 pointer is outside the "
                                 "user data: draw skipped ({} so far)",
-                                params.hash, count);
+                                params.hash, skip_cnt);
                 } else {
                     LOG_WARNING(Render_Vulkan,
                                 "vertex program {:#x}: its fetch shader at {:#x} does not decode "
                                 "({:#010x} {:#010x}): draw skipped ({} so far)",
                                 params.hash, reinterpret_cast<VAddr>(fetch), fetch[0], fetch[1],
-                                count);
+                                skip_cnt);
                 }
             }
             SkipCensus::SetReason(SkipCensus::Reason::FetchShader);
@@ -309,17 +307,20 @@ PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
     // in the registers; ahead of the GPU thread that memory may already be reused. A fault
     // returns here (fault_recover) and the draw is left to the GPU thread. A jump out of
     // the specialization leaks its partial allocations (rare).
-    sigjmp_buf recover;
-    if (sigsetjmp(recover, 0)) {
+    sigjmp_buf jmp_env;
+    if (sigsetjmp(jmp_env, 0) != 0) {
         worker.failed = true;
         return {};
     }
-    BineHost::SetFaultRecover(&recover);
+    BineHost::SetFaultRecover(&jmp_env);
     info.RefreshFlatBuf();
-    if (info.has_fetch_shader &&
-        !FetchCodeDecodes(Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base))) {
+    const u32* fetch_code =
+        info.has_fetch_shader
+            ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
+            : nullptr;
+    if (info.has_fetch_shader && !FetchCodeDecodes(fetch_code)) {
         BineHost::SetFaultRecover(nullptr);
-        worker.failed = true; // the GPU thread reads back what the GPU wrote, or skips the draw
+        worker.failed = true;
         return {};
     }
     const auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
@@ -330,45 +331,48 @@ PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
         return {};
     }
     info.AddBindings(binding);
-    const size_t perm_idx = std::distance(program->modules.begin(), it);
-    worker.stages.push_back({program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
+    const auto perm_idx = static_cast<size_t>(std::distance(program->modules.begin(), it));
+    worker.stages.push_back(
+        {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
     return {&info, it->module, it->spec.fetch_shader_data, HashCombine(params.hash, perm_idx)};
 }
 
-bool PipelineCache::RefreshProgramInfo(Program& program, const Shader::ShaderParams& params,
-                                       bool worker) {
-    auto& info = program.info;
-    info.pgm_base = params.Base(); // the inline constant buffer addresses depend on it
-    info.user_data = params.user_data;
-    info.RefreshFlatBuf();
-    const u32* fetch = info.has_fetch_shader
-                           ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
-                           : nullptr;
-    if (info.has_fetch_shader && fetch == nullptr) {
-        const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (count <= 8) {
+bool PipelineCache::RefreshProgramInfo(Program& prog, const Shader::ShaderParams& params,
+                                       bool is_worker) {
+    auto& stage_info = prog.info;
+    stage_info.user_data = params.user_data;
+    stage_info.pgm_base = params.Base();
+    stage_info.RefreshFlatBuf();
+    const u32* fetch_ptr = stage_info.has_fetch_shader
+                               ? Shader::Gcn::GetFetchShaderCode(stage_info,
+                                                                 stage_info.fetch_shader_sgpr_base)
+                               : nullptr;
+    if (stage_info.has_fetch_shader && !fetch_ptr) {
+        const u64 skip_cnt = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (skip_cnt <= 8) {
             LOG_WARNING(Render_Vulkan,
                         "program {:#x}: its fetch shader SGPR pair s[{}] is outside the user "
                         "data: draw skipped ({} so far)",
-                        params.hash, info.fetch_shader_sgpr_base, count);
+                        params.hash, stage_info.fetch_shader_sgpr_base, skip_cnt);
         }
         SkipCensus::SetReason(SkipCensus::Reason::FetchShader);
         return false;
     }
-    if (fetch && !worker && program_write_sync) {
-        program_write_sync(reinterpret_cast<VAddr>(fetch), 256);
+    if (fetch_ptr && !is_worker && program_write_sync) {
+        program_write_sync(reinterpret_cast<VAddr>(fetch_ptr), 256);
     }
     // BB_FAST_FETCH_CACHE: a parse valid under its range's stamp needs no decode check (which
     // scanned the whole fetch shader and compared its copy on every draw).
-    if (fetch && !Shader::Gcn::VerifyFetchShaderCached(fetch) && !FetchCodeDecodes(fetch)) {
-        SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
-        if (!FetchCodeDecodes(fetch)) {
-            const u64 count = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (count <= 8) {
+    if (fetch_ptr && !Shader::Gcn::VerifyFetchShaderCached(fetch_ptr) &&
+        !FetchCodeDecodes(fetch_ptr)) {
+        SyncProgramMemory(reinterpret_cast<VAddr>(fetch_ptr), 4096);
+        if (!FetchCodeDecodes(fetch_ptr)) {
+            const u64 skip_cnt = fetch_shader_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (skip_cnt <= 8) {
                 LOG_WARNING(Render_Vulkan,
                             "program {:#x}: its fetch shader at {} does not decode "
                             "({:#010x} {:#010x}): draw skipped ({} so far)",
-                            params.hash, fmt::ptr(fetch), fetch[0], fetch[1], count);
+                            params.hash, fmt::ptr(fetch_ptr), fetch_ptr[0], fetch_ptr[1], skip_cnt);
             }
             SkipCensus::SetReason(SkipCensus::Reason::FetchShader);
             return false;

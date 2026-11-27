@@ -474,16 +474,16 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
 /// pStencilAttachment-06775); that holds while depthTestEnable, stencilTestEnable and
 /// depthBoundsTestEnable are all FALSE.
 inline void MaskGameVkDepthFormats(const Gcn::Regs& regs,
-                                   PipelineRenderingFormats& formats) noexcept {
+                                   PipelineRenderingFormats& fmts) noexcept {
     if (!DepthMaskEnabled() || RegsBindDepthAttachment(regs) ||
         regs.depth_control.depth_bounds_enable) {
         return;
     }
-    std::array<bool, Gcn::NUM_COLOR_BUFFERS> color_present{};
-    for (u32 i = 0; i < formats.num_color_attachments && i < color_present.size(); ++i) {
-        color_present[i] = formats.color_formats[i] != vk::Format::eUndefined;
+    std::array<bool, Gcn::NUM_COLOR_BUFFERS> has_color{};
+    for (u32 slot = 0; slot < fmts.num_color_attachments && slot < has_color.size(); ++slot) {
+        has_color[slot] = fmts.color_formats[slot] != vk::Format::eUndefined;
     }
-    MaskInheritanceRenderingFormats(color_present, false, false, formats);
+    MaskInheritanceRenderingFormats(has_color, false, false, fmts);
 }
 
 /// Whether the hash above covers every register word (VB/IB and dynamic state) the recorder

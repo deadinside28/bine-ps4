@@ -106,19 +106,19 @@ inline bool IsKnownFormat(Gcn::DataFormat data_fmt, Gcn::NumberFormat num_fmt) {
 /// user-data SGPRs (an indirect draw's base vertex/instance). Shared by DrawRecord and the
 /// census/diagnostic paths in raster_census.cpp.
 inline std::pair<u32, u32> GetDrawOffsets(
-    const Gcn::Regs& regs, const Shader::Info& info,
-    const std::optional<const Shader::Gcn::FetchShaderData>& fetch_shader) {
-    u32 vertex_offset = regs.index_offset;
-    u32 instance_offset = 0;
-    if (fetch_shader) {
-        if (vertex_offset == 0 && fetch_shader->vertex_offset_sgpr != -1) {
-            vertex_offset = info.UserData()[fetch_shader->vertex_offset_sgpr];
+    const Gcn::Regs& regs, const Shader::Info& stage_info,
+    const std::optional<const Shader::Gcn::FetchShaderData>& fetch) {
+    u32 vtx_base = regs.index_offset;
+    u32 inst_base = 0;
+    if (fetch) {
+        if (vtx_base == 0 && fetch->vertex_offset_sgpr != -1) {
+            vtx_base = stage_info.UserData()[fetch->vertex_offset_sgpr];
         }
-        if (fetch_shader->instance_offset_sgpr != -1) {
-            instance_offset = info.UserData()[fetch_shader->instance_offset_sgpr];
+        if (fetch->instance_offset_sgpr != -1) {
+            inst_base = stage_info.UserData()[fetch->instance_offset_sgpr];
         }
     }
-    return {vertex_offset, instance_offset};
+    return {vtx_base, inst_base};
 }
 
 /// BB_TIMELINE: the address FlushCaller events are relative to (raster_census.cpp's
