@@ -20,7 +20,6 @@
 namespace BineHost {
 
 using GameProfileSelectFn = void (*)(const char* serial);
-using ToypadLightsFn = void (*)(std::uint32_t out[3]);
 
 namespace detail {
 extern std::atomic<const BineGuestMemoryOps*> g_guest_memory;
@@ -29,7 +28,6 @@ extern std::atomic<const BineGameHints*> g_game_hints;
 extern std::atomic<const BineRuntimeServices*> g_runtime_services;
 extern std::atomic<const BineCoreApi*> g_core_api;
 extern std::atomic<GameProfileSelectFn> g_profile_select;
-inline std::atomic<ToypadLightsFn> g_toypad_lights{nullptr};
 extern std::atomic<const BineFrontendUiHooks*> g_frontend_hooks;
 extern BineGuestMemoryOps g_default_guest_memory;
 extern BineModHostOps g_default_mod_host;
@@ -610,17 +608,6 @@ inline void RestartRuntime() noexcept {
     const BineRuntimeServices* s = RuntimeServices();
     if (s && s->restart) {
         s->restart();
-    }
-}
-
-inline void RegisterToypadLights(ToypadLightsFn fn) noexcept {
-    detail::g_toypad_lights.store(fn, std::memory_order_release);
-}
-
-inline void ToypadLights(std::uint32_t out[3]) noexcept {
-    const ToypadLightsFn fn = detail::g_toypad_lights.load(std::memory_order_acquire);
-    if (fn) {
-        fn(out);
     }
 }
 
