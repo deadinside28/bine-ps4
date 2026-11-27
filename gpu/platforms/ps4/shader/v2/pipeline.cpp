@@ -377,4 +377,125 @@ Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
     return out;
 }
 
+namespace {
+
+int Ps4FrontendGetRegisterModel(uint32_t wave_size, BineShaderRegisterModel* out_model) {
+    if (out_model == nullptr) {
+        return 0;
+    }
+    *out_model = Ir::GcnAbiRegisterModel();
+    out_model->native_wave_size = wave_size != 0u ? wave_size : 64u;
+    return 1;
+}
+
+int Ps4FrontendDescribeStage(const void* code_bytes, uint64_t code_size, uint32_t stage_hint,
+                             BineShaderStageDesc* out_desc) {
+    if (out_desc == nullptr) {
+        return 0;
+    }
+    bine_shader_stage_desc_init(out_desc);
+    out_desc->stage = stage_hint;
+    out_desc->wave_size = 64u;
+    if (code_bytes != nullptr && code_size >= sizeof(u32)) {
+        const auto words = std::span<const u32>{static_cast<const u32*>(code_bytes),
+                                                size_t(code_size / sizeof(u32))};
+        out_desc->program_hash = HashCode64(words);
+    }
+    out_desc->register_model = Ir::GcnAbiRegisterModel();
+    return 1;
+}
+
+int Ps4FrontendTranslateToIr(const void* code_bytes, uint64_t code_size, uint32_t /*stage_hint*/,
+                             void* core_ir_builder, BineShaderResourceDesc* out_resources,
+                             uint32_t max_resources, uint32_t* out_resource_count) {
+    if (out_resource_count != nullptr) {
+        *out_resource_count = 0;
+    }
+    if (code_bytes == nullptr || code_size == 0 || core_ir_builder == nullptr) {
+        return 0;
+    }
+    auto* ctx = static_cast<BineShaderFrontendBuildContext*>(core_ir_builder);
+    if (ctx->cfg == nullptr || ctx->ir == nullptr) {
+        return 0;
+    }
+    const auto bytes =
+        std::span<const u8>{static_cast<const u8*>(code_bytes), size_t(code_size)};
+    std::vector<Inst> insts;
+    DecodeError decode_error;
+    if (!DecodeProgram(bytes, insts, &decode_error)) {
+        return 0;
+    }
+    const auto flow_insts = BuildGcnFlowInsts(insts);
+    auto cfg = Ps4Abi::CfgState::NonOwning(ctx->cfg);
+    std::string cfg_msg;
+    if (!cfg.Build(flow_insts, &cfg_msg)) {
+        return 0;
+    }
+    cfg.AnalyzeExec(flow_insts);
+    if (!cfg.ComputeDominators(&cfg_msg) || !cfg.FindLoops(&cfg_msg) ||
+        !cfg.Structure(&cfg_msg)) {
+        return 0;
+    }
+    auto ir = Ps4Abi::IrProgram::NonOwning(ctx->ir);
+    Ir::BuildError ir_error;
+    if (!Ir::BuildIr(insts, cfg, ir, &ir_error, false)) {
+        return 0;
+    }
+    const Plan::Plan plan = Plan::BuildPlan(ir);
+    if (out_resources != nullptr && out_resource_count != nullptr) {
+        const u32 count =
+            static_cast<u32>(std::min<size_t>(plan.resources.size(), max_resources));
+        for (u32 i = 0; i < count; ++i) {
+            const Plan::Resource& r = plan.resources[i];
+            bine_shader_resource_desc_init(&out_resources[i]);
+            out_resources[i].slot = i;
+            switch (r.kind) {
+            case Plan::ResourceKind::Constant:
+                out_resources[i].kind = BINE_SHADER_RESOURCE_CONSTANT_BUF;
+                break;
+            case Plan::ResourceKind::Buffer:
+                out_resources[i].kind =
+                    (r.usage & (Plan::UsageFormatted | Plan::UsageTyped)) != 0
+                        ? BINE_SHADER_RESOURCE_TEXEL_BUF
+                        : BINE_SHADER_RESOURCE_STORAGE_BUF;
+                break;
+            case Plan::ResourceKind::Image:
+                out_resources[i].kind = (r.usage & Plan::UsageStore) != 0
+                                            ? BINE_SHADER_RESOURCE_STORAGE_IMAGE
+                                            : BINE_SHADER_RESOURCE_SAMPLED_IMAGE;
+                break;
+            case Plan::ResourceKind::Sampler:
+                out_resources[i].kind = BINE_SHADER_RESOURCE_SAMPLER;
+                break;
+            case Plan::ResourceKind::Shared:
+                out_resources[i].kind = BINE_SHADER_RESOURCE_SHARED;
+                break;
+            case Plan::ResourceKind::Gds:
+                out_resources[i].kind = BINE_SHADER_RESOURCE_GDS;
+                break;
+            }
+            out_resources[i].usage_mask = r.usage;
+        }
+        *out_resource_count = count;
+    }
+    return 1;
+}
+
+const BineShaderFrontendVtable kPs4FrontendVtable{
+    static_cast<uint32_t>(sizeof(BineShaderFrontendVtable)),
+    BINE_SHADER_FRONTEND_ABI_VERSION,
+    "ps4-gcn-v2",
+    &Ps4FrontendGetRegisterModel,
+    &Ps4FrontendDescribeStage,
+    &Ps4FrontendTranslateToIr,
+    nullptr,
+    nullptr,
+};
+
+} // namespace
+
 } // namespace GcnV2
+
+extern "C" const BineShaderFrontendVtable* BineShaderFrontendGetVtable(void) {
+    return &GcnV2::kPs4FrontendVtable;
+}

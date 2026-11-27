@@ -14,6 +14,35 @@
 
 namespace GcnV2::Ir {
 
+namespace {
+
+AtomicOp DecodeImageAtomicOp(std::string_view name) noexcept {
+    constexpr std::string_view prefix = "IMAGE_ATOMIC_";
+    if (!name.starts_with(prefix)) {
+        return AtomicOp::None;
+    }
+    const std::string_view token = name.substr(prefix.size());
+    if (token == "SWAP") return AtomicOp::Swap;
+    if (token == "CMPSWAP") return AtomicOp::CmpSwap;
+    if (token == "ADD") return AtomicOp::Add;
+    if (token == "SUB") return AtomicOp::Sub;
+    if (token == "SMIN") return AtomicOp::SMin;
+    if (token == "UMIN") return AtomicOp::UMin;
+    if (token == "SMAX") return AtomicOp::SMax;
+    if (token == "UMAX") return AtomicOp::UMax;
+    if (token == "AND") return AtomicOp::And;
+    if (token == "OR") return AtomicOp::Or;
+    if (token == "XOR") return AtomicOp::Xor;
+    if (token == "INC") return AtomicOp::Inc;
+    if (token == "DEC") return AtomicOp::Dec;
+    if (token == "FMIN") return AtomicOp::FMin;
+    if (token == "FMAX") return AtomicOp::FMax;
+    if (token == "FADD") return AtomicOp::FAdd;
+    return AtomicOp::None;
+}
+
+} // namespace
+
 void Emitter::EmitImageMemory(const GcnV2::Inst& inst) {
     const std::string_view name{inst.name};
     const auto& mimg = inst.control.mimg;
@@ -37,9 +66,16 @@ void Emitter::EmitImageMemory(const GcnV2::Inst& inst) {
     } else if (name.starts_with("IMAGE_ATOMIC")) {
         info.kind = MemKind::ImageAtomic;
         info.access = u8(MemAtomic | MemRead | MemWrite);
+        info.atomic_op = DecodeImageAtomicOp(name);
+        info.return_old = mimg.glc != 0;
     } else {
         info.kind = MemKind::ImageQuery;
         info.access = MemRead;
+        if (name.starts_with("IMAGE_GET_RESINFO")) {
+            info.image_query_op = ImageQueryOp::ResInfo;
+        } else if (name.starts_with("IMAGE_GET_LOD")) {
+            info.image_query_op = ImageQueryOp::Lod;
+        }
     }
     if (mimg.glc) {
         info.flags |= MemGlc;
