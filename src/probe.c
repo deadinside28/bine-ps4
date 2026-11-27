@@ -13,8 +13,13 @@
 #include "runtime_mods.h"
 #include "runtime_trophy.h"
 #include "runtime_gpu_host.h"
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak)) uint64_t bb_verify_contributors_table(int print_table);
+__attribute__((weak)) extern const void *const bb_contributors_table_anchor;
+#else
 extern uint64_t bb_verify_contributors_table(int print_table);
 extern const void *const bb_contributors_table_anchor;
+#endif
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -631,7 +636,7 @@ void runtime_restart(void) {
 #endif
 }
 
-int main(int argc, char **argv) {
+int bb_probe_main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
@@ -693,7 +698,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: %s %s\n", argv[0], argv[1]);
             return 1;
         }
+#if defined(__GNUC__) && !defined(_WIN32)
+        if (&bb_contributors_table_anchor == NULL || bb_contributors_table_anchor == NULL ||
+            bb_verify_contributors_table == NULL) {
+#else
         if (bb_contributors_table_anchor == NULL) {
+#endif
             fprintf(stderr, "ERROR: contributor table anchor is missing from libbbgpu\n");
             return 2;
         }
@@ -864,7 +874,7 @@ int main(int argc, char **argv) {
     { const char *w = getenv("BB_FAULT_WAIT"); if (w && !strcmp(w, "1")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); }
 #endif
     Dl_info self_info;
-    if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
+    if (dladdr((void *)bb_probe_main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
 #ifndef _WIN32
     struct sigaction dump = {0}; dump.sa_sigaction = thread_dump; dump.sa_flags = SA_SIGINFO|SA_RESTART;
     sigemptyset(&dump.sa_mask); sigaction(SIGUSR2, &dump, NULL);
@@ -1176,4 +1186,11 @@ int main(int argc, char **argv) {
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
 #endif
     fail("entry unexpectedly returned");
+    return 1;
 }
+
+#ifndef BINE_PS4_FRONTEND_LIB
+int main(int argc, char **argv) {
+    return bb_probe_main(argc, argv);
+}
+#endif

@@ -95,8 +95,13 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     if (!result) ++maps;
     return result;
 }
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak)) int bbgpu_gpu_touched(uint64_t va);
+__attribute__((weak)) void bbgpu_straddle_report(void);
+#else
 int bbgpu_gpu_touched(uint64_t va);
 void bbgpu_straddle_report(void);
+#endif
 /* BB_ZERO_SCAN=seconds (diagnostics): that long after the first mapping, how much of each direct
  * memory mapping is still all-zero 4 KiB pages (memory the game reserved but never filled). */
 static struct { uintptr_t address; uint64_t size; } zero_scan_maps[64];
@@ -138,14 +143,14 @@ static void *zero_scan(void *arg) {
             const uintptr_t lo=g>a ? g : a, hi=g+0x1000000<e ? g+0x1000000 : e;
             int all=1;
             for (uintptr_t p=lo;p<hi && all;p+=4096) all=!memcmp((const void *)p,zero,4096);
-            const int gpu=bbgpu_gpu_touched(g);
+            const int gpu=bbgpu_gpu_touched ? bbgpu_gpu_touched(g) : 0;
             *(all ? (gpu ? &zero_touched : &zero_untouched) : (gpu ? &data_touched : &data_untouched)) += hi-lo;
         }
     }
     printf("Zero scan: 16 MiB granules: all-zero %" PRIu64 " MiB never used by the GPU, %" PRIu64 " MiB used; "
            "with data %" PRIu64 " MiB never used by the GPU, %" PRIu64 " MiB used\n",
            zero_untouched>>20, zero_touched>>20, data_untouched>>20, data_touched>>20);
-    bbgpu_straddle_report();
+    if (bbgpu_straddle_report) bbgpu_straddle_report();
     return NULL;
 }
 
