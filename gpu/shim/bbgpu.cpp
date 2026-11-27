@@ -149,6 +149,23 @@ BBGPU_WEAK int runtime_mods_conflict(int index, char* path, size_t path_size, ch
 #undef BBGPU_WEAK
 }
 
+namespace {
+using ToypadLightsFn = void (*)(std::uint32_t out[3]);
+std::atomic<ToypadLightsFn> g_toypad_lights{nullptr};
+void RegisterToypadLights(ToypadLightsFn fn) noexcept {
+    g_toypad_lights.store(fn, std::memory_order_release);
+}
+} // namespace
+
+namespace BbOverlay::detail {
+void ToypadLights(std::uint32_t out[3]) noexcept {
+    const ToypadLightsFn fn = g_toypad_lights.load(std::memory_order_acquire);
+    if (fn) {
+        fn(out);
+    }
+}
+} // namespace BbOverlay::detail
+
 Frontend::WindowSDL* g_window = nullptr;
 
 namespace BbGnm { void RegisterLib(BinePs4::SymbolsResolver* sym); }
@@ -605,7 +622,7 @@ static void RegisterMonolithicBridge() {
     };
     svc.low_map = runtime_low_map;
     svc.restart = runtime_restart;
-    BineHost::RegisterToypadLights(runtime_toypad_lights);
+    RegisterToypadLights(runtime_toypad_lights);
     BineHost::RegisterRuntimeServices(&svc);
     BineHost::RegisterGameProfileSelector(SelectGameProfileBridge);
     SyncGameHintsToBridge();

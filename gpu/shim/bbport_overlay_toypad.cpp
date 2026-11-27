@@ -13,6 +13,7 @@
 #include "shim/bine_host_bridge.h"
 
 namespace BbOverlay::detail {
+void ToypadLights(std::uint32_t out[3]) noexcept;
 namespace {
 
 // The USB toy pad: the figures on the emulated pad, put on and lifted off from
@@ -118,7 +119,7 @@ void ToyPadSection() {
     auto figures = ReadToyPad(path);
     bool changed = false;
     u32 lights[3] = {};
-    BineHost::ToypadLights(lights);
+    ToypadLights(lights);
     static unsigned pick_id = 1; // the figure to put on
     ImGui::SeparatorText(BbSettings::MenuText("Toy Pad", "Toy Pad (фигурки)"));
     // Choosing a figure: characters, then vehicles and gadgets (ids from 1000).
