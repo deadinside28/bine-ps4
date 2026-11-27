@@ -101,17 +101,16 @@ s32 Marker(u32* cmdbuf, u32 size, const char* marker, u32 payload) {
     if (!cmdbuf || !marker) {
         return -1;
     }
-    const u32 len = u32(std::strlen(marker));
-    const u32 words = ((len + 8) >> 2) + ((len + 12) >> 3) * 2;
-    if (words + 2 != size) {
+    const u32 len = static_cast<u32>(std::strlen(marker));
+    const u32 words = ((len + 8u) / 4u) + ((len + 12u) / 8u) * 2u;
+    if (words + 2u != size) {
         return -1;
     }
     AnnounceRun(cmdbuf);
-    cmdbuf[0] = CoupledHeader(Op::Nop, words + 1);
+    cmdbuf[0] = CoupledHeader(Op::Nop, words + 1u);
     cmdbuf[1] = payload;
-    auto* text = reinterpret_cast<u8*>(cmdbuf + 2);
-    std::memcpy(text, marker, len + 1);
-    std::memset(text + len + 1, 0, words * 4 - (len + 1));
+    std::memset(cmdbuf + 2, 0, words * sizeof(u32));
+    std::memcpy(cmdbuf + 2, marker, len + 1u);
     return BbErr::Ok;
 }
 
@@ -434,18 +433,18 @@ s32 PS4_SYSV_ABI sceGnmInsertPushColorMarker(u32* cmdbuf, u32 size, const char* 
         return -1;
     }
     // The string, 8 bytes the driver leaves as they are, the color, zeros.
-    const u32 len = u32(std::strlen(marker));
-    const u32 words = ((len + 12) >> 2) + ((len + 16) >> 3) * 2;
-    if (words + 2 != size) {
+    const u32 len = static_cast<u32>(std::strlen(marker));
+    const u32 words = ((len + 12u) / 4u) + ((len + 16u) / 8u) * 2u;
+    if (words + 2u != size) {
         return -1;
     }
     AnnounceRun(cmdbuf);
-    cmdbuf[0] = CoupledHeader(Op::Nop, words + 1);
+    cmdbuf[0] = CoupledHeader(Op::Nop, words + 1u);
     cmdbuf[1] = Payload::ColorMarkerPush;
     auto* text = reinterpret_cast<u8*>(cmdbuf + 2);
-    std::memcpy(text, marker, len + 1);
-    std::memcpy(text + len + 1 + 8, &color, sizeof(color));
-    std::memset(text + len + 1 + 12, 0, words * 4 - (len + 1 + 12));
+    std::memset(text + len + 13u, 0, words * sizeof(u32) - (len + 13u));
+    std::memcpy(text, marker, len + 1u);
+    std::memcpy(text + len + 9u, &color, sizeof(color));
     return BbErr::Ok;
 }
 

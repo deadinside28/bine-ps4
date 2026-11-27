@@ -316,10 +316,9 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
     }
     if (name == "V_MIN_I32" || name == "V_MAX_I32" || name == "V_MIN_U32" ||
         name == "V_MAX_U32") {
-        const bool is_min = name.find("_MIN") != std::string_view::npos;
-        const bool sign = name.find("_I32") != std::string_view::npos;
-        write_raw(Emit(is_min ? Op::IMin : Op::IMax, Type::B32, false, {src32(0), src32(1)},
-                       0, sign ? FlagSigned : 0));
+        const Op op = name.starts_with("V_MIN") ? Op::IMin : Op::IMax;
+        const u32 flags = name.ends_with("_I32") ? FlagSigned : 0u;
+        write_raw(Emit(op, Type::B32, false, {src32(0), src32(1)}, 0, flags));
         return;
     }
     if (name == "V_BFE_U32" || name == "V_BFE_I32") {

@@ -157,41 +157,48 @@ struct Huffman {
     }
 };
 
-constexpr std::array<u16, 29> LengthBase = {3,  4,  5,  6,  7,  8,  9,  10,  11,  13,
-                                            15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
-                                            67, 83, 99, 115, 131, 163, 195, 227, 258};
-constexpr std::array<u8, 29> LengthExtra = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
-                                            2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-constexpr std::array<u16, 30> DistanceBase = {1,    2,    3,    4,    5,    7,    9,    13,
-                                              17,   25,   33,   49,   65,   97,   129,  193,
-                                              257,  385,  513,  769,  1025, 1537, 2049, 3073,
-                                              4097, 6145, 8193, 12289, 16385, 24577};
-constexpr std::array<u8, 30> DistanceExtra = {0, 0, 0, 0, 1, 1, 2, 2,  3,  3,
-                                              4, 4, 5, 5, 6, 6, 7, 7,  8,  8,
-                                              9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+struct DeflateSpec {
+    u16 base;
+    u8 extra;
+};
+
+constexpr std::array<DeflateSpec, 29> LengthTable = {{
+    {3, 0},   {4, 0},   {5, 0},   {6, 0},   {7, 0},   {8, 0},   {9, 0},   {10, 0},
+    {11, 1},  {13, 1},  {15, 1},  {17, 1},  {19, 2},  {23, 2},  {27, 2},  {31, 2},
+    {35, 3},  {43, 3},  {51, 3},  {59, 3},  {67, 4},  {83, 4},  {99, 4},  {115, 4},
+    {131, 5}, {163, 5}, {195, 5}, {227, 5}, {258, 0},
+}};
+
+constexpr std::array<DeflateSpec, 30> DistanceTable = {{
+    {1, 0},    {2, 0},    {3, 0},    {4, 0},     {5, 1},     {7, 1},     {9, 2},     {13, 2},
+    {17, 3},   {25, 3},   {33, 4},   {49, 4},    {65, 5},    {97, 5},    {129, 6},   {193, 6},
+    {257, 7},  {385, 7},  {513, 8},  {769, 8},   {1025, 9},  {1537, 9},  {2049, 10}, {3073, 10},
+    {4097, 11}, {6145, 11}, {8193, 12}, {12289, 12}, {16385, 13}, {24577, 13},
+}};
 
 bool BuildFixed(Huffman& literal, Huffman& distance) {
     std::array<u8, 288> lengths{};
-    for (size_t i = 0; i < 144; ++i) {
-        lengths[i] = 8;
-    }
-    for (size_t i = 144; i < 256; ++i) {
-        lengths[i] = 9;
-    }
-    for (size_t i = 256; i < 280; ++i) {
-        lengths[i] = 7;
-    }
-    for (size_t i = 280; i < 288; ++i) {
-        lengths[i] = 8;
-    }
+    std::fill(lengths.begin(), lengths.begin() + 144, u8{8});
+    std::fill(lengths.begin() + 144, lengths.begin() + 256, u8{9});
+    std::fill(lengths.begin() + 256, lengths.begin() + 280, u8{7});
+    std::fill(lengths.begin() + 280, lengths.end(), u8{8});
     std::array<u8, 32> distances{};
     distances.fill(5);
     return literal.Build(lengths) && distance.Build(distances);
 }
 
 bool ReadDynamicTrees(BitReader& bits, Huffman& literal, Huffman& distance) {
-    static constexpr std::array<u8, 19> order = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
-                                                  11, 4,  12, 3, 13, 2, 14, 1, 15};
+    // Code-length alphabet order (RFC 1951 section 3.2.7).
+    static constexpr std::array<u8, 19> order = [] {
+        std::array<u8, 19> o{16, 17, 18, 0};
+        size_t pos = 4;
+        for (u8 step = 0; step < 7; ++step) {
+            o[pos++] = u8(8u + step);
+            o[pos++] = u8(7u - step);
+        }
+        o[pos] = 15;
+        return o;
+    }();
     const u32 hlit = bits.Get(5) + 257;
     const u32 hdist = bits.Get(5) + 1;
     const u32 hclen = bits.Get(4) + 4;
@@ -217,33 +224,28 @@ bool ReadDynamicTrees(BitReader& bits, Huffman& literal, Huffman& distance) {
         }
         if (symbol < 16) {
             lengths[count++] = u8(symbol);
-        } else if (symbol == 16) {
+            continue;
+        }
+        u32 repeat = 0;
+        u8 fill = 0;
+        if (symbol == 16) {
             if (count == 0) {
                 return false;
             }
-            const u32 repeat = bits.Get(2) + 3;
-            if (count + repeat > lengths.size()) {
-                return false;
-            }
-            const u8 value = lengths[count - 1];
-            for (u32 i = 0; i < repeat; ++i) {
-                lengths[count++] = value;
-            }
+            repeat = bits.Get(2) + 3;
+            fill = lengths[count - 1];
         } else if (symbol == 17) {
-            const u32 repeat = bits.Get(3) + 3;
-            if (count + repeat > lengths.size()) {
-                return false;
-            }
-            count += repeat;
+            repeat = bits.Get(3) + 3;
         } else if (symbol == 18) {
-            const u32 repeat = bits.Get(7) + 11;
-            if (count + repeat > lengths.size()) {
-                return false;
-            }
-            count += repeat;
+            repeat = bits.Get(7) + 11;
         } else {
             return false;
         }
+        if (count + repeat > lengths.size()) {
+            return false;
+        }
+        std::fill_n(lengths.begin() + std::ptrdiff_t(count), repeat, fill);
+        count += repeat;
     }
     if (count > target) {
         return false;
@@ -278,21 +280,17 @@ bool DecodeBlock(BitReader& bits, const Huffman& literal, const Huffman& distanc
             return true;
         }
         const int length_index = symbol - 257;
-        if (length_index < 0 || size_t(length_index) >= LengthBase.size()) {
+        if (length_index < 0 || size_t(length_index) >= LengthTable.size()) {
             return false;
         }
-        size_t length = LengthBase[size_t(length_index)];
-        if (LengthExtra[size_t(length_index)] != 0) {
-            length += bits.Get(LengthExtra[size_t(length_index)]);
-        }
+        const DeflateSpec len_spec = LengthTable[size_t(length_index)];
+        size_t length = len_spec.base + (len_spec.extra != 0 ? bits.Get(len_spec.extra) : 0u);
         const int distance_symbol = distance.Decode(bits);
-        if (distance_symbol < 0 || size_t(distance_symbol) >= DistanceBase.size()) {
+        if (distance_symbol < 0 || size_t(distance_symbol) >= DistanceTable.size()) {
             return false;
         }
-        size_t back = DistanceBase[size_t(distance_symbol)];
-        if (DistanceExtra[size_t(distance_symbol)] != 0) {
-            back += bits.Get(DistanceExtra[size_t(distance_symbol)]);
-        }
+        const DeflateSpec dist_spec = DistanceTable[size_t(distance_symbol)];
+        size_t back = dist_spec.base + (dist_spec.extra != 0 ? bits.Get(dist_spec.extra) : 0u);
         if (back == 0 || back > written || written + length > out.size()) {
             return false;
         }

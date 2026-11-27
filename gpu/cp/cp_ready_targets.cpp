@@ -55,30 +55,32 @@ void CommandProcessor::NoteReadyTargets() {
     ready_targets_signature = signature;
 
     DrawTargets targets{};
-    for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
-        if (!color_bound[i]) {
+    for (u32 slot = 0; slot < Gcn::NUM_COLOR_BUFFERS; ++slot) {
+        if (!color_bound[slot]) {
             continue;
         }
-        const Gcn::ColorBuffer& cb = regs.color_buffers[i];
-        DrawTargetDesc& target = targets.targets[targets.count++];
-        target.base = cb.Address();
-        target.width = last_cb_extent[i].width;
-        target.height = last_cb_extent[i].height;
-        target.depth = cb.NumSlices();
-        target.format = cb.info.raw;
-        target.kind = 0;
-        target.index = u8(i);
+        const Gcn::ColorBuffer& cb = regs.color_buffers[slot];
+        targets.targets[targets.count++] = DrawTargetDesc{
+            .base = cb.Address(),
+            .width = last_cb_extent[slot].width,
+            .height = last_cb_extent[slot].height,
+            .depth = cb.NumSlices(),
+            .format = cb.info.raw,
+            .kind = 0,
+            .index = static_cast<u8>(slot),
+        };
     }
     if (depth_bound) {
         const Gcn::DepthBuffer& db = regs.depth_buffer;
-        DrawTargetDesc& target = targets.targets[targets.count++];
-        target.base = db.DepthAddress();
-        target.width = last_db_extent.width;
-        target.height = last_db_extent.height;
-        target.depth = regs.depth_view.NumSlices();
-        target.format = u32(db.z_info.format);
-        target.kind = 1;
-        target.index = 0;
+        targets.targets[targets.count++] = DrawTargetDesc{
+            .base = db.DepthAddress(),
+            .width = last_db_extent.width,
+            .height = last_db_extent.height,
+            .depth = regs.depth_view.NumSlices(),
+            .format = static_cast<u32>(db.z_info.format),
+            .kind = 1,
+            .index = 0,
+        };
     }
     NoteDrawTargets(targets);
 }

@@ -467,8 +467,9 @@ struct ImageSpecialization {
 
 [[nodiscard]] inline Gcn::CompMapping UnpackStorageSwizzle(u16 packed) noexcept {
     Gcn::CompMapping mapping{};
-    for (u32 i = 0; i < 4; ++i) {
-        mapping.array[i] = Gcn::CompSwizzle((packed >> (3 * i)) & 7u);
+    for (u32 lane = 0; lane < 4u; ++lane) {
+        const u32 sel = (static_cast<u32>(packed) >> (lane * 3u)) & 7u;
+        mapping.array[lane] = static_cast<Gcn::CompSwizzle>(sel);
     }
     return mapping;
 }
@@ -579,39 +580,20 @@ struct SamplerSpecialization {
     if (depth) {
         return arrayed ? Kind::Depth2DArray : Kind::Depth2D;
     }
-    switch (dim) {
-    case ImageDim::Dim1D:
-        switch (sample) {
-        case ImageSampleClass::UInt:
-            return arrayed ? Kind::UInt1DArray : Kind::UInt1D;
-        case ImageSampleClass::SInt:
-            return arrayed ? Kind::SInt1DArray : Kind::SInt1D;
-        case ImageSampleClass::Float:
-            break;
-        }
-        return arrayed ? Kind::Float1DArray : Kind::Float1D;
-    case ImageDim::Dim3D:
-        switch (sample) {
-        case ImageSampleClass::UInt:
-            return Kind::UInt3D;
-        case ImageSampleClass::SInt:
-            return Kind::SInt3D;
-        case ImageSampleClass::Float:
-            break;
-        }
+    const auto pick = [arrayed](Kind plain, Kind arr) { return arrayed ? arr : plain; };
+    if (dim == ImageDim::Dim1D) {
+        if (sample == ImageSampleClass::UInt) return pick(Kind::UInt1D, Kind::UInt1DArray);
+        if (sample == ImageSampleClass::SInt) return pick(Kind::SInt1D, Kind::SInt1DArray);
+        return pick(Kind::Float1D, Kind::Float1DArray);
+    }
+    if (dim == ImageDim::Dim3D) {
+        if (sample == ImageSampleClass::UInt) return Kind::UInt3D;
+        if (sample == ImageSampleClass::SInt) return Kind::SInt3D;
         return Kind::Float3D;
-    case ImageDim::Dim2D:
-        break;
     }
-    switch (sample) {
-    case ImageSampleClass::UInt:
-        return arrayed ? Kind::UInt2DArray : Kind::UInt2D;
-    case ImageSampleClass::SInt:
-        return arrayed ? Kind::SInt2DArray : Kind::SInt2D;
-    case ImageSampleClass::Float:
-        break;
-    }
-    return arrayed ? Kind::Array2D : Kind::Plain2D;
+    if (sample == ImageSampleClass::UInt) return pick(Kind::UInt2D, Kind::UInt2DArray);
+    if (sample == ImageSampleClass::SInt) return pick(Kind::SInt2D, Kind::SInt2DArray);
+    return pick(Kind::Plain2D, Kind::Array2D);
 }
 
 /// Whether one plan image lives in a set-1 array. `all` is BB_V2_BINDLESS_ALL: when off, only
@@ -725,7 +707,7 @@ struct ExportSlot {
 struct VertexExportMap {
     std::array<std::array<ExportSlot, 4>, 3> position{};
 
-    [[nodiscard]] bool operator==(const VertexExportMap&) const noexcept = default;
+    [[nodiscard]] bool operator==(const VertexExportMap& other) const noexcept = default;
 };
 
 /// The map of a typical Bloodborne draw: POS1.x is the point size (vs_out_misc_enable and
@@ -739,12 +721,15 @@ VertexExportMapFromControl(const Gcn::VsOutputControl& control) noexcept;
 
 /// The values a V_INTERP_P2 produces for an SPI_PS_INPUT_CNTL slot the vertex shader does not
 /// write (the old translator's DefaultValues, vector_interpolation.cpp).
-inline constexpr std::array<std::array<float, 4>, 4> FragmentDefaultInputValues = {
-    std::array{0.0f, 0.0f, 0.0f, 0.0f},
-    std::array{0.0f, 0.0f, 0.0f, 1.0f},
-    std::array{1.0f, 1.0f, 1.0f, 0.0f},
-    std::array{1.0f, 1.0f, 1.0f, 1.0f},
-};
+inline constexpr std::array<std::array<float, 4>, 4> FragmentDefaultInputValues = [] {
+    std::array<std::array<float, 4>, 4> vals{};
+    for (size_t idx = 0; idx < 4; ++idx) {
+        const float rgb = (idx & 2u) != 0 ? 1.0f : 0.0f;
+        const float alpha = (idx & 1u) != 0 ? 1.0f : 0.0f;
+        vals[idx] = {rgb, rgb, rgb, alpha};
+    }
+    return vals;
+}();
 
 /// The clip distances an NVIDIA host receives as a varying instead of the built-in (the old
 /// backend's runtime_info.h MaxEmulatedClipDistances: 4 of the 8 slots, the varying takes one

@@ -44,11 +44,6 @@ static inline std::uint64_t __rdtsc() {
 
 namespace BbGnmShadow::Detail {
 
-using u8 = std::uint8_t;
-using u16 = std::uint16_t;
-using u32 = std::uint32_t;
-using u64 = std::uint64_t;
-
 constexpr u32 kShProgramPs = 0x2C08;
 constexpr u32 kShProgramVs = 0x2C48;
 constexpr u32 kShProgramGs = 0x2C88;
@@ -170,12 +165,10 @@ struct State {
         value.fill(0);
         valid.fill(0);
         origin.fill(0);
-        ps_ud_lib = 0xFFFF;
-        vs_ud_lib = 0xFFFF;
-        gs_ud_lib = 0xFFFF;
-        es_ud_lib = 0xFFFF;
-        hs_ud_lib = 0xFFFF;
-        ls_ud_lib = 0xFFFF;
+        for (u16* lib :
+             {&ps_ud_lib, &vs_ud_lib, &gs_ud_lib, &es_ud_lib, &hs_ud_lib, &ls_ud_lib}) {
+            *lib = 0xFFFF;
+        }
         stage_enable_invalidated = false;
         cleared = true;
     }

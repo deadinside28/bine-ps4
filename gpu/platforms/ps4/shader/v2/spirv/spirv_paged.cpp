@@ -56,20 +56,21 @@ Sirit::Id Ps4SpirvContext::PagedLoadWord(const Ir::Inst& inst, u32 slot, Sirit::
                 u64_type, module_.OpUConvert(u64_type, PagedRecordWord(slot, word + 1u)),
                 ConstU32(32u)));
     };
-    const auto table_u64 = [&](Sirit::Id page) {
-        const Sirit::Id index = module_.OpIMul(u32_type, page, ConstU32(2u));
-        const Sirit::Id pointer = module_.OpAccessChain(
-            Ptr(spv::StorageClass::StorageBuffer, u32_type), BdaPageTableVar(), ConstU32(0u),
-            index);
-        const Sirit::Id low = NoteType(module_.OpLoad(u32_type, pointer), u32_type);
-        const Sirit::Id high_pointer = module_.OpAccessChain(
-            Ptr(spv::StorageClass::StorageBuffer, u32_type), BdaPageTableVar(), ConstU32(0u),
-            module_.OpIAdd(u32_type, index, ConstU32(1u)));
-        const Sirit::Id high = NoteType(module_.OpLoad(u32_type, high_pointer), u32_type);
-        return module_.OpBitwiseOr(u64_type, module_.OpUConvert(u64_type, low),
-                                   module_.OpShiftLeftLogical(
-                                       u64_type, module_.OpUConvert(u64_type, high),
+    const auto load_entry = [&](Sirit::Id word_idx) {
+        const Sirit::Id ptr_ty = Ptr(spv::StorageClass::StorageBuffer, u32_type);
+        const Sirit::Id tbl = BdaPageTableVar();
+        const Sirit::Id lo_ptr = module_.OpAccessChain(ptr_ty, tbl, ConstU32(0u), word_idx);
+        const Sirit::Id hi_ptr = module_.OpAccessChain(
+            ptr_ty, tbl, ConstU32(0u), module_.OpIAdd(u32_type, word_idx, ConstU32(1u)));
+        const Sirit::Id lo = NoteType(module_.OpLoad(u32_type, lo_ptr), u32_type);
+        const Sirit::Id hi = NoteType(module_.OpLoad(u32_type, hi_ptr), u32_type);
+        return module_.OpBitwiseOr(
+            u64_type, module_.OpUConvert(u64_type, lo),
+            module_.OpShiftLeftLogical(u64_type, module_.OpUConvert(u64_type, hi),
                                        ConstU32(32u)));
+    };
+    const auto table_u64 = [&](Sirit::Id page) {
+        return load_entry(module_.OpIMul(u32_type, page, ConstU32(2u)));
     };
     const Sirit::Id base = record_u64(0u);
     const Sirit::Id size = module_.OpUConvert(u64_type, PagedRecordWord(slot, 2u));
@@ -101,9 +102,9 @@ Sirit::Id Ps4SpirvContext::PagedLoadWord(const Ir::Inst& inst, u32 slot, Sirit::
         Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), target);
     // The select needs a concrete value on both paths: the unmapped path reads the record's
     // trash dword, which the binder points at a zeroed page.
-    const Sirit::Id loaded = NoteType(
+    const Sirit::Id loaded_word = NoteType(
         module_.OpLoad(u32_type, pointer, spv::MemoryAccessMask::Aligned, 4u), u32_type);
-    return module_.OpSelect(u32_type, guard, loaded, ConstU32(0u));
+    return module_.OpSelect(u32_type, guard, loaded_word, ConstU32(0u));
 }
 
 void Ps4SpirvContext::PagedStoreWord(u32 slot, Sirit::Id byte_address, Sirit::Id value,

@@ -33,11 +33,6 @@ std::atomic<int> g_mode{-1};
 
 namespace {
 
-using u8 = std::uint8_t;
-using u16 = std::uint16_t;
-using u32 = std::uint32_t;
-using u64 = std::uint64_t;
-
 constexpr u64 kAddrMask = 0xFFFFFFFFFFFFull;
 
 // -1 = read env, 0 = force off, 1 = force on.
