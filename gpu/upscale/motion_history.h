@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <span>
 #include <unordered_map>
@@ -37,12 +38,28 @@ VertexRange IndexedRange(std::span<const Index, Extent> indices, int32_t base_ve
     return {uint32_t(int64_t(lo) + base_vertex), hi - lo + 1};
 }
 
-// Vertex shader constant buffers (stride 16) of Bloodborne's G-buffer shaders: the 864-byte
-// scene constants (camera), 416-byte model constants and palettes of 3x4 bone matrices
-// (48 bytes per bone). Characters have 656+ bytes; weapons and props 2-8 bones (96-384).
+// Default scene camera constant buffer size (can be overridden via BB_CAMERA_UBO_SIZE or profile).
+inline uint32_t DefaultCameraUboSize() noexcept {
+    static const uint32_t size = [] {
+        if (const char* env = std::getenv("BB_CAMERA_UBO_SIZE"); env && *env) {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(env, &end, 0);
+            if (end != env) {
+                return static_cast<uint32_t>(parsed);
+            }
+        }
+        return uint32_t{864};
+    }();
+    return size;
+}
+
+// Vertex shader constant buffers (stride 16) of G-buffer shaders: the scene camera constants
+// (camera_ubo_size), model constants and palettes of 3x4 bone matrices (48 bytes per bone).
+// Characters have 656+ bytes; weapons and props 2-8 bones (96-384).
 enum class BufferRole { Other, Skeleton, SmallSkeleton };
-inline BufferRole ClassifyBuffer(uint32_t size) {
-    if (size == 864 || size > 16384) {
+inline BufferRole ClassifyBuffer(uint32_t size,
+                                 uint32_t camera_ubo_size = DefaultCameraUboSize()) {
+    if ((camera_ubo_size != 0 && size == camera_ubo_size) || size > 16384) {
         return BufferRole::Other;
     }
     if (size >= 640) {

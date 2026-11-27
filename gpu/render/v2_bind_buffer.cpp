@@ -213,7 +213,8 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // The camera constants are the only V# the recorder reads on the CPU. The fast path has no
     // decoded sharp: the ring entry's size is the same range stage A decoded.
     const u64 camera_size = fast_ring != nullptr ? size : (readable ? sharp.GetSize() : 0);
-    if (camera_size == 864 && gbuffer_draw && address != 0 &&
+    const u32 camera_ubo_size = camera_motion ? camera_motion->CameraUboSize() : 0;
+    if (camera_ubo_size != 0 && camera_size == camera_ubo_size && gbuffer_draw && address != 0 &&
         (!V2JitterShader::Enabled() ||
          (!camera_motion->HasPassCamera() && !camera_motion->IsSidePass())) &&
         memory->IsValidGpuMapping(address, 0)) {

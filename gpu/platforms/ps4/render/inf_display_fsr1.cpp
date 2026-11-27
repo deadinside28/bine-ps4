@@ -9,7 +9,7 @@
 // rasterizer already recognises it: the draw whose colour target is a flip's display buffer. The
 // previous draw's colour target is the finished frame the display pass would sample.
 
-#include "upscale/inf_display_fsr1.h"
+#include "platforms/ps4/render/inf_display_fsr1.h"
 #include "shim/bb_env.h"
 #include "render/vk_gpu_profiler.h"
 

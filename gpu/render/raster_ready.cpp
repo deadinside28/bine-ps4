@@ -566,12 +566,14 @@ void Rasterizer::CaptureSceneCameraConstants(const GraphicsPipeline& pipeline) {
         }
         Gcn::Buffer sharp{};
         std::memcpy(&sharp, words.data(), sizeof(sharp));
-        if (sharp.GetSize() != 864 || sharp.base_address == 0) {
+        const u32 camera_ubo_size = camera_motion ? camera_motion->CameraUboSize() : 0;
+        if (camera_ubo_size == 0 || sharp.GetSize() != camera_ubo_size ||
+            sharp.base_address == 0) {
             continue;
         }
         const VAddr address = sharp.base_address;
         if (memory->IsValidGpuMapping(address, 0) &&
-            memory->ClampRangeSize(address, 864) == 864) {
+            memory->ClampRangeSize(address, camera_ubo_size) == camera_ubo_size) {
             camera_motion->OnConstants(reinterpret_cast<const float*>(address));
             break;
         }
@@ -588,7 +590,7 @@ void Rasterizer::PrepareReadyResources(const Pipeline& pipeline, DrawBindingCont
     const auto ud = stage.UserData();
     const auto descriptors = pipeline.V2Descriptors(u32(stage.sw_stage));
 
-    // Bloodborne's 864-byte scene camera constants: read once per G-buffer pass when a Ready
+    // Scene camera constants (camera_ubo_size): read once per G-buffer pass when a Ready
     // draw runs in place of BindV2Buffer.
     CaptureSceneCameraConstants(static_cast<const GraphicsPipeline&>(pipeline));
 

@@ -26,6 +26,7 @@
 #include <fmt/format.h>
 #include "bbport_frame_debugger.h"
 #include "bbport_settings.h"
+#include "shim/bine_host_bridge.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h" // RegisterUserTexture: the trophy icons
@@ -285,10 +286,14 @@ void Menu() {
     ImGui::SetNextWindowPos(pos, ImGuiCond_Appearing);
     ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 0.0f), ImGuiCond_Appearing);
     bool keep_open = true;
-    if (!ImGui::Begin(
-            BbSettings::MenuText("Bloodborne - Graphics  (Insert / hold L3+R3)###bbport_settings",
-                                 "Bloodborne — настройки  (Insert / удерживать L3+R3)###bbport_settings"),
-            &keep_open, ImGuiWindowFlags_NoCollapse)) {
+    const char* profile_name = BineHost::GameProfileName();
+    const char* title_prefix = (profile_name && profile_name[0] != '\0') ? profile_name : "bine";
+    const std::string title_en =
+        fmt::format("{} - Graphics  (Insert / hold L3+R3)###bbport_settings", title_prefix);
+    const std::string title_ru =
+        fmt::format("{} — настройки  (Insert / удерживать L3+R3)###bbport_settings", title_prefix);
+    if (!ImGui::Begin(BbSettings::MenuText(title_en.c_str(), title_ru.c_str()), &keep_open,
+                      ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         return;
     }

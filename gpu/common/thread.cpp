@@ -10,14 +10,33 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 #ifdef _WIN32
-extern "C" void bb_win32_set_thread_name(const char* name); // posix_win32.cpp
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace Common {
 
 void SetCurrentThreadName(const char* name) {
 #ifdef _WIN32
-    bb_win32_set_thread_name(name);
+    using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    static const auto set_thread_description = []() -> SetThreadDescriptionFn {
+        HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+        if (!kernel32) {
+            return nullptr;
+        }
+        return reinterpret_cast<SetThreadDescriptionFn>(
+            reinterpret_cast<void*>(GetProcAddress(kernel32, "SetThreadDescription")));
+    }();
+    if (set_thread_description && name) {
+        wchar_t wide[64];
+        const int n = MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 64);
+        if (n > 0) {
+            wide[63] = L'\0';
+            set_thread_description(GetCurrentThread(), wide);
+        }
+    }
 #endif
     SetThreadName(reinterpret_cast<void*>(pthread_self()), name);
 }

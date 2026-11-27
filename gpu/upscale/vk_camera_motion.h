@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <cstdlib>
 #include <vector>
 
 #include "common/types.h"
@@ -102,11 +103,18 @@ public:
     /// layout) into `motion_view` (RG16F storage, General), pixels, previous minus current.
     void RecordMotion(vk::ImageView depth_view, vk::ImageView motion_view, u32 width, u32 height);
 
-    /// A bound constant buffer of 864 bytes: checks the scene constant signature.
+    /// A bound constant buffer matching camera_ubo_size: checks the scene constant signature.
     void OnConstants(const float* data);
 
+    [[nodiscard]] uint32_t CameraUboSize() const noexcept {
+        return camera_ubo_size;
+    }
+    void SetCameraUboSize(uint32_t size) noexcept {
+        camera_ubo_size = size;
+    }
+
     /// The camera of a v2 vertex program's motion plan (V2Camera, BB_V2_UNIVERSAL_CAMERA): the
-    /// pass's camera in a game without the 864-byte constants; with =verify only compared with
+    /// pass's camera in a game without the fixed-size camera UBO; with =verify only compared with
     /// them (CommitFrameCamera). The first one of each pass counts.
     void OnUniversalCamera(const V2Camera::Camera& camera);
     /// Whether `depth` can be the scene's target for the plan's `camera`: the target's shape is
@@ -121,8 +129,7 @@ public:
     [[nodiscard]] bool IsSidePass() const noexcept {
         return side_pass;
     }
-    /// A scene constant buffer of 864 bytes has been seen: Bloodborne's camera, which wins over
-    /// the plan's.
+    /// A scene constant buffer matching camera_ubo_size has been seen, which wins over the plan's.
     [[nodiscard]] bool LegacyCameraSeen() const noexcept {
         return legacy_seen;
     }
@@ -138,6 +145,20 @@ public:
     void OnDisplayPass(VideoCore::ImageId frame);
 
 private:
+    static uint32_t DefaultCameraUboSize() noexcept {
+        static const uint32_t size = [] {
+            if (const char* env = std::getenv("BB_CAMERA_UBO_SIZE"); env && *env) {
+                char* end = nullptr;
+                const unsigned long parsed = std::strtoul(env, &end, 0);
+                if (end != env) {
+                    return static_cast<uint32_t>(parsed);
+                }
+            }
+            return uint32_t{864};
+        }();
+        return size;
+    }
+    uint32_t camera_ubo_size = DefaultCameraUboSize();
     struct Camera {
         std::array<float, 12> view{};     ///< world to view, 3x4 rows
         std::array<float, 12> inv_view{}; ///< view to world, 3x4 rows
