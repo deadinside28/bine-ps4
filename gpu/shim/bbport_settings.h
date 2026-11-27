@@ -12,7 +12,8 @@
 
 namespace BbSettings {
 
-enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, UpscalerFsr411 = 3,
+enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, UpscalerFsr4Ext = 3,
+                      UpscalerFsr411 = UpscalerFsr4Ext,
                       UpscalerTaa = 4, UpscalerDlss = 5, UpscalerFsr1 = 6, UpscalerFsrAmd = 7,
                       UpscalerCount };
 /// FSR 1 (EASU + RCAS): spatial, no history or motion vectors; the cheapest (weak GPUs). The game's
@@ -20,10 +21,10 @@ enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, Upsca
 inline bool IsSpatial(int upscaler) {
     return upscaler == UpscalerFsr1;
 }
-/// FSR 4 v07, FSR 4.1.1 or AMD's own FSR DLLs (upscale/vk_fsr_amd): the same inputs, settings and
+/// FSR 4 v07, extended FSR 4 or AMD's own FSR DLLs (upscale/vk_fsr_amd): the same inputs, settings and
 /// placement in the frame.
 inline bool IsFsr4(int upscaler) {
-    return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411 || upscaler == UpscalerFsrAmd;
+    return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr4Ext || upscaler == UpscalerFsrAmd;
 }
 enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, PresetCount };
 /// Frame generation (upscale/vk_frame_generation): frames made between two of the game's.
@@ -78,8 +79,8 @@ const char* AntiAliasingName(int mode);
 /// change (the next area).
 enum TextureQuality : int { TqAuto = 0, TqFull = 1, TqHalf = 2, TqQuarter = 3, TqCount };
 const char* TextureQualityName(int quality);
-/// FSR 4.1's model (fsr4_model in bbport.ini), from the asset sets built (fsr4_411/: tools/fsr4cap,
-/// the 4.1.1 DLL and AMD's driver DLL for 4.1.2): auto by the GPU (FP8 on RDNA4, INT8 Lite on an
+/// FSR 4.1's model (fsr4_model in bbport.ini), from the asset sets built (extended FSR 4
+/// or AMD's driver DLL for 4.1.2): auto by the GPU (FP8 on RDNA4, INT8 Lite on an
 /// RDNA2 APU such as the Steam Deck, INT8 RDNA2 on other GPUs without matrix cores, else INT8);
 /// FP8 runs emulated (slower) without FP8 matrices.
 enum Fsr4Model : int {
@@ -216,7 +217,8 @@ struct Values {
     std::atomic<int> frame_gen_now{0};
     /// Why FSR 4 cannot run (assets, device features), or null. Set by the renderer.
     std::atomic<const char*> fsr4_problem{nullptr};
-    std::atomic<bool> fsr4_supported{false}, fsr411_supported{false};
+    std::atomic<bool> fsr4_supported{false}, fsr4_ext_supported{false};
+    std::atomic<bool>& fsr411_supported = fsr4_ext_supported; // compat alias for legacy callers
     /// AMD's FSR DLLs (Windows) were found and loaded; the provider they run (for the menu).
     std::atomic<bool> fsr_amd_supported{false};
     std::atomic<const char*> fsr_amd_provider{nullptr};
@@ -249,7 +251,7 @@ const char* MenuText(const char* english, const char* russian);
 /// Reads the file, then the environment overrides. Called once at start.
 void Load();
 /// Checks the loaded choice before the first frame; unsupported FSR 4 uses FSR 3.1.
-void ConfigureUpscalerSupport(bool fsr4, bool fsr411);
+void ConfigureUpscalerSupport(bool fsr4, bool fsr4_ext);
 /// After device creation: whether AMD's FSR DLLs loaded; that choice falls back to FSR 3.1 without.
 void ConfigureFsrAmdSupport(bool available);
 /// After device creation: DLSS availability; a DLSS setting falls back to FSR 3.1 without it.
