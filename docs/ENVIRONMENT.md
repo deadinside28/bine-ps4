@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (440)
+## Tuning (442)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -139,6 +139,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_BIND_MEMO_SLOTS` | =2^n: slots of the reading-binding memo per thread (default 32768) |
 | `BB_BREADCRUMBS` | =0: no GPU breadcrumbs (what the GPU was drawing at a hang) |
 | `BB_CAMERA_CUT` | =<distance>,<degrees> (default 2,45): camera jump that resets upscaler history; 0: off |
+| `BB_CAMERA_UBO_SIZE` | =bytes (default 864): scene camera constant buffer size for motion history classification |
 | `BB_CE_LAZY_ROOTS` | =1 (default 0): resolve v2 SRT root tables from live guest memory in a game whose constant engine never dumps (no packet blob and no private snapshot until the first DumpConstRam, which waits and switches the snapshots back on) |
 | `BB_CHUNK_COHERENCE` | =1 (default) / 0 / shadow: reading binding, constant-ring and v2 buffer memos keep the digest of their own 64 KiB chunks' change counters instead of the global CPU-change epoch, for ranges whose pages all have write traps (others stay on the global epoch); =0: global epoch everywhere; =shadow: counts the extra hits on BB_BIND_MEMO and checks each against the full path (mismatches must be 0) |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
@@ -171,6 +172,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
+| `BB_DISPLAY_LUT_HASH` | =hash: shader program hash refused from the v2 ready path as KnownBad (e.g. a display LUT shader) |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
 | `BB_DRAW_PIPE_DRAIN_WAIT` | =1: stage A's Drain sleeps on stage B's progress (an atomic wait, notified only while somebody waits) instead of spinning sched_yield, so the command thread leaves its core to the recording thread during a long compile or upload (default off) |
 | `BB_DRIVER_PCACHE` | =0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache) |
