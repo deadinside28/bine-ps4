@@ -7,6 +7,7 @@
 #ifdef BINE_STANDALONE_PS4
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -380,6 +381,12 @@ int Ps4FrontendRun(int argc, char** argv) {
         }
     }
 #ifdef BINE_PS4_HAS_RUNTIME
+    if (!BinePs4::GpuHost()) {
+        std::fprintf(
+            stderr,
+            "bine-ps4: no GPU host backend attached; run via bb-probe or attach BineGpuHostApi\n");
+        return 1;
+    }
     if (argc > 1) {
         return bb_probe_main(argc, argv);
     }
