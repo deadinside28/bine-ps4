@@ -605,7 +605,7 @@ static void RegisterMonolithicBridge() {
     };
     svc.low_map = runtime_low_map;
     svc.restart = runtime_restart;
-    svc.toypad_lights = runtime_toypad_lights;
+    BineHost::RegisterToypadLights(runtime_toypad_lights);
     BineHost::RegisterRuntimeServices(&svc);
     BineHost::RegisterGameProfileSelector(SelectGameProfileBridge);
     SyncGameHintsToBridge();

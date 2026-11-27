@@ -315,7 +315,6 @@ typedef void (*BineRtTrapStatsFn)(uint64_t *wait_ns, uint64_t *apply_ns, uint64_
 typedef void (*BineRtWaitReportFn)(double frames);
 typedef const uint64_t *(*BineRtU64PtrFn)(void);
 typedef void *(*BineRtLowMapFn)(size_t size, int prot);
-typedef void (*BineRtToypadLightsFn)(uint32_t out[3]);
 
 /* Runtime auxiliary services shared across the host/frontend boundary. */
 typedef struct BineRuntimeServices {
@@ -343,7 +342,7 @@ typedef struct BineRuntimeServices {
     BINE_PTR_FIELD(BineRtU64PtrFn, experiment_bits_ptr);
     BINE_PTR_FIELD(BineRtLowMapFn, low_map);
     BINE_PTR_FIELD(BineRtVoidFn, restart);
-    BINE_PTR_FIELD(BineRtToypadLightsFn, toypad_lights);
+    BINE_PTR_FIELD(void *, reserved_aux_lights);
     BINE_PTR_FIELD(void *, user_data);
 } BineRuntimeServices;
 
@@ -764,7 +763,7 @@ enum BineSettingKey {
     BINE_SET_GAME_FPS,
     BINE_SET_FRAME_GEN_NOW,
     BINE_SET_FSR4_SUPPORTED,
-    BINE_SET_FSR411_SUPPORTED,
+    BINE_SET_UPSCALER_EXTENDED_CAP,
     BINE_SET_FSR_AMD_SUPPORTED,
     BINE_SET_FG_AMD_SUPPORTED,
     BINE_SET_DLSS_SUPPORTED,

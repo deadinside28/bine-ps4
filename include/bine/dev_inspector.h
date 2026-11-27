@@ -16,7 +16,6 @@
 #ifndef BINE_DEV_INSPECTOR_H
 #define BINE_DEV_INSPECTOR_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -92,9 +91,9 @@ BINE_INSPECTOR_STATIC_ASSERT(offsetof(BineDrawSemanticInfo, surface_uv_sampler_m
 
 #undef BINE_INSPECTOR_STATIC_ASSERT
 
-/* Fills *out for the pair; false (and *out zeroed except struct_size, abi_version and hashes)
- * when the pair is unknown.  ps_hash may be 0 for a depth-only draw. */
-bool BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemanticInfo *out);
+/* Fills *out for the pair; 0 (and *out zeroed except struct_size, abi_version and hashes)
+ * when the pair is unknown, non-zero when found.  ps_hash may be 0 for a depth-only draw. */
+uint32_t BineQueryDrawSemantics(uint64_t vs_hash, uint64_t ps_hash, BineDrawSemanticInfo *out);
 
 /* Writes the badges the frame debugger shows ("[Scene3D] [Camera: VP4x4] [Skinned] ...") into
  * out as a NUL-terminated string (truncated to cap); returns the full length. */

@@ -193,24 +193,41 @@ BINE_FRAME_SDK_STATIC_ASSERT(offsetof(bine_frame_contract_t, color_unresolved) %
                              "contract: the first image slot must be 8-byte aligned");
 #undef BINE_FRAME_SDK_STATIC_ASSERT
 
+#ifndef BINE_PTR_FIELD
+#if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__)) || \
+    defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64)
+#define BINE_PTR_FIELD(type, name) type name
+#else
+#define BINE_PTR_FIELD(type, name) \
+    type name; \
+    uint32_t name##_pad32_
+#endif
+#endif
+
 typedef void (*bine_frame_log_fn_t)(void *user_data, int level, const char *message);
 
 typedef struct bine_frame_host_v1_t {
     uint32_t struct_size;
     uint32_t abi_version;
-    VkInstance instance;
-    VkPhysicalDevice physical_device;
-    VkDevice device;
-    VkQueue queue;
+    BINE_PTR_FIELD(VkInstance, instance);
+    BINE_PTR_FIELD(VkPhysicalDevice, physical_device);
+    BINE_PTR_FIELD(VkDevice, device);
+    BINE_PTR_FIELD(VkQueue, queue);
     uint32_t queue_family_index;
     uint32_t reserved;
-    PFN_vkGetInstanceProcAddr get_instance_proc_addr;
-    PFN_vkGetDeviceProcAddr get_device_proc_addr;
-    bine_frame_log_fn_t log_fn;
-    void *user_data;
-    const char *upscaler_backend;
-    const char *upscaler_assets_dir;
+    BINE_PTR_FIELD(PFN_vkGetInstanceProcAddr, get_instance_proc_addr);
+    BINE_PTR_FIELD(PFN_vkGetDeviceProcAddr, get_device_proc_addr);
+    BINE_PTR_FIELD(bine_frame_log_fn_t, log_fn);
+    BINE_PTR_FIELD(void *, user_data);
+    BINE_PTR_FIELD(const char *, upscaler_backend);
+    BINE_PTR_FIELD(const char *, upscaler_assets_dir);
 } bine_frame_host_v1_t;
+
+#if defined(__cplusplus)
+static_assert(sizeof(bine_frame_host_v1_t) == 96u, "bine_frame_host_v1_t must be 96 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(bine_frame_host_v1_t) == 96u, "bine_frame_host_v1_t must be 96 bytes");
+#endif
 
 typedef struct bine_frame_plugin_v1_t {
     uint32_t struct_size;

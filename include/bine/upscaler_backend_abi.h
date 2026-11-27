@@ -33,6 +33,17 @@
 extern "C" {
 #endif
 
+#ifndef BINE_PTR_FIELD
+#if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__)) || \
+    defined(__aarch64__) || defined(_M_X64) || defined(_M_ARM64)
+#define BINE_PTR_FIELD(type, name) type name
+#else
+#define BINE_PTR_FIELD(type, name) \
+    type name; \
+    uint32_t name##_pad32_
+#endif
+#endif
+
 #define BINE_UPSCALER_BACKEND_ABI_VERSION 1u
 #define BINE_UPSCALER_BACKEND_ENTRY_POINT "bine_upscaler_backend_get_v1"
 
@@ -130,33 +141,40 @@ typedef struct bine_upscaler_dispatch_t {
     uint64_t frame_index_u64;
 } bine_upscaler_dispatch_t;
 
+typedef void (*bine_upscaler_log_fn_t)(void *user_data, int level, const char *message);
+
 /* Device entry points handed to a backend once, resolved below the bine layer. */
 typedef struct bine_upscaler_host_v1_t {
     uint32_t struct_size;
     uint32_t abi_version;
-    VkInstance instance;
-    VkPhysicalDevice physical_device;
-    VkDevice device;
-    VkQueue queue;
+    BINE_PTR_FIELD(VkInstance, instance);
+    BINE_PTR_FIELD(VkPhysicalDevice, physical_device);
+    BINE_PTR_FIELD(VkDevice, device);
+    BINE_PTR_FIELD(VkQueue, queue);
     uint32_t queue_family_index;
     uint32_t reserved;
-    PFN_vkGetInstanceProcAddr get_instance_proc_addr;
-    PFN_vkGetDeviceProcAddr get_device_proc_addr;
-    void (*log_fn)(void *user_data, int level, const char *message);
-    void *user_data;
+    BINE_PTR_FIELD(PFN_vkGetInstanceProcAddr, get_instance_proc_addr);
+    BINE_PTR_FIELD(PFN_vkGetDeviceProcAddr, get_device_proc_addr);
+    BINE_PTR_FIELD(bine_upscaler_log_fn_t, log_fn);
+    BINE_PTR_FIELD(void *, user_data);
 } bine_upscaler_host_v1_t;
+
+typedef VkResult (*bine_upscaler_init_fn_t)(const bine_upscaler_host_v1_t *host,
+                                            const char *assets_dir, void **user_ctx);
+typedef void (*bine_upscaler_shutdown_fn_t)(void *user_ctx);
+typedef bine_upscaler_result_t (*bine_upscaler_dispatch_fn_t)(
+    void *user_ctx, const bine_upscaler_dispatch_t *dispatch);
 
 /* The exported backend interface (one instance per process, like the frame plugin). */
 typedef struct bine_upscaler_backend_v1_t {
     uint32_t struct_size;
     uint32_t abi_version;
-    const char *name;
+    BINE_PTR_FIELD(const char *, name);
     uint32_t backend_version;
     uint32_t status; /* bine_upscaler_backend_status_t, set before init() is called */
-    VkResult (*init)(const bine_upscaler_host_v1_t *host, const char *assets_dir,
-                     void **user_ctx);
-    void (*shutdown)(void *user_ctx);
-    bine_upscaler_result_t (*dispatch)(void *user_ctx, const bine_upscaler_dispatch_t *dispatch);
+    BINE_PTR_FIELD(bine_upscaler_init_fn_t, init);
+    BINE_PTR_FIELD(bine_upscaler_shutdown_fn_t, shutdown);
+    BINE_PTR_FIELD(bine_upscaler_dispatch_fn_t, dispatch);
 } bine_upscaler_backend_v1_t;
 
 typedef const bine_upscaler_backend_v1_t *(*bine_upscaler_backend_get_v1_fn_t)(void);
@@ -193,6 +211,10 @@ BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, frame_index_u64) 
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_dispatch_t) ==
                                 offsetof(bine_upscaler_dispatch_t, frame_index_u64) + 8u,
                             "upscaler dispatch: no hidden tail padding after frame_index_u64");
+BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_host_v1_t) == 80u,
+                            "upscaler host v1: stable size on x86-64 and x86-32");
+BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_backend_v1_t) == 48u,
+                            "upscaler backend v1: stable size on x86-64 and x86-32");
 #undef BINE_UPSCALER_STATIC_ASSERT
 
 /* --- helpers ------------------------------------------------------------- */
