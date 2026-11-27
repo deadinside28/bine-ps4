@@ -159,6 +159,25 @@ int StandaloneRegisterModHost(const BineModHostOps* m) {
 int StandaloneNotifyTrophy(int32_t, const char*, const char*) { return 0; }
 int StandaloneRegisterDevHost(const void*) { return 0; }
 
+int StandaloneSinkSubmitGfx(void*, uint64_t, uint32_t, uint32_t) { return 0; }
+int StandaloneSinkSubmitCompute(void*, uint32_t, uint64_t, uint32_t, uint32_t) { return 0; }
+int StandaloneSinkPresent(void*, uint32_t, uint64_t, uint32_t) { return 0; }
+void StandaloneSinkRange(void*, uint64_t, uint64_t) {}
+
+const char* StandaloneSysUserCacheDir(void) { return "user/cache"; }
+const char* StandaloneSysGameSerial(void) { return ""; }
+uint32_t StandaloneSysZeroU32(void) { return 0u; }
+uint32_t StandaloneSysVblankFreq(void) { return 60u; }
+uint32_t StandaloneSysWidth(void) { return 1920u; }
+uint32_t StandaloneSysHeight(void) { return 1080u; }
+void StandaloneSysLoadKnowledge(const char*, const char*) {}
+int StandaloneSysResolveAlias(const char*, const char*, uint64_t*) { return 0; }
+void StandaloneSysRegisterAv(BineAccessViolationCallbackFn, uint32_t) {}
+void StandaloneSysInvalidateMem(uint64_t, uint64_t) {}
+int StandaloneSysWriteMem(uint64_t, const void*, uint64_t) { return 0; }
+int StandaloneSysReadMem(uint64_t, void*, uint64_t) { return 0; }
+const char* StandaloneSysPresentMode(void) { return "fifo"; }
+
 const BineCoreApi* BuildStandaloneCoreApi(const BineShaderCoreApi* shader_core_api) {
     static const BineLogSink log_sink = [] {
         BineLogSink s{};
@@ -183,12 +202,32 @@ const BineCoreApi* BuildStandaloneCoreApi(const BineShaderCoreApi* shader_core_a
         BineCommandSink c{};
         c.struct_size = static_cast<uint32_t>(sizeof(c));
         c.abi_version = BINE_FRONTEND_ABI_VERSION;
+        c.submit_gfx = StandaloneSinkSubmitGfx;
+        c.submit_compute = StandaloneSinkSubmitCompute;
+        c.present = StandaloneSinkPresent;
+        c.invalidate_memory = StandaloneSinkRange;
+        c.note_asset_write = StandaloneSinkRange;
+        c.on_cpu_write = StandaloneSinkRange;
         return c;
     }();
     static const BineHostSystemOps sys_ops = [] {
         BineHostSystemOps s{};
-        s.struct_size = static_cast<uint32_t>(sizeof(s));
-        s.abi_version = BINE_FRONTEND_ABI_VERSION;
+        bine_host_system_ops_init(&s);
+        s.get_user_cache_dir = StandaloneSysUserCacheDir;
+        s.get_game_serial = StandaloneSysGameSerial;
+        s.get_psf_flags = StandaloneSysZeroU32;
+        s.get_vblank_frequency = StandaloneSysVblankFreq;
+        s.get_frame_limit = StandaloneSysZeroU32;
+        s.get_internal_width = StandaloneSysWidth;
+        s.get_internal_height = StandaloneSysHeight;
+        s.get_emulator_flags = StandaloneSysZeroU32;
+        s.load_knowledge = StandaloneSysLoadKnowledge;
+        s.resolve_shader_alias = StandaloneSysResolveAlias;
+        s.register_av_handler = StandaloneSysRegisterAv;
+        s.invalidate_gpu_memory = StandaloneSysInvalidateMem;
+        s.try_write_backing = StandaloneSysWriteMem;
+        s.copy_sparse_memory = StandaloneSysReadMem;
+        s.get_present_mode = StandaloneSysPresentMode;
         return s;
     }();
     static BineCoreApi api = [&] {

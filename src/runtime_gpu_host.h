@@ -9,7 +9,23 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak)) const BineGpuHostApi *BineGetGpuHostApi(void);
+__attribute__((weak)) extern const void *g_runtime_gpu_host_api;
+#else
 const BineGpuHostApi *BineGetGpuHostApi(void);
+extern const void *g_runtime_gpu_host_api;
+#endif
+
+static inline void runtime_set_gpu_host_api(const BineGpuHostApi *api) {
+#if defined(__GNUC__) && !defined(_WIN32)
+    if (&g_runtime_gpu_host_api != NULL) {
+        g_runtime_gpu_host_api = (const void *)api;
+    }
+#else
+    g_runtime_gpu_host_api = (const void *)api;
+#endif
+}
 
 enum {
     BINE_RUNTIME_COHERENCE_LIBC = 0,
@@ -19,7 +35,17 @@ enum {
 };
 
 static inline const BineGpuHostApi *runtime_gpu_host(void) {
+#if defined(__GNUC__) && !defined(_WIN32)
+    if (&g_runtime_gpu_host_api != NULL && g_runtime_gpu_host_api != NULL) {
+        return (const BineGpuHostApi *)g_runtime_gpu_host_api;
+    }
+    return BineGetGpuHostApi ? BineGetGpuHostApi() : NULL;
+#else
+    if (g_runtime_gpu_host_api) {
+        return (const BineGpuHostApi *)g_runtime_gpu_host_api;
+    }
     return BineGetGpuHostApi();
+#endif
 }
 
 static inline int runtime_gpu_video_active(void) {
