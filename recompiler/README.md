@@ -22,8 +22,7 @@ and executes a freestanding ARM test corpus under QEMU. There is no runtime
 instruction interpreter or JIT in the generated routines.
 
 Outputs, including all game-derived code, stay under `out/recompiler/`.
-The measured report is `out/recompiler/analysis.ru.md`; a checked snapshot is
-[the CPU analysis](../docs/CPU_RECOMPILATION_ANALYSIS.ru.md).
+The measured report is `out/recompiler/analysis.ru.md`.
 Source game files, production runtime, renderer, launcher and saves are unchanged.
 
 Dependencies: GCC, CMake, Ninja, Python 3, Zydis 4, LLVM 21, LLD, QEMU user-mode.
