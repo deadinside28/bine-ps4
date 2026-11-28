@@ -929,9 +929,11 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         std::scoped_lock lock{queue.mutex};
         {
             const BbCpSubmitProfile::Scope prof_queue{BbCpSubmitProfile::Queue};
-            if (prepared != nullptr) {
+            if (rasterizer != nullptr) {
                 work->seq = gfx_submit_seq++;
-                BinePs4::Render()->draw_prep_enqueue(rasterizer, work->seq, prepared);
+                if (prepared != nullptr) {
+                    BinePs4::Render()->draw_prep_enqueue(rasterizer, work->seq, prepared);
+                }
             }
             BbFreeCheck::NoteSubmit(work->seq, work->copy ? work->copy->guest_dcb : dcb.data(),
                                     dcb.size_bytes());

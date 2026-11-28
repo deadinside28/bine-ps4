@@ -264,10 +264,10 @@ inline void MemoryCommitAhead(std::uint64_t phys, std::uint64_t size) noexcept {
 } // namespace Host
 
 namespace Toggle {
-inline constexpr std::uint64_t FetchShaderCache = 1ull << 41;
-inline constexpr std::uint64_t PendingFenceWaits = 1ull << 42;
-inline constexpr std::uint64_t PipelinedTasks = 1ull << 44;
-inline constexpr std::uint64_t PipelinedMemoryWrites = 1ull << 45;
+inline constexpr std::uint64_t FetchShaderCache = 2;
+inline constexpr std::uint64_t PipelinedTasks = 1ull << 38;
+inline constexpr std::uint64_t PendingFenceWaits = 1ull << 39;
+inline constexpr std::uint64_t PipelinedMemoryWrites = 1ull << 42;
 
 [[nodiscard]] inline bool Disabled(std::uint64_t bit) noexcept {
     return (Host::DisabledOptimizations() & bit) != 0;

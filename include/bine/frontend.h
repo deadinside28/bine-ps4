@@ -1234,7 +1234,7 @@ typedef void (*BineRastReadMemFn)(void *rast, void *dst, uint64_t src, uint64_t 
 typedef void (*BineRastMarkerBeginFn)(void *rast, const char *str, int32_t from_guest);
 typedef void (*BineRastMarkerEndFn)(void *rast, int32_t from_guest);
 typedef void (*BineRastMarkerColorFn)(void *rast, const char *str, uint32_t color, int32_t from_guest);
-typedef int32_t (*BineRastOccEventFn)(void *rast, uint32_t *out_addr_lo, uint32_t *out_val);
+typedef int32_t (*BineRastOccEventFn)(void *rast, uint64_t addr, uint32_t pairs);
 typedef int32_t (*BineRastOccCheckFn)(void *rast, const uint32_t *words, uint32_t count);
 typedef int32_t (*BineRastEnqOccFn)(void *rast, uint64_t addr, uint32_t pairs);
 typedef void (*BineRastDescSignalsFn)(void *rast, char *out_buf, uint32_t out_cap);

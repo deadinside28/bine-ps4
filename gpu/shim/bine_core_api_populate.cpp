@@ -1337,8 +1337,8 @@ void RndRastSetDirectCb(void* r, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     if (r) AsRast(r)->SetDirectCbRanges(a0, a1, a2, a3);
 }
 uint64_t RndRastOccEvents(void* r) { return r ? AsRast(r)->OcclusionEvents() : 0ull; }
-int32_t RndRastOccEvent(void* r, uint32_t* addr_lo, uint32_t* pairs) {
-    return (r && AsRast(r)->OcclusionEvent(addr_lo ? *addr_lo : 0, pairs ? *pairs : 0)) ? 1 : 0;
+int32_t RndRastOccEvent(void* r, uint64_t addr, uint32_t pairs) {
+    return (r && AsRast(r)->OcclusionEvent(static_cast<VAddr>(addr), pairs)) ? 1 : 0;
 }
 int32_t RndRastCanBatchOcc(void* r, const uint32_t*, uint32_t) {
     return (r && AsRast(r)->CanBatchOcclusionEvent()) ? 1 : 0;
