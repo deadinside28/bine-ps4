@@ -397,6 +397,9 @@ std::vector<BineShaderResourceBinding> ConvertResources(
             if (spec != nullptr) {
                 desc.dim = ToCoreImageDimByte(spec->dim);
                 desc.arrayed = spec->arrayed ? 1u : 0u;
+                if (!spec->arrayed) {
+                    desc.usage_mask &= ~u32(Plan::UsageArray);
+                }
                 desc.cube_coords = spec->cube ? 1u : 0u;
                 desc.sample_class = ToCoreSampleClassByte(spec->sample);
                 desc.storage_format = ToCoreImageFormatClassByte(spec->format);
@@ -700,7 +703,7 @@ StageInterfaceStorage BuildStageInterface(
                                   hints.vs_role == u8(Ps4Abi::VsRole::Skybox));
         desc.scene_jitter = is_scene_vs ? 1u : 0u;
         desc.scene_jitter_address = vertex->scene_jitter_address;
-        desc.ui_edge_stretch = !vertex->motion_vectors ? 1u : 0u;
+        desc.ui_edge_stretch = (stage == Stage::Vertex && !vertex->motion_vectors) ? 1u : 0u;
 
         if (vertex->pulled.empty()) {
             storage.inputs.reserve(vertex->attributes.size());
