@@ -101,6 +101,14 @@ typedef struct bine_upscaler_image_t {
     uint32_t reserved;
 } bine_upscaler_image_t;
 
+/* bine_upscaler_dispatch_t::backend_flags */
+enum {
+    BINE_UPSCALER_BACKEND_FLAG_NONE = 0u,
+    BINE_UPSCALER_BACKEND_FLAG_ENABLE_SHARPENING = 1u << 0,
+    BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE = 1u << 1,
+    BINE_UPSCALER_BACKEND_FLAG_DEPTH_INFINITE = 1u << 2
+};
+
 /* Everything one upscale call carries. Assets are passed by the host at init (the same directory
  * the `fsr4_assets_dir`/BINE_FSR4_ASSETS_DIR profile key names); the dispatch repeats the string
  * so a backend that reloads assets per frame does not have to keep it. */
@@ -139,6 +147,15 @@ typedef struct bine_upscaler_dispatch_t {
     uint32_t output_height;
     /* Append-only: full 64-bit frame index (use bine_upscaler_dispatch_frame_index()). */
     uint64_t frame_index_u64;
+    /* Append-only: frame timing, exposure, RCAS sharpness and camera projection metadata. */
+    float frame_time_ms;    /* <= 0 means unknown */
+    float pre_exposure;     /* <= 0 means 1.0 */
+    float sharpness;        /* [0, 1] RCAS sharpness; < 0 means disabled/default */
+    float camera_near;      /* <= 0 means unknown */
+    float camera_far;       /* <= 0 means unknown */
+    float camera_fov_v_rad; /* <= 0 means unknown */
+    uint32_t backend_flags; /* BINE_UPSCALER_BACKEND_FLAG_* */
+    uint32_t reserved2;
 } bine_upscaler_dispatch_t;
 
 typedef void (*bine_upscaler_log_fn_t)(void *user_data, int level, const char *message);
@@ -208,9 +225,12 @@ BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, render_width) ==
                             "upscaler dispatch: extents follow the five image slots");
 BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, frame_index_u64) % 8u == 0u,
                             "upscaler dispatch: frame_index_u64 must be 8-byte aligned");
+BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, reserved2) ==
+                                offsetof(bine_upscaler_dispatch_t, frame_index_u64) + 36u,
+                            "upscaler dispatch: metadata tail must stay packed");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_dispatch_t) ==
-                                offsetof(bine_upscaler_dispatch_t, frame_index_u64) + 8u,
-                            "upscaler dispatch: no hidden tail padding after frame_index_u64");
+                                offsetof(bine_upscaler_dispatch_t, reserved2) + 4u,
+                            "upscaler dispatch: no hidden tail padding after reserved2");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_host_v1_t) == 80u,
                             "upscaler host v1: stable size on x86-64 and x86-32");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_backend_v1_t) == 48u,
