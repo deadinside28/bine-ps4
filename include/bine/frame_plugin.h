@@ -274,6 +274,8 @@ typedef struct BineUpscalerDispatchDesc {
     uint32_t output_region_y;
     uint32_t output_region_width;
     uint32_t output_region_height;
+    /* Append-only: optional R8/R16 transparency-and-composition mask. */
+    BineFrameImage transparency_compose_mask;
 } BineUpscalerDispatchDesc;
 
 /* --- 2. RT Denoiser ------------------------------------------------------- */
@@ -467,8 +469,8 @@ BINE_FRAME_STATIC_ASSERT(offsetof(BineUpscalerInputs, camera_view) == 408u,
 BINE_FRAME_STATIC_ASSERT(offsetof(BineUpscalerInputs, prev_view_proj) == 600u,
                          "BineUpscalerInputs::prev_view_proj must be at offset 600");
 
-BINE_FRAME_STATIC_ASSERT(sizeof(BineUpscalerDispatchDesc) == 784u,
-                         "BineUpscalerDispatchDesc must be 784 bytes");
+BINE_FRAME_STATIC_ASSERT(sizeof(BineUpscalerDispatchDesc) == 840u,
+                         "BineUpscalerDispatchDesc must be 840 bytes");
 BINE_FRAME_STATIC_ASSERT(offsetof(BineUpscalerDispatchDesc, command_buffer) == 8u,
                          "BineUpscalerDispatchDesc::command_buffer must be at offset 8");
 BINE_FRAME_STATIC_ASSERT(offsetof(BineUpscalerDispatchDesc, frame_index) == 24u,
@@ -638,6 +640,7 @@ static inline void bine_upscaler_dispatch_desc_init(BineUpscalerDispatchDesc *de
     desc->pre_exposure = 1.0f;
     bine_upscaler_inputs_init(&desc->inputs);
     bine_frame_image_init(&desc->output_colour);
+    bine_frame_image_init(&desc->transparency_compose_mask);
 }
 
 static inline void bine_rt_denoiser_inputs_init(BineRtDenoiserInputs *inputs) {
