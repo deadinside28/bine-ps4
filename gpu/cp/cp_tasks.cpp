@@ -316,9 +316,7 @@ void DmaDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
 void ZpassDoneTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     ZpassEvent event;
     std::memcpy(&event, data, sizeof(event));
-    uint32_t addr_lo = static_cast<uint32_t>(event.address);
-    uint32_t pairs = event.pairs;
-    BinePs4::Render()->rasterizer_occlusion_event(&rasterizer, &addr_lo, &pairs);
+    BinePs4::Render()->rasterizer_occlusion_event(&rasterizer, event.address, event.pairs);
 }
 
 void CopyDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
