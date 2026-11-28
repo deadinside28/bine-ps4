@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include "shim/bb_env.h"
+#include "common/game_profile_file.h"
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
@@ -124,6 +125,10 @@ void Rasterizer::NoteDisplayLut(const Shader::Info& bine_stage, u32 bine_firstIm
             if (end != env) {
                 return static_cast<u64>(parsed);
             }
+        }
+        u64 alias_hash = 0;
+        if (BineKnowledge::ResolveShaderAlias("display_lut", "ps", alias_hash)) {
+            return alias_hash;
         }
         return u64{0};
     }();

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <string_view>
 #include "shim/bb_env.h"
+#include "common/game_profile_file.h"
 #include "cp/command_processor.h"
 #include "gcn/regs.h"
 #include "gnm_lib/bbport_gnm_ready.h"
@@ -35,6 +36,10 @@ namespace {
             if (end != env) {
                 return static_cast<u64>(parsed);
             }
+        }
+        u64 alias_hash = 0;
+        if (BineKnowledge::ResolveShaderAlias("display_lut", "ps", alias_hash)) {
+            return alias_hash;
         }
         return u64{0};
     }();
