@@ -20,6 +20,7 @@ player_ps = "e21e283a"
 # Grass: the instanced vegetation vertex program and its fragment program (frame debugger).
 grass_vs = "9da6aacb"
 grass_ps = "bb10e440"
+display_lut_ps = "38d65b32"
 # TODO: sky and UI programs are not identified yet.
 sky_vs = ""
 sky_ps = ""

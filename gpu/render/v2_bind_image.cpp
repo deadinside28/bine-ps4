@@ -21,6 +21,7 @@
 
 #include "bbport_button_prompts.h"
 #include "shim/bb_env.h"
+#include "common/game_profile_file.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
@@ -36,7 +37,6 @@
 #include "render/v2_set_skip.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/sampler_edits.h"
-#include "shim/bb_env.h"
 #include "upscale/upscaler_hints.h"
 #include "upscale/vk_frame_generation.h"
 
@@ -524,6 +524,10 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             if (end != env) {
                 return static_cast<u64>(parsed);
             }
+        }
+        u64 alias_hash = 0;
+        if (BineKnowledge::ResolveShaderAlias("display_lut", "ps", alias_hash)) {
+            return alias_hash;
         }
         return u64{0};
     }();
