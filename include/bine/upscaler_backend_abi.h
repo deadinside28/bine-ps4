@@ -156,6 +156,9 @@ typedef struct bine_upscaler_dispatch_t {
     float camera_fov_v_rad; /* <= 0 means unknown */
     uint32_t backend_flags; /* BINE_UPSCALER_BACKEND_FLAG_* */
     uint32_t reserved2;
+    /* Append-only: optional game exposure and transparency/composition mask. */
+    bine_upscaler_image_t exposure;
+    bine_upscaler_image_t transparency_compose;
 } bine_upscaler_dispatch_t;
 
 typedef void (*bine_upscaler_log_fn_t)(void *user_data, int level, const char *message);
@@ -228,9 +231,12 @@ BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, frame_index_u64) 
 BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, reserved2) ==
                                 offsetof(bine_upscaler_dispatch_t, frame_index_u64) + 36u,
                             "upscaler dispatch: metadata tail must stay packed");
-BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_dispatch_t) ==
+BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, exposure) ==
                                 offsetof(bine_upscaler_dispatch_t, reserved2) + 4u,
-                            "upscaler dispatch: no hidden tail padding after reserved2");
+                            "upscaler dispatch: exposure follows reserved2");
+BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_dispatch_t) ==
+                                offsetof(bine_upscaler_dispatch_t, transparency_compose) + 48u,
+                            "upscaler dispatch: no hidden tail padding after transparency_compose");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_host_v1_t) == 80u,
                             "upscaler host v1: stable size on x86-64 and x86-32");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_backend_v1_t) == 48u,
@@ -271,6 +277,8 @@ static inline void bine_upscaler_dispatch_init(bine_upscaler_dispatch_t *dispatc
     bine_upscaler_image_init(&dispatch->motion);
     bine_upscaler_image_init(&dispatch->reactive);
     bine_upscaler_image_init(&dispatch->output);
+    bine_upscaler_image_init(&dispatch->exposure);
+    bine_upscaler_image_init(&dispatch->transparency_compose);
 }
 
 static inline uint64_t bine_upscaler_dispatch_frame_index(const bine_upscaler_dispatch_t *dispatch) {
