@@ -82,7 +82,8 @@ enum {
     /* Pass metadata hints: skinning-driven characters and cel-shading / outline passes may move
      * or switch shading at a pixel without a trustworthy motion vector. */
     BINE_UPSCALER_FLAG_SKINNING_HINT = 1u << 5,
-    BINE_UPSCALER_FLAG_CEL_SHADING_HINT = 1u << 6
+    BINE_UPSCALER_FLAG_CEL_SHADING_HINT = 1u << 6,
+    BINE_UPSCALER_FLAG_DUPLICATE_FRAME = 1u << 7
 };
 
 /* One image of a dispatch. The plugin transitions colour/depth inputs to GENERAL before calling

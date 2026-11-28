@@ -143,7 +143,8 @@ enum {
     BINE_FRAME_DISPATCH_IN_RENDER_PASS      = 1u << 7,
     BINE_FRAME_DISPATCH_SKINNING_HINT       = 1u << 8,
     BINE_FRAME_DISPATCH_CEL_SHADING_HINT    = 1u << 9,
-    BINE_FRAME_DISPATCH_OUTPUT_REGION       = 1u << 10
+    BINE_FRAME_DISPATCH_OUTPUT_REGION       = 1u << 10,
+    BINE_FRAME_DISPATCH_DUPLICATE_FRAME     = 1u << 11
 };
 
 /* Per-image slot flags (BineFrameImage::slot_flags). */
