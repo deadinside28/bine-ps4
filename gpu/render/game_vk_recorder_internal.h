@@ -797,7 +797,7 @@ inline bool GateCheckEnabled() noexcept {
     return on;
 }
 inline bool GateFilterEnabled() noexcept {
-    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_GATE_FILTER");
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_GATE_FILTER");
     return on;
 }
 inline const char* ModeName() noexcept {
