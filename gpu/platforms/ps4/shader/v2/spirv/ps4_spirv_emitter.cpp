@@ -507,6 +507,8 @@ StageInterfaceStorage BuildStageInterface(
     desc.num_color_exports = 8;
     desc.mod_push_offset = ::Shader::AbiV2::ModPushOffset;
     desc.mod_param_vectors = ::Shader::AbiV2::ModParamVectors;
+    desc.native_width = 1920;
+    desc.native_height = 1080;
 
     if (exports != nullptr) {
         desc.has_position_export_map = 1u;
@@ -2534,6 +2536,8 @@ Ps4Abi::UpscaleHints AnalyzeUpscale(const Ps4Abi::IrProgram& program, const Plan
     si.export_pos0_target = 12;
     si.export_first_param_target = 32;
     si.num_color_exports = 8;
+    si.native_width = 1920;
+    si.native_height = 1080;
     switch (stage) {
     case Spirv::Stage::Vertex:
     case Spirv::Stage::Export:

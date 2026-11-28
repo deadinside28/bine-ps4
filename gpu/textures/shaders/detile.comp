@@ -135,8 +135,9 @@ bool Is2DMode() {
     return ARRAY_MODE == 4u || ARRAY_MODE == 7u || ARRAY_MODE == 8u;
 }
 bool IsPrtMode() {
-    return (ARRAY_MODE >= 5u && ARRAY_MODE <= 6u) || (ARRAY_MODE >= 9u && ARRAY_MODE <= 11u) ||
-           ARRAY_MODE == 15u;
+    const uint hit = uint(ARRAY_MODE == 5u) | uint(ARRAY_MODE == 6u) | uint(ARRAY_MODE == 9u) |
+                     uint(ARRAY_MODE == 10u) | uint(ARRAY_MODE == 11u) | uint(ARRAY_MODE == 15u);
+    return hit != 0u;
 }
 bool RotatesTileSplits() {
     return ARRAY_MODE == 4u || ARRAY_MODE == 6u || ARRAY_MODE == 11u || ARRAY_MODE == 12u;
