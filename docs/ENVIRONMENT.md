@@ -1036,7 +1036,7 @@ Passed between the launchers, run.py / run.sh and the game. Not meant to be set 
 | `BB_USER_DIR` | the user folder (saves, settings; set by run.py) |
 | `BB_VBLANK_HZ` | =N (default 60, 0: 480): the guest vblank rate (1000 for uncapped; set by run.py) |
 
-## Build (15)
+## Build (16)
 
 Read by the build and packaging scripts only.
 
@@ -1052,6 +1052,7 @@ Read by the build and packaging scripts only.
 | `BB_FSR4CAP_UMU_SHELL` | internal to tools/fsr4cap: already inside the umu nix shell |
 | `BB_FSR4_DRIVER_MODELS` | FSR 4 driver models to build (default: navi2 lite) |
 | `BB_FSR4_TIERS` | FSR 4 v07 asset tiers to download (tools/fetch_fsr4_assets.sh) |
+| `BB_GAME_FILES` | root folder with the game dumps (<title id>/eboot.bin) for the tools/re libGnm tools (default ../game_files) |
 | `BB_IN_NIX_SHELL` | internal to run.sh: already inside the nix shell |
 | `BB_LTO` | =1: link-time optimization (packaging) |
 | `BB_PGO` | =generate / use: profile-guided optimization (CMake option; refresh: docs/PGO.md) |
