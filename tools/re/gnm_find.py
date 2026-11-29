@@ -27,6 +27,7 @@ The output rows use the bbport_gnm_variants.inc format. A row is emitted only wh
 function's own masked pattern is unique in the target image (or can be anchored to another
 confirmed function of the same image), so the runtime matcher cannot silently pick a lookalike.
 """
+import os
 import argparse
 import bisect
 import collections
@@ -46,7 +47,7 @@ import gen_gnm_sigs as sigs  # noqa: E402
 from pm4_scan_names import OPCODES  # noqa: E402
 
 DEFAULT_REFERENCE = "CUSA03173"
-GAMES_ROOT = pathlib.Path("/home/deadinside/Games/bloodborne/game_files")
+GAMES_ROOT = pathlib.Path(os.environ.get("BB_GAME_FILES", "../game_files"))
 INSTRUCTION = re.compile(r'^\s*([0-9a-f]+):\t((?:[0-9a-f]{2} )+)\s*\t(.*)$')
 STORE = re.compile(r'\[([a-z][a-z0-9]*)(?:\+0x([0-9a-f]+))?\]\s*,\s*(0x[0-9a-f]+|[a-z][a-z0-9]*)')
 IMMEDIATE = re.compile(r'0x([0-9a-f]+)')

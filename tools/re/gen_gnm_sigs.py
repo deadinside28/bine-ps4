@@ -16,6 +16,7 @@ Usage (from the repository root, in nix-shell):
 The eboot is expected as a plaintext SELF or ELF (scripts/prepare.parse_self reads it). `objdump`
 is used for instruction boundaries; --asm can name a cached listing instead.
 """
+import os
 import argparse
 import bisect
 import pathlib
@@ -185,7 +186,7 @@ def choose_key(data: bytes, mask: bytes):
 def main():
     root = pathlib.Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser()
-    ap.add_argument("--game", default="/home/deadinside/Games/bloodborne/game_files/CUSA03173")
+    ap.add_argument("--game", default=os.path.join(os.environ.get("BB_GAME_FILES", "../game_files"), "CUSA03173"))
     ap.add_argument("--out", default=str(root / "gpu/gnm_lib/bbport_gnm_signatures.inc"))
     ap.add_argument("--asm", default=None, help="cached objdump listing")
     args = ap.parse_args()
