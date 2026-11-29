@@ -45,6 +45,11 @@ struct PrecompileOptions {
     u32 num_threads = 0;
     /// When true, synthesizes StageInfo and compiles SPIR-V (+ GPL libraries if available).
     bool compile_spirv = true;
+    /// When true (BB_SHADER_PRECOMPILE_LIBS=1), also creates a GPL stage library for every
+    /// scanned program and observed state. Off by default: the only libraries the optimized
+    /// path needs are built for the recorded full pipeline states, and every other variant is
+    /// compiled on demand, so precompiling all of them only extends the cold start.
+    bool compile_stage_libraries = false;
     /// When true, loads `gpl_states.bin` and compiles any additional observed stage states.
     bool load_gpl_states = true;
     /// When true, uses `gpl_spirv_cache.bin` for fast warm starts and saves it on cold starts.

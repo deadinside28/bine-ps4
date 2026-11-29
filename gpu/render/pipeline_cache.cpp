@@ -356,6 +356,7 @@ void PipelineCache::RunStartupGplPrecompile() {
     opts.profile = &profile;
     opts.ready_info = ShaderV2::BuildRuntimeReadyInfo(profile);
     opts.has_ready_info = true;
+    opts.compile_stage_libraries = bb_env_on("BB_SHADER_PRECOMPILE_LIBS") != 0;
     opts.gpl_manager = gpl_manager.get();
     opts.device_handle =
         static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance.GetDevice())));
