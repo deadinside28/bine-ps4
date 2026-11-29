@@ -5,6 +5,10 @@
   # Store paths the prebuilt binaries load libraries from (their RUNPATHs), written by
   # appimage.sh. Nix only finds references to its inputs, and the binaries were built outside.
 , runtimePaths ? (if builtins.pathExists ./runtime-paths.nix then import ./runtime-paths.nix else [ ])
+  # Licence tree collected by packaging/collect-licenses.sh: bine, bine-ps4, bine-sdk and
+  # THIRD_PARTY. appimage.sh passes it; a bare `nix-build packaging` falls back to this
+  # repository's files only.
+, licenses ? null
 }:
 let
   lib = pkgs.lib;
@@ -13,7 +17,7 @@ let
   assetDirs = [ "scripts" "patches" "fsr4_shaders" "launcher" "tools/fsr4cap" "games" "profiles" "include" ];
   # Only what the package needs (the tree also holds builds, profiles and captures).
   wanted = [
-    "run.sh" "VERSION" "LICENSE" "NOTICE" "README-PLAYER.md" "shader_recipes.bin"
+    "run.sh" "VERSION" "LICENSE" "NOTICE" "AUTHORS.md" "README-PLAYER.md" "shader_recipes.bin"
     "image_shapes.txt" "out" "out/bb-probe" "out/bb-gpu-capabilities" "out/build-id" "out/gpu"
     "out/gpu/libbbgpu.so" "tools" "tools/collect-logs.sh" "src" "include/bine/mod_api.h"
   ] ++ assetDirs;
@@ -151,6 +155,17 @@ let
       --set BB_VULKANINFO ${pkgs.vulkan-tools}/bin/vulkaninfo \
       --run '[ -r "''${SSL_CERT_FILE:-}" ] || export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt; [ -d "''${SSL_CERT_DIR:-}" ] || unset SSL_CERT_DIR' \
   '';
+  # The release AppImage carries the licences of all three repositories and of the vendored
+  # components (packaging/collect-licenses.sh). A bare `nix-build packaging` has no collected
+  # tree and keeps at least this repository's files.
+  licenseInstall = if licenses != null then ''
+    mkdir -p $out/share/licenses
+    cp -r ${licenses}/. $out/share/licenses/
+  '' else ''
+    install -Dm644 LICENSE $out/share/licenses/bine-ps4/LICENSE
+    install -Dm644 NOTICE $out/share/licenses/bine-ps4/NOTICE
+    install -Dm644 AUTHORS.md $out/share/licenses/bine-ps4/AUTHORS.md
+  '';
 in
 pkgs.stdenv.mkDerivation {
   pname = "bine";
@@ -174,6 +189,9 @@ pkgs.stdenv.mkDerivation {
     d=$out/share/bine
     mkdir -p $d/bin $out/bin
     cp run.sh VERSION LICENSE NOTICE README-PLAYER.md $d/
+    # share/licenses/{bine,bine-ps4,bine-sdk,THIRD_PARTY}: the three repositories and every
+    # vendored library, including the LGPL core that is compiled into libbbgpu.
+    ${licenseInstall}
     # The build's identity (scripts/build_identity.py): the first line of every log.
     if [ -f out/build-id ]; then cp out/build-id $d/; fi
     # The recorded game's shader recipes (gpu/render/shader_rebuild.h; no game code in them).
