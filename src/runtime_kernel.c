@@ -24,7 +24,9 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define PAGE 16384
 

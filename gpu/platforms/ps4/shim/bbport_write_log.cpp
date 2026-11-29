@@ -13,7 +13,9 @@
 #include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 
 namespace BbWriteLog {
 namespace {

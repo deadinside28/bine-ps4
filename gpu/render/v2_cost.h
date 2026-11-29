@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <unordered_set>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 
 #include "shim/bb_env.h"
 #include "shim/bine_host_bridge.h"

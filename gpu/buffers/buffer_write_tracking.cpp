@@ -44,7 +44,9 @@
 
 #include <mutex>
 #include <pthread.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #include <cstring>
 #include <dlfcn.h>
 #include <string>
