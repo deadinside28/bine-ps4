@@ -11,7 +11,8 @@
 #include <cstring>
 #include <iterator>
 #include <sys/uio.h>
-#include <ucontext.h>
+#include <algorithm>
+#include "common/guest_context.h"
 #include <unistd.h>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
@@ -165,16 +166,22 @@ void DumpRange(std::uint64_t address, std::uint64_t size) {
 
 extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
     using namespace BbWriteLog;
-    const auto* uc = static_cast<const ucontext_t*>(ucontext);
-    const auto* g = uc->uc_mcontext.gregs;
-    BbFreeCheck::DumpAtFault(std::uint64_t(g[REG_RAX]), std::uint64_t(g[REG_R14]));
+    // The guest's registers at the fault (gpu/common/guest_context.h); zeros where the signal holds
+    // none (native arm64 outside bbcpu's translated code).
+    GuestContext storage{};
+    const GuestContext* c = guest_context_of_signal(ucontext, &storage);
+    BbFreeCheck::DumpAtFault(c ? std::uint64_t(GUEST_RAX(c)) : 0, c ? std::uint64_t(GUEST_R14(c)) : 0);
     if (Mode() == 0) {
         return;
     }
-    const std::uint64_t regs[] = {std::uint64_t(g[REG_RAX]), std::uint64_t(g[REG_RBX]),
-                                  std::uint64_t(g[REG_RCX]), std::uint64_t(g[REG_RDX]),
-                                  std::uint64_t(g[REG_RSI]), std::uint64_t(g[REG_RDI]),
-                                  std::uint64_t(g[REG_R14]), std::uint64_t(g[REG_R15])};
+    std::uint64_t regs[8] = {};
+    if (c) {
+        const std::uint64_t at_fault[] = {std::uint64_t(GUEST_RAX(c)), std::uint64_t(GUEST_RBX(c)),
+                                          std::uint64_t(GUEST_RCX(c)), std::uint64_t(GUEST_RDX(c)),
+                                          std::uint64_t(GUEST_RSI(c)), std::uint64_t(GUEST_RDI(c)),
+                                          std::uint64_t(GUEST_R14(c)), std::uint64_t(GUEST_R15(c))};
+        std::copy(std::begin(at_fault), std::end(at_fault), regs);
+    }
     const char* names[] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r14", "r15"};
     for (int i = 0; i < 8; ++i) {
         std::fprintf(stderr, "Write log: %s=%#llx\n", names[i], (unsigned long long)regs[i]);

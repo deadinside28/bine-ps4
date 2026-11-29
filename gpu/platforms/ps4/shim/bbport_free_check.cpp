@@ -18,7 +18,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <csignal>
-#include <ucontext.h>
+#include "common/guest_context.h"
 #include <unordered_set>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -780,21 +780,33 @@ struct StepSlot {
     std::atomic<u64> page{0};
 };
 std::array<StepSlot, 256> step_slots;
+#if !defined(__aarch64__)
 struct sigaction previous_trap_action {};
+#endif
 constexpr u64 TrapFlag = 0x100;
 
-void OnFreeHook(void* ucontext);
-void OnGcHook(void* ucontext);
+void OnFreeHook(GuestContext* c);
+void OnGcHook(GuestContext* c);
 
-void OnStepTrap(int sig, siginfo_t* info, void* ucontext) {
-    // BB_LABEL_TRAP=2: the breakpoints (RIP is past the int3).
-    const u64 rip = u64(static_cast<ucontext_t*>(ucontext)->uc_mcontext.gregs[REG_RIP]);
+/// The two breakpoints (FreeHook, GcHook): true when the trap was one of them.
+bool OnHookTrap(GuestContext* c) {
+    const u64 rip = u64(GUEST_RIP(c));
     if (rip == FreeHook + 1) {
-        OnFreeHook(ucontext);
-        return;
+        OnFreeHook(c);
+        return true;
     }
     if (rip == GcHook + 1) {
-        OnGcHook(ucontext);
+        OnGcHook(c);
+        return true;
+    }
+    return false;
+}
+
+#if !defined(__aarch64__)
+void OnStepTrap(int sig, siginfo_t* info, void* ucontext) {
+    // BB_LABEL_TRAP=2: the breakpoints (RIP is past the int3).
+    auto* c = static_cast<GuestContext*>(ucontext);
+    if (OnHookTrap(c)) {
         return;
     }
     const u32 tid = SignalTid();
@@ -804,7 +816,7 @@ void OnStepTrap(int sig, siginfo_t* info, void* ucontext) {
         }
         const u64 page = slot.page.exchange(0, std::memory_order_acq_rel);
         slot.tid.store(0, std::memory_order_release);
-        static_cast<ucontext_t*>(ucontext)->uc_mcontext.gregs[REG_EFL] &= ~TrapFlag;
+        GUEST_RFLAGS(c) &= ~TrapFlag;
         auto& t = Trap();
         std::scoped_lock lk{t.mutex};
         if (page && t.read_only.count(page)) {
@@ -826,6 +838,12 @@ void OnStepTrap(int sig, siginfo_t* info, void* ucontext) {
     signal(SIGTRAP, SIG_DFL);
     raise(SIGTRAP);
 }
+#else
+// Native arm64: bbcpu runs the breakpoints' int3 and calls this with the guest's registers.
+int OnGuestHookTrap(BbGuestRegs* regs) {
+    return OnHookTrap(regs) ? 1 : 0;
+}
+#endif
 
 /// int3 over the first byte of an instruction the hook then performs itself.
 bool PatchInt3(u64 address, std::initializer_list<unsigned char> expected) {
@@ -858,25 +876,36 @@ bool InstallFreeHook() {
 }
 
 void InstallStepTrap() {
+#if !defined(__aarch64__)
     struct sigaction action {};
     action.sa_sigaction = OnStepTrap;
     action.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&action.sa_mask);
     sigaction(SIGTRAP, &action, &previous_trap_action);
+#else
+    bbcpu_set_trap_handler(OnGuestHookTrap);
+#endif
 }
 
 bool ArmStep(void* ucontext, u64 page) {
+#if GUEST_SINGLE_STEP
     const u32 tid = SignalTid();
     for (auto& slot : step_slots) {
         u32 expected = 0;
         if (slot.tid.load(std::memory_order_acquire) == tid ||
             slot.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) {
             slot.page.store(page, std::memory_order_release);
-            static_cast<ucontext_t*>(ucontext)->uc_mcontext.gregs[REG_EFL] |= TrapFlag;
+            GUEST_RFLAGS(static_cast<GuestContext*>(ucontext)) |= TrapFlag;
             return true;
         }
     }
     return false; // table full: the page stays writable until the next decode
+#else
+    // No single step of the guest here (bbcpu): the page stays writable, as with a full table.
+    (void)ucontext;
+    (void)page;
+    return false;
+#endif
 }
 
 bool IsGuest(u64 v) {
@@ -916,16 +945,16 @@ int AppendHistory(char* line, int n, int size, u64 label, const char* name) {
 
 /// The guest call chain at a breakpoint or fault: [rsp] (a leaf's return address) and the
 /// rbp frames, as guest offsets.
-int AppendStack(char* line, int n, int size, const greg_t* g, bool leaf) {
+int AppendStack(char* line, int n, int size, const GuestContext* c, bool leaf) {
     if (leaf) {
         u64 ret = 0;
-        if (ReadQword(u64(g[REG_RSP]), ret)) {
+        if (ReadQword(u64(GUEST_RSP(c)), ret)) {
             n += std::snprintf(line + n, size - n, "\n  caller: %s%#llx", IsGuest(ret) ? "+" : "",
                                (unsigned long long)(IsGuest(ret) ? ret - ImageBase : ret));
         }
     }
     n += std::snprintf(line + n, size - n, "\n  frames:");
-    u64 rbp = u64(g[REG_RBP]);
+    u64 rbp = u64(GUEST_RBP(c));
     for (int i = 0; i < 16 && rbp && n < size - 24; ++i) {
         u64 saved = 0, ret = 0;
         if (!ReadQword(rbp, saved) || !ReadQword(rbp + 8, ret)) {
@@ -981,11 +1010,10 @@ void Emit(char* line, int n, int size) {
 
 /// The guest allocator's release (int3): performs the replaced `mov rax, rsi`; a label block
 /// whose fence has not landed is reported with the caller.
-void OnFreeHook(void* ucontext) {
-    auto* g = static_cast<ucontext_t*>(ucontext)->uc_mcontext.gregs;
-    g[REG_RAX] = g[REG_RSI];
-    g[REG_RIP] = greg_t(FreeHook + 3);
-    const u64 block = u64(g[REG_RSI]);
+void OnFreeHook(GuestContext* c) {
+    GUEST_RAX(c) = GUEST_RSI(c);
+    GUEST_RIP(c) = u64(FreeHook + 3);
+    const u64 block = u64(GUEST_RSI(c));
     Pending p;
     if (!FindPending(block, p)) {
         return;
@@ -998,7 +1026,7 @@ void OnFreeHook(void* ucontext) {
                           "Free check: RELEASED label block %#llx, tid %u, at %.3f s: ",
                           (unsigned long long)block, SignalTid(), NowNs() / 1e9);
     n = AppendState(line, n, sizeof(line), p);
-    n = AppendStack(line, n, sizeof(line), g, true);
+    n = AppendStack(line, n, sizeof(line), c, true);
     u64 value = 0;
     ReadQword(block, value);
     n += std::snprintf(line + n, sizeof(line) - n, "\n  value %#llx", (unsigned long long)value);
@@ -1009,11 +1037,10 @@ void OnFreeHook(void* ucontext) {
 /// The collector's "done" branch (int3): performs the replaced `mov rcx, [rsp+0x28]`. r14 is the
 /// block taken as done, its first qword the label (or bit 0: a pointer to the batch's label),
 /// eax what the collector read there (4). Reported when that label's fence has not landed.
-void OnGcHook(void* ucontext) {
-    auto* g = static_cast<ucontext_t*>(ucontext)->uc_mcontext.gregs;
-    g[REG_RCX] = greg_t(*reinterpret_cast<const u64*>(u64(g[REG_RSP]) + 0x28));
-    g[REG_RIP] = greg_t(GcHook + 5);
-    const u64 node = u64(g[REG_R14]);
+void OnGcHook(GuestContext* c) {
+    GUEST_RCX(c) = u64(*reinterpret_cast<const u64*>(u64(GUEST_RSP(c)) + 0x28));
+    GUEST_RIP(c) = u64(GcHook + 5);
+    const u64 node = u64(GUEST_R14(c));
     u64 raw = 0;
     ReadQword(node, raw);
     const u64 label = (raw & 1) ? raw & ~1ull : node;
@@ -1031,7 +1058,7 @@ void OnGcHook(void* ucontext) {
                           "Free check: TAKEN AS DONE block %#llx, tid %u, at %.3f s: first qword "
                           "%#llx, read %#x",
                           (unsigned long long)node, SignalTid(), NowNs() / 1e9,
-                          (unsigned long long)raw, unsigned(g[REG_RAX]));
+                          (unsigned long long)raw, unsigned(GUEST_RAX(c)));
     if (label_pending) {
         n += std::snprintf(line + n, sizeof(line) - n, "\n  label %#llx: ",
                            (unsigned long long)label);
@@ -1041,7 +1068,7 @@ void OnGcHook(void* ucontext) {
         n += std::snprintf(line + n, sizeof(line) - n, "\n  block's own label: ");
         n = AppendState(line, n, sizeof(line), own);
     }
-    n = AppendStack(line, n, sizeof(line), g, false);
+    n = AppendStack(line, n, sizeof(line), c, false);
     n = AppendHistory(line, n, sizeof(line), label, "label");
     if (label != node) {
         n = AppendHistory(line, n, sizeof(line), node, "block");
@@ -1070,8 +1097,9 @@ bool OnTrapFault(void* ucontext, u64 address) {
         t.read_only.erase(page);
     }
     lk.unlock();
-    const auto* g = static_cast<const ucontext_t*>(ucontext)->uc_mcontext.gregs;
-    if (!hit || !IsGuest(u64(g[REG_RIP]))) {
+    GuestContext storage{};
+    const GuestContext* c = guest_context_of_signal(ucontext, &storage);
+    if (!hit || !c || !IsGuest(u64(GUEST_RIP(c)))) {
         return true;
     }
     t.hits.fetch_add(1, std::memory_order_relaxed);
@@ -1083,11 +1111,11 @@ bool OnTrapFault(void* ucontext, u64 address) {
                           "Free check: TRAP guest write %#llx into a label block, tid %u, at %.3f "
                           "s: rip +%#llx rdi %#llx rsi %#llx rax %#llx rcx %#llx\n  ",
                           (unsigned long long)address, SignalTid(), NowNs() / 1e9,
-                          (unsigned long long)(u64(g[REG_RIP]) - ImageBase),
-                          (unsigned long long)g[REG_RDI], (unsigned long long)g[REG_RSI],
-                          (unsigned long long)g[REG_RAX], (unsigned long long)g[REG_RCX]);
+                          (unsigned long long)(u64(GUEST_RIP(c)) - ImageBase),
+                          (unsigned long long)GUEST_RDI(c), (unsigned long long)GUEST_RSI(c),
+                          (unsigned long long)GUEST_RAX(c), (unsigned long long)GUEST_RCX(c));
     n = AppendState(line, n, sizeof(line), p);
-    n = AppendStack(line, n, sizeof(line), g, true);
+    n = AppendStack(line, n, sizeof(line), c, true);
     u64 old = 0;
     ReadQword(address & ~7ull, old);
     n += std::snprintf(line + n, sizeof(line) - n, "\n  old value %#llx", (unsigned long long)old);

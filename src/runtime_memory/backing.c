@@ -223,7 +223,7 @@ static void *map_private(uintptr_t address, uint64_t size, int prot, uint64_t ph
         if (r->fd!=CHUNK_PRIVATE || phys+size>r->phys+r->size || r->va+(phys-r->phys)!=address) {
             fprintf(stderr,"STOP: direct memory %#" PRIx64 "+%#" PRIx64 " mapped at %#" PRIxPTR ", but its "
                     "memory lives at %#" PRIxPTR " (private regions: one mapping per allocation)\n",
-                    phys,size,address,r->va+(phys-r->phys));
+                    phys,size,(uintptr_t)address,(uintptr_t)(r->va+(phys-r->phys)));
             return MAP_FAILED;
         }
     } else {
