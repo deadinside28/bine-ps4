@@ -163,6 +163,7 @@ let
     cp -r ${licenses}/. $out/share/licenses/
   '' else ''
     install -Dm644 LICENSE $out/share/licenses/bine-ps4/LICENSE
+    install -Dm644 ADDITIONAL_TERMS.md $out/share/licenses/bine-ps4/ADDITIONAL_TERMS.md
     install -Dm644 NOTICE $out/share/licenses/bine-ps4/NOTICE
     install -Dm644 AUTHORS.md $out/share/licenses/bine-ps4/AUTHORS.md
   '';

@@ -1,8 +1,16 @@
 bine-ps4 — PlayStation 4 / Orbis Frontend Module for the bine Meta-Engine
 https://github.com/deadinside28/bine-ps4
 
-Copyright 2026 bine contributors. Licensed under the Mozilla Public License, version 2.0
-(MPL-2.0): see LICENSE. No game code or data is part of this project.
+Copyright 2026 bine contributors. Licensed under the GNU General Public License, version 3 or
+(at your option) any later version (GPL-3.0-or-later), with additional terms under GPLv3
+sections 7(b) and 7(e) and an explicit Mod Exception: see LICENSE and ADDITIONAL_TERMS.md.
+No game code or data is part of this project.
+
+Files of this project keep the SPDX license identifier in their header. Files marked
+`GPL-2.0-or-later` are compatible with GPLv3 and may be used under GPL-3.0-or-later; files
+marked `MPL-2.0` remain under MPL-2.0 and are combined into this GPL-3.0-or-later distribution
+under section 3.3 of MPL-2.0. No copyright or license notice may be removed. Third-party
+components keep their own licenses and notices.
 
 Third-party data tables and upstream references used in `bine-ps4`:
 

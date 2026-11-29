@@ -4,7 +4,7 @@
 
 ## 1. Назначение и область ответственности
 
-`bine-ps4` (лицензия `MPL-2.0`) объединяет всю PS4-специфичную часть мета-движка `bine`. Модуль исполняет гостевые x86-64 бинарники PS4 (`eboot.bin` / Orbis ELF/SELF) нативно на CPU хоста и транслирует системные вызовы PS4, команды графической библиотеки `libGnm` и шейдеры GCN в платформенно-нейтральные вызовы ядра `bine` через C ABI из `bine-sdk`.
+`bine-ps4` (лицензия `GPL-3.0-or-later`) объединяет всю PS4-специфичную часть мета-движка `bine`. Модуль исполняет гостевые x86-64 бинарники PS4 (`eboot.bin` / Orbis ELF/SELF) нативно на CPU хоста и транслирует системные вызовы PS4, команды графической библиотеки `libGnm` и шейдеры GCN в платформенно-нейтральные вызовы ядра `bine` через C ABI из `bine-sdk`.
 
 ---
 
@@ -92,7 +92,7 @@ Deck упирается в CPU при ~15 Вт, поэтому GPU держит�
 
 - **Точка входа (`include/bine/frontend.h`):** экспортирует `BineFrontendGetModule`, возвращая таблицу `BineFrontendModule` (операции с памятью гостя, загрузка ELF/SELF, `install_guest_code_hook`, колбэки кадров и команд).
 - **Сервисы ядра (`BineCoreApi`):** `bine` передаёт в `bine-ps4` логгер, чтение переменных окружения (`bb_env`), уведомления о трофеях, игровые подсказки (`BineGameHints`) и приёмники команд растеризатора (`ICoreCommandSink`).
-- **Ноль внутренних зависимостей:** `bine-ps4` никогда не включает внутренние C++-заголовки `bine` (`LGPL-3.0-or-later`), сохраняя чистую границу `MPL-2.0` / `LGPL-3.0-or-later` через C ABI из `bine-sdk` (`0BSD`).
+- **Ноль внутренних зависимостей:** `bine-ps4` никогда не включает внутренние C++-заголовки `bine` (`LGPL-3.0-or-later`), сохраняя чистую границу `GPL-3.0-or-later` / `LGPL-3.0-or-later` через C ABI из `bine-sdk` (`0BSD`).
 
 ---
 
@@ -134,6 +134,19 @@ Deck упирается в CPU при ~15 Вт, поэтому GPU держит�
 В основе `bine-ps4` также лежат фиксы и исследования из PR и форков `bbport` от [@AndiMajore](https://github.com/AndiMajore), [@whp199](https://github.com/whp199), [@unTanana](https://github.com/unTanana), [@SrShadowy](https://github.com/SrShadowy), [@ayozetr](https://github.com/ayozetr), [@msisovic](https://github.com/msisovic), [@Supermedo](https://github.com/Supermedo), [@Awakenchan](https://github.com/Awakenchan), [@guutol](https://github.com/guutol), [@SaeedShow](https://github.com/SaeedShow), [@Bainianzzz](https://github.com/Bainianzzz), [@ArenaMMORPG](https://github.com/ArenaMMORPG), [@IgorWarzocha](https://github.com/IgorWarzocha), [@AyrtonSanabio](https://github.com/AyrtonSanabio), [@wheat32](https://github.com/wheat32), [@Teefpyre](https://github.com/Teefpyre), [@nick24051998](https://github.com/nick24051998), [@PabloVSouza](https://github.com/PabloVSouza), [@godlyfast](https://github.com/godlyfast), [@GoncaloLobo0](https://github.com/GoncaloLobo0), `ethan`, `Carlos Eduardo Pérez Villanueva` и `Tobias Winkler`.
 
 Полная таблица атрибуции: [AUTHORS.md](AUTHORS.md).
+
+---
+
+## 7. Лицензия
+
+`bine-ps4` распространяется под GNU General Public License, версия 3 или (по вашему выбору)
+любая более поздняя (**GPL-3.0-or-later**), с дополнительными условиями по разделу 7 GPLv3 в
+[ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md). Полный текст лицензии — в [LICENSE](LICENSE).
+
+Отдельные файлы сохраняют SPDX-идентификатор в своей шапке. Файлы `GPL-2.0-or-later`
+совместимы с GPLv3; файлы `MPL-2.0` остаются под MPL-2.0 и включаются в этот дистрибутив
+GPL-3.0-or-later по разделу 3.3 MPL-2.0. Сторонние компоненты сохраняют свои лицензии; см.
+[NOTICE](NOTICE).
 
 ---
 
