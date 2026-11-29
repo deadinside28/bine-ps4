@@ -17,7 +17,7 @@ separators and the entry count. Attribution notices for the upstream projects ar
 
 ## AI coding assistants
 
-Significant parts of engineering, optimization, refactoring, testing, and documentation were performed with AI coding models working under human architecture and review (see `AI_WORKFLOW.md` in `bine` for commit statistics and methodology):
+Significant parts of engineering, optimization, refactoring, testing, and documentation were performed with AI coding models working under human architecture and review (see [`docs/AI_WORKFLOW.md`](https://github.com/deadinside28/bine/blob/main/docs/AI_WORKFLOW.md) in `bine` for commit statistics and methodology):
 
 | Assistant | Commits / Co-authored scope |
 |---|---|

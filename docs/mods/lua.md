@@ -100,7 +100,7 @@ end
 ```
 
 The full Step 2 trail (a ring of the last three steps that fades over four seconds) is
-[`tests/mods/grass-trample`](https://github.com/deadinside28/bine/tree/main/tests/mods/grass-trample).
+[`tests/mods/grass-trample`](../../tests/mods/grass-trample).
 
 ### `profile.get(dotted_key)`
 
