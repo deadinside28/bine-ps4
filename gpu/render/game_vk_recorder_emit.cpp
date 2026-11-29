@@ -141,6 +141,7 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
     if (ctx.build.cmdbuf) {
         return true;
     }
+    const RecordProfScope<true> bine_secondary{ctx, RecordProf::SecondaryBegin};
     const vk::CommandBuffer cmd = AcquireSecondary(ctx);
     if (!cmd) {
         return false;
@@ -421,6 +422,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     };
 
     if (DrawCacheEnabled() && !GateFilterEnabled()) {
+        const RecordProfScope<true> bine_cache{ctx, RecordProf::DrawCacheLookup};
         if (ctx.draw_cache == nullptr) {
             ctx.draw_cache = std::make_unique<DrawCache>(bb_cpu_deck_opt() != 0);
         }
@@ -813,7 +815,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
     u32 matching_count = 0;
     if (!draw_cache_hit && effective == nullptr) {
-        bool cached = SeedCacheEnabled() && ctx.seed_cache.valid &&
+        const bool seed_cache_enabled = SeedCacheEnabled();
+        bool cached = seed_cache_enabled && ctx.seed_cache.valid &&
                       ctx.seed_cache.serial == stream.serial &&
                       ctx.seed_cache.version == stream.seed_version &&
                       ctx.seed_cache.directory_generation == DirectoryGeneration() &&
@@ -871,6 +874,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             seeded.num_instances = stream.shadow.num_instances;
             seeded.index_offset = stream.shadow.index_offset;
         };
+        if (seed_cache_enabled) {
+            ctx.seed_lookup.Record(cached);
+        }
         if (cached) {
             seed_cache_hit = true;
             pub = ctx.seed_cache.pub;

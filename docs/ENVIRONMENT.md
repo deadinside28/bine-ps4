@@ -568,7 +568,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (422)
+## Diagnostics (424)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -697,6 +697,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_FRAME_DT_SMOOTH` | =a (0..1): the game's frame step follows the measured frame time smoothed by a |
 | `BB_FRAME_GEN_ONLY` | set: only the generated frames are shown |
 | `BB_FRAME_LOG` | =path (with BB_FRAME_STATS): one line per flip |
+| `BB_FRAME_STATS_CPU_WINDOW` | =1 (with BB_FRAME_STATS): print exact flip count and monotonic boundaries for external CPU snapshots |
 | `BB_FREE_CHECK` | =1: guest heap corruption diagnostic around the free list |
 | `BB_FSR411_POSTPASS` | =lds / orig: FSR 4.1.1 post pass variant |
 | `BB_FSR4_MODEL_CYCLE` | =N: the FSR 4 model switched to the next one every N frames |
@@ -710,6 +711,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_PROFILES` | =0: no knowledge profile files (profiles/<game>.toml, docs/MODDING.md), the code profile only |
 | `BB_GAME_VK_DIRECT_GATE_CHECK` | =1: count the draws the per-draw Ready gates the old path asks would refuse among the draws D1 records (stage roots or V# buffers in CE RAM or not backed for the page table, an unready program, a stage state the GNM admission did not admit); the report prints the counts every 5 s (default: off) |
 | `BB_GAME_VK_DIRECT_PROFILE` | =1: CPU time per direct-path site and per CP PM4 opcode, plus libGnm hook installation status, with BB_GAME_VK_DIRECT_REPORT=1 |
+| `BB_GAME_VK_DIRECT_PROFILE_CPU` | =1 (Linux, with BB_GAME_VK_DIRECT_PROFILE): time game-thread draw recording with thread CPU clocks and report exclusive RecordDraw scopes |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
 | `BB_GAME_VK_DIRECT_TICK_CHECK` | =1 (with BB_GAME_VK_DIRECT_SUBMIT_TICK=1; the recording tick of the old path is not a submitted one): assert that a recycled secondary's retirement tick is a submission already handed to the queue, and that a reused buffer's tick finished on the GPU (default: off) |
 | `BB_GARLIC_VRAM_RANGE` | =begin:end: VRAM copies only for guest addresses in that range |

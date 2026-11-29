@@ -15,6 +15,22 @@
 
 namespace Vulkan::GameVkDirect {
 
+namespace Detail {
+[[nodiscard]] bool RecordCpuProfileEnabled() noexcept;
+}
+
+struct LookupProfile {
+    bool Record(bool hit) const noexcept {
+        if (enabled) {
+            ++counts[hit];
+        }
+        return hit;
+    }
+
+    const bool enabled = Detail::RecordCpuProfileEnabled();
+    mutable std::array<u64, 2> counts{};
+};
+
 /// Per-GX-thread cache for Ready T# and S# registration (BB_GAME_VK_DIRECT_RES_CACHE).
 /// Keyed by sharp dwords + specialization key + usage/flags, validated against the table/
 /// invalidation/bindless epochs and (for tagged render-target images) that image's write generation.
@@ -139,9 +155,9 @@ struct ResCache {
             if (out_table_slot != nullptr) {
                 *out_table_slot = entry.table_slot;
             }
-            return true;
+            return res_lookup.Record(true);
         }
-        return false;
+        return res_lookup.Record(false);
     }
 
     [[nodiscard]] bool LookupImageSpec(const ImageKey& key, const Epoch& current_epoch,
@@ -166,9 +182,9 @@ struct ResCache {
             out_spec_key = entry.key.spec_key;
             out_bindless_kind = entry.key.bindless_kind;
             out_is_null = entry.is_null;
-            return true;
+            return res_lookup.Record(true);
         }
-        return false;
+        return res_lookup.Record(false);
     }
 
     void StoreImage(const ImageKey& key, const Epoch& epoch, u32 image_tag, u64 image_gen,
@@ -212,9 +228,9 @@ struct ResCache {
             if (out_table_slot != nullptr) {
                 *out_table_slot = entry.table_slot;
             }
-            return true;
+            return res_lookup.Record(true);
         }
-        return false;
+        return res_lookup.Record(false);
     }
 
     [[nodiscard]] bool LookupSamplerSpec(const SamplerKey& key, const Epoch& current_epoch,
@@ -231,9 +247,9 @@ struct ResCache {
             entry.lru = 1;
             set[1u - w].lru = 0;
             out_spec_key = entry.key.spec_key;
-            return true;
+            return res_lookup.Record(true);
         }
-        return false;
+        return res_lookup.Record(false);
     }
 
     void StoreSampler(const SamplerKey& key, const Epoch& epoch, u64 required_seq,
@@ -255,6 +271,8 @@ struct ResCache {
         set[1u - target].lru = 0;
         entry.valid = true;
     }
+
+    LookupProfile res_lookup;
 };
 
 /// Per-GX-thread memo for pipeline directory lookups (BB_GAME_VK_DIRECT_PIPE_MEMO).
@@ -331,10 +349,10 @@ struct PipeMemo {
                                    const PublishedPipeline*& out_pub) const noexcept {
         const ExactEntry& entry = exact[ExactSlot(key)];
         if (!entry.valid || entry.directory_generation != dir_gen || !(entry.key == key)) {
-            return false;
+            return pipe_lookup.Record(false);
         }
         out_pub = entry.pub;
-        return true;
+        return pipe_lookup.Record(true);
     }
 
     void StoreExact(const ExactKey& key, u64 dir_gen, const PublishedPipeline* pub) noexcept {
@@ -352,13 +370,13 @@ struct PipeMemo {
         const CandidatesEntry& entry = candidates[CandidateSlot(vs, ps, hs, ds, gs)];
         if (!entry.valid || entry.directory_generation != dir_gen || entry.vs != vs ||
             entry.ps != ps || entry.hs != hs || entry.ds != ds || entry.gs != gs) {
-            return false;
+            return pipe_lookup.Record(false);
         }
         out_count = entry.count;
         if (entry.count != 0) {
             std::copy_n(entry.candidates.begin(), entry.count, out_candidates.begin());
         }
-        return true;
+        return pipe_lookup.Record(true);
     }
 
     void StoreCandidates(
@@ -378,6 +396,8 @@ struct PipeMemo {
         }
         entry.valid = true;
     }
+
+    LookupProfile pipe_lookup;
 };
 
 /// Tagged render-target image dependencies recorded during RegisterDrawReadyResources.

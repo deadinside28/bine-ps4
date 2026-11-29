@@ -8,6 +8,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <utility>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -420,6 +422,8 @@ enum class RecordProf : u8 {
     Publish,
     DeltaCommit,
     ObserveRange,
+    DrawCacheLookup,
+    SecondaryBegin,
     Count
 };
 inline constexpr u32 kRecordProfCount = u32(RecordProf::Count);
@@ -525,6 +529,7 @@ struct GameThreadCtx {
     /// without ctx_mutex while Report may read under it.
     std::array<std::atomic<u64>, Detail::kRecordProfCount> prof_ns{};
     std::array<std::atomic<u64>, Detail::kRecordProfCount> prof_calls{};
+    std::array<std::atomic<u64>, Detail::kRecordProfCount> prof_draw_self_ns{};
     /// Draws this context walked and recorded. Per-context (no atomics on a shared line);
     /// Report sums them across the registry.
     u64 observed_draws = 0;
@@ -560,6 +565,7 @@ struct GameThreadCtx {
         /// it and are outside the snapshot ranges too (the format witness hashes only word 3).
         bool motion = false;
     } seed_cache;
+    LookupProfile seed_lookup;
 
     /// BB_GAME_VK_DIRECT_PREP_REUSE: the last resolved index binding, valid while neither the
     /// GPU memory source list nor the mirror valid set moved.
@@ -641,23 +647,73 @@ struct StagePrograms {
     bool valid_mode = true;
 };
 
-/// Times one game-thread recording scope into the context (BB_GAME_VK_DIRECT_PROFILE=1).
+struct RecordProfNode {
+    RecordProfNode* parent;
+    u64 children_ns;
+    bool in_draw;
+};
+
+inline RecordProfNode*& CurrentRecordProfNode() noexcept {
+    static thread_local RecordProfNode* top = nullptr;
+    return top;
+}
+
+inline u64 RecordThreadCpuNs() noexcept {
+#if defined(__linux__)
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return u64(ts.tv_sec) * 1'000'000'000 + u64(ts.tv_nsec);
+#else
+    return 0;
+#endif
+}
+
+/// Attribute a lexical scope to the executing thread, even when publishing a span
+/// on behalf of another GameThreadCtx.
+template <bool CpuOnly = false>
 class RecordProfScope {
 public:
     RecordProfScope(GameThreadCtx& ctx, RecordProf bucket) noexcept : ctx{ctx}, bucket{bucket} {
-        if (ProfileEnabled()) {
-            start = std::chrono::steady_clock::now();
-            active = true;
+        if (!ProfileEnabled()) {
+            return;
+        }
+        cpu = RecordCpuProfileEnabled();
+        if constexpr (CpuOnly) {
+            if (!cpu) {
+                return;
+            }
+        }
+        active = true;
+        if (cpu) {
+            RecordProfNode*& top = CurrentRecordProfNode();
+            node = {top, 0, bucket == RecordProf::RecordDraw || (top && top->in_draw)};
+            top = &node;
+            start_cpu = RecordThreadCpuNs();
+        } else {
+            start_wall = std::chrono::steady_clock::now();
         }
     }
     ~RecordProfScope() noexcept {
-        if (active) {
-            const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now() - start)
-                                   .count());
-            ctx.prof_ns[u32(bucket)].fetch_add(ns, std::memory_order_relaxed);
-            ctx.prof_calls[u32(bucket)].fetch_add(1, std::memory_order_relaxed);
+        if (!active) {
+            return;
         }
+        u64 ns;
+        if (cpu) {
+            ns = RecordThreadCpuNs() - start_cpu;
+            CurrentRecordProfNode() = node.parent;
+            if (node.parent) {
+                node.parent->children_ns += ns;
+            }
+            if (node.in_draw) {
+                ctx.prof_draw_self_ns[u32(bucket)].fetch_add(ns - node.children_ns,
+                                                           std::memory_order_relaxed);
+            }
+        } else {
+            ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - start_wall).count());
+        }
+        ctx.prof_ns[u32(bucket)].fetch_add(ns, std::memory_order_relaxed);
+        ctx.prof_calls[u32(bucket)].fetch_add(1, std::memory_order_relaxed);
     }
     RecordProfScope(const RecordProfScope&) = delete;
     RecordProfScope& operator=(const RecordProfScope&) = delete;
@@ -665,8 +721,11 @@ public:
 private:
     GameThreadCtx& ctx;
     RecordProf bucket;
-    std::chrono::steady_clock::time_point start{};
+    RecordProfNode node;
+    std::chrono::steady_clock::time_point start_wall{};
+    u64 start_cpu;
     bool active = false;
+    bool cpu;
 };
 
 /// Index source of one draw, resolved read-only from the guest's memory.
