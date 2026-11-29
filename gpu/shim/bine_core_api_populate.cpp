@@ -971,7 +971,10 @@ void FillSpanInfo(const Vulkan::GameVkDirect::RecordedSpan& span, BineGvdSpanInf
     out->has_num_instances = span.has_num_instances ? 1u : 0u;
     out->final_num_instances = span.final_num_instances;
     out->delta_count = static_cast<uint32_t>(span.final_regs_delta.size());
+    out->preamble_delta_count = static_cast<uint32_t>(span.preamble_regs_delta.size());
     out->deltas = reinterpret_cast<const BineGvdRegDelta*>(span.final_regs_delta.data());
+    out->preamble_deltas =
+        reinterpret_cast<const BineGvdRegDelta*>(span.preamble_regs_delta.data());
 }
 int32_t GvdEnabled() { return Vulkan::GameVkDirect::Enabled() ? 1 : 0; }
 int32_t GvdVerifyMode() { return Vulkan::GameVkDirect::VerifyMode() ? 1 : 0; }
@@ -982,9 +985,63 @@ int32_t GvdHookDirectOn() { return Vulkan::GameVkDirect::HookDirectOn() ? 1 : 0;
 int32_t GvdOccBatchEnabled() { return Vulkan::GameVkDirect::OcclusionBatchEnabled() ? 1 : 0; }
 int32_t GvdShadowSkipEnabled() { return Vulkan::GameVkDirect::ShadowSkipEnabled() ? 1 : 0; }
 int32_t GvdIdleFlushEnabled() { return Vulkan::GameVkIdleFlushEnabled() ? 1 : 0; }
-int32_t GvdOnSubmitGfx(uint64_t addr, const uint32_t* words, uint32_t dwords) {
-    const auto cov = Vulkan::GameVkDirect::OnSubmitGfx(addr, dwords, words, 0);
+int32_t GvdRangeSkipEnabled() { return Vulkan::GameVkDirect::RangeSkipEnabled() ? 1 : 0; }
+int32_t GvdOnSubmitGfx(uint64_t addr, const uint32_t* words, uint32_t dwords,
+                       uint64_t submit_stamp, void** out_direct_spans) {
+    Vulkan::GameVkDirect::SubmitSpanListPtr spans;
+    const auto cov = Vulkan::GameVkDirect::OnSubmitGfx(
+        addr, dwords, words, submit_stamp, out_direct_spans != nullptr ? &spans : nullptr);
+    if (out_direct_spans != nullptr) {
+        *out_direct_spans = spans.release();
+    }
     return cov.all_covered ? 1 : 0;
+}
+void* GvdTryTakeSubmitSpan(void* span_list_ptr, uint32_t* next_idx, uint32_t cur_off,
+                           const uint32_t* packets, uint32_t max_dwords,
+                           BineGvdSpanInfo* out_info) {
+    if (!span_list_ptr || !next_idx) return nullptr;
+    auto* list = static_cast<Vulkan::GameVkDirect::SubmitSpanList*>(span_list_ptr);
+    auto* slot = !g_cp_active_span_used
+                     ? (g_cp_active_span_used = true, &g_cp_active_span)
+                     : new Vulkan::GameVkDirect::RecordedSpan();
+    *slot = {};
+    if (!Vulkan::GameVkDirect::TryTakeSubmitSpan(*list, *next_idx, cur_off, packets, max_dwords,
+                                                 *slot)) {
+        if (slot == &g_cp_active_span) {
+            g_cp_active_span_used = false;
+        } else {
+            delete slot;
+        }
+        return nullptr;
+    }
+    FillSpanInfo(*slot, out_info);
+    return slot;
+}
+uint32_t GvdFastPacketsStopOff(void* span_list_ptr, uint32_t* next_idx, uint32_t cur_off,
+                                 uint32_t max_dwords) {
+    if (!span_list_ptr || !next_idx) return max_dwords;
+    const auto& entries =
+        static_cast<const Vulkan::GameVkDirect::SubmitSpanList*>(span_list_ptr)->entries;
+    while (*next_idx < entries.size() && entries[*next_idx].start_off < cur_off) {
+        ++(*next_idx);
+    }
+    if (*next_idx < entries.size()) {
+        const u32 off = entries[*next_idx].start_off;
+        if (off >= cur_off && off < max_dwords) {
+            return off;
+        }
+    }
+    return max_dwords;
+}
+void GvdReleaseSpanList(void* span_list_ptr) {
+    delete static_cast<Vulkan::GameVkDirect::SubmitSpanList*>(span_list_ptr);
+}
+int32_t GvdProfileEnabled() { return Vulkan::GameVkDirect::ProfileEnabled() ? 1 : 0; }
+void GvdNoteProfSample(uint32_t bucket, uint64_t ns) {
+    if (bucket < static_cast<uint32_t>(Vulkan::GameVkDirect::DirectProf::Count)) {
+        Vulkan::GameVkDirect::NoteProfSample(
+            static_cast<Vulkan::GameVkDirect::DirectProf>(bucket), ns);
+    }
 }
 void* GvdTryTakeSpan(uint64_t start_addr, const uint32_t* packets, uint32_t max_dwords,
                      uint64_t submit_stamp, BineGvdSpanInfo* out_info) {
@@ -1562,8 +1619,14 @@ void PopulateCoreApiTables(BineCoreApi& api) {
     g_game_vk_ops.occlusion_batch_enabled = GvdOccBatchEnabled;
     g_game_vk_ops.shadow_skip_enabled = GvdShadowSkipEnabled;
     g_game_vk_ops.idle_flush_enabled = GvdIdleFlushEnabled;
+    g_game_vk_ops.range_skip_enabled = GvdRangeSkipEnabled;
     g_game_vk_ops.on_submit_gfx = GvdOnSubmitGfx;
     g_game_vk_ops.try_take_span = GvdTryTakeSpan;
+    g_game_vk_ops.try_take_submit_span = GvdTryTakeSubmitSpan;
+    g_game_vk_ops.fast_packets_stop_off = GvdFastPacketsStopOff;
+    g_game_vk_ops.release_span_list = GvdReleaseSpanList;
+    g_game_vk_ops.profile_enabled = GvdProfileEnabled;
+    g_game_vk_ops.note_prof_sample = GvdNoteProfSample;
     g_game_vk_ops.try_execute_span = GvdTryExecuteSpan;
     g_game_vk_ops.release_unused_span = GvdReleaseUnusedSpan;
     g_game_vk_ops.verify_arm = GvdVerifyArm;

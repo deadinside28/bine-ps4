@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <csetjmp>
 #include <cstddef>
 #include <cstdint>
@@ -538,7 +539,26 @@ struct Scope {
 } // namespace Sections
 
 struct GameVkProfScope {
-    explicit GameVkProfScope(std::uint32_t) noexcept {}
+    std::uint32_t bucket = 0;
+    std::uint64_t start_ns = 0;
+    [[nodiscard]] static std::uint64_t NowNs() noexcept {
+        return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count());
+    }
+    explicit GameVkProfScope(std::uint32_t b) noexcept : bucket{b} {
+        const auto* ops = GameVk();
+        if (ops != nullptr && ops->profile_enabled != nullptr && ops->profile_enabled() != 0) {
+            start_ns = NowNs();
+        }
+    }
+    ~GameVkProfScope() noexcept {
+        const auto* ops = GameVk();
+        if (start_ns != 0 && ops != nullptr && ops->note_prof_sample != nullptr) {
+            const std::uint64_t end_ns = NowNs();
+            ops->note_prof_sample(bucket, end_ns >= start_ns ? end_ns - start_ns : 0);
+        }
+    }
 };
 
 } // namespace BinePs4

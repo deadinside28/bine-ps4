@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (442)
+## Tuning (443)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -211,6 +211,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_DEPTH_ONLY_FMT` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): allow D1 secondary recording and execution when num_color_attachments == 0 and inactive depth/stencil formats are masked to VK_FORMAT_UNDEFINED (e.g. ps == 0 with depth_enable == 0 && stencil_enable == 0) |
 | `BB_GAME_VK_DIRECT_DYN_DIFF` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): emit only changed dynamic-state groups inside each BB_GAME_VK_DIRECT secondary command buffer (first draw in a secondary emits all dynamic state) |
 | `BB_GAME_VK_DIRECT_EARLY_REJECT` | =0 (default 1): reject zero-index and motion_dynamic draws before program fetch/format/pipeline lookups (default: on) |
+| `BB_GAME_VK_DIRECT_EXEC_HASH_EXT` | =1 (default 0, with BB_GAME_VK_DIRECT_STATICS_EXT=1): align HashGamePipelineStaticState, HashDynamicBaseState, and DescribeHashDiff with Path B / EDS3 masking (ignore inactive color_target_mask when color is disabled or no color exports, and ignore clip_space when EDS3 depth_clip_negative_one_to_one is active and Zclip/DepthRange are invariant) |
 | `BB_GAME_VK_DIRECT_GPU_VB_IB` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 use exact byte ranges instead of 64 KiB BlockShift blocks for HasGpuWrittenInRange, switch GPU-written VBs per-VA (not sticky per-pipeline) to pulled CatalogTwin, and bind GPU-written IBs from GpuMemory mirrors with a compute-to-index barrier |
 | `BB_GAME_VK_DIRECT_HOST_PREP` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 GX recording threads build ReadyGpuDrawRow on host-cached memory during RecordDraw so PreDispatchReadyChunks skips ready_flat_prep.comp dispatches when epochs and buffer-cache snapshot match; falls back to compute prep for multistage, pending admissions, CE overrides, or invalidated chunks (default: off) |
 | `BB_GAME_VK_DIRECT_HOST_PREP_MULTI` | =0 (default 1 with BB_GAME_VK_DIRECT and HostPrepV2): build ReadyGpuMultiDrawRow (HS/DS/GS multistage draws) on host-cached memory during RecordDraw so PreDispatchReadyChunks skips ready_flat_prep.comp dispatches for multistage draws too |
@@ -1055,7 +1056,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (35)
+## Experimental (36)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1080,6 +1081,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 with BB_GAME_VK_DIRECT, disable BbGnmShadow hooks/submission fold and BbGnmReady submission scan completely and admit remaining inline draws on demand on bb:GpuComm from liverpool->regs (default: 0) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD` | =1: when FlushPendingGameVkSpans runs a prep-dispatch, include already-published future spans in the same wave so later passes reuse the pre-dispatched rows (default: off) |
+| `BB_GAME_VK_DIRECT_RANGE_SKIP` | =1 (default 0): capture contiguous setup preambles into BB_GAME_VK_DIRECT spans and match submitted spans in O(1) by dword offset on work->direct_spans without FastPackets/bucket.mutex/HashPacketDwords |
 | `BB_GAME_VK_DIRECT_SEED_CACHE` | =1: a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B (default: off) |
 | `BB_GAME_VK_DIRECT_SHADOW_SKIP` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 skip BbGnmShadow::ObserveSubmission for GFX submissions where D1 recorded every draw (default: 0) |
 | `BB_GAME_VK_DIRECT_SMASK_IN_PASS` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): keep a BB_GAME_VK_DIRECT span and pending pass batch open across CB_SHADER_MASK (0xA08F) writes when attachment formats stay compatible or dynamic rendering unused attachments is supported |

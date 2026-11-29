@@ -364,13 +364,48 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         span.published->pipeline == nullptr) {
         return reject(ExecuteReject::Other);
     }
+    struct PreambleGuard {
+        Gcn::Regs& regs;
+        std::array<std::pair<u32, u32>, 64> stack_undo{};
+        u32 stack_count = 0;
+        std::vector<std::pair<u32, u32>> heap_undo{};
+        bool committed = false;
+
+        PreambleGuard(Gcn::Regs& r, const std::vector<std::pair<u32, u32>>& delta)
+            : regs{r} {
+            for (const auto& [word, value] : delta) {
+                if (word >= Gcn::Regs::NumRegs) {
+                    continue;
+                }
+                const u32 prev = regs.reg_array[word];
+                if (stack_count < stack_undo.size()) {
+                    stack_undo[stack_count++] = {word, prev};
+                } else {
+                    heap_undo.emplace_back(word, prev);
+                }
+                regs.reg_array[word] = value;
+            }
+        }
+        ~PreambleGuard() {
+            if (committed) {
+                return;
+            }
+            for (auto it = heap_undo.rbegin(); it != heap_undo.rend(); ++it) {
+                regs.reg_array[it->first] = it->second;
+            }
+            while (stack_count > 0) {
+                const auto [word, prev] = stack_undo[--stack_count];
+                regs.reg_array[word] = prev;
+            }
+        }
+    } preamble_guard{regs, span.preamble_regs_delta};
     // The inherited pass state (target addresses, extents, depth views) is NOT checked here: the
     // primary binds the live views of this frame's targets, the same pipeline is used with
     // double-buffered targets and shadow cascades, and the secondary's inheritance is verified
     // against the live instance in ExecuteGameVkSpan instead.
     u64 live_static = 0;
     u64 live_dynamic = 0;
-    if (bb_cpu_deck_opt() &&
+    if (span.preamble_regs_delta.empty() && bb_cpu_deck_opt() &&
         rasterizer.TryReusePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
                                                live_dynamic)) {
         // Reused cached static & dynamic base hashes while pending_game_vk.active and cp.reg_gen
@@ -567,7 +602,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                             V2Ready::PublishedEpoch(), detail);
         return reject(ExecuteReject::Epoch);
     }
-    return rasterizer.ExecuteGameVkSpan(span);
+    if (rasterizer.ExecuteGameVkSpan(span)) {
+        preamble_guard.committed = true;
+        return true;
+    }
+    return false;
 }
 
 } // namespace Vulkan::GameVkDirect

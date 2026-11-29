@@ -214,6 +214,13 @@ CommandProcessor::CommandProcessor()
     }
 }
 
+CommandProcessor::Work::~Work() {
+    if (direct_spans != nullptr) {
+        BinePs4::GameVk()->release_span_list(direct_spans);
+        direct_spans = nullptr;
+    }
+}
+
 CommandProcessor::~CommandProcessor() {
     if (stall_watch.joinable()) {
         stall_watch.request_stop();
@@ -900,7 +907,8 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             const BbCpSubmitProfile::Scope prof_direct{BbCpSubmitProfile::Direct};
             gvd_all_covered =
                 BinePs4::GameVk()->on_submit_gfx(guest_dcb_addr, dcb.data(),
-                                                 static_cast<u32>(dcb.size())) != 0;
+                                                 static_cast<u32>(dcb.size()), work->stamp,
+                                                 &work->direct_spans) != 0;
         }
         if (!on_demand_admit) {
             const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};

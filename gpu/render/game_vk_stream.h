@@ -338,6 +338,41 @@ struct DcbStream {
     bool predicated = false;
     u32 last_hook_id = 0;
 
+    /// BB_GAME_VK_DIRECT_RANGE_SKIP: contiguous non-breaking setup packets seen since the last
+    /// span/barrier, ready to be absorbed into the next span's start_addr so bb:GpuComm skips
+    /// FastPackets over the preamble too.
+    struct Preamble {
+        u64 start_addr = 0;
+        u64 end_addr = 0;
+        u64 hash = 0;
+        u32 dwords = 0;
+        u32 first_word = 0;
+        std::vector<std::pair<u32, u32>> writes{};
+        bool has_index_base = false;
+        u64 index_base = 0;
+        bool has_index_type = false;
+        u32 index_type = 0;
+        bool has_num_instances = false;
+        u32 num_instances = 1;
+        bool has_target_hint_reg = false;
+
+        void Clear() noexcept {
+            start_addr = 0;
+            end_addr = 0;
+            hash = 0;
+            dwords = 0;
+            first_word = 0;
+            writes.clear();
+            has_index_base = false;
+            index_base = 0;
+            has_index_type = false;
+            index_type = 0;
+            has_num_instances = false;
+            num_instances = 1;
+            has_target_hint_reg = false;
+        }
+    } preamble{};
+
     void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr) noexcept {
         if (count == 0 || word >= Gcn::Regs::NumRegs) {
             return;
@@ -751,6 +786,7 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
     stream.last_formats_hash = 0;
     stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
+    stream.preamble.Clear();
     ++stream.seed_version;
     ++stream.static_regs_version;
     ++stream.dynamic_version;
@@ -770,6 +806,7 @@ inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 
     stream.last_formats_hash = 0;
     stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
+    stream.preamble.Clear();
     ++stream.seed_version;
     ++stream.static_regs_version;
     ++stream.dynamic_version;

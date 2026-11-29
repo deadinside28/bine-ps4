@@ -316,8 +316,9 @@ void Report() noexcept {
     }
     if (ProfileEnabled()) {
         static constexpr std::array<const char*, u32(DirectProf::Count)> kProfNames{{
-            "try_take_span", "try_execute_span", "execute_span", "flush_batch",
+            "try_take_span", "try_execute_span", "execute_span",    "flush_batch",
             "apply_delta",   "inline_draw",      "compute_dispatch", "submit_signals",
+            "fast_packets",
         }};
         std::printf("Game VK direct profile (5 s):");
         for (u32 i = 0; i < u32(DirectProf::Count); ++i) {

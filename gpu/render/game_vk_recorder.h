@@ -406,12 +406,39 @@ struct RecordedSpan {
     /// span may bind several pipelines (a continuing secondary), so the verify check must compare
     /// the ordinary path's selection draw by draw instead of with the span's first pipeline.
     std::vector<VerifyDraw> draw_pipelines;
+    /// BB_GAME_VK_DIRECT_RANGE_SKIP: register words written by the setup preamble before the first
+    /// draw (applied before TryExecuteSpan/ExecuteGameVkSpan and rolled back on reject).
+    std::vector<std::pair<u32, u32>> preamble_regs_delta{};
 };
+
+struct SubmitSpanEntry {
+    u32 start_off = 0;
+    u32 dwords = 0;
+    u32 first_word = 0;
+    u32 last_word = 0;
+    bool consumed = false;
+    RecordedSpan span{};
+};
+
+struct SubmitSpanList {
+    std::vector<SubmitSpanEntry> entries{};
+    ~SubmitSpanList();
+};
+
+struct SubmitSpanListDeleter {
+    void operator()(SubmitSpanList* list) const noexcept;
+};
+using SubmitSpanListPtr = std::unique_ptr<SubmitSpanList, SubmitSpanListDeleter>;
 
 /// GPU thread: consumes the span that starts at `start_addr` when it fits `max_dwords` and its
 /// packet digest still matches `packets` (a ring buffer reuses the address with new content).
 [[nodiscard]] bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
                                RecordedSpan& out, u64 submit_stamp = 0) noexcept;
+/// GPU thread (BB_GAME_VK_DIRECT_RANGE_SKIP): O(1) offset lookup in the submission's flat span
+/// list without bucket.mutex or HashPacketDwords (verifies first_word/last_word when non-zero).
+[[nodiscard]] bool TryTakeSubmitSpan(SubmitSpanList& list, u32& next_idx, u32 cur_off,
+                                     const u32* packets, u32 max_dwords,
+                                     RecordedSpan& out) noexcept;
 /// Returns a taken span that was rejected or verified: recycles its secondary and its prep
 /// slots without executing anything.
 void ReleaseUnusedSpan(RecordedSpan& span) noexcept;
@@ -461,7 +488,9 @@ struct SubmitCoverage {
 /// The guest submitted `dwords` from `guest_dcb_addr`: walk the tail and publish what is left.
 /// When `words` is provided and `ShadowSkipEnabled()` is on, also returns draw coverage.
 SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words = nullptr,
-                           u64 submit_stamp = 0);
+                           u64 submit_stamp = 0, SubmitSpanListPtr* out_spans = nullptr);
+/// Whether `BB_GAME_VK_DIRECT_RANGE_SKIP` is enabled (default: false).
+[[nodiscard]] bool RangeSkipEnabled() noexcept;
 /// Whether `BB_GAME_VK_DIRECT_SHADOW_SKIP` is enabled (default: false).
 [[nodiscard]] bool ShadowSkipEnabled() noexcept;
 /// Whether `BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT` is enabled (default: false).
@@ -561,6 +590,7 @@ enum class DirectProf : u8 {
     InlineDraw,
     ComputeDispatch,
     SubmitSignals,
+    FastPackets,
     Count
 };
 [[nodiscard]] bool ProfileEnabled() noexcept;
