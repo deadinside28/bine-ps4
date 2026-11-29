@@ -142,7 +142,7 @@ bool GplSpirvCache::Load(const std::filesystem::path& path, const GplStateCacheK
         return false;
     }
     const u64 file_size = file.GetSize();
-    if (file_size < sizeof(GplSpirvHeader) || file_size > (512ull << 20)) {
+    if (file_size < sizeof(GplSpirvHeader) || file_size > (2048ull << 20)) {
         LOG_WARNING(Render, "gpl_spirv_cache.bin: invalid size {} bytes, invalidating", file_size);
         return false;
     }
