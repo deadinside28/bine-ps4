@@ -14,6 +14,7 @@ runtime matcher would identify. The matching rules are the C++ matcher's:
 Usage:
   python3 tools/re/gnm_coverage.py [--games-root DIR] [--json FILE] [TITLE ...]
 """
+import os
 import argparse
 import json
 import pathlib
@@ -240,7 +241,7 @@ def identify(image, ranges, entries):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--games-root", default="/home/deadinside/Games/bloodborne/game_files")
+    ap.add_argument("--games-root", default=os.environ.get("BB_GAME_FILES", "../game_files"))
     ap.add_argument("--table", default=None,
                     help="generated table (default: gpu/gnm_lib/bbport_gnm_signatures.inc "
                          "and bbport_gnm_variants.inc)")
