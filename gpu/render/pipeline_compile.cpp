@@ -110,14 +110,12 @@ struct CompileTimer {
                         static_cast<unsigned long long>(hash), elapsed_ms);
         }
         BbCompileLog::Record(kind, hash, start, stage, permutation);
-        ++g_bb_compiles;
-        g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     }
 };
 
 /// BB_COMPILE_TRACE: what a new pipeline object is — one line per creation, before the driver
-/// sees it. The count Frame stats prints is these creations, not Vulkan compiles: a GPL
-/// optimized-cache hit (BuildWithGpl) is one too and costs ~0.05 ms (2026-11-29, "177 compiles").
+/// sees it. Frame stats' "pipeline compiles" counts only the real vkCreate*Pipelines calls; a
+/// GPL optimized-cache hit is still traced here and costs ~0.05 ms (2026-11-29, "177 objects").
 void TracePipelineKey(const char* path, u64 hash, const GraphicsPipelineKey& key) {
     if (!CompileTrace()) {
         return;
@@ -666,11 +664,10 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
     auto pending = std::make_shared<PendingPipeline>();
     pending_graphics.emplace(selection.graphics_key, pending);
     ++async_started;
-    // Counted at submission: the trace line for it is here, the work runs on a worker.
+    // Counted at submission: the trace line for it is here, the work runs on a worker; the
+    // worker's create site adds the real compile when it runs.
     TracePipelineKey("background", std::hash<GraphicsPipelineKey>{}(selection.graphics_key),
                      selection.graphics_key);
-    ++g_bb_compiles;
-    g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     Compiler().Submit([this, job = std::move(pending), key = selection.graphics_key,
                        modules = selection.modules, infos = selection.infos,
                        runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
