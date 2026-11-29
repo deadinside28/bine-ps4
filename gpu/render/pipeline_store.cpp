@@ -23,6 +23,7 @@
 #include "render/pipeline_cache.h"
 #include "render/driver_pcache.h"
 #include "render/gpl_pipeline_cache.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/pipeline_motion.h"
@@ -969,6 +970,8 @@ void PipelineCache::Sync() {
                                                       gpl_key);
         GplPipelineStateCache::Global().SaveIfDirty(GplPipelineStateCache::DefaultPath(),
                                                     gpl_key);
+        ShaderV2::GplSpirvCache::SaveRuntimeIfDirty(
+            ShaderV2::GplSpirvCache::DefaultRuntimePath(), gpl_key);
     }
     if (driver_pcache) {
         driver_pcache->SaveNow();

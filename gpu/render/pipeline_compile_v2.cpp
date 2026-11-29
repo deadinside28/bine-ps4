@@ -20,6 +20,7 @@
 #include "common/hash.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/gcn_to_vk.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
@@ -236,6 +237,22 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);
     SetObjectName(device, module,
                   fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
+    // A Ready module the game compiled is one of the stages of the full pipelines it records
+    // (`gpl_pipelines.bin`). Keep its exact SPIR-V in the small runtime delta so the next start
+    // LTO-links those pipelines without scanning the game again.
+    if (ready && GplManager::IsEnabledByEnv() &&
+        (info.sw_stage == Shader::SwStage::Vertex ||
+         info.sw_stage == Shader::SwStage::Fragment)) {
+        ShaderV2::GplSpirvCacheEntry rec{};
+        rec.stage = info.sw_stage == Shader::SwStage::Vertex
+                        ? ShaderV2::GplSpirvCacheEntry::StageVertex
+                        : ShaderV2::GplSpirvCacheEntry::StageFragment;
+        rec.pgm_hash = info.pgm_hash;
+        rec.stage_state_hash = stage_state;
+        rec.subgroup_size = subgroup_size;
+        rec.spirv = std::move(generated.spirv);
+        ShaderV2::GplSpirvCache::RecordRuntimeEntry(std::move(rec));
+    }
     const u32 sw_stage = u32(info.sw_stage);
     const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
                              ShaderV2::AutoWave32StageSupported(sw_stage) &&

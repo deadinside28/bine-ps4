@@ -66,6 +66,7 @@ struct PrecompileStats {
     u64 ready_eligible = 0;
     u64 spirv_compiled = 0;
     u64 spirv_cache_loaded = 0;
+    u64 spirv_runtime_loaded = 0;
     u64 pre_raster_compiled = 0;
     u64 fragment_shader_compiled = 0;
     u64 compute_compiled = 0;
