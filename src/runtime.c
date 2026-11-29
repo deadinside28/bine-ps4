@@ -143,8 +143,13 @@ void runtime_finalize(void *dso) {
         if (!i) { pthread_mutex_unlock(&handler_lock); return; }
         ExitHandler handler = handlers[i-1]; handlers[i-1].active = 0;
         pthread_mutex_unlock(&handler_lock);
+#if defined(__aarch64__) /* the guest's code runs in bbcpu */
+        if (handler.with_arg) bb_guest_call1((const void *)handler.callback.with_arg,(uint64_t)(uintptr_t)handler.argument);
+        else bb_guest_call0((const void *)handler.callback.plain);
+#else
         if (handler.with_arg) handler.callback.with_arg(handler.argument);
         else handler.callback.plain();
+#endif
     }
 }
 static ABI void guest_finalize(void *dso) { runtime_finalize(dso); }
