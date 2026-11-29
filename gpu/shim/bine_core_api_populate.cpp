@@ -13,10 +13,17 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
 #include "bbgpu.h"
+#include "common/hash.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "cp/command_processor.h"
@@ -30,6 +37,7 @@
 #include "render/game_vk_hook_direct.h"
 #include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
+#include "render/gpl_pipeline_cache.h"
 #include "render/gpl_spirv_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/pipeline_store.h"
@@ -39,10 +47,12 @@
 #include "render/shader_v2.h"
 #include "render/skip_census.h"
 #include "render/v2_bind_tables.h"
+#include "render/v2_float_modes.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_ready_cpu.h"
+#include "render/v2_ready_gate.h"
 #include "render/v2_ready_reads.h"
 #include "render/v2_ready_table_traps.h"
 #include "render/vk_breadcrumbs.h"
@@ -323,6 +333,8 @@ void TelReadFrameStats(BineFrameStatsSnapshot* out, int32_t ex) {
     out->gpl_fast_links = ldn(BbStats::gpl_fast_links);
     out->gpl_fast_link_total_ns = ldn(BbStats::gpl_fast_link_total_ns);
     out->gpl_optimized_links = ldn(BbStats::gpl_optimized_links);
+    out->gpl_optimized_hits = ldn(BbStats::gpl_optimized_hits);
+    out->gpl_optimized_link_total_ns = ldn(BbStats::gpl_optimized_link_total_ns);
     out->gpl_pre_raster_hits = ldn(BbStats::gpl_pre_raster_hits);
     out->gpl_pre_raster_misses = ldn(BbStats::gpl_pre_raster_misses);
     out->gpl_fs_hits = ldn(BbStats::gpl_fs_hits);
@@ -952,6 +964,189 @@ int32_t RdySpirvCacheSave(const char* path, uint32_t ver, uint64_t thash, uint64
         .game_scan_fingerprint = fp,
     };
     return Vulkan::ShaderV2::GplSpirvCache::Save(path ? path : "", k, entries) ? 1 : 0;
+}
+uint64_t RdyStageStateHash(uint64_t base_stage_hash, uint64_t pgm_hash, uint32_t sw_stage,
+                           uint32_t subgroup_size, uint32_t page_shift, int32_t allow_images,
+                           int32_t verify, int32_t scene_mip_bias, int32_t multistage,
+                           int32_t flat_only, int32_t needs_buffer_offsets) {
+    u64 state = base_stage_hash;
+    state ^= needs_buffer_offsets ? (1ull << 63) : 0ull;
+    const GcnV2::Spirv::FloatModes default_modes{};
+    state = HashCombine(state, Vulkan::ShaderV2::FloatModesHash(default_modes));
+    // Canonical stages have no formatted V# or constant-table format specialization (0, 0).
+    state = HashCombine(state, 0ull);
+    state = HashCombine(state, 0ull);
+    if (sw_stage == u32(Shader::SwStage::Fragment)) {
+        state = Vulkan::ShaderV2::BindlessStageStateForFragment(pgm_hash, state);
+    }
+    state = HashCombine(state, u64(subgroup_size));
+    return Vulkan::V2Ready::StageState(state, page_shift, allow_images != 0, verify != 0,
+                                       scene_mip_bias != 0, multistage != 0, flat_only != 0);
+}
+uint64_t RdyGplPrecompilePipelines(
+    void* gpl_manager, uint64_t device_handle, uint64_t layout_handle, uint64_t cache_handle,
+    uint32_t v2_module_version, uint64_t translator_hash, uint64_t ready_flags,
+    uint64_t game_scan_fingerprint, uint32_t num_threads, const volatile int32_t* stop_flag,
+    BineSpirvLookupFn spirv_lookup, void* spirv_ctx, uint64_t* out_loaded,
+    uint64_t* out_skipped) {
+    if (out_loaded) *out_loaded = 0;
+    if (out_skipped) *out_skipped = 0;
+    auto* gm = static_cast<Vulkan::GplManager*>(gpl_manager);
+    const vk::Device dev{reinterpret_cast<VkDevice>(static_cast<uintptr_t>(device_handle))};
+    const vk::PipelineLayout layout{
+        reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(layout_handle))};
+    const vk::PipelineCache pc{
+        reinterpret_cast<VkPipelineCache>(static_cast<uintptr_t>(cache_handle))};
+    if (!gm || !gm->IsSupported() || !gm->RetainsLtoInfo() || !dev || !layout || !spirv_lookup) {
+        return 0;
+    }
+
+    const Vulkan::ShaderV2::GplStateCacheKey key{
+        .v2_module_version = v2_module_version,
+        .reserved = 0,
+        .translator_hash = translator_hash,
+        .ready_flags = ready_flags,
+        .game_scan_fingerprint = game_scan_fingerprint,
+    };
+    auto& pcache = Vulkan::GplPipelineStateCache::Global();
+    if (pcache.Count() == 0) {
+        pcache.Load(Vulkan::GplPipelineStateCache::DefaultPath(), key);
+    }
+    std::vector<Vulkan::GplPipelineStateEntry> entries = pcache.AllEntries();
+    if (out_loaded) *out_loaded = static_cast<u64>(entries.size());
+    if (entries.empty()) {
+        return 0;
+    }
+
+    struct ModKey {
+        u8 stage;
+        u64 pgm_hash;
+        u64 stage_state_hash;
+        u32 subgroup_size;
+        bool operator==(const ModKey&) const noexcept = default;
+    };
+    struct ModKeyHash {
+        size_t operator()(const ModKey& k) const noexcept {
+            size_t h = std::hash<u64>{}(k.pgm_hash);
+            h ^= std::hash<u64>{}(k.stage_state_hash) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= (u64(k.subgroup_size) << 8) | k.stage;
+            return h;
+        }
+    };
+
+    std::mutex mod_mutex;
+    std::unordered_map<ModKey, vk::UniqueShaderModule, ModKeyHash> mod_cache;
+    auto get_or_create_module = [&](u8 stage, u64 pgm_hash, u64 state_hash,
+                                    u32 subgroup_size) -> vk::ShaderModule {
+        const ModKey mk{stage, pgm_hash, state_hash, subgroup_size};
+        {
+            std::scoped_lock lk{mod_mutex};
+            if (const auto it = mod_cache.find(mk); it != mod_cache.end()) {
+                return *it->second;
+            }
+        }
+        uint64_t word_count = 0;
+        const uint32_t* words =
+            spirv_lookup(spirv_ctx, stage, pgm_hash, state_hash, subgroup_size, &word_count);
+        if (!words || word_count == 0) {
+            return {};
+        }
+        auto [res, mod] = dev.createShaderModuleUnique({
+            .codeSize = word_count * sizeof(u32),
+            .pCode = words,
+        });
+        if (res != vk::Result::eSuccess || !mod) {
+            return {};
+        }
+        std::scoped_lock lk{mod_mutex};
+        auto [it, inserted] = mod_cache.emplace(mk, std::move(mod));
+        return *it->second;
+    };
+
+    const u32 threads = std::max<u32>(1u, std::min<u32>(num_threads, static_cast<u32>(entries.size())));
+    std::atomic<size_t> next_idx{0};
+    std::atomic<u64> compiled{0};
+    std::atomic<u64> skipped{0};
+
+    auto worker = [&] {
+#ifndef _WIN32
+        setpriority(PRIO_PROCESS, 0, 10);
+#endif
+        for (;;) {
+            if (stop_flag && *stop_flag != 0) {
+                break;
+            }
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= entries.size()) {
+                break;
+            }
+            const auto& e = entries[idx];
+            Vulkan::GplPreRasterKey pr_key = e.pr_key;
+            pr_key.layout = layout;
+            Vulkan::GplFragmentShaderKey fs_key = e.fs_key;
+            fs_key.layout = layout;
+            const Vulkan::GplFullPipelineKey full_key{e.vi_key, pr_key, fs_key, e.fo_key};
+            if (gm->FindOptimized(full_key)) {
+                continue;
+            }
+
+            const vk::ShaderModule vs_mod = get_or_create_module(
+                1, e.vs_pgm_hash, e.vs_stage_state_hash, e.vs_subgroup_size);
+            const vk::ShaderModule fs_mod = get_or_create_module(
+                0, e.fs_pgm_hash, e.fs_stage_state_hash, e.fs_subgroup_size);
+            if (!vs_mod || !fs_mod) {
+                skipped.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
+            const Vulkan::GplPreRasterDesc pr_desc{
+                .vs_module = vs_mod,
+                .vs_subgroup_size = e.vs_subgroup_size != 0u
+                                        ? std::optional<u32>{e.vs_subgroup_size}
+                                        : std::nullopt,
+            };
+            Vulkan::GplFragmentShaderDesc fs_desc{
+                .fs_module = fs_mod,
+                .fs_subgroup_size = e.fs_subgroup_size != 0u
+                                        ? std::optional<u32>{e.fs_subgroup_size}
+                                        : std::nullopt,
+                .spec_values = e.fs_spec_values,
+            };
+
+            const vk::Pipeline vi_lib = gm->GetOrCreateVertexInput(e.vi_key, pc);
+            const vk::Pipeline pr_lib = gm->GetOrCreatePreRaster(pr_key, pr_desc, pc);
+            const vk::Pipeline fs_lib = gm->GetOrCreateFragmentShader(fs_key, fs_desc, pc);
+            const vk::Pipeline fo_lib = gm->GetOrCreateFragmentOutput(e.fo_key, e.fo_desc, pc);
+            if (!vi_lib || !pr_lib || !fs_lib || !fo_lib) {
+                skipped.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
+            vk::UniquePipeline opt_pipe =
+                gm->LinkOptimized(vi_lib, pr_lib, fs_lib, fo_lib, layout, pc);
+            if (opt_pipe) {
+                gm->StoreOptimized(full_key,
+                                   std::make_shared<vk::UniquePipeline>(std::move(opt_pipe)));
+                compiled.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::vector<std::thread> workers;
+    if (threads > 1) {
+        workers.reserve(threads - 1);
+        for (u32 i = 1; i < threads; ++i) {
+            workers.emplace_back(worker);
+        }
+    }
+    worker();
+    for (auto& w : workers) {
+        w.join();
+    }
+    if (out_skipped) *out_skipped = skipped.load(std::memory_order_relaxed);
+    return compiled.load(std::memory_order_relaxed);
 }
 
 // ---- BineGameVkDirectOps ----
@@ -1605,6 +1800,8 @@ void PopulateCoreApiTables(BineCoreApi& api) {
     g_ready_ops.spirv_cache_is_header_valid = RdySpirvCacheIsValid;
     g_ready_ops.spirv_cache_load = RdySpirvCacheLoad;
     g_ready_ops.spirv_cache_save = RdySpirvCacheSave;
+    g_ready_ops.ready_stage_state_hash = RdyStageStateHash;
+    g_ready_ops.gpl_precompile_pipelines = RdyGplPrecompilePipelines;
 
     bine_game_vk_direct_ops_init(&g_game_vk_ops);
     g_gvd_enabled_flag = Vulkan::GameVkDirect::Enabled() ? 1 : 0;

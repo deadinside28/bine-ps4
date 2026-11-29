@@ -11,6 +11,7 @@
 #include <filesystem>
 
 #include "platform/ps4_core_api.h"
+#include "shader/v2/spirv/spirv.h"
 
 namespace Shader {
 struct Profile;
@@ -29,6 +30,9 @@ struct PrecompileOptions {
     std::atomic<bool>* stop_requested = nullptr;
     /// Target GPU shader profile (required for StageInfo synthesis and ReadyInfo).
     const Shader::Profile* profile = nullptr;
+    /// Optional runtime ReadyInfo override (when has_ready_info is true, matches runtime keys).
+    GcnV2::Spirv::ReadyInfo ready_info{};
+    bool has_ready_info = false;
     /// Optional opaque GplManager pointer. When non-null and supported, VS/PS GPL libraries are compiled.
     void* gpl_manager = nullptr;
     /// Optional opaque Vulkan handles (VkDevice, V2Ready::PipelineLayout(), VkPipelineCache).
@@ -41,6 +45,11 @@ struct PrecompileOptions {
     u32 num_threads = 0;
     /// When true, synthesizes StageInfo and compiles SPIR-V (+ GPL libraries if available).
     bool compile_spirv = true;
+    /// When true (BB_SHADER_PRECOMPILE_LIBS=1), also creates a GPL stage library for every
+    /// scanned program and observed state. Off by default: the only libraries the optimized
+    /// path needs are built for the recorded full pipeline states, and every other variant is
+    /// compiled on demand, so precompiling all of them only extends the cold start.
+    bool compile_stage_libraries = false;
     /// When true, loads `gpl_states.bin` and compiles any additional observed stage states.
     bool load_gpl_states = true;
     /// When true, uses `gpl_spirv_cache.bin` for fast warm starts and saves it on cold starts.
@@ -52,17 +61,25 @@ struct PrecompileStats {
     bool cache_hit = false;
     bool stopped = false;
     u64 programs_scanned = 0;
+    u64 unique_programs = 0;
     u64 frontend_warmed = 0;
     u64 ready_eligible = 0;
     u64 spirv_compiled = 0;
     u64 spirv_cache_loaded = 0;
+    u64 spirv_runtime_loaded = 0;
     u64 pre_raster_compiled = 0;
     u64 fragment_shader_compiled = 0;
     u64 compute_compiled = 0;
     u64 gpl_states_loaded = 0;
     u64 gpl_states_compiled = 0;
+    u64 gpl_pipelines_loaded = 0;
+    u64 gpl_pipelines_compiled = 0;
+    u64 gpl_pipelines_skipped = 0;
     u64 failed_programs = 0;
     u64 game_scan_fingerprint = 0;
+    double scan_ms = 0.0;
+    double lib_compile_ms = 0.0;
+    double link_opt_ms = 0.0;
     double wall_ms = 0.0;
 };
 

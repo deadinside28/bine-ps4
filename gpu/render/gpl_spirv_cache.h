@@ -34,6 +34,26 @@ public:
     /// Default path: `user/cache/<serial>/gpl_spirv_cache.bin`.
     [[nodiscard]] static std::filesystem::path DefaultPath();
 
+    /// Default path of the small runtime delta: `user/cache/<serial>/gpl_spirv_runtime.bin`.
+    /// The game's own Ready compilation writes here the exact stage states of the full
+    /// pipelines it records, so the next start can LTO-link them without rescanning the game.
+    [[nodiscard]] static std::filesystem::path DefaultRuntimePath();
+
+    /// Thread-safe: remembers a Ready VS/FS module the game compiled for `stage_state_hash`.
+    /// Empty SPIR-V, non-VS/FS stages and duplicates are ignored.
+    static void RecordRuntimeEntry(GplSpirvCacheEntry entry);
+
+    /// Whether the runtime delta has entries not yet written to disk.
+    [[nodiscard]] static bool RuntimeDirty();
+
+    /// Atomically writes the accumulated runtime entries to `path` (same format as the main
+    /// cache). Returns true when nothing was dirty or the write succeeded.
+    static bool SaveRuntimeIfDirty(const std::filesystem::path& path,
+                                   const GplStateCacheKey& key);
+
+    /// Number of runtime entries held in memory (diagnostics).
+    [[nodiscard]] static size_t RuntimeCount();
+
     /// Fast O(1) header-only validation (< 1 ms) to check whether `path` is a valid warm cache
     /// for `expected_key` without reading the SPIR-V payload.
     [[nodiscard]] static bool IsHeaderValid(const std::filesystem::path& path,

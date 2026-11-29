@@ -3,6 +3,8 @@
 #include "render/gpl_spirv_cache.h"
 
 #include <cstring>
+#include <iterator>
+#include <mutex>
 #include <system_error>
 #include <unordered_set>
 
@@ -113,6 +115,123 @@ std::filesystem::path GplSpirvCache::DefaultPath() {
            "gpl_spirv_cache.bin";
 }
 
+std::filesystem::path GplSpirvCache::DefaultRuntimePath() {
+    std::filesystem::path path = DefaultPath();
+    if (!path.empty()) {
+        path.replace_filename("gpl_spirv_runtime.bin");
+    }
+    return path;
+}
+
+namespace {
+
+struct RuntimeSpirvKey {
+    u64 pgm_hash = 0;
+    u64 stage_state_hash = 0;
+    u32 subgroup_size = 0;
+    u8 stage = 0;
+
+    bool operator==(const RuntimeSpirvKey&) const noexcept = default;
+};
+
+struct RuntimeSpirvKeyHash {
+    size_t operator()(const RuntimeSpirvKey& k) const noexcept {
+        u64 h = k.pgm_hash;
+        h ^= k.stage_state_hash + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (u64(k.subgroup_size) << 8) | k.stage;
+        return static_cast<size_t>(h);
+    }
+};
+
+// Small by design: the game compiles a few hundred Ready VS/FS states in a session, while the
+// canonical cache holds thousands of translated programs.
+constexpr size_t MaxRuntimeSpirvEntries = 32768;
+
+struct RuntimeSpirvStore {
+    std::mutex mutex;
+    std::vector<GplSpirvCacheEntry> entries;
+    std::unordered_set<RuntimeSpirvKey, RuntimeSpirvKeyHash> seen;
+    u64 generation = 0;
+    bool dirty = false;
+};
+
+RuntimeSpirvStore& RuntimeSpirv() {
+    static RuntimeSpirvStore store;
+    return store;
+}
+
+} // namespace
+
+void GplSpirvCache::RecordRuntimeEntry(GplSpirvCacheEntry entry) {
+    if (entry.spirv.empty() || entry.stage_state_hash == 0 ||
+        (entry.stage != GplSpirvCacheEntry::StageFragment &&
+         entry.stage != GplSpirvCacheEntry::StageVertex)) {
+        return;
+    }
+    auto& store = RuntimeSpirv();
+    const RuntimeSpirvKey key{entry.pgm_hash, entry.stage_state_hash, entry.subgroup_size,
+                              entry.stage};
+    std::lock_guard lock{store.mutex};
+    if (store.entries.size() >= MaxRuntimeSpirvEntries ||
+        !store.seen.insert(key).second) {
+        return;
+    }
+    // The lookup ignores the spec constants; the full pipeline record carries them.
+    entry.has_spec_constants = false;
+    entry.sample_shading_enable = false;
+    entry.spec_values = {};
+    store.entries.push_back(std::move(entry));
+    ++store.generation;
+    store.dirty = true;
+}
+
+bool GplSpirvCache::RuntimeDirty() {
+    auto& store = RuntimeSpirv();
+    std::lock_guard lock{store.mutex};
+    return store.dirty;
+}
+
+size_t GplSpirvCache::RuntimeCount() {
+    auto& store = RuntimeSpirv();
+    std::lock_guard lock{store.mutex};
+    return store.entries.size();
+}
+
+bool GplSpirvCache::SaveRuntimeIfDirty(const std::filesystem::path& path,
+                                       const GplStateCacheKey& key) {
+    std::vector<GplSpirvCacheEntry> snapshot;
+    u64 snapshot_generation = 0;
+    {
+        auto& store = RuntimeSpirv();
+        std::lock_guard lock{store.mutex};
+        if (!store.dirty) {
+            return true;
+        }
+        snapshot = store.entries;
+        snapshot_generation = store.generation;
+    }
+    // The in-memory store only holds modules this session compiled. A state seen in another
+    // area earlier would be lost on overwrite, so keep the entries already on disk (a failed
+    // Load means missing or key-mismatched: the session's own set is then the whole truth).
+    std::vector<GplSpirvCacheEntry> disk_entries;
+    if (Load(path, key, disk_entries) && !disk_entries.empty()) {
+        disk_entries.insert(disk_entries.end(), std::make_move_iterator(snapshot.begin()),
+                            std::make_move_iterator(snapshot.end()));
+        snapshot = std::move(disk_entries);
+    }
+    if (!Save(path, key, snapshot)) {
+        return false;
+    }
+    {
+        auto& store = RuntimeSpirv();
+        std::lock_guard lock{store.mutex};
+        if (store.generation == snapshot_generation) {
+            store.dirty = false;
+        }
+    }
+    return true;
+}
+
 bool GplSpirvCache::IsHeaderValid(const std::filesystem::path& path,
                                   const GplStateCacheKey& expected_key) {
     std::error_code ec;
@@ -142,7 +261,7 @@ bool GplSpirvCache::Load(const std::filesystem::path& path, const GplStateCacheK
         return false;
     }
     const u64 file_size = file.GetSize();
-    if (file_size < sizeof(GplSpirvHeader) || file_size > (512ull << 20)) {
+    if (file_size < sizeof(GplSpirvHeader) || file_size > (2048ull << 20)) {
         LOG_WARNING(Render, "gpl_spirv_cache.bin: invalid size {} bytes, invalidating", file_size);
         return false;
     }
