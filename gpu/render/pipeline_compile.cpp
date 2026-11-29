@@ -805,21 +805,32 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         CompileTimer timer{key_hash, std::chrono::steady_clock::now(), BbCompileLog::Kind::Compute};
         ComputePipeline::SerializationSupport ser_data{};
         const auto* v2_descs = sel.v2_descriptors[static_cast<u32>(Shader::SwStage::Compute)];
+        const auto* cs_info = sel.infos[0];
+        if (v2_descs) {
+            // The v2 layout comes from the Plan descriptors, and the dispatch path reads the
+            // stage's Info: both go to the store with the module's key, so the next start
+            // preloads the pipeline instead of translating and linking it at the first dispatch.
+            ser_data.v2_module_key = sel.v2_compute_module_key;
+            ser_data.v2_descriptors = *v2_descs;
+            ser_data.v2_info = PipelineStore::SerializeShaderInfo(*cs_info);
+        }
         if (CompileTrace()) {
-            // A v2 compute pipeline is not persisted either (SaveCompute is skipped below).
-            std::printf("Pipe trace: compute %#llx key=%#llx v2desc=%u persist=%u\n",
+            std::printf("Pipe trace: compute %#llx key=%#llx v2desc=%u v2module=%#llx persist=1\n",
                         static_cast<unsigned long long>(key_hash),
                         static_cast<unsigned long long>(compute_key.value), v2_descs ? 1u : 0u,
-                        v2_descs ? 0u : 1u);
+                        static_cast<unsigned long long>(ser_data.v2_module_key));
         }
-        const auto* cs_info = sel.infos[0];
         const auto cs_mod = sel.modules[0];
         it.value() = std::make_unique<ComputePipeline>(
             instance, scheduler, desc_heap, profile, *pipeline_cache, compute_key, *cs_info,
             cs_mod, ser_data, false, Deferral(), v2_descs);
-        if (!v2_descs) {
-            PipelineStore::SaveCompute(compute_key, ser_data);
-        }
+        PipelineStore::SaveCompute(compute_key, ser_data);
+    } else if (it->second->V2Stages() != 0) {
+        // A v2 pipeline preloaded from the store was built with the Info of the dispatch that
+        // first saved it. Its V#/T#/S# words live in the flattened user data, which the GPU
+        // thread refreshes on this dispatch's program Info; point the stage at that live Info
+        // (the saved copy only supplied the program-static layout at construction).
+        it->second->RebindComputeInfo(*sel.infos[0]);
     }
     return it->second.get();
 }

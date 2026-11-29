@@ -32,6 +32,7 @@
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
 #include "render/pipeline_cache.h"
+#include "render/pipeline_store.h"
 #include "render/raster_internal.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
@@ -753,6 +754,10 @@ void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) 
     }
     selection.modules[0] = entry.module;
     selection.v2_descriptors[stage] = &entry.descriptors;
+    // The store key the pipeline entry names (pipeline_store.h ShaderV2ModuleKey); the module
+    // itself is saved by TryStage when it is translated.
+    selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
+        ShaderV2::StageHash(entry.pgm, stage, entry.state));
     compute_key = HashCombine(compute_key, ComputeSalt ^ entry.state);
     State().bound.fetch_add(1, std::memory_order_relaxed);
 }
@@ -963,12 +968,20 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
                                  subgroup_size == 32 &&
                                  instance.ComputeSubgroupSize(info->pgm_hash) != 32;
         ShaderV2::NoteComputeModuleSubgroupSize(key, info->pgm_hash, subgroup_size, auto_wave32);
+        // Keep the module for the next start: the pipeline entry saved at its first dispatch
+        // names ShaderV2ModuleKey(StageHash(program, Compute, state)), and LoadShaderV2Modules
+        // preloads it before the pipeline keys are read. The key is stable across runs (the
+        // dispatch state and the translator hash are its only inputs).
+        const size_t spirv_words = translation.spirv.size();
+        PipelineStore::SaveShaderV2Module(
+            *info, stage, state, std::move(translation.spirv), entry.descriptors, {}, {}, false,
+            true, {}, false, 0, auto_wave32);
         SetObjectName(device, entry.module,
                       fmt::format("cs_{:016x}_v2", info->pgm_hash));
         std::printf("V2 compute: program %016llx %ux%ux%u translated (%zu words, %zu "
                     "descriptors)\n",
                     static_cast<unsigned long long>(info->pgm_hash), compute.num_thread[0],
-                    compute.num_thread[1], compute.num_thread[2], translation.spirv.size(),
+                    compute.num_thread[1], compute.num_thread[2], spirv_words,
                     entry.descriptors.size());
     } else {
         entry.reason = reason;
@@ -994,6 +1007,38 @@ void PrintSummary() {
     }
     std::scoped_lock lock{State().mutex};
     PrintSummaryLocked();
+}
+
+void AdoptCachedModule(u64 pgm_hash, u64 stage_state, vk::ShaderModule module,
+                       const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+                       u32 subgroup_size, bool auto_wave32) {
+    if (pgm_hash == 0 || module == VK_NULL_HANDLE) {
+        return;
+    }
+    const u64 key = HashCombine(pgm_hash, stage_state);
+    ModuleEntry entry;
+    entry.ok = true;
+    entry.module = module;
+    entry.descriptors = descriptors;
+    entry.state = stage_state;
+    entry.pgm = pgm_hash;
+    {
+        std::scoped_lock lock{CacheMutex()};
+        if (!Cache().try_emplace(key, std::move(entry)).second) {
+            return; // a translated module of this state is already here (the first one wins)
+        }
+    }
+    // The same record the translation path writes; the dispatch's ComputePipeline asks it for
+    // the wave the driver must use.
+    ShaderV2::NoteComputeModuleSubgroupSize(key, pgm_hash, subgroup_size, auto_wave32);
+}
+
+void ForgetCachedModules() {
+    // The borrowed vk handles are about to be destroyed with PipelineCache::v2_modules (the
+    // startup rebuild path); the entries compiled in this session are dropped too, but a draw
+    // has not run yet.
+    std::scoped_lock lock{CacheMutex()};
+    Cache().clear();
 }
 
 } // namespace ShaderV2Compute

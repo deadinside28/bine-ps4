@@ -22,6 +22,7 @@
 #include "render/pipeline_cache.h"
 #include "render/pipeline_store.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_compute.h"
 #include "shader/info.h"
 #include "shim/bbport_contributors.h"
 #include "vulkan/instance.h"
@@ -135,6 +136,8 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
     reader.Read(pgm_hash);
     reader.Read(sw_stage);
     reader.Read(stage_state);
+    module.pgm_hash = pgm_hash;
+    module.stage_state = stage_state;
     module.sw_stage = sw_stage;
     u64 made_key{};
     reader.Read(made_key);
@@ -225,7 +228,19 @@ u32 PipelineCache::LoadShaderV2Modules() {
                 cached.auto_wave32 = loaded.wave32;
                 ShaderV2::NoteModuleSubgroupSize(loaded.key, cached.subgroup_size,
                                                  cached.auto_wave32);
-                v2_modules.emplace(loaded.key, std::move(cached));
+                auto [slot, inserted] = v2_modules.emplace(loaded.key, std::move(cached));
+                if (!inserted) {
+                    return;
+                }
+                // A compute module is not looked up through a pipeline key (its stage hash has
+                // no GraphicsPipelineKey): hand it to the compute binder's own cache so the
+                // first dispatch of the level selects it instead of translating it again.
+                if (loaded.sw_stage == u32(Shader::SwStage::Compute)) {
+                    ShaderV2Compute::AdoptCachedModule(
+                        loaded.pgm_hash, loaded.stage_state, slot->second.module,
+                        slot->second.descriptors, slot->second.subgroup_size,
+                        slot->second.auto_wave32);
+                }
                 v2_checked.insert(loaded.key);
                 ++num_v2_modules;
             } catch (const std::exception& e) {

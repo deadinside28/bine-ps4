@@ -664,6 +664,11 @@ void PipelineCache::QueueImportedCompute(ShaderImport& state, Serialization::Arc
     key.Deserialize(ar);
     ComputePipeline::SerializationSupport ser{};
     ser.Deserialize(ar);
+    if (ser.v2_module_key != 0) {
+        // The imported state's v2 module is merged by ImportShaderV2Modules; the pipeline is
+        // saved under this key at its first dispatch (the v2 path of LoadComputePipeline).
+        return;
+    }
     std::vector<u8> meta_bytes;
     BbCache::BlobStore::Instance().Load(BbCache::BlobType::ShaderMeta, Hex(key.value), meta_bytes);
     if (meta_bytes.empty() || compute_pipelines.contains(key)) {
