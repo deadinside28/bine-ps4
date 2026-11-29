@@ -17,6 +17,7 @@
 #include "render/game_vk_state.h"
 #include "render/pipeline.h"
 #include "render/pipeline_common.h"
+#include "render/gpl_pipeline_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/pipeline_rendering_formats.h"
 #include "bine_dev_inspector.h"
@@ -667,15 +668,14 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
             fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
     };
 
-    // 1. Vertex Input library
+    // 1. Vertex Input key
     const GplVertexInputKey vi_key{
         .topology = GcnToVk::PrimitiveType(key.prim_type),
         .primitive_restart_enable = false,
         .vertex_input_dynamic_state = instance.IsVertexInputDynamicState(),
     };
-    const vk::Pipeline vi_lib = gpl_manager.GetOrCreateVertexInput(vi_key, cache);
 
-    // 2. Pre-Rasterization library
+    // 2. Pre-Rasterization key
     const auto resolve_subgroup = [&](vk::ShaderStageFlagBits stage, u32 sw) -> std::optional<u32> {
         if ((key.v2_stages & (1u << sw)) != 0 &&
             ShaderV2::IsWave32ModuleKey(key.stage_hashes[sw]) &&
@@ -717,9 +717,8 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         .vs_module = modules[kVs],
         .vs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eVertex, kVs),
     };
-    const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache);
 
-    // 3. Fragment Shader library
+    // 3. Fragment Shader key
     const u64 fs_stage_state = ready_module_stage_states[kFs] != 0
                                    ? ready_module_stage_states[kFs]
                                    : v2_ready_stage_states[kFs];
@@ -737,9 +736,8 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         .sample_shading_enable = static_cast<bool>(sdata.multisampling.sampleShadingEnable),
         .has_spec_constants = true,
     };
-    const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache);
 
-    // 4. Fragment Output library
+    // 4. Fragment Output key
     PipelineRenderingFormats rendering_formats;
     FillPipelineRenderingFormats(instance, key, rendering_formats);
     GplFragmentOutputDesc fo_desc{};
@@ -761,36 +759,80 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         .sample_shading_enable = static_cast<bool>(sdata.multisampling.sampleShadingEnable),
         .blend_hash = GplManager::HashBlendState(fo_desc, key.num_color_attachments),
     };
+
+    const GplFullPipelineKey full_key{vi_key, pr_key, fs_key, fo_key};
+    const auto note_subgroup = [&] {
+        if (key.v2_stages != 0) {
+            const bool any_wave32 = (pr_desc.vs_subgroup_size && *pr_desc.vs_subgroup_size == 32u) ||
+                                    (fs_desc.fs_subgroup_size && *fs_desc.fs_subgroup_size == 32u);
+            ShaderV2::NotePipelineSubgroupSize(any_wave32);
+        }
+    };
+
+    if (auto opt_pipe = gpl_manager.FindOptimized(full_key)) {
+        gpl_shared_pipeline = std::move(opt_pipe);
+        active_handle.store(static_cast<VkPipeline>(**gpl_shared_pipeline),
+                            std::memory_order_release);
+        note_subgroup();
+        pick_support = sdata;
+        pick_modules = modules;
+        driver_cache = cache;
+        return true;
+    }
+
+    // Record unknown full pipeline state so the next precompile LTO-links it ahead of time.
+    {
+        GplPipelineStateEntry rec{};
+        rec.vi_key = vi_key;
+        rec.pr_key = pr_key;
+        rec.vs_pgm_hash = stages[kVs]->pgm_hash;
+        rec.vs_stage_state_hash = vs_stage_state;
+        rec.vs_subgroup_size = pr_desc.vs_subgroup_size.value_or(
+            instance.SubgroupSize(vk::ShaderStageFlagBits::eVertex));
+        rec.fs_key = fs_key;
+        rec.fs_pgm_hash = stages[kFs]->pgm_hash;
+        rec.fs_stage_state_hash = fs_stage_state;
+        rec.fs_subgroup_size = fs_desc.fs_subgroup_size.value_or(
+            instance.SubgroupSize(vk::ShaderStageFlagBits::eFragment));
+        rec.fs_spec_values = fs_desc.spec_values;
+        rec.fo_key = fo_key;
+        rec.fo_desc = fo_desc;
+        GplPipelineStateCache::Global().RecordPipeline(std::move(rec));
+    }
+
+    const vk::Pipeline vi_lib = gpl_manager.GetOrCreateVertexInput(vi_key, cache);
+    const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache);
+    const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache);
     const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache);
 
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
     active_handle.store(static_cast<VkPipeline>(*pipeline), std::memory_order_release);
 
-    if (key.v2_stages != 0) {
-        const bool any_wave32 = (pr_desc.vs_subgroup_size && *pr_desc.vs_subgroup_size == 32u) ||
-                                (fs_desc.fs_subgroup_size && *fs_desc.fs_subgroup_size == 32u);
-        ShaderV2::NotePipelineSubgroupSize(any_wave32);
-    }
+    note_subgroup();
     SetObjectName(device, *pipeline, "Graphics Pipeline (GPL) {}", GetDebugString());
 
     if (gpl_manager.RetainsLtoInfo()) {
         gpl_lto_state = std::make_shared<GplLtoState>();
         gpl_manager.EnqueueLtoTask(
-            [this, &gpl_manager, lto_state = gpl_lto_state, vi_lib, pr_lib, fs_lib, fo_lib,
-             layout, cache]() {
+            [this, &gpl_manager, lto_state = gpl_lto_state, full_key, vi_lib, pr_lib, fs_lib,
+             fo_lib, layout, cache]() {
                 vk::UniquePipeline lto_pipe =
                     gpl_manager.LinkOptimized(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
                 if (!lto_pipe) {
                     return;
                 }
+                auto shared_opt = std::make_shared<vk::UniquePipeline>(std::move(lto_pipe));
+                gpl_manager.StoreOptimized(full_key, shared_opt);
                 std::scoped_lock lk{lto_state->mutex};
                 if (!lto_state->alive.load(std::memory_order_acquire)) {
                     return;
                 }
-                std::swap(pipeline, lto_pipe);
-                active_handle.store(static_cast<VkPipeline>(*pipeline), std::memory_order_release);
+                gpl_shared_pipeline = std::move(shared_opt);
+                vk::UniquePipeline old_pipe = std::move(pipeline);
+                active_handle.store(static_cast<VkPipeline>(**gpl_shared_pipeline),
+                                    std::memory_order_release);
                 const u64 retire_frame = BbStats::gpu_frames.load(std::memory_order_relaxed) + 4;
-                gpl_manager.RetirePipeline(std::move(lto_pipe), retire_frame);
+                gpl_manager.RetirePipeline(std::move(old_pipe), retire_frame);
             });
     }
 

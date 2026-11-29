@@ -434,7 +434,8 @@ inline std::atomic<std::uint64_t> dedup_pipe{0}, dedup_push{0}, dedup_set0{0}, d
     dedup_vb{0}, dedup_ib{0};
 /// GPL fast-link & library cache telemetry (render/pipeline_gpl.cpp).
 inline std::atomic<std::uint64_t> gpl_fast_links{0}, gpl_fast_link_total_ns{0},
-    gpl_optimized_links{0}, gpl_lib_hits{0}, gpl_lib_misses{0},
+    gpl_optimized_links{0}, gpl_optimized_hits{0}, gpl_optimized_link_total_ns{0},
+    gpl_lib_hits{0}, gpl_lib_misses{0},
     gpl_pre_raster_hits{0}, gpl_pre_raster_misses{0},
     gpl_fs_hits{0}, gpl_fs_misses{0};
 } // namespace BbStats

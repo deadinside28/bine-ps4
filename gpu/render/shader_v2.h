@@ -180,6 +180,7 @@ enum class ReadyResourceDetail : u8 {
 /// The v2 module key half of BindlessWanted: a module built for the arrays and one built with
 /// the per-slot descriptors must never share a cache entry.
 [[nodiscard]] u64 BindlessStageState(const Shader::Info& info, u64 stage_state);
+[[nodiscard]] u64 BindlessStageStateForFragment(u64 pgm_hash, u64 stage_state);
 
 /// The formats of the stage's formatted V# buffers (info.buffers with is_formatted). A
 /// BUFFER_*_FORMAT_* load lowers to unpack/conversion code chosen by the draw's V# format, so
@@ -658,6 +659,13 @@ void NoteRefusal(std::string reason);
                                  bool multistage = false,
                                  const GcnV2::Spirv::ReadyInfo* ready = nullptr,
                                  std::optional<bool> vsharp_writable_override = std::nullopt);
+
+/// Builds the runtime ReadyInfo matching `CompileV2Module` for the current device/profile.
+[[nodiscard]] GcnV2::Spirv::ReadyInfo BuildRuntimeReadyInfo(const Shader::Profile& profile,
+                                                             bool ready = true,
+                                                             bool pulled = false,
+                                                             bool multistage = false,
+                                                             bool stage_scene_mip_bias = false);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,
 /// and two v2 programs (or one program with different vertex state) never share a pipeline.

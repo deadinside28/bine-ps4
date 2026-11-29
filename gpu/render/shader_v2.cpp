@@ -669,6 +669,18 @@ u64 BindlessStageState(const Shader::Info& info, u64 stage_state) {
                        0x424E444C45535331ull | (BindlessAll() ? (1ull << 63) : 0ull));
 }
 
+u64 BindlessStageStateForFragment(u64 pgm_hash, u64 stage_state) {
+    if (!Bindless::Requested() || !Bindless::Available() || !GcnV2::Inject::Empty()) {
+        return stage_state;
+    }
+    const HashList& list = BindlessAllowedHashes();
+    if (!list.all && std::ranges::find(list.hashes, pgm_hash) == list.hashes.end()) {
+        return stage_state;
+    }
+    return HashCombine(stage_state,
+                       0x424E444C45535331ull | (BindlessAll() ? (1ull << 63) : 0ull));
+}
+
 namespace {
 
 /// A buffer format as one key word: the module's unpack and conversion code depend on all of it.
