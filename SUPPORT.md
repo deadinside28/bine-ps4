@@ -60,7 +60,8 @@ builds. A missing or damaged signature is shown as an unofficial build, never as
 
 For a frame-time or FPS problem, start with `BB_FRAME_STATS=1` and `BB_SECTIONS=1`, and say which
 scene, save, resolution, upscaler, frame cap and flags were used. One run is not a measurement:
-see the A/B protocol in [CONTRIBUTING.md](CONTRIBUTING.md).
+alternate the changed flag, keep the scene and flags fixed, and compare several pairs rather than
+one run.
 
 ## Collect logs with one command
 

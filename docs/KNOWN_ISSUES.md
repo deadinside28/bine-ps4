@@ -38,7 +38,7 @@ host's NVIDIA userspace libraries.
 
 **Cause:** the bundled loader/EGL vendor setup does not expose the host NVIDIA EGL/vendor files
 on every host. The investigation in
-[NVIDIA_startup_2026-10-17.ru.md](NVIDIA_startup_2026-10-17.ru.md) traced a zero call into
+NVIDIA_startup_2026-10-17.ru.md traced a zero call into
 `libnvidia-eglcore`, but the root cause was not confirmed; this is a packaging/loader problem, not
 a game bug.
 
@@ -62,7 +62,7 @@ export), so live resolution changes cannot rebuild the targets in place.
 **Workaround:** set the resolution/preset and restart the game; the new size applies at start.
 The 0.7 release fixed the related FPS drop when changing resolution live, but the next-start rule
 remains for these GPUs. See [bloodborne/README.md:212](bloodborne/README.md#L212) and
-[CHANGES_0.7.md:125](CHANGES_0.7.md#L125).
+CHANGES_0.7.md:125.
 
 ## FSR 4 on a GTX 1060 (one report): black window
 
@@ -90,8 +90,8 @@ chip name.
 **Workaround:** let `run.sh` set `RADV_DEBUG=nohiz`; do not override `RADV_DEBUG` yourself unless
 you need another RADV option. `BB_AUTO_NOHIZ=0` disables the automatic setting. Polaris support is
 still marked **unverified** in 0.7: report the exact card, driver and log. See
-[run.sh:199](../run.sh#L199), [CHANGES_0.5.md:65](CHANGES_0.5.md#L65) and
-[CHANGES_0.7.md:153](CHANGES_0.7.md#L153).
+[run.sh:199](../run.sh#L199), CHANGES_0.5.md:65 and
+CHANGES_0.7.md:153.
 
 ## 4 GB VRAM: tight memory, allocation failures and crashes
 
@@ -104,16 +104,16 @@ issue-review note says it was not only an out-of-memory condition.
 memory model frees unused copies and, on cards up to 4 GiB, promotes at most 32 MiB per frame by
 default (`BB_PROMOTE_MB_PER_FRAME`). This addresses the reported allocation failure and the
 old-model accumulation, but 4 GB remains tight. The old model could accumulate copies until VRAM
-was full after an hour or two; it is removed in 0.7 ([CHANGES_0.7.md:146](CHANGES_0.7.md#L146)).
+was full after an hour or two; it is removed in 0.7 (CHANGES_0.7.md:146).
 
 **Workaround:** lower the output/render resolution and texture quality; close other GPU-heavy
 applications. Turn on `BB_FRAME_STATS=1` and read the `Memory:` line (VRAM, GTT, RSS, images and
 guest blocks) to see whether VRAM is actually exhausted. `BB_VRAM_LIMIT_MB=N` caps the budget the
 port uses (a diagnostic for small-VRAM behaviour), and `BB_GC_BUDGET_MB=N` caps the texture cache.
 If allocation still fails, attach the log: do not assume every code-23 crash is an OOM. See
-[CHANGES_0.51.md:34](CHANGES_0.51.md#L34), [CHANGES_0.6.md:129](CHANGES_0.6.md#L129),
-[CHANGES_after_0.5.md:42](CHANGES_after_0.5.md#L42),
-[GitHub_review_2026-10-18.ru.md:52](GitHub_review_2026-10-18.ru.md#L52) and
+CHANGES_0.51.md:34, CHANGES_0.6.md:129,
+CHANGES_after_0.5.md:42,
+GitHub_review_2026-10-18.ru.md:52 and
 [ENVIRONMENT.md:327](ENVIRONMENT.md#L327).
 
 ## Texture packs and large mods: crash or flicker at load
@@ -142,7 +142,7 @@ root cause is not stated in the release notes.
 **Workaround:** lower the preset/resolution, keep the driver current, and report the scene with
 the collector archive. The port already sets a *prefer maximum performance* profile for
 `bb-probe.exe` unless you chose a mode in NVIDIA's Control Panel (`BB_NV_POWER=0` leaves it
-alone). See [CHANGES_0.7.md:153](CHANGES_0.7.md#L153) and
+alone). See CHANGES_0.7.md:153 and
 [bloodborne/README.md:462](bloodborne/README.md#L462).
 
 ## Rare guest fault at `0x263b8e7` (bug #32)
@@ -152,7 +152,7 @@ alone). See [CHANGES_0.7.md:153](CHANGES_0.7.md#L153) and
 **Cause:** unknown; the issue is still open in 0.7.
 
 **Workaround:** none. Keep the log and the save/route that led to it; a reproducible scene is the
-only way to move this forward. See [CHANGES_0.7.md:155](CHANGES_0.7.md#L155).
+only way to move this forward. See CHANGES_0.7.md:155.
 
 ## Windows package in `Program Files`: settings, logs or saves are not written
 
