@@ -82,7 +82,8 @@ enum {
     /* Pass metadata hints: skinning-driven characters and cel-shading / outline passes may move
      * or switch shading at a pixel without a trustworthy motion vector. */
     BINE_UPSCALER_FLAG_SKINNING_HINT = 1u << 5,
-    BINE_UPSCALER_FLAG_CEL_SHADING_HINT = 1u << 6
+    BINE_UPSCALER_FLAG_CEL_SHADING_HINT = 1u << 6,
+    BINE_UPSCALER_FLAG_DUPLICATE_FRAME = 1u << 7
 };
 
 /* One image of a dispatch. The plugin transitions colour/depth inputs to GENERAL before calling
@@ -100,6 +101,14 @@ typedef struct bine_upscaler_image_t {
     uint32_t flags; /* BINE_UPSCALER_IMAGE_* */
     uint32_t reserved;
 } bine_upscaler_image_t;
+
+/* bine_upscaler_dispatch_t::backend_flags */
+enum {
+    BINE_UPSCALER_BACKEND_FLAG_NONE = 0u,
+    BINE_UPSCALER_BACKEND_FLAG_ENABLE_SHARPENING = 1u << 0,
+    BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE = 1u << 1,
+    BINE_UPSCALER_BACKEND_FLAG_DEPTH_INFINITE = 1u << 2
+};
 
 /* Everything one upscale call carries. Assets are passed by the host at init (the same directory
  * the `fsr4_assets_dir`/BINE_FSR4_ASSETS_DIR profile key names); the dispatch repeats the string
@@ -139,6 +148,18 @@ typedef struct bine_upscaler_dispatch_t {
     uint32_t output_height;
     /* Append-only: full 64-bit frame index (use bine_upscaler_dispatch_frame_index()). */
     uint64_t frame_index_u64;
+    /* Append-only: frame timing, exposure, RCAS sharpness and camera projection metadata. */
+    float frame_time_ms;    /* <= 0 means unknown */
+    float pre_exposure;     /* <= 0 means 1.0 */
+    float sharpness;        /* [0, 1] RCAS sharpness; < 0 means disabled/default */
+    float camera_near;      /* <= 0 means unknown */
+    float camera_far;       /* <= 0 means unknown */
+    float camera_fov_v_rad; /* <= 0 means unknown */
+    uint32_t backend_flags; /* BINE_UPSCALER_BACKEND_FLAG_* */
+    uint32_t reserved2;
+    /* Append-only: optional game exposure and transparency/composition mask. */
+    bine_upscaler_image_t exposure;
+    bine_upscaler_image_t transparency_compose;
 } bine_upscaler_dispatch_t;
 
 typedef void (*bine_upscaler_log_fn_t)(void *user_data, int level, const char *message);
@@ -208,9 +229,15 @@ BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, render_width) ==
                             "upscaler dispatch: extents follow the five image slots");
 BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, frame_index_u64) % 8u == 0u,
                             "upscaler dispatch: frame_index_u64 must be 8-byte aligned");
+BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, reserved2) ==
+                                offsetof(bine_upscaler_dispatch_t, frame_index_u64) + 36u,
+                            "upscaler dispatch: metadata tail must stay packed");
+BINE_UPSCALER_STATIC_ASSERT(offsetof(bine_upscaler_dispatch_t, exposure) ==
+                                offsetof(bine_upscaler_dispatch_t, reserved2) + 4u,
+                            "upscaler dispatch: exposure follows reserved2");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_dispatch_t) ==
-                                offsetof(bine_upscaler_dispatch_t, frame_index_u64) + 8u,
-                            "upscaler dispatch: no hidden tail padding after frame_index_u64");
+                                offsetof(bine_upscaler_dispatch_t, transparency_compose) + 48u,
+                            "upscaler dispatch: no hidden tail padding after transparency_compose");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_host_v1_t) == 80u,
                             "upscaler host v1: stable size on x86-64 and x86-32");
 BINE_UPSCALER_STATIC_ASSERT(sizeof(bine_upscaler_backend_v1_t) == 48u,
@@ -251,6 +278,8 @@ static inline void bine_upscaler_dispatch_init(bine_upscaler_dispatch_t *dispatc
     bine_upscaler_image_init(&dispatch->motion);
     bine_upscaler_image_init(&dispatch->reactive);
     bine_upscaler_image_init(&dispatch->output);
+    bine_upscaler_image_init(&dispatch->exposure);
+    bine_upscaler_image_init(&dispatch->transparency_compose);
 }
 
 static inline uint64_t bine_upscaler_dispatch_frame_index(const bine_upscaler_dispatch_t *dispatch) {
