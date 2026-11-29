@@ -255,6 +255,7 @@ bool CommandProcessor::IsGpuIdle() const {
 }
 
 void CommandProcessor::RunCommands() {
+    const BinePs4::GameVkProfScope bine_run_commands_prof{BineVkProf::Bucket::RunCommands};
     while (num_commands) {
         BinePs4::UniqueFunction<void()> command;
         {

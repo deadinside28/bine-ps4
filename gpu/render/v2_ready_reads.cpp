@@ -670,6 +670,8 @@ void PrintSummary() {
 namespace Vulkan {
 
 void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
+    const GameVkDirect::DirectProfScope bine_wait_ready_prof{
+        GameVkDirect::DirectProf::WaitReadyReads};
     FlushPendingGameVkSpans();
     if (!V2Ready::Available() || size == 0) {
         return;
@@ -735,6 +737,8 @@ void Rasterizer::ReadyReadAttribution(VAddr address, u64 size, u64* chunk_tick, 
 }
 
 void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
+    const GameVkDirect::DirectProfScope bine_wait_ready_prof{
+        GameVkDirect::DirectProf::WaitReadyReads};
     if (!V2Ready::Available() || size == 0) {
         return;
     }

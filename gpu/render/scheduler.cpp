@@ -1432,6 +1432,8 @@ std::string Scheduler::DescribeOrdered() {
 }
 
 u64 Scheduler::Flush(SubmitInfo& info) {
+    const GameVkDirect::DirectProfScope bine_sched_flush_prof{
+        GameVkDirect::DirectProf::SchedulerFlush};
     if (S().secondary) [[unlikely]] {
         // A submission cannot be recorded from inside the secondary: leave the capture first (the
         // caller's buffer is discarded by its owner) and let the submission be recorded on the
@@ -1474,6 +1476,8 @@ void Scheduler::Finish() {
 }
 
 void Scheduler::Wait(u64 tick) {
+    const GameVkDirect::DirectProfScope bine_wait_fence_prof{
+        GameVkDirect::DirectProf::WaitFence};
     if (tick >= CurrentTick()) {
         Flush(); // the tick is the one being recorded: nothing would ever signal it
     }
@@ -1615,6 +1619,8 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
     };
     vk::Result result;
     {
+        const GameVkDirect::DirectProfScope bine_queue_submit_prof{
+            GameVkDirect::DirectProf::QueueSubmit};
         SubmitLock queue_lock{QueueMutex(), "scheduler.queue-submit"};
         for (auto& operation : info.before_submit) {
             operation();
