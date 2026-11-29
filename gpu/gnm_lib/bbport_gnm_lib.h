@@ -83,6 +83,7 @@ std::uint32_t FindImplementationTag(const char* name);
 std::size_t NeededCount();
 const char* NeededName(std::size_t index);
 CoverageStats LastCoverage();
+void ReportGameVkHooks();
 
 /// Finds the registered implementations in the image and hooks them. The caller has already
 /// checked the image bytes against the first 1.09 build where applicable; this scans only the

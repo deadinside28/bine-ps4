@@ -12,6 +12,7 @@
 
 #include "bbport_free_check.h"
 #include "cp/command_processor.h"
+#include "cp/cp_game_vk_profile.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_tasks.h"
@@ -173,6 +174,11 @@ bool Pipelined(Op op, const u32* body) {
 } // namespace
 
 CommandProcessor::Status CommandProcessor::RunCompute(Work& work) {
+    return ProfilePm4() ? RunComputeImpl<true>(work) : RunComputeImpl<false>(work);
+}
+
+template <bool Profile>
+CommandProcessor::Status CommandProcessor::RunComputeImpl(Work& work) {
     auto& ring = asc_queues[BinePs4::SlotId{work.queue - 1}];
     Walk& walk = work.walk;
     if (!work.started) {
@@ -230,7 +236,11 @@ CommandProcessor::Status CommandProcessor::RunCompute(Work& work) {
             UNREACHABLE_MSG("compute: PM4 type {} packet ({:#x})", header >> 30, header);
         }
         const u32 body_words = Header{header}.BodyWords();
-        switch (Compute(work, level, packet, body_words)) {
+        Pm4ProfileScope<Profile> opcode_prof;
+        opcode_prof.Start(header);
+        const Step step = Compute(work, level, packet, body_words);
+        opcode_prof.Finish(step != Step::Wait);
+        switch (step) {
         case Step::Wait:
             return Status::Wait;
         case Step::Moved: // an indirect buffer pushed (the level advanced)

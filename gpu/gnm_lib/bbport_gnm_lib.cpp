@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <thread>
 #include <vector>
@@ -49,6 +50,20 @@ constexpr ImportedNeeded kImportedNeeded[] = {
     {"dcb.drawIndirect", "4v+otIIdjqg"},
     {"dcb.dispatch", "0BzLGljcwBo"},
     {"dcb.dispatchIndirect", "Z43vKp5k7r0"},
+    {"sceGnmDispatchIndirectOnMec", "wED4ZXCFJT0"},
+    {"sceGnmComputeWaitOnAddress", "ffrNQOshows"},
+    {"sceGnmSetCsShader", "KXltnCwEJHQ"},
+    {"sceGnmSetCsShaderWithModifier", "Kx-h-nWQJ8A"},
+    {"sceGnmInsertDingDongMarker", "NfvOrNzy6sk"},
+    {"sceGnmInsertPopMarker", "7qZVNgEu+SY"},
+    {"sceGnmInsertPushColorMarker", "aPIZJTXC+cU"},
+    {"sceGnmInsertPushMarker", "W1Etj-jlW7Y"},
+    {"sceGnmInsertSetMarker", "jiItzS6+22g"},
+    {"sceGnmSubmitAndFlipCommandBuffers", "xbxNatawohc"},
+    {"sceGnmSubmitAndFlipCommandBuffersForWorkload", "Ga6r7H6Y0RI"},
+    {"sceGnmSubmitCommandBuffers", "zwY0YV91TTI"},
+    {"sceGnmSubmitCommandBuffersForWorkload", "jRcI8VcgTz4"},
+    {"sceGnmSubmitDone", "yvZ73uQUqrk"},
 };
 constexpr std::uint32_t kImportedNeededCount =
     sizeof(kImportedNeeded) / sizeof(kImportedNeeded[0]);
@@ -78,6 +93,13 @@ bool g_replace[kMaxImplementations]{};
 bool g_hooked[kMaxImplementations]{};
 std::uint32_t g_matched_sdk[kMaxImplementations]{};
 CoverageStats g_last_coverage{0, std::uint32_t(kNeededCount), 0, 0, 0, 0, 0, 0};
+struct HookReportRow {
+    std::uint32_t sdk;
+    const char* name;
+    const char* status;
+};
+std::mutex g_hook_report_mutex;
+std::vector<HookReportRow> g_hook_report;
 
 void __attribute__((sysv_abi)) Dispatch(std::uint64_t tag, const Core::GuestRegisterSnapshot* registers) {
     if (tag >= g_implementation_count) {
@@ -410,6 +432,18 @@ CoverageStats LastCoverage() {
     return g_last_coverage;
 }
 
+void ReportGameVkHooks() {
+    std::vector<HookReportRow> rows;
+    {
+        std::scoped_lock lock{g_hook_report_mutex};
+        rows.swap(g_hook_report);
+    }
+    for (const auto& row : rows) {
+        std::printf("Game VK direct libGnm hook: SDK 0x%08x %s %s\n",
+                    row.sdk, row.name, row.status);
+    }
+}
+
 void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
                 const ImageRange* ranges, std::uint64_t range_count) {
     std::vector<BbGnmSignatures::Range> executable;
@@ -436,6 +470,15 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
 
     std::uint32_t installed = 0;
     std::uint32_t sharp_hooks_mask = 0;
+    const auto* game_vk = BinePs4::GameVk();
+    const bool report_hooks = game_vk && game_vk->profile_enabled && game_vk->report_enabled &&
+                              game_vk->profile_enabled() && game_vk->report_enabled();
+    std::vector<HookReportRow> hook_report;
+    const auto report_hook = [&](const char* name, const char* status) {
+        if (report_hooks) {
+            hook_report.push_back({sdk, name, status});
+        }
+    };
     const auto sharp_bit_for = [](const char* name) -> std::uint32_t {
         if (!name) {
             return 0;
@@ -476,6 +519,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         const BbGnmSignatures::Match* match = FindMatch(matches, implementation, sdk);
         if (!match) {
             std::printf("libGnm: %s not found in this image\n", implementation.name);
+            report_hook(implementation.name, "not_found");
             continue;
         }
         g_matched_sdk[index] = match->sdk;
@@ -506,6 +550,7 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer &&
             !sharp_ready && !hook_direct_dcb) {
             g_hooked[index] = true;
+            report_hook(implementation.name, "matched_only");
             continue;
         }
         const std::span<const std::uint8_t> prologue(match->hook, match->hook_length);
@@ -526,13 +571,38 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
             ++installed;
             g_hooked[index] = true;
             sharp_hooks_mask |= sharp_bit;
+            report_hook(implementation.name,
+                        replace ? "replace" : (fast ? "observe_fast" : "observe"));
             std::printf("libGnm: %s at 0x%llx (%s)\n", implementation.name,
                         static_cast<unsigned long long>(match->address),
                         g_replace[index] ? "replace" : (fast ? "observe, fast" : "observe"));
         } else {
+            report_hook(implementation.name, "install_failed");
             std::printf("libGnm: hook for %s at 0x%llx failed\n", implementation.name,
                         static_cast<unsigned long long>(match->address));
         }
+    }
+    if (report_hooks) {
+        for (const auto& entry : kImportedNeeded) {
+            report_hook(entry.name, CoveredByImport(entry.name) ? "driver_import" : "not_imported");
+        }
+        for (const auto& entry : kNeeded) {
+            if (FindImplementation(entry.name) || CoveredByImport(entry.name)) {
+                continue;
+            }
+            const auto* elsewhere = FindCoveredElsewhere(entry.name, sdk);
+            if (!elsewhere) {
+                report_hook(entry.name, "no_implementation");
+                continue;
+            }
+            switch (elsewhere->reason) {
+            case kCoveredInline: report_hook(entry.name, "inline"); break;
+            case kCoveredAtUse: report_hook(entry.name, "at_use"); break;
+            case kNotNeeded: report_hook(entry.name, "unused"); break;
+            }
+        }
+        std::scoped_lock lock{g_hook_report_mutex};
+        g_hook_report.insert(g_hook_report.end(), hook_report.begin(), hook_report.end());
     }
     const auto sharp_covered = [&](const char* name, std::uint32_t bit) {
         if ((sharp_hooks_mask & bit) != 0 || CoveredByImport(name)) {

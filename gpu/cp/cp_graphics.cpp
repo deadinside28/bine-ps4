@@ -20,6 +20,7 @@
 #include "bbport_free_check.h"
 #include "bbport_write_log.h"
 #include "cp/command_processor.h"
+#include "cp/cp_game_vk_profile.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_tasks.h"
@@ -264,6 +265,7 @@ void NoteCondExecForm(u32 body_words, const u32* packet, const u32* body) {
 
 // ---- Submission start and end ----------------------------------------------------------------
 
+template <bool Profile>
 void CommandProcessor::BeginGraphics(Work& work) {
     const BinePs4::GameVkProfScope bine_begin_graphics_prof{
         BineVkProf::Bucket::BeginGraphics};
@@ -282,7 +284,7 @@ void CommandProcessor::BeginGraphics(Work& work) {
     if (!work.ccb.empty()) {
         work.ce.Push(work.ccb, 0);
         work.ce_started = true;
-        RunConstantEngine(work);
+        RunConstantEngine<Profile>(work);
     }
     // BB_PM4_SELFTEST: test packets before and after the submission, as indirect buffers.
     Pm4SelfTest::Injection selftest{};
@@ -321,6 +323,7 @@ void CommandProcessor::BeginGraphics(Work& work) {
     }
 }
 
+template <bool Profile>
 void CommandProcessor::EndGraphics(Work& work) {
     // A pending run of recorded same-pass spans is GPU work of this submission: it must execute
     // before the submission is retired/fenced.
@@ -330,7 +333,7 @@ void CommandProcessor::EndGraphics(Work& work) {
     // The constant engine's buffer to its end.
     {
         const BinePs4::GameVkProfScope bine_end_ce_prof{BineVkProf::Bucket::EndCe};
-        while (work.ce_started && RunConstantEngine(work) == Status::Wait) {
+        while (work.ce_started && RunConstantEngine<Profile>(work) == Status::Wait) {
         }
     }
     if (work.seq == NoSeq) {
@@ -394,6 +397,7 @@ CommandProcessor::CpFastPath CommandProcessor::FastPathMode() {
     return mode;
 }
 
+template <bool Profile>
 bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     const u32* const start_at = level.at;
     const u32* at = start_at;
@@ -422,7 +426,9 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     static thread_local std::vector<u32> saved_values;
     static thread_local std::vector<u32> wanted_values;
 
+    Pm4ProfileScope<Profile> opcode_prof;
     const auto consume = [&](const u32* packet, u32 header, u32 words) {
+        opcode_prof.Finish();
         level.prev_at = packet;
         level.prev_header = header; // as read and walked, not as memory holds it now
         at = packet + words;
@@ -556,6 +562,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         }
         const u32* body = at + 1;
         bool stop = false;
+        opcode_prof.Start(header, body);
         switch (h.Opcode()) {
         case Op::Nop:
             if (body_words == 1) {
@@ -630,8 +637,13 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
 }
 
 CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
+    return ProfilePm4() ? RunGraphicsImpl<true>(work) : RunGraphicsImpl<false>(work);
+}
+
+template <bool Profile>
+CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
     if (!work.started) {
-        BeginGraphics(work);
+        BeginGraphics<Profile>(work);
     }
     Walk& walk = work.walk;
     const CpFastPath fast_mode = FastPathMode();
@@ -838,7 +850,7 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             bool handled;
             {
                 BINE_PS4_SECTION(CRegs);
-                handled = FastPackets(work, level, fast_mode);
+                handled = FastPackets<Profile>(work, level, fast_mode);
             }
             if (handled) {
                 continue;
@@ -984,7 +996,10 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             BbGnmShadow::SetPortTaskContext(level.stamp, GuestPacket(level, level.at));
             const BinePs4::GameVkProfScope bine_packet_switch_prof{
                 BineVkProf::Bucket::PacketSwitch};
-            step = Graphics(work, level, level.at, body_words);
+            Pm4ProfileScope<Profile> opcode_prof;
+            opcode_prof.Start(header, level.at + 1);
+            step = Graphics<Profile>(work, level, level.at, body_words);
+            opcode_prof.Finish(step != Step::Wait);
         }
         switch (step) {
         case Step::Next:
@@ -1002,12 +1017,13 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             return Status::Wait;
         }
     }
-    EndGraphics(work);
+    EndGraphics<Profile>(work);
     return Status::Done;
 }
 
 // ---- Graphics packets ------------------------------------------------------------------------
 
+template <bool Profile>
 CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, const u32* packet,
                                                   u32 body_words) {
     const u32 header = packet[0];
@@ -1420,7 +1436,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         {
             const BinePs4::GameVkProfScope bine_wait_ce_prof{BineVkProf::Bucket::WaitCe};
             while (cblock.ce_count <= cblock.de_count && work.ce_started && !work.ce.Done()) {
-                RunConstantEngine(work);
+                RunConstantEngine<Profile>(work);
             }
         }
         // BB_CE_WAIT_LOG=1 (diagnostics): a wait the constant engine did not satisfy (its buffer
@@ -1939,6 +1955,7 @@ bool CommandProcessor::PredicationSkips(u32 header) {
 
 // ---- Constant engine -------------------------------------------------------------------------
 
+template <bool Profile>
 CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
     Walk& walk = work.ce;
     while (!walk.Done()) {
@@ -1954,6 +1971,8 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
         }
         const u32 body_words = Header{header}.BodyWords();
         const u32* body = level.at + 1;
+        Pm4ProfileScope<Profile> opcode_prof;
+        opcode_prof.Start(header);
         switch (Header{header}.Opcode()) {
         case Op::Nop:
             break;
@@ -2023,6 +2042,7 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             break;
         case Op::WaitOnDeCounterDiff:
             if (cblock.de_count - cblock.ce_count >= body[0]) {
+                opcode_prof.Finish(false);
                 return Status::Wait; // the draw engine catches up
             }
             break;
@@ -2031,16 +2051,19 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
             // The chain bit replaces the constant engine's buffer: the rest of it never runs.
             if (ib.Chain()) {
                 walk.Replace({ib.Address(), ib.Dwords()});
+                opcode_prof.Finish();
                 continue;
             }
             level.at += 1 + body_words;
             walk.Push({ib.Address(), ib.Dwords()}, level.depth + 1);
+            opcode_prof.Finish();
             continue;
         }
         default:
             UNREACHABLE_MSG("constant engine: PM4 opcode {:#x} not handled",
                             u32(Header{header}.Opcode()));
         }
+        opcode_prof.Finish();
         level.at += 1 + body_words;
     }
     return Status::Done;
