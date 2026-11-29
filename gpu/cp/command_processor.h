@@ -381,6 +381,7 @@ private:
     u64 decoded_total = 0;
     std::deque<std::pair<u64, u64>> frame_ends; ///< (submissions, frame) per sceGnmSubmitDone
     u64 gfx_submit_seq = 0;
+    bool skip_repaired_work = false;
     Work* last_decoded = nullptr; ///< BB_TIMELINE
 };
 
