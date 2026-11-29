@@ -265,6 +265,8 @@ void NoteCondExecForm(u32 body_words, const u32* packet, const u32* body) {
 // ---- Submission start and end ----------------------------------------------------------------
 
 void CommandProcessor::BeginGraphics(Work& work) {
+    const BinePs4::GameVkProfScope bine_begin_graphics_prof{
+        BineVkProf::Bucket::BeginGraphics};
     work.started = true;
     const bool top = work.seq != NoSeq;
     if (top && rasterizer) {
@@ -326,15 +328,29 @@ void CommandProcessor::EndGraphics(Work& work) {
         BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
     }
     // The constant engine's buffer to its end.
-    while (work.ce_started && RunConstantEngine(work) == Status::Wait) {
+    {
+        const BinePs4::GameVkProfScope bine_end_ce_prof{BineVkProf::Bucket::EndCe};
+        while (work.ce_started && RunConstantEngine(work) == Status::Wait) {
+        }
     }
     if (work.seq == NoSeq) {
         return;
     }
     if (rasterizer) {
-        BinePs4::Render()->rasterizer_retire_submission(rasterizer);
-        BinePs4::Render()->draw_prep_end_submission(rasterizer, 0);
-        BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
+        {
+            const BinePs4::GameVkProfScope bine_end_retire_prof{
+                BineVkProf::Bucket::EndRetire};
+            BinePs4::Render()->rasterizer_retire_submission(rasterizer);
+        }
+        {
+            const BinePs4::GameVkProfScope bine_end_prep_prof{BineVkProf::Bucket::EndPrep};
+            BinePs4::Render()->draw_prep_end_submission(rasterizer, 0);
+        }
+        {
+            const BinePs4::GameVkProfScope bine_end_submit_prof{
+                BineVkProf::Bucket::EndSubmit};
+            BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
+        }
     }
     if (BinePs4::Stats::LoadU64(BINE_STAT_ENABLED) != 0) {
         BinePs4::Stats::Add(BINE_STAT_SUBMISSIONS, 1);
@@ -393,7 +409,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         }
     }
     // DirectProf::FastPackets == 8
-    const BinePs4::GameVkProfScope bine_fast_packets_prof{8u};
+    const BinePs4::GameVkProfScope bine_fast_packets_prof{BineVkProf::Bucket::FastPackets};
     // A packet that waited is tried again where the walk stopped; anywhere else the note is
     // stale (the game rewrote the packet the walk waited at away).
     if (work.waiting_at != nullptr && at != work.waiting_at) {
@@ -727,7 +743,8 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                         // The skipped packets' replay and the register delta after the span ran:
                         // BB_GAME_VK_DIRECT_PROFILE times them apart from the execute itself.
                         // DirectProf::ApplyDelta == 4
-                        const BinePs4::GameVkProfScope bine_apply_delta_prof{4u};
+                        const BinePs4::GameVkProfScope bine_apply_delta_prof{
+                            BineVkProf::Bucket::ApplyDelta};
                         for (u32 pi = 0; pi < span.preamble_delta_count; ++pi) {
                             const u32 word = span.preamble_deltas[pi].word;
                             if (word < Gcn::Regs::NumRegs) {
@@ -965,6 +982,8 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
             // (Rasterizer::RunInOrder) belongs after this packet of this submission; the pass
             // consumer inserts it there.
             BbGnmShadow::SetPortTaskContext(level.stamp, GuestPacket(level, level.at));
+            const BinePs4::GameVkProfScope bine_packet_switch_prof{
+                BineVkProf::Bucket::PacketSwitch};
             step = Graphics(work, level, level.at, body_words);
         }
         switch (step) {
@@ -1183,6 +1202,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     }
     case Op::EventWrite: {
+        const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
         const auto event = EventWrite::From(body, body_words);
         if (event.Type() == EventWrite::SoVgtStreamoutFlush ||
             event.Index() != EventWrite::IndexZpassDone ||
@@ -1220,6 +1240,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     }
     case Op::EventWriteEos: {
+        const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
         const auto eos = EventWriteEos::From(body);
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eos.Address(), eos.Value(), packet, packet, work.seq);
@@ -1236,6 +1257,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     }
     case Op::EventWriteEop: {
+        const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
         const auto eop = EventWriteEop::From(body);
         if (BbFreeCheck::Enabled()) {
             BbFreeCheck::NoteFenceDecoded(eop.Address(), eop.Value(), packet, packet, work.seq);
@@ -1255,6 +1277,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     }
     case Op::DmaData: {
+        const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
         const auto dma = DmaData::From(body);
         if (dma.DstLow() == 0x3022C || !rasterizer) {
             break; // a register the translator has no use for
@@ -1292,6 +1315,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     }
     case Op::WriteData: {
+        const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
         const u32 dst = WriteData::DstSel(body);
         ASSERT(dst == WriteData::DstMemoryAsync || dst == WriteData::DstMemory);
         ASSERT(!WriteData::OneAddress(body));
@@ -1328,7 +1352,10 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         break;
     }
     case Op::CopyData:
-        CopyData(body);
+        {
+            const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
+            CopyData(body);
+        }
         break;
     case Op::MemSemaphore: {
         const auto semaphore = MemSemaphore::From(body);
@@ -1346,6 +1373,8 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             break;
         }
         while (!semaphore.Signaled()) {
+            const BinePs4::GameVkProfScope bine_wait_label_prof{
+                BineVkProf::Bucket::WaitLabel};
             // A signal in stream order may wait for work still in the draw pipe or not submitted
             // yet; this thread would spin on it forever.
             if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
@@ -1388,8 +1417,11 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         ++cblock.de_count;
         break;
     case Op::WaitOnCeCounter:
-        while (cblock.ce_count <= cblock.de_count && work.ce_started && !work.ce.Done()) {
-            RunConstantEngine(work);
+        {
+            const BinePs4::GameVkProfScope bine_wait_ce_prof{BineVkProf::Bucket::WaitCe};
+            while (cblock.ce_count <= cblock.de_count && work.ce_started && !work.ce.Done()) {
+                RunConstantEngine(work);
+            }
         }
         // BB_CE_WAIT_LOG=1 (diagnostics): a wait the constant engine did not satisfy (its buffer
         // ended or never started): the draws after it read constants not dumped for them.
@@ -1674,7 +1706,11 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         if (stats) {
             Diagnostics::NoteWait(0);
         }
-        vo_port->WaitVoLabel([&] { return wait.Test(regs.reg_array.data()); });
+        {
+            const BinePs4::GameVkProfScope bine_wait_label_prof{
+                BineVkProf::Bucket::WaitLabel};
+            vo_port->WaitVoLabel([&] { return wait.Test(regs.reg_array.data()); });
+        }
         return true;
     }
     // A fence handed to the draw recording thread counts as written: that thread runs everything
@@ -1713,18 +1749,21 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
             return true;
         }
     }
-    while (!wait.Test(regs.reg_array.data())) {
-        // The value may come from a fence the recording thread has yet to write: let it catch up
-        // before yielding to the other queues.
-        if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
-            BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
-            continue;
+    {
+        const BinePs4::GameVkProfScope bine_wait_regmem_prof{BineVkProf::Bucket::WaitRegMem};
+        while (!wait.Test(regs.reg_array.data())) {
+            // The value may come from a fence the recording thread has yet to write: let it catch up
+            // before yielding to the other queues.
+            if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
+                BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
+                continue;
+            }
+            // A fence from another queue may wait for work not submitted yet.
+            if (rasterizer && BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0) {
+                BinePs4::Render()->rasterizer_flush(rasterizer);
+            }
+            return false;
         }
-        // A fence from another queue may wait for work not submitted yet.
-        if (rasterizer && BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0) {
-            BinePs4::Render()->rasterizer_flush(rasterizer);
-        }
-        return false;
     }
     if (stats) {
         const double waited_ms = BbTime::MillisecondsSince(work.wait_start);

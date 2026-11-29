@@ -293,6 +293,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         return Step::Moved;
     }
     case Op::DmaData: {
+        const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
         const auto dma = DmaData::From(body);
         if (dma.DstLow() == 0x3022C || !rasterizer) {
             break;
@@ -408,6 +409,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         break;
     }
     case Op::WriteData: {
+        const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
         const u32 dst = WriteData::DstSel(body);
         ASSERT(dst == WriteData::DstMemoryAsync || dst == WriteData::DstMemory);
         ASSERT_MSG(!WriteData::OneAddress(body), "compute WRITE_DATA to one address");
@@ -441,6 +443,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         break;
     }
     case Op::MemSemaphore: {
+        const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
         const auto semaphore = MemSemaphore::From(body);
         if (semaphore.Signals()) {
             BbGnmAdmitContracts::NoteGpuCommandWrite(reinterpret_cast<u64>(semaphore.Address()),
@@ -463,6 +466,8 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             NoteAsc(work.queue, BINE_STAT_ASC_SEM_WAITS, BINE_STAT_ASC_QUEUE_SEM_WAITS);
         }
         while (!semaphore.Signaled()) {
+            const BinePs4::GameVkProfScope bine_wait_label_prof{
+                BineVkProf::Bucket::WaitLabel};
             // A signal still on the recording thread (or waiting for unsubmitted work).
             if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
                 BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer,
@@ -485,6 +490,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         break;
     }
     case Op::WaitRegMem: {
+        const BinePs4::GameVkProfScope bine_wait_regmem_prof{BineVkProf::Bucket::WaitRegMem};
         const auto wait = WaitRegMem::From(body);
         ASSERT_MSG(!wait.Pfp(), "compute WAIT_REG_MEM on the PFP");
         // A fence handed to the recording thread counts as written (stream order).
@@ -526,6 +532,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         break;
     }
     case Op::ReleaseMem: {
+        const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
         const auto release = ReleaseMem::From(body);
         if (census) {
             NoteAsc(work.queue, BINE_STAT_ASC_RELEASES, BINE_STAT_ASC_QUEUE_RELEASES);

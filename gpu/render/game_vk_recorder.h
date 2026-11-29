@@ -17,6 +17,7 @@
 
 #include "common/types.h"
 #include "gcn/regs.h"
+#include "platform/game_vk_prof_buckets.h"
 #include "render/game_vk_directory.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/pipeline_rendering_formats.h"
@@ -580,19 +581,9 @@ void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u3
 [[nodiscard]] bool ClearKeepEnabled() noexcept;
 
 /// BB_GAME_VK_DIRECT_PROFILE=1: a CPU-time breakdown of the direct path's entry points, printed
-/// by Report(). Off by default: a disabled bucket does no clock read at all.
-enum class DirectProf : u8 {
-    TryTakeSpan,
-    TryExecuteSpan,
-    ExecuteSpan,
-    FlushBatch,
-    ApplyDelta,
-    InlineDraw,
-    ComputeDispatch,
-    SubmitSignals,
-    FastPackets,
-    Count
-};
+/// by Report(). Off by default: a disabled bucket does no clock read at all. The ids are shared
+/// with libbine_ps4's command processor (platform/game_vk_prof_buckets.h).
+using DirectProf = BineVkProf::Bucket;
 [[nodiscard]] bool ProfileEnabled() noexcept;
 void NoteProfSample(DirectProf bucket, u64 ns) noexcept;
 

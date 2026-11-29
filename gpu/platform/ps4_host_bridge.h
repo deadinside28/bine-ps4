@@ -18,6 +18,8 @@
 
 #include <bine/frontend.h>
 
+#include "platform/game_vk_prof_buckets.h"
+
 namespace BinePs4 {
 
 [[nodiscard]] inline const BineCoherenceOps* Coherence() noexcept {
@@ -546,7 +548,7 @@ struct GameVkProfScope {
                                  std::chrono::steady_clock::now().time_since_epoch())
                                  .count());
     }
-    explicit GameVkProfScope(std::uint32_t b) noexcept : bucket{b} {
+    explicit GameVkProfScope(BineVkProf::Bucket b) noexcept : bucket{std::uint32_t(b)} {
         const auto* ops = GameVk();
         if (ops != nullptr && ops->profile_enabled != nullptr && ops->profile_enabled() != 0) {
             start_ns = NowNs();
