@@ -1,12 +1,12 @@
-# Engineering Experiments, Proven Wins & Dead-End Lessons
+# Engineering Experiments, Results & Lessons
 
 > **Russian version:** [EXPERIMENTS_AND_LESSONS.ru.md](EXPERIMENTS_AND_LESSONS.ru.md)
 
-This document records the measured outcomes of optimization work in `bine` and `bine-ps4`: both the **proven wins** (verified by phase-matched A/B pairs on Steam Deck and PC/VVL) and the **dead ends / rollbacks** with exact numbers and root causes.
+This document records the measured outcomes of optimization work in `bine` and `bine-ps4`: confirmed results (verified by phase-matched A/B pairs on Steam Deck and PC/VVL) and dead ends/rollbacks, with measured numbers and root causes.
 
 ---
 
-## 1. Proven Optimizations
+## 1. Confirmed Optimizations
 
 All Steam Deck measurements below were taken on Bloodborne (`Cathedral Ward`, `640×400 → 1280×800`, `FSR 4.1.1 Lite`, `BB_V2_READY=full`, `LTO=ON`, `15 W` TDP, AC power) with `DIRECT=verify` (`0` mismatches) and `2×180 s` soak stability checks (`0` `GPU_RESET`).
 
@@ -21,19 +21,19 @@ All Steam Deck measurements below were taken on Bloodborne (`Cathedral Ward`, `6
 | **G07 FSR 4.1.1 Lite Lean Wrapper** (`BB_FSR4_LEAN`) | Experimental (`0`) | Direct `ENCODE_TO_UI` eliminates `blitImage` + 3 barriers: external wrapper `0.625 → 0.382–0.417 ms` (**−36%**), `RunScaled` `3.915 → 3.683–3.718 ms`, **+1.22% FPS** (`36.90 → 37.35 FPS` median). |
 | **R1 Phase 2 & 3 (`exec_lift`)** (`BB_V2_STRUCTURED_EXEC`, `_LOOP`) | Experimental (`0`) | Lifts divergent `if`, `if-else`, early `Demote`, and loops; **20,221** shaders **100% valid** at `sg=64` and `sg=32`; fixed dominance bug (`49–52` BB / `96` inFAMOUS invalid modules → `0`). |
 | **Zero-A/B Coverage Flags** (`STATICS_EXT`, `WITNESS_EXT`, `DEPTH_ONLY_FMT`) | Experimental (`0`) | `rec_statics` `3,280 → 474` (**−85.5%**), `rec_witness` `2,285 → 0` (**−100%**), `pipe_fmt_mismatch (all_masked)` `2,173 → 0` (**−100%**); `no_ab` **`95.7% → 96.9%`**. |
-| **Native Copy Shader (`BB_COPY_SHADER_NATIVE=1`)** | Proven (`1` faster than HLE `0`) | Executing the game's copy shader natively on GPU (`BB_COPY_SHADER_NATIVE=1`) is faster than CPU-side HLE list reading (`BB_COPY_SHADER_NATIVE=0`). |
-| **`HOOK_DIRECT` `stamp_bound_mode`** | Proven (`gpu/render/game_vk_recorder.cpp`) | Using `stamp_bound_mode` (`HookDirectOn() && build.committed_hash == 0`) for indirect/hashed spans fixed `HOOK_DIRECT` + `WITNESS_EXT=1` on partial-coverage workloads (inFAMOUS `no_ab 36.3% → 94.0%`). |
-| **Color RT DCC (`BB_IMAGE_DCC_RT=1`)** | Proven on inFAMOUS | Omits storage/feedback-loop/unrestricted mutable flags on color RTs: achieves **100% DCC (`48/48`)** at `960×540` and **`35/43`** at `1280×720` in inFAMOUS Second Son. |
+| **Native Copy Shader (`BB_COPY_SHADER_NATIVE=1`)** | Confirmed (`1` faster than HLE `0`) | Executing the game's copy shader natively on GPU (`BB_COPY_SHADER_NATIVE=1`) is faster than CPU-side HLE list reading (`BB_COPY_SHADER_NATIVE=0`). |
+| **`HOOK_DIRECT` `stamp_bound_mode`** | Confirmed (`gpu/render/game_vk_recorder.cpp`) | Using `stamp_bound_mode` (`HookDirectOn() && build.committed_hash == 0`) for indirect/hashed spans fixed `HOOK_DIRECT` + `WITNESS_EXT=1` on partial-coverage workloads (inFAMOUS `no_ab 36.3% → 94.0%`). |
+| **Color RT DCC (`BB_IMAGE_DCC_RT=1`)** | Confirmed on inFAMOUS | Omits storage/feedback-loop/unrestricted mutable flags on color RTs: achieves **100% DCC (`48/48`)** at `960×540` and **`35/43`** at `1280×720` in inFAMOUS Second Son. |
 
-### Latest Steam Deck 15 W Summary (2026-11-26, Bloodborne `640×400 → 1280×800`, 11 optimizations in `default 1`)
-- **`LTO` without PGO:** **`44.7 FPS`** (`FPS_MEDIAN6`, `.sum` **`42.60 FPS`**).
-- **With fresh `LTO + BB-Deck PGO` (A/B 3 pairs `A B B A A B`):**
-  - **Base `FPS_MEDIAN6`:** **`47.2 FPS`** (`.sum` **`46.85 FPS`**, peak **`47.9 FPS`**; **`+5.6%`** / **`+10.0%`** vs no-PGO).
-  - **FSR 3.1:** **`46.95 FPS`**.
-  - **FSR 4.1.2 `lite_lossy`:** **`41.30 FPS`** median (**`42.9 FPS`** peak).
-  - **FSR 4.1.2 `lite_lossy` + FG (`OF=0`):** **`38.30 base / ~76.6 presented FPS`**.
-- **PC (`RX 7800 XT`, inFAMOUS, `NOHOOK_9`):** **`0` VUIDs** under `VK_LAYER_KHRONOS_validation`, **`0` errors** under `BB_EMULATE_NV_LIMITS=turing`, and `bb:GpuComm` CPU load dropped by **−11.3 to −12.2 pp** (`73.8%–80.2% → 62.5%–68.0%`).
-- **Windows Cross-Compilation (`x86_64-w64-mingw32`):** `bb-probe.exe` builds cleanly with **`0` Linux dependencies**.
+### Release Validation (2026-11-26)
+- **Deck FPS:** the 2026-11-26 Bloodborne figures and the PGO A/B pairs are recorded in
+  [`STATUS_AND_CAPABILITIES.md`](https://github.com/deadinside28/bine/blob/main/docs/STATUS_AND_CAPABILITIES.md)
+  in the `bine` repository.
+- **PC (`RX 7800 XT`, inFAMOUS, `NOHOOK_9`):** `0` VUIDs under `VK_LAYER_KHRONOS_validation`, `0`
+  errors under `BB_EMULATE_NV_LIMITS=turing`, and `bb:GpuComm` CPU load dropped by
+  `−11.3 to −12.2 pp` (`73.8%–80.2% → 62.5%–68.0%`).
+- **Windows Cross-Compilation (`x86_64-w64-mingw32`):** `bb-probe.exe` builds cleanly with `0`
+  Linux dependencies.
 
 ---
 
