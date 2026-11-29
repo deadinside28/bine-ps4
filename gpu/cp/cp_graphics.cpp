@@ -151,7 +151,7 @@ bool MemSemaphoreInOrder() {
 
 /// The command buffer this thread walks was repaired: its draws and dispatches are skipped
 /// (CommandProcessor::Graphics).
-thread_local bool skip_repaired_work = false;
+// Per-submission repair gate is stored on CommandProcessor::skip_repaired_work (single GpuComm thread).
 
 bool Pipelined(Op op) {
     switch (op) {
