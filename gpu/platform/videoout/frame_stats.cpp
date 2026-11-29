@@ -861,6 +861,15 @@ void OnFlipStats() {
     BineFrameStatsSnapshot window_snap{};
     BinePs4::Telemetry()->read_frame_stats(&window_snap, 1);
     PrintFrameLine(window, frames, worst_ms, window_snap);
+    static const bool window_markers = bb_env_on("BB_FRAME_STATS_CPU_WINDOW");
+    if (window_markers) {
+        using Ns = std::chrono::nanoseconds;
+        std::printf("Frame CPU window: %u frames %lld %lld ns\n", frames,
+                    static_cast<long long>(std::chrono::duration_cast<Ns>(
+                                               window_start.time_since_epoch()).count()),
+                    static_cast<long long>(std::chrono::duration_cast<Ns>(
+                                               now.time_since_epoch()).count()));
+    }
     PrintMemoryTraffic(window, frames, window_snap);
     PrintGuestSide(window, frames, window_snap);
     // bbport: parallel Vulkan recording (vk_scheduler.h): command buffer segments.

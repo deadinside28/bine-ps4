@@ -211,6 +211,14 @@ void Report() noexcept {
         u64 returned = 0;
         std::array<u64, kRecordProfCount> record_ns{};
         std::array<u64, kRecordProfCount> record_calls{};
+        std::array<u64, kRecordProfCount> record_draw_self{};
+        const bool record_cpu = RecordCpuProfileEnabled();
+        std::array<u64, 2> seed_lookups{}, res_lookups{}, pipe_lookups{};
+        const auto take_lookups = [](std::array<u64, 2>& total, LookupProfile& profile) {
+            for (u32 i = 0; i < total.size(); ++i) {
+                total[i] += std::exchange(profile.counts[i], 0);
+            }
+        };
         {
             // Snapshot the registry and drop its lock: a context's ctx_mutex is taken one at a
             // time afterwards (ctx_mutex -> return_mutex is the only nesting allowed here).
@@ -230,9 +238,19 @@ void Report() noexcept {
                 recorded_ctx += ctx->recorded_draws;
                 ctx->observed_draws = 0;
                 ctx->recorded_draws = 0;
+                if (record_cpu) {
+                    take_lookups(seed_lookups, ctx->seed_lookup);
+                    take_lookups(pipe_lookups, ctx->pipe_memo.pipe_lookup);
+                    if (ctx->res_cache) {
+                        take_lookups(res_lookups, ctx->res_cache->res_lookup);
+                    }
+                }
                 for (u32 i = 0; i < kRecordProfCount; ++i) {
                     record_ns[i] += ctx->prof_ns[i].exchange(0, std::memory_order_relaxed);
                     record_calls[i] += ctx->prof_calls[i].exchange(0, std::memory_order_relaxed);
+                    if (record_cpu) {
+                        record_draw_self[i] += ctx->prof_draw_self_ns[i].exchange(0, std::memory_order_relaxed);
+                    }
                 }
             }
         }
@@ -242,10 +260,12 @@ void Report() noexcept {
                 "path_a",     "path_b_lookup", "witness",    "seed_apply",    "hash_static",
                 "register_res", "resolve_vb", "resolve_index", "span_begin",  "prep_row",
                 "hash_dynamic", "vk_record",  "vk_calls",    "vk_begin_end",  "publish",
-                "delta_commit", "observe_range",
+                "delta_commit", "observe_range", "draw_cache_lookup", "secondary_begin",
             }};
-            std::printf("Game VK direct record profile (report interval, game threads):");
-            for (u32 i = 0; i < kRecordProfCount; ++i) {
+            std::printf("Game VK direct record profile (report interval, game threads%s):",
+                        record_cpu ? ", thread CPU" : "");
+            const u32 count = record_cpu ? kRecordProfCount : u32(RecordProf::DrawCacheLookup);
+            for (u32 i = 0; i < count; ++i) {
                 std::printf(" %s %.2fms/%llu=%.2fus", kRecordProfNames[i],
                             double(record_ns[i]) / 1.0e6, (unsigned long long)record_calls[i],
                             record_calls[i] != 0
@@ -253,6 +273,19 @@ void Report() noexcept {
                                 : 0.0);
             }
             std::printf("\n");
+            if (record_cpu) {
+                std::printf("Game VK direct record-draw CPU self:");
+                for (u32 i = 0; i < count; ++i) {
+                    std::printf(" %s %.2fms", kRecordProfNames[i],
+                                double(record_draw_self[i]) / 1.0e6);
+                }
+                std::printf("\n");
+                std::printf("Game VK direct cache lookups: SeedCache %llu hits/%llu misses, "
+                            "ResCache %llu hits/%llu misses, PipeMemo %llu hits/%llu misses\n",
+                            (unsigned long long)seed_lookups[1], (unsigned long long)seed_lookups[0],
+                            (unsigned long long)res_lookups[1], (unsigned long long)res_lookups[0],
+                            (unsigned long long)pipe_lookups[1], (unsigned long long)pipe_lookups[0]);
+            }
         }
         u64 buckets = 0;
         if (g_spans) {
@@ -1052,6 +1085,15 @@ bool ClearKeepEnabled() noexcept {
 bool ProfileEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_PROFILE");
     return enabled;
+}
+
+bool Detail::RecordCpuProfileEnabled() noexcept {
+#if defined(__linux__)
+    static const bool enabled = ProfileEnabled() && bb_env_on("BB_GAME_VK_DIRECT_PROFILE_CPU");
+    return enabled;
+#else
+    return false;
+#endif
 }
 
 void NoteProfSample(DirectProf bucket, u64 ns) noexcept {
