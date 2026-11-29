@@ -115,6 +115,32 @@ struct CompileTimer {
     }
 };
 
+/// BB_COMPILE_TRACE: what a new pipeline object is — one line per creation, before the driver
+/// sees it. The count Frame stats prints is these creations, not Vulkan compiles: a GPL
+/// optimized-cache hit (BuildWithGpl) is one too and costs ~0.05 ms (2026-11-29, "177 compiles").
+void TracePipelineKey(const char* path, u64 hash, const GraphicsPipelineKey& key) {
+    if (!CompileTrace()) {
+        return;
+    }
+    constexpr u32 kAuxStages = (1u << u32(Shader::SwStage::TessellationControl)) |
+                               (1u << u32(Shader::SwStage::TessellationEval)) |
+                               (1u << u32(Shader::SwStage::Geometry));
+    const bool ready = (key.v2_stages & Shader::AbiV2::ReadyStageBit) != 0;
+    // PipelineStore::SaveGraphics's exclusion: a Ready or injected pipeline is never written, so
+    // a later session cannot preload it (the 44 non-GPL compiles of the entrance are all Ready).
+    const bool persisted = !ready && (key.v2_stages & Shader::AbiV2::ModPushStageBit) == 0;
+    std::printf("Pipe trace: %s %#llx ready=%u multistage=%u rect_quad=%u stages=%#x motion=%u "
+                "mrt=%#x ncolor=%u persist=%u\n",
+                path, static_cast<unsigned long long>(hash), ready ? 1u : 0u,
+                (ready && (key.v2_stages & kAuxStages) != 0) ? 1u : 0u,
+                (key.prim_type == Gcn::PrimitiveType::RectList ||
+                 key.prim_type == Gcn::PrimitiveType::QuadList)
+                    ? 1u
+                    : 0u,
+                key.v2_stages, key.motion_vectors, key.mrt_mask, key.num_color_attachments,
+                persisted ? 1u : 0u);
+}
+
 /// The render target a draw goes to: its first color buffer written, else its depth buffer,
 /// else 0.
 u64 DrawTarget(const Gcn::Regs& regs) {
@@ -526,6 +552,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
     LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
     if (CompileTrace()) std::printf("Compile: graphics pipeline %#llx\n", (unsigned long long)pipeline_hash);
+    TracePipelineKey("graphics", pipeline_hash, sel.graphics_key);
     if (bb_env_on("BB_CACHE_TRACE") != 0) {
         std::printf("Cache trace: graphics key %#llx stages %#llx %#llx %#llx %#llx %#llx motion "
                     "%u mrt %#x\n",
@@ -639,6 +666,9 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
     auto pending = std::make_shared<PendingPipeline>();
     pending_graphics.emplace(selection.graphics_key, pending);
     ++async_started;
+    // Counted at submission: the trace line for it is here, the work runs on a worker.
+    TracePipelineKey("background", std::hash<GraphicsPipelineKey>{}(selection.graphics_key),
+                     selection.graphics_key);
     ++g_bb_compiles;
     g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     Compiler().Submit([this, job = std::move(pending), key = selection.graphics_key,
@@ -778,6 +808,13 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         CompileTimer timer{key_hash, std::chrono::steady_clock::now(), BbCompileLog::Kind::Compute};
         ComputePipeline::SerializationSupport ser_data{};
         const auto* v2_descs = sel.v2_descriptors[static_cast<u32>(Shader::SwStage::Compute)];
+        if (CompileTrace()) {
+            // A v2 compute pipeline is not persisted either (SaveCompute is skipped below).
+            std::printf("Pipe trace: compute %#llx key=%#llx v2desc=%u persist=%u\n",
+                        static_cast<unsigned long long>(key_hash),
+                        static_cast<unsigned long long>(compute_key.value), v2_descs ? 1u : 0u,
+                        v2_descs ? 0u : 1u);
+        }
         const auto* cs_info = sel.infos[0];
         const auto cs_mod = sel.modules[0];
         it.value() = std::make_unique<ComputePipeline>(
