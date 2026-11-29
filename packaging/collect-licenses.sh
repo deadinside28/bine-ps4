@@ -4,7 +4,8 @@
 #
 # Collect the licence tree the AppImage ships into OUT (default out/package-licenses):
 #
-#   bine/       LGPL-3.0-or-later core (LICENSE, NOTICE, ADDITIONAL_TERMS.md, AUTHORS.md)
+#   bine/       LGPL-3.0-or-later core (LICENSE, COPYING, COPYING.LESSER, NOTICE,
+#               ADDITIONAL_TERMS.md, AUTHORS.md)
 #   bine-ps4/   MPL-2.0 frontend (LICENSE, NOTICE, AUTHORS.md)
 #   bine-sdk/   0BSD public headers (LICENSE, AUTHORS.md)
 #   THIRD_PARTY/NOTICE and the vendored components' licence texts.
@@ -33,7 +34,7 @@ find_license_dir() {
     local kind=$1 dir candidate f ok
     local -a required
     case $kind in
-        bine) required=(LICENSE NOTICE ADDITIONAL_TERMS.md AUTHORS.md) ;;
+        bine) required=(LICENSE COPYING COPYING.LESSER NOTICE ADDITIONAL_TERMS.md AUTHORS.md) ;;
         bine-sdk) required=(LICENSE AUTHORS.md) ;;
         *) required=(LICENSE) ;;
     esac
