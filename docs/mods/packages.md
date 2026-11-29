@@ -130,7 +130,7 @@ starts. The full rule is on [Manifest](manifest.md#api-versioning).
 
 ## Ready example
 
-[`examples/mods/05-package-signed`](../../examples/mods/05-package-signed) is a small signed
+[`examples/mods/05-package-signed`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/05-package-signed) is a small signed
 package (a Lua script that writes one line at load). Its `mod.sig` was made with an example key
 that is not a secret and is not trusted by anyone; it exists to show the format and to exercise
 `--require-signed`:

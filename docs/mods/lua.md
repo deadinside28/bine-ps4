@@ -79,7 +79,7 @@ pipeline: `index` is 0..3 and the four numbers are the vector. A value set here 
 mod's `[shader_inject] params` for every injected draw; `clear_inject_params()` returns to the
 manifest. The call only writes push-constant values, so it is cheap enough for a per-frame hook.
 An index outside 0..3 is a Lua error (`set_inject_param: index must be 0..3`). This is the Lua
-side of `BineInjectSetParam` ([DEV_SDK.md](../DEV_SDK.md)).
+side of `BineInjectSetParam` ([DEV_SDK.md](https://github.com/deadinside28/bine-sdk/blob/main/docs/DEV_SDK.md)).
 
 ### `bine.camera_position()` and `bine.camera_forward()`
 
@@ -153,7 +153,7 @@ the previous state running. The same check is rate-limited by `BB_MOD_LUA_RELOAD
 
 ## Example
 
-[`examples/mods/04-lua-hook`](../../examples/mods/04-lua-hook) counts calls of a Bloodborne
+[`examples/mods/04-lua-hook`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/04-lua-hook) counts calls of a Bloodborne
 function and logs every five seconds:
 
 ```lua

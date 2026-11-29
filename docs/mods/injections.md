@@ -108,7 +108,7 @@ with the lowest input location that converts to float, and it is model space onl
 streams the position first. Check in the frame debugger with `clip.x += vertex_pos.x * 0.01;`.
 
 The manifest gives `params` their start values. A host module (the bine-dev-sdk,
-[DEV_SDK.md](../DEV_SDK.md)) can replace a vector every frame with `BineInjectSetParam(index, x, y,
+[DEV_SDK.md](https://github.com/deadinside28/bine-sdk/blob/main/docs/DEV_SDK.md)) can replace a vector every frame with `BineInjectSetParam(index, x, y,
 z, w)` without rebuilding any pipeline; `BineInjectClearParams()` returns to the manifest. A Lua
 script has the same calls as `bine.set_inject_param(index, x, y, z, w)`/`bine.clear_inject_params()`
 ([lua.md](lua.md#bineset_inject_paramindex-x-y-z-w-and-bineclear_inject_params)), and
@@ -162,7 +162,7 @@ Mod shader inject: 1 injection(s) loaded, but injections need BB_SHADER_V2=on
 
 ## Ready example
 
-[`examples/mods/02-injection-sway`](../../examples/mods/02-injection-sway) is a complete sway
+[`examples/mods/02-injection-sway`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/02-injection-sway) is a complete sway
 with `@grass` and four parameters. In Bloodborne:
 
 ```sh

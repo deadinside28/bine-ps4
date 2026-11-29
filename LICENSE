@@ -1,0 +1,17 @@
+SPDX-License-Identifier: MPL-2.0
+
+`bine-ps4` is licensed under the Mozilla Public License, version 2.0 (**MPL-2.0**).
+The full official text of MPL-2.0 is available at:
+https://www.mozilla.org/en-US/MPL/2.0/
+
+(When publishing the `bine-ps4` repository, place the verbatim MPL-2.0 text in `LICENSE`
+at the repository root.)
+
+Summary for `bine-ps4`:
+- **File-level weak copyleft:** Modifications to existing `MPL-2.0` source files must remain
+  under `MPL-2.0` with source code made available.
+- **Boundary:** `bine-ps4` includes only the `0BSD` C99 headers from `bine-sdk` and never
+  includes internal C++ headers of `bine` (`LGPL-3.0-or-later`).
+- **Repository boundary:** Independent PS4/Orbis frontend module connecting to `bine` through the `0BSD` C ABI in `bine-sdk`.
+- **Third-party components:** Third-party libraries (such as `third_party/LibAtrac9/` under
+  `MIT`) retain their own licenses and notices.

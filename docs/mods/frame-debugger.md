@@ -87,7 +87,7 @@ It is a **draft capture**, not a ready-to-install mod:
   and paths from it; do not ship it as a mod.
 
 The export is a convenience for starting an investigation. The ready examples under
-[`examples/mods/`](../../examples/mods/) show the current formats.
+[`examples/mods/`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/) show the current formats.
 
 ## Log lines
 
@@ -108,4 +108,4 @@ With `BB_SHADER_V2=on` a selected draw also shows what the v2 translator knows a
 for example `[Scene3D] [Camera: VP4x4] [Skinned] [AlphaTest] [SurfaceUV]` (the vertex role, the
 camera matrix layout, a bone palette or instance matrix, the pixel material class, and samplers
 that only read material textures). They help choosing which draw to hide or replace. The same
-data is available to tools as `BineQueryDrawSemantics()`: [DEV_SDK.md](../DEV_SDK.md).
+data is available to tools as `BineQueryDrawSemantics()`: [DEV_SDK.md](https://github.com/deadinside28/bine-sdk/blob/main/docs/DEV_SDK.md).

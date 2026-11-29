@@ -1,0 +1,26 @@
+bine-ps4 — PlayStation 4 / Orbis Frontend Module for the bine Meta-Engine
+https://github.com/deadinside28/bine-ps4
+
+Copyright 2026 bine contributors. Licensed under the Mozilla Public License, version 2.0
+(MPL-2.0): see LICENSE. No game code or data is part of this project.
+
+Third-party data tables and upstream references used in `bine-ps4`:
+
+- Generated GCN register and ISA tables in `gpu/gcn/` (`regs_gfx7.inc`, `regs_gfx7_check.h`,
+  `isa_table.inc`) are generated from Mesa's `src/amd/registers/gfx7.json` (MIT, Copyright
+  Advanced Micro Devices, Inc.) and Mesa's `src/amd/compiler/aco_opcodes.py` (MIT, Copyright
+  2018 Valve Corporation).
+- The PS4 FPU state setup for main and guest threads (`src/runtime_thread.c`, `src/probe.c`)
+  builds on fixes from community forks of bbport (SpartanPort by ayozetr, Ratchet by Tyler South).
+- The unknown PM4 type-3 handling (`gpu/cp/cp_graphics.cpp`) references yharnam-pc@0e95d8e by
+  Jgamrot.
+- The inFAMOUS Second Son replacement shader and eboot patch notes (`gpu/games/shaders/`,
+  `games/infamous-second-son/patches.xml`) credit AxylPup, junminlee2004, and i3-pc for
+  addresses and ideas.
+
+Contributors and upstream attribution:
+See AUTHORS.md for the full list of project authors, bbport community contributors, and
+upstream projects (`FreeBSD`, `shadPS4`, `RPCS3`, `yuzu`, `Skyline`).
+
+Primary author and maintainer: deadinside28,
+https://github.com/deadinside28/bine-ps4.

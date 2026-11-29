@@ -102,7 +102,7 @@ Only the sampled view is replaced. The game still owns and can read its own text
 
 ## Ready example
 
-[`examples/mods/01-texture-replace`](../../examples/mods/01-texture-replace) shows the folder and
+[`examples/mods/01-texture-replace`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/01-texture-replace) shows the folder and
 a placeholder key. It is a valid mod; it simply does not match a real game texture until you
 rename its file to a key from your own dump. Validate it with:
 
