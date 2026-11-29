@@ -30,8 +30,10 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
                                  vk::ShaderModule shader_module,
                                  SerializationSupport& serialization, bool from_cache,
                                  const Deferral* deferred_compile,
-                                 std::vector<ShaderV2::DescriptorBinding> const* descriptors_v2)
-    : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{key} {
+                                 std::vector<ShaderV2::DescriptorBinding> const* descriptors_v2,
+                                 std::unique_ptr<Shader::Info> owned_program_info)
+    : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{key},
+      owned_program_info{std::move(owned_program_info)} {
     stages[u32(Shader::SwStage::Compute)] = &program_info;
     // Before the layouts: a v2 module's bindings are its Plan slots, so the old backend's
     // per-resource bindings must not be declared (and its constants/LDS buffer must not be

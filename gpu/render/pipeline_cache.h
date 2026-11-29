@@ -144,6 +144,9 @@ struct PipelineSelection {
     std::array<vk::ShaderModule, (MaxShaderStages)> modules{};
     /// The v2 stages' draw-time descriptor sources (PipelineCache::v2_modules entries).
     std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors{};
+    /// BB_SHADER_V2 compute: the module's cache key (PipelineStore::ShaderV2ModuleKey), saved
+    /// with the pipeline so a later start restores the v2 layout from the preloaded module.
+    u64 v2_compute_module_key = 0;
     /// The v2 stages' POS0 motion plans (PipelineCache::v2_modules entries).
     std::array<const GcnV2::Plan::MotionPlan*, MaxShaderStages> v2_motion{};
     /// The v2 stages' upscale hints (V2ProgramModule::upscale), kept on the Pipeline.
