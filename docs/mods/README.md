@@ -9,7 +9,7 @@ You do not need to read the C++ source. Every feature below has a page with a re
 [`examples/mods/`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/).
 
 > The short version: copy an example to your mods folder, start the game, and read the log.
-> The full reference is split by feature; `docs/MODDING.md` is now only an index.
+> The full reference is split by feature; [`bine-sdk/docs/MODDING.md`](https://github.com/deadinside28/bine-sdk/blob/main/docs/MODDING.md) is now only an index.
 
 ## Quick start
 
@@ -143,7 +143,7 @@ BB_MODS_DIR=/tmp/bine-mods bash run.sh
 
 ## Environment variables
 
-The ones a modder uses most (all are in [ENVIRONMENT.md](https://github.com/deadinside28/bine/blob/main/docs/ENVIRONMENT.md)):
+The ones a modder uses most (all are in [ENVIRONMENT.md](../ENVIRONMENT.md)):
 
 | Variable | Effect |
 |---|---|
@@ -171,4 +171,4 @@ The ones a modder uses most (all are in [ENVIRONMENT.md](https://github.com/dead
 - [Packages and signatures](packages.md)
 - [Frame debugger (F8)](frame-debugger.md)
 - [FAQ](faq.md)
-- [All `BB_*` variables](https://github.com/deadinside28/bine/blob/main/docs/ENVIRONMENT.md)
+- [All `BB_*` variables](../ENVIRONMENT.md)
