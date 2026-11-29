@@ -42,6 +42,12 @@
 
 namespace Vulkan {
 
+// Real driver pipeline creations (pipeline_cache.cpp). A GPL optimized-cache hit returns a
+// ready VkPipeline and adds nothing; an object taken from the pipeline store is `preloading`
+// and is counted as an object only.
+extern std::atomic<u32> g_bb_compiles;
+extern std::atomic<u32> g_bb_compiles_total;
+
 namespace {
 
 /// The dynamic state: everything Vulkan allows except what the key holds.
@@ -608,6 +614,12 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
         return;
     }
     pipeline = std::move(result.value);
+    if (!preloading) {
+        // The driver made this pipeline: count the real vkCreateGraphicsPipelines call. A
+        // preloaded object is rebuilt from the pipeline store and is not a compile of this run.
+        ++g_bb_compiles;
+        g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
+    }
     if (key.v2_stages != 0) {
         ShaderV2::NotePipelineSubgroupSize(any_wave32);
     }
@@ -830,6 +842,10 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache);
 
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
+    // A real vkCreateGraphicsPipelines link (the optimized-cache hit above returned early).
+    // The background LTO link (LinkOptimized) is cache preparation, not this count.
+    ++g_bb_compiles;
+    g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     if (trace) {
         std::printf("Pipe trace: gpl_link %#llx\n", static_cast<unsigned long long>(trace_hash));
     }
