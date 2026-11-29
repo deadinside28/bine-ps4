@@ -1,12 +1,12 @@
-# Инженерный разбор: доказанные победы, тупики и откаты
+# Инженерные эксперименты, результаты и уроки
 
 > **English version:** [EXPERIMENTS_AND_LESSONS.md](EXPERIMENTS_AND_LESSONS.md)
 
-В этом документе зафиксированы реальные результаты оптимизаций в `bine` и `bine-ps4`: как **доказанные победы** (подтверждённые фазово-согласованными парами A/B на Steam Deck и ПК/VVL), так и **тупики / откаты** с точными цифрами и первопричинами.
+В этом документе зафиксированы измеренные результаты оптимизаций в `bine` и `bine-ps4`: подтверждённые результаты (фазово-согласованные пары A/B на Steam Deck и ПК/VVL) и тупики/откаты с измеренными цифрами и первопричинами.
 
 ---
 
-## 1. Доказанные оптимизации
+## 1. Подтверждённые оптимизации
 
 Все замеры на Steam Deck ниже выполнены на Bloodborne (`Cathedral Ward`, `640×400 → 1280×800`, `FSR 4.1.1 Lite`, `BB_V2_READY=full`, `LTO=ON`, `15 Вт` TDP, от сети) с проверками `DIRECT=verify` (`0` расхождений) и стабильностью `2×180 с` (`0` `GPU_RESET`).
 
@@ -21,19 +21,19 @@
 | **G07 облегчённая обвязка FSR 4.1.1 Lite** (`BB_FSR4_LEAN`) | Эксперимент (`0`) | Прямой `ENCODE_TO_UI` убрал `blitImage` + 3 барьера: внешняя обвязка `0,625 → 0,382–0,417 мс` (**−36 %**), `RunScaled` `3,915 → 3,683–3,718 мс`, **+1,22 % FPS** (медиана `36,90 → 37,35 FPS`). |
 | **R1 Фазы 2 и 3 (`exec_lift`)** (`BB_V2_STRUCTURED_EXEC`, `_LOOP`) | Эксперимент (`0`) | Подъём дивергентных `if`, `if-else`, раннего `Demote` и циклов; **20 221** шейдер **100 % valid** при `sg=64` и `sg=32`; исправлен баг доминирования (`49–52` BB / `96` inFAMOUS невалидных модулей → `0`). |
 | **Флаги покрытия Zero-A/B** (`STATICS_EXT`, `WITNESS_EXT`, `DEPTH_ONLY_FMT`) | Эксперимент (`0`) | `rec_statics` `3 280 → 474` (**−85,5 %**), `rec_witness` `2 285 → 0` (**−100 %**), `pipe_fmt_mismatch (all_masked)` `2 173 → 0` (**−100 %**); `no_ab` **`95,7 % → 96,9 %`**. |
-| **Нативный copy-шейдер (`BB_COPY_SHADER_NATIVE=1`)** | Доказано (`1` быстрее HLE `0`) | Нативное исполнение copy-шейдера игры на GPU (`BB_COPY_SHADER_NATIVE=1`) быстрее чтения списка копий на CPU в режиме HLE (`BB_COPY_SHADER_NATIVE=0`). |
-| **`HOOK_DIRECT` `stamp_bound_mode`** | Доказано (`gpu/render/game_vk_recorder.cpp`) | Режим `stamp_bound_mode` (`HookDirectOn() && build.committed_hash == 0`) для indirect/хэшированных спанов починил `HOOK_DIRECT` + `WITNESS_EXT=1` на неполном покрытии (в inFAMOUS `no_ab 36,3 % → 94,0 %`). |
-| **DCC для цветных RT (`BB_IMAGE_DCC_RT=1`)** | Доказано на inFAMOUS | Снимает лишние флаги storage/feedback-loop/mutable с цветных RT: даёт **100 % DCC (`48/48`)** на `960×540` и **`35/43`** на `1280×720` в inFAMOUS Second Son. |
+| **Нативный copy-шейдер (`BB_COPY_SHADER_NATIVE=1`)** | Подтверждено (`1` быстрее HLE `0`) | Нативное исполнение copy-шейдера игры на GPU (`BB_COPY_SHADER_NATIVE=1`) быстрее чтения списка копий на CPU в режиме HLE (`BB_COPY_SHADER_NATIVE=0`). |
+| **`HOOK_DIRECT` `stamp_bound_mode`** | Подтверждено (`gpu/render/game_vk_recorder.cpp`) | Режим `stamp_bound_mode` (`HookDirectOn() && build.committed_hash == 0`) для indirect/хэшированных спанов починил `HOOK_DIRECT` + `WITNESS_EXT=1` на неполном покрытии (в inFAMOUS `no_ab 36,3 % → 94,0 %`). |
+| **DCC для цветных RT (`BB_IMAGE_DCC_RT=1`)** | Подтверждено на inFAMOUS | Снимает лишние флаги storage/feedback-loop/mutable с цветных RT: даёт **100 % DCC (`48/48`)** на `960×540` и **`35/43`** на `1280×720` в inFAMOUS Second Son. |
 
-### Актуальная сводка Steam Deck 15 Вт (26.11.2026, Bloodborne `640×400 → 1280×800`, 11 оптимизаций в `default 1`)
-- **`LTO` без PGO:** **`44,7 FPS`** (`FPS_MEDIAN6`, `.sum` **`42,60 FPS`**).
-- **Со свежим `LTO + BB-Deck PGO` (A/B 3 пары `A B B A A B`):**
-  - **База `FPS_MEDIAN6`:** **`47,2 FPS`** (`.sum` **`46,85 FPS`**, пик **`47,9 FPS`**; **`+5,6 %`** / **`+10,0 %`** к сборке без PGO).
-  - **FSR 3.1:** **`46,95 FPS`**.
-  - **FSR 4.1.2 `lite_lossy`:** медиана **`41,30 FPS`** (пик **`42,9 FPS`**).
-  - **FSR 4.1.2 `lite_lossy` + FG (`OF=0`):** **`38,30 base / ~76,6 presented FPS`**.
-- **ПК (`RX 7800 XT`, inFAMOUS, `NOHOOK_9`):** **`0` VUID** под `VK_LAYER_KHRONOS_validation`, **`0` ошибок** под `BB_EMULATE_NV_LIMITS=turing`, нагрузка `bb:GpuComm` снизилась на **−11,3…−12,2 п.п.** (`73,8 %–80,2 % → 62,5 %–68,0 %`).
-- **Кросс-компиляция под Windows (`x86_64-w64-mingw32`):** `bb-probe.exe` собирается чисто с **`0` Linux-зависимостей**.
+### Проверка релиза (26.11.2026)
+- **FPS на Deck:** цифры Bloodborne от 26.11.2026 и пары A/B с PGO записаны в
+  [`STATUS_AND_CAPABILITIES.ru.md`](https://github.com/deadinside28/bine/blob/main/docs/STATUS_AND_CAPABILITIES.ru.md)
+  репозитория `bine`.
+- **ПК (`RX 7800 XT`, inFAMOUS, `NOHOOK_9`):** `0` VUID под `VK_LAYER_KHRONOS_validation`, `0`
+  ошибок под `BB_EMULATE_NV_LIMITS=turing`, нагрузка `bb:GpuComm` снизилась на
+  `−11,3…−12,2 п.п.` (`73,8 %–80,2 % → 62,5 %–68,0 %`).
+- **Кросс-компиляция под Windows (`x86_64-w64-mingw32`):** `bb-probe.exe` собирается чисто с `0`
+  Linux-зависимостей.
 
 ---
 

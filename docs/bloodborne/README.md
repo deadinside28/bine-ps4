@@ -23,17 +23,17 @@ bbport is the counterpart of Wine + DXVK for a single game: *Bloodborne* for Pla
 > share the same executable.
 > This project is not affiliated with Sony Interactive Entertainment, FromSoftware or AMD.
 
-**Status: experimental, playable.** The game boots, loads saves and plays (the Hunter's Dream
-and several areas of Yharnam were played with it) with sound, gamepad and saving.
-A full play-through has not been verified. Tested thoroughly: AMD Radeon RX 7800 XT (Linux with
-Mesa/RADV, and Windows 11), the Steam Deck; on Windows also two laptops with NVIDIA GTX 1050 and
-GeForce 930MX; other NVIDIA and Intel GPUs by players.
+**Status: experimental, playable.** The game boots, loads saves and plays with sound, gamepad
+and saving; the Hunter's Dream and several areas of Yharnam have been played. A full play-through
+has not been verified. Tested on: AMD Radeon RX 7800 XT (Linux with Mesa/RADV, and Windows 11),
+the Steam Deck; on Windows also two laptops with NVIDIA GTX 1050 and GeForce 930MX; other NVIDIA
+and Intel GPUs by players.
 
-## Highlights
+## Features
 
 - **Native execution.** The eboot is converted offline into a flat memory image; PS4 libc and
   libSceFios2 are linked into it as native code. No CPU emulation and no per-instruction
-  translation: the game code runs at full speed.
+  translation: the game code runs directly on the host CPU.
 - **One memory and translation model** (the model of 0.3 is gone):
   - The game's memory lives
     in system RAM and the GPU reads it where it is, as a PC game's buffers; data it reads often
@@ -46,8 +46,8 @@ GeForce 930MX; other NVIDIA and Intel GPUs by players.
     processor writes them. On every GPU the game's memory goes through the layer's memory module:
     bound in place, VRAM copies as separate buffers, no sparse binding (NVIDIA's sparse binding
     froze the GPU for seconds; on AMD the module is faster than the former sparse arena too);
-    `BB_LAYER_MEMORY=0` gives AMD's sparse arena. Tested thoroughly on an RX 7800 XT; on NVIDIA
-    by testers. A driver that fails the startup checks stops the game with a line beginning
+    `BB_LAYER_MEMORY=0` gives AMD's sparse arena. Tested on an RX 7800 XT; on NVIDIA by testers.
+    A driver that fails the startup checks stops the game with a line beginning
     `STOP: the GPU driver cannot use the game's memory in place`.
 
   The graphics heaps of the game grow as it takes memory and give it back when freed.
@@ -60,9 +60,9 @@ GeForce 930MX; other NVIDIA and Intel GPUs by players.
   textures on small cards.
 - **Unlocked frame rate.** Hooks in the game's code make the simulation use the real frame time
   (the community patches in `patches/Bloodborne.xml` remain for comparison, `BB_FRAME_HOOKS=0`);
-  ~90 FPS at 4K with FSR 4 Balanced on an RX 7800 XT, ~150 FPS at 1440p with FSR 4 Quality.
-  Also 30/60/90 FPS modes; **F3** switches a 30 FPS limit on and off while playing (some
-  cinematics, e.g. Laurence's, are safest at 30).
+  in the author's measurements on an RX 7800 XT, the game runs at ~90 FPS at 4K with FSR 4
+  Balanced and ~150 FPS at 1440p with FSR 4 Quality. Also 30/60/90 FPS modes; **F3** switches a
+  30 FPS limit on and off while playing (some cinematics, e.g. Laurence's, are safest at 30).
 - **Any aspect ratio, live.** 4:3, 16:10, 16:9, 21:9 and 32:9 with the HUD at the screen's edges,
   through hooks (the game's code is not patched); cinematics are wide too.
 - **Keyboard and mouse.** Mouse look turns the game's camera directly; a mouse pointer in the
@@ -79,11 +79,12 @@ GeForce 930MX; other NVIDIA and Intel GPUs by players.
   - **FSR 4 (INT8, model v07)** on GPUs exposing the required Vulkan shader features —
     RDNA2/3 included (see Requirements).
   - **FSR 4.1.1**: AMD's 4.1.1 DLL is recorded once under vkd3d-proton and its passes are
-    replayed natively on Vulkan; the output is **bit-exact** with the DLL. Two variants, as in
-    the DLL: INT8 on any GPU with the required shader features, and FP8 matrices on RDNA4 (RX
+    replayed natively on Vulkan; the output is **bit-exact** with the DLL (verified by comparison
+    with the DLL). Two variants, as in the DLL: INT8 on any GPU with the required shader features,
+    and FP8 matrices on RDNA4 (RX
     9000; picked automatically). The assets are built on your machine from one DLL of your own
-    (4.1.x): the launcher's *FSR 4.1.1 from your own AMD DLL → Choose DLL…* button (2–5 minutes,
-    twice that on RDNA4; needs a recent Proton), or `tools/fsr4cap`.
+    (4.1.x): the launcher's *FSR 4.1.1 from your own AMD DLL → Choose DLL…* button (estimated
+    2–5 minutes, twice that on RDNA4; needs a recent Proton), or `tools/fsr4cap`.
   - **DLSS Super Resolution and DLSS Frame Generation** (NVIDIA GeForce RTX) through an
     optional bridge built against NVIDIA's SDK (see Building). Frame generation makes the frames
     between two of the game's (2x on RTX 40, up to 4x on RTX 50) from the finished frame, the
@@ -96,13 +97,13 @@ GeForce 930MX; other NVIDIA and Intel GPUs by players.
   - **Anti-aliasing** separate from the upscalers: *auto* (the game's AA only without an
     upscaler), the game's, FXAA (Kyo's *Force FXAA2*), SMAA 1x (the port's own, before the UI), off;
     sharpening (RCAS) also without an upscaler. **GT-VBAO** can replace the game's SSAO.
-  - Faster than AMD's own shaders on RDNA3: the final passes of FSR 4 and 4.1.1 were rewritten
-    to store through workgroup memory (3.5× and 2.3× faster, bit-exact); FSR 4 costs ~4 ms at
-    4K on an RX 7800 XT instead of ~6 ms.
+  - Faster than AMD's own shaders on RDNA3: in the author's measurements on an RX 7800 XT, the
+    final passes of FSR 4 and 4.1.1 were rewritten to store through workgroup memory (3.5× and
+    2.3× faster, bit-exact); FSR 4 costs ~4 ms at 4K instead of ~6 ms.
 - **Multi-threaded GPU command processing.** The PS4 command stream is decoded on one thread
   and draws are bound and recorded on another (two-stage pipeline), with a Vulkan recording
-  thread and helper threads for memory copies. Early on the single GPU thread capped the game
-  at ~26 FPS; now it runs at 90–150 FPS depending on resolution and scene.
+  thread and helper threads for memory copies. The single GPU thread of the early builds was the
+  bottleneck; the two-stage pipeline removed it.
 - **Settings inside the game's own menu:** *System → Display / Effects* (after *Screen/Sound*),
   built and drawn by the game itself — output resolution, upscaler, preset, sharpness, FPS
   counter, model detail and the game's effects, in the game's language. Chromatic aberration,
@@ -110,7 +111,7 @@ GeForce 930MX; other NVIDIA and Intel GPUs by players.
   screen-space reflections, the intro, free camera and the debug menu need a restart.
 - **Overlay menu** (Insert, or hold L3+R3), styled like the game's dialogs: everything above plus the
   advanced settings, with gamepad, keyboard and mouse.
-- **Shaders before you play.** A pack of shader recipes from players' caches (655 programs, 1149
+- **Shader precompilation.** A pack of shader recipes from players' caches (655 programs, 1149
   pipelines) is compiled in the background at start, and the cache survives updates: a repeat
   session compiles nothing.
 - **Launchers:** GTK4 on Linux, WPF in the Windows 11 style on Windows (both with sections and
