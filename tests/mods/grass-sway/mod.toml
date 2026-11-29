@@ -1,0 +1,9 @@
+name = "Grass sway (@name example)"
+version = "1.0"
+author = "bine"
+description = "Sways Bloodborne's grass vertex program by its profile name (render.grass_vs), not by a hash."
+game = "CUSA03173"
+
+# vec4 params[0]: x/y amplitude (fraction of w), z spatial frequency, w time frequency (rad/s).
+[shader_inject]
+params = [0.03, 0.02, 4.0, 1.2]

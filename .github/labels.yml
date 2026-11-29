@@ -1,0 +1,27 @@
+# Issue labels for bine support. These names match SUPPORT.md and CONTRIBUTING.md. A label-sync
+# tool should merge this list with the repository's existing labels (bug, enhancement, ...), not
+# replace them: the issue templates still use those names.
+- name: needs-logs
+  color: "d4c5f9"
+  description: The report needs the archive from tools/collect-logs.sh or other diagnostics
+- name: nvidia
+  color: "76b900"
+  description: NVIDIA GPU or driver path
+- name: amd
+  color: "ed1c24"
+  description: AMD GPU or driver path (RADV or AMD's Windows driver)
+- name: intel
+  color: "0071c5"
+  description: Intel GPU or driver path
+- name: deck
+  color: "1a9fff"
+  description: Steam Deck or SteamOS-specific report
+- name: mods
+  color: "5319e7"
+  description: Mods, texture packs or patches are involved
+- name: good first issue
+  color: "7057ff"
+  description: Small, self-contained task suitable for a first contribution
+- name: regression
+  color: "d73a4a"
+  description: Worked in an earlier build or release and fails now

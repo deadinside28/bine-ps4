@@ -577,6 +577,37 @@ if (_bine_ps4_full_engine)
         target_compile_definitions(bbgpu PRIVATE BB_TROPHY_DECRYPT=1)
     endif()
 
+    # Offline diagnostics over dumped programs and shader files: decode tables, CFG/IR, SPIR-V,
+    # lane regions and per-program features. No GPU and no game; the sources are in tools/.
+    # Built on demand:  cmake --build out/build --target decode-check v2-features
+    set(BB_PS4_DIAGNOSTIC_INCLUDES
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/render
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/games
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cp
+        ${BBGPU_SHADER_INCLUDE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include)
+    # SPIRV-Tools (and BB_HAVE_SPIRV_TOOLS) come through bine::shader_core, as in the core build.
+    # decode-check and v2-features build against the current BbShaderScan C ABI. ir-check,
+    # spirv-check and v2-lane-region-scan are kept in tools/ as sources only: they predate that
+    # ABI (Cfg::FlowInst vs BineCfgFlowInst, the Translation fields) and spirv-check also needs
+    # internal core headers that the BineCore install does not ship.
+    function(add_ps4_diagnostic NAME SOURCE)
+        add_executable(${NAME} EXCLUDE_FROM_ALL
+            tools/${SOURCE}.cpp tests/test_gpu_runtime_stubs.cpp)
+        target_compile_options(${NAME} PRIVATE
+            -UNDEBUG -Wall -Wextra -Werror
+            -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+        target_include_directories(${NAME} PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+        target_link_libraries(${NAME} PRIVATE bbgpu Threads::Threads)
+    endfunction()
+    add_ps4_diagnostic(decode-check decode_check)
+    add_ps4_diagnostic(v2-features v2_features)
+
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)
         set_target_properties(bb-probe PROPERTIES
