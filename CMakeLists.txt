@@ -5,6 +5,7 @@
 # with zero internal `bine` headers and zero `-Wl,--allow-shlib-undefined`.
 cmake_minimum_required(VERSION 3.22)
 project(bine-ps4 LANGUAGES C CXX)
+enable_testing()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,6 +44,23 @@ if (NOT BINE_SDK_INCLUDE_DIR)
     message(FATAL_ERROR "bine-sdk not found. Pass -DBINE_SDK_DIR=/path/to/bine-sdk.")
 endif()
 message(STATUS "bine-ps4 using bine-sdk headers: ${BINE_SDK_INCLUDE_DIR}")
+
+# CPU-only regression checks for the PS4-side helpers that used to live in the core. They need
+# no GPU, game or runtime; the implementation under test is in this tree.
+add_executable(trophy-test tests/test_trophies.cpp gpu/shim/bbport_trophy_data.cpp)
+target_compile_options(trophy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(trophy-test PRIVATE gpu/shim)
+add_test(NAME trophy-test COMMAND trophy-test)
+
+add_executable(motion-history-test tests/test_motion_history.cpp)
+target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(motion-history-test PRIVATE .)
+add_test(NAME motion-history-test COMMAND motion-history-test)
+
+add_executable(camera-matrices-test tests/test_camera_matrices.cpp)
+target_compile_options(camera-matrices-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(camera-matrices-test PRIVATE .)
+add_test(NAME camera-matrices-test COMMAND camera-matrices-test)
 
 find_package(Boost REQUIRED)
 find_package(fmt REQUIRED)
