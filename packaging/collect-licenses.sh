@@ -6,7 +6,7 @@
 #
 #   bine/       LGPL-3.0-or-later core (LICENSE, COPYING, COPYING.LESSER, NOTICE,
 #               ADDITIONAL_TERMS.md, AUTHORS.md)
-#   bine-ps4/   MPL-2.0 frontend (LICENSE, NOTICE, AUTHORS.md)
+#   bine-ps4/   GPL-3.0-or-later frontend (LICENSE, ADDITIONAL_TERMS.md, NOTICE, AUTHORS.md)
 #   bine-sdk/   0BSD public headers (LICENSE, AUTHORS.md)
 #   THIRD_PARTY/NOTICE and the vendored components' licence texts.
 #
@@ -94,7 +94,7 @@ copy_component() { # src dest file...
 }
 
 copy_component "$core_dir" "$out/bine" LICENSE NOTICE ADDITIONAL_TERMS.md AUTHORS.md
-copy_component "$root" "$out/bine-ps4" LICENSE NOTICE AUTHORS.md
+copy_component "$root" "$out/bine-ps4" LICENSE ADDITIONAL_TERMS.md NOTICE AUTHORS.md
 copy_component "$sdk_dir" "$out/bine-sdk" LICENSE AUTHORS.md
 for f in COPYING COPYING.LESSER; do
     [[ -f $out/bine/$f ]] ||
@@ -146,7 +146,8 @@ This AppImage bundles the bine runtime built from three repositories:
 
   bine      GNU Lesser General Public License 3.0 or later (LGPL-3.0-or-later), with the
             additional terms under GPLv3 section 7 in ADDITIONAL_TERMS.md.
-  bine-ps4  Mozilla Public License 2.0 (MPL-2.0).
+  bine-ps4  GNU General Public License 3.0 or later (GPL-3.0-or-later), with the
+            additional terms under GPLv3 section 7 in ADDITIONAL_TERMS.md.
   bine-sdk  BSD Zero Clause License (0BSD).
 
 The licences of these three components are in ../bine, ../bine-ps4 and ../bine-sdk.
