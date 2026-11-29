@@ -112,6 +112,15 @@ public:
         return *stages[u32(stage)];
     }
 
+    /// BB_SHADER_V2 compute: a pipeline restored from the store was built with a copy of the
+    /// Info its first dispatch saw. The dispatch path refreshes the live program's Info for
+    /// every dispatch (the flattened user data names that dispatch's V#/T#/S#), so the pipeline
+    /// points its compute stage at that live Info before it is used; the layout built from the
+    /// stored copy is program-static and stays valid.
+    void RebindComputeInfo(const Shader::Info& info) noexcept {
+        stages[u32(Shader::SwStage::Compute)] = &info;
+    }
+
     /// BB_SHADER_V2=on: the stages whose descriptors are the v2 layout (Plan slots and the
     /// user-data SSBO) rather than the old backend's fixed bindings.
     [[nodiscard]] u32 V2Stages() const noexcept {
@@ -408,9 +417,12 @@ struct ComputePipelineKey {
 
 class ComputePipeline : public Pipeline {
 public:
-    /// (Nothing beyond the key and shader is needed to recreate it.)
+    /// A v2 compute pipeline carries its module's cache key, the descriptors its layout needs and
+    /// the Shader::Info the dispatch path reads (GetStage); the old backend path has none of them.
     struct SerializationSupport {
-        u32 dummy{};
+        u64 v2_module_key{};
+        std::vector<ShaderV2::DescriptorBinding> v2_descriptors;
+        std::vector<u8> v2_info;
 
         bool Deserialize(Serialization::Archive& ar);
         void Serialize(Serialization::Archive& ar) const;
@@ -424,11 +436,14 @@ public:
                     ComputePipelineKey key, const Shader::Info& program_info,
                     vk::ShaderModule shader_module, SerializationSupport& serialization,
                     bool from_cache, const Deferral* deferred_compile = nullptr,
-                    const std::vector<ShaderV2::DescriptorBinding>* descriptors_v2 = nullptr);
+                    const std::vector<ShaderV2::DescriptorBinding>* descriptors_v2 = nullptr,
+                    std::unique_ptr<Shader::Info> owned_program_info = nullptr);
     ~ComputePipeline() override;
 
 private:
     ComputePipelineKey compute_key;
+    /// A v2 compute pipeline restored from the cache owns the Shader::Info its stages[] names.
+    std::unique_ptr<Shader::Info> owned_program_info;
     /// A host replacement's module (games/<game>.cpp, render/shader_replace): the pipeline holds
     /// it for as long as the driver's pipeline may refer to it.
     vk::UniqueShaderModule replacement_module;

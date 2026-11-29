@@ -10,8 +10,11 @@
 #pragma once
 
 #include <span>
+#include <vector>
 
 #include "common/types.h"
+#include "render/shader_v2.h"
+#include "vulkan/vk_common.h"
 
 namespace Gcn {
 struct ComputeProgram;
@@ -39,6 +42,15 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
 
 /// The dispatch counters and the per-program refusal reasons (the exit summary).
 void PrintSummary();
+
+/// BB_SHADER_V2 compute: a module preloaded from the store (pipeline_store_v2.cpp) made
+/// available to TryStage, so the first dispatch does not translate it again. The handle stays
+/// owned by PipelineCache::v2_modules; ForgetCachedModules drops the borrowed entries before
+/// that cache is cleared or rebuilt.
+void AdoptCachedModule(u64 pgm_hash, u64 stage_state, vk::ShaderModule module,
+                       const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+                       u32 subgroup_size, bool auto_wave32);
+void ForgetCachedModules();
 
 } // namespace ShaderV2Compute
 } // namespace Vulkan

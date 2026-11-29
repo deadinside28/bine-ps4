@@ -168,6 +168,20 @@ static inline const char* bb_shader_v2_mode(void) {
     return value;
 }
 
+/// BB_SHADER_PRECOMPILE_GPL with its default applied: unset enables GPL when the game's own GX
+/// threads record their draws (BB_GAME_VK_DIRECT=1/on/true, the D1 path: its published pipelines
+/// are Ready and build their libraries through GPL). Unset without D1 keeps the old off default.
+/// An explicit value is never overridden, so =0 stays the rollback (and =1 opts in outside D1).
+static inline int bb_gpl_precompile_enabled(void) {
+    const char* value = bb_env("BB_SHADER_PRECOMPILE_GPL");
+    if (value != NULL) {
+        return value[0] == '1';
+    }
+    const char* direct = bb_env("BB_GAME_VK_DIRECT");
+    return direct != NULL &&
+           (direct[0] == '1' || strcmp(direct, "on") == 0 || strcmp(direct, "true") == 0);
+}
+
 /// BB_V2_READY's value, as the Ready code reads it. `full` is the preset above; `1*`, `verify`
 /// and `measure` keep their old meanings, anything else stays off.
 typedef enum BbEnvReadyMode {
