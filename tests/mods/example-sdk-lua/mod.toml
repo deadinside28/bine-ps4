@@ -1,0 +1,5 @@
+name = "SDK Lua example"
+version = "1.0"
+author = "bine"
+description = "Counts the game's pad analog getter calls (the mods' Lua SDK example)."
+game = "CUSA03173"

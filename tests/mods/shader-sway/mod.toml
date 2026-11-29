@@ -1,0 +1,8 @@
+name = "Shader Sway (example)"
+version = "1.0"
+author = "bine"
+description = "Example mod shader injection: sways one vertex program's clip-space positions by a sine of the clock."
+
+# vec4 params[0]: x/y amplitude (fraction of w), z spatial frequency, w time frequency (rad/s).
+[shader_inject]
+params = [0.06, 0.04, 3.0, 1.5]

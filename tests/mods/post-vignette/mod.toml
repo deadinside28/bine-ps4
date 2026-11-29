@@ -1,0 +1,25 @@
+# Also the installable package example of docs/MODDING.md ("Mod packages"):
+# tools/mod-install.sh tests/mods/post-vignette --mods-dir <user>/mods
+id = "bine.post-vignette"
+name = "Post vignette (example)"
+version = "1.0.0"
+authors = ["bine"]
+license = "GPL-2.0-or-later"
+api = 1
+description = "Example mod SDK pass: a soft vignette, animated grain and a gentle color grade on the finished frame (works in any game)."
+
+# A full-screen pass on the final frame (docs/MODDING.md): `passes/<name>.frag` unless `file`
+# names another file inside the mod. order sorts all enabled mods' passes; point = "final" is the
+# only point for now (after the game's UI and the port's display encoding).
+[[pass]]
+name = "cinematic"
+order = 10
+point = "final"
+# vec4 params[0]: vignette strength, inner radius, outer radius, grain amount.
+# vec4 params[1]: saturation, contrast, lift, gamma.
+# vec4 params[2]: tint (rgb added after the grade); .w unused.
+# vec4 params[3]: reserved.
+params = [0.28, 0.55, 1.0, 0.012,
+          1.0, 1.02, 0.0, 1.0,
+          0.0, 0.0, 0.0, 0.0,
+          0.0, 0.0, 0.0, 0.0]
