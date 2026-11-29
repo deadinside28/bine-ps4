@@ -73,13 +73,14 @@ grep -qi -- '-glslang-' <<< "$closure" ||
 # validator's entry point is the reliable marker: the old check grepped for "SPIRV-Tools -O",
 # which is only the text of the BB_SHADER_OPT description in gpu/shim/bb_env_vars.def and says
 # nothing about the binary.
-readelf -sW out/gpu/libbbgpu.so > "$work/libbbgpu.symbols"
-grep -q 'spvValidate' "$work/libbbgpu.symbols" ||
-    { echo 'libbbgpu.so has no SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
+readelf --dyn-syms -W out/gpu/libbbgpu.so |
+    awk '$4 == "FUNC" && $7 == "UND" && $8 == "spvValidate" { found = 1 } END { exit !found }' ||
+    { echo 'libbbgpu.so does not import the SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
 # SPIRV-Tools is static in the bb-probe executable; libbbgpu imports spvValidate from it.
-readelf -sW out/bb-probe > "$work/bb-probe.symbols"
-grep -q 'FUNC.*spvValidate$' "$work/bb-probe.symbols" ||
-    { echo 'bb-probe does not define the SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
+# Check .dynsym and a defined Ndx, not .symtab: only an exported definition is resolvable.
+readelf --dyn-syms -W out/bb-probe |
+    awk '$4 == "FUNC" && $7 != "UND" && $8 == "spvValidate" { found = 1 } END { exit !found }' ||
+    { echo 'bb-probe does not define/export the SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
 if grep -q -- '-fsr4_411' <<< "$closure"; then
     echo 'FSR 4.1.1 model data is in the package closure: public builds must not ship it' >&2
     exit 1

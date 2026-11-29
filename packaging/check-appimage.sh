@@ -38,10 +38,11 @@ grep -q 'Lua 5\.4' "$work/libbbgpu.strings" ||
     { echo 'libbbgpu.so has no embedded Lua 5.4 runtime' >&2; exit 1; }
 # SPIRV-Tools is static in bb-probe; libbbgpu imports spvValidate from it. "SPIRV-Tools -O"
 # only appears in the BB_SHADER_OPT description in gpu/shim/bb_env_vars.def, not in the binary;
-# check both the import and the provider.
-readelf -sW "$libbbgpu" > "$work/libbbgpu.symbols"
-grep -q 'spvValidate' "$work/libbbgpu.symbols" ||
-    { echo 'libbbgpu.so has no SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
+# check both the import and the provider. .dynsym with a defined Ndx, not .symtab: only an
+# exported definition is resolvable from libbbgpu.
+readelf --dyn-syms -W "$libbbgpu" |
+    awk '$4 == "FUNC" && $7 == "UND" && $8 == "spvValidate" { found = 1 } END { exit !found }' ||
+    { echo 'libbbgpu.so does not import the SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
 # Licences of the three repositories and of the vendored libraries. The package keeps them
 # next to share/bine, not inside it.
 pkg_share=$(find "$root/nix/store" -path '*/share/bine/bin/bb-probe' -print -quit)
@@ -50,9 +51,9 @@ pkg_share=${pkg_share%/bine/bin/bb-probe}
 # SPIRV-Tools is static in bb-probe; libbbgpu above imports spvValidate from it.
 bbprobe=$pkg_share/bine/bin/bb-probe
 [[ -f $bbprobe ]] || { echo 'No bb-probe in the AppImage' >&2; exit 1; }
-readelf -sW "$bbprobe" > "$work/bb-probe.symbols"
-grep -q 'FUNC.*spvValidate$' "$work/bb-probe.symbols" ||
-    { echo 'bb-probe does not define the SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
+readelf --dyn-syms -W "$bbprobe" |
+    awk '$4 == "FUNC" && $7 != "UND" && $8 == "spvValidate" { found = 1 } END { exit !found }' ||
+    { echo 'bb-probe does not define/export the SPIRV-Tools validator (spvValidate)' >&2; exit 1; }
 [[ -d $pkg_share/licenses ]] || { echo 'The AppImage has no share/licenses' >&2; exit 1; }
 check_license() {
     [[ -s $pkg_share/licenses/$1 ]] ||
