@@ -115,7 +115,7 @@ GplManager::~GplManager() {
 }
 
 bool GplManager::IsEnabledByEnv() noexcept {
-    return bb_env_on("BB_SHADER_PRECOMPILE_GPL") != 0;
+    return bb_gpl_precompile_enabled() != 0;
 }
 
 bool GplManager::IsSupported() const noexcept {

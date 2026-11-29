@@ -1562,7 +1562,7 @@
           "key": "shader_precompile_gpl",
           "type": "choice",
           "store": "settings",
-          "default": "off",
+          "default": "auto",
           "platforms": [
             "linux",
             "windows"
@@ -1590,13 +1590,23 @@
           },
           "options": [
             {
+              "value": "auto",
+              "title": {
+                "ru": "Авто (при BB_GAME_VK_DIRECT — дождаться)",
+                "en": "Auto (with BB_GAME_VK_DIRECT: wait)",
+                "pt_BR": "Automático (com BB_GAME_VK_DIRECT: aguardar)",
+                "zh_CN": "自动（使用 BB_GAME_VK_DIRECT 时等待）",
+                "fr_FR": "Auto (avec BB_GAME_VK_DIRECT : attendre)"
+              }
+            },
+            {
               "value": "async",
               "title": {
-                "ru": "Фоновая (по умолчанию)",
-                "en": "Background (default)",
-                "pt_BR": "Em segundo plano (padrão)",
-                "zh_CN": "后台编译（默认）",
-                "fr_FR": "En arrière-plan (par défaut)"
+                "ru": "Фоновая",
+                "en": "Background",
+                "pt_BR": "Em segundo plano",
+                "zh_CN": "后台编译",
+                "fr_FR": "En arrière-plan"
               }
             },
             {
