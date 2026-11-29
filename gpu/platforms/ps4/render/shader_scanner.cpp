@@ -241,6 +241,16 @@ SpirvCacheItem MakeSpirvCacheEntry(
                      : std::filesystem::path{};
 }
 
+/// The small runtime delta lives next to the canonical cache file actually in use (the path can
+/// be overridden by the caller, e.g. by tests), sharing its header key.
+[[nodiscard]] std::filesystem::path RuntimeSpirvPathBeside(const std::filesystem::path& cache) {
+    std::filesystem::path path = cache;
+    if (!path.empty()) {
+        path.replace_filename("gpl_spirv_runtime.bin");
+    }
+    return path;
+}
+
 [[nodiscard]] bool SpirvCacheLoad(const std::filesystem::path& path, const GplStateCacheKey& key,
                                   std::vector<SpirvCacheItem>& out_entries) {
     out_entries.clear();
@@ -494,6 +504,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     const std::filesystem::path spirv_cache_path = options.gpl_spirv_cache_path.empty()
                                                        ? DefaultSpirvCachePath()
                                                        : options.gpl_spirv_cache_path;
+    const std::filesystem::path runtime_spirv_path =
+        RuntimeSpirvPathBeside(spirv_cache_path);
 
     // Warm start: load precompiled SPIR-V from gpl_spirv_cache.bin without ScanGame/V2FrontEnd.
     std::vector<SpirvCacheItem> cached_spirv;
@@ -502,6 +514,18 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         stats.ran = true;
         stats.cache_hit = true;
         stats.spirv_cache_loaded = cached_spirv.size();
+
+        // The game's own Ready modules (exact stage states of the recorded full pipelines).
+        // They live in a separate small delta so the canonical file can stay untouched.
+        std::vector<SpirvCacheItem> runtime_spirv;
+        if (SpirvCacheLoad(runtime_spirv_path, cache_key, runtime_spirv)) {
+            stats.spirv_runtime_loaded = runtime_spirv.size();
+            if (!runtime_spirv.empty()) {
+                cached_spirv.insert(cached_spirv.end(),
+                                    std::make_move_iterator(runtime_spirv.begin()),
+                                    std::make_move_iterator(runtime_spirv.end()));
+            }
+        }
 
         if (!cached_spirv.empty() && options.compile_spirv) {
             const u32 num_threads = std::min<u32>(
@@ -573,23 +597,24 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         stats.wall_ms = BbTime::MillisecondsSince(t_start);
         LOG_INFO(Render,
                  "ShaderScanner: cache_hit=1, loaded {} entries from gpl_spirv_cache.bin "
-                 "(VS PreRaster: {}, PS Fragment: {}, lib {} {:.1f} ms), "
+                 "(VS PreRaster: {}, PS Fragment: {}, runtime delta: {}, lib {} {:.1f} ms), "
                  "gpl_pipelines: {}/{} LTO-linked ({} skipped, {:.1f} ms), "
                  "gpl_states.bin loaded {} in {:.1f} ms",
                  stats.spirv_cache_loaded, stats.pre_raster_compiled,
-                 stats.fragment_shader_compiled,
+                 stats.fragment_shader_compiled, stats.spirv_runtime_loaded,
                  options.compile_stage_libraries ? "on" : "off", stats.lib_compile_ms,
                  stats.gpl_pipelines_compiled, stats.gpl_pipelines_loaded,
                  stats.gpl_pipelines_skipped, stats.link_opt_ms, stats.gpl_states_loaded,
                  stats.wall_ms);
         std::printf(
             "ShaderScanner: cache_hit=1, loaded %llu entries from gpl_spirv_cache.bin "
-            "(VS PreRaster: %llu, PS Fragment: %llu, lib %s %.1f ms), "
+            "(VS PreRaster: %llu, PS Fragment: %llu, runtime delta: %llu, lib %s %.1f ms), "
             "gpl_pipelines: %llu/%llu LTO-linked (%llu skipped, %.1f ms), "
             "gpl_states.bin loaded %llu in %.1f ms\n",
             static_cast<unsigned long long>(stats.spirv_cache_loaded),
             static_cast<unsigned long long>(stats.pre_raster_compiled),
             static_cast<unsigned long long>(stats.fragment_shader_compiled),
+            static_cast<unsigned long long>(stats.spirv_runtime_loaded),
             options.compile_stage_libraries ? "on" : "off", stats.lib_compile_ms,
             static_cast<unsigned long long>(stats.gpl_pipelines_compiled),
             static_cast<unsigned long long>(stats.gpl_pipelines_loaded),

@@ -39,6 +39,7 @@ extern char** environ;
 #include "common/scope_exit.h"
 #include "render/compile_log.h"
 #include "render/gpl_pipeline_cache.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/shader_scanner.h"
@@ -317,6 +318,8 @@ void PipelineCache::StartGplStateFlusher() {
         Common::SetCurrentThreadName("bb:GplStateFlush");
         const std::filesystem::path states_path = ShaderV2::GplStateCache::DefaultPath();
         const std::filesystem::path pipelines_path = GplPipelineStateCache::DefaultPath();
+        const std::filesystem::path runtime_spirv_path =
+            ShaderV2::GplSpirvCache::DefaultRuntimePath();
         const auto ready_info = ShaderV2::BuildRuntimeReadyInfo(profile);
         const auto key =
             ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile, gpl_scan_fingerprint);
@@ -329,13 +332,22 @@ void PipelineCache::StartGplStateFlusher() {
             }
             const bool states_dirty = ShaderV2::GplStateCache::Global().IsDirty();
             const bool pipes_dirty = GplPipelineStateCache::Global().IsDirty();
-            if (states_dirty || pipes_dirty) {
+            const bool runtime_dirty = ShaderV2::GplSpirvCache::RuntimeDirty();
+            if (states_dirty || pipes_dirty || runtime_dirty) {
                 lock.unlock();
                 if (states_dirty) {
                     ShaderV2::GplStateCache::Global().SaveIfDirty(states_path, key);
                 }
                 if (pipes_dirty) {
                     GplPipelineStateCache::Global().SaveIfDirty(pipelines_path, key);
+                }
+                if (runtime_dirty) {
+                    // The game compiles Ready modules while it plays; the next start needs
+                    // their exact SPIR-V to LTO-link the pipeline keys recorded alongside.
+                    if (ShaderV2::GplSpirvCache::SaveRuntimeIfDirty(runtime_spirv_path, key)) {
+                        LOG_INFO(Render, "gpl_spirv_runtime.bin: saved {} entries",
+                                 ShaderV2::GplSpirvCache::RuntimeCount());
+                    }
                 }
                 lock.lock();
             }
