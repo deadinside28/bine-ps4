@@ -633,27 +633,47 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                                     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                                     const std::array<vk::ShaderModule, MaxShaderStages>& modules,
                                     SerializationSupport& sdata, vk::PipelineCache cache) {
-    if (!gpl_manager.IsSupported() || !UsesReady() || IsMultiStageReady() ||
-        BbShaderStats::PipelineFlags() != vk::PipelineCreateFlags{}) {
+    // BB_COMPILE_TRACE: why a Ready pipeline did not take the GPL path (the 44 of the entrance
+    // that compile in every session). Only Ready keys: non-Ready ones never reach GPL by design.
+    static const bool gpl_trace = bb_env_on("BB_COMPILE_TRACE");
+    const bool trace = gpl_trace && UsesReady();
+    const u64 trace_hash = trace ? std::hash<GraphicsPipelineKey>{}(key) : 0;
+    const auto refuse = [&](const char* why) {
+        if (trace) {
+            std::printf("Pipe trace: gpl_refused=%s %#llx\n", why,
+                        static_cast<unsigned long long>(trace_hash));
+        }
         return false;
+    };
+    if (!gpl_manager.IsSupported()) {
+        return refuse("unsupported");
+    }
+    if (!UsesReady()) {
+        return refuse("not_ready");
+    }
+    if (IsMultiStageReady()) {
+        return refuse("multistage");
+    }
+    if (BbShaderStats::PipelineFlags() != vk::PipelineCreateFlags{}) {
+        return refuse("shader_stats");
     }
     const bool is_rect_list = key.prim_type == Gcn::PrimitiveType::RectList;
     const bool is_quad_list = key.prim_type == Gcn::PrimitiveType::QuadList;
     if (is_rect_list || is_quad_list) {
-        return false;
+        return refuse("rect_quad");
     }
     constexpr u32 kVs = u32(Shader::SwStage::Vertex);
     constexpr u32 kFs = u32(Shader::SwStage::Fragment);
     if (stages[kVs] == nullptr || !modules[kVs] || stages[kFs] == nullptr || !modules[kFs]) {
-        return false;
+        return refuse("missing_stage_module");
     }
     const auto& fs_info = runtime_infos[kFs].hw.fs;
     if (fs_info.clip_distance_emulation) {
-        return false;
+        return refuse("clip_emulation");
     }
     const bool dynamic_vi = !VertexPulled() && instance.IsVertexInputDynamicState();
     if (!VertexPulled() && !dynamic_vi) {
-        return false;
+        return refuse("no_dynamic_vi");
     }
 
     const vk::Device device = instance.GetDevice();
@@ -770,6 +790,10 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     };
 
     if (auto opt_pipe = gpl_manager.FindOptimized(full_key)) {
+        if (trace) {
+            std::printf("Pipe trace: gpl_hit %#llx\n",
+                        static_cast<unsigned long long>(trace_hash));
+        }
         gpl_shared_pipeline = std::move(opt_pipe);
         active_handle.store(static_cast<VkPipeline>(**gpl_shared_pipeline),
                             std::memory_order_release);
@@ -806,6 +830,9 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache);
 
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
+    if (trace) {
+        std::printf("Pipe trace: gpl_link %#llx\n", static_cast<unsigned long long>(trace_hash));
+    }
     active_handle.store(static_cast<VkPipeline>(*pipeline), std::memory_order_release);
 
     note_subgroup();
