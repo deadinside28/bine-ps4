@@ -818,6 +818,8 @@ void RemoveUnboundSpan(u64 start_addr) noexcept;
 StagePrograms ResolveStagePrograms(const Gcn::Regs& regs) noexcept;
 void FlushHookDirectThreadCounters(GameThreadCtx& ctx) noexcept;
 void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexcept;
+void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
+                            std::vector<SubmitSpanEntry>& out) noexcept;
 void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept;
 void DrainReturned(GameThreadCtx& ctx) noexcept;
 vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept;

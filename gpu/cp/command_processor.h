@@ -252,6 +252,10 @@ private:
             VAddr args;
         };
         std::vector<IndirectPatch> patches;
+        void* direct_spans = nullptr;
+        u32 next_direct_span = 0;
+
+        ~Work();
     };
     enum class Status { Done, Wait };
     enum class Step { Next, Moved, Wait };

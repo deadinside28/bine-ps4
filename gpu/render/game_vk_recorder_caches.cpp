@@ -305,6 +305,78 @@ void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexce
     }
 }
 
+void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
+                            std::vector<SubmitSpanEntry>& out) noexcept {
+    out.clear();
+    if (guest_dcb_addr == 0 || dwords == 0 || g_spans == nullptr ||
+        g_unbound_pages == nullptr) {
+        return;
+    }
+    const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
+    const u64 first_page = guest_dcb_addr >> 16;
+    const u64 last_page = (end_addr - 1) >> 16;
+    if (last_page - first_page > 64) {
+        for (SpanBucket& bucket : *g_spans) {
+            std::scoped_lock lock{bucket.mutex};
+            for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
+                if (it->bound_stamp == 0 && it->start_addr >= guest_dcb_addr &&
+                    it->start_addr + u64(it->dwords) * 4 <= end_addr) {
+                    const u64 start_addr = it->start_addr;
+                    SubmitSpanEntry entry{};
+                    entry.start_off = u32((start_addr - guest_dcb_addr) / 4);
+                    entry.dwords = it->dwords;
+                    entry.first_word = it->first_word;
+                    entry.last_word = it->last_word;
+                    entry.span = std::move(*it);
+                    out.push_back(std::move(entry));
+                    it = bucket.spans.erase(it);
+                    RemoveUnboundSpan(start_addr);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    } else {
+        static thread_local std::vector<UnboundEntry> matched;
+        matched.clear();
+        for (u64 page = first_page; page <= last_page; ++page) {
+            UnboundStripe& stripe = UnboundStripeOf(page);
+            std::scoped_lock lock{stripe.mutex};
+            for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
+                if (it->start_addr >= guest_dcb_addr &&
+                    it->start_addr + u64(it->dwords) * 4 <= end_addr) {
+                    matched.push_back(*it);
+                    it = stripe.entries.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const UnboundEntry& e : matched) {
+            SpanBucket& bucket = BucketOf(e.start_addr);
+            std::scoped_lock lock{bucket.mutex};
+            for (auto it = bucket.spans.begin(); it != bucket.spans.end(); ++it) {
+                if (it->bound_stamp == 0 && it->start_addr == e.start_addr &&
+                    it->dwords == e.dwords) {
+                    SubmitSpanEntry entry{};
+                    entry.start_off = u32((it->start_addr - guest_dcb_addr) / 4);
+                    entry.dwords = it->dwords;
+                    entry.first_word = it->first_word;
+                    entry.last_word = it->last_word;
+                    entry.span = std::move(*it);
+                    out.push_back(std::move(entry));
+                    bucket.spans.erase(it);
+                    break;
+                }
+            }
+        }
+    }
+    std::sort(out.begin(), out.end(),
+              [](const SubmitSpanEntry& a, const SubmitSpanEntry& b) {
+                  return a.start_off < b.start_off;
+              });
+}
+
 /// GPU thread (or a game thread evicting an old span): gives a secondary back to its owner.
 /// Never touches the owner's pool; an entry whose tick is still in flight stays in `returned`.
 void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept {
@@ -612,7 +684,13 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 const bool same_hashed =
                     !stamp_bound_mode && it->start_addr == span_start_addr &&
                     it->dwords == span_dwords && it->packets_hash == span.packets_hash;
-                if (!same_unbound && !same_hashed) {
+                // BB_GAME_VK_DIRECT_RANGE_SKIP: the flat submit list matches by start offset
+                // only, so a same-address span from an earlier, never-submitted DCB must not
+                // survive next to the new one (a stale list entry could win the offset match).
+                const bool same_range_unbound =
+                    RangeSkipEnabled() && it->bound_stamp == 0 &&
+                    it->start_addr == span_start_addr;
+                if (!same_unbound && !same_hashed && !same_range_unbound) {
                     ++it;
                     continue;
                 }
@@ -631,7 +709,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 if (ReportEnabled()) {
                     NoteZeroAbSpanFate(old.draw_addrs, ZeroAbInlineReason::ExecEvicted);
                 }
-                if (old.bound_stamp == 0 && old.packets_hash == 0) {
+                if (old.bound_stamp == 0) {
                     RemoveUnboundSpan(old.start_addr);
                 }
                 RecycleSecondary(old.owner, old.secondary_cmdbuf, 0);
@@ -648,7 +726,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
             }
             bucket.spans.push_back(std::move(span));
             BB_GVK_INC(ctx, spans_published);
-            if (stamp_bound_mode) {
+            if (stamp_bound_mode || (RangeSkipEnabled() && !VerifyMode())) {
                 NoteUnboundSpan(span_start_addr, span_dwords);
             }
         }

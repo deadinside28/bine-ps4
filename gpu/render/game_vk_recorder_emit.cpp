@@ -1379,8 +1379,34 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         }
         if (!ctx.build.open) {
-            if (!BeginSpan(ctx, *pub, formats, env, packet_addr, *effective)) {
+            const bool use_preamble = RangeSkipEnabled() && stream.preamble.dwords != 0 &&
+                                      stream.preamble.end_addr == packet_addr;
+            const u64 span_start = use_preamble ? stream.preamble.start_addr : packet_addr;
+            if (!BeginSpan(ctx, *pub, formats, env, span_start, *effective)) {
+                stream.preamble.Clear();
                 return reject_fate(ZeroAbInlineReason::RecOther);
+            }
+            if (use_preamble) {
+                ctx.build.span.preamble_regs_delta = std::move(stream.preamble.writes);
+                for (const auto& [word, value] : ctx.build.span.preamble_regs_delta) {
+                    ctx.build.delta.RecordWrite(word, value);
+                }
+                if (stream.preamble.has_index_base) {
+                    ctx.build.delta.NoteIndexBase(stream.preamble.index_base);
+                }
+                if (stream.preamble.has_index_type) {
+                    ctx.build.delta.NoteIndexType(stream.preamble.index_type);
+                }
+                if (stream.preamble.has_num_instances) {
+                    ctx.build.delta.NoteNumInstances(stream.preamble.num_instances);
+                }
+                if (stream.preamble.has_target_hint_reg) {
+                    ctx.build.delta.NoteTargetHintReg();
+                }
+                ctx.build.pending_hash = stream.preamble.hash;
+                ctx.build.pending_dwords = stream.preamble.dwords;
+                ctx.build.committed_first_word = stream.preamble.first_word;
+                stream.preamble.Clear();
             }
             ctx.build.span.expected_first_header =
                 (3u << 30) | (((body_words - 1u) & 0x3FFFu) << 16) | (u32(op) << 8);

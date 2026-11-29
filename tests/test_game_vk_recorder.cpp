@@ -3040,6 +3040,41 @@ void TestRecorderHooksWithoutDevice() {
     GVK::ReleaseUnusedSpan(span); // idempotent
 }
 
+void TestRangeSkipSubmitList() {
+    GVK::SubmitSpanList list;
+    GVK::SubmitSpanEntry entry{};
+    entry.start_off = 4;
+    entry.dwords = 3;
+    entry.first_word = 0xC0032D00u;
+    entry.last_word = 0x12345678u;
+    entry.span.draws = 2;
+    list.entries.push_back(std::move(entry));
+
+    const u32 packets[3] = {0xC0032D00u, 0xDEADBEEFu, 0x12345678u};
+    u32 next = 0;
+    GVK::RecordedSpan out{};
+    Check(!GVK::TryTakeSubmitSpan(list, next, 2, packets, 3, out),
+          "range-skip list matches only the recorded dword offset");
+    Check(!GVK::TryTakeSubmitSpan(list, next, 4, packets, 2, out),
+          "range-skip list refuses a span longer than the packets left");
+    Check(GVK::TryTakeSubmitSpan(list, next, 4, packets, 3, out),
+          "range-skip list takes the span at its offset");
+    Check(out.draws == 2 && next == 1, "range-skip list moves the span and advances the cursor");
+    Check(!GVK::TryTakeSubmitSpan(list, next, 4, packets, 3, out),
+          "a taken range-skip span is not taken twice");
+
+    GVK::SubmitSpanList bad;
+    GVK::SubmitSpanEntry bad_entry{};
+    bad_entry.start_off = 0;
+    bad_entry.dwords = 2;
+    bad_entry.first_word = 0xAAAAAAAAu;
+    bad_entry.last_word = 0xBBBBBBBBu;
+    bad.entries.push_back(std::move(bad_entry));
+    u32 bad_next = 0;
+    Check(!GVK::TryTakeSubmitSpan(bad, bad_next, 0, packets, 3, out),
+          "range-skip list rejects a rewritten ring buffer by its first/last word");
+}
+
 /// The affine packet digest: splitting a run at any point of any length is bit-identical, a
 /// trailing zero dword still changes it, and a high-bit flip is visible.
 void TestHashPacketDwordsAssociativity() {
@@ -4412,6 +4447,31 @@ void TestPrepBarrierNarrowAndLookahead() {
     }
 }
 
+void TestExecHashExt() {
+    Check(!GVK::ExecHashExtEnabled(), "BB_GAME_VK_DIRECT_EXEC_HASH_EXT defaults to off");
+
+    Gcn::Regs a;
+    a.SetDefaults();
+    a.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::Vs;
+    a.vs_program.address = 0x10;
+    a.ps_program.address = 0x20;
+    a.color_shader_mask.raw = 0xF;
+    a.color_control.mode = Gcn::ColorControl::OperationMode::Disable;
+    a.color_target_mask.raw = 0xF;
+
+    Gcn::Regs b;
+    std::memcpy(&b, &a, sizeof(b));
+    b.color_target_mask.raw = 0xDEADBEEFu;
+
+    const u32 prim = u32(Gcn::PrimitiveType::TriangleList);
+    Check(GVK::HashGamePipelineStaticState(a, prim, true, true, false) !=
+              GVK::HashGamePipelineStaticState(b, prim, true, true, false),
+          "exec_hash_ext=0 still hashes color_target_mask when color is disabled");
+    Check(GVK::HashGamePipelineStaticState(a, prim, true, true, true) ==
+              GVK::HashGamePipelineStaticState(b, prim, true, true, true),
+          "exec_hash_ext=1 ignores color_target_mask when color_control.mode == Disable");
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -4476,6 +4536,7 @@ int main() {
     TestNormalizeOpenRenderState();
     TestOpenPassClearNormMatchesLaterDraw();
     TestRecorderHooksWithoutDevice();
+    TestRangeSkipSubmitList();
     TestBuildHwVertexInput();
     TestHwVbCacheAndInPlaceRanges();
     TestResCacheEpochInvalidation();
@@ -4486,6 +4547,7 @@ int main() {
     TestStaticsExtMasking();
     TestWitnessExtNoFetch();
     TestHostPrepV2ChunkIsolation();
+    TestExecHashExt();
     TestHostPrepMultiAuxIndicesAndOffsets();
     TestMixedHooksGapDrawAndRewind();
     TestPrepBarrierNarrowAndLookahead();

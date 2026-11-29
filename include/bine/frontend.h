@@ -1070,15 +1070,23 @@ typedef struct BineGvdSpanInfo {
     uint32_t has_num_instances;
     uint32_t final_num_instances;
     uint32_t delta_count;
-    uint32_t reserved0;
+    uint32_t preamble_delta_count;
     BINE_PTR_FIELD(const BineGvdRegDelta *, deltas);
+    BINE_PTR_FIELD(const BineGvdRegDelta *, preamble_deltas);
 } BineGvdSpanInfo;
-BINE_STATIC_ASSERT(sizeof(BineGvdSpanInfo) == 56u, "BineGvdSpanInfo must be 56 bytes");
+BINE_STATIC_ASSERT(sizeof(BineGvdSpanInfo) == 64u, "BineGvdSpanInfo must be 64 bytes");
 
-typedef int32_t (*BineGvdSubmitGfxFn)(uint64_t dcb_addr, const uint32_t *dcb_words, uint32_t dcb_dwords);
+typedef int32_t (*BineGvdSubmitGfxFn)(uint64_t dcb_addr, const uint32_t *dcb_words, uint32_t dcb_dwords,
+                                      uint64_t submit_stamp, void **out_direct_spans);
 typedef void *(*BineGvdTryTakeSpanFn)(uint64_t start_addr, const uint32_t *packets,
                                       uint32_t max_dwords, uint64_t submit_stamp,
                                       BineGvdSpanInfo *out_info);
+typedef void *(*BineGvdTryTakeSubmitSpanFn)(void *span_list, uint32_t *next_idx, uint32_t cur_off,
+                                            const uint32_t *packets, uint32_t max_dwords,
+                                            BineGvdSpanInfo *out_info);
+typedef uint32_t (*BineGvdFastPacketsStopOffFn)(void *span_list, uint32_t *next_idx, uint32_t cur_off,
+                                                uint32_t max_dwords);
+typedef void (*BineGvdReleaseSpanListFn)(void *span_list);
 typedef int32_t (*BineGvdTryExecSpanFn)(void *rast, void *cp, uint32_t *regs, uint32_t reg_count,
                                         void *span, BineGvdSpanInfo *out_info);
 typedef void (*BineGvdReleaseSpanFn)(void *span);
@@ -1099,6 +1107,7 @@ typedef int32_t (*BineGvdCheckRangeFn)(uint64_t dst, uint64_t src, uint32_t num_
 typedef int32_t (*BineGvdEventFn)(uint32_t event_type);
 typedef void *(*BineGvdProfBeginFn)(uint32_t zone_id);
 typedef void (*BineGvdProfEndFn)(void *scope_token);
+typedef void (*BineGvdProfSampleFn)(uint32_t bucket, uint64_t ns);
 typedef void (*BineGvdHookSetRegFn)(uint64_t cmdbuf, uint32_t packet_bytes, uint32_t reg_word,
                                      uint32_t value, uint32_t hook_id);
 typedef void (*BineGvdHookSetRegPairFn)(uint64_t cmdbuf, uint32_t packet_bytes, uint32_t reg_word,
@@ -1137,8 +1146,12 @@ typedef struct BineGameVkDirectOps {
     BINE_PTR_FIELD(BineCoherenceBoolFn, occlusion_batch_enabled);
     BINE_PTR_FIELD(BineCoherenceBoolFn, shadow_skip_enabled);
     BINE_PTR_FIELD(BineCoherenceBoolFn, idle_flush_enabled);
+    BINE_PTR_FIELD(BineCoherenceBoolFn, range_skip_enabled);
     BINE_PTR_FIELD(BineGvdSubmitGfxFn, on_submit_gfx);
     BINE_PTR_FIELD(BineGvdTryTakeSpanFn, try_take_span);
+    BINE_PTR_FIELD(BineGvdTryTakeSubmitSpanFn, try_take_submit_span);
+    BINE_PTR_FIELD(BineGvdFastPacketsStopOffFn, fast_packets_stop_off);
+    BINE_PTR_FIELD(BineGvdReleaseSpanListFn, release_span_list);
     BINE_PTR_FIELD(BineGvdTryExecSpanFn, try_execute_span);
     BINE_PTR_FIELD(BineGvdReleaseSpanFn, release_unused_span);
     BINE_PTR_FIELD(BineGvdVerifyArmFn, verify_arm);
@@ -1177,9 +1190,11 @@ typedef struct BineGameVkDirectOps {
     BINE_PTR_FIELD(BineGvdHookU32Fn, observe_hook_set_predication);
     BINE_PTR_FIELD(BineGvdHookAllocFn, observe_hook_allocate);
     BINE_PTR_FIELD(BineGvdHookAdvFn, observe_hook_advance_raw);
+    BINE_PTR_FIELD(BineCoherenceBoolFn, profile_enabled);
+    BINE_PTR_FIELD(BineGvdProfSampleFn, note_prof_sample);
     BINE_PTR_FIELD(void *, user_data);
 } BineGameVkDirectOps;
-BINE_STATIC_ASSERT(sizeof(BineGameVkDirectOps) == 424u, "BineGameVkDirectOps must be 424 bytes");
+BINE_STATIC_ASSERT(sizeof(BineGameVkDirectOps) == 472u, "BineGameVkDirectOps must be 472 bytes");
 
 /* VideoOut attribute descriptor passed into Presenter across C99 ABI. */
 typedef struct BineVoBufferGroup {

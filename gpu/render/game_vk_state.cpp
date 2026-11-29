@@ -65,7 +65,7 @@ inline u64 HashColorFormat(u64 hash, const Gcn::ColorBuffer& cb, bool bound) noe
 }
 
 u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
-                bool mask_statics, bool statics_ext) noexcept {
+                bool mask_statics, bool statics_ext, bool exec_hash_ext) noexcept {
     u64 hash = Mix(kMix, 0x47414D45564B4449ull); // "GAMEVKDI"
     hash = Mix(hash, regs.stage_enable.raw);
     hash = Mix(hash, u64(regs.vs_program.Address<u64>()));
@@ -107,7 +107,10 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
     if (!formats) {
         return hash;
     }
-    if (!no_color_exports) {
+    const bool color_disabled =
+        no_color_exports ||
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    if (!no_color_exports && !(exec_hash_ext && statics_ext && color_disabled)) {
         hash = Mix(hash, regs.color_target_mask.raw);
     }
     if (!(statics_ext && regs.ps_program.Address<u64>() == 0)) {
@@ -120,9 +123,6 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
         hash = Mix(hash, regs.reg_array[0xA1C4]); // SPI_SHADER_Z_FORMAT
     }
     hash = Mix(hash, regs.reg_array[0xA203]); // DB_SHADER_CONTROL
-    const bool color_disabled =
-        no_color_exports ||
-        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const bool keep_tmask_zero = TmaskInPassActive();
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         const bool bound = !color_disabled && regs.color_buffers[i] &&
@@ -623,13 +623,15 @@ StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(const PipelineRegSnapshot& s
 }
 
 u64 HashGamePipelineStaticState(const Gcn::Regs& regs, u32 prim_topology,
-                                bool mask_statics, bool statics_ext) noexcept {
-    return HashStatics(regs, prim_topology, true, mask_statics, statics_ext);
+                                bool mask_statics, bool statics_ext,
+                                bool exec_hash_ext) noexcept {
+    return HashStatics(regs, prim_topology, true, mask_statics, statics_ext, exec_hash_ext);
 }
 
 u64 HashGamePipelineStaticStateNoFormats(const Gcn::Regs& regs, u32 prim_topology,
-                                         bool mask_statics, bool statics_ext) noexcept {
-    return HashStatics(regs, prim_topology, false, mask_statics, statics_ext);
+                                         bool mask_statics, bool statics_ext,
+                                         bool exec_hash_ext) noexcept {
+    return HashStatics(regs, prim_topology, false, mask_statics, statics_ext, exec_hash_ext);
 }
 
 u64 HashModuleInputs(const Gcn::Regs& regs, bool mask_statics, bool statics_ext) noexcept {
@@ -731,7 +733,43 @@ u64 HashInheritedPassState(const Gcn::Regs& regs) noexcept {
     return hash;
 }
 
-u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept {
+namespace {
+bool ClipSpaceAffectsDynamicState(const Gcn::Regs& regs, bool exec_hash_ext) noexcept {
+    if (!(exec_hash_ext && StaticsExtEnabled() &&
+          g_dynamic_caps.dynamic_depth_clip_negative_one_to_one)) {
+        return true;
+    }
+    if (regs.clipper_control.dx_rasterization_kill) {
+        return false;
+    }
+    if (regs.clipper_control.ZclipEnable()) {
+        return true;
+    }
+    const auto& ctl = regs.viewport_control;
+    for (u32 i = 0; i < Gcn::NUM_VIEWPORTS; ++i) {
+        const auto& vp = regs.viewports[i];
+        if (vp.xscale == 0) {
+            continue;
+        }
+        const float zoffset = ctl.zoffset_enable ? vp.zoffset : 0.f;
+        const float zscale = ctl.zscale_enable ? vp.zscale : 1.f;
+        if (g_dynamic_caps.depth_range_unrestricted) {
+            if (zscale != 0.f) {
+                return true;
+            }
+        } else {
+            const float min_zero = std::max(zoffset, 0.f);
+            const float min_minus = std::max(zoffset - zscale, 0.f);
+            if (std::bit_cast<u32>(min_zero) != std::bit_cast<u32>(min_minus)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
+u64 HashDynamicBaseState(const Gcn::Regs& regs, bool exec_hash_ext) noexcept {
     u64 hash = Mix(kMix, 0x44594E414D4943ull); // "DYNamic"
     // Only the state EmitDynamicState and FillPassTransform actually read: disabled registers
     // and fields Vulkan ignores must not force a re-emit (or a span reject).
@@ -740,7 +778,9 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept {
                          (ctl.yscale_enable ? 4u : 0u) | (ctl.yoffset_enable ? 8u : 0u) |
                          (ctl.zscale_enable ? 16u : 0u) | (ctl.zoffset_enable ? 32u : 0u));
     hash = Mix(hash, regs.clipper_control.dx_rasterization_kill ? 1u : 0u);
-    hash = Mix(hash, u64(regs.clipper_control.clip_space));
+    hash = Mix(hash, ClipSpaceAffectsDynamicState(regs, exec_hash_ext)
+                         ? u64(regs.clipper_control.clip_space)
+                         : 0ull);
     hash = Mix(hash, regs.IsClipDisabled() ? 1u : 0u);
     hash = Mix(hash, regs.mode_control.vport_scissor_enable ? 1u : 0u);
     // FillPassTransform always reads the first viewport's scale/offset (the enables decide
@@ -935,7 +975,22 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
                 return;
             }
         }
-        if (differs("color_target_mask", expected.color_target_mask.raw,
+        const bool expected_no_color =
+            statics_ext &&
+            (expected.ps_program.Address<u64>() == 0 || expected.color_shader_mask.raw == 0);
+        const bool live_no_color =
+            statics_ext &&
+            (live.ps_program.Address<u64>() == 0 || live.color_shader_mask.raw == 0);
+        const bool expected_color_disabled =
+            expected_no_color ||
+            expected.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+        const bool live_color_disabled =
+            live_no_color ||
+            live.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+        const bool exec_hash_ext = ExecHashExtEnabled();
+        if (!expected_no_color &&
+            !(exec_hash_ext && statics_ext && expected_color_disabled) &&
+            differs("color_target_mask", expected.color_target_mask.raw,
                     live.color_target_mask.raw)) {
             return;
         }
@@ -954,10 +1009,6 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
         if (differs("db_shader_control", expected.reg_array[0xA203], live.reg_array[0xA203])) {
             return;
         }
-        const bool expected_color_disabled =
-            expected.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
-        const bool live_color_disabled =
-            live.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
         const bool keep_tmask_zero = TmaskInPassActive();
         for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
             const bool expected_bound =
@@ -1046,8 +1097,16 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
                 u64(live.clipper_control.dx_rasterization_kill))) {
         return;
     }
-    if (differs("clip_space", u64(expected.clipper_control.clip_space),
-                u64(live.clipper_control.clip_space))) {
+    const bool exec_hash_ext = ExecHashExtEnabled();
+    const u64 expected_clip_space =
+        ClipSpaceAffectsDynamicState(expected, exec_hash_ext)
+            ? u64(expected.clipper_control.clip_space)
+            : 0ull;
+    const u64 live_clip_space =
+        ClipSpaceAffectsDynamicState(live, exec_hash_ext)
+            ? u64(live.clipper_control.clip_space)
+            : 0ull;
+    if (differs("clip_space", expected_clip_space, live_clip_space)) {
         return;
     }
     if (differs("clip_disabled", expected.IsClipDisabled(), live.IsClipDisabled())) {

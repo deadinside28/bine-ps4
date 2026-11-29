@@ -382,6 +382,18 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     const u32* const start_at = level.at;
     const u32* at = start_at;
     const u32* const end = level.end;
+    const u32* stop_end = end;
+    if (work.direct_spans != nullptr && level.depth == 0 && level.begin == work.dcb.data()) {
+        const u32 cur_off = u32(at - level.begin);
+        const u32 max_off = u32(end - level.begin);
+        const u32 stop_off = BinePs4::GameVk()->fast_packets_stop_off(
+            work.direct_spans, &work.next_direct_span, cur_off, max_off);
+        if (stop_off >= cur_off && stop_off < max_off) {
+            stop_end = level.begin + stop_off;
+        }
+    }
+    // DirectProf::FastPackets == 8
+    const BinePs4::GameVkProfScope bine_fast_packets_prof{8u};
     // A packet that waited is tried again where the walk stopped; anywhere else the note is
     // stale (the game rewrote the packet the walk waited at away).
     if (work.waiting_at != nullptr && at != work.waiting_at) {
@@ -503,7 +515,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         apply(packet, body_words, index, &value, 1, false);
     };
 
-    while (at < end) {
+    while (at < stop_end) {
         // Commands and a packet waiting to be tried again are the regular walk's work. A recorded
         // span under verification also needs the regular walk: it owns the end pointer the verifier
         // compares against, and FastPackets must not step past it.
@@ -523,7 +535,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         }
         const Header h{header};
         const u32 body_words = h.BodyWords();
-        if (at + 1 + body_words > end) {
+        if (at + 1 + body_words > stop_end) {
             break;
         }
         const u32* body = at + 1;
@@ -607,6 +619,11 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
     }
     Walk& walk = work.walk;
     const CpFastPath fast_mode = FastPathMode();
+    // BB_GAME_VK_DIRECT_RANGE_SKIP=verify: the verifier owns the span's end pointer, and the
+    // regular walk must produce the registers it compares against; FastPackets must not step
+    // past the recorded span.
+    const bool direct_verify = BinePs4::GameVk()->verify_mode() != 0 &&
+                               BinePs4::GameVk()->range_skip_enabled() != 0;
     // BB_STREAM_SUBMIT: a long submission's decode hands the work it has recorded to an idle GPU
     // at a PM4 packet boundary (every 16 packets: a clock read per packet would cost more than the
     // gate saves). Off: one cached-flag check per submission.
@@ -651,14 +668,44 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                                              u32(regs.reg_array.size()));
         }
         if (BinePs4::GameVk()->enabled() != 0 && work.waiting_at != level.at &&
-            BinePs4::GameVk()->verify_armed() == 0 && (level.at[0] >> 30) == 3) {
-            const Op span_op = Header{level.at[0]}.Opcode();
-            if (span_op == Op::DrawIndex2 || span_op == Op::DrawIndexOffset2 ||
-                span_op == Op::DrawIndexAuto) {
+            BinePs4::GameVk()->verify_armed() == 0) {
+            const u32 hdr_type = level.at[0] >> 30;
+            const bool range_skip = BinePs4::GameVk()->range_skip_enabled() != 0;
+            const bool verify_mode = BinePs4::GameVk()->verify_mode() != 0;
+            const bool on_primary = (level.depth == 0 && level.begin == work.dcb.data());
+            bool try_span = false;
+            if (range_skip && (on_primary || verify_mode)) {
+                if (!verify_mode && on_primary) {
+                    if (work.direct_spans != nullptr && (hdr_type == 2 || hdr_type == 3)) {
+                        const u32 cur_off = u32(level.at - level.begin);
+                        const u32 max_off = u32(level.end - level.begin);
+                        try_span = BinePs4::GameVk()->fast_packets_stop_off(
+                                       work.direct_spans, &work.next_direct_span, cur_off,
+                                       max_off) == cur_off;
+                    }
+                } else {
+                    try_span = (hdr_type == 2 || hdr_type == 3);
+                }
+            } else if (hdr_type == 3) {
+                const Op span_op = Header{level.at[0]}.Opcode();
+                try_span = (span_op == Op::DrawIndex2 || span_op == Op::DrawIndexOffset2 ||
+                            span_op == Op::DrawIndexAuto);
+            }
+            if (try_span) {
                 BineGvdSpanInfo span{};
-                void* span_handle = BinePs4::GameVk()->try_take_span(
-                    GuestPacket(level, level.at), level.at, u32(level.end - level.at), level.stamp,
-                    &span);
+                void* span_handle = nullptr;
+                if (range_skip && !verify_mode && on_primary) {
+                    if (work.direct_spans != nullptr) {
+                        span_handle = BinePs4::GameVk()->try_take_submit_span(
+                            work.direct_spans, &work.next_direct_span,
+                            u32(level.at - level.begin), level.at, u32(level.end - level.at),
+                            &span);
+                    }
+                } else {
+                    span_handle = BinePs4::GameVk()->try_take_span(
+                        GuestPacket(level, level.at), level.at, u32(level.end - level.at),
+                        level.stamp, &span);
+                }
                 if (span_handle != nullptr) {
                     if (BinePs4::GameVk()->verify_mode() != 0) {
                         // Run the packets normally and compare the walk's registers with the
@@ -679,8 +726,14 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                         BinePs4::Render()->rasterizer_note_stream_work(rasterizer, 0u);
                         // The skipped packets' replay and the register delta after the span ran:
                         // BB_GAME_VK_DIRECT_PROFILE times them apart from the execute itself.
-                        // DirectProf::ApplyDelta == 7
-                        const BinePs4::GameVkProfScope bine_apply_delta_prof{7u};
+                        // DirectProf::ApplyDelta == 4
+                        const BinePs4::GameVkProfScope bine_apply_delta_prof{4u};
+                        for (u32 pi = 0; pi < span.preamble_delta_count; ++pi) {
+                            const u32 word = span.preamble_deltas[pi].word;
+                            if (word < Gcn::Regs::NumRegs) {
+                                FastMarkWords(pipe_dirty, gfx_touched, word, 1);
+                            }
+                        }
                         // Replay what the skipped packets would have done besides the draw:
                         // the draw-preparation checksum, the target-extent hints and, from the
                         // recorder's delta, the register file, dirty/touched masks and the
@@ -764,7 +817,7 @@ CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
                 }
             }
         }
-        if (fast_mode != CpFastPath::Off) {
+        if (fast_mode != CpFastPath::Off && !direct_verify) {
             bool handled;
             {
                 BINE_PS4_SECTION(CRegs);

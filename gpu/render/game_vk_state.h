@@ -211,6 +211,7 @@ enum class StaticsMismatchKind : u32 {
 
 [[nodiscard]] inline bool StaticsMaskEnabled() noexcept;
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept;
+[[nodiscard]] inline bool ExecHashExtEnabled() noexcept;
 
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same
@@ -235,7 +236,8 @@ enum class StaticsMismatchKind : u32 {
 [[nodiscard]] u64 HashGamePipelineStaticState(
     const Gcn::Regs& regs, u32 prim_topology,
     bool mask_statics = StaticsMaskEnabled(),
-    bool statics_ext = StaticsExtEnabled()) noexcept;
+    bool statics_ext = StaticsExtEnabled(),
+    bool exec_hash_ext = ExecHashExtEnabled()) noexcept;
 
 /// The same hash without the parts derived from colour/depth attachment formats: a sliced DCB
 /// that never wrote a CB_COLOR* / DB_* register still names the shader pair and the remaining
@@ -243,7 +245,8 @@ enum class StaticsMismatchKind : u32 {
 [[nodiscard]] u64 HashGamePipelineStaticStateNoFormats(
     const Gcn::Regs& regs, u32 prim_topology,
     bool mask_statics = StaticsMaskEnabled(),
-    bool statics_ext = StaticsExtEnabled()) noexcept;
+    bool statics_ext = StaticsExtEnabled(),
+    bool exec_hash_ext = ExecHashExtEnabled()) noexcept;
 
 /// The draw state the v2 stage modules bake in that the fixed-function key alone does not name:
 /// the fragment stage's interpolant registers (SPI_PS_INPUT_ENA/ADDR/CNTL, SPI_PS_IN_CONTROL,
@@ -268,7 +271,9 @@ enum class StaticsMismatchKind : u32 {
 /// Dynamic state the secondary emits itself (viewports, scissors, depth/stencil, blend
 /// constants, depth bias, primitive assembly, line width). Returns 0 for a state that cannot be
 /// expressed (the recorder then refuses the draw).
-[[nodiscard]] u64 HashDynamicBaseState(const Gcn::Regs& regs) noexcept;
+[[nodiscard]] u64 HashDynamicBaseState(
+    const Gcn::Regs& regs,
+    bool exec_hash_ext = ExecHashExtEnabled()) noexcept;
 
 /// BB_GAME_VK_DIRECT_REPORT: names the first field whose values differ among exactly the fields
 /// the hash consumes — HashStatics when `is_static`, HashDynamicBaseState otherwise. Formats
@@ -454,6 +459,10 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
 }
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept {
     static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_STATICS_EXT");
+    return enabled;
+}
+[[nodiscard]] inline bool ExecHashExtEnabled() noexcept {
+    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_EXEC_HASH_EXT");
     return enabled;
 }
 
