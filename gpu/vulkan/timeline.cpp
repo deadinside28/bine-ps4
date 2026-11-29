@@ -12,7 +12,9 @@
 #include <chrono>
 #include <thread>
 #include <cstdio>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #include <limits>
 #include <cstdlib>
 

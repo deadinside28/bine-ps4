@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #include "render/multi_draw.h"
 #include "render/pass_light.h"
 #include "render/pass_record.h"

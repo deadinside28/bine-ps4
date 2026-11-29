@@ -5,7 +5,9 @@
 
 #include <cstdio>
 
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #include "resources/ready_sampler_values.h"
 #include "resources/ready_value_registry.h"
 #include "resources/ready_value_shadow_stats.h"

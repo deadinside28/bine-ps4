@@ -27,7 +27,9 @@
 #include <cstdio>
 #include <cstring>
 #include <span>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
+#endif
 
 #include <sys/ucontext.h>
 #ifndef _WIN32

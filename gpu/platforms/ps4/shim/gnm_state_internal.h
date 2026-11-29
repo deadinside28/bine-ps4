@@ -36,7 +36,7 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
-#else
+#elif !defined(__aarch64__) // arm64: gpu/platform/macos/include/bine_arm64.h
 static inline std::uint64_t __rdtsc() {
     return 0;
 }

@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <mutex>
 
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #include <pthread.h>
 
 #include "bblayer_write_traps.h"

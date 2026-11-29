@@ -161,6 +161,11 @@ else()
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mno-ms-bitfields>)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/win32/include/bbport_win32.h>")
 endif()
+# Native arm64 (macOS): the host-side x86 intrinsics (cycle counts, spin waits, CRC32C) on arm64
+# instructions; the guest's x86-64 code runs in bbcpu.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include/bine_arm64.h>")
+endif()
 
 file(GLOB_RECURSE PS4_SHADER_FRONTEND_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/shader/*.cpp)
 set(PS4_SHADER_RENDER_SOURCES

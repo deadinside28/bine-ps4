@@ -5,7 +5,9 @@
 #pragma once
 
 #include <dlfcn.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 
 #include <bit>
 #include <csetjmp>
