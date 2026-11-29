@@ -51,8 +51,8 @@ GTX 1050 и GeForce 930MX; другие видеокарты NVIDIA и Intel —
   Графические кучи игры растут по мере того, как она занимает память, и отдают её при
   освобождении.
 
-  [Изменения в 0.7](docs/CHANGES_0.7.md), [0.6](docs/CHANGES_0.6.md), [0.6-pre1](docs/CHANGES_0.6-pre1.md),
-  [0.51](docs/CHANGES_0.51.md), [0.5](docs/CHANGES_0.5.md).
+  Изменения в 0.7, 0.6, 0.6-pre1,
+  0.51, 0.5.
 
   Неиспользуемые текстуры освобождаются, поэтому видеопамять больше не растёт с каждой
   локацией; *Качество текстур* (полное, половина, четверть, авто — половина на картах до 3 ГБ)
@@ -153,7 +153,7 @@ GTX 1050 и GeForce 930MX; другие видеокарты NVIDIA и Intel —
   эмуляция. Таблицы дескрипторов (дампы движка констант) читает только транслятор, поэтому их
   выполняет процессор. Occlusion-запросы игры (~60 за кадр) — настоящие запросы Vulkan; предикация, `COPY_DATA`,
   `COND_EXEC` тоже переводятся (проверка — `BB_PM4_SELFTEST=1`).
-  Подробно — [docs/EMULATION_REMOVAL_PLAN.ru.md](docs/EMULATION_REMOVAL_PLAN.ru.md), «Шаг 4».
+  Подробно — docs/EMULATION_REMOVAL_PLAN.ru.md, «Шаг 4».
 
 «Порт» здесь — сборка под одну игру, а не переписанный исходный код: исходного кода игры у
 проекта нет, и он его не содержит.
@@ -220,7 +220,7 @@ export в шейдере, например GTX 10xx), применяют сме�
 и порядком загрузки. Пакеты с увеличенными текстурами карт (из папки модов или уже в папке
 игры) сами получают большие графические кучи (`BB_LARGE_HEAPS=1/0` включает или выключает).
 **Сторонние патчи:** XML-файлы в формате shadPS4 в папке `patches/` каталога
-данных, включаются в лаунчере. Подробнее — [моды и патчи](docs/MODS.md).
+данных, включаются в лаунчере. Подробнее — [моды и патчи](../mods/README.md).
 **DLC:** дампы дополнений клади в `user/addcont/<title id>/<метка>/` (как в shadPS4, например
 `user/addcont/CUSA03173/SPEXPANSIONDLC03` для The Old Hunters): каждая такая папка сообщается
 игре как установленное дополнение.
@@ -391,9 +391,9 @@ VRAM считается не больше N МиБ: проверка повед�
 точно и медленно, 0 — выключено), `BB_RENDER_RESOURCE_CACHE_MB=160` (кэш ресурсов рендера игры в
 её собственном размере вместо 512 МиБ памяти порта; `BB_DMEM_EXTRA_MB`, по умолчанию 512, — прямая
 память, которую порт держит сверх памяти игры). Все переменные с описанием каждой —
-[docs/ENVIRONMENT.md](docs/ENVIRONMENT.md); строка `Environment:` в логе называет заданные и
-незнакомые имена `BB_*` (опечатки). Подробнее — в [docs/](docs); последние изменения — [docs/CHANGES_0.7.md](docs/CHANGES_0.7.md),
-[docs/CHANGES_0.6.md](docs/CHANGES_0.6.md).
+[docs/ENVIRONMENT.md](../ENVIRONMENT.md); строка `Environment:` в логе называет заданные и
+незнакомые имена `BB_*` (опечатки). Подробнее — в [docs/](../); последние изменения — docs/CHANGES_0.7.md,
+docs/CHANGES_0.6.md.
 
 ## Windows
 
@@ -443,7 +443,7 @@ SDL3, glslang) или кросс-сборкой из Linux через llvm-mingw
 | `patches/` | Патчи сообщества для Bloodborne |
 | `tools/` | Утилиты разработчика: скриптовые запуски, A/B-переключатели, бенчмарк FSR, переписывание шейдеров FSR 4, `fsr4cap` (запись и извлечение FSR 4.1.1) |
 | `tests/` | Тесты загрузчика, рантайма, патчей и рендерера |
-| `docs/` | Заметки и замеры ([апскейлер](docs/upscaler.md), [многопоточный GPU](docs/parallel_gpu.md), [векторы движения](docs/motion_vectors.md), [план](docs/ROADMAP.md), [журнал разработки](docs/DEVELOPMENT_LOG.ru.md)) |
+| `docs/` | Заметки и замеры (апскейлер, многопоточный GPU, векторы движения, план, журнал разработки) |
 
 Тесты: `bash build.sh --test`, `python3 -m unittest discover -s tests` и
 `ninja -C out/gpu motion-history-test ui-composition-test scene-resolution-test motion-shader-test settings-test camera-matrices-test`.
@@ -475,10 +475,10 @@ SDL3, glslang) или кросс-сборкой из Linux через llvm-mingw
 
 ## Благодарности и лицензии
 
-bbport распространяется по **GNU GPL v2 или новее** ([LICENSE](LICENSE)) — в нём код shadPS4
+bbport распространяется по **GNU GPL v2 или новее** ([LICENSE](../../LICENSE)) — в нём код shadPS4
 (GPL-2.0-or-later). Если используете код bbport: сохраняйте уведомления об авторских правах и
 лицензии (`SPDX-FileCopyrightText: Copyright 2026 bbport contributors` в начале файлов) и
-[NOTICE](NOTICE), и укажите, откуда код, со ссылкой на этот репозиторий. Сторонние компоненты сохраняют свои лицензии:
+[NOTICE](../../NOTICE), и укажите, откуда код, со ссылкой на этот репозиторий. Сторонние компоненты сохраняют свои лицензии:
 [shadPS4](https://github.com/shadps4-emu/shadPS4) (GPL-2.0+: рендер и транслятор шейдеров выросли из него и переписаны),
 [sirit](https://github.com/shadps4-emu/sirit), [half](https://half.sourceforge.net/),
 [FSR-Vulkan](https://github.com/FireBurn/FSR-Vulkan) от FireBurn (MIT; FSR 3.1 на Vulkan и
@@ -492,7 +492,7 @@ DLL и данные модели FSR 4 от AMD, а также SDK и библи
 распространяются.
 
 Вклад, вошедший в bbport (спасибо; полный список по выпускам — в
-[docs/CONTRIBUTORS_0.7.md](docs/CONTRIBUTORS_0.7.md)): SrDeTs (#10), IgorWarzocha (#36), itachi-re
+docs/CONTRIBUTORS_0.7.md): SrDeTs (#10), IgorWarzocha (#36), itachi-re
 (#43), Bainianzzz (#71), hideoneric (#78), guitaripod (#80), unTanana (#83, #84, #89), andrR89
 (#93), SaeedShow (#108), AndiMajore (#112, #113), ayozetr (#117), JuanraCM (#120), Supermedo и Awaken (сетевой стек
 модуля онлайна из Windows-форка Supermedo), wheat32 (#360 большие кучи для текстур-паков), Sarxzer (#347

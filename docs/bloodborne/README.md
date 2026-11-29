@@ -52,8 +52,8 @@ GeForce 930MX; other NVIDIA and Intel GPUs by players.
 
   The graphics heaps of the game grow as it takes memory and give it back when freed.
 
-  [Changes in 0.7](docs/CHANGES_0.7.md), [0.6](docs/CHANGES_0.6.md), [0.6-pre1](docs/CHANGES_0.6-pre1.md),
-  [0.51](docs/CHANGES_0.51.md), [0.5](docs/CHANGES_0.5.md).
+  Changes in 0.7, 0.6, 0.6-pre1,
+  0.51, 0.5.
 
   Unused textures are freed, so VRAM no longer grows with every area visited; *Texture quality*
   (full, half, quarter, auto = half on cards with up to 3 GB) skips the top levels of big
@@ -156,7 +156,7 @@ point of the graphics side.
   performs them. The game's occlusion queries (~60 a frame) are
   Vulkan occlusion queries; predication, `COPY_DATA` and `COND_EXEC` are translated too (check:
   `BB_PM4_SELFTEST=1`). Details:
-  [docs/EMULATION_REMOVAL_PLAN.ru.md](docs/EMULATION_REMOVAL_PLAN.ru.md), "Шаг 4" (Russian).
+  docs/EMULATION_REMOVAL_PLAN.ru.md, "Шаг 4" (Russian).
 
 "Port" here means a build for this one game, not a rewrite of its source code, which the project
 neither has nor includes.
@@ -227,7 +227,7 @@ The original game is preserved; later mods override conflicting files. Texture p
 upscaled map textures (from the mods folder or already in the game folder) get larger graphics
 heaps by themselves (`BB_LARGE_HEAPS=1/0` forces it on or off).
 **Third-party patches:** shadPS4-format XML patch files in the data directory's `patches/`,
-switched on and off in the launcher. See [mods and patches](docs/MODS.md).
+switched on and off in the launcher. See [mods and patches](../mods/README.md).
 **DLC:** put your add-on dumps in `user/addcont/<title id>/<entitlement label>/` (shadPS4's
 layout, e.g. `user/addcont/CUSA03173/SPEXPANSIONDLC03` for The Old Hunters): each folder there is
 reported to the game as an installed add-on.
@@ -403,9 +403,9 @@ matrices), `BB_READBACKS=0|1|2` (reads of GPU-written memory by the game: 1 by d
 precise and slow, 0 off), `BB_RENDER_RESOURCE_CACHE_MB=160` (the game's render resource cache
 at its own size instead of 512 MiB of the port's memory; `BB_DMEM_EXTRA_MB`, 512 by default, is
 the direct memory the port keeps past the game's own). All of them, each with what it does:
-[docs/ENVIRONMENT.md](docs/ENVIRONMENT.md); the log's `Environment:` line names those set and any
-unknown `BB_*` name (a typo). More in [docs/](docs); recent changes: [docs/CHANGES_0.7.md](docs/CHANGES_0.7.md),
-[docs/CHANGES_0.6.md](docs/CHANGES_0.6.md).
+[docs/ENVIRONMENT.md](../ENVIRONMENT.md); the log's `Environment:` line names those set and any
+unknown `BB_*` name (a typo). More in [docs/](../); recent changes: docs/CHANGES_0.7.md,
+docs/CHANGES_0.6.md.
 
 ## Windows
 
@@ -455,7 +455,7 @@ is made by `packaging/windows/package.sh` (the launcher needs the .NET 9 SDK). D
 | `patches/` | Community patches for Bloodborne |
 | `tools/` | Developer tools: scripted runs, A/B toggles, FSR benchmark helpers, FSR 4 shader rewrites, `fsr4cap` (FSR 4.1.1 recording/extraction) |
 | `tests/` | Loader, runtime, patch and renderer tests |
-| `docs/` | Design notes and measurements ([upscaler](docs/upscaler.md), [parallel GPU](docs/parallel_gpu.md), [motion vectors](docs/motion_vectors.md), [roadmap](docs/ROADMAP.md)) |
+| `docs/` | Design notes and measurements (upscaler, parallel GPU, motion vectors, roadmap) |
 
 Tests: `bash build.sh --test`, `python3 -m unittest discover -s tests`, and
 `ninja -C out/gpu motion-history-test ui-composition-test scene-resolution-test motion-shader-test settings-test camera-matrices-test`.
@@ -486,10 +486,10 @@ Tests: `bash build.sh --test`, `python3 -m unittest discover -s tests`, and
 
 ## Credits and licenses
 
-bbport is licensed under the **GNU GPL v2 or later** ([LICENSE](LICENSE)) — it contains code
+bbport is licensed under the **GNU GPL v2 or later** ([LICENSE](../../LICENSE)) — it contains code
 from shadPS4 (GPL-2.0-or-later). Reusing bbport's code: keep its copyright and license notices
 (`SPDX-FileCopyrightText: Copyright 2026 bbport contributors` at the top of its files) and
-[NOTICE](NOTICE), and say where the code comes from, with a link to this repository. Third-party components keep their licenses:
+[NOTICE](../../NOTICE), and say where the code comes from, with a link to this repository. Third-party components keep their licenses:
 [shadPS4](https://github.com/shadps4-emu/shadPS4) (GPL-2.0+: the renderer and shader translator were derived from it and rewritten),
 [sirit](https://github.com/shadps4-emu/sirit), [half](https://half.sourceforge.net/),
 [FSR-Vulkan](https://github.com/FireBurn/FSR-Vulkan) by FireBurn (MIT; FSR 3.1 on Vulkan and the
@@ -502,7 +502,7 @@ from [IFreemz/shadPS4-Bloodborne-DLSS-FSR](https://github.com/IFreemz/shadPS4-Bl
 AMD's FSR 4 DLLs and model data and NVIDIA's DLSS SDK and libraries are not distributed here.
 
 Contributions merged into bbport (thank you; the full list with each release is in
-[docs/CONTRIBUTORS_0.7.md](docs/CONTRIBUTORS_0.7.md)): SrDeTs (#10), IgorWarzocha (#36), itachi-re
+docs/CONTRIBUTORS_0.7.md): SrDeTs (#10), IgorWarzocha (#36), itachi-re
 (#43), Bainianzzz (#71), hideoneric (#78), guitaripod (#80), unTanana (#83, #84, #89), andrR89
 (#93), SaeedShow (#108), AndiMajore (#112, #113), ayozetr (#117), JuanraCM (#120), Supermedo and Awaken (the online
 module's network stack, from Supermedo's Windows fork), wheat32 (#360 larger heaps for texture packs),
