@@ -4,7 +4,7 @@
 
 ## 1. Role & Scope
 
-`bine-ps4` (`MPL-2.0`) encapsulates all PlayStation 4-specific functionality of the `bine` meta-engine. It runs guest x86-64 PS4 executables (`eboot.bin` / Orbis ELF/SELF) natively on the host CPU and translates PS4 system calls, `libGnm` graphics commands, and GCN shaders into platform-neutral calls into `bine` via the `bine-sdk` C ABI.
+`bine-ps4` (`GPL-3.0-or-later`) encapsulates all PlayStation 4-specific functionality of the `bine` meta-engine. It runs guest x86-64 PS4 executables (`eboot.bin` / Orbis ELF/SELF) natively on the host CPU and translates PS4 system calls, `libGnm` graphics commands, and GCN shaders into platform-neutral calls into `bine` via the `bine-sdk` C ABI.
 
 ---
 
@@ -92,7 +92,7 @@ game-agnostic code; Bloodborne is the only test game until the bine release. Det
 
 - **Entry Point (`include/bine/frontend.h`):** Exports `BineFrontendGetModule`, returning a `BineFrontendModule` table (guest memory operations, ELF/SELF boot, `install_guest_code_hook`, frame/command callbacks).
 - **Core Services (`BineCoreApi`):** `bine` passes logging, environment variable lookup (`bb_env`), trophy toast notifications, game hints (`BineGameHints`), and rasterizer/buffer/texture command sinks (`ICoreCommandSink`) into `bine-ps4`.
-- **Zero Internal Coupling:** `bine-ps4` never `#include`s internal C++ headers of `bine` (`LGPL-3.0-or-later`), preserving strict `MPL-2.0` / `LGPL-3.0-or-later` boundary independence across the `0BSD` C ABI.
+- **Zero Internal Coupling:** `bine-ps4` never `#include`s internal C++ headers of `bine` (`LGPL-3.0-or-later`), preserving strict `GPL-3.0-or-later` / `LGPL-3.0-or-later` boundary independence across the `0BSD` C ABI.
 
 ---
 
@@ -134,6 +134,19 @@ game-agnostic code; Bloodborne is the only test game until the bine release. Det
 `bine-ps4` builds upon fixes and research contributed across `bbport` PRs and community forks by [@AndiMajore](https://github.com/AndiMajore), [@whp199](https://github.com/whp199), [@unTanana](https://github.com/unTanana), [@SrShadowy](https://github.com/SrShadowy), [@ayozetr](https://github.com/ayozetr), [@msisovic](https://github.com/msisovic), [@Supermedo](https://github.com/Supermedo), [@Awakenchan](https://github.com/Awakenchan), [@guutol](https://github.com/guutol), [@SaeedShow](https://github.com/SaeedShow), [@Bainianzzz](https://github.com/Bainianzzz), [@ArenaMMORPG](https://github.com/ArenaMMORPG), [@IgorWarzocha](https://github.com/IgorWarzocha), [@AyrtonSanabio](https://github.com/AyrtonSanabio), [@wheat32](https://github.com/wheat32), [@Teefpyre](https://github.com/Teefpyre), [@nick24051998](https://github.com/nick24051998), [@PabloVSouza](https://github.com/PabloVSouza), [@godlyfast](https://github.com/godlyfast), [@GoncaloLobo0](https://github.com/GoncaloLobo0), `ethan`, `Carlos Eduardo Pérez Villanueva`, and `Tobias Winkler`.
 
 Full attribution table: [AUTHORS.md](AUTHORS.md).
+
+---
+
+## 7. License
+
+`bine-ps4` is distributed under the GNU General Public License, version 3 or (at your option)
+any later version (**GPL-3.0-or-later**), with additional terms under GPLv3 section 7 in
+[ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md). The full license text is in [LICENSE](LICENSE).
+
+Individual files keep the SPDX license identifier in their header. `GPL-2.0-or-later` files are
+compatible with GPLv3; `MPL-2.0` files remain under MPL-2.0 and are combined into this
+GPL-3.0-or-later distribution under section 3.3 of MPL-2.0. Third-party components keep their
+own licenses; see [NOTICE](NOTICE).
 
 ---
 

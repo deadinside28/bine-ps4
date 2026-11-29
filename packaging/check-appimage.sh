@@ -62,7 +62,7 @@ check_license() {
 for file in \
     bine/LICENSE bine/COPYING bine/COPYING.LESSER bine/NOTICE \
     bine/ADDITIONAL_TERMS.md bine/AUTHORS.md \
-    bine-ps4/LICENSE bine-ps4/NOTICE bine-ps4/AUTHORS.md \
+    bine-ps4/LICENSE bine-ps4/ADDITIONAL_TERMS.md bine-ps4/NOTICE bine-ps4/AUTHORS.md \
     bine-sdk/LICENSE bine-sdk/AUTHORS.md \
     THIRD_PARTY/NOTICE \
     THIRD_PARTY/fsr-vulkan/LICENSE.txt \
