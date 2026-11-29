@@ -15,6 +15,10 @@ void runtime_restart(void);
  * (runtime_thread.c; BB_GUEST_FPU=0 keeps the host state). */
 void runtime_orbis_fpu(void);
 #define ABI __attribute__((sysv_abi))
+#if defined(__aarch64__)
+/* Native arm64: the guest's code runs in bbcpu; host code calls it through bb_guest_call*(). */
+#include "bbcpu.h"
+#endif
 /* The clock of the runtime's condition variable deadlines: monotonic on Linux; winpthreads' and
  * macOS's conditions take only CLOCK_REALTIME deadlines. */
 #if defined(_WIN32) || defined(__APPLE__)

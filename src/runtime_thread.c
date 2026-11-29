@@ -17,7 +17,9 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
-#ifndef _WIN32
+#if defined(__aarch64__)
+#include "bbcpu.h" /* native arm64: the guest's code runs in bbcpu */
+#elif !defined(_WIN32)
 #include <asm/prctl.h>
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
@@ -66,6 +68,8 @@ static uint64_t tls_offset(void) { return (tls_memsz+tls_align-1)&~(tls_align-1)
 static void set_gs(void *base) {
 #ifdef _WIN32
     bb_guest_tls_set(base); /* GS is the TEB: the game reads its TLS slot (bbport_posix_c.h) */
+#elif defined(__aarch64__)
+    bbcpu_set_thread_pointer((uintptr_t)base); /* bbcpu's GS base for this thread */
 #else
     if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); exit(21); }
 #endif
@@ -254,14 +258,22 @@ static ABI int32_t attr_set_guard(ThreadAttr **slot,uint64_t size) {
 static void set_host_name(const char *name) {
     char host[16]={0};
     memcpy(host,name,strnlen(name,sizeof(host)-1));
+#ifdef __APPLE__
+    pthread_setname_np(host); /* macOS names the calling thread only */
+#else
     pthread_setname_np(pthread_self(),host);
+#endif
 #ifdef _WIN32
     bb_win32_set_thread_name(host);
 #endif
 }
 static void run_guest(void *p) {
     GuestThread *t=p;
+#if defined(__aarch64__)
+    if (!setjmp(t->exit_jump)) t->result=(void *)(uintptr_t)bb_guest_call1((const void *)t->entry,(uint64_t)(uintptr_t)t->argument);
+#else
     if (!setjmp(t->exit_jump)) t->result=t->entry(t->argument);
+#endif
 }
 void runtime_re_watch_thread(void);
 /* The PS4 runs its threads with flush-to-zero and denormals-are-zero set in MXCSR (0x9fc0) and

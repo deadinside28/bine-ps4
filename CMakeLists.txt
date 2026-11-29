@@ -237,6 +237,18 @@ if (BINE_ARM64)
         message(FATAL_ERROR "Native arm64 needs bbcpu: pass -DBBCPU_DIR=/path/to/bbcpu (a checkout of https://github.com/bloodborne-native/bbcpu).")
     endif()
     include_directories(${BBCPU_DIR}/src/cpu)
+    # bbcpu's build.sh makes out/libbbcpu.a (built against the same Zydis, Zydis::Zydis below).
+    if (NOT EXISTS "${BBCPU_DIR}/out/libbbcpu.a")
+        message(FATAL_ERROR "bbcpu is not built: run build.sh in ${BBCPU_DIR} (out/libbbcpu.a).")
+    endif()
+    set(BBCPU_LIBRARIES "${BBCPU_DIR}/out/libbbcpu.a")
+endif()
+# Zydis's package names its Zycore by bare name: on macOS the prefix it lives in is not on the
+# linker's default path.
+if (APPLE)
+    find_library(BINE_ZYCORE Zycore REQUIRED)
+    get_filename_component(BINE_ZYCORE_DIR "${BINE_ZYCORE}" DIRECTORY)
+    link_directories(${BINE_ZYCORE_DIR})
 endif()
 
 file(GLOB_RECURSE PS4_SHADER_FRONTEND_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/shader/*.cpp)
@@ -300,13 +312,40 @@ if (WIN32)
 endif()
 target_compile_definitions(bine_ps4 PRIVATE BINE_STANDALONE_PS4 BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bine_ps4 PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
-if (NOT WIN32)
+if (APPLE)
+    # Apple's linker has no version scripts: the exports of cmake/bine_ps4.map as an
+    # exported-symbols list (C names with a leading underscore). It reports undefined symbols
+    # by default (no --no-undefined) and binds a dylib's own calls directly.
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map" bine_ps4_map_lines)
+    set(bine_ps4_exports "")
+    foreach(line IN LISTS bine_ps4_map_lines)
+        if (line MATCHES "^[ \t]*([A-Za-z_][A-Za-z0-9_]*);")
+            string(APPEND bine_ps4_exports "_${CMAKE_MATCH_1}\n")
+        endif()
+    endforeach()
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bine_ps4.exports" "${bine_ps4_exports}")
+    set_property(TARGET bine_ps4 APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
+    target_link_options(bine_ps4 PRIVATE
+        "-Wl,-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/bine_ps4.exports")
+elseif (NOT WIN32)
     set_property(TARGET bine_ps4 APPEND PROPERTY
         LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
     target_link_options(bine_ps4 PRIVATE
         -Wl,--no-undefined
         -Wl,-Bsymbolic-functions
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
+endif()
+if (APPLE)
+    # The full engine's symbols the frontend declares weak (runtime_gpu_host.h, probe.c,
+    # kernel_api.c): resolved when the engine is loaded, as weak undefined symbols are on ELF.
+    foreach(symbol BineGetGpuHostApi g_runtime_gpu_host_api bb_verify_contributors_table
+                   bb_contributors_table_anchor bbgpu_gpu_touched bbgpu_straddle_report)
+        target_link_options(bine_ps4 PRIVATE "LINKER:-U,_${symbol}")
+    endforeach()
+endif()
+if (BINE_ARM64)
+    target_link_libraries(bine_ps4 PRIVATE ${BBCPU_LIBRARIES})
 endif()
 target_link_libraries(bine_ps4 PRIVATE Boost::headers magic_enum::magic_enum tsl::robin_map
     PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis fmt::fmt

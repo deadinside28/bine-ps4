@@ -315,7 +315,11 @@ void runtime_thread_keys_cleanup(void) {
             void *value=key_values[i];
             if (!value || !keys[i].used || !keys[i].destructor) continue;
             key_values[i]=NULL; any=1;
+#if defined(__aarch64__) /* the guest's code runs in bbcpu */
+            bb_guest_call1((const void *)keys[i].destructor,(uint64_t)(uintptr_t)value);
+#else
             keys[i].destructor(value);
+#endif
         }
         if (!any) break;
     }
