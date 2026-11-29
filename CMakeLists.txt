@@ -157,13 +157,31 @@ add_custom_target(ps4_shaders DEPENDS ${PS4_GENERATED_HEADERS})
 file(GLOB_RECURSE PS4_PLATFORM_SOURCES CONFIGURE_DEPENDS gpu/platform/*.cpp)
 if (NOT WIN32)
     list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/win32/")
+endif()
+# macOS: the Linux interfaces under their Linux names (gpu/platform/macos), as win32/ does for
+# Windows. Native arm64: the guest's code runs in bbcpu, which executes F16C and SSE4a itself, so
+# the host-CPU emulators give way to arm64_emulation.cpp.
+set(BINE_ARM64 OFF)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+    set(BINE_ARM64 ON)
+endif()
+if (APPLE)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include/bine_macos.h>")
 else()
+    list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/macos/")
+endif()
+if (BINE_ARM64)
+    list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/(f16c|sse4a)_emulation\\.cpp$")
+else()
+    list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/macos/arm64_emulation\\.cpp$")
+endif()
+if (WIN32)
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mno-ms-bitfields>)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/win32/include/bbport_win32.h>")
 endif()
 # Native arm64 (macOS): the host-side x86 intrinsics (cycle counts, spin waits, CRC32C) on arm64
 # instructions; the guest's x86-64 code runs in bbcpu.
-if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+if (BINE_ARM64)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include/bine_arm64.h>")
 endif()
 
@@ -244,6 +262,9 @@ if (BINE_PS4_BUILD_RUNTIME)
     add_library(bine_ps4_runtime_core STATIC
         src/vulkan_smoke.c
         ${PS4_RUNTIME_C_SOURCES})
+    if (APPLE)
+        target_sources(bine_ps4_runtime_core PRIVATE gpu/platform/macos/posix_macos.c)
+    endif()
     set_target_properties(bine_ps4_runtime_core PROPERTIES
         C_STANDARD 11
         C_EXTENSIONS ON

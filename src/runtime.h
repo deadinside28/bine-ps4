@@ -15,9 +15,9 @@ void runtime_restart(void);
  * (runtime_thread.c; BB_GUEST_FPU=0 keeps the host state). */
 void runtime_orbis_fpu(void);
 #define ABI __attribute__((sysv_abi))
-/* The clock of the runtime's condition variable deadlines: monotonic on Linux; winpthreads'
- * conditions take only CLOCK_REALTIME deadlines. */
-#ifdef _WIN32
+/* The clock of the runtime's condition variable deadlines: monotonic on Linux; winpthreads' and
+ * macOS's conditions take only CLOCK_REALTIME deadlines. */
+#if defined(_WIN32) || defined(__APPLE__)
 #define RUNTIME_COND_CLOCK CLOCK_REALTIME
 #else
 #define RUNTIME_COND_CLOCK CLOCK_MONOTONIC

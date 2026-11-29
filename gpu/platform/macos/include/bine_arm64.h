@@ -27,4 +27,7 @@ static inline uint32_t _mm_crc32_u32(uint32_t crc, uint32_t v) { return __builti
 static inline uint64_t _mm_crc32_u64(uint64_t crc, uint64_t v) {
     return __builtin_arm_crc32cd((uint32_t)crc, v);
 }
+/* Xbyak assembles x86-64 code (guest hooks, SRT walkers) that bbcpu runs: its 64-bit mode. */
+#define XBYAK64 1
+#define XBYAK64_GCC 1
 #endif
