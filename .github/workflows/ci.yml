@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  headers:
+    name: SDK header sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: deadinside28/bine-sdk
+          path: .ci/bine-sdk
+      - name: include/bine matches bine-sdk
+        run: diff -ru .ci/bine-sdk/include/bine include/bine
+
+  frontend:
+    name: Frontend and Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: deadinside28/bine-sdk
+          path: .ci/bine-sdk
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config python3 \
+            libboost-dev libfmt-dev libzydis-dev libxbyak-dev libxxhash-dev \
+            libsdl3-dev libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libswresample-dev glslang-tools spirv-headers
+
+      - name: Configure frontend-only build
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBINE_PS4_BUILD_FULL_ENGINE=OFF \
+            -DBINE_SDK_DIR="$GITHUB_WORKSPACE/.ci/bine-sdk" \
+            -DBB_LTO=OFF
+
+      - name: Build libbine_ps4
+        run: cmake --build build
+
+      - name: Python tests that need no build
+        env:
+          BB_TEST_SOURCE_DIR: ${{ github.workspace }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s tests -p 'test_*.py'

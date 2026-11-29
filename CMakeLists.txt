@@ -52,7 +52,21 @@ if (NOT magic_enum_FOUND)
     FetchContent_Declare(magic_enum GIT_REPOSITORY https://github.com/Neargye/magic_enum.git GIT_TAG v0.9.7)
     FetchContent_MakeAvailable(magic_enum)
 endif()
-find_package(tsl-robin-map REQUIRED)
+find_package(tsl-robin-map QUIET)
+if (NOT tsl-robin-map_FOUND)
+    include(FetchContent)
+    # Header-only: SOURCE_SUBDIR points at a directory without CMakeLists.txt so
+    # MakeAvailable only downloads the sources (the upstream CMakeLists still asks for
+    # CMake < 3.5, which CMake 4 rejects); declare the interface target ourselves.
+    FetchContent_Declare(tsl-robin-map
+        GIT_REPOSITORY https://github.com/Tessil/robin-map.git
+        GIT_TAG v1.3.0
+        SOURCE_SUBDIR include)
+    FetchContent_MakeAvailable(tsl-robin-map)
+    add_library(tsl_robin_map INTERFACE)
+    target_include_directories(tsl_robin_map INTERFACE "${tsl-robin-map_SOURCE_DIR}/include")
+    add_library(tsl::robin_map ALIAS tsl_robin_map)
+endif()
 find_package(miniz QUIET)
 if (NOT miniz_FOUND)
     include(FetchContent)
