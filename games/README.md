@@ -45,8 +45,6 @@ and their pipelines compiled, so the game does not stop for them.
 
 ## State (2026-10-29)
 
-- **LEGO Dimensions** (CUSA01176, 1.24): runs at 60 FPS (vsync), Toy Pad in the menu, DLC
-  packs; Steam Deck 44-60 FPS in the intro. Recipes: 63 of 168 programs (the rest are in compressed TT `.DAT` archives).
 - **inFAMOUS Second Son** (CUSA00004, 1.07): PC 60 FPS in the tunnel (3600 draws a frame, stage B
   ~78 % busy); Steam Deck 28-30 FPS with the game rendering at 1280x720 (patch "Render at 1280x720",
   on by itself on Valve hardware; 20 FPS at 1080p, the GPU at 1040 MHz was the limit).

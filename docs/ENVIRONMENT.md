@@ -110,7 +110,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_SKIP_GAME_CHECK` | =1: start with game files that did not pass the check |
 | `BB_TEXTURE_QUALITY` | texture quality over bbport.ini's texture_quality |
 | `BB_TEX_REPLACE` | =1: sample host textures from <mods>/<mod>/textures/<key>.dds/.png (also on when such a folder exists; =0 off) |
-| `BB_TOYPAD` | =0: no LEGO toy pad device |
+| `BB_TOYPAD` | =0: no USB toy pad device |
 | `BB_TOYPAD_FILE` | =file: figures on the toy pad (default <user>/toypad.txt) |
 | `BB_TOYPAD_NAMES` | =file: '<id> <name>' lines naming toy pad figures (default figure_ids.txt beside the figures file) |
 | `BB_TROPHY_KEY` | the trophy data key (from the environment or the port's .env) |
