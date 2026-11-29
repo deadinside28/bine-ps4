@@ -1058,7 +1058,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (36)
+## Experimental (37)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
