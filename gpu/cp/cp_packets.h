@@ -471,6 +471,7 @@ struct ConstRam {
 namespace NopPayload {
 inline constexpr u32 MarkerPush = 0x68750001u;
 inline constexpr u32 MarkerPop = 0x68750002u;
+inline constexpr u32 MarkerSet = 0x68750003u;
 inline constexpr u32 ColorMarkerPush = 0x6875000Eu;
 inline constexpr u32 PatchedFlip = 0x68750776u;
 } // namespace NopPayload

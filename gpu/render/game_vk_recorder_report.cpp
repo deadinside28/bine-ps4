@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/game_vk_recorder_internal.h"
 
+#include "gnm_lib/bbport_gnm_lib.h"
+#include "platform/game_vk_pm4_profile.h"
+
 namespace Vulkan::GameVkDirect {
 namespace Detail {
 
@@ -340,6 +343,10 @@ void Report() noexcept {
     const u64 recorded = recorded_ctx;
     const u64 observed = observed_ctx;
     const ZeroAbCountersSnapshot zero_ab = TakeZeroAbSnapshot();
+    if (ProfileEnabled()) {
+        BineVkProf::ReportPm4(zero_ab.frames);
+        BbGnmLib::ReportGameVkHooks();
+    }
     if (published == 0 && taken == 0 && recorded == 0 && observed == 0) {
         ReportHookDirect();
         return;

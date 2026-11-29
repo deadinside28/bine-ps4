@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shim/bine_core_api_populate.h"
 
+#include "platform/game_vk_pm4_profile.h"
 #include "vulkan/vk_common.h"
 
 #include <array>
@@ -1038,7 +1039,7 @@ void GvdReleaseSpanList(void* span_list_ptr) {
 }
 int32_t GvdProfileEnabled() { return Vulkan::GameVkDirect::ProfileEnabled() ? 1 : 0; }
 void GvdNoteProfSample(uint32_t bucket, uint64_t ns) {
-    if (bucket < static_cast<uint32_t>(Vulkan::GameVkDirect::DirectProf::Count)) {
+    if (!BineVkProf::NotePm4Sample(bucket, ns)) {
         Vulkan::GameVkDirect::NoteProfSample(
             static_cast<Vulkan::GameVkDirect::DirectProf>(bucket), ns);
     }

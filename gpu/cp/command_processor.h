@@ -297,12 +297,19 @@ private:
 
     // Graphics.
     Status RunGraphics(Work& work);
+    template <bool Profile>
+    Status RunGraphicsImpl(Work& work);
+    template <bool Profile>
     void BeginGraphics(Work& work);
+    template <bool Profile>
     void EndGraphics(Work& work);
+    template <bool Profile>
     Step Graphics(Work& work, Level& level, const u32* packet, u32 body_words);
     /// BB_CP_FASTPATH: consumes the run of filler, NOP and register-only packets at
     /// `level.at`; false when the packet there needs the regular walk (it is left untouched).
+    template <bool Profile>
     bool FastPackets(Work& work, Level& level, CpFastPath mode);
+    template <bool Profile>
     Status RunConstantEngine(Work& work);
     void SetContextRegHints(const u32* body, u32 body_words);
     /// BB_READY_VALUE_REGISTRY: registers the draw's CB/DB targets in the by-value registry once
@@ -316,6 +323,8 @@ private:
 
     // Compute.
     Status RunCompute(Work& work);
+    template <bool Profile>
+    Status RunComputeImpl(Work& work);
     Step Compute(Work& work, Level& level, const u32* packet, u32 body_words);
     void ReleaseMemory(const ReleaseMem& release, u32 pipe_id);
 
