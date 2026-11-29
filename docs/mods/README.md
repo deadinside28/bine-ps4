@@ -11,7 +11,7 @@ You do not need to read the C++ source. Every feature below has a page with a re
 > The short version: copy an example to your mods folder, start the game, and read the log.
 > The full reference is split by feature; `docs/MODDING.md` is now only an index.
 
-## Quick start (5 minutes)
+## Quick start
 
 1. **Find the mods folder.**
    - Installed game / launcher: the launcher's **Mods** page shows the folder.
@@ -42,7 +42,7 @@ You do not need to read the C++ source. Every feature below has a page with a re
    folder and one line per mod:
 
    ```text
-   Mods: folder /home/me/.local/share/bine/mods
+   Mods: folder /path/to/mods
    Mods: applied "My First Mod" (My First Mod): 12 files, priority 0
    Mods: 1 of 1 mods applied, 12 files, 0 conflicts
    ```
@@ -126,7 +126,8 @@ BB_MODS_DIR=/tmp/bine-mods bash run.sh
 - A broken `mod.toml` rejects only that mod. The game and the other mods keep loading.
 - Up to 64 mods are read from one mods folder. Names/ids are limited to 160 characters, package
   ids to 96.
-- The mods API is version 1. A newer build keeps old mods working; see
+- The build implements mods API version 2 and supports `1..2`; a manifest without `api` is
+  version 1. A newer build keeps old mods working; see
   [API versioning](manifest.md#api-versioning).
 
 ## Where the files are
