@@ -12,6 +12,7 @@ Builds bine-ps4 using the standalone root CMakeLists.txt.
 Environment variables:
   BINE_SDK_DIR                Path to bine-sdk checkout or install prefix
   BINE_CORE_DIR               Path to installed BineCore prefix (required when full engine is ON)
+  BBCPU_DIR                   Path to a bbcpu checkout (native arm64: the guest's code runs in it)
   BINE_BUILD_DIR              CMake build directory (default: <repo>/out/build)
   BINE_PS4_BUILD_FULL_ENGINE  Build libbbgpu.so + bb-probe in addition to libbine_ps4.so (default: ON)
   BB_LTO                      Link-time optimization of the GPU library (default: ON)
@@ -41,6 +42,9 @@ CMAKE_ARGS=(
 )
 if [[ -n "${BINE_SDK_DIR:-}" ]]; then
     CMAKE_ARGS+=("-DBINE_SDK_DIR=$BINE_SDK_DIR")
+fi
+if [[ -n "${BBCPU_DIR:-}" ]]; then
+    CMAKE_ARGS+=("-DBBCPU_DIR=$BBCPU_DIR")
 fi
 if [[ -n "${BINE_CORE_DIR:-}" ]]; then
     CMAKE_ARGS+=("-DBINE_CORE_DIR=$BINE_CORE_DIR")

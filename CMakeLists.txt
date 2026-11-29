@@ -167,6 +167,7 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR CMAKE_OSX_ARCHITECTURE
 endif()
 if (APPLE)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include/bine_macos.h>")
+    include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include)
 else()
     list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/macos/")
 endif()
@@ -183,6 +184,13 @@ endif()
 # instructions; the guest's x86-64 code runs in bbcpu.
 if (BINE_ARM64)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include/bine_arm64.h>")
+    # The guest's x86-64 code runs in bbcpu (https://github.com/bloodborne-native/bbcpu): its
+    # header for trap handlers and guest registers (gpu/common/guest_context.h).
+    set(BBCPU_DIR "" CACHE PATH "bbcpu checkout (native arm64)")
+    if (NOT EXISTS "${BBCPU_DIR}/src/cpu/bbcpu.h")
+        message(FATAL_ERROR "Native arm64 needs bbcpu: pass -DBBCPU_DIR=/path/to/bbcpu (a checkout of https://github.com/bloodborne-native/bbcpu).")
+    endif()
+    include_directories(${BBCPU_DIR}/src/cpu)
 endif()
 
 file(GLOB_RECURSE PS4_SHADER_FRONTEND_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/shader/*.cpp)

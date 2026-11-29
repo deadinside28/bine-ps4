@@ -465,12 +465,13 @@ void CommandProcessor::ReportStall(const char* why) {
     }
     Diagnostics::DumpRolledBackLabels(40);
     std::fflush(stderr);
-#ifndef _WIN32
+// Linux: the threads by their thread ids (tgkill, /proc/self/task); macOS has neither.
+#if !defined(_WIN32) && !defined(__APPLE__)
     if (thread_tid != 0) {
         syscall(SYS_tgkill, getpid(), thread_tid, SIGUSR2);
     }
 #endif
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     // Every thread of the process prints its frames and registers (the runtime's SIGUSR2 handler):
     // when the guest itself stops (its job system, a lock), they say what each one waits for.
     // BB_STALL_THREADS=0: the command thread only.
@@ -495,9 +496,11 @@ void CommandProcessor::Run(std::stop_token stop) {
     BinePs4::SetCurrentThreadName("bb:GpuComm");
     if (const auto* t = BinePs4::Telemetry(); t && t->threads_make_critical) t->threads_make_critical();
     if (const auto* t = BinePs4::Telemetry(); t && t->sections_set_command_thread) t->sections_set_command_thread(1);
+#if !defined(__APPLE__) // no per-thread CPU clock id on macOS
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         BinePs4::Stats::StoreI32(BINE_STAT_GPU_THREAD_CLOCK, int(clock));
     }
+#endif
     thread_id = std::this_thread::get_id();
     thread_tid = u32(gettid());
 

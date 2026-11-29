@@ -171,6 +171,25 @@ void runtime_re_watch_thread(void) {
     if (helper) { WaitForSingleObject(helper, INFINITE); CloseHandle(helper); }
     CloseHandle(self);
 }
+#elif defined(__APPLE__)
+/* macOS: no hardware watchpoints for a process on itself (perf_event is Linux's, the debug
+ * registers are not reachable from user space), so BB_RE_WATCH is unavailable; field polling
+ * (runtime_poll_fields, below) works as everywhere. */
+#include <stdio.h>
+static void watch_unavailable(void) {
+    static int told;
+    if (!told) {
+        told = 1;
+        fprintf(stderr, "Runtime: hardware watchpoints are not available on macOS (BB_RE_WATCH ignored)\n");
+    }
+}
+void runtime_re_watch_thread(void) {}
+void runtime_re_watch_now(uint64_t address) { (void)address; watch_unavailable(); }
+void runtime_re_watch_write_now(uint64_t address) { (void)address; watch_unavailable(); }
+void runtime_re_watch_writes(const char *list) { if (list && *list) watch_unavailable(); }
+void runtime_re_watch_report(void) {}
+void runtime_re_watch(uint64_t address) { (void)address; watch_unavailable(); }
+void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) { (void)pad_buffer; (void)reads; }
 #else
 #include <stdio.h>
 #include <stdlib.h>

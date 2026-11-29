@@ -24,7 +24,8 @@
 
 #include "runtime_env.h"
 
-#ifndef _WIN32
+/* Linux: /proc/self/task, raw syscalls and the trap flag on the host CPU. Elsewhere unavailable. */
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>

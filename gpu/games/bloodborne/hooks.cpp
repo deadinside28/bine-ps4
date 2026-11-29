@@ -34,7 +34,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
-#include <ucontext.h>
+#include "common/guest_context.h"
 #include <unistd.h>
 #include <utility>
 #include "games/bloodborne/hooks_internal.h"
@@ -241,18 +241,20 @@ bool InstallCallDetour(u64 offset) {
     return true;
 }
 
+#if !defined(__aarch64__)
 struct sigaction previous_action {};
+#endif
 
-void OnTrap(int sig, siginfo_t* info, void* context) {
-    auto* g = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
-    const u64 rip = u64(g[REG_RIP]) - 1; // past the int3
+// The hooks' int3 traps: true when the trap was one of ours (its registers updated).
+bool HandleTrap(GuestContext* c) {
+    const u64 rip = u64(GUEST_RIP(c)) - 1; // past the int3
     // The GX node guard (#162): its site while the detour goes in, and its null case.
     const bool gx_site = rip == ImageBase + GxNodeSite;
     if (gx_site || (rip != 0 && rip == gx_node_skip_trap.load(std::memory_order_acquire))) {
-        if (gx_site && g[REG_R12] != 0) {
-            *reinterpret_cast<u64*>(u64(g[REG_R12]) + 8) = u64(g[REG_R13]);
-            g[REG_RIP] = greg_t(ImageBase + GxNodeSite + 5);
-            return;
+        if (gx_site && GUEST_R12(c) != 0) {
+            *reinterpret_cast<u64*>(u64(GUEST_R12(c)) + 8) = u64(GUEST_R13(c));
+            GUEST_RIP(c) = u64(ImageBase + GxNodeSite + 5);
+            return true;
         }
         static std::atomic<bool> told{false};
         if (!told.exchange(true)) {
@@ -260,25 +262,25 @@ void OnTrap(int sig, siginfo_t* info, void* context) {
                                        "command waits for the next frame (#162)\n";
             [[maybe_unused]] const auto written = write(STDOUT_FILENO, text, sizeof(text) - 1);
         }
-        g[REG_RIP] = greg_t(ImageBase + GxNodeSkip);
-        return;
+        GUEST_RIP(c) = u64(ImageBase + GxNodeSkip);
+        return true;
     }
     for (const auto& site : native_sites) {
         if (rip == ImageBase + site.offset) {
             if (const u64 stub = site.stub.load(std::memory_order_acquire)) {
-                g[REG_RIP] = greg_t(stub); // the detour is going in: its stub runs the site
-                return;
+                GUEST_RIP(c) = u64(stub); // the detour is going in: its stub runs the site
+                return true;
             }
         }
     }
     if (rip == ImageBase + ReleaseCheck) {
-        const auto result = static_cast<std::int32_t>(g[REG_RAX] & 0xffffffff);
+        const auto result = static_cast<std::int32_t>(GUEST_RAX(c) & 0xffffffff);
         BbHeapSites::NoteReleaseCheck(std::uint32_t(result));
-        g[REG_RIP] = greg_t(ImageBase + (result < 0 ? 0xbb5fc7 : ReleaseCheck + 2));
-        return;
+        GUEST_RIP(c) = u64(ImageBase + (result < 0 ? 0xbb5fc7 : ReleaseCheck + 2));
+        return true;
     }
     if (rip == ImageBase + CollectorEntry) {
-        const u64 allocator = u64(g[REG_RDI]);
+        const u64 allocator = u64(GUEST_RDI(c));
         static std::array<std::atomic<u64>, 4> range_allocators{};
         for (std::size_t i = 0; i < range_allocators.size(); ++i) {
             u64 expected = 0;
@@ -292,26 +294,26 @@ void OnTrap(int sig, siginfo_t* info, void* context) {
                 break;
             }
         }
-        g[REG_RSP] -= 8; // push rbp
-        *reinterpret_cast<u64*>(g[REG_RSP]) = u64(g[REG_RBP]);
-        g[REG_RIP] = greg_t(ImageBase + CollectorEntry + 1);
-        return;
+        GUEST_RSP(c) -= 8; // push rbp
+        *reinterpret_cast<u64*>(GUEST_RSP(c)) = u64(GUEST_RBP(c));
+        GUEST_RIP(c) = u64(ImageBase + CollectorEntry + 1);
+        return true;
     }
     for (const u64 site : HeapAllocReturns) {
         if (rip != ImageBase + site) {
             continue;
         }
-        const u64 address = u64(g[REG_RAX]);
-        const u64 size = *reinterpret_cast<const u64*>(u64(g[REG_RBP]) - 0x50);
+        const u64 address = u64(GUEST_RAX(c));
+        const u64 size = *reinterpret_cast<const u64*>(u64(GUEST_RBP(c)) - 0x50);
         if (address != 0 && size != 0 && size < (u64(1) << 32)) {
             on_range_allocated(address, size);
         }
-        g[REG_RBX] = g[REG_RAX];
-        g[REG_RIP] = greg_t(ImageBase + site + sizeof(HeapAllocReturnCode));
-        return;
+        GUEST_RBX(c) = GUEST_RAX(c);
+        GUEST_RIP(c) = u64(ImageBase + site + sizeof(HeapAllocReturnCode));
+        return true;
     }
     if (rip == ImageBase + AllocReturn) {
-        if (const u64 node = u64(g[REG_RAX])) {
+        if (const u64 node = u64(GUEST_RAX(c))) {
             const u64 start = *reinterpret_cast<const u64*>(node + 8);
             const u64 next = *reinterpret_cast<const u64*>(node + 0x18);
             const u64 end = next ? *reinterpret_cast<const u64*>(next + 8) : start;
@@ -319,9 +321,9 @@ void OnTrap(int sig, siginfo_t* info, void* context) {
                 on_range_allocated(start, end - start);
             }
         }
-        g[REG_RSP] += 0x18;
-        g[REG_RIP] = greg_t(ImageBase + AllocReturn + sizeof(AllocReturnCode));
-        return;
+        GUEST_RSP(c) += 0x18;
+        GUEST_RIP(c) = u64(ImageBase + AllocReturn + sizeof(AllocReturnCode));
+        return true;
     }
     for (std::size_t i = 0; i < MemcpySites.size(); ++i) {
         const auto& site = MemcpySites[i];
@@ -331,9 +333,18 @@ void OnTrap(int sig, siginfo_t* info, void* context) {
         hits[i].fetch_add(1, std::memory_order_relaxed);
         // The call, to LoaderCopy instead of the game's memcpy: push the return address, jump.
         const u64 ret = ImageBase + site.offset + 5;
-        g[REG_RSP] -= 8;
-        *reinterpret_cast<u64*>(g[REG_RSP]) = ret;
-        g[REG_RIP] = greg_t(reinterpret_cast<u64>(&LoaderCopy));
+        GUEST_RSP(c) -= 8;
+        *reinterpret_cast<u64*>(GUEST_RSP(c)) = ret;
+        GUEST_RIP(c) = u64(reinterpret_cast<u64>(&LoaderCopy));
+        return true;
+    }
+    return false;
+}
+
+#if !defined(__aarch64__)
+// SIGTRAP: the guest's int3 on the host CPU.
+void OnTrap(int sig, siginfo_t* info, void* context) {
+    if (HandleTrap(static_cast<GuestContext*>(context))) {
         return;
     }
     if (previous_action.sa_flags & SA_SIGINFO) {
@@ -349,6 +360,12 @@ void OnTrap(int sig, siginfo_t* info, void* context) {
     signal(SIGTRAP, SIG_DFL);
     raise(SIGTRAP);
 }
+#else
+// Native arm64: bbcpu runs the guest's int3 and calls this with its registers.
+int OnGuestTrap(BbGuestRegs* regs) {
+    return HandleTrap(regs) ? 1 : 0;
+}
+#endif
 
 bool Patch(u64 address, const unsigned char* expected, std::size_t size) {
     unsigned char bytes[16]{};
@@ -379,11 +396,15 @@ void Install(RangeCallback on_gpu_range_allocated, RangeCallback on_range_freed,
     if (installed.exchange(true)) {
         return;
     }
+#if !defined(__aarch64__)
     struct sigaction action {};
     action.sa_sigaction = OnTrap;
     action.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&action.sa_mask);
     sigaction(SIGTRAP, &action, &previous_action);
+#else
+    bbcpu_set_trap_handler(OnGuestTrap);
+#endif
     // Only the PC memory model needs notifications about GPU allocations and resource copies.
     // The remaining hooks (including the loading/cutscene fixes) are shared by both models.
     const bool memory_hooks =
