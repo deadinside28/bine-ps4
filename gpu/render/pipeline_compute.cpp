@@ -18,6 +18,11 @@
 
 namespace Vulkan {
 
+// Real driver pipeline creations (pipeline_cache.cpp). A pipeline rebuilt from the store
+// (`from_cache`) is a preloaded object, not a compile of this run.
+extern std::atomic<u32> g_bb_compiles;
+extern std::atomic<u32> g_bb_compiles_total;
+
 ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, Shader::Profile const& profile,
                                  vk::PipelineCache cache, ComputePipelineKey key,
@@ -25,8 +30,10 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
                                  vk::ShaderModule shader_module,
                                  SerializationSupport& serialization, bool from_cache,
                                  const Deferral* deferred_compile,
-                                 std::vector<ShaderV2::DescriptorBinding> const* descriptors_v2)
-    : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{key} {
+                                 std::vector<ShaderV2::DescriptorBinding> const* descriptors_v2,
+                                 std::unique_ptr<Shader::Info> owned_program_info)
+    : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{key},
+      owned_program_info{std::move(owned_program_info)} {
     stages[u32(Shader::SwStage::Compute)] = &program_info;
     // Before the layouts: a v2 module's bindings are its Plan slots, so the old backend's
     // per-resource bindings must not be declared (and its constants/LDS buffer must not be
@@ -105,6 +112,11 @@ ComputePipeline::ComputePipeline(Instance const& instance, Scheduler& scheduler,
         DriverPcache::PipelineCreateLock cache_lock{this->instance.IsValidationEnabled()};
         pipeline = Pipelines::Check(device.createComputePipelineUnique(cache, pipeline_ci),
                                     from_cache, "compute");
+        if (!from_cache) {
+            // One real vkCreateComputePipelines call for a pipeline this run asked for.
+            ++g_bb_compiles;
+            g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
+        }
         if (is_v2_compute) {
             ShaderV2::NotePipelineSubgroupSize(auto_wave32);
         }

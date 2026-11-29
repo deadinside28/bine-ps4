@@ -72,13 +72,16 @@ extern char** environ;
 
 namespace Vulkan {
 
-// Shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
+// Pipeline compile statistics, reported by BB_FRAME_STATS. g_bb_compiles counts the real
+// vkCreateGraphicsPipelines/vkCreateComputePipelines calls the game's pipelines cost: a GPL
+// optimized-cache hit and a pipeline preloaded from the store create no driver pipeline and are
+// not counted (BB_COMPILE_TRACE still lists every pipeline object).
 std::atomic<u64> g_bb_compile_ns;
 std::atomic<u32> g_bb_compiles;
 /// For the overlay's "Compiling shaders" line: pipelines made in the background (the cache's
 /// preload and imported recipes), queued and done, and whether recipes are being imported.
 std::atomic<u32> g_bb_background_pipelines_total, g_bb_background_pipelines_done;
-/// Every compile so far (g_bb_compiles is taken by the frame statistics every few seconds).
+/// Every real compile so far (g_bb_compiles is taken by the frame statistics every few seconds).
 std::atomic<u32> g_bb_compiles_total;
 std::atomic<bool> g_bb_shader_import_active;
 

@@ -455,7 +455,7 @@ void PrintFrameLine(double window, u32 frames, double worst_ms,
     window_bindless_stable = all_bindless_stable;
     window_gpu_us = gpu_us;
     std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
-                "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
+                "%u pipeline compiles, %.1f ms; %llu recorder syncs; "
                 "%.0f write faults/s, %lld hot pages; GPU thread %.2f us/draw, "
                 "%.0f draws/frame (span %.0f) (%.0f v2, %.0f%%; %.0f bindless, %.0f%%, %.0f%% layout stable, "
                 "%llu relayouts, %llu pool full), idle %.1f%%; blocked: recorder %.1f%%, host copies "

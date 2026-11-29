@@ -29,6 +29,7 @@
 #include "render/pipeline_motion.h"
 #include "render/pipeline_store.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_compute.h"
 #include "render/v2_stage_synth.h"
 #include "render/v2_table.h"
 #include "shader/abi_v2/spec_constants.h"
@@ -313,6 +314,12 @@ void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization&
     Store().Save(BbCache::BlobType::ShaderMeta, MetaName(perm_hash), ar.TakeOff());
 }
 
+std::vector<u8> SerializeShaderInfo(const Shader::Info& info) {
+    Serialization::Archive ar;
+    info.Serialize(ar);
+    return ar.TakeOff();
+}
+
 void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
     if (!Store().IsOpened()) {
         return;
@@ -338,9 +345,18 @@ bool ComputePipelineKey::Deserialize(Serialization::Archive& ar) {
     return true;
 }
 
-void ComputePipeline::SerializationSupport::Serialize(Serialization::Archive&) const {}
+void ComputePipeline::SerializationSupport::Serialize(Serialization::Archive& ar) const {
+    Serialization::Writer out{ar};
+    out.Write(v2_module_key);
+    out.Write(v2_descriptors);
+    out.Write(v2_info);
+}
 
-bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive&) {
+bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
+    Serialization::Reader in{ar};
+    in.Read(v2_module_key);
+    in.Read(v2_descriptors);
+    in.Read(v2_info);
     return true;
 }
 
@@ -543,6 +559,33 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     compute_key.Deserialize(ar);
     ComputePipeline::SerializationSupport ser{};
     ser.Deserialize(ar);
+    // BB_SHADER_V2: the pipeline's module is one of the v2 modules preloaded above; its layout
+    // needs the Plan descriptors and the Info the dispatch path reads, both saved with the key.
+    // A missing module or a damaged/older entry is stale: the first dispatch recreates it.
+    if (ser.v2_module_key != 0) {
+        const V2ProgramModule* module = FindV2ModuleByKey(ser.v2_module_key);
+        if (module == nullptr || ser.v2_info.empty()) {
+            if (CacheTrace()) {
+                std::printf("Cache trace: v2 compute key %#llx stale: module %s, info %zu B\n",
+                            static_cast<unsigned long long>(compute_key.value),
+                            module != nullptr ? "loaded" : "missing", ser.v2_info.size());
+            }
+            return false;
+        }
+        auto info = std::make_unique<Shader::Info>();
+        Serialization::Archive info_ar{std::move(ser.v2_info)};
+        if (!info->Deserialize(info_ar)) {
+            return false;
+        }
+        Shader::Info* info_ptr = info.get();
+        auto built = std::make_unique<ComputePipeline>(
+            instance, scheduler, desc_heap, profile, *pipeline_cache, compute_key, *info_ptr,
+            module->module, ser, true, nullptr, &ser.v2_descriptors, std::move(info));
+        const auto [slot_it, inserted] = compute_pipelines.try_emplace(compute_key);
+        ASSERT(inserted);
+        slot_it.value() = std::move(built);
+        return true;
+    }
     std::vector<u8> meta_bytes;
     const auto meta_key = MetaName(compute_key.value);
     Store().Load(BbCache::BlobType::ShaderMeta, meta_key, meta_bytes);
@@ -789,6 +832,9 @@ void PipelineCache::DropPreloaded() {
     compute_pipelines.clear();
     ForgetRemembered();
     {
+        // The compute binder borrows these handles (AdoptCachedModule): drop its entries before
+        // the modules they name are destroyed.
+        ShaderV2Compute::ForgetCachedModules();
         std::unique_lock lk{v2_mutex};
         for (auto& [_, module] : v2_modules) {
             instance.GetDevice().destroyShaderModule(module.module);

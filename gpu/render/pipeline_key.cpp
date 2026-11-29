@@ -666,6 +666,7 @@ bool PipelineCache::RefreshComputeKey() {
     sel.infos[0] = nullptr;
     sel.modules[0] = vk::ShaderModule{};
     sel.v2_descriptors[u32(SwStage::Compute)] = nullptr;
+    sel.v2_compute_module_key = 0;
     Shader::Backend::Bindings bindings{};
     const auto& cs = liverpool->GetCsRegs();
     if (!cs.Address<u32*>()) {

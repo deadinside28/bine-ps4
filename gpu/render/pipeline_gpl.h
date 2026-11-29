@@ -179,7 +179,8 @@ public:
     GplManager(const GplManager&) = delete;
     GplManager& operator=(const GplManager&) = delete;
 
-    /// True when BB_SHADER_PRECOMPILE_GPL is enabled (default 1; =0 disables).
+    /// True when BB_SHADER_PRECOMPILE_GPL is enabled (default 1 with BB_GAME_VK_DIRECT, 0
+    /// otherwise; =0 disables).
     [[nodiscard]] static bool IsEnabledByEnv() noexcept;
 
     /// True when the underlying Vulkan device has VK_EXT_graphics_pipeline_library enabled.

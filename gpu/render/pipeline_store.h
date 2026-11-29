@@ -40,7 +40,7 @@ constexpr u32 ShaderBinaryVersionGcnNan = ShaderBinaryVersion | ShaderBinaryVers
 // Also bump when resource discovery/flattening semantics change: native recipes may reuse
 // Info/SRT metadata across module-only translator changes.
 constexpr u32 ShaderMetaVersion = 8u;    // the object motion buffer addresses
-constexpr u32 PipelineKeyVersion = 16u;  // 16: v2 image specializations + v2 fragment motion vectors on by default; 7: GraphicsPipelineKey::v2_stages; 8: v2_backing; 9: v2_stages TableStageBit; 10: v2_stages FlatStageBit; 11: BB_SHADER_V2 on by default; 12: v2 fragment motion vectors; 13: refuse non-2D/LUT images and table image modifiers in v2; 14: refuse fs_motion by default and skybox pair b28f5a56/dda49e89
+constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSupport carries the v2 module key, descriptors and Info (the old 4-byte dummy is gone; the header mismatch rebuilds the store); 16: v2 image specializations + v2 fragment motion vectors on by default; 7: GraphicsPipelineKey::v2_stages; 8: v2_backing; 9: v2_stages TableStageBit; 10: v2_stages FlatStageBit; 11: BB_SHADER_V2 on by default; 12: v2 fragment motion vectors; 13: refuse non-2D/LUT images and table image modifiers in v2; 14: refuse fs_motion by default and skybox pair b28f5a56/dda49e89
 /// BB_SHADER_V2 module layout in the cache (descriptors, SPIR-V and the key's fields): bump when
 /// the v2 translator's output or the descriptor record changes. The key of a v2 stage mixes it
 /// in, so a bump makes the old modules and the pipeline keys naming them stale (they are skipped
@@ -132,6 +132,10 @@ constexpr u32 ShaderV2ModuleVersion = 42u;
 /// A v2 module read from or written to the cache. `key` is ShaderV2ModuleKey's value.
 struct V2Module {
     u64 key{};
+    /// The program and the draw state the module was translated for. A compute module's own
+    /// cache key is HashCombine(pgm_hash, stage_state); its store key is `key`.
+    u64 pgm_hash{};
+    u64 stage_state{};
     u32 sw_stage = 0;
     std::vector<ShaderV2::DescriptorBinding> descriptors;
     std::vector<u32> spirv;
@@ -161,6 +165,9 @@ void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata);
 void SaveShaderMeta(const Shader::Info& info, const Shader::StageSpecialization& spec,
                     u64 perm_hash, size_t perm_idx);
+/// The persistent prefix of a stage's Info (Shader::Info::Serialize): a v2 compute pipeline
+/// stores it with its key so a later start can recreate the pipeline without the old metadata.
+[[nodiscard]] std::vector<u8> SerializeShaderInfo(const Shader::Info& info);
 void SaveShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
 /// The inputs of a permutation's compilation (shader_capture.h TakeInput).
 void SaveShaderInput(std::vector<u8>&& input, u64 pgm_hash, size_t perm_idx);
