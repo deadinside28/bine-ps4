@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -115,6 +116,20 @@ struct GplFragmentOutputKeyHash {
     std::size_t operator()(const GplFragmentOutputKey& key) const noexcept;
 };
 
+/// Composite key for a full LTO-linked GPL graphics pipeline.
+struct GplFullPipelineKey {
+    GplVertexInputKey vi{};
+    GplPreRasterKey pr{};
+    GplFragmentShaderKey fs{};
+    GplFragmentOutputKey fo{};
+
+    bool operator==(const GplFullPipelineKey&) const = default;
+};
+
+struct GplFullPipelineKeyHash {
+    std::size_t operator()(const GplFullPipelineKey& key) const noexcept;
+};
+
 /// Non-key blend/sample details used on cache miss when building Part 4.
 struct GplFragmentOutputDesc {
     std::array<vk::PipelineColorBlendAttachmentState, ShaderV2::GplMaxColorAttachments>
@@ -140,10 +155,18 @@ struct GplStats {
     u64 fs_misses = 0;
     u64 fast_links = 0;
     u64 optimized_links = 0;
+    u64 optimized_hits = 0;
     u64 fast_link_total_ns = 0;
+    u64 optimized_link_total_ns = 0;
 
     [[nodiscard]] double AvgFastLinkUs() const noexcept {
         return fast_links > 0 ? (double(fast_link_total_ns) / double(fast_links)) / 1000.0 : 0.0;
+    }
+
+    [[nodiscard]] double AvgOptimizedLinkMs() const noexcept {
+        return optimized_links > 0
+                   ? (double(optimized_link_total_ns) / double(optimized_links)) / 1e6
+                   : 0.0;
     }
 };
 
@@ -206,7 +229,14 @@ public:
                                                    vk::PipelineLayout layout,
                                                    vk::PipelineCache cache = {});
 
-    /// Enqueues a background LTO task on GplManager's worker thread (only used when BB_GPL_LTO=1).
+    /// Looks up a precompiled or previously LTO-linked pipeline by full key.
+    [[nodiscard]] std::shared_ptr<vk::UniquePipeline> FindOptimized(
+        const GplFullPipelineKey& key) const;
+
+    /// Stores an LTO-linked pipeline under `key` for future O(1) runtime lookup.
+    void StoreOptimized(const GplFullPipelineKey& key, std::shared_ptr<vk::UniquePipeline> pipe);
+
+    /// Enqueues a background LTO task on GplManager's worker threads (used when RetainsLtoInfo()).
     void EnqueueLtoTask(std::function<void()> task);
 
     /// Defers destruction of a replaced fast-linked VkPipeline until `retire_frame` is reached.
@@ -259,10 +289,20 @@ private:
     const Instance& instance;
     bool retain_lto = false;
 
+    template <typename Key, typename Hash, typename Value>
+    struct ValueShard {
+        mutable std::shared_mutex mutex;
+        tsl::robin_map<Key, Value, Hash> map;
+    };
+
     std::array<Shard<GplVertexInputKey, GplVertexInputKeyHash>, NumShards> vi_shards;
     std::array<Shard<GplPreRasterKey, GplPreRasterKeyHash>, NumShards> pre_raster_shards;
     std::array<Shard<GplFragmentShaderKey, GplFragmentShaderKeyHash>, NumShards> fs_shards;
     std::array<Shard<GplFragmentOutputKey, GplFragmentOutputKeyHash>, NumShards> fo_shards;
+    std::array<ValueShard<GplFullPipelineKey, GplFullPipelineKeyHash,
+                          std::shared_ptr<vk::UniquePipeline>>,
+               NumShards>
+        opt_shards;
 
     std::atomic<u64> vi_count{0};
     std::atomic<u64> pre_raster_count{0};
@@ -276,13 +316,15 @@ private:
     std::atomic<u64> fs_misses{0};
     std::atomic<u64> fast_links{0};
     std::atomic<u64> optimized_links{0};
+    mutable std::atomic<u64> optimized_hits{0};
     std::atomic<u64> fast_link_total_ns{0};
+    std::atomic<u64> optimized_link_total_ns{0};
 
     std::mutex lto_mutex;
     std::condition_variable lto_cv;
     std::deque<std::function<void()>> lto_queue;
     bool lto_stopping = false;
-    std::thread lto_worker;
+    std::vector<std::thread> lto_workers;
 
     std::mutex retired_mutex;
     std::vector<std::pair<u64, vk::UniquePipeline>> retired_pipelines;

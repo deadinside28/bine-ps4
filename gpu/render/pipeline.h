@@ -588,6 +588,7 @@ private:
     mutable const GraphicsPipeline* non_ready_fallback = nullptr;
     std::array<u64, MaxShaderStages> ready_module_stage_states{};
     std::shared_ptr<GplLtoState> gpl_lto_state;
+    std::shared_ptr<vk::UniquePipeline> gpl_shared_pipeline;
 };
 
 class ClipDistanceShaderKey {

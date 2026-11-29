@@ -596,6 +596,8 @@ typedef struct BineFrameStatsSnapshot {
     uint64_t gpl_fast_links;
     uint64_t gpl_fast_link_total_ns;
     uint64_t gpl_optimized_links;
+    uint64_t gpl_optimized_hits;
+    uint64_t gpl_optimized_link_total_ns;
     uint64_t gpl_pre_raster_hits;
     uint64_t gpl_pre_raster_misses;
     uint64_t gpl_fs_hits;
@@ -994,6 +996,22 @@ typedef int32_t (*BineSpirvCacheSaveFn)(const char *path, uint32_t v2_module_ver
                                                                uint64_t *out_words),
                                          void *ctx);
 
+typedef uint64_t (*BineReadyStageStateHashFn)(uint64_t base_stage_hash, uint64_t pgm_hash,
+                                             uint32_t sw_stage, uint32_t subgroup_size,
+                                             uint32_t page_shift, int32_t allow_images,
+                                             int32_t verify, int32_t scene_mip_bias,
+                                             int32_t multistage, int32_t flat_only,
+                                             int32_t needs_buffer_offsets);
+typedef const uint32_t *(*BineSpirvLookupFn)(void *ctx, uint8_t stage, uint64_t pgm_hash,
+                                             uint64_t stage_state_hash, uint32_t subgroup_size,
+                                             uint64_t *out_word_count);
+typedef uint64_t (*BineGplPrecompilePipelinesFn)(
+    void *gpl_manager, uint64_t device_handle, uint64_t layout_handle, uint64_t cache_handle,
+    uint32_t v2_module_version, uint64_t translator_hash, uint64_t ready_flags,
+    uint64_t game_scan_fingerprint, uint32_t num_threads, const volatile int32_t *stop_flag,
+    BineSpirvLookupFn spirv_lookup, void *spirv_ctx, uint64_t *out_loaded,
+    uint64_t *out_skipped);
+
 typedef struct BineReadyOps {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -1048,9 +1066,11 @@ typedef struct BineReadyOps {
     BINE_PTR_FIELD(BineSpirvCacheValidFn, spirv_cache_is_header_valid);
     BINE_PTR_FIELD(BineSpirvCacheLoadFn, spirv_cache_load);
     BINE_PTR_FIELD(BineSpirvCacheSaveFn, spirv_cache_save);
+    BINE_PTR_FIELD(BineReadyStageStateHashFn, ready_stage_state_hash);
+    BINE_PTR_FIELD(BineGplPrecompilePipelinesFn, gpl_precompile_pipelines);
     BINE_PTR_FIELD(void *, user_data);
 } BineReadyOps;
-BINE_STATIC_ASSERT(sizeof(BineReadyOps) == 424u, "BineReadyOps must be 424 bytes");
+BINE_STATIC_ASSERT(sizeof(BineReadyOps) == 440u, "BineReadyOps must be 440 bytes");
 
 /* GameVkDirect host ops (span recording/execution + libGnm direct hooks). */
 typedef struct BineGvdRegDelta {
