@@ -494,14 +494,21 @@ void PrintFrameLine(double window, u32 frames, double worst_ms,
                     static_cast<unsigned long long>(span_window_draws));
     }
     if (const u64 gpl_links = snap.gpl_fast_links;
-        gpl_links != 0 || snap.gpl_lib_misses != 0) {
+        gpl_links != 0 || snap.gpl_lib_misses != 0 || snap.gpl_optimized_links != 0 ||
+        snap.gpl_optimized_hits != 0) {
         const u64 link_ns = snap.gpl_fast_link_total_ns;
         const double avg_us = gpl_links ? (double(link_ns) / double(gpl_links)) / 1000.0 : 0.0;
-        std::printf("GPL stats: %llu fast links (avg %.1f us), %llu LTO links; "
-                    "PreRaster %llu hits / %llu misses, FS %llu hits / %llu misses "
+        const double avg_lto_ms = snap.gpl_optimized_links
+                                      ? (double(snap.gpl_optimized_link_total_ns) /
+                                         double(snap.gpl_optimized_links)) /
+                                            1e6
+                                      : 0.0;
+        std::printf("GPL stats: %llu opt hits, %llu fast links (avg %.1f us), %llu LTO links "
+                    "(avg %.2f ms); PreRaster %llu hits / %llu misses, FS %llu hits / %llu misses "
                     "(total %llu hits / %llu misses)\n",
+                    static_cast<unsigned long long>(snap.gpl_optimized_hits),
                     static_cast<unsigned long long>(gpl_links), avg_us,
-                    static_cast<unsigned long long>(snap.gpl_optimized_links),
+                    static_cast<unsigned long long>(snap.gpl_optimized_links), avg_lto_ms,
                     static_cast<unsigned long long>(snap.gpl_pre_raster_hits),
                     static_cast<unsigned long long>(snap.gpl_pre_raster_misses),
                     static_cast<unsigned long long>(snap.gpl_fs_hits),

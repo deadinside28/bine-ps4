@@ -38,6 +38,8 @@ extern char** environ;
 #include "common/hash.h"
 #include "common/scope_exit.h"
 #include "render/compile_log.h"
+#include "render/gpl_pipeline_cache.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/shader_scanner.h"
@@ -315,7 +317,10 @@ void PipelineCache::StartGplStateFlusher() {
     gpl_flusher_thread = std::jthread([this](std::stop_token stop) {
         Common::SetCurrentThreadName("bb:GplStateFlush");
         const std::filesystem::path states_path = ShaderV2::GplStateCache::DefaultPath();
-        const auto ready_info = ShaderV2::MakeCanonicalReadyInfo(profile);
+        const std::filesystem::path pipelines_path = GplPipelineStateCache::DefaultPath();
+        const std::filesystem::path runtime_spirv_path =
+            ShaderV2::GplSpirvCache::DefaultRuntimePath();
+        const auto ready_info = ShaderV2::BuildRuntimeReadyInfo(profile);
         const auto key =
             ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile, gpl_scan_fingerprint);
         std::unique_lock lock{gpl_flusher_mutex};
@@ -325,9 +330,25 @@ void PipelineCache::StartGplStateFlusher() {
                 stop.stop_requested()) {
                 break;
             }
-            if (ShaderV2::GplStateCache::Global().IsDirty()) {
+            const bool states_dirty = ShaderV2::GplStateCache::Global().IsDirty();
+            const bool pipes_dirty = GplPipelineStateCache::Global().IsDirty();
+            const bool runtime_dirty = ShaderV2::GplSpirvCache::RuntimeDirty();
+            if (states_dirty || pipes_dirty || runtime_dirty) {
                 lock.unlock();
-                ShaderV2::GplStateCache::Global().SaveIfDirty(states_path, key);
+                if (states_dirty) {
+                    ShaderV2::GplStateCache::Global().SaveIfDirty(states_path, key);
+                }
+                if (pipes_dirty) {
+                    GplPipelineStateCache::Global().SaveIfDirty(pipelines_path, key);
+                }
+                if (runtime_dirty) {
+                    // The game compiles Ready modules while it plays; the next start needs
+                    // their exact SPIR-V to LTO-link the pipeline keys recorded alongside.
+                    if (ShaderV2::GplSpirvCache::SaveRuntimeIfDirty(runtime_spirv_path, key)) {
+                        LOG_INFO(Render, "gpl_spirv_runtime.bin: saved {} entries",
+                                 ShaderV2::GplSpirvCache::RuntimeCount());
+                    }
+                }
                 lock.lock();
             }
         }
@@ -345,6 +366,9 @@ void PipelineCache::RunStartupGplPrecompile() {
     ShaderV2::PrecompileOptions opts{};
     opts.game_dir = game_dir;
     opts.profile = &profile;
+    opts.ready_info = ShaderV2::BuildRuntimeReadyInfo(profile);
+    opts.has_ready_info = true;
+    opts.compile_stage_libraries = bb_env_on("BB_SHADER_PRECOMPILE_LIBS") != 0;
     opts.gpl_manager = gpl_manager.get();
     opts.device_handle =
         static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance.GetDevice())));
@@ -381,11 +405,13 @@ void PipelineCache::RunStartupGplPrecompile() {
                 if (driver_pcache) {
                     driver_pcache->SaveNow();
                 }
-                const auto ready_info = ShaderV2::MakeCanonicalReadyInfo(profile);
+                const auto ready_info = ShaderV2::BuildRuntimeReadyInfo(profile);
+                const auto key = ShaderV2::MakeDefaultGplStateCacheKey(
+                    ready_info, &profile, gpl_scan_fingerprint);
                 ShaderV2::GplStateCache::Global().SaveIfDirty(
-                    ShaderV2::GplStateCache::DefaultPath(),
-                    ShaderV2::MakeDefaultGplStateCacheKey(ready_info, &profile,
-                                                          gpl_scan_fingerprint));
+                    ShaderV2::GplStateCache::DefaultPath(), key);
+                GplPipelineStateCache::Global().SaveIfDirty(
+                    GplPipelineStateCache::DefaultPath(), key);
             }
         });
     }

@@ -20,6 +20,7 @@
 #include "common/hash.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/gcn_to_vk.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
@@ -58,6 +59,54 @@ ShaderV2::ReadyRefusal RefusalClass(std::string_view text) noexcept {
     return ShaderV2::ReadyRefusal::ModuleOther;
 }
 } // namespace
+
+namespace ShaderV2 {
+
+GcnV2::Spirv::ReadyInfo BuildRuntimeReadyInfo(const Shader::Profile& profile, bool ready,
+                                              bool pulled, bool multistage,
+                                              bool stage_scene_mip_bias) {
+    return GcnV2::Spirv::ReadyInfo{
+        .page_shift = profile.sparse_page_shift,
+        .allow_images = ShaderV2::ReadyImagesWanted(),
+        .verify = ShaderV2::ReadyVerifyWanted(),
+        .page_cache = ShaderV2::ReadyPageCacheWanted(),
+        .one_walk = ShaderV2::ReadyOneWalkWanted(),
+        .srt_direct = ShaderV2::ReadySrtDirectWanted(),
+        .typed_fast = ShaderV2::ReadyTypedFastWanted(),
+        .typed_spec = ShaderV2::ReadyTypedSpecWanted(),
+        .typed_hw = ShaderV2::ReadyTypedHwWanted() && V2Ready::FlatRootsUsable(),
+        .cost = ShaderV2::ReadyCostMode(),
+        .tsharp_index = V2Ready::IndexUsable(),
+        .flat_roots = V2Ready::FlatRootsUsable(),
+        .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
+        .uniform_index = ShaderV2::ReadyUniformIndexWanted(),
+        .lazy_sharp = ShaderV2::ReadyLazySharpWanted() && V2Ready::IndexUsable(),
+        .index_prologue = ShaderV2::ReadyIndexPrologueWanted() && V2Ready::FlatRootsUsable(),
+        .index_only = ShaderV2::ReadyIndexOnlyWanted() && V2Ready::IndexUsable() &&
+                      !ShaderV2::ReadyVerifyWanted(),
+        .flat_cache = ShaderV2::ReadyFlatCacheWanted() && V2Ready::FlatRootsUsable(),
+        .slim_6mrt = ShaderV2::ReadySlim6MrtWanted() && V2Ready::FlatRootsUsable() &&
+                     !ShaderV2::ReadyVerifyWanted(),
+        .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
+        .scene_mip_bias = stage_scene_mip_bias,
+        .smart_mip_bias = UpscalerHints::SmartMipBias(),
+        .allow_motion = ShaderV2::ReadyMotionWanted(),
+        .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
+        .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
+        .motion_param_from_row =
+            ready && V2Ready::GpuFlatPrepUsable() && ShaderV2::ReadyMotionParamFromRowWanted(),
+        .allow_formatted = ShaderV2::ReadyFormattedWanted(),
+        .uniform_flat = ShaderV2::ReadyUniformFlatWanted() && V2Ready::FlatRootsUsable(),
+        .flat_only = (ShaderV2::ReadyFlatOnlyWanted() ||
+                      (ready && pulled && ShaderV2::ReadyPullFlatOnlyWanted())) &&
+                     V2Ready::FlatRootsUsable(),
+        .bda_const = ShaderV2::ReadyBdaConstWanted(),
+        .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
+        .nested_srt = ShaderV2::ReadyNestedSrtWanted() && V2Ready::FlatRootsUsable(),
+    };
+}
+
+} // namespace ShaderV2
 
 void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u32> code,
                                     u64 stage_state,
@@ -109,45 +158,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                       std::popcount(eff_mrt & 0xffu) >= 5 &&
                                       ShaderV2::ReadyMipBiasWanted() &&
                                       V2Ready::SceneMipBiasActive();
-    const GcnV2::Spirv::ReadyInfo ready_info{
-        .page_shift = profile.sparse_page_shift,
-        .allow_images = ShaderV2::ReadyImagesWanted(),
-        .verify = ShaderV2::ReadyVerifyWanted(),
-        .page_cache = ShaderV2::ReadyPageCacheWanted(),
-        .one_walk = ShaderV2::ReadyOneWalkWanted(),
-        .srt_direct = ShaderV2::ReadySrtDirectWanted(),
-        .typed_fast = ShaderV2::ReadyTypedFastWanted(),
-        .typed_spec = ShaderV2::ReadyTypedSpecWanted(),
-        .typed_hw = ShaderV2::ReadyTypedHwWanted() && V2Ready::FlatRootsUsable(),
-        .cost = ShaderV2::ReadyCostMode(),
-        .tsharp_index = V2Ready::IndexUsable(),
-        .flat_roots = V2Ready::FlatRootsUsable(),
-        .uniform_reads = ShaderV2::ReadyUniformReadsWanted(),
-        .uniform_index = ShaderV2::ReadyUniformIndexWanted(),
-        .lazy_sharp = ShaderV2::ReadyLazySharpWanted() && V2Ready::IndexUsable(),
-        .index_prologue = ShaderV2::ReadyIndexPrologueWanted() && V2Ready::FlatRootsUsable(),
-        .index_only = ShaderV2::ReadyIndexOnlyWanted() && V2Ready::IndexUsable() &&
-                      !ShaderV2::ReadyVerifyWanted(),
-        .flat_cache = ShaderV2::ReadyFlatCacheWanted() && V2Ready::FlatRootsUsable(),
-        .slim_6mrt = ShaderV2::ReadySlim6MrtWanted() && V2Ready::FlatRootsUsable() &&
-                     !ShaderV2::ReadyVerifyWanted(),
-        .lane_ops = ShaderV2::ReadyLaneOpsWanted(),
-        .scene_mip_bias = stage_scene_mip_bias,
-        .smart_mip_bias = UpscalerHints::SmartMipBias(),
-        .allow_motion = ShaderV2::ReadyMotionWanted(),
-        .multistage = multistage && ready && ShaderV2::ReadyGeomTessWanted(),
-        .gpu_flat_prep = ready && V2Ready::GpuFlatPrepUsable(),
-        .motion_param_from_row =
-            ready && V2Ready::GpuFlatPrepUsable() && ShaderV2::ReadyMotionParamFromRowWanted(),
-        .allow_formatted = ShaderV2::ReadyFormattedWanted(),
-        .uniform_flat = ShaderV2::ReadyUniformFlatWanted() && V2Ready::FlatRootsUsable(),
-        .flat_only = (ShaderV2::ReadyFlatOnlyWanted() ||
-                      (ready && pulled && ShaderV2::ReadyPullFlatOnlyWanted())) &&
-                     V2Ready::FlatRootsUsable(),
-        .bda_const = ShaderV2::ReadyBdaConstWanted(),
-        .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
-        .nested_srt = ShaderV2::ReadyNestedSrtWanted() && V2Ready::FlatRootsUsable(),
-    };
+    const GcnV2::Spirv::ReadyInfo ready_info = ShaderV2::BuildRuntimeReadyInfo(
+        profile, ready, pulled, multistage, stage_scene_mip_bias);
     const u32 subgroup_size = ShaderV2::EffectiveSubgroupSize(info, code, profile);
     auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
                                         vertex, fragment,
@@ -225,6 +237,22 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);
     SetObjectName(device, module,
                   fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
+    // A Ready module the game compiled is one of the stages of the full pipelines it records
+    // (`gpl_pipelines.bin`). Keep its exact SPIR-V in the small runtime delta so the next start
+    // LTO-links those pipelines without scanning the game again.
+    if (ready && GplManager::IsEnabledByEnv() &&
+        (info.sw_stage == Shader::SwStage::Vertex ||
+         info.sw_stage == Shader::SwStage::Fragment)) {
+        ShaderV2::GplSpirvCacheEntry rec{};
+        rec.stage = info.sw_stage == Shader::SwStage::Vertex
+                        ? ShaderV2::GplSpirvCacheEntry::StageVertex
+                        : ShaderV2::GplSpirvCacheEntry::StageFragment;
+        rec.pgm_hash = info.pgm_hash;
+        rec.stage_state_hash = stage_state;
+        rec.subgroup_size = subgroup_size;
+        rec.spirv = std::move(generated.spirv);
+        ShaderV2::GplSpirvCache::RecordRuntimeEntry(std::move(rec));
+    }
     const u32 sw_stage = u32(info.sw_stage);
     const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
                              ShaderV2::AutoWave32StageSupported(sw_stage) &&

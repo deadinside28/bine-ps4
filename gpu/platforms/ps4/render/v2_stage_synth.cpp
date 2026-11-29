@@ -560,9 +560,15 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     res.requires_wave64 = GcnV2::Plan::RequiresWave64(front.ir, front.plan, stage);
     if (subgroup_size == 0u) {
         const u32 profile_sg = profile.subgroup_size != 0u ? profile.subgroup_size : 64u;
-        subgroup_size = res.requires_wave64 ? 64u : std::min(profile_sg, 32u);
-        if (profile_sg == 64u && !res.requires_wave64) {
-            subgroup_size = 32u;
+        const bool auto_w32 = bb_env_on("BB_V2_AUTO_WAVE32") != 0 &&
+                              (stage == GcnV2::Spirv::Stage::Vertex ||
+                               stage == GcnV2::Spirv::Stage::Fragment);
+        if (res.requires_wave64) {
+            subgroup_size = 64u;
+        } else if (auto_w32) {
+            subgroup_size = std::min(profile_sg, 32u);
+        } else {
+            subgroup_size = profile_sg;
         }
     }
     res.subgroup_size = subgroup_size;
@@ -592,7 +598,7 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     if (stage == GcnV2::Spirv::Stage::Fragment) {
         res.fragment_info = SynthesizeCanonicalFragmentStageInfo(front, profile);
         options.fragment = &*res.fragment_info;
-        options.bindless = ready_info.allow_images;
+        options.bindless = false;
     } else if (GcnV2::Spirv::IsVertexClass(stage)) {
         res.vertex_info = SynthesizeCanonicalVertexStageInfo(front, profile, false);
         options.vertex = &*res.vertex_info;

@@ -7,6 +7,10 @@
 #include <cstring>
 #include <mutex>
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
 
@@ -95,8 +99,16 @@ std::size_t GplFragmentOutputKeyHash::operator()(const GplFragmentOutputKey& key
     return h;
 }
 
+std::size_t GplFullPipelineKeyHash::operator()(const GplFullPipelineKey& key) const noexcept {
+    std::size_t h = GplVertexInputKeyHash{}(key.vi);
+    MixHash(h, GplPreRasterKeyHash{}(key.pr));
+    MixHash(h, GplFragmentShaderKeyHash{}(key.fs));
+    MixHash(h, GplFragmentOutputKeyHash{}(key.fo));
+    return h;
+}
+
 GplManager::GplManager(const Instance& instance_arg)
-    : instance{instance_arg}, retain_lto{bb_env_on("BB_GPL_LTO") != 0} {}
+    : instance{instance_arg}, retain_lto{bb_env_off("BB_GPL_LTO") == 0} {}
 
 GplManager::~GplManager() {
     Shutdown();
@@ -535,7 +547,9 @@ vk::UniquePipeline GplManager::LinkInternal(vk::Pipeline vi, vk::Pipeline pre_ra
 
     if (optimized) {
         optimized_links.fetch_add(1, std::memory_order_relaxed);
+        optimized_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
         BbStats::gpl_optimized_links.fetch_add(1, std::memory_order_relaxed);
+        BbStats::gpl_optimized_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     } else {
         fast_links.fetch_add(1, std::memory_order_relaxed);
         fast_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
@@ -545,29 +559,59 @@ vk::UniquePipeline GplManager::LinkInternal(vk::Pipeline vi, vk::Pipeline pre_ra
     return std::move(pipe);
 }
 
+std::shared_ptr<vk::UniquePipeline> GplManager::FindOptimized(const GplFullPipelineKey& key) const {
+    const std::size_t shard_idx = GplFullPipelineKeyHash{}(key) % NumShards;
+    const auto& shard = opt_shards[shard_idx];
+    std::shared_lock lock(shard.mutex);
+    if (const auto it = shard.map.find(key); it != shard.map.end()) {
+        optimized_hits.fetch_add(1, std::memory_order_relaxed);
+        BbStats::gpl_optimized_hits.fetch_add(1, std::memory_order_relaxed);
+        return it->second;
+    }
+    return {};
+}
+
+void GplManager::StoreOptimized(const GplFullPipelineKey& key,
+                                std::shared_ptr<vk::UniquePipeline> pipe) {
+    if (!pipe || !*pipe) {
+        return;
+    }
+    const std::size_t shard_idx = GplFullPipelineKeyHash{}(key) % NumShards;
+    auto& shard = opt_shards[shard_idx];
+    std::unique_lock lock(shard.mutex);
+    shard.map.try_emplace(key, std::move(pipe));
+}
+
 void GplManager::EnqueueLtoTask(std::function<void()> task) {
     std::scoped_lock lock{lto_mutex};
     if (lto_stopping) {
         return;
     }
-    if (!lto_worker.joinable()) {
-        lto_worker = std::thread([this] {
-            for (;;) {
-                std::function<void()> next;
-                {
-                    std::unique_lock lk{lto_mutex};
-                    lto_cv.wait(lk, [&] { return lto_stopping || !lto_queue.empty(); });
-                    if (lto_stopping && lto_queue.empty()) {
-                        return;
+    if (lto_workers.empty()) {
+        const u32 num_workers = 2;
+        lto_workers.reserve(num_workers);
+        for (u32 i = 0; i < num_workers; ++i) {
+            lto_workers.emplace_back([this] {
+#ifndef _WIN32
+                setpriority(PRIO_PROCESS, 0, 10);
+#endif
+                for (;;) {
+                    std::function<void()> next;
+                    {
+                        std::unique_lock lk{lto_mutex};
+                        lto_cv.wait(lk, [&] { return lto_stopping || !lto_queue.empty(); });
+                        if (lto_stopping && lto_queue.empty()) {
+                            return;
+                        }
+                        next = std::move(lto_queue.front());
+                        lto_queue.pop_front();
                     }
-                    next = std::move(lto_queue.front());
-                    lto_queue.pop_front();
+                    if (next) {
+                        next();
+                    }
                 }
-                if (next) {
-                    next();
-                }
-            }
-        });
+            });
+        }
     }
     lto_queue.push_back(std::move(task));
     lto_cv.notify_one();
@@ -610,12 +654,19 @@ void GplManager::Shutdown() {
         lto_stopping = true;
     }
     lto_cv.notify_all();
-    if (lto_worker.joinable()) {
-        lto_worker.join();
+    for (auto& w : lto_workers) {
+        if (w.joinable()) {
+            w.join();
+        }
     }
+    lto_workers.clear();
     {
         std::scoped_lock lock{retired_mutex};
         retired_pipelines.clear();
+    }
+    for (auto& shard : opt_shards) {
+        std::unique_lock lock(shard.mutex);
+        shard.map.clear();
     }
     const vk::Device device = instance.GetDevice();
     if (!device) {
@@ -641,7 +692,9 @@ GplStats GplManager::GetStats() const noexcept {
         .fs_misses = fs_misses.load(std::memory_order_relaxed),
         .fast_links = fast_links.load(std::memory_order_relaxed),
         .optimized_links = optimized_links.load(std::memory_order_relaxed),
+        .optimized_hits = optimized_hits.load(std::memory_order_relaxed),
         .fast_link_total_ns = fast_link_total_ns.load(std::memory_order_relaxed),
+        .optimized_link_total_ns = optimized_link_total_ns.load(std::memory_order_relaxed),
     };
 }
 
