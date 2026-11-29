@@ -579,7 +579,7 @@ if (_bine_ps4_full_engine)
 
     # Offline diagnostics over dumped programs and shader files: decode tables, CFG/IR, SPIR-V,
     # lane regions and per-program features. No GPU and no game; the sources are in tools/.
-    # Built on demand:  cmake --build out/build --target spirv-check ir-check
+    # Built on demand:  cmake --build out/build --target decode-check v2-features
     set(BB_PS4_DIAGNOSTIC_INCLUDES
         ${BINE_SDK_INCLUDE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu
