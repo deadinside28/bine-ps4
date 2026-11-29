@@ -1055,7 +1055,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (35)
+## Experimental (36)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1094,5 +1094,6 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GPL_LTO` | =1 / =0 (default 1 when BB_SHADER_PRECOMPILE_GPL=1): retain link-time optimization info in GPL libraries and allow LINK_TIME_OPTIMIZATION_BIT_EXT linking |
 | `BB_READY_UNKNOWN_SCOPED` | =1: a CPU fallback command write waits for a queued Ready draw with unresolved reads (unknown_tick) only when the write range has at least one 64 KiB page backed in the Ready page table; outside that window no Ready module - resolved or not - can read the bytes, so the write does not wait (default off: the old global wait) |
 | `BB_SHADER_PRECOMPILE_GPL` | =1 / =0 (default 0): VK_EXT_graphics_pipeline_library precompilation and fast-linking |
+| `BB_SHADER_PRECOMPILE_LIBS` | =1 (default 0): compile a GPL stage library for every scanned program and observed stage state at startup (the old full sync precompile; a truly cold start compiles thousands of libraries and takes many minutes). Off: translate the SPIR-V cache and only build the libraries of the recorded full pipeline states, so the cold start stays short and unused variants compile on demand |
 | `BB_SHADER_PRECOMPILE_SYNC` | =1 / =0 (default 0): force synchronous ShaderScanner precompilation even on cold start when gpl_spirv_cache.bin is missing or invalid (default: cold start runs asynchronously in the background) |
 | `BB_SYNC_DEPTH_ONLY_PIPELINES` | =0: off (default 1): disable async pipeline skip (AsyncSkippable) for depth-only passes (mrt_mask == 0) so single-shot static shadow cascades compile/wait synchronously instead of being skipped |

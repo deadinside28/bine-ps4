@@ -337,17 +337,32 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     ExpectEq(run1.compute_compiled, 1, "Run1 compiled 1 CS module");
     ExpectEq(run1.gpl_states_loaded, 0, "Run1 loaded 0 gpl_states.bin entries");
     if (has_gpl_gpu) {
-        Expect(run1.pre_raster_compiled >= 2, "Run1 compiled >= 2 PreRaster GPL libraries");
-        Expect(run1.fragment_shader_compiled >= 1, "Run1 compiled >= 1 FragmentShader GPL library");
+        // The default build translates SPIR-V but leaves the per-program GPL stage libraries
+        // to the recorded pipelines and on-demand compiles.
+        ExpectEq(run1.pre_raster_compiled, 0, "Run1 default: no per-program PreRaster libraries");
+        ExpectEq(run1.fragment_shader_compiled, 0,
+                 "Run1 default: no per-program FragmentShader libraries");
         Expect(std::filesystem::exists(opts.gpl_spirv_cache_path),
                "Run1 saved gpl_spirv_cache.bin");
         Expect(ShaderScanner::HasValidWarmCache(opts), "HasValidWarmCache true after Run1");
-        std::printf("ShaderScanner GPL GPU test: VS PreRaster=%llu, PS Fragment=%llu (%.1f ms)\n",
-                    static_cast<unsigned long long>(run1.pre_raster_compiled),
-                    static_cast<unsigned long long>(run1.fragment_shader_compiled), run1.wall_ms);
+        std::printf("ShaderScanner GPL GPU test: default translate-only %.1f ms\n", run1.wall_ms);
     } else {
         std::printf("ShaderScanner CPU-only test (no GPU/GPL on host): SPIR-V=%llu (%.1f ms)\n",
                     static_cast<unsigned long long>(run1.spirv_compiled), run1.wall_ms);
+    }
+
+    // BB_SHADER_PRECOMPILE_LIBS=1 keeps the old full sync precompile: a stage library for
+    // every scanned program. Run it on the same game without touching the warm cache.
+    if (has_gpl_gpu) {
+        V2FrontEndCache::Global().Clear();
+        PrecompileOptions lib_opts = opts;
+        lib_opts.use_spirv_cache = false;
+        lib_opts.compile_stage_libraries = true;
+        const PrecompileStats run1b = ShaderScanner::RunStartupPrecompile(lib_opts);
+        Expect(run1b.pre_raster_compiled >= 2, "Run1b compiled >= 2 PreRaster GPL libraries");
+        Expect(run1b.fragment_shader_compiled >= 1,
+               "Run1b compiled >= 1 FragmentShader GPL library");
+        opts.compile_stage_libraries = true; // run2/run3 exercise the old path too
     }
 
     // Record an extra observed PS stage state and save gpl_states.bin for Run2.
