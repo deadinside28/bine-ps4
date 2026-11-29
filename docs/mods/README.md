@@ -6,7 +6,7 @@ replace textures, add a shader effect, run a full-screen pass, or run a Lua scri
 a game function.
 
 You do not need to read the C++ source. Every feature below has a page with a ready example in
-[`examples/mods/`](../../examples/mods/).
+[`examples/mods/`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/).
 
 > The short version: copy an example to your mods folder, start the game, and read the log.
 > The full reference is split by feature; `docs/MODDING.md` is now only an index.
@@ -93,11 +93,11 @@ All keys are optional. The full list and the exact `enabled.toml` rules are on t
 
 | Example | What it shows | Works in |
 |---|---|---|
-| [`01-texture-replace`](../../examples/mods/01-texture-replace) | a `textures/` file and its key | any game with a matching texture |
-| [`02-injection-sway`](../../examples/mods/02-injection-sway) | a vertex sway by a profile name | Bloodborne, v2 translator |
-| [`03-pass-vignette`](../../examples/mods/03-pass-vignette) | a full-screen vignette | any game |
-| [`04-lua-hook`](../../examples/mods/04-lua-hook) | a Lua hook with a profile name | Bloodborne |
-| [`05-package-signed`](../../examples/mods/05-package-signed) | a package with `mod.sig` | any game |
+| [`01-texture-replace`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/01-texture-replace) | a `textures/` file and its key | any game with a matching texture |
+| [`02-injection-sway`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/02-injection-sway) | a vertex sway by a profile name | Bloodborne, v2 translator |
+| [`03-pass-vignette`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/03-pass-vignette) | a full-screen vignette | any game |
+| [`04-lua-hook`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/04-lua-hook) | a Lua hook with a profile name | Bloodborne |
+| [`05-package-signed`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/05-package-signed) | a package with `mod.sig` | any game |
 
 Every example is a valid package. Check one without installing it:
 

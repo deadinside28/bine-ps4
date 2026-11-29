@@ -1,0 +1,614 @@
+# SPDX-FileCopyrightText: Copyright 2026 bine contributors
+# SPDX-License-Identifier: MPL-2.0
+# Standalone root build for bine-ps4 (`libbine_ps4.so` / `bine_ps4.dll`).
+# Compiles strictly against `bine-sdk` (`-DBINE_SDK_DIR=...` or `find_package(BineSdk)`)
+# with zero internal `bine` headers and zero `-Wl,--allow-shlib-undefined`.
+cmake_minimum_required(VERSION 3.22)
+project(bine-ps4 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(BB_LTO "Link-time optimization of the GPU library" ON)
+if (BB_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT bb_ipo_ok OUTPUT bb_ipo_error)
+    if (bb_ipo_ok)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+    else()
+        message(WARNING "LTO unavailable: ${bb_ipo_error}")
+    endif()
+endif()
+
+set(BINE_SDK_DIR "" CACHE PATH "Path to bine-sdk checkout or install prefix")
+set(BINE_SDK_INCLUDE_DIR "")
+if (BINE_SDK_DIR)
+    if (EXISTS "${BINE_SDK_DIR}/include/bine/frontend.h")
+        set(BINE_SDK_INCLUDE_DIR "${BINE_SDK_DIR}/include")
+    elseif (EXISTS "${BINE_SDK_DIR}/lib/cmake/BineSdk/BineSdkConfig.cmake")
+        list(PREPEND CMAKE_PREFIX_PATH "${BINE_SDK_DIR}")
+    endif()
+endif()
+if (NOT BINE_SDK_INCLUDE_DIR)
+    find_package(BineSdk CONFIG QUIET)
+    if (TARGET bine::sdk)
+        get_target_property(BINE_SDK_INCLUDE_DIR bine::sdk INTERFACE_INCLUDE_DIRECTORIES)
+    elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/bine/frontend.h")
+        set(BINE_SDK_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    endif()
+endif()
+if (NOT BINE_SDK_INCLUDE_DIR)
+    message(FATAL_ERROR "bine-sdk not found. Pass -DBINE_SDK_DIR=/path/to/bine-sdk.")
+endif()
+message(STATUS "bine-ps4 using bine-sdk headers: ${BINE_SDK_INCLUDE_DIR}")
+
+find_package(Boost REQUIRED)
+find_package(fmt REQUIRED)
+find_package(magic_enum QUIET)
+if (NOT magic_enum_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(magic_enum GIT_REPOSITORY https://github.com/Neargye/magic_enum.git GIT_TAG v0.9.7)
+    FetchContent_MakeAvailable(magic_enum)
+endif()
+find_package(tsl-robin-map REQUIRED)
+find_package(miniz QUIET)
+if (NOT miniz_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git GIT_TAG 3.1.2)
+    FetchContent_MakeAvailable(miniz)
+    if (NOT TARGET miniz::miniz)
+        add_library(miniz::miniz ALIAS miniz)
+    endif()
+endif()
+find_package(Threads REQUIRED)
+find_package(Zydis REQUIRED)
+find_path(XBYAK_INCLUDE_DIR xbyak/xbyak.h)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
+pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+find_program(GLSLANG_COMPILER NAMES glslang glslangValidator REQUIRED)
+
+option(BINE_PS4_BUILD_RUNTIME "Build PS4 C runtime (src/ + LibAtrac9) into bine_ps4" ON)
+option(BINE_PS4_BUILD_FULL_ENGINE "Build full libbbgpu.so + bb-probe renderer against installed BineCore + BineSdk" ON)
+set(BINE_CORE_DIR "" CACHE PATH "Path to installed BineCore prefix or CMake config directory")
+if (BINE_CORE_DIR)
+    list(PREPEND CMAKE_PREFIX_PATH "${BINE_CORE_DIR}")
+endif()
+
+set(_spirv_hints "")
+if (DEFINED ENV{CMAKE_INCLUDE_PATH})
+    string(REPLACE ":" ";" _spirv_hints "$ENV{CMAKE_INCLUDE_PATH}")
+endif()
+find_package(SPIRV-Headers CONFIG QUIET)
+if (TARGET SPIRV-Headers::SPIRV-Headers)
+    get_target_property(SPIRV_HEADERS_INCLUDE_DIR SPIRV-Headers::SPIRV-Headers INTERFACE_INCLUDE_DIRECTORIES)
+else()
+    find_path(SPIRV_HEADERS_INCLUDE_DIR spirv/unified1/spirv.hpp11
+        HINTS ${_spirv_hints}
+        REQUIRED)
+endif()
+
+set(PS4_GENERATED_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/generated/include)
+set(PS4_GENERATED_SHADERS ${PS4_GENERATED_INCLUDE}/bbgpu/shaders)
+set(PS4_HEADER_CMAKE ${CMAKE_CURRENT_BINARY_DIR}/ps4_shader_header.cmake)
+file(WRITE "${PS4_HEADER_CMAKE}"
+    "file(READ \"\${HEADER_FILE}\" _content)\n"
+    "string(REPLACE \"#pragma once\" \"#pragma once\\n#include <cstdint>\" _content \"\${_content}\")\n"
+    "file(WRITE \"\${HEADER_FILE}\" \"\${_content}\")\n")
+
+function(add_ps4_shader SOURCE SHADER_NAME)
+    set(OUT ${PS4_GENERATED_SHADERS}/${SHADER_NAME}.h)
+    string(TOUPPER ${SHADER_NAME} SYMBOL)
+    set(DEFINES ${ARGN})
+    list(TRANSFORM DEFINES PREPEND "-D")
+    add_custom_command(OUTPUT ${OUT}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${PS4_GENERATED_SHADERS}
+        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -o ${OUT} --vn ${SYMBOL} ${DEFINES}
+                ${CMAKE_CURRENT_SOURCE_DIR}/${SOURCE}
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${PS4_HEADER_CMAKE}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SOURCE} VERBATIM)
+    list(APPEND PS4_GENERATED_HEADERS ${OUT})
+    set(PS4_GENERATED_HEADERS ${PS4_GENERATED_HEADERS} PARENT_SCOPE)
+endfunction()
+
+set(PS4_GENERATED_HEADERS "")
+add_ps4_shader(gpu/games/shaders/inf_particle_sort.comp inf_particle_sort_comp)
+add_ps4_shader(gpu/games/shaders/inf_particle_sort.comp inf_particle_sort_verify_comp INF_SORT_VERIFY=1)
+add_custom_target(ps4_shaders DEPENDS ${PS4_GENERATED_HEADERS})
+
+file(GLOB_RECURSE PS4_PLATFORM_SOURCES CONFIGURE_DEPENDS gpu/platform/*.cpp)
+if (NOT WIN32)
+    list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/win32/")
+else()
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mno-ms-bitfields>)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/win32/include/bbport_win32.h>")
+endif()
+
+file(GLOB_RECURSE PS4_SHADER_FRONTEND_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/shader/*.cpp)
+set(PS4_SHADER_RENDER_SOURCES
+    gpu/platforms/ps4/render/gpl_state_cache.cpp
+    gpu/platforms/ps4/render/shader_scan.cpp
+    gpu/platforms/ps4/render/shader_scanner.cpp
+    gpu/platforms/ps4/render/shader_psarc.cpp
+    gpu/platforms/ps4/render/shader_ttdat.cpp
+    gpu/platforms/ps4/render/shader_capture.cpp
+    gpu/platforms/ps4/render/v2_frontend_cache.cpp
+    gpu/platforms/ps4/render/v2_stage_synth.cpp
+    gpu/platforms/ps4/render/game_vk_idle_flush.cpp
+    gpu/platforms/ps4/render/ready_admission_shadow.cpp
+    gpu/platforms/ps4/render/shader_recipe_pack.cpp
+    gpu/platforms/ps4/render/v2_ready_hook_traps.cpp)
+file(GLOB PS4_SHIM_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/shim/*.cpp)
+file(GLOB PS4_RESOURCES_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/resources/*.cpp)
+file(GLOB GNMLIB_SOURCES CONFIGURE_DEPENDS gpu/gnm_lib/*.cpp)
+file(GLOB GAME_SOURCES CONFIGURE_DEPENDS gpu/games/*.cpp gpu/games/*/*.cpp)
+file(GLOB CP_ONLY_SOURCES CONFIGURE_DEPENDS gpu/cp/*.cpp)
+list(FILTER CP_ONLY_SOURCES EXCLUDE REGEX "/gpu/cp/cp_decoder\\.cpp$")
+file(GLOB GCN_SOURCES CONFIGURE_DEPENDS gpu/gcn/*.cpp)
+
+add_library(bine_ps4 SHARED
+    ${PS4_PLATFORM_SOURCES}
+    ${PS4_SHADER_FRONTEND_SOURCES}
+    ${PS4_SHADER_RENDER_SOURCES}
+    ${PS4_SHIM_SOURCES}
+    ${PS4_RESOURCES_SOURCES}
+    ${GNMLIB_SOURCES}
+    ${GAME_SOURCES}
+    ${CP_ONLY_SOURCES}
+    ${GCN_SOURCES})
+add_dependencies(bine_ps4 ps4_shaders)
+set_target_properties(bine_ps4 PROPERTIES POSITION_INDEPENDENT_CODE ON OUTPUT_NAME "bine_ps4")
+target_include_directories(bine_ps4 PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    gpu
+    ${PS4_GENERATED_INCLUDE}
+    gpu/platforms/ps4
+    gpu/platforms/ps4/shim
+    gpu/platforms/ps4/resources
+    gpu/platforms/ps4/render
+    gpu/games
+    gpu/cp
+    gpu/third_party/gcn/include
+    gpu/third_party/half/include
+    ${SPIRV_HEADERS_INCLUDE_DIR})
+if (XBYAK_INCLUDE_DIR)
+    target_include_directories(bine_ps4 PRIVATE ${XBYAK_INCLUDE_DIR})
+endif()
+if (WIN32)
+    target_include_directories(bine_ps4 PRIVATE gpu/platform/win32/include)
+endif()
+target_compile_definitions(bine_ps4 PRIVATE BINE_STANDALONE_PS4 BOOST_ASIO_STANDALONE NDEBUG)
+target_compile_options(bine_ps4 PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
+if (NOT WIN32)
+    target_link_options(bine_ps4 PRIVATE -Wl,--no-undefined)
+endif()
+target_link_libraries(bine_ps4 PRIVATE Boost::headers magic_enum::magic_enum tsl::robin_map
+    PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis fmt::fmt
+    Threads::Threads ${CMAKE_DL_LIBS})
+
+if (BINE_PS4_BUILD_RUNTIME)
+    find_package(Vulkan REQUIRED)
+    find_package(ZLIB REQUIRED)
+    file(GLOB ATRAC9_SOURCES CONFIGURE_DEPENDS third_party/LibAtrac9/C/src/*.c)
+    add_library(bine_ps4_atrac9 STATIC ${ATRAC9_SOURCES})
+    set_target_properties(bine_ps4_atrac9 PROPERTIES
+        C_STANDARD 99
+        C_EXTENSIONS ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(bine_ps4_atrac9 PRIVATE -w)
+
+    file(GLOB PS4_RUNTIME_C_SOURCES CONFIGURE_DEPENDS src/runtime*.c)
+    add_library(bine_ps4_runtime_core STATIC
+        src/vulkan_smoke.c
+        ${PS4_RUNTIME_C_SOURCES})
+    set_target_properties(bine_ps4_runtime_core PROPERTIES
+        C_STANDARD 11
+        C_EXTENSIONS ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(bine_ps4_runtime_core PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        src
+        include
+        third_party/LibAtrac9/C/src)
+    target_compile_definitions(bine_ps4_runtime_core PRIVATE
+        BINE_STANDALONE_PS4
+        BINE_PS4_FRONTEND_LIB)
+    target_compile_options(bine_ps4_runtime_core PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(bine_ps4_runtime_core PUBLIC
+        bine_ps4_atrac9
+        PkgConfig::SDL3
+        Vulkan::Vulkan
+        ZLIB::ZLIB
+        Threads::Threads
+        ${CMAKE_DL_LIBS}
+        $<$<NOT:$<BOOL:${WIN32}>>:m>)
+
+    add_library(bine_ps4_runtime STATIC src/probe.c)
+    set_target_properties(bine_ps4_runtime PROPERTIES
+        C_STANDARD 11
+        C_EXTENSIONS ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(bine_ps4_runtime PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        src
+        include
+        third_party/LibAtrac9/C/src)
+    target_compile_definitions(bine_ps4_runtime PRIVATE
+        BINE_STANDALONE_PS4
+        BINE_PS4_FRONTEND_LIB)
+    target_compile_options(bine_ps4_runtime PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(bine_ps4_runtime PUBLIC bine_ps4_runtime_core)
+
+    target_compile_definitions(bine_ps4 PRIVATE BINE_PS4_HAS_RUNTIME=1)
+    target_include_directories(bine_ps4 PRIVATE src)
+    target_link_libraries(bine_ps4 PRIVATE bine_ps4_runtime)
+endif()
+
+set(_bine_ps4_full_engine OFF)
+if (BINE_PS4_BUILD_FULL_ENGINE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/rasterizer.cpp")
+    find_package(BineCore CONFIG QUIET)
+    if (TARGET bine::shader_core)
+        set(_bine_ps4_full_engine ON)
+    else()
+        message(FATAL_ERROR "BineCore not found. Pass -DBINE_CORE_DIR=/path/to/bine-install or configure with -DBINE_PS4_BUILD_FULL_ENGINE=OFF to build libbine_ps4.so only.")
+    endif()
+endif()
+
+if (_bine_ps4_full_engine)
+    message(STATUS "bine-ps4: building full libbbgpu.so + bb-probe against BineCore + BineSdk")
+    find_package(Vulkan REQUIRED)
+    find_package(VulkanMemoryAllocator CONFIG QUIET)
+    if (NOT TARGET GPUOpen::VulkanMemoryAllocator)
+        find_path(VMA_INCLUDE_DIR vk_mem_alloc.h PATH_SUFFIXES vma REQUIRED)
+        add_library(GPUOpen::VulkanMemoryAllocator INTERFACE IMPORTED)
+        target_include_directories(GPUOpen::VulkanMemoryAllocator INTERFACE ${VMA_INCLUDE_DIR})
+    endif()
+    if (NOT WIN32)
+        pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
+    endif()
+
+    set(BB_GLSLANG_INCLUDE_HINTS "")
+    if (DEFINED ENV{CMAKE_INCLUDE_PATH})
+        string(REPLACE ":" ";" BB_GLSLANG_INCLUDE_HINTS "$ENV{CMAKE_INCLUDE_PATH}")
+    endif()
+    set(BB_GLSLANG_LIBRARY_HINTS "")
+    if (DEFINED ENV{CMAKE_LIBRARY_PATH})
+        string(REPLACE ":" ";" BB_GLSLANG_LIBRARY_HINTS "$ENV{CMAKE_LIBRARY_PATH}")
+    endif()
+    find_path(GLSLANG_INCLUDE_DIR glslang/Public/ShaderLang.h HINTS ${BB_GLSLANG_INCLUDE_HINTS})
+    find_library(GLSLANG_LIBRARY NAMES glslang HINTS ${BB_GLSLANG_LIBRARY_HINTS})
+    find_library(GLSLANG_SPIRV_LIBRARY NAMES SPIRV HINTS ${BB_GLSLANG_LIBRARY_HINTS})
+    find_library(GLSLANG_LIMITS_LIBRARY NAMES glslang-default-resource-limits HINTS ${BB_GLSLANG_LIBRARY_HINTS})
+
+    file(GLOB BB_LUA_SOURCES CONFIGURE_DEPENDS gpu/third_party/lua/*.c)
+    list(REMOVE_ITEM BB_LUA_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/lua/lua.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/lua/luac.c)
+    add_library(bbport_lua STATIC ${BB_LUA_SOURCES})
+    target_include_directories(bbport_lua PUBLIC gpu/third_party/lua)
+    target_compile_options(bbport_lua PRIVATE -w)
+    set_target_properties(bbport_lua PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+    set(FFX_VK_PORTABLE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(FFX_VK_PORTABLE_BUILD_PROBE OFF CACHE BOOL "" FORCE)
+    add_subdirectory(gpu/third_party/fsr-vulkan EXCLUDE_FROM_ALL)
+
+    set(BBGPU_SHADER_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/bbgpu_generated/include)
+    set(BBGPU_OWN_SHADER_DIR ${BBGPU_SHADER_INCLUDE}/bbgpu/shaders)
+    set(BBGPU_SHADER_HEADERS "")
+    function(add_bbgpu_own_shader FILENAME SHADER_NAME)
+        set(OUT ${BBGPU_OWN_SHADER_DIR}/${SHADER_NAME}.h)
+        string(TOUPPER ${SHADER_NAME} SYMBOL)
+        set(DEFINES ${ARGN})
+        list(TRANSFORM DEFINES PREPEND "-D")
+        add_custom_command(OUTPUT ${OUT}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${BBGPU_OWN_SHADER_DIR}
+            COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -o ${OUT} --vn ${SYMBOL} ${DEFINES}
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/amd-fsr1
+                    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME}
+            COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/shaders/header.cmake
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME} VERBATIM)
+        list(APPEND BBGPU_SHADER_HEADERS ${OUT})
+        set(BBGPU_SHADER_HEADERS ${BBGPU_SHADER_HEADERS} PARENT_SCOPE)
+    endfunction()
+
+    add_bbgpu_own_shader(render/shaders/depth_from_color.frag depth_from_color_frag)
+    add_bbgpu_own_shader(render/shaders/texel_copy.frag texel_copy_frag)
+    add_bbgpu_own_shader(render/shaders/pick_id.frag pick_id_frag)
+    add_bbgpu_own_shader(render/shaders/texel_copy.frag texel_copy_msaa_frag MSAA_SOURCE=1)
+    add_bbgpu_own_shader(buffers/shaders/fault_scan.comp fault_scan_comp)
+    add_bbgpu_own_shader(render/shaders/fullscreen.vert fullscreen_vert)
+    add_bbgpu_own_shader(render/shaders/present_encode.frag present_encode_frag)
+    add_bbgpu_own_shader(upscale/shaders/camera_motion.comp camera_motion_comp)
+    add_bbgpu_own_shader(upscale/shaders/vbao.comp vbao_comp)
+    add_bbgpu_own_shader(upscale/shaders/vbao_blur.comp vbao_blur_comp)
+    add_bbgpu_own_shader(upscale/shaders/vbao_blur.comp vbao_blur_rgba_comp OUTPUT_RGBA=1)
+    add_bbgpu_own_shader(upscale/shaders/vbao_view.comp vbao_view_comp)
+    add_bbgpu_own_shader(upscale/shaders/upscale_merge.comp upscale_merge_comp)
+    add_bbgpu_own_shader(upscale/shaders/upscale_reactive.comp upscale_reactive_comp)
+    add_bbgpu_own_shader(upscale/shaders/taa.comp taa_comp)
+    add_bbgpu_own_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_comp)
+    add_bbgpu_own_shader(games/shaders/inf_particle_sort.comp inf_particle_sort_comp)
+    add_bbgpu_own_shader(games/shaders/inf_particle_sort.comp inf_particle_sort_verify_comp INF_SORT_VERIFY=1)
+    add_bbgpu_own_shader(upscale/shaders/fsr1_easu.comp fsr1_easu_comp)
+    add_bbgpu_own_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_ldr_comp LDR_OUTPUT=1)
+    add_bbgpu_own_shader(upscale/shaders/taa_sharpen.comp inf_fsr1_rcas_comp LDR_OUTPUT=1 INPUT_RGBA16F=1)
+    add_bbgpu_own_shader(upscale/shaders/fsr4_color.comp fsr4_decode_comp)
+    add_bbgpu_own_shader(upscale/shaders/fsr4_color.comp fsr4_encode_comp ENCODE=1)
+    add_bbgpu_own_shader(upscale/shaders/fsr4_color.comp fsr4_encode_to_ui_comp ENCODE_TO_UI=1)
+    add_bbgpu_own_shader(upscale/shaders/fsr4_reactive.comp fsr4_reactive_comp)
+    add_bbgpu_own_shader(upscale/shaders/inf_taa_fsr_store.comp inf_taa_fsr_store_comp)
+    add_bbgpu_own_shader(upscale/shaders/fg_display_lut.comp fg_display_lut_comp)
+    add_bbgpu_own_shader(upscale/shaders/smaa.comp smaa_edges_comp PASS=0)
+    add_bbgpu_own_shader(upscale/shaders/smaa.comp smaa_weights_comp PASS=1)
+    add_bbgpu_own_shader(upscale/shaders/smaa.comp smaa_blend_comp PASS=2)
+    add_bbgpu_own_shader(render/shaders/buffer_multi_copy.comp buffer_multi_copy_comp)
+    add_bbgpu_own_shader(render/shaders/atlas_decode.comp atlas_decode_comp)
+    add_bbgpu_own_shader(render/shaders/occlusion_resolve.comp occlusion_resolve_comp)
+    add_bbgpu_own_shader(render/shaders/gpu_timestamp.comp gpu_timestamp_comp)
+    add_bbgpu_own_shader(render/shaders/indirect_guard.comp indirect_guard_comp)
+    add_bbgpu_own_shader(render/shaders/indirect_draw_guard.comp indirect_draw_guard_comp)
+    add_bbgpu_own_shader(render/shaders/ready_flat_prep.comp ready_flat_prep_comp)
+    add_bbgpu_own_shader(upscale/shaders/depth_resample.frag depth_resample_frag)
+    add_bbgpu_own_shader(upscale/shaders/depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
+    add_bbgpu_own_shader(upscale/shaders/depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
+    add_bbgpu_own_shader(upscale/shaders/camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
+    foreach(BPP IN ITEMS 8 16 32 64 96 128)
+        add_bbgpu_own_shader(textures/shaders/detile.comp detile_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
+        add_bbgpu_own_shader(textures/shaders/detile.comp detile_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
+    endforeach()
+
+    set(FFX_GPU_DIR ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/fsr-vulkan/upstream/ffx-1.1.4/sdk/include/FidelityFX/gpu)
+    file(GLOB_RECURSE FFX_OWN_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/ffx/*.h)
+    function(add_bbgpu_ffx_shader FILENAME SHADER_NAME)
+        set(OUT ${BBGPU_OWN_SHADER_DIR}/${SHADER_NAME}.h)
+        string(TOUPPER ${SHADER_NAME} SYMBOL)
+        set(DEFINES ${ARGN})
+        list(TRANSFORM DEFINES PREPEND "-D")
+        add_custom_command(OUTPUT ${OUT}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${BBGPU_OWN_SHADER_DIR}
+            COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.2 -S comp -Os -o ${OUT} --vn ${SYMBOL}
+                    -DFFX_GPU=1 -DFFX_GLSL=1 ${DEFINES}
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/ffx -I${FFX_GPU_DIR}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME}
+            COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/shaders/header.cmake
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME} ${FFX_OWN_HEADERS} VERBATIM)
+        list(APPEND BBGPU_SHADER_HEADERS ${OUT})
+        set(BBGPU_SHADER_HEADERS ${BBGPU_SHADER_HEADERS} PARENT_SCOPE)
+    endfunction()
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5 FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_hdr FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16 FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_hdr FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_fast FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 BB_OF_LEVEL0_PREDICT=1)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_hdr_fast FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1 BB_OF_LEVEL0_PREDICT=1)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_fast FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 BB_OF_LEVEL0_PREDICT=1)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_hdr_fast FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1 BB_OF_LEVEL0_PREDICT=1)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/fi_interpolation.comp ffx_fi_interpolation FFX_HALF=0)
+    add_bbgpu_ffx_shader(upscale/shaders/ffx/fi_interpolation.comp ffx_fi_interpolation_check FFX_HALF=0 BB_FI_HARDWARE_BILINEAR=2)
+
+    file(GLOB_RECURSE V2_TRANSLATOR_INPUTS CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shader/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shader/*.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/render/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/render/*.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/shader_v2*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/shader_v2*.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/v2_vsharp_bind.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/v2_vsharp_bind.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/pipeline_compile_v2*.cpp)
+    list(SORT V2_TRANSLATOR_INPUTS)
+    string(REPLACE ";" "\n" V2_TRANSLATOR_LIST "${V2_TRANSLATOR_INPUTS}")
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/v2_translator_inputs.txt "${V2_TRANSLATOR_LIST}\n")
+    set(V2_TRANSLATOR_HASH_HEADER ${BBGPU_SHADER_INCLUDE}/bbgpu/v2_translator_hash.h)
+    add_custom_command(OUTPUT ${V2_TRANSLATOR_HASH_HEADER}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${BBGPU_SHADER_INCLUDE}/bbgpu
+        COMMAND ${CMAKE_COMMAND} -DLIST=${CMAKE_CURRENT_BINARY_DIR}/v2_translator_inputs.txt
+                -DOUT=${V2_TRANSLATOR_HASH_HEADER} -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/v2_translator_hash.cmake
+        DEPENDS ${V2_TRANSLATOR_INPUTS} ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/v2_translator_hash.cmake VERBATIM)
+    list(APPEND BBGPU_SHADER_HEADERS ${V2_TRANSLATOR_HASH_HEADER})
+    add_custom_target(host_shaders DEPENDS ${BBGPU_SHADER_HEADERS})
+
+    set(PS4_CORE_SHADER_RENDER_SOURCES
+        gpu/platforms/ps4/render/gpl_state_cache.cpp
+        gpu/platforms/ps4/render/shader_scan.cpp
+        gpu/platforms/ps4/render/shader_scanner.cpp
+        gpu/platforms/ps4/render/shader_psarc.cpp
+        gpu/platforms/ps4/render/shader_ttdat.cpp
+        gpu/platforms/ps4/render/shader_capture.cpp
+        gpu/platforms/ps4/render/v2_frontend_cache.cpp
+        gpu/platforms/ps4/render/v2_stage_synth.cpp)
+    add_library(bine_ps4_shader STATIC
+        ${PS4_SHADER_FRONTEND_SOURCES}
+        gpu/platform/ps4_common.cpp
+        gpu/platform/ps4_x86_decoder.cpp
+        ${PS4_CORE_SHADER_RENDER_SOURCES})
+    set_target_properties(bine_ps4_shader PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(bine_ps4_shader PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/resources
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/render
+        PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/layer
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/games
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cp
+        ${BBGPU_SHADER_INCLUDE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+    target_compile_definitions(bine_ps4_shader PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
+    target_compile_options(bine_ps4_shader PRIVATE -fno-omit-frame-pointer -Wno-deprecated-declarations -Wno-missing-field-initializers)
+    target_link_libraries(bine_ps4_shader PUBLIC
+        bine::shader_core
+        Boost::headers
+        magic_enum::magic_enum
+        tsl::robin_map
+        PkgConfig::XXHASH
+        miniz::miniz
+        Zydis::Zydis)
+
+    file(GLOB BBGPU_COMMON_SOURCES CONFIGURE_DEPENDS gpu/common/*.cpp gpu/common/logging/*.cpp)
+    file(GLOB BBGPU_SHIM_SOURCES CONFIGURE_DEPENDS gpu/shim/*.cpp gpu/shim/*/*.cpp)
+    file(GLOB BBGPU_LAYER_SOURCES CONFIGURE_DEPENDS gpu/layer/*.cpp)
+    file(GLOB BBGPU_CORE_MEM_TEX_BUF_VK_SOURCES CONFIGURE_DEPENDS
+        gpu/memory/*.cpp gpu/textures/*.cpp gpu/buffers/*.cpp gpu/vulkan/*.cpp)
+    file(GLOB BBGPU_RENDER_SOURCES CONFIGURE_DEPENDS gpu/render/*.cpp)
+    set(BBGPU_PS4_RENDER_SOURCES
+        gpu/platforms/ps4/render/game_vk_idle_flush.cpp
+        gpu/platforms/ps4/render/ready_admission_shadow.cpp
+        gpu/platforms/ps4/render/shader_recipe_pack.cpp
+        gpu/platforms/ps4/render/v2_ready_hook_traps.cpp
+        gpu/platforms/ps4/render/inf_display_fsr1.cpp)
+    file(GLOB BBGPU_UPSCALE_SOURCES CONFIGURE_DEPENDS gpu/upscale/*.cpp gpu/upscale/fsr411/*.cpp)
+    set(BBGPU_CAPTURE_SOURCES
+        gpu/capture/binecap.cpp
+        gpu/capture/binecap_file.cpp
+        gpu/capture/binecap_header.cpp
+        gpu/capture/binecap_serialize.cpp
+        gpu/capture/btrace.cpp
+        gpu/capture/image_diff.cpp)
+
+    if (WIN32)
+        set(BBGPU_LIBRARY_TYPE STATIC)
+    else()
+        set(BBGPU_LIBRARY_TYPE SHARED)
+    endif()
+    add_library(bbgpu ${BBGPU_LIBRARY_TYPE}
+        ${BBGPU_COMMON_SOURCES}
+        ${PS4_PLATFORM_SOURCES}
+        ${BBGPU_SHIM_SOURCES}
+        ${PS4_SHIM_SOURCES}
+        ${GNMLIB_SOURCES}
+        ${BBGPU_LAYER_SOURCES}
+        ${GAME_SOURCES}
+        ${CP_ONLY_SOURCES}
+        ${GCN_SOURCES}
+        ${BBGPU_CORE_MEM_TEX_BUF_VK_SOURCES}
+        ${BBGPU_RENDER_SOURCES}
+        ${BBGPU_PS4_RENDER_SOURCES}
+        ${PS4_RESOURCES_SOURCES}
+        ${BBGPU_UPSCALE_SOURCES}
+        ${BBGPU_CAPTURE_SOURCES})
+    add_dependencies(bbgpu host_shaders)
+    set_target_properties(bbgpu PROPERTIES POSITION_INDEPENDENT_CODE ON OUTPUT_NAME "bbgpu")
+    target_sources(bbgpu PRIVATE
+        gpu/third_party/imgui/imgui.cpp
+        gpu/third_party/imgui/imgui_draw.cpp
+        gpu/third_party/imgui/imgui_tables.cpp
+        gpu/third_party/imgui/imgui_widgets.cpp
+        gpu/third_party/imgui/backends/imgui_impl_vulkan.cpp)
+    set_source_files_properties(
+        gpu/third_party/imgui/imgui.cpp
+        gpu/third_party/imgui/imgui_draw.cpp
+        gpu/third_party/imgui/imgui_tables.cpp
+        gpu/third_party/imgui/imgui_widgets.cpp
+        gpu/third_party/imgui/backends/imgui_impl_vulkan.cpp
+        PROPERTIES COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
+    target_compile_definitions(bbgpu PRIVATE
+        IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+        BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/fonts/DejaVuSans.ttf"
+        BOOST_ASIO_STANDALONE
+        NDEBUG)
+    set_source_files_properties(gpu/shim/bbport_overlay.cpp PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/fonts/DejaVuSans.ttf")
+    target_include_directories(bbgpu PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/resources
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/render
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/layer
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/games
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cp
+        ${BBGPU_SHADER_INCLUDE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/lua
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/imgui
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/imgui/backends)
+    target_compile_options(bbgpu PRIVATE
+        -fno-omit-frame-pointer
+        -Wno-deprecated-declarations
+        -Wno-missing-field-initializers)
+    if (NOT WIN32)
+        target_compile_options(bbgpu PRIVATE -ftls-model=initial-exec)
+        target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
+    endif()
+    target_link_libraries(bbgpu PUBLIC
+        bine_ps4_shader
+        Vulkan::Headers
+        fmt::fmt
+        Boost::headers
+        magic_enum::magic_enum
+        tsl::robin_map
+        GPUOpen::VulkanMemoryAllocator
+        PkgConfig::XXHASH
+        PkgConfig::SDL3
+        PkgConfig::FFMPEG
+        miniz::miniz
+        Zydis::Zydis)
+    target_link_libraries(bbgpu PRIVATE
+        bbport_lua
+        ffx-vulkan::portable
+        ffx-vulkan::fsr4-v07-vulkan)
+    if (NOT WIN32)
+        target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
+    endif()
+    if (GLSLANG_INCLUDE_DIR AND GLSLANG_LIBRARY AND GLSLANG_SPIRV_LIBRARY AND GLSLANG_LIMITS_LIBRARY)
+        target_include_directories(bbgpu PRIVATE ${GLSLANG_INCLUDE_DIR})
+        target_link_libraries(bbgpu PRIVATE ${GLSLANG_LIBRARY} ${GLSLANG_SPIRV_LIBRARY} ${GLSLANG_LIMITS_LIBRARY})
+        target_compile_definitions(bbgpu PRIVATE BB_HAVE_MOD_PASSES=1)
+    else()
+        target_compile_definitions(bbgpu PRIVATE BB_HAVE_MOD_PASSES=0)
+    endif()
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if (OpenSSL_FOUND)
+        target_link_libraries(bbgpu PRIVATE OpenSSL::Crypto)
+        target_compile_definitions(bbgpu PRIVATE BB_TROPHY_DECRYPT=1)
+    endif()
+
+    if (BINE_PS4_BUILD_RUNTIME)
+        add_executable(bb-probe src/probe.c)
+        set_target_properties(bb-probe PROPERTIES
+            C_STANDARD 11
+            C_EXTENSIONS ON
+            ENABLE_EXPORTS ON)
+        target_include_directories(bb-probe PRIVATE
+            ${BINE_SDK_INCLUDE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            src
+            include
+            third_party/LibAtrac9/C/src)
+        target_compile_definitions(bb-probe PRIVATE BINE_STANDALONE_PS4)
+        target_compile_options(bb-probe PRIVATE -Wall -Wextra -Werror)
+        if (NOT WIN32)
+            target_link_options(bb-probe PRIVATE -no-pie -Wl,-rpath,$ORIGIN -Wl,-rpath,$ORIGIN/gpu)
+        endif()
+        target_link_libraries(bb-probe PRIVATE
+            bbgpu
+            bine_ps4_runtime_core
+            bine_ps4_atrac9
+            PkgConfig::SDL3
+            Vulkan::Vulkan
+            ZLIB::ZLIB
+            Threads::Threads
+            ${CMAKE_DL_LIBS}
+            $<$<NOT:$<BOOL:${WIN32}>>:m>)
+    endif()
+
+    # run.sh and the launcher query the host's GPU, displays, gamepads and input with this tool.
+    add_executable(bb-gpu-capabilities tools/gpu_capabilities.c)
+    set_target_properties(bb-gpu-capabilities PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+    target_compile_options(bb-gpu-capabilities PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan PkgConfig::SDL3)
+endif()

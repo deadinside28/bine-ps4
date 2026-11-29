@@ -93,7 +93,7 @@ CMake's output) and mods with passes are ignored.
 
 ## Ready example
 
-[`examples/mods/03-pass-vignette`](../../examples/mods/03-pass-vignette) is a soft vignette with a
+[`examples/mods/03-pass-vignette`](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods/03-pass-vignette) is a soft vignette with a
 gentle color grade. It works in Bloodborne and the other games:
 
 ```sh
