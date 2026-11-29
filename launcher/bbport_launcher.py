@@ -507,7 +507,7 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
                 ("sync", "Дождаться при запуске"),
                 ("off", "Выключена"),
             ],
-            self.settings.get("shader_precompile_gpl", "async"))
+            self.settings.get("shader_precompile_gpl", "off"))
         shaders.add(self.gpl_row)
         sec["performance"].add(shaders)
 

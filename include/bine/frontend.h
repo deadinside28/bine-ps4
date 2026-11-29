@@ -1218,7 +1218,7 @@ typedef void (*BineRastRangesFn)(void *rast, uint64_t a0, uint64_t a1, uint64_t 
 typedef int32_t (*BineRastBoolFn)(void *rast);
 typedef uint64_t (*BineRastRetU64Fn)(void *rast);
 typedef int32_t (*BineRastDrawPipeReachedFn)(void *rast, uint64_t pos);
-typedef uint64_t (*BineRastPendingSigValFn)(void *rast, uint64_t addr);
+typedef int32_t (*BineRastPendingSigValFn)(void *rast, uint64_t addr, uint64_t *out_val);
 typedef void (*BineRastFillBufFn)(void *rast, uint64_t addr, uint32_t bytes, uint32_t val,
                                   int32_t is_gds, int32_t wait_ready);
 typedef void (*BineRastCopyBufFn)(void *rast, uint64_t dst, uint64_t src, uint32_t bytes,

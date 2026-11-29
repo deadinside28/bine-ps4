@@ -539,7 +539,7 @@ void Instance::CreateDevice() {
     ext.depth_clip_control = bine_enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     ext.depth_clip_enable = bine_enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
     ext.vertex_input_dynamic_state = bine_enable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
-    const bool bine_gplWanted = !bb_env_off("BB_SHADER_PRECOMPILE_GPL");
+    const bool bine_gplWanted = bb_env_on("BB_SHADER_PRECOMPILE_GPL") != 0;
     const auto& bine_gplFeats =
         bine_query.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
     ext.graphics_pipeline_library =
