@@ -95,6 +95,10 @@ def parse_isa_table(table_path: Path) -> dict[str, set[str]]:
 
 
 def _extract_name_comparisons(cpp_path: Path) -> set[str]:
+    # The v2 core (gpu/shader) is a separate repository after the split; the PS4 frontend's
+    # coverage is still meaningful without its flow-control file.
+    if not cpp_path.is_file():
+        return set()
     text = cpp_path.read_text(encoding="utf-8")
     return set(_NAME_CMP_RE.findall(text))
 
