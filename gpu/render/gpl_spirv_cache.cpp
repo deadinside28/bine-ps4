@@ -3,6 +3,7 @@
 #include "render/gpl_spirv_cache.h"
 
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <system_error>
 #include <unordered_set>
@@ -208,6 +209,15 @@ bool GplSpirvCache::SaveRuntimeIfDirty(const std::filesystem::path& path,
         }
         snapshot = store.entries;
         snapshot_generation = store.generation;
+    }
+    // The in-memory store only holds modules this session compiled. A state seen in another
+    // area earlier would be lost on overwrite, so keep the entries already on disk (a failed
+    // Load means missing or key-mismatched: the session's own set is then the whole truth).
+    std::vector<GplSpirvCacheEntry> disk_entries;
+    if (Load(path, key, disk_entries) && !disk_entries.empty()) {
+        disk_entries.insert(disk_entries.end(), std::make_move_iterator(snapshot.begin()),
+                            std::make_move_iterator(snapshot.end()));
+        snapshot = std::move(disk_entries);
     }
     if (!Save(path, key, snapshot)) {
         return false;
