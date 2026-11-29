@@ -1562,7 +1562,7 @@
           "key": "shader_precompile_gpl",
           "type": "choice",
           "store": "settings",
-          "default": "async",
+          "default": "off",
           "platforms": [
             "linux",
             "windows"

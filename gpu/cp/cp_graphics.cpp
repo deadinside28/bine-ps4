@@ -2012,18 +2012,15 @@ bool CommandProcessor::PendingFenceValue(VAddr address, u32& value) {
     // Past the recording thread, a fence waits for the GPU to finish the work
     // before it; in stream order it is met already.
     if (rasterizer) {
-        const u64 data = BinePs4::Render()->rasterizer_pending_signal_value(rasterizer, address);
-        if (data != 0) {
+        u64 data = 0;
+        if (BinePs4::Render()->rasterizer_pending_signal_value(rasterizer, address, &data) != 0) {
             value = u32(data);
             return true;
         }
-        if ((address & 7) == 4) {
-            const u64 hi =
-                BinePs4::Render()->rasterizer_pending_signal_value(rasterizer, address - 4);
-            if (hi != 0) {
-                value = u32(hi >> 32); // the high half of a 64-bit fence
-                return true;
-            }
+        if ((address & 7) == 4 &&
+            BinePs4::Render()->rasterizer_pending_signal_value(rasterizer, address - 4, &data) != 0) {
+            value = u32(data >> 32); // the high half of a 64-bit fence
+            return true;
         }
     }
     return false;

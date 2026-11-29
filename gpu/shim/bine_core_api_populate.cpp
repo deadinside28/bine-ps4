@@ -1247,10 +1247,11 @@ void RndRastDescSignals(void* r, char* out, uint32_t cap) {
     std::memcpy(out, s.data(), n);
     out[n] = '\0';
 }
-uint64_t RndRastPendingSigVal(void* r, uint64_t addr) {
+int32_t RndRastPendingSigVal(void* r, uint64_t addr, uint64_t* out_val) {
     uint64_t v = 0;
-    if (r) (void)AsRast(r)->PendingSignalValue(static_cast<VAddr>(addr), v);
-    return v;
+    const bool ok = r && AsRast(r)->PendingSignalValue(static_cast<VAddr>(addr), v);
+    if (out_val) *out_val = v;
+    return ok ? 1 : 0;
 }
 void RndRastNewGuestWork(void* r) { if (r) AsRast(r)->NewGuestWorkInOrder(); }
 void RndRastPubReadySub(void* r) { if (r) AsRast(r)->PublishReadySubmissionInOrder(); }
@@ -1334,7 +1335,12 @@ void RndRastWaitReadyReads(void* r, uint64_t a, uint64_t s) {
     if (r) AsRast(r)->WaitForReadyReadsOf(static_cast<VAddr>(a), s);
 }
 void RndRastSetDirectCb(void* r, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    if (r) AsRast(r)->SetDirectCbRanges(a0, a1, a2, a3);
+    if (!r) return;
+    if (a0 == 0 && a1 == 0) {
+        AsRast(r)->SetDirectIbRange(a2, a3);
+    } else {
+        AsRast(r)->SetDirectCbRanges(a0, a1, a2, a3);
+    }
 }
 uint64_t RndRastOccEvents(void* r) { return r ? AsRast(r)->OcclusionEvents() : 0ull; }
 int32_t RndRastOccEvent(void* r, uint64_t addr, uint32_t pairs) {

@@ -197,7 +197,7 @@ DEFAULTS = {
     "skip_network_choice": True,
     "fps_mode": "uncap",
     "fps_limit": 0,
-    "shader_precompile_gpl": "async",
+    "shader_precompile_gpl": "off",
     "draw_pipe": "",
     "mangohud": False,
     "frame_stats": False,
@@ -444,7 +444,7 @@ def game_environment(s):
         env["BB_VK_VALIDATION"] = "1"
     if trophy_list.valid_key(s.get("trophy_key", "")):
         env["BB_TROPHY_KEY"] = s["trophy_key"].strip()
-    gpl_mode = s.get("shader_precompile_gpl", "async")
+    gpl_mode = s.get("shader_precompile_gpl", "off")
     if gpl_mode == "off":
         env.setdefault("BB_SHADER_PRECOMPILE_GPL", "0")
     elif gpl_mode == "sync":
