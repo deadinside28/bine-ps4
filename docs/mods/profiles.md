@@ -18,7 +18,6 @@ The port has two kinds of profile:
 profiles/
   bloodborne.toml          # nine Bloodborne releases
   CUSA00004.toml           # inFAMOUS Second Son
-  CUSA01176.toml           # LEGO Dimensions
 ```
 
 The game is selected by its `TITLE_ID` (the serial in `param.sfo`). The port looks for a file in

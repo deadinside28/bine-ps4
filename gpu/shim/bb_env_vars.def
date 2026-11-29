@@ -99,7 +99,7 @@ BB_ENV(BB_SHADER_PROGRESS, SETTING, "=0: no shader compilation progress on scree
 BB_ENV(BB_SKIP_CPU_CHECK, SETTING, "=1: skip the check of the CPU's bsr/bsf behaviour before the game starts")
 BB_ENV(BB_SKIP_GAME_CHECK, SETTING, "=1: start with game files that did not pass the check")
 BB_ENV(BB_TEXTURE_QUALITY, SETTING, "texture quality over bbport.ini's texture_quality")
-BB_ENV(BB_TOYPAD, SETTING, "=0: no LEGO toy pad device")
+BB_ENV(BB_TOYPAD, SETTING, "=0: no USB toy pad device")
 BB_ENV(BB_TOYPAD_FILE, SETTING, "=file: figures on the toy pad (default <user>/toypad.txt)")
 BB_ENV(BB_TOYPAD_NAMES, SETTING, "=file: '<id> <name>' lines naming toy pad figures (default figure_ids.txt beside the figures file)")
 BB_ENV(BB_TROPHY_KEY, SETTING, "the trophy data key (from the environment or the port's .env)")
