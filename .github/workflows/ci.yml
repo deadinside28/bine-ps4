@@ -12,10 +12,13 @@ jobs:
     name: SDK header sync
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           repository: deadinside28/bine-sdk
+          # Private repos: the default token cannot read another private repo. Set a read-only
+          # secret BINE_SDK_TOKEN (Contents: Read on bine-sdk); public repos need nothing.
+          token: ${{ secrets.BINE_SDK_TOKEN || github.token }}
           path: .ci/bine-sdk
       - name: include/bine matches bine-sdk
         run: diff -ru .ci/bine-sdk/include/bine include/bine
@@ -24,10 +27,13 @@ jobs:
     name: Frontend and Python tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           repository: deadinside28/bine-sdk
+          # Private repos: the default token cannot read another private repo. Set a read-only
+          # secret BINE_SDK_TOKEN (Contents: Read on bine-sdk); public repos need nothing.
+          token: ${{ secrets.BINE_SDK_TOKEN || github.token }}
           path: .ci/bine-sdk
 
       - name: Install dependencies
