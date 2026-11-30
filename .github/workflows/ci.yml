@@ -43,7 +43,8 @@ jobs:
             cmake ninja-build g++ pkg-config python3 \
             libboost-dev libfmt-dev libzydis-dev libxbyak-dev libxxhash-dev \
             libsdl3-dev libavformat-dev libavcodec-dev libavutil-dev \
-            libswscale-dev libswresample-dev glslang-tools spirv-headers
+            libswscale-dev libswresample-dev glslang-tools spirv-headers \
+            libvulkan-dev vulkan-utility-libraries-dev
 
       - name: Configure frontend-only build
         run: |
