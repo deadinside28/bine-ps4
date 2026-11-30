@@ -6,6 +6,8 @@
  * Guest addresses are placed below 1 TiB (PS4 user range): GPU descriptors
  * encode 40-bit addresses, so host-default 0x7f... addresses would not fit. */
 #define _GNU_SOURCE
+/* The low heap (runtime_memory/low.c) is defined here: this file keeps the system allocator. */
+#define BINE_LOW_HEAP_IMPL
 #include "runtime.h"
 #include "gpu/common/guest_layout.h"
 #include "runtime_env.h"

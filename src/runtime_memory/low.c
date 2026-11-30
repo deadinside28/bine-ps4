@@ -142,3 +142,97 @@ void *runtime_low_map(size_t size, int prot) {
     write_unlock();
     return p==MAP_FAILED ? NULL : p;
 }
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <errno.h>
+#include <os/lock.h>
+/* ---- The runtime's heap in the low range (src/runtime_heap.h) ----
+ * Linux keeps the whole host heap low (the non-PIE brk heap); macOS's allocator places it far
+ * above the 40 bits the game keeps of the pointers it is given. Blocks are power-of-two classes
+ * with free lists, carved from 64 MiB chunks of the low range; nothing goes back to the system.
+ * Pointers outside the low range belong to the system allocator. Before the low range is
+ * reserved (nothing the guest sees exists yet) the system allocator serves, and the range
+ * stays untouched for the reservation. */
+typedef struct { uint32_t cls, offset; uint64_t size; } HeapHeader; /* before each block */
+_Static_assert(sizeof(HeapHeader)==16,"heap blocks stay 16-byte aligned");
+#define HEAP_CLASSES 48
+#define HEAP_ALIGNED UINT32_C(0xffffffff) /* header of an aligned_alloc block inside a larger one */
+#define HEAP_CHUNK (UINT64_C(64) << 20)
+static os_unfair_lock heap_lock=OS_UNFAIR_LOCK_INIT;
+static void *heap_free_list[HEAP_CLASSES];
+static unsigned char *chunk_at, *chunk_end;
+static int heap_owns(const void *p) { return (uintptr_t)p>=LOW_MIN && (uintptr_t)p<USER_MIN; }
+static unsigned heap_class(size_t total) {
+    unsigned c=4;
+    while (((size_t)1<<c)<total) ++c;
+    return c;
+}
+void *runtime_low_malloc(size_t size) {
+    if (size>(SIZE_MAX>>2)) { errno=ENOMEM; return NULL; }
+    if (!low_reserved) return malloc(size); /* the range is not this process's yet */
+    const unsigned c=heap_class(size+sizeof(HeapHeader));
+    const size_t block=(size_t)1<<c;
+    HeapHeader *h=NULL;
+    os_unfair_lock_lock(&heap_lock);
+    if (c<HEAP_CLASSES && heap_free_list[c]) {
+        h=heap_free_list[c];
+        memcpy(&heap_free_list[c],(unsigned char *)h+sizeof(HeapHeader),sizeof(void *));
+    } else if (block>=HEAP_CHUNK) {
+        h=runtime_low_map(block,PROT_READ|PROT_WRITE);
+    } else {
+        if (!chunk_at || (size_t)(chunk_end-chunk_at)<block) {
+            chunk_at=runtime_low_map(HEAP_CHUNK,PROT_READ|PROT_WRITE);
+            chunk_end=chunk_at ? chunk_at+HEAP_CHUNK : NULL;
+        }
+        if (chunk_at) { h=(HeapHeader *)chunk_at; chunk_at+=block; }
+    }
+    os_unfair_lock_unlock(&heap_lock);
+    if (!h) { errno=ENOMEM; return NULL; }
+    h->cls=c; h->offset=0; h->size=size;
+    return h+1;
+}
+void runtime_low_free(void *p) {
+    if (!p) return;
+    if (!heap_owns(p)) { free(p); return; }
+    HeapHeader *h=(HeapHeader *)p-1;
+    if (h->cls==HEAP_ALIGNED) { runtime_low_free((unsigned char *)p-h->offset); return; }
+    if (h->cls>=HEAP_CLASSES) { fputs("Runtime: invalid free of a low heap block\n",stderr); abort(); }
+    os_unfair_lock_lock(&heap_lock);
+    memcpy(p,&heap_free_list[h->cls],sizeof(void *));
+    heap_free_list[h->cls]=h;
+    os_unfair_lock_unlock(&heap_lock);
+}
+static size_t heap_usable(void *p) {
+    HeapHeader *h=(HeapHeader *)p-1;
+    if (h->cls==HEAP_ALIGNED) return h->size;
+    return ((size_t)1<<h->cls)-sizeof(HeapHeader);
+}
+void *runtime_low_calloc(size_t count, size_t size) {
+    if (size && count>SIZE_MAX/size) { errno=ENOMEM; return NULL; }
+    void *p=runtime_low_malloc(count*size);
+    if (p) memset(p,0,count*size); /* reused blocks are not clean */
+    return p;
+}
+void *runtime_low_realloc(void *p, size_t size) {
+    if (!p) return runtime_low_malloc(size);
+    if (!heap_owns(p)) return realloc(p,size);
+    const size_t room=heap_usable(p);
+    if (size<=room && ((HeapHeader *)p-1)->cls!=HEAP_ALIGNED) { ((HeapHeader *)p-1)->size=size; return p; }
+    void *q=runtime_low_malloc(size);
+    if (!q) return NULL;
+    memcpy(q,p,size<room ? size : room);
+    runtime_low_free(p);
+    return q;
+}
+void *runtime_low_aligned_alloc(size_t alignment, size_t size) {
+    if (!alignment || (alignment&(alignment-1))) { errno=EINVAL; return NULL; }
+    if (alignment<=16) return runtime_low_malloc(size);
+    if (size>SIZE_MAX-alignment) { errno=ENOMEM; return NULL; }
+    unsigned char *raw=runtime_low_malloc(size+alignment);
+    if (!raw) return NULL;
+    unsigned char *p=(unsigned char *)(((uintptr_t)raw+alignment-1)&~(uintptr_t)(alignment-1));
+    if (p==raw) return p;
+    HeapHeader *h=(HeapHeader *)p-1; /* p-raw >= 16: both are 16-byte aligned */
+    h->cls=HEAP_ALIGNED; h->offset=(uint32_t)(p-raw); h->size=size;
+    return p;
+}
+#endif

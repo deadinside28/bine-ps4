@@ -178,4 +178,6 @@ void runtime_ngs2_report(void);
 uintptr_t runtime_toypad_resolve(const char *name);
 void runtime_toypad_lights(uint32_t out[3]);
 void runtime_toypad_report(void);
+/* macOS: the runtime's C code allocates in the low range (runtime_heap.h). */
+#include "runtime_heap.h"
 #endif
