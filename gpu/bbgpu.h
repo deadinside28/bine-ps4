@@ -25,7 +25,7 @@ enum {
     BBGPU_COHERENCE_FILE = 1,
 };
 extern int bbgpu_coherence_census;
-void bbgpu_coherence_note_write(uintptr_t address, uint64_t size, int source);
+void bbgpu_coherence_note_write(uint64_t address, uint64_t size, int source);
 /* BB_WRITER_CENSUS=1: who writes the GPU-visible memory (memory/writer_census.cpp). Declared
  * copies pass their source and the guest caller; 0 otherwise: the runtime checks the flag. */
 enum {
@@ -35,7 +35,7 @@ enum {
     BBGPU_WRITE_DIRECT = 3,
 };
 extern int bbgpu_writer_census;
-void bbgpu_writer_note_write(uintptr_t address, uint64_t size, int source, uintptr_t caller);
+void bbgpu_writer_note_write(uint64_t address, uint64_t size, int source, uint64_t caller);
 /* Registers kernel event queues (needed with or without graphics). */
 void bbgpu_register_kernel(void);
 /* Creates window, Vulkan device, presenter and GPU command processor. */

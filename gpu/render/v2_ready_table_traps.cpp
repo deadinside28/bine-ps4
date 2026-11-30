@@ -256,8 +256,8 @@ void BeforeAnnouncedWrite(Rasterizer& rasterizer, VAddr address, u64 size) {
                 continue;
             }
             if (page_stats) {
-                const VAddr lo = std::max(address, page);
-                const VAddr hi = std::min(end, page + kPage);
+                const VAddr lo = std::max<u64>(address, page);
+                const VAddr hi = std::min<u64>(end, page + kPage);
                 u64 chunk_tick = 0, page_tick = 0, exact_tick = 0, recording = 0, done = 0;
                 rasterizer.ReadyReadAttribution(lo, hi - lo, &chunk_tick, &page_tick, &exact_tick,
                                                 &recording, &done);
@@ -292,7 +292,7 @@ void BeforeAnnouncedWrite(Rasterizer& rasterizer, VAddr address, u64 size) {
         if (stats) {
             // The write's own part of the chunk: what a page-granular guard would have to cover.
             const VAddr lo = std::max(address, base);
-            const VAddr hi = std::min(end, base + kChunk);
+            const VAddr hi = std::min<u64>(end, base + kChunk);
             u64 chunk_tick = 0, page_tick = 0, exact_tick = 0, recording = 0, done = 0;
             rasterizer.ReadyReadAttribution(lo, hi - lo, &chunk_tick, &page_tick, &exact_tick,
                                             &recording, &done);

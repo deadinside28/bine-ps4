@@ -126,10 +126,10 @@ union CompMapping {
 };
 
 inline constexpr CompMapping IdentityMapping = {
-    .r{CompSwizzle::Red},
-    .g{CompSwizzle::Green},
-    .b{CompSwizzle::Blue},
-    .a{CompSwizzle::Alpha},
+    .r = CompSwizzle::Red,
+    .g = CompSwizzle::Green,
+    .b = CompSwizzle::Blue,
+    .a = CompSwizzle::Alpha,
 };
 
 constexpr bool IsBlockCoded(DataFormat bine_format) {

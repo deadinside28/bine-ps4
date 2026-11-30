@@ -34,7 +34,7 @@ public:
         if (min_interval > 0) [[likely]] {
             const s64 now_tsc = static_cast<s64>(__rdtsc());
             const s64 last_tsc =
-                std::atomic_ref<const s64>(state_->last_read_tsc).load(std::memory_order_relaxed);
+                std::atomic_ref<s64>(state_->last_read_tsc).load(std::memory_order_relaxed);
             if ((now_tsc - last_tsc) < min_interval) [[likely]] {
                 return;
             }
@@ -51,7 +51,7 @@ public:
     }
 
     [[nodiscard]] u64 KnownGpuTick() const noexcept {
-        return std::atomic_ref<const u64>(state_->gpu_tick).load(std::memory_order_acquire);
+        return std::atomic_ref<u64>(state_->gpu_tick).load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool IsFree(u64 tick) const noexcept {
@@ -63,7 +63,7 @@ public:
     }
 
     [[nodiscard]] u64 CurrentTick() const noexcept {
-        return std::atomic_ref<const u64>(state_->current_tick).load(std::memory_order_acquire);
+        return std::atomic_ref<u64>(state_->current_tick).load(std::memory_order_acquire);
     }
 
     [[nodiscard]] vk::Semaphore Handle() const noexcept {

@@ -1212,9 +1212,9 @@ struct FrameFatesSnapshot {
     u64 spans_evicted = 0;
 };
 
-__attribute__((visibility("default"))) [[nodiscard]] bool FrameFatesEnabled() noexcept;
-__attribute__((visibility("default"))) [[nodiscard]] u64 FrameFatesMinNonSpan() noexcept;
-__attribute__((visibility("default"))) [[nodiscard]] std::string FormatFrameFatesLine(const FrameFatesSnapshot& s);
+[[nodiscard]] __attribute__((visibility("default"))) bool FrameFatesEnabled() noexcept;
+[[nodiscard]] __attribute__((visibility("default"))) u64 FrameFatesMinNonSpan() noexcept;
+[[nodiscard]] __attribute__((visibility("default"))) std::string FormatFrameFatesLine(const FrameFatesSnapshot& s);
 void OnFrameFatesBoundary(u64 frame) noexcept;
 __attribute__((visibility("default"))) FrameFatesSnapshot StepFrameFatesForTest(
     u64 frame, u64 add_exec_epoch, u64 add_rec_pipe, u64 add_evicted,

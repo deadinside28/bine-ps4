@@ -7,7 +7,9 @@
 #include <setjmp.h>
 // Renderer tests have no guest process. Clock/host-thread services work; guest accesses abort.
 extern "C" {
-thread_local sigjmp_buf* runtime_fault_recover = nullptr;
+// __thread as the GPU library declares it: on macOS a C++ thread_local is exported only through
+// its wrapper function, and libbbgpu binds the variable itself when it loads.
+__thread sigjmp_buf* runtime_fault_recover = nullptr;
 uint64_t runtime_disabled_optimizations = 0;
 uint64_t runtime_experiment_bits = 0;
 // Renderer tests have no guest process. A test may install its own guest memory (the mods SDK's

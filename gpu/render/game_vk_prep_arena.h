@@ -25,7 +25,7 @@
 #include "vulkan/vk_common.h"
 
 namespace VideoCore {
-class Buffer;
+struct Buffer;
 class BufferCache;
 }
 namespace Vulkan {

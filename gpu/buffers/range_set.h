@@ -38,7 +38,7 @@ public:
     void ForEachInRange(VAddr bine_address, u64 bine_size, auto&& bine_func) const {
         const VAddr bine_end = bine_address + bine_size;
         ranges.ForEachInRange(bine_address, bine_end, [&](const Interval& bine_range) {
-            bine_func(std::max(bine_range.start, bine_address), std::min(bine_range.end, bine_end));
+            bine_func(std::max<u64>(bine_range.start, bine_address), std::min<u64>(bine_range.end, bine_end));
         });
     }
     /// func(start, size) for each part of [address, address + size) not in the set.

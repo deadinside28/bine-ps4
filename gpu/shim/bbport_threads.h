@@ -10,7 +10,10 @@
 #include "shim/bb_env.h"
 #include <cstdlib>
 #include <thread>
-#ifndef _WIN32
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#elif !defined(_WIN32)
 #include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -22,6 +25,9 @@ namespace BbThreads {
 inline unsigned Available() {
 #ifdef _WIN32
     return bb_win32_available_cpus();
+#elif defined(__APPLE__)
+    // No affinity masks on macOS: every core is the process's.
+    return std::max(1u, std::thread::hardware_concurrency());
 #else
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -36,6 +42,9 @@ inline unsigned Available() {
 inline void MakeBackground() {
 #ifdef _WIN32
     bb_win32_background_thread();
+#elif defined(__APPLE__)
+    // macOS's counterpart of SCHED_IDLE: the lowest QoS class (efficiency cores on Apple Silicon).
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
 #else
     sched_param param{};
     if (sched_setscheduler(0, SCHED_IDLE, &param) != 0) {
@@ -63,6 +72,9 @@ inline void MakeCritical() {
     }
 #ifdef _WIN32
     bb_win32_critical_thread(level);
+#elif defined(__APPLE__)
+    // macOS schedules by QoS class: the highest one, ahead of the game's threads.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #else
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), level >= 2 ? -10 : -5);
 #endif

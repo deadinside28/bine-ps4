@@ -35,6 +35,8 @@ bool TickCheckWanted() {
     return on;
 }
 
+// The state is the core's shared memory, written there; it reaches us through a const pointer.
+// Loads go through std::atomic_ref<T> over a const_cast: Apple's libc++ has no atomic_ref<const T>.
 [[nodiscard]] const BineGpuBindlessSharedState* SharedState() noexcept {
     static const BineGpuBindlessSharedState* const st =
         RenderAbi::RequireRenderApi()->bindless_shared_state();
@@ -101,7 +103,7 @@ bool Initialize(const Instance& instance) {
 bool Available() {
     const BineGpuBindlessSharedState* st = SharedState();
     return st != nullptr &&
-           std::atomic_ref<const uint32_t>(st->available).load(std::memory_order_acquire) != 0u;
+           std::atomic_ref<uint32_t>(const_cast<uint32_t&>(st->available)).load(std::memory_order_acquire) != 0u;
 }
 
 vk::DescriptorSetLayout Layout() {
@@ -173,14 +175,14 @@ void ReleaseSampler(vk::Sampler sampler) {
 
 u64 ReleaseEpoch() noexcept {
     const BineGpuBindlessSharedState* st = SharedState();
-    return st != nullptr ? std::atomic_ref<const uint64_t>(st->release_epoch)
+    return st != nullptr ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(st->release_epoch))
                                .load(std::memory_order_relaxed)
                          : 1ull;
 }
 
 u64 TableResetEpoch() noexcept {
     const BineGpuBindlessSharedState* st = SharedState();
-    return st != nullptr ? std::atomic_ref<const uint64_t>(st->table_reset_epoch)
+    return st != nullptr ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(st->table_reset_epoch))
                                .load(std::memory_order_relaxed)
                          : 1ull;
 }
@@ -213,7 +215,7 @@ void PollGpu(Scheduler& scheduler) {
     }
     const u64 target = submitted - 1;
     const BineGpuBindlessSharedState* st = SharedState();
-    const u64 known = st != nullptr ? std::atomic_ref<const uint64_t>(st->gpu_tick)
+    const u64 known = st != nullptr ? std::atomic_ref<uint64_t>(const_cast<uint64_t&>(st->gpu_tick))
                                           .load(std::memory_order_relaxed)
                                     : 0ull;
     if (known >= target || !scheduler.IsFree(known + 1)) {
