@@ -161,7 +161,11 @@ const uint ImageEntryDwords = 12u;
 const uint SamplerEntryDwords = 8u;
 const uint TableWays = 8u;
 
-const uint64_t PageTableBase = 0x800000000ul;
+// BINE_LOW_MIN of gpu/common/guest_layout.h; CMake passes the macOS arm64 value.
+#ifndef BINE_GUEST_LOW_MIN
+#define BINE_GUEST_LOW_MIN 0x800000000ul
+#endif
+const uint64_t PageTableBase = BINE_GUEST_LOW_MIN;
 const uint64_t PageTableSpan = 0x1000000000ul;
 const uint64_t MaxResolveBytes = 64ul << 20; // continuity is checked up to the CPU layer's limit
 const uint MaxResolvePages = 16384u;         // and at most 16384 page-table entries

@@ -5,6 +5,7 @@
  * use FreeBSD numbering; host errno values never reach the guest directly. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/common/guest_layout.h"
 #include "runtime_env.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -179,7 +180,7 @@ static ABI void raise_exception(uint32_t code,uint64_t argument) {
      * value, so a retail build just continued: logged, and the game goes on.
      * BB_GAME_ASSERT_STOP=1 stops as before. */
     {
-        const uint64_t base=0x800000000ull, hi=base+0x50d96dcull;
+        const uint64_t base=BINE_IMAGE_BASE, hi=base+0x50d96dcull;
         /* The call goes through an import stub: the first game address up the stack is the site. */
         const uint64_t *frame=(const uint64_t *)__builtin_frame_address(0);
         uint64_t at=0;
@@ -193,7 +194,7 @@ static ABI void raise_exception(uint32_t code,uint64_t argument) {
     }
     fprintf(stderr,"STOP: guest raised debug exception code=0x%x argument=0x%llx\n",code,(unsigned long long)argument);
     /* Who raised it: the caller and the game's return addresses further up this thread's stack. */
-    const uint64_t text_lo=0x800000000ull, text_hi=0x800000000ull+0x50d96dcull;
+    const uint64_t text_lo=BINE_IMAGE_BASE, text_hi=BINE_IMAGE_BASE+0x50d96dcull;
     const uint64_t caller=(uint64_t)__builtin_return_address(0);
     fprintf(stderr,"STOP: called from %s0x%llx; game code up the stack:",
             caller>=text_lo && caller<text_hi ? "+" : "host ",
@@ -367,7 +368,7 @@ static _Thread_local int wait_tid;
 void runtime_guest_call_sites(uint64_t out[3]);
 /* The first three return addresses into the game's code on this thread's stack (guest offsets). */
 static void guest_call_sites(uint64_t out[3]) {
-    const uintptr_t text_lo=0x800000000ull, text_hi=0x800000000ull+0x50d96dcull;
+    const uintptr_t text_lo=BINE_IMAGE_BASE, text_hi=BINE_IMAGE_BASE+0x50d96dcull;
     static _Thread_local uintptr_t stack_hi;
     if (!stack_hi) {
 #ifdef _WIN32
@@ -449,7 +450,7 @@ static void sample_handler(int sig, siginfo_t *info, void *context) {
     (void)sig; (void)info;
     const ucontext_t *uc=(const ucontext_t *)context;
     uint64_t rip=(uint64_t)uc->uc_mcontext.gregs[REG_RIP];
-    const uint64_t text_lo=0x800000000ull, text_hi=0x800000000ull+0x50d96dcull;
+    const uint64_t text_lo=BINE_IMAGE_BASE, text_hi=BINE_IMAGE_BASE+0x50d96dcull;
     /* Host code: keyed with its guest caller, the first return address into the game on the stack. */
     uint64_t caller=0;
     if (rip>=text_lo && rip<text_hi) {
@@ -573,7 +574,7 @@ static void sample_report(void) {
         got_dumped=1;
         const char *got=bb_env("BB_DUMP_GOT"); /* a guest GOT slot (offset): which host function it calls */
         if (got && *got) {
-            const uint64_t target=*(const uint64_t *)(0x800000000ull+strtoull(got,NULL,0));
+            const uint64_t target=*(const uint64_t *)(BINE_IMAGE_BASE+strtoull(got,NULL,0));
             Dl_info dl={0};
             dladdr((void *)target,&dl);
             printf("Runtime: GOT %s -> %#lx %s:%s+%#lx\n",got,(unsigned long)target,dl.dli_fname ? dl.dli_fname : "?",
@@ -608,7 +609,7 @@ static void sample_report(void) {
     }
     printf("Thread samples (%llu):",(unsigned long long)total);
     for (int i=0;i<n && i<16;++i) {
-        const uint64_t text_lo=0x800000000ull, text_hi=0x800000000ull+0x50d96dcull;
+        const uint64_t text_lo=BINE_IMAGE_BASE, text_hi=BINE_IMAGE_BASE+0x50d96dcull;
         if (rows[i].rip>=text_lo && rows[i].rip<text_hi) {
             printf("%s +%#lx (from +%#lx) %.1f%%",i?";":"",(unsigned long)(rows[i].rip-text_lo),
                    (unsigned long)rows[i].caller,100.0*rows[i].count/total);
@@ -631,7 +632,7 @@ static void sample_report(void) {
     }
     uint64_t in_gnm=0, from_gnm=0, game=0, host=0;
     for (int i=0;i<n;++i) {
-        const uint64_t text_lo=0x800000000ull, text_hi=0x800000000ull+0x50d96dcull;
+        const uint64_t text_lo=BINE_IMAGE_BASE, text_hi=BINE_IMAGE_BASE+0x50d96dcull;
         const uint64_t c=rows[i].count;
         if (rows[i].rip>=text_lo && rows[i].rip<text_hi) {
             const uint64_t off=rows[i].rip-text_lo;

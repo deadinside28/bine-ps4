@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bblayer_gpu_memory.h"
+#include "common/guest_layout.h"
 #include "shim/bb_env.h"
 
 #include <algorithm>
@@ -205,7 +206,7 @@ bool GpuMemory::ResolveInPlaceNoPopulate(std::uint64_t va, std::uint64_t size,
 namespace {
 /// BB_ZERO_SCAN (diagnostics): 16 MiB granules of guest addresses the GPU resolved, from the
 /// first direct memory address (the runtime's zero scan asks, bbgpu_gpu_touched).
-constexpr std::uint64_t TouchBase = 0x1000000000ull, TouchShift = 24, TouchCount = 4096;
+constexpr std::uint64_t TouchBase = BINE_USER_MIN, TouchShift = 24, TouchCount = 4096;
 std::atomic<std::uint64_t> touched[TouchCount / 64];
 void NoteTouch(std::uint64_t va, std::uint64_t size) {
     static const bool on = bb_env("BB_ZERO_SCAN") != nullptr;

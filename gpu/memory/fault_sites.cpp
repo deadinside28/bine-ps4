@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "memory/fault_sites.h"
+#include "common/guest_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +21,7 @@ namespace BbMem::FaultSites {
 
 namespace {
 
-constexpr u64 GuestImage = 0x800000000ull, GuestImageEnd = 0x810000000ull;
+constexpr u64 GuestImage = BINE_IMAGE_BASE, GuestImageEnd = (BINE_IMAGE_BASE + 0x10000000ull);
 constexpr u64 HostSite = 1ull << 63; ///< the key of host code: its address with this bit
 constexpr u64 ReadSite = 1ull << 62; ///< a read fault (readbacks protect GPU data from reads)
 

@@ -5,7 +5,7 @@
  * statics); not compiled on its own. */
 /* Host-owned memory the guest can see (image, stacks, trampolines) lives in
  * [LOW_MIN, USER_MIN): PS4 code packs pointers into 40-bit fields. */
-#define LOW_MIN UINT64_C(0x0800000000)
+#define LOW_MIN BINE_LOW_MIN
 static uintptr_t low_next=LOW_MIN;
 /* The guest's address range, reserved before anything else can land there (Windows: one
  * placeholder the game's mappings replace in; Linux needs nothing). */

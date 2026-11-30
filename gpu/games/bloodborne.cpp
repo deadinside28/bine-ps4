@@ -4,13 +4,14 @@
 // 1.09 executable (game_check.py makes sure that is the one running); every retail release runs
 // the same one.
 #include "game_profile.h"
+#include "common/guest_layout.h"
 #include "bbport_guest_hooks.h"
 #include "bloodborne_kit_restore.h"
 #include "bloodborne_menu_pointer.h"
 
 namespace Game {
 namespace {
-constexpr std::uint64_t ImageBase = 0x800000000ull;
+constexpr std::uint64_t ImageBase = BINE_IMAGE_BASE;
 
 /// The retail releases (scripts/game_check.py SUPPORTED_TITLES): Bloodborne in the US, EU, UK, JP
 /// and Asia, then the editions with The Old Hunters (US, EU, JP, Asia). Without its serial here a

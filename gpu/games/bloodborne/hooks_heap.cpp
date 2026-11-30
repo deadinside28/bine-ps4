@@ -4,6 +4,7 @@
 // traces (BB_HEAP_TRACE). Split out of gpu/shim/bbport_guest_hooks.cpp (2026-10-26).
 
 #include "platform/ps4_core_api.h"
+#include "common/guest_layout.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
@@ -536,7 +537,7 @@ void HeapFind() {
     unsigned found = 0;
     for (const auto& [start, size] : ranges) {
         for (u64 a = start; a + 8 <= start + size && found < 40; a += 8) {
-            if (!BinePs4::Host::IsMapped(a & ~u64{0xfff}, 0x1000) && a >= 0x1000000000ull) {
+            if (!BinePs4::Host::IsMapped(a & ~u64{0xfff}, 0x1000) && a >= BINE_USER_MIN) {
                 a = (a | 0xfff) - 7;
                 continue;
             }
@@ -650,7 +651,7 @@ void HeapFind() {
             dump("object", object);
             for (int i = 1; i < 8; ++i) {
                 const u64 sub = JobProbeWord(object + i * 8);
-                if ((sub >= ImageBase && sub < ImageBase + 0x6000000) || (sub >= 0x1000000000ull && sub < 0x1200000000ull)) {
+                if ((sub >= ImageBase && sub < ImageBase + 0x6000000) || (sub >= BINE_USER_MIN && sub < (BINE_USER_MIN + 0x200000000ull))) {
                     if (const u64 vt = JobProbeWord(sub); vt >= ImageBase && vt < ImageBase + 0x6000000) {
                         char what[32];
                         std::snprintf(what, sizeof(what), "  field +%x ->", i * 8);

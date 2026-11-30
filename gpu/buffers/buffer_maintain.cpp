@@ -7,6 +7,7 @@
 
 
 #include <chrono>
+#include "common/guest_layout.h"
 #include "shim/bb_env.h"
 #include <array>
 #include <map>
@@ -106,7 +107,7 @@ bool VramTrapHandler(void* context, void* fault_address) {
     }
     const auto* g = static_cast<const ucontext_t*>(context)->uc_mcontext.gregs;
     const u64 rip = u64(g[REG_RIP]);
-    constexpr u64 Image = 0x800000000ull, ImageEnd = 0x810000000ull;
+    constexpr u64 Image = BINE_IMAGE_BASE, ImageEnd = (BINE_IMAGE_BASE + 0x10000000ull);
     u64 caller = 0;
     const auto* stack = reinterpret_cast<const u64*>(g[REG_RSP]);
     for (u32 i = 0; i < 48; ++i) {

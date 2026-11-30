@@ -6,6 +6,7 @@
 // its code on the stack). Report() prints the sites whose live bytes grew since the last report:
 // what leaks when the guest heap runs out.
 #include "platform/ps4_core_api.h"
+#include "common/guest_layout.h"
 #include "bbport_heap_sites.h"
 
 #include <algorithm>
@@ -22,7 +23,7 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using s64 = std::int64_t;
 
-constexpr u64 ImageBase = 0x800000000ull;
+constexpr u64 ImageBase = BINE_IMAGE_BASE;
 constexpr u64 TextEnd = ImageBase + 0x50d96dcull;
 constexpr u64 LibcBase = ImageBase + 0x56e0000ull;
 constexpr u64 SlotMalloc = 0xba190, SlotFree = 0xba198, SlotCalloc = 0xba1a0,

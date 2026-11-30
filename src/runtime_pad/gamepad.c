@@ -7,6 +7,7 @@
 /* BB_GAMEPAD (the launcher's controller choice): its SDL GUID, or part of its name. Issue #15:
  * wheels and other controllers connected for good came first. */
 #include "runtime_env.h"
+#include "gpu/common/guest_layout.h"
 static const char *preferred_gamepad(void) {
     static const char *want; static int read;
     if (!read) { want=bb_env("BB_GAMEPAD"); if (want && !*want) want=NULL; read=1; }
@@ -82,7 +83,7 @@ static void report_guest_heap(void) {
     /* Bloodborne's libc.prx (another game's libc has its exports elsewhere). */
     if (!runtime_libc_base) return;
     const uint8_t *stub=(const uint8_t *)(runtime_libc_base+0x1f8c0);
-    if (runtime_libc_base!=0x800000000ull+0x56e0000 || stub[0]!=0xff || stub[1]!=0x25) return;
+    if (runtime_libc_base!=BINE_IMAGE_BASE+0x56e0000 || stub[0]!=0xff || stub[1]!=0x25) return;
     ABI int (*stats)(MallocManagedSize *)=(ABI int (*)(MallocManagedSize *))(uintptr_t)stub;
     MallocManagedSize m={.size=sizeof(m),.version=1};
     const int result=stats(&m);
