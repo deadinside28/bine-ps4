@@ -90,6 +90,9 @@ if (NOT miniz_FOUND)
     include(FetchContent)
     FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git GIT_TAG 3.1.2)
     FetchContent_MakeAvailable(miniz)
+    # libbine_ps4.so links this static library: it must be position independent (distro gcc does
+    # not default to PIC for static libs; the Nix toolchain hid this).
+    set_target_properties(miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if (NOT TARGET miniz::miniz)
         add_library(miniz::miniz ALIAS miniz)
     endif()
