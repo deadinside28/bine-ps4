@@ -8,6 +8,7 @@
  * Every entry here is an explicit contract; unknown functions still stop. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/common/guest_layout.h"
 #include "runtime_env.h"
 #include "runtime_trophy.h"
 #include "runtime_gpu_host.h"
@@ -76,9 +77,9 @@ static ABI int32_t system_param(int32_t id,int32_t *value) {
     switch (id) {
     case 1: *value=language();                  /* language (1 = English US, 8 = Russian) */
         { static int told; if (told++ < 4) printf("Runtime: SystemService: language %d asked from +0x%llx\n",*value,
-              (unsigned long long)((uintptr_t)__builtin_return_address(0)-0x800000000ull)); }
+              (unsigned long long)((uintptr_t)__builtin_return_address(0)-BINE_IMAGE_BASE)); }
         if (bb_env("BB_LANG_TABLES")) { /* diagnostics (#269): the sell regions' language tables */
-            const uintptr_t base=0x800000000ull;
+            const uintptr_t base=BINE_IMAGE_BASE;
             for (int r=0;r<6;++r) {
                 const uint64_t *t=(const uint64_t *)(base+0x55994e0+r*32);
                 const uint64_t *v=(const uint64_t *)(base+0x55995e0+r*40);

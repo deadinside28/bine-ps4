@@ -19,6 +19,7 @@
 //  - Event flags: 0x1399bf0 (0, flag) reads one, 0x132e5a0 (0, flag, value) sets it; both need
 //    SprjEventFlagMan ([0x553b100]) to exist.
 #include "bloodborne_kit_restore.h"
+#include "common/guest_layout.h"
 #include "platform/ps4_core_api.h"
 
 #include <csetjmp>
@@ -42,7 +43,7 @@ namespace {
 
 using Addr = std::uintptr_t;
 
-constexpr Addr ImageBase = 0x800000000ull;
+constexpr Addr ImageBase = BINE_IMAGE_BASE;
 constexpr Addr CodeEnd = 0x50d96dc;
 
 constexpr Addr GameTick = 0x1308dc0;

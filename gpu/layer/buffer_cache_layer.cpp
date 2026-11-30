@@ -11,6 +11,7 @@
 // bindings over all memory) stay right.
 
 #include <algorithm>
+#include "common/guest_layout.h"
 #include "common/alignment.h"
 #include "shim/bb_env.h"
 #include <bit>
@@ -1070,7 +1071,7 @@ void BufferCache::LayerMaintain() {
                     (unsigned long long)layer_domain_runs[2].load());
         for (size_t b = 0; b < layer_none_buckets.size(); ++b) {
             if (const u64 n = layer_none_buckets[b].load(std::memory_order_relaxed); n >> (20 - block_shift)) {
-                std::printf(" %#llx:%llu", (unsigned long long)((0x1000000000ull >> 26 & ~u64{4095}) + b) << 26,
+                std::printf(" %#llx:%llu", (unsigned long long)((BINE_USER_MIN >> 26 & ~u64{4095}) + b) << 26,
                             (unsigned long long)((n << block_shift) >> 20));
             }
         }

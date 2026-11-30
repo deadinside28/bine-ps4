@@ -6,6 +6,7 @@
 // (2026-10-26); the detour helpers and shared state are in hooks_internal.h.
 
 #include "bbport_map_near.h"
+#include "common/guest_layout.h"
 #include "platform/ps4_core_api.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_guest_code.h"
@@ -106,7 +107,7 @@ u8* MapStubPage() {
 
 // BB_HEAP_TRACE=1: which 16 MiB of the game's direct memory addresses its two GPU allocators
 // ever handed out (0: the range allocator, 1: the in-band heap), printed every 60 s as runs.
-constexpr u64 TraceBase = 0x1000000000ull, TraceBucket = 16ull << 20;
+constexpr u64 TraceBase = BINE_USER_MIN, TraceBucket = 16ull << 20;
 std::array<std::array<std::atomic<std::uint32_t>, 4096>, 2> heap_buckets{};
 
 void HeapBucketsNote(int kind, u64 start, u64 size) {

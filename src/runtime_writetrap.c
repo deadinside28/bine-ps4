@@ -15,6 +15,7 @@
  * the object dump and the call chain. Stores elsewhere in the same page are only counted. */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include "gpu/common/guest_layout.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,7 @@
 #define TRAP_STEPS 256
 #define TRAP_BIG_LOGS 16
 #define TRAP_DUMPS 8
-#define GUEST_BASE 0x800000000ull
+#define GUEST_BASE BINE_IMAGE_BASE
 
 /* The registers a store leaves behind; the sender functions keep rbx (the caller's object) and the
  * argument registers as they were, so a store into the queue names the caller's object. */

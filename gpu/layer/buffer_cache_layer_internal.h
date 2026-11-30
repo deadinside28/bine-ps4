@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include "common/guest_layout.h"
 #include "shim/bb_env.h"
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +27,7 @@ inline BbLayer::GpuMemory& Layer() {
 /// from our own code (the runtime touching pages before a file read into them) must not set the
 /// trap again until that write is done.
 inline bool IsGuestCode(u64 rip) {
-    constexpr u64 Image = 0x800000000ull, ImageSize = 128ull << 20;
+    constexpr u64 Image = BINE_IMAGE_BASE, ImageSize = 128ull << 20;
     return rip >= Image && rip < Image + ImageSize;
 }
 

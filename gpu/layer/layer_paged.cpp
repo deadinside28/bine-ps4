@@ -5,6 +5,7 @@
 // verification), CPU write marks, GPU write modes and the upload flush. Split out of
 // buffer_cache_layer.cpp (2026-10-26); shared helpers in buffer_cache_layer_internal.h.
 #include <algorithm>
+#include "common/guest_layout.h"
 #include "shim/bb_env.h"
 #include <bit>
 #include <array>
@@ -43,7 +44,7 @@
 namespace VideoCore {
 
 namespace {
-inline constexpr u64 kPageTableBase = 0x800000000ull;
+inline constexpr u64 kPageTableBase = BINE_LOW_MIN;
 inline constexpr u64 kPageTableSpan = u64{1} << 36;
 } // namespace
 

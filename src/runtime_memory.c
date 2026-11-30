@@ -7,6 +7,7 @@
  * encode 40-bit addresses, so host-default 0x7f... addresses would not fit. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/common/guest_layout.h"
 #include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,8 +52,8 @@ static uint64_t pool_size_bytes(void) { return game_pool_bytes() + extra_pool_by
 #define GAME_POOL_SIZE game_pool_bytes()
 #define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
 #define PAGE UINT64_C(16384)
-#define USER_MIN UINT64_C(0x1000000000)
-#define USER_MAX UINT64_C(0xfc00000000)
+#define USER_MIN BINE_USER_MIN
+#define USER_MAX BINE_USER_MAX
 #define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
 #define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))

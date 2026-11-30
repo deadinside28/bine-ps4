@@ -6,6 +6,7 @@
 // module on them) lose all access for 200 ms; the first access to each is counted as a read or a
 // write, with the code that made it (game offset or host). Each 10 s: the counts and top readers.
 #include "shim/bb_env.h"
+#include "common/guest_layout.h"
 #ifndef _WIN32
 
 #include <array>
@@ -148,10 +149,10 @@ void Run(std::vector<std::pair<u64, u64>> wanted) {
             std::string text;
             for (size_t i = 0; i < top.size() && i < 8; ++i) {
                 const u64 rip = top[i].second;
-                if (rip >= 0x800000000ull && rip < 0x800000000ull + 0x50d96dcull) {
+                if (rip >= BINE_IMAGE_BASE && rip < BINE_IMAGE_BASE + 0x50d96dcull) {
                     char buf[64];
                     std::snprintf(buf, sizeof(buf), " game+%#llx x%llu;",
-                                  (unsigned long long)(rip - 0x800000000ull),
+                                  (unsigned long long)(rip - BINE_IMAGE_BASE),
                                   (unsigned long long)top[i].first);
                     text += buf;
                 } else {

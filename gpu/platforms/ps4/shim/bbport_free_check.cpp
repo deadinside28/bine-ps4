@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_free_check.h"
+#include "common/guest_layout.h"
 #include "platform/ps4_core_api.h"
 
 #include <algorithm>
@@ -675,7 +676,7 @@ LabelTrap& Trap() {
     static LabelTrap trap;
     return trap;
 }
-constexpr u64 ImageBase = 0x800000000ull, ImageEnd = 0x810000000ull;
+constexpr u64 ImageBase = BINE_IMAGE_BASE, ImageEnd = (BINE_IMAGE_BASE + 0x10000000ull);
 /// The guest allocator's release, and the branch of its GPU range collector (0x26aa860) taken
 /// for a block whose label reads 4 (done).
 constexpr u64 FreeHook = ImageBase + 0x263b9b0;

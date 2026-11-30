@@ -25,6 +25,7 @@
 //    blocked), 0x5562878 another input block (+0x2e4), 0x5128948 the region (5: Japan, circle
 //    confirms), 0x557fc60 the menu sound request (+8 its label: 0x49344e4 the cursor's move).
 #include "bloodborne_menu_pointer.h"
+#include "common/guest_layout.h"
 #include "platform/ps4_core_api.h"
 
 #include <algorithm>
@@ -46,7 +47,7 @@ namespace {
 
 using Addr = std::uintptr_t;
 
-constexpr Addr ImageBase = 0x800000000ull;
+constexpr Addr ImageBase = BINE_IMAGE_BASE;
 constexpr Addr CodeEnd = 0x50d96dc;
 
 constexpr Addr ListUpdate = 0x1acff30;

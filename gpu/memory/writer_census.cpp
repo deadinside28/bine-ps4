@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "memory/writer_census.h"
+#include "common/guest_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -28,8 +29,8 @@ constexpr u32 kMaxPages = 128;
 constexpr u32 kRing = 1u << 14;
 constexpr u32 kEntries = 1u << 12;
 constexpr u32 kMaxProbe = 16;
-constexpr u64 kGuestLow = 0x800000000ull; ///< the guest image
-constexpr u64 kGuestHigh = 0x1200000000ull;
+constexpr u64 kGuestLow = BINE_IMAGE_BASE; ///< the guest image
+constexpr u64 kGuestHigh = (BINE_USER_MIN + 0x200000000ull);
 constexpr u64 kKeyMask = (u64{1} << 56) - 1;
 constexpr u64 kTrapLimit = u64{1} << 40; ///< src/runtime_memory/gpu_traps.c ignores the rest
 

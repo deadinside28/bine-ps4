@@ -3,6 +3,7 @@
 /* Minimal x86-64 native loader experiment. Not a PS4 emulator or game port. */
 #define _GNU_SOURCE
 #include <stdint.h>
+#include "gpu/common/guest_layout.h"
 #include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -464,7 +465,7 @@ static void dump_frames(void *context) {
         static const int pointer_regs[]={7,6,3,12,13,14,15,1,2}; /* rdi rsi rbx r12-r15 rcx rdx */
         for (size_t i=0;i<sizeof(pointer_regs)/sizeof(*pointer_regs);++i) {
             const uintptr_t p=(uintptr_t)guest_gpr(uc,pointer_regs[i]);
-            if (p<0x800000000ull || p>=0x1200000000ull) continue;
+            if (p<BINE_LOW_MIN || p>=(BINE_USER_MIN + 0x200000000ull)) continue;
             uint64_t words[8];
             struct iovec local={words,sizeof(words)}, remote={(void *)p,sizeof(words)};
             if (process_vm_readv(getpid(),&local,1,&remote,1,0)!=(ssize_t)sizeof(words)) continue;
