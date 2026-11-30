@@ -71,7 +71,7 @@ add_executable(zero-cp-records-test
     gpu/cp/zero_cp_records.cpp)
 target_compile_options(zero-cp-records-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(zero-cp-records-test PRIVATE
-    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+    ${BINE_SDK_INCLUDE_DIR} gpu gpu/platforms/ps4 gpu/third_party/half/include)
 add_test(NAME zero-cp-records-test COMMAND zero-cp-records-test)
 
 add_executable(zero-cp-assembler-test
@@ -80,7 +80,7 @@ add_executable(zero-cp-assembler-test
     gpu/cp/zero_cp_records.cpp)
 target_compile_options(zero-cp-assembler-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(zero-cp-assembler-test PRIVATE
-    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+    ${BINE_SDK_INCLUDE_DIR} gpu gpu/platforms/ps4 gpu/third_party/half/include)
 add_test(NAME zero-cp-assembler-test COMMAND zero-cp-assembler-test)
 
 add_executable(test_cpu_slimming_phase1 tests/test_cpu_slimming_phase1.cpp)
@@ -1513,4 +1513,62 @@ if (TARGET bbgpu)
     target_include_directories(hle-exact-gaps-and-stage-reuse-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(hle-exact-gaps-and-stage-reuse-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME hle-exact-gaps-and-stage-reuse-test COMMAND hle-exact-gaps-and-stage-reuse-test)
+endif()
+
+# The repository root holds VERSION, which on case-insensitive disks (the macOS default)
+# answers libc++'s #include <version>. Test programs that put the root on the include path
+# get it as an -iquote directory instead: the same lookup for "gpu/...", none for <...>.
+if (APPLE)
+    get_property(_bine_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach (_t IN LISTS _bine_targets)
+        get_target_property(_type ${_t} TYPE)
+        if (NOT _type STREQUAL "EXECUTABLE")
+            continue()
+        endif()
+        get_target_property(_dirs ${_t} INCLUDE_DIRECTORIES)
+        if (NOT _dirs)
+            continue()
+        endif()
+        set(_kept "")
+        set(_root OFF)
+        foreach (_d IN LISTS _dirs)
+            get_filename_component(_abs "${_d}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+            if (_abs STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+                set(_root ON)
+            else()
+                list(APPEND _kept "${_d}")
+            endif()
+        endforeach()
+        if (_root)
+            set_property(TARGET ${_t} PROPERTY INCLUDE_DIRECTORIES "${_kept}")
+            target_compile_options(${_t} PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+        endif()
+    endforeach()
+
+    # Standalone tests written against Linux interfaces (memfd_create, cpu_set_t, SCHED_IDLE,
+    # pthread_getcpuclockid) or only built with GCC so far: not built on macOS, and listed
+    # by ctest as disabled rather than left out.
+    set(_bine_tests_not_on_macos
+        zero-cp-assembler-test
+        task1-sys-sync-zerocp-test
+        wave5-direct-submit-and-zcp-pool-test
+        wave5-primary-worker-streams-test
+        wave6-direct-bindless-no-prep-test
+        wave6-direct-hle-no-pm4-test
+        wave6-zero-overhead-primary-pool-test
+        wave7b-async-submit-present-test
+        wave7b-session-flags-fast-env-test
+        wave8-narrow-barriers-dcc-store-none-test
+        wave9a-eop-flip-latency-test
+        wave9b-vblank-deadline-test
+        wave9c-submit-latency-and-dedup-test
+        fire-fog-flicker-fixes-test)
+    foreach (_t IN LISTS _bine_tests_not_on_macos)
+        if (TARGET ${_t})
+            set_target_properties(${_t} PROPERTIES EXCLUDE_FROM_ALL ON)
+        endif()
+        if (TEST ${_t})
+            set_tests_properties(${_t} PROPERTIES DISABLED ON)
+        endif()
+    endforeach()
 endif()
