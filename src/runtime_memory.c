@@ -235,6 +235,8 @@ static uint64_t live_bytes, flexible_bytes;
 static int valid_alignment(uint64_t a) { return a >= PAGE && a <= POOL_SIZE && !(a & (a-1)); }
 static uint64_t align_up(uint64_t n, uint64_t a) { return (n+a-1) & ~(a-1); }
 /* The rest by topic, in src/runtime_memory/ (one translation unit with this file). */
+/* low.c: gives guest memory up (unmapped, or back to the reservation on hosts that keep one). */
+static int guest_release(uintptr_t address, size_t size);
 #include "runtime_memory/backing.c"
 #include "runtime_memory/vma.c"
 #include "runtime_memory/kernel_api.c"

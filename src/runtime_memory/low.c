@@ -9,10 +9,48 @@
 static uintptr_t low_next=LOW_MIN;
 /* The guest's address range, reserved before anything else can land there (Windows: one
  * placeholder the game's mappings replace in; Linux needs nothing). */
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+/* Native arm64 macOS: both ranges are reserved (PROT_NONE) before the guest maps anything, or
+ * the host's own memory (Metal, the system allocator) could land where the game later maps with
+ * MAP_FIXED. mmap ignores address hints this high up, so the reservation is one fixed allocation,
+ * which fails rather than overlap anything. Mappings then replace parts of it with MAP_FIXED, and
+ * an unmapped part goes back to PROT_NONE (guest_release). */
+static int low_reserved;
+static int reserve_guest_range(uintptr_t start, uintptr_t end) {
+    mach_vm_address_t at=start;
+    if (mach_vm_allocate(mach_task_self(),&at,end-start,VM_FLAGS_FIXED)==KERN_SUCCESS) {
+        mprotect((void *)start,end-start,PROT_NONE);
+        return 1;
+    }
+    fprintf(stderr,"Runtime: cannot reserve guest addresses %#lx-%#lx; mapped there:\n",(unsigned long)start,(unsigned long)end);
+    for (mach_vm_address_t a=start; a<end;) {
+        mach_vm_size_t size=0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count=VM_REGION_BASIC_INFO_COUNT_64; mach_port_t object;
+        if (mach_vm_region(mach_task_self(),&a,&size,VM_REGION_BASIC_INFO_64,(vm_region_info_t)&info,&count,&object) || a>=end) break;
+        fprintf(stderr,"  %#llx-%#llx\n",(unsigned long long)a,(unsigned long long)(a+size));
+        a+=size;
+    }
+    return 0;
+}
+#endif
 void runtime_memory_reserve(void) {
 #ifdef _WIN32
     if (bb_reserve_arena(USER_MIN,USER_MAX)) exit(21);
+#elif defined(__APPLE__) && defined(__aarch64__)
+    if (!reserve_guest_range(LOW_MIN,USER_MIN) || !reserve_guest_range(USER_MIN,USER_MAX)) exit(21);
+    low_reserved=1;
 #endif
+}
+/* Guest memory [address, address+size) is given up: unmapped, or on hosts that reserve the
+ * guest's ranges, returned to the reservation so nothing else can be placed there. */
+static int guest_release(uintptr_t address, size_t size) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (low_reserved && address>=LOW_MIN && address<USER_MAX && size<=USER_MAX-address)
+        return mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0)==MAP_FAILED ? -1 : 0;
+#endif
+    return munmap((void *)address,size);
 }
 /* bbport: what is mapped in the low region and with which protection (the image's segments, stacks,
  * trampolines), for runtime_memory_low_info: host modules read the game's static pointers
@@ -88,6 +126,11 @@ void *runtime_low_map(size_t size, int prot) {
     void *p=MAP_FAILED;
     low_next=align_up(low_next,granule);
     while (low_next+size<=USER_MIN) {
+#if defined(__APPLE__) && defined(__aarch64__)
+        /* The reserved range is this process's alone: the bump pointer keeps blocks apart. */
+        if (low_reserved) p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);
+        else
+#endif
         p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
         low_next=align_up(low_next+size+PAGE,granule); /* unmapped gap catches overruns */
         if (p!=MAP_FAILED) break;
