@@ -681,8 +681,8 @@ int bb_probe_main(int argc, char **argv) {
     mallopt(M_ARENA_MAX,1);
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
-    /* macOS has no brk heap below 1 TiB: the objects handed to the guest need a low allocator there
-     * (open: before the game runs on macOS). */
+    /* macOS has no brk heap below 1 TiB: the runtime's C code allocates in the low range there
+     * instead (runtime_heap.h). */
     /* --help and the argument count of every command: a mistyped command used to fall through
      * to the game path. Based on SrShadowy/bloodborne_pc@49250fe by SrShadowy
      * (GPL-2.0-or-later). */
