@@ -549,7 +549,7 @@ if (_bine_ps4_full_engine)
     add_bbgpu_own_shader(render/shaders/indirect_draw_guard.comp indirect_draw_guard_comp)
     # The guest's low range (gpu/common/guest_layout.h): higher on native arm64 macOS.
     if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-        add_bbgpu_own_shader(render/shaders/ready_flat_prep.comp ready_flat_prep_comp BINE_GUEST_LOW_MIN=0x8000000000ul)
+        add_bbgpu_own_shader(render/shaders/ready_flat_prep.comp ready_flat_prep_comp BINE_GUEST_LOW_MIN_GIB=512)
     else()
         add_bbgpu_own_shader(render/shaders/ready_flat_prep.comp ready_flat_prep_comp)
     endif()

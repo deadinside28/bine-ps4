@@ -15,7 +15,7 @@
 // The sizes stay the same (a 32 GiB low range), so windows measured from BINE_LOW_MIN, such as the
 // GPU page table's, cover the same memory on every host.
 //
-// C, C++ and (through CMake's BINE_GUEST_LOW_MIN) the compute shaders read these values.
+// C, C++ and (through CMake's BINE_GUEST_LOW_MIN_GIB) the compute shaders read these values.
 #ifndef BINE_GUEST_LAYOUT_H
 #define BINE_GUEST_LAYOUT_H
 
