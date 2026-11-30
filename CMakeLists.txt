@@ -54,12 +54,14 @@ add_test(NAME trophy-test COMMAND trophy-test)
 
 add_executable(motion-history-test tests/test_motion_history.cpp)
 target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(motion-history-test PRIVATE .)
+# -iquote: the root holds VERSION, which on case-insensitive disks (macOS) shadows <version>.
+target_compile_options(motion-history-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME motion-history-test COMMAND motion-history-test)
 
 add_executable(camera-matrices-test tests/test_camera_matrices.cpp)
 target_compile_options(camera-matrices-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(camera-matrices-test PRIVATE .)
+# -iquote: the root holds VERSION, which on case-insensitive disks (macOS) shadows <version>.
+target_compile_options(camera-matrices-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME camera-matrices-test COMMAND camera-matrices-test)
 
 find_package(Boost REQUIRED)
