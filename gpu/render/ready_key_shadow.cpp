@@ -483,9 +483,11 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     const auto target_mask = Gcn::ColorBufferMask{draw.color_mask};
     const bool color_disabled =
         color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool keep_tmask_zero = GameVkDirect::TmaskInPassActive();
     const auto bound = [&](u32 cb) {
         const Gcn::ColorBuffer cbuf = ColorTarget(draw, cb);
-        return !color_disabled && static_cast<bool>(cbuf) && target_mask.GetMask(cb) != 0;
+        return !color_disabled && static_cast<bool>(cbuf) &&
+               (keep_tmask_zero || target_mask.GetMask(cb) != 0);
     };
     out.key.num_color_attachments = std::bit_width(out.key.mrt_mask);
     out.known |= KfMrtMask | KfColorAttachments;

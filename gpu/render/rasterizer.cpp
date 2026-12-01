@@ -683,6 +683,12 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             if (begin_idx >= end_idx) {
                 return;
             }
+            if (batch.has_inline_occlusion && occlusion) {
+                if (scheduler.IsRendering()) {
+                    scheduler.EndRendering();
+                }
+                occlusion->SuspendForInlineSpan();
+            }
             std::vector<vk::CommandBuffer> slice(secondaries.begin() + begin_idx,
                                                  secondaries.begin() + end_idx);
             if (!keep_open) {

@@ -232,7 +232,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             .count_va = count_va,
             .stride = stride,
             .max_count = count,
-            .vertex_sgpr_offset = ind.BaseVertexLoc(),
+            .vertex_sgpr_offset = u16(ind.BaseVertexLoc()),
             .instance_sgpr_offset = u16(ind.StartInstanceLoc()),
         };
         if (!RecordDrawCore(ctx, op, body_words, packet_addr, 0u, &spec)) {

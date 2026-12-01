@@ -353,7 +353,7 @@ void Rasterizer::UpdateViewportScissorState() const {
                 std::min(Gcn::Scissor::Clamp(scissor.bottom_right_y), own.bottom_right_y);
         }
         const GameVkDirect::ScissorRectBounds sb = GameVkDirect::ComputeClampedScissorBounds(
-            scissor, target_scale, max_fb_w, max_fb_h, max_vp_w, max_vp_h);
+            scissor, target_scale.data(), max_fb_w, max_fb_h, max_vp_w, max_vp_h);
         scissors.push_back(vk::Rect2D{vk::Offset2D{sb.x, sb.y}, vk::Extent2D{sb.width, sb.height}});
     }
     if (viewports.empty()) {

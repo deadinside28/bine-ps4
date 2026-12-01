@@ -1027,6 +1027,7 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
     switch (op) {
     case BbCp::Op::ClearState:
         stream.clear_state_seen = true;
+        stream.ib_declared_indices = 0;
         stream.MarkAllKnown();
         break;
     case BbCp::Op::SetConfigReg:
@@ -1055,9 +1056,6 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
         break;
     case BbCp::Op::NumInstances:
         stream.MarkKnown(BbCp::Reg::VgtNumInstances, 1, written);
-        break;
-    case BbCp::Op::ClearState:
-        stream.ib_declared_indices = 0;
         break;
     case BbCp::Op::IndexBase:
         // The 40-bit base is carried by NoteIndexBase/VerifyCheck: the raw 0xA1F9/0xA1FA words
