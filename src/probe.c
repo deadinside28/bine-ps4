@@ -18,6 +18,8 @@
 #include "runtime_gpu_host.h"
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak)) uint64_t bb_verify_contributors_table(int print_table);
+/* The GPU library's window loop (gpu/shim/bbgpu.cpp): bb-probe links it; the frontend library may not. */
+__attribute__((weak)) void bbgpu_window_loop(void);
 __attribute__((weak)) extern const void *const bb_contributors_table_anchor;
 #else
 extern uint64_t bb_verify_contributors_table(int print_table);
@@ -673,6 +675,104 @@ void runtime_restart(void) {
 #endif
 }
 
+/* The game's start, saved by bb_probe_main: run_game runs it on the main thread (Linux) or on a
+ * thread of its own while the main thread pumps the window's events (macOS: Cocoa needs the main
+ * thread). The FPU state, the main thread's TLS and record, and the module initializers belong to
+ * the thread that runs the game, so they happen here. */
+static struct {
+    int native_libc;
+    uint64_t ns, nb, procparam, entry, main_tls[4];
+    Segment *segments;
+} game;
+static void run_game(void) {
+    runtime_orbis_fpu(); /* the PS4's state from the module initializers and the game's main on */
+    if (game.native_libc) {
+        for (uint64_t m=0;m<module_count;++m) {
+            int init_executable=0;
+            for (uint64_t i=0;i<game.ns;++i)
+                if ((game.segments[i].flags&1) && modules[m].init>=game.segments[i].address && modules[m].init-game.segments[i].address<game.segments[i].size) init_executable=1;
+            if (!init_executable) fail("module init is not executable");
+            if (modules[m].tls_module)
+                runtime_set_module_tls(modules[m].tls_module,image+modules[m].tls_address,modules[m].tls_filesz,modules[m].tls_memsz);
+        }
+        runtime_set_main_tls(image+game.main_tls[0],game.main_tls[1],game.main_tls[2],game.main_tls[3]);
+        if (module_count) runtime_libc_base=(uintptr_t)image+modules[0].base;
+        runtime_thread_attach_main();
+        runtime_set_procparam(image+game.procparam);
+        /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
+        for (uint64_t m=0;m<module_count;++m) {
+            printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,game.nb);
+#if defined(__aarch64__)
+            int result=(int)bb_guest_call3((const void *)(image+modules[m].init),0,0,0);
+#else
+            typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
+            int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
+#endif
+            printf("Module %" PRIu64 " initializer returned %d\n",m,result);
+            if (result) fail("module initializer failed");
+        }
+    }
+    if (bb_env("BB_LOW_INFO_TEST")) {
+        /* What host modules' memory queries get for the game's statics (#282): the local
+         * player's and the global state's pointers, code, and the end of the image. */
+        const uint64_t offsets[]={0x553E878,0x5556678,0x553B130,0x5540300,0x1000,0x2000000};
+        for (size_t i=0;i<sizeof(offsets)/sizeof(*offsets);++i) {
+            int prot=0; uintptr_t end=0;
+            const int ok=runtime_memory_low_info((uintptr_t)image+offsets[i],&prot,&end);
+            printf("Low info: image+%#" PRIx64 ": %s prot %d end image+%#" PRIxPTR "\n",offsets[i],
+                   ok ? "mapped" : "NOT mapped",prot,ok ? end-(uintptr_t)image : 0);
+        }
+    }
+#ifndef _WIN32
+    if (bb_env_on("BB_FORCE_SSE4A_EMU") || bb_env_on("BB_FORCE_F16C_EMU")) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, emulation_stats_thread, NULL) == 0) pthread_detach(thread);
+    }
+#endif
+    /* BB_RE_WATCH_WRITES: write watchpoints from the game's first instruction (runtime_rewatch.c). */
+    { const char *watch=bb_env("BB_RE_WATCH_WRITES");
+      if (watch && *watch) { void runtime_re_watch_writes(const char *); runtime_re_watch_writes(watch); } }
+    /* BB_WRITE_TRAP: page protection on a guest range from the first instruction too. */
+    { const char *trap=bb_env("BB_WRITE_TRAP");
+      if (trap && *trap) { void runtime_write_trap_arm(const char *); runtime_write_trap_arm(trap); } }
+    /* BB_POLL_FIELDS: a sampling thread for guest qwords, from the first instruction too (a field
+     * written during the game's init and read much later). */
+    { const char *poll=bb_env("BB_POLL_FIELDS");
+      if (poll && *poll) { void runtime_poll_fields(const char *); runtime_poll_fields(poll); } }
+    printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", game.entry);
+    entered_game=1;
+    struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
+#ifdef _WIN32
+    enum { MAIN_STACK=8*1024*1024 };
+    unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
+    if (!stack) fail("cannot allocate guest main stack");
+    static struct { void *entry, *params; } start;
+    start.entry=image+game.entry; start.params=&params;
+    bb_run_on_stack(enter_game,&start,stack,stack+MAIN_STACK-64);
+#else
+    /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
+    enum { MAIN_STACK=8*1024*1024 };
+    unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
+    if (!stack) fail("cannot allocate guest main stack");
+#if defined(__aarch64__)
+    { /* bbcpu runs the game from its game.entry, on the same stack */
+        const uint64_t entry_args[2]={(uint64_t)(uintptr_t)&params,(uint64_t)(uintptr_t)guest_exit};
+        bbcpu_call_on_stack((uintptr_t)(image+game.entry),2,entry_args,stack,MAIN_STACK-64);
+    }
+#else
+    enter_on_stack(image+game.entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
+#endif
+#endif
+    fail("entry unexpectedly returned");
+}
+#ifdef __APPLE__
+static void *game_thread(void *unused) {
+    (void)unused;
+    run_game();
+    return NULL;
+}
+#endif
+
 int bb_probe_main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -1167,85 +1267,22 @@ int bb_probe_main(int argc, char **argv) {
     bbcpu_add_guest_code((uintptr_t)traps, round_page((import_count + 1) * 32));
     puts("CPU: the game's code runs in bbcpu");
 #endif
-    runtime_orbis_fpu(); /* the PS4's state from the module initializers and the game's main on */
-    if (native_libc) {
-        for (uint64_t m=0;m<module_count;++m) {
-            int init_executable=0;
-            for (uint64_t i=0;i<ns;++i)
-                if ((segments[i].flags&1) && modules[m].init>=segments[i].address && modules[m].init-segments[i].address<segments[i].size) init_executable=1;
-            if (!init_executable) fail("module init is not executable");
-            if (modules[m].tls_module)
-                runtime_set_module_tls(modules[m].tls_module,image+modules[m].tls_address,modules[m].tls_filesz,modules[m].tls_memsz);
-        }
-        runtime_set_main_tls(image+main_tls[0],main_tls[1],main_tls[2],main_tls[3]);
-        if (module_count) runtime_libc_base=(uintptr_t)image+modules[0].base;
-        runtime_thread_attach_main();
-        runtime_set_procparam(image+procparam);
-        /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
-        for (uint64_t m=0;m<module_count;++m) {
-            printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
-#if defined(__aarch64__)
-            int result=(int)bb_guest_call3((const void *)(image+modules[m].init),0,0,0);
-#else
-            typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
-            int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
-#endif
-            printf("Module %" PRIu64 " initializer returned %d\n",m,result);
-            if (result) fail("module initializer failed");
-        }
-    }
-    if (bb_env("BB_LOW_INFO_TEST")) {
-        /* What host modules' memory queries get for the game's statics (#282): the local
-         * player's and the global state's pointers, code, and the end of the image. */
-        const uint64_t offsets[]={0x553E878,0x5556678,0x553B130,0x5540300,0x1000,0x2000000};
-        for (size_t i=0;i<sizeof(offsets)/sizeof(*offsets);++i) {
-            int prot=0; uintptr_t end=0;
-            const int ok=runtime_memory_low_info((uintptr_t)image+offsets[i],&prot,&end);
-            printf("Low info: image+%#" PRIx64 ": %s prot %d end image+%#" PRIxPTR "\n",offsets[i],
-                   ok ? "mapped" : "NOT mapped",prot,ok ? end-(uintptr_t)image : 0);
-        }
-    }
-#ifndef _WIN32
-    if (bb_env_on("BB_FORCE_SSE4A_EMU") || bb_env_on("BB_FORCE_F16C_EMU")) {
+    game.native_libc=native_libc; game.ns=ns; game.nb=nb; game.procparam=procparam; game.entry=entry;
+    memcpy(game.main_tls,main_tls,sizeof(game.main_tls)); game.segments=segments;
+#ifdef __APPLE__
+    if (!cpu_only && bbgpu_window_loop) {
+        /* Module initializers and the game get the main thread's 8 MiB stack size. */
+        pthread_attr_t attributes;
         pthread_t thread;
-        if (pthread_create(&thread, NULL, emulation_stats_thread, NULL) == 0) pthread_detach(thread);
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes,8*1024*1024);
+        pthread_attr_set_qos_class_np(&attributes,QOS_CLASS_USER_INTERACTIVE,0);
+        if (pthread_create(&thread,&attributes,game_thread,NULL)) fail("cannot start the game thread");
+        pthread_attr_destroy(&attributes);
+        bbgpu_window_loop();
     }
 #endif
-    /* BB_RE_WATCH_WRITES: write watchpoints from the game's first instruction (runtime_rewatch.c). */
-    { const char *watch=bb_env("BB_RE_WATCH_WRITES");
-      if (watch && *watch) { void runtime_re_watch_writes(const char *); runtime_re_watch_writes(watch); } }
-    /* BB_WRITE_TRAP: page protection on a guest range from the first instruction too. */
-    { const char *trap=bb_env("BB_WRITE_TRAP");
-      if (trap && *trap) { void runtime_write_trap_arm(const char *); runtime_write_trap_arm(trap); } }
-    /* BB_POLL_FIELDS: a sampling thread for guest qwords, from the first instruction too (a field
-     * written during the game's init and read much later). */
-    { const char *poll=bb_env("BB_POLL_FIELDS");
-      if (poll && *poll) { void runtime_poll_fields(const char *); runtime_poll_fields(poll); } }
-    printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
-    entered_game=1;
-    struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
-#ifdef _WIN32
-    enum { MAIN_STACK=8*1024*1024 };
-    unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
-    if (!stack) fail("cannot allocate guest main stack");
-    static struct { void *entry, *params; } start;
-    start.entry=image+entry; start.params=&params;
-    bb_run_on_stack(enter_game,&start,stack,stack+MAIN_STACK-64);
-#else
-    /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
-    enum { MAIN_STACK=8*1024*1024 };
-    unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
-    if (!stack) fail("cannot allocate guest main stack");
-#if defined(__aarch64__)
-    { /* bbcpu runs the game from its entry, on the same stack */
-        const uint64_t entry_args[2]={(uint64_t)(uintptr_t)&params,(uint64_t)(uintptr_t)guest_exit};
-        bbcpu_call_on_stack((uintptr_t)(image+entry),2,entry_args,stack,MAIN_STACK-64);
-    }
-#else
-    enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
-#endif
-#endif
-    fail("entry unexpectedly returned");
+    run_game();
     return 1;
 }
 

@@ -345,7 +345,8 @@ if (APPLE)
     # The full engine's symbols the frontend declares weak (runtime_gpu_host.h, probe.c,
     # kernel_api.c): resolved when the engine is loaded, as weak undefined symbols are on ELF.
     foreach(symbol BineGetGpuHostApi g_runtime_gpu_host_api bb_verify_contributors_table
-                   bb_contributors_table_anchor bbgpu_gpu_touched bbgpu_straddle_report)
+                   bb_contributors_table_anchor bbgpu_gpu_touched bbgpu_straddle_report
+                   bbgpu_window_loop)
         target_link_options(bine_ps4 PRIVATE "LINKER:-U,_${symbol}")
     endforeach()
 endif()
@@ -946,6 +947,15 @@ if (_bine_ps4_full_engine)
             # Every arm64 macOS executable is position independent; Mach-O spells $ORIGIN
             # @executable_path.
             target_link_options(bb-probe PRIVATE -Wl,-rpath,@executable_path -Wl,-rpath,@executable_path/gpu)
+            # libbbgpu looks up the runtime's symbols (runtime_*, bb_*, bbcpu_*) in this executable at
+            # load. GNU ld pulls the archive members a linked shared library needs; Apple's linker
+            # takes only the members the executable itself references, so the archives go in whole.
+            # ENABLE_EXPORTS adds no flag on Apple: -export_dynamic keeps those globals through LTO,
+            # as -rdynamic does on Linux.
+            target_link_options(bb-probe PRIVATE
+                -Wl,-export_dynamic
+                -Wl,-force_load,$<TARGET_FILE:bine_ps4_runtime_core>
+                -Wl,-force_load,${BBCPU_DIR}/out/libbbcpu.a)
         elseif (NOT WIN32)
             target_link_options(bb-probe PRIVATE -no-pie -Wl,-rpath,$ORIGIN -Wl,-rpath,$ORIGIN/gpu)
         endif()

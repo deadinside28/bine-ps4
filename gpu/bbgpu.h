@@ -25,6 +25,8 @@ enum {
     BBGPU_COHERENCE_FILE = 1,
 };
 extern int bbgpu_coherence_census;
+/* The window's events until it closes, then exit (bbgpu.cpp; macOS: bb-probe's main thread). */
+void bbgpu_window_loop(void);
 void bbgpu_coherence_note_write(uint64_t address, uint64_t size, int source);
 /* BB_WRITER_CENSUS=1: who writes the GPU-visible memory (memory/writer_census.cpp). Declared
  * copies pass their source and the guest caller; 0 otherwise: the runtime checks the flag. */

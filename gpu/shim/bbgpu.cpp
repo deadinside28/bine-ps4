@@ -813,6 +813,29 @@ static const bool g_shader_host_callbacks_registered = [] {
     return true;
 }();
 
+/// The window's events until it closes (the window's thread on Linux; bb-probe's main thread on
+/// macOS), then the process ends.
+extern "C" void bbgpu_window_loop(void) {
+    while (g_window->PollEvents()) {
+#if defined(BB_PGO_GENERATE) && !defined(BB_PGO_CLANG)
+        if (g_pgo_stop_requested.load(std::memory_order_relaxed)) {
+            break;
+        }
+#endif
+        SDL_Delay(2);
+    }
+#if defined(BB_PGO_GENERATE) && !defined(BB_PGO_CLANG)
+    __gcov_dump();
+    std::puts("PGO: profile written");
+#endif
+    LOG_INFO(Frontend, "Window closed by user");
+    // _Exit runs no destructors: the driver's pipeline cache is saved here.
+    Vulkan::DriverPcache::SaveOnExit();
+    Vulkan::VsharpInPlace::Report(true);
+    std::fflush(stdout);
+    std::_Exit(0);
+}
+
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     RegisterMonolithicBridge();
     RegisterShaderHostCallbacks();
@@ -842,6 +865,12 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
                                     config->psf_attributes);
     const std::string title = config->title ? config->title : "Bloodborne";
     const s32 width = config->width, height = config->height;
+#ifdef __APPLE__
+    // Cocoa needs the main thread for windows and their events: the caller (bb-probe's main
+    // thread) creates the window here and pumps its events later (bbgpu_window_loop), while the
+    // game runs on a thread of its own.
+    g_window = new Frontend::WindowSDL(width, height, title.c_str());
+#else
     g_window_thread = std::thread([title, width, height] {
         Common::SetCurrentThreadName("bb:window");
         auto* window = new Frontend::WindowSDL(width, height, title.c_str());
@@ -851,30 +880,14 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
             g_window_ready = true;
         }
         g_window_cv.notify_all();
-        while (window->PollEvents()) {
-#if defined(BB_PGO_GENERATE) && !defined(BB_PGO_CLANG)
-            if (g_pgo_stop_requested.load(std::memory_order_relaxed)) {
-                break;
-            }
-#endif
-            SDL_Delay(2);
-        }
-#if defined(BB_PGO_GENERATE) && !defined(BB_PGO_CLANG)
-        __gcov_dump();
-        std::puts("PGO: profile written");
-#endif
-        LOG_INFO(Frontend, "Window closed by user");
-        // _Exit runs no destructors: the driver's pipeline cache is saved here.
-        Vulkan::DriverPcache::SaveOnExit();
-        Vulkan::VsharpInPlace::Report(true);
-        std::fflush(stdout);
-        std::_Exit(0);
+        bbgpu_window_loop();
     });
     g_window_thread.detach();
     {
         std::unique_lock lock{g_window_mutex};
         g_window_cv.wait(lock, [] { return g_window_ready; });
     }
+#endif
     BbSymbolsResolver resolver;
     // GnmDriver creates the presenter that the VideoOut present thread uses.
     BbGnm::RegisterLib(&resolver);
