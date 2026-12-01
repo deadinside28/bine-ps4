@@ -995,7 +995,12 @@ bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
             continue;
         }
         if (span.packets_hash == 0) {
-            if (submit_stamp == 0 || span.bound_stamp != submit_stamp) {
+            if (span.bound_stamp != 0) {
+                if (submit_stamp == 0 || span.bound_stamp != submit_stamp) {
+                    continue;
+                }
+            } else if (packets == nullptr || span.expected_first_header == 0 ||
+                       packets[0] != span.expected_first_header) {
                 continue;
             }
             if (packets != nullptr && span.expected_first_header != 0 &&
@@ -1014,6 +1019,9 @@ bool TryTakeSpan(u64 start_addr, const u32* packets, u32 max_dwords,
         }
         out = std::move(span);
         bucket.spans.erase(bucket.spans.begin() + std::ptrdiff_t(i));
+        if (out.bound_stamp == 0 && (out.packets_hash == 0 || RangeSkipEnabled())) {
+            RemoveUnboundSpan(out.start_addr);
+        }
         g_count.spans_taken.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -2578,8 +2586,9 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
                 ctx->build.pending_hash, cmdbuf + draw_dwords, kPadDwords);
             ctx->build.pending_dwords += kPadDwords;
         } else {
-            ctx->build.committed_dwords = ctx->build.span.dwords;
-            ctx->build.pending_dwords = ctx->build.committed_dwords + kPadDwords;
+            ctx->build.pending_dwords += draw_dwords;
+            ctx->build.committed_dwords = ctx->build.pending_dwords;
+            ctx->build.pending_dwords += kPadDwords;
         }
     }
 
@@ -2843,6 +2852,13 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
                 has_uncovered = true;
                 break;
             case BbCp::Op::IndirectBuffer:
+                if (HookDirectOn() && submit_stamp != 0 && body_words >= 3) {
+                    const auto ib = BbCp::IndirectBuffer::From(words + i + 1);
+                    BindSpansForSubmit(reinterpret_cast<u64>(ib.Address()), ib.Dwords(),
+                                       submit_stamp);
+                }
+                has_uncovered = true;
+                break;
             case BbCp::Op::CondExec:
                 has_uncovered = true;
                 break;

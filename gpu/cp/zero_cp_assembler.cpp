@@ -1492,7 +1492,7 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
                             AssembledSubmissionPlan& out_plan) noexcept {
     const auto t0 = std::chrono::steady_clock::now();
 
-    out_plan = {};
+    out_plan.ClearForReuse();
     out_plan.guest_dcb_addr = guest_dcb_addr;
     out_plan.dcb_dwords = static_cast<std::uint32_t>(dcb_words.size());
     out_plan.ccb_dwords = static_cast<std::uint32_t>(ccb_words.size());
@@ -2335,6 +2335,26 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
                 push_plan_op(
                     PlanOp{
                         .kind = PlanOpKind::InlinePredicatedDraw,
+                        .slice_info = cur_slice_info,
+                        .dcb_off = word_off,
+                        .a0 = f.guest_va + std::uint64_t(i) * 4u,
+                        .aux0 = u32(op),
+                        .aux1 = 1u + body_words,
+                    },
+                    frame_words + i, 1u + body_words);
+                break;
+            }
+            if (opts.allow_inline_draws) {
+                if (!ApplyPacketRegsToSegment(op, body, body_words, dwords - i, seg, out_plan,
+                                              word_off, cur_slice_info)) {
+                    finish(UncoveredReason::InvalidPm4, i, u32(op));
+                    return;
+                }
+                seg.FlushRegsAndExtents(out_plan, word_off, cur_slice_info);
+                ++out_plan.inline_uncovered_draws;
+                push_plan_op(
+                    PlanOp{
+                        .kind = PlanOpKind::InlineDraw,
                         .slice_info = cur_slice_info,
                         .dcb_off = word_off,
                         .a0 = f.guest_va + std::uint64_t(i) * 4u,
@@ -5185,6 +5205,49 @@ void ReportZeroCpAssembler() noexcept {
         static_cast<unsigned long long>(s.ccb_dumps_staged),
         static_cast<unsigned long long>(s.ccb_bytes_staged),
         avg_us);
+}
+
+void ReportZeroCpPeriodic() noexcept {
+    if (!AssemblerEnabled()) {
+        return;
+    }
+    const ZeroCpAssemblerStats s = GetAssemblerStats();
+    ResetAssemblerStatsForTest();
+    const double avg_us =
+        s.submits_inspected ? (double(s.assemble_ns_total) / 1000.0) / double(s.submits_inspected)
+                            : 0.0;
+    const double cov_pct = s.submits_inspected
+                               ? (100.0 * double(s.submits_covered) / double(s.submits_inspected))
+                               : 0.0;
+    std::printf(
+        "Zero-CP periodic (%s): submits %llu/%llu (%.1f%% covered, exec %llu, fallback %llu), "
+        "bypassed [prep %llu, async %llu, ready %llu], skipped copies %llu (net %llu B, snap %llu B), "
+        "avg %.2f us/submit",
+        AssemblerDryRun() ? "dry_run" : "on",
+        static_cast<unsigned long long>(s.submits_covered),
+        static_cast<unsigned long long>(s.submits_inspected),
+        cov_pct,
+        static_cast<unsigned long long>(s.submits_executed),
+        static_cast<unsigned long long>(s.submits_fallback),
+        static_cast<unsigned long long>(s.draw_prep_skipped),
+        static_cast<unsigned long long>(s.game_async_fast_forwarded),
+        static_cast<unsigned long long>(s.gnm_ready_fast_forwarded),
+        static_cast<unsigned long long>(s.submitted_copy_skipped),
+        static_cast<unsigned long long>(s.submitted_copy_bytes_saved),
+        static_cast<unsigned long long>(s.aux_snapshot_bytes),
+        avg_us);
+    bool printed_reason = false;
+    for (std::size_t idx = 0; idx < s.fallback_by_reason.size(); ++idx) {
+        if (s.fallback_by_reason[idx] == 0) {
+            continue;
+        }
+        std::printf("%s%s=%llu",
+                    printed_reason ? ", " : " | reasons: ",
+                    UncoveredReasonName(static_cast<UncoveredReason>(idx)),
+                    static_cast<unsigned long long>(s.fallback_by_reason[idx]));
+        printed_reason = true;
+    }
+    std::printf("\n");
 }
 
 } // namespace BbCp::ZeroCp

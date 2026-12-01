@@ -332,6 +332,10 @@ CommandProcessor::~CommandProcessor() {
 }
 
 void CommandProcessor::SubmitDone(u64 frame) noexcept {
+    if (frame != 0 && (frame % 120u) == 0u && ZeroCp::AssemblerEnabled() &&
+        BinePs4::GameVk() != nullptr && BinePs4::GameVk()->report_enabled() != 0) {
+        ZeroCp::ReportZeroCpPeriodic();
+    }
     std::scoped_lock lock{submit_mutex};
     if (frame != 0) {
         frame_ends.emplace_back(submissions_total, frame);
@@ -1109,6 +1113,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                                      BinePs4::GameVk()->shadow_skip_enabled() != 0 &&
                                      gvd_verify_mode == 0;
         bool zero_cp_will_exec = false;
+        static thread_local std::unique_ptr<ZeroCp::AssembledSubmissionPlan> tls_reusable_plan;
         std::unique_ptr<ZeroCp::AssembledSubmissionPlan> pending_plan;
         bool pending_plan_walk_valid = false;
         bool pending_result_noted = false;
@@ -1130,7 +1135,10 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     guest_dcb_addr, static_cast<u32>(dcb.size()), span_slices, &span_summaries);
                 // Shadow resync already ran before `PredecodeCcb` so both CE and RMW shadows
                 // recover together once CP retires `submit_rmw_unknown_until_stamp`.
-                pending_plan = std::make_unique<ZeroCp::AssembledSubmissionPlan>();
+                pending_plan = tls_reusable_plan
+                                   ? std::move(tls_reusable_plan)
+                                   : std::make_unique<ZeroCp::AssembledSubmissionPlan>();
+                pending_plan->ClearForReuse();
                 if (!clean_records || !clean_ccb_records) {
                     pending_plan->uncovered = ZeroCp::UncoveredReason::RolloverHazard;
                     ZeroCp::NoteAssemblerSubmissionResult(*pending_plan, false);
@@ -1166,6 +1174,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     asm_opts.allow_cond_exec = true;
                     asm_opts.allow_predication = true;
                     asm_opts.allow_indirect_draws = true;
+                    asm_opts.allow_inline_draws = true;
                     asm_opts.allow_span_occlusion = true;
                     asm_opts.snapshot_top_spans = (work->copy == nullptr);
                     asm_opts.strict_compute_cond_sync = strict_compute_sync;
@@ -1205,10 +1214,12 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             gvd_all_covered ||
             (zero_cp_will_exec && pending_plan != nullptr &&
              pending_plan->indirect_draws == 0u &&
-             pending_plan->inline_predicated_draws == 0u);
+             pending_plan->inline_predicated_draws == 0u &&
+             pending_plan->inline_uncovered_draws == 0u);
         const bool provisional_direct_covered =
             zero_cp_will_exec && pending_plan != nullptr &&
             pending_plan->inline_predicated_draws == 0u &&
+            pending_plan->inline_uncovered_draws == 0u &&
             pending_plan->mirror_summary.valid;
         const bool provisional_skip_shadow =
             on_demand_admit || (gvd_shadow_skip && provisional_gvd_all_covered);
@@ -1313,16 +1324,20 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             }
             if (pending_plan->Covered()) {
                 if (zero_cp_will_exec && pending_plan->indirect_draws == 0u &&
-                    pending_plan->inline_predicated_draws == 0u) {
+                    pending_plan->inline_predicated_draws == 0u &&
+                    pending_plan->inline_uncovered_draws == 0u) {
                     gvd_all_covered = true;
                 }
                 work->zero_cp_plan = std::move(pending_plan);
+            } else {
+                tls_reusable_plan = std::move(pending_plan);
             }
         }
 
         const bool zero_cp_direct_covered =
             zero_cp_will_exec && work->zero_cp_plan != nullptr &&
             work->zero_cp_plan->inline_predicated_draws == 0u &&
+            work->zero_cp_plan->inline_uncovered_draws == 0u &&
             work->zero_cp_plan->mirror_summary.valid;
         const bool skip_shadow = on_demand_admit || (gvd_shadow_skip && gvd_all_covered);
 

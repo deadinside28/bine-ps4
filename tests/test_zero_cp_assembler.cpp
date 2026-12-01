@@ -3772,6 +3772,29 @@ int main() {
         assert(sim_ind == base_va + 0x400ull);
         assert(sim_regs[Reg::VgtNumIndices] == 36u);
     }
+    {
+        // Regression test: allow_inline_draws emits PlanOpKind::InlineDraw instead of UncoveredDraw.
+        std::vector<u32> dcb;
+        EmitPkt(dcb, Op::DrawIndexAuto, {12u, 0u});
+        ZeroCpCeState ce{};
+        AssembleOptions opts{};
+        opts.require_hook_records = false;
+        opts.allow_inline_draws = true;
+        AssembledSubmissionPlan plan{};
+        AssembleSubmissionPlan(0x200000ull, dcb, {}, {}, {}, ce, opts, plan);
+        assert(plan.Covered());
+        assert(plan.inline_uncovered_draws == 1u);
+        bool saw_inline = false;
+        for (const PlanOp& op : plan.ops) {
+            if (op.kind == PlanOpKind::InlineDraw) {
+                saw_inline = true;
+            }
+        }
+        assert(saw_inline);
+        plan.ClearForReuse();
+        assert(plan.inline_uncovered_draws == 0u);
+        assert(plan.ops.empty());
+    }
     std::puts("PASS: zero-cp-assembler-test");
     return 0;
 }

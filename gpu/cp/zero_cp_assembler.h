@@ -99,6 +99,7 @@ enum class PlanOpKind : std::uint8_t {
     PredicatedDrawSkipped = 21,///< Skipped predicated draw/dispatch (`aux0=skipped, aux1=top_draws`)
     InlinePredicatedDraw = 22, ///< Predicated direct draw evaluated to `KnownDraw` (`dcb_off`)
     DrawIndirect = 23,         ///< Indirect draw (`flags=op, a0=args_va, a1=cnt_va, aux0=off, aux1=cnt`)
+    InlineDraw = 24,           ///< Uncovered direct draw executed inline (`dcb_off`)
 };
 
 /// `PlanOp::slice_info` bit 0: when set, `dcb_off` indexes `plan.ib_words` instead of `work.dcb`.
@@ -344,6 +345,8 @@ struct AssembleOptions {
     bool allow_predication = false;
     /// Enable `Op::DrawIndirect*` (`0x24`, `0x25`, `0x2C`, `0x38`, `0x9D`) as `PlanOpKind::DrawIndirect`.
     bool allow_indirect_draws = false;
+    /// Emit `PlanOpKind::InlineDraw` for uncovered direct draws instead of failing with `UncoveredDraw`.
+    bool allow_inline_draws = false;
     /// Allow `Op::EventWrite` (`ZPASS_DONE` / `PIXEL_PIPE_STAT_DUMP`) coalesced inside a
     /// continuing `GameVkDirect` secondary command buffer (`PlanOpKind::ExecuteSpan`), tracking
     /// its GPU counter writes in `mem_events` / `exported_writes` (`P2-2`).
@@ -411,6 +414,7 @@ struct AssembledSubmissionPlan {
     std::uint32_t span_draws = 0;
     std::uint32_t indirect_draws = 0;
     std::uint32_t inline_predicated_draws = 0;
+    std::uint32_t inline_uncovered_draws = 0;
     std::uint32_t ccb_dumps = 0;
     std::uint32_t ib_calls = 0;
     std::uint32_t ib_chains = 0;
@@ -464,6 +468,54 @@ struct AssembledSubmissionPlan {
     std::uint32_t final_de_count = 0;
 
     [[nodiscard]] bool Covered() const noexcept { return uncovered == UncoveredReason::None; }
+
+    void ClearForReuse() noexcept {
+        uncovered = UncoveredReason::None;
+        uncovered_dcb_off = 0;
+        uncovered_opcode = 0;
+        guest_dcb_addr = 0;
+        dcb_dwords = 0;
+        ccb_dwords = 0;
+        assemble_ns = 0;
+        total_draws = 0;
+        span_draws = 0;
+        indirect_draws = 0;
+        inline_predicated_draws = 0;
+        inline_uncovered_draws = 0;
+        ccb_dumps = 0;
+        ib_calls = 0;
+        ib_chains = 0;
+        cond_exec_evaluated = 0;
+        cond_exec_skipped = 0;
+        predicated_skipped = 0;
+        summarized_spans = 0;
+        summarized_dwords = 0;
+        had_clear_state = false;
+        has_final_indirect_args = false;
+        final_predication_active = false;
+        has_compute_dispatch = false;
+        final_indirect_args_addr = 0;
+        spans.clear();
+        ops.clear();
+        op_aux_offs.clear();
+        aux_words.clear();
+        reg_deltas.clear();
+        cs_deltas.clear();
+        extent_hints.clear();
+        ib_words.clear();
+        walk_slices.clear();
+        final_vgt_dma_base_hi = 0;
+        final_cp_strmout_cntl = 0;
+        exported_writes.clear();
+        exported_write_bytes.clear();
+        mirror_summary = {};
+        lib_set_reg_tickets.clear();
+        ccb_staging_bytes.clear();
+        final_ce_ram.reset();
+        final_ce_dst_base = 0;
+        final_ce_count = 0;
+        final_de_count = 0;
+    }
 };
 
 /// Builds a complete `AssembledSubmissionPlan` from `(dcb_words, ccb_words)`, recorded draw
@@ -728,5 +780,6 @@ void NoteZeroCpCopyAndCcbSavings(bool skipped_copy, std::uint64_t bytes_saved,
 [[nodiscard]] ZeroCpAssemblerStats GetAssemblerStats() noexcept;
 void ResetAssemblerStatsForTest() noexcept;
 void ReportZeroCpAssembler() noexcept;
+void ReportZeroCpPeriodic() noexcept;
 
 } // namespace BbCp::ZeroCp

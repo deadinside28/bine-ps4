@@ -1049,6 +1049,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
         case ZeroCp::PlanOpKind::DispatchIndirect:
         case ZeroCp::PlanOpKind::DrawIndirect:
         case ZeroCp::PlanOpKind::InlinePredicatedDraw:
+        case ZeroCp::PlanOpKind::InlineDraw:
         case ZeroCp::PlanOpKind::EventWriteOcclusion:
         case ZeroCp::PlanOpKind::EventWriteEos:
         case ZeroCp::PlanOpKind::EventWriteEop:
@@ -1162,7 +1163,8 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 }
                 break;
             }
-            case ZeroCp::PlanOpKind::InlinePredicatedDraw: {
+            case ZeroCp::PlanOpKind::InlinePredicatedDraw:
+        case ZeroCp::PlanOpKind::InlineDraw: {
                 count_non_draw = false;
                 const Op dop = static_cast<Op>(op.aux0);
                 const u64 draw_gva = op.a0 != 0 ? op.a0 : gva;
