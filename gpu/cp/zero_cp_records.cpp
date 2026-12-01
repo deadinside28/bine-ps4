@@ -118,18 +118,6 @@ std::vector<PendingAddrRecord> g_addr_records;
     return RecordsMode::Off;
 }
 
-[[nodiscard]] bool ParseAssemblerWantedEnv() noexcept {
-    const char* v = bb_env("BB_ZERO_CP_ASSEMBLER");
-    if (v == nullptr || v[0] == '\0') {
-        v = bb_env("BB_ZERO_CP");
-    }
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 ||
-        std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
-        return false;
-    }
-    return true;
-}
-
 struct TlsPendingShadowDraws {
     std::vector<std::uint64_t> addrs{};
     ConsumeRecordedDrawFn consume_fn = nullptr;
@@ -255,11 +243,7 @@ bool RecordsEnabled() noexcept { return GetRecordsMode() != RecordsMode::Off; }
 bool RecordsVerify() noexcept { return GetRecordsMode() == RecordsMode::Verify; }
 
 bool RecordsCaptureWanted() noexcept {
-    if (RecordsEnabled()) {
-        return true;
-    }
-    static const bool asm_env = ParseAssemblerWantedEnv();
-    return asm_env;
+    return RecordsEnabled();
 }
 
 void SetRecordsModeForTest(RecordsMode mode) noexcept {

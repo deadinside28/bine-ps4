@@ -1122,12 +1122,16 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         if (ZeroCp::RecordsCaptureWanted() || zero_cp_asm) {
             std::vector<ZeroCp::DcbNonDrawRecord> hook_records;
             const bool clean_records =
-                ZeroCp::OnSubmitGfxRecords(guest_dcb_addr, dcb, hook_records);
+                ZeroCp::RecordsCaptureWanted()
+                    ? ZeroCp::OnSubmitGfxRecords(guest_dcb_addr, dcb, hook_records)
+                    : true;
             const u64 guest_ccb_addr =
                 reinterpret_cast<u64>(work->copy ? work->copy->guest_ccb : guest_ccb_span.data());
             std::vector<ZeroCp::CcbHookRecord> ccb_records;
             const bool clean_ccb_records =
-                ZeroCp::OnSubmitGfxCcbRecords(guest_ccb_addr, ccb, ccb_records);
+                ZeroCp::RecordsCaptureWanted()
+                    ? ZeroCp::OnSubmitGfxCcbRecords(guest_ccb_addr, ccb, ccb_records)
+                    : true;
             if (zero_cp_asm) {
                 std::vector<ZeroCp::ZeroCpSpanSlice> span_slices;
                 std::vector<ZeroCp::SpanZeroCpSummary> span_summaries;
@@ -1176,7 +1180,8 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     asm_opts.allow_indirect_draws = true;
                     asm_opts.allow_inline_draws = true;
                     asm_opts.allow_span_occlusion = true;
-                    asm_opts.snapshot_top_spans = (work->copy == nullptr);
+                    asm_opts.snapshot_top_spans =
+                        (work->copy == nullptr && work->direct_spans == nullptr);
                     asm_opts.strict_compute_cond_sync = strict_compute_sync;
                     asm_opts.cond_exec_legacy = CondExecLegacy();
                     asm_opts.initial_predication_active = submit_predication_active;

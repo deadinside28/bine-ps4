@@ -1004,12 +1004,24 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 if (rasterizer != nullptr) {
                     BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
                 }
-                if (have_immutable_words) {
+                const u32* fallback_ptr = span_ptr;
+                u32 fallback_rem = max_rem;
+                bool can_fallback = have_immutable_words;
+                if (!can_fallback && !op_from_ib && sp.dcb_off + sp.dwords <= work.dcb.size()) {
+                    const u32* const live_ptr = work.dcb.data() + sp.dcb_off;
+                    const u32 first_type = live_ptr[0] >> 30;
+                    if (first_type == 2u || first_type == 3u) {
+                        fallback_ptr = live_ptr;
+                        fallback_rem = u32(work.dcb.size()) - sp.dcb_off;
+                        can_fallback = true;
+                    }
+                }
+                if (can_fallback) {
                     Level synth_level =
                         use_staged_span
-                            ? Level{span_ptr,
-                                    span_ptr,
-                                    span_ptr + max_rem,
+                            ? Level{fallback_ptr,
+                                    fallback_ptr,
+                                    fallback_ptr + fallback_rem,
                                     0,
                                     hash && top,
                                     true,
@@ -1020,8 +1032,8 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                                     work.stamp,
                                     {}}
                             : make_op_level(op);
-                    synth_level.at = span_ptr;
-                    const u32* const span_end = span_ptr + sp.dwords;
+                    synth_level.at = fallback_ptr;
+                    const u32* const span_end = fallback_ptr + sp.dwords;
                     while (synth_level.at < span_end) {
                         const u32 shdr = *synth_level.at;
                         if ((shdr >> 30) == 2u) {
