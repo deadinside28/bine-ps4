@@ -81,8 +81,13 @@ per frame reported, code game-agnostic. Bloodborne only until the bine release.
 4. **Switch.** The CP skips fully covered submissions. Coverage verdict per *submission*, every
    packet, not only draws (today `cov.all_covered` only counts draws,
    `gpu/render/game_vk_recorder.cpp:1938`). First submissions without CE and without
-   GPU-label waits, then the rest. CE: parse the CCB (~4 k words/frame) in the assembler and use
-   versioned DumpConstRam snapshots — no CPU waits on the GPU.
+   GPU-label waits, then the rest (including `ZeroCpInFlightTracker` inter-submission/ASC label
+   tracking and all 5 `DrawIndirect*` opcodes). CE: parse the CCB (~4 k words/frame) in the
+   assembler and use versioned DumpConstRam snapshots — no CPU waits on the GPU. On covered
+   Zero-CP plans (`P2-1`), `SubmitGfx` bypasses `draw_prep_build`, `BbGameAsync::ObserveSubmission`,
+   and `BbGnmReady::ObserveSubmission` full-DCB PM4 scans via O(delta) `MirrorSummary` fast-forwarding
+   (with non-destructive `IsLibSetReg` ticket capture so any uncovered/new-shader submission runs
+   the full Stage A compilation and Ready publication pipeline without starvation).
 5. **Cheaper recording.** Resolve the pipeline on program change instead of per draw
    (memo keyed by programs + static version); copy cached 384-byte prep rows on DrawCache hits
    instead of rebuilding them; move remaining static state to dynamic state (depth write,

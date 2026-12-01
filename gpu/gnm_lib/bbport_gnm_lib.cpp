@@ -84,7 +84,7 @@ constexpr std::uint32_t kCoveredElsewhereCount =
     sizeof(kCoveredElsewhere) / sizeof(kCoveredElsewhere[0]);
 
 // bbport_gnm_needed.inc has 42 entries; plus R2 hook-direct dcb.* entries.
-constexpr std::uint32_t kMaxImplementations = 128;
+constexpr std::uint32_t kMaxImplementations = 256;
 static_assert(kMaxImplementations >= kNeededCount,
               "kMaxImplementations must hold all entries of bbport_gnm_needed.inc");
 Implementation g_implementations[kMaxImplementations];

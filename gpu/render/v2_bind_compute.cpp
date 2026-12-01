@@ -780,6 +780,21 @@ void MaybePrintRates() {
 
 namespace ShaderV2Compute {
 
+bool CanMemoizeCompute(const Shader::Info& info, std::span<const u32> code) noexcept {
+    if (!info.images.empty() || !info.samplers.empty() || PagedBuffer(info)) {
+        return false;
+    }
+    for (const auto& b : info.buffers) {
+        if (b.is_formatted) {
+            return false;
+        }
+    }
+    if (ShaderV2::TableFormatsState(info, code) != 0) {
+        return false;
+    }
+    return true;
+}
+
 void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
               std::span<const u32> code, const Instance& instance,
               const Shader::Profile& profile, u64& compute_key) {

@@ -476,7 +476,7 @@ SDL3, glslang) или кросс-сборкой из Linux через llvm-mingw
 
 ## Благодарности и лицензии
 
-bbport распространяется по **GNU GPL v2 или новее** ([LICENSE](../../LICENSE)) — в нём код shadPS4
+bbport (`bine-ps4`) распространяется по **GNU GPL v3 или новее (`GPL-3.0-or-later`)** ([LICENSE](../../LICENSE)) — в нём историческое наследие shadPS4
 (GPL-2.0-or-later). Если используете код bbport: сохраняйте уведомления об авторских правах и
 лицензии (`SPDX-FileCopyrightText: Copyright 2026 bbport contributors` в начале файлов) и
 [NOTICE](../../NOTICE), и укажите, откуда код, со ссылкой на этот репозиторий. Сторонние компоненты сохраняют свои лицензии:

@@ -269,6 +269,16 @@ void Instance::ReadProperties() {
                 bine_driver.driverName.data(),
                 DriverVersionString(driver_id, properties.driverVersion).c_str(),
                 bine_driver.driverInfo.data(), VersionString(properties.apiVersion).c_str());
+    if (driver_id == vk::DriverId::eMesaRadv) {
+        const u32 radv_major = VK_API_VERSION_MAJOR(properties.driverVersion);
+        const u32 radv_minor = VK_API_VERSION_MINOR(properties.driverVersion);
+        if (radv_major < 26u || (radv_major == 26u && radv_minor < 2u)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Mesa RADV {}.{} is older than 26.2.0: known GPU hangs exist with GPL, "
+                        "secondary command buffers, and NULL PS depth passes",
+                        radv_major, radv_minor);
+        }
+    }
     if (ImitateNvidia()) {
         driver_id = vk::DriverId::eNvidiaProprietary;
         properties.limits.minStorageBufferOffsetAlignment =

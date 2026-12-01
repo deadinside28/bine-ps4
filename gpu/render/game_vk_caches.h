@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "platform/ps4_core_api.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_directory.h"
 #include "resources/ready_value_epoch.h"
 #include "shader/abi_v2/ready.h"
@@ -292,12 +293,13 @@ struct PipeMemo {
         u64 formats_hash = 0;
         u64 witness = 0;
         bool motion = false;
+        u64 indirect_key = 0;
 
         bool operator==(const ExactKey& o) const noexcept {
             return vs == o.vs && ps == o.ps && hs == o.hs && ds == o.ds && gs == o.gs &&
                    static_hash == o.static_hash && fetch_addr == o.fetch_addr &&
                    formats_hash == o.formats_hash && witness == o.witness &&
-                   motion == o.motion;
+                   motion == o.motion && indirect_key == o.indirect_key;
         }
     };
 
@@ -333,6 +335,9 @@ struct PipeMemo {
         h = ResCache::Mix64(h, key.formats_hash ^ (key.motion ? 1ull : 0ull));
         if (key.witness != 0) {
             h = ResCache::Mix64(h, key.witness);
+        }
+        if (key.indirect_key != 0) {
+            h = ResCache::Mix64(h, key.indirect_key);
         }
         return u32(h ^ (h >> 32)) & (kExactSlots - 1u);
     }
@@ -620,6 +625,7 @@ struct DrawCache {
         ResCache::Epoch res_epoch{};
         DrawResTags res_tags{};
         HostRowIndices host_indices{};
+        CachedPrepRowTemplate prep_template{};
         const PublishedPipeline* pub = nullptr;
         PipelineRenderingFormats formats{};
         u64 draw_ready_req_seq = 0;

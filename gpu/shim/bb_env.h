@@ -56,6 +56,7 @@ static const BbEnvReadyPreset bb_env_ready_preset_entries[] = {
     {"BB_V2_READY_UNIFORM_INDEX", "1"},
     {"BB_V2_READY_LAZY_SHARP", "1"},
     {"BB_V2_READY_FLAT_ROOTS", "1"},
+    {"BB_V2_READY_NESTED_SRT", "1"},
     {"BB_V2_GPU_FLAT_PREP", "1"},
     // One-prep-per-thin-pass was the largest Ready cost outside the shaders on the Bloodborne
     // D0 G-buffer (6.26 ms/frame, +12.9 % FPS); the 2026-11-23 Deck series verified the host row
@@ -104,10 +105,39 @@ static inline void bb_env_apply_ready_preset(void) {
     for (size_t i = 0; i < sizeof(bb_env_ready_preset_entries) / sizeof(bb_env_ready_preset_entries[0]);
          ++i) {
         const BbEnvReadyPreset* entry = &bb_env_ready_preset_entries[i];
+#ifndef _WIN32
         if (getenv(entry->name) == NULL) {
             setenv(entry->name, entry->value, 0);
         }
+#else
+        if (getenv(entry->name) == NULL) {
+            _putenv_s(entry->name, entry->value);
+        }
+#endif
     }
+}
+
+/// Applies non-overwriting `(name, value)` defaults (e.g. from a selected game profile) and
+/// expands `BB_V2_READY=full` if newly seeded. Explicit user environment variables always win.
+static inline void bb_env_apply_defaults(const BbEnvReadyPreset* defs, size_t count) {
+    if (defs == NULL || count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (defs[i].name == NULL || defs[i].value == NULL) {
+            continue;
+        }
+#ifndef _WIN32
+        if (getenv(defs[i].name) == NULL) {
+            setenv(defs[i].name, defs[i].value, 0);
+        }
+#else
+        if (getenv(defs[i].name) == NULL) {
+            _putenv_s(defs[i].name, defs[i].value);
+        }
+#endif
+    }
+    bb_env_apply_ready_preset();
 }
 
 /// The variable's text, or NULL when it is not set. The first read in a translation unit also

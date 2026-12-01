@@ -227,7 +227,7 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
         auto& bine_image = texture_cache.GetImage(image_id);
         bine_image.BindingState().is_target = 1u;
         if (bine_regs.depth_control.depth_write_enable ||
-            (bine_image.info.props.has_stencil && bine_regs.depth_control.stencil_enable)) {
+            (bine_image.info.props.has_stencil && GameVkDirect::EffectiveStencilWrites(bine_regs))) {
             V2Ready::NoteWrittenTarget(image_id);
         }
     } else {
@@ -1029,7 +1029,8 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
     // while depth writes are off.
     const bool bine_hasStencil = bine_image.info.props.has_stencil;
     const bool bine_storage = bine_desc.view_info.is_storage;
-    const bool bine_stencilWrite = bine_hasStencil && bine_regs.depth_control.stencil_enable && !bine_storage;
+    const bool bine_stencilWrite =
+        bine_hasStencil && GameVkDirect::EffectiveStencilWrites(bine_regs) && !bine_storage;
     if (bine_regs.depth_control.depth_write_enable || bine_stencilWrite || bine_isDepthClear ||
         bine_isStencilClear) {
         V2Ready::NoteWrittenTarget(bine_imageId);

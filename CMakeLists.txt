@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright 2026 bine contributors
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Standalone root build for bine-ps4 (`libbine_ps4.so` / `bine_ps4.dll`).
 # Compiles strictly against `bine-sdk` (`-DBINE_SDK_DIR=...` or `find_package(BineSdk)`)
 # with zero internal `bine` headers and zero `-Wl,--allow-shlib-undefined`.
@@ -62,8 +62,35 @@ target_compile_options(camera-matrices-test PRIVATE -UNDEBUG -Wall -Wextra -Werr
 target_include_directories(camera-matrices-test PRIVATE .)
 add_test(NAME camera-matrices-test COMMAND camera-matrices-test)
 
+add_executable(zero-cp-records-test
+    tests/test_zero_cp_records.cpp
+    gpu/cp/zero_cp_records.cpp)
+target_compile_options(zero-cp-records-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(zero-cp-records-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+add_test(NAME zero-cp-records-test COMMAND zero-cp-records-test)
+
+add_executable(zero-cp-assembler-test
+    tests/test_zero_cp_assembler.cpp
+    gpu/cp/zero_cp_assembler.cpp
+    gpu/cp/zero_cp_records.cpp)
+target_compile_options(zero-cp-assembler-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(zero-cp-assembler-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+add_test(NAME zero-cp-assembler-test COMMAND zero-cp-assembler-test)
+
 find_package(Boost REQUIRED)
 find_package(fmt REQUIRED)
+
+add_executable(dcb-dirty-row-cache-test
+    tests/test_dcb_dirty_and_row_cache.cpp
+    gpu/gcn/formats.cpp
+    gpu/gcn/regs.cpp)
+target_compile_options(dcb-dirty-row-cache-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(dcb-dirty-row-cache-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+target_link_libraries(dcb-dirty-row-cache-test PRIVATE fmt::fmt)
+add_test(NAME dcb-dirty-row-cache-test COMMAND dcb-dirty-row-cache-test)
 find_package(magic_enum QUIET)
 if (NOT magic_enum_FOUND)
     include(FetchContent)
@@ -642,6 +669,26 @@ if (_bine_ps4_full_engine)
     endfunction()
     add_ps4_diagnostic(decode-check decode_check)
     add_ps4_diagnostic(v2-features v2_features)
+
+    add_executable(game-vk-hook-direct-test
+        tests/test_game_vk_hook_direct.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(game-vk-hook-direct-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(game-vk-hook-direct-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(game-vk-hook-direct-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME game-vk-hook-direct-test COMMAND game-vk-hook-direct-test)
+
+    add_executable(zero-cp-mirror-fast-forward-test
+        tests/test_zero_cp_mirror_fast_forward.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(zero-cp-mirror-fast-forward-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(zero-cp-mirror-fast-forward-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(zero-cp-mirror-fast-forward-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME zero-cp-mirror-fast-forward-test COMMAND zero-cp-mirror-fast-forward-test)
 
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)

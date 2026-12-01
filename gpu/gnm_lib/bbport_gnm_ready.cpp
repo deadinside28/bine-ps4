@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "cp/zero_cp_assembler.h"
 
 #include <algorithm>
 #include <array>
@@ -2027,6 +2028,67 @@ void RunScanTask(void* context) noexcept {
     static_cast<ScanTask*>(context)->Run();
 }
 
+void ApplyZeroCpMirrorSummaryLocked(CpMirror& m, const BbCp::ZeroCp::MirrorSummary& summary,
+                                    std::span<const u64> lib_tickets) noexcept {
+    for (const u64 ticket : lib_tickets) {
+        (void)ConsumeLibSetReg(ticket);
+    }
+    const bool rollover_in = m.cp_rollover_pending;
+    m.cp_rollover_pending = false;
+    m.lib_nop_pending = false;
+    m.from_rollover = false;
+    m.nop_dwords = 0;
+
+    if (rollover_in && summary.used_initial_rollover != 0u) {
+        g_rollover_set_regs.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (summary.had_clear_state) {
+        ApplyClearState(m);
+    }
+    for (const auto& d : summary.sh_deltas) {
+        if (d.word < kShWords) {
+            m.sh[d.word] = d.value;
+            SetValid(m, d.word);
+        }
+    }
+    u16* const stage_masks[6] = {
+        &m.ps_ud_lib_mask, &m.vs_ud_lib_mask, &m.gs_ud_lib_mask,
+        &m.es_ud_lib_mask, &m.hs_ud_lib_mask, &m.ls_ud_lib_mask,
+    };
+    for (std::size_t s = 0; s < 6u; ++s) {
+        const u16 written = summary.ud_written[s];
+        if (written == 0u) {
+            continue;
+        }
+        const u16 lib_bits = static_cast<u16>(
+            summary.ud_lib_set[s] | (rollover_in ? summary.ud_from_initial_rollover[s] : 0u));
+        *stage_masks[s] =
+            static_cast<u16>((*stage_masks[s] & ~written) | (lib_bits & written));
+    }
+    if (BinePs4::Ready()->ready_geom_tess_wanted() != 0 && summary.has_stage_enable != 0u) {
+        m.stage_enable = summary.stage_enable;
+        m.stage_enable_known = true;
+    }
+    if (summary.end_nop_pending != 0u || summary.end_boundary_lib_ticket != 0u ||
+        (rollover_in && summary.initial_rollover_reaches_end != 0u)) {
+        m.cp_rollover_pending = true;
+    }
+}
+
+struct FastForwardMirrorTask {
+    BbCp::ZeroCp::MirrorSummary summary{};
+    std::vector<u64> lib_tickets{};
+
+    void Run() noexcept {
+        std::scoped_lock lock{g_sub_mutex};
+        ApplyZeroCpMirrorSummaryLocked(g_mirror, summary, lib_tickets);
+    }
+};
+
+void RunFastForwardMirrorTask(void* context) noexcept {
+    static_cast<FastForwardMirrorTask*>(context)->Run();
+}
+
 } // namespace
 
 const char* SlotRefusalName(SlotRefusal reason) noexcept {
@@ -2891,6 +2953,44 @@ void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb
     }
 }
 
+void FastForwardFromZeroCp(const BbCp::ZeroCp::MirrorSummary& summary,
+                           std::span<const u64> lib_tickets, u64 submit_stamp,
+                           bool force_mirror_when_record_admit) noexcept {
+    if (!Wanted() || !summary.valid || BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
+        return;
+    }
+    g_submissions.fetch_add(1, std::memory_order_relaxed);
+    if (RecordAdmissionActive()) {
+        g_scan_skipped.fetch_add(1, std::memory_order_relaxed);
+        g_scan_mode.store(int(BbGnmReadyQueue::Mode::Off), std::memory_order_release);
+        if (force_mirror_when_record_admit) {
+            std::scoped_lock lock{g_sub_mutex};
+            ApplyZeroCpMirrorSummaryLocked(g_mirror, summary, lib_tickets);
+            g_record_mirror_updates.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    const BbGnmReadyQueue::Mode mode = EffectiveScanMode(BbGnmReadyQueue::Wanted());
+    g_scan_mode.store(int(mode), std::memory_order_release);
+    g_scan_skipped.fetch_add(1, std::memory_order_relaxed);
+    if (mode == BbGnmReadyQueue::Mode::Off) {
+        std::scoped_lock lock{g_sub_mutex};
+        ApplyZeroCpMirrorSummaryLocked(g_mirror, summary, lib_tickets);
+        return;
+    }
+    // `Mode::Async`: serialize the O(delta) mirror update + `ConsumeLibSetReg` behind any earlier
+    // queued `ScanTask` and advance `BbGnmReadyQueue`'s completed stamp to `submit_stamp` with
+    // zero DCB copy or PM4 decode!
+    auto task = std::make_shared<FastForwardMirrorTask>();
+    task->summary = summary;
+    task->lib_tickets.assign(lib_tickets.begin(), lib_tickets.end());
+    BbGnmReadyQueue::Job job;
+    job.stamp = submit_stamp;
+    job.run = &RunFastForwardMirrorTask;
+    job.context = std::move(task);
+    BbGnmReadyQueue::Enqueue(std::move(job));
+}
+
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     // BB_V2_READY_TRACE_UNADMITTED: the refusal is thread-local and only read by the census when
     // the flag is on, so the writes below are behind this cached check (off: no TLS write).
@@ -3707,6 +3807,23 @@ void SetScanOffCapturedForTest(int wanted) noexcept {
 
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept {
     g_sharp_hooks_mask.store(sharp_hook_mask, std::memory_order_release);
+}
+
+bool GetMirrorStateForTest(u32 sh_idx, u32& out_val, u16& out_ps_lib, u16& out_vs_lib,
+                           u32& out_stage_en, bool& out_stage_en_known,
+                           bool& out_rollover) noexcept {
+    std::scoped_lock lock{g_sub_mutex};
+    out_ps_lib = g_mirror.ps_ud_lib_mask;
+    out_vs_lib = g_mirror.vs_ud_lib_mask;
+    out_stage_en = g_mirror.stage_enable;
+    out_stage_en_known = g_mirror.stage_enable_known;
+    out_rollover = g_mirror.cp_rollover_pending;
+    if (!IsValid(g_mirror, sh_idx)) {
+        out_val = 0;
+        return false;
+    }
+    out_val = g_mirror.sh[sh_idx];
+    return true;
 }
 
 } // namespace BbGnmReady

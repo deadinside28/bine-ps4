@@ -446,7 +446,7 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                           is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
         }
     }
-    if ((span.has_mirror_ib || span.has_mirror_vb) &&
+    if ((span.has_mirror_ib || span.has_mirror_vb || span.has_mirror_indirect) &&
         memory.ValidVersion() != span.expected_valid_version) {
         const bool is_vb = span.has_mirror_vb;
         if (ReportEnabled()) {
@@ -575,7 +575,13 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
             }
         }
     }
-    if (scheduler.HasCarriedScope() && !span.inherited_queries) {
+    if (!span.occlusion_events.empty() || !span.occlusion_query_slots.empty()) {
+        if (!Rasterizer::OcclusionTranslated() ||
+            (rasterizer.IsOcclusionQueryOpen() && !span.occlusion_covers_all_draws)) {
+            ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "span_inline_occlusion");
+            return reject(ExecuteReject::Other);
+        }
+    } else if (scheduler.HasCarriedScope() && !span.inherited_queries) {
         ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "carried_scope");
         return reject(ExecuteReject::Other);
     }
@@ -602,10 +608,17 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                             V2Ready::PublishedEpoch(), detail);
         return reject(ExecuteReject::Epoch);
     }
+    const bool had_ind_args = span.has_indirect_args;
+    const u64 final_ind_args = span.final_indirect_args;
     if (rasterizer.ExecuteGameVkSpan(span)) {
+        if (had_ind_args) {
+            cp.SetIndirectArgsAddr(final_ind_args);
+        }
         preamble_guard.committed = true;
         return true;
     }
+    rasterizer.FlushPendingGameVkSpans();
+    ReleaseUnusedSpan(span);
     return false;
 }
 

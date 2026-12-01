@@ -5,6 +5,9 @@
 
 #include "cp/command_processor.h"
 #include "cp/cp_pm4.h"
+#include "cp/gnm_direct_tag.h"
+#include "platform/gnm/gnm_init_state.h"
+#include "platform/gnm/gnm_pm4.h"
 #include "render/game_vk_hook_direct.h"
 #include "render/game_vk_stream.h"
 
@@ -391,7 +394,457 @@ void TestResetOnSubmitClearsKnownAndExpectedNext() {
           "ResetHookDirectFromStream clears known bits and expected_next_cmdptr on submit reset");
 }
 
+void TestUpdateShaderPreservesContextRegs() {
+    ResetHookDirectCountersForTest();
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    HookDirectStream hd{};
+    std::array<u32, 256> dcb_buf{};
+    const u64 begin = reinterpret_cast<u64>(dcb_buf.data());
+    const u64 end = begin + dcb_buf.size() * 4u;
+    u64 cursor = begin;
+
+    // Seed initial VS/PS/GS context registers via non-update Set*Shader
+    const std::array<u32, 7> vs_init{0x80001000u, 0u, 0x40u, 0x80u, 0x1111u, 0x2222u, 0x3333u};
+    HookDirectSetVsShader(hd, begin, end, cursor, vs_init.data(), 0u, false, &ref);
+    cursor += 116u;
+    Check(hd.expected_next_cmdptr == cursor, "SetVsShader advances 116B");
+
+    // updateVsShader emits Op::Nop for context regs -> must update PGM/RSRC but preserve context!
+    const std::array<u32, 7> vs_upd{0x80009000u, 0u, 0x80u, 0xC0u, 0x9999u, 0xAAAAu, 0xBBBBu};
+    HookDirectSetVsShader(hd, begin, end, cursor, vs_upd.data(), 0u, true, &ref);
+    cursor += 116u;
+    Check(hd.expected_next_cmdptr == cursor, "UpdateVsShader advances 116B");
+    Check(hd.shadow.reg_array[0x2C48u] == 0x80009000u, "UpdateVsShader updates PGM_LO");
+    Check(hd.shadow.reg_array[0xA207u] == 0x3333u &&
+              hd.shadow.reg_array[0xA1B1u] == 0x1111u &&
+              hd.shadow.reg_array[0xA1C3u] == 0x2222u,
+          "UpdateVsShader preserves context regs emitted as EmitUpdate NOPs");
+
+    // SetPsShader350 followed by UpdatePsShader350
+    const std::array<u32, 12> ps_init{0x80002000u, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 0x10u, 0xFu};
+    HookDirectSetPsShader(hd, begin, end, cursor, ps_init.data(), false, true, 160u, &ref);
+    cursor += 160u;
+    const std::array<u32, 12> ps_upd{0x80007000u, 0u, 9u, 10u, 99u, 98u, 97u, 96u, 95u, 94u, 93u, 0x3u};
+    HookDirectSetPsShader(hd, begin, end, cursor, ps_upd.data(), true, true, 160u, &ref);
+    cursor += 160u;
+    Check(hd.expected_next_cmdptr == cursor, "UpdatePsShader350 advances 160B");
+    Check(hd.shadow.reg_array[0x2C08u] == 0x80007000u, "UpdatePsShader350 updates PGM_LO");
+    Check(hd.shadow.reg_array[0xA203u] == 0x10u && hd.shadow.reg_array[0xA08Fu] == 0xFu,
+          "UpdatePsShader350 preserves DB_SHADER_CONTROL and CB_SHADER_MASK");
+
+    // UpdatePsShader350(nullptr): clears PGM_LO, preserves DB_SHADER_CONTROL, sets CB_SHADER_MASK=0xF
+    HookDirectSetPsShader(hd, begin, end, cursor, nullptr, true, true, 160u, &ref);
+    cursor += 160u;
+    Check(hd.shadow.reg_array[0x2C08u] == 0u && hd.shadow.reg_array[0xA203u] == 0x10u &&
+              hd.shadow.reg_array[0xA08Fu] == 0xFu,
+          "UpdatePsShader350(nullptr) matches gnm_commands.cpp PsShader(nullptr, update=true, sdk350=true)");
+
+    // SetGsShader followed by UpdateGsShader
+    const std::array<u32, 7> gs_init{0x80003000u, 0u, 1u, 2u, 0x55u, 0x66u, 0x77u};
+    HookDirectSetGsShader(hd, begin, end, cursor, gs_init.data(), false, &ref);
+    cursor += 116u;
+    const std::array<u32, 7> gs_upd{0x80004000u, 0u, 3u, 4u, 0xCCu, 0xDDu, 0xEEu};
+    HookDirectSetGsShader(hd, begin, end, cursor, gs_upd.data(), true, &ref);
+    cursor += 116u;
+    Check(hd.shadow.reg_array[0x2C88u] == 0x80004000u && hd.shadow.reg_array[0xA29Bu] == 0x66u,
+          "UpdateGsShader updates PGM_LO and preserves context regs");
+}
+
+void TestUserDataRegionAndShaderPacketBytes() {
+    const std::array<u32, 6> region_vals{1u, 2u, 3u, 4u, 5u, 6u};
+    Check(UserDataRegionPacketBytes(2u, 6u, region_vals.data()) == (4u + 6u) * 4u,
+          "setUserDataRegion packet bytes == (4 + count) * 4");
+    Check(UserDataRegionPacketBytes(14u, 4u, region_vals.data()) == 0u,
+          "setUserDataRegion overflow slot returns 0");
+    Check(UserDataRegionPacketBytes(0u, 0u, region_vals.data()) == 0u,
+          "setUserDataRegion zero count returns 0");
+
+    const std::array<u32, 7> valid_vs{0x80001000u, 0u, 0x40u, 0x80u, 0u, 4u, 0u};
+    const std::array<u32, 7> bad_hi_vs{0x80001000u, 1u, 0x40u, 0x80u, 0u, 4u, 0u};
+    Check(VsShaderPacketBytes(valid_vs.data(), 0u) == 116u, "VsShaderPacketBytes valid == 116B");
+    Check(VsShaderPacketBytes(nullptr, 0u) == 0u, "VsShaderPacketBytes nullptr == 0B");
+    Check(VsShaderPacketBytes(bad_hi_vs.data(), 0u) == 0u, "VsShaderPacketBytes hi!=0 == 0B");
+    Check(PsShaderPacketBytes(nullptr, 160u) == 160u, "PsShaderPacketBytes nullptr == 160B");
+    Check(LsShaderPacketBytes(valid_vs.data(), 0u) == 92u, "LsShaderPacketBytes valid == 92B");
+    Check(EsShaderPacketBytes(valid_vs.data(), 0u) == 80u, "EsShaderPacketBytes valid == 80B");
+    Check(GsShaderPacketBytes(valid_vs.data()) == 116u,
+          "GsShaderPacketBytes valid == 116B");
+}
+
+void TestShadowLostOnUncoveredGapAndClearStateRecovery() {
+    ResetHookDirectCountersForTest();
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    HookDirectStream hd{};
+    std::array<u32, 64> dcb_buf{};
+    const u64 begin = reinterpret_cast<u64>(dcb_buf.data());
+    const u64 end = begin + dcb_buf.size() * 4u;
+
+    // Hooked reg write at offset 0 (3 dwords = 12B)
+    HookDirectWriteReg(hd, begin, end, begin, 12u, 0xA08Eu, 0xFu, &ref, 1);
+    Check(!hd.shadow_lost, "initially not shadow_lost");
+
+    // Place an unwalkable IndirectBuffer packet at offset 3 (4 dwords = 16B)
+    dcb_buf[3] = MakeType3(BbCp::Op::IndirectBuffer, 3);
+    dcb_buf[4] = 0x10000000u;
+    dcb_buf[5] = 0u;
+    dcb_buf[6] = 16u;
+
+    // Sync across [begin+12, begin+28) must flag shadow_lost and increment uncovered_ops
+    HookDirectWriteReg(hd, begin, end, begin + 28u, 12u, 0xA200u, 1u, &ref, 2);
+    Check(hd.shadow_lost, "IndirectBuffer in gap marks shadow_lost");
+    Check(GetHookDirectStats().uncovered_ops == 1u, "uncovered_ops incremented on IndirectBuffer");
+
+    // ClearState recovers shadow_lost
+    HookDirectClearState(hd, begin, end, begin + 40u, 8u, &ref);
+    Check(!hd.shadow_lost && hd.clear_state_seen, "ClearState recovers shadow_lost");
+
+    // Invalid type-0 packet in gap also marks shadow_lost
+    dcb_buf[12] = 0u; // PM4 type 0 -> Invalid
+    HookDirectWriteReg(hd, begin, end, begin + 56u, 12u, 0xA200u, 2u, &ref, 3);
+    Check(hd.shadow_lost, "Type-0 invalid word in gap marks shadow_lost");
+    Check(GetHookDirectStats().uncovered_ops == 2u, "uncovered_ops == 2");
+}
+
 } // namespace
+
+void TestDirtyFlagsPropagationOnStateView() {
+    DcbStream s{};
+    s.shadow.SetDefaults();
+    s.dirty_flags = kDirtyNone;
+    HookDirectStateView view{
+        s.shadow,
+        s.known,
+        s.written_snapshot_words,
+        s.seed_version,
+        s.static_regs_version,
+        s.dynamic_version,
+        s.clear_state_seen,
+        s.predicated,
+        nullptr,
+        &s.dirty_flags,
+    };
+
+    const u32 ud_val = 0x12345678u;
+    ApplyHookWriteUserData(view, 2u /*VS*/, 0u, 1u, &ud_val, 0x1076420u);
+    Check((s.dirty_flags & kDirtyVsUd) != 0u, "ApplyHookWriteUserData sets kDirtyVsUd");
+
+    s.dirty_flags = kDirtyNone;
+    ApplyHookWriteReg(view, 0xA200u, 0x7u);
+    Check(s.dirty_flags == kDirtyDynamicRegs, "ApplyHookWriteReg(0xA200) sets kDirtyDynamicRegs");
+
+    s.dirty_flags = kDirtyNone;
+    ApplyHookWriteReg(view, 0xC242u, 4u);
+    Check((s.dirty_flags & (kDirtyStaticRegs | kDirtyDynamicRegs | kDirtyIndexState)) ==
+              (kDirtyStaticRegs | kDirtyDynamicRegs | kDirtyIndexState),
+          "ApplyHookWriteReg(0xC242) sets static + dynamic + index dirty bits");
+
+    s.dirty_flags = kDirtyNone;
+    ApplyHookClearState(view);
+    Check(s.dirty_flags == kDirtyAll, "ApplyHookClearState sets kDirtyAll");
+}
+
+void TestHookDirectDrawIndexInlineAndRollover() {
+    ResetHookDirectCountersForTest();
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    HookDirectStream hd{};
+    std::array<u32, 64> dcb_buf{};
+    const u64 begin = reinterpret_cast<u64>(dcb_buf.data());
+    const u64 end = begin + dcb_buf.size() * 4u;
+
+    // Seed high byte of VgtDmaBaseHi via SetContextReg so we verify upper 24 bits are preserved.
+    dcb_buf[0] = MakeType3(BbCp::Op::SetContextReg, 2);
+    dcb_buf[1] = BbCp::Reg::VgtDmaBaseHi - BbCp::Bank::Context;
+    dcb_buf[2] = 0xAB000000u;
+    HookDirectWriteReg(hd, begin, end, begin, 12u, BbCp::Reg::VgtDmaBaseHi, 0xAB000000u, &ref, 1);
+    ApplyPm4Ref(ref, &dcb_buf[0], 2);
+
+    // At dword 3 (cmdptr = begin + 12): simulate `dcb.drawIndex(inline)?` (`0x10740a0`)
+    // with `indexCount = 6`, `indicesSizeInBytes = 12` -> `inline_dwords = 3`,
+    // `inline_nop_dwords = 5` (20B NOP), `inline_ib_addr = cmdptr + 8`, followed by 6-dword
+    // `DRAW_INDEX_2` (24B) -> total advance = 44B (11 dwords), reserved = 52B (13 dwords).
+    const u64 cmdptr = begin + 3u * 4u;
+    const u64 inline_ib_addr = cmdptr + 8u;
+    HookDirectNoteDrawInline(hd, begin, end, cmdptr, 5u, 6u, inline_ib_addr, &ref);
+    Check(hd.expected_next_cmdptr == cmdptr + 44u,
+          "HookDirectNoteDrawInline advances cursor by (inline_nop_dwords + 6) * 4 == 44B");
+
+    // Now simulate the guest writing the actual inline NOP + DRAW_INDEX_2 packets after hook entry:
+    dcb_buf[3] = MakeType3(BbCp::Op::Nop, 4); // 5 dwords total
+    dcb_buf[4] = 0x68750000u;
+    dcb_buf[5] = 0x00010000u;
+    dcb_buf[6] = 0x00020001u;
+    dcb_buf[7] = 0x00030002u;
+    dcb_buf[8] = MakeType3(BbCp::Op::DrawIndex2, 5); // 6 dwords total
+    dcb_buf[9] = 6u;
+    dcb_buf[10] = u32(inline_ib_addr);
+    dcb_buf[11] = u32(inline_ib_addr >> 32);
+    dcb_buf[12] = 6u;
+    dcb_buf[13] = 0u;
+
+    ApplyPm4Ref(ref, &dcb_buf[3], 4);
+    ApplyPm4Ref(ref, &dcb_buf[8], 5);
+    ref.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1);
+    ref.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2);
+    ref.MarkKnown(BbCp::Reg::VgtNumIndices, 1);
+    ref.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1);
+    ref.walk_begin = begin;
+    ref.walk_end = end;
+    ref.walk_cursor = begin + 14u * 4u;
+
+    Check(VerifyHookDirectAgainstStream(hd, ref, begin, end, ref.walk_cursor, true),
+          "HookDirectNoteDrawInline matches PM4 NOP + DrawIndex2 bit-for-bit with 0 gap bytes");
+    Check(GetHookDirectStats().direct_draws == 1u && GetHookDirectStats().gap_bytes == 0u,
+          "inline draw counted as direct draw with 0 gap bytes");
+
+    // Rollover check: if only 48B remain (`>= 44B` advance, `< 52B` 0x10740a0 reservation),
+    // HookDirectNoteDrawInline must treat it as a rollover (`expected_next_cmdptr == 0`).
+    const u64 tight_end = ref.walk_cursor + 48u;
+    HookDirectNoteDrawInline(hd, begin, tight_end, ref.walk_cursor, 5u, 6u,
+                             ref.walk_cursor + 8u, &ref);
+    Check(hd.expected_next_cmdptr == 0u,
+          "HookDirectNoteDrawInline detects rollover when < (inline_nop_dwords + 8) * 4 bytes remain");
+}
+
+
+void WalkPm4BufferIntoRef(DcbStream& ref, const u32* words, u32 total_words) {
+    u32 i = 0;
+    while (i < total_words) {
+        const u32 hdr = words[i];
+        Check(((hdr >> 30) & 3u) == 3u, "expected Type-3 PM4 header");
+        const u32 body = ((hdr >> 16) & 0x3FFFu) + 1u;
+        Check(i + 1u + body <= total_words, "PM4 packet fits buffer");
+        const BbCp::Op op = BbCp::Header{hdr}.Opcode();
+        if (op == BbCp::Op::ClearState) {
+            ref.shadow.SetDefaults();
+            ref.known.fill(~0ull);
+            ref.clear_state_seen = true;
+        } else {
+            ApplyPm4Ref(ref, &words[i], body);
+            if (op == BbCp::Op::NumInstances) {
+                ref.MarkKnown(BbCp::Reg::VgtNumInstances, 1);
+            } else if (op == BbCp::Op::DrawIndex2) {
+                ref.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1);
+                ref.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2);
+                ref.MarkKnown(BbCp::Reg::VgtNumIndices, 1);
+                ref.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1);
+            } else if (op == BbCp::Op::DrawIndexOffset2) {
+                ref.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1);
+                ref.MarkKnown(BbCp::Reg::VgtNumIndices, 1);
+                ref.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1);
+            } else if (op == BbCp::Op::DrawIndexAuto) {
+                ref.MarkKnown(BbCp::Reg::VgtNumIndices, 1);
+                ref.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1);
+            }
+        }
+        i += 1u + body;
+    }
+}
+
+template <std::size_t N>
+void VerifySingleInitKind(BbCp::GnmDirect::InitStateKind kind, u32 total_words,
+                          const std::array<u32, N>& prefix_and_body, const char* label) {
+    ResetHookDirectCountersForTest();
+    std::vector<u32> buf(total_words, 0xDEADBEEFu);
+    std::memcpy(buf.data(), prefix_and_body.data(), prefix_and_body.size() * sizeof(u32));
+    BbGnm::Pm4::PadTo(buf.data() + prefix_and_body.size(), buf.data() + total_words);
+
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    // Pre-dirty arbitrary registers before init to verify ClearState resets all 0xD000 words!
+    ref.shadow.reg_array[0xA08Eu] = 0x12345678u;
+    ref.shadow.reg_array[0x2C08u] = 0xCAFEBABEu;
+    ref.MarkKnown(0xA08Eu, 1);
+    ref.MarkKnown(0x2C08u, 1);
+
+    HookDirectStream hd{};
+    const u64 begin = reinterpret_cast<u64>(buf.data());
+    const u64 end = begin + total_words * 4u;
+    ResetHookDirectFromStream(hd, ref, begin, end, begin);
+
+    WalkPm4BufferIntoRef(ref, buf.data(), total_words);
+    ref.walk_begin = begin;
+    ref.walk_end = end;
+    ref.walk_cursor = end;
+
+    HookDirectInitState(hd, begin, end, begin, total_words * 4u, kind, &ref,
+                        0x90000000u + u32(kind));
+    Check(hd.expected_next_cmdptr == end, label);
+    Check(VerifyHookDirectAgainstStream(hd, ref, begin, end, end, true), label);
+    for (u32 w = 0; w < Gcn::Regs::NumRegs; ++w) {
+        if (ref.shadow.reg_array[w] != hd.shadow.reg_array[w] || ref.Has(w) != hd.Has(w)) {
+            std::fprintf(stderr, "InitState(%s) reg 0x%04X mismatch: ref=0x%08X hd=0x%08X\n",
+                         label, w, ref.shadow.reg_array[w], hd.shadow.reg_array[w]);
+            std::exit(1);
+        }
+    }
+    Check(GetHookDirectStats().gap_bytes == 0u && GetHookDirectStats().verify_mismatches == 0u,
+          label);
+}
+
+void TestStage1InitStateBitExact() {
+    using Kind = BbCp::GnmDirect::InitStateKind;
+    using namespace BbGnm::InitState;
+    VerifySingleInitKind(Kind::HwBase, HwInitWords, BbGnm::Pm4::Join(ClearAndSync, HwBase),
+                         "InitState::HwBase 0xD000 bit-exact");
+    VerifySingleInitKind(Kind::Hw175, HwInitWords, BbGnm::Pm4::Join(ClearAndSync, Hw175),
+                         "InitState::Hw175 0xD000 bit-exact");
+    VerifySingleInitKind(Kind::Hw200, HwInitWords, BbGnm::Pm4::Join(ClearAndSync, Hw200),
+                         "InitState::Hw200 0xD000 bit-exact");
+    VerifySingleInitKind(Kind::Hw350, HwInitWords, BbGnm::Pm4::Join(ClearAndSync, Hw350),
+                         "InitState::Hw350 0xD000 bit-exact");
+    VerifySingleInitKind(Kind::Context, ContextWords, Context,
+                         "InitState::Context 0xD000 bit-exact");
+    VerifySingleInitKind(Kind::Context400, Context400Words, Context400,
+                         "InitState::Context400 0xD000 bit-exact");
+}
+
+void TestStage1DirectHleShadersTagsAndDraws() {
+    ResetHookDirectCountersForTest();
+    // 1. Tag packing / unpacking round-trip on 48-bit host command-buffer pointers.
+    std::vector<u32> dcb_buf(512, 0);
+    const u64 raw_va = reinterpret_cast<u64>(dcb_buf.data());
+    const u64 tagged = BbCp::GnmDirect::PackRawCmdbuf(dcb_buf.data());
+    Check(BbCp::GnmDirect::IsRawCmdbuf(tagged), "PackRawCmdbuf sets high tag bit");
+    Check(!BbCp::GnmDirect::IsRawCmdbuf(raw_va), "plain user-space VA does not have tag bit");
+    Check(BbCp::GnmDirect::UnpackRawCmdbuf(tagged) == raw_va,
+          "UnpackRawCmdbuf recovers exact 48-bit pointer");
+
+    DcbStream ref{};
+    ref.shadow.SetDefaults();
+    HookDirectStream hd{};
+    const u64 begin = raw_va;
+    const u64 end = begin + dcb_buf.size() * 4u;
+    ResetHookDirectFromStream(hd, ref, begin, end, begin);
+    u32* cur = dcb_buf.data();
+
+    // 2. Embedded VS + Embedded PS with 48-bit host VAs (`pgm_hi != 0`, `<= 0xFF`).
+    const std::array<u32, 7> emb_vs{0x12345600u, 0x7Fu, 0x000F0041u, 0x00000004u,
+                                    0u,          4u,    0u};
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::EmitSh(cur, 0x48u, emb_vs[0], emb_vs[1]);
+        cur = BbGnm::Pm4::EmitSh(cur, 0x4Au, emb_vs[2], emb_vs[3]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x207u, emb_vs[6]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x1B1u, emb_vs[4]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x1C3u, emb_vs[5]);
+        BbGnm::Pm4::PadTo(cur, start + 29u);
+        cur = start + 29u;
+        WalkPm4BufferIntoRef(ref, start, 29u);
+        HookDirectSetEmbeddedVsShader(hd, begin, end, reinterpret_cast<u64>(start), emb_vs.data(),
+                                      &ref);
+    }
+
+    const std::array<u32, 12> emb_ps{0x89ABCD00u, 0x55u, 0x002C0040u, 0x2u,  0u,   0x4u,
+                                     0x2u,        0x2u,  0u,          0u,    0x10u, 0xFu};
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::EmitSh(cur, 0x08u, emb_ps[0], emb_ps[1]);
+        cur = BbGnm::Pm4::EmitSh(cur, 0x0Au, emb_ps[2], emb_ps[3]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x1C4u, emb_ps[4], emb_ps[5]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x1B3u, emb_ps[6], emb_ps[7]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x1B6u, emb_ps[8]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x1B8u, emb_ps[9]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x203u, emb_ps[10]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x08Fu, emb_ps[11]);
+        BbGnm::Pm4::PadTo(cur, start + 40u);
+        cur = start + 40u;
+        WalkPm4BufferIntoRef(ref, start, 40u);
+        HookDirectSetEmbeddedPsShader(hd, begin, end, reinterpret_cast<u64>(start), emb_ps.data(),
+                                      160u, &ref);
+    }
+
+    // 3. HS Set + HS Update (exact ls_hs_config = 0x00040808).
+    const std::array<u32, 7> hs_set{0x80005000u, 0u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u};
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::EmitSh(cur, 0x108u, hs_set[0], 0u);
+        cur = BbGnm::Pm4::EmitSh(cur, 0x10Au, hs_set[2], hs_set[3]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x286u, hs_set[5], hs_set[6]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x2DBu, hs_set[4]);
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x2D6u, 0x00040808u);
+        BbGnm::Pm4::PadTo(cur, start + 30u);
+        cur = start + 30u;
+        WalkPm4BufferIntoRef(ref, start, 30u);
+        HookDirectSetHsShader(hd, begin, end, reinterpret_cast<u64>(start), hs_set.data(),
+                              0x00040808u, false, &ref, true);
+    }
+    const std::array<u32, 7> hs_upd{0x80006000u, 0u, 0x99u, 0xAAu, 0xFFu, 0xEEu, 0xDDu};
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::EmitSh(cur, 0x108u, hs_upd[0], 0u);
+        cur = BbGnm::Pm4::EmitSh(cur, 0x10Au, hs_upd[2], hs_upd[3]);
+        cur = BbGnm::Pm4::Emit(cur, BbGnm::Pm4::Op::Nop, false, false, 0xC01E0286u, hs_upd[5], hs_upd[6]);
+        cur = BbGnm::Pm4::Emit(cur, BbGnm::Pm4::Op::Nop, false, false, 0xC01E02DBu, hs_upd[4]);
+        cur = BbGnm::Pm4::Emit(cur, BbGnm::Pm4::Op::Nop, false, false, 0xC01E02D6u, 0xDEADBEEFu);
+        BbGnm::Pm4::PadTo(cur, start + 30u);
+        cur = start + 30u;
+        WalkPm4BufferIntoRef(ref, start, 30u);
+        HookDirectSetHsShader(hd, begin, end, reinterpret_cast<u64>(start), hs_upd.data(),
+                              0xDEADBEEFu, true, &ref, true);
+    }
+
+    // 4. VGT control (`0xA2AA`) + Marker raw advance (`5` dwords = 20B).
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::EmitCtx(cur, 0x2AAu, 0x000100FFu);
+        WalkPm4BufferIntoRef(ref, start, 3u);
+        HookDirectWriteReg(hd, begin, end, reinterpret_cast<u64>(start), 12u, 0xA2AAu, 0x000100FFu,
+                           &ref, u32(BbCp::GnmDirect::RawHookId::VgtControl));
+    }
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::Emit(cur, BbGnm::Pm4::Op::Nop, false, false, 0x68750001u, 0x54455354u, 0u, 0u);
+        WalkPm4BufferIntoRef(ref, start, 5u);
+        HookDirectAdvanceRaw(hd, begin, end, reinterpret_cast<u64>(start), 20u, &ref,
+                             u32(BbCp::GnmDirect::RawHookId::Marker));
+    }
+
+    // 5. Imported DrawIndex (10 dwords = 40B), DrawIndexAuto (7 dwords = 28B), and DrawIndexOffset (9 dwords = 36B).
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::Emit(cur, BbGnm::Pm4::Op::DrawIndex2, false, false, 180u, 0x44332210u, 0x12u, 180u, 0u);
+        cur = BbGnm::Pm4::EmitPadding(cur, 3u); // 4-dword NOP
+        WalkPm4BufferIntoRef(ref, start, 10u);
+        HookDirectNoteDraw(hd, begin, end, reinterpret_cast<u64>(start), 0u /*DrawIndex*/, 180u,
+                           0x0000001244332210ull, 40u, &ref);
+    }
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::Emit(cur, BbGnm::Pm4::Op::DrawIndexAuto, false, false, 3u, 2u);
+        cur = BbGnm::Pm4::EmitPadding(cur, 3u); // 4-dword NOP
+        WalkPm4BufferIntoRef(ref, start, 7u);
+        HookDirectNoteDraw(hd, begin, end, reinterpret_cast<u64>(start), 1u /*DrawIndexAuto*/, 3u,
+                           0ull, 28u, &ref);
+    }
+    {
+        u32* start = cur;
+        cur = BbGnm::Pm4::Emit(cur, BbGnm::Pm4::Op::DrawIndexOffset2, false, false, 72u,
+                               0x1234u, 72u, 0u);
+        cur = BbGnm::Pm4::EmitPadding(cur, 3u); // 4-dword NOP
+        WalkPm4BufferIntoRef(ref, start, 9u);
+        HookDirectNoteDraw(hd, begin, end, reinterpret_cast<u64>(start), 2u /*DrawIndexOffset*/,
+                           72u, 0x1234ull, 36u, &ref);
+    }
+
+    const u64 final_cursor = reinterpret_cast<u64>(cur);
+    ref.walk_begin = begin;
+    ref.walk_end = end;
+    ref.walk_cursor = final_cursor;
+    Check(hd.expected_next_cmdptr == final_cursor,
+          "Stage 1 direct HLE sequence keeps exact expected_next_cmdptr");
+    Check(VerifyHookDirectAgainstStream(hd, ref, begin, end, final_cursor, true),
+          "Stage 1 direct HLE sequence matches PM4 reference with 0 mismatches");
+    for (u32 w = 0; w < Gcn::Regs::NumRegs; ++w) {
+        Check(ref.shadow.reg_array[w] == hd.shadow.reg_array[w] && ref.Has(w) == hd.Has(w),
+              "Stage 1 direct HLE sequence matches all 0xD000 words");
+    }
+    const HookDirectStats st = GetHookDirectStats();
+    Check(st.gap_bytes == 0u && st.verify_mismatches == 0u,
+          "Stage 1 direct HLE sequence incurred 0 gap bytes and 0 mismatches");
+}
 
 int main() {
     TestDirectSettersAndVersions();
@@ -400,6 +853,13 @@ int main() {
     TestResetCursorAndMixedGapSync();
     TestChunkRolloverSync();
     TestResetOnSubmitClearsKnownAndExpectedNext();
+    TestUpdateShaderPreservesContextRegs();
+    TestUserDataRegionAndShaderPacketBytes();
+    TestShadowLostOnUncoveredGapAndClearStateRecovery();
+    TestDirtyFlagsPropagationOnStateView();
+    TestHookDirectDrawIndexInlineAndRollover();
+    TestStage1InitStateBitExact();
+    TestStage1DirectHleShadersTagsAndDraws();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }

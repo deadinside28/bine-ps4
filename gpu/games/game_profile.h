@@ -28,6 +28,12 @@ struct NamedCode {
     const char* signature = nullptr;
 };
 
+/// Non-overwriting `BB_*` environment default seeded by `Game::Select` before renderer startup.
+struct EnvDefault {
+    const char* name = nullptr;
+    const char* value = nullptr;
+};
+
 /// A host shader that runs instead of a captured program, by its GCN program hash.
 struct ReplacementShader {
     std::uint64_t pgm_hash = 0;
@@ -50,20 +56,21 @@ struct CoreServices {
 
 struct Profile {
     const char* name = nullptr;
-    std::span<const char* const> serials;
+    std::span<const char* const> serials{};
     void (*install_hooks)(const CoreServices& services) = nullptr;
-    std::span<const CodeRange> dynamic_writers;
+    std::span<const CodeRange> dynamic_writers{};
     std::uint64_t buffer_copy_shader = 0;
     bool shader_v2_compute = true;
-    std::span<const ReplacementShader> replacement_shaders;
+    std::span<const ReplacementShader> replacement_shaders{};
     bool camera_aspect = false;
     std::uint64_t host_only_allocations = 0;
     bool display_fsr1 = false;
     bool display_bgra = false;
     bool indirect_draw_guard = true;
-    std::optional<bool> v2_defer_lane_select;
-    std::optional<bool> v2_lane_regions;
-    std::span<const NamedCode> mod_functions;
+    std::optional<bool> v2_defer_lane_select{};
+    std::optional<bool> v2_lane_regions{};
+    std::span<const NamedCode> mod_functions{};
+    std::span<const EnvDefault> env_defaults{};
 };
 
 void Select(const char* serial);

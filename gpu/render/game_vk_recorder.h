@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "cp/zero_cp_records.h"
 #include "gcn/regs.h"
 #include "platform/game_vk_prof_buckets.h"
 #include "render/game_vk_directory.h"
@@ -49,6 +50,7 @@ enum class Mode : u8 { Off, On, Verify };
 [[nodiscard]] bool ZeroIndexEnabled() noexcept;
 [[nodiscard]] bool HwVfetchEnabled() noexcept;
 [[nodiscard]] bool HwVfetchTwinEnabled() noexcept;
+[[nodiscard]] bool IndirectSpanEnabled() noexcept;
 
 /// Creates the per-thread context registry, the directory and the prep arena. Called by the
 /// rasterizer once V2Ready (and its compute prep) is up; a no-op while the mode is off.
@@ -357,7 +359,18 @@ struct RecordedSpan {
     bool has_mirror_ib = false;
     bool has_mirror_vb = false;
     bool has_vb_barrier = false;
+    bool has_mirror_indirect = false;
+    bool has_indirect_barrier = false;
+    bool has_indirect_args = false;
+    u64 final_indirect_args = 0;
     bool any_gpu_prep_needed = false;
+    bool any_depth_write = false;
+    bool any_stencil_test = false;
+    bool any_stencil_write = false;
+    bool occlusion_covers_all_draws = false;
+    bool occlusion_open_at_end = false;
+    std::vector<u32> occlusion_query_slots{};
+    std::vector<SpanOcclusionEventRecord> occlusion_events{};
     u64 expected_valid_version = 0;
     /// Published HW-vfetch pipelines and their VB block ranges in this span, so TryExecuteSpan can
     /// mark only the offending pipeline(s) when in_place_gpu_modified rejects the span.
@@ -410,6 +423,8 @@ struct RecordedSpan {
     /// BB_GAME_VK_DIRECT_RANGE_SKIP: register words written by the setup preamble before the first
     /// draw (applied before TryExecuteSpan/ExecuteGameVkSpan and rolled back on reject).
     std::vector<std::pair<u32, u32>> preamble_regs_delta{};
+    /// Pre-built register/extent/occlusion delta summary for `ZeroCpAssembler` (0 intra-span PM4 reads).
+    BbCp::ZeroCp::SpanZeroCpSummary zero_cp_summary{};
 };
 
 struct SubmitSpanEntry {
@@ -455,7 +470,12 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
 /// old immediate retirement at CurrentTick(). `bine_atSubmission`: retire at the submission tick
 /// regardless (BB_GAME_VK_IDLE_FLUSH hands its spans over mid-DCB and cannot use a recording tick).
 void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
-                     std::span<const SlotChunk> chunks, bool bine_atSubmission = false) noexcept;
+                     std::span<const SlotChunk> chunks, bool bine_atSubmission = false,
+                     std::span<const u32> occlusion_slots = {}) noexcept;
+
+[[nodiscard]] bool SpanOcclusionEnabled() noexcept;
+[[nodiscard]] bool SpanOcclusionActive() noexcept;
+[[nodiscard]] vk::QueryPool SpanOcclusionQueryPool() noexcept;
 
 /// GPU thread, once per frame: evicts spans nobody took for several frames (their addresses are
 /// stale; their secondaries and prep chunks must not be held forever) and retires finished ones.
@@ -505,7 +525,9 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words = nu
 /// static/dynamic hashes, formats, write masks) and publishes it to the directory.
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
                          const Gcn::Regs& regs,
-                         vk::Pipeline bine_sourceHandle = {}) noexcept;
+                         vk::Pipeline bine_sourceHandle = {},
+                         bool is_indirect = false, u16 indirect_vertex_sgpr = 0,
+                         u16 indirect_instance_sgpr = 0) noexcept;
 /// Whether consecutive same-pass spans may be batched into one compute prep dispatch and one
 /// executeCommands pass (BB_GAME_VK_DIRECT_BATCH; on unless set to 0).
 [[nodiscard]] bool BatchEnabled() noexcept;

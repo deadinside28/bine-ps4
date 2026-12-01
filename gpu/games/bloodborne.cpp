@@ -37,6 +37,20 @@ constexpr NamedCode ModFunctions[] = {
      "C5 F8 57 C0 83 FE ?? 77 ?? 48 63 C6 C5 FA 10 84 87 E4 01 00 00 C3"},
 };
 
+/// Safe production defaults for Bloodborne 1.09:
+/// - `BB_V2_READY=full` + `BB_GAME_VK_DIRECT=1`; Stage 1/2 (`BB_GAME_VK_DIRECT_HOOK_DIRECT`,
+///   `BB_ZERO_CP_ASSEMBLER`) remain safe opt-in `"0"` until full hardware sign-off.
+/// - `BB_IMAGE_DCC_RT=0`: RDNA2 DCC metadata cache thrashing across the 6-MRT G-buffer regresses
+///   1024x640 (`28.65 -> 25.70 FPS`), so DCC stays off by default on Bloodborne while remaining
+///   explicitly overridable via `BB_IMAGE_DCC_RT=1`.
+constexpr EnvDefault BloodborneEnvDefaults[] = {
+    {"BB_V2_READY", "full"},
+    {"BB_GAME_VK_DIRECT", "1"},
+    {"BB_GAME_VK_DIRECT_HOOK_DIRECT", "0"},
+    {"BB_ZERO_CP_ASSEMBLER", "0"},
+    {"BB_IMAGE_DCC_RT", "0"},
+};
+
 void InstallHooks(const CoreServices& services) {
     // The resource loaders' copies, the GPU memory range allocator and the heap (bbport_guest_hooks).
     BbGuestHooks::Install(services.fresh_range, services.dead_range, services.live_range);
@@ -62,12 +76,16 @@ extern const Profile BloodborneProfile = {
     // read in place through the BDA page table), 10 (8 MiB, its type 3).
     .host_only_allocations = (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 6) | (1ull << 7) |
                              (1ull << 8) | (1ull << 11) | (1ull << 12),
+    // Indirect draws stay inside continuing render passes / GameVkDirect spans (unlike inFAMOUS,
+    // Bloodborne's indirect draw argument buffers do not emit uninitialized ~1e9 instance counts).
+    .indirect_draw_guard = false,
     // Both v2 switches are on for every game; they stay explicit here as the measured case: its
     // heavy fragment programs (the 8.7-a-frame light pass, ps 71c96598) are cheaper with both
     // (Steam Deck 32.8 -> 35.7-36.5 FPS, the GPU at ~1380 MHz instead of 1600; frame right).
     .v2_defer_lane_select = true,
     .v2_lane_regions = true,
     .mod_functions = ModFunctions,
+    .env_defaults = BloodborneEnvDefaults,
 };
 
 } // namespace Game

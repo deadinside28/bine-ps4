@@ -267,6 +267,10 @@ bool Rasterizer::OcclusionEvent(VAddr address, u32 pairs) {
     return true;
 }
 
+bool Rasterizer::IsOcclusionQueryOpen() const noexcept {
+    return occlusion != nullptr && occlusion->QueryOpen();
+}
+
 u64 Rasterizer::OcclusionEvents() const {
     return occlusion ? occlusion->Events() : 0;
 }

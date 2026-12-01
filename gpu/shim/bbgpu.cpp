@@ -485,9 +485,11 @@ static void RegisterMonolithicBridge() {
     mem.clamp_range = +[](uint64_t addr, uint64_t size) -> uint64_t {
         return runtime_memory_clamp ? runtime_memory_clamp(uintptr_t(addr), size) : 0;
     };
-    mem.read_backing = +[](uint64_t addr, void* out_data, uint64_t size) {
-        if (runtime_memory_read_backing) runtime_memory_read_backing(uintptr_t(addr), out_data, size);
-    };
+    mem.read_backing = runtime_memory_read_backing
+                           ? +[](uint64_t addr, void* out_data, uint64_t size) {
+                                 runtime_memory_read_backing(uintptr_t(addr), out_data, size);
+                             }
+                           : nullptr;
     mem.write_backing = +[](uint64_t addr, const void* data, uint64_t size) -> int {
         return runtime_memory_write_backing
                    ? runtime_memory_write_backing(uintptr_t(addr), data, size)
@@ -814,12 +816,12 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     RegisterMonolithicBridge();
     RegisterShaderHostCallbacks();
     BbSettings::Load();
-    BbAffinity::Start();
-    // The user folder is part of the game profile search (profiles/<game>.toml): set it before
-    // Select reads the profile.
+    // The user folder is part of the game profile search (profiles/<game>.toml): set it and select
+    // the game profile BEFORE `BbAffinity::Start()` so CPU core pinning sees `BB_GAME_VK_DIRECT`.
     if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
     // What the translator knows about this game (games/), before anything asks for it.
     SelectGameProfileBridge(config->serial);
+    BbAffinity::Start();
     // Its direct memory allocations the GPU never uses stay host memory (BB_HOST_ONLY_DEFAULT=0: none).
     if (const Game::Profile* game = Game::Active()) {
         if (!bb_env_off("BB_HOST_ONLY_DEFAULT") && game->host_only_allocations) {

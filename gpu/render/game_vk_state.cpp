@@ -22,6 +22,20 @@ namespace {
 
 constexpr u64 kMix = 0x9E3779B97F4A7C15ull;
 std::atomic<bool> g_tmask_in_pass_supported{false};
+std::atomic<int> g_dynamic_topology_override{-1};
+
+[[nodiscard]] u32 BoundColorTargetCountForMotion(const Gcn::Regs& regs) noexcept {
+    if (regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable) {
+        return 0u;
+    }
+    u32 count = 0u;
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        if (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb) != 0u) {
+            ++count;
+        }
+    }
+    return count;
+}
 
 DynamicDeviceCaps g_dynamic_caps{};
 
@@ -70,7 +84,11 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
     hash = Mix(hash, regs.stage_enable.raw);
     hash = Mix(hash, u64(regs.vs_program.Address<u64>()));
     hash = Mix(hash, u64(regs.ps_program.Address<u64>()));
-    hash = Mix(hash, prim_topology);
+    const bool has_aux_stages = regs.stage_enable.hs_en || regs.stage_enable.gs_en ||
+                                regs.stage_enable.es_en || regs.stage_enable.ls_en;
+    const u32 eff_prim = u32(CanonicalPipelinePrimType(
+        Gcn::PrimitiveType(prim_topology), DynamicTopologyEnabled(), has_aux_stages));
+    hash = Mix(hash, eff_prim);
     hash = Mix(hash, u64(regs.polygon_control.PolyMode()));
     hash = Mix(hash, u64(regs.polygon_control.provoking_vtx_last));
     if (!(statics_ext && g_dynamic_caps.dynamic_depth_clip_negative_one_to_one)) {
@@ -110,8 +128,15 @@ u64 HashStatics(const Gcn::Regs& regs, u32 prim_topology, bool formats,
     const bool color_disabled =
         no_color_exports ||
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool keep_tmask_zero_hash = TmaskInPassActive();
     if (!no_color_exports && !(exec_hash_ext && statics_ext && color_disabled)) {
-        hash = Mix(hash, regs.color_target_mask.raw);
+        if (keep_tmask_zero_hash) {
+            // Under dynamic colorWriteMaskEXT + TMASK_IN_PASS, CB_TARGET_MASK only affects
+            // PipelineStore::MotionPossibleFromRegs (`num_bound >= 5`), never the compiled VkPipeline.
+            hash = Mix(hash, BoundColorTargetCountForMotion(regs) >= 5u ? 1ull : 0ull);
+        } else {
+            hash = Mix(hash, regs.color_target_mask.raw);
+        }
     }
     if (!(statics_ext && regs.ps_program.Address<u64>() == 0)) {
         hash = Mix(hash, regs.color_shader_mask.raw);
@@ -273,8 +298,18 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     if (!same(0xA2D5)) { // VGT_SHADER_STAGES_EN
         return fail(StaticsMismatchKind::VgtShaderStages);
     }
-    if (!same(0xC242)) { // VGT_PRIMITIVE_TYPE
-        return fail(StaticsMismatchKind::VgtPrimitiveType);
+    if (writes(0xC242)) { // VGT_PRIMITIVE_TYPE
+        const u32 snap_stages_w = SnapshotWord(snap, 0xA2D5);
+        Gcn::ShaderStageEnable snap_st{};
+        std::memcpy(&snap_st, &snap_stages_w, sizeof(snap_stages_w));
+        const bool aux_st = snap_st.hs_en || snap_st.gs_en || snap_st.es_en || snap_st.ls_en;
+        const bool dyn_topo = DynamicTopologyEnabled();
+        if (CanonicalPipelinePrimType(Gcn::PrimitiveType(shadow.reg_array[0xC242]), dyn_topo,
+                                      aux_st) !=
+            CanonicalPipelinePrimType(Gcn::PrimitiveType(SnapshotWord(snap, 0xC242)), dyn_topo,
+                                      aux_st)) {
+            return fail(StaticsMismatchKind::VgtPrimitiveType);
+        }
     }
     if (writes(0xA205)) { // PA_SU_SC_MODE_CNTL
         const u32 snap_poly_word = SnapshotWord(snap, 0xA205);
@@ -367,8 +402,39 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
         }
     }
     const bool no_ps = statics_ext && shadow.ps_program.Address<u64>() == 0;
+    const bool keep_tmask_zero = TmaskInPassActive();
     if (!no_color_exports && !same(0xA08E)) { // CB_TARGET_MASK
-        return fail(StaticsMismatchKind::TargetMask);
+        if (!keep_tmask_zero) {
+            return fail(StaticsMismatchKind::TargetMask);
+        }
+        // With dynamic colorWriteMaskEXT + TMASK_IN_PASS, CB_TARGET_MASK is emitted per draw via
+        // vkCmdSetColorWriteMaskEXT; only the 5-target G-buffer motion threshold can select a
+        // different pipeline variant.
+        const u32 snap_tmask_raw = SnapshotWord(snap, 0xA08E);
+        const bool snap_cc_dis = ((snap_color_control >> 4) & 0x7u) == 0u;
+        const bool shad_cc_dis =
+            shadow.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+        u32 snap_cnt = 0u;
+        u32 shad_cnt = 0u;
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            const u32 base = 0xA318 + i * 15;
+            const u32 sb = SnapshotWord(snap, base);
+            const u32 si = SnapshotWord(snap, base + 4);
+            const bool sb_valid =
+                sb != 0u && ((si >> kColorInfoFormatShift) & kColorInfoFormatMask) != 0u;
+            const bool sh_valid = writes(base) || writes(base + 4)
+                                      ? static_cast<bool>(shadow.color_buffers[i])
+                                      : sb_valid;
+            if (!snap_cc_dis && sb_valid && ((snap_tmask_raw >> (i * 4)) & 0xFu) != 0u) {
+                ++snap_cnt;
+            }
+            if (!shad_cc_dis && sh_valid && shadow.color_target_mask.GetMask(i) != 0u) {
+                ++shad_cnt;
+            }
+        }
+        if ((snap_cnt >= 5u) != (shad_cnt >= 5u)) {
+            return fail(StaticsMismatchKind::TargetMask);
+        }
     }
     if (!no_ps && !same(0xA08F)) { // CB_SHADER_MASK
         return fail(StaticsMismatchKind::ShaderMask);
@@ -438,7 +504,8 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
             snap_base != 0 &&
             ((snap_info_word >> kColorInfoFormatShift) & kColorInfoFormatMask) != 0;
         const bool snap_target_enabled =
-            !snap_color_disabled && ((snap_target_mask >> (i * 4)) & 0xF) != 0;
+            !snap_color_disabled &&
+            (keep_tmask_zero || ((snap_target_mask >> (i * 4)) & 0xF) != 0);
         const u32 eff_base = writes(base) ? shadow.color_buffers[i].base_address : snap_base;
         if (writes(base + 4)) { // info: format, number type, swizzle, blend bypass
             const auto shadow_info = shadow.color_buffers[i].info;
@@ -694,6 +761,14 @@ u64 HashModuleInputs(const Gcn::Regs& regs, bool mask_statics, bool statics_ext)
     return hash;
 }
 
+void SetDynamicTopologyOverrideForTest(int mode) noexcept {
+    g_dynamic_topology_override.store(mode, std::memory_order_relaxed);
+}
+
+int DynamicTopologyOverrideForTest() noexcept {
+    return g_dynamic_topology_override.load(std::memory_order_relaxed);
+}
+
 void SetTmaskInPassSupported(bool supported) noexcept {
     g_tmask_in_pass_supported.store(supported, std::memory_order_relaxed);
 }
@@ -707,7 +782,9 @@ u64 HashInheritedPassState(const Gcn::Regs& regs) noexcept {
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const bool keep_tmask_zero = TmaskInPassActive();
-    hash = Mix(hash, regs.color_target_mask.raw);
+    if (!keep_tmask_zero) {
+        hash = Mix(hash, regs.color_target_mask.raw);
+    }
     hash = Mix(hash, regs.color_shader_mask.raw);
     for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         const Gcn::ColorBuffer& cb = regs.color_buffers[i];
@@ -868,6 +945,12 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs, bool exec_hash_ext) noexcept {
         hash = Mix(hash, regs.clipper_control.ZclipEnable() ? 1u : 0u);
         hash = Mix(hash, regs.depth_render_override.disable_viewport_clamp ? 1u : 0u);
     }
+    if (DynamicTopologyEnabled()) {
+        hash = Mix(hash, u32(regs.primitive_type));
+    }
+    if (TmaskInPassActive()) {
+        hash = Mix(hash, regs.color_target_mask.raw);
+    }
     return hash;
 }
 
@@ -988,11 +1071,19 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
             live_no_color ||
             live.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
         const bool exec_hash_ext = ExecHashExtEnabled();
+        const bool keep_tmask_zero_diff = TmaskInPassActive();
         if (!expected_no_color &&
-            !(exec_hash_ext && statics_ext && expected_color_disabled) &&
-            differs("color_target_mask", expected.color_target_mask.raw,
-                    live.color_target_mask.raw)) {
-            return;
+            !(exec_hash_ext && statics_ext && expected_color_disabled)) {
+            if (keep_tmask_zero_diff) {
+                if (differs("color_target_motion_5plus",
+                            BoundColorTargetCountForMotion(expected) >= 5u ? 1u : 0u,
+                            BoundColorTargetCountForMotion(live) >= 5u ? 1u : 0u)) {
+                    return;
+                }
+            } else if (differs("color_target_mask", expected.color_target_mask.raw,
+                               live.color_target_mask.raw)) {
+                return;
+            }
         }
         if (differs("color_shader_mask", expected.color_shader_mask.raw,
                     live.color_shader_mask.raw)) {
@@ -1299,6 +1390,11 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
                 live.enable_primitive_restart & 1)) {
         return;
     }
+    if (TmaskInPassActive() &&
+        differs("color_target_mask", expected.color_target_mask.raw,
+                live.color_target_mask.raw)) {
+        return;
+    }
     if (differs("primitive_type", u64(expected.primitive_type), u64(live.primitive_type))) {
         return;
     }
@@ -1403,7 +1499,6 @@ u32 ComputeViewportsAndScissors(const Gcn::Regs& regs, const float target_scale[
                                 std::array<vk::Rect2D, Gcn::NUM_VIEWPORTS>& scissors) noexcept {
     const Gcn::Scissor combined = CombinedScissor(regs);
     const auto& ctl = regs.viewport_control;
-    const bool scaled = target_scale[0] != 1.0f || target_scale[1] != 1.0f;
     u32 count = 0;
     for (u32 i = 0; i < Gcn::NUM_VIEWPORTS; ++i) {
         const auto& vp = regs.viewports[i];
@@ -1437,27 +1532,10 @@ u32 ComputeViewportsAndScissors(const Gcn::Regs& regs, const float target_scale[
             scissor.bottom_right_y =
                 std::min(Gcn::Scissor::Clamp(scissor.bottom_right_y), own.bottom_right_y);
         }
-        if (scaled) {
-            auto scale_coord = [](s32 coord, float factor) {
-                return static_cast<s32>(std::lround(static_cast<float>(coord) * factor));
-            };
-            const s32 left = scale_coord(scissor.top_left_x, target_scale[0]);
-            const s32 top = scale_coord(scissor.top_left_y, target_scale[1]);
-            const s32 right =
-                scale_coord(scissor.top_left_x + static_cast<s32>(scissor.GetWidth()), target_scale[0]);
-            const s32 bottom = scale_coord(
-                scissor.top_left_y + static_cast<s32>(scissor.GetHeight()), target_scale[1]);
-            vk::Rect2D rect{};
-            rect.offset = vk::Offset2D{left, top};
-            rect.extent = vk::Extent2D{static_cast<u32>(std::max(right - left, 0)),
-                                       static_cast<u32>(std::max(bottom - top, 0))};
-            scissors[count] = rect;
-        } else {
-            vk::Rect2D rect{};
-            rect.offset = vk::Offset2D{scissor.top_left_x, scissor.top_left_y};
-            rect.extent = vk::Extent2D{scissor.GetWidth(), scissor.GetHeight()};
-            scissors[count] = rect;
-        }
+        const ScissorRectBounds sb = ComputeClampedScissorBounds(
+            scissor, target_scale, caps.max_framebuffer_width, caps.max_framebuffer_height,
+            caps.max_viewport_width, caps.max_viewport_height);
+        scissors[count] = vk::Rect2D{vk::Offset2D{sb.x, sb.y}, vk::Extent2D{sb.width, sb.height}};
         ++count;
     }
     if (!count) {
@@ -1532,6 +1610,9 @@ void EmitDynamicState(vk::CommandBuffer cmd, const Gcn::Regs& regs,
     const bool restart = (regs.enable_primitive_restart & 1) != 0 &&
                          (caps.list_restart || !IsListTopology(type)) &&
                          (caps.patch_list_restart || !IsPatchListTopology(type));
+    if (DynamicTopologyEnabled()) {
+        cmd.setPrimitiveTopology(GcnToVk::PrimitiveType(type));
+    }
     cmd.setPrimitiveRestartEnable(restart);
     cmd.setRasterizerDiscardEnable(regs.clipper_control.dx_rasterization_kill);
     cmd.setCullMode(GcnToVk::IsPrimitiveCulled(type)
@@ -1713,6 +1794,13 @@ void EmitDynamicStateDiff(vk::CommandBuffer cmd, const Gcn::Regs& regs,
     }
 
     const auto type = regs.primitive_type;
+    if (DynamicTopologyEnabled()) {
+        const vk::PrimitiveTopology vk_topo = GcnToVk::PrimitiveType(type);
+        if (!valid || vk_topo != state.primitive_topology) {
+            cmd.setPrimitiveTopology(vk_topo);
+            state.primitive_topology = vk_topo;
+        }
+    }
     const bool restart = (regs.enable_primitive_restart & 1) != 0 &&
                          (caps.list_restart || !IsListTopology(type)) &&
                          (caps.patch_list_restart || !IsPatchListTopology(type));

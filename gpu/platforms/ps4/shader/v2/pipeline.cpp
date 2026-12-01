@@ -86,8 +86,9 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.detail = Trim(cfg_msg);
         return false;
     }
-    const bool structured_exec = bb_env_on("BB_V2_STRUCTURED_EXEC") != 0;
-    const bool structured_exec_loop = bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0;
+    const bool structured_exec = !bb_env_off("BB_V2_STRUCTURED_EXEC");
+    const bool structured_exec_loop =
+        structured_exec && !bb_env_off("BB_V2_STRUCTURED_EXEC_LOOP");
     if (structured_exec || structured_exec_loop) {
         static const bool lift_stats = bb_env_on("BB_V2_EXEC_LIFT_STATS") != 0;
         BineCfgExecLiftStats stats{};

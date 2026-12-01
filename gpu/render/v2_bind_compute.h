@@ -31,11 +31,14 @@ struct PipelineSelection;
 
 namespace ShaderV2Compute {
 
-/// BB_SHADER_V2=on plus BB_SHADER_V2_COMPUTE=1: translate the dispatch's program with v2 and,
+/// BB_SHADER_V2=on (unless disabled by BB_SHADER_V2_COMPUTE=0 or profile hint): translate the dispatch's program with v2 and,
 /// when the plan is bindable, replace the selection's module and descriptor list and give
 /// `compute_key` a value distinct from the old pipeline's (so both pipelines live in the cache
 /// side by side).
 /// A refusal leaves the selection alone; refusals are counted once per program and state.
+[[nodiscard]] bool CanMemoizeCompute(const Shader::Info& info,
+                                     std::span<const u32> code) noexcept;
+
 void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
               std::span<const u32> code, const Instance& instance,
               const Shader::Profile& profile, u64& compute_key);

@@ -381,7 +381,7 @@ bool PipelineCache::TryV2MultiStageReady(
         selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
         return false;
     }
-    if (selection.indirect) {
+    if (selection.indirect && !ShaderV2::ReadyIndirectWanted()) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::Indirect;
         selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
         return false;

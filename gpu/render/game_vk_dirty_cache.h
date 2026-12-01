@@ -1,0 +1,568 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Step 5 (ZERO_CP_PLAN): Pure C++23 helpers for per-stream dirty-bit tracking
+// (BB_GAME_VK_DIRECT_DIRTY_FAST), pre-packed ReadyGpuPrepInput / HostRowIndices templates
+// (BB_GAME_VK_DIRECT_PREP_ROW_CACHE), and canonical pipeline primitive-topology folding
+// (BB_DYNAMIC_PRIMITIVE_TOPOLOGY). Kept free of Vulkan headers so CPU unit tests compile directly.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <span>
+
+#include "common/types.h"
+#include "gcn/regs.h"
+#include "shader/abi_v2/ready.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
+
+namespace Vulkan::GameVkDirect {
+
+/// Bitmask of state domains dirtied on a `DcbStream` since its last resolved draw.
+enum DcbDirtyBits : u32 {
+    kDirtyNone = 0u,
+    kDirtyPrograms = 1u << 0,     ///< Shader stage base addresses / PGM_RSRC1..2
+    kDirtyVsUd = 1u << 1,         ///< SPI_SHADER_USER_DATA_VS_0..15 (or LS/ES when active)
+    kDirtyPsUd = 1u << 2,         ///< SPI_SHADER_USER_DATA_PS_0..15
+    kDirtyAuxUd = 1u << 3,        ///< SPI_SHADER_USER_DATA_{HS,GS,ES,LS}_0..15
+    kDirtyStaticRegs = 1u << 4,   ///< Static pipeline snapshot registers
+    kDirtyDynamicRegs = 1u << 5,  ///< Dynamic raster/depth/stencil/viewport registers
+    kDirtyPassTargets = 1u << 6,  ///< CB_COLOR* / DB_* / CB_TARGET_MASK / CB_SHADER_MASK
+    kDirtyIndexState = 1u << 7,   ///< Index base, index type, num_instances, index_offset, prim
+    kDirtyAll = 0xFFu,
+};
+
+inline constexpr u32 kDirtyAllUdMask = kDirtyVsUd | kDirtyPsUd | kDirtyAuxUd;
+inline constexpr u32 kDirtyMaterialMask =
+    kDirtyPrograms | kDirtyAllUdMask | kDirtyStaticRegs | kDirtyPassTargets;
+
+/// Exact SH register word offsets inside `Gcn::Regs::reg_array` verified against struct layout.
+namespace ShWordLayout {
+inline constexpr u32 kPsProgWord = u32(offsetof(Gcn::Regs, ps_program) / sizeof(u32));
+inline constexpr u32 kPsUdFirst = u32(offsetof(Gcn::Regs, ps_program.user_data) / sizeof(u32));
+inline constexpr u32 kVsProgWord = u32(offsetof(Gcn::Regs, vs_program) / sizeof(u32));
+inline constexpr u32 kVsUdFirst = u32(offsetof(Gcn::Regs, vs_program.user_data) / sizeof(u32));
+inline constexpr u32 kGsProgWord = u32(offsetof(Gcn::Regs, gs_program) / sizeof(u32));
+inline constexpr u32 kGsUdFirst = u32(offsetof(Gcn::Regs, gs_program.user_data) / sizeof(u32));
+inline constexpr u32 kEsProgWord = u32(offsetof(Gcn::Regs, es_program) / sizeof(u32));
+inline constexpr u32 kEsUdFirst = u32(offsetof(Gcn::Regs, es_program.user_data) / sizeof(u32));
+inline constexpr u32 kHsProgWord = u32(offsetof(Gcn::Regs, hs_program) / sizeof(u32));
+inline constexpr u32 kHsUdFirst = u32(offsetof(Gcn::Regs, hs_program.user_data) / sizeof(u32));
+inline constexpr u32 kLsProgWord = u32(offsetof(Gcn::Regs, ls_program) / sizeof(u32));
+inline constexpr u32 kLsUdFirst = u32(offsetof(Gcn::Regs, ls_program.user_data) / sizeof(u32));
+inline constexpr u32 kCsProgWord = u32(offsetof(Gcn::Regs, cs_program) / sizeof(u32));
+inline constexpr u32 kUdWords = 16u;
+} // namespace ShWordLayout
+
+/// Classifies one register word write in `Gcn::Regs::reg_array` into `DcbDirtyBits` in O(1).
+/// `is_static_snapshot_word` is true when `StaticSeedWordMask(word) != 0`, and `in_snapshot` is
+/// true when `InSnapshotRanges(word)` holds.
+[[nodiscard]] constexpr u32 ClassifyRegWordDirty(u32 word, bool in_snapshot,
+                                                 bool is_static_snapshot_word,
+                                                 bool dynamic_tmask_active = false,
+                                                 bool db_ctl_keeps_pass = false) noexcept {
+    using namespace ShWordLayout;
+    if (word >= Gcn::Regs::ShRegWordOffset && word < Gcn::Regs::ContextRegWordOffset) {
+        if (word >= kPsUdFirst && word < kPsUdFirst + kUdWords) {
+            return kDirtyPsUd;
+        }
+        if (word >= kVsUdFirst && word < kVsUdFirst + kUdWords) {
+            return kDirtyVsUd;
+        }
+        if ((word >= kGsUdFirst && word < kGsUdFirst + kUdWords) ||
+            (word >= kEsUdFirst && word < kEsUdFirst + kUdWords) ||
+            (word >= kHsUdFirst && word < kHsUdFirst + kUdWords) ||
+            (word >= kLsUdFirst && word < kLsUdFirst + kUdWords)) {
+            return kDirtyVsUd | kDirtyAuxUd;
+        }
+        if ((word >= kPsProgWord && word < kPsUdFirst) ||
+            (word >= kVsProgWord && word < kVsUdFirst) ||
+            (word >= kGsProgWord && word < kGsUdFirst) ||
+            (word >= kEsProgWord && word < kEsUdFirst) ||
+            (word >= kHsProgWord && word < kHsUdFirst) ||
+            (word >= kLsProgWord && word < kLsUdFirst)) {
+            return kDirtyPrograms;
+        }
+        return kDirtyNone;
+    }
+
+    u32 bits = kDirtyNone;
+    // Note: 0xA008..0xA009 (DB_DEPTH_BOUNDS_MIN/MAX) are purely dynamic state, not pass targets.
+    if ((word == 0xA000u && !db_ctl_keeps_pass) || word == 0xA002u || word == 0xA005u ||
+        (word >= 0xA010u && word <= 0xA018u) ||
+        (word == 0xA08Eu && !dynamic_tmask_active) ||
+        word == 0xA08Fu || word == 0xA202u || (word >= 0xA318u && word < 0xA390u)) {
+        bits |= kDirtyPassTargets;
+    }
+    if (word == 0xA102u || word == 0xA103u || word == 0xA1F9u || word == 0xA1FAu ||
+        word == 0xA29Fu || word == 0xA2A5u || word == 0xC242u ||
+        word == (Gcn::Regs::UconfigRegWordOffset + 0x24Du)) {
+        bits |= kDirtyIndexState;
+        if (word == 0xC242u) {
+            bits |= kDirtyDynamicRegs;
+        }
+    }
+    if (in_snapshot) {
+        bits |= is_static_snapshot_word ? kDirtyStaticRegs : kDirtyDynamicRegs;
+    }
+    return bits;
+}
+
+/// Canonicalizes `Gcn::PrimitiveType` into Vulkan 1.3 topology classes when
+/// `BB_DYNAMIC_PRIMITIVE_TOPOLOGY=1` is active and no geometry/tessellation stage is enabled.
+/// Patch/rect/quad topologies are preserved verbatim because `QuadList` and `RectList` synthesize
+/// specialized patch/tessellation stages in `pipeline_key.cpp`, and `LineLoop` is kept distinct
+/// because `GcnToVk::PrimitiveType` only lowers `LineList` and `LineStrip`.
+[[nodiscard]] constexpr Gcn::PrimitiveType CanonicalPipelinePrimType(
+    Gcn::PrimitiveType type, bool dynamic_topology_enabled,
+    bool has_aux_stages = false) noexcept {
+    if (!dynamic_topology_enabled || has_aux_stages) {
+        return type;
+    }
+    switch (type) {
+    case Gcn::PrimitiveType::TriangleList:
+    case Gcn::PrimitiveType::TriangleStrip:
+    case Gcn::PrimitiveType::TriangleFan:
+    case Gcn::PrimitiveType::Polygon:
+        return Gcn::PrimitiveType::TriangleList;
+    case Gcn::PrimitiveType::LineList:
+    case Gcn::PrimitiveType::LineStrip:
+        return Gcn::PrimitiveType::LineList;
+    case Gcn::PrimitiveType::AdjLineList:
+    case Gcn::PrimitiveType::AdjLineStrip:
+        return Gcn::PrimitiveType::AdjLineList;
+    case Gcn::PrimitiveType::AdjTriangleList:
+    case Gcn::PrimitiveType::AdjTriangleStrip:
+        return Gcn::PrimitiveType::AdjTriangleList;
+    default:
+        return type;
+    }
+}
+
+/// Returns true when switching `old_prim -> new_prim` stays inside the same Vulkan 1.3 topology
+/// class under `BB_DYNAMIC_PRIMITIVE_TOPOLOGY` (so neither `VkPipeline` nor `static_regs_version`
+/// changes).
+[[nodiscard]] constexpr bool IsIntraClassPrimSwitch(Gcn::PrimitiveType old_prim,
+                                                    Gcn::PrimitiveType new_prim,
+                                                    bool dynamic_topology_enabled,
+                                                    bool has_aux_stages = false) noexcept {
+    return CanonicalPipelinePrimType(old_prim, dynamic_topology_enabled, has_aux_stages) ==
+           CanonicalPipelinePrimType(new_prim, dynamic_topology_enabled, has_aux_stages);
+}
+
+/// Computes live 4-bit RGBA write masks per MRT (`0..7`) directly from `regs` (`CB_TARGET_MASK`,
+/// `CB_COLOR_CONTROL`, `CB_COLORi_INFO` swizzle), `mrt_mask`, and `motion_vectors`. Matches
+/// `PipelineCache::RefreshGraphicsKey` + `PipelineStore::FillMotionTarget` bit-for-bit without
+/// needing a separate `VkPipeline` per `CB_TARGET_MASK` value when `VK_EXT_extended_dynamic_state3`
+/// `colorWriteMask` is active.
+[[nodiscard]] inline std::array<u8, Gcn::NUM_COLOR_BUFFERS> ComputeDynamicColorWriteMasks(
+    const Gcn::Regs& regs, u32 mrt_mask, bool motion_vectors,
+    bool keep_tmask_zero = true) noexcept {
+    std::array<u8, Gcn::NUM_COLOR_BUFFERS> out{};
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        if ((mrt_mask & (1u << cb)) == 0u) {
+            continue;
+        }
+        const auto& col_buf = regs.color_buffers[cb];
+        const u8 raw_mask = regs.color_target_mask.GetMask(cb);
+        if (color_disabled || !col_buf || (!keep_tmask_zero && raw_mask == 0u)) {
+            continue;
+        }
+        out[cb] = col_buf.Swizzle().ApplyMask(raw_mask);
+    }
+    if (motion_vectors) {
+        // Motion-vector MRT7 (`R32G32_UINT`, `Shader::MotionVectors::Output == 7`) always writes R|G.
+        out[Gcn::NUM_COLOR_BUFFERS - 1] = 0x3u;
+    }
+    return out;
+}
+
+/// One occlusion `EVENT_WRITE` (`ZPASS_DONE` / `PIXEL_PIPE_STAT_DUMP`) captured inside a continuing
+/// secondary command buffer (`BB_GAME_VK_DIRECT_SPAN_OCCLUSION`). `segments_ended` names how many
+/// intra-span query slots in `RecordedSpan::occlusion_query_slots` ended strictly before this event.
+struct SpanOcclusionEventRecord {
+    u64 address = 0;
+    u32 segments_ended = 0;
+};
+
+[[nodiscard]] constexpr bool StencilFaceWrites(const Gcn::StencilRefMask& ref,
+                                               Gcn::StencilFunc fail, Gcn::StencilFunc zpass,
+                                               Gcn::StencilFunc zfail) noexcept {
+    return ref.stencil_write_mask != 0u &&
+           (fail != Gcn::StencilFunc::Keep || zpass != Gcn::StencilFunc::Keep ||
+            zfail != Gcn::StencilFunc::Keep);
+}
+
+/// True only when stencil testing is active on a valid stencil buffer, not in clear mode, and at
+/// least one active face has a non-zero `stencil_write_mask` with a modifying `StencilFunc`
+/// (matching Vulkan `VUID-vkCmdDrawIndexed-stencilWriteMask-06887` read-only layout rules).
+[[nodiscard]] constexpr bool EffectiveStencilWrites(const Gcn::Regs& regs) noexcept {
+    if (!regs.depth_control.stencil_enable || !regs.depth_buffer.StencilValid() ||
+        regs.depth_render_control.stencil_clear_enable) {
+        return false;
+    }
+    const auto& sc = regs.stencil_control;
+    if (StencilFaceWrites(regs.stencil_ref_front, sc.stencil_fail_front, sc.stencil_zpass_front,
+                          sc.stencil_zfail_front)) {
+        return true;
+    }
+    return regs.depth_control.backface_enable &&
+           StencilFaceWrites(regs.stencil_ref_back, sc.stencil_fail_back, sc.stencil_zpass_back,
+                             sc.stencil_zfail_back);
+}
+
+/// Pure C++23 state machine for coalescing `ZPASS_DONE` / `PIXEL_PIPE_STAT_DUMP` occlusion events
+/// inside a single `VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT` secondary command buffer
+/// without splitting the secondary buffer or violating Vulkan query VUIDs:
+/// - `VUID-vkCmdBeginQuery-queryPool-01922`: at most 1 occlusion query segment is active at a time;
+///   any active segment is ended before a new one begins.
+/// - `VUID-vkEndCommandBuffer-None-00061`: `FinalizeBeforeEnd` closes any still-active segment
+///   before `vkEndCommandBuffer` on the secondary.
+/// - Lazy per-draw segment emission: events arriving before the next accepted draw stay in
+///   `pending_events` until `PrepareBeforeDraw` or `CommitEventAfterDraws`, so rejected draws or
+///   trailing span-breaking packets never leave dangling query commands in the secondary.
+struct SpanOcclusionCoalescer {
+    static constexpr std::size_t kMaxOpenIntervals = 256;
+    static constexpr std::size_t kMaxEventsPerSpan = 256;
+
+    std::array<u64, kMaxEventsPerSpan> pending_events{};
+    u32 pending_count = 0;
+
+    std::array<u64, kMaxOpenIntervals> open_intervals{};
+    u32 open_count = 0;
+    bool intervals_all = false;
+
+    bool segment_active = false;
+    u32 active_slot = 0;
+    u32 ended_segments = 0;
+    bool covers_all_draws = true;
+    bool any_event_committed = false;
+
+    void Reset() noexcept {
+        pending_count = 0;
+        open_count = 0;
+        intervals_all = false;
+        segment_active = false;
+        active_slot = 0;
+        ended_segments = 0;
+        covers_all_draws = true;
+        any_event_committed = false;
+    }
+
+    [[nodiscard]] bool CanAcceptEvent() const noexcept {
+        return pending_count < kMaxEventsPerSpan;
+    }
+
+    void QueueEvent(u64 address) noexcept {
+        if (pending_count < kMaxEventsPerSpan) {
+            pending_events[pending_count++] = address;
+        }
+    }
+
+    void DiscardPending() noexcept {
+        pending_count = 0;
+    }
+
+    [[nodiscard]] bool Counting() const noexcept {
+        return intervals_all || open_count != 0;
+    }
+
+    void NoteInterval(u64 address) noexcept {
+        if (intervals_all) {
+            return;
+        }
+        if ((address & 0xFull) == 0ull && open_count < kMaxOpenIntervals) {
+            open_intervals[open_count++] = address;
+            return;
+        }
+        if ((address & 0xFull) == 8ull) {
+            const u64 begin_addr = address - 8ull;
+            for (u32 i = 0; i < open_count; ++i) {
+                if (open_intervals[i] == begin_addr) {
+                    for (u32 j = i + 1; j < open_count; ++j) {
+                        open_intervals[j - 1] = open_intervals[j];
+                    }
+                    --open_count;
+                    return;
+                }
+            }
+        }
+        // Unpaired event (e.g. end whose begin happened in an earlier span, or custom layout):
+        // count all subsequent segments in this span so the GPU running total stays exact.
+        intervals_all = true;
+        open_count = 0;
+    }
+
+    template <typename RecordEventFn, typename EmitEndFn>
+    void FlushPendingEvents(RecordEventFn&& record_ev, EmitEndFn&& emit_end) {
+        if (pending_count == 0) {
+            return;
+        }
+        if (segment_active) {
+            emit_end(active_slot);
+            segment_active = false;
+            ++ended_segments;
+        }
+        for (u32 i = 0; i < pending_count; ++i) {
+            const u64 addr = pending_events[i];
+            record_ev(SpanOcclusionEventRecord{addr, ended_segments});
+            NoteInterval(addr);
+            any_event_committed = true;
+        }
+        pending_count = 0;
+    }
+
+    /// Called right before emitting draw `draw_idx` (`0`-based within the span) into the secondary.
+    /// Returns false only if a query needs to begin and `alloc_slot(out_slot)` runs out of slots.
+    template <typename AllocSlotFn, typename RecordEventFn, typename EmitBeginFn, typename EmitEndFn>
+    [[nodiscard]] bool PrepareBeforeDraw(u32 draw_idx, AllocSlotFn&& alloc_slot,
+                                         RecordEventFn&& record_ev, EmitBeginFn&& emit_begin,
+                                         EmitEndFn&& emit_end) {
+        FlushPendingEvents(record_ev, emit_end);
+        if (Counting()) {
+            if (!segment_active) {
+                u32 new_slot = 0;
+                if (!alloc_slot(new_slot)) {
+                    return false;
+                }
+                emit_begin(new_slot);
+                segment_active = true;
+                active_slot = new_slot;
+            }
+        } else {
+            (void)draw_idx;
+            covers_all_draws = false;
+        }
+        return true;
+    }
+
+    /// Commits an occlusion `EVENT_WRITE` immediately after `>= 1` accepted draws in an open
+    /// secondary so even a trailing `ZPASS_DONE(end)` at the end of a pass is absorbed into the
+    /// span without needing another draw after it.
+    template <typename RecordEventFn, typename EmitEndFn>
+    void CommitEventAfterDraws(u64 address, RecordEventFn&& record_ev, EmitEndFn&& emit_end) {
+        FlushPendingEvents(record_ev, emit_end);
+        if (segment_active) {
+            emit_end(active_slot);
+            segment_active = false;
+            ++ended_segments;
+        }
+        record_ev(SpanOcclusionEventRecord{address, ended_segments});
+        NoteInterval(address);
+        any_event_committed = true;
+    }
+
+    /// Ensures `VUID-vkEndCommandBuffer-None-00061` right before `cmd.end()` on the secondary:
+    /// any intra-span query segment still active at span close is ended cleanly.
+    template <typename EmitEndFn>
+    void FinalizeBeforeEnd(EmitEndFn&& emit_end) {
+        pending_count = 0;
+        if (segment_active) {
+            emit_end(active_slot);
+            segment_active = false;
+            ++ended_segments;
+        }
+    }
+};
+
+/// Pre-packed host descriptor index words + immutable plan metadata cached inside `DrawCache::Entry`
+/// (`BB_GAME_VK_DIRECT_PREP_ROW_CACHE`). Eliminates per-draw `ResolveStagePrograms`, 192-byte
+/// `aux_ud` zeroing on single-stage draws, and 16..40 scalar u16 shift-OR loops on `DrawCache` hits.
+struct CachedPrepRowTemplate {
+    static constexpr u32 kInputMultistageBit = 1u << 1;
+
+    bool valid = false;
+    bool multistage = false;
+    u32 plan_id = 0;
+    u32 twin_plan_id = 0;
+    u32 base_flags = 0;
+    std::array<u32, Shader::AbiV2::ReadyIndexWords> packed_image_index{};
+    std::array<u32, Shader::AbiV2::ReadyIndexWords> packed_sampler_index{};
+    std::array<std::array<u32, 4>, Shader::AbiV2::ReadyAuxStageCount> packed_aux_image_index{};
+    std::array<std::array<u32, 4>, Shader::AbiV2::ReadyAuxStageCount> packed_aux_sampler_index{};
+
+    void Build(u32 in_plan_id, u32 in_twin_plan_id, bool in_multistage,
+               std::span<const u16, 16> images, std::span<const u16, 16> samplers,
+               const std::array<std::array<u16, Shader::AbiV2::ReadyAuxStageImages>,
+                                Shader::AbiV2::ReadyAuxStageCount>& aux_images,
+               const std::array<std::array<u16, Shader::AbiV2::ReadyAuxStageSamplers>,
+                                Shader::AbiV2::ReadyAuxStageCount>& aux_samplers) noexcept {
+        plan_id = in_plan_id;
+        twin_plan_id = in_twin_plan_id;
+        multistage = in_multistage;
+        base_flags = in_multistage ? kInputMultistageBit : 0u;
+        for (u32 i = 0; i < packed_image_index.size(); ++i) {
+            packed_image_index[i] = u32(images[i * 2]) | (u32(images[i * 2 + 1]) << 16);
+            packed_sampler_index[i] = u32(samplers[i * 2]) | (u32(samplers[i * 2 + 1]) << 16);
+        }
+        if (in_multistage) {
+            for (u32 a = 0; a < Shader::AbiV2::ReadyAuxStageCount; ++a) {
+                for (u32 i = 0; i < 4; ++i) {
+                    packed_aux_image_index[a][i] =
+                        u32(aux_images[a][i * 2]) | (u32(aux_images[a][i * 2 + 1]) << 16);
+                    packed_aux_sampler_index[a][i] =
+                        u32(aux_samplers[a][i * 2]) | (u32(aux_samplers[a][i * 2 + 1]) << 16);
+                }
+            }
+        } else {
+            for (auto& arr : packed_aux_image_index) {
+                arr.fill(0xFFFFFFFFu);
+            }
+            for (auto& arr : packed_aux_sampler_index) {
+                arr.fill(0xFFFFFFFFu);
+            }
+        }
+        valid = true;
+    }
+
+    /// Populates `ReadyGpuPrepInput` (384 bytes) directly from pre-extracted user-data spans and
+    /// cached pipeline metadata without walking `Gcn::Regs` stage selectors.
+    void WritePrepInput(Shader::AbiV2::ReadyGpuPrepInput& out, bool use_pulled_twin, u32 slot,
+                        u32 table_epoch, u32 table_masks, u32 page_shift, bool zero_unused,
+                        std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                        std::span<const u32> hs_ud = {}, std::span<const u32> ds_ud = {},
+                        std::span<const u32> gs_ud = {}) const noexcept {
+        out.plan_id = use_pulled_twin ? twin_plan_id : plan_id;
+        out.flags = base_flags;
+        out.table_epoch = table_epoch;
+        out.table_masks = table_masks;
+        out.page_shift = page_shift;
+        out.row_id = slot;
+        out.aux_stage_mask = 0;
+        out.motion_param = 0;
+
+        const auto copy_ud16 = [](std::span<const u32> src, std::array<u32, 16>& dst) noexcept {
+            const std::size_t n = std::min<std::size_t>(src.size(), dst.size());
+            if (n != 0) {
+                std::memcpy(dst.data(), src.data(), n * sizeof(u32));
+            }
+            if (n < dst.size()) {
+                std::memset(dst.data() + n, 0, (dst.size() - n) * sizeof(u32));
+            }
+        };
+
+        copy_ud16(vs_ud, out.vs_ud);
+        copy_ud16(ps_ud, out.ps_ud);
+        if (multistage) {
+            copy_ud16(hs_ud, out.aux_ud[Shader::AbiV2::ReadyAuxSlotHull]);
+            copy_ud16(ds_ud, out.aux_ud[Shader::AbiV2::ReadyAuxSlotDomain]);
+            copy_ud16(gs_ud, out.aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry]);
+        } else if (zero_unused) {
+            std::memset(out.aux_ud.data(), 0, sizeof(out.aux_ud));
+        }
+
+        out.ce_override_bda_lo = 0;
+        out.ce_override_bda_hi = 0;
+        if (zero_unused) {
+            out.verify_row_bda_lo = 0;
+            out.verify_row_bda_hi = 0;
+            constexpr std::size_t kTailEnd =
+                offsetof(Shader::AbiV2::ReadyGpuPrepInput, ce_override_bda_hi) + sizeof(u32);
+            if constexpr (kTailEnd < sizeof(Shader::AbiV2::ReadyGpuPrepInput)) {
+                std::memset(reinterpret_cast<unsigned char*>(&out) + kTailEnd, 0,
+                            sizeof(Shader::AbiV2::ReadyGpuPrepInput) - kTailEnd);
+            }
+        }
+    }
+
+    void CopyPackedIndicesTo(
+        std::array<u32, Shader::AbiV2::ReadyIndexWords>& dst_images,
+        std::array<u32, Shader::AbiV2::ReadyIndexWords>& dst_samplers) const noexcept {
+        std::memcpy(dst_images.data(), packed_image_index.data(), sizeof(packed_image_index));
+        std::memcpy(dst_samplers.data(), packed_sampler_index.data(), sizeof(packed_sampler_index));
+    }
+};
+
+
+/// Clamped Vulkan-compatible 2D scissor rectangle (`x >= 0`, `y >= 0`,
+/// `x + width <= min(max_fb_w, max_vp_w)`, `y + height <= min(max_fb_h, max_vp_h)`).
+/// Hardware `Gcn::Regs` registers keep `0x40004000` (`16384x16384`) intact for `CLEAR_STATE`
+/// conservation, while this helper clamps at the GCN-to-Vulkan dynamic-state boundary (`P2-5`).
+struct ScissorRectBounds {
+    s32 x = 0;
+    s32 y = 0;
+    u32 width = 0;
+    u32 height = 0;
+};
+
+[[nodiscard]] inline Gcn::Scissor CombinedGcnScissor(const Gcn::Regs& regs,
+                                                     s32 viewport_idx = -1) noexcept {
+    const bool use_offset = !regs.window_scissor.window_offset_disable;
+    const s16 off_x = use_offset ? regs.window_offset.window_x_offset : s16{0};
+    const s16 off_y = use_offset ? regs.window_offset.window_y_offset : s16{0};
+    const auto tl = [](s16 screen, s16 window, s16 generic, s16 woff) noexcept {
+        return std::max({screen, s16(window + woff), s16(generic + woff)});
+    };
+    const auto br = [](s16 screen, s16 window, s16 generic, s16 woff) noexcept {
+        return std::min({screen, s16(window + woff), s16(generic + woff)});
+    };
+    Gcn::Scissor sc{};
+    sc.top_left_x = tl(regs.screen_scissor.top_left_x, s16(regs.window_scissor.top_left_x),
+                       s16(regs.generic_scissor.top_left_x), off_x);
+    sc.top_left_y = tl(regs.screen_scissor.top_left_y, s16(regs.window_scissor.top_left_y),
+                       s16(regs.generic_scissor.top_left_y), off_y);
+    sc.bottom_right_x = br(regs.screen_scissor.bottom_right_x, regs.window_scissor.bottom_right_x,
+                           regs.generic_scissor.bottom_right_x, off_x);
+    sc.bottom_right_y = br(regs.screen_scissor.bottom_right_y, regs.window_scissor.bottom_right_y,
+                           regs.generic_scissor.bottom_right_y, off_y);
+    if (viewport_idx >= 0 && u32(viewport_idx) < Gcn::NUM_VIEWPORTS &&
+        regs.mode_control.vport_scissor_enable) {
+        const auto& own = regs.viewport_scissors[viewport_idx];
+        sc.top_left_x = std::max(sc.top_left_x, s16(own.top_left_x));
+        sc.top_left_y = std::max(sc.top_left_y, s16(own.top_left_y));
+        sc.bottom_right_x = std::min(Gcn::Scissor::Clamp(sc.bottom_right_x), own.bottom_right_x);
+        sc.bottom_right_y = std::min(Gcn::Scissor::Clamp(sc.bottom_right_y), own.bottom_right_y);
+    }
+    return sc;
+}
+
+[[nodiscard]] inline ScissorRectBounds ComputeClampedScissorBounds(
+    const Gcn::Scissor& scissor, const float target_scale[2], u32 max_fb_width, u32 max_fb_height,
+    u32 max_vp_width = 0, u32 max_vp_height = 0) noexcept {
+    u32 limit_w = max_fb_width != 0u ? max_fb_width : 16384u;
+    u32 limit_h = max_fb_height != 0u ? max_fb_height : 16384u;
+    if (max_vp_width != 0u) {
+        limit_w = std::min(limit_w, max_vp_width);
+    }
+    if (max_vp_height != 0u) {
+        limit_h = std::min(limit_h, max_vp_height);
+    }
+    const s32 max_x = static_cast<s32>(std::min<u64>(limit_w, 0x7FFFFFFFull));
+    const s32 max_y = static_cast<s32>(std::min<u64>(limit_h, 0x7FFFFFFFull));
+
+    const s32 raw_x0 = static_cast<s32>(Gcn::Scissor::Clamp(scissor.top_left_x));
+    const s32 raw_y0 = static_cast<s32>(Gcn::Scissor::Clamp(scissor.top_left_y));
+    const s32 raw_x1 = std::max(raw_x0, static_cast<s32>(Gcn::Scissor::Clamp(scissor.bottom_right_x)));
+    const s32 raw_y1 = std::max(raw_y0, static_cast<s32>(Gcn::Scissor::Clamp(scissor.bottom_right_y)));
+
+    s32 x0 = raw_x0;
+    s32 y0 = raw_y0;
+    s32 x1 = raw_x1;
+    s32 y1 = raw_y1;
+    if (target_scale != nullptr && (target_scale[0] != 1.0f || target_scale[1] != 1.0f)) {
+        const auto scale_coord = [](s32 coord, float factor) noexcept {
+            return static_cast<s32>(std::lround(static_cast<double>(coord) * static_cast<double>(factor)));
+        };
+        x0 = scale_coord(raw_x0, target_scale[0]);
+        y0 = scale_coord(raw_y0, target_scale[1]);
+        x1 = scale_coord(raw_x1, target_scale[0]);
+        y1 = scale_coord(raw_y1, target_scale[1]);
+    }
+
+    const s32 cx0 = std::clamp<s32>(x0, 0, max_x);
+    const s32 cy0 = std::clamp<s32>(y0, 0, max_y);
+    const s32 cx1 = std::clamp<s32>(x1, cx0, max_x);
+    const s32 cy1 = std::clamp<s32>(y1, cy0, max_y);
+    return ScissorRectBounds{
+        .x = cx0,
+        .y = cy0,
+        .width = static_cast<u32>(cx1 - cx0),
+        .height = static_cast<u32>(cy1 - cy0),
+    };
+}
+
+} // namespace Vulkan::GameVkDirect

@@ -4,12 +4,13 @@
 
 namespace Vulkan::GameVkDirect::Detail {
 
-bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out) noexcept {
+bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out,
+                       u32 override_count) noexcept {
     out = {};
     out.index16 = regs.index_buffer_type.index_type == Gcn::IndexType::Index16;
     out.size = out.index16 ? 2u : 4u;
     out.base = regs.index_base_address.Address<u64>() + u64(index_offset) * out.size;
-    out.count = regs.num_indices;
+    out.count = override_count != 0u ? override_count : regs.num_indices;
     if (out.base == 0 || out.count == 0) {
         return false;
     }
@@ -51,13 +52,13 @@ bool TryResolveMirrorBuffer(u64 va, u64 size, vk::Buffer& out_buffer, vk::Device
                                       out_valid_version);
 }
 
-bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
-                  IndexSource& out) noexcept {
+bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op /*op*/, u32 index_offset,
+                  IndexSource& out, u32 override_count) noexcept {
     if (g_gpu_memory == nullptr) {
         return false;
     }
     IndexRange range{};
-    if (!ResolveIndexRange(regs, index_offset, range)) {
+    if (!ResolveIndexRange(regs, index_offset, range, override_count)) {
         return false;
     }
     if (GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size)) {
@@ -101,18 +102,18 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
 /// reuses the previous in-place binding instead of translating and searching the source list
 /// again. The answer carries the versions it was derived under, exactly like InPlaceBinding.
 bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
-                        u32 index_offset, IndexSource& out) noexcept {
+                        u32 index_offset, IndexSource& out, u32 override_count) noexcept {
     if (!PrepReuseEnabled() || g_gpu_memory == nullptr) {
-        return ResolveIndex(regs, op, index_offset, out);
+        return ResolveIndex(regs, op, index_offset, out, override_count);
     }
     IndexRange range{};
-    if (!ResolveIndexRange(regs, index_offset, range)) {
+    if (!ResolveIndexRange(regs, index_offset, range, override_count)) {
         return false;
     }
     const bool vbib_fast = VbIbFastEnabled();
     if (GpuVbIbEnabled() && (!vbib_fast || (g_gpu_ib_table.Version() & 1ull) != 0) &&
         IsGpuWrittenIbRange(range.base, range.byte_size)) {
-        return ResolveIndex(regs, op, index_offset, out);
+        return ResolveIndex(regs, op, index_offset, out, override_count);
     }
     GameThreadCtx::IndexCache& cache = ctx.index_cache;
     const u64 source_version = g_gpu_memory->SourceVersion();
@@ -134,7 +135,7 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
         out.byte_size = range.byte_size;
         return true;
     }
-    if (!ResolveIndex(regs, op, index_offset, out)) {
+    if (!ResolveIndex(regs, op, index_offset, out, override_count)) {
         return false;
     }
     cache.va = out.va;

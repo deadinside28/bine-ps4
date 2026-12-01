@@ -30,6 +30,7 @@
 #include "render/v2_vsharp_bind.h"
 #include "shader/v2/inject.h"
 #include "shim/bb_env.h"
+#include "shim/bine_host_bridge.h"
 #include "shim/bbport_toggles.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
@@ -1063,6 +1064,13 @@ bool ReadyMotionWanted() {
     return on;
 }
 
+bool ReadyIndirectWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && !bb_env_off("BB_V2_READY_INDIRECT");
+    }();
+    return on;
+}
+
 bool DirectRequested() noexcept {
     static const bool on = [] {
         const char* direct = bb_env("BB_GAME_VK_DIRECT");
@@ -1163,13 +1171,24 @@ bool ReadyLog() {
 }
 
 bool ComputeEnabled() {
-    static const bool enabled = [] {
-        // =on routes compute by default; BB_SHADER_V2_COMPUTE=0 keeps a dispatch on the old
-        // pipeline.
-        const char* value = bb_shader_v2_mode();
-        return std::strcmp(value, "on") == 0 && !bb_env_off("BB_SHADER_V2_COMPUTE");
+    static const bool v2_mode_on = (std::strcmp(bb_shader_v2_mode(), "on") == 0);
+    if (!v2_mode_on) {
+        return false;
+    }
+    static const int env_override = [] {
+        if (bb_env("BB_SHADER_V2_COMPUTE") == nullptr) {
+            return -1;
+        }
+        return bb_env_off("BB_SHADER_V2_COMPUTE") ? 0 : 1;
     }();
-    return enabled;
+    if (env_override >= 0) {
+        return env_override != 0;
+    }
+    // Both Bloodborne and inFAMOUS Second Son set `.shader_v2_compute = true` in their profiles
+    // because `ShaderV2Compute::TryStage` is the sole SPIR-V compute emitter on cold cache; keeping
+    // `BineHost::ShaderV2Compute()` wired lets future titles or diagnostic profiles override via
+    // `BINE_HINT_SHADER_V2_COMPUTE` without losing `BB_SHADER_V2_COMPUTE=0|1` precedence (#16).
+    return BineHost::ShaderV2Compute();
 }
 
 Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user_data_binding,

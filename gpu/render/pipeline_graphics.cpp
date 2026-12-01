@@ -72,6 +72,9 @@ boost::container::static_vector<vk::DynamicState, 32> DynamicStates(const Instan
     if (instance.IsDynamicColorWriteMaskSupported()) {
         states.push_back(State::eColorWriteMaskEXT);
     }
+    if (GameVkDirect::DynamicTopologyEnabled()) {
+        states.push_back(State::ePrimitiveTopology);
+    }
     if (GameVkDirect::StaticsExtEnabled()) {
         if (instance.IsDynamicDepthClipEnableSupported()) {
             states.push_back(State::eDepthClipEnableEXT);
@@ -705,6 +708,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         .topology = GcnToVk::PrimitiveType(key.prim_type),
         .primitive_restart_enable = false,
         .vertex_input_dynamic_state = instance.IsVertexInputDynamicState(),
+        .dynamic_topology = GameVkDirect::DynamicTopologyEnabled(),
     };
 
     // 2. Pre-Rasterization key

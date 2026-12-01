@@ -16,6 +16,7 @@
 
 #include "common/types.h"
 #include "cp/cp_packets.h"
+#include "cp/zero_cp_records.h"
 #include "gcn/regs.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_state.h"
@@ -126,6 +127,22 @@ inline bool IsNonOcclusionEventWrite(const u32* body, u32 body_words) noexcept {
             event.Type() != BbCp::EventWrite::ZpassDone);
 }
 
+/// Decodes a ZPASS_DONE / PIXEL_PIPE_STAT_DUMP occlusion EVENT_WRITE and extracts its target VA.
+[[nodiscard]] inline bool IsOcclusionEventWrite(const u32* body, u32 body_words,
+                                                u64* out_address = nullptr) noexcept {
+    if (body == nullptr || body_words < 3 || IsNonOcclusionEventWrite(body, body_words)) {
+        return false;
+    }
+    const auto event = BbCp::EventWrite::From(body, body_words);
+    if (event.Address() == 0) {
+        return false;
+    }
+    if (out_address != nullptr) {
+        *out_address = event.Address();
+    }
+    return true;
+}
+
 /// DRAW_INDEX_OFFSET_2's index offset: the second body word (VGT_DMA_MAX_SIZE is the first).
 /// The draw reads its indices at `index_base + offset * index_size`. A body shorter than two
 /// words names no offset of its own (the ordinary path reads body[1] regardless, so the two
@@ -147,7 +164,9 @@ inline bool IsNoOpDmaData(const u32* body, u32 body_words) noexcept {
 
 /// Whether the packet changes state a continuing secondary may not carry. Draw packets and
 /// plain register writes outside the pass ranges are the ones a span can contain.
-inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
+inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words,
+                       bool allow_occlusion_in_span = false,
+                       bool allow_indirect_in_span = false) noexcept {
     switch (op) {
     case BbCp::Op::Nop:
         // A NOP with the patched-flip payload is a frame boundary; plain padding and the other
@@ -157,6 +176,15 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
     case BbCp::Op::DrawIndexOffset2:
     case BbCp::Op::DrawIndexAuto:
         return false;
+    case BbCp::Op::SetBase:
+        return !(allow_indirect_in_span && body != nullptr && body_words >= 3 &&
+                 (body[0] & 0xFu) == 1u);
+    case BbCp::Op::DrawIndirect:
+    case BbCp::Op::DrawIndirectMulti:
+    case BbCp::Op::DrawIndexIndirect:
+    case BbCp::Op::DrawIndexIndirectMulti:
+    case BbCp::Op::DrawIndexIndirectCountMulti:
+        return !allow_indirect_in_span;
     case BbCp::Op::IndexType:
     case BbCp::Op::NumInstances:
     case BbCp::Op::IndexBufferSize:
@@ -170,7 +198,10 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words) noexcept {
         // ACQUIRE_MEM, EOP sync for PFP_SYNC_ME): no work a secondary would have to carry.
         return false;
     case BbCp::Op::EventWrite:
-        return !IsNonOcclusionEventWrite(body, body_words);
+        if (IsNonOcclusionEventWrite(body, body_words)) {
+            return false;
+        }
+        return !(allow_occlusion_in_span && IsOcclusionEventWrite(body, body_words));
     case BbCp::Op::DmaData:
         return !IsNoOpDmaData(body, body_words);
     case BbCp::Op::SetConfigReg:
@@ -271,6 +302,58 @@ inline u64 HashPacketDwords(const u32* words, u32 count) noexcept {
     return false;
 }
 
+/// Captures CB/DB NOP extent hint trailing a `SetContextReg` packet identically to
+/// `CommandProcessor::SetContextRegHints` / `ZeroCpAssembler::CaptureContextRegHints`.
+inline bool CapturePacketExtentHint(const u32* body, u32 body_words, u32 max_rem_dwords,
+                                    BbCp::ZeroCp::SpanZeroCpExtentHint& out) noexcept {
+    if (body == nullptr || body_words < 1) {
+        return false;
+    }
+    constexpr u32 kNopHintHeader = 0xC0001000u;
+    constexpr u32 kCbColor0BaseReg = 0xA318u;
+    constexpr u32 kCbColor0CmaskReg = 0xA31Fu;
+    constexpr u32 kCbColorStride = 15u;
+    constexpr u32 kDbZInfoReg = 0xA010u;
+    const u32 reg = BbCp::Bank::Context + (body[0] & 0xFFFFu);
+    const u32* values = body + 1u;
+    const u32 count_field = body_words - 1u;
+    if (reg >= kCbColor0BaseReg && reg < kCbColor0BaseReg + 8u * kCbColorStride &&
+        (reg - kCbColor0BaseReg) % kCbColorStride == 0u) {
+        const auto target = static_cast<u8>((reg - kCbColor0BaseReg) / kCbColorStride);
+        if (count_field == 0x0Eu || count_field == 0x0Du || count_field == 0x0Bu) {
+            if (2u + count_field + 1u < max_rem_dwords && values[count_field] == kNopHintHeader) {
+                out = {target, 0u, 0u, values[count_field + 1u]};
+                return true;
+            }
+            return false;
+        }
+        out = {target, 0u, 0u, 0u};
+        return true;
+    }
+    if (reg >= kCbColor0CmaskReg && reg < kCbColor0CmaskReg + 8u * kCbColorStride &&
+        (reg - kCbColor0CmaskReg) % kCbColorStride == 0u) {
+        const auto target = static_cast<u8>((reg - kCbColor0CmaskReg) / kCbColorStride);
+        if (count_field == 0x04u && 2u + count_field + 1u < max_rem_dwords &&
+            values[count_field] == kNopHintHeader) {
+            out = {target, 0u, 0u, values[count_field + 1u]};
+            return true;
+        }
+        return false;
+    }
+    if (reg == kDbZInfoReg) {
+        if (count_field == 8u) {
+            if (2u + 21u < max_rem_dwords && values[20] == kNopHintHeader) {
+                out = {0u, 1u, 0u, values[21]};
+                return true;
+            }
+            return false;
+        }
+        out = {0u, 1u, 0u, 0u};
+        return true;
+    }
+    return false;
+}
+
 /// How a walker sees the next word of a DCB.
 enum class PacketClass : u8 {
     Filler,  ///< one padding dword (type 2)
@@ -330,6 +413,14 @@ struct DcbStream {
     /// `dynamic_version` bumps when any snapshot-range dynamic register changes or becomes known.
     u64 static_regs_version = 0;
     u64 dynamic_version = 0;
+    /// Step 5 (BB_GAME_VK_DIRECT_DIRTY_FAST): dirty state mask since last resolved draw +
+    /// memoized WitnessMemo / DrawCache pointers to elide associative lookups when clean.
+    u32 dirty_flags = kDirtyAll;
+    u64 last_wmemo_dir_gen = 0;
+    u64 last_wmemo_fetch_addr = 0;
+    const void* last_wmemo_ptr = nullptr;
+    const void* last_draw_entry_ptr = nullptr;
+    u64 last_draw_mat_hash = 0;
     /// A process-wide unique id: the table may evict a stream and allocate another at the same
     /// address, and a seed cache that only compares pointers would then accept a stale seed.
     u64 serial = 0;
@@ -337,6 +428,9 @@ struct DcbStream {
     std::unique_ptr<HookDirectStream, HookDirectStreamDeleter> hook_direct{};
     bool predicated = false;
     u32 last_hook_id = 0;
+    u64 indirect_args_addr = 0;
+    bool has_indirect_args_addr = false;
+    u32 ib_declared_indices = 0;
 
     /// BB_GAME_VK_DIRECT_RANGE_SKIP: contiguous non-breaking setup packets seen since the last
     /// span/barrier, ready to be absorbed into the next span's start_addr so bb:GpuComm skips
@@ -355,6 +449,12 @@ struct DcbStream {
         bool has_num_instances = false;
         u32 num_instances = 1;
         bool has_target_hint_reg = false;
+        bool explicit_vgt_dma_base_hi = false;
+        bool has_strmout_flush = false;
+        bool has_indirect_args = false;
+        u64 indirect_args = 0;
+        std::vector<BbCp::ZeroCp::SpanZeroCpExtentHint> extents{};
+        std::vector<u64> occlusion_events{};
 
         void Clear() noexcept {
             start_addr = 0;
@@ -363,6 +463,8 @@ struct DcbStream {
             dwords = 0;
             first_word = 0;
             writes.clear();
+            extents.clear();
+            occlusion_events.clear();
             has_index_base = false;
             index_base = 0;
             has_index_type = false;
@@ -370,26 +472,47 @@ struct DcbStream {
             has_num_instances = false;
             num_instances = 1;
             has_target_hint_reg = false;
+            explicit_vgt_dma_base_hi = false;
+            has_strmout_flush = false;
+            has_indirect_args = false;
+            indirect_args = 0;
         }
     } preamble{};
 
-    void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr) noexcept {
+    void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr,
+                   bool caller_tracks_static_dirty = false,
+                   bool dynamic_tmask_active = false,
+                   bool db_ctl_keeps_pass = false) noexcept {
         if (count == 0 || word >= Gcn::Regs::NumRegs) {
             return;
         }
         const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
         for (u32 bit = word; bit <= last; ++bit) {
             const bool was_known = Has(bit);
+            const bool in_snap = InSnapshotRanges(bit);
+            const bool is_static =
+                in_snap && StaticSeedWordMask(bit, true, false, false, false, false,
+                                              dynamic_tmask_active) != 0;
+            // When `caller_tracks_static_dirty` is true (`ApplyToShadow`), an already-known mixed
+            // word (e.g. PA_SU_SC_MODE_CNTL depth-bias/cull or intra-class VGT_PRIMITIVE_TYPE) must
+            // NOT set kDirtyStaticRegs unless its static bits actually changed!
+            const bool dirty_as_static =
+                is_static && (!was_known || !caller_tracks_static_dirty);
+            dirty_flags |= ClassifyRegWordDirty(bit, in_snap, dirty_as_static,
+                                                dynamic_tmask_active, db_ctl_keeps_pass);
             known[bit / 64] |= u64{1} << (bit % 64);
-            if (!was_known && InSnapshotRanges(bit)) {
+            if (!was_known && in_snap) {
                 written_snapshot_words.push_back(bit);
                 // The first write of a word makes SnapshotMatchesWrittenStatics compare it
                 // from now on, and it moves the seed from the template's value to the shadow's
                 // even when the written value equals the default: invalidate the seed.
                 ++seed_version;
-                if (StaticSeedWordMask(bit) != 0) {
+                if (is_static) {
                     ++static_regs_version;
                 } else {
+                    ++dynamic_version;
+                }
+                if (bit == 0xC242u && DynamicTopologyEnabled()) {
                     ++dynamic_version;
                 }
             }
@@ -400,6 +523,14 @@ struct DcbStream {
     }
     void MarkAllKnown() noexcept {
         known.fill(~0ull);
+        dirty_flags = kDirtyAll;
+        last_wmemo_ptr = nullptr;
+        last_draw_entry_ptr = nullptr;
+    }
+    void InvalidateDirtyFast() noexcept {
+        dirty_flags = kDirtyAll;
+        last_wmemo_ptr = nullptr;
+        last_draw_entry_ptr = nullptr;
     }
     [[nodiscard]] bool Has(u32 word) const noexcept {
         return word < Gcn::Regs::NumRegs && (known[word / 64] & (u64{1} << (word % 64))) != 0;
@@ -466,7 +597,9 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
                                 bool db_ctl_filter = false,
                                 bool allow_tmask_in_pass = false,
                                 bool allow_smask_in_pass = false,
-                                bool allow_compute_sh_in_pass = (bb_cpu_deck_opt() != 0)) noexcept {
+                                bool allow_compute_sh_in_pass = (bb_cpu_deck_opt() != 0),
+                                bool allow_occlusion_in_span = false,
+                                bool allow_indirect_in_span = false) noexcept {
     switch (op) {
     case BbCp::Op::SetConfigReg:
     case BbCp::Op::SetContextReg:
@@ -523,7 +656,7 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
         return false;
     }
     default:
-        return BreaksSpan(op, body, body_words);
+        return BreaksSpan(op, body, body_words, allow_occlusion_in_span, allow_indirect_in_span);
     }
 }
 
@@ -597,7 +730,7 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
 /// dense stamp arrays instead of a vector copy and std::stable_sort. The replayed state is
 /// identical (last write wins per word, ascending word order).
 inline bool DeltaFastEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_DELTA_FAST");
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_DELTA_FAST");
     return on;
 }
 
@@ -615,6 +748,11 @@ struct SpanDeltaTracker {
     bool pending_has_num_instances = false;
     u32 pending_num_instances = 1;
     bool pending_has_target_hint_reg = false;
+    bool pending_explicit_vgt_dma_base_hi = false;
+    bool pending_strmout_flush = false;
+    bool pending_has_indirect_args = false;
+    u64 pending_indirect_args = 0;
+    std::vector<BbCp::ZeroCp::SpanZeroCpExtentHint> pending_extents{};
 
     /// Up to the LAST accepted draw in the open span.
     std::vector<std::pair<u32, u32>> committed_writes{};
@@ -625,9 +763,15 @@ struct SpanDeltaTracker {
     bool committed_has_num_instances = false;
     u32 committed_num_instances = 1;
     bool committed_has_target_hint_reg = false;
+    bool committed_explicit_vgt_dma_base_hi = false;
+    bool committed_strmout_flush = false;
+    bool committed_has_indirect_args = false;
+    u64 committed_indirect_args = 0;
+    std::vector<BbCp::ZeroCp::SpanZeroCpExtentHint> committed_extents{};
 
     void Clear() noexcept {
         pending_writes.clear();
+        pending_extents.clear();
         pending_has_index_base = false;
         pending_index_base = 0;
         pending_has_index_type = false;
@@ -635,7 +779,12 @@ struct SpanDeltaTracker {
         pending_has_num_instances = false;
         pending_num_instances = 1;
         pending_has_target_hint_reg = false;
+        pending_explicit_vgt_dma_base_hi = false;
+        pending_strmout_flush = false;
+        pending_has_indirect_args = false;
+        pending_indirect_args = 0;
         committed_writes.clear();
+        committed_extents.clear();
         committed_has_index_base = false;
         committed_index_base = 0;
         committed_has_index_type = false;
@@ -643,14 +792,38 @@ struct SpanDeltaTracker {
         committed_has_num_instances = false;
         committed_num_instances = 1;
         committed_has_target_hint_reg = false;
+        committed_explicit_vgt_dma_base_hi = false;
+        committed_strmout_flush = false;
+        committed_has_indirect_args = false;
+        committed_indirect_args = 0;
     }
-    void RecordWrite(u32 word, u32 value) {
+    void RecordWrite(u32 word, u32 value, bool explicit_reg_set = false) {
         // Every writer only names words inside the register file (MarkKnown bounds the packet
         // words); a stray word is dropped here so both finalize paths see the same list.
         if (word >= Gcn::Regs::NumRegs) {
             return;
         }
+        if (explicit_reg_set && word == BbCp::Reg::VgtDmaBaseHi) {
+            pending_explicit_vgt_dma_base_hi = true;
+        }
+        if (word == BbCp::Reg::CpStrmoutCntl) {
+            pending_strmout_flush = false;
+        }
         pending_writes.emplace_back(word, value);
+    }
+    void NoteExtentHint(const BbCp::ZeroCp::SpanZeroCpExtentHint& ext) {
+        for (auto& e : pending_extents) {
+            if (e.is_db == ext.is_db && e.slot == ext.slot) {
+                e.raw_extent = ext.raw_extent;
+                return;
+            }
+        }
+        pending_extents.push_back(ext);
+    }
+    void NoteStrmoutFlush() noexcept { pending_strmout_flush = true; }
+    void NoteIndirectArgs(u64 value) noexcept {
+        pending_has_indirect_args = true;
+        pending_indirect_args = value;
     }
     void NoteIndexBase(u64 value) noexcept {
         pending_has_index_base = true;
@@ -667,11 +840,39 @@ struct SpanDeltaTracker {
     void NoteTargetHintReg() noexcept { pending_has_target_hint_reg = true; }
     /// An accepted draw: everything pending since the previous accepted draw is inside the span.
     void CommitDraw() noexcept {
+        for (const auto& [w, _] : pending_writes) {
+            if (w == BbCp::Reg::CpStrmoutCntl) {
+                committed_strmout_flush = false;
+            }
+        }
         committed_writes.insert(committed_writes.end(), pending_writes.begin(),
                                 pending_writes.end());
+        for (const auto& ext : pending_extents) {
+            bool updated = false;
+            for (auto& ce : committed_extents) {
+                if (ce.is_db == ext.is_db && ce.slot == ext.slot) {
+                    ce.raw_extent = ext.raw_extent;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                committed_extents.push_back(ext);
+            }
+        }
         if (pending_has_index_base) {
             committed_has_index_base = true;
             committed_index_base = pending_index_base;
+        }
+        if (pending_explicit_vgt_dma_base_hi) {
+            committed_explicit_vgt_dma_base_hi = true;
+        }
+        if (pending_strmout_flush) {
+            committed_strmout_flush = true;
+        }
+        if (pending_has_indirect_args) {
+            committed_has_indirect_args = true;
+            committed_indirect_args = pending_indirect_args;
         }
         if (pending_has_index_type) {
             committed_has_index_type = true;
@@ -685,10 +886,14 @@ struct SpanDeltaTracker {
             committed_has_target_hint_reg = true;
         }
         pending_writes.clear();
+        pending_extents.clear();
         pending_has_index_base = false;
         pending_has_index_type = false;
         pending_has_num_instances = false;
         pending_has_target_hint_reg = false;
+        pending_explicit_vgt_dma_base_hi = false;
+        pending_strmout_flush = false;
+        pending_has_indirect_args = false;
     }
     /// The span's replay state: committed writes with last-write-wins per word, in ascending
     /// word order (deterministic). BB_GAME_VK_DIRECT_DELTA_FAST dedupes through dense per-word
@@ -783,13 +988,17 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
     stream.shadow.SetDefaults();
     stream.known.fill(0);
     stream.clear_state_seen = false;
+    stream.ib_declared_indices = 0;
     stream.last_formats_hash = 0;
     stream.last_inherited_hash = 0;
     stream.written_snapshot_words.clear();
+    stream.indirect_args_addr = 0;
+    stream.has_indirect_args_addr = false;
     stream.preamble.Clear();
     ++stream.seed_version;
     ++stream.static_regs_version;
     ++stream.dynamic_version;
+    stream.InvalidateDirtyFast();
 }
 
 /// The same reset for a DCB chunk rollover inside one persistent context: the buffer moved to a
@@ -810,6 +1019,7 @@ inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 
     ++stream.seed_version;
     ++stream.static_regs_version;
     ++stream.dynamic_version;
+    stream.InvalidateDirtyFast();
 }
 
 inline void ExtendStreamEnd(DcbStream& stream, u64 endptr) noexcept {

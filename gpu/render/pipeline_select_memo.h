@@ -56,6 +56,7 @@ private:
     /// The registers as last hashed: a block written with the same words keeps its key.
     std::unique_ptr<u32[]> hashed;
     size_t stage_enable_word = 0, ls_hs_config_word = 0;
+    size_t polygon_ctl_word = 0, prim_type_word = 0, target_mask_word = 0;
     Key sum{};                               ///< the key: the sum of the blocks' keys
     bool valid = false;
     bool reset_seen = false; ///< a CLEAR_STATE since the last update

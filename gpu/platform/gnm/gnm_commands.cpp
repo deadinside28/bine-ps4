@@ -8,6 +8,8 @@
 #include <cstring>
 
 #include "bbport_gnm_hooks.h"
+#include "cp/gnm_direct_tag.h"
+#include "cp/zero_cp_records.h"
 #include "platform/ps4_core_api.h"
 #include "gnm_lib/bbport_gnm_build_census.h"
 #include "gnm_lib/bbport_gnm_dcb.h"
@@ -24,6 +26,7 @@ namespace BbGnm {
 
 using namespace Pm4;
 using Observe = BbGnmHooks::DriverWrite;
+namespace Gd = BbCp::GnmDirect;
 
 namespace {
 
@@ -48,12 +51,13 @@ constexpr bool Predicated(u32 flags) {
     return flags & 1;
 }
 
-/// BB_GAME_VK_DIRECT: the game thread is about to write a state-only run at `cmdbuf`; the
-/// recorder walks the packets written since its cursor up to it. The run stays inside the open
-/// span (a shader or a marker is not what a continuing secondary may not change).
-void AnnounceRun(const u32* cmdbuf) {
+/// Direct HLE advance notification for packets that carry no graphics register delta (markers,
+/// compute-only SH writes, or full hardware/context init blocks) after their PM4 words are in
+/// `cmdbuf`.
+void NotifyRawAdvance(const u32* cmdbuf, u32 packet_bytes, Gd::RawHookId hook_id) {
     if ((BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->observe_run_anchor(cmdbuf);
+        BinePs4::GameVk()->observe_hook_advance_raw(Gd::PackRawCmdbuf(cmdbuf), packet_bytes,
+                                                    u32(hook_id));
     }
 }
 
@@ -80,17 +84,23 @@ u32 ApplyModifier(u32 rsrc1, u32 modifier, u32 allowed) {
     return modifier == 0 ? rsrc1 : (rsrc1 & allowed) | modifier;
 }
 
-u32 HwInit(u32* cmdbuf, u32 size, std::span<const u32> state) {
+u32 HwInit(u32* cmdbuf, u32 size, std::span<const u32> state, Gd::RawHookId init_hook) {
     Observe observe{cmdbuf, std::min(size, InitState::HwInitWords)};
-    if (size < InitState::HwInitWords) {
+    if (!cmdbuf || size < InitState::HwInitWords) {
         return 0;
     }
-    if ((BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->close_addr_span(cmdbuf);
-    }
     u32* at = std::copy(InitState::ClearAndSync.begin(), InitState::ClearAndSync.end(), cmdbuf);
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::EmitAddressRecord(
+            reinterpret_cast<u64>(cmdbuf + InitState::ContextReset.size()),
+            BbCp::ZeroCp::DcbNonDrawRecord{
+                .kind = BbCp::ZeroCp::NonDrawKind::AcquireMem,
+                .pkt_dwords = 7u,
+            });
+    }
     at = std::copy(state.begin(), state.end(), at);
     PadTo(at, cmdbuf + InitState::HwInitWords);
+    NotifyRawAdvance(cmdbuf, InitState::HwInitWords * sizeof(u32), init_hook);
     return InitState::HwInitWords;
 }
 
@@ -106,11 +116,11 @@ s32 Marker(u32* cmdbuf, u32 size, const char* marker, u32 payload) {
     if (words + 2u != size) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     cmdbuf[0] = CoupledHeader(Op::Nop, words + 1u);
     cmdbuf[1] = payload;
     std::memset(cmdbuf + 2, 0, words * sizeof(u32));
     std::memcpy(cmdbuf + 2, marker, len + 1u);
+    NotifyRawAdvance(cmdbuf, size * sizeof(u32), Gd::RawHookId::Marker);
     return BbErr::Ok;
 }
 
@@ -121,11 +131,26 @@ s32 PS4_SYSV_ABI sceGnmComputeWaitOnAddress(u32* cmdbuf, u32 size, uintptr_t add
     if (!cmdbuf || size != 14) {
         return -1;
     }
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->close_addr_span(cmdbuf);
+    }
     // A 3-dword NOP, WAIT_REG_MEM (memory above 64 KiB, a register below), a 2-dword NOP.
     EmitPadding(cmdbuf, 3);
     const bool memory = addr > 0xFFFF;
     Emit(cmdbuf + 4, Op::WaitRegMem, false, false, (u32(memory) << 4) | (cmp_func & 7),
          u32(addr & (memory ? 0xFFFFFFFCu : 0xFFFFu)), u32(addr >> 32), ref, mask, 10u);
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::EmitAddressRecord(
+            reinterpret_cast<u64>(cmdbuf + 4),
+            BbCp::ZeroCp::DcbNonDrawRecord{
+                .kind = BbCp::ZeroCp::NonDrawKind::WaitRegMem,
+                .pkt_dwords = 7u,
+                .flags = BbCp::ZeroCp::RecFlags::PackWait(cmp_func & 7u, memory, false),
+                .a0 = memory ? (u64(addr) & ~0x3ull) : (u64(addr) & 0xFFFFull),
+                .a1 = u64(ref) | (u64(mask) << 32),
+                .a2 = 10u,
+            });
+    }
     EmitPadding(cmdbuf + 11, 2);
     return BbErr::Ok;
 }
@@ -143,6 +168,18 @@ s32 PS4_SYSV_ABI sceGnmDispatchDirect(u32* cmdbuf, u32 size, u32 threads_x, u32 
     }
     u32* at = Emit(cmdbuf, Op::DispatchDirect, true, Predicated(flags), threads_x, threads_y,
                    threads_z, (flags & 0x18) + 1); // + ordered append mode
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::EmitAddressRecord(
+            reinterpret_cast<u64>(cmdbuf),
+            BbCp::ZeroCp::DcbNonDrawRecord{
+                .kind = BbCp::ZeroCp::NonDrawKind::DispatchDirect,
+                .pkt_dwords = 5u,
+                .flags = BbCp::ZeroCp::RecFlags::PackDispatch(Predicated(flags)),
+                .a0 = u64(threads_x) | (u64(threads_y) << 32),
+                .a1 = u64(threads_z) | (u64((flags & 0x18u) + 1u) << 32),
+                .a2 = threads_z,
+            });
+    }
     EmitPadding(at, 3);
     return BbErr::Ok;
 }
@@ -159,6 +196,17 @@ s32 PS4_SYSV_ABI sceGnmDispatchIndirect(u32* cmdbuf, u32 size, u32 data_offset, 
     }
     u32* at = Emit(cmdbuf, Op::DispatchIndirect, true, Predicated(flags), data_offset,
                    (flags & 0x18) + 1);
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::EmitAddressRecord(
+            reinterpret_cast<u64>(cmdbuf),
+            BbCp::ZeroCp::DcbNonDrawRecord{
+                .kind = BbCp::ZeroCp::NonDrawKind::DispatchIndirect,
+                .pkt_dwords = 3u,
+                .flags = BbCp::ZeroCp::RecFlags::PackDispatch(Predicated(flags)),
+                .a1 = (flags & 0x18u) + 1u,
+                .a2 = data_offset,
+            });
+    }
     EmitPadding(at, 3);
     return BbErr::Ok;
 }
@@ -173,13 +221,25 @@ s32 PS4_SYSV_ABI sceGnmDispatchIndirectOnMec(u32* cmdbuf, u32 size, u64 args, u3
     }
     Emit(cmdbuf, Op::DispatchIndirect, true, modifier & 1, u32(args), u32(args >> 32),
          (modifier & 0x18) | 1);
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::EmitAddressRecord(
+            reinterpret_cast<u64>(cmdbuf),
+            BbCp::ZeroCp::DcbNonDrawRecord{
+                .kind = BbCp::ZeroCp::NonDrawKind::DispatchIndirect,
+                .pkt_dwords = 4u,
+                .flags = BbCp::ZeroCp::RecFlags::PackDispatch((modifier & 1u) != 0u),
+                .a0 = args & ~0x3ull,
+                .a1 = (modifier & 0x18u) | 1u,
+                .a2 = u32(args),
+            });
+    }
     EmitPadding(cmdbuf + 4, 3);
     return BbErr::Ok;
 }
 
 u32 PS4_SYSV_ABI sceGnmDispatchInitDefaultHardwareState(u32* cmdbuf, u32 size) {
     Observe observe{cmdbuf, std::min(size, InitState::HwInitWords)};
-    if (size < InitState::HwInitWords) {
+    if (!cmdbuf || size < InitState::HwInitWords) {
         return 0;
     }
     if ((BinePs4::GameVk()->enabled() != 0)) {
@@ -188,7 +248,16 @@ u32 PS4_SYSV_ABI sceGnmDispatchInitDefaultHardwareState(u32* cmdbuf, u32 size) {
     u32* at = EmitShCompute(cmdbuf, 0x216, 0xFFFFFFFFu); // COMPUTE_STATIC_THREAD_MGMT_SE0
     at = EmitShCompute(at, 0x217, 0xFFFFFFFFu);          // COMPUTE_STATIC_THREAD_MGMT_SE1
     at = EmitShCompute(at, 0x215, 0x170u);               // COMPUTE_RESOURCE_LIMITS
+    u32* const acq_pkt = at;
     at = Emit(at, Op::AcquireMem, false, false, 0x28000000u, 0u, 0u, 0u, 0u, 10u);
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::EmitAddressRecord(
+            reinterpret_cast<u64>(acq_pkt),
+            BbCp::ZeroCp::DcbNonDrawRecord{
+                .kind = BbCp::ZeroCp::NonDrawKind::AcquireMem,
+                .pkt_dwords = 7u,
+            });
+    }
     PadTo(at, cmdbuf + InitState::HwInitWords);
     return InitState::HwInitWords;
 }
@@ -205,15 +274,15 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
     if (BbGnmBuildCensus::Enabled()) {
         BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
+    // DRAW_INDEX_2: max size, base, count, initiator. Never predicated.
+    u32* at = Emit(cmdbuf, Op::DrawIndex2, false, false, index_count, u32(index_addr),
+                   u32(index_addr >> 32), index_count, 0u);
+    EmitPadding(at, 3);
     if ((BinePs4::GameVk()->enabled() != 0)) {
         BinePs4::GameVk()->observe_imported_draw(cmdbuf,
                                                   u32(BbGnmDcb::ImportedOp::DrawIndex), index_count,
                                                   index_addr, flags);
     }
-    // DRAW_INDEX_2: max size, base, count, initiator. Never predicated.
-    u32* at = Emit(cmdbuf, Op::DrawIndex2, false, false, index_count, u32(index_addr),
-                   u32(index_addr >> 32), index_count, 0u);
-    EmitPadding(at, 3);
     return BbErr::Ok;
 }
 
@@ -227,13 +296,13 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32
     if (BbGnmBuildCensus::Enabled()) {
         BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
+    u32* at = Emit(cmdbuf, Op::DrawIndexAuto, false, false, index_count, 2u); // auto index
+    EmitPadding(at, 3);
     if ((BinePs4::GameVk()->enabled() != 0)) {
         BinePs4::GameVk()->observe_imported_draw(cmdbuf,
                                                   u32(BbGnmDcb::ImportedOp::DrawIndexAuto),
                                                   index_count, 0, flags);
     }
-    u32* at = Emit(cmdbuf, Op::DrawIndexAuto, false, false, index_count, 2u); // auto index
-    EmitPadding(at, 3);
     return BbErr::Ok;
 }
 
@@ -311,14 +380,14 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, 
     if (BbGnmBuildCensus::Enabled()) {
         BbGnmBuildCensus::ObserveDraw(cmdbuf);
     }
-    if ((BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->observe_imported_draw(cmdbuf,
-                                                  u32(BbGnmDcb::ImportedOp::DrawIndexOffset),
-                                                  index_count, 0, flags);
-    }
     u32* at = Emit(cmdbuf, Op::DrawIndexOffset2, false, Predicated(flags), index_count,
                    index_offset, index_count, 0u);
     EmitPadding(at, 3);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_imported_draw(cmdbuf,
+                                                  u32(BbGnmDcb::ImportedOp::DrawIndexOffset),
+                                                  index_count, index_offset, flags);
+    }
     return BbErr::Ok;
 }
 
@@ -362,39 +431,35 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset,
 }
 
 u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState(u32* cmdbuf, u32 size) {
-    return HwInit(cmdbuf, size, InitState::HwBase);
+    return HwInit(cmdbuf, size, InitState::HwBase, Gd::RawHookId::InitHwBase);
 }
 u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState175(u32* cmdbuf, u32 size) {
-    return HwInit(cmdbuf, size, InitState::Hw175);
+    return HwInit(cmdbuf, size, InitState::Hw175, Gd::RawHookId::InitHw175);
 }
 u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState200(u32* cmdbuf, u32 size) {
-    return HwInit(cmdbuf, size, InitState::Hw200);
+    return HwInit(cmdbuf, size, InitState::Hw200, Gd::RawHookId::InitHw200);
 }
 u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState350(u32* cmdbuf, u32 size) {
-    return HwInit(cmdbuf, size, InitState::Hw350);
+    return HwInit(cmdbuf, size, InitState::Hw350, Gd::RawHookId::InitHw350);
 }
 
 u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState(u32* cmdbuf, u32 size) {
-    if (size != InitState::ContextWords) {
+    if (!cmdbuf || size != InitState::ContextWords) {
         return 0;
-    }
-    if ((BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = std::copy(InitState::Context.begin(), InitState::Context.end(), cmdbuf);
     PadTo(at, cmdbuf + InitState::ContextWords);
+    NotifyRawAdvance(cmdbuf, InitState::ContextWords * sizeof(u32), Gd::RawHookId::InitCtx);
     return InitState::ContextWords;
 }
 
 u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState400(u32* cmdbuf, u32 size) {
-    if (size != InitState::Context400Words) {
+    if (!cmdbuf || size != InitState::Context400Words) {
         return 0;
-    }
-    if ((BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->close_addr_span(cmdbuf);
     }
     u32* at = std::copy(InitState::Context400.begin(), InitState::Context400.end(), cmdbuf);
     PadTo(at, cmdbuf + InitState::Context400Words);
+    NotifyRawAdvance(cmdbuf, InitState::Context400Words * sizeof(u32), Gd::RawHookId::InitCtx400);
     return InitState::Context400Words;
 }
 
@@ -412,8 +477,8 @@ s32 PS4_SYSV_ABI sceGnmInsertDingDongMarker(u32* cmdbuf, u32 size) {
     if (!cmdbuf || size != 4) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     Emit(cmdbuf, Op::Nop, false, false, 0u, 0u, 0u);
+    NotifyRawAdvance(cmdbuf, 4u * sizeof(u32), Gd::RawHookId::Marker);
     return BbErr::Ok;
 }
 
@@ -422,8 +487,8 @@ s32 PS4_SYSV_ABI sceGnmInsertPopMarker(u32* cmdbuf, u32 size) {
     if (!cmdbuf || size != 6) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     Emit(cmdbuf, Op::Nop, false, false, Payload::MarkerPop, 0u, 0u, 0u, 0u);
+    NotifyRawAdvance(cmdbuf, 6u * sizeof(u32), Gd::RawHookId::Marker);
     return BbErr::Ok;
 }
 
@@ -438,13 +503,13 @@ s32 PS4_SYSV_ABI sceGnmInsertPushColorMarker(u32* cmdbuf, u32 size, const char* 
     if (words + 2u != size) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     cmdbuf[0] = CoupledHeader(Op::Nop, words + 1u);
     cmdbuf[1] = Payload::ColorMarkerPush;
     auto* text = reinterpret_cast<u8*>(cmdbuf + 2);
     std::memset(text + len + 13u, 0, words * sizeof(u32) - (len + 13u));
     std::memcpy(text, marker, len + 1u);
     std::memcpy(text + len + 9u, &color, sizeof(color));
+    NotifyRawAdvance(cmdbuf, size * sizeof(u32), Gd::RawHookId::Marker);
     return BbErr::Ok;
 }
 
@@ -471,6 +536,18 @@ s32 PS4_SYSV_ABI sceGnmInsertWaitFlipDone(u32* cmdbuf, u32 size, s32 vo_handle, 
     const u64 label = (labels + buf_idx * sizeof(u64)) & ~u64{3};
     Emit(cmdbuf, Op::WaitRegMem, false, false, 0x13u, u32(label), u32(label >> 32), 0u,
          0xFFFFFFFFu, 10u); // memory, equal
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::EmitAddressRecord(
+            reinterpret_cast<u64>(cmdbuf),
+            BbCp::ZeroCp::DcbNonDrawRecord{
+                .kind = BbCp::ZeroCp::NonDrawKind::WaitRegMem,
+                .pkt_dwords = 7u,
+                .flags = BbCp::ZeroCp::RecFlags::PackWait(3u, true, false),
+                .a0 = label,
+                .a1 = u64(0u) | (u64(0xFFFFFFFFu) << 32),
+                .a2 = 10u,
+            });
+    }
     return BbErr::Ok;
 }
 
@@ -479,6 +556,10 @@ s32 PS4_SYSV_ABI sceGnmResetVgtControl(u32* cmdbuf, u32 size) {
         return -1;
     }
     EmitCtx(cmdbuf, 0x2AA, 0xFFu); // IA_MULTI_VGT_PARAM
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_reg(Gd::PackRawCmdbuf(cmdbuf), 12u, 0xA2AAu, 0xFFu,
+                                                u32(Gd::RawHookId::VgtControl));
+    }
     return BbErr::Ok;
 }
 
@@ -488,7 +569,12 @@ s32 PS4_SYSV_ABI sceGnmSetVgtControl(u32* cmdbuf, u32 size, u32 prim_group_sz_mi
         (wd_switch_only_on_eop_mode | partial_vs_wave_mode) >= 2) {
         return -1;
     }
-    EmitCtx(cmdbuf, 0x2AA, ((partial_vs_wave_mode & 1) << 16) | (prim_group_sz_minus_one & 0xFFFF));
+    const u32 val = ((partial_vs_wave_mode & 1) << 16) | (prim_group_sz_minus_one & 0xFFFF);
+    EmitCtx(cmdbuf, 0x2AA, val);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_reg(Gd::PackRawCmdbuf(cmdbuf), 12u, 0xA2AAu, val,
+                                                u32(Gd::RawHookId::VgtControl));
+    }
     return BbErr::Ok;
 }
 
@@ -506,12 +592,12 @@ s32 PS4_SYSV_ABI sceGnmSetCsShaderWithModifier(u32* cmdbuf, u32 size, const u32*
     if (!cmdbuf || size <= 0x18 || (modifier & 0xFFFFFC3F) != 0 || !CheckRegs(cs_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0x20C, cs_regs[0], 0u); // COMPUTE_PGM_LO/HI
     at = EmitSh(at, 0x212, ApplyModifier(cs_regs[2], modifier, 0xFFFFFC3F),
                 cs_regs[3]);                               // COMPUTE_PGM_RSRC1/2
     at = EmitSh(at, 0x207, cs_regs[4], cs_regs[5], cs_regs[6]); // COMPUTE_NUM_THREAD_X/Y/Z
     EmitPadding(at, 11);
+    NotifyRawAdvance(cmdbuf, 25u * sizeof(u32), Gd::RawHookId::CsShader);
     return BbErr::Ok;
 }
 
@@ -520,10 +606,13 @@ s32 PS4_SYSV_ABI sceGnmSetEsShader(u32* cmdbuf, u32 size, const u32* es_regs, u3
     if (!cmdbuf || size < 0x14 || (es_regs && (modifier & 0xFCFFFC3F)) || !CheckRegs(es_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0xC8, es_regs[0], 0u); // SPI_SHADER_PGM_LO/HI_ES
     at = EmitSh(at, 0xCA, ApplyModifier(es_regs[2], modifier, 0xFCFFFC3F), es_regs[3]);
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_es_shader(
+            Gd::PackRawCmdbuf(cmdbuf), es_regs, modifier, s32(Gd::EsHookSubkind::EsShader));
+    }
     return BbErr::Ok;
 }
 
@@ -532,13 +621,16 @@ s32 PS4_SYSV_ABI sceGnmSetGsShader(u32* cmdbuf, u32 size, const u32* gs_regs) {
     if (!cmdbuf || size < 0x1D || !CheckRegs(gs_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0x88, gs_regs[0], 0u); // SPI_SHADER_PGM_LO/HI_GS
     at = EmitSh(at, 0x8A, gs_regs[2], gs_regs[3]);
     at = EmitCtx(at, 0x2E5, gs_regs[4]); // VGT_STRMOUT_CONFIG
     at = EmitCtx(at, 0x29B, gs_regs[5]); // VGT_GS_OUT_PRIM_TYPE
     at = EmitCtx(at, 0x2E4, gs_regs[6]); // VGT_GS_INSTANCE_CNT
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_es_shader(
+            Gd::PackRawCmdbuf(cmdbuf), gs_regs, 0u, s32(Gd::EsHookSubkind::SetGsShader));
+    }
     return BbErr::Ok;
 }
 
@@ -547,13 +639,16 @@ s32 PS4_SYSV_ABI sceGnmUpdateGsShader(u32* cmdbuf, u32 size, const u32* gs_regs)
     if (!cmdbuf || size < 0x1D || !CheckRegs(gs_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0x88, gs_regs[0], 0u);
     at = EmitSh(at, 0x8A, gs_regs[2], gs_regs[3]);
     at = EmitUpdate(at, 0x2E5, gs_regs[4]);
     at = EmitUpdate(at, 0x29B, gs_regs[5]);
     at = EmitUpdate(at, 0x2E4, gs_regs[6]);
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_es_shader(
+            Gd::PackRawCmdbuf(cmdbuf), gs_regs, 0u, s32(Gd::EsHookSubkind::UpdateGsShader));
+    }
     return BbErr::Ok;
 }
 
@@ -562,13 +657,16 @@ s32 PS4_SYSV_ABI sceGnmSetHsShader(u32* cmdbuf, u32 size, const u32* hs_regs, u3
     if (!cmdbuf || size < 0x1E || !CheckRegs(hs_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0x108, hs_regs[0], 0u); // SPI_SHADER_PGM_LO/HI_HS
     at = EmitSh(at, 0x10A, hs_regs[2], hs_regs[3]);
     at = EmitCtx(at, 0x286, hs_regs[5], hs_regs[6]); // VGT_HOS_MAX/MIN_TESS_LEVEL
     at = EmitCtx(at, 0x2DB, hs_regs[4]);             // VGT_TF_PARAM
     at = EmitCtx(at, 0x2D6, ls_hs_config);           // VGT_LS_HS_CONFIG
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_hs_shader(
+            Gd::PackRawCmdbuf(cmdbuf), hs_regs, ls_hs_config, Gd::ShaderMode::kSet);
+    }
     return BbErr::Ok;
 }
 
@@ -576,13 +674,16 @@ s32 PS4_SYSV_ABI sceGnmUpdateHsShader(u32* cmdbuf, u32 size, const u32* hs_regs,
     if (!cmdbuf || size <= 0x1C || !CheckRegs(hs_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0x108, hs_regs[0], 0u);
     at = EmitSh(at, 0x10A, hs_regs[2], hs_regs[3]);
     at = EmitUpdate(at, 0x286, hs_regs[5], hs_regs[6]);
     at = EmitUpdate(at, 0x2DB, hs_regs[4]);
     at = EmitUpdate(at, 0x2D6, ls_hs_config);
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_hs_shader(
+            Gd::PackRawCmdbuf(cmdbuf), hs_regs, ls_hs_config, Gd::ShaderMode::kUpdate);
+    }
     return BbErr::Ok;
 }
 
@@ -596,11 +697,14 @@ s32 PS4_SYSV_ABI sceGnmSetLsShader(u32* cmdbuf, u32 size, const u32* ls_regs, u3
     if ((ls_regs && (modifier & allowed) != 0) || !CheckRegs(ls_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0x148, ls_regs[0], 0u); // SPI_SHADER_PGM_LO/HI_LS
     at = EmitSh(at, 0x14B, ls_regs[3]);              // SPI_SHADER_PGM_RSRC2_LS
     at = EmitSh(at, 0x14A, ApplyModifier(ls_regs[2], modifier, allowed), ls_regs[3]);
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_ls_shader(
+            Gd::PackRawCmdbuf(cmdbuf), ls_regs, modifier, Gd::ShaderMode::kSet);
+    }
     return BbErr::Ok;
 }
 
@@ -628,7 +732,6 @@ s32 PsShader(u32* cmdbuf, u32 size, const u32* ps_regs, bool update, bool sdk350
     if (!cmdbuf || size <= 0x27) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     if (!ps_regs) {
         u32* at = EmitSh(cmdbuf, 0x8, 0u, 0u);
         at = update ? EmitUpdate(at, 0x203, 0u) : EmitCtx(at, 0x203, 0u); // DB_SHADER_CONTROL
@@ -636,6 +739,11 @@ s32 PsShader(u32* cmdbuf, u32 size, const u32* ps_regs, bool update, bool sdk350
             at = EmitCtx(at, 0x8F, 0xFu); // CB_SHADER_MASK: all of target 0
         }
         PadTo(at, cmdbuf + 40);
+        if ((BinePs4::GameVk()->enabled() != 0)) {
+            BinePs4::GameVk()->observe_hook_set_ps_shader(
+                Gd::PackRawCmdbuf(cmdbuf), nullptr,
+                update ? Gd::ShaderMode::kUpdate : Gd::ShaderMode::kSet, sdk350 ? 1 : 0, 160u);
+        }
         return BbErr::Ok;
     }
     if (ps_regs[1] != 0) {
@@ -643,6 +751,11 @@ s32 PsShader(u32* cmdbuf, u32 size, const u32* ps_regs, bool update, bool sdk350
         return -1;
     }
     EmitPadding(EmitPsRegs(cmdbuf, ps_regs, update), 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_ps_shader(
+            Gd::PackRawCmdbuf(cmdbuf), ps_regs,
+            update ? Gd::ShaderMode::kUpdate : Gd::ShaderMode::kSet, sdk350 ? 1 : 0, 160u);
+    }
     return BbErr::Ok;
 }
 
@@ -668,7 +781,6 @@ s32 VsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u32 modifier, bool updat
     if (!cmdbuf || size <= 0x1C || (vs_regs && (modifier & 0xFCFFFC3F)) || !CheckRegs(vs_regs)) {
         return -1;
     }
-    AnnounceRun(cmdbuf);
     u32* at = EmitSh(cmdbuf, 0x48, vs_regs[0], 0u); // SPI_SHADER_PGM_LO/HI_VS
     at = EmitSh(at, 0x4A, ApplyModifier(vs_regs[2], modifier, 0xFCFFFC3F), vs_regs[3]);
     const auto ctx = [&](u32 reg, u32 value) {
@@ -678,6 +790,11 @@ s32 VsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u32 modifier, bool updat
     ctx(0x1B1, vs_regs[4]); // SPI_VS_OUT_CONFIG
     ctx(0x1C3, vs_regs[5]); // SPI_SHADER_POS_FORMAT
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_vs_shader(
+            Gd::PackRawCmdbuf(cmdbuf), vs_regs, modifier,
+            update ? Gd::ShaderMode::kUpdate : Gd::ShaderMode::kSet);
+    }
     return BbErr::Ok;
 }
 
@@ -739,6 +856,9 @@ alignas(256) constexpr u32 EmbeddedVs0[] = {
 } // namespace
 
 s32 PS4_SYSV_ABI sceGnmSetEmbeddedPsShader(u32* cmdbuf, u32 size, u32 shader_id, u32 modifier) {
+    if (!cmdbuf) {
+        return -1;
+    }
     if (shader_id > 1) {
         LOG_ERROR(Lib_GnmDriver, "unknown embedded pixel shader {}", shader_id);
         return BbErr::GnmFailure;
@@ -749,25 +869,36 @@ s32 PS4_SYSV_ABI sceGnmSetEmbeddedPsShader(u32* cmdbuf, u32 size, u32 shader_id,
                          2u, 2u, 0u, 0u, 0x10u, 0xFu};
     const u32 ps1[12] = {u32(address >> 8), u32(address >> 40), 0x2000u, 0u, 0u, 2u,
                          2u, 2u, 0u, 0u, 0x10u, 3u};
+    const u32* const regs = shader_id == 0 ? ps0 : ps1;
     // The driver's own path (sceGnmSetPsShader350) refuses addresses above 1 TiB; written here.
-    AnnounceRun(cmdbuf);
-    EmitPadding(EmitPsRegs(cmdbuf, shader_id == 0 ? ps0 : ps1, false, u32(address >> 40)), 11);
+    EmitPadding(EmitPsRegs(cmdbuf, regs, false, u32(address >> 40)), 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_ps_shader(
+            Gd::PackRawCmdbuf(cmdbuf), regs, Gd::ShaderMode::kEmbedded, 1, 160u);
+    }
     return BbErr::Ok;
 }
 
 s32 PS4_SYSV_ABI sceGnmSetEmbeddedVsShader(u32* cmdbuf, u32 size, u32 shader_id, u32 modifier) {
+    if (!cmdbuf) {
+        return -1;
+    }
     if (shader_id != 0) {
         LOG_ERROR(Lib_GnmDriver, "unknown embedded vertex shader {}", shader_id);
         return BbErr::GnmFailure;
     }
     const auto address = reinterpret_cast<uintptr_t>(EmbeddedVs0);
-    AnnounceRun(cmdbuf);
-    u32* at = EmitSh(cmdbuf, 0x48, u32(address >> 8), u32(address >> 40));
-    at = EmitSh(at, 0x4A, 0xC0000u, 4u);
-    at = EmitCtx(at, 0x207, 0u); // PA_CL_VS_OUT_CNTL
-    at = EmitCtx(at, 0x1B1, 0u); // SPI_VS_OUT_CONFIG: one parameter
-    at = EmitCtx(at, 0x1C3, 4u); // SPI_SHADER_POS_FORMAT
+    const u32 vs_regs[7] = {u32(address >> 8), u32(address >> 40), 0xC0000u, 4u, 0u, 4u, 0u};
+    u32* at = EmitSh(cmdbuf, 0x48, vs_regs[0], vs_regs[1]);
+    at = EmitSh(at, 0x4A, vs_regs[2], vs_regs[3]);
+    at = EmitCtx(at, 0x207, vs_regs[6]); // PA_CL_VS_OUT_CNTL
+    at = EmitCtx(at, 0x1B1, vs_regs[4]); // SPI_VS_OUT_CONFIG: one parameter
+    at = EmitCtx(at, 0x1C3, vs_regs[5]); // SPI_SHADER_POS_FORMAT
     EmitPadding(at, 11);
+    if ((BinePs4::GameVk()->enabled() != 0)) {
+        BinePs4::GameVk()->observe_hook_set_vs_shader(
+            Gd::PackRawCmdbuf(cmdbuf), vs_regs, 0u, Gd::ShaderMode::kEmbedded);
+    }
     return BbErr::Ok;
 }
 

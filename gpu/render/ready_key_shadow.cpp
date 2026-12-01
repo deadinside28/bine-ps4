@@ -529,8 +529,12 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
         if (blend.enable && !cbuf.info.blend_bypass) {
             out.key.blend_controls[cb] = blend;
         }
-        out.key.write_masks[cb] = vk::ColorComponentFlags{
-            out.key.color_buffers[cb].swizzle.ApplyMask(target_mask.GetMask(cb))};
+        out.key.write_masks[cb] =
+            keep_tmask_zero
+                ? (vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                   vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA)
+                : vk::ColorComponentFlags{
+                      out.key.color_buffers[cb].swizzle.ApplyMask(target_mask.GetMask(cb))};
         const u8 previous = std::exchange(color_samples, u8(cbuf.NumSamples()));
         if (previous != 0 && previous != color_samples) {
             uniform_color_samples = false;

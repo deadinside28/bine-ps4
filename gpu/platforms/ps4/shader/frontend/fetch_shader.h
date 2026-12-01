@@ -45,7 +45,7 @@ struct VertexAttribute {
     }
 
     /// The attribute's V#, with the load's offset and typed format applied.
-    constexpr ::Gcn::Buffer GetSharp(const Shader::Info& bine_info) const noexcept {
+    inline ::Gcn::Buffer GetSharp(const Shader::Info& bine_info) const noexcept {
         auto bine_buffer = bine_info.ReadUdReg<::Gcn::Buffer>(sgpr_base, dword_offset);
         bine_buffer.base_address += inst_offset;
         if (data_format) {

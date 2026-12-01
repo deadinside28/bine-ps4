@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "game_profile.h"
+#include "shim/bb_env.h"
 
 #include <algorithm>
 #include <array>
@@ -63,6 +64,20 @@ void Select(const char* serial) {
         }
     }
     if (chosen != nullptr) {
+        if (!chosen->env_defaults.empty()) {
+            std::vector<BbEnvReadyPreset> effective_defs;
+            effective_defs.reserve(chosen->env_defaults.size());
+            const char* const zero_cp_alias = bb_env("BB_ZERO_CP");
+            const bool has_zero_cp_alias = (zero_cp_alias != nullptr && zero_cp_alias[0] != '\0');
+            for (const EnvDefault& def : chosen->env_defaults) {
+                if (has_zero_cp_alias && def.name != nullptr &&
+                    std::strcmp(def.name, "BB_ZERO_CP_ASSEMBLER") == 0) {
+                    continue;
+                }
+                effective_defs.push_back({def.name, def.value});
+            }
+            bb_env_apply_defaults(effective_defs.data(), effective_defs.size());
+        }
         active.store(chosen, std::memory_order_release);
         std::printf("Game profile: %s (%s)\n", chosen->name, serial);
     } else {

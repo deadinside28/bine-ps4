@@ -655,6 +655,35 @@ private:
     PipelineSelection sel{}; ///< GPU thread selection state
     ComputePipelineKey compute_key{};
 
+    static constexpr std::size_t ComputeMemoSets = 16;
+    static constexpr std::size_t ComputeMemoWays = 4;
+    struct ComputeMemoEntry {
+        VAddr pgm_addr = 0;
+        std::array<u32, 2> settings_words{};
+        u32 resource_limits = 0;
+        u32 num_thread_x = 0;
+        u32 num_thread_y = 0;
+        u32 num_thread_z = 0;
+        u32 code_dwords = 0;
+        u64 code_hash = 0;
+        bool v2_on = false;
+        bool paged_active = false;
+        Program* program = nullptr;
+        ComputePipeline* pipeline = nullptr;
+        u8 lru = 0;
+        bool valid = false;
+    };
+    std::array<std::array<ComputeMemoEntry, ComputeMemoWays>, ComputeMemoSets> compute_memo{};
+    Program* last_compute_program = nullptr;
+    std::span<const u32> last_compute_code{};
+    void InvalidateComputeMemo() noexcept {
+        for (auto& set : compute_memo) {
+            for (auto& e : set) {
+                e.valid = false;
+            }
+        }
+    }
+
     /// BB_ASYNC_PIPELINES: a new graphics pipeline of a pass drawn every frame is compiled on
     /// worker threads (PipelineCompiler) while its draws go without it for a frame or two,
     /// instead of the game standing still for the driver (18 ms a pipeline on a GTX 1060, 1-4 s

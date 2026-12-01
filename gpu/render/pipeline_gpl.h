@@ -35,6 +35,7 @@ struct GplVertexInputKey {
     vk::PrimitiveTopology topology = vk::PrimitiveTopology::eTriangleList;
     bool primitive_restart_enable = false;
     bool vertex_input_dynamic_state = true;
+    bool dynamic_topology = false;
 
     bool operator==(const GplVertexInputKey&) const = default;
 };

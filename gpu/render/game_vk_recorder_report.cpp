@@ -993,7 +993,8 @@ bool SmaskInPassEnabled() noexcept {
 }
 
 bool DbCtlFilterEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_PASS_DB_CTL_FILTER");
+    static const bool enabled =
+        (Enabled() && !bb_env_off("BB_PASS_DB_CTL_FILTER")) || bb_env_on("BB_PASS_DB_CTL_FILTER");
     // =exp:N: the same decision while experiment bit N is set, so one run with
     // BB_EXPERIMENT_CYCLE gives an A/B on the same scene. The mode is read per packet: a toggle
     // changes the decision from the next packet on (each packet's break decision is independent,
@@ -1035,6 +1036,11 @@ bool UpscalerEnabled() noexcept {
 
 bool OcclusionBatchEnabled() noexcept {
     static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_OCCLUSION_BATCH");
+    return enabled;
+}
+
+bool SpanOcclusionEnabled() noexcept {
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SPAN_OCCLUSION");
     return enabled;
 }
 

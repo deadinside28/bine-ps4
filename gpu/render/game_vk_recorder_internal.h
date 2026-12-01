@@ -17,6 +17,7 @@
 #include "buffers/buffer_cache.h"
 #include "cp/command_processor.h"
 #include "cp/cp_pm4.h"
+#include "cp/zero_cp_records.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "render/bindless.h"
@@ -45,6 +46,7 @@
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
+#include "shim/bine_host_bridge.h"
 #include "upscale/motion_history.h"
 #include "upscale/ui_composition.h"
 #include "vulkan/instance.h"
@@ -497,6 +499,10 @@ struct GameThreadCtx {
         u32 last_vb_count = 0;
         /// The register writes up to the last accepted draw; PublishBuild finalizes it.
         SpanDeltaTracker delta{};
+        /// Intra-secondary ZPASS_DONE / PIXEL_PIPE_STAT_DUMP occlusion segment state.
+        SpanOcclusionCoalescer occ{};
+        std::vector<u32> occ_allocated_slots{};
+        std::vector<SpanOcclusionEventRecord> occ_recorded_events{};
         /// FNV-1a of the packets walked since `span.start_addr`: `pending_*` covers every word
         /// seen so far, `committed_*` only the words up to the last accepted draw (what the
         /// published span covers). The digest is folded in while the guest still owns the
@@ -812,7 +818,7 @@ inline bool EarlyRejectEnabled() noexcept {
     return on;
 }
 inline bool SeedCacheEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_SEED_CACHE");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SEED_CACHE");
     return on;
 }
 inline bool DrawCacheEnabled() noexcept {
@@ -828,15 +834,15 @@ inline bool DynDiffEnabled() noexcept {
     return on;
 }
 inline bool RangeFastEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_RANGE_FAST");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_RANGE_FAST");
     return on;
 }
 inline bool PrepReuseEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_REUSE");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_PREP_REUSE");
     return on;
 }
 inline bool PrepNoZeroEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_NO_ZERO");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_PREP_NO_ZERO");
     return on;
 }
 inline bool WitnessEnabled() noexcept {
@@ -879,10 +885,18 @@ void FlushHookDirectThreadCounters(GameThreadCtx& ctx) noexcept;
 void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexcept;
 void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
                             std::vector<SubmitSpanEntry>& out) noexcept;
+void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u64 submit_stamp,
+                        std::vector<BbCp::ZeroCp::ZeroCpSpanSlice>& out,
+                        std::vector<BbCp::ZeroCp::SpanZeroCpSummary>& out_summaries,
+                        std::vector<u64>* out_draw_addrs = nullptr) noexcept;
 void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept;
 void DrainReturned(GameThreadCtx& ctx) noexcept;
 vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept;
 void ReleaseBuildChunks(GameThreadCtx::Build& build) noexcept;
+[[nodiscard]] bool ReserveSpanOcclusionSlot(u32& out_slot) noexcept;
+void DiscardSpanOcclusionSlots(std::span<const u32> slots) noexcept;
+void TrackSubmittedOcclusionSlots(std::span<const u32> slots, u64 retire_tick) noexcept;
+void RetireCompletedOcclusionSlots(Scheduler& scheduler, bool force_all = false) noexcept;
 void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept;
 void ResetBuildState(GameThreadCtx::Build& build) noexcept;
 void ResetBuild(GameThreadCtx& ctx) noexcept;
@@ -903,15 +917,17 @@ void FillPassTransform(const Gcn::Regs& regs, const float target_scale[2],
                        Shader::AbiV2::ReadyCompactPassPush& push) noexcept;
 
 // resolve.cpp
-bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out) noexcept;
+bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out,
+                       u32 override_count = 0u) noexcept;
 bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 size,
                                 vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
                                 u64& out_valid_version) noexcept;
 bool TryResolveMirrorBuffer(u64 va, u64 size, vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
                             u64& out_valid_version) noexcept;
-bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset, IndexSource& out) noexcept;
+bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset, IndexSource& out,
+                  u32 override_count = 0u) noexcept;
 bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
-                        IndexSource& out) noexcept;
+                        IndexSource& out, u32 override_count = 0u) noexcept;
 u64 WitnessMix(u64 hash, u64 value) noexcept;
 bool WitnessFetchSharp(const WitnessAttribute& attr, std::span<const u32> ud,
                        std::array<u32, 4>& out_words) noexcept;
@@ -1002,8 +1018,18 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
 bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool BeginSecondary(GameThreadCtx& ctx) noexcept;
+struct IndirectDrawSpec {
+    bool active = false;
+    u64 args_va = 0;
+    u64 count_va = 0;
+    u32 stride = 0;
+    u32 max_count = 0;
+    u16 vertex_sgpr_offset = 0;
+    u16 instance_sgpr_offset = 0;
+};
+
 bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_addr,
-                    u32 index_offset) noexcept;
+                    u32 index_offset, const IndirectDrawSpec* indirect_spec = nullptr) noexcept;
 
 // report.cpp
 void NoteMissPair(u64 vs, u64 ps) noexcept;

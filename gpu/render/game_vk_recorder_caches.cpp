@@ -377,6 +377,93 @@ void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
               });
 }
 
+void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u64 submit_stamp,
+                        std::vector<BbCp::ZeroCp::ZeroCpSpanSlice>& out,
+                        std::vector<BbCp::ZeroCp::SpanZeroCpSummary>& out_summaries,
+                        std::vector<u64>* out_draw_addrs) noexcept {
+    out.clear();
+    out_summaries.clear();
+    if (out_draw_addrs != nullptr) {
+        out_draw_addrs->clear();
+    }
+    if (guest_dcb_addr == 0 || dwords == 0 || g_spans == nullptr) {
+        return;
+    }
+    const u64 end_addr = guest_dcb_addr + u64(dwords) * 4u;
+    const auto collect_span = [&](RecordedSpan& sp) {
+        const u32 off = u32((sp.start_addr - guest_dcb_addr) / 4u);
+        if (sp.packets_hash != 0 && dcb_words != nullptr && off + sp.dwords <= dwords) {
+            const u32* const pkts = dcb_words + off;
+            if (pkts[0] != sp.first_word || pkts[sp.dwords - 1u] != sp.last_word ||
+                HashPacketDwords(pkts, sp.dwords) != sp.packets_hash) {
+                return;
+            }
+            if (submit_stamp != 0) {
+                sp.bound_stamp = submit_stamp;
+            }
+        }
+        u32 sum_p1 = 0u;
+        if (sp.zero_cp_summary.valid) {
+            out_summaries.push_back(sp.zero_cp_summary);
+            sum_p1 = u32(out_summaries.size());
+        }
+        out.push_back(BbCp::ZeroCp::ZeroCpSpanSlice{
+            .dcb_off = off,
+            .dwords = sp.dwords,
+            .draws = sp.draws,
+            .flags = BbCp::ZeroCp::SpanSliceFlags::Pack(sp.has_target_hint_reg, sum_p1),
+        });
+        if (out_draw_addrs != nullptr) {
+            out_draw_addrs->insert(out_draw_addrs->end(), sp.draw_addrs.begin(),
+                                   sp.draw_addrs.end());
+        }
+    };
+    // Hashed spans (`!HookDirectOn()` or mixed spans with `packets_hash != 0`) are not indexed in
+    // `g_unbound_pages` when `RangeSkipEnabled()` is off, so scan the stripe buckets unless pure
+    // `HookDirectOn()` unbound indexing is active on a compact range.
+    const u64 first_page = guest_dcb_addr >> 16;
+    const u64 last_page = (end_addr - 1u) >> 16;
+    if (!HookDirectOn() || g_unbound_pages == nullptr || last_page - first_page > 64u) {
+        for (SpanBucket& bucket : *g_spans) {
+            std::scoped_lock lock{bucket.mutex};
+            for (RecordedSpan& sp : bucket.spans) {
+                if (sp.bound_stamp == 0 && sp.start_addr >= guest_dcb_addr &&
+                    sp.start_addr + u64(sp.dwords) * 4u <= end_addr) {
+                    collect_span(sp);
+                }
+            }
+        }
+    } else {
+        static thread_local std::vector<UnboundEntry> matched;
+        matched.clear();
+        for (u64 page = first_page; page <= last_page; ++page) {
+            UnboundStripe& stripe = UnboundStripeOf(page);
+            std::scoped_lock lock{stripe.mutex};
+            for (const UnboundEntry& e : stripe.entries) {
+                if (e.start_addr >= guest_dcb_addr &&
+                    e.start_addr + u64(e.dwords) * 4u <= end_addr) {
+                    matched.push_back(e);
+                }
+            }
+        }
+        for (const UnboundEntry& e : matched) {
+            SpanBucket& bucket = BucketOf(e.start_addr);
+            std::scoped_lock lock{bucket.mutex};
+            for (RecordedSpan& sp : bucket.spans) {
+                if (sp.bound_stamp == 0 && sp.start_addr == e.start_addr &&
+                    sp.dwords == e.dwords) {
+                    collect_span(sp);
+                    break;
+                }
+            }
+        }
+    }
+    std::sort(out.begin(), out.end(),
+              [](const BbCp::ZeroCp::ZeroCpSpanSlice& a, const BbCp::ZeroCp::ZeroCpSpanSlice& b) {
+                  return a.dcb_off < b.dcb_off;
+              });
+}
+
 /// GPU thread (or a game thread evicting an old span): gives a secondary back to its owner.
 /// Never touches the owner's pool; an entry whose tick is still in flight stays in `returned`.
 void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept {
@@ -476,6 +563,12 @@ void ReleaseBuildChunks(GameThreadCtx::Build& build) noexcept {
         DiscardChunk(build.slots.first, kChunkSlots);
         build.slots.Release();
     }
+    if (!build.occ_allocated_slots.empty()) {
+        DiscardSpanOcclusionSlots(build.occ_allocated_slots);
+        build.occ_allocated_slots.clear();
+    }
+    build.occ_recorded_events.clear();
+    build.occ.Reset();
 }
 
 void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept {
@@ -514,6 +607,9 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.dyn_state.Reset();
     build.any_draw = false;
     build.delta.Clear();
+    build.occ.Reset();
+    build.occ_allocated_slots.clear();
+    build.occ_recorded_events.clear();
     build.pending_hash = 0;
     build.pending_dwords = 0;
     build.committed_hash = 0;
@@ -590,6 +686,15 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
     const bool publish = span.draws != 0 && build.cmdbuf && span.dwords != 0 &&
                          build.committed_dwords == span.dwords;
     if (publish) {
+        if (const vk::QueryPool qpool = SpanOcclusionQueryPool(); qpool) {
+            build.occ.FinalizeBeforeEnd([&](u32 slot) { build.cmdbuf.endQuery(qpool, slot); });
+        } else {
+            build.occ.Reset();
+        }
+        span.occlusion_covers_all_draws = build.occ.covers_all_draws;
+        span.occlusion_open_at_end = build.occ.Counting();
+        span.occlusion_query_slots = std::move(build.occ_allocated_slots);
+        span.occlusion_events = std::move(build.occ_recorded_events);
         vk::Result result{};
         {
             const RecordProfScope bine_vk_end{ctx, RecordProf::VkBeginEnd};
@@ -643,6 +748,32 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                              span.has_index_type, span.final_index_type,
                              span.has_num_instances, span.final_num_instances,
                              span.has_target_hint_reg, DeltaFastEnabled() || HookDirectOn());
+        {
+            BbCp::ZeroCp::SpanZeroCpSummary& zs = span.zero_cp_summary;
+            zs = {};
+            zs.valid = true;
+            zs.has_index_base = span.has_index_base;
+            zs.explicit_vgt_dma_base_hi = build.delta.committed_explicit_vgt_dma_base_hi;
+            zs.final_index_base = span.final_index_base;
+            zs.has_index_type = span.has_index_type;
+            zs.final_index_type = span.final_index_type;
+            zs.has_num_instances = span.has_num_instances;
+            zs.final_num_instances = span.final_num_instances;
+            zs.has_strmout_flush = build.delta.committed_strmout_flush;
+            zs.has_indirect_args = build.delta.committed_has_indirect_args;
+            zs.final_indirect_args = build.delta.committed_indirect_args;
+            span.has_indirect_args = build.delta.committed_has_indirect_args;
+            span.final_indirect_args = build.delta.committed_indirect_args;
+            zs.reg_deltas.reserve(span.final_regs_delta.size());
+            for (const auto& [w, v] : span.final_regs_delta) {
+                zs.reg_deltas.push_back({w, v});
+            }
+            zs.extent_hints = build.delta.committed_extents;
+            zs.occlusion_event_addrs.reserve(span.occlusion_events.size());
+            for (const SpanOcclusionEventRecord& ev : span.occlusion_events) {
+                zs.occlusion_event_addrs.push_back(ev.address);
+            }
+        }
         span.secondary_cmdbuf = build.cmdbuf;
         span.owner = &ctx;
         span.publish_frame = g_frame_index.load(std::memory_order_acquire);
@@ -700,6 +831,9 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
                 for (const SlotChunk& chunk : it->slot_chunks) {
                     DiscardChunk(chunk.first_slot, chunk.count);
+                }
+                if (!it->occlusion_query_slots.empty()) {
+                    DiscardSpanOcclusionSlots(it->occlusion_query_slots);
                 }
                 it = bucket.spans.erase(it);
                 g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
@@ -790,7 +924,12 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
     bool seed_changed = op == BbCp::Op::ClearState;
     bool static_reg_changed = op == BbCp::Op::ClearState;
     bool dynamic_reg_changed = op == BbCp::Op::ClearState;
+    bool db_ctl_kept_pass = false;
     const bool mask_statics = StaticsMaskEnabled();
+    const bool dyn_tmask = TmaskInPassActive();
+    const bool dyn_topo = DynamicTopologyEnabled();
+    const bool aux_stages = stream.shadow.stage_enable.hs_en || stream.shadow.stage_enable.gs_en ||
+                            stream.shadow.stage_enable.es_en || stream.shadow.stage_enable.ls_en;
     const auto note_seed_words = [&](u32 first, u32 count, const u32* values) {
         if (first >= Gcn::Regs::NumRegs) {
             return;
@@ -798,14 +937,39 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
         count = std::min(count, Gcn::Regs::NumRegs - first);
         for (u32 i = 0; i < count; ++i) {
             const u32 word = first + i;
-            if (InSnapshotRanges(word) && stream.shadow.reg_array[word] != values[i]) {
+            const u32 old_val = stream.shadow.reg_array[word];
+            const u32 new_val = values[i];
+            if (word == 0xA000u && stream.Has(0xA000u) && DbCtlFilterEnabled() &&
+                DbRenderControlKeepsPass(old_val, new_val)) {
+                db_ctl_kept_pass = true;
+            }
+            if (InSnapshotRanges(word) && old_val != new_val) {
                 seed_changed = true;
+                if (word == 0xC242u && dyn_topo) {
+                    dynamic_reg_changed = true;
+                    if (!IsIntraClassPrimSwitch(Gcn::PrimitiveType(old_val),
+                                                Gcn::PrimitiveType(new_val), true, aux_stages)) {
+                        static_reg_changed = true;
+                    }
+                    continue;
+                }
+                if (word == 0xA08Eu && dyn_tmask) {
+                    dynamic_reg_changed = true;
+                    const bool old_m5 =
+                        std::popcount(u32(NonZeroColorTargetMask(old_val))) >= 5;
+                    const bool new_m5 =
+                        std::popcount(u32(NonZeroColorTargetMask(new_val))) >= 5;
+                    if (old_m5 != new_m5) {
+                        static_reg_changed = true;
+                    }
+                    continue;
+                }
                 const u32 smask = StaticSeedWordMask(
                     word, mask_statics, StaticsExtEnabled(),
                     g_caps.dynamic_depth_clip_negative_one_to_one,
-                    g_caps.dynamic_depth_clip_enable, g_caps.dynamic_depth_clamp_enable);
-                if (smask != 0 &&
-                    ((stream.shadow.reg_array[word] & smask) != (values[i] & smask))) {
+                    g_caps.dynamic_depth_clip_enable, g_caps.dynamic_depth_clamp_enable,
+                    dyn_tmask);
+                if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
                     static_reg_changed = true;
                 } else {
                     dynamic_reg_changed = true;
@@ -854,6 +1018,7 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
     }
     if (static_reg_changed) {
         ++stream.static_regs_version;
+        stream.dirty_flags |= kDirtyStaticRegs;
     }
     if (dynamic_reg_changed) {
         ++stream.dynamic_version;
@@ -865,21 +1030,25 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
         stream.MarkAllKnown();
         break;
     case BbCp::Op::SetConfigReg:
-        stream.MarkKnown(BbCp::Bank::Config + (body[0] & 0xFFFF), body_words - 1, written);
+        stream.MarkKnown(BbCp::Bank::Config + (body[0] & 0xFFFF), body_words - 1, written, true,
+                         dyn_tmask, db_ctl_kept_pass);
         break;
     case BbCp::Op::SetContextReg:
-        stream.MarkKnown(BbCp::Bank::Context + (body[0] & 0xFFFF), body_words - 1, written);
+        stream.MarkKnown(BbCp::Bank::Context + (body[0] & 0xFFFF), body_words - 1, written, true,
+                         dyn_tmask, db_ctl_kept_pass);
         break;
     case BbCp::Op::SetShReg:
         // Only the graphics SH words below 0x200 are stream state: a write reaching into the
         // compute bank (ComputeShOffset) marks just its graphics prefix.
         if (body_words > 1 && (body[0] & 0xFFFF) < 0x200) {
             const u32 count = std::min(body_words - 1, 0x200u - (body[0] & 0xFFFF));
-            stream.MarkKnown(BbCp::Bank::Sh + (body[0] & 0xFFFF), count, written);
+            stream.MarkKnown(BbCp::Bank::Sh + (body[0] & 0xFFFF), count, written, true, dyn_tmask,
+                             false);
         }
         break;
     case BbCp::Op::SetUconfigReg:
-        stream.MarkKnown(BbCp::Bank::Uconfig + (body[0] & 0xFFFF), body_words - 1, written);
+        stream.MarkKnown(BbCp::Bank::Uconfig + (body[0] & 0xFFFF), body_words - 1, written, true,
+                         dyn_tmask, false);
         break;
     case BbCp::Op::IndexType:
         stream.MarkKnown(BbCp::Reg::VgtDmaIndexType, 1, written);
@@ -887,15 +1056,25 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
     case BbCp::Op::NumInstances:
         stream.MarkKnown(BbCp::Reg::VgtNumInstances, 1, written);
         break;
+    case BbCp::Op::ClearState:
+        stream.ib_declared_indices = 0;
+        break;
     case BbCp::Op::IndexBase:
         // The 40-bit base is carried by NoteIndexBase/VerifyCheck: the raw 0xA1F9/0xA1FA words
         // are not needed in the delta, and VGT_DMA_BASE_HI's upper 24 bits are not address bits.
+        stream.ib_declared_indices = 0;
         stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2);
         break;
     case BbCp::Op::IndexBufferSize:
+        if (body_words >= 1u) {
+            stream.ib_declared_indices = body[0];
+        }
         stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
         break;
     case BbCp::Op::DrawIndex2:
+        if (body_words >= 1u) {
+            stream.ib_declared_indices = body[0];
+        }
         stream.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1, written);
         stream.MarkKnown(BbCp::Reg::VgtDmaBase, 1);
         stream.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 1);
@@ -903,6 +1082,11 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
         stream.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, written);
         break;
     case BbCp::Op::DrawIndexOffset2:
+        // In PM4 `DRAW_INDEX_OFFSET_2`, `body[0]` is `VGT_DMA_MAX_SIZE` (the index buffer capacity
+        // in indices, distinct from `body[2]` `NUM_INDICES`), so update both upward and downward.
+        if (body_words >= 1u) {
+            stream.ib_declared_indices = body[0];
+        }
         stream.MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1, written);
         stream.MarkKnown(BbCp::Reg::VgtNumIndices, 1, written);
         stream.MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, written);
@@ -929,7 +1113,9 @@ bool TargetFormatsKnown(const DcbStream& stream) noexcept {
 }
 
 bool IsIndexedDraw(BbCp::Op op) noexcept {
-    return op == BbCp::Op::DrawIndex2 || op == BbCp::Op::DrawIndexOffset2;
+    return op == BbCp::Op::DrawIndex2 || op == BbCp::Op::DrawIndexOffset2 ||
+           op == BbCp::Op::DrawIndexIndirect || op == BbCp::Op::DrawIndexIndirectMulti ||
+           op == BbCp::Op::DrawIndexIndirectCountMulti;
 }
 
 /// Resolves the `target_scale` and `scene_size` a draw will have at execute time so spans
@@ -1098,7 +1284,9 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
 inline constexpr u8 kIneligibleWitness = 32;
 
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
-                         const Gcn::Regs& regs, vk::Pipeline bine_sourceHandle) noexcept {
+                         const Gcn::Regs& regs, vk::Pipeline bine_sourceHandle,
+                         bool is_indirect, u16 indirect_vertex_sgpr,
+                         u16 indirect_instance_sgpr) noexcept {
     if (!g_initialized.load(std::memory_order_acquire) || g_instance == nullptr) {
         return;
     }
@@ -1170,10 +1358,12 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     // describes this draw's static state and either its dynamic state or the bounded refresh
     // budget is spent, a new copy would be dropped by PublishPipeline; skip `Handle()` (which
     // may compile) and the allocation instead of freezing the first snapshot forever.
+    const u64 indirect_key = PackIndirectPipelineKey(is_indirect, indirect_vertex_sgpr,
+                                                     indirect_instance_sgpr);
     if (pre_witness_ok &&
         HasStableEntry(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
                        dynamic_base_hash, key.motion_vectors != 0, hs_pgm_addr, ds_pgm_addr,
-                       gs_pgm_addr, pre_witness)) {
+                       gs_pgm_addr, pre_witness, indirect_key)) {
         return;
     }
     // An entry that is ineligible for a static reason (formats, no plan, ...) would be dropped
@@ -1184,7 +1374,7 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
         if (const PublishedPipeline* existing =
                 FindPipeline(vs_pgm_addr, ps_pgm_addr, static_regs_hash, fetch_addr,
                              key.motion_vectors != 0, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr,
-                             pre_witness);
+                             pre_witness, indirect_key);
             existing != nullptr && !existing->eligible &&
             existing->ineligible_flags != kIneligibleWitness) {
             return;
@@ -1252,6 +1442,9 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     }
     entry->motion_vectors = key.motion_vectors != 0;
     entry->scene_mip_bias = graphics.UsesReadySceneMipBias();
+    entry->is_indirect = is_indirect;
+    entry->indirect_vertex_sgpr = indirect_vertex_sgpr;
+    entry->indirect_instance_sgpr = indirect_instance_sgpr;
     CaptureRegSnapshot(regs, entry->snapshot);
     entry->write_masks = key.write_masks;
     // The format witness: publish the programs' plans first (the recording threads find the

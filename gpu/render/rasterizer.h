@@ -406,6 +406,7 @@ public:
     bool OcclusionEvent(VAddr bine_address, u32 bine_pairs);
     /// Whether ZPASS_DONE events go to OcclusionEvent (the new memory model).
     static bool OcclusionTranslated();
+    [[nodiscard]] bool IsOcclusionQueryOpen() const noexcept;
     /// ZPASS_DONE events translated so far.
     u64 OcclusionEvents() const;
     /// bbport (in stream order): the GPU clock (PS4: 100 MHz) written as 64 bits
@@ -711,6 +712,8 @@ private:
         VAddr count; ///< the draw count, or 0 for max_count draws
         u32 stride;
         u32 max_count;
+            u16 vertex_sgpr_offset = 0;
+        u16 instance_sgpr_offset = 0;
     };
     /// Everything of an indirect draw after the pipeline selection (GPU thread or stage B).
     void DrawIndirectRecord(const GraphicsPipeline* bine_pipeline, bool bine_isIndexed,
@@ -1031,6 +1034,8 @@ private:
         /// BB_V2_READY_WRITE_WAIT: the Ready draws the secondary carries, logged when the flush
         /// records it (the CPU-write wait must cover the tick the span is submitted in).
         std::vector<GameVkDirect::ReadyDrawReads> ready_reads{};
+        std::vector<u32> occlusion_query_slots{};
+        std::vector<GameVkDirect::SpanOcclusionEventRecord> occlusion_events{};
     };
     /// BB_GAME_VK_DIRECT_BATCH: everything a run of same-pass spans must agree on before one pass
     /// instance (one compute prep dispatch + one executeCommands call) may hold all of them. The
@@ -1041,6 +1046,8 @@ private:
         bool has_clear = false;
         bool has_mirror_ib = false;
         bool has_mirror_vb = false;
+        bool has_indirect_barrier = false;
+        bool has_inline_occlusion = false;
         /// The batch executes into a pass already open for secondary contents: its prep chunks
         /// were pre-dispatched, so the flush appends executeCommands without closing the pass.
         bool in_open_pass = false;

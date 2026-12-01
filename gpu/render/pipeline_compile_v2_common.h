@@ -42,7 +42,7 @@ inline void RecordReadyAttemptRefusal(PipelineSelection& selection, bool motion,
                                       bool has_injection) {
     if (motion && !ShaderV2::ReadyMotionWanted()) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::Motion;
-    } else if (indirect) {
+    } else if (indirect && !ShaderV2::ReadyIndirectWanted()) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::Indirect;
     } else if (has_injection) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::Injection;

@@ -34,6 +34,7 @@
 #include "memory/writer_census.h"
 #include "platform/videoout/videoout.h"
 #include "render/game_vk_execute.h"
+#include "cp/gnm_direct_tag.h"
 #include "render/game_vk_hook_direct.h"
 #include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
@@ -1332,12 +1333,25 @@ void GvdHookSetPtrUd(uint64_t d, uint32_t st, uint32_t ss, uint64_t ptr) {
     Vulkan::GameVkDirect::ObserveHookSetPointerInUserData(d, st, ss, ptr);
 }
 void GvdHookSetVs(uint64_t d, const uint32_t* r, uint32_t m, int32_t upd) {
+    if (upd == BbCp::GnmDirect::ShaderMode::kEmbedded) {
+        Vulkan::GameVkDirect::ObserveHookSetEmbeddedVsShader(d, r);
+        return;
+    }
     Vulkan::GameVkDirect::ObserveHookSetVsShader(d, r, m, upd != 0);
 }
 void GvdHookSetPs(uint64_t d, const uint32_t* r, int32_t upd, int32_t sdk350, uint32_t pb) {
+    if (upd == BbCp::GnmDirect::ShaderMode::kEmbedded) {
+        Vulkan::GameVkDirect::ObserveHookSetEmbeddedPsShader(d, r, pb);
+        return;
+    }
     Vulkan::GameVkDirect::ObserveHookSetPsShader(d, r, upd != 0, sdk350 != 0, pb);
 }
-void GvdHookSetEs(uint64_t d, const uint32_t* r, uint32_t m, int32_t) {
+void GvdHookSetEs(uint64_t d, const uint32_t* r, uint32_t m, int32_t subkind) {
+    using Sub = BbCp::GnmDirect::EsHookSubkind;
+    if (subkind == int32_t(Sub::SetGsShader) || subkind == int32_t(Sub::UpdateGsShader)) {
+        Vulkan::GameVkDirect::ObserveHookSetGsShader(d, r, subkind == int32_t(Sub::UpdateGsShader));
+        return;
+    }
     Vulkan::GameVkDirect::ObserveHookSetEsShader(d, r, m);
 }
 void GvdHookSetHs(uint64_t d, const uint32_t* r, uint32_t cfg, int32_t upd) {

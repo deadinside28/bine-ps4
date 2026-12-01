@@ -16,6 +16,8 @@
 #include <emmintrin.h>
 #endif
 
+#include "render/game_vk_state.h"
+#include "render/pipeline_motion.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan {
@@ -55,7 +57,22 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     ignore(regs.blend_constants);
     ignore(regs.stencil_ref_front);
     ignore(regs.stencil_ref_back);
+    ignore(regs.stencil_control);
     ignore(regs.stencil_clear);
+    ignore(regs.depth_control);
+    ignore(regs.depth_render_control);
+    ignore(regs.depth_view);
+    ignore(regs.depth_bounds_min);
+    ignore(regs.depth_bounds_max);
+    ignore(regs.depth_clear);
+    ignore(regs.depth_buffer.depth_slice);
+    ignore(regs.poly_offset);
+    ignore(regs.line_control);
+    ignore(regs.viewport_control);
+    ignore(regs.mode_control);
+    ignore(regs.window_offset);
+    ignore(regs.enable_primitive_restart);
+    ignore(regs.primitive_restart_index);
     ignore(regs.index_offset);
     ignore(regs.index_base_address);
     ignore(regs.index_size);
@@ -90,6 +107,9 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     };
     stage_enable_word = word_of(regs.stage_enable);
     ls_hs_config_word = word_of(regs.ls_hs_config);
+    polygon_ctl_word = word_of(regs.polygon_control);
+    prim_type_word = word_of(regs.primitive_type);
+    target_mask_word = word_of(regs.color_target_mask);
     hashed = std::make_unique<u32[]>(Gcn::Regs::NumRegs);
     ignore_masks = std::make_unique<u32[]>(Gcn::RegDirty::NumBlocks);
     flag_masks = std::make_unique<u32[]>(Gcn::RegDirty::NumBlocks);
@@ -116,9 +136,24 @@ RegsState::Key RegsState::BlockKey(const Gcn::Regs& regs, size_t block) const {
             words[w] = (ignore & bit) ? 0u : (flag & bit) ? u32(words[w] != 0) : words[w];
         }
     }
-    if (ls_hs_config_word / Gcn::RegDirty::BlockWords == block &&
-        !std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]).hs_en) {
+    const auto stages = std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+    if (ls_hs_config_word / Gcn::RegDirty::BlockWords == block && !stages.hs_en) {
         words[ls_hs_config_word - first] = 0;
+    }
+    // PA_SU_SC_MODE_CNTL: only PolyMode (bits 3..7) and provoking_vtx_last (bit 19) are baked into
+    // GraphicsPipelineKey; cull mode, front face, and polygon-offset enables are dynamic state.
+    if (polygon_ctl_word / Gcn::RegDirty::BlockWords == block) {
+        words[polygon_ctl_word - first] &= 0x000800F8u;
+    }
+    if (prim_type_word / Gcn::RegDirty::BlockWords == block &&
+        GameVkDirect::DynamicTopologyEnabled()) {
+        const bool aux_stages = stages.hs_en || stages.gs_en || stages.es_en || stages.ls_en;
+        words[prim_type_word - first] = u32(GameVkDirect::CanonicalPipelinePrimType(
+            Gcn::PrimitiveType(words[prim_type_word - first]), true, aux_stages));
+    }
+    if (target_mask_word / Gcn::RegDirty::BlockWords == block &&
+        GameVkDirect::TmaskInPassActive()) {
+        words[target_mask_word - first] = PipelineStore::MotionPossibleFromRegs(regs) ? 1u : 0u;
     }
     const XXH128_hash_t hash = XXH3_128bits_withSeed(words.data(), sizeof(words), block + 1);
     return {hash.low64, hash.high64};
