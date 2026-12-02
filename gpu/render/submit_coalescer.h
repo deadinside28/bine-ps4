@@ -15,7 +15,7 @@ struct SubmitCoalescerConfig {
     bool enabled = true;
     std::uint32_t max_units = 768u;
     std::uint32_t idle_min_units = 192u;
-    std::uint64_t max_coalesce_us = 1500ull;
+    std::uint64_t max_coalesce_us = 6000ull;
 
     [[nodiscard]] constexpr std::uint64_t MaxCoalesceNs() const noexcept {
         return max_coalesce_us * 1000ull;

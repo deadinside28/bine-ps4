@@ -593,10 +593,12 @@ void Rasterizer::NoteGameVkIdleWork(u32 units) {
     // Steam Deck: 20 submissions a frame instead of 40, the GPU idle half the time).
     // Inline fallback draws and dispatches record into the same stream and count too: with the
     // whole frame's geometry rejected they are what the decode spends its time on.
-    static const bool counts = GameVkIdleFlushCounts();
+    static const bool idle_flush_counts = GameVkIdleFlushCounts();
+    const bool coalesce_counts = submit_coalescer.Enabled();
     // The draw pipe (not used in a direct run, but a combination must not race) records on
     // stage B; a secondary capture must not be ended by a submission from inside it either.
-    if (!counts || UseDrawPipe() || DrawPipe::InPassWorker() || scheduler.InSecondary()) {
+    if ((!idle_flush_counts && !coalesce_counts) || UseDrawPipe() || DrawPipe::InPassWorker() ||
+        scheduler.InSecondary()) {
         return;
     }
     const u64 tick = scheduler.CurrentTick();
@@ -607,7 +609,9 @@ void Rasterizer::NoteGameVkIdleWork(u32 units) {
         game_vk_idle_next_check = 0;
     }
     game_vk_idle_units = std::min<u32>(game_vk_idle_units + units, 1u << 20);
-    FlushForIdleGpuGameVk();
+    if (idle_flush_counts) {
+        FlushForIdleGpuGameVk();
+    }
 }
 
 void Rasterizer::FlushForIdleGpuGameVk() {

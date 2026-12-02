@@ -290,8 +290,7 @@ int EventQueue::Wait(Event* out, int max, const u32* timeout_us) {
     } else {
         if (!ready()) {
             const bool watches_gpu = std::ranges::any_of(entries, [](const Entry& entry) {
-                return entry.event.filter == Event::GraphicsCore ||
-                       entry.event.filter == Event::VideoOut;
+                return entry.event.filter == Event::GraphicsCore;
             });
             if (watches_gpu) {
                 lock.unlock();

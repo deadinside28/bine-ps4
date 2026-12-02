@@ -31,7 +31,7 @@ SubmitCoalescerConfig SubmitCoalescerConfig::FromEnv() noexcept {
         out.max_units = static_cast<std::uint32_t>(std::clamp(max_units, 1ll, 1ll << 20));
         const long long idle_min = bb_env_int("BB_SUBMIT_COALESCE_IDLE_MIN_UNITS", 192ll);
         out.idle_min_units = static_cast<std::uint32_t>(std::clamp(idle_min, 0ll, 1ll << 20));
-        const long long max_us = bb_env_int("BB_SUBMIT_COALESCE_MAX_US", 1500ll);
+        const long long max_us = bb_env_int("BB_SUBMIT_COALESCE_MAX_US", 6000ll);
         out.max_coalesce_us = static_cast<std::uint64_t>(std::clamp(max_us, 0ll, 1'000'000ll));
         return out;
     }();
@@ -316,10 +316,6 @@ FlushDecision SubmitCoalescer::DecideBoundary(const BoundaryInputs& in) noexcept
         return {FlushAction::FlushNow, FlushReason::MaxUnits, 0};
     }
 
-    if (elapsed_ns >= max_ns) {
-        return {FlushAction::FlushNow, FlushReason::MaxCoalesceWindow, 0};
-    }
-
     if (in.more_queued_submits > 0) {
         if (in.recorded_units >= config_.idle_min_units && in.is_gpu_idle_fn &&
             in.is_gpu_idle_fn()) {
@@ -327,6 +323,10 @@ FlushDecision SubmitCoalescer::DecideBoundary(const BoundaryInputs& in) noexcept
         }
         unflushed_deadline_ns_.store(deadline_ns, std::memory_order_release);
         return {FlushAction::Defer, FlushReason::None, deadline_ns};
+    }
+
+    if (elapsed_ns >= max_ns) {
+        return {FlushAction::FlushNow, FlushReason::MaxCoalesceWindow, 0};
     }
 
     // Queue is momentarily empty (AfterBatch): flush immediately only when the GPU is idle and

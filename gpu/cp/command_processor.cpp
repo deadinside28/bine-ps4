@@ -311,7 +311,7 @@ bool SubmitCoalesceEnabled() noexcept {
 
 u64 SubmitCoalesceMaxUs() noexcept {
     static const u64 max_us = [] {
-        const long long v = bb_env_int("BB_SUBMIT_COALESCE_MAX_US", 1500ll);
+        const long long v = bb_env_int("BB_SUBMIT_COALESCE_MAX_US", 6000ll);
         return static_cast<u64>(std::clamp(v, 0ll, 1'000'000ll));
     }();
     return max_us;

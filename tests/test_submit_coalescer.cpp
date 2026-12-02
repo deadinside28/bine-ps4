@@ -252,6 +252,37 @@ void TestExplicitSyncAlwaysFlushes() {
     }
 }
 
+// 7. Queued follow-up submits defer past max_coalesce_us until max_units or queue drain.
+void TestMoreQueuedSubmitsDefersPastWindow() {
+    SubmitCoalescerConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_units = 768u;
+    cfg.idle_min_units = 192u;
+    cfg.max_coalesce_us = 6000ull;
+    SubmitCoalescer coalescer{cfg};
+
+    constexpr std::uint64_t kTick = 77u;
+    constexpr std::uint64_t kStartNs = 50'000'000ull;
+    coalescer.RecordGpuLabel(0x5'0000'1000ull, 1u, kTick, kStartNs);
+
+    BoundaryInputs queued{};
+    queued.current_tick = kTick;
+    queued.now_ns = kStartNs + 10'000'000ull; // 10 ms > 6 ms window
+    queued.recorded_units = 100u;              // < idle_min_units and < max_units
+    queued.unsubmitted_gpu_labels = 1u;
+    queued.more_queued_submits = 3u;
+    queued.is_gpu_idle_fn = [] { return true; };
+
+    const FlushDecision d1 = coalescer.DecideBoundary(queued);
+    assert(d1.action == FlushAction::Defer);
+
+    // Once the queue drains (more_queued_submits == 0), expired window flushes.
+    queued.more_queued_submits = 0u;
+    const FlushDecision d2 = coalescer.DecideBoundary(queued);
+    assert(d2.action == FlushAction::FlushNow);
+    assert(d2.reason == FlushReason::MaxCoalesceWindow);
+}
+
 } // namespace
 
 int main() {
@@ -261,6 +292,7 @@ int main() {
     TestIdleMinUnitsSkipsDriverProbe();
     TestAntiSpinWaitDeadline();
     TestExplicitSyncAlwaysFlushes();
-    std::printf("submit-coalescer-test: all 6 scenarios passed\n");
+    TestMoreQueuedSubmitsDefersPastWindow();
+    std::printf("submit-coalescer-test: all 7 scenarios passed\n");
     return 0;
 }

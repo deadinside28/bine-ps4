@@ -2684,10 +2684,14 @@ void Rasterizer::CutPendingPassBefore(const RenderState& state) {
                      u64(__builtin_return_address(0)) - FlushAnchorOffset());
     DrainDrawPipe();
     PublishSignals(); // the recording thread's (it is idle here, or this is it)
-    last_flush_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                        std::memory_order_relaxed);
+    const u64 now_ns =
+        static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+    last_flush_ns.store(now_ns, std::memory_order_relaxed);
     SubmitInfo info{};
     const u64 current_tick = scheduler.Flush(info);
+    if (submit_coalescer.Enabled()) {
+        submit_coalescer.OnFlushed(scheduler.CurrentTick(), now_ns);
+    }
     stream_dirty.store(false, std::memory_order_relaxed); // everything recorded so far is queued
     BbTimeline::Note(BbTimeline::VulkanSubmit, current_tick, DrawPipe::OnStageB() ? 1 : 0);
     return current_tick;
