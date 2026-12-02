@@ -78,7 +78,7 @@ void CoarsenMergedAddrSize(const CopyRangeList& fine_addr_size, u64 coarse_gap,
 } // namespace
 
 bool DirectComputeEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_DIRECT_COMPUTE");
+    static const bool enabled = !bb_env_off("BB_DIRECT_COMPUTE");
     return enabled;
 }
 
@@ -455,12 +455,13 @@ void ComputeDispatchCache::ClearEntries() noexcept {
 }
 
 ComputeStreamRecordPlan ComputeDispatchCache::PlanStreamRecord(
-    u64 scheduler_tick, u64 render_pass_serial, u64 work_serial, u64 pipeline_token,
-    u64 layout_token, u64 set0_hash) noexcept {
+    u64 scheduler_tick, u64 render_pass_serial, u64 cmd_buffer_epoch, u64 record_serial,
+    u64 pipeline_token, u64 layout_token, u64 set0_hash) noexcept {
     ComputeStreamRecordPlan plan{};
     const bool same_stream = (scheduler_tick == bound_scheduler_tick) &&
                              (render_pass_serial == bound_render_pass_serial) &&
-                             (work_serial == last_work_serial + 1u);
+                             (cmd_buffer_epoch == bound_cmd_buffer_epoch) &&
+                             (record_serial == last_record_serial);
     if (same_stream) {
         plan.need_bind_pipeline = (pipeline_token != last_pipeline_token);
         plan.need_push_descriptors =
@@ -471,7 +472,8 @@ ComputeStreamRecordPlan ComputeDispatchCache::PlanStreamRecord(
     }
     bound_scheduler_tick = scheduler_tick;
     bound_render_pass_serial = render_pass_serial;
-    last_work_serial = work_serial;
+    bound_cmd_buffer_epoch = cmd_buffer_epoch;
+    last_record_serial = record_serial;
     last_pipeline_token = pipeline_token;
     last_layout_token = layout_token;
     last_set0_hash = set0_hash;

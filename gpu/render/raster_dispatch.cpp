@@ -722,12 +722,37 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 }
             }
             if (valid) {
+                for (u32 i = 0; i < entry->bound_buffer_count; ++i) {
+                    const auto& b = entry->bound_buffers[i];
+                    if (!b.is_paged && b.buffer_ptr != nullptr && !b.is_written &&
+                        b.guest_addr != 0 && b.size != 0) {
+                        if (!BbMem::ChunkEpoch::StampHolds(b.epoch_stamp, b.guest_addr, b.size) ||
+                            buffer_cache.IsRegionGpuModified(b.guest_addr, b.size)) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (valid && entry->bound_image_count > 0 &&
+                entry->image_state_epoch != VideoCore::ImageStateEpoch()) {
+                valid = false;
+            }
+            if (valid) {
                 for (u32 i = 0; i < entry->bound_image_count; ++i) {
                     const auto& im = entry->bound_images[i];
                     const VideoCore::ImageId img_id{im.image_id_index};
                     auto* img = texture_cache.TryGetImage(img_id, im.image_uid);
-                    if (img == nullptr || !texture_cache.IsUpToDate(img_id) ||
+                    if (img == nullptr || img->scene_proxy || !texture_cache.IsUpToDate(img_id) ||
                         static_cast<u32>(img->GetStateLayout()) != im.expected_layout) {
+                        valid = false;
+                        break;
+                    }
+                    if (!im.is_storage_write &&
+                        im.expected_layout != static_cast<u32>(vk::ImageLayout::eGeneral) &&
+                        !img->WholeInState(static_cast<vk::ImageLayout>(im.expected_layout),
+                                           vk::AccessFlagBits2::eShaderRead,
+                                           vk::PipelineStageFlagBits2::eAllCommands)) {
                         valid = false;
                         break;
                     }
@@ -784,10 +809,18 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                             b.is_written || runtime.PagedReadNeedsBarrier(b.guest_addr, b.size);
                     } else if (b.buffer_ptr != nullptr) {
                         const auto* buf = static_cast<const VideoCore::Buffer*>(b.buffer_ptr);
+                        if (!b.is_written) {
+                            buffer_cache.NoteBoundBufferRead(buf, b.guest_addr, b.size);
+                            if (InPlaceReads::Enabled()) {
+                                InPlaceReads::Note(b.guest_addr, b.size, scheduler.CurrentTick(),
+                                                   cs.pgm_hash, 0);
+                            }
+                        }
                         ctx.bound_buffers.emplace_back(buf, b.offset, b.size, b.is_written,
                                                        b.guest_addr);
                         ctx.needs_barrier |=
-                            runtime.IsBufferAccessed(buf, b.offset, b.size, b.is_written);
+                            runtime.IsBufferAccessed(buf, b.offset, b.size, b.is_written) ||
+                            runtime.PagedReadNeedsBarrier(b.guest_addr, b.size);
                         if (b.is_written) {
                             texture_cache.InvalidateMemoryFromGPU(b.guest_addr, b.size);
                         }
@@ -795,7 +828,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 }
                 for (u32 i = 0; i < entry->bound_image_count; ++i) {
                     const auto& im = entry->bound_images[i];
-                    ctx.bound_images.push_back(VideoCore::ImageId{im.image_id_index});
+                    const VideoCore::ImageId img_id{im.image_id_index};
+                    texture_cache.GetImage(img_id).BindingState().is_bound = 1u;
+                    ctx.bound_images.push_back(img_id);
                     if (im.is_storage_write) {
                         runtime.AccessGlobal(vk::PipelineStageFlagBits2::eComputeShader,
                                              vk::AccessFlagBits2::eShaderRead |
@@ -857,6 +892,30 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
         }
         bool writes_ok = srt_ok;
+        auto* const stream_buf_ptr = &buffer_cache.GetStreamBuffer();
+        for (const auto& b : ctx.bound_buffers) {
+            if (b.buffer == stream_buf_ptr) {
+                writes_ok = false;
+                break;
+            }
+            if (b.buffer != nullptr && !b.is_written && b.guest != 0 && b.size != 0 &&
+                !buffer_cache.IsReadBindingReusable(b.buffer, b.guest, b.size)) {
+                writes_ok = false;
+                break;
+            }
+            if (b.buffer != nullptr && b.is_written && !b.buffer->is_chunk_buffer) {
+                writes_ok = false;
+                break;
+            }
+        }
+        if (writes_ok) {
+            for (const VideoCore::ImageId img_id : ctx.bound_images) {
+                if (texture_cache.GetImage(img_id).scene_proxy) {
+                    writes_ok = false;
+                    break;
+                }
+            }
+        }
         for (const auto& w : ctx.set_writes) {
             if (w.descriptorCount != 1 || w.pTexelBufferView != nullptr) {
                 writes_ok = false;
@@ -886,6 +945,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             entry.buffer_binding_gen = buffer_cache.BindingGeneration();
             entry.texture_registry_gen = texture_cache.RegistryGeneration();
             entry.texture_sampler_epoch = texture_cache.SamplerEpoch();
+            entry.image_state_epoch = VideoCore::ImageStateEpoch();
             entry.srt_root_count = srt_count;
             entry.srt_roots = srt_stamps;
             entry.push_size = sizeof(ctx.push_data);
@@ -935,10 +995,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             entry.bound_buffer_count = u32(ctx.bound_buffers.size());
             for (u32 i = 0; i < ctx.bound_buffers.size(); ++i) {
                 const auto& b = ctx.bound_buffers[i];
+                const u64 stamp =
+                    (!b.is_written && b.buffer != nullptr && b.guest != 0 && b.size != 0)
+                        ? BbMem::ChunkEpoch::StampNow(b.guest, b.size)
+                        : 0ull;
                 entry.bound_buffers[i] = DirectCompute::CachedBufferMeta{
                     .buffer_ptr = b.buffer,
                     .guest_addr = b.guest,
                     .offset = b.offset,
+                    .epoch_stamp = stamp,
                     .size = b.size,
                     .is_written = b.is_written,
                     .is_in_place = b.buffer != nullptr && b.buffer->is_chunk_buffer,
@@ -1137,7 +1202,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool single_lambda_ok =
         direct_compute_on && !prelude && !split_verify && !FrameCapture::Active() &&
         !pipeline->UsesReady() && !pipeline->UsesTable() && !pipeline->HasBindless() &&
-        !pipeline->HasModPush() && ctx.set_writes.size() < instance.MaxPushDescriptors();
+        !pipeline->HasModPush() && pipeline->UsesPushDescriptors() &&
+        ctx.set_writes.size() < instance.MaxPushDescriptors();
     if (single_lambda_ok) {
         const vk::PipelineLayout layout = pipe->GetLayout();
         const u64 set0_hash =
@@ -1145,7 +1211,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         const auto rec_plan =
             set0_hash != 0
                 ? direct_cache.PlanStreamRecord(
-                      scheduler.CurrentTick(), scheduler.RenderPassSerial(), work_after_early,
+                      scheduler.CurrentTick(), scheduler.RenderPassSerial(),
+                      scheduler.CommandBufferEpoch(), scheduler.RecordSerial(),
                       reinterpret_cast<std::uintptr_t>(pipe),
                       std::bit_cast<u64>(VkPipelineLayout(layout)), set0_hash)
                 : DirectCompute::ComputeStreamRecordPlan{true, true};
@@ -1217,6 +1284,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 }
                 cmdbuf.dispatch(dim_x, dim_y, dim_z);
             });
+        }
+        if (set0_hash != 0) {
+            direct_cache.NoteRecordSerial(scheduler.RecordSerial());
         }
     } else {
         direct_cache.InvalidateStreamState();

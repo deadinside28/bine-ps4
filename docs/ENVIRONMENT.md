@@ -173,7 +173,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
-| `BB_DIRECT_COMPUTE` | =1 (default 0, opt-in): enable ComputeDispatchCache, single-lambda compute command recording, intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording in the compute translation layer path |
+| `BB_DIRECT_COMPUTE` | =0 (default 1): disable ComputeDispatchCache, single-lambda compute command recording, intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording in the compute translation layer path |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
 | `BB_DISPLAY_LUT_HASH` | =hash: shader program hash refused from the v2 ready path as KnownBad (e.g. a display LUT shader) |

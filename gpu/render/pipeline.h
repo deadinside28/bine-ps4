@@ -216,6 +216,9 @@ public:
     [[nodiscard]] bool HasModPush() const noexcept {
         return has_mod_push;
     }
+    [[nodiscard]] bool UsesPushDescriptors() const noexcept {
+        return uses_push_descriptors;
+    }
     /// BB_V2_BINDLESS: at least one v2 stage reads the set-1 arrays; the layout then has a
     /// second set and the push range covers the per-draw indices at AbiV2::BindlessPushOffset.
     [[nodiscard]] bool HasBindless() const noexcept {

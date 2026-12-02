@@ -302,30 +302,42 @@ void TestStreamDeduplicationAndInvalidation() {
     const u64 set0_a = 0xAAAA1111ull;
     const u64 set0_b = 0xBBBB2222ull;
 
-    // First dispatch in tick 10, pass 3, work 100 -> must bind pipeline and push descriptors.
-    auto p1 = cache.PlanStreamRecord(10, 3, 100, pipe_a, layout_a, set0_a);
+    // First dispatch in tick 10, pass 3, cmd_epoch 1, record_serial 100 -> must bind & push.
+    auto p1 = cache.PlanStreamRecord(10, 3, 1, 100, pipe_a, layout_a, set0_a);
     assert(p1.need_bind_pipeline && p1.need_push_descriptors);
+    cache.NoteRecordSerial(101);
 
-    // Immediate consecutive dispatch (work 101) with same pipeline & set0 -> skip both!
-    auto p2 = cache.PlanStreamRecord(10, 3, 101, pipe_a, layout_a, set0_a);
+    // Immediate consecutive dispatch (record_serial 101) with same pipeline & set0 -> skip both!
+    auto p2 = cache.PlanStreamRecord(10, 3, 1, 101, pipe_a, layout_a, set0_a);
     assert(!p2.need_bind_pipeline && !p2.need_push_descriptors);
+    cache.NoteRecordSerial(102);
 
-    // Next consecutive dispatch (work 102) with different set0 -> skip bindPipeline, push set0!
-    auto p3 = cache.PlanStreamRecord(10, 3, 102, pipe_a, layout_a, set0_b);
+    // Next consecutive dispatch (record_serial 102) with different set0 -> skip bindPipeline, push set0!
+    auto p3 = cache.PlanStreamRecord(10, 3, 1, 102, pipe_a, layout_a, set0_b);
     assert(!p3.need_bind_pipeline && p3.need_push_descriptors);
+    cache.NoteRecordSerial(103);
+
+    // Intervening command (e.g. detiler or GameVkDirect FlushPendingGameVkSpans) bumped
+    // record_serial from 103 to 104 -> MUST re-bind pipeline and push descriptors!
+    auto p_intervening = cache.PlanStreamRecord(10, 3, 1, 104, pipe_a, layout_a, set0_b);
+    assert(p_intervening.need_bind_pipeline && p_intervening.need_push_descriptors);
+    cache.NoteRecordSerial(105);
+
+    // Command buffer epoch change (e.g. MaybeSplit) -> MUST re-bind both!
+    auto p_cmd_epoch = cache.PlanStreamRecord(10, 3, 2, 105, pipe_a, layout_a, set0_b);
+    assert(p_cmd_epoch.need_bind_pipeline && p_cmd_epoch.need_push_descriptors);
+    cache.NoteRecordSerial(106);
 
     // Tick change (10 -> 11) -> must re-bind both!
-    auto p4 = cache.PlanStreamRecord(11, 3, 103, pipe_a, layout_a, set0_b);
+    auto p4 = cache.PlanStreamRecord(11, 3, 2, 106, pipe_a, layout_a, set0_b);
     assert(p4.need_bind_pipeline && p4.need_push_descriptors);
+    cache.NoteRecordSerial(107);
 
-    // IndirectGuard invalidation -> must re-bind both even on consecutive work 104!
+    // IndirectGuard invalidation -> must re-bind both even on consecutive record_serial!
     cache.InvalidateStreamState();
-    auto p5 = cache.PlanStreamRecord(11, 3, 104, pipe_a, layout_a, set0_b);
+    auto p5 = cache.PlanStreamRecord(11, 3, 2, 107, pipe_a, layout_a, set0_b);
     assert(p5.need_bind_pipeline && p5.need_push_descriptors);
-
-    // Non-consecutive work_serial (graphics draw ran at work 105) -> must re-bind both at 106!
-    auto p6 = cache.PlanStreamRecord(11, 3, 106, pipe_a, layout_a, set0_b);
-    assert(p6.need_bind_pipeline && p6.need_push_descriptors);
+    cache.NoteRecordSerial(108);
 
     // KickRecording batching every kKickBatchSize (=8) dispatches.
     cache.ResetKickBatch();
@@ -382,13 +394,13 @@ void TestBarrierPreservationOnCacheHit() {
         auto& e1 = cache.Allocate(cs1_pipe, ComputeDispatchCache::HashMaskedUserData(ud_cs1, 0xFFFFu));
         e1.buffer_binding_gen = 1;
         e1.bound_buffer_count = 1;
-        e1.bound_buffers[0] = CachedBufferMeta{buf_a, 0x100000ull, 0, 4096, true, true, false};
+        e1.bound_buffers[0] = CachedBufferMeta{buf_a, 0x100000ull, 0, 0, 4096, true, true, false};
         e1.valid = true;
 
         auto& e2 = cache.Allocate(cs2_pipe, ComputeDispatchCache::HashMaskedUserData(ud_cs2, 0xFFFFu));
         e2.buffer_binding_gen = 1;
         e2.bound_buffer_count = 1;
-        e2.bound_buffers[0] = CachedBufferMeta{buf_a, 0x100000ull, 0, 4096, false, true, false};
+        e2.bound_buffers[0] = CachedBufferMeta{buf_a, 0x100000ull, 0, 0, 4096, false, true, false};
         e2.valid = true;
     }
 

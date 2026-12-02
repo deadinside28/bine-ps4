@@ -341,6 +341,7 @@ public:
             S().prelude->commands.emplace_back(std::forward<Func>(bine_func));
             return;
         }
+        ++S().record_serial;
         // direct_mode is the sequencer's: a pass worker's commands always go to its own
         // stream's chunks (thread-local tls_stream), never into the sequencer's direct command
         // buffer, which may be recording at the same time.
@@ -477,6 +478,9 @@ public:
     }
     [[nodiscard]] u64 CommandBufferEpoch() const noexcept {
         return S().command_buffer_epoch;
+    }
+    [[nodiscard]] u64 RecordSerial() const noexcept {
+        return S().record_serial;
     }
     [[nodiscard]] u64 PassEpoch() const noexcept {
         return S().pass_epoch;
@@ -1153,6 +1157,7 @@ public:
         void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
         CarriedScope* carried_scope = nullptr;
         u64 command_buffer_epoch = 1;
+        u64 record_serial = 0;
         u64 pass_epoch = 1;
         u32 pass_crumb_id = 0;
         std::unique_ptr<MultiDrawState> multi_draw_state;

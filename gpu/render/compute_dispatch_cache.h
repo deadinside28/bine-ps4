@@ -256,6 +256,7 @@ struct CachedBufferMeta {
     const void* buffer_ptr = nullptr; ///< const VideoCore::Buffer* (nullptr for paged bindings)
     VAddr guest_addr = 0;
     u64 offset = 0;
+    u64 epoch_stamp = 0;
     u32 size = 0;
     bool is_written = false;
     bool is_in_place = false;
@@ -303,6 +304,7 @@ public:
         u64 buffer_binding_gen = 0;
         u64 texture_registry_gen = 0;
         u64 texture_sampler_epoch = 0;
+        u64 image_state_epoch = 0;
         u32 srt_root_count = 0;
         std::array<CachedSrtRootStamp, kMaxSrtRoots> srt_roots{};
 
@@ -363,17 +365,23 @@ public:
     void ClearEntries() noexcept;
 
     /// Decides whether `bindPipeline` and `pushDescriptorSetKHR` can be skipped within an
-    /// uninterrupted compute series on the same scheduler tick, render pass serial, and work index.
+    /// uninterrupted compute series on the same scheduler tick, render pass, command buffer
+    /// epoch, and record serial (no intervening commands recorded into the stream).
     [[nodiscard]] ComputeStreamRecordPlan PlanStreamRecord(
-        u64 scheduler_tick, u64 render_pass_serial, u64 work_serial, u64 pipeline_token,
-        u64 layout_token, u64 set0_hash) noexcept;
+        u64 scheduler_tick, u64 render_pass_serial, u64 cmd_buffer_epoch, u64 record_serial,
+        u64 pipeline_token, u64 layout_token, u64 set0_hash) noexcept;
+
+    void NoteRecordSerial(u64 record_serial) noexcept {
+        last_record_serial = record_serial;
+    }
 
     /// Forces full re-bind on the next compute dispatch (e.g. after IndirectGuard, PassPrelude,
     /// or non-direct fallback).
     void InvalidateStreamState() noexcept {
         bound_scheduler_tick = ~0ull;
         bound_render_pass_serial = ~0ull;
-        last_work_serial = ~0ull;
+        bound_cmd_buffer_epoch = ~0ull;
+        last_record_serial = ~0ull;
         last_pipeline_token = 0;
         last_layout_token = 0;
         last_set0_hash = 0;
@@ -413,7 +421,8 @@ private:
     // Intra-series compute command-stream deduplication state
     u64 bound_scheduler_tick = ~0ull;
     u64 bound_render_pass_serial = ~0ull;
-    u64 last_work_serial = ~0ull;
+    u64 bound_cmd_buffer_epoch = ~0ull;
+    u64 last_record_serial = ~0ull;
     u64 last_pipeline_token = 0;
     u64 last_layout_token = 0;
     u64 last_set0_hash = 0;
