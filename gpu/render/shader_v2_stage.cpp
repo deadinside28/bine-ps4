@@ -388,7 +388,8 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
                                          (u64(image.cube) << 17) |
                                          (u64(u32(image.sample)) << 18) |
                                          (u64(image.is_srgb) << 20) |
-                                         (u64(u32(image.num_conversion)) << 21));
+                                         (u64(u32(image.num_conversion)) << 21) |
+                                         (u64(image.single_mip) << 24));
         }
     }
     // The sampler specializations change the emitted code (coordinate scaling, software
@@ -598,7 +599,8 @@ u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
                                          (u64(image.cube) << 17) |
                                          (u64(u32(image.sample)) << 18) |
                                          (u64(image.is_srgb) << 20) |
-                                         (u64(u32(image.num_conversion)) << 21));
+                                         (u64(u32(image.num_conversion)) << 21) |
+                                         (u64(image.single_mip) << 24));
         }
     }
     if (!info.samplers.empty()) {
@@ -930,13 +932,16 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
         // software decode (the old frontend's condition). The flag is code when a degamma
         // sampler exists; without one it stays false and the module is unchanged.
         spec.is_srgb = force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
+        spec.single_mip = (entry.binding.usage & u32(GcnV2::Plan::UsageGatherLevelZero)) != 0 &&
+                          tsharp.NumViewLevels(arrayed) == 1u;
         // A plain 2-D float view is the ABI's default: the generator declares and samples the
         // same type for a slot with no entry (the array bit comes from the plan on both sides).
         // Leaving such a stage's vector empty keeps its hash -- and the module cached under it --
         // as it was before the field existed, and costs no allocation per stage info.
         if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
             spec.sample != GcnV2::Spirv::ImageSampleClass::Float ||
-            spec.num_conversion != ::Gcn::NumberConversion::None || spec.is_srgb) {
+            spec.num_conversion != ::Gcn::NumberConversion::None || spec.is_srgb ||
+            spec.single_mip) {
             // `is_srgb` is what tells the module the host view already decodes the sRGB T#; a
             // plain 2-D float view with the flag set would otherwise look default and the
             // module would decode a second time (v1's `GetNumberFmt() != Srgb`).

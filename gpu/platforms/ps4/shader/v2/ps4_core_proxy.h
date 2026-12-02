@@ -1285,6 +1285,7 @@ using Program = IrProgram;
 enum class UseKind : uint8_t {
     Inst = 0,
     Phi = 1,
+    Branch = 2,
 };
 
 struct IrUse {

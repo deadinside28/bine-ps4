@@ -42,6 +42,7 @@
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
 #include "shader/v2/pipeline.h"
+#include "shader/v2/plan/wave32.h"
 #include "shader/v2/validate.h"
 #include "shader/resource.h"
 #include "shim/bb_env.h"
@@ -610,6 +611,8 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
                           ? GcnV2::Spirv::ImageSampleClass::SInt
                           : GcnV2::Spirv::ImageSampleClass::Float;
         spec.is_srgb = force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
+        spec.single_mip = (resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0 &&
+                          sharp.NumViewLevels(arrayed) == 1u;
         if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
             // The view carries no swizzle for storage use: the module applies the T#'s selects.
             spec.storage_swizzle = GcnV2::Spirv::PackStorageSwizzle(sharp.DstSelect());
@@ -640,7 +643,8 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
         // integer texel type and a non-2-D view are module content and must be listed.
         if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
             spec.sample != GcnV2::Spirv::ImageSampleClass::Float ||
-            spec.format != GcnV2::Spirv::ImageFormatClass::Unknown || spec.storage_swizzle != 0) {
+            spec.format != GcnV2::Spirv::ImageFormatClass::Unknown || spec.storage_swizzle != 0 ||
+            spec.single_mip) {
             compute.images.push_back(spec);
         }
     }
@@ -882,6 +886,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
                                        (u64(u32(image.sample)) << 14) |
                                        (u64(u32(image.format)) << 16) |
                                        (u64(image.is_srgb) << 20) |
+                                       (u64(image.single_mip) << 21) |
                                        (u64(image.storage_swizzle) << 24));
     }
     for (const auto& sampler : compute.samplers) {
@@ -913,8 +918,14 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.pgm = info->pgm_hash;
     std::string reason;
     const u32 threads = compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2];
-    const u32 wave_scratch_bytes = subgroup_size == 32
+    u32 wave_scratch_bytes = subgroup_size == 32
         ? (((threads + 63) & ~63u) + (threads > 32 ? (threads + 63) / 64 : 0)) * 4 : 0;
+    if (subgroup_size == 32 && !code.empty()) {
+        if (const auto fe = GcnV2::AcquireFrontEnd(code); fe != nullptr && fe->ok) {
+            wave_scratch_bytes =
+                GcnV2::Plan::ComputeWaveScratchBytes(fe->ir, fe->plan, subgroup_size, threads);
+        }
+    }
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
     // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
     // dispatches (32 and 56 bytes), so the built-in deny list no longer names it. An explicit

@@ -352,4 +352,75 @@ bool RequiresWave64(const Ps4Abi::IrProgram& program, const Plan& plan,
     return false;
 }
 
+u32 ComputeWaveScratchBytes(const Ps4Abi::IrProgram& program, const Plan& plan,
+                            u32 subgroup_size, u32 threads) noexcept {
+    if (subgroup_size != 32u || threads == 0u) {
+        return 0u;
+    }
+    const bool cond_sync = !bb_env_off("BB_V2_COND_WAVE_SYNC");
+    const bool fast_ballot = !bb_env_off("BB_V2_FAST_SPLIT_BALLOT");
+    bool needs_shuffle = plan.swizzle_nodes != 0 || plan.gds_uses != 0;
+    bool needs_ballot = plan.gds_uses != 0;
+    const u32 value_count = program.ValueCount();
+    const u32 block_count = program.BlockCount();
+    const u32 mem_count = program.MemCount();
+    for (u32 b = 0; b < block_count; ++b) {
+        const Ps4Abi::IrBlockInfo block = program.Block(b);
+        for (u32 inst_idx = 0; inst_idx < block.inst_count; ++inst_idx) {
+            const Ps4Abi::InstInfo inst = program.Inst(b, inst_idx);
+            switch (inst.op) {
+            case Ps4Abi::Op::ReadLane:
+            case Ps4Abi::Op::ReadFirstLane:
+                needs_shuffle = true;
+                break;
+            case Ps4Abi::Op::DataAppend:
+            case Ps4Abi::Op::DataConsume:
+                needs_shuffle = true;
+                needs_ballot = true;
+                break;
+            case Ps4Abi::Op::Ballot: {
+                const auto args = program.Args(inst);
+                bool is_const = false;
+                if (!args.empty() && args[0] < value_count) {
+                    const Ps4Abi::ValueInfo val = program.Value(args[0]);
+                    if (val.kind == Ps4Abi::ValueKind::Inst && val.block < block_count) {
+                        const Ps4Abi::IrBlockInfo dblk = program.Block(val.block);
+                        if (val.index < dblk.inst_count &&
+                            program.Inst(val.block, val.index).op == Ps4Abi::Op::Const) {
+                            is_const = true;
+                        }
+                    }
+                }
+                if (!is_const) {
+                    needs_ballot = true;
+                }
+                break;
+            }
+            default:
+                if (Ps4Abi::IsMemoryOp(inst.op) && inst.imm < mem_count) {
+                    const Ps4Abi::MemInfo mem = program.Mem(inst.imm);
+                    if (mem.kind == Ps4Abi::MemKind::Swizzle) {
+                        needs_shuffle = true;
+                    } else if (mem.kind == Ps4Abi::MemKind::DataAppend ||
+                               mem.kind == Ps4Abi::MemKind::DataConsume) {
+                        needs_shuffle = true;
+                        needs_ballot = true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (cond_sync && !needs_shuffle && !needs_ballot) {
+        return 0u;
+    }
+    const u32 waves = (threads + 63u) / 64u;
+    const u32 phase_dwords = threads > 32u ? waves : 0u;
+    const u32 ballot_dwords = (needs_ballot && fast_ballot) ? (waves * 6u) : 0u;
+    const bool scratch_needed = cond_sync ? (needs_shuffle || (needs_ballot && !fast_ballot))
+                                          : true;
+    const u32 scratch_dwords = scratch_needed ? ((threads + 63u) & ~63u) : 0u;
+    return (phase_dwords + ballot_dwords + scratch_dwords) * 4u;
+}
+
 } // namespace GcnV2::Plan

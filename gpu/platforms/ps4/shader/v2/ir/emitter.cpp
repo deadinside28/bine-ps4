@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2, step 3: GCN ISA SSA lowering emitter.
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/emitter.h"
+#include "shim/bb_env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -298,6 +300,27 @@ void Emitter::RenameBlock(u32 cfg_block) {
     if (defer_lane_select) {
         flush_deferred();
         defer_lane_select = false;
+    }
+    if (!bb_env_off("BB_V2_SSA_OPT")) {
+        const IrBlockInfo cur_info = program.Block(block_index);
+        if (cur_info.branch_cond == NoValue) {
+            switch (cur_info.cond) {
+            case Ps4Abi::BranchCond::Scc0:
+            case Ps4Abi::BranchCond::Scc1:
+                program.SetBranchCond(block_index, Scc());
+                break;
+            case Ps4Abi::BranchCond::Vccz:
+            case Ps4Abi::BranchCond::Vccnz:
+                program.SetBranchCond(block_index, ValueOfVar(GcnReg::Vcc()));
+                break;
+            case Ps4Abi::BranchCond::Execz:
+            case Ps4Abi::BranchCond::Execnz:
+                program.SetBranchCond(block_index, Exec());
+                break;
+            default:
+                break;
+            }
+        }
     }
 
     for (const Edge& edge : cfg.BlockSuccs(cfg_block)) {

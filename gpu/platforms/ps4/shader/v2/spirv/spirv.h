@@ -440,6 +440,7 @@ struct ImageSpecialization {
     /// the host view decodes sRGB already, so that use must not decode twice (the old
     /// frontend's `img.GetNumberFmt() != Srgb` test, resource_patching_pass.cpp).
     bool is_srgb = false;
+    bool single_mip = false;
     /// The T#'s number conversion (the old frontend's ApplyReadNumberConversionVec4). The host
     /// view already returns the remapped format's raw texel (a Uint/SInt view for uscaled,
     /// sscaled and snorm-nyz), so the module applies the conversion after the fetch.
