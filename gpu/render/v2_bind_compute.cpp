@@ -42,6 +42,7 @@
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
 #include "shader/v2/pipeline.h"
+#include "shader/v2/plan/wave32.h"
 #include "shader/v2/validate.h"
 #include "shader/resource.h"
 #include "shim/bb_env.h"
@@ -898,8 +899,14 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.pgm = info->pgm_hash;
     std::string reason;
     const u32 threads = compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2];
-    const u32 wave_scratch_bytes = subgroup_size == 32
+    u32 wave_scratch_bytes = subgroup_size == 32
         ? (((threads + 63) & ~63u) + (threads > 32 ? (threads + 63) / 64 : 0)) * 4 : 0;
+    if (subgroup_size == 32 && !code.empty()) {
+        if (const auto fe = GcnV2::AcquireFrontEnd(code); fe != nullptr && fe->ok) {
+            wave_scratch_bytes =
+                GcnV2::Plan::ComputeWaveScratchBytes(fe->ir, fe->plan, subgroup_size, threads);
+        }
+    }
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
     // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
     // dispatches (32 and 56 bytes), so the built-in deny list no longer names it. An explicit

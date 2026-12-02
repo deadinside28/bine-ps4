@@ -102,7 +102,11 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 //     BB_V2_READY_SRT_DIRECT: a run of SRT words is read as one 16-byte load per 16-byte chunk
 //     when the address is aligned (stage-state bit 13), so a wide-read module never shares a key
 //     with a per-dword one.
-constexpr u32 ShaderV2ModuleVersion = 42u;
+// 43: Phase 1 SPIR-V quality: conditional SplitComputeWave sync + 1-rendezvous ballot ring
+//     (BB_V2_COND_WAVE_SYNC, BB_V2_FAST_SPLIT_BALLOT), single-fetch u32-guarded wide table
+//     BDA loads/stores (BB_V2_TABLE_OPT), and uniform push-constant bindless indexing
+//     (BB_V2_UNIFORM_BINDLESS_PUSH).
+constexpr u32 ShaderV2ModuleVersion = 43u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -124,7 +128,11 @@ constexpr u32 ShaderV2ModuleVersion = 42u;
                         (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0 ? 0x1000000000ull : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC") != 0 ? 0x2000000000ull : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0 ? 0x4000000000ull : 0) ^
-                        (ShaderV2::ReadyNestedSrtWanted() ? 0x8000000000ull : 0);
+                        (ShaderV2::ReadyNestedSrtWanted() ? 0x8000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_COND_WAVE_SYNC") ? 0x10000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_FAST_SPLIT_BALLOT") ? 0x20000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_TABLE_OPT") ? 0x40000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_UNIFORM_BINDLESS_PUSH") ? 0x80000000000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }

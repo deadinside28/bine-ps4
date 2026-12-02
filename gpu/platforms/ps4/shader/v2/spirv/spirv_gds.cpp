@@ -80,14 +80,7 @@ bool Ps4SpirvContext::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemIn
     // The active-lane mask is EXEC at this point. It masks out lanes that the game disabled,
     // and the ballot additionally drops invocations the hardware does not run (a workgroup
     // smaller than one subgroup).
-    const Sirit::Id exec = AsU64(Value(args[mem.exec_arg]));
-    const Sirit::Id shift = module_.OpUConvert(T(Basic::U64), lane);
-    const Sirit::Id bit =
-        module_.OpBitwiseAnd(T(Basic::U64),
-                             module_.OpShiftRightLogical(T(Basic::U64), exec, shift),
-                             ConstU64(1));
-    const Sirit::Id active = module_.OpINotEqual(
-        T(Basic::Bool), module_.OpUConvert(T(Basic::U32), bit), ConstU32(0));
+    const Sirit::Id active = LaneBit(args[mem.exec_arg]);
     Sirit::Id count{};
     if (SplitComputeWave()) {
         const auto mask = BallotMask(active);

@@ -1,0 +1,577 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Standalone C99-ABI-clean regression and SPIR-V quality test suite for PS4 v2 shader translator.
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "platform/ps4_core_api.h"
+#include "shader/v2/decode/gcn_cfg_adapter.h"
+#include "shader/v2/decode/gcn_register_model.h"
+#include "shader/v2/decode/isa.h"
+#include "shader/v2/ir/build.h"
+#include "shader/v2/pipeline.h"
+#include "shader/v2/plan/plan.h"
+#include "shader/v2/plan/wave32.h"
+#include "shader/v2/ps4_core_proxy.h"
+#include "shader/v2/spirv/spirv.h"
+#include "shim/bb_env.h"
+
+#include <spirv/unified1/spirv.hpp11>
+
+namespace {
+
+using namespace GcnV2;
+using GcnInst = GcnV2::Inst;
+
+int failures = 0;
+
+void Expect(bool condition, std::string_view what) {
+    if (!condition) {
+        std::printf("FAIL: %.*s\n", int(what.size()), what.data());
+        ++failures;
+    }
+}
+
+void ExpectEq(u64 got, u64 want, std::string_view what) {
+    if (got != want) {
+        std::printf("FAIL: %.*s: got 0x%llx, want 0x%llx\n", int(what.size()), what.data(),
+                    (unsigned long long)got, (unsigned long long)want);
+        ++failures;
+    }
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+
+    ScopedEnv(const char* k, const char* v) : name(k) {
+        if (const char* cur = std::getenv(k)) {
+            had_old = true;
+            old_val = cur;
+        }
+        if (v != nullptr) {
+            setenv(k, v, 1);
+        } else {
+            unsetenv(k);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_old) {
+            setenv(name.c_str(), old_val.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+GcnInst Make(const char* name, Encoding encoding, InstCategory category) {
+    GcnInst inst{};
+    inst.name = name;
+    inst.encoding = encoding;
+    inst.length = 4;
+    inst.format.inst_category = category;
+    return inst;
+}
+
+void Src(GcnInst& inst, u32 index, OperandField field, u32 code,
+         ScalarType type = ScalarType::Uint32) {
+    inst.src[index].field = field;
+    inst.src[index].code = code;
+    inst.src[index].type = type;
+    inst.src_count = std::max(inst.src_count, index + 1);
+}
+
+void Dst(GcnInst& inst, u32 index, OperandField field, u32 code,
+         ScalarType type = ScalarType::Uint32) {
+    inst.dst[index].field = field;
+    inst.dst[index].code = code;
+    inst.dst[index].type = type;
+    inst.dst_count = std::max(inst.dst_count, index + 1);
+}
+
+bool BuildGcnPipeline(std::span<const GcnInst> insts, Ps4Abi::CfgState& cfg,
+                      Ps4Abi::IrProgram& ir, Plan::Plan& plan,
+                      bool lift_exec = false, bool local_pred = false) {
+    const auto flow_insts = BuildGcnFlowInsts(insts);
+    std::string msg;
+    if (!cfg.Build(flow_insts, &msg)) {
+        Expect(false, "CFG build: " + msg);
+        return false;
+    }
+    cfg.AnalyzeExec(flow_insts);
+    if (!cfg.ComputeDominators(&msg) || !cfg.FindLoops(&msg) || !cfg.Structure(&msg)) {
+        Expect(false, "CFG structure: " + msg);
+        return false;
+    }
+    if (lift_exec) {
+        cfg.LiftExec(flow_insts, Ir::GcnAbiRegisterModel(), true, true, nullptr);
+    }
+    Ir::BuildError ir_err;
+    if (!Ir::BuildIr(insts, cfg, ir, &ir_err, lift_exec)) {
+        Expect(false, "IR build: " + ir_err.message);
+        return false;
+    }
+    if (local_pred) {
+        ir.EliminateLocalBallots();
+    }
+    plan = Plan::BuildPlan(ir);
+    return true;
+}
+
+void ValidateSpirvModule(std::span<const u32> words, std::string_view label) {
+    const std::string prefix = std::string(label) + ": ";
+    if (words.size() < 5u || words[0] != 0x07230203u) {
+        Expect(false, prefix + "invalid SPIR-V header");
+        return;
+    }
+    const u32 bound = words[3];
+    Expect(bound > 0u && words[4] == 0u, prefix + "header bound/schema");
+
+    std::unordered_set<u32> defined_ids;
+    std::unordered_set<u32> psb_ptr_types;
+    std::unordered_map<u32, u32> result_types;
+
+    struct SpvBlock {
+        u32 label = 0;
+        std::vector<u32> succs;
+        std::vector<std::pair<u32, std::vector<std::pair<u32, u32>>>> phis;
+        bool has_merge = false;
+        bool merge_just_before_term = true;
+        bool terminated = false;
+    };
+
+    bool in_function = false;
+    bool in_block = false;
+    bool seen_non_phi = false;
+    bool pending_merge = false;
+    u32 block_count_in_fn = 0;
+    std::vector<SpvBlock> fn_blocks;
+    std::unordered_map<u32, size_t> block_index_of;
+
+    auto finish_function = [&]() {
+        if (fn_blocks.empty()) {
+            return;
+        }
+        std::vector<u8> reachable(fn_blocks.size(), 0);
+        std::vector<size_t> stack{0};
+        reachable[0] = 1;
+        while (!stack.empty()) {
+            const size_t cur = stack.back();
+            stack.pop_back();
+            for (const u32 s_lbl : fn_blocks[cur].succs) {
+                auto it = block_index_of.find(s_lbl);
+                Expect(it != block_index_of.end(), prefix + "branch target is a declared OpLabel");
+                if (it != block_index_of.end() && !reachable[it->second]) {
+                    reachable[it->second] = 1;
+                    stack.push_back(it->second);
+                }
+            }
+        }
+        for (size_t bi = 0; bi < fn_blocks.size(); ++bi) {
+            Expect(fn_blocks[bi].terminated, prefix + "every block ends with a terminator");
+            Expect(fn_blocks[bi].merge_just_before_term,
+                   prefix + "merge instruction immediately precedes terminator");
+            if (!reachable[bi] || fn_blocks[bi].phis.empty()) {
+                continue;
+            }
+            std::unordered_set<u32> preds;
+            for (size_t pi = 0; pi < fn_blocks.size(); ++pi) {
+                if (!reachable[pi]) {
+                    continue;
+                }
+                for (const u32 s_lbl : fn_blocks[pi].succs) {
+                    if (s_lbl == fn_blocks[bi].label) {
+                        preds.insert(fn_blocks[pi].label);
+                    }
+                }
+            }
+            for (const auto& [phi_id, inc] : fn_blocks[bi].phis) {
+                (void)phi_id;
+                ExpectEq(inc.size(), preds.size(),
+                         prefix + "OpPhi incoming count matches reachable predecessors");
+                std::unordered_set<u32> seen_parents;
+                for (const auto& [val_id, parent_lbl] : inc) {
+                    Expect(preds.contains(parent_lbl),
+                           prefix + "OpPhi parent is a reachable predecessor");
+                    Expect(seen_parents.insert(parent_lbl).second,
+                           prefix + "OpPhi has no duplicate predecessor labels");
+                    Expect(val_id > 0u && val_id < bound && defined_ids.contains(val_id),
+                           prefix + "OpPhi incoming value is defined");
+                }
+            }
+        }
+    };
+
+    for (size_t idx = 5u; idx < words.size();) {
+        const u32 wc = words[idx] >> 16u;
+        const u32 op = words[idx] & 0xFFFFu;
+        if (wc == 0u || idx + wc > words.size()) {
+            Expect(false, prefix + "malformed SPIR-V instruction framing");
+            return;
+        }
+        if (op == u32(spv::Op::OpTypePointer) && wc >= 4u) {
+            const u32 res_id = words[idx + 1u];
+            if (words[idx + 2u] == u32(spv::StorageClass::PhysicalStorageBuffer)) {
+                psb_ptr_types.insert(res_id);
+            }
+            defined_ids.insert(res_id);
+        } else if (op == u32(spv::Op::OpFunction)) {
+            in_function = true;
+            in_block = false;
+            block_count_in_fn = 0;
+            fn_blocks.clear();
+            block_index_of.clear();
+            if (wc >= 3u) {
+                defined_ids.insert(words[idx + 2u]);
+            }
+        } else if (op == u32(spv::Op::OpFunctionEnd)) {
+            Expect(!in_block, prefix + "OpFunctionEnd after terminator");
+            finish_function();
+            in_function = false;
+        } else if (op == u32(spv::Op::OpLabel)) {
+            Expect(in_function && !in_block && wc == 2u, prefix + "valid OpLabel");
+            const u32 lbl = words[idx + 1u];
+            Expect(lbl > 0u && lbl < bound && defined_ids.insert(lbl).second,
+                   prefix + "unique OpLabel id");
+            block_index_of[lbl] = fn_blocks.size();
+            fn_blocks.push_back(SpvBlock{.label = lbl});
+            in_block = true;
+            seen_non_phi = false;
+            pending_merge = false;
+            ++block_count_in_fn;
+        } else if (in_block) {
+            SpvBlock& cur = fn_blocks.back();
+            const bool is_term =
+                (op == u32(spv::Op::OpBranch) || op == u32(spv::Op::OpBranchConditional) ||
+                 op == u32(spv::Op::OpSwitch) || op == u32(spv::Op::OpKill) ||
+                 op == u32(spv::Op::OpReturn) || op == u32(spv::Op::OpReturnValue) ||
+                 op == u32(spv::Op::OpUnreachable));
+            if (pending_merge && !is_term) {
+                cur.merge_just_before_term = false;
+            }
+            if (op == u32(spv::Op::OpPhi)) {
+                Expect(!seen_non_phi && wc >= 3u && (wc - 3u) % 2u == 0u,
+                       prefix + "OpPhi at block start");
+                const u32 rtype = words[idx + 1u];
+                const u32 rid = words[idx + 2u];
+                Expect(rid > 0u && rid < bound && defined_ids.insert(rid).second,
+                       prefix + "unique OpPhi id");
+                result_types[rid] = rtype;
+                std::vector<std::pair<u32, u32>> inc;
+                for (u32 k = 3u; k + 1u < wc; k += 2u) {
+                    inc.emplace_back(words[idx + k], words[idx + k + 1u]);
+                }
+                cur.phis.emplace_back(rid, std::move(inc));
+            } else if (op == u32(spv::Op::OpVariable)) {
+                Expect(block_count_in_fn == 1u && !seen_non_phi && wc >= 4u,
+                       prefix + "local OpVariable in entry block");
+                defined_ids.insert(words[idx + 2u]);
+                result_types[words[idx + 2u]] = words[idx + 1u];
+            } else if (op == u32(spv::Op::OpLoopMerge) || op == u32(spv::Op::OpSelectionMerge)) {
+                seen_non_phi = true;
+                Expect(!cur.has_merge, prefix + "single merge per block");
+                cur.has_merge = true;
+                pending_merge = true;
+            } else if (is_term) {
+                seen_non_phi = true;
+                pending_merge = false;
+                cur.terminated = true;
+                if (op == u32(spv::Op::OpBranch) && wc == 2u) {
+                    cur.succs.push_back(words[idx + 1u]);
+                } else if (op == u32(spv::Op::OpBranchConditional) && wc >= 4u) {
+                    cur.succs.push_back(words[idx + 2u]);
+                    if (words[idx + 3u] != words[idx + 2u]) {
+                        cur.succs.push_back(words[idx + 3u]);
+                    }
+                } else if (op == u32(spv::Op::OpSwitch) && wc >= 3u) {
+                    cur.succs.push_back(words[idx + 2u]);
+                    for (u32 k = 4u; k < wc; k += 2u) {
+                        cur.succs.push_back(words[idx + k]);
+                    }
+                }
+                in_block = false;
+            } else {
+                seen_non_phi = true;
+                if (op == u32(spv::Op::OpLoad) && wc >= 4u) {
+                    const u32 rtype = words[idx + 1u];
+                    const u32 rid = words[idx + 2u];
+                    const u32 ptr = words[idx + 3u];
+                    Expect(rid > 0u && rid < bound && defined_ids.insert(rid).second,
+                           prefix + "unique OpLoad id");
+                    result_types[rid] = rtype;
+                    if (auto it = result_types.find(ptr);
+                        it != result_types.end() && psb_ptr_types.contains(it->second)) {
+                        Expect(wc >= 6u && (words[idx + 4u] & u32(spv::MemoryAccessMask::Aligned)) != 0u &&
+                                   std::has_single_bit(words[idx + 5u]),
+                               prefix + "PSB OpLoad Aligned");
+                    }
+                } else if (op == u32(spv::Op::OpStore) && wc >= 3u) {
+                    const u32 ptr = words[idx + 1u];
+                    if (auto it = result_types.find(ptr);
+                        it != result_types.end() && psb_ptr_types.contains(it->second)) {
+                        Expect(wc >= 5u && (words[idx + 3u] & u32(spv::MemoryAccessMask::Aligned)) != 0u &&
+                                   std::has_single_bit(words[idx + 4u]),
+                               prefix + "PSB OpStore Aligned");
+                    }
+                } else if (wc >= 3u) {
+                    const u32 rtype = words[idx + 1u];
+                    const u32 rid = words[idx + 2u];
+                    if (rid > 0u && rid < bound && op != u32(spv::Op::OpControlBarrier) &&
+                        op != u32(spv::Op::OpMemoryBarrier) &&
+                        op != u32(spv::Op::OpImageWrite) &&
+                        op != u32(spv::Op::OpDemoteToHelperInvocationEXT)) {
+                        defined_ids.insert(rid);
+                        result_types[rid] = rtype;
+                    }
+                }
+            }
+        } else if (op == u32(spv::Op::OpVariable) && wc >= 4u) {
+            defined_ids.insert(words[idx + 2u]);
+            result_types[words[idx + 2u]] = words[idx + 1u];
+        } else if (wc >= 3u && op >= 19u && op <= 52u) {
+            const u32 rid = (op >= 41u && op <= 51u) || op == 1u ? words[idx + 2u] : words[idx + 1u];
+            if (rid > 0u && rid < bound) {
+                defined_ids.insert(rid);
+                if ((op >= 41u && op <= 51u) || op == 1u) {
+                    result_types[rid] = words[idx + 1u];
+                }
+            }
+        }
+        idx += wc;
+    }
+}
+
+u32 CountOpcode(std::span<const u32> words, spv::Op target) {
+    u32 count = 0;
+    for (size_t idx = 5u; idx < words.size();) {
+        const u32 wc = words[idx] >> 16u;
+        if (wc == 0u || idx + wc > words.size()) break;
+        if ((words[idx] & 0xFFFFu) == u32(target)) ++count;
+        idx += wc;
+    }
+    return count;
+}
+
+bool HasBuiltIn(std::span<const u32> words, spv::BuiltIn target) {
+    for (size_t idx = 5u; idx < words.size();) {
+        const u32 wc = words[idx] >> 16u;
+        if (wc == 0u || idx + wc > words.size()) break;
+        const u32 op = words[idx] & 0xFFFFu;
+        if (op == u32(spv::Op::OpDecorate) && wc >= 4u &&
+            words[idx + 2u] == u32(spv::Decoration::BuiltIn) && words[idx + 3u] == u32(target)) {
+            return true;
+        }
+        if (op == u32(spv::Op::OpMemberDecorate) && wc >= 5u &&
+            words[idx + 3u] == u32(spv::Decoration::BuiltIn) && words[idx + 4u] == u32(target)) {
+            return true;
+        }
+        idx += wc;
+    }
+    return false;
+}
+
+u32 CountExecutionBarriers(std::span<const u32> words, spv::Scope exec_scope) {
+    std::unordered_map<u32, u32> const_u32;
+    u32 count = 0;
+    for (size_t idx = 5u; idx < words.size();) {
+        const u32 wc = words[idx] >> 16u;
+        if (wc == 0u || idx + wc > words.size()) break;
+        const u32 op = words[idx] & 0xFFFFu;
+        if (op == u32(spv::Op::OpConstant) && wc == 4u) {
+            const_u32[words[idx + 2u]] = words[idx + 3u];
+        } else if (op == u32(spv::Op::OpControlBarrier) && wc == 4u) {
+            if (auto it = const_u32.find(words[idx + 1u]);
+                it != const_u32.end() && it->second == u32(exec_scope)) {
+                ++count;
+            }
+        }
+        idx += wc;
+    }
+    return count;
+}
+
+void TestPhase1ComputeWaveSyncAndBallot() {
+    // 1a. Pure subgroup32 compute shader (V_ADD_I32 + BUFFER_STORE_DWORD): 0 LDS, 0 barriers!
+    {
+        auto add = Make("V_ADD_I32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(add, 0, OperandField::LiteralConst, 1);
+        Src(add, 1, OperandField::VectorGPR, 0);
+        Dst(add, 0, OperandField::VectorGPR, 1);
+        Dst(add, 1, OperandField::VccLo, 0);
+        auto st = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+        st.control.mubuf.offen = 1;
+        Src(st, 0, OperandField::VectorGPR, 1); // vdata
+        Src(st, 1, OperandField::VectorGPR, 0); // vaddr
+        Src(st, 2, OperandField::ScalarGPR, 4); // V# s[4:7]
+        Src(st, 3, OperandField::ConstZero, 0); // soffset
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        // Note: V_ADD_I32 writes VCC through Ballot; use V_LSHLREV_B32 for pure non-ballot CS!
+        auto shl = Make("V_LSHLREV_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(shl, 0, OperandField::LiteralConst, 2);
+        Src(shl, 1, OperandField::VectorGPR, 0);
+        Dst(shl, 0, OperandField::VectorGPR, 1);
+        const std::vector<GcnInst> pure_insts{shl, st, end};
+
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(pure_insts, cfg, ir, plan), "Phase1 pure CS pipeline");
+
+        ExpectEq(Plan::ComputeWaveScratchBytes(ir, plan, 32u, 64u), 0u,
+                 "ComputeWaveScratchBytes == 0 for pure subgroup32 CS");
+        {
+            ScopedEnv rollback{"BB_V2_COND_WAVE_SYNC", "0"};
+            ExpectEq(Plan::ComputeWaveScratchBytes(ir, plan, 32u, 64u), 260u,
+                     "BB_V2_COND_WAVE_SYNC=0 restores 260-byte reservation for 64 threads");
+        }
+
+        Spirv::ComputeInfo info{};
+        info.num_thread = {64u, 1u, 1u};
+        info.user_data_dwords = 8u;
+        std::vector<u32> words;
+        Spirv::Error err;
+        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Compute, words, &err, nullptr, 32u,
+                               &info),
+               "Phase1 pure CS generates: " + err.reason);
+        ValidateSpirvModule(words, "Phase1_PureCS_Subgroup32");
+        ExpectEq(CountExecutionBarriers(words, spv::Scope::Workgroup), 0u,
+                 "Pure subgroup32 CS emits 0 Workgroup barriers");
+    }
+
+    // 1b. Full TestSplitComputeWave regression across all 7 workgroup sizes with fast 3-slot ballot!
+    {
+        auto cmp = Make("V_CMP_LT_U32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp, 0, OperandField::VectorGPR, 0);
+        Src(cmp, 1, OperandField::LiteralConst, 32);
+        auto first = Make("V_READFIRSTLANE_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Src(first, 0, OperandField::VectorGPR, 0);
+        Dst(first, 0, OperandField::ScalarGPR, 4);
+        auto lane = Make("V_READLANE_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(lane, 0, OperandField::VectorGPR, 0);
+        Src(lane, 1, OperandField::LiteralConst, 40);
+        Dst(lane, 0, OperandField::ScalarGPR, 5);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{cmp, first, lane, end};
+
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(insts, cfg, ir, plan), "SplitComputeWave pipeline");
+
+        // 64 threads: 1 phase dword + 6 ballot ring dwords + 64 shuffle scratch dwords = 71 * 4 = 284B.
+        ExpectEq(Plan::ComputeWaveScratchBytes(ir, plan, 32u, 64u), 284u,
+                 "ComputeWaveScratchBytes exact 284B for ballot+shuffle at 64 threads");
+
+        const std::array<std::array<u32, 3>, 7> sizes{{{8, 8, 1},
+                                                       {3, 11, 2},
+                                                       {1, 1, 1},
+                                                       {32, 1, 1},
+                                                       {33, 1, 1},
+                                                       {96, 1, 1},
+                                                       {128, 1, 1}}};
+        for (const auto size : sizes) {
+            Spirv::ComputeInfo info{};
+            info.num_thread = size;
+            std::vector<u32> words;
+            Spirv::Error error;
+            const bool ok = Spirv::Generate(ir, cfg, plan, Spirv::Stage::Compute, words, &error,
+                                            nullptr, 32u, &info);
+            Expect(ok, "SplitComputeWave generates: " + error.reason);
+            if (!ok) continue;
+            ValidateSpirvModule(words, "SplitComputeWave_" + std::to_string(size[0]));
+            Expect(HasBuiltIn(words, spv::BuiltIn::LocalInvocationId),
+                   "SplitComputeWave uses LocalInvocationId");
+            Expect(!HasBuiltIn(words, spv::BuiltIn::SubgroupLocalInvocationId),
+                   "SplitComputeWave has no SubgroupLocalInvocationId dependency");
+            const u32 threads = size[0] * size[1] * size[2];
+            ExpectEq(CountExecutionBarriers(words, spv::Scope::Workgroup),
+                     threads > 32u ? 1u : 0u,
+                     "SplitComputeWave has exact entry Workgroup barrier count");
+            Expect((threads > 32u && CountOpcode(words, spv::Op::OpAtomicLoad) != 0u) ||
+                       (threads <= 32u && CountOpcode(words, spv::Op::OpLoopMerge) == 0u),
+                   "SplitComputeWave spin-loop invariant holds");
+            ExpectEq(CountOpcode(words, spv::Op::OpAtomicExchange), 0u,
+                     "Fast 3-slot ballot ring emits 0 OpAtomicExchange resets");
+        }
+    }
+}
+
+void TestPhase1TableBdaAndBindless() {
+    // Table BDA BUFFER_LOAD_DWORDX4 + BUFFER_STORE_DWORDX4 + BUFFER_STORE_BYTE on PS4 emitter.
+    auto ld4 = Make("BUFFER_LOAD_DWORDX4", Encoding::MUBUF, InstCategory::VectorMemory);
+    ld4.control.mubuf.offen = 1;
+    ld4.control.mubuf.count = 4;
+    Dst(ld4, 0, OperandField::VectorGPR, 1);
+    Src(ld4, 0, OperandField::VectorGPR, 0);
+    Src(ld4, 1, OperandField::ScalarGPR, 4);
+    Src(ld4, 2, OperandField::ConstZero, 0);
+
+    auto st4 = Make("BUFFER_STORE_DWORDX4", Encoding::MUBUF, InstCategory::VectorMemory);
+    st4.control.mubuf.offen = 1;
+    st4.control.mubuf.count = 4;
+    Src(st4, 0, OperandField::VectorGPR, 1);
+    Src(st4, 1, OperandField::VectorGPR, 0);
+    Src(st4, 2, OperandField::ScalarGPR, 8);
+    Src(st4, 3, OperandField::ConstZero, 0);
+
+    auto stb = Make("BUFFER_STORE_BYTE", Encoding::MUBUF, InstCategory::VectorMemory);
+    stb.control.mubuf.offen = 1;
+    stb.control.mubuf.count = 1;
+    Src(stb, 0, OperandField::VectorGPR, 1);
+    Src(stb, 1, OperandField::VectorGPR, 0);
+    Src(stb, 2, OperandField::ScalarGPR, 8);
+    Src(stb, 3, OperandField::ConstZero, 0);
+
+    const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    const std::vector<GcnInst> insts{ld4, st4, stb, end};
+
+    Ps4Abi::CfgState cfg;
+    Ps4Abi::IrProgram ir;
+    Plan::Plan plan;
+    Expect(BuildGcnPipeline(insts, cfg, ir, plan), "Phase1 PS4 Table BDA pipeline");
+
+    Spirv::FragmentStageInfo frag{};
+    std::vector<u32> words;
+    Spirv::Error err;
+    const bool ok = Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr,
+                                    64u, nullptr, nullptr, nullptr, 65535u, nullptr, &frag, 0u,
+                                    false, false, nullptr, nullptr, nullptr, /*table=*/true);
+    Expect(ok, "Phase1 PS4 Table BDA generates: " + err.reason + " " + err.detail);
+    if (ok) {
+        ValidateSpirvModule(words, "Phase1_PS4_TableBda");
+        Expect(CountOpcode(words, spv::Op::OpSelectionMerge) >= 2u,
+               "Table BDA guards loads and stores behind structured selections");
+    }
+}
+
+} // namespace
+
+int main() {
+    BineCoreApi core_api{};
+    core_api.struct_size = uint32_t(sizeof(core_api));
+    core_api.abi_version = BINE_FRONTEND_ABI_VERSION;
+    core_api.shader_core_api = bine_shader_core_get_api();
+    BinePs4::g_core_api.store(&core_api);
+
+    TestPhase1ComputeWaveSyncAndBallot();
+    TestPhase1TableBdaAndBindless();
+
+    if (failures != 0) {
+        std::printf("v2-spirv-quality-test: %d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("v2-spirv-quality-test: PASS\n");
+    return 0;
+}

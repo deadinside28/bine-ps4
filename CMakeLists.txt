@@ -643,6 +643,15 @@ if (_bine_ps4_full_engine)
     add_ps4_diagnostic(decode-check decode_check)
     add_ps4_diagnostic(v2-features v2_features)
 
+    add_executable(v2-spirv-quality-test
+        tests/test_v2_spirv_quality.cpp tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(v2-spirv-quality-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(v2-spirv-quality-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(v2-spirv-quality-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME v2-spirv-quality-test COMMAND v2-spirv-quality-test)
+
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)
         set_target_properties(bb-probe PROPERTIES

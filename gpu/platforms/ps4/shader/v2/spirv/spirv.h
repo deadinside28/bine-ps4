@@ -548,7 +548,7 @@ struct SamplerSpecialization {
 
 /// A storage image (Sampled=2): written, or atomically updated (which never uses the sampled
 /// path). A read-write image keeps this and reads through OpImageRead.
-[[nodiscard]] inline bool IsStorageImageUsage(const Plan::Resource& resource) noexcept {
+[[nodiscard]] constexpr bool IsStorageImageUsage(const Plan::Resource& resource) noexcept {
     return (resource.usage & (Plan::UsageStore | Plan::UsageAtomic)) != 0;
 }
 
