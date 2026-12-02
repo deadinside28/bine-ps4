@@ -12,6 +12,7 @@ std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_recorder_shutting_down{false};
 std::mutex g_registry_mutex;
 std::vector<std::shared_ptr<GameThreadCtx>> g_registry;
+std::atomic<u32> g_open_spans_count{0};
 const Instance* g_instance = nullptr;
 Scheduler* g_scheduler = nullptr;
 BbLayer::GpuMemory* g_gpu_memory = nullptr;
@@ -2706,7 +2707,9 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
     // BB_GAME_VK_DIRECT_REPORT so the report has the number. A span found here is closed by this
     // thread (BB_GAME_VK_DIRECT_SUBMIT_CLOSE): its worker may not reach the submission again, and
     // an open build would pin its secondary and prep chunks.
-    if (guest_dcb_addr != 0 && dwords != 0) {
+    const u32 self_open = ctx->has_open_span.load(std::memory_order_relaxed) ? 1u : 0u;
+    if (guest_dcb_addr != 0 && dwords != 0 &&
+        g_open_spans_count.load(std::memory_order_acquire) > self_open) {
         const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
         // BB_GAME_VK_DIRECT_SUBMIT_INTERSECT: a span that started before the range and continues
         // into it is submitted in part now and must close too. The address hint names only the
@@ -2947,7 +2950,7 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
                 BbCp::ZeroCp::PublishSubmitShadowDraws(pending_shadow_draws, &ConsumeRecordedDraw);
             }
         }
-        if (HookDirectOn() && submit_stamp != 0) {
+        if (!zero_cp_asm && HookDirectOn() && submit_stamp != 0) {
             BindSpansForSubmit(guest_dcb_addr, dwords, submit_stamp);
         }
     }

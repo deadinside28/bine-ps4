@@ -191,6 +191,7 @@ void NoteUnboundSpan(u64 start_addr, u32 dwords) noexcept {
         }
     }
     stripe.entries.push_back(UnboundEntry{start_addr, dwords});
+    stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
 }
 
 void RemoveUnboundSpan(u64 start_addr) noexcept {
@@ -202,6 +203,7 @@ void RemoveUnboundSpan(u64 start_addr) noexcept {
     for (auto it = stripe.entries.begin(); it != stripe.entries.end(); ++it) {
         if (it->start_addr == start_addr) {
             stripe.entries.erase(it);
+            stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
             return;
         }
     }
@@ -281,6 +283,9 @@ void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexce
     matched.clear();
     for (u64 page = first_page; page <= last_page; ++page) {
         UnboundStripe& stripe = UnboundStripeOf(page);
+        if (stripe.approx_count.load(std::memory_order_acquire) == 0) {
+            continue;
+        }
         std::scoped_lock lock{stripe.mutex};
         for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
             if (it->start_addr >= guest_dcb_addr &&
@@ -291,6 +296,7 @@ void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexce
                 ++it;
             }
         }
+        stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
     }
     for (const UnboundEntry& e : matched) {
         SpanBucket& bucket = BucketOf(e.start_addr);
@@ -390,7 +396,7 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
         return;
     }
     const u64 end_addr = guest_dcb_addr + u64(dwords) * 4u;
-    const auto collect_span = [&](RecordedSpan& sp) {
+    const auto collect_span = [&](RecordedSpan& sp, bool remove_unbound) {
         const u32 off = u32((sp.start_addr - guest_dcb_addr) / 4u);
         if (sp.packets_hash != 0 && dcb_words != nullptr && off + sp.dwords <= dwords) {
             const u32* const pkts = dcb_words + off;
@@ -400,6 +406,11 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
             }
             if (submit_stamp != 0) {
                 sp.bound_stamp = submit_stamp;
+            }
+        } else if (sp.packets_hash == 0 && HookDirectOn() && submit_stamp != 0) {
+            sp.bound_stamp = submit_stamp;
+            if (remove_unbound) {
+                RemoveUnboundSpan(sp.start_addr);
             }
         }
         u32 sum_p1 = 0u;
@@ -429,7 +440,7 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
             for (RecordedSpan& sp : bucket.spans) {
                 if (sp.bound_stamp == 0 && sp.start_addr >= guest_dcb_addr &&
                     sp.start_addr + u64(sp.dwords) * 4u <= end_addr) {
-                    collect_span(sp);
+                    collect_span(sp, true);
                 }
             }
         }
@@ -438,12 +449,25 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
         matched.clear();
         for (u64 page = first_page; page <= last_page; ++page) {
             UnboundStripe& stripe = UnboundStripeOf(page);
+            if (stripe.approx_count.load(std::memory_order_acquire) == 0) {
+                continue;
+            }
             std::scoped_lock lock{stripe.mutex};
-            for (const UnboundEntry& e : stripe.entries) {
-                if (e.start_addr >= guest_dcb_addr &&
-                    e.start_addr + u64(e.dwords) * 4u <= end_addr) {
-                    matched.push_back(e);
+            for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
+                if (it->start_addr >= guest_dcb_addr &&
+                    it->start_addr + u64(it->dwords) * 4u <= end_addr) {
+                    matched.push_back(*it);
+                    if (submit_stamp != 0) {
+                        it = stripe.entries.erase(it);
+                    } else {
+                        ++it;
+                    }
+                } else {
+                    ++it;
                 }
+            }
+            if (submit_stamp != 0) {
+                stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
             }
         }
         for (const UnboundEntry& e : matched) {
@@ -452,7 +476,7 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
             for (RecordedSpan& sp : bucket.spans) {
                 if (sp.bound_stamp == 0 && sp.start_addr == e.start_addr &&
                     sp.dwords == e.dwords) {
-                    collect_span(sp);
+                    collect_span(sp, false);
                     break;
                 }
             }
@@ -574,9 +598,13 @@ void ReleaseBuildChunks(GameThreadCtx::Build& build) noexcept {
 void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept {
     if (open) {
         ctx.open_span_addr.store(addr, std::memory_order_relaxed);
-        ctx.has_open_span.store(true, std::memory_order_release);
+        if (!ctx.has_open_span.exchange(true, std::memory_order_release)) {
+            g_open_spans_count.fetch_add(1, std::memory_order_relaxed);
+        }
     } else {
-        ctx.has_open_span.store(false, std::memory_order_release);
+        if (ctx.has_open_span.exchange(false, std::memory_order_release)) {
+            g_open_spans_count.fetch_sub(1, std::memory_order_relaxed);
+        }
     }
 }
 

@@ -272,6 +272,7 @@ extern std::atomic<bool> g_initialized;
 extern std::atomic<bool> g_recorder_shutting_down;
 extern std::mutex g_registry_mutex;
 extern std::vector<std::shared_ptr<GameThreadCtx>> g_registry;
+extern std::atomic<u32> g_open_spans_count;
 extern const Instance* g_instance;
 extern Scheduler* g_scheduler;
 extern BbLayer::GpuMemory* g_gpu_memory;
@@ -385,6 +386,7 @@ struct UnboundEntry {
 struct UnboundStripe {
     std::mutex mutex;
     std::vector<UnboundEntry> entries;
+    std::atomic<u32> approx_count{0};
 };
 extern std::unique_ptr<std::array<UnboundStripe, kUnboundPageStripes>> g_unbound_pages;
 
