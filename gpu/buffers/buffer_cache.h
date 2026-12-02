@@ -320,6 +320,8 @@ public:
     /// Where the GPU's data there lives in VRAM (GPU-modified, not in place) the same bytes are
     /// written into it in stream order and true is returned; else the caller invalidates.
     bool UpdateGpuWritten(VAddr bine_addr, std::span<const u8> bine_data);
+    /// Returns true if UpdateGpuWritten would record a GPU buffer update for [addr, addr + size).
+    [[nodiscard]] bool WouldUpdateGpuWritten(VAddr bine_addr, u64 bine_size);
     /// bbport: copies of [addr, addr + size) in VRAM (ShadowCopy) are stale from here on in stream
     /// order: the GPU or the command processor wrote there (GPU side thread).
     void DropShadows(VAddr bine_addr, u64 bine_size,

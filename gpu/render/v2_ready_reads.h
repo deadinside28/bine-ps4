@@ -44,6 +44,13 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs = false,
               const std::array<u16, 5>& ce_redirected_mask = {});
 
+/// Returns true if a draw with these inputs may read [address, address + size) in-place (or if
+/// any of its reads cannot be bounded). Does not touch the ring or acquire its lock.
+[[nodiscard]] bool EntryOverlapsRange(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
+                                      const std::array<u32, 16>& ps_ud, bool include_vertex_inputs,
+                                      const std::array<u16, 5>& ce_redirected_mask, VAddr address,
+                                      u64 size);
+
 /// Writer side (stage B, or stage A with the draw pipe drained): the newest tick of a Ready draw
 /// the GPU has not run yet whose reads may overlap [address, address + size); 0 when none. A
 /// draw whose ranges cannot be resolved counts as overlapping everything.

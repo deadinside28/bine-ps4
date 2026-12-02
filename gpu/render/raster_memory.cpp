@@ -172,7 +172,11 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
     }
     BbGnmCensus::NoteWrite(addr, size, BbGnmCensus::Command);
     if (!recording_thread) {
-        DrainDrawPipe();
+        if (draw_pipe && OnStageA()) {
+            DrainDrawPipe();
+        } else if (pending_game_vk.active && buffer_cache.WouldUpdateGpuWritten(addr, size)) {
+            FlushPendingGameVkSpans();
+        }
     }
     buffer_cache.DropShadows(addr, size);
     const std::span<const u8> bytes{static_cast<const u8*>(data), size};

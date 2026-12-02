@@ -691,7 +691,8 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
     const ZeroCp::AssembledSubmissionPlan& plan = *work.zero_cp_plan;
     const bool top = work.seq != NoSeq;
     const bool prep_enabled = rasterizer && BinePs4::Render()->draw_prep_enabled(rasterizer) != 0;
-    const bool hash = prep_enabled && !work.draw_prep_skipped &&
+    const bool need_reg_checksum = ZeroCp::AssemblerDryRun() || Pm4SelfTest::Enabled();
+    const bool hash = prep_enabled && need_reg_checksum && !work.draw_prep_skipped &&
                       (work.copy != nullptr || plan.dcb_dwords == 0u);
     if (!work.started) {
         work.started = true;
@@ -699,7 +700,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
         work.zero_cp_hashed_slice = 0;
         work.zero_cp_hashed_off = plan.walk_slices.empty() ? 0u : plan.walk_slices[0].word_off;
         work.zero_cp_skip_reg_dcb_off = ~0u;
-        if (prep_enabled && top) {
+        if (hash && top) {
             BinePs4::Render()->draw_prep_begin_submission(
                 rasterizer, work.seq, regs.reg_array.data(), u32(regs.reg_array.size()),
                 gfx_reg_checksum);
@@ -899,9 +900,6 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
             break;
 
         case ZeroCp::PlanOpKind::CcbDump: {
-            if (rasterizer) {
-                BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
-            }
             const VAddr address = op.a0;
             const u32 bytes = op.aux1;
             const u8* from = plan.ccb_staging_bytes.data() + op.aux0;

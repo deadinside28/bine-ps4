@@ -176,18 +176,19 @@ void RaiseUnknown(State& s, u64 tick) {
 }
 
 /// Counts one unresolvable read and returns false (NoteEntry's failure).
-bool NoteUnbounded(State& s, Unbounded why) {
-    s.unbounded[u32(why)].fetch_add(1, std::memory_order_relaxed);
+bool NoteUnbounded(State* s, Unbounded why) {
+    if (s != nullptr) {
+        s->unbounded[u32(why)].fetch_add(1, std::memory_order_relaxed);
+    }
     return false;
 }
 
-/// Notes one draw's reads: the SRT roots its S_LOADs read (bounded by V2Ready::RootSpans at
-/// compile time) and the raw V# buffers of its plan, resolved from the same user data and tables
-/// the GPU will read. False when a read cannot be bounded. `probe` is the last range noted (the
-/// self-check looks it up again), `sharp` says a V# buffer was among them.
-bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
-    Ranges& ranges = s.ranges;
-    for (const auto* stage : e.pipeline->GetStages()) {
+template <typename OnRange>
+bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
+                      const std::array<u32, 16>& ps_ud, const std::array<std::array<u32, 16>, 3>& aux_ud,
+                      const std::array<u16, 5>& ce_redirected_mask, bool include_vertex_inputs,
+                      OnRange&& on_range) {
+    for (const auto* stage : pipeline.GetStages()) {
         if (!stage) {
             continue;
         }
@@ -195,31 +196,31 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
         std::span<const u32> ud;
         switch (stage->sw_stage) {
         case Shader::SwStage::Vertex:
-            ud = e.vs_ud;
+            ud = vs_ud;
             break;
         case Shader::SwStage::Fragment:
-            ud = e.ps_ud;
+            ud = ps_ud;
             break;
         case Shader::SwStage::TessellationControl:
-            ud = e.aux_ud[0];
+            ud = aux_ud[0];
             break;
         case Shader::SwStage::TessellationEval:
-            ud = e.aux_ud[1];
+            ud = aux_ud[1];
             break;
         case Shader::SwStage::Geometry:
-            ud = e.aux_ud[2];
+            ud = aux_ud[2];
             break;
         default:
             return NoteUnbounded(s, Unbounded::Stage);
         }
         const u32 st = u32(stage->sw_stage);
         const u16 ce_redir =
-            (!ShaderV2::ReadyVerifyWanted() && st < e.ce_redirected_mask.size())
-                ? e.ce_redirected_mask[st]
+            (!ShaderV2::ReadyVerifyWanted() && st < ce_redirected_mask.size())
+                ? ce_redirected_mask[st]
                 : 0;
-        const auto& summary = e.pipeline->GetV2StageSummary(st);
-        const u32 mask = u32(e.pipeline->ReadyRootMask(st)) | summary.pending_read_mask;
-        const auto root_bytes = e.pipeline->ReadyRootBytes(st);
+        const auto& summary = pipeline.GetV2StageSummary(st);
+        const u32 mask = u32(pipeline.ReadyRootMask(st)) | summary.pending_read_mask;
+        const auto root_bytes = pipeline.ReadyRootBytes(st);
         for (u32 root = 0; root < 16; ++root) {
             if ((mask & (1u << root)) == 0 || (ce_redir & (1u << root)) != 0) {
                 continue;
@@ -232,11 +233,10 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
             }
             const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
             if (address != 0) {
-                ranges.Note(address, bytes, e.tick);
-                probe = address;
+                on_range(address, bytes, false);
             }
         }
-        for (const auto& desc : e.pipeline->V2Descriptors(st)) {
+        for (const auto& desc : pipeline.V2Descriptors(st)) {
             if (desc.kind == ShaderV2::DescriptorKind::Constants) {
                 const u32 root = desc.source[0];
                 if (root < 16 && (ce_redir & (1u << root)) != 0) {
@@ -248,8 +248,7 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
                 const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
                 const u64 bytes = u64(desc.immediate[0]) + u64(desc.dwords) * 4;
                 if (address != 0 && bytes != 0) {
-                    ranges.Note(address, bytes, e.tick);
-                    probe = address;
+                    on_range(address, bytes, false);
                 }
                 continue;
             }
@@ -270,21 +269,36 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
             if (size > MaxRangeBytes) {
                 return NoteUnbounded(s, Unbounded::Large);
             }
-            ranges.Note(base, size, e.tick);
-            probe = base;
-            sharp = true;
+            on_range(base, size, true);
         }
         // BB_V2_READY_VERTEX_PULL (and D1 HW-VFETCH): the vertex data the module or hardware
         // vertex input loads directly from guest memory (its V# tables are roots above).
         if (vertex &&
             !V2VertexPull::NoteReads(
-                *e.pipeline, ud,
-                [&](VAddr address, u64 bytes) { ranges.Note(address, bytes, e.tick); },
-                e.include_vertex_inputs)) {
+                pipeline, ud,
+                [&](VAddr address, u64 bytes) { on_range(address, bytes, false); },
+                include_vertex_inputs)) {
             return NoteUnbounded(s, Unbounded::VertexPull);
         }
     }
     return true;
+}
+
+/// Notes one draw's reads: the SRT roots its S_LOADs read (bounded by V2Ready::RootSpans at
+/// compile time) and the raw V# buffers of its plan, resolved from the same user data and tables
+/// the GPU will read. False when a read cannot be bounded. `probe` is the last range noted (the
+/// self-check looks it up again), `sharp` says a V# buffer was among them.
+bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
+    Ranges& ranges = s.ranges;
+    return ForEachEntryRead(&s, *e.pipeline, e.vs_ud, e.ps_ud, e.aux_ud, e.ce_redirected_mask,
+                            e.include_vertex_inputs,
+                            [&](VAddr address, u64 bytes, bool is_sharp) {
+                                ranges.Note(address, bytes, e.tick);
+                                probe = address;
+                                if (is_sharp) {
+                                    sharp = true;
+                                }
+                            });
 }
 
 } // namespace
@@ -372,6 +386,39 @@ void QueueFlushTask(Rasterizer& rasterizer) {
 }
 
 } // namespace
+
+bool EntryOverlapsRange(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
+                        const std::array<u32, 16>& ps_ud, bool include_vertex_inputs,
+                        const std::array<u16, 5>& ce_redirected_mask, VAddr address, u64 size) {
+    if (size == 0) {
+        return false;
+    }
+    std::array<std::array<u32, 16>, 3> aux_ud{};
+    if (pipeline.IsMultiStageReady()) {
+        constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
+            {Shader::SwStage::TessellationControl, 0u},
+            {Shader::SwStage::TessellationEval, 1u},
+            {Shader::SwStage::Geometry, 2u},
+        }};
+        for (const auto& [sw, aux] : kAuxMap) {
+            if (const Shader::Info* st = pipeline.GetStages()[u32(sw)]) {
+                const auto src = st->UserData();
+                std::copy_n(src.begin(), std::min(aux_ud[aux].size(), src.size()),
+                            aux_ud[aux].begin());
+            }
+        }
+    }
+    const VAddr end = address + size;
+    bool overlaps = false;
+    const bool bounded = ForEachEntryRead(
+        nullptr, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask, include_vertex_inputs,
+        [&](VAddr r_addr, u64 r_size, bool) {
+            if (!overlaps && r_size != 0 && r_addr < end && address < r_addr + r_size) {
+                overlaps = true;
+            }
+        });
+    return overlaps || !bounded;
+}
 
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs,
@@ -672,11 +719,12 @@ namespace Vulkan {
 void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
     const GameVkDirect::DirectProfScope bine_wait_ready_prof{
         GameVkDirect::DirectProf::WaitReadyReads};
-    FlushPendingGameVkSpans();
     if (!V2Ready::Available() || size == 0) {
+        FlushPendingGameVkSpans();
         return;
     }
     if (DrawPipe::InPassWorker()) {
+        FlushPendingGameVkSpans();
         // Waiting here would hold the worker's segment (and its own unsubmitted pass). The
         // command tasks store a CPU fallback after the GPU instead; count a store that still
         // gets here so a regression shows. The Finish() of BB_V2_READY_WRITE_WAIT=0 is skipped
@@ -685,11 +733,31 @@ void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
         return;
     }
     if (!V2ReadyReads::RangesWanted()) {
+        FlushPendingGameVkSpans();
         // BB_V2_READY_WRITE_WAIT=0: the coarse rule (eb04e8c).
         const u64 start = __rdtsc();
         Finish();
         V2ReadyReads::NoteWait(__rdtsc() - start);
         return;
+    }
+    if (pending_game_vk.active) {
+        bool need_flush = false;
+        for (const PendingGameVkSpan& span : pending_game_vk.spans) {
+            for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
+                if (read.pipeline != nullptr &&
+                    V2ReadyReads::EntryOverlapsRange(*read.pipeline, read.vs_ud, read.ps_ud, true,
+                                                     read.ce_redirected_mask, address, size)) {
+                    need_flush = true;
+                    break;
+                }
+            }
+            if (need_flush) {
+                break;
+            }
+        }
+        if (need_flush) {
+            FlushPendingGameVkSpans();
+        }
     }
     const bool on_b = DrawPipe::OnStageB();
     if (draw_pipe && !on_b) {
