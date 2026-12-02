@@ -727,6 +727,17 @@ if (_bine_ps4_full_engine)
     target_link_libraries(submit-coalescer-test PRIVATE fmt::fmt bine::core)
     add_test(NAME submit-coalescer-test COMMAND submit-coalescer-test)
 
+    add_executable(compute-dispatch-cache-test
+        tests/test_compute_dispatch_cache.cpp
+        gpu/render/compute_dispatch_cache.cpp)
+    target_compile_definitions(compute-dispatch-cache-test PRIVATE
+        BINE_COMPUTE_CACHE_STANDALONE_TEST)
+    target_compile_options(compute-dispatch-cache-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(compute-dispatch-cache-test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+    add_test(NAME compute-dispatch-cache-test COMMAND compute-dispatch-cache-test)
+
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)
         set_target_properties(bb-probe PROPERTIES

@@ -21,6 +21,7 @@
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "platform/interrupts.h"
 #include "platform/ps4_host_bridge.h"
+#include "render/compute_dispatch_cache.h"
 
 namespace BbCp {
 
@@ -357,7 +358,10 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         if (offset >= ComputeShOffset && offset <= ComputeShOffset + ComputeWords) {
             ASSERT(bytes <= sizeof(ComputeProgram));
             auto* state = reinterpret_cast<u32*>(&queues[work.queue].cs_state);
-            std::memcpy(state + (offset - ComputeShOffset), body + 1, bytes);
+            const u32 rel_word = offset - ComputeShOffset;
+            std::memcpy(state + rel_word, body + 1, bytes);
+            Vulkan::DirectCompute::QueueDirtyTracker(work.queue)
+                .NoteComputeShRegWrite(rel_word, count);
         } else {
             std::memcpy(&regs.reg_array[Bank::Sh + offset], body + 1, bytes);
             pipe_dirty.Mark(Bank::Sh + offset, bytes / sizeof(u32)); // the recording thread's copy

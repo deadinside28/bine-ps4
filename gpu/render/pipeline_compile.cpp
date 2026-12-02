@@ -827,10 +827,38 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
                 me.valid = false;
                 break;
             }
-            const auto* code_ptr = reinterpret_cast<const u32*>(pgm_addr);
-            if (XXH3_64bits(code_ptr, static_cast<std::size_t>(code_bytes)) != me.code_hash) {
-                me.valid = false;
-                break;
+            const bool memo_all = DirectCompute::ComputeMemoAllEnabled();
+            bool code_ok = false;
+            if (memo_all && me.code_epoch_valid) {
+                const auto cur_epoch = DirectCompute::ComputeCodeEpochStamp(pgm_addr, code_bytes);
+                if (cur_epoch.valid && cur_epoch.stamp == me.code_epoch_stamp) {
+                    code_ok = true;
+                }
+            }
+            if (!code_ok) {
+                const auto* code_ptr = reinterpret_cast<const u32*>(pgm_addr);
+                if (XXH3_64bits(code_ptr, static_cast<std::size_t>(code_bytes)) != me.code_hash) {
+                    me.valid = false;
+                    break;
+                }
+                if (memo_all) {
+                    const auto cur_epoch =
+                        DirectCompute::ComputeCodeEpochStamp(pgm_addr, code_bytes);
+                    me.code_epoch_valid = cur_epoch.valid;
+                    me.code_epoch_stamp = cur_epoch.stamp;
+                }
+            }
+            if (me.has_spec_witness) {
+                u64 witness_hash = 0;
+                if (!memo_all ||
+                    !DirectCompute::EvaluateComputeSpecWitness(
+                        me.spec_witness, std::span<const u32>{cs.user_data},
+                        me.program->info.pgm_hash, paged_active, witness_hash,
+                        [](uintptr_t a, u64 s) -> bool { return BineHost::IsMapped(a, s) != 0; },
+                        &ShaderV2Compute::IsComputeSharpPaged) ||
+                    witness_hash != me.spec_witness_hash) {
+                    continue;
+                }
             }
             const u8 old_lru = me.lru;
             for (auto& other : mset) {
@@ -840,9 +868,21 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             }
             me.lru = u8(ComputeMemoWays - 1u);
             Shader::Info& info = me.program->info;
+            const auto flat_ud = info.FlatUserData();
+            const bool ud_changed =
+                flat_ud.size() < cs.user_data.size() ||
+                std::memcmp(flat_ud.data(), cs.user_data.data(),
+                            cs.user_data.size() * sizeof(u32)) != 0;
             info.pgm_base = pgm_addr;
             info.user_data = cs.user_data;
-            info.RefreshFlatBuf();
+            const bool need_flat_refresh = !memo_all || ud_changed ||
+                                           flat_ud.empty() ||
+                                           info.srt_info.walker_func != nullptr ||
+                                           Shader::flat_buf_replay != nullptr ||
+                                           Shader::flat_buf_provider != nullptr;
+            if (need_flat_refresh) {
+                info.RefreshFlatBuf();
+            }
             if (me.pipeline->V2Stages() != 0) {
                 me.pipeline->RebindComputeInfo(info);
             }
@@ -892,40 +932,67 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     }
     ComputePipeline* const built = it->second.get();
     if (memo_enabled && built != nullptr && pgm_addr != 0 && last_compute_program != nullptr &&
-        !last_compute_code.empty() && last_compute_program->modules.size() <= 1 &&
-        ShaderV2Compute::CanMemoizeCompute(last_compute_program->info, last_compute_code)) {
-        auto& mset = compute_memo[memo_set_idx];
-        ComputeMemoEntry* target = nullptr;
-        for (auto& e : mset) {
-            if (!e.valid || e.lru == 0) {
-                target = &e;
-                break;
+        !last_compute_code.empty() && last_compute_program->modules.size() <= 1) {
+        const bool legacy_memo =
+            ShaderV2Compute::CanMemoizeCompute(last_compute_program->info, last_compute_code);
+        DirectCompute::ComputeSpecWitnessDesc witness{};
+        u64 witness_hash = 0;
+        bool use_witness = false;
+        if (!legacy_memo && DirectCompute::ComputeMemoAllEnabled() && built->V2Stages() != 0) {
+            const auto v2_descs = built->V2Descriptors(u32(Shader::SwStage::Compute));
+            if (ShaderV2Compute::BuildComputeSpecWitness(last_compute_program->info, v2_descs,
+                                                         witness) &&
+                DirectCompute::EvaluateComputeSpecWitness(
+                    witness, std::span<const u32>{cs.user_data},
+                    last_compute_program->info.pgm_hash, paged_active, witness_hash,
+                    [](uintptr_t a, u64 s) -> bool { return BineHost::IsMapped(a, s) != 0; },
+                    &ShaderV2Compute::IsComputeSharpPaged)) {
+                use_witness = true;
             }
         }
-        if (target == nullptr) {
-            target = &mset[0];
-        }
-        const u8 old_lru = target->valid ? target->lru : 0;
-        for (auto& other : mset) {
-            if (&other != target && other.lru > old_lru) {
-                --other.lru;
+        if (legacy_memo || use_witness) {
+            auto& mset = compute_memo[memo_set_idx];
+            ComputeMemoEntry* target = nullptr;
+            for (auto& e : mset) {
+                if (!e.valid || e.lru == 0) {
+                    target = &e;
+                    break;
+                }
             }
+            if (target == nullptr) {
+                target = &mset[0];
+            }
+            const u8 old_lru = target->valid ? target->lru : 0;
+            for (auto& other : mset) {
+                if (&other != target && other.lru > old_lru) {
+                    --other.lru;
+                }
+            }
+            const u64 code_bytes = u64(last_compute_code.size()) * sizeof(u32);
+            const auto code_epoch =
+                DirectCompute::ComputeMemoAllEnabled()
+                    ? DirectCompute::ComputeCodeEpochStamp(pgm_addr, code_bytes)
+                    : DirectCompute::CodeEpochStamp{};
+            target->pgm_addr = pgm_addr;
+            target->settings_words = settings_words;
+            target->resource_limits = cs.resource_limits;
+            target->num_thread_x = cs.num_thread_x.full;
+            target->num_thread_y = cs.num_thread_y.full;
+            target->num_thread_z = cs.num_thread_z.full;
+            target->code_dwords = u32(last_compute_code.size());
+            target->code_hash = XXH3_64bits(last_compute_code.data(), size_t(code_bytes));
+            target->code_epoch_stamp = code_epoch.stamp;
+            target->code_epoch_valid = code_epoch.valid;
+            target->has_spec_witness = use_witness;
+            target->spec_witness_hash = witness_hash;
+            target->spec_witness = witness;
+            target->v2_on = v2_on;
+            target->paged_active = paged_active;
+            target->program = last_compute_program;
+            target->pipeline = built;
+            target->lru = u8(ComputeMemoWays - 1u);
+            target->valid = true;
         }
-        target->pgm_addr = pgm_addr;
-        target->settings_words = settings_words;
-        target->resource_limits = cs.resource_limits;
-        target->num_thread_x = cs.num_thread_x.full;
-        target->num_thread_y = cs.num_thread_y.full;
-        target->num_thread_z = cs.num_thread_z.full;
-        target->code_dwords = u32(last_compute_code.size());
-        target->code_hash =
-            XXH3_64bits(last_compute_code.data(), last_compute_code.size() * sizeof(u32));
-        target->v2_on = v2_on;
-        target->paged_active = paged_active;
-        target->program = last_compute_program;
-        target->pipeline = built;
-        target->lru = u8(ComputeMemoWays - 1u);
-        target->valid = true;
     }
     return built;
 }

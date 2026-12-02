@@ -799,6 +799,114 @@ bool CanMemoizeCompute(const Shader::Info& info, std::span<const u32> code) noex
     return true;
 }
 
+bool IsComputeSharpPaged(const std::array<u32, 4>& sharp_dwords, u64 pgm_hash) noexcept {
+    Gcn::Buffer sharp{};
+    std::memcpy(&sharp, sharp_dwords.data(), sizeof(sharp));
+    return Shader::IsPagedBuffer(true, sharp, false, pgm_hash);
+}
+
+bool BuildComputeSpecWitness(const Shader::Info& info,
+                             std::span<const ShaderV2::DescriptorBinding> descriptors,
+                             DirectCompute::ComputeSpecWitnessDesc& out) noexcept {
+    out.Clear();
+    auto add_desc_word = [&](const ShaderV2::DescriptorBinding& d, u32 w,
+                             u32 mask = 0xFFFFFFFFu) -> bool {
+        if (w >= d.dwords || w >= 8u) {
+            return true;
+        }
+        if (d.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
+            return true; // immediate constant
+        }
+        if ((d.table_mask & (1u << w)) != 0) {
+            if (d.source[w] >= 15u || (d.table_offset[w] & 3u) != 0 ||
+                d.table_offset[w] / 4u > 0xFFFFu) {
+                return false;
+            }
+            return out.AddTableWord(u8(d.source[w]), u16(d.table_offset[w] / 4u), mask);
+        }
+        if (d.source[w] >= 16u) {
+            return false; // flattened non-table SRT slot
+        }
+        return out.AddDirectWord(u8(d.source[w]), mask);
+    };
+
+    for (const auto& d : descriptors) {
+        if (d.nested_mask != 0) {
+            out.Clear();
+            return false;
+        }
+        switch (d.kind) {
+        case ShaderV2::DescriptorKind::StorageBuffer:
+            if ((d.usage & u16(GcnV2::Plan::UsageFormatted)) != 0) {
+                if (!add_desc_word(d, 2) || !add_desc_word(d, 3)) {
+                    out.Clear();
+                    return false;
+                }
+            }
+            if (d.dwords == 4) {
+                if (out.paged_count >= DirectCompute::kMaxPagedWitnessBuffers) {
+                    out.Clear();
+                    return false;
+                }
+                DirectCompute::PagedWitnessBuffer pb{};
+                pb.table_mask = d.table_mask & 0x0Fu;
+                for (u32 w = 0; w < 4; ++w) {
+                    if (d.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
+                        pb.immediate_mask |= u8(1u << w);
+                        pb.immediate[w] = d.immediate[w];
+                    } else if ((d.table_mask & (1u << w)) != 0) {
+                        if (d.source[w] >= 15u || (d.table_offset[w] & 3u) != 0 ||
+                            d.table_offset[w] / 4u > 0xFFFFu) {
+                            out.Clear();
+                            return false;
+                        }
+                        pb.ud_slot[w] = u8(d.source[w]);
+                        pb.table_dword_offset[w] = u16(d.table_offset[w] / 4u);
+                    } else {
+                        if (d.source[w] >= 16u) {
+                            out.Clear();
+                            return false;
+                        }
+                        pb.ud_slot[w] = u8(d.source[w]);
+                    }
+                }
+                out.paged_buffers[out.paged_count++] = pb;
+            }
+            break;
+        case ShaderV2::DescriptorKind::SampledImage:
+        case ShaderV2::DescriptorKind::StorageImage:
+            // T# words 1 (dfmt/nfmt), 3 (dst_sel/type/levels), 4 & 5 (depth/array).
+            if (!add_desc_word(d, 1) || !add_desc_word(d, 3) || !add_desc_word(d, 4) ||
+                !add_desc_word(d, 5)) {
+                out.Clear();
+                return false;
+            }
+            break;
+        case ShaderV2::DescriptorKind::Sampler:
+            // S# word 0 carries force_unnormalized and coordinate flags.
+            if (!add_desc_word(d, 0)) {
+                out.Clear();
+                return false;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    // If the old Info marks formatted buffers that came from an SRT walker outside V2 plan
+    // descriptors, decline witness-based memoization when descriptors are empty.
+    if (descriptors.empty()) {
+        for (const auto& b : info.buffers) {
+            if (b.is_formatted && !b.IsSpecial()) {
+                out.Clear();
+                return false;
+            }
+        }
+    }
+    out.supported = true;
+    return true;
+}
+
 void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
               std::span<const u32> code, const Instance& instance,
               const Shader::Profile& profile, u64& compute_key) {

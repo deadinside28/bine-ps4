@@ -33,6 +33,7 @@
 #include <tsl/robin_map.h>
 
 #include "render/pipeline.h"
+#include "render/compute_dispatch_cache.h"
 #include "render/pipeline_select_memo.h"
 #include "render/shader_v2.h"
 #include "shader/profile.h"
@@ -666,6 +667,11 @@ private:
         u32 num_thread_z = 0;
         u32 code_dwords = 0;
         u64 code_hash = 0;
+        u64 code_epoch_stamp = 0;
+        bool code_epoch_valid = false;
+        bool has_spec_witness = false;
+        u64 spec_witness_hash = 0;
+        DirectCompute::ComputeSpecWitnessDesc spec_witness{};
         bool v2_on = false;
         bool paged_active = false;
         Program* program = nullptr;

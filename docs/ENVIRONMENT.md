@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (489)
+## Tuning (492)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -146,6 +146,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CHUNK_UPLOADS` | =0: uploads through CPU staging instead of binding guest memory in place |
 | `BB_CMD_DEDUP` | =0 (default 1): disable epoch-scoped deduplication of redundant graphics pipeline, push-constant, vertex-input and vertex/index-buffer commands |
 | `BB_COMMIT_IMPORT_LOCKED` | =1: guest memory commits import under the lock |
+| `BB_COMPUTE_MEMO_ALL` | =0 (default 1): extend ComputePipelineMemo to all V2 compute shaders (including PagedBuffer, images, samplers, and formatted V#) via ComputeSpecWitness and O(1) ChunkEpoch code stamps |
 | `BB_COMPUTE_PIPE_MEMO` | =0 (default 1): 4-way per-PipelineCache ComputePipelineMemo keyed by (pgm_addr, settings, resource_limits, num_thread_x/y/z, v2_on, paged_active) to bypass program binary hashing and mutex lookups across repeated compute dispatches |
 | `BB_COMPUTE_RELEASE_FLUSH` | =0: work before a compute release waits for the rest of the frame |
 | `BB_CONSTANTS_IN_PLACE` | =1: shader constants bound in place from guest memory instead of copied |
@@ -158,6 +159,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_GPU_BUFFERS` | =0: command buffers decoded from guest memory instead of a copy per submission |
 | `BB_COPY_MERGE_KB` | =N: copy shader ranges closer than N KiB merged (default 64) |
 | `BB_COPY_PAGED_RANGES` | =0: copy shader ranges whole instead of by page |
+| `BB_COPY_RANGES_SINGLE_PASS` | =0 (default 1): extract copy-shader destination writes and 64 KiB source/destination paged ranges in a single linear pass over the guest control list |
 | `BB_COPY_SHADER_NATIVE` | =0: the copy shader's list read on the CPU |
 | `BB_COPY_SKIP_SAME` | =0: off (default on): of the game's copy shader calls only the copies that change their destinations run (checked on thread bb:CopyFilter) |
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |
@@ -171,6 +173,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
+| `BB_DIRECT_COMPUTE` | =1 (default 0, opt-in): enable ComputeDispatchCache, single-lambda compute command recording, intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording in the compute translation layer path |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
 | `BB_DISPLAY_LUT_HASH` | =hash: shader program hash refused from the v2 ready path as KnownBad (e.g. a display LUT shader) |
