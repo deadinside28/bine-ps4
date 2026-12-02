@@ -446,6 +446,8 @@ private:
     bool submit_predication_active = false;
     bool submit_rmw_shadow_known = true;
     u64 submit_rmw_unknown_until_stamp = 0;
+    std::mutex zero_cp_plan_pool_mutex;
+    std::vector<std::unique_ptr<ZeroCp::AssembledSubmissionPlan>> zero_cp_plan_pool;
 };
 
 } // namespace BbCp

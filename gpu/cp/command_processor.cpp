@@ -774,9 +774,11 @@ void CommandProcessor::Run(std::stop_token stop) {
             if (submit_in_flight_tracker) {
                 (void)submit_in_flight_tracker->MarkDecoded(done_stamp);
             }
+            std::unique_ptr<ZeroCp::AssembledSubmissionPlan> recycled_plan;
             bool frame_end;
             {
                 std::scoped_lock lock{queue.mutex};
+                recycled_plan = std::move(work->zero_cp_plan);
                 queue.works.pop_front();
                 last_decoded = nullptr;
                 --num_submits;
@@ -785,6 +787,12 @@ void CommandProcessor::Run(std::stop_token stop) {
                 max_decoded_stamp = std::max(max_decoded_stamp, done_stamp);
                 frame_end = !frame_ends.empty() && frame_ends.front().first <= decoded_total;
                 submit_cv.notify_all();
+            }
+            if (recycled_plan) {
+                std::scoped_lock pool_lk{zero_cp_plan_pool_mutex};
+                if (zero_cp_plan_pool.size() < 32u) {
+                    zero_cp_plan_pool.push_back(std::move(recycled_plan));
+                }
             }
             // Tasks queued between submissions (the batch's cache work, frame-end signals) come
             // after this work's draws and before the next submission's.
@@ -1037,7 +1045,12 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                           : (g_guest_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1);
         BinePs4::Stats::StoreU64(BINE_STAT_GUEST_SUBMIT_STAMP, work->stamp);
 
-        ZeroCp::PredecodedCcb predecoded_ccb;
+        static thread_local ZeroCp::PredecodedCcb tls_predecoded_ccb;
+        ZeroCp::PredecodedCcb& predecoded_ccb = tls_predecoded_ccb;
+        predecoded_ccb.valid = false;
+        predecoded_ccb.dumps.clear();
+        predecoded_ccb.ops.clear();
+        predecoded_ccb.write_bytes.clear();
         bool has_predecoded_ccb = false;
         bool merged_ccb_commit = false;
         if (zero_cp_asm) {
@@ -1133,15 +1146,28 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     ? ZeroCp::OnSubmitGfxCcbRecords(guest_ccb_addr, ccb, ccb_records)
                     : true;
             if (zero_cp_asm) {
-                std::vector<ZeroCp::ZeroCpSpanSlice> span_slices;
-                std::vector<ZeroCp::SpanZeroCpSummary> span_summaries;
+                static thread_local std::vector<ZeroCp::ZeroCpSpanSlice> span_slices;
+                static thread_local std::vector<ZeroCp::SpanZeroCpSummary> span_summaries;
+                span_slices.clear();
+                span_summaries.clear();
                 (void)ZeroCp::TakePublishedSubmitSpanSlices(
                     guest_dcb_addr, static_cast<u32>(dcb.size()), span_slices, &span_summaries);
                 // Shadow resync already ran before `PredecodeCcb` so both CE and RMW shadows
                 // recover together once CP retires `submit_rmw_unknown_until_stamp`.
-                pending_plan = tls_reusable_plan
-                                   ? std::move(tls_reusable_plan)
-                                   : std::make_unique<ZeroCp::AssembledSubmissionPlan>();
+                if (tls_reusable_plan) {
+                    pending_plan = std::move(tls_reusable_plan);
+                } else {
+                    {
+                        std::scoped_lock pool_lk{zero_cp_plan_pool_mutex};
+                        if (!zero_cp_plan_pool.empty()) {
+                            pending_plan = std::move(zero_cp_plan_pool.back());
+                            zero_cp_plan_pool.pop_back();
+                        }
+                    }
+                    if (!pending_plan) {
+                        pending_plan = std::make_unique<ZeroCp::AssembledSubmissionPlan>();
+                    }
+                }
                 pending_plan->ClearForReuse();
                 if (!clean_records || !clean_ccb_records) {
                     pending_plan->uncovered = ZeroCp::UncoveredReason::RolloverHazard;

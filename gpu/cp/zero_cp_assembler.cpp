@@ -1497,10 +1497,15 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
     out_plan.dcb_dwords = static_cast<std::uint32_t>(dcb_words.size());
     out_plan.ccb_dwords = static_cast<std::uint32_t>(ccb_words.size());
     out_plan.spans.assign(span_slices.begin(), span_slices.end());
-    std::sort(out_plan.spans.begin(), out_plan.spans.end(),
-              [](const ZeroCpSpanSlice& a, const ZeroCpSpanSlice& b) {
-                  return a.dcb_off < b.dcb_off;
-              });
+    if (!std::is_sorted(out_plan.spans.begin(), out_plan.spans.end(),
+                        [](const ZeroCpSpanSlice& a, const ZeroCpSpanSlice& b) {
+                            return a.dcb_off < b.dcb_off;
+                        })) {
+        std::sort(out_plan.spans.begin(), out_plan.spans.end(),
+                  [](const ZeroCpSpanSlice& a, const ZeroCpSpanSlice& b) {
+                      return a.dcb_off < b.dcb_off;
+                  });
+    }
 
     const auto finish = [&](UncoveredReason reason, std::uint32_t off = 0,
                             std::uint32_t op = 0) noexcept {
@@ -1537,8 +1542,8 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
     }
 
     const std::uint8_t va_bits = EffectiveVaBits(opts);
-    std::vector<MemWriteEvent> mem_events;
-    mem_events.reserve(24);
+    static thread_local std::vector<MemWriteEvent> mem_events;
+    mem_events.clear();
 
     // Open initial WalkSlice 0 for the top-level primary DCB.
     out_plan.walk_slices.push_back(WalkSlice{
@@ -1557,7 +1562,8 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
         return;
     }
 
-    std::vector<const SpanZeroCpSummary*> summary_ptrs;
+    static thread_local std::vector<const SpanZeroCpSummary*> summary_ptrs;
+    summary_ptrs.clear();
     summary_ptrs.reserve(opts.span_summaries.size());
     for (const SpanZeroCpSummary& s : opts.span_summaries) {
         summary_ptrs.push_back(&s);
@@ -3121,6 +3127,19 @@ bool PredecodeCcb(std::span<const std::uint32_t> ccb_words,
     if (ccb_words.empty()) {
         out_ccb.valid = true;
         return true;
+    }
+    if (ccb_words.size() <= 4u) {
+        bool all_type2_nop = true;
+        for (const std::uint32_t w : ccb_words) {
+            if ((w >> 30) != 2u) {
+                all_type2_nop = false;
+                break;
+            }
+        }
+        if (all_type2_nop) {
+            out_ccb.valid = true;
+            return true;
+        }
     }
     const std::uint8_t va_bits =
         (max_guest_va_bits > 0u && max_guest_va_bits < 64u) ? max_guest_va_bits : 48u;
