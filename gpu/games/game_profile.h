@@ -67,6 +67,7 @@ struct Profile {
     bool display_fsr1 = false;
     bool display_bgra = false;
     bool indirect_draw_guard = true;
+    bool (*dcc_rt_allowed)(std::uint32_t width, std::uint32_t height) = nullptr;
     std::optional<bool> v2_defer_lane_select{};
     std::optional<bool> v2_lane_regions{};
     std::span<const NamedCode> mod_functions{};
@@ -94,6 +95,11 @@ inline bool ShaderV2Compute() {
 inline bool IndirectDrawGuard() {
     const Profile* profile = Active();
     return !profile || profile->indirect_draw_guard;
+}
+
+inline bool DccRtAllowed(std::uint32_t width, std::uint32_t height) {
+    const Profile* profile = Active();
+    return !profile || !profile->dcc_rt_allowed || profile->dcc_rt_allowed(width, height);
 }
 
 inline int EnvSwitch(const char* name) {

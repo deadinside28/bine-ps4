@@ -40,15 +40,15 @@ constexpr NamedCode ModFunctions[] = {
 /// Safe production defaults for Bloodborne 1.09:
 /// - `BB_V2_READY=full` + `BB_GAME_VK_DIRECT=1`; Stage 1/2 (`BB_GAME_VK_DIRECT_HOOK_DIRECT`,
 ///   `BB_ZERO_CP_ASSEMBLER`) remain safe opt-in `"0"` until full hardware sign-off.
-/// - `BB_IMAGE_DCC_RT=0`: RDNA2 DCC metadata cache thrashing across the 6-MRT G-buffer regresses
-///   1024x640 (`28.65 -> 25.70 FPS`), so DCC stays off by default on Bloodborne while remaining
-///   explicitly overridable via `BB_IMAGE_DCC_RT=1`.
+/// - DCC RT (`BB_IMAGE_DCC_RT`): RDNA2 DCC metadata cache thrashing across the 6-MRT G-buffer
+///   regresses 1024x640 (`28.65 -> 25.70 FPS`), whereas 640x400 gains ~2 FPS with DCC on;
+///   `dcc_rt_allowed` disables DCC only for 1024x640 RTs while keeping it on elsewhere
+///   (still explicitly overridable via `BB_IMAGE_DCC_RT=0|1`).
 constexpr EnvDefault BloodborneEnvDefaults[] = {
     {"BB_V2_READY", "full"},
     {"BB_GAME_VK_DIRECT", "1"},
     {"BB_GAME_VK_DIRECT_HOOK_DIRECT", "0"},
     {"BB_ZERO_CP_ASSEMBLER", "0"},
-    {"BB_IMAGE_DCC_RT", "0"},
 };
 
 void InstallHooks(const CoreServices& services) {
@@ -79,6 +79,9 @@ extern const Profile BloodborneProfile = {
     // Indirect draws stay inside continuing render passes / GameVkDirect spans (unlike inFAMOUS,
     // Bloodborne's indirect draw argument buffers do not emit uninitialized ~1e9 instance counts).
     .indirect_draw_guard = false,
+    .dcc_rt_allowed = [](std::uint32_t width, std::uint32_t height) {
+        return !(width == 1024u && height == 640u);
+    },
     // Both v2 switches are on for every game; they stay explicit here as the measured case: its
     // heavy fragment programs (the 8.7-a-frame light pass, ps 71c96598) are cheaper with both
     // (Steam Deck 32.8 -> 35.7-36.5 FPS, the GPU at ~1380 MHz instead of 1600; frame right).

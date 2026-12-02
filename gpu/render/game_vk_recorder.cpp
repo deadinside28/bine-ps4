@@ -790,7 +790,7 @@ bool HwVfetchTwinEnabled() noexcept {
 }
 
 bool IndirectSpanEnabled() noexcept {
-    static const bool env_ok = !bb_env_off("BB_GAME_VK_DIRECT_INDIRECT");
+    static const bool env_ok = bb_env_on("BB_GAME_VK_DIRECT_INDIRECT");
     return Enabled() && env_ok && ShaderV2::ReadyIndirectWanted() &&
            !IndirectGuard::DrawGuardEnabled(BineHost::IndirectDrawGuard());
 }
