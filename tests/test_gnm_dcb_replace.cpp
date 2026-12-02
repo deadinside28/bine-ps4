@@ -345,7 +345,7 @@ void TestCommandBufferContracts() {
                      before);
     }
 
-    // setRenderTarget (+60B non-null, +12B null)
+    // setRenderTarget (+60B non-null, +12B null) + CbDbExtent NOP hint
     u32 rt_regs[11] = {0x4000u, 0x10u, 0x20u, 0x30u, 0x40u, 0x50u,
                        0x01000100u, 0u, 0u, 0u, 0u};
     {
@@ -353,19 +353,25 @@ void TestCommandBufferContracts() {
         call.args = {cb_va, 0u, reinterpret_cast<u64>(rt_regs), 0u, 0u, 0u};
         u64 before = cb.cmdptr;
         expect_delta(60u, BbGnmDcbReplace::ReplaceSetRenderTargetFast(7u, &call.args), before);
+        const auto* rt_pkt = reinterpret_cast<const u32*>(before);
+        CHECK(rt_pkt[13] == 0xC0001000u);
+        CHECK(rt_pkt[14] == 0x01000100u);
         call.args = {cb_va, 0u, 0u, 0u, 0u, 0u};
         before = cb.cmdptr;
         expect_delta(12u, BbGnmDcbReplace::ReplaceSetRenderTargetFast(7u, &call.args), before);
     }
 
-    // setDepthRenderTarget (+96B present, +24B null)
+    // setDepthRenderTarget (+96B present, +24B null) + CbDbExtent NOP hint from DB_DEPTH_SIZE
     u32 db_regs[12] = {0x1u, 0x2u, 0x3u, 0x5000u /*z_read_base*/, 0x5u, 0x6u,
-                       0x7u, 0x8u, 0x9u, 0xAu, 0xBu, 0xCu};
+                       (99u << 11) | 159u /*1280x800 in 8x8 tiles*/, 0x8u, 0x9u, 0xAu, 0xBu, 0xCu};
     {
         StackedFastCallArgs call{};
         call.args = {cb_va, reinterpret_cast<u64>(db_regs), 0u, 0u, 0u, 0u};
         u64 before = cb.cmdptr;
         expect_delta(96u, BbGnmDcbReplace::ReplaceSetDepthRenderTargetFast(7u, &call.args), before);
+        const auto* db_pkt = reinterpret_cast<const u32*>(before);
+        CHECK(db_pkt[22] == 0xC0001000u);
+        CHECK(db_pkt[23] == ((800u << 16) | 1280u));
         call.args = {cb_va, 0u, 0u, 0u, 0u, 0u};
         before = cb.cmdptr;
         expect_delta(24u, BbGnmDcbReplace::ReplaceSetDepthRenderTargetFast(7u, &call.args), before);

@@ -12,8 +12,8 @@
 namespace BbGnmDcbReplace {
 
 enum class ReplaceMode : std::uint8_t {
-    Off = 0,     ///< Disabled (default BB_GNM_DCB_REPLACE=0): observe-only hooks.
-    FastPm4 = 1, ///< BB_GNM_DCB_REPLACE=1 | fast_pm4: inline flat PM4 emission + HookDirect update.
+    Off = 0,     ///< Disabled (BB_GNM_DCB_REPLACE=0): observe-only hooks.
+    FastPm4 = 1, ///< Default (BB_GNM_DCB_REPLACE=1 | fast_pm4): inline flat PM4 emission + HookDirect update.
     State = 2,   ///< BB_GNM_DCB_REPLACE=state: replace state/shader/userdata/alloc/ccb only.
     Elide = 3,   ///< BB_GNM_DCB_REPLACE=elide | elide_pm4: emit 8B IT_NOP guard (or pure advance).
 };

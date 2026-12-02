@@ -44,8 +44,10 @@ std::atomic<u64> g_pm4_bytes_elided{0};
 
 [[nodiscard]] ReplaceMode ParseReplaceEnvMode() noexcept {
     const char* v = bb_env("BB_GNM_DCB_REPLACE");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 ||
-        std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+    if (v == nullptr || v[0] == '\0') {
+        return ReplaceMode::FastPm4;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
         return ReplaceMode::Off;
     }
     if (std::strcmp(v, "state") == 0 || std::strcmp(v, "STATE") == 0) {
@@ -728,7 +730,10 @@ Outcome __attribute__((sysv_abi)) ReplaceSetRenderTargetFast(u64 tag, const Core
             EmitSetContextReg1(dst, kColorBase + slot * kColorStride + 4u, 0u);
         } else {
             const u32 off = EmitSetContextRegN(dst, kColorBase + slot * kColorStride, 11u, target);
-            PadWithNop(dst, off, 15u);
+            // CommandProcessor::SetContextRegHints & ZeroCp read CbDbExtent from the 2-dword
+            // IT_NOP immediately following CB_COLOR*_BASE (target[6] on SDK < 4.0).
+            dst[off] = 0xC0001000u;
+            dst[off + 1u] = target[6];
         }
     }
     CommitCommandPtr(a->rdi, cmdptr + kBytes);
@@ -782,7 +787,13 @@ ReplaceSetDepthRenderTargetFast(u64, const Core::FastEntryArgs* a) {
             off += EmitSetContextReg1(dst + off, 0xA002u, target[8]);
             off += EmitSetContextReg1(dst + off, 0xA005u, target[9]);
             off += EmitSetContextReg1(dst + off, 0xA2AFu, target[10]);
-            PadWithNop(dst, off, 24u);
+            // CommandProcessor::SetContextRegHints & ZeroCp read CbDbExtent from the 2-dword
+            // IT_NOP at dword 22..23 (values[20..21]). Derive tile-aligned extent from DB_DEPTH_SIZE.
+            const u32 db_w = ((target[6] & 0x7FFu) + 1u) * 8u;
+            const u32 db_h = (((target[6] >> 11) & 0x7FFu) + 1u) * 8u;
+            const u32 db_extent = (db_w & 0xFFFFu) | ((db_h & 0xFFFFu) << 16);
+            dst[off] = 0xC0001000u;
+            dst[off + 1u] = db_extent;
         }
     }
     CommitCommandPtr(a->rdi, cmdptr + kBytes);
