@@ -1180,8 +1180,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     asm_opts.allow_indirect_draws = true;
                     asm_opts.allow_inline_draws = true;
                     asm_opts.allow_span_occlusion = true;
-                    asm_opts.snapshot_top_spans =
-                        (work->copy == nullptr && work->direct_spans == nullptr);
+                    asm_opts.snapshot_top_spans = false;
                     asm_opts.strict_compute_cond_sync = strict_compute_sync;
                     asm_opts.cond_exec_legacy = CondExecLegacy();
                     asm_opts.initial_predication_active = submit_predication_active;
