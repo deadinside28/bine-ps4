@@ -499,6 +499,7 @@ void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuff
 
 [[nodiscard]] bool SpanOcclusionEnabled() noexcept;
 [[nodiscard]] bool SpanOcclusionActive() noexcept;
+[[nodiscard]] bool SpanOccEdgeFixEnabled() noexcept;
 [[nodiscard]] vk::QueryPool SpanOcclusionQueryPool() noexcept;
 
 /// GPU thread, once per frame: evicts spans nobody took for several frames (their addresses are
@@ -698,7 +699,8 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
                     u32 scene_size, u32 motion_param, const float target_scale[2],
                     bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
                     u64 ui_color_addr, u64 ui_depth_addr, u32 ui_guest_width, u32 ui_guest_height,
-                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui) noexcept;
+                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui,
+                    bool ui_phase_active = false, u8 active_clip_space = 0) noexcept;
 
 /// Statistics from the execute side (game_vk_execute.cpp).
 void NoteSpanExecuted() noexcept;

@@ -242,6 +242,10 @@ public:
     /// DmaMayWriteOnCpu's test for the destination plus CopyBuffer's for the source (not newer
     /// in VRAM, no image's memory): a DMA copy the CPU would make.
     [[nodiscard]] bool DmaMayCopyOnCpu(VAddr bine_dst, VAddr bine_src, u32 bine_numBytes);
+    /// BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA: true when a guest-memory DMA_DATA may run in the
+    /// primary command buffer ahead of an un-opened pending_game_vk batch without flushing it.
+    [[nodiscard]] bool CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,
+                                                       bool dst_gds, bool src_gds) noexcept;
     bool InvalidateMemory(VAddr bine_addr, u64 bine_size, bool bine_assumeLocks = false);
     /// bbport: data written into GPU memory by a path we hear of (file reads, the game's resource
     /// loaders, DMA on the CPU): invalidated, and an asset for the buffer cache.
@@ -1036,6 +1040,7 @@ private:
         std::vector<GameVkDirect::ReadyDrawReads> ready_reads{};
         std::vector<u32> occlusion_query_slots{};
         std::vector<GameVkDirect::SpanOcclusionEventRecord> occlusion_events{};
+        std::vector<GameVkDirect::SpanByteRange> exact_read_ranges{};
     };
     /// BB_GAME_VK_DIRECT_BATCH: everything a run of same-pass spans must agree on before one pass
     /// instance (one compute prep dispatch + one executeCommands call) may hold all of them. The

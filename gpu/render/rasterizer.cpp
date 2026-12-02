@@ -37,6 +37,7 @@
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_dirty_cache.h"
+#include "render/game_vk_pass_scale.h"
 #include "render/game_vk_state.h"
 #include "render/pipeline_rendering_formats.h"
 #include "layer/bblayer_gpu_memory.h"
@@ -1006,11 +1007,31 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             PrepareSpanDynamicMotion(span);
             PrepareSpanCeConstants(span);
             const u32 chunks = u32(span.slot_chunks.size());
+            std::vector<GameVkDirect::SpanByteRange> span_reads;
+            if (!span.exact_vb_ranges.empty() || !span.exact_ib_ranges.empty()) {
+                span_reads.reserve(span.exact_vb_ranges.size() + span.exact_ib_ranges.size());
+                span_reads.insert(span_reads.end(), span.exact_vb_ranges.begin(),
+                                  span.exact_vb_ranges.end());
+                span_reads.insert(span_reads.end(), span.exact_ib_ranges.begin(),
+                                  span.exact_ib_ranges.end());
+            } else if (!span.in_place_ranges.empty()) {
+                const u32 block_shift = BbLayer::GpuMemory::Get().BlockShift();
+                span_reads.reserve(span.in_place_ranges.size());
+                for (const auto& br : span.in_place_ranges) {
+                    if (br.end_block > br.first_block) {
+                        const u64 begin = br.first_block << block_shift;
+                        const u64 bytes = GameVkDirect::SpanIndexRangeBytes(br, block_shift);
+                        const u64 end = (bytes > ~u64{0} - begin) ? ~u64{0} : (begin + bytes);
+                        span_reads.push_back({begin, end});
+                    }
+                }
+            }
             pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
                                              std::move(span.slot_chunks),
                                              std::move(span.ready_reads),
                                              std::move(span.occlusion_query_slots),
-                                             std::move(span.occlusion_events)});
+                                             std::move(span.occlusion_events),
+                                             std::move(span_reads)});
             pending_game_vk.total_chunks += chunks;
             pending_game_vk.max_ready_req_seq =
                 std::max(pending_game_vk.max_ready_req_seq, span.ready_req_seq);
@@ -1291,11 +1312,31 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.stencil_enable = eff_stencil_enable;
         pending_game_vk.native_viewport = native_viewport;
         GameVkDirect::CopyPassRangeWords(regs, pending_game_vk.pass_regs.data());
+        std::vector<GameVkDirect::SpanByteRange> open_span_reads;
+        if (!span.exact_vb_ranges.empty() || !span.exact_ib_ranges.empty()) {
+            open_span_reads.reserve(span.exact_vb_ranges.size() + span.exact_ib_ranges.size());
+            open_span_reads.insert(open_span_reads.end(), span.exact_vb_ranges.begin(),
+                                   span.exact_vb_ranges.end());
+            open_span_reads.insert(open_span_reads.end(), span.exact_ib_ranges.begin(),
+                                   span.exact_ib_ranges.end());
+        } else if (!span.in_place_ranges.empty()) {
+            const u32 block_shift = BbLayer::GpuMemory::Get().BlockShift();
+            open_span_reads.reserve(span.in_place_ranges.size());
+            for (const auto& br : span.in_place_ranges) {
+                if (br.end_block > br.first_block) {
+                    const u64 begin = br.first_block << block_shift;
+                    const u64 bytes = GameVkDirect::SpanIndexRangeBytes(br, block_shift);
+                    const u64 end = (bytes > ~u64{0} - begin) ? ~u64{0} : (begin + bytes);
+                    open_span_reads.push_back({begin, end});
+                }
+            }
+        }
         pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
                                          std::move(span.slot_chunks),
                                          std::move(span.ready_reads),
                                          std::move(span.occlusion_query_slots),
-                                         std::move(span.occlusion_events)});
+                                         std::move(span.occlusion_events),
+                                         std::move(open_span_reads)});
         pending_game_vk.total_chunks = u32(pending_game_vk.spans[0].slot_chunks.size());
         // Cleanup of a taken span must not recycle it a second time.
         span.secondary_cmdbuf = nullptr;
@@ -2538,13 +2579,64 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
         b_pass_pixel_jitter[0] != 0.0f || b_pass_pixel_jitter[1] != 0.0f;
     const std::array<float, 2> published_jitter =
         jitter_scene ? b_pass_jitter_ndc : std::array<float, 2>{};
+    const bool ui_phase_active = upscaler != nullptr && upscaler->Enabled() && upscaler->InUiPhase();
+    const u8 active_clip_space = static_cast<u8>(Regs().clipper_control.clip_space);
     GameVkDirect::PublishDrawEnv(
         instance, scheduler, pipeline_cache.GetProfile().sparse_page_shift,
         ctx.push_data.scene_size, ctx.push_data.motion_param, target_scale.data(),
         draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f, jitter_scene, published_jitter.data(),
         ui_redirect_env.color_addr, ui_redirect_env.depth_addr, ui_redirect_env.guest_width,
         ui_redirect_env.guest_height, ui_redirect_env.output_width,
-        ui_redirect_env.output_height, ui_redirect_env.native_ui);
+        ui_redirect_env.output_height, ui_redirect_env.native_ui, ui_phase_active,
+        active_clip_space);
+}
+
+bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,
+                                                 bool dst_gds, bool src_gds) noexcept {
+    static const bool defer_prepass_dma = !bb_env_off("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
+    if (!pending_game_vk.active) {
+        return true;
+    }
+    if (!defer_prepass_dma || dst_gds || src_gds || num_bytes == 0 ||
+        pending_game_vk.in_open_pass || scheduler.IsRendering()) {
+        return false;
+    }
+    boost::container::small_vector<GameVkDirect::DmaAddressRange, 10> target_ranges;
+    for (const VideoCore::ImageId img_id : pending_game_vk.target_images) {
+        if (!img_id) {
+            continue;
+        }
+        const auto& info = texture_cache.GetImage(img_id).info;
+        if (info.guest_address != 0 && info.guest_size != 0) {
+            const u64 begin = info.guest_address;
+            const u64 end =
+                (info.guest_size > ~u64{0} - begin) ? ~u64{0} : (begin + info.guest_size);
+            target_ranges.push_back({begin, end});
+        }
+    }
+    boost::container::small_vector<GameVkDirect::DmaAddressRange, 32> read_ranges;
+    bool ready_overlaps = false;
+    for (const PendingGameVkSpan& span : pending_game_vk.spans) {
+        for (const GameVkDirect::SpanByteRange& r : span.exact_read_ranges) {
+            read_ranges.push_back({r.begin, r.end});
+        }
+        if (!ready_overlaps) {
+            for (const GameVkDirect::ReadyDrawReads& rr : span.ready_reads) {
+                if (rr.pipeline != nullptr &&
+                    V2ReadyReads::EntryOverlapsRange(*rr.pipeline, rr.vs_ud, rr.ps_ud, true,
+                                                     rr.ce_redirected_mask, dst, num_bytes)) {
+                    ready_overlaps = true;
+                    break;
+                }
+            }
+        }
+    }
+    return GameVkDirect::CanDeferDmaBeforeBatch(
+        defer_prepass_dma, pending_game_vk.active, pending_game_vk.in_open_pass,
+        scheduler.IsRendering(), dst, src, num_bytes, dst_gds, src_gds,
+        std::span<const GameVkDirect::DmaAddressRange>{target_ranges.data(), target_ranges.size()},
+        std::span<const GameVkDirect::DmaAddressRange>{read_ranges.data(), read_ranges.size()},
+        ready_overlaps);
 }
 
 void Rasterizer::NoteUpscalerSpan(const GameVkDirect::RecordedSpan& span,

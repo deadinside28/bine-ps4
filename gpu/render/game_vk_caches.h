@@ -294,12 +294,14 @@ struct PipeMemo {
         u64 witness = 0;
         bool motion = false;
         u64 indirect_key = 0;
+        u8 clip_space = 0;
 
         bool operator==(const ExactKey& o) const noexcept {
             return vs == o.vs && ps == o.ps && hs == o.hs && ds == o.ds && gs == o.gs &&
                    static_hash == o.static_hash && fetch_addr == o.fetch_addr &&
                    formats_hash == o.formats_hash && witness == o.witness &&
-                   motion == o.motion && indirect_key == o.indirect_key;
+                   motion == o.motion && indirect_key == o.indirect_key &&
+                   clip_space == o.clip_space;
         }
     };
 
@@ -332,7 +334,8 @@ struct PipeMemo {
         h = ResCache::Mix64(h, key.gs);
         h = ResCache::Mix64(h, key.static_hash);
         h = ResCache::Mix64(h, key.fetch_addr);
-        h = ResCache::Mix64(h, key.formats_hash ^ (key.motion ? 1ull : 0ull));
+        h = ResCache::Mix64(h, key.formats_hash ^ (key.motion ? 1ull : 0ull) ^
+                                   (u64(key.clip_space) << 1));
         if (key.witness != 0) {
             h = ResCache::Mix64(h, key.witness);
         }

@@ -497,6 +497,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     }
     const bool snap_color_disabled = ((snap_color_control >> 4) & 0x7) == 0; // Disable
     const u32 snap_target_mask = SnapshotWord(snap, 0xA08E);
+    const u32 eff_target_mask = writes(0xA08E) ? shadow.reg_array[0xA08E] : snap_target_mask;
     for (u32 i = 0; !no_color_exports && i < Gcn::NUM_COLOR_BUFFERS; ++i) {
         const u32 base = 0xA318 + i * 15; // one CB_COLOR<i> block
         const u32 snap_base = SnapshotWord(snap, base);
@@ -535,7 +536,11 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
                 return fail(StaticsMismatchKind::ColorAttrib);
             }
         }
-        if (writes(base) && snap_target_enabled) {
+        // When STATICS_TMASK=1 (keep_tmask_zero), an unused slot whose target mask is 0 in both
+        // the snapshot and effective state never affects VkPipelineRenderingCreateInfo.
+        const bool both_tmask_zero = ((snap_target_mask >> (i * 4)) & 0xFu) == 0 &&
+                                     ((eff_target_mask >> (i * 4)) & 0xFu) == 0;
+        if (writes(base) && snap_target_enabled && !both_tmask_zero) {
             const bool shadow_nonnull = shadow.color_buffers[i].base_address != 0;
             const bool snap_nonnull = snap_base != 0;
             if (shadow_nonnull != snap_nonnull) {
@@ -553,15 +558,24 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     const bool eff_z_on = (shadow.reg_array[0xA010] & 0x3u) != 0 && eff_z_base != 0;
     const bool snap_s_on = (snap_s_info & 0x1u) != 0 && snap_s_base != 0;
     const bool eff_s_on = (shadow.reg_array[0xA011] & 0x1u) != 0 && eff_s_base != 0;
+    const u32 eff_depth_ctl =
+        writes(0xA200) ? shadow.reg_array[0xA200] : SnapshotWord(snap, 0xA200);
+    const bool eff_stencil_en = (eff_depth_ctl & 0x1u) != 0;
+    const bool eff_depth_en = (eff_depth_ctl & 0x2u) != 0;
+    const bool eff_bounds_en = (eff_depth_ctl & 0x8u) != 0;
+    const bool unused_depth_ok = UnusedDepthMatchEnabled() && g_dynamic_caps.unused_attachments &&
+                                 snap_z_on && !eff_z_on && !eff_s_on && !eff_depth_en &&
+                                 !eff_stencil_en && !eff_bounds_en;
     if (writes(0xA010)) { // DB_Z_INFO
         const u32 z_mask = statics_ext ? 0xFu : ~0u;
         if ((shadow.reg_array[0xA010] & z_mask) != (snap_z_info & z_mask)) {
             const bool samples_matter = (snap_s_on || eff_s_on) &&
                                         ((shadow.reg_array[0xA010] & 0xC) != (snap_z_info & 0xC));
             if (snap_z_on || eff_z_on || samples_matter) {
-                return fail(StaticsMismatchKind::DbZInfoActive);
-            }
-            if (!eff_mask) {
+                if (samples_matter || !unused_depth_ok) {
+                    return fail(StaticsMismatchKind::DbZInfoActive);
+                }
+            } else if (!eff_mask) {
                 return fail(StaticsMismatchKind::DbZInfoInactive);
             }
         }
@@ -578,7 +592,8 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
         }
     }
     // DepthValid/StencilValid require a non-zero read base; the address is inherited state.
-    if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) != (snap_z_base != 0)) {
+    if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) != (snap_z_base != 0) &&
+        !(unused_depth_ok && shadow.depth_buffer.z_read_base == 0)) {
         return fail(StaticsMismatchKind::DbZBaseBound);
     }
     if (writes(0xA013) && (shadow.depth_buffer.stencil_read_base != 0) != (snap_s_base != 0)) {
@@ -671,6 +686,10 @@ void SetDynamicDeviceCaps(const DynamicDeviceCaps& caps) noexcept {
 
 const DynamicDeviceCaps& GetDynamicDeviceCaps() noexcept {
     return g_dynamic_caps;
+}
+
+u8 SnapshotClipSpace(const PipelineRegSnapshot& snap) noexcept {
+    return static_cast<u8>((SnapshotWord(snap, 0xA204) >> 19) & 1u);
 }
 
 bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,

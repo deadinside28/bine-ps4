@@ -434,6 +434,9 @@ struct DcbStream {
     u64 indirect_args_addr = 0;
     bool has_indirect_args_addr = false;
     u32 ib_declared_indices = 0;
+    /// Most recent PA_CL_CLIP_CNTL.clip_space (0xA204 bit 19) written in this stream.
+    u8 last_clip_space = 0;
+    bool has_clip_space = false;
 
     /// BB_GAME_VK_DIRECT_RANGE_SKIP: contiguous non-breaking setup packets seen since the last
     /// span/barrier, ready to be absorbed into the next span's start_addr so bb:GpuComm skips

@@ -886,14 +886,21 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 (witness_key_active && ensure_draw_witness()) ? draw_witness : 0;
             if (!witness_key_active || draw_witness_ok) {
                 const u64 dir_gen = PipeMemoEnabled() ? DirectoryGeneration() : 0;
+                const u8 pref_clip =
+                    stream.RangeKnown(0xA204u, 1u)
+                        ? static_cast<u8>((stream.shadow.reg_array[0xA204u] >> 19) & 1u)
+                        : (stream.has_clip_space ? stream.last_clip_space
+                                                 : (env.active_clip_space & 1u));
+                const int pref_clip_arg = ClipSpaceDualEnabled() ? int(pref_clip) : -1;
                 const PipeMemo::ExactKey memo_key{vs,           ps,           hs,
                                                   ds,           gs,           static_hash,
                                                   fetch_addr,   formats_hash, lookup_witness,
-                                                  motion_draw,  ind_pipe_key};
+                                                  motion_draw,  ind_pipe_key,
+                                                  ClipSpaceDualEnabled() ? pref_clip : u8{0}};
                 const PublishedPipeline* exact = nullptr;
                 if (!PipeMemoEnabled() || !ctx.pipe_memo.LookupExact(memo_key, dir_gen, exact)) {
                     exact = FindPipeline(vs, ps, static_hash, fetch_addr, motion_draw, hs, ds, gs,
-                                         lookup_witness, ind_pipe_key);
+                                         lookup_witness, ind_pipe_key, pref_clip_arg);
                     if (PipeMemoEnabled() && exact != nullptr && exact->eligible && exact->handle &&
                         exact->plan_id != kInvalidPlanId && formats_hash == exact->formats_hash) {
                         ctx.pipe_memo.StoreExact(memo_key, dir_gen, exact);
@@ -948,7 +955,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                       ctx.seed_cache.directory_generation == DirectoryGeneration() &&
                       ctx.seed_cache.fetch_addr == fetch_addr &&
                       ctx.seed_cache.motion == motion_draw &&
-                      ctx.seed_cache.pub != nullptr && !ctx.seed_cache.pub->is_indirect;
+                      ctx.seed_cache.pub != nullptr && !ctx.seed_cache.pub->is_indirect &&
+                      (!ClipSpaceDualEnabled() || stream.RangeKnown(0xA204u, 1u) ||
+                       SnapshotClipSpace(ctx.seed_cache.pub->snapshot) ==
+                           (stream.has_clip_space ? stream.last_clip_space
+                                                  : (env.active_clip_space & 1u)));
         if (cached) {
             if (witness_key_active) {
                 if (!ensure_draw_witness() || !ctx.seed_cache.pub->witness_valid ||
@@ -1111,6 +1122,20 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     u32 kept = 0;
                     for (u32 i = 0; i < matching_count; ++i) {
                         if (matching[i]->formats_hash == formats_hint) {
+                            matching[kept++] = matching[i];
+                        }
+                    }
+                    if (kept != 0) {
+                        matching_count = kept;
+                    }
+                }
+                if (matching_count > 1 && ClipSpaceDualEnabled() &&
+                    !stream.RangeKnown(0xA204u, 1u)) {
+                    const u8 pref_clip = stream.has_clip_space ? stream.last_clip_space
+                                                               : (env.active_clip_space & 1u);
+                    u32 kept = 0;
+                    for (u32 i = 0; i < matching_count; ++i) {
+                        if (SnapshotClipSpace(matching[i]->snapshot) == pref_clip) {
                             matching[kept++] = matching[i];
                         }
                     }
@@ -1516,8 +1541,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         }
         if (!ctx.build.open) {
-            const bool use_preamble = RangeSkipEnabled() && stream.preamble.dwords != 0 &&
-                                      stream.preamble.end_addr == packet_addr;
+            const bool use_preamble =
+                (RangeSkipEnabled() ||
+                 (SpanOccEdgeFixEnabled() && !stream.preamble.occlusion_events.empty())) &&
+                stream.preamble.dwords != 0 && stream.preamble.end_addr == packet_addr;
             const u64 span_start = use_preamble ? stream.preamble.start_addr : packet_addr;
             const u32 preamble_first_word = use_preamble ? stream.preamble.first_word : 0u;
             if (!BeginSpan(ctx, *pub, formats, env, span_start, *effective)) {

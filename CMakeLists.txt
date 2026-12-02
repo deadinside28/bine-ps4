@@ -91,6 +91,13 @@ add_executable(test_cpu_slimming_phase3 tests/test_cpu_slimming_phase3.cpp)
 target_compile_options(test_cpu_slimming_phase3 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 add_test(NAME test_cpu_slimming_phase3 COMMAND test_cpu_slimming_phase3)
 
+add_executable(inline-and-span-batch-test
+    tests/test_inline_and_span_batch.cpp
+    gpu/render/game_vk_pass_scale.cpp)
+target_compile_options(inline-and-span-batch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(inline-and-span-batch-test PRIVATE gpu)
+add_test(NAME inline-and-span-batch-test COMMAND inline-and-span-batch-test)
+
 find_package(Boost REQUIRED)
 find_package(fmt REQUIRED)
 find_package(magic_enum QUIET)

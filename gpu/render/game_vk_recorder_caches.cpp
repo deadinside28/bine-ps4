@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/game_vk_pass_scale.h"
 #include "render/game_vk_recorder_internal.h"
 
 namespace Vulkan::GameVkDirect {
@@ -1181,68 +1182,66 @@ bool IsIndexedDraw(BbCp::Op op) noexcept {
 /// recorded ahead of `bb:GpuComm` across a scene<->UI pass boundary do not bake a stale scale.
 void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
                         std::array<float, 2>& out_scale, u32& out_scene_size) noexcept {
-    if (!ScaleKeyEnabled()) {
-        out_scale = {env.target_scale[0], env.target_scale[1]};
-        out_scene_size = env.scene_size;
-        return;
-    }
+    static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
+    static const bool ui_scale_fix = !bb_env_off("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const u64 raw_cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
     const u64 cb0_addr =
         (!color_disabled && regs.color_target_mask.GetMask(0) != 0) ? raw_cb0_addr : 0;
+    u32 active_color_count = 0;
+    if (!color_disabled) {
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            if (regs.color_target_mask.GetMask(i) != 0 && regs.color_buffers[i] &&
+                regs.color_buffers[i].Address() != 0) {
+                ++active_color_count;
+            }
+        }
+    }
     const u64 db_addr =
         regs.depth_buffer.DepthValid()
             ? regs.depth_buffer.DepthAddress()
             : (regs.depth_buffer.StencilValid() ? regs.depth_buffer.StencilAddress() : 0);
-    const bool is_ui_target =
-        env.ui_output_width != 0 &&
-        ((cb0_addr != 0 && cb0_addr == env.ui_color_addr) ||
-         (cb0_addr == 0 && db_addr != 0 &&
-          (db_addr == env.ui_depth_addr || raw_cb0_addr == env.ui_color_addr)));
-    if (is_ui_target) {
-        out_scene_size = 0;
-        const auto& vp = regs.viewports[0];
-        const bool native_coords =
-            env.ui_native_ui != 0 &&
-            (UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
-             (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
-              !regs.viewport_control.yscale_enable));
-        out_scale = UiComposition::Scale(env.ui_guest_width, env.ui_guest_height,
-                                         env.ui_output_width, env.ui_output_height, native_coords);
-        return;
+    u32 target_w = 0;
+    u32 target_h = 0;
+    if (cb0_addr != 0) {
+        target_w = regs.color_buffers[0].Pitch();
+        target_h = regs.color_buffers[0].Height();
+    } else if (db_addr != 0) {
+        target_w = regs.depth_buffer.Pitch();
+        target_h = regs.depth_buffer.Height();
     }
-    if (env.scene_size == 0) {
-        out_scene_size = 0;
-        out_scale = {1.0f, 1.0f};
-        return;
-    }
-    static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
-    if (scale_predict) {
-        const u32 scene_w = env.scene_size & 0xFFFFu;
-        const u32 scene_h = env.scene_size >> 16;
-        u32 target_w = 0;
-        u32 target_h = 0;
-        if (cb0_addr != 0) {
-            target_w = regs.color_buffers[0].Pitch();
-            target_h = regs.color_buffers[0].Height();
-        } else if (db_addr != 0) {
-            target_w = regs.depth_buffer.Pitch();
-            target_h = regs.depth_buffer.Height();
-        }
-        // Targets whose guest dimensions clearly differ from the scene target (e.g. shadow maps,
-        // depth-only cascades, half-res/offscreen passes) execute at 1:1 scale with scene_size 0.
-        constexpr u32 kTilePadSlack = 128u;
-        if (scene_w != 0 && scene_h != 0 && target_w != 0 && target_h != 0 &&
-            (target_w < scene_w || target_h < scene_h || target_w > scene_w + kTilePadSlack ||
-             target_h > scene_h + kTilePadSlack)) {
-            out_scene_size = 0;
-            out_scale = {1.0f, 1.0f};
-            return;
-        }
-    }
-    out_scene_size = env.scene_size;
-    out_scale = {env.target_scale[0], env.target_scale[1]};
+    const auto& vp = regs.viewports[0];
+    const bool native_viewport =
+        UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
+        (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
+         !regs.viewport_control.yscale_enable);
+    PassScaleInput in{};
+    in.cb0_addr = cb0_addr;
+    in.raw_cb0_addr = raw_cb0_addr;
+    in.db_addr = db_addr;
+    in.active_color_count = active_color_count;
+    in.target_width = target_w;
+    in.target_height = target_h;
+    in.native_viewport = native_viewport;
+    in.ui_phase_active = env.ui_phase_active != 0;
+    in.env_ui_color_addr = env.ui_color_addr;
+    in.env_ui_depth_addr = env.ui_depth_addr;
+    in.env_ui_guest_width = env.ui_guest_width;
+    in.env_ui_guest_height = env.ui_guest_height;
+    in.env_ui_output_width = env.ui_output_width;
+    in.env_ui_output_height = env.ui_output_height;
+    in.env_ui_native_ui = env.ui_native_ui != 0;
+    in.env_scene_size = env.scene_size;
+    in.env_target_scale = {env.target_scale[0], env.target_scale[1]};
+    in.env_configured_scene_size = env.configured_scene_size;
+    in.env_configured_scene_scale = {env.configured_scene_scale[0], env.configured_scene_scale[1]};
+    in.scale_key_enabled = ScaleKeyEnabled();
+    in.scale_predict_enabled = scale_predict;
+    in.ui_scale_fix_enabled = ui_scale_fix;
+    const PassScaleOutput res = ResolveEffectivePassScale(in);
+    out_scale = res.scale;
+    out_scene_size = res.scene_size;
 }
 
 /// The viewport transform of the first viewport, as the pass push block carries it (raster_bind's

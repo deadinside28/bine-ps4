@@ -174,16 +174,26 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     const bool is_occ_event =
         op == BbCp::Op::EventWrite && SpanOcclusionActive() &&
         IsOcclusionEventWrite(packet + 1, body_words, &occ_event_addr);
+    const bool occ_edge_fix = SpanOccEdgeFixEnabled();
+    // Never pull ZPASS_DONE into an already-open span whose earlier draws were not covered by a
+    // leading ZPASS_DONE: closing the uncovered prefix span before ZPASS_DONE lets the prefix run
+    // under any open primary query via inherited_queries and starts a fresh covered span at this
+    // ZPASS_DONE instead of rejecting the whole multi-draw occlusion span at execute time.
+    const bool span_occ_uncovered_reject =
+        occ_edge_fix && is_occ_event && ctx.build.open && ctx.build.span.draws != 0 &&
+        !ctx.build.occ.covers_all_draws;
     const bool span_occ_ok =
-        is_occ_event && (!ctx.build.open ||
-                         (ctx.build.occ.CanAcceptEvent() &&
-                          ctx.build.occ_recorded_events.size() <
-                              SpanOcclusionCoalescer::kMaxEventsPerSpan));
+        is_occ_event && !span_occ_uncovered_reject &&
+        (!ctx.build.open ||
+         (ctx.build.occ.CanAcceptEvent() &&
+          ctx.build.occ_recorded_events.size() < SpanOcclusionCoalescer::kMaxEventsPerSpan));
     const bool indirect_span_ok = IndirectSpanEnabled() && !VerifyMode();
     if (op == BbCp::Op::ClearState) {
         CloseSpan(ctx, CloseReason::ClearState);
         stream.preamble.Clear();
         ApplyToShadow(stream, packet, body_words, op);
+        stream.last_clip_space = 0;
+        stream.has_clip_space = true;
         return true;
     }
     if (op == BbCp::Op::DrawIndirect || op == BbCp::Op::DrawIndirectMulti ||
@@ -415,7 +425,10 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             }
         }
     }
-    const bool track_preamble = !ctx.build.open && RangeSkipEnabled();
+    const bool occ_preamble_wanted =
+        occ_edge_fix && SpanOcclusionActive() &&
+        (is_occ_event || !stream.preamble.occlusion_events.empty());
+    const bool track_preamble = !ctx.build.open && (RangeSkipEnabled() || occ_preamble_wanted);
     bool preamble_target_hint = false;
     if (track_preamble) {
         const bool preamble_occ_ok =
@@ -450,6 +463,14 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     }
     ctx.packet_words.clear();
     ApplyToShadow(stream, packet, body_words, op, &ctx.packet_words);
+    if (op == BbCp::Op::SetContextReg && body_words >= 2u) {
+        const u32 first_reg = BbCp::Bank::Context + (packet[1] & 0xFFFFu);
+        const u32 reg_count = body_words - 1u;
+        if (first_reg <= 0xA204u && 0xA204u < first_reg + reg_count) {
+            stream.last_clip_space = static_cast<u8>((stream.shadow.reg_array[0xA204u] >> 19) & 1u);
+            stream.has_clip_space = true;
+        }
+    }
     const bool is_set_base_indirect =
         (op == BbCp::Op::SetBase && body_words >= 3u && (packet[1] & 0xFu) == 1u);
     if (is_set_base_indirect) {
@@ -754,6 +775,11 @@ bool ShadowSkipEnabled() noexcept {
     return enabled;
 }
 
+bool SpanOccEdgeFixEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SPAN_OCC_EDGE_FIX");
+    return enabled;
+}
+
 bool RangeSkipEnabled() noexcept {
     static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_RANGE_SKIP");
     return enabled;
@@ -841,6 +867,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
         instance.IsDynamicDepthClipNegativeOneToOneSupported();
     g_caps.dynamic_depth_clamp_enable = instance.IsDynamicDepthClampEnableSupported();
     g_caps.depth_clip_enable = instance.IsDepthClipEnableSupported();
+    g_caps.unused_attachments = instance.HasDynamicRenderingUnusedAttachments();
     SetDynamicDeviceCaps(g_caps);
     if (SpanOcclusionEnabled()) {
         std::scoped_lock lk{g_span_occ.mutex};
@@ -2979,10 +3006,19 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
                     u32 scene_size, u32 motion_param, const float target_scale[2],
                     bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
                     u64 ui_color_addr, u64 ui_depth_addr, u32 ui_guest_width, u32 ui_guest_height,
-                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui) noexcept {
+                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui,
+                    bool ui_phase_active, u8 active_clip_space) noexcept {
     (void)scheduler;
     if (!g_initialized.load(std::memory_order_acquire)) {
         return;
+    }
+    static std::atomic<u32> g_last_scene_size{0};
+    static std::atomic<u32> g_last_scene_scale_x{std::bit_cast<u32>(1.0f)};
+    static std::atomic<u32> g_last_scene_scale_y{std::bit_cast<u32>(1.0f)};
+    if (scene_size != 0) {
+        g_last_scene_size.store(scene_size, std::memory_order_relaxed);
+        g_last_scene_scale_x.store(std::bit_cast<u32>(target_scale[0]), std::memory_order_relaxed);
+        g_last_scene_scale_y.store(std::bit_cast<u32>(target_scale[1]), std::memory_order_relaxed);
     }
     PassEnv env{};
     // PublishPassEnv compares the whole struct: every padding byte must be deterministic.
@@ -3017,6 +3053,16 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
     env.ui_output_width = ui_output_width;
     env.ui_output_height = ui_output_height;
     env.ui_native_ui = ui_native_ui ? 1u : 0u;
+    env.ui_phase_active = ui_phase_active ? 1u : 0u;
+    env.configured_scene_size =
+        scene_size != 0 ? scene_size : g_last_scene_size.load(std::memory_order_relaxed);
+    env.configured_scene_scale[0] =
+        scene_size != 0 ? target_scale[0]
+                        : std::bit_cast<float>(g_last_scene_scale_x.load(std::memory_order_relaxed));
+    env.configured_scene_scale[1] =
+        scene_size != 0 ? target_scale[1]
+                        : std::bit_cast<float>(g_last_scene_scale_y.load(std::memory_order_relaxed));
+    env.active_clip_space = active_clip_space & 1u;
     env.caps = g_caps;
     env.caps.max_viewport_width = instance.GetMaxViewportWidth();
     env.caps.max_viewport_height = instance.GetMaxViewportHeight();

@@ -188,6 +188,8 @@ struct PipelineRegSnapshot {
 void CaptureRegSnapshot(const Gcn::Regs& regs, PipelineRegSnapshot& out) noexcept;
 /// Writes every snapshot range into `dst`; words outside the ranges keep whatever `dst` had.
 void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
+/// Extracts PA_CL_CLIP_CNTL.clip_space (0xA204 bit 19: 0 = [-1,1], 1 = [0,1]) from a snapshot.
+[[nodiscard]] u8 SnapshotClipSpace(const PipelineRegSnapshot& snap) noexcept;
 
 /// Diagnostic classification of why SnapshotMatchesWrittenStatics rejected a candidate.
 enum class StaticsMismatchKind : u32 {
@@ -233,6 +235,10 @@ enum class StaticsMismatchKind : u32 {
 [[nodiscard]] inline bool StaticsMaskEnabled() noexcept;
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept;
 [[nodiscard]] inline bool ExecHashExtEnabled() noexcept;
+[[nodiscard]] inline bool UnusedDepthMatchEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_UNUSED_DEPTH_MATCH");
+    return enabled;
+}
 
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same
@@ -566,8 +572,10 @@ struct DynamicDeviceCaps {
     bool dynamic_depth_clip_negative_one_to_one = false;
     bool dynamic_depth_clamp_enable = false;
     bool depth_clip_enable = false;
+    bool unused_attachments = false;
+    u8 caps_pad[3]{};
 };
-static_assert(sizeof(DynamicDeviceCaps) == 32, "no padding bytes in DynamicDeviceCaps");
+static_assert(sizeof(DynamicDeviceCaps) == 36, "no padding bytes in DynamicDeviceCaps");
 
 void SetDynamicDeviceCaps(const DynamicDeviceCaps& caps) noexcept;
 [[nodiscard]] const DynamicDeviceCaps& GetDynamicDeviceCaps() noexcept;

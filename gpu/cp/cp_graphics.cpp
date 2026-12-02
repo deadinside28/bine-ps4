@@ -1186,16 +1186,18 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                                          : nullptr;
                     if (!skip_repaired_work) {
                         if (BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
+                            const u64 dcb_lo = reinterpret_cast<u64>(guest_dcb);
+                            const u64 dcb_hi = dcb_lo + u64(work.dcb.size()) * sizeof(u32);
                             if (op_slice < plan.walk_slices.size() &&
                                 plan.walk_slices[op_slice].depth != 0) {
                                 const auto& ws = plan.walk_slices[op_slice];
                                 const u64 ib_lo = ws.ib_frame_guest_va;
                                 const u64 ib_hi = ib_lo + u64(ws.ib_frame_dwords) * sizeof(u32);
                                 BinePs4::Render()->rasterizer_set_direct_cb_ranges(
-                                    rasterizer, 0, 0, ib_lo, ib_hi);
+                                    rasterizer, dcb_lo, dcb_hi, ib_lo, ib_hi);
                             } else {
-                                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, 0,
-                                                                                   0, 0, 0);
+                                BinePs4::Render()->rasterizer_set_direct_cb_ranges(
+                                    rasterizer, dcb_lo, dcb_hi, 0, 0);
                             }
                         }
                         NoteReadyTargets();
@@ -1315,9 +1317,13 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
             case ZeroCp::PlanOpKind::DmaData: {
                 const auto dma = DmaData::From(body);
                 static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                static const bool defer_prepass_dma =
+                    !bb_env_off("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
                 const bool noop_dma = dma.DstLow() == 0x3022C || IsNoOpDmaData(body, bw);
-                (void)prepare_self_op(Op::DmaData, noop_dma,
-                                      keep_dma && IsNoOpDmaData(body, bw));
+                const bool keep_open =
+                    keep_dma && (IsNoOpDmaData(body, bw) ||
+                                 (defer_prepass_dma && dma.DstIsMemory() && !dma.DstRegister()));
+                (void)prepare_self_op(Op::DmaData, noop_dma, keep_open);
                 const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
                 if (dma.DstLow() != 0x3022C && rasterizer != nullptr) {
                     if (BbCeStats::Enabled() && dma.DstIsMemory()) {
@@ -1601,7 +1607,7 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
             } else if (hdr_type == 3) {
                 const Op span_op = Header{level.at[0]}.Opcode();
                 try_span = (span_op == Op::DrawIndex2 || span_op == Op::DrawIndexOffset2 ||
-                            span_op == Op::DrawIndexAuto);
+                            span_op == Op::DrawIndexAuto || span_op == Op::EventWrite);
             }
             if (try_span) {
                 BineGvdSpanInfo span{};
@@ -1802,10 +1808,17 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                         break;
                     }
                     case Op::DmaData: {
-                        // A copy to the ignored 0x3022C dummy destination is inert; any other
-                        // DMA copy advances GPU memory and ends the run.
+                        // A copy to the ignored 0x3022C dummy destination is inert; when
+                        // BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA=1, guest-memory DMAs keep the
+                        // pending batch open here and let Rasterizer::FillBuffer/CopyBuffer
+                        // flush only if the range hazards an active target or accumulated read.
                         static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
-                        keep = keep_dma && IsNoOpDmaData(body, words);
+                        static const bool defer_prepass_dma =
+                            !bb_env_off("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
+                        const bool mem_dma = defer_prepass_dma && words >= 5u &&
+                                             DmaData::From(body, words).DstIsMemory() &&
+                                             !DmaData::From(body, words).DstRegister();
+                        keep = keep_dma && (IsNoOpDmaData(body, words) || mem_dma);
                         break;
                     }
                     default:
@@ -2529,12 +2542,26 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
                                      regs.reg_array.data(), ready_admitted, submit_stamp);
         }
         if (BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
+            u64 dcb_lo = 0;
+            u64 dcb_hi = 0;
+            if (!queues[0].works.empty() && queues[0].works.front() != nullptr) {
+                const Work& root_work = *queues[0].works.front();
+                const u32* guest_dcb =
+                    root_work.copy ? root_work.copy->guest_dcb : root_work.dcb.data();
+                dcb_lo = reinterpret_cast<u64>(guest_dcb);
+                dcb_hi = dcb_lo + u64(root_work.dcb.size()) * sizeof(u32);
+            } else if (level.depth == 0) {
+                dcb_lo = reinterpret_cast<u64>(level.guest_begin);
+                dcb_hi = dcb_lo + u64(level.end - level.begin) * sizeof(u32);
+            }
             if (level.depth == 0) {
-                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, 0, 0, 0, 0);
+                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, dcb_lo, dcb_hi, 0,
+                                                                   0);
             } else {
                 const u64 ib_lo = reinterpret_cast<u64>(level.guest_begin);
                 const u64 ib_hi = ib_lo + u64(level.end - level.begin) * sizeof(u32);
-                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, 0, 0, ib_lo, ib_hi);
+                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, dcb_lo, dcb_hi,
+                                                                   ib_lo, ib_hi);
             }
         }
         NoteReadyTargets();
