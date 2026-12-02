@@ -59,6 +59,7 @@ class CommandProcessor;
 #include "render/pass_tasks.h"
 #include "render/game_vk_stream.h"
 #include "render/game_vk_recorder.h"
+#include "render/submit_coalescer.h"
 
 
 namespace Core {
@@ -2112,6 +2113,7 @@ private:
     /// gpu_signal_thread started (under gpu_signals_mutex): a flag, as joinable() is a system call
     /// on Windows (libc++ asks for the thread's id).
     bool gpu_signal_started = false;
+    SubmitCoalescer submit_coalescer;
     void SubmitForSignalsNow();
     /// The task SubmitForSignals queues (a named function: the pass pool tells it apart).
     static void SubmitForSignalsTask(Rasterizer& self, const u8*) {

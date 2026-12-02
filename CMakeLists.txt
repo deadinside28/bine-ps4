@@ -718,6 +718,15 @@ if (_bine_ps4_full_engine)
     target_link_libraries(dcb-dirty-row-cache-test PRIVATE fmt::fmt bine::core)
     add_test(NAME dcb-dirty-row-cache-test COMMAND dcb-dirty-row-cache-test)
 
+    add_executable(submit-coalescer-test
+        tests/test_submit_coalescer.cpp
+        gpu/render/submit_coalescer.cpp)
+    target_compile_options(submit-coalescer-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(submit-coalescer-test PRIVATE
+        ${BB_PS4_DIAGNOSTIC_INCLUDES} . gpu/third_party/half/include)
+    target_link_libraries(submit-coalescer-test PRIVATE fmt::fmt bine::core)
+    add_test(NAME submit-coalescer-test COMMAND submit-coalescer-test)
+
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)
         set_target_properties(bb-probe PROPERTIES

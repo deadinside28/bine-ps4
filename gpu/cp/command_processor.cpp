@@ -57,6 +57,10 @@ std::array<u8, 48 * 1024> CommandProcessor::constant_ram;
 namespace {
 
 std::atomic<u64> g_guest_submit_seq{0};
+std::atomic<CommandProcessor*> g_active_cp{nullptr};
+std::atomic<void*> g_active_rasterizer{nullptr};
+std::atomic<u32> g_more_queued_submits{0};
+std::atomic<bool> g_guest_wait_flush_pending{false};
 
 constexpr u32 kReasonSubmissionEnd = 259u;
 
@@ -300,9 +304,60 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
 
 // ---- Thread ----------------------------------------------------------------------------------
 
+bool SubmitCoalesceEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_SUBMIT_COALESCE");
+    return enabled;
+}
+
+u64 SubmitCoalesceMaxUs() noexcept {
+    static const u64 max_us = [] {
+        const long long v = bb_env_int("BB_SUBMIT_COALESCE_MAX_US", 1500ll);
+        return static_cast<u64>(std::clamp(v, 0ll, 1'000'000ll));
+    }();
+    return max_us;
+}
+
+void SetMoreQueuedSubmitsHint(u32 count) noexcept {
+    g_more_queued_submits.store(count, std::memory_order_relaxed);
+}
+
+u32 MoreQueuedSubmitsHint() noexcept {
+    return g_more_queued_submits.load(std::memory_order_relaxed);
+}
+
+void RequestGuestWaitFlush() noexcept {
+    if (!SubmitCoalesceEnabled()) {
+        return;
+    }
+    CommandProcessor* const cp = g_active_cp.load(std::memory_order_acquire);
+    void* const rast = g_active_rasterizer.load(std::memory_order_acquire);
+    const auto* const render = BinePs4::Render();
+    if (!cp || !rast || !render || render->rasterizer_has_unsubmitted_signals(rast) == 0) {
+        return;
+    }
+    if (g_guest_wait_flush_pending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    cp->SendLightCommand([] {
+        g_guest_wait_flush_pending.store(false, std::memory_order_release);
+        void* const r = g_active_rasterizer.load(std::memory_order_acquire);
+        const auto* const ops = BinePs4::Render();
+        if (!r || !ops || ops->rasterizer_has_unsubmitted_signals(r) == 0) {
+            return;
+        }
+        if (ops->rasterizer_pipe_signals(r) != 0) {
+            ops->rasterizer_request_signal_flush(r);
+        } else {
+            ops->rasterizer_flush_pending_game_vk_spans(r, 1);
+            ops->rasterizer_flush(r);
+        }
+    });
+}
+
 CommandProcessor::CommandProcessor()
     : guest_markers_enabled{BinePs4::IsVkGuestMarkersEnabled()},
       submit_in_flight_tracker{std::make_unique<ZeroCp::ZeroCpInFlightTracker>()} {
+    g_active_cp.store(this, std::memory_order_release);
     thread = std::jthread{[this](std::stop_token stop) { Run(stop); }};
     if (!bb_env_off("BB_STALL_REPORT")) {
         stall_watch = std::jthread{[this](std::stop_token stop) { StallWatch(stop); }};
@@ -317,6 +372,8 @@ CommandProcessor::Work::~Work() {
 }
 
 CommandProcessor::~CommandProcessor() {
+    g_active_cp.store(nullptr, std::memory_order_release);
+    g_active_rasterizer.store(nullptr, std::memory_order_release);
     if (stall_watch.joinable()) {
         stall_watch.request_stop();
         stall_watch.join();
@@ -398,22 +455,30 @@ void CommandProcessor::RunCommands() {
 
 void CommandProcessor::WaitForWork(std::stop_token stop) {
     const auto has_work = [this] { return num_commands || num_submits || submit_done; };
-    // Fences (and GPU idle) wait for work not submitted yet; it goes out once
-    // this thread has had nothing to do for BB_HONEST_IDLE_US (0.2 ms): the guest may be waiting.
+    // Fences and GPU-written labels wait for work not submitted yet; flush once the coalescing
+    // deadline expires (anti-spin-wait safeguard for guest user-space polling loops).
     if (rasterizer && (BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0 ||
                        BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0)) {
-        static const auto idle_wait = std::chrono::microseconds([] {
+        static const auto legacy_idle_wait = std::chrono::microseconds([] {
             const char* env = bb_env("BB_HONEST_IDLE_US");
             return env ? std::strtoll(env, nullptr, 10) : 200ll;
         }());
+        const auto wait_window = SubmitCoalesceEnabled()
+                                     ? std::chrono::microseconds(SubmitCoalesceMaxUs())
+                                     : legacy_idle_wait;
         std::unique_lock lock{submit_mutex};
-        if (!BinePs4::WaitFor(submit_cv, lock, idle_wait, has_work)) {
+        const bool woke = BinePs4::WaitFor(submit_cv, lock, wait_window,
+                                           [&] { return has_work() || stop.stop_requested(); });
+        if (!woke && !stop.stop_requested()) {
             lock.unlock();
             if (BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
                 // The recording thread submits once it gets there (waiting for it to run dry,
                 // tens of ms in heavy scenes, held up the guest's next submission).
                 BinePs4::Render()->rasterizer_request_signal_flush(rasterizer);
             } else {
+                if (SubmitCoalesceEnabled()) {
+                    BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 1);
+                }
                 BinePs4::Render()->rasterizer_flush(rasterizer);
             }
         }
@@ -610,6 +675,9 @@ void CommandProcessor::Run(std::stop_token stop) {
         (BinePs4::GameVk()->on_demand_admit_enabled() == 0);
 
     while (!stop.stop_requested()) {
+        if (rasterizer && g_active_rasterizer.load(std::memory_order_relaxed) != rasterizer) {
+            g_active_rasterizer.store(rasterizer, std::memory_order_release);
+        }
         WaitForWork(stop);
         if (stop.stop_requested()) {
             break;
@@ -755,7 +823,9 @@ void CommandProcessor::Run(std::stop_token stop) {
             // submission before that (reading it after was a use-after-free host fault).
             const u64 done_stamp = work->stamp;
             const u64 after_stamp = done_stamp + 1;
-            if (current_queue == GfxQueueId) {
+            const bool track_zero_cp =
+                ZeroCp::AssemblerEnabled() || ce_pub_wanted.load(std::memory_order_relaxed);
+            if (current_queue == GfxQueueId && track_zero_cp) {
                 std::scoped_lock rmw_lk{rmw_pub_mutex};
                 published_rmw_shadow.gfx_stamp = done_stamp;
                 published_rmw_shadow.vgt_dma_base_hi = regs.reg_array[Reg::VgtDmaBaseHi];
@@ -771,7 +841,7 @@ void CommandProcessor::Run(std::stop_token stop) {
                     published_rmw_shadow.ce_stamp = done_stamp;
                 }
             }
-            if (submit_in_flight_tracker) {
+            if (submit_in_flight_tracker && track_zero_cp) {
                 (void)submit_in_flight_tracker->MarkDecoded(done_stamp);
             }
             std::unique_ptr<ZeroCp::AssembledSubmissionPlan> recycled_plan;
@@ -806,7 +876,8 @@ void CommandProcessor::Run(std::stop_token stop) {
 }
 
 void CommandProcessor::AfterBatch() {
-    if (submit_done) {
+    const bool was_submit_done = submit_done.load(std::memory_order_acquire);
+    if (was_submit_done) {
         if (rasterizer && BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
             // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
             // frame (this thread decodes the next one meanwhile).
@@ -854,11 +925,21 @@ void CommandProcessor::AfterBatch() {
             decoded = num_submits == 0;
         }
         const u64 batch_decode_seq =
-            submit_in_flight_tracker ? submit_in_flight_tracker->CurrentDecodeSeq() : 0;
+            (submit_in_flight_tracker && ZeroCp::AssemblerEnabled())
+                ? submit_in_flight_tracker->CurrentDecodeSeq()
+                : 0;
         // BB_SUBMIT_LOCK=decode: everything is decoded; the next submission need not wait for
         // the GPU (the idle interrupt still does).
         if (BbGnm::SubmitLockOnDecode() && decoded) {
             BbGnm::ReleaseSubmissionLock();
+        }
+        SetMoreQueuedSubmitsHint(num_submits.load(std::memory_order_relaxed));
+        if (SubmitCoalesceEnabled() && !was_submit_done && BbGnm::SubmitLockOnDecode()) {
+            // Intermediate micro-batch boundary: avoid queuing a spurious SignalGpuIdle CPU
+            // callback on bb:GpuSignals and let SubmitCoalescer decide whether to flush now or
+            // arm the anti-spin-wait deadline in WaitForWork.
+            BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
+            return;
         }
         if (pipe_signals) {
             struct IdleSignal {
@@ -895,7 +976,7 @@ void CommandProcessor::AfterBatch() {
             work_retired = true;
         }
     }
-    if (submit_in_flight_tracker) {
+    if (submit_in_flight_tracker && ZeroCp::AssemblerEnabled()) {
         const u64 batch_decode_seq = submit_in_flight_tracker->CurrentDecodeSeq();
         if (batch_decode_seq != 0) {
             submit_in_flight_tracker->RetireDecodedUpTo(batch_decode_seq);

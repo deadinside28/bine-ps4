@@ -324,11 +324,17 @@ void CommandProcessor::BeginGraphics(Work& work) {
     }
 }
 
+void SetMoreQueuedSubmitsHint(u32 count) noexcept;
+bool SubmitCoalesceEnabled() noexcept;
+
 template <bool Profile>
 void CommandProcessor::EndGraphics(Work& work) {
+    const bool coalesce = SubmitCoalesceEnabled();
+    const u32 queued_now = num_submits.load(std::memory_order_relaxed);
+    const u32 more_queued = queued_now > 1u ? queued_now - 1u : 0u;
     // A pending run of recorded same-pass spans is GPU work of this submission: it must execute
-    // before the submission is retired/fenced.
-    if (rasterizer) {
+    // before constant-engine dumps or retirement when coalescing is disabled or the queue drains.
+    if (rasterizer && (!coalesce || work.ce_started || more_queued == 0u)) {
         BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
     }
     // The constant engine's buffer to its end.
@@ -353,6 +359,7 @@ void CommandProcessor::EndGraphics(Work& work) {
         {
             const BinePs4::GameVkProfScope bine_end_submit_prof{
                 BineVkProf::Bucket::EndSubmit};
+            SetMoreQueuedSubmitsHint(more_queued);
             BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
         }
     }
@@ -1311,7 +1318,13 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
             case ZeroCp::PlanOpKind::ReleaseMem: {
                 (void)prepare_self_op(Op::ReleaseMem);
                 const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
-                ReleaseMemory(ReleaseMem::From(body), 0u);
+                const auto release = ReleaseMem::From(body);
+                ReleaseMemory(release, 0u);
+                if (release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64) {
+                    DropReachedFences();
+                    NotePending(release.Address(), release.Value64(),
+                                release.Data() == DataSel::Data32 ? 4 : 8, true);
+                }
                 break;
             }
             case ZeroCp::PlanOpKind::DmaData: {

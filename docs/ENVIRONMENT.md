@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (485)
+## Tuning (489)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -457,6 +457,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_STREAM_SUBMIT` | =1 (experiment): while a guest submission's decode runs long, the work recorded so far goes to an idle GPU at a PM4 packet boundary (no waiting for the submission's end) |
 | `BB_STREAM_SUBMIT_US` | =N (default 300, clamped to 50..1000000): microseconds of decoding without a submission before BB_STREAM_SUBMIT checks the GPU |
 | `BB_SUBMIT_AHEAD` | =N (default 2): a frame's first submissions go straight to the GPU |
+| `BB_SUBMIT_COALESCE` | =0 (default 1): coalesce libSceGnmDriver submission boundaries and track GPU-written labels lock-free in SubmitCoalescer without empty CPU signal callbacks |
+| `BB_SUBMIT_COALESCE_IDLE_MIN_UNITS` | =192 (default): minimum accumulated work units in the open tick before SubmitCoalescer probes scheduler.IsFree for an idle flush |
+| `BB_SUBMIT_COALESCE_MAX_UNITS` | =768 (default): upper bound on recorded work units (draws + dispatches) per open Scheduler tick before SubmitCoalescer forces a Flush |
+| `BB_SUBMIT_COALESCE_MAX_US` | =1500 (default): maximum microseconds an open tick with unflushed GPU labels or work may stay deferred before anti-spin-wait Flush |
 | `BB_SUBMIT_LOCK` | =frame: a frame's last submission decoded under the lock |
 | `BB_SUBMIT_ORDER` | =1: a timeline tick, the submit callback and the ordered submission that signals it under one lock (two producers otherwise may enqueue their submissions in the other order than they took their ticks: the queue signals a lower value after a higher one) |
 | `BB_SUBM_CONSTS` | =1: small read-only constants are not copied into the constant ring but read in place until the submission's EOP (integrated GPUs, needs BB_LAYER_MEMORY; old binder only); =shadow: the copy stays, a sample of the copied bytes is compared against guest memory at bind time and at the submission's EOP, summary every 5 s; default 0 |

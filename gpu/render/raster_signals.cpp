@@ -20,6 +20,10 @@
 #include "bbport_toggles.h"
 #include <pthread.h>
 
+namespace BbCp {
+std::uint32_t MoreQueuedSubmitsHint() noexcept;
+} // namespace BbCp
+
 namespace Vulkan {
 
 void Rasterizer::PublishSignals() {
@@ -49,6 +53,7 @@ void Rasterizer::PublishSignals() {
         for (auto& pending : local_signals) {
             gpu_signals.push_back(std::move(pending));
         }
+        submit_coalescer.SetPendingCpuSignals(static_cast<u32>(gpu_signals.size()));
     }
     local_signals.clear();
     local_signal_count.store(0, std::memory_order_release);
@@ -86,6 +91,7 @@ void Rasterizer::SignalAfterGpu(std::function<void()> signal, VAddr label, u64 v
         }
         was_empty = gpu_signals.empty();
         gpu_signals.push_back({scheduler.CurrentTick(), std::move(signal), label, value});
+        submit_coalescer.SetPendingCpuSignals(static_cast<u32>(gpu_signals.size()));
     }
     // The signal thread waits on the condition only with nothing queued (else it waits for the
     // GPU and takes the rest when it gets back): no notify per fence (~60 a frame).
@@ -122,6 +128,7 @@ void Rasterizer::QueuePassSignals(u64 tick, std::vector<PassTasks::Signal>& sign
         for (auto& pending : signals) {
             gpu_signals.push_back({tick, std::move(pending.signal), pending.label, pending.value});
         }
+        submit_coalescer.SetPendingCpuSignals(static_cast<u32>(gpu_signals.size()));
     }
     signals.clear();
     if (was_empty) {
@@ -182,8 +189,23 @@ bool Rasterizer::HasUnsubmittedSignals() {
     if (local_signal_count.load(std::memory_order_acquire) != 0) {
         return true; // for the current tick, held by the recording thread
     }
+    const u64 cur_tick = scheduler.CurrentTick();
+    if (submit_coalescer.Enabled()) {
+        if (submit_coalescer.HasUnsubmitted(cur_tick)) {
+            return true;
+        }
+        if (game_vk_idle_units_tick == cur_tick && game_vk_idle_units > 0) {
+            return true;
+        }
+        if (HasPendingGameVkSpans()) {
+            return true;
+        }
+        if (submit_coalescer.PendingCpuSignals() == 0) {
+            return false;
+        }
+    }
     std::scoped_lock lk{gpu_signals_mutex};
-    return !gpu_signals.empty() && gpu_signals.back().tick >= scheduler.CurrentTick();
+    return !gpu_signals.empty() && gpu_signals.back().tick >= cur_tick;
 }
 
 std::string Rasterizer::DescribeSignals() {
@@ -237,7 +259,13 @@ bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
     if (size <= sizeof(u64)) {
         u64 value = 0;
         std::memcpy(&value, data, size);
-        SignalAfterGpu([] {}, address, value);
+        if (submit_coalescer.Enabled() && PassTasks::tls_signals == nullptr) {
+            const u64 now_ns =
+                static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+            submit_coalescer.RecordGpuLabel(address, value, scheduler.CurrentTick(), now_ns);
+        } else {
+            SignalAfterGpu([] {}, address, value);
+        }
     }
     return true;
 }
@@ -397,7 +425,13 @@ bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
     buffer_cache.NoteLateCommandWrite(address, &value, num_bytes);
     BbStats::gpu_labels.fetch_add(1, std::memory_order_relaxed);
     // In stream order for WAIT_REG_MEM, and the submission policy (HasUnsubmittedSignals).
-    SignalAfterGpu([] {}, address, value);
+    if (submit_coalescer.Enabled() && PassTasks::tls_signals == nullptr) {
+        const u64 now_ns =
+            static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+        submit_coalescer.RecordGpuLabel(address, value, scheduler.CurrentTick(), now_ns);
+    } else {
+        SignalAfterGpu([] {}, address, value);
+    }
     return true;
 }
 
@@ -427,22 +461,10 @@ void Rasterizer::SubmitForSignals() {
 
 void Rasterizer::SubmitForSignalsNow() {
     const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::SubmitSignals};
-    {
+    if (!submit_coalescer.Enabled() || local_signal_count.load(std::memory_order_acquire) != 0) {
         BB_SECTION(SignalPublish);
         PublishSignals(); // the end of a guest submission
     }
-    static const auto interval = std::chrono::microseconds([] {
-        const char* env = bb_env("BB_HONEST_FLUSH_US");
-        return env ? std::strtoll(env, nullptr, 10) : 2000ll;
-    }());
-    if (!HasUnsubmittedSignals()) {
-        return;
-    }
-    // Batched (one submission per BB_HONEST_FLUSH_US) while the GPU still has work; at once when it
-    // has finished everything submitted: holding the work back then only leaves it idle. Not at
-    // once while draws are queued for this thread (BB_HONEST_IDLE_BACKLOG bytes, default 64 KiB):
-    // it is then what the GPU waits for, and a submission costs it ~65 us (heavy scenes: 13 a
-    // frame; 95 -> 100 FPS with half as many).
     static const bool idle_flush = [] {
         const char* env = bb_env("BB_HONEST_IDLE_FLUSH");
         return !env || env[0] != '0';
@@ -451,6 +473,55 @@ void Rasterizer::SubmitForSignalsNow() {
         const char* env = bb_env("BB_HONEST_IDLE_BACKLOG");
         return env ? std::strtoull(env, nullptr, 10) : u64(64 * 1024);
     }();
+    if (submit_coalescer.Enabled()) {
+        const u64 cur_tick = scheduler.CurrentTick();
+        const u64 now_ns =
+            static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+        const u32 cur_units =
+            (game_vk_idle_units_tick == cur_tick) ? game_vk_idle_units : 0u;
+        const u32 unsub_labels = submit_coalescer.UnsubmittedGpuLabelCount(cur_tick);
+        bool has_cpu_signals = local_signal_count.load(std::memory_order_acquire) != 0;
+        if (!has_cpu_signals && submit_coalescer.PendingCpuSignals() != 0) {
+            std::scoped_lock lk{gpu_signals_mutex};
+            has_cpu_signals = !gpu_signals.empty() && gpu_signals.back().tick >= cur_tick;
+        }
+        BoundaryInputs in{};
+        in.current_tick = cur_tick;
+        in.now_ns = now_ns;
+        in.recorded_units = cur_units;
+        in.unsubmitted_gpu_labels = unsub_labels;
+        in.more_queued_submits = BbCp::MoreQueuedSubmitsHint();
+        in.has_cpu_signals = has_cpu_signals;
+        in.explicit_sync = false;
+        if (idle_flush) {
+            in.is_gpu_idle_fn = [this, cur_tick] {
+                BB_SECTION(SignalFree);
+                return (!draw_pipe || !DrawPipe::OnStageB() ||
+                        draw_pipe->Backlog() < idle_backlog) &&
+                       cur_tick > 0 && scheduler.IsFree(cur_tick - 1);
+            };
+        }
+        const FlushDecision decision = submit_coalescer.DecideBoundary(in);
+        if (decision.action == FlushAction::Defer) {
+            return;
+        }
+        if (decision.reason == FlushReason::GpuIdle) {
+            BbStats::idle_flushes.fetch_add(1, std::memory_order_relaxed);
+        }
+        {
+            BB_SECTION(SignalFlush);
+            Flush();
+        }
+        submit_coalescer.OnFlushed(scheduler.CurrentTick(), now_ns);
+        return;
+    }
+    static const auto interval = std::chrono::microseconds([] {
+        const char* env = bb_env("BB_HONEST_FLUSH_US");
+        return env ? std::strtoll(env, nullptr, 10) : 2000ll;
+    }());
+    if (!HasUnsubmittedSignals()) {
+        return;
+    }
     // BB_HONEST_DRAIN_FLUSH (default on): also at once when the GPU is on the last submission
     // (everything before it finished): it would run dry before the next batch, and the frame's
     // work recorded meanwhile waited for the interval (~1 ms of GPU idle a frame).
@@ -597,6 +668,36 @@ void Rasterizer::FlushForIdleGpuGameVk() {
 }
 
 bool Rasterizer::PendingSignalValue(VAddr address, u64& value) {
+    if (submit_coalescer.Enabled()) {
+        auto* const semaphore = scheduler.GetWorkSemaphore();
+        const u64 completed_tick = semaphore ? semaphore->KnownGpuTick() : 0u;
+        u64 gpu_val = 0;
+        u64 gpu_tick = 0;
+        const bool has_gpu =
+            submit_coalescer.LookupLatestGpuLabel(address, completed_tick, gpu_val, &gpu_tick);
+        if (submit_coalescer.PendingCpuSignals() == 0) {
+            if (has_gpu) {
+                value = gpu_val;
+                return true;
+            }
+            return false;
+        }
+        std::scoped_lock lk{gpu_signals_mutex};
+        for (auto it = gpu_signals.rbegin(); it != gpu_signals.rend(); ++it) {
+            if (it->label == address) {
+                if (!has_gpu || it->tick >= gpu_tick) {
+                    value = it->value;
+                    return true;
+                }
+                break;
+            }
+        }
+        if (has_gpu) {
+            value = gpu_val;
+            return true;
+        }
+        return false;
+    }
     std::scoped_lock lk{gpu_signals_mutex};
     for (auto it = gpu_signals.rbegin(); it != gpu_signals.rend(); ++it) {
         if (it->label == address) {
@@ -655,7 +756,9 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
             }
         }
         semaphore->Refresh();
-        BbTimeline::Note(BbTimeline::GpuDone, semaphore->KnownGpuTick());
+        const u64 known_tick = semaphore->KnownGpuTick();
+        submit_coalescer.OnTickCompleted(known_tick);
+        BbTimeline::Note(BbTimeline::GpuDone, known_tick);
         while (true) {
             std::function<void()> signal;
             {
@@ -669,6 +772,7 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
             signal();
             std::scoped_lock lk{gpu_signals_mutex};
             gpu_signals.pop_front();
+            submit_coalescer.SetPendingCpuSignals(static_cast<u32>(gpu_signals.size()));
         }
     }
 }

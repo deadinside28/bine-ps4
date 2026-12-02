@@ -45,6 +45,10 @@
 
 std::unique_ptr<BbCp::CommandProcessor> liverpool;
 
+namespace BbCp {
+void RequestGuestWaitFlush() noexcept;
+} // namespace BbCp
+
 namespace BbGnm {
 
 bool SubmitFxInitZero(u64 address, u32 bytes) {
@@ -122,6 +126,12 @@ void WaitPreviousFrame() {
     if (pacing.frames_retired >= pacing.frames_submitted) {
         return;
     }
+    lock.unlock();
+    BbCp::RequestGuestWaitFlush();
+    lock.lock();
+    if (pacing.frames_retired >= pacing.frames_submitted) {
+        return;
+    }
     BinePs4::Timeline::Note(BinePs4::Timeline::GuestWaitBegin, pacing.frames_submitted);
     const auto start = std::chrono::steady_clock::now();
     pacing.cv.wait(lock, [] { return pacing.frames_retired >= pacing.frames_submitted; });
@@ -132,6 +142,12 @@ void WaitPreviousFrame() {
 /// BB_SUBMIT_LOCK=gpu: until the GPU went idle after the last sceGnmSubmitDone.
 void WaitGpuIdle() {
     std::unique_lock lock{pacing.mutex};
+    if (!pacing.locked) {
+        return;
+    }
+    lock.unlock();
+    BbCp::RequestGuestWaitFlush();
+    lock.lock();
     if (!pacing.locked) {
         return;
     }
@@ -510,6 +526,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffers(u32 count, u32* dcbs[], u32* 
     }
     Submit(count, const_cast<const u32* const*>(dcbs), dcb_sizes,
            const_cast<const u32* const*>(ccbs), ccb_sizes);
+    BbCp::RequestGuestWaitFlush();
     if (SubmitLockOnDecode()) {
         WaitAfterSubmit();
     }
