@@ -241,19 +241,24 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         } else if (ctx.build.open) {
             ctx.build.delta.CommitDraw();
             const u32 draw_dwords = 1u + body_words;
-            if (ctx.build.pending_dwords == 0) {
-                ctx.build.committed_first_word = packet[0];
-                ctx.build.pending_hash =
-                    HashPacketDwordsStep(kPacketHashInit, packet, draw_dwords);
-                ctx.build.pending_dwords = draw_dwords;
+            if (!HookDirectOn() || ctx.build.committed_hash != 0 || ctx.build.pending_hash != 0) {
+                if (ctx.build.pending_dwords == 0) {
+                    ctx.build.committed_first_word = packet[0];
+                    ctx.build.pending_hash =
+                        HashPacketDwordsStep(kPacketHashInit, packet, draw_dwords);
+                    ctx.build.pending_dwords = draw_dwords;
+                } else {
+                    ctx.build.pending_hash =
+                        HashPacketDwordsStep(ctx.build.pending_hash, packet, draw_dwords);
+                    ctx.build.pending_dwords += draw_dwords;
+                }
+                ctx.build.committed_hash = ctx.build.pending_hash;
+                ctx.build.committed_dwords = ctx.build.pending_dwords;
+                ctx.build.committed_last_word = packet[draw_dwords - 1];
             } else {
-                ctx.build.pending_hash =
-                    HashPacketDwordsStep(ctx.build.pending_hash, packet, draw_dwords);
                 ctx.build.pending_dwords += draw_dwords;
+                ctx.build.committed_dwords = ctx.build.pending_dwords;
             }
-            ctx.build.committed_hash = ctx.build.pending_hash;
-            ctx.build.committed_dwords = ctx.build.pending_dwords;
-            ctx.build.committed_last_word = packet[draw_dwords - 1];
         }
         return true;
     }
@@ -292,21 +297,26 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             }
             ctx.build.delta.CommitDraw();
             const u32 draw_dwords = 1u + body_words;
-            if (ctx.build.pending_dwords == 0) {
-                // This draw opened the span at packet_addr. BeginSpan reset the digest, so the
-                // base seed is exactly what a full run over [start_addr, ...) hashes.
-                ctx.build.committed_first_word = packet[0];
-                ctx.build.pending_hash =
-                    HashPacketDwordsStep(kPacketHashInit, packet, draw_dwords);
-                ctx.build.pending_dwords = draw_dwords;
+            if (!HookDirectOn() || ctx.build.committed_hash != 0 || ctx.build.pending_hash != 0) {
+                if (ctx.build.pending_dwords == 0) {
+                    // This draw opened the span at packet_addr. BeginSpan reset the digest, so the
+                    // base seed is exactly what a full run over [start_addr, ...) hashes.
+                    ctx.build.committed_first_word = packet[0];
+                    ctx.build.pending_hash =
+                        HashPacketDwordsStep(kPacketHashInit, packet, draw_dwords);
+                    ctx.build.pending_dwords = draw_dwords;
+                } else {
+                    ctx.build.pending_hash = HashPacketDwordsStep(ctx.build.pending_hash, packet,
+                                                                  draw_dwords);
+                    ctx.build.pending_dwords += draw_dwords;
+                }
+                ctx.build.committed_hash = ctx.build.pending_hash;
+                ctx.build.committed_dwords = ctx.build.pending_dwords;
+                ctx.build.committed_last_word = packet[draw_dwords - 1];
             } else {
-                ctx.build.pending_hash = HashPacketDwordsStep(ctx.build.pending_hash, packet,
-                                                              draw_dwords);
                 ctx.build.pending_dwords += draw_dwords;
+                ctx.build.committed_dwords = ctx.build.pending_dwords;
             }
-            ctx.build.committed_hash = ctx.build.pending_hash;
-            ctx.build.committed_dwords = ctx.build.pending_dwords;
-            ctx.build.committed_last_word = packet[draw_dwords - 1];
         }
         return true;
     }
@@ -368,8 +378,12 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             stream.preamble.Clear();
         } else {
             const u32 count = 1u + body_words;
-            ctx.build.pending_hash =
-                HashPacketDwordsStep(ctx.build.pending_hash, packet, count);
+            const bool hash_span =
+                !HookDirectOn() || ctx.build.committed_hash != 0 || ctx.build.pending_hash != 0;
+            if (hash_span) {
+                ctx.build.pending_hash =
+                    HashPacketDwordsStep(ctx.build.pending_hash, packet, count);
+            }
             ctx.build.pending_dwords += count;
             if (op == BbCp::Op::SetContextReg && body_words >= 1 &&
                 IsTargetHintReg(BbCp::Bank::Context + (packet[1] & 0xFFFF))) {
@@ -387,9 +401,11 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
                         },
                         [&](u32 slot) { ctx.build.cmdbuf.endQuery(qpool, slot); });
                     ctx.build.delta.CommitDraw();
-                    ctx.build.committed_hash = ctx.build.pending_hash;
+                    if (hash_span) {
+                        ctx.build.committed_hash = ctx.build.pending_hash;
+                        ctx.build.committed_last_word = packet[count - 1];
+                    }
                     ctx.build.committed_dwords = ctx.build.pending_dwords;
-                    ctx.build.committed_last_word = packet[count - 1];
                     ctx.build.span.dwords = ctx.build.pending_dwords;
                     ctx.build.span.end_cmdptr = packet_addr + u64(count) * 4;
                 } else {
@@ -598,8 +614,11 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
             if (is_active && ctx.build.open) {
                 if (reinterpret_cast<u64>(at) ==
                     ctx.build.span.start_addr + u64(ctx.build.pending_dwords) * 4) {
-                    ctx.build.pending_hash =
-                        HashPacketDwordsStep(ctx.build.pending_hash, at, 1);
+                    if (!HookDirectOn() || ctx.build.committed_hash != 0 ||
+                        ctx.build.pending_hash != 0) {
+                        ctx.build.pending_hash =
+                            HashPacketDwordsStep(ctx.build.pending_hash, at, 1);
+                    }
                     ++ctx.build.pending_dwords;
                 } else {
                     CloseSpanOther(ctx, OtherClose::NonContig);
@@ -2914,8 +2933,10 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
         }
     } else {
         if (zero_cp_asm) {
-            std::vector<BbCp::ZeroCp::ZeroCpSpanSlice> slices;
-            std::vector<BbCp::ZeroCp::SpanZeroCpSummary> summaries;
+            static thread_local std::vector<BbCp::ZeroCp::ZeroCpSpanSlice> slices;
+            static thread_local std::vector<BbCp::ZeroCp::SpanZeroCpSummary> summaries;
+            slices.clear();
+            summaries.clear();
             static thread_local std::vector<u64> pending_shadow_draws;
             pending_shadow_draws.clear();
             const bool collect_shadow = zero_cp_switch && ShadowSkipEnabled();

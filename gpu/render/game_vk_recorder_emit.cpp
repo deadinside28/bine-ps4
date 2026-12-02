@@ -1456,6 +1456,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             const bool use_preamble = RangeSkipEnabled() && stream.preamble.dwords != 0 &&
                                       stream.preamble.end_addr == packet_addr;
             const u64 span_start = use_preamble ? stream.preamble.start_addr : packet_addr;
+            const u32 preamble_first_word = use_preamble ? stream.preamble.first_word : 0u;
             if (!BeginSpan(ctx, *pub, formats, env, span_start, *effective)) {
                 stream.preamble.Clear();
                 return reject_fate(ZeroAbInlineReason::RecOther);
@@ -1498,7 +1499,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 stream.preamble.Clear();
             }
             ctx.build.span.expected_first_header =
-                (3u << 30) | (((body_words - 1u) & 0x3FFFu) << 16) | (u32(op) << 8);
+                use_preamble
+                    ? preamble_first_word
+                    : ((3u << 30) | (((body_words - 1u) & 0x3FFFu) << 16) | (u32(op) << 8));
         }
 
         if (!ReserveSlot(ctx, slot)) {
