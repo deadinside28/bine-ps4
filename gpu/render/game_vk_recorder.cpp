@@ -1505,6 +1505,19 @@ void WithRawCmdbufDirect(u64 raw_handle, u32 packet_bytes, u32 hook_id, bool pas
     if (s->walk_begin != 0 && ptr >= s->walk_begin && ptr < s->walk_cursor) {
         return;
     }
+    if (!HookDirectEnabled() && !HookDirectVerify()) {
+        if (is_reset_packet) {
+            if (s == ctx->streams.active) {
+                CloseSpan(*ctx, CloseReason::ClearState);
+            }
+            s->preamble.Clear();
+            s->walk_lost = false;
+            s->InvalidateDirtyFast();
+        } else {
+            WalkToStream(*ctx, *s, ptr);
+        }
+        return;
+    }
 
     // Verification modes keep `s` on the pure PM4 `WalkTo` oracle while `HookDirectVerify` also
     // feeds `s->hook_direct` so direct HLE helpers are continuously verified against `WalkTo`.

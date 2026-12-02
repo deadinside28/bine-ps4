@@ -489,17 +489,21 @@ struct DcbStream {
         const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
         for (u32 bit = word; bit <= last; ++bit) {
             const bool was_known = Has(bit);
-            const bool in_snap = InSnapshotRanges(bit);
+            const u16 info = kRegDirtyInfoTable[bit];
+            const bool in_snap = (info & kRegInfoInSnapBit) != 0;
             const bool is_static =
-                in_snap && StaticSeedWordMask(bit, true, false, false, false, false,
-                                              dynamic_tmask_active) != 0;
-            // When `caller_tracks_static_dirty` is true (`ApplyToShadow`), an already-known mixed
-            // word (e.g. PA_SU_SC_MODE_CNTL depth-bias/cull or intra-class VGT_PRIMITIVE_TYPE) must
-            // NOT set kDirtyStaticRegs unless its static bits actually changed!
-            const bool dirty_as_static =
-                is_static && (!was_known || !caller_tracks_static_dirty);
-            dirty_flags |= ClassifyRegWordDirty(bit, in_snap, dirty_as_static,
-                                                dynamic_tmask_active, db_ctl_keeps_pass);
+                (info & kRegInfoStaticBit) != 0 && (!dynamic_tmask_active || bit != 0xA08Eu);
+            u32 d = info & 0xFFu;
+            if (in_snap) {
+                if (is_static && was_known && caller_tracks_static_dirty) {
+                    d = (d & ~kDirtyStaticRegs) | kDirtyDynamicRegs;
+                } else if (bit == 0xA08Eu && dynamic_tmask_active) {
+                    d = (d & ~(kDirtyStaticRegs | kDirtyPassTargets)) | kDirtyDynamicRegs;
+                } else if (bit == 0xA000u && db_ctl_keeps_pass) {
+                    d &= ~kDirtyPassTargets;
+                }
+            }
+            dirty_flags |= d;
             known[bit / 64] |= u64{1} << (bit % 64);
             if (!was_known && in_snap) {
                 written_snapshot_words.push_back(bit);
