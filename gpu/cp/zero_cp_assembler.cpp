@@ -1462,6 +1462,21 @@ void SetAssemblerModeForTest(AssemblerMode mode) noexcept {
     g_asm_mode_override.store(static_cast<int>(mode), std::memory_order_relaxed);
 }
 
+std::atomic<int> g_allow_unmet_wait_override{-1};
+
+bool AllowUnmetWaitEnabled() noexcept {
+    const int ov = g_allow_unmet_wait_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool enabled = !bb_env_off("BB_ZERO_CP_ALLOW_UNMET_WAIT");
+    return enabled;
+}
+
+void SetAllowUnmetWaitForTest(bool enabled) noexcept {
+    g_allow_unmet_wait_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
 const char* UncoveredReasonName(UncoveredReason r) noexcept {
     switch (r) {
     case UncoveredReason::None: return "None";
@@ -1646,6 +1661,7 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
     };
 
     bool saw_compute_dispatch = false;
+    bool has_unmet_wait = false;
 
     const auto build_ib_frame = [&](std::uint64_t ib_addr, std::uint32_t ib_dwords,
                                     std::uint8_t new_depth, DcbWalkFrame& out_frame) -> bool {
@@ -2025,6 +2041,10 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
                 }
 
                 case Op::Nop:
+                    if (sbw >= 1u && sbody[0] == kReplacedPm4Magic) {
+                        ++out_plan.replaced_nop_packets;
+                    }
+                    break;
                 case Op::ContextControl:
                 case Op::AcquireMem:
                 case Op::PfpSyncMe:
@@ -2168,6 +2188,10 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
 
         switch (op) {
         case Op::Nop: {
+            if (body_words >= 1u && body[0] == kReplacedPm4Magic) {
+                ++out_plan.replaced_nop_packets;
+                break;
+            }
             if (body_words >= 2u) {
                 const std::uint32_t payload = body[0];
                 if (payload == kPatchedFlipPayload) {
@@ -2287,6 +2311,10 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
             }
             if (pred.active && !opts.allow_predication) {
                 finish(UncoveredReason::PredicationActive, i, u32(op));
+                return;
+            }
+            if (pred.active && has_unmet_wait && opts.reject_unmet_waits) {
+                finish(UncoveredReason::UnmetWaitLabel, i, u32(op));
                 return;
             }
             push_plan_op(
@@ -2498,6 +2526,10 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
             }
             if (!opts.allow_cond_exec) {
                 finish(UncoveredReason::CondExec, i, u32(op));
+                return;
+            }
+            if (has_unmet_wait && opts.reject_unmet_waits) {
+                finish(UncoveredReason::UnmetWaitLabel, i, u32(op));
                 return;
             }
             const std::uint64_t cond_addr = ReadAddr64(body[0], body[1], 16u, ~0x3u);
@@ -3020,8 +3052,15 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
                 if (!have_val ||
                     (!high_guest_addr &&
                      !EvalWaitCompare(cmp_func, cur_val & mask_val, ref_val & mask_val))) {
-                    finish(UncoveredReason::UnmetWaitLabel, i, u32(op));
-                    return;
+                    if (AllowUnmetWaitEnabled()) {
+                        // RunZeroCpPlan natively handles Status::Wait on PlanOpKind::WaitRegMem.
+                        // Only reject if a subsequent CondExec or active SetPredication in this
+                        // submission attempts host-side memory evaluation after this wait.
+                        has_unmet_wait = true;
+                    } else {
+                        finish(UncoveredReason::UnmetWaitLabel, i, u32(op));
+                        return;
+                    }
                 }
             }
             seg.FlushAll(out_plan, word_off, cur_slice_info);

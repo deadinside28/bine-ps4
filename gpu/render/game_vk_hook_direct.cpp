@@ -652,6 +652,10 @@ void WalkPm4Gap(HookDirectStream& hd, u64 from, u64 to) noexcept {
         }
         if (cls == PacketClass::Packet) {
             const BbCp::Op op = BbCp::Header{at[0]}.Opcode();
+            if (op == BbCp::Op::Nop && body_words >= 1u && at[1] == kReplacedPm4Magic) {
+                at += 1 + body_words;
+                continue;
+            }
             if (op == BbCp::Op::IndirectBuffer || op == BbCp::Op::CondExec) {
                 hd.shadow_lost = true;
                 g_hd_uncovered_ops.fetch_add(1, std::memory_order_relaxed);

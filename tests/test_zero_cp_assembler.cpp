@@ -482,9 +482,27 @@ void TestFallbackVerdictsAndNonBlockingQueue() {
             .hook_id = 1u,
         });
         EmitPkt(dcb, Op::WaitRegMem, {0x12u, u32(va), u32(va >> 32), 1u, 0xFFFFFFFFu, 10u});
-        AssembledSubmissionPlan plan{};
-        AssembleSubmissionPlan(0x1000, dcb, {}, {}, hooks, ce, opts, plan);
-        assert(plan.uncovered == UncoveredReason::UnmetWaitLabel);
+        {
+            AssembledSubmissionPlan plan{};
+            AssembleSubmissionPlan(0x1000, dcb, {}, {}, hooks, ce, opts, plan);
+            assert(plan.Covered());
+        }
+        {
+            SetAllowUnmetWaitForTest(false);
+            AssembledSubmissionPlan plan{};
+            AssembleSubmissionPlan(0x1000, dcb, {}, {}, hooks, ce, opts, plan);
+            assert(plan.uncovered == UncoveredReason::UnmetWaitLabel);
+            SetAllowUnmetWaitForTest(true);
+        }
+        {
+            std::vector<u32> dcb_cond = dcb;
+            EmitPkt(dcb_cond, Op::CondExec, {0x10000u, 0u, 0u, 4u});
+            auto opts_cond = opts;
+            opts_cond.allow_cond_exec = true;
+            AssembledSubmissionPlan plan{};
+            AssembleSubmissionPlan(0x1000, dcb_cond, {}, {}, hooks, ce, opts_cond, plan);
+            assert(plan.uncovered == UncoveredReason::UnmetWaitLabel);
+        }
     }
 
     {
@@ -1306,13 +1324,19 @@ void TestStage4InterSubmissionInFlightTrackerAndHazards() {
             {0x14u, (2u << 29), u32(asc_va), u32(asc_va >> 32), 1u, 0u});
     tracker.RecordComputeSubmission(5ull, acb, 40u, 0x1000ull);
 
-    // While ASC stamp 5 is unretired, GFX `WaitRegMem` and `CondExec` on `asc_va` MUST reject!
+    // While ASC stamp 5 is unretired, GFX `WaitRegMem` on `asc_va` is covered when
+    // BB_ZERO_CP_ALLOW_UNMET_WAIT=1 (RunZeroCpPlan waits via Status::Wait), and rejects as
+    // UnmetWaitLabel when BB_ZERO_CP_ALLOW_UNMET_WAIT=0.
     std::vector<u32> asc_wait_dcb;
     EmitPkt(asc_wait_dcb, Op::WaitRegMem,
             {0x12u, u32(asc_va), u32(asc_va >> 32), 1u, 0xFFFFFFFFu, 10u});
     AssembledSubmissionPlan asc_wait_plan{};
     AssembleSubmissionPlan(page_va + 0xA80, asc_wait_dcb, {}, {}, {}, ce, opts, asc_wait_plan);
+    assert(asc_wait_plan.Covered());
+    SetAllowUnmetWaitForTest(false);
+    AssembleSubmissionPlan(page_va + 0xA80, asc_wait_dcb, {}, {}, {}, ce, opts, asc_wait_plan);
     assert(!asc_wait_plan.Covered() && asc_wait_plan.uncovered == UncoveredReason::UnmetWaitLabel);
+    SetAllowUnmetWaitForTest(true);
 
     // Simulate GPU retiring stamps 1..5: guest RAM receives `1` at `asc_va`, tracker prunes all!
     *reinterpret_cast<u64*>(asc_va) = 1ull;

@@ -158,4 +158,63 @@ bool InstallFastGuestEntryHook(void* address, std::span<const std::uint8_t> expe
     });
 }
 
+bool InstallFastGuestReplaceHook(void* address, std::span<const std::uint8_t> expected,
+                                 std::uint64_t tag, FastEntryReplacer replacer) {
+    // Identical frame layout to InstallFastGuestEntryHook so FastXmmU32(args, idx) works unchanged:
+    // [rsp + 0 .. 127] = xmm0-7, [rsp + 128 .. 175] = FastEntryArgs (rdi..r9), [rsp + 176] = rax.
+    constexpr int XmmBytes = 8 * 16;
+    constexpr int ArgsOffset = XmmBytes;
+    constexpr int RaxOffset = ArgsOffset + int(sizeof(FastEntryArgs));
+    constexpr int Frame = RaxOffset + 8;
+    static_assert(Frame % 16 == 8);
+    if (!replacer || expected.size() < 5) {
+        return false;
+    }
+    // The replacer may dynamically return skip_orig == 0 (e.g. CommandBuffer overflow needing
+    // guest m_callback), which falls through into the relocated original prologue.
+    if (!FastEntryPrologueSafe(static_cast<const std::uint8_t*>(address), expected.size())) {
+        std::fprintf(stderr, "Fast replace hook at %p: the prologue reads the flags or r10/r11\n",
+                     address);
+        return false;
+    }
+    return InstallTrampoline(address, expected, 0, [&](Xbyak::CodeGenerator& t) {
+        const std::array<std::pair<Xbyak::Reg64, int>, 7> saved_regs{{
+            {rdi, ArgsOffset + int(offsetof(FastEntryArgs, rdi))},
+            {rsi, ArgsOffset + int(offsetof(FastEntryArgs, rsi))},
+            {rdx, ArgsOffset + int(offsetof(FastEntryArgs, rdx))},
+            {rcx, ArgsOffset + int(offsetof(FastEntryArgs, rcx))},
+            {r8, ArgsOffset + int(offsetof(FastEntryArgs, r8))},
+            {r9, ArgsOffset + int(offsetof(FastEntryArgs, r9))},
+            {rax, RaxOffset},
+        }};
+        t.lea(rsp, ptr[rsp - Frame]);
+        for (const auto& [reg, off] : saved_regs) {
+            t.mov(qword[rsp + off], reg);
+        }
+        for (int i = 0; i < 8; ++i) {
+            t.movaps(xword[rsp + i * 16], Xbyak::Xmm(i));
+        }
+        t.mov(rdi, tag);
+        t.lea(rsi, ptr[rsp + ArgsOffset]);
+        t.mov(rax, reinterpret_cast<std::uint64_t>(replacer));
+        t.call(rax);
+        // System V ABI: FastReplaceOutcome returned in (rax = ret_rax, rdx = skip_orig).
+        for (int i = 0; i < 8; ++i) {
+            t.movaps(Xbyak::Xmm(i), xword[rsp + i * 16]);
+        }
+        Xbyak::Label run_original;
+        t.test(rdx, rdx);
+        t.jz(run_original);
+        // Fast replace path (skip_orig != 0): return ret_rax directly to guest caller.
+        t.lea(rsp, ptr[rsp + Frame]);
+        t.ret();
+        // Fallback path (skip_orig == 0): restore entry GPRs and fall through into original code.
+        t.L(run_original);
+        for (const auto& [reg, off] : saved_regs) {
+            t.mov(reg, qword[rsp + off]);
+        }
+        t.lea(rsp, ptr[rsp + Frame]);
+    });
+}
+
 } // namespace Core

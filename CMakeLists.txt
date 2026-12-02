@@ -738,6 +738,16 @@ if (_bine_ps4_full_engine)
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
     add_test(NAME compute-dispatch-cache-test COMMAND compute-dispatch-cache-test)
 
+    add_executable(gnm-dcb-replace-test
+        tests/test_gnm_dcb_replace.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(gnm-dcb-replace-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(gnm-dcb-replace-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(gnm-dcb-replace-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME gnm-dcb-replace-test COMMAND gnm-dcb-replace-test)
+
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)
         set_target_properties(bb-probe PROPERTIES

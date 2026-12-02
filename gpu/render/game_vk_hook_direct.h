@@ -17,6 +17,9 @@
 
 namespace Vulkan::GameVkDirect {
 
+/// Magic word stored in word[1] of an 8-byte IT_NOP guard emitted by fast libGnm DCB replace.
+inline constexpr u32 kReplacedPm4Magic = 0x6875BEEFu;
+
 enum class HookDirectMode : u8 { Off, On, Verify };
 
 [[nodiscard]] HookDirectMode GetHookDirectMode() noexcept;

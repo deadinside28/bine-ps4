@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (492)
+## Tuning (495)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -267,6 +267,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_LIVE_BUDGET` | =0: texture cache marks from the startup budget instead of the driver's current one |
 | `BB_GC_PRESSURE_IDLE_SECONDS` | =N (default 5): the same under memory pressure |
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
+| `BB_GNM_DCB_REPLACE` | =0 (default) / =1 / fast_pm4 / =state / =elide: enable fast Xbyak replace trampolines for covered libGnm DCB/CCB/ACB methods when BB_GAME_VK_DIRECT_HOOK_DIRECT=1 and BB_ZERO_CP_ASSEMBLER=1 |
+| `BB_GNM_DCB_REPLACE_NOP_GUARD` | =0 (default 1): write an 8-byte PM4 IT_NOP guard header (magic 0x6875BEEF) at the start of each elided command-buffer slice in BB_GNM_DCB_REPLACE=elide mode for fallback safety |
 | `BB_GNM_DIRECT_CONSTS` | =0: off; =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B), forced on discrete GPUs too; =uma (default): the same only where small reads are in place (integrated/UMA); =shadow keeps the ring copy and samples the decision |
 | `BB_GNM_LIB_ADMIT_CONTRACTS` | =0/1 (default 0, on in the BB_V2_READY=full preset, with BB_V2_READY): O(1) Ready draw admission contracts from intercepted libGnm and libc. A table that lies in the submitted command buffer, a called buffer, or a slice dcb.allocateFromCommandBuffer handed out (recorded per frame epoch, forgotten two GPU frame boundaries later or when a mapping goes away) is admitted without the 64 KiB mprotect trap, the chunk epoch or the global GPU-write counter, judged over the span the draw reads from it; it is refused if a GPU command write (WRITE_DATA/DMA/COPY/labels/clocks, exact page bitmap, noted before the write lands) or a CE dump (64-byte lines, tainted from the submission's CCB walk, which writes no guest memory) touched it, asked again after the admission read the table and again at BeginDraw. External pointers keep full trap protection. Game-thread T#/S# hooks prewarm pure derivations from a guarded read of the sharp. =0 keeps the prior path: the only code that runs without the flag is one relaxed-atomic test, plus the constant engine now handling SET_BASE/DUMP_CONST_RAM_OFFSET instead of aborting |
 | `BB_GNM_READY_LIB_TICKET_FAST` | =0/1 (default 1): batch g_lib_set_regs diagnostic counter updates in a 4-byte TLS counter on NoteLibSetReg hits to eliminate cross-core atomic cache-line ping-pong while preserving ticket visibility for ConsumeLibSetReg; =0 keeps per-hit global atomic increments |
@@ -610,6 +612,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 | `BB_ZERO_CP` | =0 (default) / =dry_run / =1: convenience alias for BB_ZERO_CP_ASSEMBLER when BB_ZERO_CP_ASSEMBLER is unset |
+| `BB_ZERO_CP_ALLOW_UNMET_WAIT` | =0 (default 1): allow unmet WaitRegMem labels inside Zero-CP plans (handled natively by RunZeroCpPlan Status::Wait) unless followed by CondExec or active SetPredication in the same submission |
 | `BB_ZERO_CP_ASSEMBLER` | =0 (default) / =dry_run / =1: run SubmitGfx Zero-CP assembler with versioned CCB constant-RAM snapshots and uncovered-packet fallback (=dry_run verifies all 5 state domains against live CommandProcessor execution; =1 bypasses PM4 walk on covered submissions; falls back to BB_ZERO_CP when unset) |
 | `BB_ZERO_CP_IDLE_SLEEP` | =0 (default 1 with BB_ZERO_CP_ASSEMBLER=1): skip the 200 us busy-spin on bb:GpuComm in WaitForWork so bb:GpuComm sleeps immediately on submit_cv on covered frames |
 | `BB_ZERO_CP_MAX_QUEUE` | =64 (default): bounded non-blocking capacity of ZeroCpSubmitQueue before clean fallback to CommandProcessor |

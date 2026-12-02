@@ -31,11 +31,19 @@ enum class AssemblerMode : std::uint8_t {
     On = 2,
 };
 
+/// Magic word stored in word[1] of an 8-byte IT_NOP guard emitted by fast libGnm DCB replace.
+inline constexpr std::uint32_t kReplacedPm4Magic = 0x6875BEEFu;
+
 [[nodiscard]] AssemblerMode GetAssemblerMode() noexcept;
 [[nodiscard]] bool AssemblerEnabled() noexcept;
 [[nodiscard]] bool AssemblerDryRun() noexcept;
 [[nodiscard]] bool AssemblerSwitchOn() noexcept;
 void SetAssemblerModeForTest(AssemblerMode mode) noexcept;
+
+/// BB_ZERO_CP_ALLOW_UNMET_WAIT (default 1): allow unmet WaitRegMem in Zero-CP plans unless a
+/// subsequent CondExec or active SetPredication in the same submission depends on GPU-written RAM.
+[[nodiscard]] bool AllowUnmetWaitEnabled() noexcept;
+void SetAllowUnmetWaitForTest(bool enabled) noexcept;
 
 enum class UncoveredReason : std::uint8_t {
     None = 0,
@@ -423,6 +431,7 @@ struct AssembledSubmissionPlan {
     std::uint32_t predicated_skipped = 0;
     std::uint32_t summarized_spans = 0;
     std::uint32_t summarized_dwords = 0;
+    std::uint32_t replaced_nop_packets = 0;
     bool had_clear_state = false;
     bool has_final_indirect_args = false;
     bool final_predication_active = false;
@@ -490,6 +499,7 @@ struct AssembledSubmissionPlan {
         predicated_skipped = 0;
         summarized_spans = 0;
         summarized_dwords = 0;
+        replaced_nop_packets = 0;
         had_clear_state = false;
         has_final_indirect_args = false;
         final_predication_active = false;
