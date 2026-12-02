@@ -79,7 +79,7 @@ void WriteImages(Serialization::Writer& writer,
         writer.Write(u32(image.dim));
         writer.Write(u32(image.arrayed) | (u32(image.cube) << 1) | (u32(image.sample) << 2) |
                      (u32(image.is_srgb) << 4) | (u32(image.num_conversion) << 5) |
-                     (u32(image.storage_swizzle) << 8));
+                     (u32(image.storage_swizzle) << 8) | (u32(image.single_mip) << 20));
     }
 }
 
@@ -106,6 +106,7 @@ void ReadImages(Serialization::Reader& reader,
         image.is_srgb = (flags & 16u) != 0;
         image.num_conversion = Gcn::NumberConversion((flags >> 5) & 7u);
         image.storage_swizzle = u16((flags >> 8) & 0xFFFu);
+        image.single_mip = (flags & (1u << 20)) != 0;
         out.push_back(image);
     }
 }

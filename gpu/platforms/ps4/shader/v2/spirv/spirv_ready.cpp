@@ -948,7 +948,7 @@ void Ps4SpirvContext::DeclareReadyCache() {
     module_.Name(ready_cache_page_var_, "ready_cache_page");
     ready_cache_base_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
     module_.Name(ready_cache_base_var_, "ready_cache_base");
-    if (ready_->one_walk) {
+    if (ready_->one_walk && ready_read_result_var_.value == 0) {
         // Declared here with the other Function OpVariables: the spill selection writes the
         // answer on both arms and the merge reads it back.
         ready_read_result_var_ = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
@@ -1120,6 +1120,34 @@ Sirit::Id Ps4SpirvContext::ReadyRead(Sirit::Id address, u32 bytes, bool uniform)
         result = module_.OpLoad(u32_type, ready_read_result_var_);
         // The selection split the IR block: an edge that named this block leaves from the merge.
         SetBlockExitLabel(CurrentBlock(), merge_label);
+    } else if (bytes > 1 && !bb_env_off("BB_V2_READY_GUARD_SECOND_DWORD") &&
+               ready_read_result_var_.value != 0) {
+        // Guard the second aligned access behind a spill check so aligned dword/halfword
+        // reads avoid translating and loading the next dword unconditionally.
+        const auto spills = module_.OpUGreaterThan(T(Basic::Bool), byte, ConstU32(4u - bytes));
+        const auto spill_label = module_.OpLabel();
+        const auto merge_label = module_.OpLabel();
+        module_.OpStore(ready_read_result_var_, result);
+        module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(spills, spill_label, merge_label);
+        AddLabel(spill_label);
+        if (CurrentBlock() != Ir::NoBlock) {
+            SetBlockExitLabel(CurrentBlock(), spill_label);
+        } else {
+            SetEntryLabel(spill_label);
+        }
+        const auto next = module_.OpIAdd(u64_type, aligned, ConstU64(4));
+        const auto high = cached ? ReadyCachedWord(next)
+                                 : module_.OpFunctionCall(u32_type, ready_read_fn_, next);
+        module_.OpStore(ready_read_result_var_, CombineDwords(low, high, shift));
+        module_.OpBranch(merge_label);
+        AddLabel(merge_label);
+        result = module_.OpLoad(u32_type, ready_read_result_var_);
+        if (CurrentBlock() != Ir::NoBlock) {
+            SetBlockExitLabel(CurrentBlock(), merge_label);
+        } else {
+            SetEntryLabel(merge_label);
+        }
     } else if (bytes > 1) {
         // The second aligned access translates its own page, so an unaligned read crossing a
         // page boundary never assumes physically contiguous guest pages.

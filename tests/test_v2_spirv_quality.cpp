@@ -568,6 +568,150 @@ int main() {
     TestPhase1ComputeWaveSyncAndBallot();
     TestPhase1TableBdaAndBindless();
 
+    // Phase 2a: Dead-component BUFFER_LOAD_DWORDX4 (word 0 emits only live word 3!).
+    {
+        auto ld4 = Make("BUFFER_LOAD_DWORDX4", Encoding::MUBUF, InstCategory::VectorMemory);
+        ld4.control.mubuf.offen = 1;
+        ld4.control.mubuf.count = 4;
+        Dst(ld4, 0, OperandField::VectorGPR, 1);
+        Src(ld4, 0, OperandField::VectorGPR, 0);
+        Src(ld4, 1, OperandField::ScalarGPR, 4);
+        Src(ld4, 2, OperandField::ConstZero, 0);
+        auto st1 = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+        st1.control.mubuf.offen = 1;
+        st1.control.mubuf.count = 1;
+        Src(st1, 0, OperandField::VectorGPR, 4); // only word 3 (v4) is live
+        Src(st1, 1, OperandField::VectorGPR, 0);
+        Src(st1, 2, OperandField::ScalarGPR, 8);
+        Src(st1, 3, OperandField::ConstZero, 0);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{ld4, st1, end};
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(insts, cfg, ir, plan), "Phase2 dead-word load pipeline");
+        Spirv::ComputeInfo cinfo{};
+        cinfo.num_thread = {64u, 1u, 1u};
+        std::vector<u32> words_live, words_all;
+        Spirv::Error err;
+        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Compute, words_live, &err, nullptr, 64u, &cinfo),
+               "Phase2 live-mask load generates");
+        ValidateSpirvModule(words_live, "Phase2_DeadWordLoad_Opt");
+        {
+            ScopedEnv rb{"BB_V2_MEM_LIVE_WIDE", "0"};
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Compute, words_all, &err, nullptr, 64u, &cinfo),
+                   "Phase2 rollback load generates");
+            ValidateSpirvModule(words_all, "Phase2_DeadWordLoad_Rollback");
+        }
+        Expect(CountOpcode(words_live, spv::Op::OpLoad) + 3u <= CountOpcode(words_all, spv::Op::OpLoad),
+               "BB_V2_MEM_LIVE_WIDE skips 3 dead dword loads while word 0 still emits word 3");
+    }
+    // Phase 2b: IMAGE_GATHER4_LZ dead-channel skip + single-mip native OpImageGather.
+    {
+        auto g4 = Make("IMAGE_GATHER4_LZ", Encoding::MIMG, InstCategory::VectorMemory);
+        g4.control.mimg.dmask = 0x1u;
+        g4.control.mimg.mod = GcnV2::MimgModifiersOf("IMAGE_GATHER4_LZ");
+        g4.control.mimg.da = 0;
+        Dst(g4, 0, OperandField::VectorGPR, 2);
+        Src(g4, 0, OperandField::VectorGPR, 0);
+        Src(g4, 2, OperandField::ScalarGPR, 4);
+        Src(g4, 3, OperandField::ScalarGPR, 12);
+        auto ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        ex.control.exp.target = 0;
+        ex.control.exp.en = 0x1u;
+        ex.control.exp.done = 1;
+        ex.control.exp.vm = 1;
+        Src(ex, 0, OperandField::VectorGPR, 2);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{g4, ex, end};
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(insts, cfg, ir, plan), "Phase2 GatherLZ pipeline");
+        Spirv::FragmentStageInfo f_multi{};
+        std::vector<u32> w_opt, w_old, w_native;
+        Spirv::Error err;
+        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_opt, &err, nullptr, 64u,
+                               nullptr, nullptr, nullptr, 65535u, nullptr, &f_multi),
+               "Phase2 GatherLZ dead-channel generates: " + err.reason);
+        ValidateSpirvModule(w_opt, "Phase2_GatherLZ_DeadChan");
+        ExpectEq(CountOpcode(w_opt, spv::Op::OpImageSampleExplicitLod), 1u,
+                 "BB_V2_GATHER_OPT samples only the 1 live texel instead of 4");
+        {
+            ScopedEnv rb{"BB_V2_GATHER_OPT", "0"};
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_old, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, nullptr, &f_multi),
+                   "Phase2 GatherLZ rollback generates");
+            ExpectEq(CountOpcode(w_old, spv::Op::OpImageSampleExplicitLod), 4u,
+                     "BB_V2_GATHER_OPT=0 restores all 4 ExplicitLod samples");
+        }
+        Spirv::FragmentStageInfo f_single{};
+        Spirv::ImageSpecialization ispec{};
+        ispec.slot = 0u;
+        ispec.dim = Spirv::ImageDim::Dim2D;
+        ispec.sample = Spirv::ImageSampleClass::Float;
+        ispec.single_mip = true;
+        f_single.images.push_back(ispec);
+        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_native, &err, nullptr, 64u,
+                               nullptr, nullptr, nullptr, 65535u, nullptr, &f_single),
+               "Phase2 GatherLZ single_mip generates: " + err.reason);
+        ValidateSpirvModule(w_native, "Phase2_GatherLZ_SingleMipNative");
+        ExpectEq(CountOpcode(w_native, spv::Op::OpImageGather), 1u,
+                 "Single-mip view specializes IMAGE_GATHER4_LZ to 1 native OpImageGather");
+        ExpectEq(CountOpcode(w_native, spv::Op::OpImageSampleExplicitLod), 0u,
+                 "Single-mip native gather eliminates ExplicitLod loop");
+    }
+    // Phase 2c: Fallback ReadyRead guards second-dword translation behind spill branch.
+    {
+        auto sld = Make("S_LOAD_DWORDX2", Encoding::SMRD, InstCategory::ScalarMemory);
+        sld.control.smrd.imm = 1;
+        sld.control.smrd.offset = 0;
+        sld.control.smrd.count = 2;
+        Dst(sld, 0, OperandField::ScalarGPR, 4);
+        Src(sld, 0, OperandField::ScalarGPR, 2);
+        auto vmov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Dst(vmov, 0, OperandField::VectorGPR, 0);
+        Src(vmov, 0, OperandField::ScalarGPR, 4);
+        auto ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        ex.control.exp.target = 0;
+        ex.control.exp.en = 0x1u;
+        ex.control.exp.done = 1;
+        ex.control.exp.vm = 1;
+        Src(ex, 0, OperandField::VectorGPR, 0);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{sld, vmov, ex, end};
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(insts, cfg, ir, plan), "Phase2 ReadyRead pipeline");
+        Spirv::ReadyInfo ready{};
+        ready.page_shift = 16u;
+        ready.page_cache = false;
+        ready.one_walk = false;
+        ready.flat_roots = false;
+        ready.srt_direct = false;
+        Spirv::FragmentStageInfo frag{};
+        std::vector<u32> w_guard, w_unguard;
+        Spirv::Error err;
+        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_guard, &err, nullptr, 64u,
+                               nullptr, nullptr, nullptr, 65535u, nullptr, &frag, 0u, false, false,
+                               nullptr, nullptr, nullptr, false, false, 0u, &ready),
+               "Phase2 ReadyRead guarded generates: " + err.reason);
+        ValidateSpirvModule(w_guard, "Phase2_ReadyRead_Guarded");
+        {
+            ScopedEnv rb{"BB_V2_READY_GUARD_SECOND_DWORD", "0"};
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_unguard, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, nullptr, &frag, 0u, false, false,
+                                   nullptr, nullptr, nullptr, false, false, 0u, &ready),
+                   "Phase2 ReadyRead unguarded generates");
+            ValidateSpirvModule(w_unguard, "Phase2_ReadyRead_Unguarded");
+        }
+        // Also notice BB_V2_MEM_LIVE_WIDE skipped dead word 1 of S_LOAD_DWORDX2 (2 fn calls vs 4)!
+        Expect(CountOpcode(w_guard, spv::Op::OpSelectionMerge) >
+                   CountOpcode(w_unguard, spv::Op::OpSelectionMerge),
+               "BB_V2_READY_GUARD_SECOND_DWORD wraps second-dword page walk in spill selection");
+    }
+
     if (failures != 0) {
         std::printf("v2-spirv-quality-test: %d failure(s)\n", failures);
         return 1;

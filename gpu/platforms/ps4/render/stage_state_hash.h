@@ -45,7 +45,8 @@ namespace BinePs4::StageHashUtil {
                                          (u64(image.cube) << 17) |
                                          (u64(u32(image.sample)) << 18) |
                                          (u64(image.is_srgb) << 20) |
-                                         (u64(u32(image.num_conversion)) << 21));
+                                         (u64(u32(image.num_conversion)) << 21) |
+                                         (u64(image.single_mip) << 24));
         }
     }
     if (!info.samplers.empty()) {
@@ -147,7 +148,8 @@ namespace BinePs4::StageHashUtil {
                                          (u64(image.cube) << 17) |
                                          (u64(u32(image.sample)) << 18) |
                                          (u64(image.is_srgb) << 20) |
-                                         (u64(u32(image.num_conversion)) << 21));
+                                         (u64(u32(image.num_conversion)) << 21) |
+                                         (u64(image.single_mip) << 24));
         }
     }
     if (!info.samplers.empty()) {

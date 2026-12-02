@@ -404,6 +404,9 @@ std::vector<BineShaderResourceBinding> ConvertResources(
                 desc.sample_class = ToCoreSampleClassByte(spec->sample);
                 desc.storage_format = ToCoreImageFormatClassByte(spec->format);
                 desc.is_srgb = spec->is_srgb ? 1u : 0u;
+                if (spec->single_mip && !bb_env_off("BB_V2_GATHER_OPT")) {
+                    desc.opaque_frontend_key |= 1ull;
+                }
                 desc.num_conversion = u32(ToCoreNumberConversion(spec->num_conversion));
                 desc.storage_swizzle = spec->storage_swizzle;
             } else {
@@ -999,6 +1002,11 @@ void Ps4SpirvContext::DeclareEntryLocals() {
         DeclareReadyIndexScratch();
         DeclareReadyWide();
         DeclareReadyFlat();
+        if (ready_->ReadsRealData() && ready_->cost == 0 && ready_read_result_var_.value == 0) {
+            const auto fn = spv::StorageClass::Function;
+            ready_read_result_var_ = module_.AddLocalVariable(Ptr(fn, T(Basic::U32)), fn);
+            module_.Name(ready_read_result_var_, "ready_read_result");
+        }
         // DeclareReadyCache also initializes its variables; keep it after every OpVariable.
         DeclareReadyCache();
     }

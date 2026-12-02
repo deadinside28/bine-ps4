@@ -106,7 +106,11 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 //     (BB_V2_COND_WAVE_SYNC, BB_V2_FAST_SPLIT_BALLOT), single-fetch u32-guarded wide table
 //     BDA loads/stores (BB_V2_TABLE_OPT), and uniform push-constant bindless indexing
 //     (BB_V2_UNIFORM_BINDLESS_PUSH).
-constexpr u32 ShaderV2ModuleVersion = 43u;
+// 44: Phase 2 SPIR-V quality: live-component filtering for scalar/buffer loads
+//     (BB_V2_MEM_LIVE_WIDE), guarded second-dword read in fallback ReadyRead
+//     (BB_V2_READY_GUARD_SECOND_DWORD), and dead-channel / single-mip gather_lz
+//     optimization (BB_V2_GATHER_OPT).
+constexpr u32 ShaderV2ModuleVersion = 44u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -132,7 +136,10 @@ constexpr u32 ShaderV2ModuleVersion = 43u;
                         (!bb_env_off("BB_V2_COND_WAVE_SYNC") ? 0x10000000000ull : 0) ^
                         (!bb_env_off("BB_V2_FAST_SPLIT_BALLOT") ? 0x20000000000ull : 0) ^
                         (!bb_env_off("BB_V2_TABLE_OPT") ? 0x40000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_UNIFORM_BINDLESS_PUSH") ? 0x80000000000ull : 0);
+                        (!bb_env_off("BB_V2_UNIFORM_BINDLESS_PUSH") ? 0x80000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_MEM_LIVE_WIDE") ? 0x100000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_READY_GUARD_SECOND_DWORD") ? 0x200000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_GATHER_OPT") ? 0x400000000000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }
