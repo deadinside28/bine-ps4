@@ -320,11 +320,15 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 // whereas SDK 1.75..2.50 match DrawCommandBuffer::set{V,T,S}sharpInUserData(dcb, stage, slot, sharp).
 void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool direct = (BinePs4::GameVk()->enabled() != 0);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400) {
+    const bool hook_vsharp =
+        (BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400;
+    if (hook_vsharp) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10761A0u);
     }
-    if ((BbGnmReady::Wanted() || direct) && rdi != 0 && (rdi & 0x7u) == 0) {
+    const bool need_range =
+        direct && (!(BinePs4::GameVk()->hook_direct_on() != 0) || !hook_vsharp);
+    if ((BbGnmReady::Wanted() || need_range) && rdi != 0 && (rdi & 0x7u) == 0) {
         // Read the range once here: it arms the recorder even when the object hooks below are
         // off (the early return), and the ready ticket needs the same cmdptr.
         u64 beginptr = 0;
@@ -337,7 +341,7 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
             if (BbGnmReady::Wanted()) {
                 NoteLibTicket(cmdptr);
             }
-            if (direct) {
+            if (need_range) {
                 BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
             }
         }
@@ -384,10 +388,14 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetTsharpInUserData);
-    NoteDcbRange(rdi, st);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400) {
+    const bool hook_tsharp =
+        (BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400;
+    if (hook_tsharp) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 48u, u32(rsi), u32(rdx), 8u, reinterpret_cast<const u32*>(rcx), 0x1076240u);
+    }
+    if (!(BinePs4::GameVk()->hook_direct_on() != 0) || !hook_tsharp) {
+        NoteDcbRange(rdi, st);
     }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
@@ -417,10 +425,14 @@ void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetSsharpInUserData);
-    NoteDcbRange(rdi, st);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400) {
+    const bool hook_ssharp =
+        (BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400;
+    if (hook_ssharp) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10762F0u);
+    }
+    if (!(BinePs4::GameVk()->hook_direct_on() != 0) || !hook_ssharp) {
+        NoteDcbRange(rdi, st);
     }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
@@ -443,9 +455,11 @@ void ObserveSetPointerCore(u64 rdi, u64 rsi, u64 rdx, u64 pointer) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetPointerInUserData);
-    NoteDcbRange(rdi, st);
     if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
         BinePs4::GameVk()->observe_hook_set_pointer_in_user_data(rdi, u32(rsi), u32(rdx), pointer);
+    }
+    if (!(BinePs4::GameVk()->hook_direct_on() != 0)) {
+        NoteDcbRange(rdi, st);
     }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);
@@ -529,14 +543,18 @@ void ObserveSetVsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x626220u);
     }
+    const bool need_range =
+        !(BinePs4::GameVk()->hook_direct_on() != 0) && (BinePs4::GameVk()->enabled() != 0);
+    const bool need_ticket = BbGnmReady::Wanted();
     u64 beginptr = 0;
     u64 endptr = 0;
     u64 cmdptr = 0;
-    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
-    if (have_dcb && (BinePs4::GameVk()->enabled() != 0)) {
+    const bool have_dcb = (need_range || need_ticket || BbGnmObjects::Enabled()) &&
+                          ReadDcbRange(rdi, beginptr, endptr, cmdptr);
+    if (have_dcb && need_range) {
         BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
     }
-    if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
+    if (need_ticket && have_dcb && cmdptr != 0) {
         NoteLibTicket(cmdptr);
     }
     if (!BbGnmObjects::Enabled()) {
@@ -572,14 +590,18 @@ void ObserveSetTsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 48u, u32(rsi), u32(rdx), 8u, reinterpret_cast<const u32*>(rcx), 0x6262C0u);
     }
+    const bool need_range =
+        !(BinePs4::GameVk()->hook_direct_on() != 0) && (BinePs4::GameVk()->enabled() != 0);
+    const bool need_ticket = BbGnmReady::Wanted();
     u64 beginptr = 0;
     u64 endptr = 0;
     u64 cmdptr = 0;
-    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
-    if (have_dcb && (BinePs4::GameVk()->enabled() != 0)) {
+    const bool have_dcb = (need_range || need_ticket || BbGnmObjects::Enabled()) &&
+                          ReadDcbRange(rdi, beginptr, endptr, cmdptr);
+    if (have_dcb && need_range) {
         BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
     }
-    if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
+    if (need_ticket && have_dcb && cmdptr != 0) {
         NoteLibTicket(cmdptr);
     }
     if (rcx != 0) {
@@ -608,15 +630,21 @@ void ObserveSetSsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x626360u);
     }
-    u64 beginptr = 0;
-    u64 endptr = 0;
-    u64 cmdptr = 0;
-    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
-    if (have_dcb && (BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
-    }
-    if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
-        NoteLibTicket(cmdptr);
+    const bool need_range =
+        !(BinePs4::GameVk()->hook_direct_on() != 0) && (BinePs4::GameVk()->enabled() != 0);
+    const bool need_ticket = BbGnmReady::Wanted();
+    if (need_range || need_ticket) {
+        u64 beginptr = 0;
+        u64 endptr = 0;
+        u64 cmdptr = 0;
+        if (ReadDcbRange(rdi, beginptr, endptr, cmdptr)) {
+            if (need_range) {
+                BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
+            }
+            if (need_ticket && cmdptr != 0) {
+                NoteLibTicket(cmdptr);
+            }
+        }
     }
     if (BbGnmAdmitContracts::Enabled() && rcx != 0) {
         BbGnmAdmitContracts::PrewarmSamplerFromGuest(rcx);
@@ -624,15 +652,22 @@ void ObserveSetSsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
 }
 
 void ObserveSetLibOnlyCore(u64 rdi) {
+    const bool need_range =
+        !(BinePs4::GameVk()->hook_direct_on() != 0) && (BinePs4::GameVk()->enabled() != 0);
+    const bool need_ticket = BbGnmReady::Wanted();
+    if (!need_range && !need_ticket) {
+        return;
+    }
     u64 beginptr = 0;
     u64 endptr = 0;
     u64 cmdptr = 0;
-    const bool have_dcb = ReadDcbRange(rdi, beginptr, endptr, cmdptr);
-    if (have_dcb && (BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
-    }
-    if (BbGnmReady::Wanted() && have_dcb && cmdptr != 0) {
-        NoteLibTicket(cmdptr);
+    if (ReadDcbRange(rdi, beginptr, endptr, cmdptr)) {
+        if (need_range) {
+            BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
+        }
+        if (need_ticket && cmdptr != 0) {
+            NoteLibTicket(cmdptr);
+        }
     }
 }
 

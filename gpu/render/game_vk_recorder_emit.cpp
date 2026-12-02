@@ -424,13 +424,16 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     u32 draw_cache_set = 0;
     DrawCache::Entry* draw_cache_slot = nullptr;
 
+    bool wmemo_already_cached = false;
     const auto apply_draw_regs_to = [&](Gcn::Regs& seeded) {
         seeded.vs_program = stream.shadow.vs_program;
         seeded.ps_program = stream.shadow.ps_program;
-        seeded.hs_program = stream.shadow.hs_program;
-        seeded.gs_program = stream.shadow.gs_program;
-        seeded.es_program = stream.shadow.es_program;
-        seeded.ls_program = stream.shadow.ls_program;
+        if (stream.shadow.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs) {
+            seeded.hs_program = stream.shadow.hs_program;
+            seeded.gs_program = stream.shadow.gs_program;
+            seeded.es_program = stream.shadow.es_program;
+            seeded.ls_program = stream.shadow.ls_program;
+        }
         seeded.index_base_address = stream.shadow.index_base_address;
         seeded.index_buffer_type = stream.shadow.index_buffer_type;
         seeded.num_indices = stream.shadow.num_indices;
@@ -462,6 +465,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 cached_wm->ds == ds && cached_wm->gs == gs &&
                 cached_wm->fetch_addr == fetch_addr) {
                 wmemo = cached_wm;
+                wmemo_already_cached = true;
             }
         }
         if (wmemo == nullptr) {
@@ -471,14 +475,21 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 stream.last_wmemo_ptr = wmemo;
                 stream.last_wmemo_dir_gen = live_dir_gen;
                 stream.last_wmemo_fetch_addr = fetch_addr;
+                wmemo_already_cached = true;
             }
         }
         u64 cur_mat_hash = 0;
+        const bool skip_mat_hash =
+            dirty_fast && wmemo != nullptr &&
+            (stream.dirty_flags & kDirtyMaterialMask) == 0 &&
+            stream.last_draw_entry_ptr != nullptr;
         if (wmemo == nullptr) {
             if (ReportEnabled()) {
                 BB_GVK_INC(ctx, draw_cache_misses);
                 BB_GVK_INC(ctx, draw_cache_miss_wmemo);
             }
+        } else if (skip_mat_hash) {
+            cur_mat_hash = stream.last_draw_mat_hash;
         } else if (!ComputeMaterialDescriptorHash(wmemo->fetch_witness, wmemo->vs_witness,
                                                   wmemo->ps_witness, wmemo->hs_witness,
                                                   wmemo->ds_witness, wmemo->gs_witness, vs_ud,
@@ -487,7 +498,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 BB_GVK_INC(ctx, draw_cache_misses);
                 BB_GVK_INC(ctx, draw_cache_miss_mat_hash);
             }
-        } else {
+        }
+        if (wmemo != nullptr && (skip_mat_hash || cur_mat_hash != 0)) {
             draw_cache_key_ready = true;
             draw_cache_key.vs = vs;
             draw_cache_key.ps = ps;
@@ -518,9 +530,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     dirty_fast_direct_hit = true;
                 }
             }
-            draw_cache_set = DrawCache::SetIndex(draw_cache_key, ctx.draw_cache->num_sets);
-            auto set = ctx.draw_cache->SetAt(draw_cache_set);
             const u32 num_ways = ctx.draw_cache->num_ways;
+            std::span<DrawCache::Entry> set{};
             bool saw_pass_mismatch = false;
             bool self_formats_checked = false;
             bool self_formats_valid = false;
@@ -554,30 +565,34 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
 
             if (dirty_fast_direct_hit) {
                 // Direct O(1) hit via stream.last_draw_entry_ptr; skip 8-way associative probe.
-            } else if (!opt) {
-                for (u32 w = 0; w < num_ways; ++w) {
-                    if (set[w].valid && DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
-                        key_match = &set[w];
-                        break;
-                    }
-                }
             } else {
-                for (u32 w = 0; w < num_ways; ++w) {
-                    if (!set[w].valid || !DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
-                        continue;
+                draw_cache_set = DrawCache::SetIndex(draw_cache_key, ctx.draw_cache->num_sets);
+                set = ctx.draw_cache->SetAt(draw_cache_set);
+                if (!opt) {
+                    for (u32 w = 0; w < num_ways; ++w) {
+                        if (set[w].valid && DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
+                            key_match = &set[w];
+                            break;
+                        }
                     }
-                    const bool pass_ok =
-                        self_contained
-                            ? self_entry_matches(set[w])
-                            : (set[w].pub != nullptr &&
-                               (formats_hint == 0 || set[w].pub->formats_hash == formats_hint) &&
-                               SnapshotMatchesWrittenStatics(set[w].pub->snapshot, stream.shadow,
-                                                             stream.known, Gcn::Regs::NumRegs));
-                    if (pass_ok) {
-                        key_match = &set[w];
-                        break;
+                } else {
+                    for (u32 w = 0; w < num_ways; ++w) {
+                        if (!set[w].valid || !DrawCache::KeysEqual(set[w].key, draw_cache_key)) {
+                            continue;
+                        }
+                        const bool pass_ok =
+                            self_contained
+                                ? self_entry_matches(set[w])
+                                : (set[w].pub != nullptr &&
+                                   (formats_hint == 0 || set[w].pub->formats_hash == formats_hint) &&
+                                   SnapshotMatchesWrittenStatics(set[w].pub->snapshot, stream.shadow,
+                                                                 stream.known, Gcn::Regs::NumRegs));
+                        if (pass_ok) {
+                            key_match = &set[w];
+                            break;
+                        }
+                        saw_pass_mismatch = true;
                     }
-                    saw_pass_mismatch = true;
                 }
             }
 
@@ -1274,18 +1289,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
 
     const bool vbib_fast = VbIbFastEnabled();
-    const std::span<const u32> eff_vs_ud = [&] {
-        const StagePrograms eff_progs = ResolveStagePrograms(*effective);
-        return eff_progs.vertex_prog != nullptr ? std::span<const u32>{eff_progs.vertex_prog->user_data}
-                                                : std::span<const u32>{};
-    }();
-    HwVertexInputDesc hw_vi{};
-    std::array<vk::Buffer, kMaxHwVertexAttributes> hw_vb_buffers{};
-    std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_offsets{};
-    std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_sizes{};
-    std::array<VbMergedRange, kMaxHwVertexAttributes> vb_merged_ranges{};
+    const std::span<const u32> eff_vs_ud = vs_ud;
+    HwVertexInputDesc hw_vi;
+    hw_vi.count = 0;
+    std::array<vk::Buffer, kMaxHwVertexAttributes> hw_vb_buffers;
+    std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_offsets;
+    std::array<vk::DeviceSize, kMaxHwVertexAttributes> hw_vb_sizes;
+    std::array<VbMergedRange, kMaxHwVertexAttributes> vb_merged_ranges;
     u32 vb_merged_count = 0;
-    std::array<bool, kMaxHwVertexAttributes> hw_vb_is_mirror{};
+    std::array<bool, kMaxHwVertexAttributes> hw_vb_is_mirror;
     bool draw_has_mirror_vb = false;
     bool draw_has_vb_barrier = false;
     u64 draw_mirror_valid_version = 0;
@@ -1309,6 +1321,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 return reject_fate(ZeroAbInlineReason::RecVfetch);
             }
         } else if (GpuVbIbEnabled() && hw_vi.count > 0) {
+            std::memset(hw_vb_is_mirror.data(), 0, hw_vi.count * sizeof(bool));
             bool gpu_vb_hit = false;
             bool gpu_vb_need_twin = false;
             const bool hw_vb_ok = GpuVbHwEnabled();
@@ -2387,7 +2400,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             stream.dirty_flags &=
                 ~(kDirtyPrograms | kDirtyAllUdMask | kDirtyStaticRegs | kDirtyPassTargets);
         }
-        if (ctx.draw_cache != nullptr) {
+        if (!wmemo_already_cached && ctx.draw_cache != nullptr) {
             if (const auto* wm = ctx.draw_cache->witness_memo.Lookup(
                     vs, ps, hs, ds, gs, fetch_addr, DirectoryGeneration());
                 wm != nullptr) {
