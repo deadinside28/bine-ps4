@@ -62,6 +62,18 @@ target_compile_options(camera-matrices-test PRIVATE -UNDEBUG -Wall -Wextra -Werr
 target_include_directories(camera-matrices-test PRIVATE .)
 add_test(NAME camera-matrices-test COMMAND camera-matrices-test)
 
+add_executable(test_cpu_slimming_phase1 tests/test_cpu_slimming_phase1.cpp)
+target_compile_options(test_cpu_slimming_phase1 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase1 COMMAND test_cpu_slimming_phase1)
+
+add_executable(test_cpu_slimming_phase2 tests/test_cpu_slimming_phase2.cpp)
+target_compile_options(test_cpu_slimming_phase2 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase2 COMMAND test_cpu_slimming_phase2)
+
+add_executable(test_cpu_slimming_phase3 tests/test_cpu_slimming_phase3.cpp)
+target_compile_options(test_cpu_slimming_phase3 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase3 COMMAND test_cpu_slimming_phase3)
+
 find_package(Boost REQUIRED)
 find_package(fmt REQUIRED)
 find_package(magic_enum QUIET)

@@ -10,6 +10,7 @@
 
 #include "platform/ps4_core_api.h"
 #include "render/game_vk_directory.h"
+#include "render/game_vk_dirty_cache.h"
 #include "resources/ready_value_epoch.h"
 #include "shader/abi_v2/ready.h"
 
@@ -629,6 +630,8 @@ struct DrawCache {
         u64 dynamic_hash = 0;
         u64 dynamic_version = 0;
         u64 dynamic_serial = 0;
+        u32 entry_generation = 0;
+        UdDependencyMasks ud_masks{};
     };
 
     WitnessMemo witness_memo{};

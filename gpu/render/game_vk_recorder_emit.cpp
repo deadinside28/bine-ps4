@@ -311,66 +311,96 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     {
         const RecordProfScope bine_state{ctx, RecordProf::StateDecode};
         prim = u32(stream.shadow.primitive_type);
+        const u32 cur_instances = stream.shadow.num_instances.NumInstances();
+        auto& sm = ctx.state_decode_memo;
+        const bool state_memo_hit =
+            StateMemoEnabled() && sm.valid && sm.stream_serial == stream.serial && sm.vs == vs &&
+            sm.num_instances == cur_instances && !sm.motion_has_external_table &&
+            (stream.dirty_flags & (DirtyFlags::kPrograms | DirtyFlags::kStaticRegs |
+                                   DirtyFlags::kPassTargets | DirtyFlags::kInstances)) == 0 &&
+            (!sm.motion_possible || (stream.dirty_vs_ud_slots & sm.motion_vs_ud_mask) == 0) &&
+            (sm.indexed == indexed || sm.self_contained);
+        if (state_memo_hit) {
+            motion_possible = sm.motion_possible;
+            motion_class = sm.motion_class;
+            motion_draw = sm.motion_draw;
+            if (sm.fetch_base >= 0 && u32(sm.fetch_base) + 1 < Gcn::NUM_USER_DATA) {
+                fetch_addr =
+                    (u64(vs_ud[u32(sm.fetch_base)]) | (u64(vs_ud[u32(sm.fetch_base) + 1]) << 32)) &
+                    kFetchAddressMask;
+            }
+            self_contained = sm.self_contained;
+        } else {
+            motion_possible = PipelineStore::MotionPossibleFromRegs(stream.shadow);
+            u16 motion_vs_mask = 0u;
+            bool motion_ext = false;
+            if (motion_possible) {
+                const ProgramWitness* const vs_witness = FindProgramWitness(vs);
+                ComputeMotionUdMask(vs_witness, motion_vs_mask, motion_ext);
+                motion_class = vs_witness != nullptr && vs_witness->valid
+                                   ? ClassifyMotion(*vs_witness, vs_ud, cur_instances)
+                                   : MotionClass::Unknown;
+                switch (motion_class) {
+                case MotionClass::Static:
+                    BB_GVK_INC(ctx, motion_static);
+                    break;
+                case MotionClass::Dynamic:
+                    BB_GVK_INC(ctx, motion_dynamic);
+                    break;
+                case MotionClass::Plain:
+                    BB_GVK_INC(ctx, motion_plain);
+                    break;
+                case MotionClass::Unknown:
+                    BB_GVK_INC(ctx, motion_unknown);
+                    break;
+                }
+                if (motion_class == MotionClass::Unknown) {
+                    g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+                    g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                    g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
+                    ReportDrawReject("pipe_miss", "motion_unknown", stream, nullptr);
+                    return reject_fate(ZeroAbInlineReason::RecOther);
+                }
+                if (motion_class == MotionClass::Dynamic && !MotionDynamicEnabled()) {
+                    g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
+                    g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
+                    g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
+                    ReportDrawReject("pipe_miss", "motion_dynamic", stream, nullptr);
+                    return reject_fate(ZeroAbInlineReason::RecOther);
+                }
+            }
+            motion_draw = motion_class == MotionClass::Static ||
+                          (motion_class == MotionClass::Dynamic && MotionDynamicEnabled());
 
-        // The directory key carries the motion-vector bit: a static G-buffer draw (a motion
-        // pipeline whose V#s name no bone palette and no per-instance world matrix) is recorded
-        // with the constant motion parameter 0. Anything else keeps the ordinary path, which
-        // prepares the draw's own history slot. Without the format witness the class cannot be
-        // named, and the post-seed check below refuses the draw rather than record a variant the
-        // live pass did not select.
-        motion_possible = PipelineStore::MotionPossibleFromRegs(stream.shadow);
-        if (motion_possible) {
-            const ProgramWitness* const vs_witness = FindProgramWitness(vs);
-            motion_class = vs_witness != nullptr && vs_witness->valid
-                               ? ClassifyMotion(*vs_witness, vs_ud,
-                                                stream.shadow.num_instances.NumInstances())
-                               : MotionClass::Unknown;
-            switch (motion_class) {
-            case MotionClass::Static:
-                BB_GVK_INC(ctx, motion_static);
-                break;
-            case MotionClass::Dynamic:
-                BB_GVK_INC(ctx, motion_dynamic);
-                break;
-            case MotionClass::Plain:
-                BB_GVK_INC(ctx, motion_plain);
-                break;
-            case MotionClass::Unknown:
-                BB_GVK_INC(ctx, motion_unknown);
-                break;
+            const s32 fetch_base = FindProgramFetch(vs);
+            if (fetch_base >= 0 && u32(fetch_base) + 1 < Gcn::NUM_USER_DATA) {
+                fetch_addr =
+                    (u64(vs_ud[u32(fetch_base)]) | (u64(vs_ud[u32(fetch_base) + 1]) << 32)) &
+                    kFetchAddressMask;
             }
-            if (motion_class == MotionClass::Unknown) {
-                g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
-                g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-                g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
-                ReportDrawReject("pipe_miss", "motion_unknown", stream, nullptr);
-                return reject_fate(ZeroAbInlineReason::RecOther);
-            }
-            if (motion_class == MotionClass::Dynamic && !MotionDynamicEnabled()) {
-                g_count.spans_rejected_pipeline.fetch_add(1, std::memory_order_relaxed);
-                g_count.pipe_miss.fetch_add(1, std::memory_order_relaxed);
-                g_count.pipe_miss_motion.fetch_add(1, std::memory_order_relaxed);
-                ReportDrawReject("pipe_miss", "motion_dynamic", stream, nullptr);
-                return reject_fate(ZeroAbInlineReason::RecOther);
+
+            self_contained =
+                stream.clear_state_seen ||
+                (stream.Has(0xC242) && // VGT_PRIMITIVE_TYPE
+                 PassStateKnown(stream) &&
+                 DynamicStateKnown(stream.known, Gcn::Regs::NumRegs) &&
+                 DrawStateKnown(stream.known, Gcn::Regs::NumRegs, indexed));
+
+            if (StateMemoEnabled()) {
+                sm.valid = true;
+                sm.stream_serial = stream.serial;
+                sm.vs = vs;
+                sm.num_instances = cur_instances;
+                sm.fetch_base = fetch_base;
+                sm.motion_possible = motion_possible;
+                sm.motion_has_external_table = motion_ext;
+                sm.motion_vs_ud_mask = motion_vs_mask;
+                sm.motion_class = motion_class;
+                sm.motion_draw = motion_draw;
+                sm.self_contained = self_contained;
+                sm.indexed = indexed;
             }
         }
-        motion_draw = motion_class == MotionClass::Static ||
-                      (motion_class == MotionClass::Dynamic && MotionDynamicEnabled());
-
-        // The fetch address this draw names. The pulled vertex module bakes one uber-shader fetch
-        // layout in, so a pipeline (exact or candidate) only matches when this agrees.
-        if (const s32 fetch_base = FindProgramFetch(vs);
-            fetch_base >= 0 && u32(fetch_base) + 1 < Gcn::NUM_USER_DATA) {
-            fetch_addr = (u64(vs_ud[u32(fetch_base)]) | (u64(vs_ud[u32(fetch_base) + 1]) << 32)) &
-                         kFetchAddressMask;
-        }
-
-        self_contained =
-            stream.clear_state_seen ||
-            (stream.Has(0xC242) && // VGT_PRIMITIVE_TYPE
-             PassStateKnown(stream) &&
-             DynamicStateKnown(stream.known, Gcn::Regs::NumRegs) &&
-             DrawStateKnown(stream.known, Gcn::Regs::NumRegs, indexed));
     }
 
     const Gcn::Regs* effective = nullptr;
@@ -406,6 +436,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     DrawCache::Key draw_cache_key{};
     u32 draw_cache_set = 0;
     DrawCache::Entry* draw_cache_slot = nullptr;
+    const FetchWitness* token_fetch_w = nullptr;
+    const ProgramWitness* token_vs_w = nullptr;
+    const ProgramWitness* token_ps_w = nullptr;
+    u64 token_mat_hash = 0;
 
     const auto apply_draw_regs_to = [&](Gcn::Regs& seeded) {
         seeded.vs_program = stream.shadow.vs_program;
@@ -434,10 +468,65 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                        ? ctx.build.span.published->formats_hash
                        : stream.last_formats_hash);
         const u64 live_dir_gen = DirectoryGeneration();
+        const ResCache::Epoch live_res_epoch_fast = CaptureResEpoch();
+        const bool cur_instanced = stream.shadow.num_instances.NumInstances() > 1;
+        bool last_token_hit = false;
+        if (LastTokenEnabled()) {
+            const auto& tok = ctx.last_draw_token;
+            u64 check_hash = 0;
+            if (tok.entry != nullptr && tok.entry->valid &&
+                tok.entry->entry_generation == tok.entry_generation &&
+                !tok.entry->ud_masks.has_aux_stage &&
+                tok.stream_serial == stream.serial &&
+                tok.static_regs_version == stream.static_regs_version &&
+                (stream.dirty_flags & DirtyFlags::kMaterialMask) == 0u &&
+                (stream.dirty_vs_ud_slots & tok.entry->ud_masks.vs_material_mask) == 0u &&
+                (stream.dirty_ps_ud_slots & tok.entry->ud_masks.ps_material_mask) == 0u &&
+                tok.vs == vs && tok.ps == ps && tok.fetch_addr == fetch_addr &&
+                tok.self_contained == self_contained &&
+                tok.scene_mip_bias_active == env.scene_mip_bias_active &&
+                tok.instanced == cur_instanced && tok.directory_generation == live_dir_gen &&
+                tok.res_epoch == live_res_epoch_fast && tok.entry->pub != nullptr &&
+                (self_contained || formats_hint == 0 ||
+                 tok.entry->pub->formats_hash == formats_hint) &&
+                tok.entry->res_tags.StillValid() &&
+                (!tok.entry->ud_masks.has_external_table ||
+                 (ComputeMaterialDescriptorHash(tok.fetch_witness, tok.vs_witness, tok.ps_witness,
+                                                nullptr, nullptr, nullptr, vs_ud, ps_ud, {}, {},
+                                                {}, check_hash) &&
+                  check_hash == tok.material_hash))) {
+                last_token_hit = true;
+                draw_cache_hit = true;
+                draw_cache_slot = tok.entry;
+                token_fetch_w = tok.fetch_witness;
+                token_vs_w = tok.vs_witness;
+                token_ps_w = tok.ps_witness;
+                token_mat_hash = tok.material_hash;
+                pub = tok.entry->pub;
+                formats = tok.entry->formats;
+                effective_motion_class = MotionClass(tok.entry->effective_motion_class);
+                draw_ready_req_seq = tok.entry->draw_ready_req_seq;
+                if (HostPrepEnabled()) {
+                    active_host_indices = &tok.entry->host_indices;
+                }
+                if (VerifyMode()) {
+                    verify_draw.images = tok.entry->verify_images;
+                    verify_draw.samplers = tok.entry->verify_samplers;
+                    verify_draw.res_key_hash = tok.entry->verify_res_key_hash;
+                }
+                if (ReportEnabled()) {
+                    BB_GVK_INC(ctx, draw_cache_hits);
+                }
+            }
+        }
         const WitnessMemo::Entry* const wmemo =
-            ctx.draw_cache->witness_memo.Lookup(vs, ps, hs, ds, gs, fetch_addr, live_dir_gen);
+            last_token_hit ? nullptr
+                           : ctx.draw_cache->witness_memo.Lookup(vs, ps, hs, ds, gs, fetch_addr,
+                                                                 live_dir_gen);
         u64 cur_mat_hash = 0;
-        if (wmemo == nullptr) {
+        if (last_token_hit) {
+            // Fast O(1) hit: skipped witness_memo, ComputeMaterialDescriptorHash, and set probe.
+        } else if (wmemo == nullptr) {
             if (ReportEnabled()) {
                 BB_GVK_INC(ctx, draw_cache_misses);
                 BB_GVK_INC(ctx, draw_cache_miss_wmemo);
@@ -619,6 +708,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (valid) {
                     draw_cache_hit = true;
                     draw_cache_slot = key_match;
+                    token_fetch_w = wmemo->fetch_witness;
+                    token_vs_w = wmemo->vs_witness;
+                    token_ps_w = wmemo->ps_witness;
+                    token_mat_hash = cur_mat_hash;
                     const u8 old_lru = key_match->lru;
                     for (u32 w = 0; w < num_ways; ++w) {
                         if (set[w].lru > old_lru) {
@@ -646,68 +739,6 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             key_match->stream_serial = stream.serial;
                             key_match->static_regs_version = stream.static_regs_version;
                         }
-                    }
-                    if (self_contained) {
-                        effective = &stream.shadow;
-                    } else {
-                        Gcn::Regs& seeded = *ctx.effective_regs;
-                        if (ctx.last_seeded_pub == pub && ctx.last_seeded_serial == stream.serial &&
-                            ctx.last_seeded_static_version == stream.static_regs_version) {
-                            if (ctx.last_seeded_dynamic_version != stream.dynamic_version) {
-                                if (stream.clear_state_seen) {
-                                    std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
-                                } else {
-                                    for (const u32 word : stream.written_snapshot_words) {
-                                        if (word < Gcn::Regs::NumRegs) {
-                                            seeded.reg_array[word] = stream.shadow.reg_array[word];
-                                        }
-                                    }
-                                }
-                                ctx.last_seeded_dynamic_version = stream.dynamic_version;
-                                ctx.last_dynamic_hash = HashDynamicBaseState(seeded);
-                            }
-                            seed_cache_hit = true;
-                            seed_dynamic_hash = ctx.last_dynamic_hash;
-                        } else {
-                            ctx.last_seeded_pub = nullptr;
-                            if (stream.clear_state_seen) {
-                                std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
-                            } else {
-                                ApplyRegSnapshot(pub->snapshot, seeded);
-                                for (const u32 word : stream.written_snapshot_words) {
-                                    if (word < Gcn::Regs::NumRegs) {
-                                        seeded.reg_array[word] = stream.shadow.reg_array[word];
-                                    }
-                                }
-                            }
-                            ctx.last_seeded_pub = pub;
-                            ctx.last_seeded_serial = stream.serial;
-                            ctx.last_seeded_static_version = stream.static_regs_version;
-                            ctx.last_seeded_dynamic_version = stream.dynamic_version;
-                            if (key_match->dynamic_serial == stream.serial &&
-                                key_match->dynamic_version == stream.dynamic_version) {
-                                seed_cache_hit = true;
-                                seed_dynamic_hash = key_match->dynamic_hash;
-                                ctx.last_dynamic_hash = key_match->dynamic_hash;
-                            }
-                        }
-                        apply_draw_regs_to(seeded);
-                        if (ZeroIndexEnabled() && seeded.num_indices == 0 && ctx.build.open &&
-                            ctx.build.span.draws != 0) {
-                            RecordedSpan& span = ctx.build.span;
-                            span.dwords =
-                                u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
-                            span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
-                            return true;
-                        }
-                        if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
-                                         seeded.num_indices == 0)) ||
-                            (!indexed && seeded.num_indices == 0)) {
-                            g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-                            ReportDrawReject("index", "slice", stream, pub, 0);
-                            return reject_fate(ZeroAbInlineReason::RecIndex);
-                        }
-                        effective = &seeded;
                     }
                 } else {
                     draw_cache_slot = key_match;
@@ -737,6 +768,71 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (draw_cache_slot == nullptr) {
                     draw_cache_slot = &set[0];
                 }
+            }
+        }
+        if (draw_cache_hit) {
+            if (self_contained) {
+                effective = &stream.shadow;
+            } else {
+                Gcn::Regs& seeded = *ctx.effective_regs;
+                if (ctx.last_seeded_pub == pub && ctx.last_seeded_serial == stream.serial &&
+                    ctx.last_seeded_static_version == stream.static_regs_version) {
+                    if (ctx.last_seeded_dynamic_version != stream.dynamic_version) {
+                        if (stream.clear_state_seen) {
+                            std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
+                        } else {
+                            for (const u32 word : stream.written_snapshot_words) {
+                                if (word < Gcn::Regs::NumRegs) {
+                                    seeded.reg_array[word] = stream.shadow.reg_array[word];
+                                }
+                            }
+                        }
+                        ctx.last_seeded_dynamic_version = stream.dynamic_version;
+                        ctx.last_dynamic_hash = HashDynamicBaseState(seeded);
+                    }
+                    seed_cache_hit = true;
+                    seed_dynamic_hash = ctx.last_dynamic_hash;
+                } else {
+                    ctx.last_seeded_pub = nullptr;
+                    if (stream.clear_state_seen) {
+                        std::memcpy(&seeded, &stream.shadow, sizeof(seeded));
+                    } else {
+                        ApplyRegSnapshot(pub->snapshot, seeded);
+                        for (const u32 word : stream.written_snapshot_words) {
+                            if (word < Gcn::Regs::NumRegs) {
+                                seeded.reg_array[word] = stream.shadow.reg_array[word];
+                            }
+                        }
+                    }
+                    ctx.last_seeded_pub = pub;
+                    ctx.last_seeded_serial = stream.serial;
+                    ctx.last_seeded_static_version = stream.static_regs_version;
+                    ctx.last_seeded_dynamic_version = stream.dynamic_version;
+                    if (draw_cache_slot != nullptr &&
+                        draw_cache_slot->dynamic_serial == stream.serial &&
+                        draw_cache_slot->dynamic_version == stream.dynamic_version) {
+                        seed_cache_hit = true;
+                        seed_dynamic_hash = draw_cache_slot->dynamic_hash;
+                        ctx.last_dynamic_hash = draw_cache_slot->dynamic_hash;
+                    }
+                }
+                apply_draw_regs_to(seeded);
+                if (ZeroIndexEnabled() && seeded.num_indices == 0 && ctx.build.open &&
+                    ctx.build.span.draws != 0) {
+                    RecordedSpan& span = ctx.build.span;
+                    span.dwords =
+                        u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
+                    span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
+                    return true;
+                }
+                if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
+                                 seeded.num_indices == 0)) ||
+                    (!indexed && seeded.num_indices == 0)) {
+                    g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
+                    ReportDrawReject("index", "slice", stream, pub, 0);
+                    return reject_fate(ZeroAbInlineReason::RecIndex);
+                }
+                effective = &seeded;
             }
         }
     }
@@ -1632,8 +1728,25 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     } else {
                         std::memset(dst_row, 0, row_bytes);
                     }
-                    (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
-                                                dst_row->flat, pull, false, ext);
+                    const bool can_reuse_template =
+                        PrepTemplateEnabled() && !typed_hw && ext == nullptr && !verify_prep &&
+                        ctx.prep_row_template.valid &&
+                        ctx.prep_row_template.pipeline == draw_pipeline &&
+                        ctx.prep_row_template.stream_serial == stream.serial &&
+                        (stream.dirty_flags & (DirtyFlags::kPrograms | DirtyFlags::kAuxUd)) == 0u &&
+                        stream.dirty_vs_ud_slots == 0u && stream.dirty_ps_ud_slots == 0u;
+                    if (can_reuse_template) {
+                        std::memcpy(dst_row, &ctx.prep_row_template.row, sizeof(*dst_row));
+                    } else {
+                        (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
+                                                    dst_row->flat, pull, false, ext);
+                        if (PrepTemplateEnabled() && !typed_hw && ext == nullptr && !verify_prep) {
+                            std::memcpy(&ctx.prep_row_template.row, dst_row, sizeof(*dst_row));
+                            ctx.prep_row_template.pipeline = draw_pipeline;
+                            ctx.prep_row_template.stream_serial = stream.serial;
+                            ctx.prep_row_template.valid = true;
+                        }
+                    }
                     finish_host_row(*dst_row, VerifyRowsBaseBda(), slot, row_bytes);
                     filled = true;
                 }
@@ -1808,8 +1921,16 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             --set[w].lru;
                         }
                     }
+                    e.ud_masks = ComputeUdDependencyMasks(
+                        fetch_w, vs_w, ps_w, hs_w, ds_w, gs_w, pub->fetch_sgpr_base,
+                        motion_possible);
+                    ++e.entry_generation;
                     e.lru = u8(num_ways - 1);
                     e.valid = true;
+                    token_fetch_w = fetch_w;
+                    token_vs_w = vs_w;
+                    token_ps_w = ps_w;
+                    token_mat_hash = draw_cache_key.material_hash;
                 }
             }
         }
@@ -2113,6 +2234,26 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         // have looked the variant up before its registers were seeded.
         ctx.seed_cache.motion = pub->motion_vectors != 0;
     }
+    if (LastTokenEnabled() && draw_cache_slot != nullptr && draw_cache_slot->valid) {
+        auto& tok = ctx.last_draw_token;
+        tok.entry = draw_cache_slot;
+        tok.entry_generation = draw_cache_slot->entry_generation;
+        tok.stream_serial = stream.serial;
+        tok.static_regs_version = stream.static_regs_version;
+        tok.directory_generation = draw_cache_slot->directory_generation;
+        tok.res_epoch = draw_cache_slot->res_epoch;
+        tok.vs = vs;
+        tok.ps = ps;
+        tok.fetch_addr = fetch_addr;
+        tok.self_contained = self_contained;
+        tok.scene_mip_bias_active = env.scene_mip_bias_active;
+        tok.instanced = stream.shadow.num_instances.NumInstances() > 1;
+        tok.fetch_witness = token_fetch_w;
+        tok.vs_witness = token_vs_w;
+        tok.ps_witness = token_ps_w;
+        tok.material_hash = token_mat_hash;
+    }
+    stream.ClearDirty();
     ++ctx.recorded_draws;
     return true;
 }

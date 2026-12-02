@@ -2081,16 +2081,33 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept {
     if (addr == 0) {
         return;
     }
+    static const bool fast_ticket = !bb_env_off("BB_GNM_READY_LIB_TICKET_FAST");
+    static thread_local u32 tls_lib_set_reg_pending = 0;
+    constexpr u32 kLibTicketBatch = 256u;
+
     LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
     for (u32 w = 0; w < kLibWays; ++w) {
         if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
-            g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+            if (fast_ticket) {
+                if (++tls_lib_set_reg_pending >= kLibTicketBatch) {
+                    g_lib_set_regs.fetch_add(tls_lib_set_reg_pending, std::memory_order_relaxed);
+                    tls_lib_set_reg_pending = 0;
+                }
+            } else {
+                g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+            }
             return;
         }
     }
     const u32 way = bucket.next_way.fetch_add(1, std::memory_order_relaxed) % kLibWays;
     bucket.addrs[way].store(addr, std::memory_order_release);
-    g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+    if (fast_ticket) {
+        const u32 total = tls_lib_set_reg_pending + 1u;
+        tls_lib_set_reg_pending = 0;
+        g_lib_set_regs.fetch_add(total, std::memory_order_relaxed);
+    } else {
+        g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 bool IsLibSetReg(u64 guest_write_addr) noexcept {

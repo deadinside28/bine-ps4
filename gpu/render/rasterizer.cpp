@@ -871,10 +871,13 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             u32(upscaler->RedirectState()) == pending_game_vk.upscaler_redirect &&
             (inf_taa_fsr != nullptr ? u32(inf_taa_fsr->RedirectState()) : 0) ==
                 pending_game_vk.inf_taa_redirect;
+        static const bool inpass_pass_filter =
+            !bb_env_off("BB_GAME_VK_DIRECT_INPASS_PASS_FILTER");
         const bool ok_pass_regs = GameVkDirect::MatchesPassRangeWords(
             regs, pending_game_vk.pass_regs.data(),
             GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported(),
-            GameVkDirect::SmaskInPassEnabled());
+            GameVkDirect::SmaskInPassEnabled(),
+            inpass_pass_filter && GameVkDirect::DbCtlFilterEnabled());
         bool joins = ok_basic && ok_occ && ok_fmt && ok_scale && ok_ready && ok_mrt && ok_depth &&
                      ok_misc && ok_pass_regs;
         if (joins && upscaler->Enabled() && !span.upscaler_draws.empty()) {

@@ -67,14 +67,33 @@ inline constexpr std::array<SnapshotRange, 22> kSnapshotRanges{{
 }
 inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
 
-/// The exact words are packed range after range; `-1` when a word is not part of a snapshot.
-[[nodiscard]] constexpr s32 SnapshotSlotForWord(u32 word) noexcept {
+inline constexpr u32 kSnapshotTableBegin = 0xA000u;
+inline constexpr u32 kSnapshotTableEnd = 0xC243u;
+
+[[nodiscard]] consteval std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin>
+BuildSnapshotSlotTable() noexcept {
+    std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin> table{};
+    for (s16& slot : table) {
+        slot = -1;
+    }
     u32 base = 0;
     for (const SnapshotRange& range : kSnapshotRanges) {
-        if (word >= range.first && word < range.last) {
-            return s32(base + (word - range.first));
+        for (u32 w = range.first; w < range.last; ++w) {
+            table[w - kSnapshotTableBegin] = s16(base + (w - range.first));
         }
         base += range.last - range.first;
+    }
+    return table;
+}
+
+/// O(1) lookup table in .rodata mapping [0xA000, 0xC243) -> packed snapshot slot (or -1).
+inline constexpr std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin> kSnapshotSlotTable =
+    BuildSnapshotSlotTable();
+
+/// The exact words are packed range after range; `-1` when a word is not part of a snapshot.
+[[nodiscard]] constexpr s32 SnapshotSlotForWord(u32 word) noexcept {
+    if (word >= kSnapshotTableBegin && word < kSnapshotTableEnd) {
+        return s32(kSnapshotSlotTable[word - kSnapshotTableBegin]);
     }
     return -1;
 }

@@ -798,17 +798,25 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
         count = std::min(count, Gcn::Regs::NumRegs - first);
         for (u32 i = 0; i < count; ++i) {
             const u32 word = first + i;
-            if (InSnapshotRanges(word) && stream.shadow.reg_array[word] != values[i]) {
-                seed_changed = true;
-                const u32 smask = StaticSeedWordMask(
-                    word, mask_statics, StaticsExtEnabled(),
-                    g_caps.dynamic_depth_clip_negative_one_to_one,
-                    g_caps.dynamic_depth_clip_enable, g_caps.dynamic_depth_clamp_enable);
-                if (smask != 0 &&
-                    ((stream.shadow.reg_array[word] & smask) != (values[i] & smask))) {
-                    static_reg_changed = true;
-                } else {
-                    dynamic_reg_changed = true;
+            if (stream.shadow.reg_array[word] != values[i]) {
+                const RegDirtyInfo info = kRegDirtyInfoTable[word];
+                AccumulateRegDirty(info, stream.dirty_flags, stream.dirty_vs_ud_slots,
+                                   stream.dirty_ps_ud_slots);
+                if (info.InSnapshot()) {
+                    seed_changed = true;
+                    const u32 smask = info.HasStaticMask()
+                                          ? StaticSeedWordMask(
+                                                word, mask_statics, StaticsExtEnabled(),
+                                                g_caps.dynamic_depth_clip_negative_one_to_one,
+                                                g_caps.dynamic_depth_clip_enable,
+                                                g_caps.dynamic_depth_clamp_enable)
+                                          : 0u;
+                    if (smask != 0 &&
+                        ((stream.shadow.reg_array[word] & smask) != (values[i] & smask))) {
+                        static_reg_changed = true;
+                    } else {
+                        dynamic_reg_changed = true;
+                    }
                 }
             }
         }
@@ -826,11 +834,25 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
                             packet + 2);
         }
         break;
+    case BbCp::Op::SetShReg:
+        if (body_words > 1 && (packet[1] & 0xFFFF) < 0x200) {
+            const u32 count = std::min(body_words - 1, 0x200u - (packet[1] & 0xFFFF));
+            note_seed_words(BbCp::Bank::Sh + (packet[1] & 0xFFFF), count, packet + 2);
+        }
+        break;
     case BbCp::Op::SetUconfigReg:
         if (body_words >= 1) {
             note_seed_words(BbCp::Bank::Uconfig + (packet[1] & 0xFFFF), body_words - 1,
                             packet + 2);
         }
+        break;
+    case BbCp::Op::IndexBase:
+    case BbCp::Op::IndexType:
+    case BbCp::Op::IndexBufferSize:
+        stream.dirty_flags |= DirtyFlags::kIndexState;
+        break;
+    case BbCp::Op::NumInstances:
+        stream.dirty_flags |= DirtyFlags::kInstances;
         break;
     default:
         break;
@@ -971,6 +993,30 @@ void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
         out_scene_size = 0;
         out_scale = {1.0f, 1.0f};
         return;
+    }
+    static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
+    if (scale_predict) {
+        const u32 scene_w = env.scene_size & 0xFFFFu;
+        const u32 scene_h = env.scene_size >> 16;
+        u32 target_w = 0;
+        u32 target_h = 0;
+        if (cb0_addr != 0) {
+            target_w = regs.color_buffers[0].Pitch();
+            target_h = regs.color_buffers[0].Height();
+        } else if (db_addr != 0) {
+            target_w = regs.depth_buffer.Pitch();
+            target_h = regs.depth_buffer.Height();
+        }
+        // Targets whose guest dimensions clearly differ from the scene target (e.g. shadow maps,
+        // depth-only cascades, half-res/offscreen passes) execute at 1:1 scale with scene_size 0.
+        constexpr u32 kTilePadSlack = 128u;
+        if (scene_w != 0 && scene_h != 0 && target_w != 0 && target_h != 0 &&
+            (target_w < scene_w || target_h < scene_h || target_w > scene_w + kTilePadSlack ||
+             target_h > scene_h + kTilePadSlack)) {
+            out_scene_size = 0;
+            out_scale = {1.0f, 1.0f};
+            return;
+        }
     }
     out_scene_size = env.scene_size;
     out_scale = {env.target_scale[0], env.target_scale[1]};

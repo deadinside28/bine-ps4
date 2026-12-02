@@ -430,6 +430,8 @@ inline constexpr u32 kRecordProfCount = u32(RecordProf::Count);
 
 } // namespace Detail
 
+enum class MotionClass : u8 { Plain, Static, Dynamic, Unknown };
+
 struct GameThreadCtx {
     /// The registry's reference, so a deferred retirement can lock the owner only if the session
     /// still owns it (see DeferSpanRetire). Weak: it must not keep the context alive by itself.
@@ -572,6 +574,9 @@ struct GameThreadCtx {
     struct IndexCache {
         u64 va = 0;
         u64 size = 0;
+        u64 cover_va = 0;
+        u64 cover_end = 0;
+        u64 cover_offset = 0;
         u64 source_version = 0;
         u64 valid_version = 0;
         u64 offset = 0;
@@ -588,6 +593,53 @@ struct GameThreadCtx {
     u64 last_seeded_static_version = 0;
     u64 last_seeded_dynamic_version = 0;
     u64 last_dynamic_hash = 0;
+
+    /// BB_GAME_VK_DIRECT_LAST_TOKEN: O(1) last-entry token for DrawCache hits when only
+    /// non-material user-data slots (e.g. flat/BDA CBV addresses) changed.
+    struct LastDrawToken {
+        DrawCache::Entry* entry = nullptr;
+        u32 entry_generation = 0;
+        u64 stream_serial = 0;
+        u64 static_regs_version = 0;
+        u64 directory_generation = 0;
+        ResCache::Epoch res_epoch{};
+        u64 vs = 0;
+        u64 ps = 0;
+        u64 fetch_addr = 0;
+        bool self_contained = false;
+        bool scene_mip_bias_active = false;
+        bool instanced = false;
+        const FetchWitness* fetch_witness = nullptr;
+        const ProgramWitness* vs_witness = nullptr;
+        const ProgramWitness* ps_witness = nullptr;
+        u64 material_hash = 0;
+    } last_draw_token{};
+
+    /// BB_GAME_VK_DIRECT_STATE_MEMO: caches StateDecode results across consecutive draws on the
+    /// same stream while program/static/motion-UD inputs are clean.
+    struct StateDecodeMemo {
+        bool valid = false;
+        u64 stream_serial = 0;
+        u64 vs = 0;
+        u32 num_instances = 1;
+        s32 fetch_base = -1;
+        bool motion_possible = false;
+        bool motion_has_external_table = false;
+        u16 motion_vs_ud_mask = 0;
+        MotionClass motion_class = MotionClass::Plain;
+        bool motion_draw = false;
+        bool self_contained = false;
+        bool indexed = false;
+    } state_decode_memo{};
+
+    /// BB_GAME_VK_DIRECT_PREP_TEMPLATE: cached template of the last host-prepared draw row for
+    /// single-stage Ready draws with identical UD slots.
+    struct PrepRowTemplate {
+        bool valid = false;
+        const Pipeline* pipeline = nullptr;
+        u64 stream_serial = 0;
+        Shader::AbiV2::ReadyGpuDrawRow row{};
+    } prep_row_template{};
 
     /// BB_CPU_DECK_OPT=1: per-context non-atomic counters flushed in batches to g_count to
     /// eliminate cross-core cache-line bouncing on hot per-draw and per-span paths.
@@ -752,14 +804,6 @@ struct IndexRange {
 };
 
 
-struct VbMergedRange {
-    u64 begin = 0;
-    u64 end = 0;
-};
-
-
-enum class MotionClass : u8 { Plain, Static, Dynamic, Unknown };
-
 /// PipelineCache::MotionWanted over the draw's own V#s (the same stride-16 palette rule), then
 /// the classes D1 records. Every plan StorageBuffer is resolved from the draw's user data, like
 /// the format witness resolves its formatted ones.
@@ -823,16 +867,36 @@ inline bool DrawCacheOptEnabled() noexcept {
     static const bool on = DrawCacheEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_DRAW_CACHE_OPT");
     return on;
 }
+inline bool LastTokenEnabled() noexcept {
+    static const bool on = DrawCacheEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_LAST_TOKEN");
+    return on;
+}
+inline bool StateMemoEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_STATE_MEMO");
+    return on;
+}
+inline bool VbDescCacheEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_VB_DESC_CACHE");
+    return on;
+}
+inline bool PrepReuseEnabled() noexcept {
+    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_REUSE");
+    return on;
+}
+inline bool IbCoverCacheEnabled() noexcept {
+    static const bool on = PrepReuseEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_IB_COVER_CACHE");
+    return on;
+}
+inline bool PrepTemplateEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_PREP_TEMPLATE");
+    return on;
+}
 inline bool DynDiffEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DYN_DIFF");
     return on;
 }
 inline bool RangeFastEnabled() noexcept {
     static const bool on = bb_env_on("BB_GAME_VK_DIRECT_RANGE_FAST");
-    return on;
-}
-inline bool PrepReuseEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_REUSE");
     return on;
 }
 inline bool PrepNoZeroEnabled() noexcept {
@@ -974,6 +1038,15 @@ WitnessCheck RegisterDrawReadyResources(
     std::span<const u32> hs_ud, std::span<const u32> ds_ud, std::span<const u32> gs_ud,
     u64& required_seq, VerifyDraw* detail, ResCache* res_cache = nullptr,
     DrawResTags* out_tags = nullptr, HostRowIndices* host_indices = nullptr) noexcept;
+UdDependencyMasks ComputeUdDependencyMasks(
+    const FetchWitness* fetch_witness, const ProgramWitness* vs_witness,
+    const ProgramWitness* ps_witness, const ProgramWitness* hs_witness,
+    const ProgramWitness* ds_witness, const ProgramWitness* gs_witness,
+    s32 fetch_sgpr_base, bool motion_possible) noexcept;
+
+void ComputeMotionUdMask(const ProgramWitness* vs_witness, u16& out_vs_mask,
+                         bool& out_has_external_table) noexcept;
+
 bool ComputeMaterialDescriptorHash(
     const FetchWitness* fetch_witness, const ProgramWitness* vs_witness,
     const ProgramWitness* ps_witness, const ProgramWitness* hs_witness,

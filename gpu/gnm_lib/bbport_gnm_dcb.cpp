@@ -164,8 +164,7 @@ void NoteDcbRange(u64 dcb_ptr, const DcbState& state) {
 }
 
 // Gnm::CommandBuffer header across SDK 1.75..4.00: +0x00 beginptr, +0x08 endptr, +0x10 cmdptr.
-DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
-    g_method_calls[method].fetch_add(1, std::memory_order_relaxed);
+DcbState ReadDcbState(u64 dcb_ptr) noexcept {
     if (!dcb_ptr || (dcb_ptr & 0x7u) != 0) {
         return {};
     }
@@ -175,11 +174,24 @@ DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
     std::memcpy(&beginptr, reinterpret_cast<const void*>(dcb_ptr + 0x00), sizeof(u64));
     std::memcpy(&endptr, reinterpret_cast<const void*>(dcb_ptr + 0x08), sizeof(u64));
     std::memcpy(&cmdptr, reinterpret_cast<const void*>(dcb_ptr + 0x10), sizeof(u64));
+    return {beginptr, cmdptr, endptr};
+}
+
+void RecordDcbTrack(u64 dcb_ptr, DcbMethod method, const DcbState& st) noexcept {
+    g_method_calls[method].fetch_add(1, std::memory_order_relaxed);
+    if (!dcb_ptr || (dcb_ptr & 0x7u) != 0) {
+        return;
+    }
     DcbSlot& slot = g_dcbs[u32(Mix(dcb_ptr)) & kDcbMask];
     slot.dcb.store(dcb_ptr, std::memory_order_relaxed);
-    slot.cmdptr.store(cmdptr, std::memory_order_relaxed);
+    slot.cmdptr.store(st.cmdptr, std::memory_order_relaxed);
     slot.calls.fetch_add(1, std::memory_order_relaxed);
-    return {beginptr, cmdptr, endptr};
+}
+
+DcbState TrackDcb(u64 dcb_ptr, DcbMethod method) {
+    const DcbState st = ReadDcbState(dcb_ptr);
+    RecordDcbTrack(dcb_ptr, method, st);
+    return st;
 }
 
 void ObserveDrawCore(DcbMethod method, u64 rdi, u64 index_addr, u32 index_count = 0,
@@ -318,32 +330,35 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 // SDK 4.00 matches ComputeCommandBuffer::set{V,T,S}sharpInUserData(ccb, start_slot, sharp),
 // whereas SDK 1.75..2.50 match DrawCommandBuffer::set{V,T,S}sharpInUserData(dcb, stage, slot, sharp).
 void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
-    const bool direct = (BinePs4::GameVk()->enabled() != 0);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400) {
-        BinePs4::GameVk()->observe_hook_set_user_data(
+    const auto* const gvk = BinePs4::GameVk();
+    const bool direct = (gvk->enabled() != 0);
+    const bool hook_direct = (gvk->hook_direct_enabled() != 0);
+    const bool hook_direct_on = (gvk->hook_direct_on() != 0);
+    const bool is_sdk400 = (BbGnmLib::MatchedSdk(tag) == kSdk400);
+    if (hook_direct && !is_sdk400) {
+        gvk->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10761A0u);
     }
-    if ((BbGnmReady::Wanted() || direct) && rdi != 0 && (rdi & 0x7u) == 0) {
-        // Read the range once here: it arms the recorder even when the object hooks below are
-        // off (the early return), and the ready ticket needs the same cmdptr.
-        u64 beginptr = 0;
-        u64 endptr = 0;
-        u64 cmdptr = 0;
-        std::memcpy(&beginptr, reinterpret_cast<const void*>(rdi + 0x00), sizeof(u64));
-        std::memcpy(&endptr, reinterpret_cast<const void*>(rdi + 0x08), sizeof(u64));
-        std::memcpy(&cmdptr, reinterpret_cast<const void*>(rdi + 0x10), sizeof(u64));
-        if (cmdptr != 0) {
-            if (BbGnmReady::Wanted()) {
-                NoteLibTicket(cmdptr);
+    const bool objects_on = BbGnmObjects::Enabled();
+    const bool ready_wanted = BbGnmReady::Wanted();
+    const bool need_dcb_range = direct && !(hook_direct_on && !is_sdk400);
+    DcbState st{};
+    if (ready_wanted || need_dcb_range || objects_on) {
+        // Read the DCB header once and reuse across ticket publication, range observation, and
+        // object tracking.
+        st = ReadDcbState(rdi);
+        if (st.cmdptr != 0) {
+            if (ready_wanted) {
+                NoteLibTicket(st.cmdptr);
             }
-            if (direct) {
-                BinePs4::GameVk()->observe_dcb_range(rdi, beginptr, endptr, cmdptr);
+            if (need_dcb_range) {
+                gvk->observe_dcb_range(rdi, st.beginptr, st.endptr, st.cmdptr);
             }
         }
     }
-    if (!BbGnmObjects::Enabled()) {
+    if (!objects_on) {
         if (BbGnmConsts::SliceTracking()) {
-            const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
+            const u64 sharp_ptr = is_sdk400 ? rdx : rcx;
             if (sharp_ptr != 0) {
                 Gcn::Buffer buf{};
                 std::memcpy(&buf, reinterpret_cast<const void*>(sharp_ptr), sizeof(buf));
@@ -357,8 +372,7 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     }
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
-    const DcbState st = TrackDcb(rdi, kSetVsharpInUserData);
-    NoteDcbRange(rdi, st);
+    RecordDcbTrack(rdi, kSetVsharpInUserData, st);
     const u64 sharp_ptr = (BbGnmLib::MatchedSdk(tag) == kSdk400) ? rdx : rcx;
     if (sharp_ptr != 0) {
         Gcn::Buffer buf{};
@@ -383,9 +397,13 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetTsharpInUserData);
-    NoteDcbRange(rdi, st);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400) {
-        BinePs4::GameVk()->observe_hook_set_user_data(
+    const auto* const gvk = BinePs4::GameVk();
+    const bool is_sdk400 = (BbGnmLib::MatchedSdk(tag) == kSdk400);
+    if (!(gvk->hook_direct_on() != 0 && !is_sdk400)) {
+        NoteDcbRange(rdi, st);
+    }
+    if ((gvk->hook_direct_enabled() != 0) && !is_sdk400) {
+        gvk->observe_hook_set_user_data(
             rdi, 48u, u32(rsi), u32(rdx), 8u, reinterpret_cast<const u32*>(rcx), 0x1076240u);
     }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
@@ -416,9 +434,13 @@ void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetSsharpInUserData);
-    NoteDcbRange(rdi, st);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0) && BbGnmLib::MatchedSdk(tag) != kSdk400) {
-        BinePs4::GameVk()->observe_hook_set_user_data(
+    const auto* const gvk = BinePs4::GameVk();
+    const bool is_sdk400 = (BbGnmLib::MatchedSdk(tag) == kSdk400);
+    if (!(gvk->hook_direct_on() != 0 && !is_sdk400)) {
+        NoteDcbRange(rdi, st);
+    }
+    if ((gvk->hook_direct_enabled() != 0) && !is_sdk400) {
+        gvk->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10762F0u);
     }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
@@ -442,9 +464,12 @@ void ObserveSetPointerCore(u64 rdi, u64 rsi, u64 rdx, u64 pointer) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     const DcbState st = TrackDcb(rdi, kSetPointerInUserData);
-    NoteDcbRange(rdi, st);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        BinePs4::GameVk()->observe_hook_set_pointer_in_user_data(rdi, u32(rsi), u32(rdx), pointer);
+    const auto* const gvk = BinePs4::GameVk();
+    if (!(gvk->hook_direct_on() != 0)) {
+        NoteDcbRange(rdi, st);
+    }
+    if (gvk->hook_direct_enabled() != 0) {
+        gvk->observe_hook_set_pointer_in_user_data(rdi, u32(rsi), u32(rdx), pointer);
     }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
         NoteLibTicket(st.cmdptr);

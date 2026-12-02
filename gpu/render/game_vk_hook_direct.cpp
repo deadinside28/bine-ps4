@@ -114,6 +114,9 @@ HookDirectStateView MakeView(HookDirectStream& hd) noexcept {
         hd.clear_state_seen,
         hd.predicated,
         &hd.delta,
+        &hd.dirty_flags,
+        &hd.dirty_vs_ud_slots,
+        &hd.dirty_ps_ud_slots,
     };
 }
 
@@ -122,17 +125,49 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count) noexcept {
         return;
     }
     const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
+    const bool track_dirty = dst.dirty_flags != nullptr && dst.dirty_vs_ud_slots != nullptr &&
+                             dst.dirty_ps_ud_slots != nullptr;
+    if (RegTableFastEnabled()) {
+        for (u32 bit = word; bit <= last; ++bit) {
+            const u64 mask = u64{1} << (bit % 64);
+            const bool was_known = (dst.known[bit / 64] & mask) != 0;
+            dst.known[bit / 64] |= mask;
+            if (!was_known) {
+                const RegDirtyInfo info = kRegDirtyInfoTable[bit];
+                if (track_dirty) {
+                    AccumulateRegDirty(info, *dst.dirty_flags, *dst.dirty_vs_ud_slots,
+                                       *dst.dirty_ps_ud_slots);
+                }
+                if (info.InSnapshot()) {
+                    dst.written_snapshot_words.push_back(bit);
+                    ++dst.seed_version;
+                    if (info.HasStaticMask() && StaticSeedWordMask(bit) != 0) {
+                        ++dst.static_regs_version;
+                    } else {
+                        ++dst.dynamic_version;
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (u32 bit = word; bit <= last; ++bit) {
         const u64 mask = u64{1} << (bit % 64);
         const bool was_known = (dst.known[bit / 64] & mask) != 0;
         dst.known[bit / 64] |= mask;
-        if (!was_known && InSnapshotRanges(bit)) {
-            dst.written_snapshot_words.push_back(bit);
-            ++dst.seed_version;
-            if (StaticSeedWordMask(bit) != 0) {
-                ++dst.static_regs_version;
-            } else {
-                ++dst.dynamic_version;
+        if (!was_known) {
+            if (track_dirty) {
+                AccumulateRegDirty(kRegDirtyInfoTable[bit], *dst.dirty_flags,
+                                   *dst.dirty_vs_ud_slots, *dst.dirty_ps_ud_slots);
+            }
+            if (InSnapshotRanges(bit)) {
+                dst.written_snapshot_words.push_back(bit);
+                ++dst.seed_version;
+                if (StaticSeedWordMask(bit) != 0) {
+                    ++dst.static_regs_version;
+                } else {
+                    ++dst.dynamic_version;
+                }
             }
         }
     }
@@ -172,6 +207,89 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     }
     count = std::min(count, Gcn::Regs::NumRegs - first_word);
     const bool mask_statics = StaticsMaskEnabled();
+    const bool track_dirty = dst.dirty_flags != nullptr && dst.dirty_vs_ud_slots != nullptr &&
+                             dst.dirty_ps_ud_slots != nullptr;
+    if (RegTableFastEnabled()) {
+        // Single-pass update: shadow, known bitmask, snapshot/static/dynamic/program versions,
+        // per-slot dirty masks, and open-span delta recording via O(1) kRegDirtyInfoTable.
+        bool seed_changed = false;
+        bool static_reg_changed = false;
+        bool dynamic_reg_changed = false;
+        u32 local_dirty = 0u;
+        u16 local_vs_ud = 0u;
+        u16 local_ps_ud = 0u;
+        SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
+        for (u32 i = 0; i < count; ++i) {
+            const u32 word = first_word + i;
+            const u32 new_val = values[i];
+            const u32 old_val = dst.shadow.reg_array[word];
+            const u64 kbit = u64{1} << (word & 63u);
+            u64& kword = dst.known[word >> 6];
+            const bool was_known = (kword & kbit) != 0;
+            const RegDirtyInfo info = kRegDirtyInfoTable[word];
+            const bool val_changed = (old_val != new_val);
+
+            if (!was_known) {
+                kword |= kbit;
+                if (info.InSnapshot()) {
+                    dst.written_snapshot_words.push_back(word);
+                    seed_changed = true;
+                    if (info.HasStaticMask() && StaticSeedWordMask(word, mask_statics) != 0) {
+                        static_reg_changed = true;
+                    } else {
+                        dynamic_reg_changed = true;
+                    }
+                }
+                AccumulateRegDirty(info, local_dirty, local_vs_ud, local_ps_ud);
+            }
+            if (val_changed) {
+                dst.shadow.reg_array[word] = new_val;
+                if (was_known) {
+                    if (info.InSnapshot()) {
+                        seed_changed = true;
+                        const u32 smask = info.HasStaticMask()
+                                              ? StaticSeedWordMask(word, mask_statics)
+                                              : 0u;
+                        if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
+                            static_reg_changed = true;
+                        } else {
+                            dynamic_reg_changed = true;
+                        }
+                    }
+                    AccumulateRegDirty(info, local_dirty, local_vs_ud, local_ps_ud);
+                }
+                if (info.IsStageEn()) {
+                    seed_changed = true;
+                    static_reg_changed = true;
+                } else if (info.IsPgmLo() ||
+                           (info.IsPgmHi() && ((old_val & 0xFFu) != (new_val & 0xFFu)))) {
+                    seed_changed = true;
+                }
+            }
+            if (delta != nullptr) {
+                delta->RecordWrite(word, new_val);
+                if (info.IsTargetHint()) {
+                    delta->NoteTargetHintReg();
+                }
+            }
+        }
+        if (seed_changed) {
+            ++dst.seed_version;
+        }
+        if (static_reg_changed) {
+            ++dst.static_regs_version;
+        }
+        if (dynamic_reg_changed) {
+            ++dst.dynamic_version;
+        }
+        if (track_dirty) {
+            *dst.dirty_flags |= local_dirty;
+            *dst.dirty_vs_ud_slots |= local_vs_ud;
+            *dst.dirty_ps_ud_slots |= local_ps_ud;
+        }
+        return;
+    }
+
     bool seed_changed = false;
     bool static_reg_changed = false;
     bool dynamic_reg_changed = false;
@@ -190,6 +308,10 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
                 }
             }
             NoteProgramChange(word, old_val, new_val, seed_changed, static_reg_changed);
+            if (track_dirty) {
+                AccumulateRegDirty(kRegDirtyInfoTable[word], *dst.dirty_flags,
+                                   *dst.dirty_vs_ud_slots, *dst.dirty_ps_ud_slots);
+            }
             dst.shadow.reg_array[word] = new_val;
         }
     }

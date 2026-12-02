@@ -1044,6 +1044,9 @@ namespace {
         s.clear_state_seen,
         s.predicated,
         delta,
+        &s.dirty_flags,
+        &s.dirty_vs_ud_slots,
+        &s.dirty_ps_ud_slots,
     };
 }
 

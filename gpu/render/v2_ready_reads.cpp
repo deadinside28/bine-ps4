@@ -91,11 +91,47 @@ struct Ranges {
                 ++count;
             }
         }
+        // Update coarse 64-bit region summary (64 MiB regions) and [min_va, max_va) bounds.
+        if (address < min_va) {
+            min_va = address;
+        }
+        if (end > max_va) {
+            max_va = end;
+        }
+        region_mask |= CoarseRegionMask(address, size);
+        generation.fetch_add(1, std::memory_order_release);
         granules.fetch_add(count, std::memory_order_relaxed);
     }
+
+    static constexpr u32 CoarseShift = 26; ///< 64 MiB per bit in the 64-bit coarse region mask
+    static u64 CoarseRegionMask(VAddr address, u64 size) noexcept {
+        if (size == 0) {
+            return 0;
+        }
+        const u64 first = address >> CoarseShift;
+        const u64 last = (address + size - 1) >> CoarseShift;
+        if (last - first >= 64u) {
+            return ~0ull;
+        }
+        u64 mask = 0;
+        for (u64 r = first; r <= last; ++r) {
+            mask |= u64{1} << (r & 63u);
+        }
+        return mask;
+    }
+
+    VAddr min_va = ~VAddr{0};
+    VAddr max_va = 0;
+    u64 region_mask = 0;
+    std::atomic<u64> generation{0};
+
     /// The newest tick above `done` noted over the range (0 when none).
     u64 Newest(VAddr address, u64 size, u64 done) const {
         const VAddr end = address + size;
+        if (size == 0 || end <= min_va || address >= max_va ||
+            (CoarseRegionMask(address, size) & region_mask) == 0) {
+            return 0;
+        }
         u64 newest = 0;
         for (u64 c = address >> LargeShift; c <= (end - 1) >> LargeShift; ++c) {
             const u64 slot = Slot(c, LargeBits);
@@ -419,7 +455,31 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
 
 u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
     State& s = GetState();
+    static const bool fast_skip = !bb_env_off("BB_V2_READY_WAIT_FAST_SKIP");
     static const bool unknown_scoped = bb_env_on("BB_READY_UNKNOWN_SCOPED");
+    // Compact 40-byte TLS negative cache for repeated non-overlapping CPU writes when no new
+    // Ready draw or unknown tick has been published since the previous check.
+    struct NegCache {
+        VAddr addr = 0;
+        u64 size = 0;
+        u64 head = ~0ull;
+        u64 unknown_tick = ~0ull;
+        u64 ranges_gen = ~0ull;
+    };
+    static thread_local NegCache tls_neg{};
+
+    if (fast_skip && size != 0) {
+        const u64 cur_head = s.head.load(std::memory_order_acquire);
+        const u64 cur_unknown = s.unknown_tick.load(std::memory_order_acquire);
+        const u64 cur_gen = s.ranges.generation.load(std::memory_order_acquire);
+        if (tls_neg.size != 0 && cur_head == tls_neg.head && cur_unknown == tls_neg.unknown_tick &&
+            cur_gen == tls_neg.ranges_gen && address >= tls_neg.addr &&
+            address + size <= tls_neg.addr + tls_neg.size) {
+            s.checks.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+    }
+
     // Whether an unresolved draw could read this write at all: outside the page table's window
     // (or a window whose blocks are not backed) no Ready module reaches the bytes. Asked before
     // the range lock: the page-table lookup takes its own locks.
@@ -429,6 +489,18 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
     auto* semaphore = scheduler.GetWorkSemaphore();
     semaphore->Refresh();
     const u64 done = semaphore->KnownGpuTick();
+
+    // Lock-free O(1) fast-skip when every draw ever noted (and every unknown draw) has already
+    // completed on the GPU: max_noted is raised strictly before head becomes visible.
+    if (fast_skip) {
+        const u64 max_noted = s.max_noted.load(std::memory_order_acquire);
+        const u64 unknown = s.unknown_tick.load(std::memory_order_acquire);
+        if (max_noted <= done && (!unknown_applies || unknown <= done)) {
+            s.checks.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+    }
+
     std::scoped_lock lock{s.mutex};
     s.checks.fetch_add(1, std::memory_order_relaxed);
     const u64 head = s.head.load(std::memory_order_acquire);
@@ -494,7 +566,17 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
                         (unsigned long long)newest);
         }
     }
-    return newest > done ? newest : 0;
+    if (newest <= done) {
+        if (fast_skip && size != 0) {
+            tls_neg.addr = address;
+            tls_neg.size = size;
+            tls_neg.head = head;
+            tls_neg.unknown_tick = s.unknown_tick.load(std::memory_order_relaxed);
+            tls_neg.ranges_gen = s.ranges.generation.load(std::memory_order_relaxed);
+        }
+        return 0;
+    }
+    return newest;
 }
 
 namespace {

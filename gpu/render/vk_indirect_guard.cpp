@@ -55,9 +55,16 @@ bool IndirectGuard::DrawGuardEnabled(bool profile_default) {
     if (!Enabled()) {
         return false;
     }
-    const char* const value = bb_env("BB_INDIRECT_DRAW_GUARD");
-    if (value != nullptr && value[0] != '\0') {
-        return !bb_env_off("BB_INDIRECT_DRAW_GUARD");
+    enum class Override : u8 { Default = 0, Off = 1, On = 2 };
+    static const Override env_override = []() noexcept -> Override {
+        const char* const value = bb_env("BB_INDIRECT_DRAW_GUARD");
+        if (value == nullptr || value[0] == '\0') {
+            return Override::Default;
+        }
+        return bb_env_off("BB_INDIRECT_DRAW_GUARD") ? Override::Off : Override::On;
+    }();
+    if (env_override != Override::Default) {
+        return env_override == Override::On;
     }
     return profile_default;
 }

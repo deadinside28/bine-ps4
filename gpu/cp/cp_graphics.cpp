@@ -905,18 +905,23 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                                 body[0] != NopPayload::ColorMarkerPush &&
                                 body[0] != NopPayload::MarkerPop);
                         break;
-                    case Op::EventWrite:
-                        keep = IsNonOcclusionEventWrite(body, words) ||
-                               (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
-                                BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
-                                BinePs4::Render()->rasterizer_can_batch_occlusion_event(
-                                    rasterizer, nullptr, 0) != 0);
+                    case Op::EventWrite: {
+                        static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                        keep = keep_dma &&
+                               (IsNonOcclusionEventWrite(body, words) ||
+                                (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
+                                 BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
+                                 BinePs4::Render()->rasterizer_can_batch_occlusion_event(
+                                     rasterizer, nullptr, 0) != 0));
                         break;
-                    case Op::DmaData:
+                    }
+                    case Op::DmaData: {
                         // A copy to the ignored 0x3022C dummy destination is inert; any other
                         // DMA copy advances GPU memory and ends the run.
-                        keep = IsNoOpDmaData(body, words);
+                        static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                        keep = keep_dma && IsNoOpDmaData(body, words);
                         break;
+                    }
                     default:
                         break;
                     }

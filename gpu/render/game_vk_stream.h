@@ -18,6 +18,7 @@
 #include "cp/cp_packets.h"
 #include "gcn/regs.h"
 #include "render/game_vk_prep_arena.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_state.h"
 #include "shim/bb_env.h"
 #include "vulkan/vk_common.h"
@@ -90,7 +91,8 @@ inline void CopyPassRangeWords(const Gcn::Regs& regs, u32* dst) noexcept {
 /// Whether `expected` holds exactly the pass-range words of `regs`.
 inline bool MatchesPassRangeWords(const Gcn::Regs& regs, const u32* expected,
                                   bool allow_tmask_in_pass = false,
-                                  bool allow_smask_in_pass = false) noexcept {
+                                  bool allow_smask_in_pass = false,
+                                  bool allow_db_ctl_filter = false) noexcept {
     if (expected == nullptr) {
         return false;
     }
@@ -104,7 +106,12 @@ inline bool MatchesPassRangeWords(const Gcn::Regs& regs, const u32* expected,
             if (word == 0xA08F && allow_smask_in_pass) {
                 continue;
             }
-            if (regs.reg_array[word] != exp) {
+            const u32 live = regs.reg_array[word];
+            if (live != exp) {
+                if (word == 0xA000 && allow_db_ctl_filter &&
+                    ((exp & 0x21Cu) == (live & 0x21Cu)) && ((live & 0x3u & ~exp) == 0u)) {
+                    continue;
+                }
                 return false;
             }
         }
@@ -330,6 +337,10 @@ struct DcbStream {
     /// `dynamic_version` bumps when any snapshot-range dynamic register changes or becomes known.
     u64 static_regs_version = 0;
     u64 dynamic_version = 0;
+    /// Per-draw dirty bitmasks accumulated since the last draw consumed this stream.
+    u32 dirty_flags = DirtyFlags::kAll;
+    u16 dirty_vs_ud_slots = 0xFFFFu;
+    u16 dirty_ps_ud_slots = 0xFFFFu;
     /// A process-wide unique id: the table may evict a stream and allocate another at the same
     /// address, and a seed cache that only compares pointers would then accept a stale seed.
     u64 serial = 0;
@@ -373,24 +384,63 @@ struct DcbStream {
         }
     } preamble{};
 
+    void ClearDirty() noexcept {
+        dirty_flags = DirtyFlags::kNone;
+        dirty_vs_ud_slots = 0u;
+        dirty_ps_ud_slots = 0u;
+    }
+    void MarkAllDirty() noexcept {
+        dirty_flags = DirtyFlags::kAll;
+        dirty_vs_ud_slots = 0xFFFFu;
+        dirty_ps_ud_slots = 0xFFFFu;
+    }
+
     void MarkKnown(u32 word, u32 count, std::vector<u32>* written = nullptr) noexcept {
         if (count == 0 || word >= Gcn::Regs::NumRegs) {
             return;
         }
         const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
+        if (RegTableFastEnabled()) {
+            for (u32 bit = word; bit <= last; ++bit) {
+                const u64 mask = u64{1} << (bit % 64);
+                const bool was_known = (known[bit / 64] & mask) != 0;
+                known[bit / 64] |= mask;
+                if (!was_known) {
+                    const RegDirtyInfo info = kRegDirtyInfoTable[bit];
+                    AccumulateRegDirty(info, dirty_flags, dirty_vs_ud_slots, dirty_ps_ud_slots);
+                    if (info.InSnapshot()) {
+                        written_snapshot_words.push_back(bit);
+                        ++seed_version;
+                        if (info.HasStaticMask() && StaticSeedWordMask(bit) != 0) {
+                            ++static_regs_version;
+                        } else {
+                            ++dynamic_version;
+                        }
+                    }
+                }
+                if (written != nullptr) {
+                    written->push_back(bit);
+                }
+            }
+            return;
+        }
         for (u32 bit = word; bit <= last; ++bit) {
             const bool was_known = Has(bit);
             known[bit / 64] |= u64{1} << (bit % 64);
-            if (!was_known && InSnapshotRanges(bit)) {
-                written_snapshot_words.push_back(bit);
-                // The first write of a word makes SnapshotMatchesWrittenStatics compare it
-                // from now on, and it moves the seed from the template's value to the shadow's
-                // even when the written value equals the default: invalidate the seed.
-                ++seed_version;
-                if (StaticSeedWordMask(bit) != 0) {
-                    ++static_regs_version;
-                } else {
-                    ++dynamic_version;
+            if (!was_known) {
+                AccumulateRegDirty(kRegDirtyInfoTable[bit], dirty_flags, dirty_vs_ud_slots,
+                                   dirty_ps_ud_slots);
+                if (InSnapshotRanges(bit)) {
+                    written_snapshot_words.push_back(bit);
+                    // The first write of a word makes SnapshotMatchesWrittenStatics compare it
+                    // from now on, and it moves the seed from the template's value to the shadow's
+                    // even when the written value equals the default: invalidate the seed.
+                    ++seed_version;
+                    if (StaticSeedWordMask(bit) != 0) {
+                        ++static_regs_version;
+                    } else {
+                        ++dynamic_version;
+                    }
                 }
             }
             if (written != nullptr) {
@@ -400,6 +450,7 @@ struct DcbStream {
     }
     void MarkAllKnown() noexcept {
         known.fill(~0ull);
+        MarkAllDirty();
     }
     [[nodiscard]] bool Has(u32 word) const noexcept {
         return word < Gcn::Regs::NumRegs && (known[word / 64] & (u64{1} << (word % 64))) != 0;

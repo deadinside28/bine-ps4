@@ -54,6 +54,9 @@ struct HookDirectStream {
     u64 seed_version = 0;
     u64 static_regs_version = 0;
     u64 dynamic_version = 0;
+    u32 dirty_flags = DirtyFlags::kAll;
+    u16 dirty_vs_ud_slots = 0xFFFFu;
+    u16 dirty_ps_ud_slots = 0xFFFFu;
     bool clear_state_seen = false;
     bool predicated = false;
     bool initialized = false;
@@ -87,6 +90,9 @@ struct HookDirectStateView {
     bool& clear_state_seen;
     bool& predicated;
     SpanDeltaTracker* delta = nullptr;
+    u32* dirty_flags = nullptr;
+    u16* dirty_vs_ud_slots = nullptr;
+    u16* dirty_ps_ud_slots = nullptr;
 };
 
 void ApplyHookWriteReg(HookDirectStateView& view, u32 word_idx, u32 val) noexcept;

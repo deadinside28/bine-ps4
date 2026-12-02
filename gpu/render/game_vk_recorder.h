@@ -167,6 +167,11 @@ struct CeConstDraw {
     u32 ready_read_index = 0;
 };
 
+struct VbMergedRange {
+    u64 begin = 0;
+    u64 end = 0;
+};
+
 /// Per-game-thread 2-way set-associative cache of resolved in-place vertex buffer ranges, keyed
 /// by (va, size, source_version). Avoids repeating VA->PA translation and RCU guest-source binary
 /// search across attributes and consecutive draws.
@@ -184,6 +189,24 @@ struct HwVbCache {
 
     std::array<std::array<Entry, kWays>, kSets> sets{};
     std::array<u8, kSets> next_way{};
+
+    /// BB_GAME_VK_DIRECT_VB_DESC_CACHE: memo of the last fully decoded HwVertexInputDesc,
+    /// merged VB ranges, and resolved vk::Buffer bindings for consecutive draws sharing VBs.
+    struct LastResolved {
+        bool valid = false;
+        const PublishedPipeline* pub = nullptr;
+        u32 count = 0;
+        u32 step_rate_0 = 0;
+        u32 step_rate_1 = 0;
+        u64 source_version = 0;
+        std::array<Gcn::Buffer, kMaxHwVertexAttributes> sharps{};
+        HwVertexInputDesc vi{};
+        std::array<vk::Buffer, kMaxHwVertexAttributes> buffers{};
+        std::array<vk::DeviceSize, kMaxHwVertexAttributes> offsets{};
+        std::array<vk::DeviceSize, kMaxHwVertexAttributes> sizes{};
+        std::array<VbMergedRange, kMaxHwVertexAttributes> merged_ranges{};
+        u32 merged_count = 0;
+    } last_resolved{};
 
     [[nodiscard]] static constexpr u32 SetIndex(u64 va, u64 size) noexcept {
         u64 h = va * 0x9E3779B97F4A7C15ull ^ (size * 0xBF58476D1CE4E5B9ull);
