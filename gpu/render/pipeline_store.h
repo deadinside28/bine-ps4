@@ -110,7 +110,11 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 //     (BB_V2_MEM_LIVE_WIDE), guarded second-dword read in fallback ReadyRead
 //     (BB_V2_READY_GUARD_SECOND_DWORD), and dead-channel / single-mip gather_lz
 //     optimization (BB_V2_GATHER_OPT).
-constexpr u32 ShaderV2ModuleVersion = 44u;
+// 45: Phase 3 SPIR-V quality: explicit SSA terminator operands + trivial/dead Phi pruning +
+//     pure ALU CSE/DCE (BB_V2_SSA_OPT), loop-guard continuation structuring + self-phi skip
+//     (BB_V2_CFG_STRUCT_OPT), Ready vertex pull u32 stride & lazy V# pointer (BB_V2_PULL_OPT),
+//     and per-attribute hardware interpolation under manual_interpolation (BB_V2_SMART_INTERP).
+constexpr u32 ShaderV2ModuleVersion = 45u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -139,7 +143,11 @@ constexpr u32 ShaderV2ModuleVersion = 44u;
                         (!bb_env_off("BB_V2_UNIFORM_BINDLESS_PUSH") ? 0x80000000000ull : 0) ^
                         (!bb_env_off("BB_V2_MEM_LIVE_WIDE") ? 0x100000000000ull : 0) ^
                         (!bb_env_off("BB_V2_READY_GUARD_SECOND_DWORD") ? 0x200000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_GATHER_OPT") ? 0x400000000000ull : 0);
+                        (!bb_env_off("BB_V2_GATHER_OPT") ? 0x400000000000ull : 0) ^
+                        (!bb_env_off("BB_V2_SSA_OPT") ? 0x10000ull : 0) ^
+                        (!bb_env_off("BB_V2_CFG_STRUCT_OPT") ? 0x20000ull : 0) ^
+                        (!bb_env_off("BB_V2_PULL_OPT") ? 0x40000ull : 0) ^
+                        (!bb_env_off("BB_V2_SMART_INTERP") ? 0x80000ull : 0);
     return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
                        ShaderV2TranslatorHash());
 }

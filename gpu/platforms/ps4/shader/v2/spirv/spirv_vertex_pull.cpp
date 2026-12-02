@@ -27,6 +27,7 @@
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/v2/spirv/ps4_spirv_emitter.h"
+#include "shim/bb_env.h"
 
 namespace GcnV2::Spirv {
 
@@ -140,10 +141,21 @@ void Ps4SpirvContext::EmitVertexPull(const ReadyTypedFormat* spec) {
                                            module_.OpULessThan(b1, index, records));
     const auto readable =
         module_.OpLogicalAnd(b1, in_range, module_.OpINotEqual(b1, dwords, ConstU32(0)));
-    const auto byte_offset = module_.OpIAdd(
-        u64_type, module_.OpUConvert(u64_type, inst_offset),
-        module_.OpIMul(u64_type, module_.OpUConvert(u64_type, index),
-                       module_.OpUConvert(u64_type, stride)));
+    Sirit::Id index_bytes{};
+    if (!bb_env_off("BB_V2_PULL_OPT")) {
+        // stride is 14-bit (< 16384), so records <= 262144 guarantees index * stride < 2^32.
+        const auto fits_u32 = module_.OpULessThanEqual(b1, records, ConstU32(262144u));
+        const auto prod32 =
+            module_.OpUConvert(u64_type, module_.OpIMul(u32_type, index, stride));
+        const auto prod64 = module_.OpIMul(u64_type, module_.OpUConvert(u64_type, index),
+                                           module_.OpUConvert(u64_type, stride));
+        index_bytes = module_.OpSelect(u64_type, fits_u32, prod32, prod64);
+    } else {
+        index_bytes = module_.OpIMul(u64_type, module_.OpUConvert(u64_type, index),
+                                     module_.OpUConvert(u64_type, stride));
+    }
+    const auto byte_offset =
+        module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, inst_offset), index_bytes);
     // DST_SEL as VertexInputValue applies it (the V# word 3 select bits); a specialized decoder
     // folded the format's own selects in already, except a pulled attribute's (the V#'s select
     // is draw state, not part of the stage hash).
@@ -210,17 +222,31 @@ Sirit::Id Ps4SpirvContext::PulledVertexComponent(u32 attribute, u32 component) {
             }
             const auto valid =
                 module_.OpINotEqual(b1, module_.OpLoad(u32_type, vars[7]), ConstU32(0));
-            // The slow arm replaces the entry with the four V# dwords read through the page
-            // table, exactly the old path.
-            const auto table = module_.OpBitwiseAnd(
-                u64_type,
-                ReadyPointer(UserDataWord(a.sgpr_base), UserDataWord(a.sgpr_base + 1u)),
-                ConstU64(0xFFFFFFFFFFFFull));
+            const bool pull_opt = !bb_env_off("BB_V2_PULL_OPT");
+            Sirit::Id eager_table{};
+            if (!pull_opt) {
+                eager_table = module_.OpBitwiseAnd(
+                    u64_type,
+                    ReadyPointer(UserDataWord(a.sgpr_base), UserDataWord(a.sgpr_base + 1u)),
+                    ConstU64(0xFFFFFFFFFFFFull));
+            }
             const auto miss = module_.OpLabel();
             const auto merge = module_.OpLabel();
             module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
             module_.OpBranchConditional(valid, merge, miss);
             AddLabel(miss);
+            if (CurrentBlock() != Ir::NoBlock) {
+                SetBlockExitLabel(CurrentBlock(), miss);
+            } else {
+                SetEntryLabel(miss);
+            }
+            const Sirit::Id table =
+                pull_opt ? module_.OpBitwiseAnd(
+                               u64_type,
+                               ReadyPointer(UserDataWord(a.sgpr_base),
+                                            UserDataWord(a.sgpr_base + 1u)),
+                               ConstU64(0xFFFFFFFFFFFFull))
+                         : eager_table;
             const auto fallback = ReadyReadSharpWords(table, a.dword_offset);
             for (u32 i = 0; i < 4; ++i) {
                 module_.OpStore(vars[i], fallback[i]);
@@ -230,7 +256,11 @@ Sirit::Id Ps4SpirvContext::PulledVertexComponent(u32 attribute, u32 component) {
             }
             module_.OpBranch(merge);
             AddLabel(merge);
-            SetBlockExitLabel(CurrentBlock(), merge);
+            if (CurrentBlock() != Ir::NoBlock) {
+                SetBlockExitLabel(CurrentBlock(), merge);
+            } else {
+                SetEntryLabel(merge);
+            }
             for (u32 i = 0; i < 4; ++i) {
                 words[i] = module_.OpLoad(u32_type, vars[i]);
             }

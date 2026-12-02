@@ -5,6 +5,7 @@
 // result modifiers (omod/clamp) are applied before this step by the vector translator.
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/emitter.h"
+#include "shim/bb_env.h"
 
 namespace GcnV2::Ir {
 
@@ -101,8 +102,14 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
         // value the active lanes computed. The CFG analysis is a may-analysis: it can mark a
         // block whose EXEC is full (the select then passes the new value through), while a
         // block it leaves uniform has no EXEC narrowing on any path.
-        const bool masked = block_divergent;
+        bool masked = block_divergent;
         const u32 exec = masked ? Exec() : NoValue;
+        if (masked && exec != NoValue && !bb_env_off("BB_V2_SSA_OPT")) {
+            const ValueInfo ev = program.Value(exec);
+            if (ev.kind == ValueKind::Entry && ev.entry_bits == ~u64{0}) {
+                masked = false;
+            }
+        }
         const auto define_word = [&](u32 word_var, u32 word) {
             if (masked && DeferLaneSelect(word_var, ValueOfVar(word_var))) {
                 DefineVar(word_var, word); // the block's end restores the inactive lanes

@@ -340,7 +340,7 @@ void ValidateSpirvModule(std::span<const u32> words, std::string_view label) {
         } else if (op == u32(spv::Op::OpVariable) && wc >= 4u) {
             defined_ids.insert(words[idx + 2u]);
             result_types[words[idx + 2u]] = words[idx + 1u];
-        } else if (wc >= 3u && op >= 19u && op <= 52u) {
+        } else if (wc >= 3u && (op == 1u || (op >= 19u && op <= 52u))) {
             const u32 rid = (op >= 41u && op <= 51u) || op == 1u ? words[idx + 2u] : words[idx + 1u];
             if (rid > 0u && rid < bound) {
                 defined_ids.insert(rid);
@@ -710,6 +710,188 @@ int main() {
         Expect(CountOpcode(w_guard, spv::Op::OpSelectionMerge) >
                    CountOpcode(w_unguard, spv::Op::OpSelectionMerge),
                "BB_V2_READY_GUARD_SECOND_DWORD wraps second-dword page walk in spill selection");
+    }
+
+
+    // Phase 3a: BB_V2_SSA_OPT: local V_CMP -> V_CNDMASK Ballot eliminated alongside S_CBRANCH_VCCNZ!
+    {
+        auto init_v1 = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Dst(init_v1, 0, OperandField::VectorGPR, 1);
+        Src(init_v1, 0, OperandField::LiteralConst, 5);
+
+        auto cmp_br = Make("V_CMP_NE_U32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp_br, 0, OperandField::VectorGPR, 0);
+        Src(cmp_br, 1, OperandField::LiteralConst, 0);
+        Dst(cmp_br, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+        auto br = Make("S_CBRANCH_VCCNZ", Encoding::SOPP, InstCategory::FlowControl);
+        br.control.sopp.simm = 3;
+
+        auto cmp_loc = Make("V_CMP_EQ_U32", Encoding::VOPC, InstCategory::VectorALU);
+        Src(cmp_loc, 0, OperandField::VectorGPR, 0);
+        Src(cmp_loc, 1, OperandField::LiteralConst, 7);
+        Dst(cmp_loc, 0, OperandField::VccLo, 0, ScalarType::Uint64);
+        auto cnd = Make("V_CNDMASK_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Dst(cnd, 0, OperandField::VectorGPR, 1);
+        Src(cnd, 0, OperandField::LiteralConst, 10);
+        Src(cnd, 1, OperandField::LiteralConst, 20);
+        Src(cnd, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        auto dead_mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+        Dst(dead_mov, 0, OperandField::VectorGPR, 9);
+        Src(dead_mov, 0, OperandField::LiteralConst, 999);
+
+        auto st = Make("BUFFER_STORE_DWORD", Encoding::MUBUF, InstCategory::VectorMemory);
+        st.control.mubuf.offen = 1;
+        st.control.mubuf.count = 1;
+        Src(st, 0, OperandField::VectorGPR, 1);
+        Src(st, 1, OperandField::VectorGPR, 0);
+        Src(st, 2, OperandField::ScalarGPR, 4);
+        Src(st, 3, OperandField::ConstZero, 0);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{init_v1, cmp_br, br, cmp_loc, cnd, dead_mov, st, end};
+
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir_opt, ir_old;
+        Plan::Plan plan_opt, plan_old;
+        Expect(BuildGcnPipeline(insts, cfg, ir_opt, plan_opt, false, true), "Phase3 SSA opt pipeline");
+        {
+            ScopedEnv rb{"BB_V2_SSA_OPT", "0"};
+            Ps4Abi::CfgState cfg2;
+            Expect(BuildGcnPipeline(insts, cfg2, ir_old, plan_old, false, true), "Phase3 SSA old pipeline");
+        }
+        Spirv::ComputeInfo cinfo{};
+        cinfo.num_thread = {64u, 1u, 1u};
+        std::vector<u32> w_opt, w_old;
+        Spirv::Error err;
+        Expect(Spirv::Generate(ir_opt, cfg, plan_opt, Spirv::Stage::Compute, w_opt, &err, nullptr, 64u, &cinfo),
+               "Phase3 SSA opt generates: " + err.reason);
+        ValidateSpirvModule(w_opt, "Phase3_SsaOpt");
+        Expect(Spirv::Generate(ir_old, cfg, plan_old, Spirv::Stage::Compute, w_old, &err, nullptr, 64u, &cinfo),
+               "Phase3 SSA old generates");
+        ValidateSpirvModule(w_old, "Phase3_SsaOld");
+        Expect(CountOpcode(w_opt, spv::Op::OpGroupNonUniformBallot) + 1u ==
+                   CountOpcode(w_old, spv::Op::OpGroupNonUniformBallot),
+               "BB_V2_SSA_OPT eliminates local V_CNDMASK Ballot despite S_CBRANCH_VCCNZ in same shader");
+        Expect(CountOpcode(w_opt, spv::Op::OpPhi) < CountOpcode(w_old, spv::Op::OpPhi),
+               "BB_V2_SSA_OPT prunes dead merge Phis (v9 and VCC)");
+    }
+
+    // Phase 3b: BB_V2_SMART_INTERP on PS4 FragmentStageInfo (NVIDIA manual_interpolation=true).
+    {
+        auto p1 = Make("V_INTERP_P1_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+        p1.control.vintrp.attr = 0;
+        p1.control.vintrp.chan = 0;
+        Dst(p1, 0, OperandField::VectorGPR, 4);
+        Src(p1, 0, OperandField::VectorGPR, 0);
+
+        auto p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+        p2.control.vintrp.attr = 0;
+        p2.control.vintrp.chan = 0;
+        Dst(p2, 0, OperandField::VectorGPR, 4);
+        Src(p2, 0, OperandField::VectorGPR, 1);
+
+        auto mov = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+        mov.control.vintrp.attr = 1;
+        mov.control.vintrp.chan = 0;
+        Dst(mov, 0, OperandField::VectorGPR, 5);
+        Src(mov, 0, OperandField::VectorGPR, 2);
+
+        auto fadd = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Dst(fadd, 0, OperandField::VectorGPR, 6);
+        Src(fadd, 0, OperandField::VectorGPR, 4);
+        Src(fadd, 1, OperandField::VectorGPR, 5);
+
+        auto ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        ex.control.exp.target = 0;
+        ex.control.exp.en = 0x1u;
+        ex.control.exp.done = 1;
+        ex.control.exp.vm = 1;
+        Src(ex, 0, OperandField::VectorGPR, 6);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{p1, p2, mov, fadd, ex, end};
+
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(insts, cfg, ir, plan), "Phase3 SmartInterp PS4 pipeline");
+
+        Spirv::FragmentStageInfo fs{};
+        fs.persp_center = true;
+        fs.manual_interpolation = true;
+        fs.barycentrics = Spirv::BarycentricMode::Khr;
+        fs.num_inputs = 2u;
+        fs.inputs[0].location = 0u;
+        fs.inputs[1].location = 1u;
+
+        std::vector<u32> w_smart, w_manual;
+        Spirv::Error err;
+        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_smart, &err, nullptr, 64u,
+                               nullptr, nullptr, nullptr, 65535u, nullptr, &fs),
+               "Phase3 PS4 SmartInterp generates: " + err.reason + " " + err.detail);
+        ValidateSpirvModule(w_smart, "Phase3_PS4_SmartInterp");
+        {
+            ScopedEnv rb{"BB_V2_SMART_INTERP", "0"};
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_manual, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, nullptr, &fs),
+                   "Phase3 PS4 SmartInterp rollback generates");
+            ValidateSpirvModule(w_manual, "Phase3_PS4_ManualInterp");
+        }
+        Expect(CountOpcode(w_smart, spv::Op::OpFSub) + 2u == CountOpcode(w_manual, spv::Op::OpFSub),
+               "PS4 BB_V2_SMART_INTERP promotes attr 0 to HW smooth while preserving PerVertexKHR on attr 1 MOV");
+    }
+
+    // Phase 3c: BB_V2_PULL_OPT Ready vertex pull.
+    {
+        auto ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        ex.control.exp.target = 12;
+        ex.control.exp.en = 0xFu;
+        ex.control.exp.done = 1;
+        Src(ex, 0, OperandField::VectorGPR, 4);
+        Src(ex, 1, OperandField::VectorGPR, 5);
+        Src(ex, 2, OperandField::VectorGPR, 6);
+        Src(ex, 3, OperandField::VectorGPR, 7);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{ex, end};
+
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(insts, cfg, ir, plan), "Phase3 PulledVS pipeline");
+
+        Spirv::VertexStageInfo vs{};
+        vs.num_input_vgprs = 1u;
+        Spirv::PulledVertexAttribute pattr{};
+        pattr.dest_vgpr = 4u;
+        pattr.sgpr_base = 2u;
+        pattr.dword_offset = 0u;
+        pattr.data_format = 14u;
+        pattr.num_format = 7u;
+        vs.pulled.push_back(pattr);
+
+        Spirv::ReadyInfo ready{};
+        ready.page_shift = 16u;
+        ready.typed_spec = true;
+        ready.typed_hw = true;
+        ready.flat_roots = true;
+        ready.tsharp_index = true;
+
+        std::vector<u32> w_pull_opt, w_pull_old;
+        Spirv::Error err;
+        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Vertex, w_pull_opt, &err, nullptr, 64u,
+                               nullptr, nullptr, nullptr, 65535u, &vs, nullptr, 0u, false, false,
+                               nullptr, nullptr, nullptr, false, false, 0u, &ready),
+               "Phase3 PulledVS opt generates: " + err.reason + " " + err.detail);
+        ValidateSpirvModule(w_pull_opt, "Phase3_PulledVS_Opt");
+        {
+            ScopedEnv rb{"BB_V2_PULL_OPT", "0"};
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Vertex, w_pull_old, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, &vs, nullptr, 0u, false, false,
+                                   nullptr, nullptr, nullptr, false, false, 0u, &ready),
+                   "Phase3 PulledVS rollback generates");
+            ValidateSpirvModule(w_pull_old, "Phase3_PulledVS_Old");
+        }
+        Expect(w_pull_opt != w_pull_old && CountOpcode(w_pull_opt, spv::Op::OpULessThanEqual) >
+                                               CountOpcode(w_pull_old, spv::Op::OpULessThanEqual),
+               "BB_V2_PULL_OPT emits 32-bit records<=262144 stride multiply fast path and validates");
     }
 
     if (failures != 0) {
