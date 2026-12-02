@@ -133,7 +133,10 @@ constexpr u32 ShaderV2ModuleVersion = 45u;
                         (ShaderV2::VsharpFmtNullOn() ? 0x600000000ull : 0) ^
                         (BineHost::V2AccessWords() ? 0x800000000ull : 0) ^
                         (BineHost::V2ExportF16Direct() ? 0x900000000ull : 0) ^
-                        (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0 ? 0x1000000000ull : 0) ^
+                        (((bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) ||
+                          (!bb_env_off("BB_V2_SSA_OPT") && !bb_env_off("BB_V2_LOCAL_PREDICATE")))
+                             ? 0x1000000000ull
+                             : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC") != 0 ? 0x2000000000ull : 0) ^
                         (bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0 ? 0x4000000000ull : 0) ^
                         (ShaderV2::ReadyNestedSrtWanted() ? 0x8000000000ull : 0) ^

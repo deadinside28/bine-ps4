@@ -139,7 +139,8 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.detail = Trim(ir_error.message);
         return false;
     }
-    if (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0 || !bb_env_off("BB_V2_SSA_OPT")) {
+    if ((bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) ||
+        (!bb_env_off("BB_V2_SSA_OPT") && !bb_env_off("BB_V2_LOCAL_PREDICATE"))) {
         out.ir.EliminateLocalBallots();
     }
     out.plan = Plan::BuildPlan(out.ir);
@@ -453,7 +454,8 @@ int Ps4FrontendTranslateToIr(const void* code_bytes, uint64_t code_size, uint32_
     if (!Ir::BuildIr(insts, cfg, ir, &ir_error, s_exec || s_exec_loop)) {
         return 0;
     }
-    if (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0 || !bb_env_off("BB_V2_SSA_OPT")) {
+    if ((bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) ||
+        (!bb_env_off("BB_V2_SSA_OPT") && !bb_env_off("BB_V2_LOCAL_PREDICATE"))) {
         ir.EliminateLocalBallots();
     }
     const Plan::Plan plan = Plan::BuildPlan(ir);

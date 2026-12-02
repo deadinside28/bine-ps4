@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Standalone C99-ABI-clean regression and SPIR-V quality test suite for PS4 v2 shader translator.
 #include <algorithm>
 #include <array>
@@ -246,7 +246,7 @@ void ValidateSpirvModule(std::span<const u32> words, std::string_view label) {
             Expect(lbl > 0u && lbl < bound && defined_ids.insert(lbl).second,
                    prefix + "unique OpLabel id");
             block_index_of[lbl] = fn_blocks.size();
-            fn_blocks.push_back(SpvBlock{.label = lbl});
+            fn_blocks.push_back(SpvBlock{.label = lbl, .succs = {}, .phis = {}});
             in_block = true;
             seen_non_phi = false;
             pending_merge = false;
