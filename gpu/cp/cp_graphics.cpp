@@ -1093,9 +1093,10 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 const u32* const guest_base = work.copy ? work.copy->guest_dcb : work.dcb.data();
                 gva = reinterpret_cast<u64>(guest_base + op.dcb_off);
             }
-            const auto prepare_self_op = [&](Op raw_op, bool is_noop_dma = false) -> bool {
+            const auto prepare_self_op = [&](Op raw_op, bool is_noop_dma = false,
+                                           bool keep_pending_batch = false) -> bool {
                 advance_reg_checksum(op_slice, op.dcb_off);
-                if (rasterizer != nullptr) {
+                if (rasterizer != nullptr && !keep_pending_batch) {
                     BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
                 }
                 BbGnmShadow::SetPortTaskContext(work.stamp, gva);
@@ -1228,7 +1229,15 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 break;
             }
             case ZeroCp::PlanOpKind::EventWriteOcclusion: {
-                (void)prepare_self_op(Op::EventWrite);
+                static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                const bool can_keep =
+                    keep_dma &&
+                    (IsNonOcclusionEventWrite(body, bw) ||
+                     (rasterizer != nullptr && BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
+                      BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
+                      BinePs4::Render()->rasterizer_can_batch_occlusion_event(
+                          rasterizer, nullptr, 0) != 0));
+                (void)prepare_self_op(Op::EventWrite, false, can_keep);
                 const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
                 const VAddr occ_addr = op.a0;
                 BbGnmAdmitContracts::NoteGpuCommandWrite(occ_addr, u64(num_counter_pairs) * 16u);
@@ -1305,7 +1314,10 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
             }
             case ZeroCp::PlanOpKind::DmaData: {
                 const auto dma = DmaData::From(body);
-                (void)prepare_self_op(Op::DmaData, dma.DstLow() == 0x3022C);
+                static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                const bool noop_dma = dma.DstLow() == 0x3022C || IsNoOpDmaData(body, bw);
+                (void)prepare_self_op(Op::DmaData, noop_dma,
+                                      keep_dma && IsNoOpDmaData(body, bw));
                 const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
                 if (dma.DstLow() != 0x3022C && rasterizer != nullptr) {
                     if (BbCeStats::Enabled() && dma.DstIsMemory()) {
@@ -1779,18 +1791,23 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                                 body[0] != NopPayload::ColorMarkerPush &&
                                 body[0] != NopPayload::MarkerPop);
                         break;
-                    case Op::EventWrite:
-                        keep = IsNonOcclusionEventWrite(body, words) ||
-                               (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
-                                BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
-                                BinePs4::Render()->rasterizer_can_batch_occlusion_event(
-                                    rasterizer, nullptr, 0) != 0);
+                    case Op::EventWrite: {
+                        static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                        keep = keep_dma &&
+                               (IsNonOcclusionEventWrite(body, words) ||
+                                (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
+                                 BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
+                                 BinePs4::Render()->rasterizer_can_batch_occlusion_event(
+                                     rasterizer, nullptr, 0) != 0));
                         break;
-                    case Op::DmaData:
+                    }
+                    case Op::DmaData: {
                         // A copy to the ignored 0x3022C dummy destination is inert; any other
                         // DMA copy advances GPU memory and ends the run.
-                        keep = IsNoOpDmaData(body, words);
+                        static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                        keep = keep_dma && IsNoOpDmaData(body, words);
                         break;
+                    }
                     default:
                         break;
                     }

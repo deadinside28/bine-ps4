@@ -116,6 +116,8 @@ HookDirectStateView MakeView(HookDirectStream& hd) noexcept {
         hd.predicated,
         &hd.delta,
         &hd.dirty_flags,
+        &hd.dirty_vs_ud_slots,
+        &hd.dirty_ps_ud_slots,
     };
 }
 
@@ -126,18 +128,58 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
         return;
     }
     const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
+    const bool track_dirty = dst.dirty_flags != nullptr && dst.dirty_vs_ud_slots != nullptr &&
+                             dst.dirty_ps_ud_slots != nullptr;
+    if (RegTableFastEnabled()) {
+        for (u32 bit = word; bit <= last; ++bit) {
+            const u64 mask = u64{1} << (bit % 64);
+            const bool was_known = (dst.known[bit / 64] & mask) != 0;
+            dst.known[bit / 64] |= mask;
+            if (!was_known) {
+                const RegDirtyInfo info = kRegDirtyInfoTable[bit];
+                if (track_dirty) {
+                    AccumulateRegDirty(info, *dst.dirty_flags, *dst.dirty_vs_ud_slots,
+                                       *dst.dirty_ps_ud_slots);
+                }
+                if (info.InSnapshot()) {
+                    dst.written_snapshot_words.push_back(bit);
+                    ++dst.seed_version;
+                    if (info.HasStaticMask() && StaticSeedWordMask(bit) != 0) {
+                        ++dst.static_regs_version;
+                    } else {
+                        ++dst.dynamic_version;
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (u32 bit = word; bit <= last; ++bit) {
         const u64 mask = u64{1} << (bit % 64);
         const bool was_known = (dst.known[bit / 64] & mask) != 0;
-        const bool in_snap = InSnapshotRanges(bit);
+        const RegDirtyInfo info = kRegDirtyInfoTable[bit];
+        const bool in_snap = info.InSnapshot();
         const bool is_static =
             in_snap &&
             StaticSeedWordMask(bit, true, false, false, false, false, dyn_tmask) != 0;
-        if (dst.dirty_flags != nullptr) {
-            const bool dirty_as_static =
-                is_static && (!was_known || !caller_tracks_static_dirty);
-            *dst.dirty_flags |= ClassifyRegWordDirty(bit, in_snap, dirty_as_static, dyn_tmask,
-                                                     db_ctl_keeps_pass);
+        if (track_dirty) {
+            u32 d = info.dirty_flags;
+            if (in_snap) {
+                if (is_static && was_known && caller_tracks_static_dirty) {
+                    d = (d & ~DirtyFlags::kStaticRegs) | DirtyFlags::kDynamicRegs;
+                } else if (bit == 0xA08Eu && dyn_tmask) {
+                    d = (d & ~(DirtyFlags::kStaticRegs | DirtyFlags::kPassTargets)) |
+                        DirtyFlags::kDynamicRegs;
+                } else if (bit == 0xA000u && db_ctl_keeps_pass) {
+                    d &= ~DirtyFlags::kPassTargets;
+                }
+            }
+            *dst.dirty_flags |= d;
+            if (info.IsVsUd()) {
+                *dst.dirty_vs_ud_slots |= u16(1u << info.ud_slot);
+            } else if (info.IsPsUd()) {
+                *dst.dirty_ps_ud_slots |= u16(1u << info.ud_slot);
+            }
         }
         dst.known[bit / 64] |= mask;
         if (!was_known && in_snap) {
@@ -196,6 +238,147 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     const bool aux_stages = dst.shadow.stage_enable.hs_en || dst.shadow.stage_enable.gs_en ||
                             dst.shadow.stage_enable.es_en || dst.shadow.stage_enable.ls_en;
     const auto& caps = GetDynamicDeviceCaps();
+    const bool track_dirty = dst.dirty_flags != nullptr && dst.dirty_vs_ud_slots != nullptr &&
+                             dst.dirty_ps_ud_slots != nullptr;
+    if (RegTableFastEnabled()) {
+        // Single-pass update: shadow, known bitmask, snapshot/static/dynamic/program versions,
+        // per-slot dirty masks, and open-span delta recording via O(1) kRegDirtyInfoTable.
+        bool seed_changed = false;
+        bool static_reg_changed = false;
+        bool dynamic_reg_changed = false;
+        u32 local_dirty = 0u;
+        u16 local_vs_ud = 0u;
+        u16 local_ps_ud = 0u;
+        SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
+        for (u32 i = 0; i < count; ++i) {
+            const u32 word = first_word + i;
+            const u32 new_val = values[i];
+            const u32 old_val = dst.shadow.reg_array[word];
+            const u64 kbit = u64{1} << (word & 63u);
+            u64& kword = dst.known[word >> 6];
+            const bool was_known = (kword & kbit) != 0;
+            const RegDirtyInfo info = kRegDirtyInfoTable[word];
+            const bool val_changed = (old_val != new_val);
+            const bool db_ctl_kept_pass =
+                word == 0xA000u && was_known && DbCtlFilterEnabled() &&
+                DbRenderControlKeepsPass(old_val, new_val);
+
+            auto accum_word_dirty = [&](bool static_dirty) noexcept {
+                u32 d = info.dirty_flags;
+                if (info.InSnapshot()) {
+                    if (info.HasStaticMask() && was_known && !static_dirty) {
+                        d = (d & ~DirtyFlags::kStaticRegs) | DirtyFlags::kDynamicRegs;
+                    } else if (word == 0xA08Eu && dyn_tmask) {
+                        d = (d & ~(DirtyFlags::kStaticRegs | DirtyFlags::kPassTargets)) |
+                            DirtyFlags::kDynamicRegs;
+                    } else if (db_ctl_kept_pass) {
+                        d &= ~DirtyFlags::kPassTargets;
+                    }
+                }
+                local_dirty |= d;
+                if (info.IsVsUd()) {
+                    local_vs_ud |= u16(1u << info.ud_slot);
+                } else if (info.IsPsUd()) {
+                    local_ps_ud |= u16(1u << info.ud_slot);
+                }
+            };
+
+            if (!was_known) {
+                kword |= kbit;
+                bool first_is_static = false;
+                if (info.InSnapshot()) {
+                    dst.written_snapshot_words.push_back(word);
+                    seed_changed = true;
+                    if (info.HasStaticMask() &&
+                        StaticSeedWordMask(word, mask_statics, false, false, false, false,
+                                           dyn_tmask) != 0) {
+                        static_reg_changed = true;
+                        first_is_static = true;
+                    } else {
+                        dynamic_reg_changed = true;
+                    }
+                    if (word == 0xC242u && dyn_topo) {
+                        dynamic_reg_changed = true;
+                    }
+                }
+                accum_word_dirty(first_is_static);
+            }
+            if (val_changed) {
+                dst.shadow.reg_array[word] = new_val;
+                bool write_is_static = false;
+                if (was_known && info.InSnapshot()) {
+                    seed_changed = true;
+                    if (word == 0xC242u && dyn_topo) {
+                        dynamic_reg_changed = true;
+                        if (!IsIntraClassPrimSwitch(Gcn::PrimitiveType(old_val),
+                                                    Gcn::PrimitiveType(new_val), true,
+                                                    aux_stages)) {
+                            static_reg_changed = true;
+                            write_is_static = true;
+                        }
+                    } else if (word == 0xA08Eu && dyn_tmask) {
+                        dynamic_reg_changed = true;
+                        const bool old_m5 =
+                            std::popcount(u32(NonZeroColorTargetMask(old_val))) >= 5;
+                        const bool new_m5 =
+                            std::popcount(u32(NonZeroColorTargetMask(new_val))) >= 5;
+                        if (old_m5 != new_m5) {
+                            static_reg_changed = true;
+                            write_is_static = true;
+                        }
+                    } else {
+                        const u32 smask = info.HasStaticMask()
+                                              ? StaticSeedWordMask(
+                                                    word, mask_statics, StaticsExtEnabled(),
+                                                    caps.dynamic_depth_clip_negative_one_to_one,
+                                                    caps.dynamic_depth_clip_enable,
+                                                    caps.dynamic_depth_clamp_enable, dyn_tmask)
+                                              : 0u;
+                        if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
+                            static_reg_changed = true;
+                            write_is_static = true;
+                        } else {
+                            dynamic_reg_changed = true;
+                        }
+                    }
+                }
+                if (was_known) {
+                    accum_word_dirty(write_is_static);
+                } else if (write_is_static) {
+                    local_dirty |= DirtyFlags::kStaticRegs;
+                }
+                if (info.IsStageEn()) {
+                    seed_changed = true;
+                    static_reg_changed = true;
+                } else if (info.IsPgmLo() ||
+                           (info.IsPgmHi() && ((old_val & 0xFFu) != (new_val & 0xFFu)))) {
+                    seed_changed = true;
+                }
+            }
+            if (delta != nullptr) {
+                delta->RecordWrite(word, new_val, true);
+                if (info.IsTargetHint()) {
+                    delta->NoteTargetHintReg();
+                }
+            }
+        }
+        if (seed_changed) {
+            ++dst.seed_version;
+        }
+        if (static_reg_changed) {
+            ++dst.static_regs_version;
+            local_dirty |= DirtyFlags::kStaticRegs;
+        }
+        if (dynamic_reg_changed) {
+            ++dst.dynamic_version;
+        }
+        if (track_dirty) {
+            *dst.dirty_flags |= local_dirty;
+            *dst.dirty_vs_ud_slots |= local_vs_ud;
+            *dst.dirty_ps_ud_slots |= local_ps_ud;
+        }
+        return;
+    }
     bool seed_changed = false;
     bool static_reg_changed = false;
     bool dynamic_reg_changed = false;
@@ -241,6 +424,10 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
                 }
             }
             NoteProgramChange(word, old_val, new_val, seed_changed, static_reg_changed);
+            if (track_dirty) {
+                AccumulateRegDirty(kRegDirtyInfoTable[word], *dst.dirty_flags,
+                                   *dst.dirty_vs_ud_slots, *dst.dirty_ps_ud_slots);
+            }
             dst.shadow.reg_array[word] = new_val;
         }
     }
@@ -250,7 +437,7 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     if (static_reg_changed) {
         ++dst.static_regs_version;
         if (dst.dirty_flags != nullptr) {
-            *dst.dirty_flags |= kDirtyStaticRegs;
+            *dst.dirty_flags |= DirtyFlags::kStaticRegs;
         }
     }
     if (dynamic_reg_changed) {
@@ -377,7 +564,7 @@ void ApplyPm4PacketToHookDirect(HookDirectStream& hd, const u32* packet, u32 bod
     }
     if (static_reg_changed) {
         ++hd.static_regs_version;
-        hd.dirty_flags |= kDirtyStaticRegs;
+        hd.dirty_flags |= DirtyFlags::kStaticRegs;
     }
     if (dynamic_reg_changed) {
         ++hd.dynamic_version;
@@ -387,7 +574,9 @@ void ApplyPm4PacketToHookDirect(HookDirectStream& hd, const u32* packet, u32 bod
     case BbCp::Op::ClearState:
         hd.clear_state_seen = true;
         hd.shadow_lost = false;
-        hd.dirty_flags = kDirtyAll;
+        hd.dirty_flags = DirtyFlags::kAll;
+        hd.dirty_vs_ud_slots = 0xFFFFu;
+        hd.dirty_ps_ud_slots = 0xFFFFu;
         hd.known.fill(~0ull);
         break;
     case BbCp::Op::SetConfigReg:
@@ -726,7 +915,9 @@ bool SyncHookDirectTo(HookDirectStream& hd, const DcbStream* ref_stream, u64 beg
             hd.shadow.SetDefaults();
             hd.known.fill(0);
             hd.written_snapshot_words.clear();
-            hd.dirty_flags = kDirtyAll;
+            hd.dirty_flags = DirtyFlags::kAll;
+            hd.dirty_vs_ud_slots = 0xFFFFu;
+            hd.dirty_ps_ud_slots = 0xFFFFu;
             hd.shadow_lost = false;
             hd.initialized = true;
             hd.walk_begin = beginptr;
@@ -992,7 +1183,13 @@ void ApplyHookClearState(HookDirectStateView& dst) noexcept {
     dst.shadow.SetDefaults();
     dst.known.fill(~0ull);
     if (dst.dirty_flags != nullptr) {
-        *dst.dirty_flags = kDirtyAll;
+        *dst.dirty_flags = DirtyFlags::kAll;
+    }
+    if (dst.dirty_vs_ud_slots != nullptr) {
+        *dst.dirty_vs_ud_slots = 0xFFFFu;
+    }
+    if (dst.dirty_ps_ud_slots != nullptr) {
+        *dst.dirty_ps_ud_slots = 0xFFFFu;
     }
     dst.clear_state_seen = true;
     ++dst.seed_version;

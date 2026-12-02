@@ -56,7 +56,9 @@ struct HookDirectStream {
     u64 seed_version = 0;
     u64 static_regs_version = 0;
     u64 dynamic_version = 0;
-    u32 dirty_flags = kDirtyAll;
+    u32 dirty_flags = DirtyFlags::kAll;
+    u16 dirty_vs_ud_slots = 0xFFFFu;
+    u16 dirty_ps_ud_slots = 0xFFFFu;
     bool clear_state_seen = false;
     bool predicated = false;
     bool shadow_lost = false;
@@ -92,6 +94,8 @@ struct HookDirectStateView {
     bool& predicated;
     SpanDeltaTracker* delta = nullptr;
     u32* dirty_flags = nullptr;
+    u16* dirty_vs_ud_slots = nullptr;
+    u16* dirty_ps_ud_slots = nullptr;
 };
 
 /// Exact PM4 packet byte sizes matching `gnm_commands.cpp` and `libSceGnm` (`0` when invalid/variable).

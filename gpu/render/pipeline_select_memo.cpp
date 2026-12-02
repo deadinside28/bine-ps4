@@ -16,6 +16,7 @@
 #include <emmintrin.h>
 #endif
 
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_state.h"
 #include "render/pipeline_motion.h"
 #include "shim/bb_env.h"

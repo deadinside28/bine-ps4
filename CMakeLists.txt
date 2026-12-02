@@ -79,18 +79,20 @@ target_include_directories(zero-cp-assembler-test PRIVATE
     ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
 add_test(NAME zero-cp-assembler-test COMMAND zero-cp-assembler-test)
 
+add_executable(test_cpu_slimming_phase1 tests/test_cpu_slimming_phase1.cpp)
+target_compile_options(test_cpu_slimming_phase1 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase1 COMMAND test_cpu_slimming_phase1)
+
+add_executable(test_cpu_slimming_phase2 tests/test_cpu_slimming_phase2.cpp)
+target_compile_options(test_cpu_slimming_phase2 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase2 COMMAND test_cpu_slimming_phase2)
+
+add_executable(test_cpu_slimming_phase3 tests/test_cpu_slimming_phase3.cpp)
+target_compile_options(test_cpu_slimming_phase3 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase3 COMMAND test_cpu_slimming_phase3)
+
 find_package(Boost REQUIRED)
 find_package(fmt REQUIRED)
-
-add_executable(dcb-dirty-row-cache-test
-    tests/test_dcb_dirty_and_row_cache.cpp
-    gpu/gcn/formats.cpp
-    gpu/gcn/regs.cpp)
-target_compile_options(dcb-dirty-row-cache-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(dcb-dirty-row-cache-test PRIVATE
-    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
-target_link_libraries(dcb-dirty-row-cache-test PRIVATE fmt::fmt)
-add_test(NAME dcb-dirty-row-cache-test COMMAND dcb-dirty-row-cache-test)
 find_package(magic_enum QUIET)
 if (NOT magic_enum_FOUND)
     include(FetchContent)
@@ -698,6 +700,16 @@ if (_bine_ps4_full_engine)
     target_include_directories(v2-spirv-quality-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(v2-spirv-quality-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME v2-spirv-quality-test COMMAND v2-spirv-quality-test)
+
+    add_executable(dcb-dirty-row-cache-test
+        tests/test_dcb_dirty_and_row_cache.cpp
+        gpu/gcn/formats.cpp
+        gpu/gcn/regs.cpp)
+    target_compile_options(dcb-dirty-row-cache-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(dcb-dirty-row-cache-test PRIVATE
+        ${BB_PS4_DIAGNOSTIC_INCLUDES} . gpu/third_party/half/include)
+    target_link_libraries(dcb-dirty-row-cache-test PRIVATE fmt::fmt bine::core)
+    add_test(NAME dcb-dirty-row-cache-test COMMAND dcb-dirty-row-cache-test)
 
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)

@@ -11,6 +11,7 @@
 #include <tuple>
 
 #include "gcn/regs_targets.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_directory.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_rendering_formats.h"
@@ -812,8 +813,9 @@ u64 HashInheritedPassState(const Gcn::Regs& regs) noexcept {
 
 namespace {
 bool ClipSpaceAffectsDynamicState(const Gcn::Regs& regs, bool exec_hash_ext) noexcept {
-    if (!(exec_hash_ext && StaticsExtEnabled() &&
-          g_dynamic_caps.dynamic_depth_clip_negative_one_to_one)) {
+    static const bool clip_space_opt = bb_env_on("BB_GAME_VK_DIRECT_CLIP_SPACE_OPT");
+    if ((!clip_space_opt && !(exec_hash_ext && StaticsExtEnabled())) ||
+        !g_dynamic_caps.dynamic_depth_clip_negative_one_to_one) {
         return true;
     }
     if (regs.clipper_control.dx_rasterization_kill) {

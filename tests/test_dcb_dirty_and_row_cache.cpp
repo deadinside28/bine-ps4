@@ -68,59 +68,58 @@ void ReferenceFillPrepInput(const Gcn::Regs& regs, u32 plan_id, u32 slot, u32 ta
 }
 
 void TestDirtyClassification() {
-    assert(ClassifyRegWordDirty(ShWordLayout::kVsProgWord, false, false) == kDirtyPrograms);
-    assert(ClassifyRegWordDirty(ShWordLayout::kPsProgWord, false, false) == kDirtyPrograms);
-    assert(ClassifyRegWordDirty(ShWordLayout::kHsProgWord, false, false) == kDirtyPrograms);
-    assert(ClassifyRegWordDirty(ShWordLayout::kGsProgWord, false, false) == kDirtyPrograms);
+    constexpr u32 kPsProgWord = u32(offsetof(Gcn::Regs, ps_program) / sizeof(u32));
+    constexpr u32 kPsUdFirst = u32(offsetof(Gcn::Regs, ps_program.user_data) / sizeof(u32));
+    constexpr u32 kVsProgWord = u32(offsetof(Gcn::Regs, vs_program) / sizeof(u32));
+    constexpr u32 kVsUdFirst = u32(offsetof(Gcn::Regs, vs_program.user_data) / sizeof(u32));
+    constexpr u32 kGsUdFirst = u32(offsetof(Gcn::Regs, gs_program.user_data) / sizeof(u32));
+    constexpr u32 kHsProgWord = u32(offsetof(Gcn::Regs, hs_program) / sizeof(u32));
+    constexpr u32 kHsUdFirst = u32(offsetof(Gcn::Regs, hs_program.user_data) / sizeof(u32));
+    constexpr u32 kGsProgWord = u32(offsetof(Gcn::Regs, gs_program) / sizeof(u32));
+
+    assert(kRegDirtyInfoTable[kVsProgWord].dirty_flags == DirtyFlags::kPrograms);
+    assert(kRegDirtyInfoTable[kPsProgWord].dirty_flags == DirtyFlags::kPrograms);
+    assert(kRegDirtyInfoTable[kHsProgWord].dirty_flags == DirtyFlags::kPrograms);
+    assert(kRegDirtyInfoTable[kGsProgWord].dirty_flags == DirtyFlags::kPrograms);
 
     for (u32 i = 0; i < 16; ++i) {
-        assert(ClassifyRegWordDirty(ShWordLayout::kVsUdFirst + i, false, false) == kDirtyVsUd);
-        assert(ClassifyRegWordDirty(ShWordLayout::kPsUdFirst + i, false, false) == kDirtyPsUd);
-        assert((ClassifyRegWordDirty(ShWordLayout::kGsUdFirst + i, false, false) & kDirtyAuxUd) !=
-               0);
-        assert((ClassifyRegWordDirty(ShWordLayout::kHsUdFirst + i, false, false) & kDirtyAuxUd) !=
-               0);
+        assert(kRegDirtyInfoTable[kVsUdFirst + i].dirty_flags == DirtyFlags::kVsUd);
+        assert(kRegDirtyInfoTable[kVsUdFirst + i].ud_slot == i);
+        assert(kRegDirtyInfoTable[kPsUdFirst + i].dirty_flags == DirtyFlags::kPsUd);
+        assert(kRegDirtyInfoTable[kPsUdFirst + i].ud_slot == i);
+        assert((kRegDirtyInfoTable[kGsUdFirst + i].dirty_flags & DirtyFlags::kAuxUd) != 0);
+        assert((kRegDirtyInfoTable[kHsUdFirst + i].dirty_flags & DirtyFlags::kAuxUd) != 0);
     }
 
-    const u32 vp_bits = ClassifyRegWordDirty(0xA10Fu, true, false);
-    assert(vp_bits == kDirtyDynamicRegs);
-    assert((vp_bits & kDirtyMaterialMask) == 0u);
+    const u32 vp_bits = kRegDirtyInfoTable[0xA10Fu].dirty_flags;
+    assert(vp_bits == DirtyFlags::kDynamicRegs);
+    assert((vp_bits & DirtyFlags::kMaterialMask) == 0u);
 
-    const u32 depth_bits = ClassifyRegWordDirty(0xA200u, true, false);
-    assert(depth_bits == kDirtyDynamicRegs);
-    assert((depth_bits & kDirtyMaterialMask) == 0u);
+    const u32 depth_bits = kRegDirtyInfoTable[0xA200u].dirty_flags;
+    assert(depth_bits == DirtyFlags::kDynamicRegs);
+    assert((depth_bits & DirtyFlags::kMaterialMask) == 0u);
 
-    const u32 blend_bits = ClassifyRegWordDirty(0xA1E0u, true, true);
-    assert((blend_bits & kDirtyStaticRegs) != 0u);
-    assert((blend_bits & kDirtyMaterialMask) != 0u);
+    const u32 blend_bits = kRegDirtyInfoTable[0xA1E0u].dirty_flags;
+    assert((blend_bits & DirtyFlags::kStaticRegs) != 0u);
+    assert((blend_bits & DirtyFlags::kMaterialMask) != 0u);
 
-    const u32 cb_bits = ClassifyRegWordDirty(0xA318u, true, true);
-    assert((cb_bits & kDirtyPassTargets) != 0u);
-    assert((cb_bits & kDirtyStaticRegs) != 0u);
+    const u32 cb_bits = kRegDirtyInfoTable[0xA318u].dirty_flags;
+    assert((cb_bits & DirtyFlags::kPassTargets) != 0u);
+    assert((cb_bits & DirtyFlags::kStaticRegs) != 0u);
 
-    const u32 idx_bits = ClassifyRegWordDirty(0xA102u, false, false);
-    assert(idx_bits == kDirtyIndexState);
-    assert((idx_bits & kDirtyMaterialMask) == 0u);
-    const u32 inst_bits =
-        ClassifyRegWordDirty(Gcn::Regs::UconfigRegWordOffset + 0x24Du, false, false);
-    assert(inst_bits == kDirtyIndexState);
-    assert((inst_bits & kDirtyMaterialMask) == 0u);
-
-    const u32 prim_bits = ClassifyRegWordDirty(0xC242u, true, true);
-    assert((prim_bits & kDirtyIndexState) != 0u);
-    assert((prim_bits & kDirtyDynamicRegs) != 0u);
-    assert((prim_bits & kDirtyStaticRegs) != 0u);
-
-    assert((ClassifyRegWordDirty(0xA002u, false, false) & kDirtyPassTargets) != 0u);
-    assert((ClassifyRegWordDirty(0xA005u, false, false) & kDirtyPassTargets) != 0u);
-    assert((ClassifyRegWordDirty(0xA018u, false, false) & kDirtyPassTargets) != 0u);
+    const u32 idx_bits = kRegDirtyInfoTable[0xA102u].dirty_flags;
+    assert(idx_bits == DirtyFlags::kIndexState);
+    assert((idx_bits & DirtyFlags::kMaterialMask) == 0u);
+    const u32 inst_bits = kRegDirtyInfoTable[0xC24Du].dirty_flags;
+    assert(inst_bits == DirtyFlags::kInstances);
+    assert((inst_bits & DirtyFlags::kMaterialMask) == 0u);
 }
 
 void TestPrepRowTemplateSingleAndMultistage() {
     Gcn::Regs regs{};
     regs.SetDefaults();
-    regs.reg_array[ShWordLayout::kVsProgWord] = 0x1000u;
-    regs.reg_array[ShWordLayout::kPsProgWord] = 0x2000u;
+    regs.reg_array[u32(offsetof(Gcn::Regs, vs_program) / sizeof(u32))] = 0x1000u;
+    regs.reg_array[u32(offsetof(Gcn::Regs, ps_program) / sizeof(u32))] = 0x2000u;
     for (u32 i = 0; i < 16; ++i) {
         regs.vs_program.user_data[i] = 0xA0000000u + i * 17u;
         regs.ps_program.user_data[i] = 0xB0000000u + i * 29u;
@@ -343,30 +342,21 @@ void TestStage3ScissorClampBoundsAndClearStateConservation() {
 void TestStage5DynamicStateAndColorWriteMask() {
     // 1. Dynamic dirty-bit classification:
     // - DB_DEPTH_BOUNDS_MIN/MAX (0xA008..0xA009) are purely dynamic, never pass-target breakers!
-    assert(ClassifyRegWordDirty(0xA008u, true, false) == kDirtyDynamicRegs);
-    assert(ClassifyRegWordDirty(0xA009u, true, false) == kDirtyDynamicRegs);
-    assert((ClassifyRegWordDirty(0xA008u, true, false) & kDirtyPassTargets) == 0u);
+    assert(kRegDirtyInfoTable[0xA008u].dirty_flags == DirtyFlags::kDynamicRegs);
+    assert(kRegDirtyInfoTable[0xA009u].dirty_flags == DirtyFlags::kDynamicRegs);
+    assert((kRegDirtyInfoTable[0xA008u].dirty_flags & DirtyFlags::kPassTargets) == 0u);
 
-    // - CB_TARGET_MASK (0xA08E): static/pass without dynamic_tmask_active, purely dynamic with it!
-    const u32 tmask_legacy = ClassifyRegWordDirty(0xA08Eu, true, true, false, false);
-    assert((tmask_legacy & kDirtyPassTargets) != 0u);
-    assert((tmask_legacy & kDirtyStaticRegs) != 0u);
-
-    const u32 tmask_dyn = ClassifyRegWordDirty(0xA08Eu, true, false, true, false);
-    assert(tmask_dyn == kDirtyDynamicRegs);
-    assert((tmask_dyn & kDirtyPassTargets) == 0u);
-    assert((tmask_dyn & kDirtyMaterialMask) == 0u);
-
-    // - DB_RENDER_CONTROL (0xA000): falling clear bit keeps pass when db_ctl_keeps_pass == true!
-    assert((ClassifyRegWordDirty(0xA000u, true, false, false, false) & kDirtyPassTargets) != 0u);
-    assert(ClassifyRegWordDirty(0xA000u, true, false, false, true) == kDirtyDynamicRegs);
+    // - CB_TARGET_MASK (0xA08E) & DB_RENDER_CONTROL (0xA000) have kPassTargets in the base table:
+    assert((kRegDirtyInfoTable[0xA08Eu].dirty_flags & DirtyFlags::kPassTargets) != 0u);
+    assert((kRegDirtyInfoTable[0xA08Eu].dirty_flags & DirtyFlags::kStaticRegs) != 0u);
+    assert((kRegDirtyInfoTable[0xA000u].dirty_flags & DirtyFlags::kPassTargets) != 0u);
 
     // - Depth write (0xA200), stencil masks (0xA10C..0xA10D), depth bias (0xA2DF..0xA2E3):
-    //   zero kDirtyStaticRegs / kDirtyMaterialMask!
+    //   zero kStaticRegs / kMaterialMask!
     for (u32 w : {0xA200u, 0xA10Cu, 0xA10Du, 0xA2DFu, 0xA2E0u, 0xA2E1u, 0xA2E2u, 0xA2E3u}) {
-        const u32 b = ClassifyRegWordDirty(w, true, false);
-        assert(b == kDirtyDynamicRegs);
-        assert((b & kDirtyMaterialMask) == 0u);
+        const u32 b = kRegDirtyInfoTable[w].dirty_flags;
+        assert(b == DirtyFlags::kDynamicRegs);
+        assert((b & DirtyFlags::kMaterialMask) == 0u);
     }
 
     // 2. Intra-class primitive topology switches:

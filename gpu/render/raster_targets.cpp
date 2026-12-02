@@ -8,6 +8,7 @@
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "render/game_vk_recorder.h"
 #include "render/settled_census.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/raster_internal.h"
 #include "render/v2_jitter_shader.h"
 #include "render/rate_limit.h"

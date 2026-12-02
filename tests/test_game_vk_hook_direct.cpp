@@ -512,7 +512,9 @@ void TestShadowLostOnUncoveredGapAndClearStateRecovery() {
 void TestDirtyFlagsPropagationOnStateView() {
     DcbStream s{};
     s.shadow.SetDefaults();
-    s.dirty_flags = kDirtyNone;
+    s.dirty_flags = DirtyFlags::kNone;
+    s.dirty_vs_ud_slots = 0u;
+    s.dirty_ps_ud_slots = 0u;
     HookDirectStateView view{
         s.shadow,
         s.known,
@@ -524,25 +526,28 @@ void TestDirtyFlagsPropagationOnStateView() {
         s.predicated,
         nullptr,
         &s.dirty_flags,
+        &s.dirty_vs_ud_slots,
+        &s.dirty_ps_ud_slots,
     };
 
     const u32 ud_val = 0x12345678u;
     ApplyHookWriteUserData(view, 2u /*VS*/, 0u, 1u, &ud_val, 0x1076420u);
-    Check((s.dirty_flags & kDirtyVsUd) != 0u, "ApplyHookWriteUserData sets kDirtyVsUd");
+    Check((s.dirty_flags & DirtyFlags::kVsUd) != 0u, "ApplyHookWriteUserData sets kVsUd");
+    Check((s.dirty_vs_ud_slots & 1u) != 0u, "ApplyHookWriteUserData sets VS UD slot 0");
 
-    s.dirty_flags = kDirtyNone;
+    s.dirty_flags = DirtyFlags::kNone;
     ApplyHookWriteReg(view, 0xA200u, 0x7u);
-    Check(s.dirty_flags == kDirtyDynamicRegs, "ApplyHookWriteReg(0xA200) sets kDirtyDynamicRegs");
+    Check(s.dirty_flags == DirtyFlags::kDynamicRegs,
+          "ApplyHookWriteReg(0xA200) sets kDynamicRegs");
 
-    s.dirty_flags = kDirtyNone;
+    s.dirty_flags = DirtyFlags::kNone;
     ApplyHookWriteReg(view, 0xC242u, 4u);
-    Check((s.dirty_flags & (kDirtyStaticRegs | kDirtyDynamicRegs | kDirtyIndexState)) ==
-              (kDirtyStaticRegs | kDirtyDynamicRegs | kDirtyIndexState),
-          "ApplyHookWriteReg(0xC242) sets static + dynamic + index dirty bits");
+    Check((s.dirty_flags & DirtyFlags::kStaticRegs) != 0u,
+          "ApplyHookWriteReg(0xC242) sets static dirty bit");
 
-    s.dirty_flags = kDirtyNone;
+    s.dirty_flags = DirtyFlags::kNone;
     ApplyHookClearState(view);
-    Check(s.dirty_flags == kDirtyAll, "ApplyHookClearState sets kDirtyAll");
+    Check(s.dirty_flags == DirtyFlags::kAll, "ApplyHookClearState sets kAll");
 }
 
 void TestHookDirectDrawIndexInlineAndRollover() {

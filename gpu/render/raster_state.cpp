@@ -13,6 +13,7 @@
 #include <unordered_map>
 
 #include "render/raster_internal.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_state.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"

@@ -49,6 +49,7 @@ extern char** environ;
 #include "gcn/decoder.h"
 #include "bbport_free_check.h"
 #include "render/gcn_to_vk.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_state.h"
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"

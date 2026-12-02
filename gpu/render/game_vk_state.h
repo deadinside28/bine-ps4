@@ -13,7 +13,6 @@
 
 #include "common/types.h"
 #include "gcn/regs.h"
-#include "render/game_vk_dirty_cache.h"
 #include "render/gcn_to_vk.h"
 #include "render/pipeline_rendering_formats.h"
 #include "shader/runtime_info.h"
@@ -68,40 +67,35 @@ inline constexpr std::array<SnapshotRange, 22> kSnapshotRanges{{
 }
 inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
 
-inline constexpr u32 kSnapshotWordMin = 0xA000u;
-inline constexpr u32 kSnapshotWordMax = 0xC243u; // exclusive
+inline constexpr u32 kSnapshotTableBegin = 0xA000u;
+inline constexpr u32 kSnapshotTableEnd = 0xC243u;
 
-[[nodiscard]] consteval std::array<s16, kSnapshotWordMax - kSnapshotWordMin>
+[[nodiscard]] consteval std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin>
 BuildSnapshotSlotTable() noexcept {
-    std::array<s16, kSnapshotWordMax - kSnapshotWordMin> table{};
-    table.fill(-1);
+    std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin> table{};
+    for (s16& slot : table) {
+        slot = -1;
+    }
     u32 base = 0;
     for (const SnapshotRange& range : kSnapshotRanges) {
         for (u32 w = range.first; w < range.last; ++w) {
-            table[w - kSnapshotWordMin] = static_cast<s16>(base + (w - range.first));
+            table[w - kSnapshotTableBegin] = s16(base + (w - range.first));
         }
         base += range.last - range.first;
     }
     return table;
 }
-inline constexpr auto kSnapshotSlotTable = BuildSnapshotSlotTable();
+
+/// O(1) lookup table in .rodata mapping [0xA000, 0xC243) -> packed snapshot slot (or -1).
+inline constexpr std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin> kSnapshotSlotTable =
+    BuildSnapshotSlotTable();
 
 /// The exact words are packed range after range; `-1` when a word is not part of a snapshot.
 [[nodiscard]] constexpr s32 SnapshotSlotForWord(u32 word) noexcept {
-    if consteval {
-        u32 base = 0;
-        for (const SnapshotRange& range : kSnapshotRanges) {
-            if (word >= range.first && word < range.last) {
-                return s32(base + (word - range.first));
-            }
-            base += range.last - range.first;
-        }
-        return -1;
+    if (word >= kSnapshotTableBegin && word < kSnapshotTableEnd) {
+        return s32(kSnapshotSlotTable[word - kSnapshotTableBegin]);
     }
-    if (word < kSnapshotWordMin || word >= kSnapshotWordMax) {
-        return -1;
-    }
-    return kSnapshotSlotTable[word - kSnapshotWordMin];
+    return -1;
 }
 
 [[nodiscard]] constexpr bool InSnapshotRanges(u32 word) noexcept {
@@ -184,29 +178,6 @@ inline constexpr auto kSnapshotSlotTable = BuildSnapshotSlotTable();
     }
     return 0u;
 }
-
-inline constexpr u16 kRegInfoInSnapBit = 1u << 8;
-inline constexpr u16 kRegInfoStaticBit = 1u << 9;
-
-[[nodiscard]] consteval std::array<u16, Gcn::Regs::NumRegs> BuildRegDirtyInfoTable() noexcept {
-    std::array<u16, Gcn::Regs::NumRegs> table{};
-    for (u32 w = 0; w < Gcn::Regs::NumRegs; ++w) {
-        const bool in_snap = SnapshotSlotForWord(w) >= 0;
-        const bool is_static =
-            in_snap && StaticSeedWordMask(w, true, false, false, false, false, false) != 0;
-        const u32 d = ClassifyRegWordDirty(w, in_snap, is_static, false, false);
-        u16 val = static_cast<u16>(d & 0xFFu);
-        if (in_snap) {
-            val |= kRegInfoInSnapBit;
-        }
-        if (is_static) {
-            val |= kRegInfoStaticBit;
-        }
-        table[w] = val;
-    }
-    return table;
-}
-inline constexpr auto kRegDirtyInfoTable = BuildRegDirtyInfoTable();
 
 /// A pipeline's fixed register state as the six state functions above read it. A sliced DCB
 /// seeds a secondary from this and overlays the words its own slice wrote.

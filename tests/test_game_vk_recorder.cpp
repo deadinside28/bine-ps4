@@ -4581,12 +4581,12 @@ void TestStage5DynamicStateHashesMixedWordsAndSpanOcclusion() {
     GVK::DcbStream mixed{};
     mixed.shadow.SetDefaults();
     mixed.MarkKnown(0xA205, 1, nullptr, true, false, false); // 1st write marks static
-    Check((mixed.dirty_flags & GVK::kDirtyStaticRegs) != 0u,
-          "first write to unknown PA_SU_SC_MODE_CNTL sets kDirtyStaticRegs");
-    mixed.dirty_flags = GVK::kDirtyNone;
+    Check((mixed.dirty_flags & GVK::DirtyFlags::kStaticRegs) != 0u,
+          "first write to unknown PA_SU_SC_MODE_CNTL sets kStaticRegs");
+    mixed.dirty_flags = GVK::DirtyFlags::kNone;
     mixed.MarkKnown(0xA205, 1, nullptr, true, false, false); // 2nd write with only dynamic bits changed
-    Check(mixed.dirty_flags == GVK::kDirtyDynamicRegs,
-          "subsequent dynamic-only write to PA_SU_SC_MODE_CNTL leaves kDirtyStaticRegs clear");
+    Check(mixed.dirty_flags == GVK::DirtyFlags::kDynamicRegs,
+          "subsequent dynamic-only write to PA_SU_SC_MODE_CNTL leaves kStaticRegs clear");
 }
 
 int main() {
