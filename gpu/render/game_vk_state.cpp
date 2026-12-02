@@ -536,14 +536,16 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
                 return fail(StaticsMismatchKind::ColorAttrib);
             }
         }
-        // When STATICS_TMASK=1 (keep_tmask_zero), an unused slot whose target mask is 0 in both
-        // the snapshot and effective state never affects VkPipelineRenderingCreateInfo.
-        const bool both_tmask_zero = ((snap_target_mask >> (i * 4)) & 0xFu) == 0 &&
-                                     ((eff_target_mask >> (i * 4)) & 0xFu) == 0;
-        if (writes(base) && snap_target_enabled && !both_tmask_zero) {
+        // When the live draw masks slot i off (eff_target_mask == 0) and leaves it unbound,
+        // VK_EXT_dynamic_rendering_unused_attachments allows running a pipeline whose snapshot had
+        // slot i bound.
+        const bool eff_tmask_zero = ((eff_target_mask >> (i * 4)) & 0xFu) == 0;
+        if (writes(base) && snap_target_enabled) {
             const bool shadow_nonnull = shadow.color_buffers[i].base_address != 0;
             const bool snap_nonnull = snap_base != 0;
-            if (shadow_nonnull != snap_nonnull) {
+            if (shadow_nonnull != snap_nonnull &&
+                !(UnusedDepthMatchEnabled() && g_dynamic_caps.unused_attachments &&
+                  eff_tmask_zero && !shadow_nonnull)) {
                 return fail(StaticsMismatchKind::ColorBaseBound);
             }
         }

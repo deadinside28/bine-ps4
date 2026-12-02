@@ -2598,7 +2598,8 @@ bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_b
         return true;
     }
     if (!defer_prepass_dma || dst_gds || src_gds || num_bytes == 0 ||
-        pending_game_vk.in_open_pass || scheduler.IsRendering()) {
+        pending_game_vk.in_open_pass || pending_game_vk.has_indirect_barrier ||
+        scheduler.IsRendering()) {
         return false;
     }
     boost::container::small_vector<GameVkDirect::DmaAddressRange, 10> target_ranges;

@@ -47,21 +47,22 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
              (in.cb0_addr == 0 && in.db_addr != 0 &&
               (in.db_addr == in.env_ui_depth_addr || in.raw_cb0_addr == in.env_ui_color_addr)));
     } else if (in.env_ui_output_width != 0 && in.env_ui_output_height != 0 &&
-               in.ui_phase_active && in.active_color_count <= 1u) {
+               in.active_color_count <= 1u) {
         // Mirror ApplyTargetRedirect's exact redirect cancellation rules:
         // 1) Depth-only passes (cb0_addr == 0) are UI targets ONLY when db_addr matches
         //    env_ui_depth_addr (never via stale raw_cb0_addr left in CB_COLOR0_BASE).
         // 2) Colour passes require cb0_addr == env_ui_color_addr, single colour target,
         //    and if a depth target is bound it must match env_ui_depth_addr.
         const bool depth_ok =
-            (in.db_addr == 0) ||
-            (in.env_ui_depth_addr != 0 && in.db_addr == in.env_ui_depth_addr);
+            (in.db_addr == 0) || (in.env_ui_depth_addr == 0) ||
+            (in.db_addr == in.env_ui_depth_addr);
         if (in.cb0_addr != 0) {
             is_ui_target = (in.cb0_addr == in.env_ui_color_addr) && depth_ok;
         } else {
             is_ui_target =
                 (in.db_addr != 0 && in.env_ui_depth_addr != 0 &&
-                 in.db_addr == in.env_ui_depth_addr);
+                 in.db_addr == in.env_ui_depth_addr &&
+                 (in.raw_cb0_addr == 0 || in.raw_cb0_addr == in.env_ui_color_addr));
         }
     }
 

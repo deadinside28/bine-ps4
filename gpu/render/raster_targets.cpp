@@ -1181,11 +1181,13 @@ void Rasterizer::ApplyTargetRedirect(RenderState& bine_state, const TargetRedire
             bine_cbDescs[0].first ? texture_cache.GetImage(bine_cbDescs[0].first).info.guest_address
                                   : 0;
         if (bine_cb0Addr != 0 && !FrameCapture::IsDisplayBuffer(bine_cb0Addr)) {
+            const VAddr bine_keptDepthAddr =
+                (ui_redirect_env.color_addr == bine_cb0Addr) ? ui_redirect_env.depth_addr : 0;
             ui_redirect_env = {
                 .color_addr = bine_cb0Addr,
                 .depth_addr = bine_dbDesc.first
                                   ? texture_cache.GetImage(bine_dbDesc.first).info.guest_address
-                                  : 0,
+                                  : bine_keptDepthAddr,
                 .guest_width = bine_redirect.guest_extent.first,
                 .guest_height = bine_redirect.guest_extent.second,
                 .output_width = bine_redirect.target.width,

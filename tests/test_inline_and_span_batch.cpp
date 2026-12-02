@@ -79,7 +79,8 @@ void TestEffectivePassScale() {
               "1a: legacy rollback preserves pre-fix behaviour");
     }
 
-    // 1b. Pass into ui_color_addr BEFORE UI phase (!ui_phase_active) is NOT UI-redirected.
+    // 1b. Pass into ui_color_addr recorded ahead of bb:GpuComm (!ui_phase_active) still resolves
+    //     UI redirect scale (GXWorker runs ahead of bb:GpuComm's UI phase transition).
     {
         PassScaleInput in{};
         in.cb0_addr = 0x10000000ull;
@@ -99,10 +100,10 @@ void TestEffectivePassScale() {
         in.env_target_scale = {1.0f, 1.0f};
 
         const PassScaleOutput out = ResolveEffectivePassScale(in);
-        Check(Near(out.scale[0], 1.0f) && Near(out.scale[1], 1.0f),
-              "1b: LDR pass before UI phase is not scaled 2x2");
-        Check(out.scene_size == PackSize(960, 540),
-              "1b: LDR pass matching scene size keeps scene_size");
+        Check(Near(out.scale[0], 2.0f) && Near(out.scale[1], 2.0f),
+              "1b: UI pass recorded before bb:GpuComm ui_phase_active gets UI scale");
+        Check(out.scene_size == 0u,
+              "1b: UI pass clears scene_size");
     }
 
     // 1c. Pass into ui_color_addr WITH mismatched depth buffer or MRT cancels UI redirect.
