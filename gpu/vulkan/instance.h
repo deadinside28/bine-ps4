@@ -343,6 +343,9 @@ public:
     bool IsBufferMarkerSupported() const {
         return ext.buffer_marker;
     }
+    [[nodiscard]] bool IsBufferMarker2Supported() const noexcept {
+        return buffer_marker_2;
+    }
     bool IsAttachmentFeedbackLoopLayoutSupported() const {
         return ext.feedback_loop;
     }
@@ -626,6 +629,7 @@ private:
     bool validation_enabled = false;
     bool gpl_fast_linking = false;
     bool gpl_independent_interpolation = false;
+    bool buffer_marker_2 = false;
 
     std::vector<u32> counted_heaps; ///< the heaps of the usage and budget figures
     u64 total_memory_budget = 0;

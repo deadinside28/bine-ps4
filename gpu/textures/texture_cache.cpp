@@ -4,6 +4,7 @@
 #include "textures/texture_cache.h"
 #include "render/pass_deps.h"
 #include "render/pass_journal.h"
+#include "render/target_view_directory.h"
 #include "gnm_lib/bbport_gnm_census.h"
 #include "shim/bb_env.h"
 #include "textures/image_spares.h"
@@ -54,8 +55,56 @@ TextureCache::TextureCache(const Vulkan::Instance& bine_instance, Vulkan::Schedu
 }
 
 TextureCache::~TextureCache() {
+    Vulkan::Wave5::GlobalTargetViewDirectory().Clear();
     ImageSpares::Stop();
     HostImage::TrimRecycled(0);
+}
+
+void TextureCache::PublishTargetViewForImage(const Image& bine_image, const ImageDesc& bine_desc,
+                                             const ImageView& bine_view,
+                                             bool bine_isDepth) noexcept {
+    if (!Vulkan::Wave5::TargetViewDirEnabled() || bine_image.HasReplacement() ||
+        bine_image.scene_proxy || !bine_image.backing || !bine_view.image_view) {
+        return;
+    }
+    const u64 bine_addr = bine_desc.info.guest_address != 0 ? bine_desc.info.guest_address
+                                                            : bine_image.info.guest_address;
+    if (bine_addr == 0) {
+        return;
+    }
+    const u64 bine_size = bine_desc.info.guest_size != 0
+                              ? static_cast<u64>(bine_desc.info.guest_size)
+                              : static_cast<u64>(bine_image.info.guest_size);
+    const u32 bine_mip = bine_view.info.range.base.level;
+    const u32 bine_width = std::max(bine_image.info.size.width >> bine_mip, 1u);
+    const u32 bine_height = std::max(bine_image.info.size.height >> bine_mip, 1u);
+    Vulkan::Wave5::GlobalTargetViewDirectory().Publish(Vulkan::Wave5::TargetViewEntry{
+        .guest_addr = bine_addr,
+        .guest_size = bine_size,
+        .image = bine_image.GetImage(),
+        .image_view = *bine_view.image_view,
+        .format = bine_view.info.format,
+        .width = bine_width,
+        .height = bine_height,
+        .num_samples = bine_image.backing->num_samples,
+        .base_mip_level = bine_mip,
+        .base_array_layer = bine_view.info.range.base.layer,
+        .layer_count = std::max(bine_view.info.range.extent.layers, 1u),
+        .is_depth = bine_isDepth,
+        .has_stencil = bine_isDepth && bool(bine_image.info.props.has_stencil),
+        .generation = 0,
+    });
+}
+
+void TextureCache::InvalidateTargetViewForImage(const Image& bine_image) noexcept {
+    const u64 bine_begin = bine_image.info.guest_address;
+    if (bine_begin == 0) {
+        return;
+    }
+    const u64 bine_size = std::max<u64>(bine_image.info.guest_size, 1u);
+    const u64 bine_end =
+        (bine_size > ~u64{0} - bine_begin) ? ~u64{0} : (bine_begin + bine_size);
+    Vulkan::Wave5::GlobalTargetViewDirectory().InvalidateRange(bine_begin, bine_end);
 }
 
 u64 TextureCache::CurrentTick() const {
@@ -141,6 +190,13 @@ void TextureCache::AdjustView(const Image& bine_image, ImageViewInfo& bine_view)
     bine_view.min_lod = bine_view.min_lod > bine_skip * 256 ? bine_view.min_lod - bine_skip * 256 : 0;
 }
 ImageId TextureCache::InsertImage(const ImageInfo& bine_info) {
+    if (bine_info.guest_address != 0) {
+        const u64 bine_begin = bine_info.guest_address;
+        const u64 bine_size = std::max<u64>(bine_info.guest_size, 1u);
+        const u64 bine_end =
+            (bine_size > ~u64{0} - bine_begin) ? ~u64{0} : (bine_begin + bine_size);
+        Vulkan::Wave5::GlobalTargetViewDirectory().InvalidateRange(bine_begin, bine_end);
+    }
     const ImageId bine_id = slot_images.insert(instance, runtime, slot_image_views, bine_info);
     RegisterImage(bine_id);
     return bine_id;
@@ -688,7 +744,9 @@ ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc&
         surface_metas.emplace(bine_fmask, MetaInfo{.type = MetaType::FMask});
         bine_image.info.meta_info.fmask_addr = bine_fmask;
     }
-    return bine_image.FindView(bine_desc.view_info, false);
+    ImageView& bine_view = bine_image.FindView(bine_desc.view_info, false);
+    PublishTargetViewForImage(bine_image, bine_desc, bine_view, false);
+    return bine_view;
 }
 
 ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& bine_desc) {
@@ -740,7 +798,9 @@ ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& 
         TouchImage(bine_stencil);
         bine_stencil.AssociateDepth(bine_imageId, bine_image.image_uid);
     }
-    return bine_image.FindView(bine_desc.view_info, false);
+    ImageView& bine_view = bine_image.FindView(bine_desc.view_info, false);
+    PublishTargetViewForImage(bine_image, bine_desc, bine_view, true);
+    return bine_view;
 }
 
 ImageId TextureCache::GetAssociatedDepth(Image& bine_image) {

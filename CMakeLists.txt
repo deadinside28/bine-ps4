@@ -540,6 +540,9 @@ if (_bine_ps4_full_engine)
         gpu/memory/*.cpp gpu/textures/*.cpp gpu/buffers/*.cpp gpu/vulkan/*.cpp)
     file(GLOB BBGPU_RENDER_SOURCES CONFIGURE_DEPENDS gpu/render/*.cpp)
     list(APPEND BBGPU_RENDER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/direct_submit_batch.cpp)
+    list(APPEND BBGPU_RENDER_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/target_view_directory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/worker_inline_ops.cpp)
     list(REMOVE_DUPLICATES BBGPU_RENDER_SOURCES)
     set(BBGPU_PS4_RENDER_SOURCES
         gpu/platforms/ps4/render/game_vk_idle_flush.cpp
@@ -883,3 +886,15 @@ target_link_libraries(wave5-direct-submit-and-zcp-pool-test PRIVATE
     Threads::Threads
     $<$<TARGET_EXISTS:Vulkan::Headers>:Vulkan::Headers>)
 add_test(NAME wave5-direct-submit-and-zcp-pool-test COMMAND wave5-direct-submit-and-zcp-pool-test)
+    find_package(Vulkan REQUIRED)
+endif()
+add_executable(wave5-inline-eop-dma-target-dir-test
+    tests/test_wave5_inline_eop_dma_target_dir.cpp
+    gpu/render/target_view_directory.cpp
+    gpu/render/worker_inline_ops.cpp)
+target_compile_options(wave5-inline-eop-dma-target-dir-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave5-inline-eop-dma-target-dir-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+target_link_libraries(wave5-inline-eop-dma-target-dir-test PRIVATE Vulkan::Headers Threads::Threads)
+add_test(NAME wave5-inline-eop-dma-target-dir-test COMMAND wave5-inline-eop-dma-target-dir-test)
