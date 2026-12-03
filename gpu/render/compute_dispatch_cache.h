@@ -31,6 +31,10 @@ namespace DirectCompute {
 /// on global ImageStateEpoch bumps, and avoids redundant descriptor vector copies on cache hits.
 [[nodiscard]] bool DirectComputeFastEnabled() noexcept;
 
+/// BB_DIRECT_COMPUTE_V2_CACHE (default 1): allows V2FlatStages() compute shaders into
+/// ComputeDispatchCache with cached flat user-data stream slices.
+[[nodiscard]] bool DirectComputeV2CacheEnabled() noexcept;
+
 /// BB_COMPUTE_MEMO_ALL (default 1): extends ComputePipelineMemo to all V2 compute shaders via
 /// ComputeSpecWitness and replaces full binary XXH3 hashing with O(1) ChunkEpoch code stamps.
 [[nodiscard]] bool ComputeMemoAllEnabled() noexcept;
@@ -305,6 +309,11 @@ public:
         u16 descriptor_ud_mask = 0xFFFFu; ///< UD slots affecting descriptors/SRT/flat SSBO
         u16 scalar_ud_mask = 0;           ///< UD slots affecting only inline push_data.ud_regs
         bool has_flat_ssbo = false;
+        u16 flat_buffer_info_index = 0xFFFFu;
+        u32 flat_size = 0;
+        u64 flat_offset = 0;
+        u64 flat_stream_lap = 0;
+        u64 flat_hash = 0;
 
         // Validation epochs
         u64 buffer_binding_gen = 0;

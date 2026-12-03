@@ -596,7 +596,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     }
     // DepthValid/StencilValid require a non-zero read base; the address is inherited state.
     if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) != (snap_z_base != 0) &&
-        !(unused_depth_ok && shadow.depth_buffer.z_read_base == 0)) {
+        !unused_depth_ok) {
         return fail(StaticsMismatchKind::DbZBaseBound);
     }
     if (writes(0xA013) && (shadow.depth_buffer.stencil_read_base != 0) != (snap_s_base != 0)) {

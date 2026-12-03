@@ -87,6 +87,11 @@ bool DirectComputeFastEnabled() noexcept {
     return enabled;
 }
 
+bool DirectComputeV2CacheEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_DIRECT_COMPUTE_V2_CACHE");
+    return enabled;
+}
+
 bool ComputeMemoAllEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_COMPUTE_MEMO_ALL");
     return enabled;
@@ -226,68 +231,129 @@ bool ExtractCopyShaderSummaryRaw(const CopyControlWord* ctl, u32 groups, u64 src
     }
     scratch.raw_src.clear();
     scratch.raw_dst.clear();
-    if (need_src) {
-        scratch.raw_src.reserve(groups);
-    }
-    if (need_dst) {
-        scratch.raw_dst.reserve(groups);
-    }
+    out_writes.clear();
+    out_src_ranges.clear();
+    out_dst_ranges.clear();
 
     bool src_mono = true;
     bool dst_mono = true;
     u64 prev_src_begin = 0;
     u64 prev_dst_begin = 0;
 
-    // Single linear scan over the guest control buffer.
+    u64 src_cur_b = 0, src_cur_e = 0;
+    bool src_has_cur = false;
+    const u64 dst_merge_gap = want_writes ? dest_gap : paged_gap;
+    CopyRangeList& dst_mono_out = want_writes ? out_writes : out_dst_ranges;
+    u64 dst_cur_b = 0, dst_cur_e = 0;
+    bool dst_has_cur = false;
+
+    auto demote_mono_to_raw = [](CopyRangeList& mono_out, bool& has_cur, u64 cur_b, u64 cur_e,
+                                 CopyRangeList& raw_out, u32 remaining) {
+        raw_out.reserve(mono_out.size() + 1u + remaining);
+        for (const auto& r : mono_out) {
+            raw_out.emplace_back(r.first, r.first + r.second);
+        }
+        mono_out.clear();
+        if (has_cur) {
+            raw_out.emplace_back(cur_b, cur_e);
+            has_cur = false;
+        }
+    };
+
+    // Single linear scan over the guest control buffer, merging monotonic runs on-the-fly.
     for (u32 i = 0; i < groups; ++i) {
         const CopyControlWord w = ctl[i];
         const u64 count = u64(w.end) + 1ull;
         if (need_src) {
             const u64 b = src_base + u64(w.src_idx) * src_stride;
             const u64 e = b + count * src_stride;
-            if (i > 0 && b < prev_src_begin) {
-                src_mono = false;
+            if (src_mono) {
+                if (i > 0 && b < prev_src_begin) {
+                    src_mono = false;
+                    demote_mono_to_raw(out_src_ranges, src_has_cur, src_cur_b, src_cur_e,
+                                       scratch.raw_src, groups - i);
+                    scratch.raw_src.emplace_back(b, e);
+                } else if (!src_has_cur) {
+                    src_cur_b = b;
+                    src_cur_e = e;
+                    src_has_cur = true;
+                } else if (b <= src_cur_e + paged_gap) {
+                    if (e > src_cur_e) {
+                        src_cur_e = e;
+                    }
+                } else {
+                    out_src_ranges.emplace_back(src_cur_b, src_cur_e - src_cur_b);
+                    src_cur_b = b;
+                    src_cur_e = e;
+                }
+            } else {
+                scratch.raw_src.emplace_back(b, e);
             }
             prev_src_begin = b;
-            scratch.raw_src.emplace_back(b, e);
         }
         if (need_dst) {
             const u64 b = dst_base + u64(w.dst_idx) * dst_stride;
             const u64 e = b + count * dst_stride;
-            if (i > 0 && b < prev_dst_begin) {
-                dst_mono = false;
+            if (dst_mono) {
+                if (i > 0 && b < prev_dst_begin) {
+                    dst_mono = false;
+                    demote_mono_to_raw(dst_mono_out, dst_has_cur, dst_cur_b, dst_cur_e,
+                                       scratch.raw_dst, groups - i);
+                    scratch.raw_dst.emplace_back(b, e);
+                } else if (!dst_has_cur) {
+                    dst_cur_b = b;
+                    dst_cur_e = e;
+                    dst_has_cur = true;
+                } else if (b <= dst_cur_e + dst_merge_gap) {
+                    if (e > dst_cur_e) {
+                        dst_cur_e = e;
+                    }
+                } else {
+                    dst_mono_out.emplace_back(dst_cur_b, dst_cur_e - dst_cur_b);
+                    dst_cur_b = b;
+                    dst_cur_e = e;
+                }
+            } else {
+                scratch.raw_dst.emplace_back(b, e);
             }
             prev_dst_begin = b;
-            scratch.raw_dst.emplace_back(b, e);
         }
+    }
+
+    if (src_mono && src_has_cur) {
+        out_src_ranges.emplace_back(src_cur_b, src_cur_e - src_cur_b);
+    }
+    if (dst_mono && dst_has_cur) {
+        dst_mono_out.emplace_back(dst_cur_b, dst_cur_e - dst_cur_b);
     }
 
     scratch.last_src_monotonic = src_mono;
     scratch.last_dst_monotonic = dst_mono;
 
-    if (need_src) {
-        MergeIntervalsToAddrSize(scratch.raw_src, paged_gap, src_mono, out_src_ranges);
-    } else {
-        out_src_ranges.clear();
+    if (need_src && !src_mono) {
+        MergeIntervalsToAddrSize(scratch.raw_src, paged_gap, false, out_src_ranges);
     }
 
     if (want_writes && want_paged) {
-        MergeIntervalsToAddrSize(scratch.raw_dst, dest_gap, dst_mono, out_writes);
+        if (!dst_mono) {
+            MergeIntervalsToAddrSize(scratch.raw_dst, dest_gap, false, out_writes);
+        }
         if (dest_gap <= paged_gap) {
             // out_writes is already sorted and merged with dest_gap <= paged_gap.
             CoarsenMergedAddrSize(out_writes, paged_gap, out_dst_ranges);
-        } else {
+        } else if (!dst_mono) {
             MergeIntervalsToAddrSize(scratch.raw_dst, paged_gap, true, out_dst_ranges);
+        } else {
+            CoarsenMergedAddrSize(out_writes, paged_gap, out_dst_ranges);
         }
     } else if (want_writes) {
-        MergeIntervalsToAddrSize(scratch.raw_dst, dest_gap, dst_mono, out_writes);
-        out_dst_ranges.clear();
+        if (!dst_mono) {
+            MergeIntervalsToAddrSize(scratch.raw_dst, dest_gap, false, out_writes);
+        }
     } else if (want_paged) {
-        out_writes.clear();
-        MergeIntervalsToAddrSize(scratch.raw_dst, paged_gap, dst_mono, out_dst_ranges);
-    } else {
-        out_writes.clear();
-        out_dst_ranges.clear();
+        if (!dst_mono) {
+            MergeIntervalsToAddrSize(scratch.raw_dst, paged_gap, false, out_dst_ranges);
+        }
     }
     return true;
 }

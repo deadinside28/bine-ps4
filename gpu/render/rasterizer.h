@@ -1418,6 +1418,7 @@ private:
         const PreparedDraw* bind_prepared = nullptr; ///< whose pipeline this Draw uses
         float sampler_lod_bias = 0.0f;   ///< bbport: extra bias of this draw's samplers
         bool pipeline_is_compute = false; ///< the bound pipeline of BindResources
+        bool compute_hle_checked = false; ///< DispatchRecord already checked compute HLE
         bool attachment_feedback_loop{};
         bool needs_barrier{};
         /// Drop the descriptor sets and infos of the previous draw (BindResources).

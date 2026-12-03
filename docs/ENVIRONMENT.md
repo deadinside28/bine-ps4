@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (500)
+## Tuning (501)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -175,6 +175,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
 | `BB_DIRECT_COMPUTE` | =0 (default 1): disable ComputeDispatchCache, single-lambda compute command recording, intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording in the compute translation layer path |
 | `BB_DIRECT_COMPUTE_FAST` | =0 (default 1): spread partial-mask ComputeDispatchCache entries across all sets via per-pipeline cached masks, validate bound images per-image instead of failing on global ImageStateEpoch bumps, and skip redundant descriptor vector copies on cache hits |
+| `BB_DIRECT_COMPUTE_V2_CACHE` | =0 (default 1): allow V2FlatStages() compute shaders into ComputeDispatchCache with cached flat user-data stream slices and single-pass monotonic copy-shader range merging |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
 | `BB_DISPLAY_LUT_HASH` | =hash: shader program hash refused from the v2 ready path as KnownBad (e.g. a display LUT shader) |

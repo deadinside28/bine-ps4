@@ -371,7 +371,7 @@ void ComputeDescriptorUdMasks(const ComputePipeline& pipeline, const Shader::Inf
     out_scalar_byte_off.fill(0xFFu);
     constexpr u32 kComputeStage = u32(Shader::SwStage::Compute);
     out_has_flat_ssbo = (pipeline.V2FlatStages() & (1u << kComputeStage)) != 0;
-    if (out_has_flat_ssbo) {
+    if (out_has_flat_ssbo && !DirectCompute::DirectComputeV2CacheEnabled()) {
         out_desc_mask = 0xFFFFu;
         out_scalar_mask = 0;
         return;
@@ -635,6 +635,35 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         copy_control = {}; // the HLE ran the whole list (all its copies: the history holds)
         return;
     }
+    const bool direct_compute_on = DirectCompute::DirectComputeEnabled();
+    const bool direct_compute_v2_cache =
+        direct_compute_on && DirectCompute::DirectComputeV2CacheEnabled();
+    static const bool hle_stats_env = bb_env("BB_HLE_STATS") != nullptr;
+    if (direct_compute_v2_cache && !hle_stats_env) {
+        if (copy_shader) {
+            ctx.compute_hle_checked = true;
+        } else if (!pipeline->UsesReady()) {
+            static const u32 hle_off = [] {
+                const char* env = bb_env("BB_HLE_OFF");
+                return env ? u32(std::strtoul(env, nullptr, 0)) : 0u;
+            }();
+            static const bool copy_log = bb_env("BB_IMAGE_COPY_LOG") != nullptr;
+            if ((hle_off & 1) && copy_log) {
+                IsComputeImageCopy(pipeline, true);
+            }
+            const bool matched_hle =
+                (!(hle_off & 1) && IsComputeImageCopy(pipeline)) ||
+                (!(hle_off & 2) && IsComputeMetaClear(pipeline)) ||
+                (!(hle_off & 4) && IsComputeImageClear(pipeline));
+            if (matched_hle) {
+                if (V2SetSkip::SkipEnabled()) {
+                    V2SetSkip::Invalidate();
+                }
+                return;
+            }
+            ctx.compute_hle_checked = true;
+        }
+    }
     // bbport: the game's copy shader running as itself (BB_COPY_SHADER_NATIVE): its destinations stay in
     // the game's memory. They hold data our translator reads on the CPU (next to shader code the
     // game uploads this way); a VRAM copy of them showed it a stale copy (a black scene). The
@@ -725,16 +754,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             buffer_cache.NoteCopyWhere(src, copy_writes, cs_program.dim_x);
         }
     }
-    const bool direct_compute_on = DirectCompute::DirectComputeEnabled();
     const bool direct_compute_fast =
         direct_compute_on && DirectCompute::DirectComputeFastEnabled();
     const u16 changed_ud_mask =
         direct_compute_on ? direct_cache.DirtyTracker().SyncAndGetChangedMask(cs_program.user_data)
                           : 0xFFFFu;
     static const bool barrier_all_env = bb_env("BB_EXP_BARRIER_ALL") != nullptr;
-    static const bool hle_stats_env = bb_env("BB_HLE_STATS") != nullptr;
     const bool cache_eligible =
-        direct_compute_on && pipeline->V2Stages() != 0 && pipeline->V2FlatStages() == 0 &&
+        direct_compute_on && pipeline->V2Stages() != 0 &&
+        (direct_compute_v2_cache || pipeline->V2FlatStages() == 0) &&
         !pipeline->UsesReady() && !pipeline->UsesTable() && !pipeline->HasBindless() &&
         !pipeline->HasModPush() && !copy_shader && copy_control.buffer == nullptr &&
         !split_verify && !FrameCapture::Active() && !ShaderReplace::VerifyFor(cs.pgm_hash) &&
@@ -803,13 +831,58 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     entry->image_state_epoch = cur_img_epoch;
                 }
             }
+            if (valid && entry->has_flat_ssbo) {
+                const auto flat = cs.FlatUserData();
+                const u32 cur_flat_size =
+                    u32(std::max<size_t>(flat.size(), Shader::NUM_USER_DATA_REGS) * sizeof(u32));
+                if (entry->flat_buffer_info_index >= entry->buffer_info_count ||
+                    cur_flat_size != entry->flat_size) {
+                    valid = false;
+                }
+            }
             if (valid) {
+                if (entry->has_flat_ssbo) {
+                    const auto flat = cs.FlatUserData();
+                    const u64 cur_flat_hash = XXH3_64bits(flat.data(), flat.size() * sizeof(u32));
+                    auto& stream = buffer_cache.GetStreamBuffer();
+                    const bool flat_ok =
+                        (cur_flat_hash == entry->flat_hash) &&
+                        stream.Touch(entry->flat_offset, entry->flat_size, entry->flat_stream_lap,
+                                     scheduler.CurrentTick());
+                    if (!flat_ok) {
+                        std::array<u32, Shader::NUM_USER_DATA_REGS> padded;
+                        const u32* data = flat.data();
+                        if (flat.size() < padded.size()) {
+                            std::ranges::copy(flat, padded.begin());
+                            std::fill(padded.begin() + flat.size(), padded.end(), 0u);
+                            data = padded.data();
+                        }
+                        const u64 copied = stream.Copy(data, entry->flat_size,
+                                                       instance.StorageMinAlignment());
+                        entry->flat_offset = copied;
+                        entry->flat_stream_lap = stream.Lap();
+                        entry->flat_hash = cur_flat_hash;
+                        auto& fbi = entry->buffer_infos[entry->flat_buffer_info_index];
+                        fbi.vk_buffer = std::bit_cast<u64>(VkBuffer(stream.Handle()));
+                        fbi.offset = copied;
+                        entry->set0_hash =
+                            DirectCompute::ComputeDispatchCache::HashSet0Descriptors(
+                                std::bit_cast<u64>(VkPipelineLayout(pipeline->GetLayout())),
+                                std::span<const DirectCompute::CachedWriteDesc>{
+                                    entry->writes.data(), entry->write_count},
+                                std::span<const DirectCompute::CachedBufferInfo>{
+                                    entry->buffer_infos.data(), entry->buffer_info_count},
+                                std::span<const DirectCompute::CachedImageInfo>{
+                                    entry->image_infos.data(), entry->image_info_count});
+                    }
+                }
                 DirectCompute::ComputeDispatchCache::ApplyScalarPushUpdates(
                     *entry, cs_program.user_data, changed_ud_mask);
                 if (V2SetSkip::SkipEnabled()) {
                     V2SetSkip::Invalidate();
                 }
                 ctx.ClearDescriptorWrites();
+                ctx.compute_hle_checked = false;
                 ctx.pipeline_is_compute = true;
                 ctx.sampler_lod_bias = 0.0f;
                 ctx.bindless_push = {};
@@ -958,6 +1031,31 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 break;
             }
         }
+        u16 flat_buf_idx = 0xFFFFu;
+        u32 flat_size = 0;
+        u64 flat_offset = 0;
+        u64 flat_lap = 0;
+        u64 flat_hash = 0;
+        if (writes_ok && has_flat_ssbo) {
+            const u32 flat_binding_slot = ShaderV2::UserDataBinding(u32(Shader::SwStage::Compute));
+            bool found_flat = false;
+            for (const auto& w : ctx.set_writes) {
+                if (w.dstBinding == flat_binding_slot && w.pBufferInfo != nullptr &&
+                    w.pBufferInfo->buffer == stream_buf_ptr->Handle()) {
+                    flat_buf_idx = u16(w.pBufferInfo - ctx.buffer_infos.data());
+                    flat_size = u32(w.pBufferInfo->range);
+                    flat_offset = w.pBufferInfo->offset;
+                    flat_lap = stream_buf_ptr->Lap();
+                    const auto flat = cs.FlatUserData();
+                    flat_hash = XXH3_64bits(flat.data(), flat.size() * sizeof(u32));
+                    found_flat = true;
+                    break;
+                }
+            }
+            if (!found_flat) {
+                writes_ok = false;
+            }
+        }
         if (writes_ok) {
             const u64 rel_hash = DirectCompute::ComputeDispatchCache::HashMaskedUserData(
                 cs_program.user_data, desc_mask);
@@ -965,6 +1063,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             entry.descriptor_ud_mask = desc_mask;
             entry.scalar_ud_mask = scalar_mask;
             entry.has_flat_ssbo = has_flat_ssbo;
+            entry.flat_buffer_info_index = flat_buf_idx;
+            entry.flat_size = flat_size;
+            entry.flat_offset = flat_offset;
+            entry.flat_stream_lap = flat_lap;
+            entry.flat_hash = flat_hash;
             entry.scalar_ud_byte_offset = scalar_byte_off;
             entry.buffer_binding_gen = buffer_cache.BindingGeneration();
             entry.texture_registry_gen = texture_cache.RegistryGeneration();

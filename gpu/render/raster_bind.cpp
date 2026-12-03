@@ -329,49 +329,52 @@ bool Rasterizer::BindResources(const Pipeline* bine_pipeline, DrawBindingContext
     {
         // bbport BB_HLE_STATS=1 (diagnostics): how often the compute shader substitutions fire.
         static const bool bine_hleStats = bb_env("BB_HLE_STATS") != nullptr;
-        // BB_HLE_OFF=mask (experiment): 1 image copy, 2 metadata clear, 4 image clear run as the
-        // game's shaders.
-        static const u32 bine_hleOff = [] {
-            const char* bine_env = bb_env("BB_HLE_OFF");
-            return bine_env ? u32(std::strtoul(bine_env, nullptr, 0)) : 0u;
-        }();
-        static const bool bine_copyLog = bb_env("BB_IMAGE_COPY_LOG") != nullptr;
-        if ((bine_hleOff & 1) && bine_copyLog) {
-            IsComputeImageCopy(bine_pipeline, true);
-        }
-        const int bine_which = !(bine_hleOff & 1) && IsComputeImageCopy(bine_pipeline)   ? 1
-                          : !(bine_hleOff & 2) && IsComputeMetaClear(bine_pipeline) ? 2
-                          : !(bine_hleOff & 4) && IsComputeImageClear(bine_pipeline) ? 3
-                                                                             : 0;
-        if (bine_hleStats) {
-            static std::array<u64, 4> bine_counts{};
-            static u64 bine_flatCopy = 0, bine_flatClear = 0, bine_flatBytes = 0, bine_flatBlocked = 0;
-            static auto bine_last = std::chrono::steady_clock::now();
-            ++bine_counts[bine_which];
-            if (std::chrono::steady_clock::now() - bine_last > std::chrono::seconds(5)) {
-                bine_last = std::chrono::steady_clock::now();
-                const u64 bine_copy = BbStats::hle_flatbuf_copy.load(std::memory_order_relaxed);
-                const u64 bine_clear = BbStats::hle_flatbuf_clear.load(std::memory_order_relaxed);
-                const u64 bine_bytes = BbStats::hle_flatbuf_bytes.load(std::memory_order_relaxed);
-                const u64 bine_blocked = BbStats::hle_flatbuf_blocked.load(std::memory_order_relaxed);
-                std::printf("HLE stats (5 s): image copy %llu, meta clear %llu, image clear %llu, "
-                            "other binds %llu; flatbuf copy %llu, clear %llu, %llu bytes, "
-                            "blocked %llu\n",
-                            (unsigned long long)bine_counts[1], (unsigned long long)bine_counts[2],
-                            (unsigned long long)bine_counts[3], (unsigned long long)bine_counts[0],
-                            (unsigned long long)(bine_copy - bine_flatCopy),
-                            (unsigned long long)(bine_clear - bine_flatClear),
-                            (unsigned long long)(bine_bytes - bine_flatBytes),
-                            (unsigned long long)(bine_blocked - bine_flatBlocked));
-                bine_counts = {};
-                bine_flatCopy = bine_copy;
-                bine_flatClear = bine_clear;
-                bine_flatBytes = bine_bytes;
-                bine_flatBlocked = bine_blocked;
+        const bool bine_hleChecked = std::exchange(bine_ctx.compute_hle_checked, false);
+        if (!bine_hleChecked || bine_hleStats) {
+            // BB_HLE_OFF=mask (experiment): 1 image copy, 2 metadata clear, 4 image clear run as the
+            // game's shaders.
+            static const u32 bine_hleOff = [] {
+                const char* bine_env = bb_env("BB_HLE_OFF");
+                return bine_env ? u32(std::strtoul(bine_env, nullptr, 0)) : 0u;
+            }();
+            static const bool bine_copyLog = bb_env("BB_IMAGE_COPY_LOG") != nullptr;
+            if ((bine_hleOff & 1) && bine_copyLog) {
+                IsComputeImageCopy(bine_pipeline, true);
             }
-        }
-        if (bine_which) {
-            return false;
+            const int bine_which = !(bine_hleOff & 1) && IsComputeImageCopy(bine_pipeline)   ? 1
+                              : !(bine_hleOff & 2) && IsComputeMetaClear(bine_pipeline) ? 2
+                              : !(bine_hleOff & 4) && IsComputeImageClear(bine_pipeline) ? 3
+                                                                                 : 0;
+            if (bine_hleStats) {
+                static std::array<u64, 4> bine_counts{};
+                static u64 bine_flatCopy = 0, bine_flatClear = 0, bine_flatBytes = 0, bine_flatBlocked = 0;
+                static auto bine_last = std::chrono::steady_clock::now();
+                ++bine_counts[bine_which];
+                if (std::chrono::steady_clock::now() - bine_last > std::chrono::seconds(5)) {
+                    bine_last = std::chrono::steady_clock::now();
+                    const u64 bine_copy = BbStats::hle_flatbuf_copy.load(std::memory_order_relaxed);
+                    const u64 bine_clear = BbStats::hle_flatbuf_clear.load(std::memory_order_relaxed);
+                    const u64 bine_bytes = BbStats::hle_flatbuf_bytes.load(std::memory_order_relaxed);
+                    const u64 bine_blocked = BbStats::hle_flatbuf_blocked.load(std::memory_order_relaxed);
+                    std::printf("HLE stats (5 s): image copy %llu, meta clear %llu, image clear %llu, "
+                                "other binds %llu; flatbuf copy %llu, clear %llu, %llu bytes, "
+                                "blocked %llu\n",
+                                (unsigned long long)bine_counts[1], (unsigned long long)bine_counts[2],
+                                (unsigned long long)bine_counts[3], (unsigned long long)bine_counts[0],
+                                (unsigned long long)(bine_copy - bine_flatCopy),
+                                (unsigned long long)(bine_clear - bine_flatClear),
+                                (unsigned long long)(bine_bytes - bine_flatBytes),
+                                (unsigned long long)(bine_blocked - bine_flatBlocked));
+                    bine_counts = {};
+                    bine_flatCopy = bine_copy;
+                    bine_flatClear = bine_clear;
+                    bine_flatBytes = bine_bytes;
+                    bine_flatBlocked = bine_blocked;
+                }
+            }
+            if (bine_which) {
+                return false;
+            }
         }
     }
 

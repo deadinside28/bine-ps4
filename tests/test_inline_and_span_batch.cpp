@@ -414,7 +414,7 @@ MockStaticsResult EvalMockStatics(const MockStaticsState& st) noexcept {
         }
     }
     if (st.writes_z_base && (st.shadow_z_base != 0) != (st.snap_z_base != 0) &&
-        !(unused_depth_ok && st.shadow_z_base == 0)) {
+        !unused_depth_ok) {
         return MockStaticsResult::DbZBaseBound;
     }
     return MockStaticsResult::Ok;
