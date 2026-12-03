@@ -178,6 +178,9 @@ struct PublishedPipeline {
     /// path, which supplies the draw's own history slot.
     bool motion_vectors = false;
     bool scene_mip_bias = false;
+    bool is_indirect = false;
+    u16 indirect_vertex_sgpr = 0;
+    u16 indirect_instance_sgpr = 0;
     /// The registers the pipeline's static state and a secondary's dynamic state were derived
     /// from; a sliced DCB seeds its shadow from this.
     PipelineRegSnapshot snapshot{};
@@ -243,7 +246,14 @@ struct PassEnv {
     u32 ui_output_width = 0;
     u32 ui_output_height = 0;
     u32 ui_native_ui = 0;
-    u32 ui_reserved = 0;
+    u32 ui_phase_active = 0;
+    u64 ui_trigger_vs = 0;
+    u32 ui_scaled_session = 0;
+    u32 configured_scene_size = 0;
+    float configured_scene_scale[2] = {1.0f, 1.0f};
+    u8 active_clip_space = 0;
+    u8 clip_space_pad[3]{};
+    u32 env_tail_pad = 0;
     DynamicDeviceCaps caps{};
 };
 
@@ -280,6 +290,10 @@ void PublishFetchWitness(u64 fetch_addr, FetchWitness witness) noexcept;
 [[nodiscard]] bool WitnessKeyEnabled() noexcept;
 /// Unit-test override for WitnessKeyEnabled(): -1 restores env, 0 off, 1 on.
 void SetWitnessKeyForTest(int state) noexcept;
+/// Whether BB_GAME_VK_DIRECT_CLIP_SPACE_DUAL is enabled (dual clip_space slots per EntrySlot).
+[[nodiscard]] bool ClipSpaceDualEnabled() noexcept;
+/// Unit-test override for ClipSpaceDualEnabled(): -1 restores env, 0 off, 1 on.
+void SetClipSpaceDualForTest(int state) noexcept;
 
 /// GPU thread: the format witness of one shader program. The first publication wins; the plan is
 /// a property of the program's code, not of the draw that happened to publish it.
@@ -292,24 +306,21 @@ void NoteWitnessMiss(bool resolved) noexcept;
 /// Exact key lookup. `motion_vectors` is part of the key: the same (vs, ps, static, fetch) is
 /// used with and without the motion attachment (the vertex V#s decide it at draw time).
 /// When BB_GAME_VK_DIRECT_WITNESS_KEY=1, `witness` is also part of the key.
+[[nodiscard]] constexpr u64 PackIndirectPipelineKey(bool is_indirect, u16 vertex_sgpr,
+                                                     u16 instance_sgpr) noexcept {
+    return is_indirect ? (0x80000000ull | (u64(vertex_sgpr) << 16) | u64(instance_sgpr)) : 0ull;
+}
+
 [[nodiscard]] const PublishedPipeline* FindPipeline(u64 vs_pgm_addr, u64 ps_pgm_addr,
-                                                    u64 static_regs_hash,
-                                                    u64 fetch_addr,
-                                                    bool motion_vectors = false,
-                                                    u64 hs_pgm_addr = 0,
-                                                    u64 ds_pgm_addr = 0,
-                                                    u64 gs_pgm_addr = 0,
-                                                    u64 witness = 0) noexcept;
-/// Whether the exact key already has an eligible entry the draw may use without a publication:
-/// it was recorded with this dynamic state, or its bounded snapshot refresh budget is spent (the
-/// directory then keeps the last snapshot). Lock-free, no allocation.
+                                                    u64 static_regs_hash, u64 fetch_addr,
+                                                    bool motion_vectors = false, u64 hs_pgm_addr = 0,
+                                                    u64 ds_pgm_addr = 0, u64 gs_pgm_addr = 0,
+                                                    u64 witness = 0, u64 indirect_key = 0,
+                                                    int preferred_clip_space = -1) noexcept;
 [[nodiscard]] bool HasStableEntry(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 static_regs_hash,
-                                  u64 fetch_addr, u64 dynamic_base_hash,
-                                  bool motion_vectors = false,
-                                  u64 hs_pgm_addr = 0,
-                                  u64 ds_pgm_addr = 0,
-                                  u64 gs_pgm_addr = 0,
-                                  u64 witness = 0) noexcept;
+                                  u64 fetch_addr, u64 dynamic_base_hash, bool motion_vectors = false,
+                                  u64 hs_pgm_addr = 0, u64 ds_pgm_addr = 0, u64 gs_pgm_addr = 0,
+                                  u64 witness = 0, u64 indirect_key = 0) noexcept;
 /// The unique (vs, ps) template whose non-format static state agrees with `plain_static_hash`;
 /// null when the pair never appeared, is ambiguous, or its state differs.
 [[nodiscard]] const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,

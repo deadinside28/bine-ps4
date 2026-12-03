@@ -61,6 +61,9 @@ OcclusionQueries::OcclusionQueries(const Instance& instance_, Scheduler& schedul
     results = std::make_unique<VideoCore::Buffer>(instance, 0, NumSlots * sizeof(u64),
                                                   VideoCore::MemoryType::DeviceLocal,
                                                   "Occlusion results");
+    ingested_results = std::make_unique<VideoCore::Buffer>(
+        instance, 0, NumSlots * sizeof(u64), VideoCore::MemoryType::DeviceLocal,
+        "Occlusion ingested span results");
     total = std::make_unique<VideoCore::Buffer>(instance, 0, 256, VideoCore::MemoryType::DeviceLocal,
                                                 "Occlusion total");
     std::array<vk::DescriptorSetLayoutBinding, 4> bindings{};
@@ -108,7 +111,7 @@ void OcclusionQueries::BeginSegment(bool inside_render_pass) {
         scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::Query);
         return;
     }
-    if (begun == reset_until) {
+    if (begun >= reset_until) {
         if (inside_render_pass) {
             ++starved; // no reset can be recorded in a render pass: these samples go uncounted
             return;
@@ -118,6 +121,7 @@ void OcclusionQueries::BeginSegment(bool inside_render_pass) {
     const u32 slot = static_cast<u32>(begun % NumSlots);
     const bool precise = instance.IsOcclusionQueryPrecise();
     slot_scale[slot] = inside_render_pass ? pass_scale : 256;
+    slot_ingested[slot] = 0;
     scheduler.Record([pool = *pool, slot, precise](vk::CommandBuffer cmdbuf) {
         cmdbuf.beginQuery(pool, slot,
                           precise ? vk::QueryControlFlagBits::ePrecise : vk::QueryControlFlags{});
@@ -218,22 +222,64 @@ void OcclusionQueries::Resolve() {
             profiler->MarkInPass(0x0CC1'0000ull, [] { return std::string{"occlusion resolve"}; });
         }
     }
-    scheduler.RecordInternal("internal dispatch: occlusion resolve", 0, 1, [this, first, count, num_events, clear_total, stream = stream.Handle(),
-                      entries_offset, entries_size, scales_offset, scales_size](vk::CommandBuffer cmdbuf) {
+    struct CopyRun {
+        u8 ingested = 0;
+        u32 ring_slot = 0;
+        u32 dst_index = 0;
+        u32 len = 0;
+    };
+    std::vector<CopyRun> copy_runs;
+    bool has_ingested_runs = false;
+    for (u32 i = 0; i < count;) {
+        const u32 ring = (first + i) % NumSlots;
+        const u8 ing = slot_ingested[ring];
+        has_ingested_runs |= (ing != 0);
+        u32 run = 1u;
+        while (i + run < count && ring + run < NumSlots && slot_ingested[ring + run] == ing) {
+            ++run;
+        }
+        for (u32 k = 0; k < run; ++k) {
+            slot_ingested[ring + k] = 0;
+        }
+        copy_runs.push_back(CopyRun{ing, ring, i, run});
+        i += run;
+    }
+    scheduler.RecordInternal("internal dispatch: occlusion resolve", 0, 1, [this, count, num_events, clear_total, has_ingested_runs, stream = stream.Handle(),
+                      entries_offset, entries_size, scales_offset, scales_size,
+                      copy_runs = std::move(copy_runs)](vk::CommandBuffer cmdbuf) {
         if (clear_total) {
             cmdbuf.fillBuffer(total->Handle(), 0, 8, 0);
         }
-        const u32 head = std::min(count, NumSlots - first);
-        if (head != 0) {
-            cmdbuf.copyQueryPoolResults(*pool, first, head, results->Handle(), 0, sizeof(u64),
-                                        vk::QueryResultFlagBits::e64 |
-                                            vk::QueryResultFlagBits::eWait);
+        if (has_ingested_runs) {
+            // Synchronize prior `copyQueryPoolResults -> ingested_results` (`TRANSFER_WRITE`)
+            // before `copyBuffer(ingested_results -> results)` (`TRANSFER_READ`).
+            const vk::MemoryBarrier2 ingest_barrier{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy |
+                                vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy |
+                                vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .memoryBarrierCount = 1,
+                .pMemoryBarriers = &ingest_barrier,
+            });
         }
-        if (count > head) {
-            cmdbuf.copyQueryPoolResults(*pool, 0, count - head, results->Handle(),
-                                        head * sizeof(u64), sizeof(u64),
-                                        vk::QueryResultFlagBits::e64 |
-                                            vk::QueryResultFlagBits::eWait);
+        for (const CopyRun& r : copy_runs) {
+            if (r.ingested != 0) {
+                const vk::BufferCopy region{
+                    .srcOffset = u64(r.ring_slot) * sizeof(u64),
+                    .dstOffset = u64(r.dst_index) * sizeof(u64),
+                    .size = u64(r.len) * sizeof(u64),
+                };
+                cmdbuf.copyBuffer(ingested_results->Handle(), results->Handle(), region);
+            } else {
+                cmdbuf.copyQueryPoolResults(*pool, r.ring_slot, r.len, results->Handle(),
+                                            u64(r.dst_index) * sizeof(u64), sizeof(u64),
+                                            vk::QueryResultFlagBits::e64 |
+                                                vk::QueryResultFlagBits::eWait);
+            }
         }
         FullBarrier(cmdbuf);
         const std::array<vk::DescriptorBufferInfo, 4> infos{{
@@ -464,6 +510,92 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
         if (ReadTrace()) {
             PrintReadTrace();
         }
+    }
+}
+
+void OcclusionQueries::SuspendForInlineSpan() {
+    std::scoped_lock lk{mutex};
+    if (started && active) {
+        EndSegment();
+    }
+}
+
+void OcclusionQueries::IngestSpanOcclusion(
+    vk::QueryPool ext_pool, std::span<const u32> query_slots,
+    std::span<const GameVkDirect::SpanOcclusionEventRecord> span_events, u32 pairs) {
+    if (pairs == 0 || (query_slots.empty() && span_events.empty())) {
+        return;
+    }
+    std::scoped_lock lk{mutex};
+    ASSERT(!scheduler.IsRendering());
+    if (!started) {
+        ResetAhead();
+        started = true;
+        scheduler.SetCarriedScope(this);
+    }
+    if (active) {
+        EndSegment();
+    }
+    const u32 n_slots = u32(query_slots.size());
+    if (begun - resolved + n_slots >= NumSlots - 64) {
+        Resolve();
+        ResetAhead();
+    }
+    const u64 base_begun = begun;
+    if (n_slots != 0 && ext_pool) {
+        struct ExtCopy {
+            u32 ext_first = 0;
+            u32 dst_ring = 0;
+            u32 len = 0;
+        };
+        std::vector<ExtCopy> ext_copies;
+        for (u32 k = 0; k < n_slots;) {
+            const u32 ring = u32((base_begun + k) % NumSlots);
+            const u32 q0 = query_slots[k];
+            u32 run = 1u;
+            while (k + run < n_slots && ring + run < NumSlots &&
+                   query_slots[k + run] == q0 + run) {
+                ++run;
+            }
+            for (u32 j = 0; j < run; ++j) {
+                slot_scale[ring + j] = pass_scale;
+                slot_ingested[ring + j] = 1u;
+            }
+            ext_copies.push_back(ExtCopy{q0, ring, run});
+            k += run;
+        }
+        const vk::Buffer dst_buf = ingested_results->Handle();
+        scheduler.Record([ext_pool, dst_buf, ext_copies = std::move(ext_copies)](
+                             vk::CommandBuffer cmdbuf) {
+            for (const ExtCopy& c : ext_copies) {
+                cmdbuf.copyQueryPoolResults(ext_pool, c.ext_first, c.len, dst_buf,
+                                            u64(c.dst_ring) * sizeof(u64), sizeof(u64),
+                                            vk::QueryResultFlagBits::e64 |
+                                                vk::QueryResultFlagBits::eWait);
+            }
+        });
+        begun += n_slots;
+    }
+    const u32 byte_size = (pairs - 1) * 16 + 8;
+    for (const auto& ev : span_events) {
+        buffer_cache.force_writes_in_place = true;
+        const auto [buffer, offset] = buffer_cache.ObtainBuffer(ev.address, byte_size, true);
+        buffer_cache.force_writes_in_place = false;
+        const u64 upto = std::min<u64>(base_begun + ev.segments_ended, begun);
+        pending.push_back({buffer->BufferDeviceAddress() + offset, pairs, upto, ev.address,
+                           events + 1});
+        if (ReadTrace()) {
+            WatchReads(ev.address, events + 1);
+        }
+        NoteInterval(ev.address);
+        ++events;
+    }
+    if (pending.size() >= 64) {
+        Resolve();
+    }
+    ResetAhead();
+    if (Counting()) {
+        BeginSegment(false);
     }
 }
 

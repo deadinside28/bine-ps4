@@ -57,6 +57,9 @@ jobs:
       - name: Build libbine_ps4
         run: cmake --build build
 
+      - name: C++ frontend unit tests
+        run: ctest --test-dir build --output-on-failure
+
       - name: Python tests that need no build
         env:
           BB_TEST_SOURCE_DIR: ${{ github.workspace }}

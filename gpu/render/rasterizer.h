@@ -59,6 +59,7 @@ class CommandProcessor;
 #include "render/pass_tasks.h"
 #include "render/game_vk_stream.h"
 #include "render/game_vk_recorder.h"
+#include "render/submit_coalescer.h"
 
 
 namespace Core {
@@ -122,7 +123,8 @@ public:
     [[nodiscard]] bool TryReusePendingGameVkHashes(u64 reg_gen, u32 primitive_type,
                                                    u64& out_static_hash,
                                                    u64& out_dynamic_base_hash) const noexcept {
-        if (!pending_game_vk.active || pending_game_vk_hash_cache.reg_gen != reg_gen ||
+        if ((!GameVkDirect::ExecOptEnabled() && !pending_game_vk.active) ||
+            pending_game_vk_hash_cache.reg_gen != reg_gen ||
             pending_game_vk_hash_cache.primitive_type != primitive_type) {
             return false;
         }
@@ -242,6 +244,11 @@ public:
     /// DmaMayWriteOnCpu's test for the destination plus CopyBuffer's for the source (not newer
     /// in VRAM, no image's memory): a DMA copy the CPU would make.
     [[nodiscard]] bool DmaMayCopyOnCpu(VAddr bine_dst, VAddr bine_src, u32 bine_numBytes);
+    /// BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA: true when a guest-memory DMA_DATA may run in the
+    /// primary command buffer ahead of an un-opened pending_game_vk batch without flushing it.
+    [[nodiscard]] bool CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,
+                                                       bool dst_gds, bool src_gds,
+                                                       bool cpu_only_dma = false) noexcept;
     bool InvalidateMemory(VAddr bine_addr, u64 bine_size, bool bine_assumeLocks = false);
     /// bbport: data written into GPU memory by a path we hear of (file reads, the game's resource
     /// loaders, DMA on the CPU): invalidated, and an asset for the buffer cache.
@@ -406,6 +413,7 @@ public:
     bool OcclusionEvent(VAddr bine_address, u32 bine_pairs);
     /// Whether ZPASS_DONE events go to OcclusionEvent (the new memory model).
     static bool OcclusionTranslated();
+    [[nodiscard]] bool IsOcclusionQueryOpen() const noexcept;
     /// ZPASS_DONE events translated so far.
     u64 OcclusionEvents() const;
     /// bbport (in stream order): the GPU clock (PS4: 100 MHz) written as 64 bits
@@ -544,6 +552,9 @@ private:
     void ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     void ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     bool TryFastPassTargets(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    bool TryClosedPassTargets(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    void StoreClosedPassMemo(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx,
+                             const RenderState& bine_state, bool bine_reduced);
     void StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
     void RestoreTargetSnapshotDescs(DrawBindingContext& bine_ctx) const;
     /// BB_DRAW_CENSUS=1: the bound draw's parts for render/draw_census.
@@ -711,6 +722,8 @@ private:
         VAddr count; ///< the draw count, or 0 for max_count draws
         u32 stride;
         u32 max_count;
+            u16 vertex_sgpr_offset = 0;
+        u16 instance_sgpr_offset = 0;
     };
     /// Everything of an indirect draw after the pipeline selection (GPU thread or stage B).
     void DrawIndirectRecord(const GraphicsPipeline* bine_pipeline, bool bine_isIndexed,
@@ -1031,6 +1044,9 @@ private:
         /// BB_V2_READY_WRITE_WAIT: the Ready draws the secondary carries, logged when the flush
         /// records it (the CPU-write wait must cover the tick the span is submitted in).
         std::vector<GameVkDirect::ReadyDrawReads> ready_reads{};
+        std::vector<u32> occlusion_query_slots{};
+        std::vector<GameVkDirect::SpanOcclusionEventRecord> occlusion_events{};
+        std::vector<GameVkDirect::SpanByteRange> exact_read_ranges{};
     };
     /// BB_GAME_VK_DIRECT_BATCH: everything a run of same-pass spans must agree on before one pass
     /// instance (one compute prep dispatch + one executeCommands call) may hold all of them. The
@@ -1041,6 +1057,8 @@ private:
         bool has_clear = false;
         bool has_mirror_ib = false;
         bool has_mirror_vb = false;
+        bool has_indirect_barrier = false;
+        bool has_inline_occlusion = false;
         /// The batch executes into a pass already open for secondary contents: its prep chunks
         /// were pre-dispatched, so the flush appends executeCommands without closing the pass.
         bool in_open_pass = false;
@@ -1096,6 +1114,7 @@ private:
     /// Only the command processor thread mutates this run; a game thread's hook sees `active`
     /// false or returns before touching it.
     PendingGameVkBatch pending_game_vk{};
+    PendingGameVkBatch spare_game_vk_batch{};
     struct {
         u64 reg_gen = ~0ull;
         u32 primitive_type = 0;
@@ -1399,6 +1418,7 @@ private:
         const PreparedDraw* bind_prepared = nullptr; ///< whose pipeline this Draw uses
         float sampler_lod_bias = 0.0f;   ///< bbport: extra bias of this draw's samplers
         bool pipeline_is_compute = false; ///< the bound pipeline of BindResources
+        bool compute_hle_checked = false; ///< DispatchRecord already checked compute HLE
         bool attachment_feedback_loop{};
         bool needs_barrier{};
         /// Drop the descriptor sets and infos of the previous draw (BindResources).
@@ -1850,6 +1870,33 @@ private:
         /// BB_FAST_PASS_TARGETS: the targets of the last draw and what identified them.
         std::unique_ptr<PassTargetFastPath::Snap> pass_target_snap;
         bool fast_pass_hit = false;
+        struct ClosedPassMemoEntry {
+            PassTargetFastPath::Key key{};
+            u32 depth_control_raw = 0;
+            bool depth_valid = false;
+            bool stencil_valid = false;
+            bool native_viewport = false;
+            bool reduced = false;
+            std::array<VideoCore::ImageId, Gcn::NUM_COLOR_BUFFERS> cb_ids{};
+            std::array<u64, Gcn::NUM_COLOR_BUFFERS> cb_uids{};
+            std::array<const VideoCore::Image::BackingImage*, Gcn::NUM_COLOR_BUFFERS> cb_backings{};
+            std::array<VideoCore::TextureCache::ImageDesc, Gcn::NUM_COLOR_BUFFERS> cb_descs{};
+            VideoCore::ImageId db_id{};
+            u64 db_uid = 0;
+            const VideoCore::Image::BackingImage* db_backing = nullptr;
+            VideoCore::TextureCache::ImageDesc db_desc{};
+            RenderState state{};
+            u32 scene_size = 0;
+            std::array<float, 2> target_scale{1.0f, 1.0f};
+            UiPlacement ui_placement{};
+            u64 last_used = 0;
+            bool valid = false;
+        };
+        std::unique_ptr<std::array<ClosedPassMemoEntry, 16>> closed_pass_memo;
+        const ClosedPassMemoEntry* closed_pass_hit = nullptr;
+        u64 closed_pass_clock = 0;
+        /// Explicit invalidation epoch for ClosedPassMemo (distinct from per-pass begin_memo_epoch).
+        u64 closed_pass_inval_epoch = 0;
         /// Bumped whenever the render-state memo is replaced or invalidated.
         u64 begin_memo_epoch = 0;
         /// What BeginRendering resolved on the full path (referenced until the next call).
@@ -2100,6 +2147,7 @@ private:
     /// gpu_signal_thread started (under gpu_signals_mutex): a flag, as joinable() is a system call
     /// on Windows (libc++ asks for the thread's id).
     bool gpu_signal_started = false;
+    SubmitCoalescer submit_coalescer;
     void SubmitForSignalsNow();
     /// The task SubmitForSignals queues (a named function: the pass pool tells it apart).
     static void SubmitForSignalsTask(Rasterizer& self, const u8*) {

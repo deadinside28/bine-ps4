@@ -39,6 +39,44 @@ inline constexpr u32 ReadyCompactPushBytes = 52;
 /// user-data record (the CPU fallback path fills a real row instead, so this is only a guard).
 inline constexpr u32 ReadyCompactNoRow = 0xFFFFFFFFu;
 
+/// BB_PASS_PARAMS_BDA: 64-byte pass parameter record stored in the host-visible/device-local
+/// PassParamsRing BDA buffer. Carries the exact 12 dwords of ReadyCompactPassPush plus 16 bytes
+/// of padding so each slot occupies one 64-byte cache line and can be patched in-place on the
+/// GPU thread before executing a recorded secondary command buffer.
+struct alignas(64) ReadyCompactPassParamsBda {
+    ReadyCompactPassPush pass{};
+    std::array<u32, 4> reserved{};
+};
+static_assert(sizeof(ReadyCompactPassParamsBda) == 64);
+static_assert(alignof(ReadyCompactPassParamsBda) == 64);
+static_assert(offsetof(ReadyCompactPassParamsBda, pass) == 0);
+
+/// BB_PASS_PARAMS_BDA: 12-byte (3-dword) inline push block so RADV on GFX10.3 keeps all push
+/// constants in user SGPRs (inlined_all_push_consts = true, need_upload = false).
+/// In SPIR-V this is emitted as { Offset 0: u64 pass_params_bda, Offset 8: u32 draw_id };
+/// on the little-endian x86-64 host two u32 halves avoid 8-byte struct tail padding without
+/// #pragma pack (preventing -Werror=address-of-packed-member).
+struct ReadyInlineCompactPush {
+    u32 pass_params_bda_lo = 0;       ///< offset 0..3: low 32 bits of PassParamsRing slot BDA
+    u32 pass_params_bda_hi = 0;       ///< offset 4..7: high 32 bits of PassParamsRing slot BDA
+    u32 draw_id = ReadyCompactNoRow;  ///< offset 8..11: per-draw ReadyGpuDrawRow index
+
+    constexpr void SetPassParamsBda(u64 bda) noexcept {
+        pass_params_bda_lo = u32(bda);
+        pass_params_bda_hi = u32(bda >> 32);
+    }
+    [[nodiscard]] constexpr u64 PassParamsBda() const noexcept {
+        return u64(pass_params_bda_lo) | (u64(pass_params_bda_hi) << 32);
+    }
+};
+static_assert(sizeof(ReadyInlineCompactPush) == 12);
+static_assert(alignof(ReadyInlineCompactPush) == 4);
+static_assert(offsetof(ReadyInlineCompactPush, pass_params_bda_lo) == 0);
+static_assert(offsetof(ReadyInlineCompactPush, draw_id) == 8);
+inline constexpr u32 ReadyInlineCompactPassBdaOffset = 0;
+inline constexpr u32 ReadyInlineCompactDrawIdOffset = 8;
+inline constexpr u32 ReadyInlineCompactPushBytes = 12;
+
 /// One device-local row of a single-stage Ready draw, 64-byte aligned. The first 512 bytes are
 /// ReadyFlatArgs, so the existing flat-root/typed readers address it unchanged; the user data and
 /// the packed T#/S# indices follow it.

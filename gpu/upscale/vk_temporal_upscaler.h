@@ -183,6 +183,12 @@ public:
     bool InUiPhase() const {
         return ui_phase;
     }
+    [[nodiscard]] u64 UiTriggerVs() const noexcept {
+        return ui_trigger_vs;
+    }
+    [[nodiscard]] bool IsScaled() const {
+        return Scaled();
+    }
     /// Whether `color` is the UI image the UI phase redirects to.
     [[nodiscard]] bool IsUiColor(VideoCore::ImageId color) const {
         return color == ui_color;

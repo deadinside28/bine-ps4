@@ -485,11 +485,12 @@ void Scheduler::ReopenForSecondaries(vk::CommandBuffer secondary) {
 
 void Scheduler::ExecutePreRecordedSecondary(const RenderState& state, vk::CommandBuffer secondary,
                                             bool resume_pass) {
-    ExecutePreRecordedSecondaries(state, {secondary}, resume_pass);
+    const std::array<vk::CommandBuffer, 1> arr{secondary};
+    ExecutePreRecordedSecondaries(state, arr, resume_pass);
 }
 
 void Scheduler::ExecutePreRecordedSecondaries(const RenderState& state,
-                                              std::vector<vk::CommandBuffer> secondaries,
+                                              std::span<const vk::CommandBuffer> secondaries,
                                               bool resume_pass) {
     if (secondaries.empty()) {
         return;
@@ -503,9 +504,15 @@ void Scheduler::ExecutePreRecordedSecondaries(const RenderState& state,
     }
     SetNextPassSecondaryContents(true);
     BeginRendering(state);
-    Record([secondaries = std::move(secondaries)](vk::CommandBuffer cmdbuf) {
-        cmdbuf.executeCommands(secondaries);
-    });
+    if (secondaries.size() == 1) {
+        const vk::CommandBuffer single = secondaries[0];
+        Record([single](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(single); });
+    } else {
+        std::vector<vk::CommandBuffer> vec(secondaries.begin(), secondaries.end());
+        Record([vec = std::move(vec)](vk::CommandBuffer cmdbuf) {
+            cmdbuf.executeCommands(vec);
+        });
+    }
     EndRendering();
     // The secondaries left their own dynamic state on the command buffer: the next inline draw
     // must re-emit it (and the descriptor sets a skipped write would otherwise leave stale).
@@ -515,14 +522,20 @@ void Scheduler::ExecutePreRecordedSecondaries(const RenderState& state,
     S().resume_rendering = true;
 }
 
-void Scheduler::ExecutePreRecordedInOpenPass(std::vector<vk::CommandBuffer> secondaries) {
+void Scheduler::ExecutePreRecordedInOpenPass(std::span<const vk::CommandBuffer> secondaries) {
     ASSERT(S().is_rendering && S().pass_secondary_contents && !S().secondary);
     if (secondaries.empty()) {
         return;
     }
-    Record([secondaries = std::move(secondaries)](vk::CommandBuffer cmdbuf) {
-        cmdbuf.executeCommands(secondaries);
-    });
+    if (secondaries.size() == 1) {
+        const vk::CommandBuffer single = secondaries[0];
+        Record([single](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(single); });
+    } else {
+        std::vector<vk::CommandBuffer> vec(secondaries.begin(), secondaries.end());
+        Record([vec = std::move(vec)](vk::CommandBuffer cmdbuf) {
+            cmdbuf.executeCommands(vec);
+        });
+    }
     // The secondaries left their own dynamic state (and descriptor memo) on the command buffer.
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
@@ -530,14 +543,14 @@ void Scheduler::ExecutePreRecordedInOpenPass(std::vector<vk::CommandBuffer> seco
 }
 
 void Scheduler::ExecutePreRecordedSecondariesKeepOpen(const RenderState& state,
-                                                      std::vector<vk::CommandBuffer> secondaries,
+                                                      std::span<const vk::CommandBuffer> secondaries,
                                                       bool resume_pass) {
     if (secondaries.empty()) {
         return;
     }
     if (S().is_rendering && SameOpenState(S().render_state, state) &&
         S().pass_secondary_contents && !S().secondary) {
-        ExecutePreRecordedInOpenPass(std::move(secondaries));
+        ExecutePreRecordedInOpenPass(secondaries);
         return;
     }
     ASSERT(!S().is_rendering && !S().secondary);
@@ -549,9 +562,15 @@ void Scheduler::ExecutePreRecordedSecondariesKeepOpen(const RenderState& state,
     }
     SetNextPassSecondaryContents(true);
     BeginRendering(state);
-    Record([secondaries = std::move(secondaries)](vk::CommandBuffer cmdbuf) {
-        cmdbuf.executeCommands(secondaries);
-    });
+    if (secondaries.size() == 1) {
+        const vk::CommandBuffer single = secondaries[0];
+        Record([single](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(single); });
+    } else {
+        std::vector<vk::CommandBuffer> vec(secondaries.begin(), secondaries.end());
+        Record([vec = std::move(vec)](vk::CommandBuffer cmdbuf) {
+            cmdbuf.executeCommands(vec);
+        });
+    }
     // Leave the pass open: the next pre-dispatched span of this state appends its commands
     // here until an inline draw or a transfer needs the instance.
     S().dynamic_state.Invalidate();

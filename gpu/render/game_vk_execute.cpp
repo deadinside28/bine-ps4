@@ -19,6 +19,7 @@
 #include "render/rasterizer.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_flat.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/vk_frame_capture.h"
 #include "shim/bb_env.h"
@@ -345,13 +346,18 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                     RecordedSpan& span) noexcept {
     const DirectProfScope bine_prof{DirectProf::TryExecuteSpan};
     (void)cp;
-    const auto reject = [&span, &rasterizer](ExecuteReject reason,
-                                             ZeroAbInlineReason mem_reason =
-                                                 ZeroAbInlineReason::ExecOther) {
+    const u64 span_neg_sig = span.negcache_sig;
+    const auto reject = [&span, &rasterizer, span_neg_sig](ExecuteReject reason,
+                                                           ZeroAbInlineReason mem_reason =
+                                                               ZeroAbInlineReason::ExecOther) {
         // This span's fallback runs inline: a pending batch of earlier same-pass spans must
         // execute before it, in recording order.
         rasterizer.FlushPendingGameVkSpans();
         NoteExecuteReject(reason);
+        if (reason == ExecuteReject::HashStatic || reason == ExecuteReject::HashDynamic ||
+            reason == ExecuteReject::Formats || reason == ExecuteReject::Other) {
+            NoteSpanNegCacheReject(span_neg_sig);
+        }
         if (ReportEnabled()) {
             NoteZeroAbSpanFate(span.draw_addrs,
                                reason == ExecuteReject::Mem ? mem_reason
@@ -408,12 +414,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     if (span.preamble_regs_delta.empty() && bb_cpu_deck_opt() &&
         rasterizer.TryReusePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
                                                live_dynamic)) {
-        // Reused cached static & dynamic base hashes while pending_game_vk.active and cp.reg_gen
-        // is unchanged.
+        // Reused cached static & dynamic base hashes while cp.reg_gen is unchanged.
     } else {
         live_static = HashGamePipelineStaticState(regs, u32(regs.primitive_type));
         live_dynamic = HashDynamicBaseState(regs);
-        if (bb_cpu_deck_opt()) {
+        if (span.preamble_regs_delta.empty() && bb_cpu_deck_opt()) {
             rasterizer.NotePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
                                                live_dynamic);
         }
@@ -446,7 +451,7 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                           is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
         }
     }
-    if ((span.has_mirror_ib || span.has_mirror_vb) &&
+    if ((span.has_mirror_ib || span.has_mirror_vb || span.has_mirror_indirect) &&
         memory.ValidVersion() != span.expected_valid_version) {
         const bool is_vb = span.has_mirror_vb;
         if (ReportEnabled()) {
@@ -575,7 +580,13 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
             }
         }
     }
-    if (scheduler.HasCarriedScope() && !span.inherited_queries) {
+    if (!span.occlusion_events.empty() || !span.occlusion_query_slots.empty()) {
+        if (!Rasterizer::OcclusionTranslated() ||
+            (rasterizer.IsOcclusionQueryOpen() && !span.occlusion_covers_all_draws)) {
+            ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "span_inline_occlusion");
+            return reject(ExecuteReject::Other);
+        }
+    } else if (scheduler.HasCarriedScope() && !span.inherited_queries) {
         ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "carried_scope");
         return reject(ExecuteReject::Other);
     }
@@ -602,10 +613,29 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                             V2Ready::PublishedEpoch(), detail);
         return reject(ExecuteReject::Epoch);
     }
+    if (span.inputs_omitted) {
+        const u64 live_inv = V2Ready::InvalidationEpoch();
+        const u64 live_snap = V2Ready::ResolveSnapshot(rasterizer.GetBufferCache());
+        if (V2Ready::NeedsEpochSync() || V2Ready::CurrentEpoch() != span.table_epoch ||
+            live_inv != span.host_inv_epoch || live_snap != span.host_resolve_snapshot) {
+            ReportExecuteReject(ExecuteReject::Epoch, span, span.host_inv_epoch, live_inv,
+                                "inputs_omitted_reprep");
+            return reject(ExecuteReject::Epoch);
+        }
+    }
+    const bool had_ind_args = span.has_indirect_args;
+    const u64 final_ind_args = span.final_indirect_args;
     if (rasterizer.ExecuteGameVkSpan(span)) {
+        NoteSpanNegCacheSuccess(span_neg_sig);
+        if (had_ind_args) {
+            cp.SetIndirectArgsAddr(final_ind_args);
+        }
         preamble_guard.committed = true;
         return true;
     }
+    NoteSpanNegCacheReject(span_neg_sig);
+    rasterizer.FlushPendingGameVkSpans();
+    ReleaseUnusedSpan(span);
     return false;
 }
 

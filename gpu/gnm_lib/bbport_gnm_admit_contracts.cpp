@@ -751,6 +751,43 @@ u64 CbArenaOutside() noexcept {
     return g_cb_arena_outside.load(std::memory_order_relaxed);
 }
 
+bool IsCcbBaseKnown() noexcept {
+    CcbShadowState& st = CcbState();
+    std::scoped_lock lock{st.mutex};
+    return st.base_known;
+}
+
+bool CommitPredecodedCcb(u64 final_ce_dst_base, std::span<const CeDumpRange> dumps) noexcept {
+    if (!Enabled()) {
+        return false;
+    }
+    {
+        CcbShadowState& st = CcbState();
+        std::scoped_lock lock{st.mutex};
+        st.ce_dst_base = final_ce_dst_base & kAddrMask;
+        st.base_known = true;
+    }
+    for (const CeDumpRange& d : dumps) {
+        if (d.bytes != 0) {
+            BinePs4::Ready()->note_ce_dump(d.va & kAddrMask, nullptr, d.bytes);
+        }
+    }
+    g_ccb_dumps_noted.fetch_add(dumps.size(), std::memory_order_relaxed);
+    return true;
+}
+
+void NoteIncompletePairedCcb() noexcept {
+    if (!Enabled()) {
+        return;
+    }
+    {
+        CcbShadowState& st = CcbState();
+        std::scoped_lock lock{st.mutex};
+        st.base_known = false;
+    }
+    g_ccb_walks_incomplete.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool ObservePairedCcb(std::span<const u32> ccb) noexcept {
     if (!Enabled() || ccb.empty()) {
         return false;

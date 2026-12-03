@@ -33,6 +33,7 @@
 #include "render/v2_set_skip.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
+#include "render/v2_vertex_pull.h"
 
 namespace Vulkan {
 
@@ -129,11 +130,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
-    SkipCensus::NoteDraw(SkipCensus::Site::Recorded);
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
-    const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count};
+    const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count,
+                                   vertex_sgpr_offset, u16(instance_sgpr_offset)};
     if (pipelined) {
         PostDraw(pipeline, nullptr, is_indexed, 0, nullptr, &indirect, 0, 0, guest_draw_addr,
                  submit_stamp);
@@ -161,6 +162,32 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     if (IsNoopDraw(Regs(), pipeline)) {
         return;
+    }
+    if (pipeline->UsesReady()) {
+        if (V2Ready::Available() &&
+            (V2Ready::NeedsEpochSync() || V2Ready::HasPendingWork())) {
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+            (void)V2Ready::PreparePass(*this);
+        }
+        if (!V2Ready::Available() || !GateReadyIndex(*pipeline, ctx)) {
+            const GraphicsPipeline* const fb = pipeline->NonReadyFallback();
+            V2Ready::NoteRecordFallback();
+            if (!fb) {
+                SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline,
+                                     SkipCensus::Reason::AsyncPending);
+                return;
+            }
+            pipeline = fb;
+            if (!DrawPipe::OnStageB() && !DrawPipe::InPassWorker()) {
+                for (auto* stage : pipeline->GetStages()) {
+                    if (stage != nullptr) {
+                        const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
+                    }
+                }
+            }
+        }
     }
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
@@ -212,7 +239,13 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const auto& render_state = BeginRendering(pipeline, ctx);
     CutPendingPassBefore(render_state);
 
-    BindVertexBuffers(pipeline, ctx);
+    if (pipeline->VertexPulled()) {
+        ctx.vertex_binds.num_buffers = 0;
+        V2VertexPull::NoteDraw();
+        V2VertexPull::EnsureVertexInput(scheduler, instance.IsVertexInputDynamicState());
+    } else {
+        BindVertexBuffers(pipeline, ctx);
+    }
     if (is_indexed) {
         BindIndexBuffer(0, ctx);
     }
@@ -233,6 +266,19 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     ScaleToTarget(pipeline, ctx);
     BeginDraw(pipeline, render_state, is_indexed, true, ctx);
+    if (!scheduler.SecondaryAborted() && GameVkDirect::Enabled() && pipeline->UsesReady()) {
+        const auto& regs = Regs();
+        const bool hw_vfetch =
+            GameVkDirect::HwVfetchEnabled() && instance.IsVertexInputDynamicState();
+        const GraphicsPipeline* const catalog =
+            (hw_vfetch || DrawPipe::OnStageB()) ? pipeline : pipeline_cache.CatalogTwin(pipeline);
+        if (catalog != nullptr) {
+            GameVkDirect::NotePublishPipeline(
+                *catalog, *catalog, regs, pipeline->Handle(), true,
+                indirect.vertex_sgpr_offset, indirect.instance_sgpr_offset);
+        }
+        PublishGameVkDrawEnv(ctx);
+    }
 
     const u32 expected_stride =
         is_indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
@@ -269,8 +315,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
         const vk::Pipeline handle = pipe->Handle();
         if (!handle) {
+            SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::Reason::AsyncPending);
             return;
         }
+        SkipCensus::NoteDraw(SkipCensus::Site::Recorded);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         if (is_indexed) {
             if (counts) {

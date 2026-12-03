@@ -602,16 +602,18 @@ bool Rasterizer::ReusePassLightState(DrawBindingContext& ctx, RenderState& state
         ctx.cb_descs[cb] = {id, pass.cb_descs[cb]};
         ctx.bound_images.emplace_back(id);
         texture_cache.MarkFound(id);
-        texture_cache.GetImage(id).BindingState().is_target = 1u;
-        V2Ready::NoteWrittenTarget(id);
+        auto& cb_img = texture_cache.GetImage(id);
+        cb_img.BindingState().is_target = 1u;
+        V2Ready::NoteWrittenTarget(id, cb_img.image_uid);
     }
     if (pass.db_id) {
         ctx.db_desc = {pass.db_id, pass.db_desc};
         ctx.bound_images.emplace_back(pass.db_id);
         texture_cache.MarkFound(pass.db_id);
-        texture_cache.GetImage(pass.db_id).BindingState().is_target = 1u;
+        auto& db_img = texture_cache.GetImage(pass.db_id);
+        db_img.BindingState().is_target = 1u;
         if (pass.db_written) {
-            V2Ready::NoteWrittenTarget(pass.db_id);
+            V2Ready::NoteWrittenTarget(pass.db_id, db_img.image_uid);
         }
     }
     ctx.needs_barrier = false;

@@ -28,6 +28,12 @@ struct NamedCode {
     const char* signature = nullptr;
 };
 
+/// Non-overwriting `BB_*` environment default seeded by `Game::Select` before renderer startup.
+struct EnvDefault {
+    const char* name = nullptr;
+    const char* value = nullptr;
+};
+
 /// A host shader that runs instead of a captured program, by its GCN program hash.
 struct ReplacementShader {
     std::uint64_t pgm_hash = 0;
@@ -50,20 +56,22 @@ struct CoreServices {
 
 struct Profile {
     const char* name = nullptr;
-    std::span<const char* const> serials;
+    std::span<const char* const> serials{};
     void (*install_hooks)(const CoreServices& services) = nullptr;
-    std::span<const CodeRange> dynamic_writers;
+    std::span<const CodeRange> dynamic_writers{};
     std::uint64_t buffer_copy_shader = 0;
     bool shader_v2_compute = true;
-    std::span<const ReplacementShader> replacement_shaders;
+    std::span<const ReplacementShader> replacement_shaders{};
     bool camera_aspect = false;
     std::uint64_t host_only_allocations = 0;
     bool display_fsr1 = false;
     bool display_bgra = false;
     bool indirect_draw_guard = true;
-    std::optional<bool> v2_defer_lane_select;
-    std::optional<bool> v2_lane_regions;
-    std::span<const NamedCode> mod_functions;
+    bool (*dcc_rt_allowed)(std::uint32_t width, std::uint32_t height) = nullptr;
+    std::optional<bool> v2_defer_lane_select{};
+    std::optional<bool> v2_lane_regions{};
+    std::span<const NamedCode> mod_functions{};
+    std::span<const EnvDefault> env_defaults{};
 };
 
 void Select(const char* serial);
@@ -89,12 +97,29 @@ inline bool IndirectDrawGuard() {
     return !profile || profile->indirect_draw_guard;
 }
 
+inline bool DccRtAllowed(std::uint32_t width, std::uint32_t height) {
+    const Profile* profile = Active();
+    return !profile || !profile->dcc_rt_allowed || profile->dcc_rt_allowed(width, height);
+}
+
 inline int EnvSwitch(const char* name) {
-    return bine_env_get(nullptr, name) == nullptr ? -1 : (bine_env_on(nullptr, name) != 0 ? 1 : 0);
+    const char* v = bb_env(name);
+    return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0);
 }
 
 inline bool V2DeferLaneSelect() {
-    static const int env = EnvSwitch("BB_V2_DEFER_LANE_SELECT");
+    static std::atomic<std::uint64_t> cached{0};
+    const std::uint32_t ep = bb_env_cache_epoch();
+    const std::uint64_t cur = cached.load(std::memory_order_acquire);
+    int env = 0;
+    if ((cur >> 32) == (std::uint64_t(ep) ^ 0x80000000ull)) {
+        env = static_cast<int>(static_cast<std::int32_t>(cur & 0xFFFFFFFFu));
+    } else {
+        env = EnvSwitch("BB_V2_DEFER_LANE_SELECT");
+        cached.store(((std::uint64_t(ep) ^ 0x80000000ull) << 32) |
+                         static_cast<std::uint32_t>(static_cast<std::int32_t>(env)),
+                     std::memory_order_release);
+    }
     if (env >= 0) {
         return env != 0;
     }
@@ -103,7 +128,18 @@ inline bool V2DeferLaneSelect() {
 }
 
 inline bool V2LaneRegions() {
-    static const int env = EnvSwitch("BB_V2_LANE_REGIONS");
+    static std::atomic<std::uint64_t> cached{0};
+    const std::uint32_t ep = bb_env_cache_epoch();
+    const std::uint64_t cur = cached.load(std::memory_order_acquire);
+    int env = 0;
+    if ((cur >> 32) == (std::uint64_t(ep) ^ 0x80000000ull)) {
+        env = static_cast<int>(static_cast<std::int32_t>(cur & 0xFFFFFFFFu));
+    } else {
+        env = EnvSwitch("BB_V2_LANE_REGIONS");
+        cached.store(((std::uint64_t(ep) ^ 0x80000000ull) << 32) |
+                         static_cast<std::uint32_t>(static_cast<std::int32_t>(env)),
+                     std::memory_order_release);
+    }
     if (env >= 0) {
         return env != 0;
     }
@@ -112,11 +148,29 @@ inline bool V2LaneRegions() {
 }
 
 inline bool V2AccessWords() {
-    return bine_env_on(nullptr, "BB_V2_ACCESS_WORDS") != 0;
+    static std::atomic<std::uint64_t> cached{0};
+    const std::uint32_t ep = bb_env_cache_epoch();
+    const std::uint64_t cur = cached.load(std::memory_order_acquire);
+    if ((cur >> 32) == (std::uint64_t(ep) ^ 0x80000000ull)) {
+        return (cur & 1u) != 0u;
+    }
+    const bool on = bb_env_on("BB_V2_ACCESS_WORDS") != 0;
+    cached.store(((std::uint64_t(ep) ^ 0x80000000ull) << 32) | (on ? 1ull : 0ull),
+                 std::memory_order_release);
+    return on;
 }
 
 inline bool V2ExportF16Direct() {
-    return bine_env_on(nullptr, "BB_V2_EXPORT_F16_DIRECT") != 0;
+    static std::atomic<std::uint64_t> cached{0};
+    const std::uint32_t ep = bb_env_cache_epoch();
+    const std::uint64_t cur = cached.load(std::memory_order_acquire);
+    if ((cur >> 32) == (std::uint64_t(ep) ^ 0x80000000ull)) {
+        return (cur & 1u) != 0u;
+    }
+    const bool on = bb_env_on("BB_V2_EXPORT_F16_DIRECT") != 0;
+    cached.store(((std::uint64_t(ep) ^ 0x80000000ull) << 32) | (on ? 1ull : 0ull),
+                 std::memory_order_release);
+    return on;
 }
 
 bool IsDynamicWriter(std::uint64_t guest_rip);

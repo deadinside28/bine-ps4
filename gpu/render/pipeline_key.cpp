@@ -49,6 +49,7 @@ extern char** environ;
 #include "gcn/decoder.h"
 #include "bbport_free_check.h"
 #include "render/gcn_to_vk.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_state.h"
 #include "render/blob_store.h"
 #include "render/pipeline_cache.h"
@@ -382,7 +383,10 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             ? Gcn::ClipSpace::ZeroToW
             : regs.clipper_control.clip_space;
     graphics_key.provoking_vtx_last = regs.polygon_control.provoking_vtx_last;
-    graphics_key.prim_type = regs.primitive_type;
+    const bool has_aux_stages = regs.stage_enable.hs_en || regs.stage_enable.gs_en ||
+                                regs.stage_enable.es_en || regs.stage_enable.ls_en;
+    graphics_key.prim_type = GameVkDirect::CanonicalPipelinePrimType(
+        regs.primitive_type, GameVkDirect::DynamicTopologyEnabled(), has_aux_stages);
     graphics_key.polygon_mode = regs.polygon_control.PolyMode();
     graphics_key.patch_control_points =
         regs.stage_enable.hs_en ? regs.ls_hs_config.hs_input_control_points : 0;
@@ -459,8 +463,12 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         if (regs.blend_control[cb].enable && !col_buf.info.blend_bypass) {
             graphics_key.blend_controls[cb] = regs.blend_control[cb];
         }
-        graphics_key.write_masks[cb] = vk::ColorComponentFlags{
-            graphics_key.color_buffers[cb].swizzle.ApplyMask(regs.color_target_mask.GetMask(cb))};
+        graphics_key.write_masks[cb] =
+            keep_tmask_zero
+                ? (vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                   vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA)
+                : vk::ColorComponentFlags{graphics_key.color_buffers[cb].swizzle.ApplyMask(
+                      regs.color_target_mask.GetMask(cb))};
         const u8 previous = std::exchange(color_samples, col_buf.NumSamples());
         if (previous != 0 && previous != color_samples) {
             uniform_color_samples = false;
@@ -663,6 +671,8 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 }
 
 bool PipelineCache::RefreshComputeKey() {
+    last_compute_program = nullptr;
+    last_compute_code = {};
     sel.infos[0] = nullptr;
     sel.modules[0] = vk::ShaderModule{};
     sel.v2_descriptors[u32(SwStage::Compute)] = nullptr;
@@ -685,6 +695,10 @@ bool PipelineCache::RefreshComputeKey() {
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, bindings);
     if (!sel.infos[0]) {
         return false;
+    }
+    if (const auto pit = program_cache.find(cs_params.hash); pit != program_cache.end()) {
+        last_compute_program = pit->second.get();
+        last_compute_code = cs_params.code;
     }
     // The dispatch's program through the v2 translator, when the plan's resources are the ones the
     // compute binder rebuilds from the dispatch's user data.

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "textures/image.h"
 
+#include "games/game_profile.h"
 #include "vulkan/instance.h"
 #include "textures/image_spares.h"
 #include "shim/bb_env.h"
@@ -528,7 +529,15 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& rt,
     image_uid = next_uid.Next();
     ASSERT(info.resources.levels <= Content().mip_hashes.size());
 
-    static const bool enable_dcc_rt = !bb_env_off("BB_IMAGE_DCC_RT");
+    static const int dcc_rt_env = []() -> int {
+        const char* v = bb_env("BB_IMAGE_DCC_RT");
+        if (v == nullptr || v[0] == '\0') {
+            return -1;
+        }
+        return bb_env_off("BB_IMAGE_DCC_RT") ? 0 : 1;
+    }();
+    const bool enable_dcc_rt =
+        (dcc_rt_env >= 0) ? (dcc_rt_env != 0) : Game::DccRtAllowed(info.size.width, info.size.height);
     const bool has_feedback = instance.IsAttachmentFeedbackLoopLayoutSupported();
     usage_flags = ComputeImageUsage(info, has_feedback, enable_dcc_rt);
     format_features = DeriveRequiredFeatures(usage_flags);

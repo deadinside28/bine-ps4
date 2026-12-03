@@ -12,6 +12,10 @@
 #include "platform/kernel.h"
 #include "platform/kernel/event_queue.h"
 
+namespace BbCp {
+void RequestGuestWaitFlush() noexcept;
+} // namespace BbCp
+
 namespace BbKernel {
 
 namespace {
@@ -283,10 +287,24 @@ int EventQueue::Wait(Event* out, int max, const u32* timeout_us) {
     };
     if (timeout_us && *timeout_us == 0) {
         ready(); // a poll
-    } else if (!timeout_us) {
-        cv.wait(lock, ready);
     } else {
-        BinePs4::WaitFor(cv, lock, std::chrono::microseconds(*timeout_us), ready);
+        if (!ready()) {
+            const bool watches_gpu = std::ranges::any_of(entries, [](const Entry& entry) {
+                return entry.event.filter == Event::GraphicsCore;
+            });
+            if (watches_gpu) {
+                lock.unlock();
+                BbCp::RequestGuestWaitFlush();
+                lock.lock();
+            }
+            if (!ready()) {
+                if (!timeout_us) {
+                    cv.wait(lock, ready);
+                } else {
+                    BinePs4::WaitFor(cv, lock, std::chrono::microseconds(*timeout_us), ready);
+                }
+            }
+        }
     }
     return count;
 }

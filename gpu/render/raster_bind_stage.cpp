@@ -222,7 +222,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* bine_pipeline,
     const bool bine_lightMemoEligible =
         bine_layoutEligible && bine_vbMemo && PassLight::Active() && PassLight::VertexMemo() &&
         bine_layoutMode == VertexLayoutMemo::Mode::On && !DrawCensus::Enabled() &&
-        !FrameCapture::WantsDraws() && bb_env("BB_TRACE_SHADER") == nullptr;
+        !FrameCapture::WantsDraws() &&
+        [] { static const bool no_trace = bb_env("BB_TRACE_SHADER") == nullptr; return no_trace; }();
     if (bine_lightMemoEligible) {
         auto* bine_memo = LightVertexMemoGet();
         if (bine_memo->SameKey(bine_pipeline, bine_regs.vgt_instance_step_rate_0,

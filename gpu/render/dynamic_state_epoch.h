@@ -65,7 +65,7 @@ using DynamicStateBlockMask = std::bitset<Gcn::RegDirty::NumBlocks>;
 [[nodiscard]] inline DynamicStateBlockMask DynamicStateRegBlocks(const Gcn::Regs& regs) {
     const DynamicStateWordMask words = DynamicStateRegWords(regs);
     DynamicStateBlockMask blocks;
-    for (size_t word = 0; word < Gcn::Regs::NumRegs; ++word) {
+    for (size_t word = 0; word < Gcn::Regs::CompactNumWords; ++word) {
         if (words.test(word)) {
             blocks.set(word / Gcn::RegDirty::BlockWords);
         }
@@ -107,7 +107,7 @@ public:
             // CLEAR_STATE: the words may be back at their defaults; rebuild the snapshot (its
             // words only: the rest of the file is irrelevant here) and let Stage B rebuild too.
             for (const u32 word : Words()) {
-                snapshot->reg_array[word] = regs.reg_array[word];
+                snapshot->CompactData()[word] = regs.CompactData()[word];
             }
             return ++epoch;
         }
@@ -122,13 +122,13 @@ public:
                 return;
             }
             const size_t first = block * Gcn::RegDirty::BlockWords;
-            const size_t last = std::min(first + Gcn::RegDirty::BlockWords, size_t(Gcn::Regs::NumRegs));
+            const size_t last = std::min(first + Gcn::RegDirty::BlockWords, size_t(Gcn::Regs::CompactNumWords));
             for (size_t word = first; word < last; ++word) {
-                if (!words.test(word) || regs.reg_array[word] == snapshot->reg_array[word]) {
+                if (!words.test(word) || regs.CompactData()[word] == snapshot->CompactData()[word]) {
                     continue;
                 }
                 changed = true;
-                snapshot->reg_array[word] = regs.reg_array[word];
+                snapshot->CompactData()[word] = regs.CompactData()[word];
             }
         });
         if (changed) {
@@ -142,7 +142,7 @@ private:
         static const std::vector<u32> words = [] {
             std::vector<u32> list;
             const DynamicStateWordMask& mask = DynamicStateWords();
-            for (u32 word = 0; word < Gcn::Regs::NumRegs; ++word) {
+            for (u32 word = 0; word < Gcn::Regs::CompactNumWords; ++word) {
                 if (mask.test(word)) {
                     list.push_back(word);
                 }

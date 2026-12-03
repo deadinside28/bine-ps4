@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <span>
 #include <string>
 #include <vector>
@@ -57,6 +58,97 @@ struct Program;
 }
 
 namespace GcnV2::Spirv {
+
+namespace detail {
+/// 0 = not initialized by V2Ready runtime (query BB_PASS_PARAMS_BDA env directly, e.g. unit tests);
+/// 1 = V2Ready initialized with pass_params_bda disabled;
+/// 2 = V2Ready initialized with pass_params_bda active.
+inline std::atomic<u8>& PassParamsBdaRuntimeState() noexcept {
+    static std::atomic<u8> state{0};
+    return state;
+}
+} // namespace detail
+
+inline void SetPassParamsBdaRuntimeUsable(bool usable) noexcept {
+    detail::PassParamsBdaRuntimeState().store(usable ? 2u : 1u, std::memory_order_release);
+}
+
+inline void ResetPassParamsBdaRuntimeUsable() noexcept {
+    detail::PassParamsBdaRuntimeState().store(0u, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool PassParamsBdaDefaultActive() noexcept {
+    const u8 rt = detail::PassParamsBdaRuntimeState().load(std::memory_order_acquire);
+    if (rt != 0u) {
+        return rt == 2u;
+    }
+    return !bb_env_off("BB_PASS_PARAMS_BDA");
+}
+
+/// Wrapper for ReadyInfo::gpu_flat_prep that remains 1 byte and aggregate-friendly while encoding
+/// the BB_PASS_PARAMS_BDA ABI bit into u64(ready.gpu_flat_prep) for GplStateCache keys.
+struct ReadyGpuFlatPrepFlag {
+    static constexpr u8 kEnabledBit = 1u << 0;
+    static constexpr u8 kBdaOverrideBit = 1u << 1;
+    static constexpr u8 kBdaValueBit = 1u << 2;
+
+    u8 raw = 0;
+
+    constexpr ReadyGpuFlatPrepFlag() noexcept = default;
+    constexpr ReadyGpuFlatPrepFlag(bool enabled) noexcept {
+        *this = enabled;
+    }
+    constexpr ReadyGpuFlatPrepFlag(bool enabled, bool pass_params_bda) noexcept
+        : raw(u8((enabled ? kEnabledBit : 0u) | kBdaOverrideBit |
+                 (pass_params_bda ? kBdaValueBit : 0u))) {}
+
+    constexpr ReadyGpuFlatPrepFlag& operator=(bool enabled) noexcept {
+        if (!enabled) {
+            raw = 0u;
+        } else if (std::is_constant_evaluated()) {
+            raw = kEnabledBit;
+        } else {
+            raw = u8(kEnabledBit | kBdaOverrideBit |
+                     (PassParamsBdaDefaultActive() ? kBdaValueBit : 0u));
+        }
+        return *this;
+    }
+
+    constexpr void SetPassParamsBda(bool on) noexcept {
+        raw = u8((raw & ~kBdaValueBit) | kBdaOverrideBit | (on ? kBdaValueBit : 0u));
+    }
+
+    constexpr void ClearPassParamsBdaOverride() noexcept {
+        raw = u8(raw & ~(kBdaOverrideBit | kBdaValueBit));
+    }
+
+    [[nodiscard]] constexpr bool Enabled() const noexcept {
+        return (raw & kEnabledBit) != 0u;
+    }
+
+    [[nodiscard]] bool PassParamsBdaActive() const noexcept {
+        if (!Enabled()) {
+            return false;
+        }
+        if ((raw & kBdaOverrideBit) != 0u) {
+            return (raw & kBdaValueBit) != 0u;
+        }
+        return PassParamsBdaDefaultActive();
+    }
+
+    constexpr operator bool() const noexcept { return Enabled(); }
+    explicit constexpr operator int() const noexcept { return Enabled() ? 1 : 0; }
+
+    /// ComputeGplStateReadyFlags shifts u64(ready.gpu_flat_prep) by 14: bit 0 lands on bit 14,
+    /// bit 10 lands on unused bit 24, separating 12-byte BDA push SPIR-V from 52-byte SPIR-V.
+    explicit operator u64() const noexcept {
+        if (!Enabled()) {
+            return 0ull;
+        }
+        return 1ull | (PassParamsBdaActive() ? (1ull << 10) : 0ull);
+    }
+};
+static_assert(sizeof(ReadyGpuFlatPrepFlag) == 1);
 
 /// Ready mode configuration: BDA page table resolution plus optional Set 2 -> Set 1 image and
 /// sampler hash table lookup (and GPU miss feedback in BB_V2_READY=verify).
@@ -150,7 +242,7 @@ struct ReadyInfo {
     /// BB_V2_GPU_FLAT_PREP: the push block is 52 bytes (48 pass constants + the draw's row id);
     /// user data, T#/S# indices and the flat row's BDA come from a device-local ReadyGpuDrawRow
     /// at rows_base + draw_id * row stride, prepared by the ready_flat_prep compute shader.
-    bool gpu_flat_prep = false;
+    ReadyGpuFlatPrepFlag gpu_flat_prep = false;
     /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: with gpu_flat_prep, EmitVertexMotion reads motion_param
     /// from ReadyGpuDrawRow (filled on the GPU thread before prep dispatch) instead of
     /// ReadyCompactPassPush.
@@ -186,6 +278,11 @@ struct ReadyInfo {
     bool nested_srt = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
+    /// BB_PASS_PARAMS_BDA: true when this ReadyInfo emits the 12-byte inline push block + 64B BDA pass params.
+    [[nodiscard]] bool PassParamsBdaActive() const noexcept {
+        return gpu_flat_prep.PassParamsBdaActive();
+    }
+    constexpr void SetPassParamsBda(bool on) noexcept { gpu_flat_prep.SetPassParamsBda(on); }
 };
 
 /// BB_V2_READY_TYPED: the shared runtime typed-buffer decoder (spirv_ready_typed.cpp) lowers
@@ -440,6 +537,7 @@ struct ImageSpecialization {
     /// the host view decodes sRGB already, so that use must not decode twice (the old
     /// frontend's `img.GetNumberFmt() != Srgb` test, resource_patching_pass.cpp).
     bool is_srgb = false;
+    bool single_mip = false;
     /// The T#'s number conversion (the old frontend's ApplyReadNumberConversionVec4). The host
     /// view already returns the remapped format's raw texel (a Uint/SInt view for uscaled,
     /// sscaled and snorm-nyz), so the module applies the conversion after the fetch.
@@ -548,7 +646,7 @@ struct SamplerSpecialization {
 
 /// A storage image (Sampled=2): written, or atomically updated (which never uses the sampled
 /// path). A read-write image keeps this and reads through OpImageRead.
-[[nodiscard]] inline bool IsStorageImageUsage(const Plan::Resource& resource) noexcept {
+[[nodiscard]] constexpr bool IsStorageImageUsage(const Plan::Resource& resource) noexcept {
     return (resource.usage & (Plan::UsageStore | Plan::UsageAtomic)) != 0;
 }
 

@@ -335,10 +335,10 @@ void Rasterizer::NoteReadyCeDump(VAddr address, u64 size) {
 }
 
 void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
-    FlushPendingGameVkSpans();
     if (!draw_pipe || !OnStageA()) {
         return;
     }
+    FlushPendingGameVkSpans();
     // BB_EXP_CONSTRAM_FINISH=1 (experiment): every dump waits until the GPU has run all earlier work.
     // 2: stage B catches up and submits, no GPU wait; 3: waits for the GPU only (work submitted).
     static const int finish_all = [] {
@@ -511,13 +511,13 @@ void Rasterizer::WaitForInPlaceReads(u64 packet) {
 }
 
 void Rasterizer::WaitForInPlaceReadsOf(VAddr address, u64 size) {
-    FlushPendingGameVkSpans();
     // This is the CPU fallback of an ordered command write. Ready's shader reads are not in
     // gpu_reads: they are waited for by their own ranges first.
     WaitForReadyReadsOf(address, size);
     if (!draw_pipe || size == 0) {
         return;
     }
+    FlushPendingGameVkSpans();
     const u64 packet = gpu_reads.Newest(address, size);
     if (packet == 0) {
         return;
@@ -552,7 +552,6 @@ void Rasterizer::WaitForInPlaceReadsOf(VAddr address, u64 size) {
 }
 
 void Rasterizer::NoteCommandWriteInOrder(VAddr addr, const void* data, u64 size) {
-    FlushPendingGameVkSpans();
     const bool enabled = ConstRamPipe();
     if (!IsMapped(addr, size)) {
         return;
@@ -561,6 +560,7 @@ void Rasterizer::NoteCommandWriteInOrder(VAddr addr, const void* data, u64 size)
         NoteCommandWrite(addr, data, size, false);
         return;
     }
+    FlushPendingGameVkSpans();
     // The caches belong to the recording thread while it has packets: it updates them in order
     // (later packets see the new bytes there; the memory already holds them for this thread).
     struct Header {

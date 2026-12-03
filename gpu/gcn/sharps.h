@@ -126,12 +126,18 @@ struct Buffer {
     u32 GetStride() const noexcept {
         return stride;
     }
-    /// Bytes: records of `stride` bytes, or bytes when the stride is zero.
-    u32 GetSize() const noexcept {
-        return stride == 0 ? num_records : stride * num_records;
+    /// Exact 64-bit byte size: `num_records` of `stride` bytes, or raw bytes when `stride == 0`.
+    constexpr u64 GetSizeBytes() const noexcept {
+        return stride == 0 ? u64(num_records) : u64(stride) * u64(num_records);
     }
-    u32 NumDwords() const noexcept {
-        return BinePs4::AlignUp(GetSize(), u32(sizeof(u32))) / sizeof(u32);
+    /// Bytes (32-bit saturated so unbounded `num_records = 0xFFFFFFFF` never wraps to a small value).
+    constexpr u32 GetSize() const noexcept {
+        const u64 bytes = GetSizeBytes();
+        return bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<u32>(bytes);
+    }
+    constexpr u32 NumDwords() const noexcept {
+        const u64 dwords = (GetSizeBytes() + 3ull) >> 2;
+        return dwords > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<u32>(dwords);
     }
     /// Swizzled buffers: 8, 16, 32 or 64 records per index.
     u32 GetIndexStride() const noexcept {
@@ -241,15 +247,15 @@ struct Image {
     }
 
     DataFormat GetDataFmt() const noexcept {
-        return RemapDataFormat(DataFormat{data_format});
+        return RemapDataFormat(DataFormat{static_cast<u32>(data_format)});
     }
     NumberFormat GetNumberFmt() const noexcept {
-        const DataFormat format{data_format};
-        return RemapNumberFormat(NumberFormat{num_format}, format);
+        const DataFormat format{static_cast<u32>(data_format)};
+        return RemapNumberFormat(NumberFormat{static_cast<u32>(num_format)}, format);
     }
     NumberConversion GetNumberConversion() const noexcept {
-        const DataFormat format{data_format};
-        return MapNumberConversion(NumberFormat{num_format}, format);
+        const DataFormat format{static_cast<u32>(data_format)};
+        return MapNumberConversion(NumberFormat{static_cast<u32>(num_format)}, format);
     }
 
     TileMode GetTileMode() const {

@@ -42,6 +42,7 @@
 #include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
 #include "shader/v2/pipeline.h"
+#include "shader/v2/plan/wave32.h"
 #include "shader/v2/validate.h"
 #include "shader/resource.h"
 #include "shim/bb_env.h"
@@ -106,6 +107,8 @@ struct ModuleEntry {
     u64 state = 0;
     u64 pgm = 0;        ///< the program, to sum its states in the exit summary
     u64 dispatches = 0; ///< dispatches this entry was selected for (its state)
+    u64 cached_module_key = 0;
+    u64 cached_module_key_epoch = 0;
 };
 
 std::mutex& CacheMutex() {
@@ -610,6 +613,8 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
                           ? GcnV2::Spirv::ImageSampleClass::SInt
                           : GcnV2::Spirv::ImageSampleClass::Float;
         spec.is_srgb = force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
+        spec.single_mip = (resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0 &&
+                          sharp.NumViewLevels(arrayed) == 1u;
         if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
             // The view carries no swizzle for storage use: the module applies the T#'s selects.
             spec.storage_swizzle = GcnV2::Spirv::PackStorageSwizzle(sharp.DstSelect());
@@ -640,7 +645,8 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
         // integer texel type and a non-2-D view are module content and must be listed.
         if (spec.dim != GcnV2::Spirv::ImageDim::Dim2D || spec.cube ||
             spec.sample != GcnV2::Spirv::ImageSampleClass::Float ||
-            spec.format != GcnV2::Spirv::ImageFormatClass::Unknown || spec.storage_swizzle != 0) {
+            spec.format != GcnV2::Spirv::ImageFormatClass::Unknown || spec.storage_swizzle != 0 ||
+            spec.single_mip) {
             compute.images.push_back(spec);
         }
     }
@@ -756,8 +762,18 @@ void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) 
     selection.v2_descriptors[stage] = &entry.descriptors;
     // The store key the pipeline entry names (pipeline_store.h ShaderV2ModuleKey); the module
     // itself is saved by TryStage when it is translated.
-    selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
-        ShaderV2::StageHash(entry.pgm, stage, entry.state));
+    if (PipelineStore::ShaderV2ModuleKeyCacheEnabled()) {
+        const u64 cur_epoch = PipelineStore::ShaderV2ModuleKeyEpoch();
+        if (entry.cached_module_key_epoch != cur_epoch) {
+            entry.cached_module_key = PipelineStore::ShaderV2ModuleKey(
+                ShaderV2::StageHash(entry.pgm, stage, entry.state));
+            entry.cached_module_key_epoch = cur_epoch;
+        }
+        selection.v2_compute_module_key = entry.cached_module_key;
+    } else {
+        selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
+            ShaderV2::StageHash(entry.pgm, stage, entry.state));
+    }
     compute_key = HashCombine(compute_key, ComputeSalt ^ entry.state);
     State().bound.fetch_add(1, std::memory_order_relaxed);
 }
@@ -779,6 +795,129 @@ void MaybePrintRates() {
 } // namespace
 
 namespace ShaderV2Compute {
+
+bool CanMemoizeCompute(const Shader::Info& info, std::span<const u32> code) noexcept {
+    if (!info.images.empty() || !info.samplers.empty() || PagedBuffer(info)) {
+        return false;
+    }
+    for (const auto& b : info.buffers) {
+        if (b.is_formatted) {
+            return false;
+        }
+    }
+    if (ShaderV2::TableFormatsState(info, code) != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool IsComputeSharpPaged(const std::array<u32, 4>& sharp_dwords, u64 pgm_hash) noexcept {
+    Gcn::Buffer sharp{};
+    std::memcpy(&sharp, sharp_dwords.data(), sizeof(sharp));
+    return Shader::IsPagedBuffer(true, sharp, false, pgm_hash);
+}
+
+bool BuildComputeSpecWitness(const Shader::Info& info,
+                             std::span<const ShaderV2::DescriptorBinding> descriptors,
+                             DirectCompute::ComputeSpecWitnessDesc& out) noexcept {
+    out.Clear();
+    auto add_desc_word = [&](const ShaderV2::DescriptorBinding& d, u32 w,
+                             u32 mask = 0xFFFFFFFFu) -> bool {
+        if (w >= d.dwords || w >= 8u) {
+            return true;
+        }
+        if (d.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
+            return true; // immediate constant
+        }
+        if ((d.table_mask & (1u << w)) != 0) {
+            if (d.source[w] >= 15u || (d.table_offset[w] & 3u) != 0 ||
+                d.table_offset[w] / 4u > 0xFFFFu) {
+                return false;
+            }
+            return out.AddTableWord(u8(d.source[w]), u16(d.table_offset[w] / 4u), mask);
+        }
+        if (d.source[w] >= 16u) {
+            return false; // flattened non-table SRT slot
+        }
+        return out.AddDirectWord(u8(d.source[w]), mask);
+    };
+
+    for (const auto& d : descriptors) {
+        if (d.nested_mask != 0) {
+            out.Clear();
+            return false;
+        }
+        switch (d.kind) {
+        case ShaderV2::DescriptorKind::StorageBuffer:
+            if ((d.usage & u16(GcnV2::Plan::UsageFormatted)) != 0) {
+                if (!add_desc_word(d, 2) || !add_desc_word(d, 3)) {
+                    out.Clear();
+                    return false;
+                }
+            }
+            if (d.dwords == 4) {
+                if (out.paged_count >= DirectCompute::kMaxPagedWitnessBuffers) {
+                    out.Clear();
+                    return false;
+                }
+                DirectCompute::PagedWitnessBuffer pb{};
+                pb.table_mask = d.table_mask & 0x0Fu;
+                for (u32 w = 0; w < 4; ++w) {
+                    if (d.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
+                        pb.immediate_mask |= u8(1u << w);
+                        pb.immediate[w] = d.immediate[w];
+                    } else if ((d.table_mask & (1u << w)) != 0) {
+                        if (d.source[w] >= 15u || (d.table_offset[w] & 3u) != 0 ||
+                            d.table_offset[w] / 4u > 0xFFFFu) {
+                            out.Clear();
+                            return false;
+                        }
+                        pb.ud_slot[w] = u8(d.source[w]);
+                        pb.table_dword_offset[w] = u16(d.table_offset[w] / 4u);
+                    } else {
+                        if (d.source[w] >= 16u) {
+                            out.Clear();
+                            return false;
+                        }
+                        pb.ud_slot[w] = u8(d.source[w]);
+                    }
+                }
+                out.paged_buffers[out.paged_count++] = pb;
+            }
+            break;
+        case ShaderV2::DescriptorKind::SampledImage:
+        case ShaderV2::DescriptorKind::StorageImage:
+            // T# words 1 (dfmt/nfmt), 3 (dst_sel/type/levels), 4 & 5 (depth/array).
+            if (!add_desc_word(d, 1) || !add_desc_word(d, 3) || !add_desc_word(d, 4) ||
+                !add_desc_word(d, 5)) {
+                out.Clear();
+                return false;
+            }
+            break;
+        case ShaderV2::DescriptorKind::Sampler:
+            // S# word 0 carries force_unnormalized and coordinate flags.
+            if (!add_desc_word(d, 0)) {
+                out.Clear();
+                return false;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    // If the old Info marks formatted buffers that came from an SRT walker outside V2 plan
+    // descriptors, decline witness-based memoization when descriptors are empty.
+    if (descriptors.empty()) {
+        for (const auto& b : info.buffers) {
+            if (b.is_formatted && !b.IsSpecial()) {
+                out.Clear();
+                return false;
+            }
+        }
+    }
+    out.supported = true;
+    return true;
+}
 
 void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
               std::span<const u32> code, const Instance& instance,
@@ -867,6 +1006,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
                                        (u64(u32(image.sample)) << 14) |
                                        (u64(u32(image.format)) << 16) |
                                        (u64(image.is_srgb) << 20) |
+                                       (u64(image.single_mip) << 21) |
                                        (u64(image.storage_swizzle) << 24));
     }
     for (const auto& sampler : compute.samplers) {
@@ -898,8 +1038,14 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     entry.pgm = info->pgm_hash;
     std::string reason;
     const u32 threads = compute.num_thread[0] * compute.num_thread[1] * compute.num_thread[2];
-    const u32 wave_scratch_bytes = subgroup_size == 32
+    u32 wave_scratch_bytes = subgroup_size == 32
         ? (((threads + 63) & ~63u) + (threads > 32 ? (threads + 63) / 64 : 0)) * 4 : 0;
+    if (subgroup_size == 32 && !code.empty()) {
+        if (const auto fe = GcnV2::AcquireFrontEnd(code); fe != nullptr && fe->ok) {
+            wave_scratch_bytes =
+                GcnV2::Plan::ComputeWaveScratchBytes(fe->ir, fe->plan, subgroup_size, threads);
+        }
+    }
     // inFAMOUS cs cfe61c5c was held here after the 2026-11-04 verify found its v2 module zeroing
     // the written values. The 2026-11-09 verify on the bridge reports 0 differing bytes for both
     // dispatches (32 and 56 bytes), so the built-in deny list no longer names it. An explicit

@@ -640,6 +640,18 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::GpuWriteShadow(VAddr a
     return std::pair<const Buffer*, u64>{shadow_buffer.get(), it->second.offset + (addr - it->first)};
 }
 
+bool BufferCache::WouldUpdateGpuWritten(VAddr addr, u64 size) {
+    if (size == 0 || ((addr | size) & 3) != 0) {
+        return false;
+    }
+    const auto pool_lock = PoolLock();
+    if (IsAnyInPlace(addr, size) || !memory_tracker->IsRegionGpuModified(addr, size)) {
+        return false;
+    }
+    const u64 first = addr >> block_shift, last = (addr + size - 1) >> block_shift;
+    return resident_ranges.Contains(first, last + 1) && GetArena(first, last) != nullptr;
+}
+
 bool BufferCache::UpdateGpuWritten(VAddr addr, std::span<const u8> data) {
     const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     const u64 size = data.size();

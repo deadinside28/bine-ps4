@@ -85,6 +85,9 @@ public:
         return Enabled() && active && image == ui_color;
     }
     [[nodiscard]] bool IsUiColorAddress(VAddr address) const;
+    [[nodiscard]] bool Active() const noexcept {
+        return active;
+    }
 
     /// RenderStateMemo: the redirect state that changes with the frame's phase. The layouts are
     /// part of it: a pass that samples the output moves it out of the attachment layout, and the

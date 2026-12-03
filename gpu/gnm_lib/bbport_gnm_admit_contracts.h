@@ -156,6 +156,15 @@ void NoteCbArenaOutside() noexcept;
 /// GPU thread, and keeps doing so; nothing is written here. The walk is transactional: nothing
 /// is recorded unless the whole CCB parsed. Returns true when it did (the constant engine then
 /// skips its own, later, CE accounting).
+struct CeDumpRange {
+    std::uint64_t va = 0;
+    std::uint32_t bytes = 0;
+};
+
+[[nodiscard]] bool IsCcbBaseKnown() noexcept;
+bool CommitPredecodedCcb(std::uint64_t final_ce_dst_base,
+                         std::span<const CeDumpRange> dumps) noexcept;
+void NoteIncompletePairedCcb() noexcept;
 [[nodiscard]] bool ObservePairedCcb(std::span<const std::uint32_t> ccb) noexcept;
 
 /// Forget the CE destination base (a submission the walk did not see, or did not parse).

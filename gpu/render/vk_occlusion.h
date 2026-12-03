@@ -24,7 +24,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include <span>
 #include "common/types.h"
+#include "render/game_vk_dirty_cache.h"
 #include "shim/bb_env.h"
 #include "vulkan/vk_common.h"
 #include "render/scheduler.h"
@@ -47,6 +49,18 @@ public:
     /// A ZPASS_DONE event writing the counters of `pairs` depth blocks at `address` (recording
     /// thread, in stream order).
     void Event(VAddr address, u32 pairs);
+
+    /// Suspends any active primary occlusion query segment outside a render pass before executing
+    /// a secondary command buffer that records its own intra-span beginQuery/endQuery commands
+    /// (`VUID-vkCmdExecuteCommands-pCommandBuffers-00105`).
+    void SuspendForInlineSpan();
+
+    /// Ingests completed intra-secondary occlusion query slots from `ext_pool` plus the ordered
+    /// `ZPASS_DONE` events recorded inside the span, copying query results immediately in the
+    /// current submission tick so `ext_pool` slots retire safely with the span.
+    void IngestSpanOcclusion(vk::QueryPool ext_pool, std::span<const u32> query_slots,
+                             std::span<const GameVkDirect::SpanOcclusionEventRecord> span_events,
+                             u32 pairs);
 
     /// Before a label (an end-of-pipe write the CPU may poll): the events recorded before it are
     /// written first, as on the PS4, where the counters land in stream order ahead of later
@@ -121,14 +135,16 @@ private:
     VideoCore::BufferCache& buffer_cache;
     std::recursive_mutex mutex;
     vk::UniqueQueryPool pool;
-    std::unique_ptr<VideoCore::Buffer> results; ///< segment results copied for the resolve
-    std::unique_ptr<VideoCore::Buffer> total;   ///< the running sample count (64-bit)
+    std::unique_ptr<VideoCore::Buffer> results;          ///< segment results copied for the resolve
+    std::unique_ptr<VideoCore::Buffer> ingested_results; ///< immediate staging for secondary query slots
+    std::unique_ptr<VideoCore::Buffer> total;            ///< the running sample count (64-bit)
     vk::UniqueDescriptorSetLayout set_layout;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniquePipeline pipeline;
     std::vector<Pending> pending;
     u32 pass_scale = 256;                   ///< the current pass's sample factor, 8.8 fixed point
-    std::array<u32, NumSlots> slot_scale{}; ///< per query slot: its pass's factor
+    std::array<u32, NumSlots> slot_scale{};     ///< per query slot: its pass's factor
+    std::array<u8, NumSlots> slot_ingested{};   ///< 1 when slot result lives in `ingested_results`
     u64 begun = 0;       ///< segments begun (the next one uses slot begun % NumSlots)
     u64 resolved = 0;    ///< segments added to the total
     u64 reset_until = 0; ///< slots below it (absolute) are reset and unused

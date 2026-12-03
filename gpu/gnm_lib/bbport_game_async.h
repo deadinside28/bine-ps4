@@ -29,6 +29,10 @@ namespace Gcn {
 struct Buffer;
 }
 
+namespace BbCp::ZeroCp {
+struct MirrorSummary;
+}
+
 namespace BbGameAsync {
 
 enum class Mode : std::uint8_t {
@@ -76,6 +80,10 @@ void PublishProgram(std::uint64_t pgm_base, const Shader::Info& info_template,
 /// Producer: the entry of dcb.drawIndex* (the DRAW_INDEX packet is about to be written at the
 /// command buffer's cmdptr). `draw_op` is the libGnm draw method for statistics.
 void ObserveDraw(std::uint64_t dcb_ptr, std::uint32_t draw_op);
+/// Producer for `dcb.drawIndex(inline)?`: scans `[entry->scan, cmdptr)` before the unwritten
+/// inline-index `NOP`, publishes the prepared slot keyed by `draw_pkt_addr` (`cmdptr + nop_bytes`),
+/// and advances `entry->scan` past `DRAW_INDEX_2` (`draw_pkt_addr + 24`).
+void ObserveDrawAt(std::uint64_t dcb_ptr, std::uint64_t draw_pkt_addr);
 
 /// Producer: a whole graphics command buffer, on the game's submission thread and in exact
 /// submission order (CommandProcessor::SubmitGfx holds its queue mutex): the register file the
@@ -89,6 +97,9 @@ void ObserveDraw(std::uint64_t dcb_ptr, std::uint32_t draw_op);
 /// frame overwrote would carry its tables).
 void ObserveSubmission(const std::uint32_t* dcb_words, std::size_t dwords,
                        std::uint64_t guest_dcb_addr, std::uint64_t submit_stamp);
+/// Fast-forwards the cross-submission SH + step-rate mirror in O(delta) from a covered Zero-CP
+/// plan (`P2-1`) without scanning PM4 packets or walking SRT tables for already-recorded spans.
+void FastForwardFromZeroCp(const BbCp::ZeroCp::MirrorSummary& summary) noexcept;
 
 /// A draw that entered through a libSceGnmDriver import: there is no Gnm::CommandBuffer to scan.
 void NoteImportedDraw();
@@ -147,5 +158,7 @@ struct ScopedDrawSlot {
 void ResetForTest();
 bool LookupForTest(std::uint64_t guest_draw_addr);
 void SetModeForTest(Mode mode);
+bool GetSubmissionMirrorShForTest(std::uint32_t sh_idx, std::uint32_t& out_val) noexcept;
+bool GetSubmissionMirrorStepRateForTest(std::uint32_t which, std::uint32_t& out_val) noexcept;
 
 } // namespace BbGameAsync

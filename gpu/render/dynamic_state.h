@@ -76,7 +76,7 @@ public:
     void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
                     bool feedback_loop_supported, bool depth_clip_enable_supported,
                     bool depth_clip_neg_one_to_one_supported, bool depth_clamp_enable_supported,
-                    Emit&& emit) {
+                    Emit&& emit, bool dynamic_primitive_topology = false) {
         using Face = vk::StencilFaceFlagBits;
         const u32 pending = dirty & ~Deferred();
         if (pending == 0) {
@@ -211,6 +211,12 @@ public:
                 c.setDepthClampEnableEXT(v);
             });
         }
+        if (dynamic_primitive_topology) {
+            emit_val(PrimitiveTopologyBit, primitive_topology,
+                     [](vk::CommandBuffer c, vk::PrimitiveTopology v) {
+                         c.setPrimitiveTopology(v);
+                     });
+        }
         dirty &= ~pending;
     }
 
@@ -299,6 +305,9 @@ public:
     void SetDepthClampEnabled(bool v) {
         Update(depth_clamp_enable, v, DepthClampEnableBit);
     }
+    void SetPrimitiveTopology(vk::PrimitiveTopology v) {
+        Update(primitive_topology, v, PrimitiveTopologyBit);
+    }
 
 private:
     enum Bit : u32 {
@@ -331,8 +340,9 @@ private:
         DepthClipEnableBit = 1u << 26,
         DepthClipNegativeOneToOneBit = 1u << 27,
         DepthClampEnableBit = 1u << 28,
+        PrimitiveTopologyBit = 1u << 29,
     };
-    static constexpr u32 AllBits = (1u << 29) - 1;
+    static constexpr u32 AllBits = (1u << 30) - 1;
     static constexpr u32 StencilParameters = StencilFrontOpsBit | StencilBackOpsBit |
                                              StencilFrontRefBit | StencilBackRefBit |
                                              StencilFrontWriteBit | StencilBackWriteBit |
@@ -406,6 +416,7 @@ public:
             mix(static_cast<u64>(static_cast<VkColorComponentFlags>(mask)));
         }
         mix_f(line_width);
+        mix(u64(primitive_topology));
         return h;
     }
 
@@ -424,6 +435,7 @@ private:
     vk::CompareOp depth_compare{};
     vk::CullModeFlags cull_mode{};
     vk::FrontFace front_face{};
+    vk::PrimitiveTopology primitive_topology{vk::PrimitiveTopology::eTriangleList};
     std::array<float, 2> depth_bounds{};
     std::array<float, 3> depth_bias{}; ///< constant, clamp, slope
     std::array<float, 4> blend_constants{};

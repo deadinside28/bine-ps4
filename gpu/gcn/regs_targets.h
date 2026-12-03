@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 
 #include "platform/ps4_core_api.h"
 #include "gcn/regs_gfx7.inc"

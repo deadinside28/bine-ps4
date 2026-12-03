@@ -404,6 +404,9 @@ std::vector<BineShaderResourceBinding> ConvertResources(
                 desc.sample_class = ToCoreSampleClassByte(spec->sample);
                 desc.storage_format = ToCoreImageFormatClassByte(spec->format);
                 desc.is_srgb = spec->is_srgb ? 1u : 0u;
+                if (spec->single_mip && !bb_env_off("BB_V2_GATHER_OPT")) {
+                    desc.opaque_frontend_key |= 1ull;
+                }
                 desc.num_conversion = u32(ToCoreNumberConversion(spec->num_conversion));
                 desc.storage_swizzle = spec->storage_swizzle;
             } else {
@@ -817,6 +820,187 @@ StageInterfaceStorage BuildStageInterface(
                 storage.inputs[mem.attr].interp_mode = u8(im);
                 storage.inputs[mem.attr].interp_loc = u8(il);
             }
+
+            if (interp_error_reason.empty() && fragment->manual_interpolation &&
+                !bb_env_off("BB_V2_SMART_INTERP") && count > 0) {
+                const Ps4Abi::IrUses uses = Ps4Abi::BuildUses(program);
+                const u32 val_count = program.ValueCount();
+                const auto unwrap_entry_vgpr = [&](u32 vid, u32& out_vgpr) -> bool {
+                    u32 cur = vid;
+                    for (u32 d = 0; d < 8u && cur < val_count; ++d) {
+                        const Ir::ValueInfo vi = program.Value(cur);
+                        if (vi.kind == Ir::ValueKind::Entry && vi.var != Ir::NoVar &&
+                            Ir::GcnReg::IsVgpr(u16(vi.var))) {
+                            out_vgpr = Ir::GcnReg::VgprIndex(u16(vi.var));
+                            return true;
+                        }
+                        if (vi.kind != Ir::ValueKind::Inst || vi.block == Ir::NoBlock) {
+                            return false;
+                        }
+                        const Ir::Inst ins = program.Inst(vi.block, vi.index);
+                        const auto a = program.Args(ins);
+                        if ((ins.op == Ir::Op::Copy || ins.op == Ir::Op::Bitcast) &&
+                            a.size() == 1) {
+                            cur = a[0];
+                            continue;
+                        }
+                        return false;
+                    }
+                    return false;
+                };
+
+                std::array<bool, 32> has_p2{};
+                std::array<bool, 32> bad{};
+                std::array<bool, 32> qual_set{};
+                std::array<u8, 32> qual_im{};
+                std::array<u8, 32> qual_il{};
+
+                const u32 bcount = program.BlockCount();
+                for (u32 bi = 0; bi < bcount; ++bi) {
+                    const u32 icount = program.Block(bi).inst_count;
+                    for (u32 ii = 0; ii < icount; ++ii) {
+                        const Ir::Inst ins = program.Inst(bi, ii);
+                        if (ins.op != Ir::Op::Interp || ins.imm >= mem_count) {
+                            continue;
+                        }
+                        const Ir::MemInfo mem = program.Mem(ins.imm);
+                        if (mem.kind != Ir::MemKind::Interp || mem.attr >= count) {
+                            continue;
+                        }
+                        const u32 a = mem.attr;
+                        if (storage.inputs[a].is_default || storage.inputs[a].is_flat) {
+                            bad[a] = true;
+                            continue;
+                        }
+                        if (mem.interp_mode == 2) {
+                            bad[a] = true;
+                            continue;
+                        }
+                        const auto iargs = program.Args(ins);
+                        if (mem.interp_mode == 0) {
+                            BaryKind pk{};
+                            u32 pcomp = 0, pfirst = 0;
+                            u32 ivgpr = ~0u;
+                            if (iargs.size() < 2 ||
+                                !BarycentricAt(*fragment, mem.interp_source, pk, pcomp, pfirst) ||
+                                pk == BaryKind::PullModel || pk == BaryKind::LineStipple ||
+                                pcomp != 0 || !unwrap_entry_vgpr(iargs[0], ivgpr) ||
+                                ivgpr != pfirst) {
+                                bad[a] = true;
+                                continue;
+                            }
+                            for (const Ps4Abi::IrUse& u : uses.UsesOf(ins.result)) {
+                                if (u.kind != Ps4Abi::UseKind::Inst || u.arg != 1 ||
+                                    u.block >= bcount || u.index >= program.Block(u.block).inst_count) {
+                                    bad[a] = true;
+                                    break;
+                                }
+                                const Ir::Inst uins = program.Inst(u.block, u.index);
+                                if (uins.op != Ir::Op::Interp || uins.imm >= mem_count) {
+                                    bad[a] = true;
+                                    break;
+                                }
+                                const Ir::MemInfo umem = program.Mem(uins.imm);
+                                if (umem.interp_mode != 1 || umem.attr != a ||
+                                    umem.chan != mem.chan) {
+                                    bad[a] = true;
+                                    break;
+                                }
+                            }
+                        } else if (mem.interp_mode == 1) {
+                            has_p2[a] = true;
+                            BaryKind pk{};
+                            u32 pcomp = 0, pfirst = 0;
+                            u32 jvgpr = ~0u;
+                            if (iargs.size() < 2 ||
+                                !BarycentricAt(*fragment, mem.interp_source, pk, pcomp, pfirst) ||
+                                pk == BaryKind::PullModel || pk == BaryKind::LineStipple ||
+                                pcomp != 1 || !unwrap_entry_vgpr(iargs[0], jvgpr) ||
+                                jvgpr != pfirst + 1u) {
+                                bad[a] = true;
+                                continue;
+                            }
+                            if (iargs[1] >= val_count) {
+                                bad[a] = true;
+                                continue;
+                            }
+                            const Ir::ValueInfo p1v = program.Value(iargs[1]);
+                            if (p1v.kind != Ir::ValueKind::Inst || p1v.block >= bcount) {
+                                bad[a] = true;
+                                continue;
+                            }
+                            const Ir::Inst p1i = program.Inst(p1v.block, p1v.index);
+                            if (p1i.op != Ir::Op::Interp || p1i.imm >= mem_count) {
+                                bad[a] = true;
+                                continue;
+                            }
+                            const Ir::MemInfo p1m = program.Mem(p1i.imm);
+                            BaryKind p1k{};
+                            u32 p1c = 0, p1f = 0;
+                            if (p1m.interp_mode != 0 || p1m.attr != a || p1m.chan != mem.chan ||
+                                !BarycentricAt(*fragment, p1m.interp_source, p1k, p1c, p1f) ||
+                                p1k != pk) {
+                                bad[a] = true;
+                                continue;
+                            }
+                            Ps4Abi::CoreInterpMode im{};
+                            Ps4Abi::CoreInterpLocation il{};
+                            QualifierOf(pk, im, il);
+                            if (!qual_set[a]) {
+                                qual_set[a] = true;
+                                qual_im[a] = u8(im);
+                                qual_il[a] = u8(il);
+                            } else if (qual_im[a] != u8(im) || qual_il[a] != u8(il)) {
+                                bad[a] = true;
+                                continue;
+                            }
+                            std::vector<u32> q{ins.result};
+                            for (size_t qi = 0; qi < q.size() && qi < 32u && !bad[a]; ++qi) {
+                                for (const Ps4Abi::IrUse& u : uses.UsesOf(q[qi])) {
+                                    if (u.kind != Ps4Abi::UseKind::Inst || u.block >= bcount ||
+                                        u.index >= program.Block(u.block).inst_count) {
+                                        continue;
+                                    }
+                                    const Ir::Inst ci = program.Inst(u.block, u.index);
+                                    switch (ci.op) {
+                                    case Ir::Op::CvtFToI:
+                                    case Ir::Op::CvtFToU:
+                                    case Ir::Op::ICmp:
+                                    case Ir::Op::And:
+                                    case Ir::Op::Or:
+                                    case Ir::Op::Xor:
+                                    case Ir::Op::Shl:
+                                    case Ir::Op::ShrL:
+                                    case Ir::Op::ShrA:
+                                    case Ir::Op::Bfe:
+                                        bad[a] = true;
+                                        break;
+                                    case Ir::Op::Copy:
+                                    case Ir::Op::Bitcast:
+                                    case Ir::Op::FFloor:
+                                    case Ir::Op::FRndNe:
+                                    case Ir::Op::FTrunc:
+                                        if (ci.result != Ir::NoValue) {
+                                            q.push_back(ci.result);
+                                        }
+                                        break;
+                                    default:
+                                        break;
+                                    }
+                                    if (bad[a]) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (u32 a = 0; a < count; ++a) {
+                    if (has_p2[a] && !bad[a]) {
+                        storage.inputs[a].reserved |= 1u;
+                    }
+                }
+            }
         }
     }
 
@@ -999,6 +1183,11 @@ void Ps4SpirvContext::DeclareEntryLocals() {
         DeclareReadyIndexScratch();
         DeclareReadyWide();
         DeclareReadyFlat();
+        if (ready_->ReadsRealData() && ready_->cost == 0 && ready_read_result_var_.value == 0) {
+            const auto fn = spv::StorageClass::Function;
+            ready_read_result_var_ = module_.AddLocalVariable(Ptr(fn, T(Basic::U32)), fn);
+            module_.Name(ready_read_result_var_, "ready_read_result");
+        }
         // DeclareReadyCache also initializes its variables; keep it after every OpVariable.
         DeclareReadyCache();
     }

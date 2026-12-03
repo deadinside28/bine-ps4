@@ -4,12 +4,13 @@
 
 namespace Vulkan::GameVkDirect::Detail {
 
-bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out) noexcept {
+bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out,
+                       u32 override_count) noexcept {
     out = {};
     out.index16 = regs.index_buffer_type.index_type == Gcn::IndexType::Index16;
     out.size = out.index16 ? 2u : 4u;
     out.base = regs.index_base_address.Address<u64>() + u64(index_offset) * out.size;
-    out.count = regs.num_indices;
+    out.count = override_count != 0u ? override_count : regs.num_indices;
     if (out.base == 0 || out.count == 0) {
         return false;
     }
@@ -51,13 +52,13 @@ bool TryResolveMirrorBuffer(u64 va, u64 size, vk::Buffer& out_buffer, vk::Device
                                       out_valid_version);
 }
 
-bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
-                  IndexSource& out) noexcept {
+bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op /*op*/, u32 index_offset,
+                  IndexSource& out, u32 override_count) noexcept {
     if (g_gpu_memory == nullptr) {
         return false;
     }
     IndexRange range{};
-    if (!ResolveIndexRange(regs, index_offset, range)) {
+    if (!ResolveIndexRange(regs, index_offset, range, override_count)) {
         return false;
     }
     if (GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size)) {
@@ -101,18 +102,18 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
 /// reuses the previous in-place binding instead of translating and searching the source list
 /// again. The answer carries the versions it was derived under, exactly like InPlaceBinding.
 bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
-                        u32 index_offset, IndexSource& out) noexcept {
+                        u32 index_offset, IndexSource& out, u32 override_count) noexcept {
     if (!PrepReuseEnabled() || g_gpu_memory == nullptr) {
-        return ResolveIndex(regs, op, index_offset, out);
+        return ResolveIndex(regs, op, index_offset, out, override_count);
     }
     IndexRange range{};
-    if (!ResolveIndexRange(regs, index_offset, range)) {
+    if (!ResolveIndexRange(regs, index_offset, range, override_count)) {
         return false;
     }
     const bool vbib_fast = VbIbFastEnabled();
     if (GpuVbIbEnabled() && (!vbib_fast || (g_gpu_ib_table.Version() & 1ull) != 0) &&
         IsGpuWrittenIbRange(range.base, range.byte_size)) {
-        return ResolveIndex(regs, op, index_offset, out);
+        return ResolveIndex(regs, op, index_offset, out, override_count);
     }
     GameThreadCtx::IndexCache& cache = ctx.index_cache;
     const u64 source_version = g_gpu_memory->SourceVersion();
@@ -122,28 +123,85 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
     // apart. With equal type and byte size the count follows.
     const vk::IndexType range_type =
         range.index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
-    if (cache.buffer && cache.va == range.base && cache.size == range.byte_size &&
-        cache.type == range_type && cache.source_version == source_version &&
+    const bool cover_on = IbCoverCacheEnabled();
+    if (cache.buffer && cache.type == range_type && cache.source_version == source_version &&
         cache.valid_version == valid_version) {
-        out.buffer = cache.buffer;
-        out.offset = cache.offset;
-        out.type = cache.type;
-        out.count = range.count;
-        out.first_index = 0;
-        out.va = range.base;
-        out.byte_size = range.byte_size;
-        return true;
+        if (cache.va == range.base && cache.size == range.byte_size) {
+            out.buffer = cache.buffer;
+            out.offset = cache.offset;
+            out.type = cache.type;
+            out.count = range.count;
+            out.first_index = 0;
+            out.va = range.base;
+            out.byte_size = range.byte_size;
+            out.is_mirror = false;
+            out.valid_version = 0;
+            return true;
+        }
+        const u64 range_end = range.base + range.byte_size;
+        if (cover_on && range.base >= cache.cover_va && range_end <= cache.cover_end) {
+            out.buffer = cache.buffer;
+            out.offset = cache.cover_offset + (range.base - cache.cover_va);
+            out.type = cache.type;
+            out.count = range.count;
+            out.first_index = 0;
+            out.va = range.base;
+            out.byte_size = range.byte_size;
+            out.is_mirror = false;
+            out.valid_version = 0;
+            return true;
+        }
     }
-    if (!ResolveIndex(regs, op, index_offset, out)) {
+    if (!ResolveIndex(regs, op, index_offset, out, override_count)) {
         return false;
     }
-    cache.va = out.va;
-    cache.size = out.byte_size;
-    cache.source_version = source_version;
-    cache.valid_version = valid_version;
-    cache.offset = out.offset;
-    cache.buffer = out.buffer;
-    cache.type = out.type;
+    if (!out.is_mirror) {
+        const u64 out_end = out.va + out.byte_size;
+        bool grew_cover = false;
+        if (cover_on && cache.buffer == out.buffer && cache.source_version == source_version &&
+            cache.valid_version == valid_version && cache.cover_end > cache.cover_va &&
+            out.va <= cache.cover_end && out_end >= cache.cover_va &&
+            (out.offset - out.va) == (cache.cover_offset - cache.cover_va)) {
+            if (out.va < cache.cover_va) {
+                cache.cover_va = out.va;
+                cache.cover_offset = out.offset;
+            }
+            if (out_end > cache.cover_end) {
+                cache.cover_end = out_end;
+            }
+            grew_cover = true;
+        }
+        if (!grew_cover) {
+            cache.cover_va = out.va;
+            cache.cover_end = out_end;
+            cache.cover_offset = out.offset;
+            // Probe the full bounded IB range once when VGT_DMA_MAX_SIZE describes a larger
+            // backing IB so subsequent sub-mesh draws hit in O(1).
+            if (cover_on) {
+                const u64 ib_base = regs.index_base_address.Address<u64>();
+                const u64 max_bytes = u64(regs.max_index_size) * range.size;
+                constexpr u64 kMaxCoverProbeBytes = 16ull << 20;
+                if (ib_base != 0 && max_bytes > out.byte_size && max_bytes <= kMaxCoverProbeBytes &&
+                    ib_base <= out.va && out_end <= ib_base + max_bytes) {
+                    BbLayer::InPlaceBinding cover_binding{};
+                    if (g_gpu_memory->ResolveInPlaceNoPopulate(ib_base, max_bytes, cover_binding) &&
+                        vk::Buffer(cover_binding.buffer) == out.buffer &&
+                        (cover_binding.offset - ib_base) == (out.offset - out.va)) {
+                        cache.cover_va = ib_base;
+                        cache.cover_end = ib_base + max_bytes;
+                        cache.cover_offset = cover_binding.offset;
+                    }
+                }
+            }
+        }
+        cache.va = out.va;
+        cache.size = out.byte_size;
+        cache.source_version = source_version;
+        cache.valid_version = valid_version;
+        cache.offset = out.offset;
+        cache.buffer = out.buffer;
+        cache.type = out.type;
+    }
     return true;
 }
 
@@ -221,6 +279,30 @@ bool ResolveHwVertexBuffers(
         if (!WitnessFetchSharp(pub.fetch_attributes[i], vs_ud, sharps[i])) {
             return false;
         }
+    }
+    const bool vb_desc_cache = VbDescCacheEnabled();
+    const u64 cur_source_version = g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
+    if (vb_desc_cache && count > 0 && vb_cache.last_resolved.valid &&
+        vb_cache.last_resolved.pub == &pub && vb_cache.last_resolved.count == count &&
+        vb_cache.last_resolved.step_rate_0 == effective.vgt_instance_step_rate_0 &&
+        vb_cache.last_resolved.step_rate_1 == effective.vgt_instance_step_rate_1 &&
+        vb_cache.last_resolved.source_version == cur_source_version &&
+        std::memcmp(vb_cache.last_resolved.sharps.data(), sharps.data(),
+                    count * sizeof(Gcn::Buffer)) == 0) {
+        out_vi = vb_cache.last_resolved.vi;
+        out_source_version = cur_source_version;
+        for (u32 i = 0; i < count; ++i) {
+            out_buffers[i] = vb_cache.last_resolved.buffers[i];
+            out_offsets[i] = vb_cache.last_resolved.offsets[i];
+            out_sizes[i] = vb_cache.last_resolved.sizes[i];
+        }
+        if (out_merged_ranges != nullptr && out_merged_count != nullptr) {
+            *out_merged_count = vb_cache.last_resolved.merged_count;
+            for (u32 m = 0; m < vb_cache.last_resolved.merged_count; ++m) {
+                (*out_merged_ranges)[m] = vb_cache.last_resolved.merged_ranges[m];
+            }
+        }
+        return true;
     }
     if (!BuildHwVertexInput(pub.fetch_attributes, {sharps.data(), count},
                             effective.vgt_instance_step_rate_0,
@@ -365,6 +447,27 @@ bool ResolveHwVertexBuffers(
         if (!out_buffers[i]) {
             return false;
         }
+    }
+    if (vb_desc_cache && g_gpu_memory != nullptr &&
+        g_gpu_memory->SourceVersion() == source_version) {
+        auto& lr = vb_cache.last_resolved;
+        lr.pub = &pub;
+        lr.count = count;
+        lr.step_rate_0 = effective.vgt_instance_step_rate_0;
+        lr.step_rate_1 = effective.vgt_instance_step_rate_1;
+        lr.source_version = source_version;
+        std::memcpy(lr.sharps.data(), sharps.data(), count * sizeof(Gcn::Buffer));
+        lr.vi = out_vi;
+        for (u32 i = 0; i < count; ++i) {
+            lr.buffers[i] = out_buffers[i];
+            lr.offsets[i] = out_offsets[i];
+            lr.sizes[i] = out_sizes[i];
+        }
+        lr.merged_count = merged_count;
+        for (u32 m = 0; m < merged_count; ++m) {
+            lr.merged_ranges[m] = {ranges[m].begin, ranges[m].end};
+        }
+        lr.valid = true;
     }
     return true;
 }
@@ -1163,6 +1266,102 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
 /// Computes a 64-bit hash of all material/format descriptors read by WitnessCheck and
 /// RegisterDrawReadyResources (fetch V# word3, formatted buffer V# word3, and Ready T#/S# dwords)
 /// using pre-resolved witness pointers, ignoring per-object CB/VB pointers in user data.
+void ComputeMotionUdMask(const ProgramWitness* vs_witness, u16& out_vs_mask,
+                         bool& out_has_external_table) noexcept {
+    out_vs_mask = 0u;
+    out_has_external_table = false;
+    if (vs_witness == nullptr) {
+        return;
+    }
+    for (const WitnessBuffer& buf : vs_witness->storage_buffers) {
+        for (u32 i = 0; i < buf.dwords && i < 8u; ++i) {
+            if ((buf.table_mask & (1u << i)) != 0u) {
+                out_has_external_table = true;
+                if (buf.source[i] < 15u) {
+                    out_vs_mask |= u16(3u << buf.source[i]);
+                }
+            } else if (buf.source[i] != ShaderV2::DescriptorBinding::FlatNone &&
+                       buf.source[i] < 16u) {
+                out_vs_mask |= u16(1u << buf.source[i]);
+            }
+        }
+    }
+}
+
+UdDependencyMasks ComputeUdDependencyMasks(
+    const FetchWitness* fetch_witness, const ProgramWitness* vs_witness,
+    const ProgramWitness* ps_witness, const ProgramWitness* hs_witness,
+    const ProgramWitness* ds_witness, const ProgramWitness* gs_witness,
+    s32 fetch_sgpr_base, bool motion_possible) noexcept {
+    UdDependencyMasks masks{};
+    masks.vs_material_mask = 0u;
+    masks.ps_material_mask = 0u;
+    masks.vs_vb_mask = 0u;
+    masks.vs_row_mask = 0xFFFFu;
+    masks.ps_row_mask = 0xFFFFu;
+    masks.has_aux_stage = (hs_witness != nullptr || ds_witness != nullptr || gs_witness != nullptr);
+    masks.has_external_table = false;
+
+    if (fetch_sgpr_base >= 0 && u32(fetch_sgpr_base) + 1u < 16u) {
+        masks.vs_material_mask |= u16(3u << u32(fetch_sgpr_base));
+    }
+    if (fetch_witness != nullptr) {
+        for (const WitnessAttribute& attr : fetch_witness->attributes) {
+            if (u32(attr.sgpr_base) + 1u < 16u) {
+                const u16 pair = u16(3u << u32(attr.sgpr_base));
+                masks.vs_material_mask |= pair;
+                masks.vs_vb_mask |= pair;
+            }
+            masks.has_external_table = true;
+        }
+    }
+    const auto collect_stage = [&](const ProgramWitness* witness, u16& mat_mask,
+                                   bool include_motion) {
+        if (witness == nullptr) {
+            return;
+        }
+        // Formatted buffers: only word 3 (index 3) enters material_hash.
+        for (const WitnessBuffer& buf : witness->formatted_buffers) {
+            if (buf.dwords > 3u) {
+                if ((buf.table_mask & (1u << 3u)) != 0u) {
+                    masks.has_external_table = true;
+                    if (buf.source[3] < 15u) {
+                        mat_mask |= u16(3u << buf.source[3]);
+                    }
+                } else if (buf.source[3] != ShaderV2::DescriptorBinding::FlatNone &&
+                           buf.source[3] < 16u) {
+                    mat_mask |= u16(1u << buf.source[3]);
+                }
+            }
+        }
+        // Ready T#/S# resources: all descriptor dwords enter material_hash.
+        for (const WitnessResource& res : witness->ready_resources) {
+            const u32 n = std::min<u32>(res.dwords, 8u);
+            for (u32 i = 0; i < n; ++i) {
+                if ((res.table_mask & (1u << i)) != 0u) {
+                    masks.has_external_table = true;
+                    if (res.source[i] < 15u) {
+                        mat_mask |= u16(3u << res.source[i]);
+                    }
+                } else if (res.source[i] != ShaderV2::DescriptorBinding::FlatNone &&
+                           res.source[i] < 16u) {
+                    mat_mask |= u16(1u << res.source[i]);
+                }
+            }
+        }
+        if (include_motion) {
+            u16 motion_mask = 0u;
+            bool motion_ext = false;
+            ComputeMotionUdMask(witness, motion_mask, motion_ext);
+            mat_mask |= motion_mask;
+            masks.has_external_table = masks.has_external_table || motion_ext;
+        }
+    };
+    collect_stage(vs_witness, masks.vs_material_mask, motion_possible);
+    collect_stage(ps_witness, masks.ps_material_mask, false);
+    return masks;
+}
+
 bool ComputeMaterialDescriptorHash(const FetchWitness* fetch_witness,
                                    const ProgramWitness* vs_witness,
                                    const ProgramWitness* ps_witness,

@@ -19,8 +19,15 @@ namespace GcnV2::Plan {
 [[nodiscard]] bool RequiresWave64(const Ps4Abi::IrProgram& program, const Plan& plan,
                                   Spirv::Stage stage) noexcept;
 
+/// Exact Workgroup LDS byte footprint required by SplitComputeWave (subgroup_size == 32)
+/// wave rendezvous/ballot/shuffle lowering. Returns 0 when no cross-half synchronization
+/// or LDS exchange is emitted (BB_V2_COND_WAVE_SYNC=0 restores conservative reservation).
+[[nodiscard]] u32 ComputeWaveScratchBytes(const Ps4Abi::IrProgram& program, const Plan& plan,
+                                          u32 subgroup_size, u32 threads) noexcept;
+
 } // namespace GcnV2::Plan
 
 namespace GcnV2 {
+using Plan::ComputeWaveScratchBytes;
 using Plan::RequiresWave64;
 } // namespace GcnV2

@@ -131,9 +131,24 @@ template <u32 Buckets, u32 Ways>
 struct RecordLibSet {
     using Bucket = RecordLibBucketT<Ways>;
 
+    static std::atomic<Bucket*>& TablePtr() noexcept {
+        static std::atomic<Bucket*> ptr{nullptr};
+        return ptr;
+    }
+
     static Bucket* Table() {
-        static Bucket* table = new Bucket[Buckets]();
-        return table;
+        Bucket* cur = TablePtr().load(std::memory_order_acquire);
+        if (cur != nullptr) [[likely]] {
+            return cur;
+        }
+        auto* fresh = new Bucket[Buckets]();
+        Bucket* expected = nullptr;
+        if (TablePtr().compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            return fresh;
+        }
+        delete[] fresh;
+        return expected;
     }
 
     [[nodiscard]] static Bucket& At(u64 addr) {
@@ -143,7 +158,13 @@ struct RecordLibSet {
     }
 
     [[nodiscard]] static bool Noted(u64 addr) {
-        const Bucket& bucket = At(addr);
+        Bucket* const tbl = TablePtr().load(std::memory_order_acquire);
+        if (tbl == nullptr) {
+            return false;
+        }
+        u64 h = (addr >> 2) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+        const Bucket& bucket = tbl[static_cast<u32>(h >> 32) & (Buckets - 1)];
         for (u32 w = 0; w < Ways; ++w) {
             if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
                 return true;
@@ -162,17 +183,154 @@ struct RecordLibSet {
         const u32 way = bucket.next.fetch_add(1, std::memory_order_relaxed) % Ways;
         bucket.addrs[way].store(addr, std::memory_order_release);
     }
+
+    static void ClearForTest() noexcept {
+        Bucket* const tbl = TablePtr().load(std::memory_order_acquire);
+        if (tbl == nullptr) {
+            return;
+        }
+        for (u32 i = 0; i < Buckets; ++i) {
+            for (u32 w = 0; w < Ways; ++w) {
+                tbl[i].addrs[w].store(0, std::memory_order_relaxed);
+            }
+            tbl[i].next.store(0, std::memory_order_relaxed);
+        }
+    }
 };
 
 using RecordLibBase = RecordLibSet<kRecordLibBucketsBase, kRecordLibWaysBase>;
 using RecordLibWideSet = RecordLibSet<kRecordLibBucketsWide, kRecordLibWaysWide>;
+
+constexpr u32 kShadowTicketSlots = 64u;
+constexpr u32 kShadowTicketRingCap = 1024u;
+constexpr u32 kShadowTicketRingMask = kShadowTicketRingCap - 1u;
+
+struct alignas(64) ShadowTicketThreadSlot {
+    std::atomic<bool> in_use{false};
+    alignas(64) std::atomic<u64> write_seq{0};
+    alignas(64) std::atomic<u64> read_seq{0};
+    std::mutex drain_mutex;
+    std::array<std::atomic<u64>, kShadowTicketRingCap> entries{};
+};
+
+std::array<std::atomic<ShadowTicketThreadSlot*>, kShadowTicketSlots> g_shadow_ticket_pool{};
+std::atomic<u32> g_shadow_ticket_bound{0};
+constinit thread_local ShadowTicketThreadSlot* tls_shadow_ticket_slot = nullptr;
+
+[[nodiscard]] inline bool ShadowTicketOptEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GNM_LIB_TICKET_OPT");
+    return enabled;
+}
+
+inline void InsertShadowTicketGlobal(u64 addr) {
+    if (RecordLibWide()) {
+        RecordLibWideSet::Note(addr);
+    } else {
+        RecordLibBase::Note(addr);
+    }
+}
+
+void DrainShadowTicketSlot(ShadowTicketThreadSlot& slot) noexcept {
+    if (slot.read_seq.load(std::memory_order_acquire) ==
+        slot.write_seq.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lock{slot.drain_mutex};
+    u64 r = slot.read_seq.load(std::memory_order_relaxed);
+    const u64 w = slot.write_seq.load(std::memory_order_acquire);
+    while (r < w) {
+        const u64 addr = slot.entries[r & kShadowTicketRingMask].load(std::memory_order_relaxed);
+        InsertShadowTicketGlobal(addr);
+        ++r;
+    }
+    slot.read_seq.store(w, std::memory_order_release);
+}
+
+constinit thread_local bool tls_shadow_ticket_slot_destroyed = false;
+
+[[gnu::noinline]] ShadowTicketThreadSlot* AcquireShadowTicketSlotSlow() noexcept {
+    if (tls_shadow_ticket_slot_destroyed) [[unlikely]] {
+        return nullptr;
+    }
+    struct SlotExitGuard {
+        ShadowTicketThreadSlot* slot = nullptr;
+        ~SlotExitGuard() {
+            tls_shadow_ticket_slot_destroyed = true;
+            if (slot != nullptr) {
+                DrainShadowTicketSlot(*slot);
+                tls_shadow_ticket_slot = nullptr;
+                slot->in_use.store(false, std::memory_order_release);
+                slot = nullptr;
+            }
+        }
+    };
+    thread_local SlotExitGuard guard;
+    for (u32 i = 0; i < kShadowTicketSlots; ++i) {
+        ShadowTicketThreadSlot* slot = g_shadow_ticket_pool[i].load(std::memory_order_acquire);
+        if (slot == nullptr) {
+            auto* fresh = new ShadowTicketThreadSlot{};
+            fresh->in_use.store(true, std::memory_order_relaxed);
+            ShadowTicketThreadSlot* expected = nullptr;
+            if (g_shadow_ticket_pool[i].compare_exchange_strong(
+                    expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                u32 prev = g_shadow_ticket_bound.load(std::memory_order_relaxed);
+                while (prev < i + 1u &&
+                       !g_shadow_ticket_bound.compare_exchange_weak(
+                           prev, i + 1u, std::memory_order_release, std::memory_order_relaxed)) {
+                }
+                tls_shadow_ticket_slot = fresh;
+                guard.slot = fresh;
+                return fresh;
+            }
+            delete fresh;
+            slot = expected;
+        }
+        if (!slot->in_use.exchange(true, std::memory_order_acq_rel)) {
+            tls_shadow_ticket_slot = slot;
+            guard.slot = slot;
+            return slot;
+        }
+    }
+    return nullptr;
+}
+
+inline void PushShadowTicket(u64 addr) {
+    ShadowTicketThreadSlot* slot = tls_shadow_ticket_slot;
+    if (slot == nullptr) [[unlikely]] {
+        slot = AcquireShadowTicketSlotSlow();
+    }
+    if (slot == nullptr) [[unlikely]] {
+        InsertShadowTicketGlobal(addr);
+        return;
+    }
+    const u64 wseq = slot->write_seq.load(std::memory_order_relaxed);
+    u64 rseq = slot->read_seq.load(std::memory_order_acquire);
+    if (wseq - rseq >= kShadowTicketRingCap) [[unlikely]] {
+        DrainShadowTicketSlot(*slot);
+        rseq = slot->read_seq.load(std::memory_order_acquire);
+        if (wseq - rseq >= kShadowTicketRingCap) {
+            InsertShadowTicketGlobal(addr);
+            return;
+        }
+    }
+    slot->entries[wseq & kShadowTicketRingMask].store(addr, std::memory_order_relaxed);
+    slot->write_seq.store(wseq + 1u, std::memory_order_release);
+}
 
 [[nodiscard]] bool RecordLibNoted(u64 guest_write_addr) {
     const u64 addr = guest_write_addr & 0xFFFFFFFFFFFFull;
     if (addr == 0) {
         return false;
     }
-    return RecordLibWide() ? RecordLibWideSet::Noted(addr) : RecordLibBase::Noted(addr);
+    const bool wide = RecordLibWide();
+    if (wide ? RecordLibWideSet::Noted(addr) : RecordLibBase::Noted(addr)) {
+        return true;
+    }
+    if (ShadowTicketOptEnabled() && g_shadow_ticket_bound.load(std::memory_order_acquire) != 0) {
+        FlushShadowLibTickets();
+        return wide ? RecordLibWideSet::Noted(addr) : RecordLibBase::Noted(addr);
+    }
+    return false;
 }
 
 void NoteRecordedLibWord(State& state, u32 index, bool from_lib) {
@@ -241,7 +399,7 @@ u64 RecordedProgramAddress(const State& state, u32 first) {
     return (lo | (hi << 32)) << 8;
 }
 
-bool CheckCaptureWord(bool has, u32 recorded, u32 index, const u32* regs, u32 group, bool& ok,
+bool CheckCaptureWord(bool has, u32 recorded, u32 index, RegReader regs, u32 group, bool& ok,
                       bool& strict) {
     const u32 actual = regs[TrackedWord(index)];
     if (!has) {
@@ -267,7 +425,7 @@ bool CheckCaptureWord(bool has, u32 recorded, u32 index, const u32* regs, u32 gr
     return true;
 }
 
-u64 ProgramAddressFromRegs(const u32* regs, u32 first) {
+u64 ProgramAddressFromRegs(RegReader regs, u32 first) {
     const u64 lo = u64(regs[TrackedWord(first)]);
     const u64 hi = u64(regs[TrackedWord(first + 1)] & 0xFFu);
     return (lo | (hi << 32)) << 8;
@@ -609,7 +767,7 @@ PendingPassSubmission& PendingPassFor(u64 stamp) {
     return pass_pending.back();
 }
 
-void CompareCaptureDraw(const CaptureRecord& record, const u32* words, const u32* regs) {
+void CompareCaptureDraw(const CaptureRecord& record, const u32* words, RegReader regs) {
     capture_stat.compared.fetch_add(1, std::memory_order_relaxed);
     const BbResources::RecordedDrawState& admission = record.admission;
     bool full = true;
@@ -1326,7 +1484,7 @@ void PublishPassEvent(const PassEvent& event) {
     pass_events_published.fetch_add(1, std::memory_order_relaxed);
 }
 
-void CompareDrawCapture(u64 packet, const u32* words, const u32* reg_array, bool ready_admitted,
+void CompareDrawCapture(u64 packet, const u32* words, RegReader reg_array, bool ready_admitted,
                         u64 submit_stamp) {
     if (!ready_admitted) {
         return;
@@ -1356,6 +1514,21 @@ void NoteNestedCaptureCall(u64 offset) {
     if (CaptureDrawKind(offset) != 0) {
         capture_nested_draws.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void FlushShadowLibTickets() noexcept {
+    const u32 bound = g_shadow_ticket_bound.load(std::memory_order_acquire);
+    for (u32 i = 0; i < bound; ++i) {
+        if (ShadowTicketThreadSlot* slot = g_shadow_ticket_pool[i].load(std::memory_order_acquire)) {
+            DrainShadowTicketSlot(*slot);
+        }
+    }
+}
+
+void ResetShadowLibTicketsForTest() noexcept {
+    FlushShadowLibTickets();
+    RecordLibBase::ClearForTest();
+    RecordLibWideSet::ClearForTest();
 }
 
 void AccountCaptureHookCycles(u64 cycles) {
@@ -1531,11 +1704,16 @@ bool AdmitWanted() {
 
 void NoteLibSetReg(std::uint64_t guest_write_addr) {
     using namespace Detail;
-    if (!AdmitWanted()) {
+    const bool ticket_opt = ShadowTicketOptEnabled();
+    if (!AdmitWanted() || (ticket_opt && !capture_enabled.load(std::memory_order_relaxed))) {
         return;
     }
     const u64 addr = guest_write_addr & 0xFFFFFFFFFFFFull;
     if (addr == 0) {
+        return;
+    }
+    if (ticket_opt) {
+        PushShadowTicket(addr);
         return;
     }
     if (RecordLibWide()) {

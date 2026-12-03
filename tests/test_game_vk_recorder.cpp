@@ -724,6 +724,8 @@ void TestDirectory() {
     env.invalidation_epoch = 0xA5A5;
     env.caps.max_viewport_width = 32768;
     env.caps.max_viewport_height = 16384;
+    env.caps.max_framebuffer_width = 8192;
+    env.caps.max_framebuffer_height = 8192;
     env.caps.depth_bounds = true;
     GVK::PublishPassEnv(env);
 
@@ -742,7 +744,9 @@ void TestDirectory() {
     Check(read.jitter_zero == env.jitter_zero, "the jitter flag survives");
     Check(read.invalidation_epoch == env.invalidation_epoch, "the invalidation epoch survives");
     Check(read.caps.max_viewport_width == env.caps.max_viewport_width &&
-              read.caps.max_viewport_height == env.caps.max_viewport_height,
+              read.caps.max_viewport_height == env.caps.max_viewport_height &&
+              read.caps.max_framebuffer_width == env.caps.max_framebuffer_width &&
+              read.caps.max_framebuffer_height == env.caps.max_framebuffer_height,
           "the device caps survive");
     Check(read.caps.depth_bounds == env.caps.depth_bounds, "the depth-bounds cap survives");
 
@@ -4472,6 +4476,119 @@ void TestExecHashExt() {
           "exec_hash_ext=1 ignores color_target_mask when color_control.mode == Disable");
 }
 
+void TestStage5DynamicStateHashesMixedWordsAndSpanOcclusion() {
+    // 1. Span occlusion packet classification (ZPASS_DONE / PIXEL_PIPE_STAT_DUMP):
+    const std::array<u32, 3> zpass_valid{
+        BbCp::EventWrite::ZpassDone | (BbCp::EventWrite::IndexZpassDone << 8),
+        0x12340000u,
+        0x00000001u,
+    };
+    const std::array<u32, 3> zpass_null{
+        BbCp::EventWrite::ZpassDone | (BbCp::EventWrite::IndexZpassDone << 8),
+        0u,
+        0u,
+    };
+    u64 decoded_va = 0;
+    Check(GVK::IsOcclusionEventWrite(zpass_valid.data(), 3, &decoded_va) &&
+              decoded_va == 0x112340000ull,
+          "ZPASS_DONE decodes its 48-bit counter address");
+    Check(!GVK::IsOcclusionEventWrite(zpass_null.data(), 3),
+          "ZPASS_DONE with null address is rejected");
+    Check(GVK::BreaksSpan(BbCp::Op::EventWrite, zpass_valid.data(), 3, false),
+          "ZPASS_DONE breaks a span when allow_occlusion_in_span is false");
+    Check(!GVK::BreaksSpan(BbCp::Op::EventWrite, zpass_valid.data(), 3, true),
+          "ZPASS_DONE stays inside a span when allow_occlusion_in_span is true");
+
+    GVK::DcbStream stream;
+    stream.shadow.SetDefaults();
+    Check(!GVK::BreaksSpanForStream(stream, BbCp::Op::EventWrite, zpass_valid.data(), 3, false,
+                                    false, false, false, true, true),
+          "BreaksSpanForStream keeps valid ZPASS_DONE inside a continuing span");
+    Check(GVK::BreaksSpanForStream(stream, BbCp::Op::EventWrite, zpass_null.data(), 3, false,
+                                   false, false, false, true, true),
+          "BreaksSpanForStream still breaks on a malformed null-VA ZPASS_DONE");
+
+    // 2. Dynamic topology override: intra-class TriangleList <-> TriangleStrip keeps static hash
+    //    invariant while updating dynamic hash!
+    GVK::SetDynamicTopologyOverrideForTest(1);
+    {
+        Gcn::Regs r_list{};
+        r_list.SetDefaults();
+        r_list.primitive_type = Gcn::PrimitiveType::TriangleList;
+        Gcn::Regs r_strip = r_list;
+        r_strip.primitive_type = Gcn::PrimitiveType::TriangleStrip;
+        Gcn::Regs r_line = r_list;
+        r_line.primitive_type = Gcn::PrimitiveType::LineList;
+
+        const u64 s_list =
+            GVK::HashGamePipelineStaticState(r_list, u32(r_list.primitive_type));
+        const u64 s_strip =
+            GVK::HashGamePipelineStaticState(r_strip, u32(r_strip.primitive_type));
+        const u64 s_line =
+            GVK::HashGamePipelineStaticState(r_line, u32(r_line.primitive_type));
+        Check(s_list == s_strip,
+              "intra-class TriangleList and TriangleStrip share one static pipeline hash");
+        Check(s_list != s_line,
+              "cross-class TriangleList and LineList produce distinct static pipeline hashes");
+        Check(GVK::HashDynamicBaseState(r_list) != GVK::HashDynamicBaseState(r_strip),
+              "dynamic base hash distinguishes TriangleList from TriangleStrip");
+    }
+    GVK::SetDynamicTopologyOverrideForTest(-1);
+
+    // 3. Dynamic CB_TARGET_MASK under TmaskInPassActive (SetTmaskInPassSupported(true)):
+    GVK::SetTmaskInPassSupported(true);
+    if (GVK::TmaskInPassActive()) {
+        Gcn::Regs a{};
+        a.SetDefaults();
+        a.ps_program.user_data[0] = 1u;
+        a.reg_array[0x2C08] = 0x1000u; // non-null PS
+        for (u32 i = 0; i < 6; ++i) {
+            a.color_buffers[i].base_address = 0x10000u + i * 0x1000u;
+            a.color_buffers[i].info.format = 10u; // Format8_8_8_8
+        }
+        a.color_control.mode = Gcn::ColorControl::OperationMode::Normal;
+        a.color_target_mask.raw = 0x000000FFu; // 2 targets active (< 5)
+
+        Gcn::Regs b = a;
+        b.color_target_mask.raw = 0x00000000u; // 0 targets active (occlusion box draw!)
+
+        Gcn::Regs c = a;
+        c.color_target_mask.raw = 0x00FFFFF0u; // 5 targets active (>= 5 motion threshold!)
+
+        const u32 prim = u32(Gcn::PrimitiveType::TriangleList);
+        Check(GVK::HashGamePipelineStaticState(a, prim) ==
+                  GVK::HashGamePipelineStaticState(b, prim),
+              "CB_TARGET_MASK 0xFF -> 0x00 keeps static pipeline hash invariant under TMASK_IN_PASS");
+        Check(GVK::HashGamePipelineStaticState(a, prim) !=
+                  GVK::HashGamePipelineStaticState(c, prim),
+              "crossing the 5-MRT motion threshold changes the static pipeline hash");
+        Check(GVK::HashDynamicBaseState(a) != GVK::HashDynamicBaseState(b),
+              "CB_TARGET_MASK 0xFF -> 0x00 moves the dynamic base hash under TMASK_IN_PASS");
+        Check(GVK::HashInheritedPassState(a) == GVK::HashInheritedPassState(b),
+              "inherited pass state ignores CB_TARGET_MASK=0 toggle under TMASK_IN_PASS");
+
+        GVK::PipelineRegSnapshot snap{};
+        GVK::CapturePipelineRegSnapshot(a, snap);
+        GVK::DcbStream s_tmask{};
+        s_tmask.shadow = b;
+        s_tmask.MarkKnown(0xA08E, 1, nullptr, false, true, false);
+        Check(GVK::SnapshotMatchesWrittenStatics(snap, s_tmask, /*no_color_exports=*/false),
+              "SnapshotMatchesWrittenStatics accepts CB_TARGET_MASK=0 against 2-MRT snapshot");
+    }
+    GVK::SetTmaskInPassSupported(false);
+
+    // 4. Mixed-word MarkKnown with caller_tracks_static_dirty=true (PA_SU_SC_MODE_CNTL 0xA205):
+    GVK::DcbStream mixed{};
+    mixed.shadow.SetDefaults();
+    mixed.MarkKnown(0xA205, 1, nullptr, true, false, false); // 1st write marks static
+    Check((mixed.dirty_flags & GVK::DirtyFlags::kStaticRegs) != 0u,
+          "first write to unknown PA_SU_SC_MODE_CNTL sets kStaticRegs");
+    mixed.dirty_flags = GVK::DirtyFlags::kNone;
+    mixed.MarkKnown(0xA205, 1, nullptr, true, false, false); // 2nd write with only dynamic bits changed
+    Check(mixed.dirty_flags == GVK::DirtyFlags::kDynamicRegs,
+          "subsequent dynamic-only write to PA_SU_SC_MODE_CNTL leaves kStaticRegs clear");
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -4551,6 +4668,7 @@ int main() {
     TestHostPrepMultiAuxIndicesAndOffsets();
     TestMixedHooksGapDrawAndRewind();
     TestPrepBarrierNarrowAndLookahead();
+    TestStage5DynamicStateHashesMixedWordsAndSpanOcclusion();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

@@ -15,9 +15,26 @@ mods = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mods)
 
 
+def _exec_temp_root():
+    cand = tempfile.gettempdir()
+    try:
+        probe = Path(cand) / f'.bb_exec_probe_{os.getpid()}'
+        probe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        rc = subprocess.run([str(probe)], capture_output=True).returncode
+        probe.unlink(missing_ok=True)
+        if rc == 0:
+            return None
+    except OSError:
+        pass
+    fallback = Path.home() / '.cache' / 'bine-ps4-test-tmp'
+    fallback.mkdir(parents=True, exist_ok=True)
+    return str(fallback)
+
+
 class ModTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=_exec_temp_root())
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.game = self.root / 'CUSA03173'
@@ -186,6 +203,7 @@ class ModTests(unittest.TestCase):
         env = dict(os.environ, BB_PREBUILT='1', BB_PROBE=str(probe), PYTHON=str(python),
             BB_DATA_DIR=str(self.root), BB_GAME_DIR=str(self.game),
             BB_MODS_DIR=str(self.moddir), BB_MODS_ENABLED='1', BB_MODS_CONFIG=str(self.root/'mods.json'))
+        env.pop('BASH_ENV', None)
         result = subprocess.run(['bash', 'run.sh'], cwd=ROOT, env=env, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 7, result.stderr)
         mounted = json.loads((self.root / 'mounted.json').read_text())

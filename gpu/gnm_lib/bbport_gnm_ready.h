@@ -14,6 +14,10 @@ struct Buffer;
 union Regs;
 } // namespace Gcn
 
+namespace BbCp::ZeroCp {
+struct MirrorSummary;
+} // namespace BbCp::ZeroCp
+
 namespace BbGnmReady {
 
 enum SharpHookBit : u32 {
@@ -194,6 +198,14 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept;
 bool IsLibSetReg(u64 guest_write_addr) noexcept;
 bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
+/// Flushes per-thread libGnm ticket rings once on entry and suppresses redundant per-miss flushes
+/// inside `IsLibSetReg` / `ConsumeLibSetReg` for the duration of a submission scan/assembly.
+struct ScopedTicketScan {
+    bool prev = false;
+    explicit ScopedTicketScan(bool active = true) noexcept;
+    ~ScopedTicketScan();
+};
+
 /// True when the variant was not in the table (a new address, program hash or stage state); a
 /// republish of one the table already holds writes the same words and answers false. The caller
 /// uses it to move the program's Ready publication generation (BB_V2_READY_PLAIN_UPGRADE).
@@ -314,6 +326,12 @@ void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
 /// with BB_V2_READY_SCAN_ASYNC the scan runs later on its own thread, so the queue keeps it alive.
 void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb,
                        u64 submit_stamp, std::shared_ptr<const void> keepalive = {}) noexcept;
+/// Fast-forwards `g_mirror` (`CpMirror`) and evicts matched `g_lib_regs` provenance tickets in
+/// O(delta) from a covered Zero-CP plan (`P2-1`), running directly under `g_sub_mutex` (`Mode::Off`)
+/// or serialized in stamp order on `BbGnmReadyQueue` (`Mode::Async`) with zero DCB copy/scan.
+void FastForwardFromZeroCp(const BbCp::ZeroCp::MirrorSummary& summary,
+                           std::span<const u64> lib_tickets, u64 submit_stamp,
+                           bool force_mirror_when_record_admit = false) noexcept;
 
 /// BB_V2_READY_ADMIT_RECORD=1 with BB_V2_READY_SCAN_OFF_CAPTURED=1 (read once, then gated on the
 /// capture being on): the fold publishes the admission verdict from the record and
@@ -460,5 +478,8 @@ void PublishDrawStagesForTest(u64 guest_draw_addr, u64 submit_stamp,
                               std::span<const AdmittedStageInfo> stages,
                               BbResources::VsMotionBuf vs_motion_buf) noexcept;
 void ClearAdmittedStagesForTest() noexcept;
+bool GetMirrorStateForTest(u32 sh_idx, u32& out_val, u16& out_ps_lib, u16& out_vs_lib,
+                           u32& out_stage_en, bool& out_stage_en_known,
+                           bool& out_rollover) noexcept;
 
 } // namespace BbGnmReady

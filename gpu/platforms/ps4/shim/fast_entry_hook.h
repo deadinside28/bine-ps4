@@ -29,6 +29,21 @@ struct FastEntryArgs {
 using FastEntryObserver = void(__attribute__((sysv_abi)) *)(std::uint64_t tag,
                                                               const FastEntryArgs* args);
 
+/// Outcome of a fast replace hook at a guest function's entry.
+/// Under the System V x86-64 ABI, a two-u64 struct is returned in (RAX = ret_rax, RDX = skip_orig).
+struct FastReplaceOutcome {
+    std::uint64_t ret_rax;   ///< Value returned to the guest in RAX when skip_orig != 0.
+    std::uint64_t skip_orig; ///< Non-zero: immediate `ret` to guest; 0: execute original prologue.
+};
+
+static_assert(sizeof(FastReplaceOutcome) == 16, "FastReplaceOutcome must fit in RAX:RDX");
+
+/// Called on the game's thread, on its stack, at function entry. May return skip_orig != 0 to
+/// replace the call and return ret_rax immediately, or skip_orig == 0 to fall through into the
+/// original guest function prologue with all entry arguments and xmm0-7 restored.
+using FastEntryReplacer = FastReplaceOutcome(__attribute__((sysv_abi)) *)(
+    std::uint64_t tag, const FastEntryArgs* args);
+
 /// True when the first instructions at `code` (the `span` bytes and a few after) read neither the
 /// flags nor r10/r11 before writing them, so the fast trampoline may clobber them.
 bool FastEntryPrologueSafe(const std::uint8_t* code, std::size_t span);
@@ -39,5 +54,13 @@ bool FastEntryPrologueSafe(const std::uint8_t* code, std::size_t span);
 /// caller falls back to InstallGuestCodeHook then. Only for a function's first instruction.
 bool InstallFastGuestEntryHook(void* address, std::span<const std::uint8_t> expected_instructions,
                                std::uint64_t tag, FastEntryObserver observer);
+
+/// Installs `replacer` at the entry of the function at `address`, over `expected_instructions`.
+/// On each call, if `replacer` returns `skip_orig != 0`, the trampoline restores `xmm0-7` and
+/// returns `ret_rax` directly to the guest caller via `ret` without touching the original function.
+/// If `replacer` returns `skip_orig == 0`, the trampoline restores `rdi..r9`, `rax`, and `xmm0-7`
+/// and transparently falls through into the relocated original prologue and function body.
+bool InstallFastGuestReplaceHook(void* address, std::span<const std::uint8_t> expected_instructions,
+                                 std::uint64_t tag, FastEntryReplacer replacer);
 
 } // namespace Core

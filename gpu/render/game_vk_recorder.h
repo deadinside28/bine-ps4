@@ -16,8 +16,10 @@
 #include <vector>
 
 #include "common/types.h"
+#include "cp/zero_cp_records.h"
 #include "gcn/regs.h"
 #include "platform/game_vk_prof_buckets.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_directory.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/pipeline_rendering_formats.h"
@@ -49,6 +51,7 @@ enum class Mode : u8 { Off, On, Verify };
 [[nodiscard]] bool ZeroIndexEnabled() noexcept;
 [[nodiscard]] bool HwVfetchEnabled() noexcept;
 [[nodiscard]] bool HwVfetchTwinEnabled() noexcept;
+[[nodiscard]] bool IndirectSpanEnabled() noexcept;
 
 /// Creates the per-thread context registry, the directory and the prep arena. Called by the
 /// rasterizer once V2Ready (and its compute prep) is up; a no-op while the mode is off.
@@ -167,6 +170,11 @@ struct CeConstDraw {
     u32 ready_read_index = 0;
 };
 
+struct VbMergedRange {
+    u64 begin = 0;
+    u64 end = 0;
+};
+
 /// Per-game-thread 2-way set-associative cache of resolved in-place vertex buffer ranges, keyed
 /// by (va, size, source_version). Avoids repeating VA->PA translation and RCU guest-source binary
 /// search across attributes and consecutive draws.
@@ -184,6 +192,24 @@ struct HwVbCache {
 
     std::array<std::array<Entry, kWays>, kSets> sets{};
     std::array<u8, kSets> next_way{};
+
+    /// BB_GAME_VK_DIRECT_VB_DESC_CACHE: memo of the last fully decoded HwVertexInputDesc,
+    /// merged VB ranges, and resolved vk::Buffer bindings for consecutive draws sharing VBs.
+    struct LastResolved {
+        bool valid = false;
+        const PublishedPipeline* pub = nullptr;
+        u32 count = 0;
+        u32 step_rate_0 = 0;
+        u32 step_rate_1 = 0;
+        u64 source_version = 0;
+        std::array<Gcn::Buffer, kMaxHwVertexAttributes> sharps{};
+        HwVertexInputDesc vi{};
+        std::array<vk::Buffer, kMaxHwVertexAttributes> buffers{};
+        std::array<vk::DeviceSize, kMaxHwVertexAttributes> offsets{};
+        std::array<vk::DeviceSize, kMaxHwVertexAttributes> sizes{};
+        std::array<VbMergedRange, kMaxHwVertexAttributes> merged_ranges{};
+        u32 merged_count = 0;
+    } last_resolved{};
 
     [[nodiscard]] static constexpr u32 SetIndex(u64 va, u64 size) noexcept {
         u64 h = va * 0x9E3779B97F4A7C15ull ^ (size * 0xBF58476D1CE4E5B9ull);
@@ -306,6 +332,15 @@ struct DynamicMotionDraw {
 };
 
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
+/// BB_PASS_PARAMS_BDA: one 64-byte PassParamsRing slot allocated while recording a secondary CB,
+/// allowing `bb:GpuComm` to patch live `scene_size` / `motion_param` / `table_epoch` in-place
+/// before submitting the secondary without rejecting the recorded span.
+struct SpanPassParamSlot {
+    u32 ring_slot = 0;
+    bool motion_vectors = false;
+    Shader::AbiV2::ReadyCompactPassPush cpass{};
+};
+
 struct RecordedSpan {
     u64 start_addr = 0; ///< guest address of the first draw packet the span covers
     u32 dwords = 0;     ///< u32 words from start_addr to the packet after the span
@@ -329,6 +364,7 @@ struct RecordedSpan {
     u64 expected_inherited_hash = 0;
     u64 expected_dynamic_base_hash = 0;
     Shader::AbiV2::ReadyCompactPassPush recorded_cpass{};
+    std::vector<SpanPassParamSlot> pass_param_slots{};
     std::array<float, 2> recorded_target_scale{1.0f, 1.0f};
     /// BB_V2_JITTER_SHADER: the draw is a scene pass draw whose vertex shader reads the jitter
     /// buffer; the executor writes the pass's value when it opens the span's pass.
@@ -357,7 +393,21 @@ struct RecordedSpan {
     bool has_mirror_ib = false;
     bool has_mirror_vb = false;
     bool has_vb_barrier = false;
+    bool has_mirror_indirect = false;
+    bool has_indirect_barrier = false;
+    bool has_indirect_args = false;
+    u64 final_indirect_args = 0;
     bool any_gpu_prep_needed = false;
+    bool inputs_omitted = false;
+    u64 host_inv_epoch = 0;
+    u64 host_resolve_snapshot = 0;
+    bool any_depth_write = false;
+    bool any_stencil_test = false;
+    bool any_stencil_write = false;
+    bool occlusion_covers_all_draws = false;
+    bool occlusion_open_at_end = false;
+    std::vector<u32> occlusion_query_slots{};
+    std::vector<SpanOcclusionEventRecord> occlusion_events{};
     u64 expected_valid_version = 0;
     /// Published HW-vfetch pipelines and their VB block ranges in this span, so TryExecuteSpan can
     /// mark only the offending pipeline(s) when in_place_gpu_modified rejects the span.
@@ -410,6 +460,103 @@ struct RecordedSpan {
     /// BB_GAME_VK_DIRECT_RANGE_SKIP: register words written by the setup preamble before the first
     /// draw (applied before TryExecuteSpan/ExecuteGameVkSpan and rolled back on reject).
     std::vector<std::pair<u32, u32>> preamble_regs_delta{};
+    /// Pre-built register/extent/occlusion delta summary for `ZeroCpAssembler` (0 intra-span PM4 reads).
+    BbCp::ZeroCp::SpanZeroCpSummary zero_cp_summary{};
+    u64 publish_seq = 0;
+    u64 negcache_sig = 0;
+
+    /// Resets all scalar/handle fields to defaults and `.clear()`s all internal vectors so their
+    /// heap capacities can be reused across spans without per-span malloc/free churn.
+    void ResetForReuse() noexcept {
+        start_addr = 0;
+        dwords = 0;
+        draws = 0;
+        secondary_cmdbuf = vk::CommandBuffer{};
+        owner = nullptr;
+        slot_chunks.clear();
+        ready_reads.clear();
+        upscaler_draws.clear();
+        dynamic_motion.clear();
+        ce_draws.clear();
+        formats = PipelineRenderingFormats{};
+        formats_hash = 0;
+        expected_static_hash = 0;
+        expected_inherited_hash = 0;
+        expected_dynamic_base_hash = 0;
+        recorded_cpass = {};
+        pass_param_slots.clear();
+        recorded_target_scale = {1.0f, 1.0f};
+        jitter_scene = false;
+        jitter_ndc = {0.0f, 0.0f};
+        table_epoch = 0;
+        table_masks = 0;
+        invalidation_epoch = 0;
+        set1 = vk::DescriptorSet{};
+        set2 = vk::DescriptorSet{};
+        gpu_write_seq = 0;
+        draw_addrs.clear();
+        in_place_ranges.clear();
+        exact_ib_ranges.clear();
+        exact_vb_ranges.clear();
+        has_in_place = false;
+        has_mirror_ib = false;
+        has_mirror_vb = false;
+        has_vb_barrier = false;
+        has_mirror_indirect = false;
+        has_indirect_barrier = false;
+        has_indirect_args = false;
+        final_indirect_args = 0;
+        any_gpu_prep_needed = false;
+        inputs_omitted = false;
+        host_inv_epoch = 0;
+        host_resolve_snapshot = 0;
+        any_depth_write = false;
+        any_stencil_test = false;
+        any_stencil_write = false;
+        occlusion_covers_all_draws = false;
+        occlusion_open_at_end = false;
+        occlusion_query_slots.clear();
+        occlusion_events.clear();
+        expected_valid_version = 0;
+        hw_vb_pubs.clear();
+        final_regs_delta.clear();
+        has_index_base = false;
+        final_index_base = 0;
+        has_index_type = false;
+        final_index_type = 0;
+        has_num_instances = false;
+        final_num_instances = 1;
+        inherited_queries = false;
+        has_target_hint_reg = false;
+        end_cmdptr = 0;
+        packets_hash = 0;
+        first_word = 0;
+        last_word = 0;
+        bound_stamp = 0;
+        expected_first_header = 0;
+        publish_frame = 0;
+        published = nullptr;
+        prim_topology = 0;
+        ready_req_seq = 0;
+        draw_pipelines.clear();
+        preamble_regs_delta.clear();
+        zero_cp_summary.reg_deltas.clear();
+        zero_cp_summary.extent_hints.clear();
+        zero_cp_summary.occlusion_event_addrs.clear();
+        zero_cp_summary.final_index_base = 0;
+        zero_cp_summary.final_index_type = 0;
+        zero_cp_summary.final_num_instances = 1;
+        zero_cp_summary.final_indirect_args = 0;
+        zero_cp_summary.has_index_base = false;
+        zero_cp_summary.explicit_vgt_dma_base_hi = false;
+        zero_cp_summary.has_index_type = false;
+        zero_cp_summary.has_num_instances = false;
+        zero_cp_summary.has_strmout_flush = false;
+        zero_cp_summary.has_indirect_args = false;
+        zero_cp_summary.valid = false;
+        publish_seq = 0;
+        negcache_sig = 0;
+    }
 };
 
 struct SubmitSpanEntry {
@@ -455,7 +602,13 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
 /// old immediate retirement at CurrentTick(). `bine_atSubmission`: retire at the submission tick
 /// regardless (BB_GAME_VK_IDLE_FLUSH hands its spans over mid-DCB and cannot use a recording tick).
 void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
-                     std::span<const SlotChunk> chunks, bool bine_atSubmission = false) noexcept;
+                     std::span<const SlotChunk> chunks, bool bine_atSubmission = false,
+                     std::span<const u32> occlusion_slots = {}) noexcept;
+
+[[nodiscard]] bool SpanOcclusionEnabled() noexcept;
+[[nodiscard]] bool SpanOcclusionActive() noexcept;
+[[nodiscard]] bool SpanOccEdgeFixEnabled() noexcept;
+[[nodiscard]] vk::QueryPool SpanOcclusionQueryPool() noexcept;
 
 /// GPU thread, once per frame: evicts spans nobody took for several frames (their addresses are
 /// stale; their secondaries and prep chunks must not be held forever) and retires finished ones.
@@ -505,7 +658,9 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words = nu
 /// static/dynamic hashes, formats, write masks) and publishes it to the directory.
 void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graphics,
                          const Gcn::Regs& regs,
-                         vk::Pipeline bine_sourceHandle = {}) noexcept;
+                         vk::Pipeline bine_sourceHandle = {},
+                         bool is_indirect = false, u16 indirect_vertex_sgpr = 0,
+                         u16 indirect_instance_sgpr = 0) noexcept;
 /// Whether consecutive same-pass spans may be batched into one compute prep dispatch and one
 /// executeCommands pass (BB_GAME_VK_DIRECT_BATCH; on unless set to 0).
 [[nodiscard]] bool BatchEnabled() noexcept;
@@ -516,6 +671,7 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether queued prep chunks are dispatched ahead of an open secondary pass
 /// (BB_GAME_VK_DIRECT_PREDISPATCH; on unless set to 0).
 [[nodiscard]] bool PreDispatchEnabled() noexcept;
+[[nodiscard]] bool ExecOptEnabled() noexcept;
 /// Collects slot chunks from already-published spans in the span buckets for lookahead
 /// pre-dispatch (BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD).
 void CollectPublishedPrepChunks(const PrepChunkPool& pool,
@@ -527,6 +683,14 @@ void CollectPublishedPrepChunks(const PrepChunkPool& pool,
 /// enabled) no longer breaks a span (BB_GAME_VK_DIRECT_TMASK_SPAN; on unless set to 0). Needs
 /// the dynamic colour write mask, which is what lets a continuing secondary carry the change.
 [[nodiscard]] bool TmaskSpanEnabled() noexcept;
+[[nodiscard]] bool SpanPoolOptEnabled() noexcept;
+[[nodiscard]] bool SpanNegCacheEnabled() noexcept;
+[[nodiscard]] bool Shadow1PassEnabled() noexcept;
+[[nodiscard]] bool TemplateExtEnabled() noexcept;
+void NoteSpanNegCacheReject(u64 sig) noexcept;
+void NoteSpanNegCacheSuccess(u64 sig) noexcept;
+[[nodiscard]] RecordedSpan* AcquireHeapSpan() noexcept;
+void RecycleHeapSpan(RecordedSpan* span) noexcept;
 /// Whether a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change no longer break a
 /// span, while a rising clear bit or a changed copy/resummarize/decompress bit still does
 /// (BB_PASS_DB_CTL_FILTER; off). =exp:N: on while experiment bit N (1ull << N) is set, for an A/B
@@ -652,7 +816,9 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
                     u32 scene_size, u32 motion_param, const float target_scale[2],
                     bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
                     u64 ui_color_addr, u64 ui_depth_addr, u32 ui_guest_width, u32 ui_guest_height,
-                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui) noexcept;
+                    u32 ui_output_width, u32 ui_output_height, bool ui_native_ui,
+                    bool ui_phase_active = false, u8 active_clip_space = 0,
+                    u64 ui_trigger_vs = 0, bool ui_scaled_session = false) noexcept;
 
 /// Statistics from the execute side (game_vk_execute.cpp).
 void NoteSpanExecuted() noexcept;
@@ -795,6 +961,19 @@ void NoteZeroAbGpuIbMirrorDraw() noexcept;
 
 /// Prints the span counters (BB_GAME_VK_DIRECT_REPORT or at shutdown).
 void Report() noexcept;
+
+/// Task 3 feature switches & cross-thread helpers.
+[[nodiscard]] bool PassScaleSlicedFixEnabled() noexcept;
+[[nodiscard]] bool SpanNoUnboundEvictEnabled() noexcept;
+[[nodiscard]] bool BatchExecuteCommandsEnabled() noexcept;
+[[nodiscard]] bool SkipUnusedPrepInputEnabled() noexcept;
+[[nodiscard]] bool RecordDrawDeltaEnabled() noexcept;
+[[nodiscard]] bool SrtMaterialCacheEnabled() noexcept;
+
+void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
+                         const Gcn::Regs& regs) noexcept;
+void PatchSpanPassParams(RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
+                         u32 live_table_epoch, u32 live_table_masks) noexcept;
 
 } // namespace GameVkDirect
 } // namespace Vulkan

@@ -55,6 +55,7 @@ std::size_t GplVertexInputKeyHash::operator()(const GplVertexInputKey& key) cons
     MixHash(h, static_cast<u64>(key.topology));
     MixHash(h, key.primitive_restart_enable ? 1ULL : 0ULL);
     MixHash(h, key.vertex_input_dynamic_state ? 1ULL : 0ULL);
+    MixHash(h, key.dynamic_topology ? 1ULL : 0ULL);
     return h;
 }
 
@@ -115,7 +116,8 @@ GplManager::~GplManager() {
 }
 
 bool GplManager::IsEnabledByEnv() noexcept {
-    return bb_gpl_precompile_enabled() != 0;
+    static const bool enabled = bb_gpl_precompile_enabled() != 0;
+    return enabled;
 }
 
 bool GplManager::IsSupported() const noexcept {
@@ -246,6 +248,9 @@ vk::Pipeline GplManager::BuildVertexInput(const GplVertexInputKey& key,
     const bool dyn_vi = key.vertex_input_dynamic_state && instance.IsVertexInputDynamicState();
     boost::container::static_vector<vk::DynamicState, 4> dyn_states;
     dyn_states.push_back(vk::DynamicState::ePrimitiveRestartEnable);
+    if (key.dynamic_topology) {
+        dyn_states.push_back(vk::DynamicState::ePrimitiveTopology);
+    }
     if (dyn_vi) {
         dyn_states.push_back(vk::DynamicState::eVertexInputEXT);
     }

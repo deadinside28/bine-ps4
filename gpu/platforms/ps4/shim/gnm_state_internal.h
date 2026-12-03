@@ -468,12 +468,23 @@ void PublishPassDraw(const State& state, u64 packet, u64 stamp, u32 op, const u3
 void QueuePassEvent(u64 stamp, const PassEvent& event);
 u32 QueuePassDraw(u64 stamp, const PassDraw& draw);
 void PublishPassEvent(const PassEvent& event);
-void CompareDrawCapture(u64 packet, const u32* words, const u32* reg_array, bool ready_admitted,
+struct RegReader {
+    const u32* flat = nullptr;
+    const Gcn::Regs* compact = nullptr;
+
+    [[gnu::always_inline]] u32 operator[](u32 pm4_word) const noexcept {
+        return compact != nullptr ? compact->ReadPm4(pm4_word) : flat[pm4_word];
+    }
+};
+
+void CompareDrawCapture(u64 packet, const u32* words, RegReader regs, bool ready_admitted,
                         u64 submit_stamp);
 void ReportCapture(double tsc_hz);
 void SetCaptureFoldsState(bool value);
 void NoteNestedCaptureCall(u64 offset);
 void AccountCaptureHookCycles(u64 cycles);
+void FlushShadowLibTickets() noexcept;
+void ResetShadowLibTicketsForTest() noexcept;
 
 // ---- Capture fold functions (gnm_state_capture_fold.cpp) -------------------------------------
 void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
@@ -484,9 +495,9 @@ bool FoldPendingImpl(u64 stamp);
 bool CaptureAsyncImpl();
 
 // ---- Probe & shadow functions (gnm_state_probe.cpp) ------------------------------------------
-void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* regs);
+void CompareReadyProbe(const Snapshot& snapshot, const u32* words, RegReader regs);
 void CompareShadowDraw(const Snapshot& snapshot, u64 packet, u32 op, const u32* words,
-                       const u32* reg_array);
+                       RegReader reg_array);
 void NoteRegisterPacketImpl(u32 first_reg, u32 count, u64 packet);
 void ReportShadow(double tsc_hz);
 void NoteProbeUnmatchedReady();

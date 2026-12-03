@@ -20,6 +20,7 @@
 #include "bbport_free_check.h"
 #include "bbport_write_log.h"
 #include "cp/command_processor.h"
+#include "cp/zero_cp_assembler.h"
 #include "cp/cp_game_vk_profile.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
@@ -130,17 +131,27 @@ inline void FastCopyWords(u32* dst, const u32* src, u32 count) {
     }
 }
 
-/// The blocks of a write in both masks at once (the regular path marks them separately).
+/// The compact 64B blocks of a PM4 write in both masks at once.
 inline void FastMarkWords(Gcn::RegDirty& dirty, Gcn::RegTouched& touched, u32 index, u32 count) {
     if (count == 0 || index >= Gcn::Regs::NumRegs) {
         return;
     }
-    const u32 last = std::min(index + count, Gcn::Regs::NumRegs) - 1;
-    const u32 first_block = index / Gcn::RegDirty::BlockWords;
-    const u32 last_block = last / Gcn::RegDirty::BlockWords;
-    for (u32 block = first_block; block <= last_block; ++block) {
-        dirty.blocks.set(block);
-        touched.marks.blocks.set(block);
+    u32 rem = std::min(count, Gcn::Regs::NumRegs - index);
+    u32 cur = index;
+    while (rem != 0) {
+        const u32 sub_off = cur & Gcn::kSubPageMask;
+        const u32 chunk = std::min(rem, Gcn::kSubPageWords - sub_off);
+        const u32 c_base = Gcn::kSubPageBase[cur >> Gcn::kSubPageShift];
+        if (c_base >= Gcn::kCompactShGfxBase) {
+            const u32 first_block = (c_base + sub_off) / Gcn::RegDirty::BlockWords;
+            const u32 last_block = (c_base + sub_off + chunk - 1u) / Gcn::RegDirty::BlockWords;
+            for (u32 block = first_block; block <= last_block; ++block) {
+                dirty.blocks.set(block);
+                touched.marks.blocks.set(block);
+            }
+        }
+        cur += chunk;
+        rem -= chunk;
     }
 }
 
@@ -273,7 +284,7 @@ void CommandProcessor::BeginGraphics(Work& work) {
     const bool top = work.seq != NoSeq;
     if (top && rasterizer) {
         BinePs4::Render()->draw_prep_begin_submission(
-            rasterizer, work.seq, regs.reg_array.data(), u32(regs.reg_array.size()),
+            rasterizer, work.seq, regs.reg_array.data(), Gcn::Regs::NumRegs,
             gfx_reg_checksum);
     }
     if (Diagnostics::DcbStatsEnabled()) {
@@ -323,11 +334,17 @@ void CommandProcessor::BeginGraphics(Work& work) {
     }
 }
 
+void SetMoreQueuedSubmitsHint(u32 count) noexcept;
+bool SubmitCoalesceEnabled() noexcept;
+
 template <bool Profile>
 void CommandProcessor::EndGraphics(Work& work) {
+    const bool coalesce = SubmitCoalesceEnabled();
+    const u32 queued_now = num_submits.load(std::memory_order_relaxed);
+    const u32 more_queued = queued_now > 1u ? queued_now - 1u : 0u;
     // A pending run of recorded same-pass spans is GPU work of this submission: it must execute
-    // before the submission is retired/fenced.
-    if (rasterizer) {
+    // before constant-engine dumps or retirement when coalescing is disabled or the queue drains.
+    if (rasterizer && (!coalesce || work.ce_started || more_queued == 0u)) {
         BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
     }
     // The constant engine's buffer to its end.
@@ -352,6 +369,7 @@ void CommandProcessor::EndGraphics(Work& work) {
         {
             const BinePs4::GameVkProfScope bine_end_submit_prof{
                 BineVkProf::Bucket::EndSubmit};
+            SetMoreQueuedSubmitsHint(more_queued);
             BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
         }
     }
@@ -435,17 +453,26 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         any = true;
     };
     const auto fast_write = [&](u32 index, const u32* values, u32 count) {
-        FastCopyWords(regs.reg_array.data() + index, values, count);
+        if (count != 0 && index < Gcn::Regs::NumRegs) {
+            const u32 sub_off = index & Gcn::kSubPageMask;
+            const u32 c_base = Gcn::kSubPageBase[index >> Gcn::kSubPageShift];
+            if (sub_off + count <= Gcn::kSubPageWords) {
+                if (c_base >= Gcn::kCompactShGfxBase) {
+                    FastCopyWords(regs.CompactData() + c_base + sub_off, values, count);
+                }
+            } else {
+                regs.WritePm4Range(index, values, count);
+            }
+        }
         FastMarkWords(pipe_dirty, gfx_touched, index, count);
         ++reg_gen;
     };
     const auto apply = [&](const u32* packet, u32 body_words, u32 index, const u32* values,
                            u32 count, bool hints) {
         if (mode == CpFastPath::Verify) {
-            u32* const dst = count != 0 ? regs.reg_array.data() + index : nullptr;
             saved_values.resize(count);
-            if (count != 0) {
-                std::memcpy(saved_values.data(), dst, count * sizeof(u32));
+            for (u32 k = 0; k < count; ++k) {
+                saved_values[k] = regs.ReadPm4(index + k);
             }
             const Gcn::RegDirty saved_dirty = pipe_dirty;
             const Gcn::RegTouched saved_touched = gfx_touched;
@@ -459,8 +486,8 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
                 SetContextRegHints(packet + 1, body_words);
             }
             wanted_values.resize(count);
-            if (count != 0) {
-                std::memcpy(wanted_values.data(), dst, count * sizeof(u32));
+            for (u32 k = 0; k < count; ++k) {
+                wanted_values[k] = regs.ReadPm4(index + k);
             }
             const Gcn::RegDirty wanted_dirty = pipe_dirty;
             const Gcn::RegTouched wanted_touched = gfx_touched;
@@ -469,7 +496,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
             const auto wanted_db = last_db_extent;
             // Back to the state before the packet, then the fast path.
             if (count != 0) {
-                std::memcpy(dst, saved_values.data(), count * sizeof(u32));
+                regs.WritePm4Range(index, saved_values.data(), count);
             }
             pipe_dirty = saved_dirty;
             gfx_touched = saved_touched;
@@ -487,9 +514,13 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
             if (hints) {
                 SetContextRegHints(packet + 1, body_words);
             }
-            const bool values_same =
-                count == 0 ||
-                std::memcmp(dst, wanted_values.data(), count * sizeof(u32)) == 0;
+            bool values_same = true;
+            for (u32 k = 0; k < count; ++k) {
+                if (regs.ReadPm4(index + k) != wanted_values[k]) {
+                    values_same = false;
+                    break;
+                }
+            }
             const bool dirty_same = pipe_dirty.blocks == wanted_dirty.blocks &&
                                     pipe_dirty.reset == wanted_dirty.reset;
             const bool touched_same = gfx_touched.marks.blocks == wanted_touched.marks.blocks &&
@@ -501,7 +532,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
             if (!(values_same && dirty_same && touched_same && checksum_same && hints_same)) {
                 // The regular path is the reference: leave its result in place.
                 if (count != 0) {
-                    std::memcpy(dst, wanted_values.data(), count * sizeof(u32));
+                    regs.WritePm4Range(index, wanted_values.data(), count);
                 }
                 pipe_dirty = wanted_dirty;
                 gfx_touched = wanted_touched;
@@ -636,7 +667,914 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
     return true;
 }
 
+void CommandProcessor::VerifyZeroCpDryRun(
+    const Work& work, const Regs& pre_regs, const ComputeProgram& pre_cs,
+    const std::array<CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& pre_cb, CbDbExtent pre_db,
+    VAddr pre_indirect, const ZeroCp::ZeroCpCeState& pre_ce) noexcept {
+    if (!work.zero_cp_plan || !work.zero_cp_plan->Covered()) {
+        return;
+    }
+    std::vector<u32> flat_sim(Gcn::Regs::NumRegs, 0u);
+    for (u32 c_idx = Gcn::kCompactShGfxBase; c_idx < Gcn::Regs::CompactNumWords; ++c_idx) {
+        const u32 pm4 = Gcn::CompactWordToPm4(c_idx);
+        if (pm4 != 0u) {
+            flat_sim[pm4] = pre_regs.CompactData()[c_idx];
+        }
+    }
+    ComputeProgram sim_cs = pre_cs;
+    std::array<u32, Gcn::NUM_COLOR_BUFFERS> sim_cb{};
+    for (std::size_t i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+        sim_cb[i] = pre_cb[i].raw;
+    }
+    u32 sim_db = pre_db.raw;
+    u64 sim_ind = pre_indirect;
+    ZeroCp::ZeroCpCeState sim_ce = pre_ce;
+
+    ZeroCp::ReplayPlanState(*work.zero_cp_plan, flat_sim.data(),
+                            flat_sim.size(), reinterpret_cast<u32*>(&sim_cs),
+                            sizeof(ComputeProgram) / sizeof(u32), sim_cb.data(), &sim_db,
+                            &sim_ind, &sim_ce, nullptr, nullptr);
+
+    bool regs_ok = true;
+    for (u32 c_idx = Gcn::kCompactShGfxBase; c_idx < Gcn::Regs::CompactNumWords; ++c_idx) {
+        const u32 pm4 = Gcn::CompactWordToPm4(c_idx);
+        if (pm4 != 0u && flat_sim[pm4] != regs.CompactData()[c_idx]) {
+            regs_ok = false;
+            break;
+        }
+    }
+    const bool cs_ok =
+        std::memcmp(&sim_cs, &queues[GfxQueueId].cs_state, sizeof(ComputeProgram)) == 0;
+    bool cb_ok = (sim_db == last_db_extent.raw);
+    for (std::size_t i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+        cb_ok = cb_ok && (sim_cb[i] == last_cb_extent[i].raw);
+    }
+    const bool ind_ok = (sim_ind == indirect_args_addr);
+    const bool ce_ok =
+        std::memcmp(sim_ce.constant_ram.data(), constant_ram.data(), constant_ram.size()) == 0 &&
+        sim_ce.ce_dst_base == cblock.ce_dst_base;
+
+    const bool all_ok = regs_ok && cs_ok && cb_ok && ind_ok && ce_ok;
+    ZeroCp::NoteAssemblerDryRunVerify(all_ok);
+    if (!all_ok) {
+        static std::atomic<u32> printed{0};
+        if (printed.fetch_add(1, std::memory_order_relaxed) < 8u) {
+            std::fprintf(stderr,
+                         "BB_ZERO_CP_ASSEMBLER=dry_run mismatch on seq %llu: regs=%d cs=%d cb=%d "
+                         "ind=%d ce=%d\n",
+                         static_cast<unsigned long long>(work.seq), int(regs_ok), int(cs_ok),
+                         int(cb_ok), int(ind_ok), int(ce_ok));
+        }
+    }
+}
+
+template <bool Profile>
+CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
+    const ZeroCp::AssembledSubmissionPlan& plan = *work.zero_cp_plan;
+    const bool top = work.seq != NoSeq;
+    const bool prep_enabled = rasterizer && BinePs4::Render()->draw_prep_enabled(rasterizer) != 0;
+    const bool need_reg_checksum = ZeroCp::AssemblerDryRun() || Pm4SelfTest::Enabled();
+    const bool hash = prep_enabled && need_reg_checksum && !work.draw_prep_skipped &&
+                      (work.copy != nullptr || plan.dcb_dwords == 0u);
+    if (!work.started) {
+        work.started = true;
+        work.zero_cp_op_cursor = 0;
+        work.zero_cp_hashed_slice = 0;
+        work.zero_cp_hashed_off = plan.walk_slices.empty() ? 0u : plan.walk_slices[0].word_off;
+        work.zero_cp_skip_reg_dcb_off = ~0u;
+        if (hash && top) {
+            BinePs4::Render()->draw_prep_begin_submission(
+                rasterizer, work.seq, regs.reg_array.data(), Gcn::Regs::NumRegs,
+                gfx_reg_checksum);
+        }
+        cblock.Reset();
+    }
+    const auto hash_range = [&](const u32* base, u32 start_off, u32 limit_off) noexcept {
+        u32 off = start_off;
+        while (off < limit_off) {
+            const u32 hdr = base[off];
+            if ((hdr >> 30) == 2u) {
+                ++off;
+                continue;
+            }
+            if ((hdr >> 30) != 3u) {
+                break;
+            }
+            const Header h{hdr};
+            const u32 bw = h.BodyWords();
+            if (off + 1u + bw > limit_off) {
+                break;
+            }
+            const u32* b = base + off + 1u;
+            bool do_hash = false;
+            switch (h.Opcode()) {
+            case Op::ClearState:
+            case Op::SetConfigReg:
+            case Op::SetContextReg:
+            case Op::SetUconfigReg:
+            case Op::IndexType:
+            case Op::DrawIndex2:
+            case Op::DrawIndexOffset2:
+            case Op::DrawIndexAuto:
+            case Op::NumInstances:
+            case Op::IndexBase:
+            case Op::IndexBufferSize:
+                do_hash = true;
+                break;
+            case Op::SetShReg:
+                do_hash = (bw >= 1u) && !InComputeRange(b[0] & 0xFFFFu);
+                break;
+            case Op::EventWrite:
+                do_hash = (bw >= 1u) && ((b[0] & 0x3Fu) == EventWrite::SoVgtStreamoutFlush);
+                break;
+            default:
+                break;
+            }
+            if (do_hash) {
+                gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum, base + off, bw + 1u);
+            }
+            off += 1u + bw;
+        }
+    };
+
+    const auto advance_reg_checksum = [&](u32 target_slice, u32 target_off) noexcept {
+        if (!hash) {
+            return;
+        }
+        if (plan.walk_slices.empty()) {
+            if (target_off > work.zero_cp_hashed_off) {
+                const u32 lim = std::min<u32>(target_off, u32(work.dcb.size()));
+                hash_range(work.dcb.data(), work.zero_cp_hashed_off, lim);
+                work.zero_cp_hashed_off = lim;
+            }
+            return;
+        }
+        while (work.zero_cp_hashed_slice <= target_slice &&
+               work.zero_cp_hashed_slice < plan.walk_slices.size()) {
+            const ZeroCp::WalkSlice& ws = plan.walk_slices[work.zero_cp_hashed_slice];
+            const u32* const base = ws.from_ib ? plan.ib_words.data() : work.dcb.data();
+            const u32 slice_end = ws.word_off + ws.dwords;
+            const u32 start_off = std::max(work.zero_cp_hashed_off, ws.word_off);
+            const u32 limit_off =
+                (work.zero_cp_hashed_slice < target_slice) ? slice_end
+                                                           : std::min(target_off, slice_end);
+            if (limit_off > start_off) {
+                hash_range(base, start_off, limit_off);
+            }
+            if (work.zero_cp_hashed_slice < target_slice) {
+                ++work.zero_cp_hashed_slice;
+                work.zero_cp_hashed_off =
+                    (work.zero_cp_hashed_slice < plan.walk_slices.size())
+                        ? plan.walk_slices[work.zero_cp_hashed_slice].word_off
+                        : 0u;
+            } else {
+                work.zero_cp_hashed_off = limit_off;
+                break;
+            }
+        }
+    };
+
+    const u32* const guest_dcb = work.copy ? work.copy->guest_dcb : work.dcb.data();
+    const auto make_op_level = [&](const ZeroCp::PlanOp& op) noexcept -> Level {
+        const u32 slice_idx = u32(op.slice_info >> 1);
+        const bool from_ib = (op.slice_info & ZeroCp::kPlanOpFromIb) != 0u;
+        if (!from_ib || slice_idx >= plan.walk_slices.size()) {
+            return Level{work.dcb.data(), work.dcb.data(), work.dcb.data() + work.dcb.size(),
+                         0,               hash && top,     true,
+                         nullptr,         0,               0,
+                         guest_dcb,       work.stamp,      {}};
+        }
+        const ZeroCp::WalkSlice& ws = plan.walk_slices[slice_idx];
+        const u32* const ib_begin = plan.ib_words.data() + ws.ib_frame_off;
+        return Level{ib_begin,
+                     ib_begin,
+                     ib_begin + ws.ib_frame_dwords,
+                     int(ws.depth),
+                     false,
+                     true,
+                     nullptr,
+                     0,
+                     0,
+                     reinterpret_cast<const u32*>(ws.ib_frame_guest_va),
+                     work.stamp,
+                     {}};
+    };
+
+    for (; work.zero_cp_op_cursor < plan.ops.size(); ++work.zero_cp_op_cursor) {
+        if (num_commands.load(std::memory_order_relaxed) != 0 && rasterizer != nullptr) {
+            BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
+        }
+        RunCommands();
+        const ZeroCp::PlanOp& op = plan.ops[work.zero_cp_op_cursor];
+        const u32 op_slice = u32(op.slice_info >> 1);
+        const bool op_from_ib = (op.slice_info & ZeroCp::kPlanOpFromIb) != 0u;
+        if (work.zero_cp_skip_reg_dcb_off != ~0u && op.kind != ZeroCp::PlanOpKind::ApplyRegSegment &&
+            op.dcb_off > work.zero_cp_skip_reg_dcb_off) {
+            work.zero_cp_skip_reg_dcb_off = ~0u;
+        }
+        switch (op.kind) {
+        case ZeroCp::PlanOpKind::ClearState:
+            Gcn::ResetRegs(regs, gfx_touched);
+            pipe_dirty.Clear();
+            pipe_dirty.reset = true;
+            ++reg_gen;
+            break;
+
+        case ZeroCp::PlanOpKind::ApplyRegSegment: {
+            if (work.zero_cp_skip_reg_dcb_off != ~0u) {
+                const u32 skip_off = work.zero_cp_skip_reg_dcb_off;
+                work.zero_cp_skip_reg_dcb_off = ~0u;
+                if (op.dcb_off == skip_off) {
+                    break;
+                }
+            }
+            const std::size_t end = std::size_t(op.aux0) + op.aux1;
+            for (std::size_t k = op.aux0; k < end && k < plan.reg_deltas.size(); ++k) {
+                const auto& d = plan.reg_deltas[k];
+                if (d.word < Gcn::Regs::NumRegs && regs.reg_array[d.word] != d.value) {
+                    regs.reg_array[d.word] = d.value;
+                    FastMarkWords(pipe_dirty, gfx_touched, d.word, 1);
+                    ++reg_gen;
+                }
+            }
+            break;
+        }
+
+        case ZeroCp::PlanOpKind::ApplyExtentSegment: {
+            const std::size_t end = std::size_t(op.aux0) + op.aux1;
+            for (std::size_t k = op.aux0; k < end && k < plan.extent_hints.size(); ++k) {
+                const auto& h = plan.extent_hints[k];
+                if (h.is_db != 0u) {
+                    last_db_extent.raw = h.raw_extent;
+                } else if (h.slot < Gcn::NUM_COLOR_BUFFERS) {
+                    last_cb_extent[h.slot].raw = h.raw_extent;
+                }
+            }
+            break;
+        }
+
+        case ZeroCp::PlanOpKind::ApplyCsSegment: {
+            auto* cs_dst = reinterpret_cast<u32*>(&queues[GfxQueueId].cs_state);
+            const std::size_t end = std::size_t(op.aux0) + op.aux1;
+            for (std::size_t k = op.aux0; k < end && k < plan.cs_deltas.size(); ++k) {
+                const auto& d = plan.cs_deltas[k];
+                if (d.cs_word < ComputeWords) {
+                    cs_dst[d.cs_word] = d.value;
+                }
+            }
+            break;
+        }
+
+        case ZeroCp::PlanOpKind::SetIndirectArgsBase:
+            indirect_args_addr = op.a0;
+            break;
+
+        case ZeroCp::PlanOpKind::PredicatedDrawSkipped:
+            advance_reg_checksum(op_slice, op.dcb_off);
+            predication.evaluated = true;
+            predication.skip = true;
+            predication.skipped += op.aux0;
+            if (hash && top) {
+                for (u32 d = 0; d < op.aux1; ++d) {
+                    (void)BinePs4::Render()->draw_prep_next_draw(rasterizer);
+                }
+            }
+            break;
+
+        case ZeroCp::PlanOpKind::CcbDump: {
+            const VAddr address = op.a0;
+            const u32 bytes = op.aux1;
+            const u8* from = plan.ccb_staging_bytes.data() + op.aux0;
+            if (BbCeStats::Enabled()) {
+                BbCeStats::NoteDump(address, bytes);
+            }
+            if (rasterizer) {
+                BinePs4::Render()->rasterizer_flush_post_thread(rasterizer);
+                BinePs4::Render()->rasterizer_note_const_ram_dump(rasterizer, 0, nullptr, 0);
+                BinePs4::Render()->rasterizer_note_ready_ce_dump(rasterizer, address, bytes);
+                BinePs4::Render()->rasterizer_wait_for_pending_reads(rasterizer, address, bytes);
+            }
+            WatchCommandWrite("ZeroCpDumpConstRam", address, bytes, from);
+            BbFreeCheck::Check(address, bytes, from, BbFreeCheck::ConstRam);
+            BbGameAsync::BeginGpuMemWrite();
+            std::memcpy(reinterpret_cast<void*>(address), from, bytes);
+            BbGameAsync::EndGpuMemWrite();
+            BbHotConsts::NoteConstRamWrite(address, bytes);
+            BinePs4::ChunkEpoch::Bump(address, bytes);
+            if (rasterizer) {
+                BinePs4::Render()->rasterizer_note_stream_write(rasterizer, address, bytes);
+                BinePs4::Render()->rasterizer_note_command_write_in_order(rasterizer, address,
+                                                                          from, bytes);
+                BinePs4::Ready()->ce_ring_record_dump(address, from, bytes);
+            }
+            break;
+        }
+
+        case ZeroCp::PlanOpKind::ExecuteSpan: {
+            const ZeroCp::ZeroCpSpanSlice& sp = plan.spans[op.aux0];
+            advance_reg_checksum(op_slice, sp.dcb_off);
+            const u32 span_aux_off =
+                (work.zero_cp_op_cursor < plan.op_aux_offs.size())
+                    ? plan.op_aux_offs[work.zero_cp_op_cursor]
+                    : ~0u;
+            u32 next_aux_off = u32(plan.aux_words.size());
+            if (span_aux_off != ~0u) {
+                for (std::size_t k = work.zero_cp_op_cursor + 1u; k < plan.op_aux_offs.size();
+                     ++k) {
+                    if (plan.op_aux_offs[k] != ~0u) {
+                        next_aux_off = plan.op_aux_offs[k];
+                        break;
+                    }
+                }
+            }
+            const bool use_staged_span =
+                !op_from_ib && work.copy == nullptr && span_aux_off != ~0u &&
+                next_aux_off >= span_aux_off && next_aux_off <= plan.aux_words.size() &&
+                (next_aux_off - span_aux_off) >= sp.dwords;
+            const bool have_immutable_words =
+                op_from_ib || work.copy != nullptr || use_staged_span;
+            const u32* const base_words = op_from_ib ? plan.ib_words.data() : work.dcb.data();
+            const u32 total_words =
+                op_from_ib ? u32(plan.ib_words.size()) : u32(work.dcb.size());
+            const u32* const span_ptr =
+                use_staged_span
+                    ? (plan.aux_words.data() + span_aux_off)
+                    : (have_immutable_words ? (base_words + sp.dcb_off) : nullptr);
+            const u32 max_rem =
+                use_staged_span ? (next_aux_off - span_aux_off) : (total_words - sp.dcb_off);
+            BineGvdSpanInfo span_info{};
+            void* span_handle = nullptr;
+            if (!op_from_ib && work.direct_spans != nullptr) {
+                span_handle = BinePs4::GameVk()->try_take_submit_span(
+                    work.direct_spans, &work.next_direct_span, sp.dcb_off, span_ptr, max_rem,
+                    &span_info);
+            } else {
+                span_handle = BinePs4::GameVk()->try_take_span(
+                    op.a0, span_ptr, max_rem, work.stamp, &span_info);
+            }
+            bool executed = false;
+            if (span_handle != nullptr) {
+                if (rasterizer != nullptr &&
+                    BinePs4::GameVk()->try_execute_span(
+                        rasterizer, this, regs.reg_array.data(), Gcn::Regs::NumRegs,
+                        span_handle, &span_info) != 0) {
+                    executed = true;
+                    BinePs4::Render()->rasterizer_note_stream_work(rasterizer, 0u);
+                    for (u32 pi = 0; pi < span_info.preamble_delta_count; ++pi) {
+                        const u32 word = span_info.preamble_deltas[pi].word;
+                        if (word < Gcn::Regs::NumRegs) {
+                            FastMarkWords(pipe_dirty, gfx_touched, word, 1);
+                        }
+                    }
+                    advance_reg_checksum(op_slice, sp.dcb_off + sp.dwords);
+                    if (hash && !op_from_ib && top) {
+                        for (u32 d = 0; d < span_info.draws; ++d) {
+                            (void)BinePs4::Render()->draw_prep_next_draw(rasterizer);
+                        }
+                    }
+                    if (BinePs4::GameVk()->report_enabled() != 0) {
+                        BinePs4::GameVk()->note_dcb_dwords_skipped(sp.dwords);
+                    }
+                    BinePs4::GameVk()->release_unused_span(span_handle);
+                } else {
+                    BinePs4::GameVk()->release_unused_span(span_handle);
+                }
+            }
+            if (!executed) {
+                if (rasterizer != nullptr) {
+                    BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
+                }
+                const u32* fallback_ptr = span_ptr;
+                u32 fallback_rem = max_rem;
+                bool can_fallback = have_immutable_words;
+                if (!can_fallback && !op_from_ib && sp.dcb_off + sp.dwords <= work.dcb.size()) {
+                    const u32* const live_ptr = work.dcb.data() + sp.dcb_off;
+                    const u32 first_type = live_ptr[0] >> 30;
+                    if (first_type == 2u || first_type == 3u) {
+                        fallback_ptr = live_ptr;
+                        fallback_rem = u32(work.dcb.size()) - sp.dcb_off;
+                        can_fallback = true;
+                    }
+                }
+                if (can_fallback) {
+                    Level synth_level =
+                        use_staged_span
+                            ? Level{fallback_ptr,
+                                    fallback_ptr,
+                                    fallback_ptr + fallback_rem,
+                                    0,
+                                    hash && top,
+                                    true,
+                                    nullptr,
+                                    0,
+                                    0,
+                                    reinterpret_cast<const u32*>(op.a0),
+                                    work.stamp,
+                                    {}}
+                            : make_op_level(op);
+                    synth_level.at = fallback_ptr;
+                    const u32* const span_end = fallback_ptr + sp.dwords;
+                    while (synth_level.at < span_end) {
+                        const u32 shdr = *synth_level.at;
+                        if ((shdr >> 30) == 2u) {
+                            ++synth_level.at;
+                            continue;
+                        }
+                        const u32 sbw = Header{shdr}.BodyWords();
+                        BbGnmShadow::SetPortTaskContext(work.stamp,
+                                                        GuestPacket(synth_level, synth_level.at));
+                        (void)Graphics<Profile>(work, synth_level, synth_level.at, sbw);
+                        synth_level.at += 1u + sbw;
+                    }
+                    work.zero_cp_hashed_slice = op_slice;
+                    work.zero_cp_hashed_off = sp.dcb_off + sp.dwords;
+                    work.zero_cp_skip_reg_dcb_off = sp.dcb_off + sp.dwords;
+                }
+                // When `work.copy == nullptr`, leaving `zero_cp_skip_reg_dcb_off == ~0u` lets the
+                // immediately following `ApplyRegSegment` + `ApplyExtentSegment` ops conserve
+                // `cp.regs` and `last_cb/db_extent` without dereferencing reused guest ring memory.
+            }
+            break;
+        }
+
+        case ZeroCp::PlanOpKind::DispatchDirect:
+        case ZeroCp::PlanOpKind::DispatchIndirect:
+        case ZeroCp::PlanOpKind::DrawIndirect:
+        case ZeroCp::PlanOpKind::InlinePredicatedDraw:
+        case ZeroCp::PlanOpKind::InlineDraw:
+        case ZeroCp::PlanOpKind::EventWriteOcclusion:
+        case ZeroCp::PlanOpKind::EventWriteEos:
+        case ZeroCp::PlanOpKind::EventWriteEop:
+        case ZeroCp::PlanOpKind::ReleaseMem:
+        case ZeroCp::PlanOpKind::DmaData:
+        case ZeroCp::PlanOpKind::WriteDataInline:
+        case ZeroCp::PlanOpKind::CopyData:
+        case ZeroCp::PlanOpKind::MemSemaphoreSignal:
+        case ZeroCp::PlanOpKind::WaitRegMem:
+        case ZeroCp::PlanOpKind::PrepareFlip:
+        case ZeroCp::PlanOpKind::MarkerOp:
+        case ZeroCp::PlanOpKind::SetPredication: {
+            static const bool zcp_repaired_draws = bb_env_on("BB_REPAIRED_DRAWS");
+            skip_repaired_work = work.copy && work.copy->repaired && !zcp_repaired_draws;
+            const u32 aux_off =
+                (work.zero_cp_op_cursor < plan.op_aux_offs.size())
+                    ? plan.op_aux_offs[work.zero_cp_op_cursor]
+                    : ~0u;
+            const bool have_staged_pkt = (aux_off != ~0u && aux_off < plan.aux_words.size());
+            const u32* const pkt =
+                have_staged_pkt
+                    ? (plan.aux_words.data() + aux_off)
+                    : ((op_from_ib ? plan.ib_words.data() : work.dcb.data()) + op.dcb_off);
+            const u32 bw = Header{pkt[0]}.BodyWords();
+            const u32* const body = pkt + 1u;
+            u64 gva = 0;
+            if (op_slice < plan.walk_slices.size()) {
+                const auto& ws = plan.walk_slices[op_slice];
+                gva = ws.ib_frame_guest_va + u64(op.dcb_off - ws.ib_frame_off) * sizeof(u32);
+            } else {
+                const u32* const guest_base = work.copy ? work.copy->guest_dcb : work.dcb.data();
+                gva = reinterpret_cast<u64>(guest_base + op.dcb_off);
+            }
+            const auto prepare_self_op = [&](Op raw_op, bool is_noop_dma = false,
+                                           bool keep_pending_batch = false) -> bool {
+                advance_reg_checksum(op_slice, op.dcb_off);
+                if (rasterizer != nullptr && !keep_pending_batch) {
+                    BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
+                }
+                BbGnmShadow::SetPortTaskContext(work.stamp, gva);
+                const bool is_retry = (work.waiting_at != nullptr && work.waiting_at == pkt);
+                if (!is_retry && rasterizer != nullptr && !Pipelined(raw_op) && !is_noop_dma) {
+                    BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(raw_op));
+                }
+                work.waiting_at = nullptr;
+                if (rasterizer != nullptr && raw_op != Op::DrawIndex2 &&
+                    raw_op != Op::DrawIndexOffset2 && raw_op != Op::DrawIndexAuto) {
+                    BinePs4::Render()->rasterizer_flush_post_thread(rasterizer);
+                }
+                return is_retry;
+            };
+            bool count_non_draw = true;
+            switch (op.kind) {
+            case ZeroCp::PlanOpKind::DispatchDirect: {
+                (void)prepare_self_op(Op::DispatchDirect);
+                if (!skip_repaired_work) {
+                    auto& cs = GetCsRegs();
+                    cs.dim_x = u32(op.a0);
+                    cs.dim_y = u32(op.a0 >> 32);
+                    cs.dim_z = op.aux0;
+                    cs.dispatch_initiator = op.aux1;
+                    if (rasterizer && (cs.dispatch_initiator & 1u)) {
+                        const void* at = reinterpret_cast<const void*>(gva);
+                        ScopeMarker(rasterizer, "gfx:{}:DispatchDirect", fmt::make_format_args(at),
+                                    [&] {
+                                        BinePs4::Render()->rasterizer_dispatch_direct(rasterizer,
+                                                                                      nullptr, 0);
+                                    });
+                    }
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::DispatchIndirect: {
+                (void)prepare_self_op(Op::DispatchIndirect);
+                if (!skip_repaired_work && rasterizer && (GetCsRegs().dispatch_initiator & 1u)) {
+                    const void* at = reinterpret_cast<const void*>(gva);
+                    ScopeMarker(rasterizer, "gfx:{}:DispatchIndirect", fmt::make_format_args(at),
+                                [&] {
+                                    BinePs4::Render()->rasterizer_dispatch_indirect(
+                                        rasterizer, indirect_args_addr, op.aux0, 3 * sizeof(u32),
+                                        nullptr, 0);
+                                });
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::DrawIndirect: {
+                count_non_draw = false;
+                const Op dop = static_cast<Op>(op.flags);
+                (void)prepare_self_op(dop);
+                if (!skip_repaired_work && rasterizer != nullptr) {
+                    const auto draw = DrawIndirect::From(body, bw);
+                    const bool indexed = dop != Op::DrawIndirect && dop != Op::DrawIndirectMulti;
+                    u32 stride = indexed ? 20u : 16u;
+                    u32 count = 1u;
+                    u64 count_address = 0u;
+                    if (dop == Op::DrawIndirectMulti || dop == Op::DrawIndexIndirectMulti) {
+                        count = draw.Count();
+                        stride = draw.Stride();
+                    } else if (dop == Op::DrawIndexIndirectCountMulti) {
+                        count = draw.MaxCount();
+                        stride = draw.CountStride();
+                        count_address = draw.CountInMemory() ? draw.CountAddress() : 0u;
+                    }
+                    NoteReadyTargets();
+                    const void* at = reinterpret_cast<const void*>(gva);
+                    ScopeMarker(rasterizer, "gfx:{}:DrawIndirect", fmt::make_format_args(at), [&] {
+                        BinePs4::Render()->rasterizer_draw_indirect(
+                            rasterizer, indexed ? 1 : 0, indirect_args_addr, draw.DataOffset(),
+                            stride, count, count_address, draw.BaseVertexLoc(),
+                            draw.StartInstanceLoc(), gva, work.stamp);
+                    });
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::InlinePredicatedDraw:
+        case ZeroCp::PlanOpKind::InlineDraw: {
+                count_non_draw = false;
+                const Op dop = static_cast<Op>(op.aux0);
+                const u64 draw_gva = op.a0 != 0 ? op.a0 : gva;
+                (void)prepare_self_op(dop);
+                if (rasterizer != nullptr) {
+                    void* prepared = (hash && !op_from_ib && top)
+                                         ? BinePs4::Render()->draw_prep_next_draw(rasterizer)
+                                         : nullptr;
+                    if (!skip_repaired_work) {
+                        if (BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
+                            const u64 dcb_lo = reinterpret_cast<u64>(guest_dcb);
+                            const u64 dcb_hi = dcb_lo + u64(work.dcb.size()) * sizeof(u32);
+                            if (op_slice < plan.walk_slices.size() &&
+                                plan.walk_slices[op_slice].depth != 0) {
+                                const auto& ws = plan.walk_slices[op_slice];
+                                const u64 ib_lo = ws.ib_frame_guest_va;
+                                const u64 ib_hi = ib_lo + u64(ws.ib_frame_dwords) * sizeof(u32);
+                                BinePs4::Render()->rasterizer_set_direct_cb_ranges(
+                                    rasterizer, dcb_lo, dcb_hi, ib_lo, ib_hi);
+                            } else {
+                                BinePs4::Render()->rasterizer_set_direct_cb_ranges(
+                                    rasterizer, dcb_lo, dcb_hi, 0, 0);
+                            }
+                        }
+                        NoteReadyTargets();
+                        const void* at = reinterpret_cast<const void*>(draw_gva);
+                        if (dop == Op::DrawIndex2) {
+                            ScopeMarker(
+                                rasterizer, "gfx:{}:DrawIndex2", fmt::make_format_args(at), [&] {
+                                    BinePs4::Render()->rasterizer_draw(
+                                        rasterizer, 1, 0, prepared, draw_gva, work.stamp,
+                                        regs.reg_array.data(), Gcn::Regs::NumRegs);
+                                });
+                        } else if (dop == Op::DrawIndexOffset2) {
+                            const u32 idx_off = bw >= 2u ? body[1] : 0u;
+                            ScopeMarker(
+                                rasterizer, "gfx:{}:DrawIndexOffset2", fmt::make_format_args(at),
+                                [&] {
+                                    BinePs4::Render()->rasterizer_draw(
+                                        rasterizer, 1, idx_off, prepared, draw_gva, work.stamp,
+                                        regs.reg_array.data(), Gcn::Regs::NumRegs);
+                                });
+                        } else {
+                            ScopeMarker(
+                                rasterizer, "gfx:{}:DrawIndexAuto", fmt::make_format_args(at), [&] {
+                                    BinePs4::Render()->rasterizer_draw(
+                                        rasterizer, 0, 0, prepared, draw_gva, work.stamp,
+                                        regs.reg_array.data(), Gcn::Regs::NumRegs);
+                                });
+                        }
+                    }
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::EventWriteOcclusion: {
+                static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                const bool can_keep =
+                    keep_dma &&
+                    (IsNonOcclusionEventWrite(body, bw) ||
+                     (rasterizer != nullptr && BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
+                      BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
+                      BinePs4::Render()->rasterizer_can_batch_occlusion_event(
+                          rasterizer, nullptr, 0) != 0));
+                (void)prepare_self_op(Op::EventWrite, false, can_keep);
+                const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
+                const VAddr occ_addr = op.a0;
+                BbGnmAdmitContracts::NoteGpuCommandWrite(occ_addr, u64(num_counter_pairs) * 16u);
+                if (rasterizer && BinePs4::Render()->rasterizer_occlusion_translated() != 0) {
+                    if (BinePs4::GameVk()->occlusion_batch_enabled() == 0 ||
+                        BinePs4::Render()->rasterizer_enqueue_pending_game_vk_occlusion(
+                            rasterizer, occ_addr, num_counter_pairs) == 0) {
+                        const Tasks::ZpassEvent zpass{occ_addr, num_counter_pairs};
+                        BinePs4::Render()->rasterizer_run_in_order(
+                            rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::ZpassDoneTask),
+                            &zpass, sizeof(zpass), BinePs4::Toggle::PipelinedMemoryWrites, 0);
+                    }
+                } else {
+                    constexpr u64 Valid = 0x8000000000000000ull;
+                    constexpr u64 StepCnt = 0x2FFFFFFull;
+                    auto* counters = reinterpret_cast<u64*>(occ_addr);
+                    for (u32 ci = 0; ci < num_counter_pairs; ++ci, counters += 2) {
+                        *counters = pixel_counter | Valid;
+                        if (rasterizer) {
+                            BinePs4::Render()->rasterizer_note_late_command_write(
+                                rasterizer, reinterpret_cast<VAddr>(counters), counters,
+                                sizeof(u64));
+                        }
+                    }
+                    pixel_counter += StepCnt;
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::EventWriteEos: {
+                (void)prepare_self_op(Op::EventWriteEos);
+                const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
+                const auto eos = EventWriteEos::From(body);
+                if (BbFreeCheck::Enabled()) {
+                    const auto* gptr = reinterpret_cast<const u32*>(gva);
+                    BbFreeCheck::NoteFenceDecoded(eos.Address(), eos.Value(), gptr, gptr, work.seq);
+                }
+                BbGnmAdmitContracts::NoteGpuCommandWrite(eos.Address(), 16);
+                if (rasterizer &&
+                    BinePs4::Render()->rasterizer_run_in_order(
+                        rasterizer,
+                        reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::EventWriteEosTask), &eos,
+                        sizeof(eos), BinePs4::Toggle::PipelinedTasks, 0) != 0) {
+                    NotePendingEos(eos);
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::EventWriteEop: {
+                (void)prepare_self_op(Op::EventWriteEop);
+                const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
+                const auto eop = EventWriteEop::From(body);
+                if (BbFreeCheck::Enabled()) {
+                    const auto* gptr = reinterpret_cast<const u32*>(gva);
+                    BbFreeCheck::NoteFenceDecoded(eop.Address(), eop.Value(), gptr, gptr, work.seq);
+                }
+                if (eop.Data() != DataSel::None) {
+                    BbGnmAdmitContracts::NoteGpuCommandWrite(
+                        eop.Address(), eop.Data() == DataSel::Data32 ? 4 : 8);
+                }
+                if (!rasterizer) {
+                    Tasks::SignalEop(eop, 0);
+                } else if (BinePs4::Render()->rasterizer_run_in_order(
+                               rasterizer,
+                               reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::EventWriteEopTask),
+                               &eop, sizeof(eop), BinePs4::Toggle::PipelinedTasks, 0) != 0) {
+                    NotePendingEop(eop);
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::ReleaseMem: {
+                (void)prepare_self_op(Op::ReleaseMem);
+                const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
+                const auto release = ReleaseMem::From(body);
+                ReleaseMemory(release, 0u);
+                if (release.Data() == DataSel::Data32 || release.Data() == DataSel::Data64) {
+                    DropReachedFences();
+                    NotePending(release.Address(), release.Value64(),
+                                release.Data() == DataSel::Data32 ? 4 : 8, true);
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::DmaData: {
+                const auto dma = DmaData::From(body);
+                static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                static const bool defer_prepass_dma =
+                    bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
+                const bool noop_dma = dma.DstLow() == 0x3022C || IsNoOpDmaData(body, bw);
+                const bool keep_open =
+                    keep_dma && (IsNoOpDmaData(body, bw) ||
+                                 (defer_prepass_dma && dma.DstIsMemory() && !dma.DstRegister()));
+                (void)prepare_self_op(Op::DmaData, noop_dma, keep_open);
+                const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
+                if (dma.DstLow() != 0x3022C && rasterizer != nullptr) {
+                    if (BbCeStats::Enabled() && dma.DstIsMemory()) {
+                        BbCeStats::NoteWrite(BbCeStats::Dma, dma.DstAddress(), dma.Bytes());
+                    }
+                    if (dma.SrcIsMemory()) {
+                        BinePs4::Render()->rasterizer_note_pending_read(
+                            rasterizer, dma.SrcAddress(), dma.Bytes());
+                    }
+                    if (dma.DstIsMemory()) {
+                        BbGnmAdmitContracts::NoteGpuCommandWrite(dma.DstAddress(), dma.Bytes());
+                        BbGameAsync::BeginGpuMemWrite();
+                        BinePs4::ChunkEpoch::Bump(dma.DstAddress(), dma.Bytes());
+                    }
+                    const bool queued =
+                        BinePs4::Render()->rasterizer_run_in_order(
+                            rasterizer,
+                            reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::DmaDataTask), &dma,
+                            sizeof(dma), BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0;
+                    if (dma.DstIsMemory()) {
+                        BbGameAsync::EndGpuMemWrite();
+                    }
+                    if (queued && dma.DstIsMemory()) {
+                        BinePs4::Render()->rasterizer_note_pending_gpu_write(
+                            rasterizer, dma.DstAddress(), dma.Bytes());
+                    }
+                    if (dma.DstIsMemory()) {
+                        BinePs4::Render()->rasterizer_note_copy_into_memory(
+                            rasterizer, dma.DstAddress(), dma.Bytes());
+                    }
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::WriteDataInline: {
+                (void)prepare_self_op(Op::WriteData);
+                const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
+                const VAddr address = op.a0;
+                const u32 bytes = op.aux0;
+                const u32* values = WriteData::Data(body);
+                BbGnmAdmitContracts::NoteGpuCommandWrite(address, bytes);
+                if (!rasterizer) {
+                    BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
+                    BbGameAsync::BeginGpuMemWrite();
+                    BinePs4::ChunkEpoch::Bump(address, bytes);
+                    std::memcpy(reinterpret_cast<void*>(address), values, bytes);
+                    BbGameAsync::EndGpuMemWrite();
+                } else {
+                    if (BbCeStats::Enabled()) {
+                        BbCeStats::NoteWrite(BbCeStats::WriteData, address, bytes);
+                    }
+                    BbWriteLog::NoteIntent(address, values, bytes, BbWriteLog::WriteDataIntent);
+                    WatchCommandWrite("WriteData", address, bytes, values);
+                    BbGameAsync::BeginGpuMemWrite();
+                    BinePs4::ChunkEpoch::Bump(address, bytes);
+                    const bool queued =
+                        BinePs4::Render()->rasterizer_run_in_order(
+                            rasterizer,
+                            reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::WriteDataTask), pkt,
+                            (bw + 1u) * sizeof(u32), BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0;
+                    BbGameAsync::EndGpuMemWrite();
+                    if (queued) {
+                        NotePendingWrite(address, values, bytes);
+                        BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, address,
+                                                                             bytes);
+                    }
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::CopyData: {
+                (void)prepare_self_op(Op::CopyData);
+                const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
+                CopyData(body);
+                break;
+            }
+            case ZeroCp::PlanOpKind::MemSemaphoreSignal: {
+                (void)prepare_self_op(Op::MemSemaphore);
+                const auto semaphore = MemSemaphore::From(body);
+                BbGnmAdmitContracts::NoteGpuCommandWrite(
+                    reinterpret_cast<u64>(semaphore.Address()), sizeof(u64));
+                if (rasterizer && MemSemaphoreInOrder()) {
+                    BinePs4::Render()->rasterizer_run_in_order(
+                        rasterizer,
+                        reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::MemSemaphoreSignalTask),
+                        &semaphore, sizeof(semaphore), BinePs4::Toggle::PipelinedTasks, 0);
+                } else {
+                    semaphore.Signal();
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::WaitRegMem: {
+                const bool is_retry = prepare_self_op(Op::WaitRegMem);
+                if (!WaitRegMemGraphics(work, body, is_retry)) {
+                    work.waiting_at = pkt;
+                    return Status::Wait;
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::PrepareFlip: {
+                (void)prepare_self_op(Op::Nop);
+                if (rasterizer) {
+                    BinePs4::Render()->rasterizer_run_in_order(
+                        rasterizer, reinterpret_cast<BineRastInOrderTaskFn>(&Tasks::FlipTask), pkt,
+                        sizeof(u32), BinePs4::Toggle::PipelinedMemoryWrites, 0);
+                } else {
+                    BbIrq::Raise(BbIrq::Line::GfxFlip);
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::MarkerOp: {
+                (void)prepare_self_op(Op::Nop);
+                if (guest_markers_enabled && rasterizer && bw >= 2u) {
+                    if (body[0] == NopPayload::MarkerPush ||
+                        body[0] == NopPayload::ColorMarkerPush) {
+                        const u32 mbytes = (bw - 1u) * 2u;
+                        const std::string label{reinterpret_cast<const char*>(body + 1), mbytes};
+                        if (body[0] == NopPayload::MarkerPush) {
+                            BinePs4::Render()->rasterizer_scope_marker_begin(rasterizer,
+                                                                             label.c_str(), 1);
+                        } else {
+                            u32 color = 0;
+                            std::memcpy(&color, reinterpret_cast<const u8*>(body + 1) + mbytes,
+                                        sizeof(color));
+                            BinePs4::Render()->rasterizer_scoped_marker_insert_color(
+                                rasterizer, label.c_str(), color, 1);
+                        }
+                    } else if (body[0] == NopPayload::MarkerPop) {
+                        BinePs4::Render()->rasterizer_scope_marker_end(rasterizer, 1);
+                    }
+                }
+                break;
+            }
+            case ZeroCp::PlanOpKind::SetPredication: {
+                (void)prepare_self_op(Op::SetPredication);
+                const auto set = SetPredication::From(body);
+                if (set.Operation() == SetPredication::Clear) {
+                    predication.active = false;
+                    predication.tests.clear();
+                } else {
+                    if (!set.Continue() || !predication.active) {
+                        predication.tests.clear();
+                    }
+                    predication.tests.push_back({u32(set.Operation()), set.Address()});
+                    predication.active = true;
+                    predication.evaluated = false;
+                    predication.draw_if_true = set.DrawIfTrue();
+                    predication.hint_no_wait = set.HintNoWait();
+                }
+                break;
+            }
+            default:
+                break;
+            }
+            work.zero_cp_hashed_slice = op_slice;
+            work.zero_cp_hashed_off = op.dcb_off + 1u + bw;
+            if (count_non_draw && BinePs4::GameVk()->report_enabled() != 0) {
+                BinePs4::GameVk()->note_dcb_dwords_non_draw(1u + bw);
+            }
+            break;
+        }
+        }
+    }
+
+    advance_reg_checksum(u32(plan.walk_slices.size()), ~0u);
+
+    // Conservation of final Constant Engine state (`constant_ram` + `cblock`).
+    if (plan.final_ce_ram) {
+        std::memcpy(constant_ram.data(), plan.final_ce_ram->data(), constant_ram.size());
+    }
+    cblock.ce_dst_base = plan.final_ce_dst_base;
+    cblock.ce_count = plan.final_ce_count;
+    cblock.de_count = plan.final_ce_count != 0u || plan.final_de_count != 0u ? plan.final_de_count : 0u;
+    work.ce_started = false;
+
+    EndGraphics<Profile>(work);
+    return Status::Done;
+}
+
 CommandProcessor::Status CommandProcessor::RunGraphics(Work& work) {
+    if (work.zero_cp_plan && work.zero_cp_plan->Covered() && ZeroCp::AssemblerSwitchOn() &&
+        !Pm4SelfTest::Enabled() && BinePs4::GameVk()->verify_mode() == 0) {
+        return ProfilePm4() ? RunZeroCpPlan<true>(work) : RunZeroCpPlan<false>(work);
+    }
+    if (work.zero_cp_plan && work.zero_cp_plan->Covered() && ZeroCp::AssemblerDryRun()) {
+        if (!work.started && !work.dry_run_pre) {
+            auto pre = std::make_unique<Work::DryRunPreState>();
+            pre->regs = regs;
+            pre->cs = queues[GfxQueueId].cs_state;
+            pre->cb = last_cb_extent;
+            pre->db = last_db_extent;
+            pre->indirect = indirect_args_addr;
+            pre->ce = std::make_unique<ZeroCp::ZeroCpCeState>();
+            std::memcpy(pre->ce->constant_ram.data(), constant_ram.data(), constant_ram.size());
+            pre->ce->ce_dst_base = cblock.ce_dst_base;
+            work.dry_run_pre = std::move(pre);
+        }
+        const Status st = ProfilePm4() ? RunGraphicsImpl<true>(work) : RunGraphicsImpl<false>(work);
+        if (st == Status::Done && work.dry_run_pre) {
+            const auto& pre = *work.dry_run_pre;
+            VerifyZeroCpDryRun(work, pre.regs, pre.cs, pre.cb, pre.db, pre.indirect, *pre.ce);
+            work.dry_run_pre.reset();
+        }
+        return st;
+    }
     return ProfilePm4() ? RunGraphicsImpl<true>(work) : RunGraphicsImpl<false>(work);
 }
 
@@ -693,10 +1631,10 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
             // The skipped span's packets are walked normally in verify mode; the walk reaching
             // its end must leave the registers the recorder predicted.
             BinePs4::GameVk()->verify_check(level.at, regs.reg_array.data(),
-                                             u32(regs.reg_array.size()));
+                                             Gcn::Regs::NumRegs);
         }
         if (BinePs4::GameVk()->enabled() != 0 && work.waiting_at != level.at &&
-            BinePs4::GameVk()->verify_armed() == 0) {
+            BinePs4::GameVk()->verify_armed() == 0 && !(work.copy && work.copy->repaired)) {
             const u32 hdr_type = level.at[0] >> 30;
             const bool range_skip = BinePs4::GameVk()->range_skip_enabled() != 0;
             const bool verify_mode = BinePs4::GameVk()->verify_mode() != 0;
@@ -717,7 +1655,7 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
             } else if (hdr_type == 3) {
                 const Op span_op = Header{level.at[0]}.Opcode();
                 try_span = (span_op == Op::DrawIndex2 || span_op == Op::DrawIndexOffset2 ||
-                            span_op == Op::DrawIndexAuto);
+                            span_op == Op::DrawIndexAuto || span_op == Op::EventWrite);
             }
             if (try_span) {
                 BineGvdSpanInfo span{};
@@ -748,7 +1686,7 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                         BinePs4::GameVk()->release_unused_span(span_handle);
                     } else if (BinePs4::GameVk()->try_execute_span(
                                    rasterizer, this, regs.reg_array.data(),
-                                   u32(regs.reg_array.size()), span_handle, &span) != 0) {
+                                   Gcn::Regs::NumRegs, span_handle, &span) != 0) {
                         // BB_STREAM_SUBMIT: a span joined or opened the run this submission records;
                         // a rejected one falls back to the inline draw below, which notes its own.
                         BinePs4::Render()->rasterizer_note_stream_work(rasterizer, 0u);
@@ -791,12 +1729,15 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                                     gfx_reg_checksum =
                                         HashRegisterPacket(gfx_reg_checksum, span_at, words + 1);
                                 }
-                                if (Header{packet_header}.Opcode() == Op::SetContextReg) {
+                                if (Header{packet_header}.Opcode() == Op::SetContextReg &&
+                                    words >= 2u &&
+                                    IsTargetHintReg(Bank::Context + (span_at[1] & 0xFFFFu))) {
                                     SetContextRegHints(span_at + 1, words);
                                 }
                                 span_at += 1 + words;
                             }
                         }
+                        bool delta_reg_changed = false;
                         for (u32 di = 0; di < span.delta_count; ++di) {
                             const u32 word = span.deltas[di].word;
                             const u32 value = span.deltas[di].value;
@@ -805,6 +1746,9 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                             }
                             regs.reg_array[word] = value;
                             FastMarkWords(pipe_dirty, gfx_touched, word, 1);
+                            delta_reg_changed = true;
+                        }
+                        if (delta_reg_changed) {
                             ++reg_gen;
                         }
                         if (span.has_index_base != 0 &&
@@ -833,11 +1777,13 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                                 (void)BinePs4::Render()->draw_prep_next_draw(rasterizer);
                             }
                         }
+                        const u32 skipped_dwords = span.dwords;
                         if (BinePs4::GameVk()->report_enabled() != 0) {
-                            BinePs4::GameVk()->note_dcb_dwords_skipped(span.dwords);
+                            BinePs4::GameVk()->note_dcb_dwords_skipped(skipped_dwords);
                         }
-                        NoteJump(level.last_jump, JumpInfo::Kind::Span, level.at, span.dwords);
-                        level.at += span.dwords;
+                        BinePs4::GameVk()->release_unused_span(span_handle);
+                        NoteJump(level.last_jump, JumpInfo::Kind::Span, level.at, skipped_dwords);
+                        level.at += skipped_dwords;
                         level.prev_at = nullptr;
                         continue;
                     } else {
@@ -905,18 +1851,30 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                                 body[0] != NopPayload::ColorMarkerPush &&
                                 body[0] != NopPayload::MarkerPop);
                         break;
-                    case Op::EventWrite:
-                        keep = IsNonOcclusionEventWrite(body, words) ||
-                               (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
-                                BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
-                                BinePs4::Render()->rasterizer_can_batch_occlusion_event(
-                                    rasterizer, nullptr, 0) != 0);
+                    case Op::EventWrite: {
+                        static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                        keep = keep_dma &&
+                               (IsNonOcclusionEventWrite(body, words) ||
+                                (BinePs4::GameVk()->occlusion_batch_enabled() != 0 &&
+                                 BinePs4::Render()->rasterizer_occlusion_translated() != 0 &&
+                                 BinePs4::Render()->rasterizer_can_batch_occlusion_event(
+                                     rasterizer, nullptr, 0) != 0));
                         break;
-                    case Op::DmaData:
-                        // A copy to the ignored 0x3022C dummy destination is inert; any other
-                        // DMA copy advances GPU memory and ends the run.
-                        keep = IsNoOpDmaData(body, words);
+                    }
+                    case Op::DmaData: {
+                        // A copy to the ignored 0x3022C dummy destination is inert; when
+                        // BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA=1, guest-memory DMAs keep the
+                        // pending batch open here and let Rasterizer::FillBuffer/CopyBuffer
+                        // flush only if the range hazards an active target or accumulated read.
+                        static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
+                        static const bool defer_prepass_dma =
+                            bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
+                        const bool mem_dma = defer_prepass_dma && words >= 5u &&
+                                             DmaData::From(body, words).DstIsMemory() &&
+                                             !DmaData::From(body, words).DstRegister();
+                        keep = keep_dma && (IsNoOpDmaData(body, words) || mem_dma);
                         break;
+                    }
                     default:
                         break;
                     }
@@ -1292,6 +2250,12 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         }
         break;
     }
+    case Op::ReleaseMem: {
+        const BinePs4::GameVkProfScope bine_event_prof{BineVkProf::Bucket::EventBarrier};
+        const auto release = ReleaseMem::From(body);
+        ReleaseMemory(release, 0u);
+        break;
+    }
     case Op::DmaData: {
         const BinePs4::GameVkProfScope bine_dma_prof{BineVkProf::Bucket::DmaCopy};
         const auto dma = DmaData::From(body);
@@ -1629,15 +2593,29 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
                     reinterpret_cast<u64>(guest), submit_stamp);
             }
             BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
-                                     regs.reg_array.data(), ready_admitted, submit_stamp);
+                                     regs, ready_admitted, submit_stamp);
         }
         if (BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
+            u64 dcb_lo = 0;
+            u64 dcb_hi = 0;
+            if (!queues[0].works.empty() && queues[0].works.front() != nullptr) {
+                const Work& root_work = *queues[0].works.front();
+                const u32* guest_dcb =
+                    root_work.copy ? root_work.copy->guest_dcb : root_work.dcb.data();
+                dcb_lo = reinterpret_cast<u64>(guest_dcb);
+                dcb_hi = dcb_lo + u64(root_work.dcb.size()) * sizeof(u32);
+            } else if (level.depth == 0) {
+                dcb_lo = reinterpret_cast<u64>(level.guest_begin);
+                dcb_hi = dcb_lo + u64(level.end - level.begin) * sizeof(u32);
+            }
             if (level.depth == 0) {
-                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, 0, 0, 0, 0);
+                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, dcb_lo, dcb_hi, 0,
+                                                                   0);
             } else {
                 const u64 ib_lo = reinterpret_cast<u64>(level.guest_begin);
                 const u64 ib_hi = ib_lo + u64(level.end - level.begin) * sizeof(u32);
-                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, 0, 0, ib_lo, ib_hi);
+                BinePs4::Render()->rasterizer_set_direct_cb_ranges(rasterizer, dcb_lo, dcb_hi,
+                                                                   ib_lo, ib_hi);
             }
         }
         NoteReadyTargets();
@@ -1646,7 +2624,7 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
             ScopeMarker(rasterizer, "gfx:{}:DrawIndex2", fmt::make_format_args(at), [&] {
                 BinePs4::Render()->rasterizer_draw(rasterizer, 1, 0, prepared, guest_draw_addr,
                                                    submit_stamp, regs.reg_array.data(),
-                                                   u32(regs.reg_array.size()));
+                                                   Gcn::Regs::NumRegs);
             });
             break;
         case Op::DrawIndexOffset2:
@@ -1654,14 +2632,14 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
                 BinePs4::Render()->rasterizer_draw(rasterizer, 1, body[1], prepared,
                                                    guest_draw_addr, submit_stamp,
                                                    regs.reg_array.data(),
-                                                   u32(regs.reg_array.size()));
+                                                   Gcn::Regs::NumRegs);
             });
             break;
         default:
             ScopeMarker(rasterizer, "gfx:{}:DrawIndexAuto", fmt::make_format_args(at), [&] {
                 BinePs4::Render()->rasterizer_draw(rasterizer, 0, 0, prepared, guest_draw_addr,
                                                    submit_stamp, regs.reg_array.data(),
-                                                   u32(regs.reg_array.size()));
+                                                   Gcn::Regs::NumRegs);
             });
             break;
         }
@@ -1716,7 +2694,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         // BB_VO_LABEL_DRAIN=0: no catch-up when the buffer is free already (the recording side
         // keeps working on the frame while this thread decodes the next one).
         static const bool drain_free = !bb_env_off("BB_VO_LABEL_DRAIN");
-        if (rasterizer && (drain_free || !wait.Test(regs.reg_array.data()))) {
+        if (rasterizer && (drain_free || !(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register()))))) {
             BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
         }
         if (stats) {
@@ -1725,7 +2703,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         {
             const BinePs4::GameVkProfScope bine_wait_label_prof{
                 BineVkProf::Bucket::WaitLabel};
-            vo_port->WaitVoLabel([&] { return wait.Test(regs.reg_array.data()); });
+            vo_port->WaitVoLabel([&] { return (wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register()))); });
         }
         return true;
     }
@@ -1740,7 +2718,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     }
     if (!retry) {
         work.wait_start = std::chrono::steady_clock::now();
-        work.wait_met_at_once = wait.Test(regs.reg_array.data());
+        work.wait_met_at_once = (wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register())));
     }
     // A repaired buffer (RepairSubmittedCopy) may hold a wait made of a cut packet's remains,
     // waiting for a value that never comes (laptop: the queue stood still for good): it is passed
@@ -1751,7 +2729,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     const bool bad_eop_recent =
         bad_eop_ms != 0 && BbTime::MonotonicMs() + 1 - bad_eop_ms < 30000;
     if (((work.copy && work.copy->repaired) || bad_eop_recent) &&
-        !wait.Test(regs.reg_array.data())) {
+        !(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register())))) {
         static const auto limit = std::chrono::milliseconds([] {
             const char* env = bb_env("BB_REPAIRED_WAIT_MS");
             return env && *env ? std::atoi(env) : 500;
@@ -1767,7 +2745,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     }
     {
         const BinePs4::GameVkProfScope bine_wait_regmem_prof{BineVkProf::Bucket::WaitRegMem};
-        while (!wait.Test(regs.reg_array.data())) {
+        while (!(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register())))) {
             // The value may come from a fence the recording thread has yet to write: let it catch up
             // before yielding to the other queues.
             if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
@@ -1805,7 +2783,7 @@ void CommandProcessor::CopyData(const u32* body) {
         break;
     case BbCp::CopyData::SrcRegister: {
         const u32 reg = copy.w[1] & 0x3FFFF;
-        if (reg + bytes / 4 <= regs.reg_array.size()) {
+        if (reg + bytes / 4 <= Gcn::Regs::NumRegs) {
             value = regs.reg_array[reg] | (bytes == 8 ? u64(regs.reg_array[reg + 1]) << 32 : 0);
         }
         break;
@@ -2040,12 +3018,14 @@ CommandProcessor::Status CommandProcessor::RunConstantEngine(Work& work) {
         case Op::IncrementCeCounter:
             ++cblock.ce_count;
             break;
-        case Op::WaitOnDeCounterDiff:
-            if (cblock.de_count - cblock.ce_count >= body[0]) {
+        case Op::WaitOnDeCounterDiff: {
+            const u32 ahead = cblock.ce_count - cblock.de_count;
+            if (static_cast<s32>(ahead) >= 0 && ahead >= body[0]) {
                 opcode_prof.Finish(false);
                 return Status::Wait; // the draw engine catches up
             }
             break;
+        }
         case Op::IndirectBufferConst: {
             const auto ib = IndirectBuffer::From(body);
             // The chain bit replaces the constant engine's buffer: the rest of it never runs.

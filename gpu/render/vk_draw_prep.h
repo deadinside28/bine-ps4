@@ -164,6 +164,7 @@ private:
     static constexpr u32 RecentSlots = 128;
     std::array<std::shared_ptr<Submission>, RecentSlots> recent;
     bool gpu_baseline_sent{false}; ///< GPU thread only
+    bool gpu_skipped_submission{false}; ///< GPU thread only: previous submission bypassed Build/Enqueue (Zero-CP)
     std::atomic<u64> gpu_seq{0};
     std::shared_ptr<Submission> current{};
 

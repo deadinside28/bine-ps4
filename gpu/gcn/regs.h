@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport gcn: the GPU's register file as the command processor keeps it: 0xD000 dwords in four
-// banks (config 0x2000, SH 0x2C00, context 0xA000, uconfig 0xC000), the registers the
-// translator reads named at their word index (the comments give the first register of each),
-// the words between them skipped. regs.cpp checks every index.
+// bbport gcn: compact GPU register file over the 0xD000-dword PM4 space in four banks
+// (config 0x2000, SH 0x2C00, context 0xA000, uconfig 0xC000): 28 dense 64-dword subpages
+// (1 792 dwords = 7 168 B = 112 cache lines) with branchless O(1) PM4<->compact translation.
 #pragma once
 
 #include <algorithm>
@@ -11,7 +10,8 @@
 #include <bit>
 #include <bitset>
 #include <cstring>
-#include <cstring>
+#include <span>
+#include <type_traits>
 #include <vector>
 
 #include "gcn/regs_gfx7.inc"
@@ -22,22 +22,146 @@
 
 namespace Gcn {
 
+inline constexpr u32 kSubPageShift = 6;
+inline constexpr u32 kSubPageWords = 1u << kSubPageShift; // 64 dwords = 256 B
+inline constexpr u32 kSubPageMask = kSubPageWords - 1u;   // 63
+inline constexpr u32 kRawNumRegs = 0xD000u;               // 53 248 raw PM4 slots
+inline constexpr u32 kNumSubPages = kRawNumRegs >> kSubPageShift; // 832
+
+// Dense offsets (in dwords) inside Regs::compact_words[]:
+// [0..63]       : sink subpage (absorbs unimplemented holes / unused Config bank)
+// [64..447]     : SH Graphics  0x2C00..0x2D7F (384 dw = 6 subpages)
+// [448..575]    : SH Compute   0x2E00..0x2E7F (128 dw = 2 subpages)
+// [576..1535]   : Context      0xA000..0xA3BF (960 dw = 15 subpages)
+// [1536..1663]  : Uconfig Low  0xC000..0xC07F (128 dw = 2 subpages)
+// [1664..1791]  : Uconfig VGT  0xC200..0xC27F (128 dw = 2 subpages)
+inline constexpr u32 kCompactSinkBase = 0;
+inline constexpr u32 kCompactShGfxBase = 64;
+inline constexpr u32 kCompactShCompBase = 448;
+inline constexpr u32 kCompactCtxBase = 576;
+inline constexpr u32 kCompactUcfg0Base = 1536;
+inline constexpr u32 kCompactUcfg2Base = 1664;
+inline constexpr u32 kCompactNumWords = 1792;
+inline constexpr u32 kCompactNumSubPages = kCompactNumWords >> kSubPageShift; // 28
+inline constexpr u32 kCompactLineWords = 16;                                  // 64 B cache line
+inline constexpr u32 kCompactNumLines = kCompactNumWords / kCompactLineWords; // 112
+
+consteval std::array<u16, kNumSubPages> BuildSubPageBaseTable() {
+    std::array<u16, kNumSubPages> t{};
+    t.fill(u16(kCompactSinkBase));
+    for (u32 i = 0; i < 6; ++i) {
+        t[(0x2C00u >> kSubPageShift) + i] = u16(kCompactShGfxBase + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        t[(0x2E00u >> kSubPageShift) + i] = u16(kCompactShCompBase + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 15; ++i) {
+        t[(0xA000u >> kSubPageShift) + i] = u16(kCompactCtxBase + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        t[(0xC000u >> kSubPageShift) + i] = u16(kCompactUcfg0Base + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        t[(0xC200u >> kSubPageShift) + i] = u16(kCompactUcfg2Base + i * kSubPageWords);
+    }
+    return t;
+}
+
+consteval std::array<u16, kCompactNumSubPages> BuildCompactPageToPm4BaseTable() {
+    std::array<u16, kCompactNumSubPages> inv{};
+    inv[0] = 0;
+    for (u32 i = 0; i < 6; ++i) {
+        inv[(kCompactShGfxBase >> kSubPageShift) + i] = u16(0x2C00u + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        inv[(kCompactShCompBase >> kSubPageShift) + i] = u16(0x2E00u + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 15; ++i) {
+        inv[(kCompactCtxBase >> kSubPageShift) + i] = u16(0xA000u + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        inv[(kCompactUcfg0Base >> kSubPageShift) + i] = u16(0xC000u + i * kSubPageWords);
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        inv[(kCompactUcfg2Base >> kSubPageShift) + i] = u16(0xC200u + i * kSubPageWords);
+    }
+    return inv;
+}
+
+alignas(64) inline constexpr std::array<u16, kNumSubPages> kSubPageBase = BuildSubPageBaseTable();
+alignas(64) inline constexpr std::array<u16, kCompactNumSubPages> kCompactPageToPm4Base =
+    BuildCompactPageToPm4BaseTable();
+
+/// Branchless O(1) PM4 register word -> compact word index [0..1791].
+[[gnu::always_inline]] [[nodiscard]] inline constexpr u32 CompactRegIndex(u32 pm4_word) noexcept {
+    const u32 page = (pm4_word < kRawNumRegs) ? (pm4_word >> kSubPageShift) : 0u;
+    return u32(kSubPageBase[page]) + (pm4_word & kSubPageMask);
+}
+
+/// Branchless O(1) compact word index [0..1791] -> PM4 register word (0 for sink/out-of-range).
+[[gnu::always_inline]] [[nodiscard]] inline constexpr u32 CompactWordToPm4(u32 compact_idx) noexcept {
+    if (compact_idx < kCompactShGfxBase || compact_idx >= kCompactNumWords) {
+        return 0u;
+    }
+    return u32(kCompactPageToPm4Base[compact_idx >> kSubPageShift]) + (compact_idx & kSubPageMask);
+}
+
+/// Transparent PM4-indexed proxy over the 1 792-dword compact register backing array.
+struct RegArrayProxy {
+    u32 words_[kCompactNumWords];
+
+    static inline constexpr u32 kZeroWord = 0u;
+
+    [[gnu::always_inline]] constexpr u32& operator[](size_t pm4_word) noexcept {
+        return words_[CompactRegIndex(static_cast<u32>(pm4_word))];
+    }
+
+    [[gnu::always_inline]] constexpr const u32& operator[](size_t pm4_word) const noexcept {
+        const u32 idx = CompactRegIndex(static_cast<u32>(pm4_word));
+        return idx >= kCompactShGfxBase ? words_[idx] : kZeroWord;
+    }
+
+    [[nodiscard]] constexpr u32* data() noexcept { return words_; }
+    [[nodiscard]] constexpr const u32* data() const noexcept { return words_; }
+    [[nodiscard]] static constexpr size_t size() noexcept { return kCompactNumWords; }
+    [[nodiscard]] constexpr u32* begin() noexcept { return words_; }
+    [[nodiscard]] constexpr u32* end() noexcept { return words_ + kCompactNumWords; }
+    [[nodiscard]] constexpr const u32* begin() const noexcept { return words_; }
+    [[nodiscard]] constexpr const u32* end() const noexcept { return words_ + kCompactNumWords; }
+
+    constexpr void fill(u32 val) noexcept {
+        for (size_t i = 0; i < kCompactNumWords; ++i) {
+            words_[i] = val;
+        }
+    }
+
+    [[nodiscard]] bool operator==(const RegArrayProxy& other) const noexcept {
+        return std::memcmp(words_ + kCompactShGfxBase, other.words_ + kCompactShGfxBase,
+                           (kCompactNumWords - kCompactShGfxBase) * sizeof(u32)) == 0;
+    }
+};
+
 #define GCN_CAT2(a, b) a##b
 #define GCN_CAT(a, b) GCN_CAT2(a, b)
 /// The words [from, to) of the register file, not described.
 #define GCN_SKIP(from, to) [[maybe_unused]] std::array<u32, (to) - (from)> GCN_CAT(skip_, __LINE__)
 
 union Regs {
-    static constexpr u32 NumRegs = 0xD000;
+    static constexpr u32 NumRegs = kRawNumRegs;
+    static constexpr u32 CompactNumWords = kCompactNumWords;
     static constexpr u32 ConfigRegWordOffset = 0x2000;
     static constexpr u32 ShRegWordOffset = 0x2C00;
     static constexpr u32 ContextRegWordOffset = 0xA000;
     static constexpr u32 UconfigRegWordOffset = 0xC000;
 
-    std::array<u32, NumRegs> reg_array;
+    RegArrayProxy reg_array;
+    std::array<u32, CompactNumWords> compact_words;
     struct {
-        // SH registers: the graphics stages (20 words each), then compute (80).
-        GCN_SKIP(0, 0x2C08);
+        // Sink subpage [0..63].
+        GCN_SKIP(0, 64);
+
+        // SH Graphics [64..447]: 0x2C00..0x2D7F (6 stages, 20 words each).
+        GCN_SKIP(0x2C00, 0x2C08);
         ShaderProgram ps_program; // SPI_SHADER_PGM_LO_PS
         GCN_SKIP(0x2C1C, 0x2C48);
         ShaderProgram vs_program; // SPI_SHADER_PGM_LO_VS
@@ -49,11 +173,13 @@ union Regs {
         ShaderProgram hs_program; // SPI_SHADER_PGM_LO_HS
         GCN_SKIP(0x2D1C, 0x2D48);
         ShaderProgram ls_program; // SPI_SHADER_PGM_LO_LS
-        GCN_SKIP(0x2D5C, 0x2E00);
-        ComputeProgram cs_program; // COMPUTE_DISPATCH_INITIATOR
-        GCN_SKIP(0x2E50, 0xA000);
+        GCN_SKIP(0x2D5C, 0x2D80);
 
-        // Context registers.
+        // SH Compute [448..575]: 0x2E00..0x2E7F.
+        ComputeProgram cs_program; // COMPUTE_DISPATCH_INITIATOR
+        GCN_SKIP(0x2E50, 0x2E80);
+
+        // Context registers [576..1535]: 0xA000..0xA3BF.
         DepthRenderControl depth_render_control; // DB_RENDER_CONTROL
         GCN_SKIP(0xA001, 0xA002);
         DepthView depth_view;                     // DB_DEPTH_VIEW
@@ -164,11 +290,15 @@ union Regs {
         AaConfig aa_config; // PA_SC_AA_CONFIG
         GCN_SKIP(0xA2F9, 0xA318);
         ColorBuffer color_buffers[NUM_COLOR_BUFFERS]; // CB_COLOR0_BASE
-        GCN_SKIP(0xA390, 0xC03F);
+        GCN_SKIP(0xA390, 0xA3C0);
 
-        // Uconfig registers.
+        // Uconfig Low [1536..1663]: 0xC000..0xC07F.
+        GCN_SKIP(0xC000, 0xC03F);
         StreamOutControl cp_strmout_cntl; // CP_STRMOUT_CNTL
-        GCN_SKIP(0xC040, 0xC240);
+        GCN_SKIP(0xC040, 0xC080);
+
+        // Uconfig VGT [1664..1791]: 0xC200..0xC27F.
+        GCN_SKIP(0xC200, 0xC240);
         u32 vgt_esgs_ring_size;      // VGT_ESGS_RING_SIZE
         u32 vgt_gsvs_ring_size;      // VGT_GSVS_RING_SIZE
         PrimitiveType primitive_type; // VGT_PRIMITIVE_TYPE
@@ -177,7 +307,41 @@ union Regs {
         VgtNumInstances num_instances; // VGT_NUM_INSTANCES
         GCN_SKIP(0xC24E, 0xC250);
         TessFactorMemoryBase vgt_tf_memory_base; // VGT_TF_MEMORY_BASE
+        GCN_SKIP(0xC252, 0xC280);
     };
+
+    [[nodiscard]] constexpr std::span<u32, CompactNumWords> CompactWords() noexcept {
+        return std::span<u32, CompactNumWords>{reg_array.words_, CompactNumWords};
+    }
+    [[nodiscard]] constexpr std::span<const u32, CompactNumWords> CompactWords() const noexcept {
+        return std::span<const u32, CompactNumWords>{reg_array.words_, CompactNumWords};
+    }
+    [[nodiscard]] constexpr u32* CompactData() noexcept { return reg_array.words_; }
+    [[nodiscard]] constexpr const u32* CompactData() const noexcept { return reg_array.words_; }
+
+    [[nodiscard]] constexpr u32 ReadPm4(u32 pm4_word) const noexcept { return reg_array[pm4_word]; }
+    constexpr void WritePm4(u32 pm4_word, u32 val) noexcept { reg_array[pm4_word] = val; }
+
+    /// Writes a contiguous PM4 register range, splitting cleanly across 64-dword subpage boundaries
+    /// and absorbing unmapped/sink subpages without corrupting active registers.
+    void WritePm4Range(u32 pm4_start, const u32* src, u32 count) noexcept {
+        if (count == 0 || src == nullptr || pm4_start >= kRawNumRegs) {
+            return;
+        }
+        u32 rem = std::min(count, kRawNumRegs - pm4_start);
+        u32 cur = pm4_start;
+        while (rem != 0) {
+            const u32 sub_off = cur & kSubPageMask;
+            const u32 chunk = std::min(rem, kSubPageWords - sub_off);
+            const u32 c_base = kSubPageBase[cur >> kSubPageShift];
+            if (c_base >= kCompactShGfxBase) {
+                std::memcpy(reg_array.words_ + c_base + sub_off, src, chunk * sizeof(u32));
+            }
+            cur += chunk;
+            src += chunk;
+            rem -= chunk;
+        }
+    }
 
     /// The stage's program: 0 pixel, 1 vertex, 2 geometry, 3 export, 4 hull, 5 local.
     const ShaderProgram* ProgramForStage(u32 index) const {
@@ -202,34 +366,70 @@ union Regs {
 #undef GCN_CAT
 #undef GCN_CAT2
 
-/// The register blocks a stretch of packets wrote. The draw preparation scanner records one per
-/// submission (with RegDelta), so a worker reaches the state at the start of any later
-/// submission without replaying the packets in between.
+/// ADL-selected helper returning the PM4 register address of any named field inside `Regs`.
+template <typename T>
+    requires (!std::is_void_v<T>)
+[[nodiscard]] inline u32 RegWord(const Regs& regs, const T& field) noexcept {
+    const auto c_idx = static_cast<u32>(
+        (reinterpret_cast<const u8*>(&field) - reinterpret_cast<const u8*>(regs.reg_array.data())) /
+        sizeof(u32));
+    return CompactWordToPm4(c_idx);
+}
+
+/// Prebuilt CLEAR_STATE register image (7 168 B in .rodata).
+[[nodiscard]] const Regs& DefaultRegs() noexcept;
+
+/// Dirty 64-byte cache-line blocks inside CompactRegs (112 lines of 16 dwords = 16-byte bitset).
 struct RegDirty {
-    static constexpr u32 BlockWords = 32;
-    static constexpr u32 NumBlocks = Regs::NumRegs / BlockWords;
+    static constexpr u32 BlockWords = kCompactLineWords; // 16 dwords = 64 B
+    static constexpr u32 NumBlocks = Regs::CompactNumWords / BlockWords; // 112
     std::bitset<NumBlocks> blocks;
     bool reset = false; ///< CLEAR_STATE: the defaults, then only the blocks marked after it
 
-    void Mark(u32 word, u32 count) {
-        if (count == 0 || word >= Regs::NumRegs) {
+    void MarkCompact(u32 c_word, u32 count) noexcept {
+        if (count == 0 || c_word >= Regs::CompactNumWords) {
             return;
         }
-        const u32 last = std::min(word + count, Regs::NumRegs) - 1;
-        for (u32 block = word / BlockWords; block <= last / BlockWords; ++block) {
+        const u32 last = std::min(c_word + count, Regs::CompactNumWords) - 1u;
+        for (u32 block = c_word / BlockWords; block <= last / BlockWords; ++block) {
             blocks.set(block);
         }
     }
+
+    void Mark(u32 word, u32 count) noexcept {
+        if (count == 0 || word >= Regs::NumRegs) {
+            return;
+        }
+        u32 rem = std::min(count, Regs::NumRegs - word);
+        u32 cur = word;
+        while (rem != 0) {
+            const u32 sub_off = cur & kSubPageMask;
+            const u32 chunk = std::min(rem, kSubPageWords - sub_off);
+            const u32 c_base = kSubPageBase[cur >> kSubPageShift];
+            if (c_base >= kCompactShGfxBase) {
+                const u32 c_first = c_base + sub_off;
+                const u32 c_last = c_first + chunk - 1u;
+                for (u32 b = c_first / BlockWords; b <= c_last / BlockWords; ++b) {
+                    blocks.set(b);
+                }
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
+
     template <typename T>
-    void MarkField(const Regs& regs, const T& field) {
+    void MarkField(const Regs& regs, const T& field) noexcept {
         const auto bytes = reinterpret_cast<const u8*>(&field) -
                            reinterpret_cast<const u8*>(regs.reg_array.data());
-        Mark(u32(bytes / sizeof(u32)), u32((sizeof(T) + sizeof(u32) - 1) / sizeof(u32)));
+        MarkCompact(u32(bytes / sizeof(u32)), u32((sizeof(T) + sizeof(u32) - 1) / sizeof(u32)));
     }
-    void Clear() {
+
+    void Clear() noexcept {
         blocks.reset();
         reset = false;
     }
+
     /// Calls `f(block)` for each marked block, in order.
     template <typename F>
     void ForEachBlock(F&& f) const {
@@ -239,7 +439,6 @@ struct RegDirty {
             f(block);
         }
 #else
-        // libc++ (Windows): no _Find_next; its bitset is its words too.
         constexpr size_t Words = (NumBlocks + 63) / 64;
         static_assert(sizeof(blocks) == Words * sizeof(u64));
         u64 words[Words];
@@ -253,23 +452,20 @@ struct RegDirty {
     }
 };
 
-/// bbport: the register blocks written since the last ResetRegs, all that can differ from the
-/// defaults. CLEAR_STATE filled the whole file (208 KiB) and set the defaults again, ~63 times a
-/// frame on each pipeline stage: ~25 MiB of memory traffic a frame.
+/// Touch mask of 64B cache lines written since the last ResetRegs.
 struct RegTouched {
     RegDirty marks;
     bool all = true; ///< not known (a whole copy came in): the next reset is a whole one
 
-    void Mark(u32 word, u32 count) {
+    void Mark(u32 word, u32 count) noexcept {
         marks.Mark(word, count);
     }
 };
 
-/// CLEAR_STATE: the touched blocks back to their defaults (BB_REGS_FULL_RESET=1: the whole file;
-/// BB_REGS_CHECK=1: compared with the defaults afterwards, a block left over is reported).
+/// CLEAR_STATE: restores touched 64B blocks back to their defaults.
 void ResetRegs(Regs& regs, RegTouched& touched);
 
-/// The values of the blocks a RegDirty marked.
+/// The values of the 64B blocks a RegDirty marked.
 struct RegDelta {
     bool reset = false;
     std::vector<u16> blocks;
@@ -279,13 +475,11 @@ struct RegDelta {
         reset = dirty.reset;
         blocks.clear();
         words.clear();
-        for (u32 block = 0; block < RegDirty::NumBlocks; ++block) {
-            if (dirty.blocks.test(block)) {
-                blocks.push_back(u16(block));
-                const u32* from = regs.reg_array.data() + block * RegDirty::BlockWords;
-                words.insert(words.end(), from, from + RegDirty::BlockWords);
-            }
-        }
+        dirty.ForEachBlock([&](size_t block) {
+            blocks.push_back(u16(block));
+            const u32* from = regs.reg_array.data() + block * RegDirty::BlockWords;
+            words.insert(words.end(), from, from + RegDirty::BlockWords);
+        });
     }
     void Apply(Regs& regs) const {
         if (reset) {

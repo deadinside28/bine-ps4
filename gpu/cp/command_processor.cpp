@@ -31,10 +31,13 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/bbport_gnm_ready_queue.h"
 #include "gnm_lib/bbport_gnm_ready_overlap.h"
 #include "gnm_lib/bbport_gnm_ready_workers.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "cp/command_processor.h"
+#include "cp/zero_cp_assembler.h"
+#include "cp/zero_cp_records.h"
 #include "cp/cp_diagnostics.h"
 #include "cp/cp_packets.h"
 #include "shim/gnm_fold_record.h"
@@ -54,8 +57,103 @@ std::array<u8, 48 * 1024> CommandProcessor::constant_ram;
 namespace {
 
 std::atomic<u64> g_guest_submit_seq{0};
+std::atomic<CommandProcessor*> g_active_cp{nullptr};
+std::atomic<void*> g_active_rasterizer{nullptr};
+std::atomic<u32> g_more_queued_submits{0};
+std::atomic<bool> g_guest_wait_flush_pending{false};
 
 constexpr u32 kReasonSubmissionEnd = 259u;
+
+bool PeekReadyLibSetRegBridge(void* /*ctx*/, std::uint64_t guest_pkt_va) noexcept {
+    return BbGnmReady::IsLibSetReg(guest_pkt_va);
+}
+
+bool SafeReadGuestBytesBridge(void* /*ctx*/, std::uint64_t guest_va, void* out_dst,
+                              std::size_t num_bytes) noexcept {
+    if (num_bytes == 0u) {
+        return true;
+    }
+    const BineGuestMemoryOps* const gm = BinePs4::HostGuestMemory();
+    if (gm == nullptr || gm->is_mapped == nullptr || !gm->is_mapped(guest_va, num_bytes)) {
+        return false;
+    }
+    if (gm->read_backing != nullptr) {
+        gm->read_backing(guest_va, out_dst, num_bytes);
+        return true;
+    }
+    if (gm->read_guest != nullptr) {
+        return gm->read_guest(guest_va, out_dst, num_bytes) != 0;
+    }
+    return false;
+}
+
+bool IsGuestRangeGpuModifiedBridge(void* /*ctx*/, std::uint64_t guest_va,
+                                   std::size_t num_bytes) noexcept {
+    if (num_bytes == 0u) {
+        return false;
+    }
+    const BineCoherenceOps* const coh =
+        BinePs4::g_coherence_ops.load(std::memory_order_acquire);
+    if (coh == nullptr || coh->layer_lookup_in_place == nullptr) {
+        return false;
+    }
+    BineLayerSourceSpan span{};
+    coh->layer_lookup_in_place(guest_va, num_bytes, &span);
+    if (span.kind == 1u) { // InPlace: entire range resolves to unmodified CPU-backed source
+        return false;
+    }
+    if (span.kind == 2u) { // Mirror: entire range resides in GPU-written VRAM mirror
+        return true;
+    }
+    if (span.kind == 3u) {
+        // Mixed: either part of `[guest_va, +num_bytes)` has valid VRAM mirror blocks
+        // (`AnyValidLocked && !AllValidLocked`), OR the range straddles two adjacent CPU
+        // `InPlace` allocations. Probe 4 KiB pages so genuine partial VRAM mirrors are rejected
+        // while clean multi-chunk CPU `InPlace` ranges succeed without `bine-sdk` ABI changes.
+        const std::uint64_t end_va = guest_va + num_bytes;
+        if (end_va < guest_va) {
+            return true;
+        }
+        std::uint64_t cur = guest_va;
+        while (cur < end_va) {
+            const std::uint64_t next_page = (cur & ~0xFFFull) + 0x1000ull;
+            const std::uint64_t step_end =
+                (next_page > cur && next_page < end_va) ? next_page : end_va;
+            BineLayerSourceSpan page_span{};
+            coh->layer_lookup_in_place(cur, step_end - cur, &page_span);
+            if (page_span.kind != 1u) {
+                return true;
+            }
+            cur = step_end;
+        }
+    }
+    return false;
+}
+
+bool QueryHostVmaBridge(void* ctx, std::uint64_t guest_va, std::int32_t* out_prot,
+                        std::int32_t* out_type, std::uint64_t* out_end) noexcept {
+    const auto* gm = static_cast<const BineGuestMemoryOps*>(ctx);
+    return gm != nullptr && gm->vma_info != nullptr &&
+           gm->vma_info(guest_va, out_prot, out_type, out_end);
+}
+
+bool IsGuestRangeReadOnlyBridge(void* /*ctx*/, std::uint64_t guest_va,
+                                std::size_t num_bytes) noexcept {
+    const BineGuestMemoryOps* const gm = BinePs4::HostGuestMemory();
+    return ZeroCp::IsVmaRangeUnaliasedReadOnly(
+        &QueryHostVmaBridge, const_cast<BineGuestMemoryOps*>(gm), guest_va, num_bytes);
+}
+
+[[nodiscard]] ZeroCp::GuestMemoryCallbacks MakeZeroCpMemCallbacks() noexcept {
+    return ZeroCp::GuestMemoryCallbacks{
+        .read_bytes = &SafeReadGuestBytesBridge,
+        .read_ctx = nullptr,
+        .is_gpu_modified = &IsGuestRangeGpuModifiedBridge,
+        .gpu_modified_ctx = nullptr,
+        .is_read_only = &IsGuestRangeReadOnlyBridge,
+        .read_only_ctx = nullptr,
+    };
+}
 
 bool ConsumeRecordedDrawShadowBridge(std::uint64_t packet_addr) noexcept {
     const auto* gvd = BinePs4::GameVk();
@@ -116,7 +214,7 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
     const auto set = [&](u32 bank) {
         const u32 index = bank + (body[0] & 0xFFFF);
         const u32 count = body_words - 1;
-        std::memcpy(&regs.reg_array[index], body + 1, count * sizeof(u32));
+        regs.WritePm4Range(index, body + 1, count);
         mark(index, count);
         if (packet_guest != 0) {
             BbGnmShadow::NoteRegisterPacket(index, count, packet_guest);
@@ -206,8 +304,60 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
 
 // ---- Thread ----------------------------------------------------------------------------------
 
+bool SubmitCoalesceEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_SUBMIT_COALESCE");
+    return enabled;
+}
+
+u64 SubmitCoalesceMaxUs() noexcept {
+    static const u64 max_us = [] {
+        const long long v = bb_env_int("BB_SUBMIT_COALESCE_MAX_US", 6000ll);
+        return static_cast<u64>(std::clamp(v, 0ll, 1'000'000ll));
+    }();
+    return max_us;
+}
+
+void SetMoreQueuedSubmitsHint(u32 count) noexcept {
+    g_more_queued_submits.store(count, std::memory_order_relaxed);
+}
+
+u32 MoreQueuedSubmitsHint() noexcept {
+    return g_more_queued_submits.load(std::memory_order_relaxed);
+}
+
+void RequestGuestWaitFlush() noexcept {
+    if (!SubmitCoalesceEnabled()) {
+        return;
+    }
+    CommandProcessor* const cp = g_active_cp.load(std::memory_order_acquire);
+    void* const rast = g_active_rasterizer.load(std::memory_order_acquire);
+    const auto* const render = BinePs4::Render();
+    if (!cp || !rast || !render || render->rasterizer_has_unsubmitted_signals(rast) == 0) {
+        return;
+    }
+    if (g_guest_wait_flush_pending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    cp->SendLightCommand([] {
+        g_guest_wait_flush_pending.store(false, std::memory_order_release);
+        void* const r = g_active_rasterizer.load(std::memory_order_acquire);
+        const auto* const ops = BinePs4::Render();
+        if (!r || !ops || ops->rasterizer_has_unsubmitted_signals(r) == 0) {
+            return;
+        }
+        if (ops->rasterizer_pipe_signals(r) != 0) {
+            ops->rasterizer_request_signal_flush(r);
+        } else {
+            ops->rasterizer_flush_pending_game_vk_spans(r, 1);
+            ops->rasterizer_flush(r);
+        }
+    });
+}
+
 CommandProcessor::CommandProcessor()
-    : guest_markers_enabled{BinePs4::IsVkGuestMarkersEnabled()} {
+    : guest_markers_enabled{BinePs4::IsVkGuestMarkersEnabled()},
+      submit_in_flight_tracker{std::make_unique<ZeroCp::ZeroCpInFlightTracker>()} {
+    g_active_cp.store(this, std::memory_order_release);
     thread = std::jthread{[this](std::stop_token stop) { Run(stop); }};
     if (!bb_env_off("BB_STALL_REPORT")) {
         stall_watch = std::jthread{[this](std::stop_token stop) { StallWatch(stop); }};
@@ -219,9 +369,14 @@ CommandProcessor::Work::~Work() {
         BinePs4::GameVk()->release_span_list(direct_spans);
         direct_spans = nullptr;
     }
+    if (zero_cp_plan && ZeroCp::PlanPoolEnabled()) {
+        ZeroCp::ReleaseSubmissionPlan(std::move(zero_cp_plan));
+    }
 }
 
 CommandProcessor::~CommandProcessor() {
+    g_active_cp.store(nullptr, std::memory_order_release);
+    g_active_rasterizer.store(nullptr, std::memory_order_release);
     if (stall_watch.joinable()) {
         stall_watch.request_stop();
         stall_watch.join();
@@ -232,9 +387,15 @@ CommandProcessor::~CommandProcessor() {
         submit_cv.notify_all();
     }
     thread.join();
+    ZeroCp::ReportZeroCpRecords();
+    ZeroCp::ReportZeroCpAssembler();
 }
 
 void CommandProcessor::SubmitDone(u64 frame) noexcept {
+    if (frame != 0 && (frame % 120u) == 0u && ZeroCp::AssemblerEnabled() &&
+        BinePs4::GameVk() != nullptr && BinePs4::GameVk()->report_enabled() != 0) {
+        ZeroCp::ReportZeroCpPeriodic();
+    }
     std::scoped_lock lock{submit_mutex};
     if (frame != 0) {
         frame_ends.emplace_back(submissions_total, frame);
@@ -297,22 +458,30 @@ void CommandProcessor::RunCommands() {
 
 void CommandProcessor::WaitForWork(std::stop_token stop) {
     const auto has_work = [this] { return num_commands || num_submits || submit_done; };
-    // Fences (and GPU idle) wait for work not submitted yet; it goes out once
-    // this thread has had nothing to do for BB_HONEST_IDLE_US (0.2 ms): the guest may be waiting.
+    // Fences and GPU-written labels wait for work not submitted yet; flush once the coalescing
+    // deadline expires (anti-spin-wait safeguard for guest user-space polling loops).
     if (rasterizer && (BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0 ||
                        BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0)) {
-        static const auto idle_wait = std::chrono::microseconds([] {
+        static const auto legacy_idle_wait = std::chrono::microseconds([] {
             const char* env = bb_env("BB_HONEST_IDLE_US");
             return env ? std::strtoll(env, nullptr, 10) : 200ll;
         }());
+        const auto wait_window = SubmitCoalesceEnabled()
+                                     ? std::chrono::microseconds(SubmitCoalesceMaxUs())
+                                     : legacy_idle_wait;
         std::unique_lock lock{submit_mutex};
-        if (!BinePs4::WaitFor(submit_cv, lock, idle_wait, has_work)) {
+        const bool woke = BinePs4::WaitFor(submit_cv, lock, wait_window,
+                                           [&] { return has_work() || stop.stop_requested(); });
+        if (!woke && !stop.stop_requested()) {
             lock.unlock();
             if (BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
                 // The recording thread submits once it gets there (waiting for it to run dry,
                 // tens of ms in heavy scenes, held up the guest's next submission).
                 BinePs4::Render()->rasterizer_request_signal_flush(rasterizer);
             } else {
+                if (SubmitCoalesceEnabled()) {
+                    BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 1);
+                }
                 BinePs4::Render()->rasterizer_flush(rasterizer);
             }
         }
@@ -328,7 +497,9 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
         }
         return (BinePs4::Telemetry() && BinePs4::Telemetry()->threads_available ? BinePs4::Telemetry()->threads_available() : 8u) >= 12 ? 200 : 0;
     }());
-    if (spin_time.count() > 0) {
+    static const bool zero_cp_idle_sleep = !bb_env_off("BB_ZERO_CP_IDLE_SLEEP");
+    const bool allow_spin = !(ZeroCp::AssemblerSwitchOn() && zero_cp_idle_sleep);
+    if (allow_spin && spin_time.count() > 0) {
         const auto spin_until = idle_start + spin_time;
         for (u32 spins = 1; !has_work() && !stop.stop_requested(); ++spins) {
             _mm_pause();
@@ -507,6 +678,9 @@ void CommandProcessor::Run(std::stop_token stop) {
         (BinePs4::GameVk()->on_demand_admit_enabled() == 0);
 
     while (!stop.stop_requested()) {
+        if (rasterizer && g_active_rasterizer.load(std::memory_order_relaxed) != rasterizer) {
+            g_active_rasterizer.store(rasterizer, std::memory_order_release);
+        }
         WaitForWork(stop);
         if (stop.stop_requested()) {
             break;
@@ -650,17 +824,52 @@ void CommandProcessor::Run(std::stop_token stop) {
             BinePs4::Timeline::Note(BinePs4::Timeline::DecodeEnd, u64(current_queue), decoded_total + 1);
             // pop_front frees the Work below: read the stamp for the context that follows this
             // submission before that (reading it after was a use-after-free host fault).
-            const u64 after_stamp = work->stamp + 1;
+            const u64 done_stamp = work->stamp;
+            const u64 after_stamp = done_stamp + 1;
+            const bool track_zero_cp =
+                ZeroCp::AssemblerEnabled() || ce_pub_wanted.load(std::memory_order_relaxed);
+            if (current_queue == GfxQueueId && track_zero_cp) {
+                std::scoped_lock rmw_lk{rmw_pub_mutex};
+                published_rmw_shadow.gfx_stamp = done_stamp;
+                published_rmw_shadow.vgt_dma_base_hi = regs.reg_array[Reg::VgtDmaBaseHi];
+                published_rmw_shadow.cp_strmout_cntl = regs.reg_array[Reg::CpStrmoutCntl];
+                published_rmw_shadow.predication_active = predication.active;
+                if (ce_pub_wanted.load(std::memory_order_acquire)) {
+                    if (!published_rmw_shadow.ce_ram) {
+                        published_rmw_shadow.ce_ram =
+                            std::make_unique<std::array<u8, 48 * 1024>>();
+                    }
+                    *published_rmw_shadow.ce_ram = constant_ram;
+                    published_rmw_shadow.ce_dst_base = cblock.ce_dst_base;
+                    published_rmw_shadow.ce_stamp = done_stamp;
+                }
+            }
+            if (submit_in_flight_tracker && track_zero_cp) {
+                (void)submit_in_flight_tracker->MarkDecoded(done_stamp);
+            }
+            std::unique_ptr<ZeroCp::AssembledSubmissionPlan> recycled_plan;
             bool frame_end;
             {
                 std::scoped_lock lock{queue.mutex};
+                recycled_plan = std::move(work->zero_cp_plan);
                 queue.works.pop_front();
                 last_decoded = nullptr;
                 --num_submits;
                 std::scoped_lock submit_lock{submit_mutex};
                 ++decoded_total;
+                max_decoded_stamp = std::max(max_decoded_stamp, done_stamp);
                 frame_end = !frame_ends.empty() && frame_ends.front().first <= decoded_total;
                 submit_cv.notify_all();
+            }
+            if (recycled_plan) {
+                if (ZeroCp::PlanPoolEnabled()) {
+                    ZeroCp::ReleaseSubmissionPlan(std::move(recycled_plan));
+                } else {
+                    std::scoped_lock pool_lk{zero_cp_plan_pool_mutex};
+                    if (zero_cp_plan_pool.size() < 32u) {
+                        zero_cp_plan_pool.push_back(std::move(recycled_plan));
+                    }
+                }
             }
             // Tasks queued between submissions (the batch's cache work, frame-end signals) come
             // after this work's draws and before the next submission's.
@@ -674,7 +883,8 @@ void CommandProcessor::Run(std::stop_token stop) {
 }
 
 void CommandProcessor::AfterBatch() {
-    if (submit_done) {
+    const bool was_submit_done = submit_done.load(std::memory_order_acquire);
+    if (was_submit_done) {
         if (rasterizer && BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
             // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
             // frame (this thread decodes the next one meanwhile).
@@ -721,34 +931,47 @@ void CommandProcessor::AfterBatch() {
             generation = submissions_total;
             decoded = num_submits == 0;
         }
+        const u64 batch_decode_seq =
+            (submit_in_flight_tracker && ZeroCp::AssemblerEnabled())
+                ? submit_in_flight_tracker->CurrentDecodeSeq()
+                : 0;
         // BB_SUBMIT_LOCK=decode: everything is decoded; the next submission need not wait for
         // the GPU (the idle interrupt still does).
         if (BbGnm::SubmitLockOnDecode() && decoded) {
             BbGnm::ReleaseSubmissionLock();
         }
+        SetMoreQueuedSubmitsHint(num_submits.load(std::memory_order_relaxed));
+        if (SubmitCoalesceEnabled() && !was_submit_done && BbGnm::SubmitLockOnDecode()) {
+            // Intermediate micro-batch boundary: avoid queuing a spurious SignalGpuIdle CPU
+            // callback on bb:GpuSignals and let SubmitCoalescer decide whether to flush now or
+            // arm the anti-spin-wait deadline in WaitForWork.
+            BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
+            return;
+        }
         if (pipe_signals) {
             struct IdleSignal {
                 CommandProcessor* self;
                 u64 generation;
-            } const signal{this, generation};
+                u64 batch_decode_seq;
+            } const signal{this, generation, batch_decode_seq};
             BinePs4::Render()->rasterizer_run_in_order(
                 rasterizer,
                 +[](void* r, const uint8_t* data) {
                     IdleSignal idle;
                     std::memcpy(&idle, data, sizeof(idle));
-                    SignalAfterGpuBridge(static_cast<Vulkan::Rasterizer*>(r),
-                                         [idle] { idle.self->SignalGpuIdle(idle.generation); });
+                    SignalAfterGpuBridge(
+                        static_cast<Vulkan::Rasterizer*>(r),
+                        [idle] { idle.self->SignalGpuIdle(idle.generation, idle.batch_decode_seq); });
                     BinePs4::Render()->rasterizer_submit_for_signals(r);
                 },
                 &signal, sizeof(signal), BinePs4::Toggle::PipelinedTasks, 0);
             return;
         }
-        SignalAfterGpuBridge(rasterizer, [this, generation] { SignalGpuIdle(generation); });
+        SignalAfterGpuBridge(rasterizer, [this, generation, batch_decode_seq] {
+            SignalGpuIdle(generation, batch_decode_seq);
+        });
         if (BinePs4::GameVk()->idle_flush_enabled() != 0 && BinePs4::GameVk()->enabled() != 0) {
-            // BB_GAME_VK_IDLE_FLUSH: the D1 counterpart of the pipe-signals branch above. Without
-            // it the signals wait for BB_HONEST_IDLE_US (200 us) of an idle command thread while
-            // the GPU already has nothing to run. D1 only: a direct run off keeps the old path.
-            BinePs4::Render()->rasterizer_submit_for_signals(rasterizer); // at once if the GPU has run dry
+            BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
         }
         return;
     }
@@ -758,6 +981,12 @@ void CommandProcessor::AfterBatch() {
         idle = num_submits == 0;
         if (idle) {
             work_retired = true;
+        }
+    }
+    if (submit_in_flight_tracker && ZeroCp::AssemblerEnabled()) {
+        const u64 batch_decode_seq = submit_in_flight_tracker->CurrentDecodeSeq();
+        if (batch_decode_seq != 0) {
+            submit_in_flight_tracker->RetireDecodedUpTo(batch_decode_seq);
         }
     }
     if (idle) {
@@ -777,34 +1006,55 @@ void CommandProcessor::SignalDecodedFrames() {
     if (frame == 0) {
         return;
     }
+    const u64 frame_decode_seq =
+        submit_in_flight_tracker ? submit_in_flight_tracker->CurrentDecodeSeq() : 0;
     if (!rasterizer) {
+        if (frame_decode_seq != 0 && submit_in_flight_tracker) {
+            submit_in_flight_tracker->RetireDecodedUpTo(frame_decode_seq);
+        }
         BbGnm::NoteFramesRetired(frame);
         return;
     }
-    // Everything of the frame recorded, then submitted: finished once the GPU has executed it.
     if (BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
+        struct FrameEndSignal {
+            CommandProcessor* self;
+            u64 frame;
+            u64 decode_seq;
+        } const fsig{this, frame, frame_decode_seq};
         BinePs4::Render()->rasterizer_run_in_order(
             rasterizer,
             +[](void* r, const uint8_t* data) {
-                u64 retired;
-                std::memcpy(&retired, data, sizeof(retired));
+                FrameEndSignal sig;
+                std::memcpy(&sig, data, sizeof(sig));
                 BinePs4::Timeline::Note(BinePs4::Timeline::PipeTask, 7,
                                         BinePs4::Render()->rasterizer_current_tick(r));
-                BinePs4::Render()->rasterizer_note_frame_end_task(r, retired);
-                SignalAfterGpuBridge(static_cast<Vulkan::Rasterizer*>(r),
-                                     [retired] { BbGnm::NoteFramesRetired(retired); });
+                BinePs4::Render()->rasterizer_note_frame_end_task(r, sig.frame);
+                SignalAfterGpuBridge(static_cast<Vulkan::Rasterizer*>(r), [sig] {
+                    if (sig.decode_seq != 0 && sig.self->submit_in_flight_tracker) {
+                        sig.self->submit_in_flight_tracker->RetireDecodedUpTo(sig.decode_seq);
+                    }
+                    BbGnm::NoteFramesRetired(sig.frame);
+                });
                 BinePs4::Render()->rasterizer_flush(r);
             },
-            &frame, sizeof(frame), BinePs4::Toggle::PipelinedTasks, 0);
+            &fsig, sizeof(fsig), BinePs4::Toggle::PipelinedTasks, 0);
         return;
     }
     BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, kReasonSubmissionEnd);
     BinePs4::Render()->rasterizer_note_frame_end_task(rasterizer, frame);
-    SignalAfterGpuBridge(rasterizer, [frame] { BbGnm::NoteFramesRetired(frame); });
+    SignalAfterGpuBridge(rasterizer, [this, frame, frame_decode_seq] {
+        if (frame_decode_seq != 0 && submit_in_flight_tracker) {
+            submit_in_flight_tracker->RetireDecodedUpTo(frame_decode_seq);
+        }
+        BbGnm::NoteFramesRetired(frame);
+    });
     BinePs4::Render()->rasterizer_flush(rasterizer);
 }
 
-void CommandProcessor::SignalGpuIdle(u64 generation) {
+void CommandProcessor::SignalGpuIdle(u64 generation, u64 retired_decode_seq) {
+    if (retired_decode_seq != 0 && submit_in_flight_tracker) {
+        submit_in_flight_tracker->RetireDecodedUpTo(retired_decode_seq);
+    }
     bool idle;
     {
         std::scoped_lock lock{submit_mutex};
@@ -825,67 +1075,124 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
     Queue& queue = queues[GfxQueueId];
     auto work = std::make_unique<Work>();
     work->queue = GfxQueueId;
-    // BB_GNM_LIB_ADMIT_CONTRACTS: the CCB walk keeps state in submission order, so a submission
-    // that has a CCB takes the submission order before anything reads or repairs its words, and
-    // holds it to the end. Nothing but the walk's own taint is written here: the constant engine
-    // keeps writing guest memory on the GPU thread (waits and epoch bumps included), and the
-    // submission's copy keeps the words the guest submitted.
     std::unique_lock<std::mutex> order_lock{submission_order, std::defer_lock};
     const bool contracts = BbGnmAdmitContracts::Enabled();
-    // BB_COPY_GPU_BUFFERS: one copy per submission, alive until it is decoded (the guest reused
-    // the memory before this thread got to it: "PM4 type 0" while an area loads).
-    std::shared_ptr<SubmittedCopy> copy;
-    {
+    const bool gvd_enabled = BinePs4::GameVk()->enabled() != 0;
+    const int gvd_verify_mode = BinePs4::GameVk()->verify_mode();
+
+    static const bool skip_copy_cfg = !bb_env_off("BB_ZERO_CP_SKIP_COPY");
+    static const bool writes_trace = bb_env_on("BB_GNM_WRITES_TRACE") != 0;
+    static const bool check_copy_env = bb_env_on("BB_FREE_CHECK") != 0;
+    const bool want_eager_copy =
+        force_copy || !skip_copy_cfg || !ZeroCp::AssemblerSwitchOn() || Pm4SelfTest::Enabled() ||
+        gvd_verify_mode != 0 || ZeroCp::RecordsVerify() || writes_trace || check_copy_env ||
+        Diagnostics::DcbStatsEnabled();
+
+    const std::span<const u32> guest_dcb_span = dcb;
+    const std::span<const u32> guest_ccb_span = ccb;
+    const auto materialize_submitted_copy = [&](std::uint64_t repair_stamp) {
+        if (work->copy || !(force_copy || BinePs4::IsCopyGpuBuffers())) {
+            return;
+        }
         const BbCpSubmitProfile::Scope prof_copy{BbCpSubmitProfile::Copy};
-        if (force_copy || BinePs4::IsCopyGpuBuffers()) {
-            copy = std::make_shared<SubmittedCopy>();
-            copy->data.resize(dcb.size() + ccb.size());
-            std::memcpy(copy->data.data(), dcb.data(), dcb.size_bytes());
-            std::memcpy(copy->data.data() + dcb.size(), ccb.data(), ccb.size_bytes());
-            copy->guest_dcb = force_copy ? copy->data.data() : dcb.data();
-            copy->dcb_dwords = dcb.size();
-            copy->guest_ccb = force_copy ? copy->data.data() + dcb.size() : ccb.data();
-            copy->ccb_dwords = ccb.size();
-            copy->submitted = std::chrono::steady_clock::now();
-            dcb = {copy->data.data(), copy->dcb_dwords};
-            ccb = {copy->data.data() + copy->dcb_dwords, copy->ccb_dwords};
-        }
-        if (contracts && !ccb.empty()) {
-            order_lock.lock();
-            // A CCB the walk could not follow leaves the constant engine's own accounting to run.
-            work->ccb_prescanned = BbGnmAdmitContracts::ObservePairedCcb(ccb);
-        }
-        if (copy) {
-            Diagnostics::InspectSubmittedCopy(*copy);
-            Diagnostics::RepairSubmittedCopy(
-                *copy, g_guest_submit_seq.load(std::memory_order_relaxed) + 1);
-            Diagnostics::RememberSubmittedCopy(copy);
-            work->copy = std::move(copy);
-        }
+        auto copy = std::make_shared<SubmittedCopy>();
+        copy->data.resize(guest_dcb_span.size() + guest_ccb_span.size());
+        std::memcpy(copy->data.data(), guest_dcb_span.data(), guest_dcb_span.size_bytes());
+        std::memcpy(copy->data.data() + guest_dcb_span.size(), guest_ccb_span.data(),
+                    guest_ccb_span.size_bytes());
+        copy->guest_dcb = force_copy ? copy->data.data() : guest_dcb_span.data();
+        copy->dcb_dwords = guest_dcb_span.size();
+        copy->guest_ccb =
+            force_copy ? copy->data.data() + guest_dcb_span.size() : guest_ccb_span.data();
+        copy->ccb_dwords = guest_ccb_span.size();
+        copy->submitted = std::chrono::steady_clock::now();
+        Diagnostics::InspectSubmittedCopy(*copy);
+        Diagnostics::RepairSubmittedCopy(*copy, repair_stamp);
+        Diagnostics::RememberSubmittedCopy(copy);
+        dcb = {copy->data.data(), copy->dcb_dwords};
+        ccb = {copy->data.data() + copy->dcb_dwords, copy->ccb_dwords};
+        work->copy = std::move(copy);
+        work->dcb = dcb;
+        work->ccb = ccb;
+    };
+
+    if (want_eager_copy) {
+        materialize_submitted_copy(g_guest_submit_seq.load(std::memory_order_relaxed) + 1);
     }
     work->dcb = dcb;
     work->ccb = ccb;
-    // The draw preparation workers' copy is made before the queue lock, which this thread needs.
-    BbCpSubmitProfile::Scope prof_prep{BbCpSubmitProfile::DrawPrep};
-    void* prepared =
-        rasterizer ? BinePs4::Render()->draw_prep_build(rasterizer, dcb.data(),
-                                                        static_cast<u32>(dcb.size()))
-                   : nullptr;
-    prof_prep.End();
+    void* prepared = nullptr;
     {
-        // Numbering, the BB_GAME_ASYNC scan and enqueueing keep the three orders the same.
-        // The scan walks the whole buffer to mirror the GPU's register file across submissions
-        // (gnm_lib/bbport_game_async.cpp): it runs under submission_order but OUTSIDE
-        // queue.mutex, so it never stalls the GPU thread decoding the queue (or another
-        // submitter) for as long as a whole command buffer takes to walk.
-        if (!order_lock.owns_lock()) {
-            order_lock.lock();
-        }
-        work->stamp = g_guest_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        // Numbering, merged CCB predecode, `GameVkDirect::on_submit_gfx`, and `ZeroCpAssembler`
+        // share `submission_order` OUTSIDE `queue.mutex`, so none of them stalls `bb:GpuComm`.
+        order_lock.lock();
+        const bool zero_cp_asm = ZeroCp::AssemblerEnabled();
+        work->stamp = (zero_cp_asm && submit_in_flight_tracker)
+                          ? submit_in_flight_tracker->AllocateAndReserveStamp(g_guest_submit_seq,
+                                                                              false)
+                          : (g_guest_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1);
         BinePs4::Stats::StoreU64(BINE_STAT_GUEST_SUBMIT_STAMP, work->stamp);
+
+        static thread_local ZeroCp::PredecodedCcb tls_predecoded_ccb;
+        ZeroCp::PredecodedCcb& predecoded_ccb = tls_predecoded_ccb;
+        predecoded_ccb.valid = false;
+        predecoded_ccb.dumps.clear();
+        predecoded_ccb.ops.clear();
+        predecoded_ccb.write_bytes.clear();
+        bool has_predecoded_ccb = false;
+        bool merged_ccb_commit = false;
+        if (zero_cp_asm) {
+            if (!submit_ce_shadow) {
+                submit_ce_shadow = std::make_unique<ZeroCp::ZeroCpCeState>();
+            }
+            if (!submit_rmw_shadow_known) {
+                std::scoped_lock rmw_lk{rmw_pub_mutex};
+                if (published_rmw_shadow.gfx_stamp >= submit_rmw_unknown_until_stamp &&
+                    (!ce_pub_wanted.load(std::memory_order_relaxed) ||
+                     published_rmw_shadow.ce_stamp >= submit_rmw_unknown_until_stamp)) {
+                    submit_vgt_dma_base_hi = published_rmw_shadow.vgt_dma_base_hi;
+                    submit_cp_strmout_cntl = published_rmw_shadow.cp_strmout_cntl;
+                    submit_predication_active = published_rmw_shadow.predication_active;
+                    if (ce_pub_wanted.load(std::memory_order_relaxed) &&
+                        published_rmw_shadow.ce_ram) {
+                        submit_ce_shadow->ce_dst_base = published_rmw_shadow.ce_dst_base;
+                        submit_ce_shadow->constant_ram = *published_rmw_shadow.ce_ram;
+                        ce_pub_wanted.store(false, std::memory_order_release);
+                    }
+                    submit_rmw_shadow_known = true;
+                }
+            }
+            if (!ccb.empty()) {
+                const bool ce_resync_pending = ce_pub_wanted.load(std::memory_order_relaxed);
+                const bool init_base_known =
+                    (!contracts || BbGnmAdmitContracts::IsCcbBaseKnown()) && !ce_resync_pending;
+                (void)ZeroCp::PredecodeCcb(ccb, submit_ce_shadow->ce_dst_base, init_base_known,
+                                           40u, 0x100000ull, predecoded_ccb,
+                                           MakeZeroCpMemCallbacks(),
+                                           submit_in_flight_tracker.get());
+                has_predecoded_ccb = predecoded_ccb.valid && !ce_resync_pending;
+                if (contracts) {
+                    if (predecoded_ccb.valid && predecoded_ccb.base_known_for_contracts) {
+                        static thread_local std::vector<BbGnmAdmitContracts::CeDumpRange> ranges;
+                        ranges.clear();
+                        ranges.reserve(predecoded_ccb.dumps.size());
+                        for (const auto& d : predecoded_ccb.dumps) {
+                            ranges.push_back({d.dst_addr, d.bytes});
+                        }
+                        work->ccb_prescanned = BbGnmAdmitContracts::CommitPredecodedCcb(
+                            predecoded_ccb.final_ce_dst_base, ranges);
+                        merged_ccb_commit = work->ccb_prescanned;
+                    } else {
+                        BbGnmAdmitContracts::NoteIncompletePairedCcb();
+                        work->ccb_prescanned = false;
+                    }
+                }
+            }
+        } else if (contracts && !ccb.empty()) {
+            work->ccb_prescanned = BbGnmAdmitContracts::ObservePairedCcb(ccb);
+        }
+
         const bool on_demand_admit = BinePs4::GameVk()->on_demand_admit_enabled() != 0;
-        // Once: BB_V2_READY_ADMIT_RECORD=1 + BB_V2_READY_SCAN_OFF_CAPTURED=1 hand the fold the
-        // record admission's callbacks. Installed before the submission that first uses them.
         static const bool fold_installed = [on_demand_admit] {
             if (!on_demand_admit) {
                 BbGnmShadow::InstallFoldRecordHooks();
@@ -894,36 +1201,337 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         }();
         (void)fold_installed;
         const u64 guest_dcb_addr =
-            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : dcb.data());
-        {
-            const BbCpSubmitProfile::Scope prof_async{BbCpSubmitProfile::Async};
-            BbGameAsync::ObserveSubmission(
-                dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
-        }
-        const bool gvd_enabled = BinePs4::GameVk()->enabled() != 0;
+            reinterpret_cast<u64>(work->copy ? work->copy->guest_dcb : guest_dcb_span.data());
         bool gvd_all_covered = false;
         if (gvd_enabled) {
-            // BB_GAME_VK_DIRECT: the game's DCB writers may have stopped before the buffer's end;
-            // walk and publish the tail of what it submitted.
             const BbCpSubmitProfile::Scope prof_direct{BbCpSubmitProfile::Direct};
             gvd_all_covered =
                 BinePs4::GameVk()->on_submit_gfx(guest_dcb_addr, dcb.data(),
                                                  static_cast<u32>(dcb.size()), work->stamp,
                                                  &work->direct_spans) != 0;
         }
-        if (!on_demand_admit) {
-            const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};
-            BbGnmReady::ObserveSubmission(
-                dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
-        }
-        // BB_GNM_READY_CAPTURE: stitch this buffer's API-time deltas onto the context the
-        // previous submission left, in this same submission order. With the async flag only the
-        // job is queued here; the command processor's copy keeps the words alive for the worker.
         const bool gvd_shadow_skip = gvd_enabled &&
                                      BinePs4::GameVk()->shadow_skip_enabled() != 0 &&
-                                     BinePs4::GameVk()->verify_mode() == 0;
+                                     gvd_verify_mode == 0;
+        bool zero_cp_will_exec = false;
+        static thread_local std::unique_ptr<ZeroCp::AssembledSubmissionPlan> tls_reusable_plan;
+        std::unique_ptr<ZeroCp::AssembledSubmissionPlan> pending_plan;
+        bool pending_plan_walk_valid = false;
+        bool pending_result_noted = false;
+        const ZeroCp::GuestMemoryCallbacks zcp_mem_cb = MakeZeroCpMemCallbacks();
+
+        if (ZeroCp::RecordsCaptureWanted() || zero_cp_asm) {
+            struct SubmitHookScratch {
+                std::vector<ZeroCp::DcbNonDrawRecord> hook_records;
+                std::vector<ZeroCp::CcbHookRecord> ccb_records;
+            };
+            static thread_local std::unique_ptr<SubmitHookScratch> tls_hook_scratch;
+            if (!tls_hook_scratch) {
+                tls_hook_scratch = std::make_unique<SubmitHookScratch>();
+            }
+            auto& hook_records = tls_hook_scratch->hook_records;
+            auto& ccb_records = tls_hook_scratch->ccb_records;
+            hook_records.clear();
+            ccb_records.clear();
+            const bool clean_records =
+                ZeroCp::RecordsCaptureWanted()
+                    ? ZeroCp::OnSubmitGfxRecords(guest_dcb_addr, dcb, hook_records)
+                    : true;
+            const u64 guest_ccb_addr =
+                reinterpret_cast<u64>(work->copy ? work->copy->guest_ccb : guest_ccb_span.data());
+            const bool clean_ccb_records =
+                ZeroCp::RecordsCaptureWanted()
+                    ? ZeroCp::OnSubmitGfxCcbRecords(guest_ccb_addr, ccb, ccb_records)
+                    : true;
+            if (zero_cp_asm) {
+                static thread_local std::vector<ZeroCp::ZeroCpSpanSlice> span_slices;
+                static thread_local std::vector<ZeroCp::SpanZeroCpSummary> span_summaries;
+                span_slices.clear();
+                span_summaries.clear();
+                (void)ZeroCp::TakePublishedSubmitSpanSlices(
+                    guest_dcb_addr, static_cast<u32>(dcb.size()), span_slices, &span_summaries);
+                // Shadow resync already ran before `PredecodeCcb` so both CE and RMW shadows
+                // recover together once CP retires `submit_rmw_unknown_until_stamp`.
+                const bool use_plan_pool = ZeroCp::PlanPoolEnabled();
+                if (tls_reusable_plan) {
+                    pending_plan = std::move(tls_reusable_plan);
+                    if (use_plan_pool) {
+                        pending_plan->ResetKeepCapacity();
+                    } else {
+                        pending_plan->ClearForReuse();
+                    }
+                } else if (use_plan_pool) {
+                    pending_plan = ZeroCp::AcquireSubmissionPlan();
+                } else {
+                    {
+                        std::scoped_lock pool_lk{zero_cp_plan_pool_mutex};
+                        if (!zero_cp_plan_pool.empty()) {
+                            pending_plan = std::move(zero_cp_plan_pool.back());
+                            zero_cp_plan_pool.pop_back();
+                        }
+                    }
+                    if (!pending_plan) {
+                        pending_plan = std::make_unique<ZeroCp::AssembledSubmissionPlan>();
+                    }
+                    pending_plan->ClearForReuse();
+                }
+                if (!clean_records || !clean_ccb_records) {
+                    pending_plan->uncovered = ZeroCp::UncoveredReason::RolloverHazard;
+                    ZeroCp::NoteAssemblerSubmissionResult(*pending_plan, false);
+                    pending_result_noted = true;
+                } else if (work->copy && work->copy->repaired) {
+                    pending_plan->uncovered = ZeroCp::UncoveredReason::RepairedBuffer;
+                    ZeroCp::NoteAssemblerSubmissionResult(*pending_plan, false);
+                    pending_result_noted = true;
+                } else if (!submit_rmw_shadow_known) {
+                    pending_plan->uncovered = ZeroCp::UncoveredReason::CondExec;
+                    ZeroCp::NoteAssemblerSubmissionResult(*pending_plan, false);
+                    pending_result_noted = true;
+                } else {
+                    static const std::size_t max_zero_cp_q = [] {
+                        const char* env = bb_env("BB_ZERO_CP_MAX_QUEUE");
+                        return env && *env ? static_cast<std::size_t>(std::max(1, std::atoi(env)))
+                                           : 64u;
+                    }();
+                    if (ZeroCp::AssemblerSwitchOn() &&
+                        num_submits.load(std::memory_order_relaxed) >= max_zero_cp_q) {
+                        pending_plan->uncovered = ZeroCp::UncoveredReason::QueueFull;
+                        ZeroCp::NoteAssemblerSubmissionResult(*pending_plan, false);
+                        pending_result_noted = true;
+                    } else {
+                    static const bool strict_compute_sync =
+                        !bb_env_off("BB_ZERO_CP_STRICT_COMPUTE_SYNC");
+                    const bool want_ready_prov = !on_demand_admit && BbGnmReady::Wanted();
+                    ZeroCp::AssembleOptions asm_opts{};
+                    asm_opts.require_hook_records = false;
+                    asm_opts.reject_unmet_waits = true;
+                    asm_opts.guest_markers_enabled = guest_markers_enabled;
+                    asm_opts.allow_indirect_buffers = true;
+                    asm_opts.allow_cond_exec = true;
+                    asm_opts.allow_predication = true;
+                    asm_opts.allow_indirect_draws = true;
+                    asm_opts.allow_inline_draws = true;
+                    asm_opts.allow_span_occlusion = true;
+                    asm_opts.snapshot_top_spans = false;
+                    asm_opts.strict_compute_cond_sync = strict_compute_sync;
+                    asm_opts.cond_exec_legacy = CondExecLegacy();
+                    asm_opts.initial_predication_active = submit_predication_active;
+                    asm_opts.max_guest_va_bits = 40;
+                    asm_opts.num_counter_pairs = num_counter_pairs;
+                    asm_opts.min_mapped_guest_va = 0x100000ull;
+                    asm_opts.initial_vgt_dma_base_hi = submit_vgt_dma_base_hi;
+                    asm_opts.initial_cp_strmout_cntl = submit_cp_strmout_cntl;
+                    asm_opts.initial_regs = nullptr;
+                    asm_opts.initial_regs_count = 0;
+                    asm_opts.span_summaries = span_summaries;
+                    asm_opts.predecoded_ccb = has_predecoded_ccb ? &predecoded_ccb : nullptr;
+                    asm_opts.in_flight_tracker = submit_in_flight_tracker.get();
+                    asm_opts.peek_lib_set_reg =
+                        want_ready_prov ? &PeekReadyLibSetRegBridge : nullptr;
+                    asm_opts.mem_cb = zcp_mem_cb;
+                    asm_opts.measure_timing =
+                        (BinePs4::GameVk() != nullptr &&
+                         BinePs4::GameVk()->report_enabled() != 0) ||
+                        ZeroCp::AssemblerDryRun();
+                    {
+                        const BbGnmReady::ScopedTicketScan ticket_scan{want_ready_prov};
+                        ZeroCp::AssembleSubmissionPlan(guest_dcb_addr, dcb, ccb, span_slices,
+                                                       hook_records, *submit_ce_shadow, asm_opts,
+                                                       *pending_plan);
+                    }
+                    pending_plan_walk_valid = pending_plan->Covered();
+                    if (pending_plan->Covered() && ZeroCp::AssemblerSwitchOn() &&
+                        num_submits.load(std::memory_order_relaxed) >= max_zero_cp_q) {
+                        pending_plan->uncovered = ZeroCp::UncoveredReason::QueueFull;
+                    }
+                    if (pending_plan->Covered()) {
+                        zero_cp_will_exec = ZeroCp::AssemblerSwitchOn() &&
+                                            !Pm4SelfTest::Enabled() && gvd_verify_mode == 0;
+                    }
+                    }
+                }
+            }
+        }
+
+        const bool provisional_gvd_all_covered =
+            gvd_all_covered ||
+            (zero_cp_will_exec && pending_plan != nullptr &&
+             pending_plan->indirect_draws == 0u &&
+             pending_plan->inline_predicated_draws == 0u &&
+             pending_plan->inline_uncovered_draws == 0u);
+        const bool provisional_direct_covered =
+            zero_cp_will_exec && pending_plan != nullptr &&
+            pending_plan->inline_predicated_draws == 0u &&
+            pending_plan->inline_uncovered_draws == 0u &&
+            pending_plan->mirror_summary.valid;
+        const bool provisional_skip_shadow =
+            on_demand_admit || (gvd_shadow_skip && provisional_gvd_all_covered);
+        const bool provisional_ready_needs_copy =
+            !on_demand_admit &&
+            (!provisional_direct_covered ||
+             BbGnmReadyQueue::Wanted() == BbGnmReadyQueue::Mode::Verify ||
+             (!provisional_skip_shadow && BbGnmShadow::NeedsAdmission()));
+
+        // Materialize `SubmittedCopy` BEFORE committing `pending_plan` to submit shadows or
+        // `submit_in_flight_tracker` so a lazy `RepairSubmittedCopy` never leaks pre-repair writes
+        // or leaves a dangling `zero_cp_direct_covered == true` with `work->zero_cp_plan == nullptr`.
+        const std::uint64_t plan_aux_bytes =
+            (pending_plan != nullptr && pending_plan->Covered())
+                ? (static_cast<std::uint64_t>(pending_plan->aux_words.size()) * sizeof(u32))
+                : 0ull;
+        if (!work->copy) {
+            if (zero_cp_will_exec && provisional_direct_covered && provisional_skip_shadow &&
+                !provisional_ready_needs_copy) {
+                if (BinePs4::IsCopyGpuBuffers() || merged_ccb_commit || plan_aux_bytes != 0ull) {
+                    const std::uint64_t gross_copy_bytes =
+                        BinePs4::IsCopyGpuBuffers()
+                            ? (guest_dcb_span.size_bytes() + guest_ccb_span.size_bytes())
+                            : 0ull;
+                    const std::uint64_t net_saved =
+                        gross_copy_bytes > plan_aux_bytes ? (gross_copy_bytes - plan_aux_bytes)
+                                                          : 0ull;
+                    ZeroCp::NoteZeroCpCopyAndCcbSavings(
+                        BinePs4::IsCopyGpuBuffers(), net_saved, merged_ccb_commit, plan_aux_bytes);
+                }
+            } else {
+                materialize_submitted_copy(work->stamp);
+                if (work->copy && work->copy->repaired) {
+                    // Drop any pre-repair `GameVkDirect` span list recorded before the lazy repair
+                    // so `RunGraphicsImpl` falls back to inline packet decoding with `skip_repaired`!
+                    if (work->direct_spans != nullptr) {
+                        BinePs4::GameVk()->release_span_list(work->direct_spans);
+                        work->direct_spans = nullptr;
+                    }
+                    gvd_all_covered = false;
+                    if (pending_plan != nullptr) {
+                        pending_plan->uncovered = ZeroCp::UncoveredReason::RepairedBuffer;
+                        pending_plan_walk_valid = false;
+                        zero_cp_will_exec = false;
+                    }
+                }
+                const std::uint64_t kept_aux_bytes =
+                    (pending_plan != nullptr && pending_plan->Covered()) ? plan_aux_bytes : 0ull;
+                if (merged_ccb_commit || kept_aux_bytes != 0ull) {
+                    ZeroCp::NoteZeroCpCopyAndCcbSavings(
+                        false, 0ull, merged_ccb_commit, kept_aux_bytes);
+                }
+            }
+        } else if (merged_ccb_commit) {
+            ZeroCp::NoteZeroCpCopyAndCcbSavings(false, 0ull, true, 0ull);
+        }
+
+        if (zero_cp_asm && pending_plan != nullptr) {
+            if (!pending_result_noted) {
+                const bool will_exec = pending_plan->Covered() && ZeroCp::AssemblerSwitchOn();
+                ZeroCp::NoteAssemblerSubmissionResult(*pending_plan, will_exec);
+            }
+            if (pending_plan_walk_valid) {
+                submit_vgt_dma_base_hi = pending_plan->final_vgt_dma_base_hi;
+                submit_cp_strmout_cntl = pending_plan->final_cp_strmout_cntl;
+                submit_predication_active = pending_plan->final_predication_active;
+                submit_ce_shadow->ce_dst_base = pending_plan->final_ce_dst_base;
+                if (pending_plan->final_ce_ram) {
+                    submit_ce_shadow->constant_ram = *pending_plan->final_ce_ram;
+                }
+                if (submit_in_flight_tracker) {
+                    submit_in_flight_tracker->CommitPlanWrites(work->stamp, *pending_plan);
+                }
+            } else {
+                bool rmw_exact = false;
+                if (submit_in_flight_tracker) {
+                    rmw_exact = submit_in_flight_tracker->RecordFallbackGfxSubmission(
+                        work->stamp, dcb, ccb, *submit_ce_shadow, submit_vgt_dma_base_hi,
+                        submit_cp_strmout_cntl, submit_predication_active, num_counter_pairs, 40u,
+                        0x100000ull, CondExecLegacy(), zcp_mem_cb);
+                } else {
+                    rmw_exact = ZeroCp::AdvanceRmwShadowFromDcb(
+                        submit_vgt_dma_base_hi, submit_cp_strmout_cntl, submit_predication_active,
+                        dcb, 40u, 0x100000ull, CondExecLegacy(), zcp_mem_cb);
+                    bool ccb_exact = true;
+                    if (has_predecoded_ccb && predecoded_ccb.valid &&
+                        !(work->copy && work->copy->repaired)) {
+                        ZeroCp::ApplyPredecodedCcbToShadow(*submit_ce_shadow, predecoded_ccb);
+                    } else {
+                        ccb_exact = ZeroCp::AdvanceCeShadowFromCcb(
+                            *submit_ce_shadow, ccb, 40u, 0x100000ull, zcp_mem_cb,
+                            submit_in_flight_tracker.get());
+                    }
+                    rmw_exact = rmw_exact && ccb_exact;
+                }
+                if (!rmw_exact || !submit_rmw_shadow_known ||
+                    (work->copy && work->copy->repaired)) {
+                    submit_rmw_shadow_known = false;
+                    submit_rmw_unknown_until_stamp = work->stamp;
+                    ce_pub_wanted.store(true, std::memory_order_release);
+                }
+            }
+            if (pending_plan->Covered()) {
+                if (zero_cp_will_exec && pending_plan->indirect_draws == 0u &&
+                    pending_plan->inline_predicated_draws == 0u &&
+                    pending_plan->inline_uncovered_draws == 0u) {
+                    gvd_all_covered = true;
+                }
+                work->zero_cp_plan = std::move(pending_plan);
+            } else {
+                tls_reusable_plan = std::move(pending_plan);
+            }
+        }
+
+        const bool zero_cp_direct_covered =
+            zero_cp_will_exec && work->zero_cp_plan != nullptr &&
+            work->zero_cp_plan->inline_predicated_draws == 0u &&
+            work->zero_cp_plan->inline_uncovered_draws == 0u &&
+            work->zero_cp_plan->mirror_summary.valid;
         const bool skip_shadow = on_demand_admit || (gvd_shadow_skip && gvd_all_covered);
+
+        bool skipped_draw_prep = false;
+        bool fast_forwarded_async = false;
+        bool fast_forwarded_ready = false;
+
+        if (zero_cp_direct_covered) {
+            skipped_draw_prep = true;
+        } else if (rasterizer != nullptr &&
+                   BinePs4::Render()->draw_prep_enabled(rasterizer) != 0) {
+            BbCpSubmitProfile::Scope prof_prep{BbCpSubmitProfile::DrawPrep};
+            prepared = BinePs4::Render()->draw_prep_build(rasterizer, dcb.data(),
+                                                          static_cast<u32>(dcb.size()));
+        }
+
+        {
+            const BbCpSubmitProfile::Scope prof_async{BbCpSubmitProfile::Async};
+            if (zero_cp_direct_covered &&
+                BbGameAsync::GetMode() != BbGameAsync::Mode::Verify) {
+                BbGameAsync::FastForwardFromZeroCp(work->zero_cp_plan->mirror_summary);
+                fast_forwarded_async = true;
+            } else {
+                BbGameAsync::ObserveSubmission(
+                    dcb.data(), dcb.size(), guest_dcb_addr, work->stamp);
+            }
+        }
+
+        if (!on_demand_admit) {
+            const BbCpSubmitProfile::Scope prof_ready{BbCpSubmitProfile::Ready};
+            const bool ready_verify =
+                BbGnmReadyQueue::Wanted() == BbGnmReadyQueue::Mode::Verify;
+            const bool shadow_needs_slots = !skip_shadow && BbGnmShadow::NeedsAdmission();
+            if (zero_cp_direct_covered && !ready_verify && !shadow_needs_slots) {
+                BbGnmReady::FastForwardFromZeroCp(
+                    work->zero_cp_plan->mirror_summary,
+                    work->zero_cp_plan->lib_set_reg_tickets, work->stamp, skip_shadow);
+                fast_forwarded_ready = true;
+            } else {
+                BbGnmReady::ObserveSubmission(
+                    dcb.data(), dcb.size(), guest_dcb_addr, work->stamp, work->copy);
+            }
+        }
+
+        if (skipped_draw_prep || fast_forwarded_async || fast_forwarded_ready) {
+            ZeroCp::NoteZeroCpBypassedScans(
+                skipped_draw_prep, fast_forwarded_async, fast_forwarded_ready);
+        }
+        ZeroCp::SettlePublishedShadowDraws(skip_shadow);
         work->shadow_skipped = skip_shadow;
+        work->draw_prep_skipped = skipped_draw_prep;
         if (BinePs4::GameVk()->report_enabled() != 0) {
             BinePs4::GameVk()->note_shadow_submit(skip_shadow ? 1ull : 0ull, 0ull);
         }
@@ -972,13 +1580,25 @@ void CommandProcessor::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
         BinePs4::Stats::Add(BINE_STAT_ASC_QUEUE_SUBMITS, 1, gnm_vqid);
     }
     Queue& queue = queues[gnm_vqid];
+    if (ZeroCp::RecordsCaptureWanted() && !acb.empty()) {
+        std::vector<ZeroCp::DcbNonDrawRecord> acb_records;
+        (void)ZeroCp::OnSubmitGfxRecords(reinterpret_cast<u64>(acb.data()), acb, acb_records);
+    }
     auto work = std::make_unique<Work>();
     work->queue = gnm_vqid;
     work->dcb = acb;
     {
         std::scoped_lock lock{queue.mutex};
-        work->stamp = g_guest_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const bool track_asc = ZeroCp::AssemblerEnabled() && submit_in_flight_tracker != nullptr;
+        work->stamp = track_asc
+                          ? submit_in_flight_tracker->AllocateAndReserveStamp(g_guest_submit_seq,
+                                                                              true)
+                          : (g_guest_submit_seq.fetch_add(1, std::memory_order_acq_rel) + 1);
         BinePs4::Stats::StoreU64(BINE_STAT_GUEST_SUBMIT_STAMP, work->stamp);
+        if (track_asc) {
+            submit_in_flight_tracker->RecordComputeSubmission(work->stamp, acb, 40u, 0x100000ull,
+                                                              MakeZeroCpMemCallbacks());
+        }
         queue.works.push_back(std::move(work));
     }
     std::scoped_lock lock{submit_mutex};

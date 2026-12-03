@@ -3,6 +3,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 
 #include "gnm_lib/bbport_gnm_dcb.h"
+#include "gnm_lib/bbport_gnm_dcb_replace.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
@@ -84,7 +85,7 @@ constexpr std::uint32_t kCoveredElsewhereCount =
     sizeof(kCoveredElsewhere) / sizeof(kCoveredElsewhere[0]);
 
 // bbport_gnm_needed.inc has 42 entries; plus R2 hook-direct dcb.* entries.
-constexpr std::uint32_t kMaxImplementations = 128;
+constexpr std::uint32_t kMaxImplementations = 256;
 static_assert(kMaxImplementations >= kNeededCount,
               "kMaxImplementations must hold all entries of bbport_gnm_needed.inc");
 Implementation g_implementations[kMaxImplementations];
@@ -524,9 +525,13 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         }
         g_matched_sdk[index] = match->sdk;
         const bool requested = ReplacementRequested(implementation.name);
-        const bool replace = requested && implementation.replace;
+        const bool fast_replace_wanted =
+            FastHooks() && implementation.replace_fast != nullptr &&
+            (BbGnmDcbReplace::ShouldReplaceMethod(implementation.name) ||
+             (requested && !implementation.replace));
+        const bool replace = requested && implementation.replace && !fast_replace_wanted;
         g_replace[index] = replace;
-        if (requested && !implementation.replace) {
+        if (requested && !implementation.replace && !fast_replace_wanted) {
             std::printf("libGnm: %s has no replacement, observing it\n", implementation.name);
         }
         const bool const_producer =
@@ -547,15 +552,25 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
         const bool hook_direct_dcb =
             (BinePs4::GameVk()->hook_direct_enabled() != 0) && implementation.name &&
             std::strncmp(implementation.name, "dcb.", 4) == 0;
-        if (!replace && !BbGnmObjects::Enabled() && !const_producer && !draw_producer &&
-            !sharp_ready && !hook_direct_dcb) {
+        if (!replace && !fast_replace_wanted && !BbGnmObjects::Enabled() && !const_producer &&
+            !draw_producer && !sharp_ready && !hook_direct_dcb) {
             g_hooked[index] = true;
             report_hook(implementation.name, "matched_only");
             continue;
         }
         const std::span<const std::uint8_t> prologue(match->hook, match->hook_length);
         std::uint8_t* const site = image + match->address;
-        const bool fast_wanted = FastHooks() && implementation.observe_fast && !g_replace[index];
+        bool fast_replaced = false;
+        if (fast_replace_wanted) {
+            fast_replaced = Core::InstallFastGuestReplaceHook(
+                site, prologue, index, implementation.replace_fast);
+            if (!fast_replaced) {
+                std::printf("libGnm: %s: the fast replace hook was refused, falling back\n",
+                            implementation.name);
+            }
+        }
+        const bool fast_wanted =
+            !fast_replaced && FastHooks() && implementation.observe_fast && !g_replace[index];
         bool fast = false;
         if (fast_wanted) {
             fast =
@@ -565,17 +580,22 @@ void PatchImage(unsigned char* image, std::uint64_t size, std::uint32_t sdk,
                             implementation.name);
             }
         }
-        if (fast || Core::InstallGuestCodeHook(site, prologue, index, &Dispatch, nullptr,
-                                               g_replace[index] ? match->hook_length : 0,
-                                               g_replace[index])) {
+        if (fast_replaced || fast ||
+            Core::InstallGuestCodeHook(site, prologue, index, &Dispatch, nullptr,
+                                       g_replace[index] ? match->hook_length : 0,
+                                       g_replace[index])) {
             ++installed;
             g_hooked[index] = true;
             sharp_hooks_mask |= sharp_bit;
-            report_hook(implementation.name,
-                        replace ? "replace" : (fast ? "observe_fast" : "observe"));
+            const char* report_mode =
+                fast_replaced ? "replace_fast"
+                              : (replace ? "replace" : (fast ? "observe_fast" : "observe"));
+            const char* log_mode =
+                fast_replaced ? "replace, fast"
+                              : (g_replace[index] ? "replace" : (fast ? "observe, fast" : "observe"));
+            report_hook(implementation.name, report_mode);
             std::printf("libGnm: %s at 0x%llx (%s)\n", implementation.name,
-                        static_cast<unsigned long long>(match->address),
-                        g_replace[index] ? "replace" : (fast ? "observe, fast" : "observe"));
+                        static_cast<unsigned long long>(match->address), log_mode);
         } else {
             report_hook(implementation.name, "install_failed");
             std::printf("libGnm: hook for %s at 0x%llx failed\n", implementation.name,

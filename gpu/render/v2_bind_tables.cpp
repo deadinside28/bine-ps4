@@ -7,10 +7,13 @@
 #include "render/v2_bind_tables.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
+#include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
 #include "shim/bine_host_bridge.h"
 
@@ -34,46 +37,207 @@ namespace Vulkan::V2BindTables {
 
 namespace {
 
-inline bool IsMappedFast(u64 lo, u32 bytes) {
-    if (bytes == 0) {
+[[nodiscard]] bool MappedRangeCacheEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_MAPPED_RANGE_CACHE");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
+
+/// Heap-allocated per-thread interval + MRU cache (TLS footprint: 8 B `unique_ptr`).
+struct MappedRangeThreadCache {
+    static constexpr size_t kMaxRanges = 16u;
+    struct Interval {
+        u64 lo = 1;
+        u64 hi = 0;
+        u32 stamp = 0;
+    };
+
+    u64 generation = 1; // odd = invalid
+    u64 mru_lo = 1;
+    u64 mru_hi = 0;
+    u32 count = 0;
+    u32 clock = 0;
+    std::array<Interval, kMaxRanges> ranges{};
+
+    // Legacy 4-page fallback (`BB_MAPPED_RANGE_CACHE=0`):
+    u64 legacy_gen = 1;
+    std::array<uintptr_t, 4> legacy_pages{
+        ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0)};
+
+    void ClearIntervals() noexcept {
+        mru_lo = 1;
+        mru_hi = 0;
+        count = 0;
+        clock = 0;
+    }
+
+    void ResetAll() noexcept {
+        generation = 1;
+        ClearIntervals();
+        legacy_gen = 1;
+        legacy_pages.fill(~uintptr_t(0));
+    }
+
+    void InsertCoalesced(u64 lo, u64 hi) noexcept {
+        u64 merged_lo = lo;
+        u64 merged_hi = hi;
+        u32 write_idx = 0;
+        for (u32 i = 0; i < count; ++i) {
+            const Interval& r = ranges[i];
+            // Coalesce overlapping or adjacent (`r.hi >= merged_lo && merged_hi >= r.lo`) ranges:
+            if (r.hi >= merged_lo && merged_hi >= r.lo) {
+                merged_lo = std::min(merged_lo, r.lo);
+                merged_hi = std::max(merged_hi, r.hi);
+            } else {
+                ranges[write_idx++] = r;
+            }
+        }
+        count = write_idx;
+
+        if (count >= kMaxRanges) {
+            u32 victim = 0;
+            u32 oldest = ranges[0].stamp;
+            for (u32 i = 1; i < count; ++i) {
+                if (ranges[i].stamp < oldest) {
+                    oldest = ranges[i].stamp;
+                    victim = i;
+                }
+            }
+            for (u32 i = victim; i + 1 < count; ++i) {
+                ranges[i] = ranges[i + 1];
+            }
+            --count;
+        }
+
+        u32 ins = count;
+        while (ins > 0 && ranges[ins - 1].lo > merged_lo) {
+            ranges[ins] = ranges[ins - 1];
+            --ins;
+        }
+        ranges[ins] = Interval{merged_lo, merged_hi, ++clock};
+        ++count;
+        mru_lo = merged_lo;
+        mru_hi = merged_hi;
+    }
+};
+
+MappedRangeThreadCache& GetMappedRangeThreadCache() {
+    static thread_local std::unique_ptr<MappedRangeThreadCache> tls_cache;
+    if (!tls_cache) {
+        tls_cache = std::make_unique<MappedRangeThreadCache>();
+    }
+    return *tls_cache;
+}
+
+inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
+    if (bytes == 0u) {
         return true;
     }
     const BineGuestMemoryOps* const mem = BineHost::GuestMemory();
-    const uintptr_t page = lo & ~uintptr_t(0xFFF);
-    const uintptr_t end_page = (lo + bytes - 1) & ~uintptr_t(0xFFF);
-    if (end_page != page) {
-        return mem->is_mapped && mem->is_mapped(lo, bytes) != 0;
-    }
-    // The same SRT table is read for many draws, but consecutive descriptors come from different
-    // pages: one cached page thrashed. The runtime bumps the mapping generation on every change,
-    // so four generation-checked pages are safe to keep.
-    struct PageCache {
-        u64 generation = 1; // odd: invalid
-        uintptr_t pages[4] = {~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0)};
-    };
-    static thread_local PageCache cache;
-    const u64 generation =
-        mem->memory_generation ? __atomic_load_n(mem->memory_generation(), __ATOMIC_ACQUIRE) : 0;
-    if (generation != cache.generation || (generation & 1) != 0) {
-        cache.generation = generation;
-        for (auto& cached : cache.pages) {
-            cached = ~uintptr_t(0);
-        }
-        if ((generation & 1) != 0) {
-            return mem->is_mapped && mem->is_mapped(lo, bytes) != 0; // being changed: no caching
-        }
-    }
-    const unsigned slot = unsigned((page >> 12) & 3u);
-    if (cache.pages[slot] == page) {
-        return true;
-    }
-    if (!mem->is_mapped || !mem->is_mapped(lo, bytes)) {
+    if (!mem || !mem->is_mapped) {
         return false;
     }
-    cache.pages[slot] = page;
+    const u64 hi = lo + u64(bytes);
+    if (hi < lo) {
+        return false;
+    }
+
+    MappedRangeThreadCache& cache = GetMappedRangeThreadCache();
+    const volatile u64* const gen_ptr =
+        mem->memory_generation ? mem->memory_generation() : nullptr;
+    const u64 generation = gen_ptr ? __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) : 0ull;
+
+    if (!MappedRangeCacheEnabled()) {
+        const uintptr_t page = lo & ~uintptr_t(0xFFF);
+        const uintptr_t end_page = (hi - 1u) & ~uintptr_t(0xFFF);
+        if (end_page != page || gen_ptr == nullptr || generation == 0ull ||
+            (generation & 1ull) != 0ull) {
+            if (generation != cache.legacy_gen || gen_ptr == nullptr || generation == 0ull ||
+                (generation & 1ull) != 0ull) {
+                cache.legacy_gen = 1ull;
+                cache.legacy_pages.fill(~uintptr_t(0));
+            }
+            return mem->is_mapped(lo, bytes) != 0;
+        }
+        if (generation != cache.legacy_gen) {
+            cache.legacy_gen = generation;
+            cache.legacy_pages.fill(~uintptr_t(0));
+        }
+        const unsigned slot = unsigned((page >> 12) & 3u);
+        if (cache.legacy_pages[slot] == page) {
+            return true;
+        }
+        if (!mem->is_mapped(lo, bytes)) {
+            return false;
+        }
+        cache.legacy_pages[slot] = page;
+        return true;
+    }
+
+    // Wave 2 invariant: never cache across calls when `memory_generation` is unavailable (`nullptr`),
+    // `0`, or odd (VMA mutation in progress).
+    if (gen_ptr == nullptr || generation == 0ull || (generation & 1ull) != 0ull) {
+        if (cache.generation != 1ull) {
+            cache.generation = 1ull;
+            cache.ClearIntervals();
+        }
+        return mem->is_mapped(lo, bytes) != 0;
+    }
+
+    if (generation != cache.generation) {
+        cache.generation = generation;
+        cache.ClearIntervals();
+    } else {
+        // 1-element MRU check: 2 integer comparisons in registers!
+        if (lo >= cache.mru_lo && hi <= cache.mru_hi) {
+            return true;
+        }
+        for (u32 i = 0; i < cache.count; ++i) {
+            auto& r = cache.ranges[i];
+            if (r.lo > lo) {
+                break;
+            }
+            if (hi <= r.hi) {
+                r.stamp = ++cache.clock;
+                cache.mru_lo = r.lo;
+                cache.mru_hi = r.hi;
+                return true;
+            }
+        }
+    }
+
+    // Probe enlarged aligned blocks (16 MiB -> 2 MiB -> 4 KiB -> exact `[lo, hi)`) so multi-GiB
+    // Direct Memory regions coalesce into single intervals without crossing unmapped neighbours.
+    static constexpr std::array<u64, 3> kProbeAlignMasks{
+        (16ull << 20) - 1ull,
+        (2ull << 20) - 1ull,
+        (4ull << 10) - 1ull,
+    };
+    for (const u64 mask : kProbeAlignMasks) {
+        const u64 blk_lo = lo & ~mask;
+        const u64 blk_hi = (hi + mask) & ~mask;
+        if (blk_hi > blk_lo && blk_lo <= lo && blk_hi >= hi) {
+            if (mem->is_mapped(blk_lo, blk_hi - blk_lo) != 0) {
+                cache.InsertCoalesced(blk_lo, blk_hi);
+                return true;
+            }
+        }
+    }
+
+    if (mem->is_mapped(lo, bytes) == 0) {
+        return false;
+    }
+    cache.InsertCoalesced(lo, hi);
     return true;
 }
 
+#ifndef BINE_TASK1_STANDALONE_TEST
 void NoteUnreadable(VAddr address, u32 bytes) {
     static std::atomic<u32> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -100,6 +264,7 @@ const u8* StagedWord(std::span<const StagedTable> staged, u32 root, u32 offset) 
     }
     return table->data + offset;
 }
+#endif // !BINE_TASK1_STANDALONE_TEST
 
 } // namespace
 
@@ -108,7 +273,7 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
     // mask comes from the contributor table, so a tampered table cannot leave it canonical.
     address &= BbContributors::OrbisVAddrMask();
     const u32 words = bytes / sizeof(u32);
-    if (address != 0 && BineHost::IsMapped(address, bytes)) {
+    if (address != 0 && IsMappedFast(address, bytes)) {
         std::memcpy(out.data(), reinterpret_cast<const void*>(address), bytes);
         return;
     }
@@ -125,6 +290,7 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
     }
 }
 
+#ifndef BINE_TASK1_STANDALONE_TEST
 bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
              std::array<u32, 8>& dwords, std::span<const StagedTable> staged) {
     const u64 address_mask = BbContributors::OrbisVAddrMask();
@@ -215,7 +381,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     if (range_ok) {
         const u64 lo = table + first;
         const u64 hi = table + last;
-        range_ok = lo >= table && hi > lo && BineHost::IsMapped(lo, hi - lo);
+        range_ok = lo >= table && hi > lo && ((hi - lo) <= ~u32{0} ? IsMappedFast(lo, u32(hi - lo)) : BineHost::IsMapped(lo, hi - lo));
         if (!range_ok) {
             NoteUnreadable(table + first, last - first);
         }
@@ -280,6 +446,16 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
         }
     }
     return readable;
+}
+
+#endif // !BINE_TASK1_STANDALONE_TEST
+
+bool QueryIsMappedFast(VAddr address, u32 bytes) noexcept {
+    return IsMappedFast(address, bytes);
+}
+
+void ResetMappedRangeCacheForTest() noexcept {
+    GetMappedRangeThreadCache().ResetAll();
 }
 
 } // namespace Vulkan::V2BindTables

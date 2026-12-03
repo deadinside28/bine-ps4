@@ -86,8 +86,9 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.detail = Trim(cfg_msg);
         return false;
     }
-    const bool structured_exec = bb_env_on("BB_V2_STRUCTURED_EXEC") != 0;
-    const bool structured_exec_loop = bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0;
+    const bool structured_exec = !bb_env_off("BB_V2_STRUCTURED_EXEC");
+    const bool structured_exec_loop =
+        structured_exec && !bb_env_off("BB_V2_STRUCTURED_EXEC_LOOP");
     if (structured_exec || structured_exec_loop) {
         static const bool lift_stats = bb_env_on("BB_V2_EXEC_LIFT_STATS") != 0;
         BineCfgExecLiftStats stats{};
@@ -139,7 +140,8 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.detail = Trim(ir_error.message);
         return false;
     }
-    if (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) {
+    if ((bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) ||
+        (!bb_env_off("BB_V2_SSA_OPT") && !bb_env_off("BB_V2_LOCAL_PREDICATE"))) {
         out.ir.EliminateLocalBallots();
     }
     out.plan = Plan::BuildPlan(out.ir);
@@ -443,10 +445,19 @@ int Ps4FrontendTranslateToIr(const void* code_bytes, uint64_t code_size, uint32_
         !cfg.Structure(&cfg_msg)) {
         return 0;
     }
+    const bool s_exec = bb_env_on("BB_V2_STRUCTURED_EXEC") != 0;
+    const bool s_exec_loop = bb_env_on("BB_V2_STRUCTURED_EXEC_LOOP") != 0;
+    if (s_exec || s_exec_loop) {
+        cfg.LiftExec(flow_insts, Ir::GcnAbiRegisterModel(), s_exec, s_exec_loop, nullptr);
+    }
     auto ir = Ps4Abi::IrProgram::NonOwning(ctx->ir);
     Ir::BuildError ir_error;
-    if (!Ir::BuildIr(insts, cfg, ir, &ir_error, false)) {
+    if (!Ir::BuildIr(insts, cfg, ir, &ir_error, s_exec || s_exec_loop)) {
         return 0;
+    }
+    if ((bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) ||
+        (!bb_env_off("BB_V2_SSA_OPT") && !bb_env_off("BB_V2_LOCAL_PREDICATE"))) {
+        ir.EliminateLocalBallots();
     }
     const Plan::Plan plan = Plan::BuildPlan(ir);
     if (out_resources != nullptr && out_resource_count != nullptr) {

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gnm_lib/bbport_game_async.h"
+#include "cp/zero_cp_assembler.h"
 
 #include "shader/info.h"
 #include "shader/frontend/fetch_shader.h"
@@ -1506,6 +1507,42 @@ void ObserveDraw(u64 dcb_ptr, u32 draw_op) {
     entry->scan = cmd;
 }
 
+void ObserveDrawAt(u64 dcb_ptr, u64 draw_pkt_addr) {
+    if (!ProducerWanted() || dcb_ptr == 0 || (dcb_ptr & 7) != 0 || draw_pkt_addr == 0) {
+        return;
+    }
+    u64 begin = 0, end = 0, cmd = 0;
+    std::memcpy(&begin, reinterpret_cast<const void*>(dcb_ptr + kDcbBegin), sizeof(begin));
+    std::memcpy(&end, reinterpret_cast<const void*>(dcb_ptr + kDcbEnd), sizeof(end));
+    std::memcpy(&cmd, reinterpret_cast<const void*>(dcb_ptr + kDcbCmd), sizeof(cmd));
+    if (begin == 0 || cmd < begin || draw_pkt_addr < cmd || draw_pkt_addr + 24u > end ||
+        ((cmd - begin) & 3) != 0 || ((draw_pkt_addr - cmd) & 3) != 0) {
+        return;
+    }
+    ThreadState& state = State();
+    DcbEntry* entry = nullptr;
+    for (DcbEntry& candidate : state.entries) {
+        if (candidate.dcb == dcb_ptr) {
+            entry = &candidate;
+            break;
+        }
+    }
+    if (entry == nullptr) {
+        entry = &state.entries[state.evict++ % kCachedDcbs];
+        ResetEntry(*entry, dcb_ptr, begin);
+    } else if (entry->begin != begin || cmd < entry->scan) {
+        ResetEntry(*entry, dcb_ptr, begin);
+    }
+    if (!Scan(*entry, cmd)) {
+        g_prep_skipped.fetch_add(1, std::memory_order_relaxed);
+        Forget(draw_pkt_addr);
+        entry->scan = cmd;
+    } else {
+        Publish(*entry, draw_pkt_addr);
+        entry->scan = draw_pkt_addr + 24u;
+    }
+}
+
 void NoteImportedDraw() {
     if (ProducerWanted()) {
         g_imported.fetch_add(1, std::memory_order_relaxed);
@@ -1523,6 +1560,29 @@ void ObserveSubmission(const u32* dcb_words, std::size_t dwords, u64 guest_dcb_a
         // the following ones are walked live on Stage A as before.
         Invalidate(g_sub_mirror);
         g_prep_skipped.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void FastForwardFromZeroCp(const BbCp::ZeroCp::MirrorSummary& summary) noexcept {
+    if (!SubmissionWanted() || !summary.valid) {
+        return;
+    }
+    if (summary.had_clear_state) {
+        ResetToClearState(g_sub_mirror);
+    }
+    for (const auto& d : summary.sh_deltas) {
+        if (d.word < kShWords) {
+            g_sub_mirror.sh[d.word] = d.value;
+            SetValid(g_sub_mirror, d.word);
+        }
+    }
+    if ((summary.step_written_mask & 1u) != 0u) {
+        g_sub_mirror.step_rate_0 = summary.step_rate_0;
+        g_sub_mirror.step_valid |= 1u;
+    }
+    if ((summary.step_written_mask & 2u) != 0u) {
+        g_sub_mirror.step_rate_1 = summary.step_rate_1;
+        g_sub_mirror.step_valid |= 2u;
     }
 }
 
@@ -1665,6 +1725,25 @@ bool LookupForTest(u64 guest_draw_addr) {
 
 void SetModeForTest(Mode mode) {
     g_mode_override.store(int(mode), std::memory_order_relaxed);
+}
+
+bool GetSubmissionMirrorShForTest(u32 sh_idx, u32& out_val) noexcept {
+    if (!IsValid(g_sub_mirror, sh_idx)) {
+        out_val = 0;
+        return false;
+    }
+    out_val = g_sub_mirror.sh[sh_idx];
+    return true;
+}
+
+bool GetSubmissionMirrorStepRateForTest(u32 which, u32& out_val) noexcept {
+    const u8 bit = which == 0u ? 1u : 2u;
+    if ((g_sub_mirror.step_valid & bit) == 0u) {
+        out_val = 0;
+        return false;
+    }
+    out_val = which == 0u ? g_sub_mirror.step_rate_0 : g_sub_mirror.step_rate_1;
+    return true;
 }
 
 } // namespace BbGameAsync

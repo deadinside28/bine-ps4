@@ -45,6 +45,11 @@ struct SubmittedCopy;
 }
 
 namespace BbCp {
+namespace ZeroCp {
+struct AssembledSubmissionPlan;
+struct ZeroCpCeState;
+class ZeroCpInFlightTracker;
+} // namespace ZeroCp
 
 using Gcn::CbDbExtent;
 using Gcn::ComputeProgram;
@@ -52,6 +57,9 @@ using Gcn::RegDirty;
 using Gcn::Regs;
 
 class CommandProcessor {
+public:
+    [[nodiscard]] u32 NumCounterPairs() const noexcept { return num_counter_pairs; }
+    void SetIndirectArgsAddr(std::uint64_t addr) noexcept { indirect_args_addr = addr; }
 public:
     static constexpr u32 GfxQueueId = 0;
     static constexpr u32 NumGfxRings = 1;     ///< the high-priority ring is the system's
@@ -236,6 +244,7 @@ private:
         bool ce_started = false;
         bool ccb_prescanned = false;
         bool shadow_skipped = false;
+        bool draw_prep_skipped = false;
         std::shared_ptr<SubmittedCopy> copy;
         /// The packet that waited, tried again next time (its registers are applied already).
         const u32* waiting_at = nullptr;
@@ -254,6 +263,20 @@ private:
         std::vector<IndirectPatch> patches;
         void* direct_spans = nullptr;
         u32 next_direct_span = 0;
+        std::size_t zero_cp_op_cursor = 0;
+        u32 zero_cp_hashed_slice = 0;
+        u32 zero_cp_hashed_off = 0;
+        u32 zero_cp_skip_reg_dcb_off = ~0u;
+        std::unique_ptr<ZeroCp::AssembledSubmissionPlan> zero_cp_plan;
+        struct DryRunPreState {
+            Regs regs{};
+            ComputeProgram cs{};
+            std::array<CbDbExtent, Gcn::NUM_COLOR_BUFFERS> cb{};
+            CbDbExtent db{};
+            VAddr indirect = 0;
+            std::unique_ptr<ZeroCp::ZeroCpCeState> ce{};
+        };
+        std::unique_ptr<DryRunPreState> dry_run_pre;
 
         ~Work();
     };
@@ -285,7 +308,7 @@ private:
     void RunCommands();
     void AfterBatch();
     void SignalDecodedFrames();
-    void SignalGpuIdle(u64 generation);
+    void SignalGpuIdle(u64 generation, u64 retired_decode_seq = 0);
     size_t QueueSize(u32 queue);
     /// Hands `command` to the GPU thread (submit_mutex; wakes it when it sleeps).
     void Enqueue(BinePs4::UniqueFunction<void()>&& command) {
@@ -299,6 +322,13 @@ private:
     Status RunGraphics(Work& work);
     template <bool Profile>
     Status RunGraphicsImpl(Work& work);
+    template <bool Profile>
+    Status RunZeroCpPlan(Work& work);
+    void VerifyZeroCpDryRun(const Work& work, const Regs& pre_regs,
+                            const ComputeProgram& pre_cs,
+                            const std::array<CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& pre_cb,
+                            CbDbExtent pre_db, VAddr pre_indirect,
+                            const ZeroCp::ZeroCpCeState& pre_ce) noexcept;
     template <bool Profile>
     void BeginGraphics(Work& work);
     template <bool Profile>
@@ -392,10 +422,32 @@ private:
     // Under submit_mutex.
     u64 submissions_total = 0;
     u64 decoded_total = 0;
+    u64 max_decoded_stamp = 0;
     std::deque<std::pair<u64, u64>> frame_ends; ///< (submissions, frame) per sceGnmSubmitDone
     u64 gfx_submit_seq = 0;
     bool skip_repaired_work = false;
     Work* last_decoded = nullptr; ///< BB_TIMELINE
+    struct PublishedRmwShadow {
+        u64 gfx_stamp = 0;
+        u32 vgt_dma_base_hi = 0;
+        u32 cp_strmout_cntl = 0;
+        bool predication_active = false;
+        u64 ce_stamp = 0;
+        u64 ce_dst_base = 0;
+        std::unique_ptr<std::array<u8, 48 * 1024>> ce_ram;
+    };
+    mutable std::mutex rmw_pub_mutex;
+    std::atomic<bool> ce_pub_wanted{false};
+    PublishedRmwShadow published_rmw_shadow{};
+    std::unique_ptr<ZeroCp::ZeroCpCeState> submit_ce_shadow;
+    std::unique_ptr<ZeroCp::ZeroCpInFlightTracker> submit_in_flight_tracker;
+    u32 submit_vgt_dma_base_hi = 0;
+    u32 submit_cp_strmout_cntl = 0;
+    bool submit_predication_active = false;
+    bool submit_rmw_shadow_known = true;
+    u64 submit_rmw_unknown_until_stamp = 0;
+    std::mutex zero_cp_plan_pool_mutex;
+    std::vector<std::unique_ptr<ZeroCp::AssembledSubmissionPlan>> zero_cp_plan_pool;
 };
 
 } // namespace BbCp

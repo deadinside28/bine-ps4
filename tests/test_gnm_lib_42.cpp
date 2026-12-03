@@ -6,6 +6,7 @@
 #include "gcn/formats.h"
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
+#include "cp/zero_cp_records.h"
 #include "gnm_lib/bbport_gnm_dcb.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
@@ -428,6 +429,211 @@ int main() {
     }
 #endif
 
-    std::printf("PASS: test_gnm_lib_42 (42/42 needed registered, SDK 2.00 + 4.00 ABI, verify ok)\n");
+    for (const char* fast_name : {
+             "dcb.setDepthBoundsRange",
+             "dcb.setPolygonOffsetFront",
+             "dcb.setPolygonOffsetBack",
+             "dcb.setVsharpInUserDataGfx4",
+             "dcb.setTsharpInUserDataGfx4",
+             "dcb.setSsharpInUserDataGfx4",
+             "dcb.drawIndex(inline)?",
+             "dcb.callCommandBuffer",
+             "ccb.incrementCeCounter",
+             "ccb.incrementCeCounterForDispatchDraw?",
+             "ccb.waitOnDeCounterDiff",
+             "ccb.writeToCpRam?",
+             "ccb.cpRamDump?",
+             "ccb.allocateCpRamWrite",
+             "ccb.callCommandBuffer",
+             "dispatch.dmaData",
+             "dispatch.prefetchIntoL2",
+             "dispatch.dispatch",
+             "dispatch.dispatchIndirect",
+             "dispatch.setCsShader",
+             "dispatch.setCsShaderWithModifier",
+             "dispatch.allocateFromCommandBuffer",
+             "dispatch.setVsharpInUserData?",
+             "dispatch.setTsharpInUserData?",
+             "dispatch.setSsharpInUserData",
+             "dispatch.setPointerInUserData?",
+             "dispatch.setUserDataRegion",
+             "dispatch.setUserData",
+             "dispatch.triggerEvent",
+             "dispatch.writeReleaseMemEventSimple",
+             "dispatch.writeReleaseMemEventWithInterrupt",
+             "dispatch.writeReleaseMemEvent?",
+             "dispatch.callCommandBuffer?",
+             "dispatch.chainCommandBuffer",
+             "dispatch.waitOnAddress",
+             "dispatch.flushShaderCachesAndWait",
+             "dispatch.waitForGraphicsWrites",
+             "dispatch.writeEventStats",
+             "dispatch.insertNop",
+             "dispatch.signalSemaphore",
+             "dispatch.waitSemaphore",
+         }) {
+        const BbGnmLib::Implementation* fimpl = BbGnmLib::FindImplementation(fast_name);
+        Check(fimpl != nullptr && fimpl->observe != nullptr && fimpl->observe_fast != nullptr,
+              fast_name);
+    }
+
+    // 6. Stage 2 ABI & 1-to-1 PM4 verification for `dcb.drawIndex(inline)?`, `ccb.*`, and `dispatch.*`.
+    {
+        BbCp::ZeroCp::SetRecordsModeForTest(BbCp::ZeroCp::RecordsMode::Verify);
+        BbCp::ZeroCp::ResetRecordStateForTest();
+
+        // 6a. `dcb.drawIndex(inline)?` (`0x10740a0`): rdi=dcb, esi=indexCount, rdx=inlineIndices, ecx=bytes
+        alignas(16) std::array<u32, 64> inline_dcb_words{};
+        FakeDcb inline_dcb{};
+        inline_dcb.begin = reinterpret_cast<u64>(inline_dcb_words.data());
+        inline_dcb.end = inline_dcb.begin + inline_dcb_words.size() * 4u;
+        inline_dcb.cmdptr = inline_dcb.begin + 16u;
+        const std::array<std::uint16_t, 6> tri_indices{0, 1, 2, 2, 1, 3};
+        const u64 pre_draws = BbGnmDcb::GetSummary().draw_calls;
+        call_fast("dcb.drawIndex(inline)?", reinterpret_cast<u64>(&inline_dcb), 6u,
+                  reinterpret_cast<u64>(tri_indices.data()), sizeof(tri_indices));
+        Check(BbGnmDcb::GetSummary().draw_calls == pre_draws + 1u,
+              "dcb.drawIndex(inline)? incremented draw_calls");
+        Check(BbGnmObjects::IsKnownAddressForTest((inline_dcb.cmdptr + 8u) & ~1ull),
+              "dcb.drawIndex(inline)? published inline index slice at cmdptr + 8");
+
+        // 6b. `ccb.*` hooks including swapped `0x11fd280` (DumpConstRam) & `0x11fd320` (WriteConstRam)
+        alignas(16) std::array<u32, 64> ccb_words{};
+        ccb_words.fill(2u << 30);
+        FakeDcb ccb_hdr{};
+        ccb_hdr.begin = reinterpret_cast<u64>(ccb_words.data());
+        ccb_hdr.end = ccb_hdr.begin + ccb_words.size() * 4u;
+        const u64 ccb_ptr = reinterpret_cast<u64>(&ccb_hdr);
+        u32 coff = 0;
+
+        // `0x11fd320` ("ccb.cpRamDump?" -> actual `writeToCpRam(dstOff=0x40, src, dwSize=2)`)
+        const std::array<u32, 2> src_consts{0x13579BDFu, 0x2468ACE0u};
+        ccb_hdr.cmdptr = ccb_hdr.begin + coff * 4u;
+        call_fast("ccb.cpRamDump?", ccb_ptr, 0x40u, reinterpret_cast<u64>(src_consts.data()), 2u);
+        ccb_words[coff + 0] = (3u << 30) | (2u << 16) | (u32(BbCp::Op::WriteConstRam) << 8);
+        ccb_words[coff + 1] = 0x40u;
+        ccb_words[coff + 2] = src_consts[0];
+        ccb_words[coff + 3] = src_consts[1];
+        coff += 4;
+
+        // `0x11fd3e0` ("ccb.allocateCpRamWrite(dstOff=0x80, dwSize=2)")
+        ccb_hdr.cmdptr = ccb_hdr.begin + coff * 4u;
+        call_fast("ccb.allocateCpRamWrite", ccb_ptr, 0x80u, 2u);
+        ccb_words[coff + 0] = (3u << 30) | (2u << 16) | (u32(BbCp::Op::WriteConstRam) << 8);
+        ccb_words[coff + 1] = 0x80u;
+        ccb_words[coff + 2] = 0xCAFE0001u;
+        ccb_words[coff + 3] = 0xCAFE0002u;
+        coff += 4;
+
+        // `0x11fd280` ("ccb.writeToCpRam?" -> actual `cpRamDump(dstGpuAddr, srcOff=0x40, dwSize=4)`)
+        const u64 ce_dump_dst = 0x1f0020000ull;
+        ccb_hdr.cmdptr = ccb_hdr.begin + coff * 4u;
+        call_fast("ccb.writeToCpRam?", ccb_ptr, ce_dump_dst, 0x40u, 4u);
+        Check(BbGnmObjects::IsKnownAddressForTest(ce_dump_dst),
+              "ccb.writeToCpRam? (cpRamDump) published destination GPU buffer");
+        ccb_words[coff + 0] = (3u << 30) | (3u << 16) | (u32(BbCp::Op::DumpConstRam) << 8);
+        ccb_words[coff + 1] = 0x40u;
+        ccb_words[coff + 2] = 4u;
+        ccb_words[coff + 3] = u32(ce_dump_dst);
+        ccb_words[coff + 4] = u32(ce_dump_dst >> 32);
+        coff += 5;
+
+        // Out-of-bounds `0x11fd280` (`srcOff=0xBFF8, dwSize=4` -> `0xBFF8 + 16 > 0xC000` -> clamps `dwSize = 0`)
+        ccb_hdr.cmdptr = ccb_hdr.begin + coff * 4u;
+        call_fast("ccb.writeToCpRam?", ccb_ptr, ce_dump_dst, 0xBFF8u, 4u);
+        ccb_words[coff + 0] = (3u << 30) | (3u << 16) | (u32(BbCp::Op::DumpConstRam) << 8);
+        ccb_words[coff + 1] = 0xBFF8u;
+        ccb_words[coff + 2] = 0u;
+        ccb_words[coff + 3] = u32(ce_dump_dst);
+        ccb_words[coff + 4] = u32(ce_dump_dst >> 32);
+        coff += 5;
+
+        // `0x11fd190` + `0x11fd230`
+        ccb_hdr.cmdptr = ccb_hdr.begin + coff * 4u;
+        call_fast("ccb.incrementCeCounter", ccb_ptr);
+        ccb_words[coff + 0] = (3u << 30) | (0u << 16) | (u32(BbCp::Op::IncrementCeCounter) << 8);
+        ccb_words[coff + 1] = 1u;
+        coff += 2;
+
+        ccb_hdr.cmdptr = ccb_hdr.begin + coff * 4u;
+        call_fast("ccb.waitOnDeCounterDiff", ccb_ptr, 2u);
+        ccb_words[coff + 0] = (3u << 30) | (0u << 16) | (u32(BbCp::Op::WaitOnDeCounterDiff) << 8);
+        ccb_words[coff + 1] = 2u;
+        coff += 2;
+
+        std::vector<BbCp::ZeroCp::CcbHookRecord> ccb_recs;
+        Check(BbCp::ZeroCp::OnSubmitGfxCcbRecords(
+                  ccb_hdr.begin, std::span<const u32>(ccb_words.data(), coff), ccb_recs),
+              "Stage 2 CCB hook records clean");
+        Check(ccb_recs.size() == 6u && BbCp::ZeroCp::GetRecordStats().ccb_mismatches == 0u,
+              "Stage 2 CCB hook records verified 6/6 against PM4 with 0 mismatches");
+
+        // 6c. `dispatch.*` hooks on ACB verified 1-to-1 against PM4
+        alignas(16) std::array<u32, 64> acb_words{};
+        acb_words.fill(2u << 30);
+        FakeDcb acb_hdr{};
+        acb_hdr.begin = reinterpret_cast<u64>(acb_words.data());
+        acb_hdr.end = acb_hdr.begin + acb_words.size() * 4u;
+        const u64 acb_ptr = reinterpret_cast<u64>(&acb_hdr);
+        u32 aoff = 0;
+
+        // `dispatch.setVsharpInUserData?` (`0x108aad0`: rdi=acb, esi=slot, rdx=vsharp)
+        Gcn::Buffer cs_vsharp{};
+        cs_vsharp.base_address = 0x1f0030000ull;
+        cs_vsharp.stride = 16;
+        cs_vsharp.num_records = 8;
+        acb_hdr.cmdptr = acb_hdr.begin;
+        call_fast("dispatch.setVsharpInUserData?", acb_ptr, 2u, reinterpret_cast<u64>(&cs_vsharp));
+        Check(BbGnmObjects::IsKnownAddressForTest(0x1f0030000ull),
+              "dispatch.setVsharpInUserData? published compute V# from rdx");
+
+        // `dispatch.dispatch` (`0x108a350`)
+        acb_hdr.cmdptr = acb_hdr.begin + aoff * 4u;
+        call_fast("dispatch.dispatch", acb_ptr, 4u, 2u, 1u);
+        acb_words[aoff + 0] = (3u << 30) | (3u << 16) | (u32(BbCp::Op::DispatchDirect) << 8);
+        acb_words[aoff + 1] = 4u;
+        acb_words[aoff + 2] = 2u;
+        acb_words[aoff + 3] = 1u;
+        acb_words[aoff + 4] = 1u;
+        aoff += 7;
+
+        // `dispatch.writeReleaseMemEvent?` (`0x108b0f0`: rdi, esi=event, edx=dstSel, rcx=addr, r8=dataSel, r9=imm)
+        const u64 rel_addr = 0x1f0040000ull;
+        acb_hdr.cmdptr = acb_hdr.begin + aoff * 4u;
+        call_fast("dispatch.writeReleaseMemEvent?", acb_ptr, 0x14u, 0u, rel_addr, 2u,
+                  0x1122334455667788ull);
+        acb_words[aoff + 0] = (3u << 30) | (5u << 16) | (u32(BbCp::Op::ReleaseMem) << 8);
+        acb_words[aoff + 1] = 0x14u;
+        acb_words[aoff + 2] = (2u << 29);
+        acb_words[aoff + 3] = u32(rel_addr);
+        acb_words[aoff + 4] = u32(rel_addr >> 32);
+        acb_words[aoff + 5] = 0x55667788u;
+        acb_words[aoff + 6] = 0x11223344u;
+        aoff += 7;
+
+        // `dispatch.callCommandBuffer?` (`0x108b330`)
+        const u64 sub_acb = 0x1f0050000ull;
+        acb_hdr.cmdptr = acb_hdr.begin + aoff * 4u;
+        call_fast("dispatch.callCommandBuffer?", acb_ptr, sub_acb, 24u);
+        acb_words[aoff + 0] = (3u << 30) | (2u << 16) | (u32(BbCp::Op::IndirectBuffer) << 8);
+        acb_words[aoff + 1] = u32(sub_acb);
+        acb_words[aoff + 2] = u32(sub_acb >> 32);
+        acb_words[aoff + 3] = 24u;
+        aoff += 4;
+
+        std::vector<BbCp::ZeroCp::DcbNonDrawRecord> acb_recs;
+        Check(BbCp::ZeroCp::OnSubmitGfxRecords(
+                  acb_hdr.begin, std::span<const u32>(acb_words.data(), aoff), acb_recs),
+              "Stage 2 ACB hook records clean");
+        const auto rec_st = BbCp::ZeroCp::GetRecordStats();
+        Check(acb_recs.size() == 3u && rec_st.missing_hook_records == 0u &&
+                  rec_st.extra_hook_records == 0u && rec_st.field_mismatches == 0u,
+              "Stage 2 ACB hook records verified 3/3 against PM4 with 0 mismatches");
+
+        BbCp::ZeroCp::SetRecordsModeForTest(BbCp::ZeroCp::RecordsMode::Off);
+        BbCp::ZeroCp::ResetRecordStateForTest();
+    }
+
+    std::printf("PASS: test_gnm_lib_42 (42/42 needed + Stage 2 inline/ccb/dispatch hooks verified)\n");
     return 0;
 }

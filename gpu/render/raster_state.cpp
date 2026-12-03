@@ -13,6 +13,7 @@
 #include <unordered_map>
 
 #include "render/raster_internal.h"
+#include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_state.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"
@@ -123,9 +124,23 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         }
         UpdateDynamicState(pipeline, is_indexed, ctx);
         BbStats::fast_draw_state_updates.fetch_add(1, std::memory_order_relaxed);
+        const auto live_masks_pipe = [&] {
+            const auto& key = pipeline->GetGraphicsKey();
+            if (!(instance.IsDynamicColorWriteMaskSupported() &&
+                  GameVkDirect::TmaskInPassEnabled())) {
+                return key.write_masks;
+            }
+            const auto raw = GameVkDirect::ComputeDynamicColorWriteMasks(
+                Regs(), key.mrt_mask, key.motion_vectors != 0, true);
+            std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> vk_masks{};
+            for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+                vk_masks[i] = vk::ColorComponentFlags{raw[i]};
+            }
+            return vk_masks;
+        }();
         if (DrawPipe::OnStageB()) {
             W().dyn_state_cache = {.epoch = W().packet_dyn_state_epoch,
-                               .write_masks = pipeline->GetGraphicsKey().write_masks,
+                               .write_masks = live_masks_pipe,
                                .pipeline = pipeline,
                                .indexed = is_indexed,
                                .feedback_loop = ctx.attachment_feedback_loop,
@@ -138,9 +153,22 @@ void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* pipeline,
         }
         return;
     }
-    // UpdateDynamicState reads one field from the pipeline: the colour write masks. Bloodborne
-    // switches pipeline for 62% of draws with the same masks; those draws need no rebuild.
-    const auto& write_masks = pipeline->GetGraphicsKey().write_masks;
+    // Live swizzled colour write masks when dynamic colorWriteMaskEXT + TMASK_IN_PASS canonicalizes
+    // GraphicsPipelineKey::write_masks to AllComponents; otherwise the key's baked write_masks.
+    const auto write_masks = [&] {
+        const auto& key = pipeline->GetGraphicsKey();
+        if (!(instance.IsDynamicColorWriteMaskSupported() &&
+              GameVkDirect::TmaskInPassEnabled())) {
+            return key.write_masks;
+        }
+        const auto raw = GameVkDirect::ComputeDynamicColorWriteMasks(
+            Regs(), key.mrt_mask, key.motion_vectors != 0, true);
+        std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> vk_masks{};
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            vk_masks[i] = vk::ColorComponentFlags{raw[i]};
+        }
+        return vk_masks;
+    }();
     if (base_same && write_masks == W().dyn_state_cache.write_masks) {
         if (!verify) {
             BbStats::fast_draw_state_skips.fetch_add(1, std::memory_order_relaxed);
@@ -213,7 +241,18 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
                                     const DrawBindingContext& ctx) const {
     BB_SECTION(UpdateDynamicState);
     UpdateDynamicStateWithoutMasks(is_indexed, ctx);
-    scheduler.GetDynamicState().SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
+    const auto& key = pipeline->GetGraphicsKey();
+    if (instance.IsDynamicColorWriteMaskSupported() && GameVkDirect::TmaskInPassEnabled()) {
+        const auto raw = GameVkDirect::ComputeDynamicColorWriteMasks(
+            Regs(), key.mrt_mask, key.motion_vectors != 0, true);
+        std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> vk_masks{};
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            vk_masks[i] = vk::ColorComponentFlags{raw[i]};
+        }
+        scheduler.GetDynamicState().SetColorWriteMasks(vk_masks);
+    } else {
+        scheduler.GetDynamicState().SetColorWriteMasks(key.write_masks);
+    }
     CommitDynamicState();
 }
 
@@ -236,7 +275,7 @@ void Rasterizer::CommitDynamicState() const {
     scheduler.GetDynamicState().CommitWith(
         instance.IsDepthBoundsSupported(), instance.IsDynamicColorWriteMaskSupported(),
         instance.IsAttachmentFeedbackLoopLayoutSupported(), clip_en, clip_neg, clamp_en,
-        [&](auto&& cmd_fn) { scheduler.Record(std::move(cmd_fn)); });
+        [&](auto&& cmd_fn) { scheduler.Record(std::move(cmd_fn)); }, GameVkDirect::DynamicTopologyEnabled());
 }
 
 void Rasterizer::UpdateViewportScissorState() const {
@@ -247,8 +286,11 @@ void Rasterizer::UpdateViewportScissorState() const {
         LOG_ERROR(Render_Vulkan,
                   "PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE support is not yet implemented.");
     }
-    const bool scaled = (target_scale[0] != 1.0f) || (target_scale[1] != 1.0f);
     const Gcn::Scissor combined = CombinedScissor(regs);
+    const u32 max_fb_w = instance.GetMaxFramebufferWidth();
+    const u32 max_fb_h = instance.GetMaxFramebufferHeight();
+    const u32 max_vp_w = instance.GetMaxViewportWidth();
+    const u32 max_vp_h = instance.GetMaxViewportHeight();
     const auto& ctl = regs.viewport_control;
 
     boost::container::static_vector<vk::Viewport, Gcn::NUM_VIEWPORTS> viewports;
@@ -311,22 +353,9 @@ void Rasterizer::UpdateViewportScissorState() const {
             scissor.bottom_right_y =
                 std::min(Gcn::Scissor::Clamp(scissor.bottom_right_y), own.bottom_right_y);
         }
-        if (scaled) {
-            const auto scale_i = [](s32 v, float f) { return s32(std::lround(float(v) * f)); };
-            const s32 x0 = scale_i(scissor.top_left_x, target_scale[0]);
-            const s32 y0 = scale_i(scissor.top_left_y, target_scale[1]);
-            const s32 x1 = scale_i(scissor.top_left_x + s32(scissor.GetWidth()), target_scale[0]);
-            const s32 y1 = scale_i(scissor.top_left_y + s32(scissor.GetHeight()), target_scale[1]);
-            vk::Rect2D rect{};
-            rect.offset = vk::Offset2D{x0, y0};
-            rect.extent = vk::Extent2D{u32(std::max(x1 - x0, 0)), u32(std::max(y1 - y0, 0))};
-            scissors.push_back(rect);
-        } else {
-            vk::Rect2D rect{};
-            rect.offset = vk::Offset2D{scissor.top_left_x, scissor.top_left_y};
-            rect.extent = vk::Extent2D{scissor.GetWidth(), scissor.GetHeight()};
-            scissors.push_back(rect);
-        }
+        const GameVkDirect::ScissorRectBounds sb = GameVkDirect::ComputeClampedScissorBounds(
+            scissor, target_scale.data(), max_fb_w, max_fb_h, max_vp_w, max_vp_h);
+        scissors.push_back(vk::Rect2D{vk::Offset2D{sb.x, sb.y}, vk::Extent2D{sb.width, sb.height}});
     }
     if (viewports.empty()) {
         // Vulkan needs one: an empty one outside the target.
@@ -483,6 +512,9 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
                    regs.primitive_restart_index == 0xFFFFFFFF,
                "Primitive restart index other than -1 is not supported yet");
     auto& dynamic_state = scheduler.GetDynamicState();
+    if (GameVkDirect::DynamicTopologyEnabled()) {
+        dynamic_state.SetPrimitiveTopology(GcnToVk::PrimitiveType(type));
+    }
     dynamic_state.SetPrimitiveRestartEnabled(restart);
     dynamic_state.SetRasterizerDiscardEnabled(regs.clipper_control.dx_rasterization_kill);
     dynamic_state.SetCullMode(GcnToVk::IsPrimitiveCulled(type)

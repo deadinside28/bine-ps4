@@ -67,14 +67,33 @@ inline constexpr std::array<SnapshotRange, 22> kSnapshotRanges{{
 }
 inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
 
-/// The exact words are packed range after range; `-1` when a word is not part of a snapshot.
-[[nodiscard]] constexpr s32 SnapshotSlotForWord(u32 word) noexcept {
+inline constexpr u32 kSnapshotTableBegin = 0xA000u;
+inline constexpr u32 kSnapshotTableEnd = 0xC243u;
+
+[[nodiscard]] consteval std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin>
+BuildSnapshotSlotTable() noexcept {
+    std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin> table{};
+    for (s16& slot : table) {
+        slot = -1;
+    }
     u32 base = 0;
     for (const SnapshotRange& range : kSnapshotRanges) {
-        if (word >= range.first && word < range.last) {
-            return s32(base + (word - range.first));
+        for (u32 w = range.first; w < range.last; ++w) {
+            table[w - kSnapshotTableBegin] = s16(base + (w - range.first));
         }
         base += range.last - range.first;
+    }
+    return table;
+}
+
+/// O(1) lookup table in .rodata mapping [0xA000, 0xC243) -> packed snapshot slot (or -1).
+inline constexpr std::array<s16, kSnapshotTableEnd - kSnapshotTableBegin> kSnapshotSlotTable =
+    BuildSnapshotSlotTable();
+
+/// The exact words are packed range after range; `-1` when a word is not part of a snapshot.
+[[nodiscard]] constexpr s32 SnapshotSlotForWord(u32 word) noexcept {
+    if (word >= kSnapshotTableBegin && word < kSnapshotTableEnd) {
+        return s32(kSnapshotSlotTable[word - kSnapshotTableBegin]);
     }
     return -1;
 }
@@ -91,7 +110,8 @@ inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
                                              bool statics_ext = false,
                                              bool dyn_clip_space = false,
                                              bool dyn_depth_clip = false,
-                                             bool dyn_depth_clamp = false) noexcept {
+                                             bool dyn_depth_clamp = false,
+                                             bool dyn_tmask = false) noexcept {
     if (!InSnapshotRanges(word)) {
         return 0u;
     }
@@ -125,10 +145,11 @@ inline constexpr u32 kSnapshotTotalWords = SnapshotTotalWords();
     case 0xA010: // DB_Z_INFO: format (0..1) + num_samples (2..3)
     case 0xA011: // DB_STENCIL_INFO: format (0..3)
         return statics_ext ? 0x0000000Fu : ~0u;
+    case 0xA08E: // CB_TARGET_MASK (dynamic via vkCmdSetColorWriteMaskEXT when dyn_tmask is active)
+        return dyn_tmask ? 0u : ~0u;
     case 0xA2D5: // VGT_SHADER_STAGES_EN
     case 0xC242: // VGT_PRIMITIVE_TYPE
     case 0xA203: // DB_SHADER_CONTROL
-    case 0xA08E: // CB_TARGET_MASK
     case 0xA08F: // CB_SHADER_MASK
     case 0xA1C3: // SPI_SHADER_POS_FORMAT
     case 0xA1C4: // SPI_SHADER_Z_FORMAT
@@ -167,6 +188,8 @@ struct PipelineRegSnapshot {
 void CaptureRegSnapshot(const Gcn::Regs& regs, PipelineRegSnapshot& out) noexcept;
 /// Writes every snapshot range into `dst`; words outside the ranges keep whatever `dst` had.
 void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept;
+/// Extracts PA_CL_CLIP_CNTL.clip_space (0xA204 bit 19: 0 = [-1,1], 1 = [0,1]) from a snapshot.
+[[nodiscard]] u8 SnapshotClipSpace(const PipelineRegSnapshot& snap) noexcept;
 
 /// Diagnostic classification of why SnapshotMatchesWrittenStatics rejected a candidate.
 enum class StaticsMismatchKind : u32 {
@@ -212,6 +235,10 @@ enum class StaticsMismatchKind : u32 {
 [[nodiscard]] inline bool StaticsMaskEnabled() noexcept;
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept;
 [[nodiscard]] inline bool ExecHashExtEnabled() noexcept;
+[[nodiscard]] inline bool UnusedDepthMatchEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_UNUSED_DEPTH_MATCH");
+    return enabled;
+}
 
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same
@@ -271,6 +298,7 @@ enum class StaticsMismatchKind : u32 {
 /// Dynamic state the secondary emits itself (viewports, scissors, depth/stencil, blend
 /// constants, depth bias, primitive assembly, line width). Returns 0 for a state that cannot be
 /// expressed (the recorder then refuses the draw).
+[[nodiscard]] bool DynHashActiveOnlyEnabled() noexcept;
 [[nodiscard]] u64 HashDynamicBaseState(
     const Gcn::Regs& regs,
     bool exec_hash_ext = ExecHashExtEnabled()) noexcept;
@@ -462,7 +490,28 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
     return enabled;
 }
 [[nodiscard]] inline bool ExecHashExtEnabled() noexcept {
-    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_EXEC_HASH_EXT");
+    static const bool enabled = StaticsExtEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_EXEC_HASH_EXT");
+    return enabled;
+}
+void SetDynamicTopologyOverrideForTest(int mode) noexcept;
+[[nodiscard]] int DynamicTopologyOverrideForTest() noexcept;
+
+[[nodiscard]] inline bool DirtyFastEnabled() noexcept {
+    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_DIRTY_FAST");
+    return enabled;
+}
+[[nodiscard]] inline bool PrepRowCacheEnabled() noexcept {
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_PREP_ROW_CACHE");
+    return enabled;
+}
+[[nodiscard]] inline bool DynamicTopologyEnabled() noexcept {
+    const int ovr = DynamicTopologyOverrideForTest();
+    if (ovr >= 0) {
+        return ovr != 0;
+    }
+    static const bool enabled =
+        (Enabled() && !bb_env_off("BB_DYNAMIC_PRIMITIVE_TOPOLOGY")) ||
+        bb_env_on("BB_DYNAMIC_PRIMITIVE_TOPOLOGY");
     return enabled;
 }
 
@@ -509,6 +558,8 @@ inline void MaskGameVkDepthFormats(const Gcn::Regs& regs,
 struct DynamicDeviceCaps {
     u32 max_viewport_width = 16384;
     u32 max_viewport_height = 16384;
+    u32 max_framebuffer_width = 16384;
+    u32 max_framebuffer_height = 16384;
     u32 max_vertex_stride = 2048;
     bool depth_range_unrestricted = false;
     bool depth_bounds = false;
@@ -522,8 +573,10 @@ struct DynamicDeviceCaps {
     bool dynamic_depth_clip_negative_one_to_one = false;
     bool dynamic_depth_clamp_enable = false;
     bool depth_clip_enable = false;
+    bool unused_attachments = false;
+    u8 caps_pad[3]{};
 };
-static_assert(sizeof(DynamicDeviceCaps) == 24, "no padding bytes in DynamicDeviceCaps");
+static_assert(sizeof(DynamicDeviceCaps) == 36, "no padding bytes in DynamicDeviceCaps");
 
 void SetDynamicDeviceCaps(const DynamicDeviceCaps& caps) noexcept;
 [[nodiscard]] const DynamicDeviceCaps& GetDynamicDeviceCaps() noexcept;
@@ -579,6 +632,7 @@ struct EmittedDynamicState {
     bool rasterizer_discard = false;
     vk::CullModeFlags cull_mode = vk::CullModeFlagBits::eNone;
     vk::FrontFace front_face = vk::FrontFace::eCounterClockwise;
+    vk::PrimitiveTopology primitive_topology = vk::PrimitiveTopology::eTriangleList;
     bool depth_clip_enable = false;
     bool depth_clip_negative_one_to_one = false;
     bool depth_clamp_enable = false;

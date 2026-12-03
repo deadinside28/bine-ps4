@@ -33,6 +33,7 @@
 #include <tsl/robin_map.h>
 
 #include "render/pipeline.h"
+#include "render/compute_dispatch_cache.h"
 #include "render/pipeline_select_memo.h"
 #include "render/shader_v2.h"
 #include "shader/profile.h"
@@ -654,6 +655,40 @@ private:
     std::unordered_set<u64> v2_checked;
     PipelineSelection sel{}; ///< GPU thread selection state
     ComputePipelineKey compute_key{};
+
+    static constexpr std::size_t ComputeMemoSets = 16;
+    static constexpr std::size_t ComputeMemoWays = 4;
+    struct ComputeMemoEntry {
+        VAddr pgm_addr = 0;
+        std::array<u32, 2> settings_words{};
+        u32 resource_limits = 0;
+        u32 num_thread_x = 0;
+        u32 num_thread_y = 0;
+        u32 num_thread_z = 0;
+        u32 code_dwords = 0;
+        u64 code_hash = 0;
+        u64 code_epoch_stamp = 0;
+        bool code_epoch_valid = false;
+        bool has_spec_witness = false;
+        u64 spec_witness_hash = 0;
+        DirectCompute::ComputeSpecWitnessDesc spec_witness{};
+        bool v2_on = false;
+        bool paged_active = false;
+        Program* program = nullptr;
+        ComputePipeline* pipeline = nullptr;
+        u8 lru = 0;
+        bool valid = false;
+    };
+    std::array<std::array<ComputeMemoEntry, ComputeMemoWays>, ComputeMemoSets> compute_memo{};
+    Program* last_compute_program = nullptr;
+    std::span<const u32> last_compute_code{};
+    void InvalidateComputeMemo() noexcept {
+        for (auto& set : compute_memo) {
+            for (auto& e : set) {
+                e.valid = false;
+            }
+        }
+    }
 
     /// BB_ASYNC_PIPELINES: a new graphics pipeline of a pass drawn every frame is compiled on
     /// worker threads (PipelineCompiler) while its draws go without it for a frame or two,

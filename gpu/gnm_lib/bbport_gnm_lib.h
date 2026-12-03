@@ -34,6 +34,9 @@ struct Implementation {
     // The same observer for BB_GNM_FAST_HOOKS=1: it sees the six argument registers only and runs
     // behind the cheap entry trampoline (shim/fast_entry_hook.h). Null: the full observer.
     Core::FastEntryObserver observe_fast = nullptr;
+    // Fast replace hook for BB_GNM_DCB_REPLACE: runs behind Core::InstallFastGuestReplaceHook and
+    // either returns directly to the guest (`skip_orig != 0`) or falls through (`skip_orig == 0`).
+    Core::FastEntryReplacer replace_fast = nullptr;
 };
 
 struct CoverageStats {

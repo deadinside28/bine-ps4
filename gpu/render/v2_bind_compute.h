@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "render/compute_dispatch_cache.h"
 #include "render/shader_v2.h"
 #include "vulkan/vk_common.h"
 
@@ -31,11 +32,24 @@ struct PipelineSelection;
 
 namespace ShaderV2Compute {
 
-/// BB_SHADER_V2=on plus BB_SHADER_V2_COMPUTE=1: translate the dispatch's program with v2 and,
+/// BB_SHADER_V2=on (unless disabled by BB_SHADER_V2_COMPUTE=0 or profile hint): translate the dispatch's program with v2 and,
 /// when the plan is bindable, replace the selection's module and descriptor list and give
 /// `compute_key` a value distinct from the old pipeline's (so both pipelines live in the cache
 /// side by side).
 /// A refusal leaves the selection alone; refusals are counted once per program and state.
+[[nodiscard]] bool CanMemoizeCompute(const Shader::Info& info,
+                                     std::span<const u32> code) noexcept;
+
+/// Builds a compact ComputeSpecWitnessDesc for a V2 compute pipeline's descriptors so
+/// ComputePipelineMemo can validate format/image/sampler/paged specializations in O(1).
+[[nodiscard]] bool BuildComputeSpecWitness(
+    const Shader::Info& info, std::span<const ShaderV2::DescriptorBinding> descriptors,
+    DirectCompute::ComputeSpecWitnessDesc& out) noexcept;
+
+/// Evaluates Shader::IsPagedBuffer for a 4-dword V# sharp (callback for ComputeSpecWitness).
+[[nodiscard]] bool IsComputeSharpPaged(const std::array<u32, 4>& sharp_dwords,
+                                       u64 pgm_hash) noexcept;
+
 void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
               std::span<const u32> code, const Instance& instance,
               const Shader::Profile& profile, u64& compute_key);

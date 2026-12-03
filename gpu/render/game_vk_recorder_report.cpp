@@ -358,7 +358,8 @@ void Report() noexcept {
             "end_retire",    "end_prep",         "end_submit",     "end_ce",
             "sched_flush",   "queue_submit",     "wait_fence",     "wait_label",
             "wait_regmem",   "wait_ready",       "wait_ce",        "event_barrier",
-            "dma_copy",
+            "dma_copy",      "exec_targets",     "exec_ready_prep","flush_note_draw",
+            "flush_exec_sec",
         }};
         std::printf("Game VK direct profile (5 s):");
         for (u32 i = 0; i < u32(DirectProf::Count); ++i) {
@@ -947,6 +948,11 @@ bool PreDispatchEnabled() noexcept {
     return enabled;
 }
 
+bool ExecOptEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_EXEC_OPT");
+    return enabled;
+}
+
 void CollectPublishedPrepChunks(const PrepChunkPool& pool,
                                 std::vector<PendingPrepChunk>& out) noexcept {
     if (!g_spans || !pool.Initialized()) {
@@ -993,7 +999,8 @@ bool SmaskInPassEnabled() noexcept {
 }
 
 bool DbCtlFilterEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_PASS_DB_CTL_FILTER");
+    static const bool enabled =
+        (Enabled() && !bb_env_off("BB_PASS_DB_CTL_FILTER")) || bb_env_on("BB_PASS_DB_CTL_FILTER");
     // =exp:N: the same decision while experiment bit N is set, so one run with
     // BB_EXPERIMENT_CYCLE gives an A/B on the same scene. The mode is read per packet: a toggle
     // changes the decision from the next packet on (each packet's break decision is independent,
@@ -1035,6 +1042,11 @@ bool UpscalerEnabled() noexcept {
 
 bool OcclusionBatchEnabled() noexcept {
     static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_OCCLUSION_BATCH");
+    return enabled;
+}
+
+bool SpanOcclusionEnabled() noexcept {
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SPAN_OCCLUSION");
     return enabled;
 }
 

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// R2 (BB_GAME_VK_DIRECT_HOOK_DIRECT): HLE-first direct DcbStream shadow/delta updates from
-// entry-only libGnm hooks with automatic gap-fallback to PM4 WalkTo for any unhooked, inline,
-// indirect, or rollover writes.
+// R2 (BB_GAME_VK_DIRECT_HOOK_DIRECT) & Stage 1 Direct HLE (`gnm_commands.cpp`): direct DcbStream
+// shadow/delta updates from `libSceGnm` hooks and `libSceGnmDriver` command writers, with
+// automatic gap-fallback to PM4 WalkTo for any unhooked, inline, indirect, or rollover writes.
 #pragma once
 
 #include <array>
@@ -11,10 +11,14 @@
 #include <vector>
 
 #include "common/types.h"
+#include "cp/gnm_direct_tag.h"
 #include "gcn/regs.h"
 #include "render/game_vk_stream.h"
 
 namespace Vulkan::GameVkDirect {
+
+/// Magic word stored in word[1] of an 8-byte IT_NOP guard emitted by fast libGnm DCB replace.
+inline constexpr u32 kReplacedPm4Magic = 0x6875BEEFu;
 
 enum class HookDirectMode : u8 { Off, On, Verify };
 
@@ -22,6 +26,30 @@ enum class HookDirectMode : u8 { Off, On, Verify };
 [[nodiscard]] bool HookDirectEnabled() noexcept;
 [[nodiscard]] bool HookDirectVerify() noexcept;
 [[nodiscard]] bool HookDirectOn() noexcept;
+void SetHookDirectModeForTest(int override_mode) noexcept; // -1 = env, 0 = Off, 1 = On, 2 = Verify
+
+/// `BB_HOOK_DIRECT_DEDUP_DRAW` (default 1; =0 rollback).
+[[nodiscard]] bool HookDirectDedupDrawEnabled() noexcept;
+void SetHookDirectDedupDrawForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on
+
+/// `BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE` (default 1; =0 rollback).
+[[nodiscard]] bool SkipNoopRtCloseEnabled() noexcept;
+void SetSkipNoopRtCloseForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on
+
+/// Fast bit-exact comparison of incoming RT/DB words against already-known `DcbStream::shadow`.
+[[nodiscard]] bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target,
+                                         u32 sdk) noexcept;
+[[nodiscard]] bool IsNoopSetDepthRenderTarget(const DcbStream& s, const u32* target) noexcept;
+
+// Lightweight test inspection hooks (implemented in game_vk_recorder.cpp) for unit tests.
+[[nodiscard]] DcbStream* FindThreadDcbStreamForTest(u64 dcb_ptr) noexcept;
+[[nodiscard]] u64 GetThreadObservedDrawsForTest() noexcept;
+[[nodiscard]] u64 GetNoCandidateRejectsForTest() noexcept;
+void OpenSyntheticSpanForTest(u64 start_addr) noexcept;
+[[nodiscard]] bool IsThreadSpanOpenForTest(u32* out_pending_dwords = nullptr) noexcept;
+void ClearThreadSpanForTest() noexcept;
+void InitHeadlessRecorderForTest() noexcept;
+void ShutdownHeadlessRecorderForTest() noexcept;
 
 void NoteHookDirectCoveredBytes(u64 bytes) noexcept;
 void NoteHookDirectGapBytes(u64 bytes, u32 packets) noexcept;
@@ -36,6 +64,7 @@ struct HookDirectStats {
     u64 covered_bytes = 0;
     u64 gap_bytes = 0;
     u64 gap_packets = 0;
+    u64 uncovered_ops = 0;
     u64 verify_checks = 0;
     u64 verify_mismatches = 0;
     u64 verify_field_mismatches = 0;
@@ -49,13 +78,17 @@ void ReportHookDirect() noexcept;
 /// BB_GAME_VK_DIRECT_HOOK_DIRECT is enabled.
 struct HookDirectStream {
     Gcn::Regs shadow{};
-    std::array<u64, (Gcn::Regs::NumRegs + 63) / 64> known{};
+    CompactKnownMask known{};
     std::vector<u32> written_snapshot_words{};
     u64 seed_version = 0;
     u64 static_regs_version = 0;
     u64 dynamic_version = 0;
+    u32 dirty_flags = DirtyFlags::kAll;
+    u16 dirty_vs_ud_slots = 0xFFFFu;
+    u16 dirty_ps_ud_slots = 0xFFFFu;
     bool clear_state_seen = false;
     bool predicated = false;
+    bool shadow_lost = false;
     bool initialized = false;
     u64 walk_begin = 0;
     u64 walk_end = 0;
@@ -65,7 +98,7 @@ struct HookDirectStream {
     u64 last_hook_cmdptr = 0;
 
     [[nodiscard]] bool Has(u32 word) const noexcept {
-        return word < Gcn::Regs::NumRegs && (known[word / 64] & (u64{1} << (word % 64))) != 0;
+        return known.Has(word);
     }
 };
 
@@ -76,10 +109,10 @@ bool SyncHookDirectTo(HookDirectStream& hd, const DcbStream* ref_stream, u64 beg
                       u64 cmdptr) noexcept;
 
 /// Lightweight non-owning view of a stream's shadow + optional SpanDeltaTracker, shared
-/// between HookDirectStream (Verify/Test) and DcbStream (On mode).
+/// between HookDirectStream (Verify/Test) and DcbStream (On / Direct HLE mode).
 struct HookDirectStateView {
     Gcn::Regs& shadow;
-    std::array<u64, (Gcn::Regs::NumRegs + 63) / 64>& known;
+    CompactKnownMask& known;
     std::vector<u32>& written_snapshot_words;
     u64& seed_version;
     u64& static_regs_version;
@@ -87,18 +120,97 @@ struct HookDirectStateView {
     bool& clear_state_seen;
     bool& predicated;
     SpanDeltaTracker* delta = nullptr;
+    u32* dirty_flags = nullptr;
+    u16* dirty_vs_ud_slots = nullptr;
+    u16* dirty_ps_ud_slots = nullptr;
+    std::array<u64, 2>* dirty_lines = nullptr;
 };
+
+/// Exact PM4 packet byte sizes matching `gnm_commands.cpp` and `libSceGnm` (`0` when invalid/variable).
+[[nodiscard]] constexpr u32 VsShaderPacketBytes(const u32* vs_regs, u32 modifier) noexcept {
+    if (vs_regs == nullptr || vs_regs[1] != 0u || (modifier & 0xFCFFFC3Fu) != 0u) {
+        return 0u;
+    }
+    return 29u * 4u;
+}
+
+[[nodiscard]] constexpr u32 EmbeddedVsShaderPacketBytes(const u32* vs_regs) noexcept {
+    if (vs_regs == nullptr || (vs_regs[1] & ~0xFFu) != 0u) {
+        return 0u;
+    }
+    return 29u * 4u;
+}
+
+[[nodiscard]] constexpr u32 PsShaderPacketBytes(const u32* ps_regs, u32 packet_bytes) noexcept {
+    if (ps_regs != nullptr && ps_regs[1] != 0u) {
+        return 0u;
+    }
+    return packet_bytes;
+}
+
+[[nodiscard]] constexpr u32 EmbeddedPsShaderPacketBytes(const u32* ps_regs,
+                                                        u32 packet_bytes) noexcept {
+    if (ps_regs == nullptr || (ps_regs[1] & ~0xFFu) != 0u) {
+        return 0u;
+    }
+    return packet_bytes;
+}
+
+[[nodiscard]] constexpr u32 LsShaderPacketBytes(const u32* ls_regs, u32 modifier) noexcept {
+    if (ls_regs == nullptr || ls_regs[1] != 0u) {
+        return 0u;
+    }
+    const u32 allowed = (modifier & 0xFFFFFC3Fu) == 0u ? 0xFFFFFC3Fu : 0xFCFFFC3Fu;
+    return (modifier & allowed) == 0u ? (23u * 4u) : 0u;
+}
+
+[[nodiscard]] constexpr u32 EsShaderPacketBytes(const u32* es_regs, u32 modifier) noexcept {
+    if (es_regs == nullptr || es_regs[1] != 0u || (modifier & 0xFCFFFC3Fu) != 0u) {
+        return 0u;
+    }
+    return 20u * 4u;
+}
+
+[[nodiscard]] constexpr u32 GsShaderPacketBytes(const u32* gs_regs) noexcept {
+    if (gs_regs == nullptr || gs_regs[1] != 0u) {
+        return 0u;
+    }
+    return 29u * 4u;
+}
+
+[[nodiscard]] constexpr u32 HsShaderPacketBytes(const u32* hs_regs) noexcept {
+    if (hs_regs == nullptr || hs_regs[1] != 0u) {
+        return 0u;
+    }
+    return 30u * 4u;
+}
+
+/// `dcb.setUserDataRegion` reserves and emits `count + 4` dwords (2-dword hint NOP + SET_SH_REG).
+[[nodiscard]] constexpr u32 UserDataRegionPacketBytes(u32 start_slot, u32 count,
+                                                      const u32* values) noexcept {
+    if (values == nullptr || count == 0u || start_slot >= 16u || start_slot + count > 16u) {
+        return 0u;
+    }
+    return (4u + count) * 4u;
+}
 
 void ApplyHookWriteReg(HookDirectStateView& view, u32 word_idx, u32 val) noexcept;
 void ApplyHookWriteRegRange(HookDirectStateView& view, u32 start_word, u32 num_words,
                             const u32* vals) noexcept;
 void ApplyHookWriteUserData(HookDirectStateView& view, u32 sw_stage, u32 first_slot, u32 num_slots,
                             const u32* vals, u32 hook_id) noexcept;
-void ApplyHookSetVsShader(HookDirectStateView& view, const u32* vs_words, u32 modifier) noexcept;
-void ApplyHookSetPsShader(HookDirectStateView& view, const u32* ps_words, bool is_sdk350) noexcept;
+void ApplyHookSetVsShader(HookDirectStateView& view, const u32* vs_words, u32 modifier,
+                          bool update = false) noexcept;
+void ApplyHookSetEmbeddedVsShader(HookDirectStateView& view, const u32* vs_words) noexcept;
+void ApplyHookSetPsShader(HookDirectStateView& view, const u32* ps_words, bool is_sdk350,
+                          bool update = false) noexcept;
+void ApplyHookSetEmbeddedPsShader(HookDirectStateView& view, const u32* ps_words) noexcept;
 void ApplyHookSetLsShader(HookDirectStateView& view, const u32* ls_words, u32 modifier) noexcept;
 void ApplyHookSetEsShader(HookDirectStateView& view, const u32* es_words, u32 modifier) noexcept;
-void ApplyHookSetGsShader(HookDirectStateView& view, const u32* gs_words) noexcept;
+void ApplyHookSetGsShader(HookDirectStateView& view, const u32* gs_words,
+                          bool update = false) noexcept;
+void ApplyHookSetHsShader(HookDirectStateView& view, const u32* hs_words, u32 ls_hs_config,
+                          bool update = false) noexcept;
 void ApplyHookSetIndexBuffer(HookDirectStateView& view, u64 ib_addr) noexcept;
 void ApplyHookSetIndexSize(HookDirectStateView& view, u32 idx_bytes) noexcept;
 void ApplyHookSetNumInstances(HookDirectStateView& view, u32 inst_count) noexcept;
@@ -119,6 +231,7 @@ u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* targ
                              u32 sdk) noexcept;
 u32 ApplyHookSetDepthRenderTarget(HookDirectStateView& dst, const u32* target) noexcept;
 void ApplyHookClearState(HookDirectStateView& dst) noexcept;
+void ApplyHookInitState(HookDirectStateView& dst, BbCp::GnmDirect::InitStateKind kind) noexcept;
 
 /// Pure state-update primitives on `HookDirectStream` (used by both live hooks and unit tests).
 void HookDirectWriteReg(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
@@ -138,9 +251,17 @@ void HookDirectSetVsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 c
                            const u32* vs_regs, u32 modifier, bool update,
                            const DcbStream* ref_stream = nullptr) noexcept;
 
+void HookDirectSetEmbeddedVsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                                   const u32* vs_regs,
+                                   const DcbStream* ref_stream = nullptr) noexcept;
+
 void HookDirectSetPsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* ps_regs, bool update, bool sdk350, u32 packet_bytes,
                            const DcbStream* ref_stream = nullptr) noexcept;
+
+void HookDirectSetEmbeddedPsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                                   const u32* ps_regs, u32 packet_bytes,
+                                   const DcbStream* ref_stream = nullptr) noexcept;
 
 void HookDirectSetLsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* ls_regs, u32 modifier,
@@ -152,7 +273,8 @@ void HookDirectSetEsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 c
 
 void HookDirectSetHsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* hs_regs, u32 ls_hs_config, bool update,
-                           const DcbStream* ref_stream = nullptr) noexcept;
+                           const DcbStream* ref_stream = nullptr,
+                           bool has_exact_config = false) noexcept;
 
 void HookDirectSetGsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* gs_regs, bool update,
@@ -185,6 +307,10 @@ void HookDirectSetPredication(HookDirectStream& hd, u64 beginptr, u64 endptr, u6
 void HookDirectClearState(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                           u32 packet_bytes, const DcbStream* ref_stream = nullptr) noexcept;
 
+void HookDirectInitState(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                         u32 packet_bytes, BbCp::GnmDirect::InitStateKind kind,
+                         const DcbStream* ref_stream = nullptr, u32 hook_id = 0) noexcept;
+
 void HookDirectAdvanceRaw(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                           u32 packet_bytes, const DcbStream* ref_stream = nullptr,
                           u32 hook_id = 0) noexcept;
@@ -192,6 +318,10 @@ void HookDirectAdvanceRaw(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cm
 void HookDirectNoteDraw(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr, u32 method,
                         u32 count, u64 index_addr, u32 packet_bytes,
                         const DcbStream* ref_stream = nullptr) noexcept;
+
+void HookDirectNoteDrawInline(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                              u32 inline_nop_dwords, u32 count, u64 inline_ib_addr,
+                              const DcbStream* ref_stream = nullptr) noexcept;
 
 /// Verify mode: compares `hd` bit-for-bit against `ref_stream` (built by WalkTo) up to `cmdptr`.
 /// Returns true if all compared registers, known bits, and versions match.
@@ -202,7 +332,7 @@ bool VerifyHookDirectAgainstStream(HookDirectStream& hd, const DcbStream& ref_st
 void ResetHookDirectFromStream(HookDirectStream& hd, const DcbStream& ref_stream, u64 beginptr,
                                u64 endptr, u64 cmdptr) noexcept;
 
-// ---- Hook entry points called from bbport_gnm_dcb.cpp (no-op when HookDirectEnabled() is false)
+// ---- Hook entry points called from bbport_gnm_dcb.cpp and gnm_commands.cpp ------------------
 
 void ObserveHookSetReg(u64 dcb_ptr, u32 packet_bytes, u32 reg_word, u32 value,
                        u32 hook_id = 0) noexcept;
@@ -213,8 +343,10 @@ void ObserveHookSetUserData(u64 dcb_ptr, u32 packet_bytes, u32 stage, u32 start_
                             const u32* values, u32 hook_id = 0) noexcept;
 void ObserveHookSetPointerInUserData(u64 dcb_ptr, u32 stage, u32 start_slot, u64 ptr) noexcept;
 void ObserveHookSetVsShader(u64 dcb_ptr, const u32* vs_regs, u32 modifier, bool update) noexcept;
+void ObserveHookSetEmbeddedVsShader(u64 dcb_ptr, const u32* vs_regs) noexcept;
 void ObserveHookSetPsShader(u64 dcb_ptr, const u32* ps_regs, bool update, bool sdk350,
                             u32 packet_bytes) noexcept;
+void ObserveHookSetEmbeddedPsShader(u64 dcb_ptr, const u32* ps_regs, u32 packet_bytes) noexcept;
 void ObserveHookSetLsShader(u64 dcb_ptr, const u32* ls_regs, u32 modifier) noexcept;
 void ObserveHookSetEsShader(u64 dcb_ptr, const u32* es_regs, u32 modifier) noexcept;
 void ObserveHookSetHsShader(u64 dcb_ptr, const u32* hs_regs, u32 ls_hs_config,

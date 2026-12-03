@@ -603,6 +603,12 @@ int RebuildOneDir(const fs::path& dir) {
                      dir.string().c_str(), HeaderWords * 4 + sizeof(Shader::Profile), header.size());
         return 1;
     }
+    // Seed per-title profile defaults (e.g. CUSA03173 / CUSA00004) inside the forked rebuild
+    // child before computing `ShaderV2ModuleKey` and translating Ready/v2 modules.
+    const std::string title_serial = dir.filename().string();
+    if (!title_serial.empty()) {
+        BineHost::SelectGameProfile(title_serial.c_str());
+    }
     Shader::Profile profile{};
     std::memcpy(&profile, header.data() + HeaderWords * 4, sizeof(profile));
     u32 translated = 0, failed = 0;

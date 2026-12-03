@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "cp/zero_cp_assembler.h"
 
 #include <algorithm>
 #include <array>
@@ -440,6 +441,162 @@ bool Guarded(F&& body) noexcept {
 [[nodiscard]] u32 LibHash(u64 addr) noexcept {
     return Mix32(addr >> 2) & (kLibSets - 1);
 }
+
+constexpr u32 kLibTicketSlots = 64u;
+constexpr u32 kLibTicketRingCap = 1024u;
+constexpr u32 kLibTicketRingMask = kLibTicketRingCap - 1u;
+
+struct alignas(64) LibTicketThreadSlot {
+    std::atomic<bool> in_use{false};
+    alignas(64) std::atomic<u64> write_seq{0};
+    std::atomic<u64> producer_calls{0};
+    alignas(64) std::atomic<u64> read_seq{0};
+    std::mutex drain_mutex;
+    std::array<std::atomic<u64>, kLibTicketRingCap> entries{};
+};
+
+std::array<std::atomic<LibTicketThreadSlot*>, kLibTicketSlots> g_lib_ticket_pool{};
+std::atomic<u32> g_lib_ticket_slot_bound{0};
+constinit thread_local LibTicketThreadSlot* tls_lib_ticket_slot = nullptr;
+constinit thread_local bool tls_in_lib_ticket_scan = false;
+
+[[nodiscard]] inline bool LibTicketOptEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GNM_LIB_TICKET_OPT");
+    return enabled;
+}
+
+[[nodiscard]] inline bool ReadyLibTicketsNeeded() noexcept {
+    const int forced = g_test_wanted.load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    const auto* ready = BinePs4::Ready();
+    if (ready == nullptr) {
+        return true;
+    }
+    if (ready->ready_wanted() == 0 || ready->ready_images_wanted() == 0) {
+        return false;
+    }
+    const auto* gvk = BinePs4::GameVk();
+    const bool on_demand =
+        gvk != nullptr && gvk->on_demand_admit_enabled != nullptr &&
+        gvk->on_demand_admit_enabled() != 0;
+    if (on_demand && !BbGnmShadow::CaptureFoldsWords() &&
+        g_test_scan_off.load(std::memory_order_relaxed) <= 0) {
+        return false;
+    }
+    return true;
+}
+
+inline void InsertLibTicketGlobal(u64 addr, bool count_stat) noexcept {
+    LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
+    for (u32 w = 0; w < kLibWays; ++w) {
+        if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
+            if (count_stat) {
+                g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+    const u32 way = bucket.next_way.fetch_add(1, std::memory_order_relaxed) % kLibWays;
+    bucket.addrs[way].store(addr, std::memory_order_release);
+    if (count_stat) {
+        g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void DrainLibTicketSlot(LibTicketThreadSlot& slot) noexcept {
+    if (slot.read_seq.load(std::memory_order_acquire) ==
+        slot.write_seq.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lock{slot.drain_mutex};
+    u64 r = slot.read_seq.load(std::memory_order_relaxed);
+    const u64 w = slot.write_seq.load(std::memory_order_acquire);
+    while (r < w) {
+        const u64 addr = slot.entries[r & kLibTicketRingMask].load(std::memory_order_relaxed);
+        InsertLibTicketGlobal(addr, false);
+        ++r;
+    }
+    slot.read_seq.store(w, std::memory_order_release);
+}
+
+void FlushAllLibTicketSlots() noexcept {
+    const u32 bound = g_lib_ticket_slot_bound.load(std::memory_order_acquire);
+    for (u32 i = 0; i < bound; ++i) {
+        if (LibTicketThreadSlot* slot = g_lib_ticket_pool[i].load(std::memory_order_acquire)) {
+            DrainLibTicketSlot(*slot);
+        }
+    }
+}
+
+constinit thread_local bool tls_lib_ticket_slot_destroyed = false;
+
+[[gnu::noinline]] LibTicketThreadSlot* AcquireLibTicketSlotSlow() noexcept {
+    if (tls_lib_ticket_slot_destroyed) [[unlikely]] {
+        return nullptr;
+    }
+    struct SlotExitGuard {
+        LibTicketThreadSlot* slot = nullptr;
+        ~SlotExitGuard() {
+            tls_lib_ticket_slot_destroyed = true;
+            if (slot != nullptr) {
+                DrainLibTicketSlot(*slot);
+                const u64 calls = slot->producer_calls.load(std::memory_order_relaxed);
+                if (calls != 0) {
+                    g_lib_set_regs.fetch_add(calls, std::memory_order_relaxed);
+                    slot->producer_calls.store(0, std::memory_order_relaxed);
+                }
+                tls_lib_ticket_slot = nullptr;
+                slot->in_use.store(false, std::memory_order_release);
+                slot = nullptr;
+            }
+        }
+    };
+    thread_local SlotExitGuard guard;
+    for (u32 i = 0; i < kLibTicketSlots; ++i) {
+        LibTicketThreadSlot* slot = g_lib_ticket_pool[i].load(std::memory_order_acquire);
+        if (slot == nullptr) {
+            auto* fresh = new LibTicketThreadSlot{};
+            fresh->in_use.store(true, std::memory_order_relaxed);
+            LibTicketThreadSlot* expected = nullptr;
+            if (g_lib_ticket_pool[i].compare_exchange_strong(
+                    expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                u32 prev = g_lib_ticket_slot_bound.load(std::memory_order_relaxed);
+                while (prev < i + 1u &&
+                       !g_lib_ticket_slot_bound.compare_exchange_weak(
+                           prev, i + 1u, std::memory_order_release, std::memory_order_relaxed)) {
+                }
+                tls_lib_ticket_slot = fresh;
+                guard.slot = fresh;
+                return fresh;
+            }
+            delete fresh;
+            slot = expected;
+        }
+        if (!slot->in_use.exchange(true, std::memory_order_acq_rel)) {
+            tls_lib_ticket_slot = slot;
+            guard.slot = slot;
+            return slot;
+        }
+    }
+    return nullptr;
+}
+
+struct ScopedLibTicketScan {
+    bool prev = false;
+    explicit ScopedLibTicketScan(bool active) noexcept : prev{tls_in_lib_ticket_scan} {
+        if (active) {
+            if (LibTicketOptEnabled()) {
+                FlushAllLibTicketSlots();
+            }
+            tls_in_lib_ticket_scan = true;
+        }
+    }
+    ~ScopedLibTicketScan() {
+        tls_in_lib_ticket_scan = prev;
+    }
+};
 
 struct ChunkList {
     std::array<u32, kMaxReadyChunks> chunks{};
@@ -1642,6 +1799,7 @@ bool ScanBuffer(CpMirror& m, const u32* dwords, std::size_t dword_count, u64 gue
     using BbCp::Header;
     using BbCp::Op;
 
+    const ScopedLibTicketScan ticket_scan_guard{depth == 0 && tls_consume_replay == nullptr};
     if (depth == 0) {
         // The submitted DCB's own bounds ride down into the buffers it calls: a draw in a called
         // buffer still belongs to this submission's command-buffer memory.
@@ -2027,6 +2185,68 @@ void RunScanTask(void* context) noexcept {
     static_cast<ScanTask*>(context)->Run();
 }
 
+void ApplyZeroCpMirrorSummaryLocked(CpMirror& m, const BbCp::ZeroCp::MirrorSummary& summary,
+                                    std::span<const u64> lib_tickets) noexcept {
+    const ScopedLibTicketScan ticket_scan_guard{tls_consume_replay == nullptr};
+    for (const u64 ticket : lib_tickets) {
+        (void)ConsumeLibSetReg(ticket);
+    }
+    const bool rollover_in = m.cp_rollover_pending;
+    m.cp_rollover_pending = false;
+    m.lib_nop_pending = false;
+    m.from_rollover = false;
+    m.nop_dwords = 0;
+
+    if (rollover_in && summary.used_initial_rollover != 0u) {
+        g_rollover_set_regs.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (summary.had_clear_state) {
+        ApplyClearState(m);
+    }
+    for (const auto& d : summary.sh_deltas) {
+        if (d.word < kShWords) {
+            m.sh[d.word] = d.value;
+            SetValid(m, d.word);
+        }
+    }
+    u16* const stage_masks[6] = {
+        &m.ps_ud_lib_mask, &m.vs_ud_lib_mask, &m.gs_ud_lib_mask,
+        &m.es_ud_lib_mask, &m.hs_ud_lib_mask, &m.ls_ud_lib_mask,
+    };
+    for (std::size_t s = 0; s < 6u; ++s) {
+        const u16 written = summary.ud_written[s];
+        if (written == 0u) {
+            continue;
+        }
+        const u16 lib_bits = static_cast<u16>(
+            summary.ud_lib_set[s] | (rollover_in ? summary.ud_from_initial_rollover[s] : 0u));
+        *stage_masks[s] =
+            static_cast<u16>((*stage_masks[s] & ~written) | (lib_bits & written));
+    }
+    if (BinePs4::Ready()->ready_geom_tess_wanted() != 0 && summary.has_stage_enable != 0u) {
+        m.stage_enable = summary.stage_enable;
+        m.stage_enable_known = true;
+    }
+    if (summary.end_nop_pending != 0u || summary.end_boundary_lib_ticket != 0u ||
+        (rollover_in && summary.initial_rollover_reaches_end != 0u)) {
+        m.cp_rollover_pending = true;
+    }
+}
+
+struct FastForwardMirrorTask {
+    BbCp::ZeroCp::MirrorSummary summary{};
+    std::vector<u64> lib_tickets{};
+
+    void Run() noexcept {
+        std::scoped_lock lock{g_sub_mutex};
+        ApplyZeroCpMirrorSummaryLocked(g_mirror, summary, lib_tickets);
+    }
+};
+
+void RunFastForwardMirrorTask(void* context) noexcept {
+    static_cast<FastForwardMirrorTask*>(context)->Run();
+}
+
 } // namespace
 
 const char* SlotRefusalName(SlotRefusal reason) noexcept {
@@ -2081,16 +2301,76 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept {
     if (addr == 0) {
         return;
     }
+    if (LibTicketOptEnabled()) {
+        if (!ReadyLibTicketsNeeded()) {
+            return;
+        }
+        LibTicketThreadSlot* slot = tls_lib_ticket_slot;
+        if (slot == nullptr) [[unlikely]] {
+            slot = AcquireLibTicketSlotSlow();
+        }
+        if (slot != nullptr) [[likely]] {
+            slot->producer_calls.store(
+                slot->producer_calls.load(std::memory_order_relaxed) + 1u,
+                std::memory_order_relaxed);
+            const u64 wseq = slot->write_seq.load(std::memory_order_relaxed);
+            u64 rseq = slot->read_seq.load(std::memory_order_acquire);
+            if (wseq - rseq >= kLibTicketRingCap) [[unlikely]] {
+                DrainLibTicketSlot(*slot);
+                rseq = slot->read_seq.load(std::memory_order_acquire);
+                if (wseq - rseq >= kLibTicketRingCap) {
+                    InsertLibTicketGlobal(addr, false);
+                    return;
+                }
+            }
+            slot->entries[wseq & kLibTicketRingMask].store(addr, std::memory_order_relaxed);
+            slot->write_seq.store(wseq + 1u, std::memory_order_release);
+            return;
+        }
+        InsertLibTicketGlobal(addr, true);
+        return;
+    }
+
+    static const bool fast_ticket = !bb_env_off("BB_GNM_READY_LIB_TICKET_FAST");
+    static thread_local u32 tls_lib_set_reg_pending = 0;
+    constexpr u32 kLibTicketBatch = 256u;
+
     LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
     for (u32 w = 0; w < kLibWays; ++w) {
         if (bucket.addrs[w].load(std::memory_order_relaxed) == addr) {
-            g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+            if (fast_ticket) {
+                if (++tls_lib_set_reg_pending >= kLibTicketBatch) {
+                    g_lib_set_regs.fetch_add(tls_lib_set_reg_pending, std::memory_order_relaxed);
+                    tls_lib_set_reg_pending = 0;
+                }
+            } else {
+                g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+            }
             return;
         }
     }
     const u32 way = bucket.next_way.fetch_add(1, std::memory_order_relaxed) % kLibWays;
     bucket.addrs[way].store(addr, std::memory_order_release);
-    g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+    if (fast_ticket) {
+        const u32 total = tls_lib_set_reg_pending + 1u;
+        tls_lib_set_reg_pending = 0;
+        g_lib_set_regs.fetch_add(total, std::memory_order_relaxed);
+    } else {
+        g_lib_set_regs.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+ScopedTicketScan::ScopedTicketScan(bool active) noexcept : prev{tls_in_lib_ticket_scan} {
+    if (active) {
+        if (LibTicketOptEnabled() && g_lib_ticket_slot_bound.load(std::memory_order_acquire) != 0) {
+            FlushAllLibTicketSlots();
+        }
+        tls_in_lib_ticket_scan = true;
+    }
+}
+
+ScopedTicketScan::~ScopedTicketScan() {
+    tls_in_lib_ticket_scan = prev;
 }
 
 bool IsLibSetReg(u64 guest_write_addr) noexcept {
@@ -2102,6 +2382,15 @@ bool IsLibSetReg(u64 guest_write_addr) noexcept {
     for (u32 w = 0; w < kLibWays; ++w) {
         if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
             return true;
+        }
+    }
+    if (!tls_in_lib_ticket_scan && LibTicketOptEnabled() &&
+        g_lib_ticket_slot_bound.load(std::memory_order_acquire) != 0) {
+        FlushAllLibTicketSlots();
+        for (u32 w = 0; w < kLibWays; ++w) {
+            if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {
+                return true;
+            }
         }
     }
     return false;
@@ -2125,6 +2414,10 @@ bool ConsumeLibSetReg(u64 guest_write_addr) noexcept {
             }
         }
         return false; // the copy diverged from the authoritative run's call order
+    }
+    if (!tls_in_lib_ticket_scan && LibTicketOptEnabled() &&
+        g_lib_ticket_slot_bound.load(std::memory_order_acquire) != 0) {
+        FlushAllLibTicketSlots();
     }
     LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
     bool taken = false;
@@ -2891,6 +3184,44 @@ void ObserveSubmission(const u32* dwords, std::size_t dword_count, u64 guest_dcb
     }
 }
 
+void FastForwardFromZeroCp(const BbCp::ZeroCp::MirrorSummary& summary,
+                           std::span<const u64> lib_tickets, u64 submit_stamp,
+                           bool force_mirror_when_record_admit) noexcept {
+    if (!Wanted() || !summary.valid || BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
+        return;
+    }
+    g_submissions.fetch_add(1, std::memory_order_relaxed);
+    if (RecordAdmissionActive()) {
+        g_scan_skipped.fetch_add(1, std::memory_order_relaxed);
+        g_scan_mode.store(int(BbGnmReadyQueue::Mode::Off), std::memory_order_release);
+        if (force_mirror_when_record_admit) {
+            std::scoped_lock lock{g_sub_mutex};
+            ApplyZeroCpMirrorSummaryLocked(g_mirror, summary, lib_tickets);
+            g_record_mirror_updates.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    const BbGnmReadyQueue::Mode mode = EffectiveScanMode(BbGnmReadyQueue::Wanted());
+    g_scan_mode.store(int(mode), std::memory_order_release);
+    g_scan_skipped.fetch_add(1, std::memory_order_relaxed);
+    if (mode == BbGnmReadyQueue::Mode::Off) {
+        std::scoped_lock lock{g_sub_mutex};
+        ApplyZeroCpMirrorSummaryLocked(g_mirror, summary, lib_tickets);
+        return;
+    }
+    // `Mode::Async`: serialize the O(delta) mirror update + `ConsumeLibSetReg` behind any earlier
+    // queued `ScanTask` and advance `BbGnmReadyQueue`'s completed stamp to `submit_stamp` with
+    // zero DCB copy or PM4 decode!
+    auto task = std::make_shared<FastForwardMirrorTask>();
+    task->summary = summary;
+    task->lib_tickets.assign(lib_tickets.begin(), lib_tickets.end());
+    BbGnmReadyQueue::Job job;
+    job.stamp = submit_stamp;
+    job.run = &RunFastForwardMirrorTask;
+    job.context = std::move(task);
+    BbGnmReadyQueue::Enqueue(std::move(job));
+}
+
 bool BeginDraw(u64 guest_draw_addr, u64 submit_stamp) noexcept {
     // BB_V2_READY_TRACE_UNADMITTED: the refusal is thread-local and only read by the census when
     // the flag is on, so the writes below are behind this cached check (off: no TLS write).
@@ -3365,6 +3696,14 @@ u64 AdmittedSlotSeq() noexcept {
 
 Summary GetSummary() noexcept {
     const BbGnmReadyQueue::Stats queue = BbGnmReadyQueue::GetStats();
+    u64 lib_set_regs = g_lib_set_regs.load(std::memory_order_relaxed);
+    const u32 ticket_bound = g_lib_ticket_slot_bound.load(std::memory_order_acquire);
+    for (u32 i = 0; i < ticket_bound; ++i) {
+        if (const LibTicketThreadSlot* slot =
+                g_lib_ticket_pool[i].load(std::memory_order_acquire)) {
+            lib_set_regs += slot->producer_calls.load(std::memory_order_relaxed);
+        }
+    }
     return Summary{
         .submissions = g_submissions.load(std::memory_order_relaxed),
         .draws_seen = g_draws_seen.load(std::memory_order_relaxed),
@@ -3373,7 +3712,7 @@ Summary GetSummary() noexcept {
         .draws_rejected_mismatch = g_draws_rejected_mismatch.load(std::memory_order_relaxed),
         .draws_rejected_stage = g_draws_rejected_stage.load(std::memory_order_relaxed),
         .draws_rejected_unready = g_draws_rejected_unready.load(std::memory_order_relaxed),
-        .lib_set_regs = g_lib_set_regs.load(std::memory_order_relaxed),
+        .lib_set_regs = lib_set_regs,
         .rollover_set_regs = g_rollover_set_regs.load(std::memory_order_relaxed),
         .cp_draws_admitted = g_cp_draws_admitted.load(std::memory_order_relaxed),
         .cp_draws_rejected_ce = g_cp_draws_rejected_ce.load(std::memory_order_relaxed),
@@ -3634,6 +3973,15 @@ void ResetForTest() noexcept {
     for (auto& idx : g_index) {
         idx.store(0, std::memory_order_relaxed);
     }
+    FlushAllLibTicketSlots();
+    {
+        const u32 ticket_bound = g_lib_ticket_slot_bound.load(std::memory_order_acquire);
+        for (u32 i = 0; i < ticket_bound; ++i) {
+            if (LibTicketThreadSlot* slot = g_lib_ticket_pool[i].load(std::memory_order_acquire)) {
+                slot->producer_calls.store(0, std::memory_order_relaxed);
+            }
+        }
+    }
     for (auto& b : g_lib_regs) {
         for (auto& a : b.addrs) {
             a.store(0, std::memory_order_relaxed);
@@ -3707,6 +4055,23 @@ void SetScanOffCapturedForTest(int wanted) noexcept {
 
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept {
     g_sharp_hooks_mask.store(sharp_hook_mask, std::memory_order_release);
+}
+
+bool GetMirrorStateForTest(u32 sh_idx, u32& out_val, u16& out_ps_lib, u16& out_vs_lib,
+                           u32& out_stage_en, bool& out_stage_en_known,
+                           bool& out_rollover) noexcept {
+    std::scoped_lock lock{g_sub_mutex};
+    out_ps_lib = g_mirror.ps_ud_lib_mask;
+    out_vs_lib = g_mirror.vs_ud_lib_mask;
+    out_stage_en = g_mirror.stage_enable;
+    out_stage_en_known = g_mirror.stage_enable_known;
+    out_rollover = g_mirror.cp_rollover_pending;
+    if (!IsValid(g_mirror, sh_idx)) {
+        out_val = 0;
+        return false;
+    }
+    out_val = g_mirror.sh[sh_idx];
+    return true;
 }
 
 } // namespace BbGnmReady

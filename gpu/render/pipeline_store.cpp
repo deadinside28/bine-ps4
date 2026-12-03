@@ -830,6 +830,7 @@ void PipelineCache::DropPreloaded() {
         graphics_pipelines.clear();
     }
     compute_pipelines.clear();
+    InvalidateComputeMemo();
     ForgetRemembered();
     {
         // The compute binder borrows these handles (AdoptCachedModule): drop its entries before

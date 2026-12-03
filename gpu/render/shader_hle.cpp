@@ -5,15 +5,35 @@
 // that each group needs one source and one destination buffer, and each group is one dispatch
 // of buffer_multi_copy.comp (or vkCmdCopyBuffer for a few copies).
 #include <algorithm>
-#include "common/alignment.h"
-#include "shim/bb_env.h"
+#include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <vector>
+#include <cstring>
+#include <memory>
 #include <unordered_map>
-#include <xxhash.h>
+#include <utility>
+#include <vector>
 
+#include "common/alignment.h"
+#include "common/types.h"
+#include "shim/bb_env.h"
+
+#if __has_include(<xxhash.h>)
+#if defined(BINE_TASK1_STANDALONE_TEST) && !defined(XXH_INLINE_ALL)
+#define XXH_INLINE_ALL
+#endif
+#include <xxhash.h>
+#define BINE_HAVE_SYSTEM_XXHASH 1
+#else
+#define BINE_HAVE_SYSTEM_XXHASH 0
+#endif
+
+#ifndef BINE_TASK1_STANDALONE_TEST
 #include "bbgpu/shaders/buffer_multi_copy_comp.h"
 #include "bbport_toggles.h"
 #include "shim/bine_host_bridge.h"
@@ -27,7 +47,9 @@
 #include "render/shader_hle.h"
 
 extern std::unique_ptr<BbCp::CommandProcessor> liverpool;
+#endif
 
+#ifndef BINE_TASK1_STANDALONE_TEST
 namespace Vulkan {
 
 // The copy shader runs ~57 times per frame with ~1024 small ranges each. As one
@@ -343,41 +365,240 @@ bool ExecuteShaderHLE(const Shader::Info& info, const Gcn::Regs& regs,
 }
 
 } // namespace Vulkan
+#endif // BINE_TASK1_STANDALONE_TEST
 
 namespace Vulkan {
 
 namespace {
-/// Merges out[first..] ([begin, end) pairs) where one begins within `gap` of the end of what
-/// precedes it in address order. The copy shader's entries come in a few ascending runs (~170
-/// entries in ~6 runs): the runs are merged rather than the whole sorted (the sort was 4-6 % of the
-/// recording thread).
-void MergeRanges(std::vector<std::pair<unsigned long long, unsigned long long>>& out, size_t first,
-                 u64 gap) {
-    using Range = std::pair<unsigned long long, unsigned long long>;
-    if (out.size() - first <= 1) {
+
+using CopyRange = std::pair<unsigned long long, unsigned long long>;
+
+/// The copy shader's control buffer: one entry per workgroup.
+struct CopyControl {
+    u32 dst_idx;
+    u32 src_idx;
+    u32 end;
+};
+
+struct CopyMemoKey {
+    u64 hash = 0;
+    u64 base = 0;
+    u64 stride = 0;
+    u64 gap = 0;
+    u32 groups = 0;
+    u32 destinations = 0;
+    bool operator==(const CopyMemoKey&) const = default;
+};
+
+struct CopyMemoKeyHash {
+    size_t operator()(const CopyMemoKey& key) const noexcept {
+        u64 h = key.hash ^ (key.base * 0x9E3779B97F4A7C15ull) ^
+                (key.stride * 0xBF58476D1CE4E5B9ull) ^ (key.gap * 0x94D049BB133111EBull) ^
+                u64(key.groups) ^ (u64(key.destinations) << 63);
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27;
+        return static_cast<size_t>(h);
+    }
+};
+
+[[nodiscard]] inline u64 HashCopyControlBytes(const void* data, size_t len) noexcept {
+#if BINE_HAVE_SYSTEM_XXHASH
+    return XXH3_64bits(data, len);
+#else
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    u64 h = 0x9E3779B97F4A7C15ull ^ (u64(len) * 0xBF58476D1CE4E5B9ull);
+    size_t i = 0;
+    while (i + 8u <= len) {
+        u64 w = 0;
+        std::memcpy(&w, bytes + i, sizeof(w));
+        h ^= w;
+        h = std::rotl(h, 27) * 0x94D049BB133111EBull + 0x9E3779B97F4A7C15ull;
+        i += 8u;
+    }
+    while (i < len) {
+        h ^= u64(bytes[i]);
+        h *= 0x100000001B3ull;
+        ++i;
+    }
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    return h;
+#endif
+}
+
+[[nodiscard]] bool CopyHleRadixMemoEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_COPY_HLE_RADIX_MEMO");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
+
+/// Heap-allocated per-thread scratch & 4-way set-associative ring-arena cache (TLS footprint: 8 B).
+struct CopyHleThreadState {
+    static constexpr size_t kNumSets = 1024u;
+    static constexpr size_t kWays = 4u; // 4096 total slots
+    static constexpr size_t kArenaCap = 65536u;
+
+    struct Slot {
+        CopyMemoKey key{};
+        u64 arena_pos = 0; // monotonic write cursor in `arena`; `arena_epoch = arena_pos >> 16`
+        u64 last_used = 0;
+        u32 len = 0;
+        bool valid = false;
+    };
+
+    std::vector<size_t> runs{};
+    std::vector<size_t> next_runs{};
+    std::vector<CopyRange> scratch{};
+    std::array<std::array<u32, 256>, 8> radix_hist{};
+
+    std::array<std::array<Slot, kWays>, kNumSets> sets{};
+    std::array<CopyRange, kArenaCap> arena{};
+    u64 arena_write_pos = 0;
+    u64 access_clock = 0;
+
+    // Legacy fallback map (`BB_COPY_HLE_RADIX_MEMO=0`):
+    std::unordered_map<CopyMemoKey, std::vector<CopyRange>, CopyMemoKeyHash> legacy_memo{};
+
+    void ResetMemo() noexcept {
+        for (auto& set : sets) {
+            for (auto& slot : set) {
+                slot = Slot{};
+            }
+        }
+        arena_write_pos = 0;
+        access_clock = 0;
+        legacy_memo.clear();
+    }
+};
+
+CopyHleThreadState& GetCopyHleThreadState() {
+    static thread_local std::unique_ptr<CopyHleThreadState> tls_state;
+    if (!tls_state) {
+        tls_state = std::make_unique<CopyHleThreadState>();
+    }
+    return *tls_state;
+}
+
+/// Adaptive 8-bit LSD Radix Sort on `(range.first - min_first)` producing exact `std::sort` order.
+void RadixSortCopyRanges(CopyRange* data, size_t n, CopyHleThreadState& st) {
+    if (n <= 1u) {
         return;
     }
-    thread_local std::vector<size_t> runs;
+    u64 min_k = data[0].first;
+    u64 max_k = data[0].first;
+    for (size_t i = 1u; i < n; ++i) {
+        const u64 k = data[i].first;
+        if (k < min_k) min_k = k;
+        if (k > max_k) max_k = k;
+    }
+    const u64 span = max_k - min_k;
+    if (span == 0ull) {
+        std::sort(data, data + n,
+                  [](const CopyRange& a, const CopyRange& b) { return a.second < b.second; });
+        return;
+    }
+
+    const unsigned active_bits = 64u - static_cast<unsigned>(std::countl_zero(span));
+    const unsigned num_passes = (active_bits + 7u) / 8u; // 1..8 passes
+
+    for (unsigned p = 0u; p < num_passes; ++p) {
+        st.radix_hist[p].fill(0u);
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        const u64 rel = data[i].first - min_k;
+        for (unsigned p = 0u; p < num_passes; ++p) {
+            ++st.radix_hist[p][static_cast<size_t>((rel >> (p * 8u)) & 0xFFull)];
+        }
+    }
+
+    st.scratch.resize(n);
+    CopyRange* src = data;
+    CopyRange* dst = st.scratch.data();
+
+    for (unsigned p = 0u; p < num_passes; ++p) {
+        const unsigned shift = p * 8u;
+        const u32 first_bucket = static_cast<u32>(((data[0].first - min_k) >> shift) & 0xFFull);
+        if (st.radix_hist[p][first_bucket] == n) {
+            continue; // All keys share the same byte in this pass.
+        }
+        std::array<u32, 256> offs{};
+        u32 sum = 0u;
+        for (size_t b = 0u; b < 256u; ++b) {
+            offs[b] = sum;
+            sum += st.radix_hist[p][b];
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            const size_t b = static_cast<size_t>(((src[i].first - min_k) >> shift) & 0xFFull);
+            dst[offs[b]++] = src[i];
+        }
+        std::swap(src, dst);
+    }
+
+    if (src != data) {
+        std::copy(src, src + n, data);
+    }
+
+    // Break equal-`first` ties by `second` for 100% bit-exact match with `std::sort`.
+    for (size_t i = 0u; i + 1u < n;) {
+        if (data[i].first != data[i + 1u].first) {
+            ++i;
+            continue;
+        }
+        size_t j = i + 2u;
+        while (j < n && data[j].first == data[i].first) {
+            ++j;
+        }
+        if (j - i == 2u) {
+            if (data[i + 1u].second < data[i].second) {
+                std::swap(data[i], data[i + 1u]);
+            }
+        } else {
+            std::sort(data + i, data + j,
+                      [](const CopyRange& a, const CopyRange& b) { return a.second < b.second; });
+        }
+        i = j;
+    }
+}
+
+/// Merges out[first..] ([begin, end) pairs) where one begins within `gap` of the end of what
+/// precedes it in address order.
+void MergeRanges(std::vector<CopyRange>& out, size_t first, u64 gap) {
+    if (out.size() <= first || out.size() - first <= 1u) {
+        return;
+    }
+    CopyHleThreadState& st = GetCopyHleThreadState();
+    auto& runs = st.runs;
     runs.clear();
     runs.push_back(first);
-    for (size_t i = first + 1; i < out.size(); ++i) {
-        if (out[i].first < out[i - 1].first) {
+    for (size_t i = first + 1u; i < out.size(); ++i) {
+        if (out[i].first < out[i - 1u].first) {
             runs.push_back(i);
         }
     }
     runs.push_back(out.size());
-    if (runs.size() > 34) {
-        std::sort(out.begin() + ptrdiff_t(first), out.end());
-    } else if (runs.size() > 2) {
-        // Pairwise merges of neighbouring runs through a scratch copy until one run is left.
-        thread_local std::vector<Range> scratch;
-        thread_local std::vector<size_t> next;
-        while (runs.size() > 2) {
+    if (runs.size() > 34u) {
+        if (CopyHleRadixMemoEnabled()) {
+            RadixSortCopyRanges(out.data() + first, out.size() - first, st);
+        } else {
+            std::sort(out.begin() + ptrdiff_t(first), out.end());
+        }
+    } else if (runs.size() > 2u) {
+        auto& scratch = st.scratch;
+        auto& next = st.next_runs;
+        while (runs.size() > 2u) {
             scratch.resize(out.size() - first);
             next.clear();
-            for (size_t r = 0; r + 1 < runs.size(); r += 2) {
-                const size_t lo = runs[r], mid = runs[r + 1];
-                const size_t hi = r + 2 < runs.size() ? runs[r + 2] : mid;
+            for (size_t r = 0u; r + 1u < runs.size(); r += 2u) {
+                const size_t lo = runs[r], mid = runs[r + 1u];
+                const size_t hi = r + 2u < runs.size() ? runs[r + 2u] : mid;
                 std::merge(out.begin() + ptrdiff_t(lo), out.begin() + ptrdiff_t(mid),
                            out.begin() + ptrdiff_t(mid), out.begin() + ptrdiff_t(hi),
                            scratch.begin() + ptrdiff_t(lo - first));
@@ -389,61 +610,157 @@ void MergeRanges(std::vector<std::pair<unsigned long long, unsigned long long>>&
         }
     }
     size_t merged = first;
-    for (size_t i = first + 1; i < out.size(); ++i) {
-        if (out[i].first <= out[merged].second + gap) {
-            out[merged].second = std::max(out[merged].second, out[i].second);
+    for (size_t i = first + 1u; i < out.size(); ++i) {
+        const unsigned long long prev_end = out[merged].second;
+        const bool within_gap =
+            (out[i].first <= prev_end) || ((out[i].first - prev_end) <= gap);
+        if (within_gap) {
+            out[merged].second = std::max(prev_end, out[i].second);
         } else {
             out[++merged] = out[i];
         }
     }
-    out.resize(merged + 1);
+    out.resize(merged + 1u);
 }
 
-/// The copy shader's control buffer: one entry per workgroup.
-struct CopyControl {
-    u32 dst_idx;
-    u32 src_idx;
-    u32 end;
-};
-
-/// Appends the merged [begin, end) ranges the control entries name in one buffer (destinations or
-/// sources). The game reissues the same copies frame after frame (~130 calls a frame of ~160
-/// entries): the merge is kept by a hash of the entries and what turns them into addresses.
-void BuildRanges(std::vector<std::pair<unsigned long long, unsigned long long>>& out,
-                 const CopyControl* ctl, u32 groups, bool destinations, u64 base, u64 stride, u64 gap) {
-    struct Key {
-        u64 hash, base, stride, gap;
-        u32 groups, destinations;
-        bool operator==(const Key&) const = default;
-    };
-    struct KeyHash {
-        size_t operator()(const Key& key) const noexcept {
-            return key.hash ^ (key.base * 0x9E3779B97F4A7C15ull) ^ (key.stride << 7) ^ key.groups ^
-                   (u64(key.destinations) << 63);
-        }
-    };
-    thread_local std::unordered_map<Key, std::vector<std::pair<unsigned long long, unsigned long long>>,
-                                    KeyHash> memo;
-    const Key key{XXH3_64bits(ctl, size_t(groups) * sizeof(CopyControl)), base, stride, gap, groups,
-                  destinations};
-    if (const auto it = memo.find(key); it != memo.end()) {
-        out.insert(out.end(), it->second.begin(), it->second.end());
+void BuildRanges(std::vector<CopyRange>& out, const CopyControl* ctl, u32 groups,
+                 bool destinations, u64 base, u64 stride, u64 gap) {
+    if (groups == 0u) {
         return;
     }
+    CopyHleThreadState& st = GetCopyHleThreadState();
+    const CopyMemoKey key{
+        HashCopyControlBytes(ctl, size_t(groups) * sizeof(CopyControl)),
+        base,
+        stride,
+        gap,
+        groups,
+        destinations ? 1u : 0u,
+    };
+
+    if (!CopyHleRadixMemoEnabled()) {
+        if (const auto it = st.legacy_memo.find(key); it != st.legacy_memo.end()) {
+            out.insert(out.end(), it->second.begin(), it->second.end());
+            return;
+        }
+        const size_t first = out.size();
+        for (u32 i = 0u; i < groups; ++i) {
+            const u64 begin = base + u64(destinations ? ctl[i].dst_idx : ctl[i].src_idx) * stride;
+            out.emplace_back(begin, begin + (u64(ctl[i].end) + 1ull) * stride);
+        }
+        MergeRanges(out, first, gap);
+        if (st.legacy_memo.size() >= 4096u) {
+            st.legacy_memo.clear();
+        }
+        st.legacy_memo.emplace(
+            key, std::vector<CopyRange>(out.begin() + ptrdiff_t(first), out.end()));
+        return;
+    }
+
+    const size_t set_idx = CopyMemoKeyHash{}(key) & (CopyHleThreadState::kNumSets - 1u);
+    auto& set = st.sets[set_idx];
+    for (auto& slot : set) {
+        if (!slot.valid) {
+            continue;
+        }
+        if (slot.len != 0u &&
+            (st.arena_write_pos - slot.arena_pos) > CopyHleThreadState::kArenaCap) {
+            slot.valid = false;
+            continue;
+        }
+        if (slot.key == key) {
+            slot.last_used = ++st.access_clock;
+            if (slot.len != 0u) {
+                const size_t phys =
+                    static_cast<size_t>(slot.arena_pos) & (CopyHleThreadState::kArenaCap - 1u);
+                out.insert(out.end(), st.arena.data() + phys, st.arena.data() + phys + slot.len);
+            }
+            return;
+        }
+    }
+
     const size_t first = out.size();
-    for (u32 i = 0; i < groups; ++i) {
+    for (u32 i = 0u; i < groups; ++i) {
         const u64 begin = base + u64(destinations ? ctl[i].dst_idx : ctl[i].src_idx) * stride;
-        out.emplace_back(begin, begin + (u64(ctl[i].end) + 1) * stride);
+        out.emplace_back(begin, begin + (u64(ctl[i].end) + 1ull) * stride);
     }
     MergeRanges(out, first, gap);
-    if (memo.size() >= 4096) {
-        memo.clear();
+
+    const size_t len = out.size() - first;
+    if (len > CopyHleThreadState::kArenaCap) {
+        return;
     }
-    memo.emplace(key, std::vector<std::pair<unsigned long long, unsigned long long>>(
-                          out.begin() + ptrdiff_t(first), out.end()));
+
+    size_t victim = 0u;
+    bool found_free = false;
+    for (size_t w = 0u; w < CopyHleThreadState::kWays; ++w) {
+        auto& slot = set[w];
+        if (!slot.valid ||
+            (slot.len != 0u &&
+             (st.arena_write_pos - slot.arena_pos) > CopyHleThreadState::kArenaCap)) {
+            slot.valid = false;
+            victim = w;
+            found_free = true;
+            break;
+        }
+    }
+    if (!found_free) {
+        u64 oldest_clk = set[0].last_used;
+        for (size_t w = 1u; w < CopyHleThreadState::kWays; ++w) {
+            if (set[w].last_used < oldest_clk) {
+                oldest_clk = set[w].last_used;
+                victim = w;
+            }
+        }
+    }
+
+    u64 start_pos = st.arena_write_pos;
+    if (len != 0u) {
+        const size_t phys = static_cast<size_t>(start_pos) & (CopyHleThreadState::kArenaCap - 1u);
+        if (phys + len > CopyHleThreadState::kArenaCap) {
+            start_pos += (CopyHleThreadState::kArenaCap - phys);
+        }
+        const size_t dst_phys =
+            static_cast<size_t>(start_pos) & (CopyHleThreadState::kArenaCap - 1u);
+        std::copy(out.begin() + ptrdiff_t(first), out.end(), st.arena.begin() + ptrdiff_t(dst_phys));
+        st.arena_write_pos = start_pos + len;
+    }
+
+    auto& dst_slot = set[victim];
+    dst_slot.key = key;
+    dst_slot.arena_pos = start_pos;
+    dst_slot.last_used = ++st.access_clock;
+    dst_slot.len = static_cast<u32>(len);
+    dst_slot.valid = true;
 }
+
 } // namespace
 
+namespace CopyHleTest {
+
+void MergeRangesForTest(std::vector<std::pair<unsigned long long, unsigned long long>>& out,
+                        size_t first, u64 gap) {
+    MergeRanges(out, first, gap);
+}
+
+void BuildRangesForTest(std::vector<std::pair<unsigned long long, unsigned long long>>& out,
+                        const void* raw_ctl, u32 groups, bool destinations, u64 base, u64 stride,
+                        u64 gap) {
+    BuildRanges(out, static_cast<const CopyControl*>(raw_ctl), groups, destinations, base, stride,
+                gap);
+}
+
+void ResetMemoForTest() noexcept {
+    GetCopyHleThreadState().ResetMemo();
+}
+
+bool IsRadixMemoEnabledForTest() noexcept {
+    return CopyHleRadixMemoEnabled();
+}
+
+} // namespace CopyHleTest
+
+#ifndef BINE_TASK1_STANDALONE_TEST
 static bool ValidateCopyShaderCtrl(const Shader::Info& info, u32 groups,
                                    Gcn::Buffer& ctl_sharp) {
     const u64 hle_hash = BineHost::BufferCopyShader();
@@ -510,6 +827,7 @@ bool CopyShaderDestinations(const Shader::Info& info, u32 groups, u64 gap,
     u64 unused_base = 0;
     return CopyShaderRanges(info, groups, 2, gap, unused_base, out);
 }
+#endif // BINE_TASK1_STANDALONE_TEST
 
 } // namespace Vulkan
 

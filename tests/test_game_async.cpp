@@ -9,6 +9,7 @@
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "gnm_lib/bbport_gnm_ready_queue.h"
+#include "cp/zero_cp_assembler.h"
 
 #include "gcn/formats.h"
 #include "gcn/sharps.h"
@@ -1376,6 +1377,118 @@ int main() {
         bb_test_memory_read_backing = prev_read;
         Vulkan::V2Ready::Shutdown();
         munmap(srt_mem, 4096);
+    }
+
+
+    // ---- Stage 4 Part 2 (P2-1): Zero-CP fast-forward mirror conservation (Off + Async) --------
+    {
+        BbGameAsync::ResetForTest();
+        BbGameAsync::SetModeForTest(BbGameAsync::Mode::On);
+        BbGnmReady::ResetForTest();
+        BbGnmReady::SetWantedForTest(1);
+        BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Off);
+
+        auto peek_ready_lib = +[](void* /*ctx*/, u64 guest_va) noexcept -> bool {
+            return BbGnmReady::IsLibSetReg(guest_va);
+        };
+
+        std::vector<u32> sub1;
+        sub1.push_back(0xC0001200u); // CLEAR_STATE (1 body word)
+        sub1.push_back(0u);
+        const u32 sp_start = static_cast<u32>(sub1.size());
+        // SET_SH_REG writing PS block `0x08..0x0D` (header + PS UD[0..1])
+        const u32 ps_pkt_off = static_cast<u32>(sub1.size());
+        sub1.push_back(0xC0057600u);
+        sub1.push_back(0x0008u);
+        sub1.push_back(kPsBase >> 8);
+        sub1.push_back(0u);
+        sub1.push_back(0x000C0000u);
+        sub1.push_back(0x00000004u); // num_user_regs = 2
+        sub1.push_back(0xABCD0001u); // PS UD[0]
+        sub1.push_back(0xABCD0002u); // PS UD[1]
+        // SET_CONTEXT_REG writing VGT_INSTANCE_STEP_RATE_0/1 (`0x02A8..0x02A9`)
+        sub1.push_back(0xC0026900u);
+        sub1.push_back(0x02A8u);
+        sub1.push_back(3u);
+        sub1.push_back(7u);
+        // DRAW_INDEX_AUTO inside span
+        sub1.push_back(0xC0012D00u);
+        sub1.push_back(3u);
+        sub1.push_back(0x2u);
+        const u32 sp_dwords = static_cast<u32>(sub1.size()) - sp_start;
+
+        const u64 sub1_va = reinterpret_cast<u64>(sub1.data());
+        const u64 ps_ticket_va = sub1_va + u64(ps_pkt_off) * 4u;
+        const u64 end_ticket_va = sub1_va + u64(sub1.size()) * 4u;
+        BbGnmReady::NoteLibSetReg(ps_ticket_va);
+        BbGnmReady::NoteLibSetReg(end_ticket_va);
+
+        std::vector<BbCp::ZeroCp::ZeroCpSpanSlice> spans = {
+            {.dcb_off = sp_start, .dwords = sp_dwords, .draws = 1u, .flags = 0u},
+        };
+        BbCp::ZeroCp::ZeroCpCeState ce{};
+        BbCp::ZeroCp::AssembleOptions opts{};
+        opts.max_guest_va_bits = 48;
+        opts.min_mapped_guest_va = 0x1000ull;
+        opts.peek_lib_set_reg = peek_ready_lib;
+
+        BbCp::ZeroCp::AssembledSubmissionPlan plan1{};
+        BbCp::ZeroCp::AssembleSubmissionPlan(sub1_va, sub1, {}, spans, {}, ce, opts, plan1);
+        Check(plan1.Covered() && plan1.mirror_summary.valid,
+              "P2-1: covered plan produced invalid mirror_summary");
+        // Non-destructive before commit:
+        Check(BbGnmReady::IsLibSetReg(ps_ticket_va) && BbGnmReady::IsLibSetReg(end_ticket_va),
+              "P2-1: AssembleSubmissionPlan mutated g_lib_regs before commit");
+
+        BbGameAsync::FastForwardFromZeroCp(plan1.mirror_summary);
+        BbGnmReady::FastForwardFromZeroCp(plan1.mirror_summary, plan1.lib_set_reg_tickets, 200u);
+
+        // Tickets must be evicted on commit so reused DCB ring addresses never see stale provenance!
+        Check(!BbGnmReady::IsLibSetReg(ps_ticket_va) && !BbGnmReady::IsLibSetReg(end_ticket_va),
+              "P2-1: FastForwardFromZeroCp left stale g_lib_regs tickets");
+
+        u32 async_ud0 = 0, step0 = 0, step1 = 0;
+        Check(BbGameAsync::GetSubmissionMirrorShForTest(0x0Cu, async_ud0) &&
+                  async_ud0 == 0xABCD0001u,
+              "P2-1: BbGameAsync mirror missed fast-forwarded PS UD[0]");
+        Check(BbGameAsync::GetSubmissionMirrorStepRateForTest(0u, step0) && step0 == 3u &&
+                  BbGameAsync::GetSubmissionMirrorStepRateForTest(1u, step1) && step1 == 7u,
+              "P2-1: BbGameAsync mirror missed fast-forwarded step rates");
+
+        u32 rdy_ud0 = 0, stage_en = 0;
+        u16 ps_lib = 0, vs_lib = 0;
+        bool stage_en_known = false, rollover = false;
+        Check(BbGnmReady::GetMirrorStateForTest(0x0Cu, rdy_ud0, ps_lib, vs_lib, stage_en,
+                                                stage_en_known, rollover) &&
+                  rdy_ud0 == 0xABCD0001u && ps_lib == 0xFFFFu && rollover,
+              "P2-1: BbGnmReady sync mirror missed fast-forwarded state or rollover");
+
+        // Mode::Async queue serialization: stamp 201 inherits `rollover` from stamp 200 on worker!
+        BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Async);
+        std::vector<u32> sub2;
+        sub2.push_back(0xC0001000u); // 2-dword NOP inside rollover window
+        sub2.push_back(0u);
+        sub2.push_back(0xC0017600u); // SET_SH_REG VS UD[0] (`0x4C`) with NO ticket of its own
+        sub2.push_back(0x004Cu);
+        sub2.push_back(0x55551111u);
+        BbCp::ZeroCp::AssembledSubmissionPlan plan2{};
+        BbCp::ZeroCp::AssembleSubmissionPlan(reinterpret_cast<u64>(sub2.data()), sub2, {}, {}, {},
+                                             ce, opts, plan2);
+        Check(plan2.Covered() && plan2.mirror_summary.valid, "P2-1: plan2 uncovered");
+        BbGnmReady::FastForwardFromZeroCp(plan2.mirror_summary, plan2.lib_set_reg_tickets, 201u);
+        Check(BbGnmReadyQueue::WaitForStamp(201u), "P2-1: Mode::Async WaitForStamp(201) failed");
+
+        u32 rdy_vs_ud0 = 0;
+        Check(BbGnmReady::GetMirrorStateForTest(0x4Cu, rdy_vs_ud0, ps_lib, vs_lib, stage_en,
+                                                stage_en_known, rollover) &&
+                  rdy_vs_ud0 == 0x55551111u && (vs_lib & 1u) != 0u && !rollover,
+              "P2-1: Mode::Async worker failed to transfer rollover provenance");
+
+        BbGnmReadyQueue::SetModeForTest(BbGnmReadyQueue::Mode::Off);
+        BbGnmReady::SetWantedForTest(0);
+        BbGnmReady::ResetForTest();
+        BbGameAsync::SetModeForTest(BbGameAsync::Mode::Off);
+        BbGameAsync::ResetForTest();
     }
 
     std::printf("game-async-test: passed\n");

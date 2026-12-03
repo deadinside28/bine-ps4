@@ -423,7 +423,7 @@ void PassRunner::Run(std::stop_token stop, Lane& lane) {
                         auto& w = *Rasterizer::tls_worker;
                         if (reset & 1) { w.texture_sets.fill({}); w.texture_set_clock.fill(0); }
                         if (reset & 2) { w.image_desc_cache.fill({}); }
-                        if (reset & 4) { w.begin_memo.valid = false; ++w.begin_memo_epoch; w.fast_pass_hit = false; }
+                        if (reset & 4) { w.begin_memo.valid = false; ++w.begin_memo_epoch; ++w.closed_pass_inval_epoch; w.closed_pass_hit = nullptr; w.fast_pass_hit = false; }
                         if (reset & 8) { w.last_targets.fill({}); }
                         if (reset & 16) { w.dyn_state_cache.valid = false; }
                         if (reset & 32) { w.vertex_layout_memo.reset(); }

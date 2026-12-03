@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <memory>
 
+namespace Gcn {
+union Regs;
+} // namespace Gcn
+
 namespace BbGnmShadow {
 
 /// BB_GNM_SHADOW=1. False when off; every entry point below then returns immediately.
@@ -60,6 +64,9 @@ void RecordCall(std::uint64_t offset, std::uint64_t cb, const std::uint64_t* arg
 /// `submit_stamp` identifies the submission a capture record belongs to (BB_GNM_READY_CAPTURE).
 void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
                  const std::uint32_t* reg_array, bool ready_admitted = false,
+                 std::uint64_t submit_stamp = 0);
+void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
+                 const Gcn::Regs& regs, bool ready_admitted = false,
                  std::uint64_t submit_stamp = 0);
 
 /// Whether a draw at `draw` (the submitted packet's guest address) was published for `stamp` by

@@ -345,7 +345,7 @@ void PipelineCache::TryV2DepthOnly(PipelineSelection& selection,
     // The generated tessellation stages do not read the Ready push block, so the Ready
     // vertex module alone is a valid producer for them (BB_V2_READY_RECT_QUAD).
     const bool ready_attempt = (!selection.motion || ShaderV2::ReadyMotionWanted()) &&
-                               !selection.indirect && injection == nullptr &&
+                               (!selection.indirect || ShaderV2::ReadyIndirectWanted()) && injection == nullptr &&
                                (!row_crosses_generated_tessellation ||
                                 ShaderV2::ReadyRectQuadWanted());
     if (!ready_attempt) {
@@ -585,7 +585,7 @@ bool PipelineCache::TryV2PairReady(
     const bool worker = selection.worker != nullptr;
     const bool ready_attempt = vs_state_ok && fs_state_ok &&
                                (!selection.motion || ShaderV2::ReadyMotionWanted()) &&
-                               !selection.indirect && injection == nullptr &&
+                               (!selection.indirect || ShaderV2::ReadyIndirectWanted()) && injection == nullptr &&
                                (!row_crosses_generated_tessellation ||
                                 ShaderV2::ReadyRectQuadWanted());
     if (!ready_attempt) {

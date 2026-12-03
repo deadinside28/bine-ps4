@@ -483,9 +483,11 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     const auto target_mask = Gcn::ColorBufferMask{draw.color_mask};
     const bool color_disabled =
         color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const bool keep_tmask_zero = GameVkDirect::TmaskInPassActive();
     const auto bound = [&](u32 cb) {
         const Gcn::ColorBuffer cbuf = ColorTarget(draw, cb);
-        return !color_disabled && static_cast<bool>(cbuf) && target_mask.GetMask(cb) != 0;
+        return !color_disabled && static_cast<bool>(cbuf) &&
+               (keep_tmask_zero || target_mask.GetMask(cb) != 0);
     };
     out.key.num_color_attachments = std::bit_width(out.key.mrt_mask);
     out.known |= KfMrtMask | KfColorAttachments;
@@ -529,8 +531,12 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
         if (blend.enable && !cbuf.info.blend_bypass) {
             out.key.blend_controls[cb] = blend;
         }
-        out.key.write_masks[cb] = vk::ColorComponentFlags{
-            out.key.color_buffers[cb].swizzle.ApplyMask(target_mask.GetMask(cb))};
+        out.key.write_masks[cb] =
+            keep_tmask_zero
+                ? (vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                   vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA)
+                : vk::ColorComponentFlags{
+                      out.key.color_buffers[cb].swizzle.ApplyMask(target_mask.GetMask(cb))};
         const u8 previous = std::exchange(color_samples, u8(cbuf.NumSamples()));
         if (previous != 0 && previous != color_samples) {
             uniform_color_samples = false;

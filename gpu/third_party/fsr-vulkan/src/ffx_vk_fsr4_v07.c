@@ -750,11 +750,17 @@ static VkResult mkPipeline(FfxFsr4VkContext* c, uint32_t passIdx, VkPipe* out)
     cpci.stage.pName=blob->entryPoint ? blob->entryPoint : "main";
     cpci.layout=out->layout;
 
-    const char* statsEnv = getenv("BB_FSR4_STATS");
+    static int cachedStatsEnv = -1;
+    int statsEnvOn = __atomic_load_n(&cachedStatsEnv, __ATOMIC_ACQUIRE);
+    if (statsEnvOn < 0) {
+        const char* statsEnv = getenv("BB_FSR4_STATS");
+        statsEnvOn = (statsEnv && statsEnv[0] == '1') ? 1 : 0;
+        __atomic_store_n(&cachedStatsEnv, statsEnvOn, __ATOMIC_RELEASE);
+    }
     const PFN_vkGetPipelineExecutableStatisticsKHR getStats =
         (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(
             c->dev, "vkGetPipelineExecutableStatisticsKHR");
-    const int stats = statsEnv && statsEnv[0] == '1' && getStats;
+    const int stats = statsEnvOn && getStats;
     if (stats) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &cpci, c->alloc, &out->pipeline);
     if (r != VK_SUCCESS && stats) {
@@ -1794,8 +1800,14 @@ VkResult ffxFsr4VkCreateContext(const FfxFsr4VkCreateInfo* ci, FfxInterface* out
     sci.maxLod=VK_LOD_CLAMP_NONE;
     r=vkCreateSampler(c->dev,&sci,c->alloc,&c->linearSampler);
     {
-        const char* prof = getenv("BB_FSR4_PROFILE");
-        if (r == VK_SUCCESS && prof && prof[0] == '1') {
+        static int cachedProfEnv = -1;
+        int profOn = __atomic_load_n(&cachedProfEnv, __ATOMIC_ACQUIRE);
+        if (profOn < 0) {
+            const char* prof = getenv("BB_FSR4_PROFILE");
+            profOn = (prof && prof[0] == '1') ? 1 : 0;
+            __atomic_store_n(&cachedProfEnv, profOn, __ATOMIC_RELEASE);
+        }
+        if (r == VK_SUCCESS && profOn) {
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(c->phys, &props);
             c->profPeriodNs = props.limits.timestampPeriod;

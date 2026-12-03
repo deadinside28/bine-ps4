@@ -455,7 +455,9 @@ static void RegisterMonolithicBridge() {
     };
     mem.set_trap = +[](uint64_t addr, uint64_t size, uint32_t reason, int32_t enable) {
         if (runtime_memory_trap) {
+            BbMem::ChunkEpoch::BeginTrapChange();
             runtime_memory_trap(uintptr_t(addr), size, unsigned(reason), int(enable));
+            BbMem::ChunkEpoch::EndTrapChange();
         }
     };
     mem.trap_reasons = +[](uint64_t addr) -> uint32_t {
@@ -485,9 +487,11 @@ static void RegisterMonolithicBridge() {
     mem.clamp_range = +[](uint64_t addr, uint64_t size) -> uint64_t {
         return runtime_memory_clamp ? runtime_memory_clamp(uintptr_t(addr), size) : 0;
     };
-    mem.read_backing = +[](uint64_t addr, void* out_data, uint64_t size) {
-        if (runtime_memory_read_backing) runtime_memory_read_backing(uintptr_t(addr), out_data, size);
-    };
+    mem.read_backing = runtime_memory_read_backing
+                           ? +[](uint64_t addr, void* out_data, uint64_t size) {
+                                 runtime_memory_read_backing(uintptr_t(addr), out_data, size);
+                             }
+                           : nullptr;
     mem.write_backing = +[](uint64_t addr, const void* data, uint64_t size) -> int {
         return runtime_memory_write_backing
                    ? runtime_memory_write_backing(uintptr_t(addr), data, size)
@@ -722,6 +726,7 @@ static void RegisterMonolithicBridge() {
 
     static BineCoreApi g_mono_core_api{};
     bine_core_api_init(&g_mono_core_api);
+    g_mono_core_api.env_ops = bb_env_bine_ops();
     g_mono_core_api.system_ops = &g_mono_sys_ops;
     g_mono_core_api.shader_core_api = bine_shader_core_get_api();
     g_mono_core_api.spirv_header_magic = BbContributors::SpirvHeaderMagic();
@@ -814,12 +819,12 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     RegisterMonolithicBridge();
     RegisterShaderHostCallbacks();
     BbSettings::Load();
-    BbAffinity::Start();
-    // The user folder is part of the game profile search (profiles/<game>.toml): set it before
-    // Select reads the profile.
+    // The user folder is part of the game profile search (profiles/<game>.toml): set it and select
+    // the game profile BEFORE `BbAffinity::Start()` so CPU core pinning sees `BB_GAME_VK_DIRECT`.
     if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
     // What the translator knows about this game (games/), before anything asks for it.
     SelectGameProfileBridge(config->serial);
+    BbAffinity::Start();
     // Its direct memory allocations the GPU never uses stay host memory (BB_HOST_ONLY_DEFAULT=0: none).
     if (const Game::Profile* game = Game::Active()) {
         if (!bb_env_off("BB_HOST_ONLY_DEFAULT") && game->host_only_allocations) {
@@ -1032,14 +1037,15 @@ extern "C" int bbgpu_env_var_kind(const char* name, size_t name_len) {
     if (!name) return BINE_ENV_VAR_UNKNOWN;
     static constexpr struct {
         const char* name;
-        int kind;
+        uint16_t len;
+        int16_t kind;
     } kKnownVars[] = {
-#define BB_ENV(n, kind, text) {#n, BINE_ENV_VAR_##kind},
+#define BB_ENV(n, kind, text) {#n, static_cast<uint16_t>(sizeof(#n) - 1u), static_cast<int16_t>(BINE_ENV_VAR_##kind)},
 #include "shim/bb_env_vars.def"
 #undef BB_ENV
     };
     for (const auto& entry : kKnownVars) {
-        if (std::strlen(entry.name) == name_len && std::strncmp(entry.name, name, name_len) == 0) {
+        if (entry.len == name_len && std::memcmp(entry.name, name, name_len) == 0) {
             return entry.kind;
         }
     }

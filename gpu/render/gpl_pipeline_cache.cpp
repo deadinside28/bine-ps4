@@ -11,6 +11,7 @@
 #include "common/io_file.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
+#include "render/game_vk_state.h"
 
 #ifdef _WIN32
 #include <process.h>
@@ -43,7 +44,8 @@ struct DiskPipelineEntry {
     u32 vi_topology = 0;
     u8 vi_primitive_restart = 0;
     u8 vi_dynamic_state = 1;
-    u16 pad0 = 0;
+    u8 vi_dynamic_topology = 0;
+    u8 pad0 = 0;
     // PreRaster
     u64 pr_vs_hash = 0;
     u64 pr_gs_hash = 0;
@@ -106,6 +108,7 @@ DiskPipelineEntry ToDisk(const GplPipelineStateEntry& in) noexcept {
     d.vi_topology = static_cast<u32>(in.vi_key.topology);
     d.vi_primitive_restart = in.vi_key.primitive_restart_enable ? 1 : 0;
     d.vi_dynamic_state = in.vi_key.vertex_input_dynamic_state ? 1 : 0;
+    d.vi_dynamic_topology = in.vi_key.dynamic_topology ? 1 : 0;
 
     d.pr_vs_hash = in.pr_key.vs_hash;
     d.pr_gs_hash = in.pr_key.gs_hash;
@@ -162,6 +165,7 @@ GplPipelineStateEntry FromDisk(const DiskPipelineEntry& d) noexcept {
     out.vi_key.topology = static_cast<vk::PrimitiveTopology>(d.vi_topology);
     out.vi_key.primitive_restart_enable = d.vi_primitive_restart != 0;
     out.vi_key.vertex_input_dynamic_state = d.vi_dynamic_state != 0;
+    out.vi_key.dynamic_topology = d.vi_dynamic_topology != 0;
 
     out.pr_key.vs_hash = d.pr_vs_hash;
     out.pr_key.gs_hash = d.pr_gs_hash;
@@ -217,6 +221,10 @@ bool HeaderMatches(const GplPipelinesHeader& h, const ShaderV2::GplStateCacheKey
     if (h.magic != GplPipelinesMagic || h.version != GplPipelinesVersion) {
         return false;
     }
+    const u32 expected_dyn_topo = GameVkDirect::DynamicTopologyEnabled() ? 1u : 0u;
+    if ((h.reserved & 1u) != expected_dyn_topo) {
+        return false;
+    }
     if (h.v2_module_version != key.v2_module_version ||
         h.translator_hash != key.translator_hash ||
         h.ready_flags != key.ready_flags) {
@@ -249,6 +257,7 @@ bool WriteSnapshot(const std::filesystem::path& path, const ShaderV2::GplStateCa
     }
 
     GplPipelinesHeader header{};
+    header.reserved = GameVkDirect::DynamicTopologyEnabled() ? 1u : 0u;
     header.v2_module_version = key.v2_module_version;
     header.translator_hash = key.translator_hash;
     header.ready_flags = key.ready_flags;

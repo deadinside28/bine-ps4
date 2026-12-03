@@ -34,6 +34,7 @@
 #include "memory/writer_census.h"
 #include "platform/videoout/videoout.h"
 #include "render/game_vk_execute.h"
+#include "cp/gnm_direct_tag.h"
 #include "render/game_vk_hook_direct.h"
 #include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
@@ -1197,14 +1198,20 @@ void* GvdTryTakeSubmitSpan(void* span_list_ptr, uint32_t* next_idx, uint32_t cur
                            BineGvdSpanInfo* out_info) {
     if (!span_list_ptr || !next_idx) return nullptr;
     auto* list = static_cast<Vulkan::GameVkDirect::SubmitSpanList*>(span_list_ptr);
+    const bool pool_opt = Vulkan::GameVkDirect::SpanPoolOptEnabled();
     auto* slot = !g_cp_active_span_used
                      ? (g_cp_active_span_used = true, &g_cp_active_span)
-                     : new Vulkan::GameVkDirect::RecordedSpan();
-    *slot = {};
+                     : (pool_opt ? Vulkan::GameVkDirect::AcquireHeapSpan()
+                                 : new Vulkan::GameVkDirect::RecordedSpan());
+    if (!pool_opt) {
+        *slot = {};
+    }
     if (!Vulkan::GameVkDirect::TryTakeSubmitSpan(*list, *next_idx, cur_off, packets, max_dwords,
                                                  *slot)) {
         if (slot == &g_cp_active_span) {
             g_cp_active_span_used = false;
+        } else if (pool_opt) {
+            Vulkan::GameVkDirect::RecycleHeapSpan(slot);
         } else {
             delete slot;
         }
@@ -1241,13 +1248,19 @@ void GvdNoteProfSample(uint32_t bucket, uint64_t ns) {
 }
 void* GvdTryTakeSpan(uint64_t start_addr, const uint32_t* packets, uint32_t max_dwords,
                      uint64_t submit_stamp, BineGvdSpanInfo* out_info) {
+    const bool pool_opt = Vulkan::GameVkDirect::SpanPoolOptEnabled();
     auto* slot = !g_cp_active_span_used
                      ? (g_cp_active_span_used = true, &g_cp_active_span)
-                     : new Vulkan::GameVkDirect::RecordedSpan();
-    *slot = {};
+                     : (pool_opt ? Vulkan::GameVkDirect::AcquireHeapSpan()
+                                 : new Vulkan::GameVkDirect::RecordedSpan());
+    if (!pool_opt) {
+        *slot = {};
+    }
     if (!Vulkan::GameVkDirect::TryTakeSpan(start_addr, packets, max_dwords, *slot, submit_stamp)) {
         if (slot == &g_cp_active_span) {
             g_cp_active_span_used = false;
+        } else if (pool_opt) {
+            Vulkan::GameVkDirect::RecycleHeapSpan(slot);
         } else {
             delete slot;
         }
@@ -1270,6 +1283,15 @@ void GvdReleaseUnusedSpan(void* span_ptr) {
     if (!span_ptr) return;
     auto* span = static_cast<Vulkan::GameVkDirect::RecordedSpan*>(span_ptr);
     Vulkan::GameVkDirect::ReleaseUnusedSpan(*span);
+    if (Vulkan::GameVkDirect::SpanPoolOptEnabled()) {
+        if (span == &g_cp_active_span) {
+            span->ResetForReuse();
+            g_cp_active_span_used = false;
+        } else {
+            Vulkan::GameVkDirect::RecycleHeapSpan(span);
+        }
+        return;
+    }
     *span = {};
     if (span == &g_cp_active_span) {
         g_cp_active_span_used = false;
@@ -1332,12 +1354,25 @@ void GvdHookSetPtrUd(uint64_t d, uint32_t st, uint32_t ss, uint64_t ptr) {
     Vulkan::GameVkDirect::ObserveHookSetPointerInUserData(d, st, ss, ptr);
 }
 void GvdHookSetVs(uint64_t d, const uint32_t* r, uint32_t m, int32_t upd) {
+    if (upd == BbCp::GnmDirect::ShaderMode::kEmbedded) {
+        Vulkan::GameVkDirect::ObserveHookSetEmbeddedVsShader(d, r);
+        return;
+    }
     Vulkan::GameVkDirect::ObserveHookSetVsShader(d, r, m, upd != 0);
 }
 void GvdHookSetPs(uint64_t d, const uint32_t* r, int32_t upd, int32_t sdk350, uint32_t pb) {
+    if (upd == BbCp::GnmDirect::ShaderMode::kEmbedded) {
+        Vulkan::GameVkDirect::ObserveHookSetEmbeddedPsShader(d, r, pb);
+        return;
+    }
     Vulkan::GameVkDirect::ObserveHookSetPsShader(d, r, upd != 0, sdk350 != 0, pb);
 }
-void GvdHookSetEs(uint64_t d, const uint32_t* r, uint32_t m, int32_t) {
+void GvdHookSetEs(uint64_t d, const uint32_t* r, uint32_t m, int32_t subkind) {
+    using Sub = BbCp::GnmDirect::EsHookSubkind;
+    if (subkind == int32_t(Sub::SetGsShader) || subkind == int32_t(Sub::UpdateGsShader)) {
+        Vulkan::GameVkDirect::ObserveHookSetGsShader(d, r, subkind == int32_t(Sub::UpdateGsShader));
+        return;
+    }
     Vulkan::GameVkDirect::ObserveHookSetEsShader(d, r, m);
 }
 void GvdHookSetHs(uint64_t d, const uint32_t* r, uint32_t cfg, int32_t upd) {
@@ -1662,6 +1697,7 @@ int32_t RndGmHostImported() { return BbGuestMemory::HostImported() ? 1 : 0; }
 int32_t RndGmLazy() { return BbGuestMemory::Lazy() ? 1 : 0; }
 int32_t RndDrawPipeInPassWorker() { return Vulkan::DrawPipe::InPassWorker() ? 1 : 0; }
 
+BineEnvOps g_env_ops{};
 BineCoherenceOps g_coherence_ops{};
 BineTelemetryOps g_telemetry_ops{};
 BineSettingsOps g_settings_ops{};
@@ -1671,9 +1707,37 @@ BineRenderHostOps g_render_ops{};
 BinePs4RuntimeOps g_ps4_runtime_ops{};
 BineGpuHostApi g_gpu_host_api{};
 
+int EnvOpsExperimentBit(void*, uint64_t bit) {
+    return BbToggle::Experiment(bit) ? 1 : 0;
+}
+
+int EnvOpsVarKind(void*, const char* name) {
+    return name != nullptr ? bbgpu_env_var_kind(name, std::strlen(name)) : BINE_ENV_VAR_UNKNOWN;
+}
+
+int CoreGetEnvBool(const char* name, int default_value) {
+    return bb_env_cached_bool(name, default_value);
+}
+
+int64_t CoreGetEnvInt(const char* name, int64_t fallback) {
+    return static_cast<int64_t>(bb_env_cached_int(name, static_cast<long long>(fallback)));
+}
+
+const char* CoreGetEnvStr(const char* name) {
+    const char* v = bb_env_cached_get(name);
+    return v != nullptr ? v : "";
+}
+
+int CoreExperimentBit(uint64_t bit) {
+    return BbToggle::Experiment(bit) ? 1 : 0;
+}
+
 } // namespace
 
 void PopulateCoreApiTables(BineCoreApi& api) {
+    bb_env_populate_bine_ops(&g_env_ops);
+    g_env_ops.experiment_bit = EnvOpsExperimentBit;
+    g_env_ops.env_var_kind = EnvOpsVarKind;
     bine_coherence_ops_init(&g_coherence_ops);
     g_coherence_ops.chunk_shift = BbMem::ChunkEpoch::Shift;
     g_coherence_ops.chunk_limit = BbMem::ChunkEpoch::Limit;
@@ -1995,6 +2059,21 @@ void PopulateCoreApiTables(BineCoreApi& api) {
         return runtime_savedata_active_slot ? runtime_savedata_active_slot(d, s) : -1;
     };
 
+    if (api.env_ops == nullptr) {
+        api.env_ops = &g_env_ops;
+    }
+    if (api.get_env_bool == nullptr) {
+        api.get_env_bool = CoreGetEnvBool;
+    }
+    if (api.get_env_int == nullptr) {
+        api.get_env_int = CoreGetEnvInt;
+    }
+    if (api.get_env_str == nullptr) {
+        api.get_env_str = CoreGetEnvStr;
+    }
+    if (api.experiment_bit == nullptr) {
+        api.experiment_bit = CoreExperimentBit;
+    }
     api.coherence_ops = &g_coherence_ops;
     api.telemetry_ops = &g_telemetry_ops;
     api.settings_ops = &g_settings_ops;

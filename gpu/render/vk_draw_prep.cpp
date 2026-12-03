@@ -315,10 +315,20 @@ void DrawPreparation::BeginSubmission(u64 seq, const Gcn::Regs& regs, u64 reg_ch
             current = submission;
         }
     }
-    // The first submission: the helpers' starting state (once, waiting for `mutex`). Later: the
-    // rebase below only when `mutex` is free at once (it is rare, and can wait a submission).
+    // Covered Zero-CP plans bypass `Build`/`Enqueue` (`current == nullptr`): note the `seq` gap
+    // so the very first subsequent fallback submission rebases `tail_regs` + `tail_checksum`
+    // cleanly from the GPU thread's conserved register file.
+    if (!current) {
+        gpu_skipped_submission = true;
+        if (gpu_baseline_sent) {
+            return;
+        }
+    }
+    const bool need_gap_rebase = (current != nullptr && gpu_skipped_submission);
+    // The first submission (or a transition back from Zero-CP): lock `mutex` so helpers rebase
+    // cleanly across the skipped sequence range. Otherwise only `try_lock`.
     std::unique_lock lk{mutex, std::defer_lock};
-    if (!gpu_baseline_sent) {
+    if (!gpu_baseline_sent || need_gap_rebase) {
         lk.lock();
         gpu_baseline_sent = true;
     } else if (!lk.try_lock()) {
@@ -331,7 +341,21 @@ void DrawPreparation::BeginSubmission(u64 seq, const Gcn::Regs& regs, u64 reg_ch
         initial_checksum = tail_checksum = reg_checksum;
         baseline_seq = tail_seq = seq;
         baseline_ready = true;
+        if (current != nullptr) {
+            gpu_skipped_submission = false;
+        }
         cv.notify_all();
+    } else if (need_gap_rebase) {
+        *tail_regs = regs;
+        tail_seq = seq;
+        tail_checksum = reg_checksum;
+        while (!submissions.empty() && submissions.front()->seq < seq) {
+            submissions.pop_front();
+        }
+        gpu_skipped_submission = false;
+        ++rebases;
+        cv.notify_all();
+        return;
     }
     // Idle helpers can starve on a busy CPU. Rather than queueing without bound, restart
     // them from the GPU thread's own state (one register copy) once the scanner lags.
@@ -427,8 +451,14 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
                     return true;
                 }
                 TakeIntakeLocked();
-                return next_seq < tail_seq ||
-                       (!submissions.empty() && submissions.back()->seq >= next_seq);
+                if (next_seq < tail_seq) {
+                    return true;
+                }
+                if (submissions.empty() || submissions.front()->seq > next_seq) {
+                    return false; // Waiting for GPU rebase across a Zero-CP skipped submission.
+                }
+                const std::size_t idx = static_cast<std::size_t>(next_seq - submissions.front()->seq);
+                return idx < submissions.size() && submissions[idx]->seq == next_seq;
             })) {
                 if (stop.stop_requested()) {
                     return;
@@ -444,8 +474,11 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
                 next_seq = tail_seq;
                 continue;
             }
-            // Unscanned buffers are only collected by a rebase, so `next_seq` is still queued.
-            submission = submissions[next_seq - submissions.front()->seq];
+            const std::size_t idx = static_cast<std::size_t>(next_seq - submissions.front()->seq);
+            if (idx >= submissions.size() || submissions[idx]->seq != next_seq) {
+                continue;
+            }
+            submission = submissions[idx];
         }
         submission->start_checksum = checksum;
         dirty.Clear();
@@ -518,8 +551,19 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             }
             const u64 front = submissions.front()->seq;
             path.clear();
-            for (u64 seq = position; seq < target->seq; ++seq) {
-                path.push_back(submissions[seq - front]);
+            bool contiguous = (position >= front);
+            for (u64 seq = position; contiguous && seq < target->seq; ++seq) {
+                const std::size_t idx = static_cast<std::size_t>(seq - front);
+                if (idx >= submissions.size() || submissions[idx]->seq != seq) {
+                    contiguous = false;
+                    break;
+                }
+                path.push_back(submissions[idx]);
+            }
+            if (!contiguous) {
+                path.clear();
+                target->claimed.store(false, std::memory_order_relaxed);
+                continue;
             }
         }
         for (const auto& step : path) {

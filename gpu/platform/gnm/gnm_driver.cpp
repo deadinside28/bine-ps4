@@ -40,9 +40,14 @@
 #include "platform/gnm/gnm_pm4.h"
 #include "platform/interrupts.h"
 #include "cp/command_processor.h"
+#include "cp/zero_cp_records.h"
 #include "platform/ps4_host_bridge.h"
 
 std::unique_ptr<BbCp::CommandProcessor> liverpool;
+
+namespace BbCp {
+void RequestGuestWaitFlush() noexcept;
+} // namespace BbCp
 
 namespace BbGnm {
 
@@ -131,6 +136,12 @@ void WaitPreviousFrame() {
 /// BB_SUBMIT_LOCK=gpu: until the GPU went idle after the last sceGnmSubmitDone.
 void WaitGpuIdle() {
     std::unique_lock lock{pacing.mutex};
+    if (!pacing.locked) {
+        return;
+    }
+    lock.unlock();
+    BbCp::RequestGuestWaitFlush();
+    lock.lock();
     if (!pacing.locked) {
         return;
     }
@@ -283,6 +294,9 @@ s32 PatchFlip(u32* cmdbuf, u32 size, u32 vo_handle, u32 buf_idx, u32 flip_mode, 
         break;
     default:
         break; // the label written, nothing else
+    }
+    if (BbCp::ZeroCp::RecordsCaptureWanted()) {
+        BbCp::ZeroCp::ReplacePatchedFlipRecords(reinterpret_cast<u64>(packet), packet, 64u);
     }
     return BbErr::Ok;
 }

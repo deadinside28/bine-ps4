@@ -17,6 +17,9 @@
 namespace Vulkan {
 class Pipeline;
 class Scheduler;
+namespace GameVkDirect {
+struct ReadyDrawReads;
+}
 }
 
 namespace Vulkan::V2ReadyReads {
@@ -40,9 +43,22 @@ void NotePipeBusy(bool tick_zero, bool flushed);
 /// Recording thread, after a Ready draw's pushes: `tick` is the submission that carries it.
 /// `include_vertex_inputs` tracks fetch-shader vertex buffers even when the pipeline is not
 /// vertex-pulled (D1 hardware vertex fetch binds guest memory in-place without BufferCache).
+[[nodiscard]] bool NoteBatchEnabled() noexcept;
+
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs = false,
               const std::array<u16, 5>& ce_redirected_mask = {});
+
+/// Batched insertion for D1 span flushes under a single `note_mutex` lock.
+void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tick,
+                    bool include_vertex_inputs = true);
+
+/// Returns true if a draw with these inputs may read [address, address + size) in-place (or if
+/// any of its reads cannot be bounded). Does not touch the ring or acquire its lock.
+[[nodiscard]] bool EntryOverlapsRange(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
+                                      const std::array<u32, 16>& ps_ud, bool include_vertex_inputs,
+                                      const std::array<u16, 5>& ce_redirected_mask, VAddr address,
+                                      u64 size);
 
 /// Writer side (stage B, or stage A with the draw pipe drained): the newest tick of a Ready draw
 /// the GPU has not run yet whose reads may overlap [address, address + size); 0 when none. A
@@ -61,5 +77,20 @@ void NoteWorkerStore(VAddr address, u64 size);
 /// Statistics for the frame line.
 void NoteWait(u64 cycles);
 void PrintSummary();
+
+/// BB_V2_READY_CHUNK_TICKS (default 1): flat 64 KiB chunk read ticks + lock-free KnownGpuTick check.
+[[nodiscard]] bool ChunkTicksEnabled() noexcept;
+void SetChunkTicksEnabledForTest(int mode_override) noexcept;
+
+namespace TestApi {
+void ResetForTest() noexcept;
+void NoteReadRange(VAddr address, u64 size, u64 tick) noexcept;
+[[nodiscard]] bool NoteVSharpWords(const std::array<u32, 4>& words, u64 tick) noexcept;
+[[nodiscard]] u64 NewestOverMock(u64 known_done, u64 (*refresh_fn)(void*) noexcept,
+                                 void* refresh_ctx, VAddr address, u64 size,
+                                 bool (*any_ready_backed_fn)(VAddr, u64) noexcept = nullptr) noexcept;
+[[nodiscard]] u64 UnboundedLargeCount() noexcept;
+[[nodiscard]] u64 UnknownTickValue() noexcept;
+} // namespace TestApi
 
 } // namespace Vulkan::V2ReadyReads

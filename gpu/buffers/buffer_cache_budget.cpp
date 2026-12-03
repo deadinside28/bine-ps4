@@ -234,21 +234,145 @@ bool BufferCache::VramPromotionsPaused() {
 } // namespace VideoCore
 
 namespace VideoCore {
+namespace {
+
+[[nodiscard]] bool BindingWriteDedupEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_BINDING_WRITE_DEDUP");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
+
+struct BindingWriteDedupState {
+    struct PageSlot {
+        u64 page = ~0ull;
+        u64 tick = 0;
+    };
+    const void* last_ranges_ptr = nullptr;
+    size_t last_ranges_len = 0;
+    u64 last_first_begin = ~0ull;
+    u64 last_first_size = 0;
+    VAddr last_addr = ~VAddr{0};
+    u64 last_size = 0;
+    u64 last_tick = 0;
+    std::array<PageSlot, 16> fine_pages{};
+};
+
+BindingWriteDedupState& GetBindingWriteDedupState() {
+    static thread_local std::unique_ptr<BindingWriteDedupState> tls_state;
+    if (!tls_state) {
+        tls_state = std::make_unique<BindingWriteDedupState>();
+    }
+    return *tls_state;
+}
+
+} // namespace
+
 void BufferCache::NoteBindingWriteTick(VAddr address, u64 size) {
     if (!precise_writes || !force_writes_in_place) {
         NoteWriteTick(address, size);
         return;
     }
+    if (size == 0) {
+        return;
+    }
     const VAddr end = address + size;
     const auto& ranges = *precise_writes;
+    if (ranges.empty()) {
+        return;
+    }
+    const u64 tick = scheduler.CurrentTick();
+    if (!BindingWriteDedupEnabled()) {
+        auto it = std::lower_bound(ranges.begin(), ranges.end(), address,
+                                   [](const auto& r, VAddr a) { return r.first + r.second <= a; });
+        for (; it != ranges.end() && it->first < end; ++it) {
+            const VAddr from = std::max<VAddr>(it->first, address);
+            const VAddr to = std::min<VAddr>(it->first + it->second, end);
+            if (from < to) {
+                WatchGpuWrite(from, to - from, __LINE__), PreciseTicks().Note(from, to - from, tick);
+            }
+        }
+        return;
+    }
+
+    BindingWriteDedupState& dedup = GetBindingWriteDedupState();
+    if (dedup.last_tick == tick && dedup.last_ranges_ptr == &ranges &&
+        dedup.last_ranges_len == ranges.size() &&
+        dedup.last_first_begin == ranges.front().first &&
+        dedup.last_first_size == ranges.front().second && dedup.last_addr == address &&
+        dedup.last_size == size) {
+        return;
+    }
+    dedup.last_tick = tick;
+    dedup.last_ranges_ptr = &ranges;
+    dedup.last_ranges_len = ranges.size();
+    dedup.last_first_begin = ranges.front().first;
+    dedup.last_first_size = ranges.front().second;
+    dedup.last_addr = address;
+    dedup.last_size = size;
+
+    auto& pt = PreciseTicks();
+    u64 last_granule = ~0ull;
+    bool any_granule_raised = false;
+    bool called_pages_note = false;
+
     auto it = std::lower_bound(ranges.begin(), ranges.end(), address,
                                [](const auto& r, VAddr a) { return r.first + r.second <= a; });
     for (; it != ranges.end() && it->first < end; ++it) {
         const VAddr from = std::max<VAddr>(it->first, address);
         const VAddr to = std::min<VAddr>(it->first + it->second, end);
-        if (from < to) {
-            WatchGpuWrite(from, to - from, __LINE__), PreciseTicks().Note(from, to - from, scheduler.CurrentTick());
+        if (from >= to) {
+            continue;
         }
+        const u64 sub_size = to - from;
+        WatchGpuWrite(from, sub_size, __LINE__);
+
+        const u64 g0 = from >> PreciseWriteTicks::Shift;
+        const u64 g1 = (to - 1u) >> PreciseWriteTicks::Shift;
+        for (u64 g = g0; g <= g1; ++g) {
+            if (g == last_granule) {
+                continue;
+            }
+            last_granule = g;
+            auto& slot = pt.granules[PreciseWriteTicks::Slot(g)];
+            if (slot.load(std::memory_order_relaxed) < tick) {
+                slot.store(tick, std::memory_order_release);
+                any_granule_raised = true;
+            }
+        }
+
+        if (sub_size > GpuWriteTicks::FineLimit) {
+            pt.pages.Note(from, sub_size, tick);
+            called_pages_note = true;
+            continue;
+        }
+
+        const u64 p0 = from >> GpuWriteTicks::FineShift;
+        const u64 p1 = (to - 1u) >> GpuWriteTicks::FineShift;
+        bool all_pages_noted = true;
+        for (u64 p = p0; p <= p1; ++p) {
+            const auto& ps = dedup.fine_pages[static_cast<size_t>((p ^ (p >> 4)) & 15ull)];
+            if (ps.page != p || ps.tick != tick) {
+                all_pages_noted = false;
+                break;
+            }
+        }
+        if (!all_pages_noted) {
+            pt.pages.Note(from, sub_size, tick);
+            called_pages_note = true;
+            for (u64 p = p0; p <= p1; ++p) {
+                dedup.fine_pages[static_cast<size_t>((p ^ (p >> 4)) & 15ull)] = {p, tick};
+            }
+        }
+    }
+
+    if (any_granule_raised && !called_pages_note) {
+        BbGpuWriteEpoch::Bump();
     }
 }
 

@@ -48,7 +48,10 @@ static bool GpuHolds(VideoCore::BufferCache& cache, VAddr address, u64 size) {
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds,
                             bool wait_ready) {
-    FlushPendingGameVkSpans();
+    const bool cpu_fill = !is_gds && !GpuHolds(buffer_cache, address, num_bytes);
+    if (!CanExecuteDmaBeforePendingBatch(address, 0, num_bytes, is_gds, false, cpu_fill)) {
+        FlushPendingGameVkSpans();
+    }
     DrainDrawPipe();
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -81,6 +84,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             return;
         }
     }
+    if (cpu_fill) {
+        FlushPendingGameVkSpans();
+    }
     const auto [buffer, offset] = is_gds ? BufferSlice{buffer_cache.GetGdsBuffer(), address}
                                          : buffer_cache.ObtainBuffer(address, num_bytes, true);
     runtime.FillBuffer(buffer, offset, num_bytes, value);
@@ -101,7 +107,10 @@ bool Rasterizer::DmaMayCopyOnCpu(VAddr dst, VAddr src, u32 num_bytes) {
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
-    FlushPendingGameVkSpans();
+    const bool cpu_copy = !dst_gds && !src_gds && DmaMayCopyOnCpu(dst, src, num_bytes);
+    if (!CanExecuteDmaBeforePendingBatch(dst, src, num_bytes, dst_gds, src_gds, cpu_copy)) {
+        FlushPendingGameVkSpans();
+    }
     DrainDrawPipe();
     if (!dst_gds) {
         BbGnmAdmitContracts::NoteGpuCommandWrite(dst, num_bytes);
@@ -118,6 +127,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         RecordCpuDmaSideEffects(dst, num_bytes);
         NoteAssetWrite(dst, num_bytes);
         return;
+    }
+    if (cpu_copy) {
+        FlushPendingGameVkSpans();
     }
     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
     auto resolve = [&](VAddr addr, bool for_write, bool gds) -> BufferSlice {
@@ -172,7 +184,11 @@ void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool r
     }
     BbGnmCensus::NoteWrite(addr, size, BbGnmCensus::Command);
     if (!recording_thread) {
-        DrainDrawPipe();
+        if (draw_pipe && OnStageA()) {
+            DrainDrawPipe();
+        } else if (pending_game_vk.active && buffer_cache.WouldUpdateGpuWritten(addr, size)) {
+            FlushPendingGameVkSpans();
+        }
     }
     buffer_cache.DropShadows(addr, size);
     const std::span<const u8> bytes{static_cast<const u8*>(data), size};

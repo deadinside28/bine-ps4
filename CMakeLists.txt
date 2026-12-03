@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright 2026 bine contributors
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Standalone root build for bine-ps4 (`libbine_ps4.so` / `bine_ps4.dll`).
 # Compiles strictly against `bine-sdk` (`-DBINE_SDK_DIR=...` or `find_package(BineSdk)`)
 # with zero internal `bine` headers and zero `-Wl,--allow-shlib-undefined`.
@@ -13,6 +13,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BB_LTO "Link-time optimization of the GPU library" ON)
+option(BB_NO_SEMANTIC_INTERPOSITION "Disable ELF semantic interposition on libbbgpu.so for LTO inlining and direct calls" ON)
 if (BB_LTO)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT bb_ipo_ok OUTPUT bb_ipo_error)
@@ -62,6 +63,42 @@ target_compile_options(camera-matrices-test PRIVATE -UNDEBUG -Wall -Wextra -Werr
 target_include_directories(camera-matrices-test PRIVATE .)
 add_test(NAME camera-matrices-test COMMAND camera-matrices-test)
 
+add_executable(zero-cp-records-test
+    tests/test_zero_cp_records.cpp
+    gpu/cp/zero_cp_records.cpp)
+target_compile_options(zero-cp-records-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(zero-cp-records-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+add_test(NAME zero-cp-records-test COMMAND zero-cp-records-test)
+
+add_executable(zero-cp-assembler-test
+    tests/test_zero_cp_assembler.cpp
+    gpu/cp/zero_cp_assembler.cpp
+    gpu/cp/zero_cp_records.cpp)
+target_compile_options(zero-cp-assembler-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(zero-cp-assembler-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+add_test(NAME zero-cp-assembler-test COMMAND zero-cp-assembler-test)
+
+add_executable(test_cpu_slimming_phase1 tests/test_cpu_slimming_phase1.cpp)
+target_compile_options(test_cpu_slimming_phase1 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase1 COMMAND test_cpu_slimming_phase1)
+
+add_executable(test_cpu_slimming_phase2 tests/test_cpu_slimming_phase2.cpp)
+target_compile_options(test_cpu_slimming_phase2 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase2 COMMAND test_cpu_slimming_phase2)
+
+add_executable(test_cpu_slimming_phase3 tests/test_cpu_slimming_phase3.cpp)
+target_compile_options(test_cpu_slimming_phase3 PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME test_cpu_slimming_phase3 COMMAND test_cpu_slimming_phase3)
+
+add_executable(inline-and-span-batch-test
+    tests/test_inline_and_span_batch.cpp
+    gpu/render/game_vk_pass_scale.cpp)
+target_compile_options(inline-and-span-batch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(inline-and-span-batch-test PRIVATE gpu)
+add_test(NAME inline-and-span-batch-test COMMAND inline-and-span-batch-test)
+
 find_package(Boost REQUIRED)
 find_package(fmt REQUIRED)
 find_package(magic_enum QUIET)
@@ -98,6 +135,12 @@ if (NOT miniz_FOUND)
     endif()
 endif()
 find_package(Threads REQUIRED)
+
+add_executable(test_cpu_slimming_carbon tests/test_cpu_slimming_carbon.cpp)
+target_compile_options(test_cpu_slimming_carbon PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(test_cpu_slimming_carbon PRIVATE Threads::Threads)
+add_test(NAME test_cpu_slimming_carbon COMMAND test_cpu_slimming_carbon)
+
 find_package(Zydis REQUIRED)
 find_path(XBYAK_INCLUDE_DIR xbyak/xbyak.h)
 find_package(PkgConfig REQUIRED)
@@ -578,6 +621,10 @@ if (_bine_ps4_full_engine)
     if (NOT WIN32)
         target_compile_options(bbgpu PRIVATE -ftls-model=initial-exec)
         target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
+        if (BB_NO_SEMANTIC_INTERPOSITION)
+            target_compile_options(bbgpu PRIVATE -fno-semantic-interposition)
+            target_link_options(bbgpu PRIVATE -Wl,-Bsymbolic-functions)
+        endif()
     endif()
     target_link_libraries(bbgpu PUBLIC
         bine_ps4_shader
@@ -643,6 +690,94 @@ if (_bine_ps4_full_engine)
     add_ps4_diagnostic(decode-check decode_check)
     add_ps4_diagnostic(v2-features v2_features)
 
+    add_executable(game-vk-hook-direct-test
+        tests/test_game_vk_hook_direct.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(game-vk-hook-direct-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(game-vk-hook-direct-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(game-vk-hook-direct-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME game-vk-hook-direct-test COMMAND game-vk-hook-direct-test)
+
+    add_executable(zero-cp-mirror-fast-forward-test
+        tests/test_zero_cp_mirror_fast_forward.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(zero-cp-mirror-fast-forward-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(zero-cp-mirror-fast-forward-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(zero-cp-mirror-fast-forward-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME zero-cp-mirror-fast-forward-test COMMAND zero-cp-mirror-fast-forward-test)
+
+    add_executable(v2-spirv-quality-test
+        tests/test_v2_spirv_quality.cpp tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(v2-spirv-quality-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(v2-spirv-quality-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(v2-spirv-quality-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME v2-spirv-quality-test COMMAND v2-spirv-quality-test)
+
+    add_executable(dcb-dirty-row-cache-test
+        tests/test_dcb_dirty_and_row_cache.cpp
+        gpu/gcn/formats.cpp
+        gpu/gcn/regs.cpp)
+    target_compile_options(dcb-dirty-row-cache-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(dcb-dirty-row-cache-test PRIVATE
+        ${BB_PS4_DIAGNOSTIC_INCLUDES} . gpu/third_party/half/include)
+    target_link_libraries(dcb-dirty-row-cache-test PRIVATE fmt::fmt bine::core)
+    add_test(NAME dcb-dirty-row-cache-test COMMAND dcb-dirty-row-cache-test)
+
+    add_executable(submit-coalescer-test
+        tests/test_submit_coalescer.cpp
+        gpu/render/submit_coalescer.cpp)
+    target_compile_options(submit-coalescer-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(submit-coalescer-test PRIVATE
+        ${BB_PS4_DIAGNOSTIC_INCLUDES} . gpu/third_party/half/include)
+    target_link_libraries(submit-coalescer-test PRIVATE fmt::fmt bine::core)
+    add_test(NAME submit-coalescer-test COMMAND submit-coalescer-test)
+
+    add_executable(wave2-audit-and-cpu-cuts-test
+        tests/test_wave2_audit_and_cpu_cuts.cpp)
+    target_compile_options(wave2-audit-and-cpu-cuts-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(wave2-audit-and-cpu-cuts-test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+    target_link_libraries(wave2-audit-and-cpu-cuts-test PRIVATE Threads::Threads)
+    add_test(NAME wave2-audit-and-cpu-cuts-test COMMAND wave2-audit-and-cpu-cuts-test)
+
+    add_executable(compute-dispatch-cache-test
+        tests/test_compute_dispatch_cache.cpp
+        gpu/render/compute_dispatch_cache.cpp)
+    target_compile_definitions(compute-dispatch-cache-test PRIVATE
+        BINE_COMPUTE_CACHE_STANDALONE_TEST)
+    target_compile_options(compute-dispatch-cache-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(compute-dispatch-cache-test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+    add_test(NAME compute-dispatch-cache-test COMMAND compute-dispatch-cache-test)
+
+    add_executable(gnm-dcb-replace-test
+        tests/test_gnm_dcb_replace.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(gnm-dcb-replace-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(gnm-dcb-replace-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(gnm-dcb-replace-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME gnm-dcb-replace-test COMMAND gnm-dcb-replace-test)
+
+    add_executable(gnm-lib-ticket-and-regs-memo-test
+        tests/test_gnm_lib_ticket_and_regs_memo.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(gnm-lib-ticket-and-regs-memo-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(gnm-lib-ticket-and-regs-memo-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(gnm-lib-ticket-and-regs-memo-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME gnm-lib-ticket-and-regs-memo-test COMMAND gnm-lib-ticket-and-regs-memo-test)
+
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)
         set_target_properties(bb-probe PROPERTIES
@@ -672,9 +807,52 @@ if (_bine_ps4_full_engine)
             $<$<NOT:$<BOOL:${WIN32}>>:m>)
     endif()
 
+    add_executable(task2-compact-regs-hook-direct-test
+        tests/test_task2_compact_regs_hook_direct.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(task2-compact-regs-hook-direct-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(task2-compact-regs-hook-direct-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(task2-compact-regs-hook-direct-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME task2-compact-regs-hook-direct-test COMMAND task2-compact-regs-hook-direct-test)
+
     # run.sh and the launcher query the host's GPU, displays, gamepads and input with this tool.
     add_executable(bb-gpu-capabilities tools/gpu_capabilities.c)
     set_target_properties(bb-gpu-capabilities PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
     target_compile_options(bb-gpu-capabilities PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan PkgConfig::SDL3)
+
+    add_executable(task3-draw-fast-inline-push-test
+        tests/test_task3_draw_fast_inline_push.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(task3-draw-fast-inline-push-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(task3-draw-fast-inline-push-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(task3-draw-fast-inline-push-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME task3-draw-fast-inline-push-test COMMAND task3-draw-fast-inline-push-test)
 endif()
+
+add_executable(task1-sys-sync-zerocp-test
+    tests/test_task1_sys_sync_zerocp.cpp
+    gpu/cp/zero_cp_assembler.cpp
+    gpu/cp/zero_cp_records.cpp
+    gpu/render/shader_hle.cpp
+    gpu/render/v2_ready_reads.cpp
+    gpu/render/v2_bind_tables.cpp
+    gpu/memory/chunk_epoch.cpp
+    gpu/shim/bine_host_bridge.cpp
+    gpu/shim/bbport_contributors.cpp)
+target_compile_definitions(task1-sys-sync-zerocp-test PRIVATE
+    BINE_TASK1_STANDALONE_TEST)
+target_compile_options(task1-sys-sync-zerocp-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(task1-sys-sync-zerocp-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(task1-sys-sync-zerocp-test PRIVATE PkgConfig::XXHASH Threads::Threads)
+add_test(NAME task1-sys-sync-zerocp-test COMMAND task1-sys-sync-zerocp-test)

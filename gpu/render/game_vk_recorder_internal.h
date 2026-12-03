@@ -17,6 +17,7 @@
 #include "buffers/buffer_cache.h"
 #include "cp/command_processor.h"
 #include "cp/cp_pm4.h"
+#include "cp/zero_cp_records.h"
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "render/bindless.h"
@@ -45,6 +46,7 @@
 #include "shader/v2/plan/sampler_edits.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
+#include "shim/bine_host_bridge.h"
 #include "upscale/motion_history.h"
 #include "upscale/ui_composition.h"
 #include "vulkan/instance.h"
@@ -270,6 +272,7 @@ extern std::atomic<bool> g_initialized;
 extern std::atomic<bool> g_recorder_shutting_down;
 extern std::mutex g_registry_mutex;
 extern std::vector<std::shared_ptr<GameThreadCtx>> g_registry;
+extern std::atomic<u32> g_open_spans_count;
 extern const Instance* g_instance;
 extern Scheduler* g_scheduler;
 extern BbLayer::GpuMemory* g_gpu_memory;
@@ -281,11 +284,22 @@ extern DynamicDeviceCaps g_caps;
 /// pipeline) to pulled twin or mirror IB.
 struct GpuWrittenPageTable {
     static constexpr u32 kSets = 1024;
-    static constexpr u32 kWays = 2;
+    static constexpr u32 kWays = 8;
     static constexpr u32 kPageShift = 12;
+    static constexpr u32 kSuperRegionShift = 26; ///< 64 MiB super-regions
     static constexpr u64 kMaxPagesPerRange = 256;
+    static constexpr u32 kMaxLargeRanges = 32;
 
+    /// 32-byte L1 bitfilter over 256 x 64 MiB super-regions (16 GiB active window modulo-folded
+    /// across the full 40-bit guest VA space so 0 false negatives occur at any guest address).
+    alignas(64) std::array<std::atomic<u64>, 4> super_mask{};
     std::array<std::atomic<u64>, kSets * kWays> pages{};
+    struct LargePageRange {
+        std::atomic<u64> first_page{0};
+        std::atomic<u64> last_page{0};
+    };
+    std::array<LargePageRange, kMaxLargeRanges> large_ranges{};
+    std::atomic<u32> large_range_count{0};
     std::atomic<u32> evict_toggle{0};
     std::atomic<u64> version{0};
 
@@ -299,43 +313,80 @@ struct GpuWrittenPageTable {
         return u32(h) & (kSets - 1);
     }
 
-    void InsertPage(u64 page) noexcept {
-        const u64 key = page + 1; // 0 means empty
-        const u32 base = SetIndex(key) * kWays;
-        const u64 w0 = pages[base].load(std::memory_order_relaxed);
-        const u64 w1 = pages[base + 1].load(std::memory_order_relaxed);
-        if (w0 == key || w1 == key) {
-            return;
-        }
-        if (w0 == 0) {
-            pages[base].store(key, std::memory_order_release);
-        } else if (w1 == 0) {
-            pages[base + 1].store(key, std::memory_order_release);
-        } else {
-            const u32 way = evict_toggle.fetch_add(1, std::memory_order_relaxed) & 1u;
-            pages[base + way].store(key, std::memory_order_release);
-        }
+    void NoteSuperRegion(u64 super_idx) noexcept {
+        const u32 idx = u32(super_idx) & 255u;
+        super_mask[idx >> 6].fetch_or(1ull << (idx & 63u), std::memory_order_release);
+    }
+
+    void BumpVersion() noexcept {
         u64 v = version.load(std::memory_order_relaxed);
         while (!version.compare_exchange_weak(v, (v + 2) | 1ull, std::memory_order_release,
                                               std::memory_order_relaxed)) {}
     }
 
+    void InsertPage(u64 page) noexcept {
+        NoteSuperRegion(page >> (kSuperRegionShift - kPageShift));
+        const u64 key = page + 1; // 0 means empty
+        const u32 base = SetIndex(key) * kWays;
+        u32 free_way = kWays;
+        for (u32 w = 0; w < kWays; ++w) {
+            const u64 cur = pages[base + w].load(std::memory_order_relaxed);
+            if (cur == key) {
+                return;
+            }
+            if (cur == 0 && free_way == kWays) {
+                free_way = w;
+            }
+        }
+        if (free_way < kWays) {
+            pages[base + free_way].store(key, std::memory_order_release);
+        } else {
+            const u32 way = evict_toggle.fetch_add(1, std::memory_order_relaxed) & (kWays - 1u);
+            pages[base + way].store(key, std::memory_order_release);
+        }
+        BumpVersion();
+    }
+
     [[nodiscard]] bool ContainsPage(u64 page) const noexcept {
         const u64 key = page + 1;
         const u32 base = SetIndex(key) * kWays;
-        return pages[base].load(std::memory_order_relaxed) == key ||
-               pages[base + 1].load(std::memory_order_relaxed) == key;
+        for (u32 w = 0; w < kWays; ++w) {
+            if (pages[base + w].load(std::memory_order_acquire) == key) {
+                return true;
+            }
+        }
+        const u32 n_large =
+            std::min<u32>(large_range_count.load(std::memory_order_acquire), kMaxLargeRanges);
+        for (u32 i = 0; i < n_large; ++i) {
+            const u64 fp = large_ranges[i].first_page.load(std::memory_order_acquire);
+            const u64 lp = large_ranges[i].last_page.load(std::memory_order_acquire);
+            if (lp != 0 && page + 1 >= fp && page + 1 <= lp) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void NoteRange(u64 begin, u64 end) noexcept {
         if (end <= begin) {
             return;
         }
+        const u64 first_super = begin >> kSuperRegionShift;
+        const u64 last_super = (end - 1) >> kSuperRegionShift;
+        const u64 max_super = std::min<u64>(last_super, first_super + u64{255});
+        for (u64 s = first_super; s <= max_super; ++s) {
+            NoteSuperRegion(s);
+        }
         const u64 first_page = begin >> kPageShift;
         const u64 last_page = (end - 1) >> kPageShift;
         if (last_page - first_page >= kMaxPagesPerRange) {
+            const u32 slot =
+                large_range_count.fetch_add(1, std::memory_order_relaxed) & (kMaxLargeRanges - 1u);
+            large_ranges[slot].first_page.store(first_page + 1, std::memory_order_release);
+            large_ranges[slot].last_page.store(last_page + 1, std::memory_order_release);
             InsertPage(first_page);
             InsertPage(last_page);
+            BumpVersion();
             return;
         }
         for (u64 p = first_page; p <= last_page; ++p) {
@@ -348,8 +399,40 @@ struct GpuWrittenPageTable {
             return false;
         }
         const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
+        const u64 first_super = va >> kSuperRegionShift;
+        const u64 last_super = last_byte >> kSuperRegionShift;
+        if (first_super == last_super) {
+            const u32 idx = u32(first_super) & 255u;
+            if ((super_mask[idx >> 6].load(std::memory_order_acquire) &
+                 (1ull << (idx & 63u))) == 0) {
+                return false;
+            }
+        } else {
+            bool any_super = false;
+            const u64 max_super = std::min<u64>(last_super, first_super + u64{255});
+            for (u64 s = first_super; s <= max_super; ++s) {
+                const u32 idx = u32(s) & 255u;
+                if ((super_mask[idx >> 6].load(std::memory_order_acquire) &
+                     (1ull << (idx & 63u))) != 0) {
+                    any_super = true;
+                    break;
+                }
+            }
+            if (!any_super) {
+                return false;
+            }
+        }
         const u64 first_page = va >> kPageShift;
         const u64 last_page = last_byte >> kPageShift;
+        const u32 n_large =
+            std::min<u32>(large_range_count.load(std::memory_order_acquire), kMaxLargeRanges);
+        for (u32 i = 0; i < n_large; ++i) {
+            const u64 fp = large_ranges[i].first_page.load(std::memory_order_acquire);
+            const u64 lp = large_ranges[i].last_page.load(std::memory_order_acquire);
+            if (lp != 0 && first_page + 1 <= lp && last_page + 1 >= fp) {
+                return true;
+            }
+        }
         if (last_page - first_page >= kMaxPagesPerRange) {
             return ContainsPage(first_page) || ContainsPage(last_page);
         }
@@ -362,9 +445,17 @@ struct GpuWrittenPageTable {
     }
 
     void Reset() noexcept {
+        for (std::atomic<u64>& m : super_mask) {
+            m.store(0, std::memory_order_relaxed);
+        }
         for (std::atomic<u64>& slot : pages) {
             slot.store(0, std::memory_order_relaxed);
         }
+        for (LargePageRange& lr : large_ranges) {
+            lr.first_page.store(0, std::memory_order_relaxed);
+            lr.last_page.store(0, std::memory_order_relaxed);
+        }
+        large_range_count.store(0, std::memory_order_relaxed);
         u64 v = version.load(std::memory_order_relaxed);
         while (!version.compare_exchange_weak(v, (v + 2) & ~1ull, std::memory_order_release,
                                               std::memory_order_relaxed)) {}
@@ -379,10 +470,12 @@ constexpr u32 kUnboundPageStripes = 256;
 struct UnboundEntry {
     u64 start_addr = 0;
     u32 dwords = 0;
+    u64 publish_seq = 0;
 };
 struct UnboundStripe {
     std::mutex mutex;
     std::vector<UnboundEntry> entries;
+    std::atomic<u32> approx_count{0};
 };
 extern std::unique_ptr<std::array<UnboundStripe, kUnboundPageStripes>> g_unbound_pages;
 
@@ -430,6 +523,8 @@ inline constexpr u32 kRecordProfCount = u32(RecordProf::Count);
 
 } // namespace Detail
 
+enum class MotionClass : u8 { Plain, Static, Dynamic, Unknown };
+
 struct GameThreadCtx {
     /// The registry's reference, so a deferred retirement can lock the owner only if the session
     /// still owns it (see DeferSpanRetire). Weak: it must not keep the context alive by itself.
@@ -439,6 +534,9 @@ struct GameThreadCtx {
     /// span; the strict order is: g_registry_mutex before ctx_mutex, never held together, and
     /// only one ctx_mutex at a time. Report takes ctx_mutex then return_mutex.
     std::mutex ctx_mutex;
+    /// Lightweight exclusive gate between the owner thread's lock-free non-breaking setter fast
+    /// path and cross-thread `CloseSpan` / `RecorderShutdown` holding `ctx_mutex`.
+    std::atomic_flag fast_lock = ATOMIC_FLAG_INIT;
     std::atomic<bool> live{true};
     /// The open span's guest address, published so OnSubmitGfx can name another thread's span
     /// still open inside the submitted range without walking that context's build.
@@ -465,6 +563,12 @@ struct GameThreadCtx {
     u64 last_range_begin = 0;
     u64 last_range_end = 0;
 
+    /// Per-thread UI-phase prediction for `EffectivePassScale` ahead of `bb:GpuComm`.
+    bool predicted_ui_phase = false;
+    bool ui_phase_overridden_by_scene = false;
+    u32 last_env_ui_phase = 0;
+    u64 last_ui_env_frame = 0;
+
     struct Build {
         bool open = false;
         RecordedSpan span{};
@@ -477,6 +581,25 @@ struct GameThreadCtx {
         /// The pass push constants last emitted into this secondary: a new span starts from its
         /// recorded block, and a draw whose viewport/scale moved pushes an update.
         Shader::AbiV2::ReadyCompactPassPush last_cpass{};
+        u64 last_cpass_bda = 0;
+        struct HwVbTableStamp {
+            u64 va = 0;
+            u32 bytes = 0;
+            u64 stamp = 0;
+        };
+        bool chunk_inputs_omitted = false;
+        bool has_last_resolved_hw_vb = false;
+        const PublishedPipeline* last_resolved_hw_vb_pub = nullptr;
+        u64 last_resolved_hw_vb_src_ver = 0;
+        u64 last_resolved_hw_vb_gpu_vb_ver = 0;
+        u32 last_resolved_hw_vb_step0 = 0;
+        u32 last_resolved_hw_vb_step1 = 0;
+        u16 last_resolved_hw_vb_sgpr_mask = 0;
+        u8 last_resolved_hw_vb_table_count = 0;
+        std::array<HwVbTableStamp, 4> last_resolved_hw_vb_tables{};
+        bool last_resolved_hw_vb_has_mirror = false;
+        bool last_resolved_hw_vb_has_barrier = false;
+        u64 last_resolved_hw_vb_mirror_ver = 0;
         /// The colour write masks the dynamic state most recently carried (has_last_write_masks:
         /// dynamic state was emitted at all).
         std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> last_write_masks{};
@@ -497,6 +620,10 @@ struct GameThreadCtx {
         u32 last_vb_count = 0;
         /// The register writes up to the last accepted draw; PublishBuild finalizes it.
         SpanDeltaTracker delta{};
+        /// Intra-secondary ZPASS_DONE / PIXEL_PIPE_STAT_DUMP occlusion segment state.
+        SpanOcclusionCoalescer occ{};
+        std::vector<u32> occ_allocated_slots{};
+        std::vector<SpanOcclusionEventRecord> occ_recorded_events{};
         /// FNV-1a of the packets walked since `span.start_addr`: `pending_*` covers every word
         /// seen so far, `committed_*` only the words up to the last accepted draw (what the
         /// published span covers). The digest is folded in while the guest still owns the
@@ -572,6 +699,9 @@ struct GameThreadCtx {
     struct IndexCache {
         u64 va = 0;
         u64 size = 0;
+        u64 cover_va = 0;
+        u64 cover_end = 0;
+        u64 cover_offset = 0;
         u64 source_version = 0;
         u64 valid_version = 0;
         u64 offset = 0;
@@ -588,6 +718,125 @@ struct GameThreadCtx {
     u64 last_seeded_static_version = 0;
     u64 last_seeded_dynamic_version = 0;
     u64 last_dynamic_hash = 0;
+
+    /// BB_GAME_VK_DIRECT_LAST_TOKEN: O(1) last-entry token for DrawCache hits when only
+    /// non-material user-data slots (e.g. flat/BDA CBV addresses) changed.
+    struct LastDrawToken {
+        DrawCache::Entry* entry = nullptr;
+        u32 entry_generation = 0;
+        u64 stream_serial = 0;
+        u64 static_regs_version = 0;
+        u64 directory_generation = 0;
+        ResCache::Epoch res_epoch{};
+        u64 vs = 0;
+        u64 ps = 0;
+        u64 fetch_addr = 0;
+        bool self_contained = false;
+        bool scene_mip_bias_active = false;
+        bool instanced = false;
+        const FetchWitness* fetch_witness = nullptr;
+        const ProgramWitness* vs_witness = nullptr;
+        const ProgramWitness* ps_witness = nullptr;
+        u64 material_hash = 0;
+        bool srt_valid = false;
+        u8 srt_root_count = 0;
+        std::array<u64, 8> srt_roots{};
+        std::array<u32, 8> srt_sizes{};
+        std::array<u64, 8> srt_epochs{};
+    } last_draw_token{};
+
+    /// BB_SRT_MATERIAL_CACHE: 256-slot direct-mapped cache inside heap-allocated GameThreadCtx
+    /// (0 bytes in TLS) mapping (vs, ps, fetch_addr, aux_hash, srt_roots, srt_epochs) -> material_hash.
+    struct SrtMaterialCacheEntry {
+        bool valid = false;
+        u8 root_count = 0;
+        u64 vs = 0;
+        u64 ps = 0;
+        u64 fetch_addr = 0;
+        u64 aux_hash = 0;
+        std::array<u64, 8> roots{};
+        std::array<u32, 8> sizes{};
+        std::array<u64, 8> epochs{};
+        u64 material_hash = 0;
+    };
+    std::array<SrtMaterialCacheEntry, 256> srt_material_cache{};
+
+    /// Block 3.3.4: per-DrawCache-slot memo of (stream.serial, stream.static_regs_version) so
+    /// SnapshotMatchesWrittenStatics is skipped in 2 integer comparisons on unchanged streams.
+    struct StaticOkMemo {
+        u32 entry_generation = 0;
+        u64 stream_serial = 0;
+        u64 static_regs_version = 0;
+    };
+    std::vector<StaticOkMemo> draw_cache_static_ok{};
+
+    /// Block 3.3.6: hot session flags packed into one u32 inside GameThreadCtx, refreshed once per
+    /// span begin / frame / invalidation epoch instead of cross-TU calls on every draw.
+    enum SessionFlagBits : u32 {
+        kSessModeVerify        = 1u << 0,
+        kSessReport            = 1u << 1,
+        kSessDbCtlFilter       = 1u << 2,
+        kSessTmaskInPass       = 1u << 3,
+        kSessSmaskInPass       = 1u << 4,
+        kSessShadow1Pass       = 1u << 5,
+        kSessIndirectSpan      = 1u << 6,
+        kSessHostPrep          = 1u << 7,
+        kSessHostPrepV2        = 1u << 8,
+        kSessHostPrepMulti     = 1u << 9,
+        kSessVbIbFast          = 1u << 10,
+        kSessDynDiff           = 1u << 11,
+        kSessScaleKey          = 1u << 12,
+        kSessMotionKey         = 1u << 13,
+        kSessMotionDynamic     = 1u << 14,
+        kSessSpanOcclusion     = 1u << 15,
+        kSessPassParamsBda     = 1u << 16,
+        kSessSkipUnusedInput   = 1u << 17,
+        kSessRecordDrawDelta   = 1u << 18,
+        kSessSrtMaterialCache  = 1u << 19,
+        kSessInitialized       = 1u << 31,
+    };
+    u32 session_flags = 0;
+    u64 session_flags_frame = ~u64{0};
+    u64 session_flags_inv_epoch = ~u64{0};
+
+    /// BB_GAME_VK_DIRECT_STATE_MEMO: caches StateDecode results across consecutive draws on the
+    /// same stream while program/static/motion-UD inputs are clean.
+    struct StateDecodeMemo {
+        bool valid = false;
+        u64 stream_serial = 0;
+        u64 vs = 0;
+        u32 num_instances = 1;
+        s32 fetch_base = -1;
+        bool motion_possible = false;
+        bool motion_has_external_table = false;
+        u16 motion_vs_ud_mask = 0;
+        MotionClass motion_class = MotionClass::Plain;
+        bool motion_draw = false;
+        bool self_contained = false;
+        bool indexed = false;
+    } state_decode_memo{};
+
+    /// BB_GAME_VK_DIRECT_PREP_TEMPLATE / BB_GAME_VK_DIRECT_TEMPLATE_EXT: cached template of the
+    /// last host-prepared single-stage Ready draw row (including pull & nested-SRT ext blocks).
+    struct PrepRowTemplate {
+        bool valid = false;
+        bool has_typed_hw = false;
+        bool has_ext = false;
+        u16 used_vs_mask = 0;
+        u16 used_ps_mask = 0;
+        const Pipeline* pipeline = nullptr;
+        u64 stream_serial = 0;
+        u64 resolve_snapshot = 0;
+        u64 inv_epoch = 0;
+        u64 cpu_change_epoch = 0;
+        u64 gpu_written_ver = 0;
+        u32 table_epoch = 0;
+        std::array<u32, 16> vs_ud{};
+        std::array<u32, 16> ps_ud{};
+        V2Ready::FlatRowDepMap dep_map{};
+        Shader::AbiV2::ReadyGpuDrawRow row{};
+        Shader::AbiV2::ReadyFlatExtArgs ext{};
+    } prep_row_template{};
 
     /// BB_CPU_DECK_OPT=1: per-context non-atomic counters flushed in batches to g_count to
     /// eliminate cross-core cache-line bouncing on hot per-draw and per-span paths.
@@ -752,14 +1001,6 @@ struct IndexRange {
 };
 
 
-struct VbMergedRange {
-    u64 begin = 0;
-    u64 end = 0;
-};
-
-
-enum class MotionClass : u8 { Plain, Static, Dynamic, Unknown };
-
 /// PipelineCache::MotionWanted over the draw's own V#s (the same stride-16 palette rule), then
 /// the classes D1 records. Every plan StorageBuffer is resolved from the draw's user data, like
 /// the format witness resolves its formatted ones.
@@ -812,7 +1053,7 @@ inline bool EarlyRejectEnabled() noexcept {
     return on;
 }
 inline bool SeedCacheEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_SEED_CACHE");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SEED_CACHE");
     return on;
 }
 inline bool DrawCacheEnabled() noexcept {
@@ -823,20 +1064,40 @@ inline bool DrawCacheOptEnabled() noexcept {
     static const bool on = DrawCacheEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_DRAW_CACHE_OPT");
     return on;
 }
+inline bool LastTokenEnabled() noexcept {
+    static const bool on = DrawCacheEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_LAST_TOKEN");
+    return on;
+}
+inline bool StateMemoEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_STATE_MEMO");
+    return on;
+}
+inline bool VbDescCacheEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_VB_DESC_CACHE");
+    return on;
+}
+inline bool PrepReuseEnabled() noexcept {
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_PREP_REUSE");
+    return on;
+}
+inline bool IbCoverCacheEnabled() noexcept {
+    static const bool on = PrepReuseEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_IB_COVER_CACHE");
+    return on;
+}
+inline bool PrepTemplateEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_PREP_TEMPLATE");
+    return on;
+}
 inline bool DynDiffEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DYN_DIFF");
     return on;
 }
 inline bool RangeFastEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_RANGE_FAST");
-    return on;
-}
-inline bool PrepReuseEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_REUSE");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_RANGE_FAST");
     return on;
 }
 inline bool PrepNoZeroEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_PREP_NO_ZERO");
+    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_PREP_NO_ZERO");
     return on;
 }
 inline bool WitnessEnabled() noexcept {
@@ -868,21 +1129,34 @@ inline const char* ModeName() noexcept {
     return "off";
 }
 inline SpanBucket& BucketOf(u64 start_addr) noexcept {
+    if (SpanNoUnboundEvictEnabled()) {
+        u64 h = (start_addr >> 2) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+        return (*g_spans)[u32(h) & (kSpanStripes - 1)];
+    }
     return (*g_spans)[u32(start_addr >> 2) & (kSpanStripes - 1)];
 }
 
 // caches.cpp
-void NoteUnboundSpan(u64 start_addr, u32 dwords) noexcept;
+void NoteUnboundSpan(u64 start_addr, u32 dwords, u64 publish_seq = 0) noexcept;
 void RemoveUnboundSpan(u64 start_addr) noexcept;
 StagePrograms ResolveStagePrograms(const Gcn::Regs& regs) noexcept;
 void FlushHookDirectThreadCounters(GameThreadCtx& ctx) noexcept;
 void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexcept;
 void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
                             std::vector<SubmitSpanEntry>& out) noexcept;
+void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u64 submit_stamp,
+                        std::vector<BbCp::ZeroCp::ZeroCpSpanSlice>& out,
+                        std::vector<BbCp::ZeroCp::SpanZeroCpSummary>& out_summaries,
+                        std::vector<u64>* out_draw_addrs = nullptr) noexcept;
 void PushReturned(GameThreadCtx& ctx, ReturnedCmd entry) noexcept;
 void DrainReturned(GameThreadCtx& ctx) noexcept;
 vk::CommandBuffer AcquireSecondary(GameThreadCtx& ctx) noexcept;
 void ReleaseBuildChunks(GameThreadCtx::Build& build) noexcept;
+[[nodiscard]] bool ReserveSpanOcclusionSlot(u32& out_slot) noexcept;
+void DiscardSpanOcclusionSlots(std::span<const u32> slots) noexcept;
+void TrackSubmittedOcclusionSlots(std::span<const u32> slots, u64 retire_tick) noexcept;
+void RetireCompletedOcclusionSlots(Scheduler& scheduler, bool force_all = false) noexcept;
 void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept;
 void ResetBuildState(GameThreadCtx::Build& build) noexcept;
 void ResetBuild(GameThreadCtx& ctx) noexcept;
@@ -894,24 +1168,40 @@ void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept;
 void CloseSpanOther(GameThreadCtx& ctx, OtherClose what) noexcept;
 void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
                    std::vector<u32>* written = nullptr) noexcept;
+void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
+                        SpanDeltaTracker* open_delta = nullptr,
+                        DcbStream::Preamble* preamble = nullptr) noexcept;
+void AcquirePooledSpan(RecordedSpan& dst) noexcept;
+void RecyclePooledSpan(RecordedSpan&& src) noexcept;
+void ClearSpanPools() noexcept;
+[[nodiscard]] SubmitSpanList* AcquireSubmitSpanList() noexcept;
+void RecycleSubmitSpanList(SubmitSpanList* list) noexcept;
+[[nodiscard]] u64 ComputeSpanNegCacheSig(const PublishedPipeline& pub, u64 formats_hash,
+                                         const std::array<float, 2>& scale, u32 scene_size,
+                                         const Gcn::Regs& regs) noexcept;
+[[nodiscard]] bool ShouldSkipNegCachedSpan(u64 sig) noexcept;
+void BumpScaleSceneEpoch() noexcept;
 bool PassStateKnown(const DcbStream& stream) noexcept;
 bool TargetFormatsKnown(const DcbStream& stream) noexcept;
 bool IsIndexedDraw(BbCp::Op op) noexcept;
-void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
-                        std::array<float, 2>& out_scale, u32& out_scene_size) noexcept;
+void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv& env,
+                        u64 vs_hash, std::array<float, 2>& out_scale,
+                        u32& out_scene_size) noexcept;
 void FillPassTransform(const Gcn::Regs& regs, const float target_scale[2],
                        Shader::AbiV2::ReadyCompactPassPush& push) noexcept;
 
 // resolve.cpp
-bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out) noexcept;
+bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out,
+                       u32 override_count = 0u) noexcept;
 bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 size,
                                 vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
                                 u64& out_valid_version) noexcept;
 bool TryResolveMirrorBuffer(u64 va, u64 size, vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
                             u64& out_valid_version) noexcept;
-bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset, IndexSource& out) noexcept;
+bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset, IndexSource& out,
+                  u32 override_count = 0u) noexcept;
 bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,
-                        IndexSource& out) noexcept;
+                        IndexSource& out, u32 override_count = 0u) noexcept;
 u64 WitnessMix(u64 hash, u64 value) noexcept;
 bool WitnessFetchSharp(const WitnessAttribute& attr, std::span<const u32> ud,
                        std::array<u32, 4>& out_words) noexcept;
@@ -974,6 +1264,15 @@ WitnessCheck RegisterDrawReadyResources(
     std::span<const u32> hs_ud, std::span<const u32> ds_ud, std::span<const u32> gs_ud,
     u64& required_seq, VerifyDraw* detail, ResCache* res_cache = nullptr,
     DrawResTags* out_tags = nullptr, HostRowIndices* host_indices = nullptr) noexcept;
+UdDependencyMasks ComputeUdDependencyMasks(
+    const FetchWitness* fetch_witness, const ProgramWitness* vs_witness,
+    const ProgramWitness* ps_witness, const ProgramWitness* hs_witness,
+    const ProgramWitness* ds_witness, const ProgramWitness* gs_witness,
+    s32 fetch_sgpr_base, bool motion_possible) noexcept;
+
+void ComputeMotionUdMask(const ProgramWitness* vs_witness, u16& out_vs_mask,
+                         bool& out_has_external_table) noexcept;
+
 bool ComputeMaterialDescriptorHash(
     const FetchWitness* fetch_witness, const ProgramWitness* vs_witness,
     const ProgramWitness* ps_witness, const ProgramWitness* hs_witness,
@@ -998,12 +1297,23 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
 // emit.cpp
 bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
                const PipelineRenderingFormats& formats, const PassEnv& env,
-               u64 start_addr, const Gcn::Regs& regs) noexcept;
+               u64 start_addr, const Gcn::Regs& regs,
+               const std::array<float, 2>& effective_scale, u32 effective_scene_size) noexcept;
 bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool BeginSecondary(GameThreadCtx& ctx) noexcept;
+struct IndirectDrawSpec {
+    bool active = false;
+    u64 args_va = 0;
+    u64 count_va = 0;
+    u32 stride = 0;
+    u32 max_count = 0;
+    u16 vertex_sgpr_offset = 0;
+    u16 instance_sgpr_offset = 0;
+};
+
 bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_addr,
-                    u32 index_offset) noexcept;
+                    u32 index_offset, const IndirectDrawSpec* indirect_spec = nullptr) noexcept;
 
 // report.cpp
 void NoteMissPair(u64 vs, u64 ps) noexcept;

@@ -15,8 +15,10 @@
 // compared, mismatches printed).
 #pragma once
 
+#include <array>
 #include <bitset>
 #include <memory>
+#include <vector>
 
 #include "common/types.h"
 #include "gcn/regs.h"
@@ -45,17 +47,37 @@ public:
     Key Update(const Gcn::Regs& regs, const Gcn::RegDirty& pending);
 
 private:
+    static constexpr size_t BitWords = (Gcn::RegDirty::NumBlocks + 63) / 64;
+    using BlockMask = std::array<u64, BitWords>;
+
+    struct alignas(16) SpecialBlockMask {
+        std::array<u32, Gcn::RegDirty::BlockWords> keep{};
+        std::array<u32, Gcn::RegDirty::BlockWords> flag{};
+    };
+
     Key BlockKey(const Gcn::Regs& regs, size_t block) const;
+    void CanonicalizeBlock(const Gcn::Regs& regs, size_t block, u32* out_words) const noexcept;
 
     std::unique_ptr<Key[]> blocks;           ///< per block: its hash, mixed with its index
-    std::bitset<Gcn::RegDirty::NumBlocks> changed;
+    BlockMask changed_words{};
     std::bitset<Gcn::Regs::NumRegs> ignored; ///< words selection does not read
     std::bitset<Gcn::Regs::NumRegs> as_flag; ///< addresses selection only tests for zero
     // The same per block, one bit a word (BlockKey reads these, not the bitsets).
     std::unique_ptr<u32[]> ignore_masks, flag_masks;
-    /// The registers as last hashed: a block written with the same words keeps its key.
+    /// The registers as last hashed (canonicalized when BB_PIPELINE_MEMO_FAST=1).
     std::unique_ptr<u32[]> hashed;
+    std::unique_ptr<u32[]> default_canon;
+    std::unique_ptr<Key[]> default_blocks;
+    std::unique_ptr<s16[]> special_block_idx;
+    std::vector<SpecialBlockMask> special_masks;
+    BlockMask significant_mask{};
+    BlockMask non_default_mask{};
+    BlockMask reset_always_mask{};
+    Key default_sum{};
     size_t stage_enable_word = 0, ls_hs_config_word = 0;
+    size_t polygon_ctl_word = 0, prim_type_word = 0, target_mask_word = 0;
+    size_t stage_enable_block = 0, ls_hs_config_block = 0;
+    size_t polygon_ctl_block = 0, prim_type_block = 0, target_mask_block = 0;
     Key sum{};                               ///< the key: the sum of the blocks' keys
     bool valid = false;
     bool reset_seen = false; ///< a CLEAR_STATE since the last update

@@ -26,6 +26,7 @@ std::atomic<u64> g_hd_fallback_draws{0};
 std::atomic<u64> g_hd_covered_bytes{0};
 std::atomic<u64> g_hd_gap_bytes{0};
 std::atomic<u64> g_hd_gap_packets{0};
+std::atomic<u64> g_hd_uncovered_ops{0};
 std::atomic<u64> g_hd_verify_checks{0};
 std::atomic<u64> g_hd_verify_mismatches{0};
 std::atomic<u64> g_hd_verify_field_mismatches{0};
@@ -114,33 +115,95 @@ HookDirectStateView MakeView(HookDirectStream& hd) noexcept {
         hd.clear_state_seen,
         hd.predicated,
         &hd.delta,
+        &hd.dirty_flags,
+        &hd.dirty_vs_ud_slots,
+        &hd.dirty_ps_ud_slots,
     };
 }
 
-void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count) noexcept {
+void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
+                   bool caller_tracks_static_dirty = false, bool dyn_tmask = false,
+                   bool db_ctl_keeps_pass = false) noexcept {
     if (count == 0 || word >= Gcn::Regs::NumRegs) {
         return;
     }
     const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
+    const bool track_dirty = dst.dirty_flags != nullptr && dst.dirty_vs_ud_slots != nullptr &&
+                             dst.dirty_ps_ud_slots != nullptr;
+    if (RegTableFastEnabled()) {
+        for (u32 bit = word; bit <= last; ++bit) {
+            if (Gcn::CompactRegIndex(bit) < Gcn::kCompactShGfxBase) {
+                continue;
+            }
+            const bool was_known = dst.known.TestAndSet(bit);
+            if (!was_known) {
+                const RegDirtyInfo info = kRegDirtyInfoTable[bit];
+                if (track_dirty) {
+                    AccumulateRegDirty(info, *dst.dirty_flags, *dst.dirty_vs_ud_slots,
+                                       *dst.dirty_ps_ud_slots);
+                }
+                if (info.InSnapshot()) {
+                    dst.written_snapshot_words.push_back(bit);
+                    ++dst.seed_version;
+                    if (info.HasStaticMask() && StaticSeedWordMask(bit) != 0) {
+                        ++dst.static_regs_version;
+                    } else {
+                        ++dst.dynamic_version;
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (u32 bit = word; bit <= last; ++bit) {
-        const u64 mask = u64{1} << (bit % 64);
-        const bool was_known = (dst.known[bit / 64] & mask) != 0;
-        dst.known[bit / 64] |= mask;
-        if (!was_known && InSnapshotRanges(bit)) {
+        if (Gcn::CompactRegIndex(bit) < Gcn::kCompactShGfxBase) {
+            continue;
+        }
+        const bool was_known = dst.known.TestAndSet(bit);
+        const RegDirtyInfo info = kRegDirtyInfoTable[bit];
+        const bool in_snap = info.InSnapshot();
+        const bool is_static =
+            in_snap &&
+            StaticSeedWordMask(bit, true, false, false, false, false, dyn_tmask) != 0;
+        if (track_dirty) {
+            u32 d = info.dirty_flags;
+            if (in_snap) {
+                if (is_static && was_known && caller_tracks_static_dirty) {
+                    d = (d & ~DirtyFlags::kStaticRegs) | DirtyFlags::kDynamicRegs;
+                } else if (bit == 0xA08Eu && dyn_tmask) {
+                    d = (d & ~(DirtyFlags::kStaticRegs | DirtyFlags::kPassTargets)) |
+                        DirtyFlags::kDynamicRegs;
+                } else if (bit == 0xA000u && db_ctl_keeps_pass) {
+                    d &= ~DirtyFlags::kPassTargets;
+                }
+            }
+            *dst.dirty_flags |= d;
+            if (info.IsVsUd()) {
+                *dst.dirty_vs_ud_slots |= u16(1u << info.ud_slot);
+            } else if (info.IsPsUd()) {
+                *dst.dirty_ps_ud_slots |= u16(1u << info.ud_slot);
+            }
+        }
+        if (!was_known && in_snap) {
             dst.written_snapshot_words.push_back(bit);
             ++dst.seed_version;
-            if (StaticSeedWordMask(bit) != 0) {
+            if (is_static) {
                 ++dst.static_regs_version;
             } else {
+                ++dst.dynamic_version;
+            }
+            if (bit == 0xC242u && DynamicTopologyEnabled()) {
                 ++dst.dynamic_version;
             }
         }
     }
 }
 
-void MarkKnownHd(HookDirectStream& hd, u32 word, u32 count) noexcept {
+void MarkKnownHd(HookDirectStream& hd, u32 word, u32 count,
+                 bool caller_tracks_static_dirty = false, bool dyn_tmask = false,
+                 bool db_ctl_keeps_pass = false) noexcept {
     HookDirectStateView view = MakeView(hd);
-    MarkKnownView(view, word, count);
+    MarkKnownView(view, word, count, caller_tracks_static_dirty, dyn_tmask, db_ctl_keeps_pass);
 }
 
 void NoteProgramChange(u32 word, u32 old_val, u32 new_val, bool& seed_changed,
@@ -172,24 +235,226 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     }
     count = std::min(count, Gcn::Regs::NumRegs - first_word);
     const bool mask_statics = StaticsMaskEnabled();
+    const bool dyn_tmask = TmaskInPassActive();
+    const bool dyn_topo = DynamicTopologyEnabled();
+    const bool aux_stages = dst.shadow.stage_enable.hs_en || dst.shadow.stage_enable.gs_en ||
+                            dst.shadow.stage_enable.es_en || dst.shadow.stage_enable.ls_en;
+    const auto& caps = GetDynamicDeviceCaps();
+    const bool track_dirty = dst.dirty_flags != nullptr && dst.dirty_vs_ud_slots != nullptr &&
+                             dst.dirty_ps_ud_slots != nullptr;
+    if (dst.dirty_lines != nullptr) {
+        u32 rem = count;
+        u32 cur = first_word;
+        while (rem != 0u) {
+            const u32 sub_off = cur & Gcn::kSubPageMask;
+            const u32 chunk = std::min(rem, Gcn::kSubPageWords - sub_off);
+            const u32 c_base = Gcn::kSubPageBase[cur >> Gcn::kSubPageShift];
+            if (c_base >= Gcn::kCompactShGfxBase) {
+                const u32 c_first = c_base + sub_off;
+                const u32 c_last = c_first + chunk - 1u;
+                for (u32 line = c_first >> 4; line <= (c_last >> 4); ++line) {
+                    (*dst.dirty_lines)[line >> 6] |= (1ull << (line & 63u));
+                }
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
+    if (RegTableFastEnabled()) {
+        // Single-pass update: shadow, known bitmask, snapshot/static/dynamic/program versions,
+        // per-slot dirty masks, and open-span delta recording via O(1) kRegDirtyInfoTable.
+        bool seed_changed = false;
+        bool static_reg_changed = false;
+        bool dynamic_reg_changed = false;
+        u32 local_dirty = 0u;
+        u16 local_vs_ud = 0u;
+        u16 local_ps_ud = 0u;
+        SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
+        for (u32 i = 0; i < count; ++i) {
+            const u32 word = first_word + i;
+            const u32 new_val = values[i];
+            const u32 c_idx = Gcn::CompactRegIndex(word);
+            if (c_idx < Gcn::kCompactShGfxBase) {
+                if (delta != nullptr) {
+                    delta->RecordWrite(word, new_val, true);
+                }
+                continue;
+            }
+            const u32 old_val = dst.shadow.CompactData()[c_idx];
+            const u64 kbit = u64{1} << (c_idx & 63u);
+            u64& kword = dst.known.pages[c_idx >> 6];
+            const bool was_known = (kword & kbit) != 0;
+            const RegDirtyInfo info = kRegDirtyInfoTable.entries[c_idx];
+            const bool val_changed = (old_val != new_val);
+            const bool db_ctl_kept_pass =
+                word == 0xA000u && was_known && DbCtlFilterEnabled() &&
+                DbRenderControlKeepsPass(old_val, new_val);
+
+            auto accum_word_dirty = [&](bool static_dirty) noexcept {
+                u32 d = info.dirty_flags;
+                if (info.InSnapshot()) {
+                    if (info.HasStaticMask() && was_known && !static_dirty) {
+                        d = (d & ~DirtyFlags::kStaticRegs) | DirtyFlags::kDynamicRegs;
+                    } else if (word == 0xA08Eu && dyn_tmask) {
+                        d = (d & ~(DirtyFlags::kStaticRegs | DirtyFlags::kPassTargets)) |
+                            DirtyFlags::kDynamicRegs;
+                    } else if (db_ctl_kept_pass) {
+                        d &= ~DirtyFlags::kPassTargets;
+                    }
+                }
+                local_dirty |= d;
+                if (info.IsVsUd()) {
+                    local_vs_ud |= u16(1u << info.ud_slot);
+                } else if (info.IsPsUd()) {
+                    local_ps_ud |= u16(1u << info.ud_slot);
+                }
+            };
+
+            if (!was_known) {
+                kword |= kbit;
+                bool first_is_static = false;
+                if (info.InSnapshot()) {
+                    dst.written_snapshot_words.push_back(word);
+                    seed_changed = true;
+                    if (info.HasStaticMask() &&
+                        StaticSeedWordMask(word, mask_statics, false, false, false, false,
+                                           dyn_tmask) != 0) {
+                        static_reg_changed = true;
+                        first_is_static = true;
+                    } else {
+                        dynamic_reg_changed = true;
+                    }
+                    if (word == 0xC242u && dyn_topo) {
+                        dynamic_reg_changed = true;
+                    }
+                }
+                accum_word_dirty(first_is_static);
+            }
+            if (val_changed) {
+                dst.shadow.reg_array[word] = new_val;
+                bool write_is_static = false;
+                if (was_known && info.InSnapshot()) {
+                    seed_changed = true;
+                    if (word == 0xC242u && dyn_topo) {
+                        dynamic_reg_changed = true;
+                        if (!IsIntraClassPrimSwitch(Gcn::PrimitiveType(old_val),
+                                                    Gcn::PrimitiveType(new_val), true,
+                                                    aux_stages)) {
+                            static_reg_changed = true;
+                            write_is_static = true;
+                        }
+                    } else if (word == 0xA08Eu && dyn_tmask) {
+                        dynamic_reg_changed = true;
+                        const bool old_m5 =
+                            std::popcount(u32(NonZeroColorTargetMask(old_val))) >= 5;
+                        const bool new_m5 =
+                            std::popcount(u32(NonZeroColorTargetMask(new_val))) >= 5;
+                        if (old_m5 != new_m5) {
+                            static_reg_changed = true;
+                            write_is_static = true;
+                        }
+                    } else {
+                        const u32 smask = info.HasStaticMask()
+                                              ? StaticSeedWordMask(
+                                                    word, mask_statics, StaticsExtEnabled(),
+                                                    caps.dynamic_depth_clip_negative_one_to_one,
+                                                    caps.dynamic_depth_clip_enable,
+                                                    caps.dynamic_depth_clamp_enable, dyn_tmask)
+                                              : 0u;
+                        if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
+                            static_reg_changed = true;
+                            write_is_static = true;
+                        } else {
+                            dynamic_reg_changed = true;
+                        }
+                    }
+                }
+                if (was_known) {
+                    accum_word_dirty(write_is_static);
+                } else if (write_is_static) {
+                    local_dirty |= DirtyFlags::kStaticRegs;
+                }
+                if (info.IsStageEn()) {
+                    seed_changed = true;
+                    static_reg_changed = true;
+                } else if (info.IsPgmLo() ||
+                           (info.IsPgmHi() && ((old_val & 0xFFu) != (new_val & 0xFFu)))) {
+                    seed_changed = true;
+                }
+            }
+            if (delta != nullptr) {
+                delta->RecordWrite(word, new_val, true);
+                if (info.IsTargetHint()) {
+                    delta->NoteTargetHintReg();
+                }
+            }
+        }
+        if (seed_changed) {
+            ++dst.seed_version;
+        }
+        if (static_reg_changed) {
+            ++dst.static_regs_version;
+            local_dirty |= DirtyFlags::kStaticRegs;
+        }
+        if (dynamic_reg_changed) {
+            ++dst.dynamic_version;
+        }
+        if (track_dirty) {
+            *dst.dirty_flags |= local_dirty;
+            *dst.dirty_vs_ud_slots |= local_vs_ud;
+            *dst.dirty_ps_ud_slots |= local_ps_ud;
+        }
+        return;
+    }
     bool seed_changed = false;
     bool static_reg_changed = false;
     bool dynamic_reg_changed = false;
+    bool db_ctl_kept_pass = false;
     for (u32 i = 0; i < count; ++i) {
         const u32 word = first_word + i;
         const u32 old_val = dst.shadow.reg_array[word];
         const u32 new_val = values[i];
+        const bool was_known = (dst.known[word / 64] & (u64{1} << (word % 64))) != 0;
+        if (word == 0xA000u && was_known && DbCtlFilterEnabled() &&
+            DbRenderControlKeepsPass(old_val, new_val)) {
+            db_ctl_kept_pass = true;
+        }
         if (old_val != new_val) {
             if (InSnapshotRanges(word)) {
                 seed_changed = true;
-                const u32 smask = StaticSeedWordMask(word, mask_statics);
-                if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
-                    static_reg_changed = true;
-                } else {
+                if (word == 0xC242u && dyn_topo) {
                     dynamic_reg_changed = true;
+                    if (!IsIntraClassPrimSwitch(Gcn::PrimitiveType(old_val),
+                                                Gcn::PrimitiveType(new_val), true, aux_stages)) {
+                        static_reg_changed = true;
+                    }
+                } else if (word == 0xA08Eu && dyn_tmask) {
+                    dynamic_reg_changed = true;
+                    const bool old_m5 =
+                        std::popcount(u32(NonZeroColorTargetMask(old_val))) >= 5;
+                    const bool new_m5 =
+                        std::popcount(u32(NonZeroColorTargetMask(new_val))) >= 5;
+                    if (old_m5 != new_m5) {
+                        static_reg_changed = true;
+                    }
+                } else {
+                    const u32 smask = StaticSeedWordMask(
+                        word, mask_statics, StaticsExtEnabled(),
+                        caps.dynamic_depth_clip_negative_one_to_one,
+                        caps.dynamic_depth_clip_enable, caps.dynamic_depth_clamp_enable,
+                        dyn_tmask);
+                    if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
+                        static_reg_changed = true;
+                    } else {
+                        dynamic_reg_changed = true;
+                    }
                 }
             }
             NoteProgramChange(word, old_val, new_val, seed_changed, static_reg_changed);
+            if (track_dirty) {
+                AccumulateRegDirty(kRegDirtyInfoTable[word], *dst.dirty_flags,
+                                   *dst.dirty_vs_ud_slots, *dst.dirty_ps_ud_slots);
+            }
             dst.shadow.reg_array[word] = new_val;
         }
     }
@@ -198,15 +463,18 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     }
     if (static_reg_changed) {
         ++dst.static_regs_version;
+        if (dst.dirty_flags != nullptr) {
+            *dst.dirty_flags |= DirtyFlags::kStaticRegs;
+        }
     }
     if (dynamic_reg_changed) {
         ++dst.dynamic_version;
     }
-    MarkKnownView(dst, first_word, count);
+    MarkKnownView(dst, first_word, count, true, dyn_tmask, db_ctl_kept_pass);
     if (record_delta && dst.delta != nullptr) {
         for (u32 i = 0; i < count; ++i) {
             const u32 word = first_word + i;
-            dst.delta->RecordWrite(word, values[i]);
+            dst.delta->RecordWrite(word, values[i], true);
             if (IsTargetHintReg(word)) {
                 dst.delta->NoteTargetHintReg();
             }
@@ -227,7 +495,13 @@ void ApplyPm4PacketToHookDirect(HookDirectStream& hd, const u32* packet, u32 bod
     bool seed_changed = op == BbCp::Op::ClearState;
     bool static_reg_changed = op == BbCp::Op::ClearState;
     bool dynamic_reg_changed = op == BbCp::Op::ClearState;
+    bool db_ctl_kept_pass = false;
     const bool mask_statics = StaticsMaskEnabled();
+    const bool dyn_tmask = TmaskInPassActive();
+    const bool dyn_topo = DynamicTopologyEnabled();
+    const bool aux_stages = hd.shadow.stage_enable.hs_en || hd.shadow.stage_enable.gs_en ||
+                            hd.shadow.stage_enable.es_en || hd.shadow.stage_enable.ls_en;
+    const auto& caps = GetDynamicDeviceCaps();
     const auto note_seed_words = [&](u32 first, u32 count, const u32* values) {
         if (first >= Gcn::Regs::NumRegs) {
             return;
@@ -235,10 +509,40 @@ void ApplyPm4PacketToHookDirect(HookDirectStream& hd, const u32* packet, u32 bod
         count = std::min(count, Gcn::Regs::NumRegs - first);
         for (u32 i = 0; i < count; ++i) {
             const u32 word = first + i;
-            if (InSnapshotRanges(word) && hd.shadow.reg_array[word] != values[i]) {
+            const u32 old_val = hd.shadow.reg_array[word];
+            const u32 new_val = values[i];
+            const bool was_known = (hd.known[word / 64] & (u64{1} << (word % 64))) != 0;
+            if (word == 0xA000u && was_known && DbCtlFilterEnabled() &&
+                DbRenderControlKeepsPass(old_val, new_val)) {
+                db_ctl_kept_pass = true;
+            }
+            if (InSnapshotRanges(word) && old_val != new_val) {
                 seed_changed = true;
-                const u32 smask = StaticSeedWordMask(word, mask_statics);
-                if (smask != 0 && ((hd.shadow.reg_array[word] & smask) != (values[i] & smask))) {
+                if (word == 0xC242u && dyn_topo) {
+                    dynamic_reg_changed = true;
+                    if (!IsIntraClassPrimSwitch(Gcn::PrimitiveType(old_val),
+                                                Gcn::PrimitiveType(new_val), true, aux_stages)) {
+                        static_reg_changed = true;
+                    }
+                    continue;
+                }
+                if (word == 0xA08Eu && dyn_tmask) {
+                    dynamic_reg_changed = true;
+                    const bool old_m5 =
+                        std::popcount(u32(NonZeroColorTargetMask(old_val))) >= 5;
+                    const bool new_m5 =
+                        std::popcount(u32(NonZeroColorTargetMask(new_val))) >= 5;
+                    if (old_m5 != new_m5) {
+                        static_reg_changed = true;
+                    }
+                    continue;
+                }
+                const u32 smask = StaticSeedWordMask(
+                    word, mask_statics, StaticsExtEnabled(),
+                    caps.dynamic_depth_clip_negative_one_to_one,
+                    caps.dynamic_depth_clip_enable, caps.dynamic_depth_clamp_enable,
+                    dyn_tmask);
+                if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
                     static_reg_changed = true;
                 } else {
                     dynamic_reg_changed = true;
@@ -287,6 +591,7 @@ void ApplyPm4PacketToHookDirect(HookDirectStream& hd, const u32* packet, u32 bod
     }
     if (static_reg_changed) {
         ++hd.static_regs_version;
+        hd.dirty_flags |= DirtyFlags::kStaticRegs;
     }
     if (dynamic_reg_changed) {
         ++hd.dynamic_version;
@@ -295,27 +600,34 @@ void ApplyPm4PacketToHookDirect(HookDirectStream& hd, const u32* packet, u32 bod
     switch (op) {
     case BbCp::Op::ClearState:
         hd.clear_state_seen = true;
+        hd.shadow_lost = false;
+        hd.dirty_flags = DirtyFlags::kAll;
+        hd.dirty_vs_ud_slots = 0xFFFFu;
+        hd.dirty_ps_ud_slots = 0xFFFFu;
         hd.known.fill(~0ull);
         break;
     case BbCp::Op::SetConfigReg:
         if (body_words >= 1) {
-            MarkKnownHd(hd, BbCp::Bank::Config + (body[0] & 0xFFFF), body_words - 1);
+            MarkKnownHd(hd, BbCp::Bank::Config + (body[0] & 0xFFFF), body_words - 1, true,
+                        dyn_tmask, db_ctl_kept_pass);
         }
         break;
     case BbCp::Op::SetContextReg:
         if (body_words >= 1) {
-            MarkKnownHd(hd, BbCp::Bank::Context + (body[0] & 0xFFFF), body_words - 1);
+            MarkKnownHd(hd, BbCp::Bank::Context + (body[0] & 0xFFFF), body_words - 1, true,
+                        dyn_tmask, db_ctl_kept_pass);
         }
         break;
     case BbCp::Op::SetShReg:
         if (body_words > 1 && (body[0] & 0xFFFF) < 0x200) {
             const u32 count = std::min(body_words - 1, 0x200u - (body[0] & 0xFFFF));
-            MarkKnownHd(hd, BbCp::Bank::Sh + (body[0] & 0xFFFF), count);
+            MarkKnownHd(hd, BbCp::Bank::Sh + (body[0] & 0xFFFF), count, true, dyn_tmask, false);
         }
         break;
     case BbCp::Op::SetUconfigReg:
         if (body_words >= 1) {
-            MarkKnownHd(hd, BbCp::Bank::Uconfig + (body[0] & 0xFFFF), body_words - 1);
+            MarkKnownHd(hd, BbCp::Bank::Uconfig + (body[0] & 0xFFFF), body_words - 1, true,
+                        dyn_tmask, false);
         }
         break;
     case BbCp::Op::IndexType:
@@ -366,8 +678,17 @@ void WalkPm4Gap(HookDirectStream& hd, u64 from, u64 to) noexcept {
             continue;
         }
         if (cls == PacketClass::Packet) {
+            const BbCp::Op op = BbCp::Header{at[0]}.Opcode();
+            if (op == BbCp::Op::Nop && body_words >= 1u && at[1] == kReplacedPm4Magic) {
+                at += 1 + body_words;
+                continue;
+            }
+            if (op == BbCp::Op::IndirectBuffer || op == BbCp::Op::CondExec) {
+                hd.shadow_lost = true;
+                g_hd_uncovered_ops.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
             if (HookDirectVerify()) {
-                const BbCp::Op op = BbCp::Header{at[0]}.Opcode();
                 u32 reg_off = 0;
                 if ((op == BbCp::Op::SetContextReg || op == BbCp::Op::SetShReg ||
                      op == BbCp::Op::SetUconfigReg || op == BbCp::Op::SetConfigReg) &&
@@ -381,6 +702,8 @@ void WalkPm4Gap(HookDirectStream& hd, u64 from, u64 to) noexcept {
             at += 1 + body_words;
             continue;
         }
+        hd.shadow_lost = true;
+        g_hd_uncovered_ops.fetch_add(1, std::memory_order_relaxed);
         break;
     }
     g_hd_gap_bytes.fetch_add(to - from, std::memory_order_relaxed);
@@ -400,7 +723,7 @@ bool CheckRolloverAndBegin(HookDirectStream& hd, const DcbStream* ref_stream, u6
         hd.expected_next_cmdptr = cmdptr;
         return false;
     }
-    if (endptr == 0 || cmdptr == 0 || cmdptr + packet_bytes > endptr) {
+    if (cmdptr == 0 || (endptr != 0 && cmdptr + packet_bytes > endptr)) {
         // Chunk rollover (reserveCallback) will move cmdptr to a new chunk; let the next hook
         // walk the rollover packet from the new beginptr.
         hd.expected_next_cmdptr = 0;
@@ -425,24 +748,73 @@ u32 StageUserDataBase(u32 stage) noexcept {
 
 } // namespace
 
+namespace {
+std::atomic<int> g_hd_mode_override{-1};
+std::atomic<int> g_hd_dedup_draw_override{-1};
+std::atomic<int> g_hd_skip_noop_rt_override{-1};
+} // namespace
+
+void SetHookDirectModeForTest(int override_mode) noexcept {
+    g_hd_mode_override.store(override_mode, std::memory_order_relaxed);
+}
+
 HookDirectMode GetHookDirectMode() noexcept {
+    const int ov = g_hd_mode_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov == 1 ? HookDirectMode::On : (ov == 2 ? HookDirectMode::Verify : HookDirectMode::Off);
+    }
     static const HookDirectMode mode = ParseHookDirectMode();
     return mode;
 }
 
 bool HookDirectEnabled() noexcept {
+    if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
+        return GetHookDirectMode() != HookDirectMode::Off;
+    }
     static const bool on = Enabled() && GetHookDirectMode() != HookDirectMode::Off;
     return on;
 }
 
 bool HookDirectVerify() noexcept {
+    if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
+        return GetHookDirectMode() == HookDirectMode::Verify;
+    }
     static const bool verify = Enabled() && GetHookDirectMode() == HookDirectMode::Verify;
     return verify;
 }
 
 bool HookDirectOn() noexcept {
+    if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
+        return GetHookDirectMode() == HookDirectMode::On;
+    }
     static const bool direct_on = Enabled() && GetHookDirectMode() == HookDirectMode::On;
     return direct_on;
+}
+
+bool HookDirectDedupDrawEnabled() noexcept {
+    const int ov = g_hd_dedup_draw_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !::bb_env_off("BB_HOOK_DIRECT_DEDUP_DRAW");
+    return on;
+}
+
+void SetHookDirectDedupDrawForTest(int override_mode) noexcept {
+    g_hd_dedup_draw_override.store(override_mode, std::memory_order_relaxed);
+}
+
+bool SkipNoopRtCloseEnabled() noexcept {
+    const int ov = g_hd_skip_noop_rt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !::bb_env_off("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE");
+    return on;
+}
+
+void SetSkipNoopRtCloseForTest(int override_mode) noexcept {
+    g_hd_skip_noop_rt_override.store(override_mode, std::memory_order_relaxed);
 }
 
 void NoteHookDirectCoveredBytes(u64 bytes) noexcept {
@@ -490,6 +862,7 @@ HookDirectStats GetHookDirectStats() noexcept {
         g_hd_covered_bytes.load(std::memory_order_relaxed),
         g_hd_gap_bytes.load(std::memory_order_relaxed),
         g_hd_gap_packets.load(std::memory_order_relaxed),
+        g_hd_uncovered_ops.load(std::memory_order_relaxed),
         g_hd_verify_checks.load(std::memory_order_relaxed),
         g_hd_verify_mismatches.load(std::memory_order_relaxed),
         g_hd_verify_field_mismatches.load(std::memory_order_relaxed),
@@ -502,6 +875,7 @@ void ResetHookDirectCountersForTest() noexcept {
     g_hd_covered_bytes.store(0, std::memory_order_relaxed);
     g_hd_gap_bytes.store(0, std::memory_order_relaxed);
     g_hd_gap_packets.store(0, std::memory_order_relaxed);
+    g_hd_uncovered_ops.store(0, std::memory_order_relaxed);
     g_hd_verify_checks.store(0, std::memory_order_relaxed);
     g_hd_verify_mismatches.store(0, std::memory_order_relaxed);
     g_hd_verify_field_mismatches.store(0, std::memory_order_relaxed);
@@ -592,14 +966,19 @@ void ReportHookDirect() noexcept {
 
 void ResetHookDirectFromStream(HookDirectStream& hd, const DcbStream& ref_stream, u64 beginptr,
                                u64 endptr, u64 cmdptr) noexcept {
+    if (HookDirectOn()) {
+        return;
+    }
     hd.shadow = ref_stream.shadow;
     hd.known = ref_stream.known;
     hd.written_snapshot_words = ref_stream.written_snapshot_words;
     hd.seed_version = ref_stream.seed_version;
     hd.static_regs_version = ref_stream.static_regs_version;
     hd.dynamic_version = ref_stream.dynamic_version;
+    hd.dirty_flags = ref_stream.dirty_flags;
     hd.clear_state_seen = ref_stream.clear_state_seen;
     hd.predicated = false;
+    hd.shadow_lost = ref_stream.walk_lost;
     hd.initialized = true;
     hd.walk_begin = beginptr;
     hd.walk_end = endptr;
@@ -619,6 +998,10 @@ bool SyncHookDirectTo(HookDirectStream& hd, const DcbStream* ref_stream, u64 beg
             hd.shadow.SetDefaults();
             hd.known.fill(0);
             hd.written_snapshot_words.clear();
+            hd.dirty_flags = DirtyFlags::kAll;
+            hd.dirty_vs_ud_slots = 0xFFFFu;
+            hd.dirty_ps_ud_slots = 0xFFFFu;
+            hd.shadow_lost = false;
             hd.initialized = true;
             hd.walk_begin = beginptr;
             hd.walk_end = endptr;
@@ -672,6 +1055,17 @@ void ApplyHookWriteUserData(HookDirectStateView& dst, u32 stage, u32 start_slot,
         }
         return;
     }
+    if (stage == 0u) { // Cs stage: COMPUTE_USER_DATA_0..15 at 0x2E40..0x2E4F
+        if (values != nullptr && count != 0 && start_slot < 16 && start_slot + count <= 16) {
+            for (u32 i = 0; i < count; ++i) {
+                dst.shadow.reg_array[0x2E40u + start_slot + i] = values[i];
+                if (dst.delta != nullptr) {
+                    dst.delta->RecordWrite(0x2E40u + start_slot + i, values[i], true);
+                }
+            }
+        }
+        return;
+    }
     const u32 base = StageUserDataBase(stage);
     if (base != 0 && values != nullptr && count != 0 && start_slot < 16 &&
         start_slot + count <= 16) {
@@ -679,33 +1073,64 @@ void ApplyHookWriteUserData(HookDirectStateView& dst, u32 stage, u32 start_slot,
     }
 }
 
-void ApplyHookSetVsShader(HookDirectStateView& dst, const u32* vs_regs, u32 modifier) noexcept {
-    if (vs_regs != nullptr) {
+void ApplyHookSetVsShader(HookDirectStateView& dst, const u32* vs_regs, u32 modifier,
+                          bool update) noexcept {
+    if (vs_regs != nullptr && vs_regs[1] == 0u) {
         const u32 pgm[2] = {vs_regs[0], 0u};
         WriteRegWordBatchView(dst, 0x2C48u, 2, pgm, true);
         const u32 rsrc1 = modifier == 0 ? vs_regs[2] : (vs_regs[2] & 0xFCFFFC3Fu) | modifier;
         const u32 rsrc[2] = {rsrc1, vs_regs[3]};
         WriteRegWordBatchView(dst, 0x2C4Au, 2, rsrc, true);
+        if (!update) {
+            WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true); // PA_CL_VS_OUT_CNTL
+            WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true); // SPI_VS_OUT_CONFIG
+            WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true); // SPI_SHADER_POS_FORMAT
+        }
+    }
+}
+
+void ApplyHookSetEmbeddedVsShader(HookDirectStateView& dst, const u32* vs_regs) noexcept {
+    if (vs_regs != nullptr && (vs_regs[1] & ~0xFFu) == 0u) {
+        WriteRegWordBatchView(dst, 0x2C48u, 2, &vs_regs[0], true);
+        WriteRegWordBatchView(dst, 0x2C4Au, 2, &vs_regs[2], true);
         WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true); // PA_CL_VS_OUT_CNTL
         WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true); // SPI_VS_OUT_CONFIG
         WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true); // SPI_SHADER_POS_FORMAT
     }
 }
 
-void ApplyHookSetPsShader(HookDirectStateView& dst, const u32* ps_regs, bool sdk350) noexcept {
+void ApplyHookSetPsShader(HookDirectStateView& dst, const u32* ps_regs, bool sdk350,
+                          bool update) noexcept {
     if (ps_regs == nullptr) {
         const u32 zeros[2] = {0u, 0u};
         WriteRegWordBatchView(dst, 0x2C08u, 2, zeros, true);
-        const u32 z = 0u;
-        WriteRegWordBatchView(dst, 0xA203u, 1, &z, true); // DB_SHADER_CONTROL
+        if (!update) {
+            const u32 z = 0u;
+            WriteRegWordBatchView(dst, 0xA203u, 1, &z, true); // DB_SHADER_CONTROL
+        }
         if (sdk350) {
             const u32 mask = 0xFu;
             WriteRegWordBatchView(dst, 0xA08Fu, 1, &mask, true); // CB_SHADER_MASK
         }
-    } else {
+    } else if (ps_regs[1] == 0u) {
         const u32 pgm[2] = {ps_regs[0], 0u};
         WriteRegWordBatchView(dst, 0x2C08u, 2, pgm, true);
         WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true); // RSRC1/2
+        if (!update) {
+            WriteRegWordBatchView(dst, 0xA1C4u, 2, &ps_regs[4], true); // SPI_SHADER_Z/COL_FORMAT
+            WriteRegWordBatchView(dst, 0xA1B3u, 2, &ps_regs[6], true); // SPI_PS_INPUT_ENA/ADDR
+            WriteRegWordBatchView(dst, 0xA1B6u, 1, &ps_regs[8], true); // SPI_PS_IN_CONTROL
+            WriteRegWordBatchView(dst, 0xA1B8u, 1, &ps_regs[9], true); // SPI_BARYC_CNTL
+            WriteRegWordBatchView(dst, 0xA203u, 1, &ps_regs[10], true); // DB_SHADER_CONTROL
+            WriteRegWordBatchView(dst, 0xA08Fu, 1, &ps_regs[11], true); // CB_SHADER_MASK
+        }
+    }
+}
+
+void ApplyHookSetEmbeddedPsShader(HookDirectStateView& dst, const u32* ps_regs) noexcept {
+    if (ps_regs != nullptr && (ps_regs[1] & ~0xFFu) == 0u) {
+        WriteRegWordBatchView(dst, 0x2C08u, 2, &ps_regs[0], true);
+        WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true);
         WriteRegWordBatchView(dst, 0xA1C4u, 2, &ps_regs[4], true); // SPI_SHADER_Z/COL_FORMAT
         WriteRegWordBatchView(dst, 0xA1B3u, 2, &ps_regs[6], true); // SPI_PS_INPUT_ENA/ADDR
         WriteRegWordBatchView(dst, 0xA1B6u, 1, &ps_regs[8], true); // SPI_PS_IN_CONTROL
@@ -736,14 +1161,30 @@ void ApplyHookSetEsShader(HookDirectStateView& dst, const u32* es_regs, u32 modi
     }
 }
 
-void ApplyHookSetGsShader(HookDirectStateView& dst, const u32* gs_regs) noexcept {
-    if (gs_regs != nullptr) {
+void ApplyHookSetGsShader(HookDirectStateView& dst, const u32* gs_regs, bool update) noexcept {
+    if (gs_regs != nullptr && gs_regs[1] == 0u) {
         const u32 pgm[2] = {gs_regs[0], 0u};
         WriteRegWordBatchView(dst, 0x2C88u, 2, pgm, true);
         WriteRegWordBatchView(dst, 0x2C8Au, 2, &gs_regs[2], true);
-        WriteRegWordBatchView(dst, 0xA2E5u, 1, &gs_regs[4], true); // VGT_STRMOUT_CONFIG
-        WriteRegWordBatchView(dst, 0xA29Bu, 1, &gs_regs[5], true); // VGT_GS_OUT_PRIM_TYPE
-        WriteRegWordBatchView(dst, 0xA2E4u, 1, &gs_regs[6], true); // VGT_GS_INSTANCE_CNT
+        if (!update) {
+            WriteRegWordBatchView(dst, 0xA2E5u, 1, &gs_regs[4], true); // VGT_STRMOUT_CONFIG
+            WriteRegWordBatchView(dst, 0xA29Bu, 1, &gs_regs[5], true); // VGT_GS_OUT_PRIM_TYPE
+            WriteRegWordBatchView(dst, 0xA2E4u, 1, &gs_regs[6], true); // VGT_GS_INSTANCE_CNT
+        }
+    }
+}
+
+void ApplyHookSetHsShader(HookDirectStateView& dst, const u32* hs_regs, u32 ls_hs_config,
+                          bool update) noexcept {
+    if (hs_regs != nullptr && hs_regs[1] == 0u) {
+        const u32 pgm[2] = {hs_regs[0], 0u};
+        WriteRegWordBatchView(dst, 0x2D08u, 2, pgm, true);
+        WriteRegWordBatchView(dst, 0x2D0Au, 2, &hs_regs[2], true);
+        if (!update) {
+            WriteRegWordBatchView(dst, 0xA286u, 2, &hs_regs[5], true); // VGT_HOS_MAX/MIN_TESS_LEVEL
+            WriteRegWordBatchView(dst, 0xA2DBu, 1, &hs_regs[4], true); // VGT_TF_PARAM
+            WriteRegWordBatchView(dst, 0xA2D6u, 1, &ls_hs_config, true); // VGT_LS_HS_CONFIG
+        }
     }
 }
 
@@ -785,6 +1226,49 @@ void ApplyHookSetViewport(HookDirectStateView& dst, u32 vp_id, u32 dmin_bits, u3
     }
 }
 
+bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target, u32 sdk) noexcept {
+    if (slot >= 8u) {
+        return false;
+    }
+    constexpr u32 kColorBase = 0xA318u;
+    constexpr u32 kColorStride = 15u;
+    const u32 kBytes = RenderTargetPacketBytes(target, sdk);
+    if (kBytes == 12u) {
+        const u32 w = kColorBase + slot * kColorStride + 4u;
+        return s.Has(w) && s.shadow.reg_array[w] == 0u;
+    }
+    if (kBytes == 60u) {
+        const u32 first = kColorBase + slot * kColorStride;
+        for (u32 i = 0; i < 11u; ++i) {
+            const u32 w = first + i;
+            if (!s.Has(w) || s.shadow.reg_array[w] != target[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool IsNoopSetDepthRenderTarget(const DcbStream& s, const u32* target) noexcept {
+    const bool present =
+        target != nullptr && (target[3] != 0u || ((target[6] >> 11) & 0x7FFu) != 0u);
+    if (!present) {
+        return s.Has(0xA010u) && s.Has(0xA011u) &&
+               s.shadow.reg_array[0xA010u] == 0u && s.shadow.reg_array[0xA011u] == 0u;
+    }
+    for (u32 i = 0; i < 8u; ++i) {
+        const u32 w = 0xA010u + i;
+        if (!s.Has(w) || s.shadow.reg_array[w] != target[i]) {
+            return false;
+        }
+    }
+    return s.Has(0xA00Fu) && s.shadow.reg_array[0xA00Fu] == target[11] &&
+           s.Has(0xA002u) && s.shadow.reg_array[0xA002u] == target[8] &&
+           s.Has(0xA005u) && s.shadow.reg_array[0xA005u] == target[9] &&
+           s.Has(0xA2AFu) && s.shadow.reg_array[0xA2AFu] == target[10];
+}
+
 u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* target,
                              u32 sdk) noexcept {
     if (slot >= 8) {
@@ -800,6 +1284,14 @@ u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* targ
     }
     if (kBytes == 60u) {
         WriteRegWordBatchView(dst, kColorBase + slot * kColorStride, 11u, target, true);
+        if (dst.delta != nullptr) {
+            dst.delta->NoteTargetHintReg();
+            BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
+            ext.slot = static_cast<u8>(slot);
+            ext.is_db = 0u;
+            ext.raw_extent = target[6];
+            dst.delta->NoteExtentHint(ext);
+        }
         return 60u;
     }
     return 0u;
@@ -818,16 +1310,118 @@ u32 ApplyHookSetDepthRenderTarget(HookDirectStateView& dst, const u32* target) n
     WriteRegWordBatchView(dst, 0xA002u, 1u, &target[8], true);
     WriteRegWordBatchView(dst, 0xA005u, 1u, &target[9], true);
     WriteRegWordBatchView(dst, 0xA2AFu, 1u, &target[10], true);
+    if (dst.delta != nullptr) {
+        dst.delta->NoteTargetHintReg();
+        const u32 db_w = ((target[6] & 0x7FFu) + 1u) * 8u;
+        const u32 db_h = (((target[6] >> 11) & 0x7FFu) + 1u) * 8u;
+        BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
+        ext.slot = 0u;
+        ext.is_db = 1u;
+        ext.raw_extent = (db_w & 0xFFFFu) | ((db_h & 0xFFFFu) << 16);
+        dst.delta->NoteExtentHint(ext);
+    }
     return 96u;
 }
 
 void ApplyHookClearState(HookDirectStateView& dst) noexcept {
     dst.shadow.SetDefaults();
+    if (dst.dirty_lines != nullptr) {
+        *dst.dirty_lines = {0ull, 0ull};
+    }
     dst.known.fill(~0ull);
+    if (dst.dirty_flags != nullptr) {
+        *dst.dirty_flags = DirtyFlags::kAll;
+    }
+    if (dst.dirty_vs_ud_slots != nullptr) {
+        *dst.dirty_vs_ud_slots = 0xFFFFu;
+    }
+    if (dst.dirty_ps_ud_slots != nullptr) {
+        *dst.dirty_ps_ud_slots = 0xFFFFu;
+    }
     dst.clear_state_seen = true;
     ++dst.seed_version;
     ++dst.static_regs_version;
     ++dst.dynamic_version;
+}
+
+void ApplyHookInitState(HookDirectStateView& dst, BbCp::GnmDirect::InitStateKind kind) noexcept {
+    using Kind = BbCp::GnmDirect::InitStateKind;
+    ApplyHookClearState(dst);
+
+    const auto w1 = [&](u32 reg, u32 val) { WriteRegWordBatchView(dst, reg, 1, &val, false); };
+
+    if (kind == Kind::Context) {
+        w1(BbCp::Reg::VgtNumInstances, 1u);
+        w1(0xA102u, 0u);        // VGT_INDX_OFFSET
+        w1(0xA202u, 0xCC0010u); // CB_COLOR_CONTROL
+        return;
+    }
+
+    // RasterDefaults (shared by HwBase, Hw175, Hw200, Hw350, Context400).
+    w1(0xA2F9u, 0x2Du);
+    w1(0xA282u, 8u);
+    w1(0xA280u, 0x80008u);
+    w1(0xA281u, 0xFFFF0000u);
+    w1(0xA204u, 0u);
+    w1(0xA206u, 0x43Fu);
+    w1(0xA083u, 0xFFFFu);
+    w1(0xA317u, 0x10u);
+    w1(0xA2FAu, 0x3F800000u);
+    w1(0xA2FCu, 0x3F800000u);
+    w1(0xA2FBu, 0x3F800000u);
+    w1(0xA2FDu, 0x3F800000u);
+    w1(0xA202u, 0xCC0010u);
+    w1(0xA30Eu, 0xFFFFFFFFu);
+    w1(0xA30Fu, 0xFFFFFFFFu);
+    w1(BbCp::Reg::VgtNumInstances, 1u);
+
+    // ShaderLimits (Hw* only; Context400 does not touch SH RSRC3).
+    if (kind == Kind::HwBase || kind == Kind::Hw175) {
+        w1(0x2C07u, 0x1FFu);
+        w1(0x2C46u, 0x1FFu);
+        w1(0x2C87u, 0x1FFu);
+        w1(0x2CC7u, 0x1FFu);
+        w1(0x2D07u, 0u);
+        w1(0x2D47u, 0x1FFu);
+    } else if (kind == Kind::Hw200 || kind == Kind::Hw350) {
+        w1(0x2C07u, 0x1701FFu);
+        w1(0x2C46u, 0x1701FDu);
+        w1(0x2C87u, 0x1701FFu);
+        w1(0x2CC7u, 0x1701FDu);
+        w1(0x2D07u, 0x17u);
+        w1(0x2D47u, 0x1701FDu);
+        w1(0x2C47u, 0x1Cu);
+    }
+
+    // VertexHead.
+    w1(0xA1B1u, 2u);
+    w1(0xA101u, 0u);
+    w1(0xA100u, 0xFFFFFFFFu);
+    w1(0xA103u, 0u);
+    w1(0xA284u, 0u);
+    w1(0xA290u, 0u);
+    w1(0xA2AEu, 0u);
+
+    if (kind == Kind::Hw350 || kind == Kind::Context400) {
+        w1(0xA102u, 0u); // IndexOffset
+    }
+
+    // ModeControl.
+    w1(0xA292u, 0u);
+    w1(0xA293u, kind == Kind::HwBase ? 0x6000000u : 0x6020000u);
+
+    // VertexTail.
+    w1(0xA2F8u, 0u);
+    w1(0xA2DEu, 0x1E9u);
+    const u32 gs_es[3] = {0x100u, 0x100u, 4u};
+    WriteRegWordBatchView(dst, 0xA295u, 3, gs_es, false);
+
+    if (kind != Kind::Context400) {
+        w1(0xC200u, 0xE0000000u); // GRBM_GFX_INDEX Broadcast
+    }
+    if (kind == Kind::Hw350 || kind == Kind::Context400) {
+        w1(0xA2AAu, 0xFFu); // IA_MULTI_VGT_PARAM
+    }
 }
 
 void HookDirectWriteReg(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
@@ -867,33 +1461,54 @@ void HookDirectWriteUserData(HookDirectStream& hd, u64 beginptr, u64 endptr, u64
 void HookDirectSetVsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* vs_regs, u32 modifier, bool update,
                            const DcbStream* ref_stream) noexcept {
-    constexpr u32 kBytes = 29u * 4u;
+    const u32 kBytes = VsShaderPacketBytes(vs_regs, modifier);
     if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x1075480u)) {
         return;
     }
-    (void)update;
     HookDirectStateView dst = MakeView(hd);
-    ApplyHookSetVsShader(dst, vs_regs, modifier);
+    ApplyHookSetVsShader(dst, vs_regs, modifier, update);
+    FinishHookPacket(hd, cmdptr, kBytes);
+}
+
+void HookDirectSetEmbeddedVsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                                   const u32* vs_regs, const DcbStream* ref_stream) noexcept {
+    const u32 kBytes = EmbeddedVsShaderPacketBytes(vs_regs);
+    if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x1075481u)) {
+        return;
+    }
+    HookDirectStateView dst = MakeView(hd);
+    ApplyHookSetEmbeddedVsShader(dst, vs_regs);
     FinishHookPacket(hd, cmdptr, kBytes);
 }
 
 void HookDirectSetPsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* ps_regs, bool update, bool sdk350, u32 packet_bytes,
                            const DcbStream* ref_stream) noexcept {
-    if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, packet_bytes,
-                               0x10753C0u)) {
+    const u32 kBytes = PsShaderPacketBytes(ps_regs, packet_bytes);
+    if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x10753C0u)) {
         return;
     }
-    (void)update;
     HookDirectStateView dst = MakeView(hd);
-    ApplyHookSetPsShader(dst, ps_regs, sdk350);
-    FinishHookPacket(hd, cmdptr, packet_bytes);
+    ApplyHookSetPsShader(dst, ps_regs, sdk350, update);
+    FinishHookPacket(hd, cmdptr, kBytes);
+}
+
+void HookDirectSetEmbeddedPsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                                   const u32* ps_regs, u32 packet_bytes,
+                                   const DcbStream* ref_stream) noexcept {
+    const u32 kBytes = EmbeddedPsShaderPacketBytes(ps_regs, packet_bytes);
+    if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x10753C1u)) {
+        return;
+    }
+    HookDirectStateView dst = MakeView(hd);
+    ApplyHookSetEmbeddedPsShader(dst, ps_regs);
+    FinishHookPacket(hd, cmdptr, kBytes);
 }
 
 void HookDirectSetLsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* ls_regs, u32 modifier,
                            const DcbStream* ref_stream) noexcept {
-    constexpr u32 kBytes = 23u * 4u;
+    const u32 kBytes = LsShaderPacketBytes(ls_regs, modifier);
     if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x10757D0u)) {
         return;
     }
@@ -905,7 +1520,7 @@ void HookDirectSetLsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 c
 void HookDirectSetEsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* es_regs, u32 modifier,
                            const DcbStream* ref_stream) noexcept {
-    constexpr u32 kBytes = 20u * 4u;
+    const u32 kBytes = EsShaderPacketBytes(es_regs, modifier);
     if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x1075560u)) {
         return;
     }
@@ -916,24 +1531,31 @@ void HookDirectSetEsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 c
 
 void HookDirectSetHsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* hs_regs, u32 ls_hs_config, bool update,
-                           const DcbStream* ref_stream) noexcept {
-    // 3rd arg of setHsShader is HullStateConstants* (varies across SDKs); walk this 1 packet.
-    (void)hs_regs;
-    (void)ls_hs_config;
-    (void)update;
-    CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, 0u, 0x10755D0u);
+                           const DcbStream* ref_stream, bool has_exact_config) noexcept {
+    if (!has_exact_config) {
+        // 3rd arg of `dcb.setHsShader` is `HullStateConstants*` (varies across SDKs); leave
+        // `expected_next_cmdptr` at `cmdptr` so `sceGnmSetHsShader` (or gap walk) handles it.
+        CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, 0u, 0x10755D0u);
+        return;
+    }
+    const u32 kBytes = HsShaderPacketBytes(hs_regs);
+    if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x10755D0u)) {
+        return;
+    }
+    HookDirectStateView dst = MakeView(hd);
+    ApplyHookSetHsShader(dst, hs_regs, ls_hs_config, update);
+    FinishHookPacket(hd, cmdptr, kBytes);
 }
 
 void HookDirectSetGsShader(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
                            const u32* gs_regs, bool update,
                            const DcbStream* ref_stream) noexcept {
-    constexpr u32 kBytes = 29u * 4u;
+    const u32 kBytes = GsShaderPacketBytes(gs_regs);
     if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, kBytes, 0x1075600u)) {
         return;
     }
-    (void)update;
     HookDirectStateView dst = MakeView(hd);
-    ApplyHookSetGsShader(dst, gs_regs);
+    ApplyHookSetGsShader(dst, gs_regs, update);
     FinishHookPacket(hd, cmdptr, kBytes);
 }
 
@@ -1030,8 +1652,25 @@ void HookDirectClearState(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cm
                                0x10728D0u)) {
         return;
     }
+    hd.delta.Clear();
     HookDirectStateView dst = MakeView(hd);
+    dst.delta = nullptr;
     ApplyHookClearState(dst);
+    hd.shadow_lost = false;
+    FinishHookPacket(hd, cmdptr, packet_bytes);
+}
+
+void HookDirectInitState(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                         u32 packet_bytes, BbCp::GnmDirect::InitStateKind kind,
+                         const DcbStream* ref_stream, u32 hook_id) noexcept {
+    if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, packet_bytes, hook_id)) {
+        return;
+    }
+    hd.delta.Clear();
+    HookDirectStateView dst = MakeView(hd);
+    dst.delta = nullptr;
+    ApplyHookInitState(dst, kind);
+    hd.shadow_lost = false;
     FinishHookPacket(hd, cmdptr, packet_bytes);
 }
 
@@ -1046,12 +1685,19 @@ void HookDirectAdvanceRaw(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cm
 void HookDirectNoteDraw(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr, u32 method,
                         u32 count, u64 index_addr, u32 packet_bytes,
                         const DcbStream* ref_stream) noexcept {
-    (void)count;
     if (!CheckRolloverAndBegin(hd, ref_stream, beginptr, endptr, cmdptr, packet_bytes,
                                0x1074360u + method)) {
         return;
     }
-    if (method == 0) { // drawIndex embeds index_base_address in DRAW_INDEX_2
+    hd.shadow.num_indices = count;
+    hd.shadow.reg_array[BbCp::Reg::VgtDrawInitiator] = (method == 1u) ? 2u : 0u;
+    MarkKnownHd(hd, BbCp::Reg::VgtNumIndices, 1);
+    MarkKnownHd(hd, BbCp::Reg::VgtDrawInitiator, 1);
+    if (method != 1u) {
+        hd.shadow.reg_array[BbCp::Reg::VgtDmaMaxSize] = count;
+        MarkKnownHd(hd, BbCp::Reg::VgtDmaMaxSize, 1);
+    }
+    if (method == 0u) { // drawIndex embeds index_base_address in DRAW_INDEX_2
         const u32 lo = u32(index_addr);
         const u32 hi = (hd.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] & ~0xFFu) |
                        (u32(index_addr >> 32) & 0xFFu);
@@ -1060,6 +1706,39 @@ void HookDirectNoteDraw(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdp
         MarkKnownHd(hd, BbCp::Reg::VgtDmaBaseHi, 2);
     }
     FinishHookPacket(hd, cmdptr, packet_bytes);
+}
+
+void HookDirectNoteDrawInline(HookDirectStream& hd, u64 beginptr, u64 endptr, u64 cmdptr,
+                              u32 inline_nop_dwords, u32 count, u64 inline_ib_addr,
+                              const DcbStream* ref_stream) noexcept {
+    SyncHookDirectTo(hd, ref_stream, beginptr, endptr, cmdptr);
+    hd.last_hook_id = 0x10740A0u;
+    hd.last_hook_cmdptr = cmdptr;
+    if (inline_nop_dwords < 2u || inline_ib_addr == 0 || inline_nop_dwords > 16386u) {
+        hd.expected_next_cmdptr = cmdptr;
+        return;
+    }
+    // `0x10740a0` checks `(endptr - cmdptr) >= (inline_dwords + 10) * 4 = (inline_nop_dwords + 8) * 4`
+    // before writing the `inline_nop_dwords`-dword NOP and 6-dword `DRAW_INDEX_2`.
+    const u32 reserve_bytes = (inline_nop_dwords + 8u) * 4u;
+    const u32 advance_bytes = (inline_nop_dwords + 6u) * 4u;
+    if (cmdptr == 0 || (endptr != 0 && cmdptr + reserve_bytes > endptr)) {
+        hd.expected_next_cmdptr = 0;
+        return;
+    }
+    hd.shadow.num_indices = count;
+    hd.shadow.reg_array[BbCp::Reg::VgtDmaMaxSize] = count;
+    const u32 lo = u32(inline_ib_addr);
+    const u32 hi = (hd.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] & ~0xFFu) |
+                   (u32(inline_ib_addr >> 32) & 0xFFu);
+    hd.shadow.reg_array[BbCp::Reg::VgtDmaBase] = lo;
+    hd.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] = hi;
+    hd.shadow.reg_array[BbCp::Reg::VgtDrawInitiator] = 0u;
+    MarkKnownHd(hd, BbCp::Reg::VgtDmaMaxSize, 1);
+    MarkKnownHd(hd, BbCp::Reg::VgtDmaBaseHi, 2);
+    MarkKnownHd(hd, BbCp::Reg::VgtNumIndices, 1);
+    MarkKnownHd(hd, BbCp::Reg::VgtDrawInitiator, 1);
+    FinishHookPacket(hd, cmdptr, advance_bytes);
 }
 
 bool VerifyHookDirectAgainstStream(HookDirectStream& hd, const DcbStream& ref_stream, u64 beginptr,
