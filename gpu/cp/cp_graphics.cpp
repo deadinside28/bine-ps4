@@ -131,17 +131,27 @@ inline void FastCopyWords(u32* dst, const u32* src, u32 count) {
     }
 }
 
-/// The blocks of a write in both masks at once (the regular path marks them separately).
+/// The compact 64B blocks of a PM4 write in both masks at once.
 inline void FastMarkWords(Gcn::RegDirty& dirty, Gcn::RegTouched& touched, u32 index, u32 count) {
     if (count == 0 || index >= Gcn::Regs::NumRegs) {
         return;
     }
-    const u32 last = std::min(index + count, Gcn::Regs::NumRegs) - 1;
-    const u32 first_block = index / Gcn::RegDirty::BlockWords;
-    const u32 last_block = last / Gcn::RegDirty::BlockWords;
-    for (u32 block = first_block; block <= last_block; ++block) {
-        dirty.blocks.set(block);
-        touched.marks.blocks.set(block);
+    u32 rem = std::min(count, Gcn::Regs::NumRegs - index);
+    u32 cur = index;
+    while (rem != 0) {
+        const u32 sub_off = cur & Gcn::kSubPageMask;
+        const u32 chunk = std::min(rem, Gcn::kSubPageWords - sub_off);
+        const u32 c_base = Gcn::kSubPageBase[cur >> Gcn::kSubPageShift];
+        if (c_base >= Gcn::kCompactShGfxBase) {
+            const u32 first_block = (c_base + sub_off) / Gcn::RegDirty::BlockWords;
+            const u32 last_block = (c_base + sub_off + chunk - 1u) / Gcn::RegDirty::BlockWords;
+            for (u32 block = first_block; block <= last_block; ++block) {
+                dirty.blocks.set(block);
+                touched.marks.blocks.set(block);
+            }
+        }
+        cur += chunk;
+        rem -= chunk;
     }
 }
 
@@ -274,7 +284,7 @@ void CommandProcessor::BeginGraphics(Work& work) {
     const bool top = work.seq != NoSeq;
     if (top && rasterizer) {
         BinePs4::Render()->draw_prep_begin_submission(
-            rasterizer, work.seq, regs.reg_array.data(), u32(regs.reg_array.size()),
+            rasterizer, work.seq, regs.reg_array.data(), Gcn::Regs::NumRegs,
             gfx_reg_checksum);
     }
     if (Diagnostics::DcbStatsEnabled()) {
@@ -443,17 +453,26 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         any = true;
     };
     const auto fast_write = [&](u32 index, const u32* values, u32 count) {
-        FastCopyWords(regs.reg_array.data() + index, values, count);
+        if (count != 0 && index < Gcn::Regs::NumRegs) {
+            const u32 sub_off = index & Gcn::kSubPageMask;
+            const u32 c_base = Gcn::kSubPageBase[index >> Gcn::kSubPageShift];
+            if (sub_off + count <= Gcn::kSubPageWords) {
+                if (c_base >= Gcn::kCompactShGfxBase) {
+                    FastCopyWords(regs.CompactData() + c_base + sub_off, values, count);
+                }
+            } else {
+                regs.WritePm4Range(index, values, count);
+            }
+        }
         FastMarkWords(pipe_dirty, gfx_touched, index, count);
         ++reg_gen;
     };
     const auto apply = [&](const u32* packet, u32 body_words, u32 index, const u32* values,
                            u32 count, bool hints) {
         if (mode == CpFastPath::Verify) {
-            u32* const dst = count != 0 ? regs.reg_array.data() + index : nullptr;
             saved_values.resize(count);
-            if (count != 0) {
-                std::memcpy(saved_values.data(), dst, count * sizeof(u32));
+            for (u32 k = 0; k < count; ++k) {
+                saved_values[k] = regs.ReadPm4(index + k);
             }
             const Gcn::RegDirty saved_dirty = pipe_dirty;
             const Gcn::RegTouched saved_touched = gfx_touched;
@@ -467,8 +486,8 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
                 SetContextRegHints(packet + 1, body_words);
             }
             wanted_values.resize(count);
-            if (count != 0) {
-                std::memcpy(wanted_values.data(), dst, count * sizeof(u32));
+            for (u32 k = 0; k < count; ++k) {
+                wanted_values[k] = regs.ReadPm4(index + k);
             }
             const Gcn::RegDirty wanted_dirty = pipe_dirty;
             const Gcn::RegTouched wanted_touched = gfx_touched;
@@ -477,7 +496,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
             const auto wanted_db = last_db_extent;
             // Back to the state before the packet, then the fast path.
             if (count != 0) {
-                std::memcpy(dst, saved_values.data(), count * sizeof(u32));
+                regs.WritePm4Range(index, saved_values.data(), count);
             }
             pipe_dirty = saved_dirty;
             gfx_touched = saved_touched;
@@ -495,9 +514,13 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
             if (hints) {
                 SetContextRegHints(packet + 1, body_words);
             }
-            const bool values_same =
-                count == 0 ||
-                std::memcmp(dst, wanted_values.data(), count * sizeof(u32)) == 0;
+            bool values_same = true;
+            for (u32 k = 0; k < count; ++k) {
+                if (regs.ReadPm4(index + k) != wanted_values[k]) {
+                    values_same = false;
+                    break;
+                }
+            }
             const bool dirty_same = pipe_dirty.blocks == wanted_dirty.blocks &&
                                     pipe_dirty.reset == wanted_dirty.reset;
             const bool touched_same = gfx_touched.marks.blocks == wanted_touched.marks.blocks &&
@@ -509,7 +532,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
             if (!(values_same && dirty_same && touched_same && checksum_same && hints_same)) {
                 // The regular path is the reference: leave its result in place.
                 if (count != 0) {
-                    std::memcpy(dst, wanted_values.data(), count * sizeof(u32));
+                    regs.WritePm4Range(index, wanted_values.data(), count);
                 }
                 pipe_dirty = wanted_dirty;
                 gfx_touched = wanted_touched;
@@ -651,7 +674,13 @@ void CommandProcessor::VerifyZeroCpDryRun(
     if (!work.zero_cp_plan || !work.zero_cp_plan->Covered()) {
         return;
     }
-    Regs sim_regs = pre_regs;
+    std::vector<u32> flat_sim(Gcn::Regs::NumRegs, 0u);
+    for (u32 c_idx = Gcn::kCompactShGfxBase; c_idx < Gcn::Regs::CompactNumWords; ++c_idx) {
+        const u32 pm4 = Gcn::CompactWordToPm4(c_idx);
+        if (pm4 != 0u) {
+            flat_sim[pm4] = pre_regs.CompactData()[c_idx];
+        }
+    }
     ComputeProgram sim_cs = pre_cs;
     std::array<u32, Gcn::NUM_COLOR_BUFFERS> sim_cb{};
     for (std::size_t i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
@@ -661,13 +690,19 @@ void CommandProcessor::VerifyZeroCpDryRun(
     u64 sim_ind = pre_indirect;
     ZeroCp::ZeroCpCeState sim_ce = pre_ce;
 
-    ZeroCp::ReplayPlanState(*work.zero_cp_plan, sim_regs.reg_array.data(),
-                            sim_regs.reg_array.size(), reinterpret_cast<u32*>(&sim_cs),
+    ZeroCp::ReplayPlanState(*work.zero_cp_plan, flat_sim.data(),
+                            flat_sim.size(), reinterpret_cast<u32*>(&sim_cs),
                             sizeof(ComputeProgram) / sizeof(u32), sim_cb.data(), &sim_db,
                             &sim_ind, &sim_ce, nullptr, nullptr);
 
-    const bool regs_ok =
-        std::memcmp(sim_regs.reg_array.data(), regs.reg_array.data(), sizeof(regs.reg_array)) == 0;
+    bool regs_ok = true;
+    for (u32 c_idx = Gcn::kCompactShGfxBase; c_idx < Gcn::Regs::CompactNumWords; ++c_idx) {
+        const u32 pm4 = Gcn::CompactWordToPm4(c_idx);
+        if (pm4 != 0u && flat_sim[pm4] != regs.CompactData()[c_idx]) {
+            regs_ok = false;
+            break;
+        }
+    }
     const bool cs_ok =
         std::memcmp(&sim_cs, &queues[GfxQueueId].cs_state, sizeof(ComputeProgram)) == 0;
     bool cb_ok = (sim_db == last_db_extent.raw);
@@ -709,7 +744,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
         work.zero_cp_skip_reg_dcb_off = ~0u;
         if (hash && top) {
             BinePs4::Render()->draw_prep_begin_submission(
-                rasterizer, work.seq, regs.reg_array.data(), u32(regs.reg_array.size()),
+                rasterizer, work.seq, regs.reg_array.data(), Gcn::Regs::NumRegs,
                 gfx_reg_checksum);
         }
         cblock.Reset();
@@ -981,7 +1016,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
             if (span_handle != nullptr) {
                 if (rasterizer != nullptr &&
                     BinePs4::GameVk()->try_execute_span(
-                        rasterizer, this, regs.reg_array.data(), u32(regs.reg_array.size()),
+                        rasterizer, this, regs.reg_array.data(), Gcn::Regs::NumRegs,
                         span_handle, &span_info) != 0) {
                     executed = true;
                     BinePs4::Render()->rasterizer_note_stream_work(rasterizer, 0u);
@@ -1214,7 +1249,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                                 rasterizer, "gfx:{}:DrawIndex2", fmt::make_format_args(at), [&] {
                                     BinePs4::Render()->rasterizer_draw(
                                         rasterizer, 1, 0, prepared, draw_gva, work.stamp,
-                                        regs.reg_array.data(), u32(regs.reg_array.size()));
+                                        regs.reg_array.data(), Gcn::Regs::NumRegs);
                                 });
                         } else if (dop == Op::DrawIndexOffset2) {
                             const u32 idx_off = bw >= 2u ? body[1] : 0u;
@@ -1223,14 +1258,14 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                                 [&] {
                                     BinePs4::Render()->rasterizer_draw(
                                         rasterizer, 1, idx_off, prepared, draw_gva, work.stamp,
-                                        regs.reg_array.data(), u32(regs.reg_array.size()));
+                                        regs.reg_array.data(), Gcn::Regs::NumRegs);
                                 });
                         } else {
                             ScopeMarker(
                                 rasterizer, "gfx:{}:DrawIndexAuto", fmt::make_format_args(at), [&] {
                                     BinePs4::Render()->rasterizer_draw(
                                         rasterizer, 0, 0, prepared, draw_gva, work.stamp,
-                                        regs.reg_array.data(), u32(regs.reg_array.size()));
+                                        regs.reg_array.data(), Gcn::Regs::NumRegs);
                                 });
                         }
                     }
@@ -1596,7 +1631,7 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
             // The skipped span's packets are walked normally in verify mode; the walk reaching
             // its end must leave the registers the recorder predicted.
             BinePs4::GameVk()->verify_check(level.at, regs.reg_array.data(),
-                                             u32(regs.reg_array.size()));
+                                             Gcn::Regs::NumRegs);
         }
         if (BinePs4::GameVk()->enabled() != 0 && work.waiting_at != level.at &&
             BinePs4::GameVk()->verify_armed() == 0 && !(work.copy && work.copy->repaired)) {
@@ -1651,7 +1686,7 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                         BinePs4::GameVk()->release_unused_span(span_handle);
                     } else if (BinePs4::GameVk()->try_execute_span(
                                    rasterizer, this, regs.reg_array.data(),
-                                   u32(regs.reg_array.size()), span_handle, &span) != 0) {
+                                   Gcn::Regs::NumRegs, span_handle, &span) != 0) {
                         // BB_STREAM_SUBMIT: a span joined or opened the run this submission records;
                         // a rejected one falls back to the inline draw below, which notes its own.
                         BinePs4::Render()->rasterizer_note_stream_work(rasterizer, 0u);
@@ -2558,7 +2593,7 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
                     reinterpret_cast<u64>(guest), submit_stamp);
             }
             BbGnmShadow::CompareDraw(reinterpret_cast<u64>(guest), u32(op), packet,
-                                     regs.reg_array.data(), ready_admitted, submit_stamp);
+                                     regs, ready_admitted, submit_stamp);
         }
         if (BinePs4::GameVk()->on_demand_admit_enabled() != 0) {
             u64 dcb_lo = 0;
@@ -2589,7 +2624,7 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
             ScopeMarker(rasterizer, "gfx:{}:DrawIndex2", fmt::make_format_args(at), [&] {
                 BinePs4::Render()->rasterizer_draw(rasterizer, 1, 0, prepared, guest_draw_addr,
                                                    submit_stamp, regs.reg_array.data(),
-                                                   u32(regs.reg_array.size()));
+                                                   Gcn::Regs::NumRegs);
             });
             break;
         case Op::DrawIndexOffset2:
@@ -2597,14 +2632,14 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
                 BinePs4::Render()->rasterizer_draw(rasterizer, 1, body[1], prepared,
                                                    guest_draw_addr, submit_stamp,
                                                    regs.reg_array.data(),
-                                                   u32(regs.reg_array.size()));
+                                                   Gcn::Regs::NumRegs);
             });
             break;
         default:
             ScopeMarker(rasterizer, "gfx:{}:DrawIndexAuto", fmt::make_format_args(at), [&] {
                 BinePs4::Render()->rasterizer_draw(rasterizer, 0, 0, prepared, guest_draw_addr,
                                                    submit_stamp, regs.reg_array.data(),
-                                                   u32(regs.reg_array.size()));
+                                                   Gcn::Regs::NumRegs);
             });
             break;
         }
@@ -2659,7 +2694,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         // BB_VO_LABEL_DRAIN=0: no catch-up when the buffer is free already (the recording side
         // keeps working on the frame while this thread decodes the next one).
         static const bool drain_free = !bb_env_off("BB_VO_LABEL_DRAIN");
-        if (rasterizer && (drain_free || !wait.Test(regs.reg_array.data()))) {
+        if (rasterizer && (drain_free || !(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register()))))) {
             BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
         }
         if (stats) {
@@ -2668,7 +2703,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         {
             const BinePs4::GameVkProfScope bine_wait_label_prof{
                 BineVkProf::Bucket::WaitLabel};
-            vo_port->WaitVoLabel([&] { return wait.Test(regs.reg_array.data()); });
+            vo_port->WaitVoLabel([&] { return (wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register()))); });
         }
         return true;
     }
@@ -2683,7 +2718,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     }
     if (!retry) {
         work.wait_start = std::chrono::steady_clock::now();
-        work.wait_met_at_once = wait.Test(regs.reg_array.data());
+        work.wait_met_at_once = (wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register())));
     }
     // A repaired buffer (RepairSubmittedCopy) may hold a wait made of a cut packet's remains,
     // waiting for a value that never comes (laptop: the queue stood still for good): it is passed
@@ -2694,7 +2729,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     const bool bad_eop_recent =
         bad_eop_ms != 0 && BbTime::MonotonicMs() + 1 - bad_eop_ms < 30000;
     if (((work.copy && work.copy->repaired) || bad_eop_recent) &&
-        !wait.Test(regs.reg_array.data())) {
+        !(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register())))) {
         static const auto limit = std::chrono::milliseconds([] {
             const char* env = bb_env("BB_REPAIRED_WAIT_MS");
             return env && *env ? std::atoi(env) : 500;
@@ -2710,7 +2745,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
     }
     {
         const BinePs4::GameVkProfScope bine_wait_regmem_prof{BineVkProf::Bucket::WaitRegMem};
-        while (!wait.Test(regs.reg_array.data())) {
+        while (!(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register())))) {
             // The value may come from a fence the recording thread has yet to write: let it catch up
             // before yielding to the other queues.
             if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
@@ -2748,7 +2783,7 @@ void CommandProcessor::CopyData(const u32* body) {
         break;
     case BbCp::CopyData::SrcRegister: {
         const u32 reg = copy.w[1] & 0x3FFFF;
-        if (reg + bytes / 4 <= regs.reg_array.size()) {
+        if (reg + bytes / 4 <= Gcn::Regs::NumRegs) {
             value = regs.reg_array[reg] | (bytes == 8 ? u64(regs.reg_array[reg + 1]) << 32 : 0);
         }
         break;

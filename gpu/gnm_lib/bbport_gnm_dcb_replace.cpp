@@ -837,8 +837,17 @@ Outcome __attribute__((sysv_abi)) ReplaceSetRenderTargetFast(u64 tag, const Core
         NoteOverflowFallback();
         return RunOriginal();
     }
+    static thread_local uint32_t s_rt_env_epoch = ~0u;
+    static thread_local bool s_skip_noop_rt_close = true;
+    if (const uint32_t ep = bb_env_cache_epoch(); ep != s_rt_env_epoch) {
+        s_rt_env_epoch = ep;
+        s_skip_noop_rt_close = !bb_env_off("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE");
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->enabled && gvk->enabled() != 0) {
+    const bool defer_close = s_skip_noop_rt_close && gvk && gvk->hook_direct_on &&
+                             gvk->hook_direct_on() != 0 && gvk->hook_direct_enabled &&
+                             gvk->hook_direct_enabled() != 0;
+    if (gvk && gvk->enabled && gvk->enabled() != 0 && !defer_close) {
         gvk->close_dcb_span(a->rdi, 0u, 0u);
     }
     if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
@@ -884,8 +893,17 @@ ReplaceSetDepthRenderTargetFast(u64, const Core::FastEntryArgs* a) {
         NoteOverflowFallback();
         return RunOriginal();
     }
+    static thread_local uint32_t s_db_env_epoch = ~0u;
+    static thread_local bool s_skip_noop_db_close = true;
+    if (const uint32_t ep = bb_env_cache_epoch(); ep != s_db_env_epoch) {
+        s_db_env_epoch = ep;
+        s_skip_noop_db_close = !bb_env_off("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE");
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->enabled && gvk->enabled() != 0) {
+    const bool defer_close = s_skip_noop_db_close && gvk && gvk->hook_direct_on &&
+                             gvk->hook_direct_on() != 0 && gvk->hook_direct_enabled &&
+                             gvk->hook_direct_enabled() != 0;
+    if (gvk && gvk->enabled && gvk->enabled() != 0 && !defer_close) {
         gvk->close_dcb_span(a->rdi, 0u, 0u);
     }
     if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {

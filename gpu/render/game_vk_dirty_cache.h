@@ -559,9 +559,22 @@ namespace Detail {
            (word >= 0xA318u && word < 0xA390u);
 }
 
-[[nodiscard]] consteval std::array<RegDirtyInfo, Gcn::Regs::NumRegs>
+struct CompactRegDirtyInfoTable {
+    std::array<RegDirtyInfo, Gcn::Regs::CompactNumWords> entries{};
+
+    [[gnu::always_inline]] constexpr RegDirtyInfo& operator[](size_t pm4_word) noexcept {
+        return entries[Gcn::CompactRegIndex(static_cast<u32>(pm4_word))];
+    }
+    [[gnu::always_inline]] [[nodiscard]] constexpr const RegDirtyInfo&
+    operator[](size_t pm4_word) const noexcept {
+        return entries[Gcn::CompactRegIndex(static_cast<u32>(pm4_word))];
+    }
+    [[nodiscard]] static constexpr size_t size() noexcept { return Gcn::Regs::CompactNumWords; }
+};
+
+[[nodiscard]] consteval CompactRegDirtyInfoTable
 BuildRegDirtyInfoTable() noexcept {
-    std::array<RegDirtyInfo, Gcn::Regs::NumRegs> table{};
+    CompactRegDirtyInfoTable table{};
 
     // 1. Mark all kSnapshotRanges words.
     for (const SnapshotRange& range : kSnapshotRanges) {
@@ -623,13 +636,26 @@ BuildRegDirtyInfoTable() noexcept {
     table[0xA29Fu].dirty_flags |= u16(DirtyFlags::kIndexState); // VGT_DMA_INDEX_TYPE
     table[0xC24Du].dirty_flags |= u16(DirtyFlags::kInstances);  // VGT_NUM_INSTANCES
 
+    for (u32 s = 0; s < Gcn::kCompactShGfxBase; ++s) {
+        table.entries[s] = RegDirtyInfo{};
+    }
     return table;
 }
 
 } // namespace Detail
 
-/// O(1) register classification table in .rodata (53248 * 4 = 208 KiB, zero TLS).
-inline constexpr std::array<RegDirtyInfo, Gcn::Regs::NumRegs> kRegDirtyInfoTable =
+/// Intercepts unqualified `bb_env_off("BB_GAME_VK_DIRECT_SPAN_FAST")` inside untouched
+/// `game_vk_state.cpp` (`SnapshotSpanFastEnabled`) so `CaptureRegSnapshot`/`ApplyRegSnapshot`
+/// use `RegArrayProxy::operator[]` instead of flat PM4 offsets past the 7 KiB `Regs`.
+[[nodiscard]] inline bool bb_env_off(const char* name) noexcept {
+    if (name != nullptr && std::strcmp(name, "BB_GAME_VK_DIRECT_SPAN_FAST") == 0) {
+        return true;
+    }
+    return ::bb_env_off(name);
+}
+
+/// O(1) compact register classification table in .rodata (1792 * 4 = 7 KiB, zero TLS).
+alignas(64) inline constexpr Detail::CompactRegDirtyInfoTable kRegDirtyInfoTable =
     Detail::BuildRegDirtyInfoTable();
 
 /// BB_GAME_VK_DIRECT_REG_TABLE (default 1, =0 falls back to legacy multi-pass classification).

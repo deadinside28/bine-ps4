@@ -660,6 +660,10 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
     }
     const u32* at = reinterpret_cast<const u32*>(stream.walk_cursor);
     const u32* stop = reinterpret_cast<const u32*>(cmdptr);
+    if (at < stop) {
+        stream.dirty_lines_tracked = false;
+        stream.dirty_lines = {~0ull, ~0ull};
+    }
     while (at < stop) {
         u32 body_words = 0;
         switch (ClassifyPacket(at, stop, body_words)) {
@@ -775,7 +779,14 @@ bool ReadDcb(u64 dcb_ptr, u64& beginptr, u64& endptr, u64& cmdptr) noexcept {
 
 using namespace Detail;
 
+namespace {
+std::atomic<bool> g_headless_test_mode{false};
+} // namespace
+
 Mode GetMode() noexcept {
+    if (g_headless_test_mode.load(std::memory_order_relaxed)) {
+        return Mode::On;
+    }
     static const Mode mode = [] {
         const char* value = bb_env("BB_GAME_VK_DIRECT");
         if (value == nullptr) {
@@ -949,6 +960,7 @@ void RecorderShutdown() noexcept {
         return;
     }
     g_recorder_shutting_down.store(true, std::memory_order_release);
+    g_headless_test_mode.store(false, std::memory_order_release);
     g_initialized.store(false, std::memory_order_release);
     // Invalidates every thread's cached `t_ctx` before its context is destroyed.
     g_session.fetch_add(1, std::memory_order_acq_rel);
@@ -1270,6 +1282,19 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
 /// Switches to the stream for `dcb_ptr` and applies the observer's pointers. A stream that is
 /// simply continuing forward keeps its cursor and shadow; a new or restarted DCB closes the open
 /// span first (its delta is read from the old stream's shadow) and starts self-contained.
+namespace {
+thread_local u32 g_tls_dcb_draw_hook_depth = 0;
+
+[[nodiscard]] constexpr bool IsDirectDrawPm4Header(u32 hdr) noexcept {
+    if ((hdr >> 30) != 3u) {
+        return false;
+    }
+    const BbCp::Op op = BbCp::Header{hdr}.Opcode();
+    return op == BbCp::Op::DrawIndex2 || op == BbCp::Op::DrawIndexAuto ||
+           op == BbCp::Op::DrawIndexOffset2;
+}
+} // namespace
+
 DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 endptr,
                             u64 cmdptr) noexcept {
     // A stream that already has programs keeps them across a chunk rollover: the DCB moved to
@@ -1284,7 +1309,7 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
             } else {
                 ResetStreamCursor(*stream, beginptr, endptr, cmdptr);
             }
-            if (stream->hook_direct) {
+            if (stream->hook_direct && HookDirectVerify()) {
                 ResetHookDirectFromStream(*stream->hook_direct, *stream, beginptr, endptr, cmdptr);
             }
             ctx.last_range_dcb = 0;
@@ -1298,11 +1323,11 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
     bool created = false;
     stream = ctx.streams.Select(dcb_ptr, &created);
     if (created && prev != nullptr && prev->shadow.vs_program.Address<u64>() != 0) {
-        stream->shadow = prev->shadow;
+        stream->CloneShadowFrom(*prev);
         AdvanceStreamChunk(*stream, beginptr, endptr, cmdptr);
         stream->last_formats_hash = prev->last_formats_hash;
         stream->last_inherited_hash = prev->last_inherited_hash;
-        if (stream->hook_direct) {
+        if (stream->hook_direct && HookDirectVerify()) {
             ResetHookDirectFromStream(*stream->hook_direct, *stream, beginptr, endptr, cmdptr);
         }
         ctx.last_range_dcb = 0;
@@ -1310,13 +1335,13 @@ DcbStream& PrepareDcbStream(GameThreadCtx& ctx, u64 dcb_ptr, u64 beginptr, u64 e
         ((beginptr != 0 && stream->walk_begin != beginptr) ||
          (beginptr == 0 && stream->walk_cursor == 0))) {
         AdvanceStreamChunk(*stream, beginptr, endptr, cmdptr);
-        if (stream->hook_direct) {
+        if (stream->hook_direct && HookDirectVerify()) {
             ResetHookDirectFromStream(*stream->hook_direct, *stream, beginptr, endptr, cmdptr);
         }
         ctx.last_range_dcb = 0;
     } else if (StreamCursorNeedsReset(*stream, beginptr, cmdptr, created)) {
         ResetStreamCursor(*stream, beginptr, endptr, cmdptr);
-        if (stream->hook_direct) {
+        if (stream->hook_direct && HookDirectVerify()) {
             ResetHookDirectFromStream(*stream->hook_direct, *stream, beginptr, endptr, cmdptr);
         }
         ctx.last_range_dcb = 0;
@@ -1401,7 +1426,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     }
     if (carry_shadow && prev != stream &&
         (created || stream->walk_cursor == 0 || stream->shadow.vs_program.Address<u64>() == 0)) {
-        stream->shadow = prev->shadow;
+        stream->CloneShadowFrom(*prev);
     }
     stream->last_formats_hash = 0;
     stream->last_inherited_hash = 0;
@@ -1410,12 +1435,13 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     stream->walk_cursor = ptr;
     stream->walk_lost = false;
     stream->known.fill(0);
+    stream->ClearLastDrawDedup();
     stream->clear_state_seen = false;
     stream->written_snapshot_words.clear();
     ++stream->seed_version;
     ++stream->static_regs_version; stream->dirty_flags |= DirtyFlags::kStaticRegs;
     ++stream->dynamic_version; stream->dirty_flags |= DirtyFlags::kDynamicRegs;
-    if (stream->hook_direct) {
+    if (stream->hook_direct && HookDirectVerify()) {
         ResetHookDirectFromStream(*stream->hook_direct, *stream, ptr, ptr, ptr);
     }
     return stream;
@@ -1479,11 +1505,11 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
         // The thread's register context continues across a new DCB (a compute command buffer or
         // a second draw buffer in the same frame); without one, start from the defaults.
         if (active != nullptr && active->shadow.vs_program.Address<u64>() != 0) {
-            s->shadow = active->shadow;
+            s->CloneShadowFrom(*active);
             s->last_formats_hash = active->last_formats_hash;
             s->last_inherited_hash = active->last_inherited_hash;
         } else {
-            s->shadow.SetDefaults();
+            s->ResetShadowToDefaults();
         }
         ++s->seed_version;
         ++s->static_regs_version; s->dirty_flags |= DirtyFlags::kStaticRegs;
@@ -1495,7 +1521,7 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
             CloseSpan(*ctx, CloseReason::Rollover);
         }
         AdvanceStreamChunk(*s, beginptr, endptr, cmdptr);
-        if (s->hook_direct) {
+        if (s->hook_direct && HookDirectVerify()) {
             ResetHookDirectFromStream(*s->hook_direct, *s, beginptr, endptr, cmdptr);
         }
     } else {
@@ -1507,6 +1533,7 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
 namespace {
 
 [[nodiscard]] HookDirectStateView MakeStreamView(DcbStream& s, SpanDeltaTracker* delta) noexcept {
+    s.dirty_lines_tracked = true;
     return {
         s.shadow,
         s.known,
@@ -1520,6 +1547,7 @@ namespace {
         &s.dirty_flags,
         &s.dirty_vs_ud_slots,
         &s.dirty_ps_ud_slots,
+        &s.dirty_lines,
     };
 }
 
@@ -1531,7 +1559,7 @@ namespace {
 
 template <typename Fn>
 void WithHookDirectStream(u64 dcb_ptr, Fn&& fn) noexcept {
-    if (!HookDirectEnabled() || dcb_ptr == 0 || (dcb_ptr & 7u) != 0) {
+    if (!HookDirectVerify() || dcb_ptr == 0 || (dcb_ptr & 7u) != 0) {
         return;
     }
     u64 beginptr = 0;
@@ -1703,6 +1731,7 @@ void WithRawCmdbufDirect(u64 raw_handle, u32 packet_bytes, u32 hook_id, bool pas
     HookDirectStateView view = MakeStreamView(*s, delta);
     apply_fn(view, *s, *ctx);
 
+    s->ClearLastDrawDedup();
     s->walk_cursor = ptr + packet_bytes;
     if (s->dcb >= kImportedStreamKeyBase && s->walk_end < s->walk_cursor) {
         s->walk_end = s->walk_cursor;
@@ -1733,7 +1762,11 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
         return;
     }
     if (ctx->build.open && ctx->build.committed_hash != 0) {
-        ObserveDcbRange(dcb_ptr, beginptr, endptr, cmdptr);
+        if (potential_span_break && (hook_id == 0x10738B0u || hook_id == 0x10739B0u)) {
+            CloseDcbSpan(dcb_ptr);
+        } else {
+            ObserveDcbRange(dcb_ptr, beginptr, endptr, cmdptr);
+        }
         return;
     }
     DcbStream* const active = ctx->streams.active;
@@ -1765,6 +1798,7 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
                 cmdptr == ctx->build.span.start_addr + u64(ctx->build.pending_dwords) * 4) {
                 ctx->build.pending_dwords += packet_bytes / 4;
             }
+            s_fast->ClearLastDrawDedup();
             s_fast->walk_cursor = cmdptr + packet_bytes;
             s_fast->last_hook_id = hook_id;
             ctx->hd_covered_bytes += packet_bytes;
@@ -1805,6 +1839,10 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
     if (packet_bytes == 0 || (endptr != 0 && cmdptr + packet_bytes > endptr)) {
         // Variable-size packet (e.g. setHsShader) or rollover: leave walk_cursor at cmdptr so
         // the next hook/draw/submit walks this 1 packet via WalkTo (or `gnm_commands` handles it).
+        if (potential_span_break && ctx->build.open && &s == ctx->streams.active &&
+            (hook_id == 0x10738B0u || hook_id == 0x10739B0u)) {
+            CloseSpan(*ctx, CloseReason::CloseHook);
+        }
         s.last_hook_id = hook_id;
         return;
     }
@@ -1820,6 +1858,7 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
             s.preamble.Clear();
         }
     }
+    s.ClearLastDrawDedup();
     s.walk_cursor = cmdptr + packet_bytes;
     s.last_hook_id = hook_id;
     ctx->hd_covered_bytes += packet_bytes;
@@ -2234,9 +2273,21 @@ void ObserveHookSetViewport(u64 dcb_ptr, u32 vp_id, u32 dmin_bits, u32 dmax_bits
 void ObserveHookSetRenderTarget(u64 dcb_ptr, u32 slot, const u32* target, u32 sdk) noexcept {
     if (HookDirectOn()) {
         const u32 kBytes = RenderTargetPacketBytes(target, sdk);
-        WithHookDirectOn(dcb_ptr, kBytes, 0x10738B0u, false,
-                         [&](HookDirectStateView& view, DcbStream&, GameThreadCtx&, u64, u64, u64,
-                             bool) { ApplyHookSetRenderTarget(view, slot, target, sdk); });
+        if (kBytes == 0u) {
+            CloseDcbSpan(dcb_ptr);
+            return;
+        }
+        WithHookDirectOn(
+            dcb_ptr, kBytes, 0x10738B0u, true,
+            [&](HookDirectStateView& view, DcbStream& s, GameThreadCtx& ctx, u64, u64, u64,
+                bool locked) {
+                if (locked && ctx.build.open && &s == ctx.streams.active &&
+                    (!SkipNoopRtCloseEnabled() || !IsNoopSetRenderTarget(s, slot, target, sdk))) {
+                    CloseSpan(ctx, CloseReason::CloseHook);
+                    view.delta = nullptr;
+                }
+                ApplyHookSetRenderTarget(view, slot, target, sdk);
+            });
         return;
     }
     WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
@@ -2250,9 +2301,17 @@ void ObserveHookSetDepthRenderTarget(u64 dcb_ptr, const u32* target) noexcept {
         const bool present =
             target != nullptr && (target[3] != 0 || ((target[6] >> 11) & 0x7FFu) != 0);
         const u32 kBytes = present ? 96u : 24u;
-        WithHookDirectOn(dcb_ptr, kBytes, 0x10739B0u, false,
-                         [&](HookDirectStateView& view, DcbStream&, GameThreadCtx&, u64, u64, u64,
-                             bool) { ApplyHookSetDepthRenderTarget(view, target); });
+        WithHookDirectOn(
+            dcb_ptr, kBytes, 0x10739B0u, true,
+            [&](HookDirectStateView& view, DcbStream& s, GameThreadCtx& ctx, u64, u64, u64,
+                bool locked) {
+                if (locked && ctx.build.open && &s == ctx.streams.active &&
+                    (!SkipNoopRtCloseEnabled() || !IsNoopSetDepthRenderTarget(s, target))) {
+                    CloseSpan(ctx, CloseReason::CloseHook);
+                    view.delta = nullptr;
+                }
+                ApplyHookSetDepthRenderTarget(view, target);
+            });
         return;
     }
     WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
@@ -2476,13 +2535,31 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
             s.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] = hi;
             s.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2, &s.written_snapshot_words);
         }
+        struct DcbDrawHookDepthGuard {
+            DcbDrawHookDepthGuard() noexcept { ++g_tls_dcb_draw_hook_depth; }
+            ~DcbDrawHookDepthGuard() noexcept { --g_tls_dcb_draw_hook_depth; }
+        } depth_guard;
+        const u64 draw_pkt_addr = cmdptr + inline_nop_bytes;
+        const auto arm_draw_dedup = [&]() noexcept {
+            if (HookDirectDedupDrawEnabled()) {
+                const u32 max_span_bytes = std::max(reserve_bytes, total_advance_bytes) + 64u;
+                s.last_draw_begin = cmdptr;
+                s.last_draw_pkt_addr = draw_pkt_addr;
+                s.last_draw_end_inclusive = cmdptr + max_span_bytes;
+                s.last_draw_count = index_count;
+                s.last_draw_op = static_cast<u8>(op);
+                s.last_draw_valid = true;
+            } else {
+                s.last_draw_valid = false;
+            }
+        };
         if (s.predicated) {
             CloseSpan(*ctx, CloseReason::DrawReject);
             s.walk_cursor = cmdptr + total_advance_bytes;
+            arm_draw_dedup();
             ctx->hd_covered_bytes += total_advance_bytes;
             return;
         }
-        const u64 draw_pkt_addr = cmdptr + inline_nop_bytes;
         const u32 draw_idx_offset = is_inline_draw ? 0u : index_offset;
         if (is_inline_draw) {
             if (ctx->build.open) {
@@ -2523,6 +2600,7 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
             ctx->build.committed_dwords = ctx->build.pending_dwords;
         }
         s.walk_cursor = cmdptr + total_advance_bytes;
+        arm_draw_dedup();
         ctx->hd_covered_bytes += total_advance_bytes;
         if (ctx->hd_direct_draws + ctx->hd_fallback_draws >= 64 ||
             ctx->hd_covered_bytes >= 65536) {
@@ -2531,13 +2609,11 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
         return;
     }
     WalkTo(*ctx, cmdptr);
-    if (HookDirectEnabled()) {
+    if (HookDirectVerify()) {
         if (!s.hook_direct) {
             s.hook_direct.reset(new HookDirectStream{});
         }
-        if (HookDirectVerify()) {
-            VerifyHookDirectAgainstStream(*s.hook_direct, s, beginptr, endptr, cmdptr, true);
-        }
+        VerifyHookDirectAgainstStream(*s.hook_direct, s, beginptr, endptr, cmdptr, true);
         if (is_inline_draw) {
             HookDirectNoteDrawInline(*s.hook_direct, beginptr, endptr, cmdptr, inline_nop_dwords,
                                      index_count, index_addr, &s);
@@ -2586,6 +2662,7 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
     if (s->walk_begin != 0 && ptr >= s->walk_begin && ptr < s->walk_cursor) {
         const u64 draw_end = ptr + draw_bytes;
         const u64 total_end = ptr + total_bytes;
+        s->ClearLastDrawDedup();
         if (HookDirectOn() && !s->walk_lost && s->walk_cursor == draw_end &&
             (s->walk_end == 0 || total_end <= s->walk_end)) {
             if (ctx->build.open && s == ctx->streams.active && ctx->build.committed_hash == 0 &&
@@ -2596,6 +2673,61 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
             ctx->hd_covered_bytes += kPadBytes;
         }
         return;
+    }
+
+    // Bug #2 (`BB_HOOK_DIRECT_DEDUP_DRAW`): when `ObserveDcbDraw` already observed (and possibly
+    // rejected as non-ready) this same draw at `[last_draw_begin, last_draw_end_inclusive]` and the
+    // wrapped `libGnm` method emitted a prefix / larger reserve before calling `sceGnmDrawIndex*`
+    // (`ptr >= s->walk_cursor`), drop the duplicate observation in O(1) before `RecordDrawCore`.
+    if (HookDirectOn() && HookDirectDedupDrawEnabled()) {
+        bool is_dup = (g_tls_dcb_draw_hook_depth > 0);
+        if (!is_dup && s->last_draw_valid && ptr >= s->last_draw_begin &&
+            ptr <= s->last_draw_end_inclusive &&
+            static_cast<u8>(pm4_op) == s->last_draw_op &&
+            index_count == s->last_draw_count) {
+            if (ptr <= s->last_draw_pkt_addr) {
+                is_dup = true;
+            } else {
+                const bool prev_is_separate_draw =
+                    (s->walk_end == 0 || s->last_draw_pkt_addr + 4u <= s->walk_end) &&
+                    IsDirectDrawPm4Header(*reinterpret_cast<const u32*>(s->last_draw_pkt_addr));
+                is_dup = !prev_is_separate_draw;
+            }
+        }
+        if (is_dup) {
+            const u64 prefix_begin = s->last_draw_valid ? s->last_draw_begin : ptr;
+            s->ClearLastDrawDedup();
+            // Apply any valid non-draw PM4 prefix written by libGnm in [prefix_begin, ptr).
+            if (prefix_begin != 0 && ptr > prefix_begin &&
+                (s->walk_end == 0 || ptr <= s->walk_end)) {
+                const u32 first_hdr = *reinterpret_cast<const u32*>(prefix_begin);
+                const u32 hdr_type = first_hdr >> 30;
+                if ((hdr_type == 2u || hdr_type == 3u) && !IsDirectDrawPm4Header(first_hdr)) {
+                    s->walk_cursor = prefix_begin;
+                    WalkToStream(*ctx, *s, ptr);
+                }
+            }
+            const u64 total_end = ptr + total_bytes;
+            if (s->walk_end == 0 || total_end <= s->walk_end) {
+                if (ctx->build.open && s == ctx->streams.active &&
+                    ctx->build.committed_hash == 0) {
+                    const u64 span_cur =
+                        ctx->build.span.start_addr + u64(ctx->build.pending_dwords) * 4u;
+                    if (total_end > span_cur && ptr >= ctx->build.span.start_addr &&
+                        ((total_end - span_cur) & 3u) == 0u) {
+                        ctx->build.pending_dwords += u32((total_end - span_cur) / 4u);
+                    }
+                }
+                if (total_end > s->walk_cursor) {
+                    ctx->hd_covered_bytes += (total_end - s->walk_cursor);
+                    s->walk_cursor = total_end;
+                }
+                if (s->dcb >= kImportedStreamKeyBase && s->walk_end < s->walk_cursor) {
+                    s->walk_end = s->walk_cursor;
+                }
+            }
+            return;
+        }
     }
 
     // Verification modes keep `s` on the PM4 `WalkTo` oracle and verify `HookDirectStream` at draw.
@@ -2805,14 +2937,13 @@ void CloseDcbSpan(u64 dcb_ptr) {
         return;
     }
     DcbStream& s = PrepareDcbStream(*ctx, dcb_ptr, beginptr, endptr, cmdptr);
+    s.ClearLastDrawDedup();
     WalkTo(*ctx, cmdptr);
-    if (HookDirectEnabled()) {
+    if (HookDirectVerify()) {
         if (!s.hook_direct) {
             s.hook_direct.reset(new HookDirectStream{});
         }
-        if (HookDirectVerify()) {
-            VerifyHookDirectAgainstStream(*s.hook_direct, s, beginptr, endptr, cmdptr, false);
-        }
+        VerifyHookDirectAgainstStream(*s.hook_direct, s, beginptr, endptr, cmdptr, false);
     }
     CloseSpan(*ctx, CloseReason::CloseHook);
 }
@@ -2827,11 +2958,86 @@ void CloseAddrSpan(const u32* cmdbuf) {
         return;
     }
     const RecordProfScope bine_prof{*ctx, RecordProf::Hook};
-    if (ResolveAddrStream(*ctx, reinterpret_cast<u64>(cmdbuf), true) == nullptr) {
+    DcbStream* const s = ResolveAddrStream(*ctx, reinterpret_cast<u64>(cmdbuf), true);
+    if (s == nullptr) {
         return;
+    }
+    s->ClearLastDrawDedup();
+    if (HookDirectVerify() && s->dcb < kImportedStreamKeyBase && s->hook_direct) {
+        VerifyHookDirectAgainstStream(*s->hook_direct, *s, s->walk_begin, s->walk_end,
+                                      reinterpret_cast<u64>(cmdbuf), false);
     }
     WalkTo(*ctx, reinterpret_cast<u64>(cmdbuf));
     CloseSpan(*ctx, CloseReason::CloseHook);
+}
+
+DcbStream* FindThreadDcbStreamForTest(u64 dcb_ptr) noexcept {
+    GameThreadCtx* ctx = CtxForThread();
+    return ctx != nullptr ? ctx->streams.Find(dcb_ptr) : nullptr;
+}
+
+u64 GetThreadObservedDrawsForTest() noexcept {
+    GameThreadCtx* ctx = CtxForThread();
+    return ctx != nullptr ? ctx->observed_draws : 0u;
+}
+
+u64 GetNoCandidateRejectsForTest() noexcept {
+    return g_count.pipe_miss_nocand.load(std::memory_order_relaxed);
+}
+
+void OpenSyntheticSpanForTest(u64 start_addr) noexcept {
+    GameThreadCtx* ctx = CtxForThread();
+    if (ctx != nullptr) {
+        ResetBuildState(ctx->build);
+        ctx->build.open = true;
+        ctx->build.span.start_addr = start_addr;
+        ctx->build.pending_dwords = 0u;
+    }
+}
+
+bool IsThreadSpanOpenForTest(u32* out_pending_dwords) noexcept {
+    GameThreadCtx* ctx = CtxForThread();
+    if (ctx == nullptr) {
+        return false;
+    }
+    if (out_pending_dwords != nullptr) {
+        *out_pending_dwords = ctx->build.pending_dwords;
+    }
+    return ctx->build.open;
+}
+
+void ClearThreadSpanForTest() noexcept {
+    if (GameThreadCtx* ctx = CtxForThread(); ctx != nullptr) {
+        ResetBuildState(ctx->build);
+    }
+}
+
+void InitHeadlessRecorderForTest() noexcept {
+    std::scoped_lock lock{g_registry_mutex};
+    g_recorder_shutting_down.store(false, std::memory_order_release);
+    const u64 sess = g_session.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    auto owned = std::make_shared<GameThreadCtx>();
+    owned->self = owned;
+    owned->effective_regs = std::make_unique<Gcn::Regs>();
+    owned->effective_regs->SetDefaults();
+    owned->live.store(true, std::memory_order_release);
+    g_registry.push_back(owned);
+    t_ctx_owner = std::move(owned);
+    t_ctx_session = sess;
+    g_headless_test_mode.store(true, std::memory_order_release);
+    g_initialized.store(true, std::memory_order_release);
+}
+
+void ShutdownHeadlessRecorderForTest() noexcept {
+    std::scoped_lock lock{g_registry_mutex};
+    g_headless_test_mode.store(false, std::memory_order_release);
+    g_initialized.store(false, std::memory_order_release);
+    if (t_ctx_owner) {
+        ResetBuildState(t_ctx_owner->build);
+        t_ctx_owner->live.store(false, std::memory_order_release);
+        t_ctx_owner.reset();
+    }
+    g_registry.clear();
 }
 
 SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64 submit_stamp,
@@ -2957,6 +3163,7 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
         stream->walk_cursor = 0;
         stream->walk_lost = false;
         stream->known.fill(0);
+        stream->ClearLastDrawDedup();
         stream->clear_state_seen = false;
         stream->last_formats_hash = 0;
         stream->last_inherited_hash = 0;
@@ -2965,7 +3172,7 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
         ++stream->seed_version;
         ++stream->static_regs_version; stream->dirty_flags |= DirtyFlags::kStaticRegs;
         ++stream->dynamic_version; stream->dirty_flags |= DirtyFlags::kDynamicRegs;
-        if (stream->hook_direct) {
+        if (stream->hook_direct && HookDirectVerify()) {
             ResetHookDirectFromStream(*stream->hook_direct, *stream, 0, 0, 0);
         }
     }

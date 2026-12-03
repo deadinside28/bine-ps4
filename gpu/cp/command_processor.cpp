@@ -214,7 +214,7 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
     const auto set = [&](u32 bank) {
         const u32 index = bank + (body[0] & 0xFFFF);
         const u32 count = body_words - 1;
-        std::memcpy(&regs.reg_array[index], body + 1, count * sizeof(u32));
+        regs.WritePm4Range(index, body + 1, count);
         mark(index, count);
         if (packet_guest != 0) {
             BbGnmShadow::NoteRegisterPacket(index, count, packet_guest);

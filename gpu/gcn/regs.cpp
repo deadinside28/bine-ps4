@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 
 namespace Gcn {
 
@@ -18,11 +17,9 @@ constexpr u32 ScissorTopLeft = 0x80000000;     ///< (0, 0), window offset off
 constexpr u32 ScissorBottomRight = 0x40004000; ///< (16384, 16384)
 constexpr u32 One = std::bit_cast<u32>(1.0f);
 
-} // namespace
-
-void Regs::SetDefaults() {
-    reg_array.fill(0);
-    auto& r = reg_array;
+consteval Regs BuildDefaultRegs() {
+    Regs regs{};
+    auto& r = regs.reg_array;
     // The CLEAR_STATE values of the context registers that are not zero.
     r[0xA00D] = ScissorBottomRight; // PA_SC_SCREEN_SCISSOR_BR
     r[0xA081] = ScissorTopLeft;     // PA_SC_WINDOW_SCISSOR_TL
@@ -56,10 +53,24 @@ void Regs::SetDefaults() {
     }
     r[0xA316] = 0x0000000e; // VGT_VERTEX_REUSE_BLOCK_CNTL
     r[0xA317] = 0x00000010; // VGT_OUT_DEALLOC_CNTL
+    return regs;
 }
 
-// Every named register at its index.
-#define AT(member, index) static_assert(offsetof(Regs, member) == (index) * sizeof(u32), #member)
+alignas(64) constexpr Regs kDefaultRegs = BuildDefaultRegs();
+
+} // namespace
+
+const Regs& DefaultRegs() noexcept {
+    return kDefaultRegs;
+}
+
+void Regs::SetDefaults() {
+    std::memcpy(reg_array.words_, kDefaultRegs.reg_array.words_, sizeof(kDefaultRegs));
+}
+
+// Every named register at its compact index.
+#define AT(member, index) \
+    static_assert(offsetof(Regs, member) == CompactRegIndex(index) * sizeof(u32), #member)
 AT(ps_program, 0x2C08);
 AT(ps_program.settings, 0x2C0A);
 AT(ps_program.user_data, 0x2C0C);
@@ -167,35 +178,22 @@ AT(num_indices, 0xC24C);
 AT(num_instances, 0xC24D);
 AT(vgt_tf_memory_base, 0xC250);
 #undef AT
-static_assert(sizeof(Regs) == Regs::NumRegs * sizeof(u32));
+static_assert(sizeof(Regs) == Regs::CompactNumWords * sizeof(u32));
+static_assert(sizeof(Regs) == 7168);
+static_assert(sizeof(RegDirty::blocks) == 16);
 static_assert(sizeof(ShaderProgram) == 20 * sizeof(u32));
 static_assert(sizeof(ComputeProgram) == 80 * sizeof(u32));
 static_assert(sizeof(ColorBuffer) == 15 * sizeof(u32));
 
-} // namespace Gcn
-
-namespace Gcn {
-
-namespace {
-/// The register file after CLEAR_STATE (built once).
-const Regs& DefaultRegs() {
-    static Regs defaults;
-    static std::once_flag once;
-    std::call_once(once, [] { defaults.SetDefaults(); });
-    return defaults;
-}
-} // namespace
-
 void ResetRegs(Regs& regs, RegTouched& touched) {
     static const bool full = bb_env("BB_REGS_FULL_RESET") != nullptr;
     static const bool check = bb_env("BB_REGS_CHECK") != nullptr;
-    const Regs& defaults = DefaultRegs();
     if (touched.all || full) {
-        regs.reg_array = defaults.reg_array;
+        std::memcpy(regs.reg_array.words_, kDefaultRegs.reg_array.words_, sizeof(kDefaultRegs));
     } else {
         touched.marks.ForEachBlock([&](size_t block) {
             const size_t at = block * RegDirty::BlockWords;
-            std::memcpy(regs.reg_array.data() + at, defaults.reg_array.data() + at,
+            std::memcpy(regs.reg_array.data() + at, kDefaultRegs.reg_array.data() + at,
                         RegDirty::BlockWords * sizeof(u32));
         });
     }
@@ -203,9 +201,10 @@ void ResetRegs(Regs& regs, RegTouched& touched) {
     touched.all = false;
     if (check) {
         u32 left = 0, first = ~0u;
-        for (u32 block = 0; block < RegDirty::NumBlocks; ++block) {
+        constexpr u32 kFirstActiveBlock = kCompactShGfxBase / RegDirty::BlockWords;
+        for (u32 block = kFirstActiveBlock; block < RegDirty::NumBlocks; ++block) {
             const size_t at = block * RegDirty::BlockWords;
-            if (std::memcmp(regs.reg_array.data() + at, defaults.reg_array.data() + at,
+            if (std::memcmp(regs.reg_array.data() + at, kDefaultRegs.reg_array.data() + at,
                             RegDirty::BlockWords * sizeof(u32)) != 0) {
                 ++left;
                 first = std::min(first, block);
@@ -215,7 +214,7 @@ void ResetRegs(Regs& regs, RegTouched& touched) {
         if (left && reports.fetch_add(1) < 16) {
             std::printf("Regs: %u blocks not back to their defaults after a reset (first at word "
                         "%#x): a write was not marked\n",
-                        left, first * RegDirty::BlockWords);
+                        left, CompactWordToPm4(first * RegDirty::BlockWords));
         }
     }
 }

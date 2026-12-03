@@ -399,7 +399,7 @@ u64 RecordedProgramAddress(const State& state, u32 first) {
     return (lo | (hi << 32)) << 8;
 }
 
-bool CheckCaptureWord(bool has, u32 recorded, u32 index, const u32* regs, u32 group, bool& ok,
+bool CheckCaptureWord(bool has, u32 recorded, u32 index, RegReader regs, u32 group, bool& ok,
                       bool& strict) {
     const u32 actual = regs[TrackedWord(index)];
     if (!has) {
@@ -425,7 +425,7 @@ bool CheckCaptureWord(bool has, u32 recorded, u32 index, const u32* regs, u32 gr
     return true;
 }
 
-u64 ProgramAddressFromRegs(const u32* regs, u32 first) {
+u64 ProgramAddressFromRegs(RegReader regs, u32 first) {
     const u64 lo = u64(regs[TrackedWord(first)]);
     const u64 hi = u64(regs[TrackedWord(first + 1)] & 0xFFu);
     return (lo | (hi << 32)) << 8;
@@ -767,7 +767,7 @@ PendingPassSubmission& PendingPassFor(u64 stamp) {
     return pass_pending.back();
 }
 
-void CompareCaptureDraw(const CaptureRecord& record, const u32* words, const u32* regs) {
+void CompareCaptureDraw(const CaptureRecord& record, const u32* words, RegReader regs) {
     capture_stat.compared.fetch_add(1, std::memory_order_relaxed);
     const BbResources::RecordedDrawState& admission = record.admission;
     bool full = true;
@@ -1484,7 +1484,7 @@ void PublishPassEvent(const PassEvent& event) {
     pass_events_published.fetch_add(1, std::memory_order_relaxed);
 }
 
-void CompareDrawCapture(u64 packet, const u32* words, const u32* reg_array, bool ready_admitted,
+void CompareDrawCapture(u64 packet, const u32* words, RegReader reg_array, bool ready_admitted,
                         u64 submit_stamp) {
     if (!ready_admitted) {
         return;

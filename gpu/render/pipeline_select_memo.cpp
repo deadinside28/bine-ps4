@@ -34,7 +34,7 @@ int RegsState::Mode() {
 RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn::RegDirty::NumBlocks)} {
     const auto ignore = [&](const auto& field) {
         const auto first = size_t(reinterpret_cast<const u8*>(&field) -
-                                  reinterpret_cast<const u8*>(regs.reg_array.data())) / sizeof(u32);
+                                  reinterpret_cast<const u8*>(regs.CompactData())) / sizeof(u32);
         const size_t words = (sizeof(field) + sizeof(u32) - 1) / sizeof(u32);
         for (size_t w = first; w < first + words && w < ignored.size(); ++w) {
             ignored.set(w);
@@ -85,7 +85,7 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     // key a frame found few of its states again.
     const auto flag = [&](const auto& field) {
         const auto word = size_t(reinterpret_cast<const u8*>(&field) -
-                                 reinterpret_cast<const u8*>(regs.reg_array.data())) / sizeof(u32);
+                                 reinterpret_cast<const u8*>(regs.CompactData())) / sizeof(u32);
         as_flag.set(word);
     };
     for (const auto& cb : regs.color_buffers) {
@@ -104,7 +104,7 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     // draw's patch counts there: Bloodborne's states differed in nothing else from frame to frame).
     const auto word_of = [&](const auto& field) {
         return size_t(reinterpret_cast<const u8*>(&field) -
-                      reinterpret_cast<const u8*>(regs.reg_array.data())) / sizeof(u32);
+                      reinterpret_cast<const u8*>(regs.CompactData())) / sizeof(u32);
     };
     stage_enable_word = word_of(regs.stage_enable);
     ls_hs_config_word = word_of(regs.ls_hs_config);
@@ -116,10 +116,13 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     polygon_ctl_block = polygon_ctl_word / Gcn::RegDirty::BlockWords;
     prim_type_block = prim_type_word / Gcn::RegDirty::BlockWords;
     target_mask_block = target_mask_word / Gcn::RegDirty::BlockWords;
-    hashed = std::make_unique<u32[]>(Gcn::Regs::NumRegs);
+    hashed = std::make_unique<u32[]>(Gcn::Regs::CompactNumWords);
     ignore_masks = std::make_unique<u32[]>(Gcn::RegDirty::NumBlocks);
     flag_masks = std::make_unique<u32[]>(Gcn::RegDirty::NumBlocks);
-    for (size_t w = 0; w < Gcn::Regs::NumRegs; ++w) {
+    for (size_t s = 0; s < Gcn::kCompactShGfxBase; ++s) {
+        ignored.set(s);
+    }
+    for (size_t w = 0; w < Gcn::Regs::CompactNumWords; ++w) {
         const u32 bit = 1u << (w % Gcn::RegDirty::BlockWords);
         ignore_masks[w / Gcn::RegDirty::BlockWords] |= ignored.test(w) ? bit : 0;
         flag_masks[w / Gcn::RegDirty::BlockWords] |= as_flag.test(w) ? bit : 0;
@@ -128,7 +131,8 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     special_block_idx = std::make_unique<s16[]>(Gcn::RegDirty::NumBlocks);
     special_masks.reserve(32);
     for (size_t b = 0; b < Gcn::RegDirty::NumBlocks; ++b) {
-        if (~ignore_masks[b] != 0u) {
+        constexpr u32 kBlockBitMask = (1u << Gcn::RegDirty::BlockWords) - 1u;
+        if ((~ignore_masks[b] & kBlockBitMask) != 0u) {
             significant_mask[b / 64] |= u64{1} << (b % 64);
         }
         const bool is_special = ignore_masks[b] != 0u || flag_masks[b] != 0u ||
@@ -160,14 +164,13 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
         special_masks.push_back(sm);
     }
 
-    auto defaults = std::make_unique<Gcn::Regs>();
-    defaults->SetDefaults();
-    default_canon = std::make_unique<u32[]>(Gcn::Regs::NumRegs);
+    const Gcn::Regs& defaults = Gcn::DefaultRegs();
+    default_canon = std::make_unique<u32[]>(Gcn::Regs::CompactNumWords);
     default_blocks = std::make_unique<Key[]>(Gcn::RegDirty::NumBlocks);
     default_sum = {};
     for (size_t b = 0; b < Gcn::RegDirty::NumBlocks; ++b) {
         u32* dst = default_canon.get() + b * Gcn::RegDirty::BlockWords;
-        CanonicalizeBlock(*defaults, b, dst);
+        CanonicalizeBlock(defaults, b, dst);
         const XXH128_hash_t hash = XXH3_128bits_withSeed(
             dst, Gcn::RegDirty::BlockWords * sizeof(u32), b + 1);
         default_blocks[b] = {hash.low64, hash.high64};
@@ -211,16 +214,16 @@ void RegsState::Accumulate(const Gcn::RegDirty& dirty) {
 
 RegsState::Key RegsState::BlockKey(const Gcn::Regs& regs, size_t block) const {
     const size_t first = block * Gcn::RegDirty::BlockWords;
-    static_assert(Gcn::RegDirty::BlockWords == 32);
+    static_assert(Gcn::RegDirty::BlockWords == 16);
     std::array<u32, Gcn::RegDirty::BlockWords> words;
-    std::memcpy(words.data(), regs.reg_array.data() + first, sizeof(words));
+    std::memcpy(words.data(), regs.CompactData() + first, sizeof(words));
     if (const u32 ignore = ignore_masks[block], flag = flag_masks[block]; ignore | flag) {
-        for (u32 w = 0; w < 32; ++w) {
+        for (u32 w = 0; w < Gcn::RegDirty::BlockWords; ++w) {
             const u32 bit = 1u << w;
             words[w] = (ignore & bit) ? 0u : (flag & bit) ? u32(words[w] != 0) : words[w];
         }
     }
-    const auto stages = std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+    const auto stages = std::bit_cast<Gcn::ShaderStageEnable>(regs.CompactData()[stage_enable_word]);
     if (ls_hs_config_word / Gcn::RegDirty::BlockWords == block && !stages.hs_en) {
         words[ls_hs_config_word - first] = 0;
     }
@@ -246,7 +249,7 @@ RegsState::Key RegsState::BlockKey(const Gcn::Regs& regs, size_t block) const {
 void RegsState::CanonicalizeBlock(const Gcn::Regs& regs, size_t block,
                                   u32* out_words) const noexcept {
     const size_t first = block * Gcn::RegDirty::BlockWords;
-    const u32* const src = regs.reg_array.data() + first;
+    const u32* const src = regs.CompactData() + first;
     const s16 sidx = special_block_idx[block];
     if (sidx < 0) {
         std::memcpy(out_words, src, Gcn::RegDirty::BlockWords * sizeof(u32));
@@ -255,7 +258,7 @@ void RegsState::CanonicalizeBlock(const Gcn::Regs& regs, size_t block,
     const SpecialBlockMask& sm = special_masks[static_cast<size_t>(sidx)];
 #if defined(__SSE2__)
     const __m128i zero = _mm_setzero_si128();
-    for (u32 i = 0; i < 8; ++i) {
+    for (u32 i = 0; i < Gcn::RegDirty::BlockWords / 4; ++i) {
         const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 4));
         const __m128i k = _mm_load_si128(reinterpret_cast<const __m128i*>(sm.keep.data() + i * 4));
         const __m128i f = _mm_load_si128(reinterpret_cast<const __m128i*>(sm.flag.data() + i * 4));
@@ -271,14 +274,14 @@ void RegsState::CanonicalizeBlock(const Gcn::Regs& regs, size_t block,
 #endif
     if (block == ls_hs_config_block) {
         const auto stages =
-            std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+            std::bit_cast<Gcn::ShaderStageEnable>(regs.CompactData()[stage_enable_word]);
         if (!stages.hs_en) {
             out_words[ls_hs_config_word - first] = 0u;
         }
     }
     if (block == prim_type_block && GameVkDirect::DynamicTopologyEnabled()) {
         const auto stages =
-            std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+            std::bit_cast<Gcn::ShaderStageEnable>(regs.CompactData()[stage_enable_word]);
         const bool aux_stages = stages.hs_en || stages.gs_en || stages.es_en || stages.ls_en;
         const size_t off = prim_type_word - first;
         out_words[off] = u32(GameVkDirect::CanonicalPipelinePrimType(
@@ -294,7 +297,7 @@ namespace {
 [[nodiscard]] inline bool BlocksEqual32(const u32* a, const u32* b) noexcept {
 #if defined(__SSE2__)
     __m128i acc = _mm_setzero_si128();
-    for (u32 i = 0; i < 8; ++i) {
+    for (u32 i = 0; i < Gcn::RegDirty::BlockWords / 4; ++i) {
         const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i * 4));
         const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i * 4));
         acc = _mm_or_si128(acc, _mm_xor_si128(x, y));
@@ -309,15 +312,15 @@ namespace {
 u32 DifferingWords(const u32* a, const u32* b) {
 #if defined(__SSE2__)
     u32 same = 0;
-    for (u32 i = 0; i < 8; ++i) {
+    for (u32 i = 0; i < Gcn::RegDirty::BlockWords / 4; ++i) {
         const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i * 4));
         const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i * 4));
         same |= u32(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x, y)))) << (i * 4);
     }
-    return ~same;
+    return (~same) & ((1u << Gcn::RegDirty::BlockWords) - 1u);
 #else
     u32 differ = 0;
-    for (u32 w = 0; w < 32; ++w) {
+    for (u32 w = 0; w < Gcn::RegDirty::BlockWords; ++w) {
         differ |= u32(a[w] != b[w]) << w;
     }
     return differ;
@@ -327,8 +330,8 @@ u32 DifferingWords(const u32* a, const u32* b) {
 /// BB_PIPELINE_MEMO_WHY=1 (diagnostics): the register words selection reads that change most
 /// often between draws, every 2^16 updates.
 struct WhyStats {
-    std::unique_ptr<u32[]> last = std::make_unique<u32[]>(Gcn::Regs::NumRegs);
-    std::unique_ptr<u32[]> counts = std::make_unique<u32[]>(Gcn::Regs::NumRegs);
+    std::unique_ptr<u32[]> last = std::make_unique<u32[]>(Gcn::Regs::CompactNumWords);
+    std::unique_ptr<u32[]> counts = std::make_unique<u32[]>(Gcn::Regs::CompactNumWords);
     u64 updates = 0;
 };
 } // namespace
@@ -346,7 +349,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
             alignas(16) std::array<u32, Gcn::RegDirty::BlockWords> canon_buf;
             const u32* canon = nullptr;
             if (sidx < 0) {
-                canon = regs.reg_array.data() + first;
+                canon = regs.CompactData() + first;
                 if (BlocksEqual32(canon, last)) {
                     return;
                 }
@@ -379,7 +382,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
         };
 
         if (!valid) {
-            std::memcpy(hashed.get(), default_canon.get(), Gcn::Regs::NumRegs * sizeof(u32));
+            std::memcpy(hashed.get(), default_canon.get(), Gcn::Regs::CompactNumWords * sizeof(u32));
             std::memcpy(blocks.get(), default_blocks.get(),
                         Gcn::RegDirty::NumBlocks * sizeof(Key));
             sum = default_sum;
@@ -426,7 +429,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
         }
 
         const auto stages =
-            std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+            std::bit_cast<Gcn::ShaderStageEnable>(regs.CompactData()[stage_enable_word]);
         const u32 want_ls_hs = [&]() -> u32 {
             if (!stages.hs_en) {
                 return 0u;
@@ -434,7 +437,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
             const size_t first = ls_hs_config_block * Gcn::RegDirty::BlockWords;
             const size_t off = ls_hs_config_word - first;
             const s16 sidx = special_block_idx[ls_hs_config_block];
-            const u32 raw = regs.reg_array[ls_hs_config_word];
+            const u32 raw = regs.CompactData()[ls_hs_config_word];
             if (sidx < 0) {
                 return raw;
             }
@@ -447,7 +450,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
         }
 
         const u32 want_prim = [&]() -> u32 {
-            const u32 raw = regs.reg_array[prim_type_word];
+            const u32 raw = regs.CompactData()[prim_type_word];
             if (!GameVkDirect::DynamicTopologyEnabled()) {
                 return raw;
             }
@@ -463,7 +466,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
 
         const u32 want_tmask = GameVkDirect::TmaskInPassActive()
                                    ? (PipelineStore::MotionPossibleFromRegs(regs) ? 1u : 0u)
-                                   : regs.reg_array[target_mask_word];
+                                   : regs.CompactData()[target_mask_word];
         if (hashed[target_mask_word] != want_tmask) {
             to_visit[target_mask_block / 64] |= u64{1} << (target_mask_block % 64);
             any = true;
@@ -483,15 +486,15 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
 
     static WhyStats stats;
     if (why) {
-        for (size_t w = 0; w < Gcn::Regs::NumRegs; ++w) {
-            if (!ignored.test(w) && !as_flag.test(w) && regs.reg_array[w] != stats.last[w]) {
+        for (size_t w = 0; w < Gcn::Regs::CompactNumWords; ++w) {
+            if (!ignored.test(w) && !as_flag.test(w) && regs.CompactData()[w] != stats.last[w]) {
                 ++stats.counts[w];
-                stats.last[w] = regs.reg_array[w];
+                stats.last[w] = regs.CompactData()[w];
             }
         }
         if ((++stats.updates & 0xFFFF) == 0) {
             std::vector<std::pair<u32, u32>> top;
-            for (u32 w = 0; w < Gcn::Regs::NumRegs; ++w) {
+            for (u32 w = 0; w < Gcn::Regs::CompactNumWords; ++w) {
                 if (stats.counts[w]) {
                     top.emplace_back(stats.counts[w], w);
                 }
@@ -499,16 +502,16 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
             std::sort(top.rbegin(), top.rend());
             std::printf("Pipeline memo why (%llu updates):", (unsigned long long)stats.updates);
             for (size_t i = 0; i < std::min<size_t>(24, top.size()); ++i) {
-                std::printf(" %#x:%u", top[i].second, top[i].first);
+                std::printf(" %#x:%u", Gcn::CompactWordToPm4(top[i].second), top[i].first);
             }
             std::printf("\n");
-            std::fill_n(stats.counts.get(), Gcn::Regs::NumRegs, 0u);
+            std::fill_n(stats.counts.get(), Gcn::Regs::CompactNumWords, 0u);
         }
     }
     const auto apply = [&](size_t block) {
         ++blocks_seen;
         u32* last = hashed.get() + block * Gcn::RegDirty::BlockWords;
-        const u32* now_words = regs.reg_array.data() + block * Gcn::RegDirty::BlockWords;
+        const u32* now_words = regs.CompactData() + block * Gcn::RegDirty::BlockWords;
         if (valid) {
             // Rewritten with the same words where selection looks (user data changes every draw).
             if ((DifferingWords(now_words, last) & ~ignore_masks[block]) == 0) {
@@ -566,7 +569,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
             static u32 told = 0;
             if (told++ < 20) {
                 std::printf("Pipeline memo why: %u blocks changed without a mark (first %#x)\n",
-                            stale, first_stale * Gcn::RegDirty::BlockWords);
+                            stale, Gcn::CompactWordToPm4(first_stale * Gcn::RegDirty::BlockWords));
             }
             sum = full;
         }
@@ -588,7 +591,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
                 std::sort(top.rbegin(), top.rend());
                 std::printf("Pipeline memo why: blocks new to the frame:");
                 for (size_t i = 0; i < std::min<size_t>(12, top.size()); ++i) {
-                    std::printf(" %#x:%u", top[i].second * Gcn::RegDirty::BlockWords, top[i].first);
+                    std::printf(" %#x:%u", Gcn::CompactWordToPm4(top[i].second * Gcn::RegDirty::BlockWords), top[i].first);
                 }
                 std::printf("\n");
                 std::fill(novel.begin(), novel.end(), 0u);

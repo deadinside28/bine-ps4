@@ -363,7 +363,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
             Vulkan::DirectCompute::QueueDirtyTracker(work.queue)
                 .NoteComputeShRegWrite(rel_word, count);
         } else {
-            std::memcpy(&regs.reg_array[Bank::Sh + offset], body + 1, bytes);
+            regs.WritePm4Range(Bank::Sh + offset, body + 1, bytes / sizeof(u32));
             pipe_dirty.Mark(Bank::Sh + offset, bytes / sizeof(u32)); // the recording thread's copy
             gfx_touched.Mark(Bank::Sh + offset, bytes / sizeof(u32));
             // It interleaves with the graphics stream at an unpredictable point, so the draw
@@ -521,7 +521,7 @@ CommandProcessor::Step CommandProcessor::Compute(Work& work, Level& level, const
         if (census && !retry) {
             NoteAsc(work.queue, BINE_STAT_ASC_WAITS, BINE_STAT_ASC_QUEUE_WAITS);
         }
-        while (!wait.Test(regs.reg_array.data())) {
+        while (!(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register())))) {
             if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
                 BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer,
                                                               258u /* ReasonCompute */);

@@ -26,6 +26,30 @@ enum class HookDirectMode : u8 { Off, On, Verify };
 [[nodiscard]] bool HookDirectEnabled() noexcept;
 [[nodiscard]] bool HookDirectVerify() noexcept;
 [[nodiscard]] bool HookDirectOn() noexcept;
+void SetHookDirectModeForTest(int override_mode) noexcept; // -1 = env, 0 = Off, 1 = On, 2 = Verify
+
+/// `BB_HOOK_DIRECT_DEDUP_DRAW` (default 1; =0 rollback).
+[[nodiscard]] bool HookDirectDedupDrawEnabled() noexcept;
+void SetHookDirectDedupDrawForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on
+
+/// `BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE` (default 1; =0 rollback).
+[[nodiscard]] bool SkipNoopRtCloseEnabled() noexcept;
+void SetSkipNoopRtCloseForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on
+
+/// Fast bit-exact comparison of incoming RT/DB words against already-known `DcbStream::shadow`.
+[[nodiscard]] bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target,
+                                         u32 sdk) noexcept;
+[[nodiscard]] bool IsNoopSetDepthRenderTarget(const DcbStream& s, const u32* target) noexcept;
+
+// Lightweight test inspection hooks (implemented in game_vk_recorder.cpp) for unit tests.
+[[nodiscard]] DcbStream* FindThreadDcbStreamForTest(u64 dcb_ptr) noexcept;
+[[nodiscard]] u64 GetThreadObservedDrawsForTest() noexcept;
+[[nodiscard]] u64 GetNoCandidateRejectsForTest() noexcept;
+void OpenSyntheticSpanForTest(u64 start_addr) noexcept;
+[[nodiscard]] bool IsThreadSpanOpenForTest(u32* out_pending_dwords = nullptr) noexcept;
+void ClearThreadSpanForTest() noexcept;
+void InitHeadlessRecorderForTest() noexcept;
+void ShutdownHeadlessRecorderForTest() noexcept;
 
 void NoteHookDirectCoveredBytes(u64 bytes) noexcept;
 void NoteHookDirectGapBytes(u64 bytes, u32 packets) noexcept;
@@ -54,7 +78,7 @@ void ReportHookDirect() noexcept;
 /// BB_GAME_VK_DIRECT_HOOK_DIRECT is enabled.
 struct HookDirectStream {
     Gcn::Regs shadow{};
-    std::array<u64, (Gcn::Regs::NumRegs + 63) / 64> known{};
+    CompactKnownMask known{};
     std::vector<u32> written_snapshot_words{};
     u64 seed_version = 0;
     u64 static_regs_version = 0;
@@ -74,7 +98,7 @@ struct HookDirectStream {
     u64 last_hook_cmdptr = 0;
 
     [[nodiscard]] bool Has(u32 word) const noexcept {
-        return word < Gcn::Regs::NumRegs && (known[word / 64] & (u64{1} << (word % 64))) != 0;
+        return known.Has(word);
     }
 };
 
@@ -88,7 +112,7 @@ bool SyncHookDirectTo(HookDirectStream& hd, const DcbStream* ref_stream, u64 beg
 /// between HookDirectStream (Verify/Test) and DcbStream (On / Direct HLE mode).
 struct HookDirectStateView {
     Gcn::Regs& shadow;
-    std::array<u64, (Gcn::Regs::NumRegs + 63) / 64>& known;
+    CompactKnownMask& known;
     std::vector<u32>& written_snapshot_words;
     u64& seed_version;
     u64& static_regs_version;
@@ -99,6 +123,7 @@ struct HookDirectStateView {
     u32* dirty_flags = nullptr;
     u16* dirty_vs_ud_slots = nullptr;
     u16* dirty_ps_ud_slots = nullptr;
+    std::array<u64, 2>* dirty_lines = nullptr;
 };
 
 /// Exact PM4 packet byte sizes matching `gnm_commands.cpp` and `libSceGnm` (`0` when invalid/variable).

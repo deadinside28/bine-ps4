@@ -1124,8 +1124,10 @@ bool CaptureAsync() {
     return Detail::CaptureAsyncImpl();
 }
 
-void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
-                 const std::uint32_t* reg_array, bool ready_admitted, std::uint64_t submit_stamp) {
+namespace {
+void CompareDrawImpl(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
+                     Detail::RegReader reg_reader, bool ready_admitted,
+                     std::uint64_t submit_stamp) {
     using namespace Detail;
     if (!enabled.load(std::memory_order_relaxed) || words == nullptr) {
         return;
@@ -1137,7 +1139,7 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
     const u32 count = ((header >> 16) & 0x3FFF) + 2;
     pm4_draws.fetch_add(1, std::memory_order_relaxed);
     if (capture_enabled.load(std::memory_order_relaxed)) {
-        CompareDrawCapture(packet, words, reg_array, ready_admitted, submit_stamp);
+        CompareDrawCapture(packet, words, reg_reader, ready_admitted, submit_stamp);
         return;
     }
     Snapshot snapshot;
@@ -1151,11 +1153,27 @@ void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* wo
     }
     if (probe_ready_hooks) {
         if (ready_admitted) {
-            CompareReadyProbe(snapshot, words, reg_array);
+            CompareReadyProbe(snapshot, words, reg_reader);
         }
         return;
     }
-    CompareShadowDraw(snapshot, packet, op, words, reg_array);
+    CompareShadowDraw(snapshot, packet, op, words, reg_reader);
+}
+} // namespace
+
+void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
+                 const std::uint32_t* reg_array, bool ready_admitted, std::uint64_t submit_stamp) {
+    if (reg_array == nullptr) {
+        return;
+    }
+    CompareDrawImpl(packet, op, words, Detail::RegReader{reg_array, nullptr}, ready_admitted,
+                    submit_stamp);
+}
+
+void CompareDraw(std::uint64_t packet, std::uint32_t op, const std::uint32_t* words,
+                 const Gcn::Regs& regs, bool ready_admitted, std::uint64_t submit_stamp) {
+    CompareDrawImpl(packet, op, words, Detail::RegReader{nullptr, &regs}, ready_admitted,
+                    submit_stamp);
 }
 
 void NoteRegisterPacket(std::uint32_t first_reg, std::uint32_t count, std::uint64_t packet) {

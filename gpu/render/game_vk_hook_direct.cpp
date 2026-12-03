@@ -132,9 +132,10 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
                              dst.dirty_ps_ud_slots != nullptr;
     if (RegTableFastEnabled()) {
         for (u32 bit = word; bit <= last; ++bit) {
-            const u64 mask = u64{1} << (bit % 64);
-            const bool was_known = (dst.known[bit / 64] & mask) != 0;
-            dst.known[bit / 64] |= mask;
+            if (Gcn::CompactRegIndex(bit) < Gcn::kCompactShGfxBase) {
+                continue;
+            }
+            const bool was_known = dst.known.TestAndSet(bit);
             if (!was_known) {
                 const RegDirtyInfo info = kRegDirtyInfoTable[bit];
                 if (track_dirty) {
@@ -155,8 +156,10 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
         return;
     }
     for (u32 bit = word; bit <= last; ++bit) {
-        const u64 mask = u64{1} << (bit % 64);
-        const bool was_known = (dst.known[bit / 64] & mask) != 0;
+        if (Gcn::CompactRegIndex(bit) < Gcn::kCompactShGfxBase) {
+            continue;
+        }
+        const bool was_known = dst.known.TestAndSet(bit);
         const RegDirtyInfo info = kRegDirtyInfoTable[bit];
         const bool in_snap = info.InSnapshot();
         const bool is_static =
@@ -181,7 +184,6 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
                 *dst.dirty_ps_ud_slots |= u16(1u << info.ud_slot);
             }
         }
-        dst.known[bit / 64] |= mask;
         if (!was_known && in_snap) {
             dst.written_snapshot_words.push_back(bit);
             ++dst.seed_version;
@@ -240,6 +242,24 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     const auto& caps = GetDynamicDeviceCaps();
     const bool track_dirty = dst.dirty_flags != nullptr && dst.dirty_vs_ud_slots != nullptr &&
                              dst.dirty_ps_ud_slots != nullptr;
+    if (dst.dirty_lines != nullptr) {
+        u32 rem = count;
+        u32 cur = first_word;
+        while (rem != 0u) {
+            const u32 sub_off = cur & Gcn::kSubPageMask;
+            const u32 chunk = std::min(rem, Gcn::kSubPageWords - sub_off);
+            const u32 c_base = Gcn::kSubPageBase[cur >> Gcn::kSubPageShift];
+            if (c_base >= Gcn::kCompactShGfxBase) {
+                const u32 c_first = c_base + sub_off;
+                const u32 c_last = c_first + chunk - 1u;
+                for (u32 line = c_first >> 4; line <= (c_last >> 4); ++line) {
+                    (*dst.dirty_lines)[line >> 6] |= (1ull << (line & 63u));
+                }
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
     if (RegTableFastEnabled()) {
         // Single-pass update: shadow, known bitmask, snapshot/static/dynamic/program versions,
         // per-slot dirty masks, and open-span delta recording via O(1) kRegDirtyInfoTable.
@@ -253,11 +273,18 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         for (u32 i = 0; i < count; ++i) {
             const u32 word = first_word + i;
             const u32 new_val = values[i];
-            const u32 old_val = dst.shadow.reg_array[word];
-            const u64 kbit = u64{1} << (word & 63u);
-            u64& kword = dst.known[word >> 6];
+            const u32 c_idx = Gcn::CompactRegIndex(word);
+            if (c_idx < Gcn::kCompactShGfxBase) {
+                if (delta != nullptr) {
+                    delta->RecordWrite(word, new_val, true);
+                }
+                continue;
+            }
+            const u32 old_val = dst.shadow.CompactData()[c_idx];
+            const u64 kbit = u64{1} << (c_idx & 63u);
+            u64& kword = dst.known.pages[c_idx >> 6];
             const bool was_known = (kword & kbit) != 0;
-            const RegDirtyInfo info = kRegDirtyInfoTable[word];
+            const RegDirtyInfo info = kRegDirtyInfoTable.entries[c_idx];
             const bool val_changed = (old_val != new_val);
             const bool db_ctl_kept_pass =
                 word == 0xA000u && was_known && DbCtlFilterEnabled() &&
@@ -721,24 +748,73 @@ u32 StageUserDataBase(u32 stage) noexcept {
 
 } // namespace
 
+namespace {
+std::atomic<int> g_hd_mode_override{-1};
+std::atomic<int> g_hd_dedup_draw_override{-1};
+std::atomic<int> g_hd_skip_noop_rt_override{-1};
+} // namespace
+
+void SetHookDirectModeForTest(int override_mode) noexcept {
+    g_hd_mode_override.store(override_mode, std::memory_order_relaxed);
+}
+
 HookDirectMode GetHookDirectMode() noexcept {
+    const int ov = g_hd_mode_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov == 1 ? HookDirectMode::On : (ov == 2 ? HookDirectMode::Verify : HookDirectMode::Off);
+    }
     static const HookDirectMode mode = ParseHookDirectMode();
     return mode;
 }
 
 bool HookDirectEnabled() noexcept {
+    if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
+        return GetHookDirectMode() != HookDirectMode::Off;
+    }
     static const bool on = Enabled() && GetHookDirectMode() != HookDirectMode::Off;
     return on;
 }
 
 bool HookDirectVerify() noexcept {
+    if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
+        return GetHookDirectMode() == HookDirectMode::Verify;
+    }
     static const bool verify = Enabled() && GetHookDirectMode() == HookDirectMode::Verify;
     return verify;
 }
 
 bool HookDirectOn() noexcept {
+    if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
+        return GetHookDirectMode() == HookDirectMode::On;
+    }
     static const bool direct_on = Enabled() && GetHookDirectMode() == HookDirectMode::On;
     return direct_on;
+}
+
+bool HookDirectDedupDrawEnabled() noexcept {
+    const int ov = g_hd_dedup_draw_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !::bb_env_off("BB_HOOK_DIRECT_DEDUP_DRAW");
+    return on;
+}
+
+void SetHookDirectDedupDrawForTest(int override_mode) noexcept {
+    g_hd_dedup_draw_override.store(override_mode, std::memory_order_relaxed);
+}
+
+bool SkipNoopRtCloseEnabled() noexcept {
+    const int ov = g_hd_skip_noop_rt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !::bb_env_off("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE");
+    return on;
+}
+
+void SetSkipNoopRtCloseForTest(int override_mode) noexcept {
+    g_hd_skip_noop_rt_override.store(override_mode, std::memory_order_relaxed);
 }
 
 void NoteHookDirectCoveredBytes(u64 bytes) noexcept {
@@ -890,6 +966,9 @@ void ReportHookDirect() noexcept {
 
 void ResetHookDirectFromStream(HookDirectStream& hd, const DcbStream& ref_stream, u64 beginptr,
                                u64 endptr, u64 cmdptr) noexcept {
+    if (HookDirectOn()) {
+        return;
+    }
     hd.shadow = ref_stream.shadow;
     hd.known = ref_stream.known;
     hd.written_snapshot_words = ref_stream.written_snapshot_words;
@@ -1147,6 +1226,49 @@ void ApplyHookSetViewport(HookDirectStateView& dst, u32 vp_id, u32 dmin_bits, u3
     }
 }
 
+bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target, u32 sdk) noexcept {
+    if (slot >= 8u) {
+        return false;
+    }
+    constexpr u32 kColorBase = 0xA318u;
+    constexpr u32 kColorStride = 15u;
+    const u32 kBytes = RenderTargetPacketBytes(target, sdk);
+    if (kBytes == 12u) {
+        const u32 w = kColorBase + slot * kColorStride + 4u;
+        return s.Has(w) && s.shadow.reg_array[w] == 0u;
+    }
+    if (kBytes == 60u) {
+        const u32 first = kColorBase + slot * kColorStride;
+        for (u32 i = 0; i < 11u; ++i) {
+            const u32 w = first + i;
+            if (!s.Has(w) || s.shadow.reg_array[w] != target[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool IsNoopSetDepthRenderTarget(const DcbStream& s, const u32* target) noexcept {
+    const bool present =
+        target != nullptr && (target[3] != 0u || ((target[6] >> 11) & 0x7FFu) != 0u);
+    if (!present) {
+        return s.Has(0xA010u) && s.Has(0xA011u) &&
+               s.shadow.reg_array[0xA010u] == 0u && s.shadow.reg_array[0xA011u] == 0u;
+    }
+    for (u32 i = 0; i < 8u; ++i) {
+        const u32 w = 0xA010u + i;
+        if (!s.Has(w) || s.shadow.reg_array[w] != target[i]) {
+            return false;
+        }
+    }
+    return s.Has(0xA00Fu) && s.shadow.reg_array[0xA00Fu] == target[11] &&
+           s.Has(0xA002u) && s.shadow.reg_array[0xA002u] == target[8] &&
+           s.Has(0xA005u) && s.shadow.reg_array[0xA005u] == target[9] &&
+           s.Has(0xA2AFu) && s.shadow.reg_array[0xA2AFu] == target[10];
+}
+
 u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* target,
                              u32 sdk) noexcept {
     if (slot >= 8) {
@@ -1162,6 +1284,14 @@ u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* targ
     }
     if (kBytes == 60u) {
         WriteRegWordBatchView(dst, kColorBase + slot * kColorStride, 11u, target, true);
+        if (dst.delta != nullptr) {
+            dst.delta->NoteTargetHintReg();
+            BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
+            ext.slot = static_cast<u8>(slot);
+            ext.is_db = 0u;
+            ext.raw_extent = target[6];
+            dst.delta->NoteExtentHint(ext);
+        }
         return 60u;
     }
     return 0u;
@@ -1180,11 +1310,24 @@ u32 ApplyHookSetDepthRenderTarget(HookDirectStateView& dst, const u32* target) n
     WriteRegWordBatchView(dst, 0xA002u, 1u, &target[8], true);
     WriteRegWordBatchView(dst, 0xA005u, 1u, &target[9], true);
     WriteRegWordBatchView(dst, 0xA2AFu, 1u, &target[10], true);
+    if (dst.delta != nullptr) {
+        dst.delta->NoteTargetHintReg();
+        const u32 db_w = ((target[6] & 0x7FFu) + 1u) * 8u;
+        const u32 db_h = (((target[6] >> 11) & 0x7FFu) + 1u) * 8u;
+        BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
+        ext.slot = 0u;
+        ext.is_db = 1u;
+        ext.raw_extent = (db_w & 0xFFFFu) | ((db_h & 0xFFFFu) << 16);
+        dst.delta->NoteExtentHint(ext);
+    }
     return 96u;
 }
 
 void ApplyHookClearState(HookDirectStateView& dst) noexcept {
     dst.shadow.SetDefaults();
+    if (dst.dirty_lines != nullptr) {
+        *dst.dirty_lines = {0ull, 0ull};
+    }
     dst.known.fill(~0ull);
     if (dst.dirty_flags != nullptr) {
         *dst.dirty_flags = DirtyFlags::kAll;

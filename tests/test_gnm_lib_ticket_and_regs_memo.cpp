@@ -216,7 +216,8 @@ void TestLiveRegsStateEquivalence() {
 
 void TestLiveSpanAndSnapshots() {
     auto regs = std::make_unique<Gcn::Regs>();
-    for (u32 i = 0; i < Gcn::Regs::NumRegs; ++i) {
+    for (u32 c_i = Gcn::kCompactShGfxBase; c_i < Gcn::Regs::CompactNumWords; ++c_i) {
+        const u32 i = Gcn::CompactWordToPm4(c_i);
         regs->reg_array[i] = 0x5A000000u ^ (i * 0x9E3779B1u);
     }
     Vulkan::GameVkDirect::PipelineRegSnapshot snap{};

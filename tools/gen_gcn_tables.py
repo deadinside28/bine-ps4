@@ -522,7 +522,7 @@ def emit_checks(mesa: Mesa) -> str:
             continue
         out.append(
             f"static_assert(offsetof(Gcn::Regs, {member}) == "
-            f"{mesa.offsets[reg]} * sizeof(u32));")
+            f"Gcn::CompactRegIndex({mesa.offsets[reg]}) * sizeof(u32));")
     out.append("")
     out.append("} // namespace Gcn::GeneratedCheck")
     return "\n".join(out) + "\n"

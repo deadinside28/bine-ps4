@@ -235,7 +235,7 @@ void NoteExample(Group group, u64 packet, u32 op, u32 index, u32 expected, u32 a
     }
 }
 
-void CheckIndex(Group group, const State& state, u32 index, const u32* regs, u64 packet, u32 op,
+void CheckIndex(Group group, const State& state, u32 index, RegReader regs, u64 packet, u32 op,
                 bool& all) {
     if (!state.Has(index)) {
         return;
@@ -255,7 +255,7 @@ void CheckIndex(Group group, const State& state, u32 index, const u32* regs, u64
     }
 }
 
-void CheckRange(Group group, const State& state, u32 first, u32 last, const u32* regs, u64 packet,
+void CheckRange(Group group, const State& state, u32 first, u32 last, RegReader regs, u64 packet,
                 u32 op, bool& all) {
     for (u32 index = first; index < last; ++index) {
         CheckIndex(group, state, index, regs, packet, op, all);
@@ -301,7 +301,7 @@ void CheckDrawArgs(const Snapshot& snapshot, const u32* words, u64 packet, bool&
 
 } // namespace
 
-void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* regs) {
+void CompareReadyProbe(const Snapshot& snapshot, const u32* words, RegReader regs) {
     const State& state = snapshot.state;
     probe_stat.draws.fetch_add(1, std::memory_order_relaxed);
     bool full = true;
@@ -420,7 +420,7 @@ void CompareReadyProbe(const Snapshot& snapshot, const u32* words, const u32* re
 }
 
 void CompareShadowDraw(const Snapshot& snapshot, u64 packet, u32 op, const u32* words,
-                       const u32* reg_array) {
+                       RegReader reg_array) {
     compared.fetch_add(1, std::memory_order_relaxed);
     compare_cb.store(snapshot.cb, std::memory_order_relaxed);
     bool all = true;

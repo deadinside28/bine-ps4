@@ -79,7 +79,7 @@ consteval std::array<u64, kPassBitsWords> BuildPassRangeBits() {
 inline constexpr std::array<u64, kPassBitsWords> kPassRangeBits = BuildPassRangeBits();
 
 [[nodiscard]] inline bool SpanFastEnabled() noexcept {
-    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_SPAN_FAST");
+    static const bool on = !::bb_env_off("BB_GAME_VK_DIRECT_SPAN_FAST");
     return on;
 }
 
@@ -467,9 +467,158 @@ inline PacketClass ClassifyPacket(const u32* at, const u32* stop, u32& body_word
 /// One guest DCB's walk state: the register shadow it built, the words seen written since, and
 /// where its walk stopped. The fields belong to the stream, not to the thread, so a second DCB
 /// cannot reset this one's cursor or shadow.
+/// Compact 224-byte bitmask (28 x u64) tracking known registers across the 27 active 64-dword
+/// PM4 subpages (plus sink page 0, which never retains known bits).
+struct CompactKnownMask {
+    std::array<u64, Gcn::kCompactNumSubPages> pages{};
+    static inline constexpr u64 kZeroPage = 0ull;
+
+    constexpr void fill(u64 val) noexcept {
+        pages[0] = 0ull;
+        for (size_t i = 1; i < pages.size(); ++i) {
+            pages[i] = val;
+        }
+    }
+
+    /// PM4 subpage index `pm4_word / 64` -> reference to compact page word (sink resets to 0).
+    [[gnu::always_inline]] constexpr u64& operator[](size_t pm4_page) noexcept {
+        const u32 c_page = pm4_page < Gcn::kNumSubPages
+                               ? u32(Gcn::kSubPageBase[pm4_page] >> Gcn::kSubPageShift)
+                               : 0u;
+        if (c_page == 0u) {
+            pages[0] = 0ull;
+        }
+        return pages[c_page];
+    }
+
+    [[gnu::always_inline]] constexpr const u64& operator[](size_t pm4_page) const noexcept {
+        const u32 c_page = pm4_page < Gcn::kNumSubPages
+                               ? u32(Gcn::kSubPageBase[pm4_page] >> Gcn::kSubPageShift)
+                               : 0u;
+        return c_page != 0u ? pages[c_page] : kZeroPage;
+    }
+
+    [[gnu::always_inline]] [[nodiscard]] constexpr bool Has(u32 pm4_word) const noexcept {
+        const u32 c_idx = Gcn::CompactRegIndex(pm4_word);
+        return c_idx >= Gcn::kCompactShGfxBase &&
+               (pages[c_idx >> 6] & (u64{1} << (c_idx & 63u))) != 0u;
+    }
+
+    /// Marks `pm4_word` known if it maps to an active subpage and returns whether it was ALREADY known.
+    [[gnu::always_inline]] constexpr bool TestAndSet(u32 pm4_word) noexcept {
+        const u32 c_idx = Gcn::CompactRegIndex(pm4_word);
+        if (c_idx < Gcn::kCompactShGfxBase) {
+            return false;
+        }
+        const u64 mask = u64{1} << (c_idx & 63u);
+        u64& w = pages[c_idx >> 6];
+        const bool was = (w & mask) != 0u;
+        w |= mask;
+        return was;
+    }
+};
+
+consteval std::array<u64, 15> BuildDynamicStateKnownPages() {
+    std::array<u64, 15> m{};
+    const auto add_range = [&](u32 first, u32 count) {
+        for (u32 w = first; w < first + count; ++w) {
+            const u32 rel = w - 0xA000u;
+            m[rel >> 6] |= u64{1} << (rel & 63u);
+        }
+    };
+    add_range(0xA000, 1);
+    add_range(0xA008, 2);
+    add_range(0xA00C, 2);
+    add_range(0xA080, 3);
+    add_range(0xA090, 2);
+    add_range(0xA094, 0x40);
+    add_range(0xA105, 4);
+    add_range(0xA10B, 3);
+    add_range(0xA10F, 0x60);
+    add_range(0xA200, 1);
+    add_range(0xA202, 5);
+    add_range(0xA282, 1);
+    add_range(0xA292, 1);
+    add_range(0xA2A5, 1);
+    add_range(0xA2DF, 5);
+    return m;
+}
+inline constexpr std::array<u64, 15> kDynamicStateKnownPages = BuildDynamicStateKnownPages();
+
+[[nodiscard]] inline bool DynamicStateKnown(const CompactKnownMask& known,
+                                            u32 known_words) noexcept {
+    if (known_words < 0xA2E4u) {
+        return false;
+    }
+    constexpr u32 kCtxFirstPage = Gcn::kCompactCtxBase >> Gcn::kSubPageShift; // 9
+    for (u32 i = 0; i < 12; ++i) {
+        const u64 req = kDynamicStateKnownPages[i];
+        if ((known.pages[kCtxFirstPage + i] & req) != req) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool DrawStateKnown(const CompactKnownMask& known, u32 known_words,
+                                         bool indexed) noexcept {
+    if (known_words <= 0xC24Du) {
+        return false;
+    }
+    if (!known.Has(0xA102u) || !known.Has(0xC24Du)) {
+        return false;
+    }
+    if (indexed && (!known.Has(0xA1F9u) || !known.Has(0xA1FAu) || !known.Has(0xA29Fu))) {
+        return false;
+    }
+    return true;
+}
+
+namespace Detail {
+[[nodiscard]] inline std::span<const u64> ExpandCompactKnownForStatics(
+    const CompactKnownMask& written) noexcept {
+    struct Scratch {
+        std::unique_ptr<u64[]> words;
+        u64* Get() {
+            if (!words) {
+                words = std::make_unique<u64[]>(Gcn::kNumSubPages);
+            }
+            return words.get();
+        }
+    };
+    static thread_local Scratch tls_scratch; // 8 bytes in PT_TLS
+    u64* const dst = tls_scratch.Get();
+    for (u32 c_page = 1; c_page < Gcn::kCompactNumSubPages; ++c_page) {
+        const u32 pm4_page = Gcn::kCompactPageToPm4Base[c_page] >> Gcn::kSubPageShift;
+        dst[pm4_page] = written.pages[c_page];
+    }
+    return std::span<const u64>{dst, Gcn::kNumSubPages};
+}
+} // namespace Detail
+
+[[nodiscard]] inline bool SnapshotMatchesWrittenStatics(
+    const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, const CompactKnownMask& written,
+    u32 written_words, bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept {
+    return SnapshotMatchesWrittenStatics(snap, shadow, Detail::ExpandCompactKnownForStatics(written),
+                                         written_words, mask_statics, statics_ext);
+}
+
+[[nodiscard]] inline StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(
+    const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, const CompactKnownMask& written,
+    u32 written_words, bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept {
+    return DiagnoseSnapshotStaticsMismatch(
+        snap, shadow, Detail::ExpandCompactKnownForStatics(written), written_words, mask_statics,
+        statics_ext);
+}
+
 struct DcbStream {
     Gcn::Regs shadow{};
-    std::array<u64, (Gcn::Regs::NumRegs + 63) / 64> known{};
+    CompactKnownMask known{};
+    /// 112-bit dirty mask of 64-byte cache lines modified in `shadow` since defaults.
+    std::array<u64, 2> dirty_lines{~0ull, ~0ull};
+    bool dirty_lines_tracked = false;
     u64 dcb = 0; ///< the DCB address, or an imported buffer's window key
     u64 walk_begin = 0;
     u64 walk_cursor = 0;
@@ -512,6 +661,109 @@ struct DcbStream {
     /// Most recent PA_CL_CLIP_CNTL.clip_space (0xA204 bit 19) written in this stream.
     u8 last_clip_space = 0;
     bool has_clip_space = false;
+    /// Bug #2 (`BB_HOOK_DIRECT_DEDUP_DRAW`): range of the last draw observed by `ObserveDcbDraw`
+    /// in this DCB so a synchronous/adjacent `ObserveImportedDraw` for the same draw is dropped in O(1).
+    u64 last_draw_begin = 0;
+    u64 last_draw_pkt_addr = 0;
+    u64 last_draw_end_inclusive = 0;
+    u32 last_draw_count = 0;
+    u8 last_draw_op = 0;
+    bool last_draw_valid = false;
+
+    void ClearLastDrawDedup() noexcept { last_draw_valid = false; }
+
+    void MarkDirtyCompactLines(u32 c_idx, u32 count = 1u) noexcept {
+        if (count == 0u || c_idx >= Gcn::Regs::CompactNumWords) {
+            return;
+        }
+        const u32 last = std::min(c_idx + count, Gcn::Regs::CompactNumWords) - 1u;
+        for (u32 line = c_idx >> 4; line <= (last >> 4); ++line) {
+            dirty_lines[line >> 6] |= (1ull << (line & 63u));
+        }
+    }
+
+    void MarkDirtyPm4Range(u32 pm4_word, u32 count = 1u) noexcept {
+        if (count == 0u || pm4_word >= Gcn::Regs::NumRegs) {
+            return;
+        }
+        u32 rem = std::min(count, Gcn::Regs::NumRegs - pm4_word);
+        u32 cur = pm4_word;
+        while (rem != 0u) {
+            const u32 sub_off = cur & Gcn::kSubPageMask;
+            const u32 chunk = std::min(rem, Gcn::kSubPageWords - sub_off);
+            const u32 c_base = Gcn::kSubPageBase[cur >> Gcn::kSubPageShift];
+            if (c_base >= Gcn::kCompactShGfxBase) {
+                MarkDirtyCompactLines(c_base + sub_off, chunk);
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+    }
+
+    void ResetShadowToDefaults() noexcept {
+        if (!dirty_lines_tracked) {
+            shadow.SetDefaults();
+            dirty_lines = {0ull, 0ull};
+            return;
+        }
+        const u32* const def = Gcn::DefaultRegs().CompactData();
+        u32* const dst = shadow.CompactData();
+        for (u32 w = 0; w < 2u; ++w) {
+            u64 bits = dirty_lines[w];
+            if (w == 1u) {
+                bits &= (1ull << (Gcn::kCompactNumLines - 64u)) - 1ull;
+            }
+            while (bits != 0ull) {
+                const u32 bit = static_cast<u32>(std::countr_zero(bits));
+                bits &= bits - 1ull;
+                const u32 line = (w << 6) + bit;
+                std::memcpy(dst + line * Gcn::kCompactLineWords,
+                            def + line * Gcn::kCompactLineWords,
+                            Gcn::kCompactLineWords * sizeof(u32));
+            }
+        }
+        dirty_lines = {0ull, 0ull};
+    }
+
+    void CloneShadowFrom(const DcbStream& src) noexcept {
+        if (!src.dirty_lines_tracked) {
+            shadow = src.shadow;
+            dirty_lines = {~0ull, ~0ull};
+            dirty_lines_tracked = false;
+            return;
+        }
+        if (!dirty_lines_tracked) {
+            shadow.SetDefaults();
+            dirty_lines = {0ull, 0ull};
+            dirty_lines_tracked = true;
+        }
+        const u32* const def = Gcn::DefaultRegs().CompactData();
+        const u32* const from = src.shadow.CompactData();
+        u32* const dst = shadow.CompactData();
+        for (u32 w = 0; w < 2u; ++w) {
+            const u64 valid_mask =
+                (w == 1u) ? ((1ull << (Gcn::kCompactNumLines - 64u)) - 1ull) : ~0ull;
+            u64 copy_bits = src.dirty_lines[w] & valid_mask;
+            while (copy_bits != 0ull) {
+                const u32 bit = static_cast<u32>(std::countr_zero(copy_bits));
+                copy_bits &= copy_bits - 1ull;
+                const u32 line = (w << 6) + bit;
+                std::memcpy(dst + line * Gcn::kCompactLineWords,
+                            from + line * Gcn::kCompactLineWords,
+                            Gcn::kCompactLineWords * sizeof(u32));
+            }
+            u64 clear_bits = (dirty_lines[w] & ~src.dirty_lines[w]) & valid_mask;
+            while (clear_bits != 0ull) {
+                const u32 bit = static_cast<u32>(std::countr_zero(clear_bits));
+                clear_bits &= clear_bits - 1ull;
+                const u32 line = (w << 6) + bit;
+                std::memcpy(dst + line * Gcn::kCompactLineWords,
+                            def + line * Gcn::kCompactLineWords,
+                            Gcn::kCompactLineWords * sizeof(u32));
+            }
+        }
+        dirty_lines = src.dirty_lines;
+    }
 
     /// BB_GAME_VK_DIRECT_RANGE_SKIP: contiguous non-breaking setup packets seen since the last
     /// span/barrier, ready to be absorbed into the next span's start_addr so bb:GpuComm skips
@@ -579,11 +831,13 @@ struct DcbStream {
             return;
         }
         const u32 last = std::min(word + count, Gcn::Regs::NumRegs) - 1;
+        MarkDirtyPm4Range(word, last - word + 1u);
         if (RegTableFastEnabled()) {
             for (u32 bit = word; bit <= last; ++bit) {
-                const u64 mask = u64{1} << (bit % 64);
-                const bool was_known = (known[bit / 64] & mask) != 0;
-                known[bit / 64] |= mask;
+                if (Gcn::CompactRegIndex(bit) < Gcn::kCompactShGfxBase) {
+                    continue;
+                }
+                const bool was_known = known.TestAndSet(bit);
                 const RegDirtyInfo info = kRegDirtyInfoTable[bit];
                 u32 d = info.dirty_flags;
                 if (info.InSnapshot()) {
@@ -623,7 +877,10 @@ struct DcbStream {
             return;
         }
         for (u32 bit = word; bit <= last; ++bit) {
-            const bool was_known = Has(bit);
+            if (Gcn::CompactRegIndex(bit) < Gcn::kCompactShGfxBase) {
+                continue;
+            }
+            const bool was_known = known.TestAndSet(bit);
             const RegDirtyInfo info = kRegDirtyInfoTable[bit];
             u32 d = info.dirty_flags;
             if (info.InSnapshot()) {
@@ -642,7 +899,6 @@ struct DcbStream {
             } else if (info.IsPsUd()) {
                 dirty_ps_ud_slots |= u16(1u << info.ud_slot);
             }
-            known[bit / 64] |= u64{1} << (bit % 64);
             if (!was_known && info.InSnapshot()) {
                 written_snapshot_words.push_back(bit);
                 // The first write of a word makes SnapshotMatchesWrittenStatics compare it
@@ -670,7 +926,7 @@ struct DcbStream {
         MarkAllDirty();
     }
     [[nodiscard]] bool Has(u32 word) const noexcept {
-        return word < Gcn::Regs::NumRegs && (known[word / 64] & (u64{1} << (word % 64))) != 0;
+        return known.Has(word);
     }
     [[nodiscard]] bool RangeKnown(u32 first, u32 count) const noexcept {
         for (u32 word = first; word < first + count; ++word) {
@@ -1050,15 +1306,14 @@ struct SpanDeltaTracker {
                   bool& out_has_target_hint_reg, bool fast = false) {
         out_delta.clear();
         if (fast && !committed_writes.empty()) {
-            // A generation stamp keeps the dedupe allocation-free run after run: only the words
-            // the span actually wrote are touched, and the unique list is reused.
-            if (stamp_.size() != Gcn::Regs::NumRegs) {
-                stamp_.assign(Gcn::Regs::NumRegs, 0);
-                slot_.assign(Gcn::Regs::NumRegs, 0);
+            // Compact 1 792-word stamp/slot arrays (~14 KiB instead of 425 KiB per thread).
+            if (stamp_.size() != Gcn::Regs::CompactNumWords) {
+                stamp_.assign(Gcn::Regs::CompactNumWords, 0);
+                slot_.assign(Gcn::Regs::CompactNumWords, 0);
                 stamp_gen_ = 0;
             }
             if (++stamp_gen_ == 0) {
-                stamp_.assign(Gcn::Regs::NumRegs, 0);
+                stamp_.assign(Gcn::Regs::CompactNumWords, 0);
                 stamp_gen_ = 1;
             }
             unique_.clear();
@@ -1066,12 +1321,29 @@ struct SpanDeltaTracker {
                 if (word >= Gcn::Regs::NumRegs) {
                     continue;
                 }
-                if (stamp_[word] != stamp_gen_) {
-                    stamp_[word] = stamp_gen_;
-                    slot_[word] = u32(unique_.size());
-                    unique_.emplace_back(word, value);
+                const u32 c_idx = Gcn::CompactRegIndex(word);
+                if (c_idx >= Gcn::kCompactShGfxBase) {
+                    if (stamp_[c_idx] != stamp_gen_) {
+                        stamp_[c_idx] = stamp_gen_;
+                        slot_[c_idx] = u32(unique_.size());
+                        unique_.emplace_back(word, value);
+                    } else {
+                        unique_[slot_[c_idx]].second = value;
+                    }
                 } else {
-                    unique_[slot_[word]].second = value;
+                    // Unmapped PM4 hole word: linear scan among any rare hole writes so two
+                    // distinct hole PM4 addresses never alias in `out_delta`.
+                    bool found = false;
+                    for (auto& kv : unique_) {
+                        if (kv.first == word) {
+                            kv.second = value;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        unique_.emplace_back(word, value);
+                    }
                 }
             }
             std::sort(unique_.begin(), unique_.end(),
@@ -1130,8 +1402,9 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
     stream.walk_end = endptr;
     stream.walk_cursor = (beginptr != 0 && beginptr <= cmdptr) ? beginptr : cmdptr;
     stream.walk_lost = false;
-    stream.shadow.SetDefaults();
+    stream.ResetShadowToDefaults();
     stream.known.fill(0);
+    stream.ClearLastDrawDedup();
     stream.clear_state_seen = false;
     stream.ib_declared_indices = 0;
     stream.last_formats_hash = 0;
@@ -1156,6 +1429,7 @@ inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 
     stream.walk_cursor = (beginptr != 0 && beginptr <= cmdptr) ? beginptr : cmdptr;
     stream.walk_lost = false;
     stream.known.fill(0);
+    stream.ClearLastDrawDedup();
     stream.clear_state_seen = false;
     stream.last_formats_hash = 0;
     stream.last_inherited_hash = 0;
@@ -1259,6 +1533,7 @@ private:
         auto stream = std::make_unique<DcbStream>();
         stream->dcb = stream_key;
         stream->shadow.SetDefaults();
+        stream->dirty_lines = {0ull, 0ull};
         stream->serial = next_serial.fetch_add(1, std::memory_order_relaxed) + 1;
         stream->last_use = ++use_seq;
         streams.push_back(std::move(stream));

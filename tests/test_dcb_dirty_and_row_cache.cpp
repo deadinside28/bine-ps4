@@ -68,14 +68,14 @@ void ReferenceFillPrepInput(const Gcn::Regs& regs, u32 plan_id, u32 slot, u32 ta
 }
 
 void TestDirtyClassification() {
-    constexpr u32 kPsProgWord = u32(offsetof(Gcn::Regs, ps_program) / sizeof(u32));
-    constexpr u32 kPsUdFirst = u32(offsetof(Gcn::Regs, ps_program.user_data) / sizeof(u32));
-    constexpr u32 kVsProgWord = u32(offsetof(Gcn::Regs, vs_program) / sizeof(u32));
-    constexpr u32 kVsUdFirst = u32(offsetof(Gcn::Regs, vs_program.user_data) / sizeof(u32));
-    constexpr u32 kGsUdFirst = u32(offsetof(Gcn::Regs, gs_program.user_data) / sizeof(u32));
-    constexpr u32 kHsProgWord = u32(offsetof(Gcn::Regs, hs_program) / sizeof(u32));
-    constexpr u32 kHsUdFirst = u32(offsetof(Gcn::Regs, hs_program.user_data) / sizeof(u32));
-    constexpr u32 kGsProgWord = u32(offsetof(Gcn::Regs, gs_program) / sizeof(u32));
+    constexpr u32 kPsProgWord = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, ps_program) / sizeof(u32)));
+    constexpr u32 kPsUdFirst = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, ps_program.user_data) / sizeof(u32)));
+    constexpr u32 kVsProgWord = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, vs_program) / sizeof(u32)));
+    constexpr u32 kVsUdFirst = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, vs_program.user_data) / sizeof(u32)));
+    constexpr u32 kGsUdFirst = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, gs_program.user_data) / sizeof(u32)));
+    constexpr u32 kHsProgWord = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, hs_program) / sizeof(u32)));
+    constexpr u32 kHsUdFirst = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, hs_program.user_data) / sizeof(u32)));
+    constexpr u32 kGsProgWord = Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, gs_program) / sizeof(u32)));
 
     assert(kRegDirtyInfoTable[kVsProgWord].dirty_flags == DirtyFlags::kPrograms);
     assert(kRegDirtyInfoTable[kPsProgWord].dirty_flags == DirtyFlags::kPrograms);
@@ -118,8 +118,8 @@ void TestDirtyClassification() {
 void TestPrepRowTemplateSingleAndMultistage() {
     Gcn::Regs regs{};
     regs.SetDefaults();
-    regs.reg_array[u32(offsetof(Gcn::Regs, vs_program) / sizeof(u32))] = 0x1000u;
-    regs.reg_array[u32(offsetof(Gcn::Regs, ps_program) / sizeof(u32))] = 0x2000u;
+    regs.reg_array[Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, vs_program) / sizeof(u32)))] = 0x1000u;
+    regs.reg_array[Gcn::CompactWordToPm4(u32(offsetof(Gcn::Regs, ps_program) / sizeof(u32)))] = 0x2000u;
     for (u32 i = 0; i < 16; ++i) {
         regs.vs_program.user_data[i] = 0xA0000000u + i * 17u;
         regs.ps_program.user_data[i] = 0xB0000000u + i * 29u;

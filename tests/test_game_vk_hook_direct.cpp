@@ -678,7 +678,8 @@ void VerifySingleInitKind(BbCp::GnmDirect::InitStateKind kind, u32 total_words,
                         0x90000000u + u32(kind));
     Check(hd.expected_next_cmdptr == end, label);
     Check(VerifyHookDirectAgainstStream(hd, ref, begin, end, end, true), label);
-    for (u32 w = 0; w < Gcn::Regs::NumRegs; ++w) {
+    for (u32 c_w = Gcn::kCompactShGfxBase; c_w < Gcn::Regs::CompactNumWords; ++c_w)
+        if (const u32 w = Gcn::CompactWordToPm4(c_w); w != 0u) {
         if (ref.shadow.reg_array[w] != hd.shadow.reg_array[w] || ref.Has(w) != hd.Has(w)) {
             std::fprintf(stderr, "InitState(%s) reg 0x%04X mismatch: ref=0x%08X hd=0x%08X\n",
                          label, w, ref.shadow.reg_array[w], hd.shadow.reg_array[w]);
@@ -842,7 +843,8 @@ void TestStage1DirectHleShadersTagsAndDraws() {
           "Stage 1 direct HLE sequence keeps exact expected_next_cmdptr");
     Check(VerifyHookDirectAgainstStream(hd, ref, begin, end, final_cursor, true),
           "Stage 1 direct HLE sequence matches PM4 reference with 0 mismatches");
-    for (u32 w = 0; w < Gcn::Regs::NumRegs; ++w) {
+    for (u32 c_w = Gcn::kCompactShGfxBase; c_w < Gcn::Regs::CompactNumWords; ++c_w)
+        if (const u32 w = Gcn::CompactWordToPm4(c_w); w != 0u) {
         Check(ref.shadow.reg_array[w] == hd.shadow.reg_array[w] && ref.Has(w) == hd.Has(w),
               "Stage 1 direct HLE sequence matches all 0xD000 words");
     }

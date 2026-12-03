@@ -807,6 +807,16 @@ if (_bine_ps4_full_engine)
             $<$<NOT:$<BOOL:${WIN32}>>:m>)
     endif()
 
+    add_executable(task2-compact-regs-hook-direct-test
+        tests/test_task2_compact_regs_hook_direct.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(task2-compact-regs-hook-direct-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(task2-compact-regs-hook-direct-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(task2-compact-regs-hook-direct-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME task2-compact-regs-hook-direct-test COMMAND task2-compact-regs-hook-direct-test)
+
     # run.sh and the launcher query the host's GPU, displays, gamepads and input with this tool.
     add_executable(bb-gpu-capabilities tools/gpu_capabilities.c)
     set_target_properties(bb-gpu-capabilities PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
