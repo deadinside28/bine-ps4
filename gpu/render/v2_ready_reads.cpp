@@ -58,14 +58,36 @@ constexpr u64 MaxRangeBytes = 16_MB;
 
 struct Ranges {
     static constexpr u32 SmallShift = 8;
+    static constexpr u32 MediumShift = 12;
     static constexpr u32 LargeShift = 16;
-    static constexpr u64 SmallLimit = 64_KB;
+    static constexpr u64 SmallLimit = 4_KB;
+    static constexpr u64 MediumLimit = 64_KB;
     static constexpr u32 SmallBits = 18;
+    static constexpr u32 MediumBits = 16;
     static constexpr u32 LargeBits = 16;
+    static constexpr u32 DedupSets = 512;
+    static constexpr u32 DedupSetMask = DedupSets - 1u;
+
+    struct DedupSlot {
+        u64 first = 0;
+        u64 last = 0;
+        u64 tick = 0;
+        u32 tier = 0;
+    };
+
     std::vector<u64> small = std::vector<u64>(1u << SmallBits);
-    std::vector<u64> small_summary = std::vector<u64>(1u << LargeBits); ///< per 64 KiB granule
+    std::vector<u64> small_summary = std::vector<u64>(1u << LargeBits);  ///< per 64 KiB granule
+    std::vector<u64> medium = std::vector<u64>(1u << MediumBits);        ///< per 4 KiB page
+    std::vector<u64> medium_summary = std::vector<u64>(1u << LargeBits); ///< per 64 KiB granule
     std::vector<u64> large = std::vector<u64>(1u << LargeBits);
+    std::array<std::array<DedupSlot, 2>, DedupSets> dedup{};
+    u32 dedup_victim = 0;
     std::atomic<u64> granules{0}; ///< inserted, the CPU cost of resolving a write's range
+
+    static bool OptEnabled() noexcept {
+        static const bool on = !bb_env_off("BB_V2_READY_READS_OPT");
+        return on;
+    }
 
     static u64 Slot(u64 granule, u32 bits) {
         return (granule * 0x9E3779B97F4A7C15ull) >> (64 - bits);
@@ -73,11 +95,40 @@ struct Ranges {
     static void Raise(u64& slot, u64 tick) {
         slot = std::max(slot, tick);
     }
-    void Note(VAddr address, u64 size, u64 tick) {
+    u64 Note(VAddr address, u64 size, u64 tick) {
+        if (size == 0) {
+            return 0;
+        }
+        const bool opt = OptEnabled();
         const VAddr end = address + size;
+        const u64 small_limit = opt ? SmallLimit : MediumLimit;
+        const u32 tier = (size <= small_limit) ? 0u : ((opt && size <= MediumLimit) ? 1u : 2u);
+        const u32 shift = (tier == 0u) ? SmallShift : ((tier == 1u) ? MediumShift : LargeShift);
+        const u64 first = address >> shift;
+        const u64 last = (end - 1) >> shift;
+        if (opt) {
+            const u64 h = (first * 0x9E3779B97F4A7C15ull) ^ (last * 0xBF58476D1CE4E5B9ull) ^
+                          (u64(tier) * 0x94D049BB133111EBull);
+            auto& set = dedup[(h >> 55) & DedupSetMask];
+            if ((set[0].tick == tick && set[0].first == first && set[0].last == last &&
+                 set[0].tier == tier) ||
+                (set[1].tick == tick && set[1].first == first && set[1].last == last &&
+                 set[1].tier == tier)) {
+                if (address < min_va) {
+                    min_va = address;
+                }
+                if (end > max_va) {
+                    max_va = end;
+                }
+                region_mask |= CoarseRegionMask(address, size);
+                return 0;
+            }
+            const u32 way = (set[0].tick < tick) ? 0u : ((set[1].tick < tick) ? 1u : (dedup_victim ^= 1u));
+            set[way] = {first, last, tick, tier};
+        }
         u64 count = 0;
-        if (size <= SmallLimit) {
-            for (u64 g = address >> SmallShift; g <= (end - 1) >> SmallShift; ++g) {
+        if (tier == 0u) {
+            for (u64 g = first; g <= last; ++g) {
                 Raise(small[Slot(g, SmallBits)], tick);
                 ++count;
             }
@@ -85,8 +136,17 @@ struct Ranges {
                 Raise(small_summary[Slot(g, LargeBits)], tick);
                 ++count;
             }
-        } else {
+        } else if (tier == 1u) {
+            for (u64 p = first; p <= last; ++p) {
+                Raise(medium[Slot(p, MediumBits)], tick);
+                ++count;
+            }
             for (u64 g = address >> LargeShift; g <= (end - 1) >> LargeShift; ++g) {
+                Raise(medium_summary[Slot(g, LargeBits)], tick);
+                ++count;
+            }
+        } else {
+            for (u64 g = first; g <= last; ++g) {
                 Raise(large[Slot(g, LargeBits)], tick);
                 ++count;
             }
@@ -99,8 +159,15 @@ struct Ranges {
             max_va = end;
         }
         region_mask |= CoarseRegionMask(address, size);
-        generation.fetch_add(1, std::memory_order_release);
-        granules.fetch_add(count, std::memory_order_relaxed);
+        return count;
+    }
+
+    void FinishNoteBatch(u64 added_granules) {
+        if (added_granules != 0) {
+            generation.store(generation.load(std::memory_order_relaxed) + 1,
+                             std::memory_order_release);
+            granules.fetch_add(added_granules, std::memory_order_relaxed);
+        }
     }
 
     static constexpr u32 CoarseShift = 26; ///< 64 MiB per bit in the 64-bit coarse region mask
@@ -138,15 +205,24 @@ struct Ranges {
             if (large[slot] > done) {
                 newest = std::max(newest, large[slot]);
             }
-            if (small_summary[slot] <= done) {
-                continue;
+            if (medium_summary[slot] > done) {
+                const VAddr lo = std::max(address, c << LargeShift);
+                const VAddr hi = std::min(end, (c + 1) << LargeShift);
+                for (u64 p = lo >> MediumShift; p <= (hi - 1) >> MediumShift; ++p) {
+                    const u64 tick = medium[Slot(p, MediumBits)];
+                    if (tick > done) {
+                        newest = std::max(newest, tick);
+                    }
+                }
             }
-            const VAddr lo = std::max(address, c << LargeShift);
-            const VAddr hi = std::min(end, (c + 1) << LargeShift);
-            for (u64 g = lo >> SmallShift; g <= (hi - 1) >> SmallShift; ++g) {
-                const u64 tick = small[Slot(g, SmallBits)];
-                if (tick > done) {
-                    newest = std::max(newest, tick);
+            if (small_summary[slot] > done) {
+                const VAddr lo = std::max(address, c << LargeShift);
+                const VAddr hi = std::min(end, (c + 1) << LargeShift);
+                for (u64 g = lo >> SmallShift; g <= (hi - 1) >> SmallShift; ++g) {
+                    const u64 tick = small[Slot(g, SmallBits)];
+                    if (tick > done) {
+                        newest = std::max(newest, tick);
+                    }
                 }
             }
         }
@@ -268,8 +344,8 @@ bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 
                 return NoteUnbounded(s, Unbounded::Root);
             }
             const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
-            if (address != 0) {
-                on_range(address, bytes, false);
+            if (address != 0 && !on_range(address, bytes, false)) {
+                return true;
             }
         }
         for (const auto& desc : pipeline.V2Descriptors(st)) {
@@ -283,8 +359,8 @@ bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 
                 }
                 const VAddr address = u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32);
                 const u64 bytes = u64(desc.immediate[0]) + u64(desc.dwords) * 4;
-                if (address != 0 && bytes != 0) {
-                    on_range(address, bytes, false);
+                if (address != 0 && bytes != 0 && !on_range(address, bytes, false)) {
+                    return true;
                 }
                 continue;
             }
@@ -305,16 +381,34 @@ bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 
             if (size > MaxRangeBytes) {
                 return NoteUnbounded(s, Unbounded::Large);
             }
-            on_range(base, size, true);
+            if (!on_range(base, size, true)) {
+                return true;
+            }
         }
         // BB_V2_READY_VERTEX_PULL (and D1 HW-VFETCH): the vertex data the module or hardware
         // vertex input loads directly from guest memory (its V# tables are roots above).
-        if (vertex &&
-            !V2VertexPull::NoteReads(
+        if (vertex) {
+            struct VertexCtx {
+                OnRange* on_range;
+                bool stopped;
+            } vctx{&on_range, false};
+            const bool ok = V2VertexPull::NoteReads(
                 pipeline, ud,
-                [&](VAddr address, u64 bytes) { on_range(address, bytes, false); },
-                include_vertex_inputs)) {
-            return NoteUnbounded(s, Unbounded::VertexPull);
+                [](void* p, VAddr address, u64 bytes) -> bool {
+                    auto* c = static_cast<VertexCtx*>(p);
+                    if (!(*c->on_range)(address, bytes, false)) {
+                        c->stopped = true;
+                        return false;
+                    }
+                    return true;
+                },
+                &vctx, include_vertex_inputs);
+            if (vctx.stopped) {
+                return true;
+            }
+            if (!ok) {
+                return NoteUnbounded(s, Unbounded::VertexPull);
+            }
         }
     }
     return true;
@@ -324,16 +418,17 @@ bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 
 /// compile time) and the raw V# buffers of its plan, resolved from the same user data and tables
 /// the GPU will read. False when a read cannot be bounded. `probe` is the last range noted (the
 /// self-check looks it up again), `sharp` says a V# buffer was among them.
-bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp) {
+bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp, u64& granules_added) {
     Ranges& ranges = s.ranges;
     return ForEachEntryRead(&s, *e.pipeline, e.vs_ud, e.ps_ud, e.aux_ud, e.ce_redirected_mask,
                             e.include_vertex_inputs,
-                            [&](VAddr address, u64 bytes, bool is_sharp) {
-                                ranges.Note(address, bytes, e.tick);
+                            [&](VAddr address, u64 bytes, bool is_sharp) -> bool {
+                                granules_added += ranges.Note(address, bytes, e.tick);
                                 probe = address;
                                 if (is_sharp) {
                                     sharp = true;
                                 }
+                                return true;
                             });
 }
 
@@ -429,8 +524,9 @@ bool EntryOverlapsRange(const Pipeline& pipeline, const std::array<u32, 16>& vs_
     if (size == 0) {
         return false;
     }
-    std::array<std::array<u32, 16>, 3> aux_ud{};
+    std::array<std::array<u32, 16>, 3> aux_ud;
     if (pipeline.IsMultiStageReady()) {
+        aux_ud = {};
         constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
             {Shader::SwStage::TessellationControl, 0u},
             {Shader::SwStage::TessellationEval, 1u},
@@ -448,10 +544,12 @@ bool EntryOverlapsRange(const Pipeline& pipeline, const std::array<u32, 16>& vs_
     bool overlaps = false;
     const bool bounded = ForEachEntryRead(
         nullptr, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask, include_vertex_inputs,
-        [&](VAddr r_addr, u64 r_size, bool) {
-            if (!overlaps && r_size != 0 && r_addr < end && address < r_addr + r_size) {
+        [&](VAddr r_addr, u64 r_size, bool) -> bool {
+            if (r_size != 0 && r_addr < end && address < r_addr + r_size) {
                 overlaps = true;
+                return false;
             }
+            return true;
         });
     return overlaps || !bounded;
 }
@@ -561,6 +659,8 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
     }
     VAddr probe = 0;
     u64 probe_tick = 0;
+    u64 granules_added = 0;
+    const Entry* prev_entry = nullptr;
     for (; s.cursor < head; ++s.cursor) {
         const Entry& e = s.ring[s.cursor & (RingSize - 1)];
         if (e.tick <= done) {
@@ -568,12 +668,21 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
             continue; // the GPU has run it: its reads are over
         }
         s.resolved.fetch_add(1, std::memory_order_relaxed);
+        if (prev_entry != nullptr && e.tick == prev_entry->tick &&
+            e.pipeline == prev_entry->pipeline && !e.pipeline->IsMultiStageReady() &&
+            e.include_vertex_inputs == prev_entry->include_vertex_inputs &&
+            e.ce_redirected_mask == prev_entry->ce_redirected_mask &&
+            e.vs_ud == prev_entry->vs_ud && e.ps_ud == prev_entry->ps_ud) {
+            continue;
+        }
         VAddr last = 0;
         bool sharp = false;
-        if (!NoteEntry(s, e, last, sharp)) {
+        if (!NoteEntry(s, e, last, sharp, granules_added)) {
             s.unknown.fetch_add(1, std::memory_order_relaxed);
             RaiseUnknown(s, e.tick);
+            prev_entry = nullptr;
         } else {
+            prev_entry = &e;
             if (sharp) {
                 s.vsharp.fetch_add(1, std::memory_order_relaxed);
             }
@@ -583,6 +692,7 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
             }
         }
     }
+    s.ranges.FinishNoteBatch(granules_added);
     u64 newest = s.ranges.Newest(address, size, done);
     if (const u64 unknown = s.unknown_tick.load(std::memory_order_relaxed); unknown > done) {
         // BB_READY_UNKNOWN_SCOPED: an unresolved draw's reads are unknown, not everywhere: the

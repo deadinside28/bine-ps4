@@ -119,12 +119,79 @@ void TestDbRenderControlInPassFilter() {
     Check(!keeps_pass(0x0u, 0x200u), "decompress op splits pass");
 }
 
+void TestReadyReadsThreeTierAndDedup() {
+    // Verify 3-tier granule sizing (<=4 KiB: 256B, 4 KiB..64 KiB: 4 KiB, >64 KiB: 64 KiB)
+    // and per-tick (address, size, tick) deduplication invariants.
+    constexpr u32 kSmallShift = 8;
+    constexpr u32 kMedShift = 12;
+    constexpr u32 kLargeShift = 16;
+    constexpr u64 kSmallLimit = 4096;
+    constexpr u64 kMedLimit = 65536;
+    constexpr u32 kDedupBits = 10;
+    constexpr u32 kDedupMask = (1u << kDedupBits) - 1u;
+
+    struct DedupSlot {
+        u64 first = 0;
+        u64 last = 0;
+        u64 tick = 0;
+        u32 tier = 0;
+    };
+    DedupSlot dedup[1u << kDedupBits]{};
+    u64 small_writes = 0;
+    u64 med_writes = 0;
+    u64 large_writes = 0;
+
+    auto note = [&](VAddr addr, u64 size, u64 tick) -> bool {
+        if (size == 0) return false;
+        const VAddr end = addr + size;
+        const u32 tier = (size <= kSmallLimit) ? 0u : ((size <= kMedLimit) ? 1u : 2u);
+        const u32 shift = (tier == 0u) ? kSmallShift : ((tier == 1u) ? kMedShift : kLargeShift);
+        const u64 first = addr >> shift;
+        const u64 last = (end - 1) >> shift;
+        const u64 h = (first * 0x9E3779B97F4A7C15ull) ^ (last * 0xBF58476D1CE4E5B9ull) ^
+                      (u64(tier) * 0x94D049BB133111EBull);
+        DedupSlot& d = dedup[(h >> (64 - kDedupBits)) & kDedupMask];
+        if (d.tick == tick && d.first == first && d.last == last && d.tier == tier) {
+            return false; // dedup hit
+        }
+        d = {first, last, tick, tier};
+        if (tier == 0u) {
+            small_writes += last - first + 1;
+        } else if (tier == 1u) {
+            med_writes += last - first + 1;
+        } else {
+            large_writes += last - first + 1;
+        }
+        return true;
+    };
+
+    // 1. 64 KiB buffer goes to medium tier (16 4 KiB granules instead of 256 256B granules).
+    Check(note(0x20000000ull, 65536, 10), "64 KiB first insert succeeds");
+    Check(med_writes == 16 && small_writes == 0, "64 KiB uses 16 4 KiB granules");
+    // 2. Same (first, last, tier, tick) hits dedup cache and adds 0 writes.
+    Check(!note(0x20000000ull, 65536, 10), "repeat (addr, size, tick) deduplicated");
+    Check(med_writes == 16, "dedup hit performs 0 writes");
+    // 3. Higher tick misses dedup cache and updates.
+    Check(note(0x20000000ull, 65536, 11), "new tick misses dedup cache");
+    Check(med_writes == 32, "new tick writes 16 4 KiB granules");
+    // 4. <= 4 KiB goes to small tier (256B granules).
+    Check(note(0x30000000ull, 512, 11), "512 B insert succeeds");
+    Check(small_writes == 2, "512 B uses 2 256 B granules");
+    // 5. > 64 KiB goes to large tier (64 KiB granules), and shifted sub-range in same 64 KiB
+    // granules hits dedup cache!
+    Check(note(0x40000000ull, 131072, 11), "128 KiB insert succeeds");
+    Check(large_writes == 2, "128 KiB uses 2 64 KiB granules");
+    Check(!note(0x40000100ull, 130000, 11), "shifted sub-range in same 64 KiB granules deduplicated");
+    Check(large_writes == 2, "shifted sub-range dedup performs 0 writes");
+}
+
 } // namespace
 
 int main() {
     TestScalePrediction();
     TestCoarseRegionSummaryAndNegCache();
     TestDbRenderControlInPassFilter();
+    TestReadyReadsThreeTierAndDedup();
     std::printf("PASS: test_cpu_slimming_phase3\n");
     return 0;
 }

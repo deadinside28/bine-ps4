@@ -75,7 +75,7 @@ bool GameVkDirectHwVfetch() {
 /// Each guest range the pulled module of `pipeline` reads for this user data; stops at the
 /// first `visit` returning false. False also when a range cannot be bounded.
 bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
-                  const std::function<bool(VAddr, u64)>& visit);
+                  bool (*visit)(void* ctx, VAddr address, u64 bytes), void* ctx);
 } // namespace
 
 namespace {
@@ -222,17 +222,15 @@ bool MakePulled(const Shader::Info& vs, const GcnV2::Spirv::VertexStageInfo& in,
 }
 
 bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
-               const std::function<void(VAddr, u64)>& note, bool include_non_pulled) {
+               bool (*note)(void* ctx, VAddr address, u64 bytes), void* ctx,
+               bool include_non_pulled) {
     if ((!pipeline.VertexPulled() && !include_non_pulled) || pipeline.IsCompute()) {
         return true;
     }
     if (!static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader().has_value()) {
         return true;
     }
-    return ForEachRange(pipeline, vs_ud, [&](VAddr base, u64 bytes) {
-        note(base, bytes);
-        return true;
-    });
+    return ForEachRange(pipeline, vs_ud, note, ctx);
 }
 
 bool DataBacked(const Pipeline& pipeline, std::span<const u32> vs_ud) {
@@ -241,14 +239,15 @@ bool DataBacked(const Pipeline& pipeline, std::span<const u32> vs_ud) {
     }
     // As StageInlineBuffersBacked for a storage V#: the module reads the data through the
     // guest page table, so every range must be mapped there, or the draw takes the old path.
-    return ForEachRange(pipeline, vs_ud, [](VAddr base, u64 bytes) {
-        return V2Ready::IsReadyRangeBacked(base, bytes);
-    });
+    return ForEachRange(
+        pipeline, vs_ud,
+        [](void*, VAddr base, u64 bytes) { return V2Ready::IsReadyRangeBacked(base, bytes); },
+        nullptr);
 }
 
 namespace {
 bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
-                  const std::function<bool(VAddr, u64)>& visit) {
+                  bool (*visit)(void* ctx, VAddr address, u64 bytes), void* ctx) {
     const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
     if (!fetch.has_value()) {
         return false;
@@ -274,7 +273,7 @@ bool ForEachRange(const Pipeline& pipeline, std::span<const u32> vs_ud,
         if (span > (256ull << 20)) {
             return false;
         }
-        if (!visit(base, span)) {
+        if (!visit(ctx, base, span)) {
             return false;
         }
     }

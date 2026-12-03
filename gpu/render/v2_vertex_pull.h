@@ -70,7 +70,7 @@ void PulledFormat(const Shader::Info& vs, const Shader::Gcn::VertexAttribute& at
 /// draw reads, from the user data it was recorded with (the tables are already Ready roots; this
 /// adds the data). False when a range is unbounded.
 [[nodiscard]] bool NoteReads(const Pipeline& pipeline, std::span<const u32> vs_ud,
-                             const std::function<void(VAddr, u64)>& note,
+                             bool (*note)(void* ctx, VAddr address, u64 bytes), void* ctx,
                              bool include_non_pulled = false);
 
 /// The Ready gate: every vertex range a pulled draw reads is mapped in the guest page table

@@ -52,8 +52,9 @@ inline bool IsMappedFast(u64 lo, u32 bytes) {
         uintptr_t pages[4] = {~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0)};
     };
     static thread_local PageCache cache;
-    const u64 generation =
-        mem->memory_generation ? __atomic_load_n(mem->memory_generation(), __ATOMIC_ACQUIRE) : 0;
+    static const volatile u64* const gen_ptr =
+        mem->memory_generation ? mem->memory_generation() : nullptr;
+    const u64 generation = gen_ptr ? __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) : 0;
     if (generation != cache.generation || (generation & 1) != 0) {
         cache.generation = generation;
         for (auto& cached : cache.pages) {
@@ -108,7 +109,7 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
     // mask comes from the contributor table, so a tampered table cannot leave it canonical.
     address &= BbContributors::OrbisVAddrMask();
     const u32 words = bytes / sizeof(u32);
-    if (address != 0 && BineHost::IsMapped(address, bytes)) {
+    if (address != 0 && IsMappedFast(address, bytes)) {
         std::memcpy(out.data(), reinterpret_cast<const void*>(address), bytes);
         return;
     }
