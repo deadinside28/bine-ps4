@@ -809,19 +809,19 @@ public:
     /// secondaries executed in recording order. One BeginRendering -> executeCommands -> EndRendering
     /// for the whole run, so consecutive spans of one pass do not open a pass each.
     void ExecutePreRecordedSecondaries(const RenderState& bine_state,
-                                       std::vector<vk::CommandBuffer> bine_secondaries,
+                                       std::span<const vk::CommandBuffer> bine_secondaries,
                                        bool bine_resumePass = false);
 
     /// BB_GAME_VK_DIRECT_PREDISPATCH: appends `bine_secondaries` to the pass that is already open
     /// for secondary contents. The caller dispatched their prep rows before this call; an open
     /// contents-secondary pass accepts executeCommands and nothing else.
-    void ExecutePreRecordedInOpenPass(std::vector<vk::CommandBuffer> bine_secondaries);
+    void ExecutePreRecordedInOpenPass(std::span<const vk::CommandBuffer> bine_secondaries);
 
     /// BB_GAME_VK_DIRECT_PREDISPATCH: executes `bine_secondaries` in `bine_state`, reusing the
     /// open secondary-contents instance when it already describes that state, and leaves the pass
     /// open for the next run. The caller has dispatched the prep rows and closed any other pass.
     void ExecutePreRecordedSecondariesKeepOpen(const RenderState& bine_state,
-                                               std::vector<vk::CommandBuffer> bine_secondaries,
+                                               std::span<const vk::CommandBuffer> bine_secondaries,
                                                bool bine_resumePass = false);
 
     /// BB_GAME_VK_DIRECT: a span that belonged to the open pass was refused after the pass was

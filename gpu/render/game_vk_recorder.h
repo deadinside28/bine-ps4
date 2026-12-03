@@ -563,6 +563,7 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
 /// Whether queued prep chunks are dispatched ahead of an open secondary pass
 /// (BB_GAME_VK_DIRECT_PREDISPATCH; on unless set to 0).
 [[nodiscard]] bool PreDispatchEnabled() noexcept;
+[[nodiscard]] bool ExecOptEnabled() noexcept;
 /// Collects slot chunks from already-published spans in the span buckets for lookahead
 /// pre-dispatch (BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD).
 void CollectPublishedPrepChunks(const PrepChunkPool& pool,

@@ -28,6 +28,7 @@
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "render/bindless.h"
 #include "render/game_vk_prep_arena.h"
+#include "render/game_vk_recorder.h"
 #include "render/pass_light.h"
 #include "render/pass_record.h"
 #include "render/pass_pool.h"
@@ -165,7 +166,8 @@ struct State {
     std::atomic<bool> bound_this_pass{false};
     CeTracker ce;
     std::mutex modified_mutex;
-    std::unordered_set<u32> written_targets;
+    std::vector<u32> written_targets;
+    std::vector<u32> collect_ids_scratch;
     std::unordered_set<u32> modified_images;
     std::atomic<bool> modified_images_pending{false};
     std::atomic<bool> written_targets_pending{false};
@@ -173,6 +175,8 @@ struct State {
     /// by-value registry's memo no longer reads it (it keys on the per-image generation).
     std::atomic<u64> written_targets_gen{1};
     std::atomic<u32> registered_image_count{0};
+    static constexpr u32 kRegBitWords = 2048;
+    std::array<std::atomic<u64>, kRegBitWords> reg_bits_fast{};
 
     static constexpr u32 kBackedMemoSlots = 16384;
     std::unique_ptr<std::atomic<u64>[]> backed_memo;
@@ -333,6 +337,9 @@ void EnsureEpochLocked(State& s) {
     std::fill(s.shadow_samplers.begin(), s.shadow_samplers.end(), ReadySamplerEntry{});
     std::fill(s.image_tags.begin(), s.image_tags.end(), VideoCore::ImageId{});
     s.image_refs.clear();
+    for (auto& w : s.reg_bits_fast) {
+        w.store(0, std::memory_order_release);
+    }
     // BB_V2_READY_TSHARP_INDEX: every mirror entry was resolved under the old epoch; the GPU
     // table it described is gone, so drop the keys instead of keeping stale ones forever.
     DropImageIndices();
@@ -345,6 +352,24 @@ void EnsureEpochLocked(State& s) {
     UpdatePendingFlushFlagLocked(s);
 }
 
+static void SetRegBitLocked(State& s, u32 idx, bool on) noexcept {
+    const u32 word = idx >> 6;
+    if (word >= State::kRegBitWords) {
+        return;
+    }
+    const u64 bit = 1ull << (idx & 63u);
+    const u64 cur = s.reg_bits_fast[word].load(std::memory_order_relaxed);
+    s.reg_bits_fast[word].store(on ? (cur | bit) : (cur & ~bit), std::memory_order_release);
+}
+
+static bool IsImageRegisteredFast(const State& s, u32 idx) noexcept {
+    const u32 word = idx >> 6;
+    if (word >= State::kRegBitWords) {
+        return true;
+    }
+    return (s.reg_bits_fast[word].load(std::memory_order_acquire) & (1ull << (idx & 63u))) != 0;
+}
+
 void TagImageLocked(State& s, u32 slot, VideoCore::ImageId image_id) {
     if (const auto old = s.image_tags[slot]; old) {
         auto it = s.image_refs.find(old.index);
@@ -352,12 +377,14 @@ void TagImageLocked(State& s, u32 slot, VideoCore::ImageId image_id) {
             it->second.erase(slot);
             if (it->second.empty()) {
                 s.image_refs.erase(it);
+                SetRegBitLocked(s, old.index, false);
             }
         }
     }
     s.image_tags[slot] = image_id;
     if (image_id) {
         s.image_refs[image_id.index].insert(slot);
+        SetRegBitLocked(s, image_id.index, true);
     }
     s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
 }
@@ -435,9 +462,13 @@ bool GrowImageTableLocked(State& s) {
             s.shadow_images = std::move(new_shadow);
             s.image_tags = std::move(new_tags);
             s.image_refs.clear();
+            for (auto& w : s.reg_bits_fast) {
+                w.store(0, std::memory_order_release);
+            }
             for (u32 slot = 0; slot < s.image_tags.size(); ++slot) {
                 if (s.image_tags[slot]) {
                     s.image_refs[s.image_tags[slot].index].insert(slot);
+                    SetRegBitLocked(s, s.image_tags[slot].index, true);
                 }
             }
             s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
@@ -1985,6 +2016,7 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
     // CPU reference still pushes; an image without slots must not keep the GPU path off.
     GpuPrepNoteImageDeleted();
     s.image_refs.erase(found);
+    SetRegBitLocked(s, image_id.index, false);
     s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
     // BB_V2_READY_TSHARP_INDEX: the GPU entries above are cleared without an epoch change, so
     // the host mirror has to drop the same keys (a stale index would name another image).
@@ -2033,9 +2065,18 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept {
     if (last_id == image_id.index && last_gen == gen) {
         return;
     }
+    if (GameVkDirect::ExecOptEnabled() && !IsImageRegisteredFast(s, image_id.index)) {
+        BbResources::ReadyValues::NoteImageWritten(image_id.index);
+        last_id = image_id.index;
+        last_gen = gen;
+        return;
+    }
     std::scoped_lock lock{s.modified_mutex};
-    const bool inserted = s.written_targets.insert(image_id.index).second;
+    const bool inserted =
+        std::find(s.written_targets.begin(), s.written_targets.end(), image_id.index) ==
+        s.written_targets.end();
     if (inserted) {
+        s.written_targets.push_back(image_id.index);
         // I1, per image: the by-value registry's memo stores the image tag of its T# and that
         // image's write generation, so this bump stales only the memos of the T#s that point at
         // this target. Not gated on a registry switch: the record admission's fold reads these
@@ -2066,28 +2107,30 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
         return;
     }
     State& s = *state;
-    std::unordered_set<u32> ids;
+    s.collect_ids_scratch.clear();
     {
         std::scoped_lock lock{s.modified_mutex};
-        ids.swap(s.written_targets);
+        s.collect_ids_scratch.swap(s.written_targets);
         // The collect consumed the written set: re-arm every thread's write dedup so the next
         // write of a target it already saw is recorded again (as the global generation did when
         // the memo keyed on it).
         s.written_targets_gen.fetch_add(1, std::memory_order_release);
         for (const u32 id : s.modified_images) {
-            ids.insert(id);
+            if (std::find(s.collect_ids_scratch.begin(), s.collect_ids_scratch.end(), id) ==
+                s.collect_ids_scratch.end()) {
+                s.collect_ids_scratch.push_back(id);
+            }
         }
         s.modified_images.clear();
         s.modified_images_pending.store(false, std::memory_order_release);
         s.written_targets_pending.store(false, std::memory_order_release);
     }
-    if (ids.empty()) {
+    if (s.collect_ids_scratch.empty()) {
         return;
     }
     std::scoped_lock lock{s.mutex};
     const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
-    std::unordered_set<PendingImgKey, PendingImgHash> seen;
-    for (const u32 img_index : ids) {
+    for (const u32 img_index : s.collect_ids_scratch) {
         const auto it = s.image_refs.find(img_index);
         if (it == s.image_refs.end()) {
             continue;
@@ -2097,7 +2140,14 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
             if (e.epoch != cur_epoch || (e.flags & ReadyEntryValid) == 0) {
                 continue;
             }
-            if (seen.emplace(PendingImgKey{e.tsharp, e.spec_key}).second) {
+            bool dup = false;
+            for (const auto& existing : out_slots) {
+                if (existing.spec_key == e.spec_key && existing.tsharp == e.tsharp) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
                 out_slots.push_back({e.tsharp, e.spec_key, 0});
             }
         }

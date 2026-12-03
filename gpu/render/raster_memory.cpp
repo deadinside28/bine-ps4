@@ -48,7 +48,8 @@ static bool GpuHolds(VideoCore::BufferCache& cache, VAddr address, u64 size) {
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds,
                             bool wait_ready) {
-    if (!CanExecuteDmaBeforePendingBatch(address, 0, num_bytes, is_gds, false)) {
+    const bool cpu_fill = !is_gds && !GpuHolds(buffer_cache, address, num_bytes);
+    if (!CanExecuteDmaBeforePendingBatch(address, 0, num_bytes, is_gds, false, cpu_fill)) {
         FlushPendingGameVkSpans();
     }
     DrainDrawPipe();
@@ -103,7 +104,8 @@ bool Rasterizer::DmaMayCopyOnCpu(VAddr dst, VAddr src, u32 num_bytes) {
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
-    if (!CanExecuteDmaBeforePendingBatch(dst, src, num_bytes, dst_gds, src_gds)) {
+    const bool cpu_copy = !dst_gds && !src_gds && DmaMayCopyOnCpu(dst, src, num_bytes);
+    if (!CanExecuteDmaBeforePendingBatch(dst, src, num_bytes, dst_gds, src_gds, cpu_copy)) {
         FlushPendingGameVkSpans();
     }
     DrainDrawPipe();

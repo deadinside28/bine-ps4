@@ -1694,12 +1694,14 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                                     gfx_reg_checksum =
                                         HashRegisterPacket(gfx_reg_checksum, span_at, words + 1);
                                 }
-                                if (Header{packet_header}.Opcode() == Op::SetContextReg) {
+                                if (Header{packet_header}.Opcode() == Op::SetContextReg &&
+                                    (hash || words >= 5u)) {
                                     SetContextRegHints(span_at + 1, words);
                                 }
                                 span_at += 1 + words;
                             }
                         }
+                        bool delta_reg_changed = false;
                         for (u32 di = 0; di < span.delta_count; ++di) {
                             const u32 word = span.deltas[di].word;
                             const u32 value = span.deltas[di].value;
@@ -1708,6 +1710,9 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                             }
                             regs.reg_array[word] = value;
                             FastMarkWords(pipe_dirty, gfx_touched, word, 1);
+                            delta_reg_changed = true;
+                        }
+                        if (delta_reg_changed) {
                             ++reg_gen;
                         }
                         if (span.has_index_base != 0 &&

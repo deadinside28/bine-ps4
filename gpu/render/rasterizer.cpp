@@ -493,11 +493,16 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     // Take the run apart before anything below can re-enter this function (BeginRendering and
     // the scheduler's callbacks run inside it).
     PendingGameVkBatch batch = std::move(pending_game_vk);
-    pending_game_vk = {};
+    if (GameVkDirect::ExecOptEnabled()) {
+        pending_game_vk = std::move(spare_game_vk_batch);
+    } else {
+        pending_game_vk = {};
+    }
     pending_game_vk.active = false;
 
-    std::vector<GameVkDirect::SlotChunk> all_chunks;
-    std::vector<vk::CommandBuffer> secondaries;
+    boost::container::small_vector<GameVkDirect::SlotChunk, 16> all_chunks;
+    boost::container::small_vector<vk::CommandBuffer, 16> secondaries;
+    all_chunks.reserve(batch.total_chunks);
     secondaries.reserve(batch.spans.size());
     for (PendingGameVkSpan& span : batch.spans) {
         all_chunks.insert(all_chunks.end(), span.slot_chunks.begin(), span.slot_chunks.end());
@@ -514,6 +519,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         if (!V2ReadyReads::RangesWanted()) {
             return;
         }
+        const GameVkDirect::DirectProfScope bine_prof_nd{GameVkDirect::DirectProf::FlushNoteDraw};
         const u64 tick = scheduler.CurrentTick();
         V2ReadyCeRing::TouchActiveSegments(tick);
         for (const PendingGameVkSpan& span : batch.spans) {
@@ -663,18 +669,18 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         }
     };
     const auto execute_interleaved = [&](bool pre_dispatch_mode, bool initial_resume) {
+        const GameVkDirect::DirectProfScope bine_prof_es{GameVkDirect::DirectProf::FlushExecSec};
         prepare_inline_occlusion_before_pass();
         const bool keep_open = pre_dispatch_mode && !batch.has_inline_occlusion;
         if (batch.occlusion_events.empty()) {
             if (!keep_open) {
-                scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(secondaries),
-                                                        initial_resume);
+                scheduler.ExecutePreRecordedSecondaries(batch.state, secondaries, initial_resume);
             } else if (scheduler.IsRenderingWith(batch.state) &&
                        scheduler.PassIsSecondaryContents()) {
-                scheduler.ExecutePreRecordedInOpenPass(std::move(secondaries));
+                scheduler.ExecutePreRecordedInOpenPass(secondaries);
             } else {
-                scheduler.ExecutePreRecordedSecondariesKeepOpen(
-                    batch.state, std::move(secondaries), initial_resume);
+                scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, secondaries,
+                                                                initial_resume);
             }
             ingest_span_range_occlusion(0, u32(batch.spans.size()));
             return;
@@ -691,17 +697,15 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 }
                 occlusion->SuspendForInlineSpan();
             }
-            std::vector<vk::CommandBuffer> slice(secondaries.begin() + begin_idx,
-                                                 secondaries.begin() + end_idx);
+            const std::span<const vk::CommandBuffer> slice(secondaries.data() + begin_idx,
+                                                           end_idx - begin_idx);
             if (!keep_open) {
-                scheduler.ExecutePreRecordedSecondaries(batch.state, std::move(slice),
-                                                        resume_if_open);
+                scheduler.ExecutePreRecordedSecondaries(batch.state, slice, resume_if_open);
             } else if (scheduler.IsRenderingWith(batch.state) &&
                        scheduler.PassIsSecondaryContents()) {
-                scheduler.ExecutePreRecordedInOpenPass(std::move(slice));
+                scheduler.ExecutePreRecordedInOpenPass(slice);
             } else {
-                scheduler.ExecutePreRecordedSecondariesKeepOpen(
-                    batch.state, std::move(slice), resume_if_open);
+                scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, slice, resume_if_open);
             }
             ingest_span_range_occlusion(begin_idx, end_idx);
             resume_if_open = true;
@@ -814,6 +818,13 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     }
     GameVkDirect::NoteBatchFlushed(u32(batch.spans.size()), batch.total_chunks, dispatch_count);
     GameVkDirect::RetireCompleted(scheduler);
+    if (GameVkDirect::ExecOptEnabled()) {
+        batch.spans.clear();
+        batch.target_images.clear();
+        batch.occlusion_events.clear();
+        batch.active = false;
+        spare_game_vk_batch = std::move(batch);
+    }
 }
 
 // BB_GAME_VK_DIRECT_WRITE_BARRIERS (default on): a span joins an open pass unless a write or an image
@@ -1153,6 +1164,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     };
     RenderState state{};
     {
+        const GameVkDirect::DirectProfScope bine_prof_targets{GameVkDirect::DirectProf::ExecTargets};
         DepthWritePromoteGuard promote_guard{liverpool, span.any_depth_write,
                                              span.any_stencil_test, span.any_stencil_write};
         PrepareRenderState(pipeline, ctx);
@@ -1428,6 +1440,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() ||
         !V2Ready::IsPublishedSeqCovered(span.ready_req_seq) ||
         (!was_rendering_same_pass && V2Ready::HasWrittenTargets())) {
+        const GameVkDirect::DirectProfScope bine_prof_rp{GameVkDirect::DirectProf::ExecReadyPrep};
         // PreparePass returns whether it emitted a coarse barrier (or updated the page table),
         // not whether the tables are ready; a republished written target that needed no layout
         // transition returns false while the span may still run. The epoch re-check below is the
@@ -2599,14 +2612,16 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
 }
 
 bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,
-                                                 bool dst_gds, bool src_gds) noexcept {
+                                                 bool dst_gds, bool src_gds,
+                                                 bool cpu_only_dma) noexcept {
     static const bool defer_prepass_dma = !bb_env_off("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
     if (!pending_game_vk.active) {
         return true;
     }
+    const bool allow_open = cpu_only_dma && GameVkDirect::ExecOptEnabled();
     if (!defer_prepass_dma || dst_gds || src_gds || num_bytes == 0 ||
-        pending_game_vk.in_open_pass || pending_game_vk.has_indirect_barrier ||
-        scheduler.IsRendering()) {
+        pending_game_vk.has_indirect_barrier ||
+        (!allow_open && (pending_game_vk.in_open_pass || scheduler.IsRendering()))) {
         return false;
     }
     boost::container::small_vector<GameVkDirect::DmaAddressRange, 10> target_ranges;
@@ -2640,8 +2655,9 @@ bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_b
         }
     }
     return GameVkDirect::CanDeferDmaBeforeBatch(
-        defer_prepass_dma, pending_game_vk.active, pending_game_vk.in_open_pass,
-        scheduler.IsRendering(), dst, src, num_bytes, dst_gds, src_gds,
+        defer_prepass_dma, pending_game_vk.active,
+        allow_open ? false : pending_game_vk.in_open_pass,
+        allow_open ? false : scheduler.IsRendering(), dst, src, num_bytes, dst_gds, src_gds,
         std::span<const GameVkDirect::DmaAddressRange>{target_ranges.data(), target_ranges.size()},
         std::span<const GameVkDirect::DmaAddressRange>{read_ranges.data(), read_ranges.size()},
         ready_overlaps);

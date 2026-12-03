@@ -39,6 +39,10 @@ enum class Bucket : std::uint8_t {
     WaitCe,
     EventBarrier,
     DmaCopy,
+    ExecTargets,
+    ExecReadyPrep,
+    FlushNoteDraw,
+    FlushExecSec,
     Count
 };
 

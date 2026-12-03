@@ -358,7 +358,8 @@ void Report() noexcept {
             "end_retire",    "end_prep",         "end_submit",     "end_ce",
             "sched_flush",   "queue_submit",     "wait_fence",     "wait_label",
             "wait_regmem",   "wait_ready",       "wait_ce",        "event_barrier",
-            "dma_copy",
+            "dma_copy",      "exec_targets",     "exec_ready_prep","flush_note_draw",
+            "flush_exec_sec",
         }};
         std::printf("Game VK direct profile (5 s):");
         for (u32 i = 0; i < u32(DirectProf::Count); ++i) {
@@ -944,6 +945,11 @@ bool BatchAcrossReadyWork() noexcept {
 
 bool PreDispatchEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH");
+    return enabled;
+}
+
+bool ExecOptEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_EXEC_OPT");
     return enabled;
 }
 

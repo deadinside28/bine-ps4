@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (497)
+## Tuning (498)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -222,6 +222,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_DYN_DIFF` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): emit only changed dynamic-state groups inside each BB_GAME_VK_DIRECT secondary command buffer (first draw in a secondary emits all dynamic state) |
 | `BB_GAME_VK_DIRECT_EARLY_REJECT` | =0 (default 1): reject zero-index and motion_dynamic draws before program fetch/format/pipeline lookups (default: on) |
 | `BB_GAME_VK_DIRECT_EXEC_HASH_EXT` | =0 (default 1 with BB_GAME_VK_DIRECT_STATICS_EXT=1): align HashGamePipelineStaticState, HashDynamicBaseState, and DescribeHashDiff with Path B / EDS3 masking (ignore inactive color_target_mask when color is disabled or no color exports, and ignore clip_space when EDS3 depth_clip_negative_one_to_one is active and Zclip/DepthRange are invariant) |
+| `BB_GAME_VK_DIRECT_EXEC_OPT` | =0 (default 1): optimize TryExecuteSpan/ExecuteGameVkSpan/FlushPendingGameVkSpans/ApplyDelta (unconditional reg_gen hash memo, CPU-only DMA deferral across open passes, ClosedPassMemo target/begin fast path, zero-alloc single-span flush, and coalesced ApplyDelta reg_gen); =0 disables |
 | `BB_GAME_VK_DIRECT_GPU_VB_IB` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 use exact byte ranges instead of 64 KiB BlockShift blocks for HasGpuWrittenInRange, switch GPU-written VBs per-VA (not sticky per-pipeline) to pulled CatalogTwin, and bind GPU-written IBs from GpuMemory mirrors with a compute-to-index barrier |
 | `BB_GAME_VK_DIRECT_HOST_PREP` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 GX recording threads build ReadyGpuDrawRow on host-cached memory during RecordDraw so PreDispatchReadyChunks skips ready_flat_prep.comp dispatches when epochs and buffer-cache snapshot match; falls back to compute prep for multistage, pending admissions, CE overrides, or invalidated chunks (default: off) |
 | `BB_GAME_VK_DIRECT_HOST_PREP_MULTI` | =0 (default 1 with BB_GAME_VK_DIRECT and HostPrepV2): build ReadyGpuMultiDrawRow (HS/DS/GS multistage draws) on host-cached memory during RecordDraw so PreDispatchReadyChunks skips ready_flat_prep.comp dispatches for multistage draws too |

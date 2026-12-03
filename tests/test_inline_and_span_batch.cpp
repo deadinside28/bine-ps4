@@ -655,6 +655,19 @@ void TestDeferPrepassDmaSafety() {
           "5f: defer_enabled=false forces flush");
 }
 
+void TestExecOptContracts() {
+    const std::array<DmaAddressRange, 1> targets{{{0x10000000ull, 0x10200000ull}}};
+    const std::array<DmaAddressRange, 1> reads{{{0x30000000ull, 0x30010000ull}}};
+    // CPU-only DMA passes open-pass flags as false to CanDeferDmaBeforeBatch, while still
+    // rejecting any overlap with active targets or read ranges.
+    Check(CanDeferDmaBeforeBatch(true, true, false, false, 0x40000000ull, 0x41000000ull, 4096u,
+                                 false, false, targets, reads, false),
+          "6a: non-conflicting CPU-only DMA defers without flushing");
+    Check(!CanDeferDmaBeforeBatch(true, true, false, false, 0x10100000ull, 0x41000000ull, 4096u,
+                                  false, false, targets, reads, false),
+          "6b: CPU-only DMA overlapping target still flushes");
+}
+
 } // namespace
 
 int main() {
@@ -663,6 +676,7 @@ int main() {
     TestStaticsRelaxation();
     TestSpanOcclusionWithoutRangeSkip();
     TestDeferPrepassDmaSafety();
-    std::printf("PASS: test_inline_and_span_batch (all 5 suites)\n");
+    TestExecOptContracts();
+    std::printf("PASS: test_inline_and_span_batch (all 6 suites)\n");
     return 0;
 }

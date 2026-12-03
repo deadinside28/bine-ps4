@@ -408,12 +408,11 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     if (span.preamble_regs_delta.empty() && bb_cpu_deck_opt() &&
         rasterizer.TryReusePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
                                                live_dynamic)) {
-        // Reused cached static & dynamic base hashes while pending_game_vk.active and cp.reg_gen
-        // is unchanged.
+        // Reused cached static & dynamic base hashes while cp.reg_gen is unchanged.
     } else {
         live_static = HashGamePipelineStaticState(regs, u32(regs.primitive_type));
         live_dynamic = HashDynamicBaseState(regs);
-        if (bb_cpu_deck_opt()) {
+        if (span.preamble_regs_delta.empty() && bb_cpu_deck_opt()) {
             rasterizer.NotePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
                                                live_dynamic);
         }
