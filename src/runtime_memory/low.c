@@ -125,12 +125,24 @@ void *runtime_low_map(size_t size, int prot) {
     write_lock();
     void *p=MAP_FAILED;
     low_next=align_up(low_next,granule);
-    while (low_next+size<=USER_MIN) {
 #if defined(__APPLE__) && defined(__aarch64__)
-        /* The reserved range is this process's alone: the bump pointer keeps blocks apart. */
-        if (low_reserved) p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);
-        else
+    if (low_reserved) {
+        /* The reserved range is this process's alone: the bump pointer keeps blocks apart, and one
+         * attempt decides (a refusal is about the request, not something already there; retrying
+         * further on would walk the whole range). The game's code never runs on the host (bbcpu
+         * translates it) and macOS refuses pages both writable and executable: executable
+         * requests get readable host pages and are registered with bbcpu as guest code. */
+        if (low_next+size<=USER_MIN) {
+            const int host_prot=(prot&PROT_EXEC) ? (prot&~PROT_EXEC)|PROT_READ : prot;
+            p=mmap((void *)low_next,size,host_prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);
+            if (p!=MAP_FAILED) {
+                low_next=align_up(low_next+size+PAGE,granule); /* unmapped gap catches overruns */
+                if (prot&PROT_EXEC) bbcpu_add_guest_code((uintptr_t)p,size);
+            }
+        }
+    } else
 #endif
+    while (low_next+size<=USER_MIN) {
         p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
         low_next=align_up(low_next+size+PAGE,granule); /* unmapped gap catches overruns */
         if (p!=MAP_FAILED) break;
