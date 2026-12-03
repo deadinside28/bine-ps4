@@ -7,6 +7,9 @@
 
 #include "bbport_map_near.h"
 #include "bbport_guest_code_hooks.h"
+#if defined(__aarch64__)
+#include "bbcpu.h" // bbcpu_invalidate: the game's code runs in bbcpu on arm64
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -106,12 +109,21 @@ void WriteCode(std::uint8_t* code, const std::uint8_t* bytes, std::size_t size) 
     auto* first = reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(code) &
                                                   ~std::uintptr_t(page - 1));
     const std::size_t span = (code + size) - first;
+#if defined(__aarch64__)
+    // Native arm64: the game's code is data to bbcpu (never executed by the host, and macOS
+    // refuses pages both writable and executable), and its translations of these bytes go.
+    mprotect(first, span, PROT_READ | PROT_WRITE);
+#else
     mprotect(first, span, PROT_READ | PROT_WRITE | PROT_EXEC);
+#endif
     // The jump's last four bytes first, its opcode last: a thread running here meanwhile meets
     // either the old instruction or the whole jump.
     std::memcpy(code + 1, bytes + 1, size - 1);
     __atomic_store_n(code, bytes[0], __ATOMIC_SEQ_CST);
     mprotect(first, span, GuestCodeProtection());
+#if defined(__aarch64__)
+    bbcpu_invalidate(reinterpret_cast<std::uintptr_t>(code), size);
+#endif
 }
 
 std::atomic<bool> code_writable{false};
@@ -119,8 +131,13 @@ std::atomic<bool> code_writable{false};
 } // namespace
 
 int GuestCodeProtection() {
+#if defined(__aarch64__)
+    // Native arm64: bbcpu reads the game's code; the host never executes it.
+    return code_writable.load(std::memory_order_acquire) ? PROT_READ | PROT_WRITE : PROT_READ;
+#else
     return code_writable.load(std::memory_order_acquire) ? PROT_READ | PROT_WRITE | PROT_EXEC
                                                          : PROT_READ | PROT_EXEC;
+#endif
 }
 
 

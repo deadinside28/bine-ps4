@@ -136,6 +136,14 @@ std::uint32_t FindHostType(std::uint32_t bits) {
             return i;
         }
     }
+    // Unified memory (Apple Silicon through MoltenVK): every host-visible type is device-local
+    // too, so the passes above find none; a host-visible type is then taken as it is.
+    for (std::uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
+        const auto flags = memory_properties.memoryTypes[i].propertyFlags;
+        if ((bits & (1u << i)) && (flags & vk::MemoryPropertyFlagBits::eHostVisible) && TypeAllowed(flags)) {
+            return i;
+        }
+    }
     return ~0u;
 }
 

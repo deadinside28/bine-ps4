@@ -199,7 +199,15 @@ static void protect(void *p, size_t size, unsigned flags) {
                                             ((flags & 1) ? PROT_EXEC : 0));
 #else
     int mode = ((flags & 4) ? PROT_READ : 0) | ((flags & 2) ? PROT_WRITE : 0) | ((flags & 1) ? PROT_EXEC : 0);
-    if (mprotect(p, size, mode)) fail("mprotect failed");
+#if defined(__aarch64__)
+    /* Native arm64: the game's code never runs on the host (bbcpu translates it), and macOS refuses
+     * pages that are writable and executable at once (W^X): the host pages get read access instead
+     * of execute. The low range's table keeps the game's own protection (runtime_memory_low_info). */
+    const int host_mode = (flags & 1) ? (mode & ~PROT_EXEC) | PROT_READ : mode;
+#else
+    const int host_mode = mode;
+#endif
+    if (mprotect(p, size, host_mode)) fail("mprotect failed");
     runtime_low_protect((uintptr_t)p, size, mode);
 #endif
 }
