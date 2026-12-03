@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <tuple>
+#include <utility>
 
 #include "gcn/regs_targets.h"
 #include "render/game_vk_dirty_cache.h"
@@ -253,7 +254,66 @@ u32 StencilReference(bool op, Gcn::CompareFunc func, const Gcn::StencilRefMask& 
 
 } // namespace
 
+namespace {
+
+struct MergedSnapshotSpan {
+    u32 reg_offset;
+    u32 slot_offset;
+    u32 word_count;
+};
+
+consteval std::size_t CountMergedSnapshotSpans() noexcept {
+    std::size_t count = 0;
+    u32 prev_last = ~0u;
+    for (const SnapshotRange& r : kSnapshotRanges) {
+        if (count == 0 || r.first != prev_last) {
+            ++count;
+        }
+        prev_last = r.last;
+    }
+    return count;
+}
+
+inline constexpr std::size_t kMergedSnapshotSpanCount = CountMergedSnapshotSpans();
+
+consteval std::array<MergedSnapshotSpan, kMergedSnapshotSpanCount>
+BuildMergedSnapshotSpans() noexcept {
+    std::array<MergedSnapshotSpan, kMergedSnapshotSpanCount> out{};
+    std::size_t idx = 0;
+    u32 slot = 0;
+    for (const SnapshotRange& r : kSnapshotRanges) {
+        const u32 len = r.last - r.first;
+        if (idx > 0 && out[idx - 1].reg_offset + out[idx - 1].word_count == r.first) {
+            out[idx - 1].word_count += len;
+        } else {
+            out[idx++] = MergedSnapshotSpan{r.first, slot, len};
+        }
+        slot += len;
+    }
+    return out;
+}
+
+inline constexpr auto kMergedSnapshotSpans = BuildMergedSnapshotSpans();
+
+[[nodiscard]] inline bool SnapshotSpanFastEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_SPAN_FAST");
+    return on;
+}
+
+} // namespace
+
 void CaptureRegSnapshot(const Gcn::Regs& regs, PipelineRegSnapshot& out) noexcept {
+    if (SnapshotSpanFastEnabled()) {
+        const u32* const __restrict src = regs.reg_array.data();
+        u32* const __restrict dst = out.words.data();
+        [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
+            (std::memcpy(dst + kMergedSnapshotSpans[Is].slot_offset,
+                         src + kMergedSnapshotSpans[Is].reg_offset,
+                         kMergedSnapshotSpans[Is].word_count * sizeof(u32)),
+             ...);
+        }(std::make_index_sequence<kMergedSnapshotSpanCount>{});
+        return;
+    }
     u32 slot = 0;
     for (const SnapshotRange& range : kSnapshotRanges) {
         for (u32 word = range.first; word < range.last; ++word) {
@@ -263,6 +323,17 @@ void CaptureRegSnapshot(const Gcn::Regs& regs, PipelineRegSnapshot& out) noexcep
 }
 
 void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept {
+    if (SnapshotSpanFastEnabled()) {
+        const u32* const __restrict src = snap.words.data();
+        u32* const __restrict out = dst.reg_array.data();
+        [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
+            (std::memcpy(out + kMergedSnapshotSpans[Is].reg_offset,
+                         src + kMergedSnapshotSpans[Is].slot_offset,
+                         kMergedSnapshotSpans[Is].word_count * sizeof(u32)),
+             ...);
+        }(std::make_index_sequence<kMergedSnapshotSpanCount>{});
+        return;
+    }
     u32 slot = 0;
     for (const SnapshotRange& range : kSnapshotRanges) {
         for (u32 word = range.first; word < range.last; ++word) {

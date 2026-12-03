@@ -236,7 +236,7 @@ enum class StaticsMismatchKind : u32 {
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept;
 [[nodiscard]] inline bool ExecHashExtEnabled() noexcept;
 [[nodiscard]] inline bool UnusedDepthMatchEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_UNUSED_DEPTH_MATCH");
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_UNUSED_DEPTH_MATCH");
     return enabled;
 }
 

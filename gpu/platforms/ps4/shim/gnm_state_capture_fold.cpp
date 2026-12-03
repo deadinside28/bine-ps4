@@ -663,6 +663,7 @@ void AdvanceSummaryCursor(CaptureGen& gen, u64 end) {
 
 void FoldSubmissionWords(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
                          ReadyLookup ready_lookup, SkipDrawFn skip_draw = nullptr) {
+    FlushShadowLibTickets();
     const u64 t0 = __rdtsc();
     capture_submissions.fetch_add(1, std::memory_order_relaxed);
     const u64 lo = guest_dcb;

@@ -776,7 +776,7 @@ bool ShadowSkipEnabled() noexcept {
 }
 
 bool SpanOccEdgeFixEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SPAN_OCC_EDGE_FIX");
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SPAN_OCC_EDGE_FIX");
     return enabled;
 }
 

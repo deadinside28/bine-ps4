@@ -305,7 +305,7 @@ void CommandProcessor::ApplyGraphicsRegisterPacket(Regs& regs, const u32* packet
 // ---- Thread ----------------------------------------------------------------------------------
 
 bool SubmitCoalesceEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_SUBMIT_COALESCE");
+    static const bool enabled = bb_env_on("BB_SUBMIT_COALESCE");
     return enabled;
 }
 

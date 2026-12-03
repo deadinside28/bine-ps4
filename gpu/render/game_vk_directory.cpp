@@ -266,7 +266,7 @@ bool ClipSpaceDualEnabled() noexcept {
     if (ov >= 0) {
         return ov != 0;
     }
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_CLIP_SPACE_DUAL");
+    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_CLIP_SPACE_DUAL");
     return enabled;
 }
 

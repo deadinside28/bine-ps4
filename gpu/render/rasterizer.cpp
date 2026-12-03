@@ -2614,7 +2614,7 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
 bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,
                                                  bool dst_gds, bool src_gds,
                                                  bool cpu_only_dma) noexcept {
-    static const bool defer_prepass_dma = !bb_env_off("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
+    static const bool defer_prepass_dma = bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
     if (!pending_game_vk.active) {
         return true;
     }

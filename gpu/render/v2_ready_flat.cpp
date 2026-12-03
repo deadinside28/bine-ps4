@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -164,6 +165,11 @@ void CacheStore(RangeSet& set, u32 index, const ResolveKey& key, u64 base, u64 e
 /// would let a later write change what the queued draw reads. The slab is dropped when it is full
 /// and the next draw carves a new one; the ring's section holds the old one until the GPU is done
 /// with the draws that read it.
+[[nodiscard]] inline bool FlatVsharpFastEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_V2_READY_FLAT_VSHARP_FAST");
+    return on;
+}
+
 struct ThreadState {
     u8* data = nullptr;
     u64 offset = 0;
@@ -174,8 +180,32 @@ struct ThreadState {
     u64 lap = 0;
     u64 tick = 0;
     u32 rows = 0;
+    u32 stat_batches = 0;
+    u64 pending_hits = 0;
+    u64 pending_roots = 0;
+    u64 pending_vsharp = 0;
     std::unique_ptr<RangeSet> windows;
     std::unique_ptr<RangeSet> large;
+
+    void FlushStats() noexcept {
+        if (pending_hits != 0) {
+            BbStats::v2_ready_flat_memo_hits.fetch_add(pending_hits, std::memory_order_relaxed);
+            pending_hits = 0;
+        }
+        if (pending_roots != 0) {
+            BbStats::v2_ready_flat_roots.fetch_add(pending_roots, std::memory_order_relaxed);
+            pending_roots = 0;
+        }
+        if (pending_vsharp != 0) {
+            BbStats::v2_ready_flat_vsharp.fetch_add(pending_vsharp, std::memory_order_relaxed);
+            pending_vsharp = 0;
+        }
+        stat_batches = 0;
+    }
+
+    ~ThreadState() {
+        FlushStats();
+    }
 };
 
 thread_local std::unique_ptr<ThreadState> thread_state;
@@ -281,6 +311,28 @@ VAddr RootAddress(std::span<const u32> ud, u32 root) noexcept {
     return (u64(ud[root]) | (u64(ud[root + 1] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFull;
 }
 
+inline void RecordRowStats(const RowContext& ctx) noexcept {
+    if (FlatVsharpFastEnabled() && thread_state) {
+        ThreadState& t = *thread_state;
+        t.pending_hits += ctx.hits;
+        t.pending_roots += ctx.roots;
+        t.pending_vsharp += ctx.vsharp;
+        if (++t.stat_batches >= 256u) {
+            t.FlushStats();
+        }
+        return;
+    }
+    if (ctx.hits != 0) {
+        BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
+    }
+    if (ctx.roots != 0) {
+        BbStats::v2_ready_flat_roots.fetch_add(ctx.roots, std::memory_order_relaxed);
+    }
+    if (ctx.vsharp != 0) {
+        BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
+    }
+}
+
 void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
                std::span<u64> out, u32& ce_redirects, bool allow_ce_ring = true) noexcept {
     const u16 mask = pipeline.ReadyRootMask(stage);
@@ -290,6 +342,36 @@ void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<c
         return;
     }
     const bool ce_enabled = allow_ce_ring && V2ReadyCeRing::Enabled();
+    if (FlatVsharpFastEnabled()) {
+        const u32 limit = static_cast<u32>(std::min(out.size(), bytes.size()));
+        u32 bits = mask;
+        if (limit < 16u) {
+            bits &= (1u << limit) - 1u;
+        }
+        while (bits != 0u) {
+            const u32 root = static_cast<u32>(std::countr_zero(bits));
+            bits &= bits - 1u;
+            if (bytes[root] == 0) {
+                continue;
+            }
+            const VAddr addr = RootAddress(ud, root);
+            u64 bda = 0;
+            if (ce_enabled && ce_redirects < 6 && (ce_const_mask & (1u << root)) != 0) {
+                bda = V2ReadyCeRing::Lookup(addr, bytes[root], 0);
+                if (bda != 0) {
+                    ++ce_redirects;
+                }
+            }
+            if (bda == 0) {
+                bda = ResolveBda(ctx, addr, bytes[root]);
+            }
+            out[root] = bda;
+            if (bda != 0) {
+                ++ctx.roots;
+            }
+        }
+        return;
+    }
     for (u32 root = 0; root < out.size() && root < bytes.size(); ++root) {
         if ((mask & (1u << root)) == 0 || bytes[root] == 0) {
             continue;
@@ -312,47 +394,66 @@ void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<c
     }
 }
 
+void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descriptor,
+                   std::span<const u32> ud, std::span<ReadyFlatBufferSlot> out,
+                   std::span<ReadyFlatBufferSlot> out_ext) noexcept {
+    if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+        return;
+    }
+    const u32 slot = descriptor.table_index;
+    ReadyFlatBufferSlot* dst_slot = nullptr;
+    if (slot < out.size()) {
+        dst_slot = &out[slot];
+    } else if (slot < out.size() + out_ext.size()) {
+        dst_slot = &out_ext[slot - out.size()];
+    } else {
+        return;
+    }
+    std::array<u32, 8> words{};
+    if (!V2BindTables::Resolve(descriptor, ud, words)) {
+        return;
+    }
+    Gcn::Buffer sharp;
+    std::memcpy(&sharp, words.data(), sizeof(sharp));
+    const u64 size = sharp.GetSize();
+    if (size == 0 || size > BbLayer::WholeLimit) {
+        return;
+    }
+    const u32 resolved_dwords = static_cast<u32>(std::min<u64>(size >> 2, 0xFFFFFFull));
+    if (resolved_dwords == 0) {
+        return;
+    }
+    const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, size);
+    if (bda == 0) {
+        return;
+    }
+    ReadyFlatBufferSlot& slot_out = *dst_slot;
+    slot_out.bda_lo = u32(bda);
+    slot_out.bda_hi = u32(bda >> 32);
+    slot_out.d0 = words[0];
+    // Low 8 address bits in 0..7; resolved dword count (non-zero = filled) in 8..31.
+    slot_out.d1_tag = (words[1] & 0xFFu) | (resolved_dwords << 8);
+    ++ctx.vsharp;
+}
+
 void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
                 std::span<ReadyFlatBufferSlot> out,
                 std::span<ReadyFlatBufferSlot> out_ext = {}) noexcept {
-    for (const auto& descriptor : pipeline.V2Descriptors(stage)) {
-        if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
-            continue;
+    const auto descriptors = pipeline.V2Descriptors(stage);
+    if (descriptors.empty()) {
+        return;
+    }
+    if (FlatVsharpFastEnabled()) {
+        const auto& non_image = pipeline.GetV2StageSummary(stage).non_image_descriptors;
+        for (const u16 idx : non_image) {
+            if (idx < descriptors.size()) {
+                FillVSharpOne(ctx, descriptors[idx], ud, out, out_ext);
+            }
         }
-        const u32 slot = descriptor.table_index;
-        ReadyFlatBufferSlot* dst_slot = nullptr;
-        if (slot < out.size()) {
-            dst_slot = &out[slot];
-        } else if (slot < out.size() + out_ext.size()) {
-            dst_slot = &out_ext[slot - out.size()];
-        } else {
-            continue;
-        }
-        std::array<u32, 8> words{};
-        if (!V2BindTables::Resolve(descriptor, ud, words)) {
-            continue;
-        }
-        Gcn::Buffer sharp;
-        std::memcpy(&sharp, words.data(), sizeof(sharp));
-        const u64 size = sharp.GetSize();
-        if (size == 0 || size > BbLayer::WholeLimit) {
-            continue;
-        }
-        const u32 resolved_dwords = static_cast<u32>(std::min<u64>(size >> 2, 0xFFFFFFull));
-        if (resolved_dwords == 0) {
-            continue;
-        }
-        const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, size);
-        if (bda == 0) {
-            continue;
-        }
-        ReadyFlatBufferSlot& slot_out = *dst_slot;
-        slot_out.bda_lo = u32(bda);
-        slot_out.bda_hi = u32(bda >> 32);
-        slot_out.d0 = words[0];
-        // Low 8 address bits in 0..7; resolved dword count (non-zero = filled) in 8..31.
-        slot_out.d1_tag = (words[1] & 0xFFu) | (resolved_dwords << 8);
-        ++ctx.vsharp;
+        return;
+    }
+    for (const auto& descriptor : descriptors) {
+        FillVSharpOne(ctx, descriptor, ud, out, out_ext);
     }
 }
 
@@ -532,15 +633,7 @@ bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline
     FillVSharp(ctx, pipeline, vertex, vs_ud, out.vs_vsharp, vs_ext);
     FillVSharp(ctx, pipeline, fragment, ps_ud, out.ps_vsharp, ps_ext);
     FillPullAttrs(ctx, pipeline, vs_ud, pull);
-    if (ctx.hits != 0) {
-        BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
-    }
-    if (ctx.roots != 0) {
-        BbStats::v2_ready_flat_roots.fetch_add(ctx.roots, std::memory_order_relaxed);
-    }
-    if (ctx.vsharp != 0) {
-        BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
-    }
+    RecordRowStats(ctx);
     bool pull_ok = false;
     for (const auto& entry : pull) {
         pull_ok = pull_ok || entry.valid != 0;
@@ -661,15 +754,7 @@ bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
         FillRoots(ctx, pipeline, u32(sw), dst.ud, dst.root_bda, ce_redirects);
         FillVSharp(ctx, pipeline, u32(sw), dst.ud, dst.vsharp);
     }
-    if (ctx.hits != 0) {
-        BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
-    }
-    if (ctx.roots != 0) {
-        BbStats::v2_ready_flat_roots.fetch_add(ctx.roots, std::memory_order_relaxed);
-    }
-    if (ctx.vsharp != 0) {
-        BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
-    }
+    RecordRowStats(ctx);
     return true;
 }
 
@@ -726,15 +811,7 @@ bool BuildMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
         FillVSharp(ctx, pipeline, u32(sw), dst.ud, dst.vsharp);
     }
     FillPullAttrs(ctx, pipeline, vs_ud, pull);
-    if (ctx.hits != 0) {
-        BbStats::v2_ready_flat_memo_hits.fetch_add(ctx.hits, std::memory_order_relaxed);
-    }
-    if (ctx.roots != 0) {
-        BbStats::v2_ready_flat_roots.fetch_add(ctx.roots, std::memory_order_relaxed);
-    }
-    if (ctx.vsharp != 0) {
-        BbStats::v2_ready_flat_vsharp.fetch_add(ctx.vsharp, std::memory_order_relaxed);
-    }
+    RecordRowStats(ctx);
     return true;
 }
 

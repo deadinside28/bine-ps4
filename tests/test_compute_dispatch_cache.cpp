@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 #include <unordered_map>
@@ -473,6 +474,11 @@ void TestPartialMaskSpreadAcrossSets() {
 } // namespace
 
 int main() {
+    setenv("BB_DIRECT_COMPUTE", "1", 1);
+    setenv("BB_DIRECT_COMPUTE_FAST", "1", 1);
+    setenv("BB_DIRECT_COMPUTE_V2_CACHE", "1", 1);
+    setenv("BB_COMPUTE_MEMO_ALL", "1", 1);
+    setenv("BB_COPY_RANGES_SINGLE_PASS", "1", 1);
     TestCopySummarySinglePass();
     TestDirtyMaskScalarPushAndSrtInvalidation();
     TestComputeSpecWitnessAndCodeEpoch();

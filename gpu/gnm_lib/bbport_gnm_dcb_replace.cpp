@@ -3,6 +3,7 @@
 // DispatchCommandBuffer methods.
 #include "gnm_lib/bbport_gnm_dcb_replace.h"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +42,110 @@ std::atomic<u64> g_fallback_overflow_calls{0};
 std::atomic<u64> g_fallback_unsupported_calls{0};
 std::atomic<u64> g_pm4_bytes_emitted{0};
 std::atomic<u64> g_pm4_bytes_elided{0};
+
+constexpr u32 kReplaceStatSlots = 64u;
+
+struct alignas(64) ReplaceStatSlot {
+    std::atomic<bool> in_use{false};
+    std::atomic<u64> replaced_calls{0};
+    std::atomic<u64> pm4_bytes_emitted{0};
+    std::atomic<u64> pm4_bytes_elided{0};
+};
+
+std::array<std::atomic<ReplaceStatSlot*>, kReplaceStatSlots> g_replace_stat_pool{};
+std::atomic<u32> g_replace_stat_bound{0};
+constinit thread_local ReplaceStatSlot* tls_replace_stat_slot = nullptr;
+
+[[nodiscard]] inline bool ReplaceTicketOptEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GNM_LIB_TICKET_OPT");
+    return enabled;
+}
+
+[[gnu::noinline]] ReplaceStatSlot* AcquireReplaceStatSlotSlow() noexcept {
+    struct SlotExitGuard {
+        ReplaceStatSlot* slot = nullptr;
+        ~SlotExitGuard() {
+            if (slot != nullptr) {
+                const u64 calls = slot->replaced_calls.exchange(0, std::memory_order_relaxed);
+                const u64 emitted = slot->pm4_bytes_emitted.exchange(0, std::memory_order_relaxed);
+                const u64 elided = slot->pm4_bytes_elided.exchange(0, std::memory_order_relaxed);
+                if (calls != 0) {
+                    g_replaced_calls.fetch_add(calls, std::memory_order_relaxed);
+                }
+                if (emitted != 0) {
+                    g_pm4_bytes_emitted.fetch_add(emitted, std::memory_order_relaxed);
+                }
+                if (elided != 0) {
+                    g_pm4_bytes_elided.fetch_add(elided, std::memory_order_relaxed);
+                }
+                tls_replace_stat_slot = nullptr;
+                slot->in_use.store(false, std::memory_order_release);
+            }
+        }
+    };
+    thread_local SlotExitGuard guard;
+    for (u32 i = 0; i < kReplaceStatSlots; ++i) {
+        ReplaceStatSlot* slot = g_replace_stat_pool[i].load(std::memory_order_acquire);
+        if (slot == nullptr) {
+            auto* fresh = new ReplaceStatSlot{};
+            ReplaceStatSlot* expected = nullptr;
+            if (g_replace_stat_pool[i].compare_exchange_strong(
+                    expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                slot = fresh;
+                u32 prev = g_replace_stat_bound.load(std::memory_order_relaxed);
+                while (prev < i + 1u &&
+                       !g_replace_stat_bound.compare_exchange_weak(
+                           prev, i + 1u, std::memory_order_release, std::memory_order_relaxed)) {
+                }
+            } else {
+                delete fresh;
+                slot = expected;
+            }
+        }
+        if (!slot->in_use.exchange(true, std::memory_order_acq_rel)) {
+            tls_replace_stat_slot = slot;
+            guard.slot = slot;
+            return slot;
+        }
+    }
+    return nullptr;
+}
+
+inline void AddReplaceStats(u64 calls, u64 emitted_bytes, u64 elided_bytes) noexcept {
+    if (ReplaceTicketOptEnabled()) {
+        ReplaceStatSlot* slot = tls_replace_stat_slot;
+        if (slot == nullptr) [[unlikely]] {
+            slot = AcquireReplaceStatSlotSlow();
+        }
+        if (slot != nullptr) [[likely]] {
+            if (calls != 0) {
+                slot->replaced_calls.store(
+                    slot->replaced_calls.load(std::memory_order_relaxed) + calls,
+                    std::memory_order_relaxed);
+            }
+            if (emitted_bytes != 0) {
+                slot->pm4_bytes_emitted.store(
+                    slot->pm4_bytes_emitted.load(std::memory_order_relaxed) + emitted_bytes,
+                    std::memory_order_relaxed);
+            }
+            if (elided_bytes != 0) {
+                slot->pm4_bytes_elided.store(
+                    slot->pm4_bytes_elided.load(std::memory_order_relaxed) + elided_bytes,
+                    std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+    if (calls != 0) {
+        g_replaced_calls.fetch_add(calls, std::memory_order_relaxed);
+    }
+    if (emitted_bytes != 0) {
+        g_pm4_bytes_emitted.fetch_add(emitted_bytes, std::memory_order_relaxed);
+    }
+    if (elided_bytes != 0) {
+        g_pm4_bytes_elided.fetch_add(elided_bytes, std::memory_order_relaxed);
+    }
+}
 
 [[nodiscard]] ReplaceMode ParseReplaceEnvMode() noexcept {
     const char* v = bb_env("BB_GNM_DCB_REPLACE");
@@ -147,14 +252,11 @@ inline void NoteLibTicket(u64 cmdptr) noexcept {
 }
 
 inline void NoteReplaced(u32 packet_bytes, bool elided) noexcept {
-    g_replaced_calls.fetch_add(1, std::memory_order_relaxed);
     if (elided) {
-        g_pm4_bytes_elided.fetch_add(packet_bytes, std::memory_order_relaxed);
-        if (NopGuardEnabled() && packet_bytes >= 8u) {
-            g_pm4_bytes_emitted.fetch_add(8u, std::memory_order_relaxed);
-        }
+        const u64 guard_bytes = (NopGuardEnabled() && packet_bytes >= 8u) ? 8u : 0u;
+        AddReplaceStats(1u, guard_bytes, packet_bytes);
     } else {
-        g_pm4_bytes_emitted.fetch_add(packet_bytes, std::memory_order_relaxed);
+        AddReplaceStats(1u, packet_bytes, 0u);
     }
 }
 
@@ -427,16 +529,35 @@ bool ShouldReplaceMethod(const char* name) noexcept {
 }
 
 Stats GetStats() noexcept {
+    u64 replaced = g_replaced_calls.load(std::memory_order_relaxed);
+    u64 emitted = g_pm4_bytes_emitted.load(std::memory_order_relaxed);
+    u64 elided = g_pm4_bytes_elided.load(std::memory_order_relaxed);
+    const u32 bound = g_replace_stat_bound.load(std::memory_order_acquire);
+    for (u32 i = 0; i < bound; ++i) {
+        if (const ReplaceStatSlot* slot = g_replace_stat_pool[i].load(std::memory_order_acquire)) {
+            replaced += slot->replaced_calls.load(std::memory_order_relaxed);
+            emitted += slot->pm4_bytes_emitted.load(std::memory_order_relaxed);
+            elided += slot->pm4_bytes_elided.load(std::memory_order_relaxed);
+        }
+    }
     return Stats{
-        .replaced_calls = g_replaced_calls.load(std::memory_order_relaxed),
+        .replaced_calls = replaced,
         .fallback_overflow_calls = g_fallback_overflow_calls.load(std::memory_order_relaxed),
         .fallback_unsupported_calls = g_fallback_unsupported_calls.load(std::memory_order_relaxed),
-        .pm4_bytes_emitted = g_pm4_bytes_emitted.load(std::memory_order_relaxed),
-        .pm4_bytes_elided = g_pm4_bytes_elided.load(std::memory_order_relaxed),
+        .pm4_bytes_emitted = emitted,
+        .pm4_bytes_elided = elided,
     };
 }
 
 void ResetStatsForTest() noexcept {
+    const u32 bound = g_replace_stat_bound.load(std::memory_order_acquire);
+    for (u32 i = 0; i < bound; ++i) {
+        if (ReplaceStatSlot* slot = g_replace_stat_pool[i].load(std::memory_order_acquire)) {
+            slot->replaced_calls.store(0, std::memory_order_relaxed);
+            slot->pm4_bytes_emitted.store(0, std::memory_order_relaxed);
+            slot->pm4_bytes_elided.store(0, std::memory_order_relaxed);
+        }
+    }
     g_replaced_calls.store(0, std::memory_order_relaxed);
     g_fallback_overflow_calls.store(0, std::memory_order_relaxed);
     g_fallback_unsupported_calls.store(0, std::memory_order_relaxed);
@@ -632,8 +753,7 @@ Outcome __attribute__((sysv_abi)) ReplaceAllocateFast(u64, const Core::FastEntry
     pkt[0] = 0xC0001000u | ((total_dwords - 2u) << 16);
     pkt[1] = kHintNopMagic;
     CommitCommandPtr(cb_ptr, new_cmdptr);
-    g_replaced_calls.fetch_add(1, std::memory_order_relaxed);
-    g_pm4_bytes_emitted.fetch_add(8u, std::memory_order_relaxed);
+    AddReplaceStats(1u, 8u, 0u);
     return Replaced(slice);
 }
 
@@ -1497,8 +1617,7 @@ ReplaceCcbAllocateCpRamWriteFast(u64, const Core::FastEntryArgs* a) {
     pkt[0] = MakeType3(BbCp::Op::WriteConstRam, 1u + dw_size);
     pkt[1] = byte_off;
     CommitCommandPtr(a->rdi, cmdptr + kBytes);
-    g_replaced_calls.fetch_add(1, std::memory_order_relaxed);
-    g_pm4_bytes_emitted.fetch_add(8u, std::memory_order_relaxed);
+    AddReplaceStats(1u, 8u, 0u);
     return Replaced(cmdptr + 8u);
 }
 

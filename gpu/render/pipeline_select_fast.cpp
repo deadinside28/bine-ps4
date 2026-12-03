@@ -357,6 +357,11 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         ForgetRemembered();
     }
     const auto& regs = liverpool->regs;
+    static const bool memo_fast = !bb_env_off("BB_PIPELINE_MEMO_FAST");
+    static const bool memo_why = bb_env_on("BB_PIPELINE_MEMO_WHY") != 0;
+    if (memo_fast && !memo_why && regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs) {
+        return nullptr;
+    }
     select_key = select_regs->Update(regs, liverpool->pipe_dirty);
     // Only the plain vertex-fragment configuration is remembered (RememberSelection): a geometry
     // or tessellation pass could only miss here, so it is not probed and does not count against

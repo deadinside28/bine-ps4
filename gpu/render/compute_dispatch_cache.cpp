@@ -78,27 +78,27 @@ void CoarsenMergedAddrSize(const CopyRangeList& fine_addr_size, u64 coarse_gap,
 } // namespace
 
 bool DirectComputeEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_DIRECT_COMPUTE");
+    static const bool enabled = bb_env_on("BB_DIRECT_COMPUTE");
     return enabled;
 }
 
 bool DirectComputeFastEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_DIRECT_COMPUTE_FAST");
+    static const bool enabled = bb_env_on("BB_DIRECT_COMPUTE_FAST");
     return enabled;
 }
 
 bool DirectComputeV2CacheEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_DIRECT_COMPUTE_V2_CACHE");
+    static const bool enabled = bb_env_on("BB_DIRECT_COMPUTE_V2_CACHE");
     return enabled;
 }
 
 bool ComputeMemoAllEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_COMPUTE_MEMO_ALL");
+    static const bool enabled = bb_env_on("BB_COMPUTE_MEMO_ALL");
     return enabled;
 }
 
 bool CopyRangesSinglePassEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_COPY_RANGES_SINGLE_PASS");
+    static const bool enabled = bb_env_on("BB_COPY_RANGES_SINGLE_PASS");
     return enabled;
 }
 

@@ -1331,7 +1331,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 const auto dma = DmaData::From(body);
                 static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
                 static const bool defer_prepass_dma =
-                    !bb_env_off("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
+                    bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
                 const bool noop_dma = dma.DstLow() == 0x3022C || IsNoOpDmaData(body, bw);
                 const bool keep_open =
                     keep_dma && (IsNoOpDmaData(body, bw) ||
@@ -1832,7 +1832,7 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                         // flush only if the range hazards an active target or accumulated read.
                         static const bool keep_dma = !bb_env_off("BB_GAME_VK_DIRECT_BATCH_KEEP_DMA");
                         static const bool defer_prepass_dma =
-                            !bb_env_off("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
+                            bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA");
                         const bool mem_dma = defer_prepass_dma && words >= 5u &&
                                              DmaData::From(body, words).DstIsMemory() &&
                                              !DmaData::From(body, words).DstRegister();

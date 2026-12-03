@@ -1197,6 +1197,7 @@ void Reset() {
     probe_ready_hooks = false;
     snapshots = std::make_unique<Snapshot[]>(snapshot_count);
     capture_enabled.store(false, std::memory_order_relaxed);
+    ResetShadowLibTicketsForTest();
     RecordTable::Reset();
     stitched_context = State{};
     for (DcbState& dcb : dcbs) {

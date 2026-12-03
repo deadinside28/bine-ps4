@@ -26,7 +26,7 @@ inline void CpuRelax() noexcept {
 SubmitCoalescerConfig SubmitCoalescerConfig::FromEnv() noexcept {
     static const SubmitCoalescerConfig cfg = [] {
         SubmitCoalescerConfig out{};
-        out.enabled = !bb_env_off("BB_SUBMIT_COALESCE");
+        out.enabled = bb_env_on("BB_SUBMIT_COALESCE");
         const long long max_units = bb_env_int("BB_SUBMIT_COALESCE_MAX_UNITS", 768ll);
         out.max_units = static_cast<std::uint32_t>(std::clamp(max_units, 1ll, 1ll << 20));
         const long long idle_min = bb_env_int("BB_SUBMIT_COALESCE_IDLE_MIN_UNITS", 192ll);

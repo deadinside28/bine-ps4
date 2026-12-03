@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -58,7 +59,78 @@ inline constexpr std::array<WordRange, 7> kPassRanges{{
     {0xA318, 0xA390}, ///< CB_COLOR0_BASE..CB_COLOR7_*: targets and their views
 }};
 
+inline constexpr u32 kPassBitsBase = 0xA000u;
+inline constexpr u32 kPassBitsWords = 15u; // covers [0xA000, 0xA3C0)
+inline constexpr u32 kPassBitsEnd = kPassBitsBase + kPassBitsWords * 64u;
+
+consteval std::array<u64, kPassBitsWords> BuildPassRangeBits() {
+    std::array<u64, kPassBitsWords> bits{};
+    for (const WordRange& range : kPassRanges) {
+        if (range.first < kPassBitsBase || range.last > kPassBitsEnd || range.first >= range.last) {
+            throw "kPassRanges out of kPassRangeBits bounds";
+        }
+        for (u32 w = range.first; w < range.last; ++w) {
+            const u32 rel = w - kPassBitsBase;
+            bits[rel / 64u] |= u64{1} << (rel % 64u);
+        }
+    }
+    return bits;
+}
+inline constexpr std::array<u64, kPassBitsWords> kPassRangeBits = BuildPassRangeBits();
+
+[[nodiscard]] inline bool SpanFastEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_SPAN_FAST");
+    return on;
+}
+
+[[nodiscard]] constexpr bool InPassRangeFast(u32 word) noexcept {
+    const u32 rel = word - kPassBitsBase;
+    if (rel >= kPassBitsWords * 64u) {
+        return false;
+    }
+    return (kPassRangeBits[rel >> 6] & (u64{1} << (rel & 63u))) != 0u;
+}
+
+template <typename F>
+[[nodiscard]] inline bool ForEachPassWordInSpan(u32 index, u32 count, F&& fn) noexcept {
+    if (count == 0u) {
+        return false;
+    }
+    const u64 start64 = index;
+    const u64 end64 = start64 + count;
+    if (end64 <= kPassBitsBase || start64 >= kPassBitsEnd) {
+        return false;
+    }
+    const u32 lo = static_cast<u32>(std::max<u64>(start64, kPassBitsBase));
+    const u32 hi = static_cast<u32>(std::min<u64>(end64, kPassBitsEnd));
+    const u32 rel_lo = lo - kPassBitsBase;
+    const u32 rel_hi = hi - kPassBitsBase;
+    const u32 w_first = rel_lo >> 6;
+    const u32 w_last = (rel_hi - 1u) >> 6;
+    for (u32 w = w_first; w <= w_last; ++w) {
+        u64 mask = kPassRangeBits[w];
+        if (w == w_first) {
+            mask &= ~0ull << (rel_lo & 63u);
+        }
+        if (w == w_last && (rel_hi & 63u) != 0u) {
+            mask &= (u64{1} << (rel_hi & 63u)) - 1u;
+        }
+        while (mask != 0u) {
+            const u32 bit = static_cast<u32>(std::countr_zero(mask));
+            mask &= mask - 1u;
+            const u32 word = kPassBitsBase + (w << 6) + bit;
+            if (fn(word, word - index)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline bool InPassRange(u32 word) noexcept {
+    if (SpanFastEnabled()) {
+        return InPassRangeFast(word);
+    }
     for (const WordRange& range : kPassRanges) {
         if (word >= range.first && word < range.last) {
             return true;
@@ -232,6 +304,9 @@ inline bool BreaksSpan(BbCp::Op op, const u32* body, u32 body_words,
                          : op == BbCp::Op::SetShReg     ? BbCp::Bank::Sh
                                                         : BbCp::Bank::Uconfig;
         const u32 index = bank + sh_off;
+        if (SpanFastEnabled()) {
+            return ForEachPassWordInSpan(index, count, [](u32, u32) noexcept { return true; });
+        }
         for (u32 word = index; word < index + count; ++word) {
             if (InPassRange(word)) {
                 return true;
@@ -683,37 +758,40 @@ inline bool BreaksSpanForStream(const DcbStream& stream, BbCp::Op op, const u32*
                          : op == BbCp::Op::SetShReg     ? BbCp::Bank::Sh
                                                         : BbCp::Bank::Uconfig;
         const u32 index = bank + sh_off;
-        for (u32 k = 0; k < count; ++k) {
-            const u32 word = index + k;
-            if (!InPassRange(word)) {
-                continue;
-            }
+        const auto breaks_word = [&](u32 word, u32 k) noexcept -> bool {
             if (stream.Has(word) && stream.shadow.reg_array[word] == body[1 + k]) {
-                continue;
+                return false;
             }
             if (word == 0xA08E && allow_dynamic_write_mask && stream.Has(word) &&
                 (allow_tmask_in_pass ||
                  NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
                      NonZeroColorTargetMask(body[1 + k]))) {
-                continue;
+                return false;
             }
             if (word == 0xA000 && stream.Has(word)) {
                 const u32 before = stream.shadow.reg_array[word];
                 const u32 after = body[1 + k];
                 if (db_ctl_filter && DbRenderControlKeepsPass(before, after)) {
-                    continue;
+                    return false;
                 }
                 if (!db_ctl_filter && (before & kDbRenderControlPassMask) ==
                                           (after & kDbRenderControlPassMask)) {
-                    continue;
+                    return false;
                 }
             }
             if (word == 0xA08F && (db_ctl_filter || allow_smask_in_pass)) {
-                // The shader output mask is per-draw pipeline state: the continuing secondary
-                // carries it through the draw's own pipeline, never through the pass instance.
-                continue;
+                return false;
             }
             return true;
+        };
+        if (SpanFastEnabled()) {
+            return ForEachPassWordInSpan(index, count, breaks_word);
+        }
+        for (u32 k = 0; k < count; ++k) {
+            const u32 word = index + k;
+            if (InPassRange(word) && breaks_word(word, k)) {
+                return true;
+            }
         }
         return false;
     }
@@ -736,54 +814,59 @@ inline s32 BreaksSpanPassRangeBucket(const DcbStream& stream, BbCp::Op op, const
     }
     const u32 index = BbCp::Bank::Context + (body[0] & 0xFFFF);
     const u32 count = body_words - 1;
-    for (u32 k = 0; k < count; ++k) {
-        const u32 word = index + k;
-        if (!InPassRange(word) ||
-            (stream.Has(word) && stream.shadow.reg_array[word] == body[1 + k])) {
-            continue;
+    s32 matched_bucket = -1;
+    const auto classify_word = [&](u32 word, u32 k) noexcept -> bool {
+        if (stream.Has(word) && stream.shadow.reg_array[word] == body[1 + k]) {
+            return false;
         }
         if (word == 0xA08E && allow_dynamic_write_mask && stream.Has(word) &&
             (allow_tmask_in_pass ||
              NonZeroColorTargetMask(stream.shadow.reg_array[word]) ==
                  NonZeroColorTargetMask(body[1 + k]))) {
-            continue;
+            return false;
         }
         if (word == 0xA000 && stream.Has(word)) {
             const u32 before = stream.shadow.reg_array[word];
             const u32 after = body[1 + k];
             if (db_ctl_filter && DbRenderControlKeepsPass(before, after)) {
-                continue;
+                return false;
             }
             if (!db_ctl_filter && (before & kDbRenderControlPassMask) ==
                                       (after & kDbRenderControlPassMask)) {
-                continue;
+                return false;
             }
         }
         if (word == 0xA08F && (db_ctl_filter || allow_smask_in_pass)) {
-            continue;
+            return false;
         }
         if (word == 0xA000 || word == 0xA002) {
-            return 0; // DB_RENDER_CONTROL, DB_DEPTH_VIEW
+            matched_bucket = 0; // DB_RENDER_CONTROL, DB_DEPTH_VIEW
+        } else if (word == 0xA005) {
+            matched_bucket = 1; // DB_HTILE_DATA_BASE
+        } else if (word >= 0xA010 && word < 0xA019) {
+            matched_bucket = 2; // DB_Z_INFO..DB_DEPTH_SLICE
+        } else if (word == 0xA08E) {
+            matched_bucket = 3; // CB_TARGET_MASK
+        } else if (word == 0xA08F) {
+            matched_bucket = 4; // CB_SHADER_MASK
+        } else if (word == 0xA202) {
+            matched_bucket = 5; // CB_COLOR_CONTROL
+        } else if (word >= 0xA318 && word < 0xA390) {
+            matched_bucket = 6; // CB_COLOR0..7
+        } else {
+            matched_bucket = -1;
         }
-        if (word == 0xA005) {
-            return 1; // DB_HTILE_DATA_BASE
+        return true;
+    };
+    if (SpanFastEnabled()) {
+        (void)ForEachPassWordInSpan(index, count, classify_word);
+        return matched_bucket;
+    }
+    for (u32 k = 0; k < count; ++k) {
+        const u32 word = index + k;
+        if (InPassRange(word) && classify_word(word, k)) {
+            return matched_bucket;
         }
-        if (word >= 0xA010 && word < 0xA019) {
-            return 2; // DB_Z_INFO..DB_DEPTH_SLICE
-        }
-        if (word == 0xA08E) {
-            return 3; // CB_TARGET_MASK
-        }
-        if (word == 0xA08F) {
-            return 4; // CB_SHADER_MASK
-        }
-        if (word == 0xA202) {
-            return 5; // CB_COLOR_CONTROL
-        }
-        if (word >= 0xA318 && word < 0xA390) {
-            return 6; // CB_COLOR0..7
-        }
-        return -1; // a pass word outside the reported sub-groups (e.g. DB_RENDER_OVERRIDE)
     }
     return -1;
 }

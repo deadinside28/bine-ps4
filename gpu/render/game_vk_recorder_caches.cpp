@@ -1185,7 +1185,7 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
                         u64 vs_hash, std::array<float, 2>& out_scale,
                         u32& out_scene_size) noexcept {
     static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
-    static const bool ui_scale_fix = !bb_env_off("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
+    static const bool ui_scale_fix = bb_env_on("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const u64 raw_cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;

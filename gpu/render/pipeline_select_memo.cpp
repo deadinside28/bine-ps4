@@ -111,6 +111,11 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     polygon_ctl_word = word_of(regs.polygon_control);
     prim_type_word = word_of(regs.primitive_type);
     target_mask_word = word_of(regs.color_target_mask);
+    stage_enable_block = stage_enable_word / Gcn::RegDirty::BlockWords;
+    ls_hs_config_block = ls_hs_config_word / Gcn::RegDirty::BlockWords;
+    polygon_ctl_block = polygon_ctl_word / Gcn::RegDirty::BlockWords;
+    prim_type_block = prim_type_word / Gcn::RegDirty::BlockWords;
+    target_mask_block = target_mask_word / Gcn::RegDirty::BlockWords;
     hashed = std::make_unique<u32[]>(Gcn::Regs::NumRegs);
     ignore_masks = std::make_unique<u32[]>(Gcn::RegDirty::NumBlocks);
     flag_masks = std::make_unique<u32[]>(Gcn::RegDirty::NumBlocks);
@@ -119,9 +124,74 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
         ignore_masks[w / Gcn::RegDirty::BlockWords] |= ignored.test(w) ? bit : 0;
         flag_masks[w / Gcn::RegDirty::BlockWords] |= as_flag.test(w) ? bit : 0;
     }
+
+    special_block_idx = std::make_unique<s16[]>(Gcn::RegDirty::NumBlocks);
+    special_masks.reserve(32);
+    for (size_t b = 0; b < Gcn::RegDirty::NumBlocks; ++b) {
+        if (~ignore_masks[b] != 0u) {
+            significant_mask[b / 64] |= u64{1} << (b % 64);
+        }
+        const bool is_special = ignore_masks[b] != 0u || flag_masks[b] != 0u ||
+                                b == ls_hs_config_block || b == polygon_ctl_block ||
+                                b == prim_type_block || b == target_mask_block;
+        if (!is_special) {
+            special_block_idx[b] = -1;
+            continue;
+        }
+        special_block_idx[b] = static_cast<s16>(special_masks.size());
+        SpecialBlockMask sm{};
+        for (u32 w = 0; w < Gcn::RegDirty::BlockWords; ++w) {
+            const u32 bit = 1u << w;
+            const size_t reg_w = b * Gcn::RegDirty::BlockWords + w;
+            if ((ignore_masks[b] & bit) != 0u) {
+                sm.keep[w] = 0u;
+                sm.flag[w] = 0u;
+            } else if ((flag_masks[b] & bit) != 0u) {
+                sm.keep[w] = 0u;
+                sm.flag[w] = 1u;
+            } else if (reg_w == polygon_ctl_word) {
+                sm.keep[w] = 0x000800F8u;
+                sm.flag[w] = 0u;
+            } else {
+                sm.keep[w] = 0xFFFFFFFFu;
+                sm.flag[w] = 0u;
+            }
+        }
+        special_masks.push_back(sm);
+    }
+
+    auto defaults = std::make_unique<Gcn::Regs>();
+    defaults->SetDefaults();
+    default_canon = std::make_unique<u32[]>(Gcn::Regs::NumRegs);
+    default_blocks = std::make_unique<Key[]>(Gcn::RegDirty::NumBlocks);
+    default_sum = {};
+    for (size_t b = 0; b < Gcn::RegDirty::NumBlocks; ++b) {
+        u32* dst = default_canon.get() + b * Gcn::RegDirty::BlockWords;
+        CanonicalizeBlock(*defaults, b, dst);
+        const XXH128_hash_t hash = XXH3_128bits_withSeed(
+            dst, Gcn::RegDirty::BlockWords * sizeof(u32), b + 1);
+        default_blocks[b] = {hash.low64, hash.high64};
+        default_sum.low += hash.low64;
+        default_sum.high += hash.high64;
+        for (u32 w = 0; w < Gcn::RegDirty::BlockWords; ++w) {
+            if (dst[w] != 0u) {
+                reset_always_mask[b / 64] |= u64{1} << (b % 64);
+                break;
+            }
+        }
+    }
+    reset_always_mask[ls_hs_config_block / 64] |= u64{1} << (ls_hs_config_block % 64);
+    reset_always_mask[prim_type_block / 64] |= u64{1} << (prim_type_block % 64);
+    reset_always_mask[target_mask_block / 64] |= u64{1} << (target_mask_block % 64);
 }
 
 void RegsState::Accumulate(const Gcn::RegDirty& dirty) {
+    static const bool fast = !bb_env_off("BB_PIPELINE_MEMO_FAST");
+    if (fast && dirty.reset) {
+        changed = dirty.blocks;
+        reset_seen = true;
+        return;
+    }
     changed |= dirty.blocks;
     reset_seen |= dirty.reset;
 }
@@ -160,7 +230,68 @@ RegsState::Key RegsState::BlockKey(const Gcn::Regs& regs, size_t block) const {
     return {hash.low64, hash.high64};
 }
 
+void RegsState::CanonicalizeBlock(const Gcn::Regs& regs, size_t block,
+                                  u32* out_words) const noexcept {
+    const size_t first = block * Gcn::RegDirty::BlockWords;
+    const u32* const src = regs.reg_array.data() + first;
+    const s16 sidx = special_block_idx[block];
+    if (sidx < 0) {
+        std::memcpy(out_words, src, Gcn::RegDirty::BlockWords * sizeof(u32));
+        return;
+    }
+    const SpecialBlockMask& sm = special_masks[static_cast<size_t>(sidx)];
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    for (u32 i = 0; i < 8; ++i) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 4));
+        const __m128i k = _mm_load_si128(reinterpret_cast<const __m128i*>(sm.keep.data() + i * 4));
+        const __m128i f = _mm_load_si128(reinterpret_cast<const __m128i*>(sm.flag.data() + i * 4));
+        const __m128i nz = _mm_andnot_si128(_mm_cmpeq_epi32(x, zero), f);
+        const __m128i c = _mm_or_si128(_mm_and_si128(x, k), nz);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_words + i * 4), c);
+    }
+#else
+    for (u32 w = 0; w < Gcn::RegDirty::BlockWords; ++w) {
+        const u32 v = src[w];
+        out_words[w] = (v & sm.keep[w]) | (v != 0u ? sm.flag[w] : 0u);
+    }
+#endif
+    if (block == ls_hs_config_block) {
+        const auto stages =
+            std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+        if (!stages.hs_en) {
+            out_words[ls_hs_config_word - first] = 0u;
+        }
+    }
+    if (block == prim_type_block && GameVkDirect::DynamicTopologyEnabled()) {
+        const auto stages =
+            std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+        const bool aux_stages = stages.hs_en || stages.gs_en || stages.es_en || stages.ls_en;
+        const size_t off = prim_type_word - first;
+        out_words[off] = u32(GameVkDirect::CanonicalPipelinePrimType(
+            Gcn::PrimitiveType(out_words[off]), true, aux_stages));
+    }
+    if (block == target_mask_block && GameVkDirect::TmaskInPassActive()) {
+        out_words[target_mask_word - first] =
+            PipelineStore::MotionPossibleFromRegs(regs) ? 1u : 0u;
+    }
+}
+
 namespace {
+[[nodiscard]] inline bool BlocksEqual32(const u32* a, const u32* b) noexcept {
+#if defined(__SSE2__)
+    __m128i acc = _mm_setzero_si128();
+    for (u32 i = 0; i < 8; ++i) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i * 4));
+        const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i * 4));
+        acc = _mm_or_si128(acc, _mm_xor_si128(x, y));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi32(acc, _mm_setzero_si128())) == 0xFFFF;
+#else
+    return std::memcmp(a, b, Gcn::RegDirty::BlockWords * sizeof(u32)) == 0;
+#endif
+}
+
 /// Bit w set: word w of the two 32-word blocks differs.
 u32 DifferingWords(const u32* a, const u32* b) {
 #if defined(__SSE2__)
@@ -190,7 +321,139 @@ struct WhyStats {
 } // namespace
 
 RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pending) {
+    static const bool fast = !bb_env_off("BB_PIPELINE_MEMO_FAST");
     static const bool why = bb_env_on("BB_PIPELINE_MEMO_WHY");
+    if (fast && !why) {
+        static_assert(sizeof(std::bitset<Gcn::RegDirty::NumBlocks>) == sizeof(BlockMask));
+        const auto visit_block = [&](size_t block) {
+            ++blocks_seen;
+            const size_t first = block * Gcn::RegDirty::BlockWords;
+            u32* const last = hashed.get() + first;
+            const s16 sidx = special_block_idx[block];
+            alignas(16) std::array<u32, Gcn::RegDirty::BlockWords> canon_buf;
+            const u32* canon = nullptr;
+            if (sidx < 0) {
+                canon = regs.reg_array.data() + first;
+                if (BlocksEqual32(canon, last)) {
+                    return;
+                }
+            } else {
+                CanonicalizeBlock(regs, block, canon_buf.data());
+                canon = canon_buf.data();
+                if (BlocksEqual32(canon, last)) {
+                    return;
+                }
+            }
+            std::memcpy(last, canon, Gcn::RegDirty::BlockWords * sizeof(u32));
+            const u32* const def_canon = default_canon.get() + first;
+            const u64 bit = u64{1} << (block % 64);
+            if (BlocksEqual32(canon, def_canon)) {
+                non_default_mask[block / 64] &= ~bit;
+                const Key now = default_blocks[block];
+                sum.low += now.low - blocks[block].low;
+                sum.high += now.high - blocks[block].high;
+                blocks[block] = now;
+                return;
+            }
+            non_default_mask[block / 64] |= bit;
+            ++blocks_hashed;
+            const XXH128_hash_t hash = XXH3_128bits_withSeed(
+                canon, Gcn::RegDirty::BlockWords * sizeof(u32), block + 1);
+            const Key now{hash.low64, hash.high64};
+            sum.low += now.low - blocks[block].low;
+            sum.high += now.high - blocks[block].high;
+            blocks[block] = now;
+        };
+
+        if (!valid) {
+            std::memcpy(hashed.get(), default_canon.get(), Gcn::Regs::NumRegs * sizeof(u32));
+            std::memcpy(blocks.get(), default_blocks.get(),
+                        Gcn::RegDirty::NumBlocks * sizeof(Key));
+            sum = default_sum;
+            non_default_mask = {};
+            for (size_t w = 0; w < BitWords; ++w) {
+                for (u64 bits = significant_mask[w]; bits != 0; bits &= bits - 1) {
+                    visit_block(w * 64 + static_cast<size_t>(std::countr_zero(bits)));
+                }
+            }
+            valid = true;
+            changed.reset();
+            reset_seen = false;
+            return sum;
+        }
+
+        BlockMask pend_bits{};
+        std::memcpy(&pend_bits, &pending.blocks, sizeof(BlockMask));
+        if (pending.reset || reset_seen) {
+            ++resets;
+            BlockMask post_reset = pend_bits;
+            if (!pending.reset) {
+                BlockMask chg_bits{};
+                std::memcpy(&chg_bits, &changed, sizeof(BlockMask));
+                for (size_t w = 0; w < BitWords; ++w) {
+                    post_reset[w] |= chg_bits[w];
+                }
+            }
+            for (size_t w = 0; w < BitWords; ++w) {
+                u64 bits = (non_default_mask[w] | post_reset[w] | reset_always_mask[w]) &
+                           significant_mask[w];
+                while (bits != 0) {
+                    visit_block(w * 64 + static_cast<size_t>(std::countr_zero(bits)));
+                    bits &= bits - 1;
+                }
+            }
+            changed.reset();
+            reset_seen = false;
+            return sum;
+        }
+
+        BlockMask chg_bits{};
+        std::memcpy(&chg_bits, &changed, sizeof(BlockMask));
+        BlockMask to_visit{};
+        bool any = false;
+        for (size_t w = 0; w < BitWords; ++w) {
+            const u64 m = (chg_bits[w] | pend_bits[w]) & significant_mask[w];
+            to_visit[w] = m;
+            any |= (m != 0);
+        }
+
+        const u32 want_prim = [&]() -> u32 {
+            const u32 raw = regs.reg_array[prim_type_word];
+            if (!GameVkDirect::DynamicTopologyEnabled()) {
+                return raw;
+            }
+            const auto stages =
+                std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+            const bool aux_stages =
+                stages.hs_en || stages.gs_en || stages.es_en || stages.ls_en;
+            return u32(GameVkDirect::CanonicalPipelinePrimType(Gcn::PrimitiveType(raw), true,
+                                                               aux_stages));
+        }();
+        if (hashed[prim_type_word] != want_prim) {
+            to_visit[prim_type_block / 64] |= u64{1} << (prim_type_block % 64);
+            any = true;
+        }
+
+        const u32 want_tmask = GameVkDirect::TmaskInPassActive()
+                                   ? (PipelineStore::MotionPossibleFromRegs(regs) ? 1u : 0u)
+                                   : regs.reg_array[target_mask_word];
+        if (hashed[target_mask_word] != want_tmask) {
+            to_visit[target_mask_block / 64] |= u64{1} << (target_mask_block % 64);
+            any = true;
+        }
+
+        if (any) {
+            for (size_t w = 0; w < BitWords; ++w) {
+                for (u64 bits = to_visit[w]; bits != 0; bits &= bits - 1) {
+                    visit_block(w * 64 + static_cast<size_t>(std::countr_zero(bits)));
+                }
+            }
+        }
+        changed.reset();
+        reset_seen = false;
+        return sum;
+    }
+
     static WhyStats stats;
     if (why) {
         for (size_t w = 0; w < Gcn::Regs::NumRegs; ++w) {

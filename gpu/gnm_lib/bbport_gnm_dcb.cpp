@@ -52,6 +52,9 @@ constexpr u32 kCycleSample = 64;
 /// The same ticket for the record's admission shadow: the fold derives its lib user-data masks
 /// from an insertion-only set of these addresses (the scan Consume()s its own tickets).
 void NoteLibTicket(u64 cmdptr) {
+    if (cmdptr == 0) {
+        return;
+    }
     BbGnmReady::NoteLibSetReg(cmdptr);
     BbGnmShadow::NoteLibSetReg(cmdptr);
 }

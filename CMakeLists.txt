@@ -134,6 +134,12 @@ if (NOT miniz_FOUND)
     endif()
 endif()
 find_package(Threads REQUIRED)
+
+add_executable(test_cpu_slimming_carbon tests/test_cpu_slimming_carbon.cpp)
+target_compile_options(test_cpu_slimming_carbon PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(test_cpu_slimming_carbon PRIVATE Threads::Threads)
+add_test(NAME test_cpu_slimming_carbon COMMAND test_cpu_slimming_carbon)
+
 find_package(Zydis REQUIRED)
 find_path(XBYAK_INCLUDE_DIR xbyak/xbyak.h)
 find_package(PkgConfig REQUIRED)
@@ -747,6 +753,16 @@ if (_bine_ps4_full_engine)
     target_include_directories(gnm-dcb-replace-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(gnm-dcb-replace-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME gnm-dcb-replace-test COMMAND gnm-dcb-replace-test)
+
+    add_executable(gnm-lib-ticket-and-regs-memo-test
+        tests/test_gnm_lib_ticket_and_regs_memo.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(gnm-lib-ticket-and-regs-memo-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(gnm-lib-ticket-and-regs-memo-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(gnm-lib-ticket-and-regs-memo-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME gnm-lib-ticket-and-regs-memo-test COMMAND gnm-lib-ticket-and-regs-memo-test)
 
     if (BINE_PS4_BUILD_RUNTIME)
         add_executable(bb-probe src/probe.c)

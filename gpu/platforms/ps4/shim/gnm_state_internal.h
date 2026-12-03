@@ -474,6 +474,8 @@ void ReportCapture(double tsc_hz);
 void SetCaptureFoldsState(bool value);
 void NoteNestedCaptureCall(u64 offset);
 void AccountCaptureHookCycles(u64 cycles);
+void FlushShadowLibTickets() noexcept;
+void ResetShadowLibTicketsForTest() noexcept;
 
 // ---- Capture fold functions (gnm_state_capture_fold.cpp) -------------------------------------
 void CaptureObserveSubmission(const u32* words, u32 dwords, u64 guest_dcb, u64 stamp,
