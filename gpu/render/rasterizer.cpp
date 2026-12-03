@@ -768,6 +768,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 u32(streams.size()), plan.merged_boundaries, plan.fixup_cbs_elided,
                 plan.fixup_cbs_used, slice_computes);
             if (!plan.submit_order.empty()) {
+                runtime.FlushBarriers();
                 scheduler.SubmitExternalPrimaryCommandBuffers(plan.submit_order);
                 for (u32 idx = begin_idx; idx < end_idx; ++idx) {
                     PendingGameVkSpan& sp = batch.spans[idx];
