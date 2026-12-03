@@ -28,6 +28,7 @@
 #include "bbport_toggles.h"
 #include "common/assert.h"
 #include "common/unique_function.h"
+#include "render/direct_submit_batch.h"
 #include "render/dynamic_state.h"
 #include "render/record_chunk.h"
 #include "render/submit_mutex.h"
@@ -41,6 +42,7 @@
 namespace Vulkan {
 
 class Instance;
+class SubmitCoalescer;
 struct MultiDrawState;
 
 /// An attachment of a render pass: its view and layout, and whether (and to what) it is
@@ -238,6 +240,14 @@ public:
             ReportDirectRecording("CommandBuffer");
             return current_cmdbuf;
         }
+        if (direct_submit_mode) {
+            if (!current_cmdbuf) [[unlikely]] {
+                EnsureDirectMainOpen();
+            }
+            ++direct_records_in_batch;
+            InvalidateCommandDedup();
+            return current_cmdbuf;
+        }
         if (!workers.empty() && !direct_mode) {
             EnterDirectMode();
             direct_recordings.fetch_add(1, std::memory_order_relaxed);
@@ -293,6 +303,9 @@ public:
     /// Records `func` into the open pass's prelude; false (nothing recorded) when there is none.
     /// The open pass's prelude takes commands now (and RecordBeforePass would succeed).
     [[nodiscard]] bool PreludeOpen() noexcept {
+        if (direct_submit_mode) {
+            return direct_prelude_open && S().is_rendering && !S().secondary;
+        }
         return S().prelude && S().is_rendering;
     }
     /// While alive, Record() on this thread's stream goes into the open pass's prelude (a whole
@@ -313,6 +326,13 @@ public:
     };
     template <typename Func>
     bool RecordBeforePass(Func&& bine_func) {
+        if (direct_submit_mode) {
+            if (!direct_prelude_open || !S().is_rendering || S().secondary) {
+                return false;
+            }
+            bine_func(EnsureDirectPreOpen());
+            return true;
+        }
         auto& bine_s = S();
         if (!bine_s.prelude || !bine_s.is_rendering) {
             return false;
@@ -335,6 +355,19 @@ public:
                 return;
             }
             bine_func(S().secondary_cmdbuf);
+            return;
+        }
+        if (direct_submit_mode && tls_stream == nullptr) {
+            if (S().prelude_capture && direct_prelude_open) [[unlikely]] {
+                bine_func(EnsureDirectPreOpen());
+                return;
+            }
+            ++S().record_serial;
+            ++direct_records_in_batch;
+            if (!current_cmdbuf) [[unlikely]] {
+                EnsureDirectMainOpen();
+            }
+            bine_func(current_cmdbuf);
             return;
         }
         if (S().prelude_capture && S().prelude) [[unlikely]] {
@@ -859,6 +892,24 @@ public:
     /// later tick, which is why the caller may capture a weak owner.
     void DeferToSubmission(Common::UniqueFunction<void, u64>&& bine_func);
 
+    /// Appends pre-recorded external primary command buffers (`WorkerCommandStream`) in exact
+    /// stream order within the current submission without extra `vkQueueSubmit2` under
+    /// `BB_VK_DIRECT_SUBMIT=1`, or cleanly seals/submits them via the legacy path when `=0`.
+    void SubmitExternalPrimaryCommandBuffers(std::span<const vk::CommandBuffer> bine_cbs);
+
+    /// Attaches a cleanup callback to the current `DirectSubmitBatch` (invoked after GPU completes
+    /// its `timeline_tick`), falling back to `DeferOperation` when `BB_VK_DIRECT_SUBMIT=0`.
+    void DeferBatchCleanup(std::function<void()> bine_cleanup);
+
+    /// Optional `SubmitCoalescer` watermark target updated by `bb:VkSubmit` on retirement.
+    void SetSubmitCoalescer(SubmitCoalescer* bine_coalescer) noexcept {
+        submit_coalescer = bine_coalescer;
+    }
+
+    [[nodiscard]] bool IsDirectSubmitEnabled() const noexcept {
+        return direct_submit_mode;
+    }
+
     /// Held around every queue submission and present (the queue is shared). Records its owner
     /// for the GPU watchdog; the queue calls themselves take QueueMutex (submit_mutex.h).
     static SubmitMutex submit_mutex;
@@ -889,6 +940,12 @@ private:
     /// BB_ASYNC_SUBMIT: hands the submission to the recording threads (it goes out once its
     /// segments are recorded) instead of waiting for them here. Returns the tick it signals.
     u64 SubmitAsync(SubmitInfo& bine_info);
+    void InitDirectSubmitPool();
+    void ShutdownDirectSubmitPool();
+    vk::CommandBuffer EnsureDirectPreOpen();
+    vk::CommandBuffer EnsureDirectMainOpen();
+    void EmitDirectPreBarrierAndEnd(vk::CommandBuffer bine_pre);
+    u64 SubmitDirect(SubmitInfo& bine_info);
 
     /// Runs the DeferToSubmission callbacks whose batch is covered by `bine_batch_seq`.
     void RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick);
@@ -1064,6 +1121,14 @@ private:
     bool frame_end_submission = false;
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
+    bool direct_submit_mode = false; ///< BB_VK_DIRECT_SUBMIT (opt-in =1)
+    bool direct_prelude_open = false;
+    u64 direct_records_in_batch = 0;
+    u64 next_direct_batch_seq = 1;
+    DirectSubmitBatch* active_direct_batch = nullptr;
+    std::unique_ptr<DirectSubmitPool> direct_submit_pool;
+    std::array<SubmitInfo, kBatchPoolSize> direct_submit_infos{};
+    SubmitCoalescer* submit_coalescer = nullptr;
     /// The last tick handed to the queue (WaitSubmitted) and the waiters of WaitSubmittedNoSubmit.
     /// Several producers post submissions in the order they took their ticks (BB_SUBMIT_ORDER);
     /// their ordered tasks still run one at a time, but the watermark only ever rises: a lower

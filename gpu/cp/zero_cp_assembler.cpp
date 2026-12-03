@@ -3,6 +3,14 @@
 #include "cp/zero_cp_assembler.h"
 #include "shim/bb_env.h"
 
+#if !__has_include(<fmt/format.h>) && !defined(BINE_TASK1_STANDALONE_TEST)
+#define BINE_TASK1_STANDALONE_TEST 1
+#include "gcn/regs.h"
+#undef BINE_TASK1_STANDALONE_TEST
+#else
+#include "gcn/regs.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -878,199 +886,29 @@ struct CcbStepper {
     }
 };
 
-/// O(1) direct-indexed generation-stamped shadow of graphics registers written in current submit.
-struct SubmissionRegShadow {
-    std::array<std::uint32_t, AssembledSubmissionPlan::kNumGfxRegs> values{};
-    std::array<std::uint32_t, AssembledSubmissionPlan::kNumGfxRegs> gen{};
-    std::uint32_t cur_gen = 1u;
-    bool had_clear_state = false;
+static_assert(CompactRegShadow::kCompactWords == Gcn::kCompactNumWords);
+static_assert(CompactRegShadow::kCompactSubPages == Gcn::kCompactNumSubPages);
+static_assert(CompactRegShadow::kCompactLineWords == Gcn::kCompactLineWords);
+static_assert(CompactRegShadow::kCompactLines == Gcn::kCompactNumLines);
+static_assert(sizeof(SegmentAccumulator::known) == 224u);
+static_assert(sizeof(SegmentAccumulator::dirty_lines) == 16u);
 
-    void BumpGen() noexcept {
-        if (++cur_gen == 0u) {
-            gen.fill(0u);
-            cur_gen = 1u;
-        }
-    }
-
-    void ResetSubmission() noexcept {
-        BumpGen();
-        had_clear_state = false;
-    }
-
-    void OnClearState() noexcept {
-        BumpGen();
-        had_clear_state = true;
-    }
-
-    void Write(std::uint32_t word, std::uint32_t value) noexcept {
-        values[word] = value;
-        gen[word] = cur_gen;
-    }
-};
-
-/// Deduplicating segment accumulator for graphics registers, compute SH words, and CB/DB extents.
-struct SegmentAccumulator {
-    static constexpr std::size_t kRegIndexCap = 2048u;
-    static constexpr std::size_t kRegMaxProbes = 16u;
-
-    std::vector<RegWordDelta> pending_regs;
-    std::vector<CsWordDelta> pending_cs;
-    std::vector<CbExtentHint> pending_extents;
-    std::array<std::uint16_t, kRegIndexCap> reg_hash_words{};
-    std::array<std::uint16_t, kRegIndexCap> reg_hash_pos{};
-    std::array<std::uint16_t, kRegIndexCap> reg_hash_gen{};
-    std::uint16_t reg_cur_gen = 1u;
-    std::uint32_t cur_vgt_dma_base_hi = 0;
-    std::uint32_t cur_cp_strmout_cntl = 0;
-    SubmissionRegShadow* reg_shadow = nullptr;
-
-    void ClearPendingRegs() noexcept {
-        pending_regs.clear();
-        if (++reg_cur_gen == 0u) {
-            reg_hash_gen.fill(0u);
-            reg_cur_gen = 1u;
-        }
-    }
-
-    void Reset(std::uint32_t vgt_hi, std::uint32_t strmout,
-               SubmissionRegShadow* shadow = nullptr) noexcept {
-        ClearPendingRegs();
-        pending_cs.clear();
-        pending_extents.clear();
-        cur_vgt_dma_base_hi = vgt_hi;
-        cur_cp_strmout_cntl = strmout;
-        reg_shadow = shadow;
-        if (reg_shadow != nullptr) {
-            reg_shadow->ResetSubmission();
-        }
-    }
-
-    void WriteReg(std::uint32_t word, std::uint32_t value) {
-        if (word >= AssembledSubmissionPlan::kNumGfxRegs) {
-            return;
-        }
-        if (reg_shadow != nullptr) {
-            reg_shadow->Write(word, value);
-        }
-        if (word == Reg::VgtDmaBaseHi) {
-            cur_vgt_dma_base_hi = value;
-        } else if (word == Reg::CpStrmoutCntl) {
-            cur_cp_strmout_cntl = value;
-        }
-        if (pending_regs.size() < 0xFFFFu) {
-            const std::size_t base_slot =
-                static_cast<std::size_t>((word * 0x9E3779B1u) >> 21) & (kRegIndexCap - 1u);
-            for (std::size_t p = 0; p < kRegMaxProbes; ++p) {
-                const std::size_t slot = (base_slot + p) & (kRegIndexCap - 1u);
-                if (reg_hash_gen[slot] != reg_cur_gen) {
-                    reg_hash_gen[slot] = reg_cur_gen;
-                    reg_hash_words[slot] = static_cast<std::uint16_t>(word);
-                    reg_hash_pos[slot] = static_cast<std::uint16_t>(pending_regs.size());
-                    pending_regs.push_back({word, value});
-                    return;
-                }
-                if (reg_hash_words[slot] == word) {
-                    pending_regs[reg_hash_pos[slot]].value = value;
-                    return;
-                }
+consteval bool VerifyCompactRegSubPageBijection() {
+    for (std::uint32_t page = 0; page < Gcn::kNumSubPages; ++page) {
+        const std::uint32_t c_base = Gcn::kSubPageBase[page];
+        if (c_base >= Gcn::kCompactShGfxBase) {
+            const std::uint32_t pm4_base = page << Gcn::kSubPageShift;
+            if (Gcn::CompactWordToPm4(c_base) != pm4_base) {
+                return false;
+            }
+            if (Gcn::CompactWordToPm4(c_base + 63u) != pm4_base + 63u) {
+                return false;
             }
         }
-        for (RegWordDelta& d : pending_regs) {
-            if (d.word == word) {
-                d.value = value;
-                return;
-            }
-        }
-        pending_regs.push_back({word, value});
     }
-
-    void WriteRegRange(std::uint32_t first_word, const std::uint32_t* vals, std::uint32_t count) {
-        for (std::uint32_t i = 0; i < count; ++i) {
-            WriteReg(first_word + i, vals[i]);
-        }
-    }
-
-    void WriteCs(std::uint16_t cs_word, std::uint32_t value) {
-        if (cs_word >= AssembledSubmissionPlan::kComputeWords) {
-            return;
-        }
-        for (CsWordDelta& d : pending_cs) {
-            if (d.cs_word == cs_word) {
-                d.value = value;
-                return;
-            }
-        }
-        pending_cs.push_back({cs_word, 0, value});
-    }
-
-    void WriteExtent(std::uint8_t slot, bool is_db, std::uint32_t raw_extent) {
-        const std::uint8_t db_flag = is_db ? 1u : 0u;
-        for (CbExtentHint& h : pending_extents) {
-            if (h.is_db == db_flag && h.slot == slot) {
-                h.raw_extent = raw_extent;
-                return;
-            }
-        }
-        pending_extents.push_back({slot, db_flag, 0, raw_extent});
-    }
-
-    void FlushRegsAndExtents(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
-                             std::uint16_t slice_info = 0) {
-        if (!pending_regs.empty()) {
-            const auto begin_idx = static_cast<std::uint32_t>(plan.reg_deltas.size());
-            const auto count = static_cast<std::uint32_t>(pending_regs.size());
-            plan.reg_deltas.insert(plan.reg_deltas.end(), pending_regs.begin(), pending_regs.end());
-            ClearPendingRegs();
-            plan.ops.push_back(PlanOp{
-                .kind = PlanOpKind::ApplyRegSegment,
-                .slice_info = slice_info,
-                .dcb_off = dcb_off,
-                .aux0 = begin_idx,
-                .aux1 = count,
-            });
-            plan.op_aux_offs.push_back(~0u);
-        }
-        if (!pending_extents.empty()) {
-            const auto begin_idx = static_cast<std::uint32_t>(plan.extent_hints.size());
-            const auto count = static_cast<std::uint32_t>(pending_extents.size());
-            plan.extent_hints.insert(plan.extent_hints.end(), pending_extents.begin(),
-                                     pending_extents.end());
-            pending_extents.clear();
-            plan.ops.push_back(PlanOp{
-                .kind = PlanOpKind::ApplyExtentSegment,
-                .slice_info = slice_info,
-                .dcb_off = dcb_off,
-                .aux0 = begin_idx,
-                .aux1 = count,
-            });
-            plan.op_aux_offs.push_back(~0u);
-        }
-    }
-
-    void FlushCs(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
-                 std::uint16_t slice_info = 0) {
-        if (!pending_cs.empty()) {
-            const auto begin_idx = static_cast<std::uint32_t>(plan.cs_deltas.size());
-            const auto count = static_cast<std::uint32_t>(pending_cs.size());
-            plan.cs_deltas.insert(plan.cs_deltas.end(), pending_cs.begin(), pending_cs.end());
-            pending_cs.clear();
-            plan.ops.push_back(PlanOp{
-                .kind = PlanOpKind::ApplyCsSegment,
-                .slice_info = slice_info,
-                .dcb_off = dcb_off,
-                .aux0 = begin_idx,
-                .aux1 = count,
-            });
-            plan.op_aux_offs.push_back(~0u);
-        }
-    }
-
-    void FlushAll(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
-                  std::uint16_t slice_info = 0) {
-        FlushRegsAndExtents(plan, dcb_off, slice_info);
-        FlushCs(plan, dcb_off, slice_info);
-    }
-};
+    return true;
+}
+static_assert(VerifyCompactRegSubPageBijection());
 
 /// Single-pass algebraic tracker (`P2-1`) of cross-submission `BbGameAsync` + `BbGnmReady` mirror
 /// state (`sh[0..511]`, `step_rate_0/1`, `stage_enable`, 6-stage `*_ud_lib_mask` provenance, and
@@ -1360,12 +1198,7 @@ bool ApplyPacketRegsToSegment(Op op, const std::uint32_t* body, std::uint32_t bo
                               std::uint16_t slice_info = 0) {
     switch (op) {
     case Op::ClearState:
-        seg.ClearPendingRegs();
-        if (seg.reg_shadow != nullptr) {
-            seg.reg_shadow->OnClearState();
-        }
-        seg.cur_vgt_dma_base_hi = 0;
-        seg.cur_cp_strmout_cntl = 0;
+        seg.OnClearState();
         plan.had_clear_state = true;
         plan.ops.push_back(PlanOp{
             .kind = PlanOpKind::ClearState,
@@ -1460,54 +1293,6 @@ bool ApplyPacketRegsToSegment(Op op, const std::uint32_t* body, std::uint32_t bo
     }
 }
 
-[[nodiscard]] bool LookupCurrentRegValue(std::uint32_t reg_idx, const SegmentAccumulator& seg,
-                                         const AssembledSubmissionPlan& plan,
-                                         const AssembleOptions& opts,
-                                         std::uint32_t& out_val) noexcept {
-    if (seg.reg_shadow != nullptr) {
-        if (reg_idx < AssembledSubmissionPlan::kNumGfxRegs &&
-            seg.reg_shadow->gen[reg_idx] == seg.reg_shadow->cur_gen) {
-            out_val = seg.reg_shadow->values[reg_idx];
-            return true;
-        }
-        if (seg.reg_shadow->had_clear_state) {
-            return false;
-        }
-        if (opts.initial_regs != nullptr && reg_idx < opts.initial_regs_count) {
-            out_val = opts.initial_regs[reg_idx];
-            return true;
-        }
-        return false;
-    }
-    for (auto it = seg.pending_regs.rbegin(); it != seg.pending_regs.rend(); ++it) {
-        if (it->word == reg_idx) {
-            out_val = it->value;
-            return true;
-        }
-    }
-    for (auto it = plan.ops.rbegin(); it != plan.ops.rend(); ++it) {
-        if (it->kind == PlanOpKind::ClearState) {
-            return false;
-        }
-        if (it->kind == PlanOpKind::ApplyRegSegment) {
-            const std::size_t begin = it->aux0;
-            const std::size_t end = begin + it->aux1;
-            for (std::size_t k = end; k > begin; --k) {
-                const RegWordDelta& d = plan.reg_deltas[k - 1u];
-                if (d.word == reg_idx) {
-                    out_val = d.value;
-                    return true;
-                }
-            }
-        }
-    }
-    if (opts.initial_regs != nullptr && reg_idx < opts.initial_regs_count) {
-        out_val = opts.initial_regs[reg_idx];
-        return true;
-    }
-    return false;
-}
-
 [[nodiscard]] bool RequiresHookRecord(NonDrawKind kind) noexcept {
     switch (kind) {
     case NonDrawKind::DispatchDirect:
@@ -1543,14 +1328,14 @@ struct AssemblerThreadScratch {
     std::vector<const SpanZeroCpSummary*> summary_ptrs{};
     CcbStepper ccb_stepper{};
     SegmentAccumulator seg{};
-    SubmissionRegShadow reg_shadow{};
+    CompactRegShadow compact_shadow{};
+    std::unique_ptr<SubmissionRegShadow> legacy_reg_shadow{};
     PredicationTracker pred{};
     MirrorTracker mirror{};
 
     AssemblerThreadScratch() {
         mem_events.reserve(32u);
         summary_ptrs.reserve(32u);
-        seg.pending_regs.reserve(256u);
         seg.pending_cs.reserve(32u);
         seg.pending_extents.reserve(16u);
         pred.tests.reserve(8u);
@@ -1654,6 +1439,533 @@ bool PlanPoolEnabled() noexcept {
 
 void SetPlanPoolEnabledForTest(bool enabled) noexcept {
     g_plan_pool_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+std::atomic<int> g_compact_accum_override{-1};
+
+bool CompactAccumEnabled() noexcept {
+    const int ov = g_compact_accum_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static std::atomic<std::uint64_t> cached_state{0};
+    const std::uint32_t ep = bb_env_cache_epoch();
+    const std::uint64_t cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<std::uint32_t>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_ZCP_COMPACT_ACCUM");
+    cached_state.store((static_cast<std::uint64_t>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+void SetCompactAccumEnabledForTest(int mode) noexcept {
+    g_compact_accum_override.store(mode, std::memory_order_relaxed);
+}
+
+void CompactRegShadow::Clear() noexcept {
+    for (std::uint32_t dw = 0; dw < kDirtyLineWords; ++dw) {
+        std::uint64_t lines = dirty_lines[dw];
+        if (lines == 0ull) {
+            continue;
+        }
+        dirty_lines[dw] = 0ull;
+        while (lines != 0ull) {
+            const auto bit = static_cast<std::uint32_t>(std::countr_zero(lines));
+            lines &= (lines - 1ull);
+            const std::uint32_t line = dw * 64u + bit;
+            known[line >> 2] &= ~(0xFFFFull << ((line & 3u) * 16u));
+        }
+    }
+    if (!overflow_regs.empty()) {
+        overflow_regs.clear();
+    }
+}
+
+void CompactRegShadow::ResetSubmission() noexcept {
+    Clear();
+    had_clear_state = false;
+}
+
+void CompactRegShadow::OnClearState() noexcept {
+    Clear();
+    had_clear_state = true;
+}
+
+void CompactRegShadow::WriteOverflowReg(std::uint32_t word, std::uint32_t value) {
+    for (RegWordDelta& d : overflow_regs) {
+        if (d.word == word) {
+            d.value = value;
+            return;
+        }
+    }
+    overflow_regs.push_back(RegWordDelta{word, value});
+}
+
+bool CompactRegShadow::TryLookup(std::uint32_t reg_idx, std::uint32_t& out_val) const noexcept {
+    if (reg_idx >= AssembledSubmissionPlan::kNumGfxRegs) {
+        return false;
+    }
+    const std::uint32_t c_idx = Gcn::CompactRegIndex(reg_idx);
+    if (c_idx >= Gcn::kCompactShGfxBase) {
+        if ((known[c_idx >> 6] & (1ull << (c_idx & 63u))) != 0ull) {
+            out_val = compact_words[c_idx];
+            return true;
+        }
+        return false;
+    }
+    for (auto it = overflow_regs.rbegin(); it != overflow_regs.rend(); ++it) {
+        if (it->word == reg_idx) {
+            out_val = it->value;
+            return true;
+        }
+    }
+    return false;
+}
+
+void SegmentAccumulator::Clear() noexcept {
+    for (std::uint32_t dw = 0; dw < kDirtyLineWords; ++dw) {
+        std::uint64_t lines = dirty_lines[dw];
+        if (lines == 0ull) {
+            continue;
+        }
+        dirty_lines[dw] = 0ull;
+        while (lines != 0ull) {
+            const auto bit = static_cast<std::uint32_t>(std::countr_zero(lines));
+            lines &= (lines - 1ull);
+            const std::uint32_t line = dw * 64u + bit;
+            known[line >> 2] &= ~(0xFFFFull << ((line & 3u) * 16u));
+        }
+    }
+    if (!overflow_regs.empty()) {
+        overflow_regs.clear();
+    }
+    if (!pending_regs.empty()) {
+        pending_regs.clear();
+        if (++reg_cur_gen == 0u) {
+            reg_hash_gen.fill(0u);
+            reg_cur_gen = 1u;
+        }
+    }
+}
+
+void SegmentAccumulator::ResetMode(std::uint32_t vgt_hi, std::uint32_t strmout,
+                                   CompactRegShadow* c_shadow,
+                                   SubmissionRegShadow* legacy_shadow,
+                                   bool enable_compact) noexcept {
+    Clear();
+    pending_cs.clear();
+    pending_extents.clear();
+    cur_vgt_dma_base_hi = vgt_hi;
+    cur_cp_strmout_cntl = strmout;
+    compact_mode = enable_compact;
+    compact_shadow = enable_compact ? c_shadow : nullptr;
+    reg_shadow = enable_compact ? nullptr : legacy_shadow;
+    if (compact_shadow != nullptr) {
+        compact_shadow->ResetSubmission();
+    }
+    if (reg_shadow != nullptr) {
+        reg_shadow->ResetSubmission();
+    }
+    if (!enable_compact && pending_regs.capacity() < 256u) {
+        pending_regs.reserve(256u);
+    }
+}
+
+void SegmentAccumulator::OnClearState() noexcept {
+    Clear();
+    if (compact_shadow != nullptr) {
+        compact_shadow->OnClearState();
+    }
+    if (reg_shadow != nullptr) {
+        reg_shadow->OnClearState();
+    }
+    cur_vgt_dma_base_hi = 0;
+    cur_cp_strmout_cntl = 0;
+}
+
+bool SegmentAccumulator::HasPendingRegs() const noexcept {
+    if (!compact_mode) {
+        return !pending_regs.empty();
+    }
+    return (dirty_lines[0] | dirty_lines[1]) != 0ull || !overflow_regs.empty();
+}
+
+bool SegmentAccumulator::TryLookup(std::uint32_t reg_idx, std::uint32_t& out_val) const noexcept {
+    if (!compact_mode) {
+        for (auto it = pending_regs.rbegin(); it != pending_regs.rend(); ++it) {
+            if (it->word == reg_idx) {
+                out_val = it->value;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (reg_idx >= AssembledSubmissionPlan::kNumGfxRegs) {
+        return false;
+    }
+    const std::uint32_t c_idx = Gcn::CompactRegIndex(reg_idx);
+    if (c_idx >= Gcn::kCompactShGfxBase) {
+        if ((known[c_idx >> 6] & (1ull << (c_idx & 63u))) != 0ull) {
+            out_val = compact_words[c_idx];
+            return true;
+        }
+        return false;
+    }
+    for (auto it = overflow_regs.rbegin(); it != overflow_regs.rend(); ++it) {
+        if (it->word == reg_idx) {
+            out_val = it->value;
+            return true;
+        }
+    }
+    return false;
+}
+
+void SegmentAccumulator::WriteOverflowReg(std::uint32_t word, std::uint32_t value) {
+    for (RegWordDelta& d : overflow_regs) {
+        if (d.word == word) {
+            d.value = value;
+            return;
+        }
+    }
+    overflow_regs.push_back(RegWordDelta{word, value});
+}
+
+void SegmentAccumulator::WriteReg(std::uint32_t word, std::uint32_t value) {
+    if (word >= AssembledSubmissionPlan::kNumGfxRegs) {
+        return;
+    }
+    if (word == Reg::VgtDmaBaseHi) {
+        cur_vgt_dma_base_hi = value;
+    } else if (word == Reg::CpStrmoutCntl) {
+        cur_cp_strmout_cntl = value;
+    }
+
+    if (compact_mode) {
+        const std::uint32_t c_idx = Gcn::CompactRegIndex(word);
+        if (c_idx >= Gcn::kCompactShGfxBase) {
+            compact_words[c_idx] = value;
+            known[c_idx >> 6] |= (1ull << (c_idx & 63u));
+            const std::uint32_t line = c_idx >> 4;
+            dirty_lines[line >> 6] |= (1ull << (line & 63u));
+        } else {
+            WriteOverflowReg(word, value);
+        }
+        return;
+    }
+
+    if (reg_shadow != nullptr) {
+        reg_shadow->Write(word, value);
+    }
+    if (pending_regs.size() < 0xFFFFu) {
+        const std::size_t base_slot =
+            static_cast<std::size_t>((word * 0x9E3779B1u) >> 21) & (kRegIndexCap - 1u);
+        for (std::size_t p = 0; p < kRegMaxProbes; ++p) {
+            const std::size_t slot = (base_slot + p) & (kRegIndexCap - 1u);
+            if (reg_hash_gen[slot] != reg_cur_gen) {
+                reg_hash_gen[slot] = reg_cur_gen;
+                reg_hash_words[slot] = static_cast<std::uint16_t>(word);
+                reg_hash_pos[slot] = static_cast<std::uint16_t>(pending_regs.size());
+                pending_regs.push_back({word, value});
+                return;
+            }
+            if (reg_hash_words[slot] == word) {
+                pending_regs[reg_hash_pos[slot]].value = value;
+                return;
+            }
+        }
+    }
+    for (RegWordDelta& d : pending_regs) {
+        if (d.word == word) {
+            d.value = value;
+            return;
+        }
+    }
+    pending_regs.push_back({word, value});
+}
+
+void SegmentAccumulator::WriteRegRange(std::uint32_t first_word, const std::uint32_t* vals,
+                                       std::uint32_t count) {
+    if (count == 0u || vals == nullptr || first_word >= AssembledSubmissionPlan::kNumGfxRegs) {
+        return;
+    }
+    const std::uint32_t clamped =
+        std::min<std::uint32_t>(count, AssembledSubmissionPlan::kNumGfxRegs - first_word);
+    if (!compact_mode) {
+        for (std::uint32_t i = 0; i < clamped; ++i) {
+            WriteReg(first_word + i, vals[i]);
+        }
+        return;
+    }
+
+    if (first_word <= Reg::VgtDmaBaseHi && Reg::VgtDmaBaseHi < first_word + clamped) {
+        cur_vgt_dma_base_hi = vals[Reg::VgtDmaBaseHi - first_word];
+    }
+    if (first_word <= Reg::CpStrmoutCntl && Reg::CpStrmoutCntl < first_word + clamped) {
+        cur_cp_strmout_cntl = vals[Reg::CpStrmoutCntl - first_word];
+    }
+
+    std::uint32_t cur = first_word;
+    std::uint32_t off = 0;
+    std::uint32_t rem = clamped;
+    while (rem != 0u) {
+        const std::uint32_t sub_off = cur & Gcn::kSubPageMask;
+        const std::uint32_t chunk = std::min<std::uint32_t>(rem, Gcn::kSubPageWords - sub_off);
+        const std::uint32_t c_base = Gcn::kSubPageBase[cur >> Gcn::kSubPageShift];
+        if (c_base >= Gcn::kCompactShGfxBase) {
+            const std::uint32_t c_first = c_base + sub_off;
+            std::memcpy(compact_words.data() + c_first, vals + off,
+                        std::size_t(chunk) * sizeof(std::uint32_t));
+            const std::uint64_t sub_mask =
+                (chunk == 64u) ? ~0ull : (((1ull << chunk) - 1ull) << sub_off);
+            known[c_base >> Gcn::kSubPageShift] |= sub_mask;
+            const std::uint32_t first_line = c_first >> 4;
+            const std::uint32_t last_line = (c_first + chunk - 1u) >> 4;
+            for (std::uint32_t ln = first_line; ln <= last_line; ++ln) {
+                dirty_lines[ln >> 6] |= (1ull << (ln & 63u));
+            }
+        } else {
+            for (std::uint32_t j = 0; j < chunk; ++j) {
+                WriteOverflowReg(cur + j, vals[off + j]);
+            }
+        }
+        cur += chunk;
+        off += chunk;
+        rem -= chunk;
+    }
+}
+
+void SegmentAccumulator::WriteCs(std::uint16_t cs_word, std::uint32_t value) {
+    if (cs_word >= AssembledSubmissionPlan::kComputeWords) {
+        return;
+    }
+    for (CsWordDelta& d : pending_cs) {
+        if (d.cs_word == cs_word) {
+            d.value = value;
+            return;
+        }
+    }
+    pending_cs.push_back({cs_word, 0, value});
+}
+
+void SegmentAccumulator::WriteExtent(std::uint8_t slot, bool is_db, std::uint32_t raw_extent) {
+    const std::uint8_t db_flag = is_db ? 1u : 0u;
+    for (CbExtentHint& h : pending_extents) {
+        if (h.is_db == db_flag && h.slot == slot) {
+            h.raw_extent = raw_extent;
+            return;
+        }
+    }
+    pending_extents.push_back({slot, db_flag, 0, raw_extent});
+}
+
+void SegmentAccumulator::FlushRegsAndExtents(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
+                                             std::uint16_t slice_info) {
+    if (compact_mode) {
+        if ((dirty_lines[0] | dirty_lines[1]) != 0ull || !overflow_regs.empty()) {
+            const auto begin_idx = static_cast<std::uint32_t>(plan.reg_deltas.size());
+            for (std::uint32_t dw = 0; dw < kDirtyLineWords; ++dw) {
+                std::uint64_t lines = dirty_lines[dw];
+                if (lines == 0ull) {
+                    continue;
+                }
+                dirty_lines[dw] = 0ull;
+                while (lines != 0ull) {
+                    const auto bit = static_cast<std::uint32_t>(std::countr_zero(lines));
+                    lines &= (lines - 1ull);
+                    const std::uint32_t line = dw * 64u + bit;
+                    const std::uint32_t sp = line >> 2;
+                    const std::uint32_t q_shift = (line & 3u) * 16u;
+                    const std::uint64_t q_mask = 0xFFFFull << q_shift;
+                    std::uint64_t w_bits = (known[sp] >> q_shift) & 0xFFFFull;
+                    known[sp] &= ~q_mask;
+                    if (w_bits == 0ull) {
+                        continue;
+                    }
+                    if (compact_shadow != nullptr) {
+                        compact_shadow->known[sp] |= (w_bits << q_shift);
+                        compact_shadow->dirty_lines[dw] |= (1ull << bit);
+                    }
+                    const std::uint32_t line_c_base = line * kCompactLineWords;
+                    const std::uint32_t line_pm4_base =
+                        static_cast<std::uint32_t>(Gcn::kCompactPageToPm4Base[sp]) + q_shift;
+                    while (w_bits != 0ull) {
+                        const auto w_off = static_cast<std::uint32_t>(std::countr_zero(w_bits));
+                        w_bits &= (w_bits - 1ull);
+                        const std::uint32_t c_idx = line_c_base + w_off;
+                        const std::uint32_t val = compact_words[c_idx];
+                        if (compact_shadow != nullptr) {
+                            compact_shadow->compact_words[c_idx] = val;
+                        }
+                        plan.reg_deltas.push_back(RegWordDelta{line_pm4_base + w_off, val});
+                    }
+                }
+            }
+            if (!overflow_regs.empty()) {
+                plan.reg_deltas.insert(plan.reg_deltas.end(), overflow_regs.begin(),
+                                       overflow_regs.end());
+                if (compact_shadow != nullptr) {
+                    for (const RegWordDelta& d : overflow_regs) {
+                        compact_shadow->WriteOverflowReg(d.word, d.value);
+                    }
+                }
+                overflow_regs.clear();
+            }
+            const auto count = static_cast<std::uint32_t>(plan.reg_deltas.size()) - begin_idx;
+            if (count != 0u) {
+                plan.ops.push_back(PlanOp{
+                    .kind = PlanOpKind::ApplyRegSegment,
+                    .slice_info = slice_info,
+                    .dcb_off = dcb_off,
+                    .aux0 = begin_idx,
+                    .aux1 = count,
+                });
+                plan.op_aux_offs.push_back(~0u);
+            }
+        }
+    } else if (!pending_regs.empty()) {
+        const auto begin_idx = static_cast<std::uint32_t>(plan.reg_deltas.size());
+        const auto count = static_cast<std::uint32_t>(pending_regs.size());
+        plan.reg_deltas.insert(plan.reg_deltas.end(), pending_regs.begin(), pending_regs.end());
+        Clear();
+        plan.ops.push_back(PlanOp{
+            .kind = PlanOpKind::ApplyRegSegment,
+            .slice_info = slice_info,
+            .dcb_off = dcb_off,
+            .aux0 = begin_idx,
+            .aux1 = count,
+        });
+        plan.op_aux_offs.push_back(~0u);
+    }
+
+    if (!pending_extents.empty()) {
+        const auto begin_idx = static_cast<std::uint32_t>(plan.extent_hints.size());
+        const auto count = static_cast<std::uint32_t>(pending_extents.size());
+        plan.extent_hints.insert(plan.extent_hints.end(), pending_extents.begin(),
+                                 pending_extents.end());
+        pending_extents.clear();
+        plan.ops.push_back(PlanOp{
+            .kind = PlanOpKind::ApplyExtentSegment,
+            .slice_info = slice_info,
+            .dcb_off = dcb_off,
+            .aux0 = begin_idx,
+            .aux1 = count,
+        });
+        plan.op_aux_offs.push_back(~0u);
+    }
+}
+
+void SegmentAccumulator::FlushCs(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
+                                 std::uint16_t slice_info) {
+    if (!pending_cs.empty()) {
+        const auto begin_idx = static_cast<std::uint32_t>(plan.cs_deltas.size());
+        const auto count = static_cast<std::uint32_t>(pending_cs.size());
+        plan.cs_deltas.insert(plan.cs_deltas.end(), pending_cs.begin(), pending_cs.end());
+        pending_cs.clear();
+        plan.ops.push_back(PlanOp{
+            .kind = PlanOpKind::ApplyCsSegment,
+            .slice_info = slice_info,
+            .dcb_off = dcb_off,
+            .aux0 = begin_idx,
+            .aux1 = count,
+        });
+        plan.op_aux_offs.push_back(~0u);
+    }
+}
+
+void SegmentAccumulator::FlushAll(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
+                                  std::uint16_t slice_info) {
+    FlushRegsAndExtents(plan, dcb_off, slice_info);
+    FlushCs(plan, dcb_off, slice_info);
+}
+
+bool LookupCurrentRegValue(std::uint32_t reg_idx, const SegmentAccumulator& seg,
+                           const AssembledSubmissionPlan& plan,
+                           const AssembleOptions& opts,
+                           std::uint32_t& out_val) noexcept {
+    if (seg.compact_mode) {
+        if (seg.TryLookup(reg_idx, out_val)) {
+            return true;
+        }
+        if (seg.compact_shadow != nullptr) {
+            if (seg.compact_shadow->TryLookup(reg_idx, out_val)) {
+                return true;
+            }
+            if (seg.compact_shadow->had_clear_state) {
+                return false;
+            }
+            if (opts.initial_regs != nullptr && reg_idx < opts.initial_regs_count) {
+                out_val = opts.initial_regs[reg_idx];
+                return true;
+            }
+            return false;
+        }
+        for (auto it = plan.ops.rbegin(); it != plan.ops.rend(); ++it) {
+            if (it->kind == PlanOpKind::ClearState) {
+                return false;
+            }
+            if (it->kind == PlanOpKind::ApplyRegSegment) {
+                const std::size_t begin = it->aux0;
+                const std::size_t end = begin + it->aux1;
+                for (std::size_t k = end; k > begin; --k) {
+                    const RegWordDelta& d = plan.reg_deltas[k - 1u];
+                    if (d.word == reg_idx) {
+                        out_val = d.value;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (opts.initial_regs != nullptr && reg_idx < opts.initial_regs_count) {
+            out_val = opts.initial_regs[reg_idx];
+            return true;
+        }
+        return false;
+    }
+
+    if (seg.reg_shadow != nullptr) {
+        if (reg_idx < AssembledSubmissionPlan::kNumGfxRegs &&
+            seg.reg_shadow->gen[reg_idx] == seg.reg_shadow->cur_gen) {
+            out_val = seg.reg_shadow->values[reg_idx];
+            return true;
+        }
+        if (seg.reg_shadow->had_clear_state) {
+            return false;
+        }
+        if (opts.initial_regs != nullptr && reg_idx < opts.initial_regs_count) {
+            out_val = opts.initial_regs[reg_idx];
+            return true;
+        }
+        return false;
+    }
+    for (auto it = seg.pending_regs.rbegin(); it != seg.pending_regs.rend(); ++it) {
+        if (it->word == reg_idx) {
+            out_val = it->value;
+            return true;
+        }
+    }
+    for (auto it = plan.ops.rbegin(); it != plan.ops.rend(); ++it) {
+        if (it->kind == PlanOpKind::ClearState) {
+            return false;
+        }
+        if (it->kind == PlanOpKind::ApplyRegSegment) {
+            const std::size_t begin = it->aux0;
+            const std::size_t end = begin + it->aux1;
+            for (std::size_t k = end; k > begin; --k) {
+                const RegWordDelta& d = plan.reg_deltas[k - 1u];
+                if (d.word == reg_idx) {
+                    out_val = d.value;
+                    return true;
+                }
+            }
+        }
+    }
+    if (opts.initial_regs != nullptr && reg_idx < opts.initial_regs_count) {
+        out_val = opts.initial_regs[reg_idx];
+        return true;
+    }
+    return false;
 }
 
 std::unique_ptr<AssembledSubmissionPlan> AcquireSubmissionPlan() noexcept {
@@ -1856,9 +2168,22 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
         }
     }
 
+    const bool use_compact_accum = CompactAccumEnabled();
     SegmentAccumulator& seg = scratch_ptr->seg;
-    seg.Reset(opts.initial_vgt_dma_base_hi, opts.initial_cp_strmout_cntl,
-              use_plan_pool ? &scratch_ptr->reg_shadow : nullptr);
+    if (use_compact_accum) {
+        seg.ResetMode(opts.initial_vgt_dma_base_hi, opts.initial_cp_strmout_cntl,
+                      &scratch_ptr->compact_shadow, nullptr, true);
+    } else {
+        SubmissionRegShadow* legacy_shadow = nullptr;
+        if (use_plan_pool) {
+            if (!scratch_ptr->legacy_reg_shadow) {
+                scratch_ptr->legacy_reg_shadow = std::make_unique<SubmissionRegShadow>();
+            }
+            legacy_shadow = scratch_ptr->legacy_reg_shadow.get();
+        }
+        seg.ResetMode(opts.initial_vgt_dma_base_hi, opts.initial_cp_strmout_cntl,
+                      nullptr, legacy_shadow, false);
+    }
 
     PredicationTracker& pred = scratch_ptr->pred;
     pred.Reset(opts.initial_predication_active);

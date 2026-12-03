@@ -539,6 +539,8 @@ if (_bine_ps4_full_engine)
     file(GLOB BBGPU_CORE_MEM_TEX_BUF_VK_SOURCES CONFIGURE_DEPENDS
         gpu/memory/*.cpp gpu/textures/*.cpp gpu/buffers/*.cpp gpu/vulkan/*.cpp)
     file(GLOB BBGPU_RENDER_SOURCES CONFIGURE_DEPENDS gpu/render/*.cpp)
+    list(APPEND BBGPU_RENDER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/direct_submit_batch.cpp)
+    list(REMOVE_DUPLICATES BBGPU_RENDER_SOURCES)
     set(BBGPU_PS4_RENDER_SOURCES
         gpu/platforms/ps4/render/game_vk_idle_flush.cpp
         gpu/platforms/ps4/render/ready_admission_shadow.cpp
@@ -856,3 +858,28 @@ target_include_directories(task1-sys-sync-zerocp-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(task1-sys-sync-zerocp-test PRIVATE PkgConfig::XXHASH Threads::Threads)
 add_test(NAME task1-sys-sync-zerocp-test COMMAND task1-sys-sync-zerocp-test)
+
+if (NOT TARGET Vulkan::Headers)
+    find_package(Vulkan QUIET)
+endif()
+
+add_executable(wave5-direct-submit-and-zcp-pool-test
+    tests/test_wave5_direct_submit_and_zcp_pool.cpp
+    gpu/render/direct_submit_batch.cpp
+    gpu/cp/zero_cp_assembler.cpp
+    gpu/cp/zero_cp_records.cpp)
+target_compile_options(wave5-direct-submit-and-zcp-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave5-direct-submit-and-zcp-pool-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave5-direct-submit-and-zcp-pool-test PRIVATE
+    Boost::headers
+    fmt::fmt
+    Threads::Threads
+    $<$<TARGET_EXISTS:Vulkan::Headers>:Vulkan::Headers>)
+add_test(NAME wave5-direct-submit-and-zcp-pool-test COMMAND wave5-direct-submit-and-zcp-pool-test)
