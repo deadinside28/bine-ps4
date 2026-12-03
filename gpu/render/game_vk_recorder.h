@@ -332,6 +332,15 @@ struct DynamicMotionDraw {
 };
 
 /// One recorded run of packets, published by a game thread and consumed by the GPU thread.
+/// BB_PASS_PARAMS_BDA: one 64-byte PassParamsRing slot allocated while recording a secondary CB,
+/// allowing `bb:GpuComm` to patch live `scene_size` / `motion_param` / `table_epoch` in-place
+/// before submitting the secondary without rejecting the recorded span.
+struct SpanPassParamSlot {
+    u32 ring_slot = 0;
+    bool motion_vectors = false;
+    Shader::AbiV2::ReadyCompactPassPush cpass{};
+};
+
 struct RecordedSpan {
     u64 start_addr = 0; ///< guest address of the first draw packet the span covers
     u32 dwords = 0;     ///< u32 words from start_addr to the packet after the span
@@ -355,6 +364,7 @@ struct RecordedSpan {
     u64 expected_inherited_hash = 0;
     u64 expected_dynamic_base_hash = 0;
     Shader::AbiV2::ReadyCompactPassPush recorded_cpass{};
+    std::vector<SpanPassParamSlot> pass_param_slots{};
     std::array<float, 2> recorded_target_scale{1.0f, 1.0f};
     /// BB_V2_JITTER_SHADER: the draw is a scene pass draw whose vertex shader reads the jitter
     /// buffer; the executor writes the pass's value when it opens the span's pass.
@@ -388,6 +398,9 @@ struct RecordedSpan {
     bool has_indirect_args = false;
     u64 final_indirect_args = 0;
     bool any_gpu_prep_needed = false;
+    bool inputs_omitted = false;
+    u64 host_inv_epoch = 0;
+    u64 host_resolve_snapshot = 0;
     bool any_depth_write = false;
     bool any_stencil_test = false;
     bool any_stencil_write = false;
@@ -471,6 +484,7 @@ struct RecordedSpan {
         expected_inherited_hash = 0;
         expected_dynamic_base_hash = 0;
         recorded_cpass = {};
+        pass_param_slots.clear();
         recorded_target_scale = {1.0f, 1.0f};
         jitter_scene = false;
         jitter_ndc = {0.0f, 0.0f};
@@ -493,6 +507,9 @@ struct RecordedSpan {
         has_indirect_args = false;
         final_indirect_args = 0;
         any_gpu_prep_needed = false;
+        inputs_omitted = false;
+        host_inv_epoch = 0;
+        host_resolve_snapshot = 0;
         any_depth_write = false;
         any_stencil_test = false;
         any_stencil_write = false;
@@ -944,6 +961,19 @@ void NoteZeroAbGpuIbMirrorDraw() noexcept;
 
 /// Prints the span counters (BB_GAME_VK_DIRECT_REPORT or at shutdown).
 void Report() noexcept;
+
+/// Task 3 feature switches & cross-thread helpers.
+[[nodiscard]] bool PassScaleSlicedFixEnabled() noexcept;
+[[nodiscard]] bool SpanNoUnboundEvictEnabled() noexcept;
+[[nodiscard]] bool BatchExecuteCommandsEnabled() noexcept;
+[[nodiscard]] bool SkipUnusedPrepInputEnabled() noexcept;
+[[nodiscard]] bool RecordDrawDeltaEnabled() noexcept;
+[[nodiscard]] bool SrtMaterialCacheEnabled() noexcept;
+
+void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
+                         const Gcn::Regs& regs) noexcept;
+void PatchSpanPassParams(RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
+                         u32 live_table_epoch, u32 live_table_masks) noexcept;
 
 } // namespace GameVkDirect
 } // namespace Vulkan

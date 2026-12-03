@@ -43,9 +43,20 @@ struct PassScaleInput {
     std::uint32_t env_configured_scene_size = 0;
     std::array<float, 2> env_configured_scene_scale{1.0f, 1.0f};
 
+    /// BB_PASS_SCALE_SLICED_FIX: pass dimensions inferred from PA_CL_VPORT_0 / PA_SC_SCREEN_SCISSOR
+    /// when target_width == 0 && target_height == 0 in a sliced DCB, plus colour/scene indicators.
+    std::uint32_t inferred_width = 0;
+    std::uint32_t inferred_height = 0;
+    std::uint32_t scene_guest_width = 0;
+    std::uint32_t scene_guest_height = 0;
+    bool has_ps = true;
+    bool has_color_output = true;
+    bool matches_scene_rt_addr = false;
+
     bool scale_key_enabled = true;
     bool scale_predict_enabled = true;
     bool ui_scale_fix_enabled = true;
+    bool sliced_fix_enabled = true;
 };
 
 struct PassScaleOutput {

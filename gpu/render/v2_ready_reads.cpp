@@ -17,7 +17,15 @@
 #include <vector>
 #include <x86intrin.h>
 #include <pthread.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
+#include "shim/bb_env.h"
+#include "shim/bbport_contributors.h"
+#include "shim/bine_host_bridge.h"
+
+#ifndef BINE_TASK1_STANDALONE_TEST
 #include "render/vk_draw_pipe.h"
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
@@ -30,9 +38,6 @@
 #include "render/v2_vertex_pull.h"
 #include "cp/command_processor.h"
 #include "shader/info.h"
-#include "shim/bb_env.h"
-#include "shim/bbport_contributors.h"
-#include "shim/bine_host_bridge.h"
 
 namespace Vulkan {
 
@@ -118,8 +123,34 @@ const Pipeline::ReadyReadPlan& Pipeline::GetReadyReadPlan() const {
 }
 
 } // namespace Vulkan
+#endif // !BINE_TASK1_STANDALONE_TEST
 
 namespace Vulkan::V2ReadyReads {
+
+namespace {
+std::atomic<int> g_chunk_ticks_override{-1};
+} // namespace
+
+bool ChunkTicksEnabled() noexcept {
+    const int ov = g_chunk_ticks_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_V2_READY_CHUNK_TICKS");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
+
+void SetChunkTicksEnabledForTest(int mode_override) noexcept {
+    g_chunk_ticks_override.store(mode_override, std::memory_order_relaxed);
+}
+
 namespace {
 
 /// One logged Ready draw. The pipeline outlives its queued draws (the cache never frees one while
@@ -137,6 +168,7 @@ struct Entry {
     bool srt_epoch_valid = false;
 };
 
+#ifndef BINE_TASK1_STANDALONE_TEST
 [[nodiscard]] inline bool CaptureSrtRootsEpochSum(const Pipeline& pipeline,
                                                   const std::array<u32, 16>& vs_ud,
                                                   const std::array<u32, 16>& ps_ud,
@@ -195,6 +227,7 @@ struct Entry {
     return acc_stage(u32(Shader::SwStage::Vertex), vs_ud) &&
            acc_stage(u32(Shader::SwStage::Fragment), ps_ud);
 }
+#endif // !BINE_TASK1_STANDALONE_TEST
 
 /// The read ranges of resolved draws, hashed per granule: 256 bytes for ranges up to 64 KiB (SRT
 /// roots are at most 4 KiB, raw constant buffers small), 64 KiB above. A slot holds the newest
@@ -478,10 +511,8 @@ struct State {
         std::array<uintptr_t, 16> pages{};
 
         void BeginBatch() noexcept {
-            if (!mem) {
-                mem = BineHost::GuestMemory();
-                gen_ptr = mem && mem->memory_generation ? mem->memory_generation() : nullptr;
-            }
+            mem = BineHost::GuestMemory();
+            gen_ptr = mem && mem->memory_generation ? mem->memory_generation() : nullptr;
             if (!gen_ptr) {
                 gen_valid = false;
                 pages.fill(~uintptr_t(0));
@@ -528,6 +559,41 @@ struct State {
     BatchMappedCache mapped_cache;
     std::vector<Entry> resolve_scratch;
     std::vector<Entry> refine_scratch;
+
+    // BB_V2_READY_CHUNK_TICKS=1: flat 16M-slot 64 KiB chunk read-tick table (`[0, 1 TiB)`) +
+    // lock-free fine-range ring used only on the rare (`<0.01%`) `newest > refreshed_done` path.
+    static constexpr u64 kChunkShift = 16u;
+    static constexpr u64 kChunkLimit = 1ull << 40;
+    static constexpr u64 kChunkSlots = kChunkLimit >> kChunkShift; // 1 << 24 = 16,777,216
+    static constexpr u64 kFineRingSize = 1ull << 15;               // 32,768 fine ranges
+
+    struct FineSpan {
+        std::atomic<u64> tick{0};
+        std::atomic<VAddr> addr{0};
+        std::atomic<u64> size{0};
+    };
+
+    std::atomic<u64>* chunk_read_tick = nullptr;
+    std::once_flag chunk_table_once{};
+    std::unique_ptr<FineSpan[]> fine_ring = std::make_unique<FineSpan[]>(kFineRingSize);
+    std::atomic<u64> fine_head{0};
+    std::atomic<u64> evicted_fine_tick{0};
+
+    std::atomic<u64>* EnsureChunkTable() noexcept {
+        std::call_once(chunk_table_once, [this]() noexcept {
+            const size_t bytes = size_t(kChunkSlots) * sizeof(std::atomic<u64>);
+#ifndef _WIN32
+            void* mem = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (mem != MAP_FAILED) {
+                chunk_read_tick = static_cast<std::atomic<u64>*>(mem);
+            }
+#else
+            chunk_read_tick = static_cast<std::atomic<u64>*>(std::calloc(kChunkSlots, sizeof(u64)));
+#endif
+        });
+        return chunk_read_tick;
+    }
 };
 
 /// Why NoteEntry could not bound a draw's reads (diagnostics: the first branch that failed).
@@ -561,6 +627,230 @@ bool NoteUnbounded(State* s, Unbounded why) {
     return false;
 }
 
+inline void RaiseAtomicMaxRelease(std::atomic<u64>& target, u64 val) noexcept {
+    u64 prev = target.load(std::memory_order_relaxed);
+    while (prev < val &&
+           !target.compare_exchange_weak(prev, val, std::memory_order_acq_rel,
+                                         std::memory_order_relaxed)) {
+    }
+}
+
+/// Computes 40-bit base VA and 64-bit byte span (`u64(num_records) * u64(stride)`) without 32-bit wrap.
+inline void ComputeVSharpByteSpan(const u32* words, VAddr& out_base, u64& out_size) noexcept {
+    out_base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
+    const u32 stride = (words[1] >> 16) & 0x3FFFu;
+    out_size = stride == 0u ? u64(words[2]) : (u64(words[2]) * u64(stride));
+}
+
+/// Heap-allocated per-thread 16-slot `(chunk, tick)` filter + 32-slot fine-span dedup + mapped cache.
+/// TLS footprint: 8 bytes (`unique_ptr` pointer).
+struct ChunkNoteThreadFilter {
+    struct ChunkSlot {
+        u64 chunk = ~0ull;
+        u64 tick = 0;
+    };
+    struct SpanSlot {
+        VAddr addr = ~VAddr{0};
+        u64 size = 0;
+        u64 tick = 0;
+    };
+    std::array<ChunkSlot, 16> chunks{};
+    std::array<SpanSlot, 32> spans{};
+    State::BatchMappedCache mapped_cache{};
+    const Pipeline* last_pipeline = nullptr;
+    u64 last_tick = 0;
+    u64 last_cpu_epoch = 0;
+    std::array<u32, 16> last_vs_ud{};
+    std::array<u32, 16> last_ps_ud{};
+    std::array<u16, 5> last_ce_mask{};
+    bool last_inc_vi = false;
+
+    void Clear() noexcept {
+        for (auto& c : chunks) {
+            c = ChunkSlot{};
+        }
+        for (auto& sp : spans) {
+            sp = SpanSlot{};
+        }
+        last_pipeline = nullptr;
+        last_tick = 0;
+    }
+};
+
+ChunkNoteThreadFilter& GetChunkNoteThreadFilter() {
+    static thread_local std::unique_ptr<ChunkNoteThreadFilter> tls_filter;
+    if (!tls_filter) {
+        tls_filter = std::make_unique<ChunkNoteThreadFilter>();
+    }
+    return *tls_filter;
+}
+
+bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64 bytes,
+                        u64 tick) noexcept {
+    if (bytes == 0u || address == 0u) {
+        return true;
+    }
+    if (bytes > MaxRangeBytes) {
+        return NoteUnbounded(&s, Unbounded::Large);
+    }
+    if (address >= State::kChunkLimit || bytes > State::kChunkLimit - address) {
+        return false;
+    }
+    auto* const table = s.EnsureChunkTable();
+    if (table == nullptr) {
+        return false;
+    }
+
+    // Deduplicate fine-span publication per `(address, bytes, tick)` on this thread:
+    const size_t sp_idx =
+        static_cast<size_t>(((address >> 4) ^ (address >> 16) ^ bytes) & 31ull);
+    auto& sp_slot = flt.spans[sp_idx];
+    if (sp_slot.tick != tick || sp_slot.addr != address || sp_slot.size != bytes) {
+        sp_slot = {address, bytes, tick};
+        const u64 fidx = s.fine_head.fetch_add(1ull, std::memory_order_relaxed);
+        auto& fe = s.fine_ring[fidx & (State::kFineRingSize - 1ull)];
+        if (fidx >= State::kFineRingSize) {
+            const u64 old_tick = fe.tick.load(std::memory_order_relaxed);
+            if (old_tick != 0ull) {
+                RaiseAtomicMaxRelease(s.evicted_fine_tick, old_tick);
+            }
+        }
+        // Temporarily mark slot invalid (`tick = 0`) while writing `(addr, size)`, then publish `tick`:
+        fe.tick.store(0ull, std::memory_order_relaxed);
+        fe.addr.store(address, std::memory_order_relaxed);
+        fe.size.store(bytes, std::memory_order_relaxed);
+        fe.tick.store(tick, std::memory_order_release);
+    }
+
+    const u64 c0 = address >> State::kChunkShift;
+    const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
+    for (u64 c = c0; c <= c1; ++c) {
+        const size_t c_idx = static_cast<size_t>((c ^ (c >> 4)) & 15ull);
+        auto& c_slot = flt.chunks[c_idx];
+        if (c_slot.chunk == c && c_slot.tick >= tick) {
+            continue;
+        }
+        c_slot = {c, tick};
+        if (table[c].load(std::memory_order_relaxed) < tick) {
+            RaiseAtomicMaxRelease(table[c], tick);
+        }
+    }
+    return true;
+}
+
+u64 NewestOverChunkTicksCore(State& s, u64 known_done, u64 (*refresh_fn)(void*) noexcept,
+                             void* refresh_ctx,
+                             bool (*any_ready_backed_fn)(VAddr, u64) noexcept,
+                             bool unknown_scoped, VAddr address, u64 size) noexcept {
+    s.checks.fetch_add(1, std::memory_order_relaxed);
+    if (size == 0u) {
+        return 0u;
+    }
+
+    const auto* const table = s.EnsureChunkTable();
+    u64 chunk_newest = 0u;
+    if (table != nullptr && address < State::kChunkLimit) {
+        const u64 clamped = std::min<u64>(size, State::kChunkLimit - address);
+        const u64 c0 = address >> State::kChunkShift;
+        const u64 c1 = (address + clamped - 1ull) >> State::kChunkShift;
+        for (u64 c = c0; c <= c1; ++c) {
+            const u64 t = table[c].load(std::memory_order_acquire);
+            if (t > chunk_newest) {
+                chunk_newest = t;
+            }
+        }
+    }
+
+    const u64 unk = s.unknown_tick.load(std::memory_order_acquire);
+    const bool check_unk = (unk > known_done);
+    bool unk_applies = true;
+    if (check_unk && unknown_scoped && any_ready_backed_fn != nullptr) {
+        unk_applies = any_ready_backed_fn(address, size);
+    }
+    const u64 effective_unk = (check_unk && unk_applies) ? unk : 0u;
+    const u64 coarse_newest = std::max(chunk_newest, effective_unk);
+
+    // Lock-free ~5 ns fast path: no semaphore Refresh() ioctl, no mutex!
+    if (coarse_newest <= known_done) {
+        if (unk > known_done && !unk_applies) {
+            s.unknown_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
+        return 0u;
+    }
+
+    // Rare slow path (`newest > known_done`): refresh GPU timeline counter once.
+    const u64 refreshed_done =
+        refresh_fn != nullptr ? std::max(known_done, refresh_fn(refresh_ctx)) : known_done;
+    if (coarse_newest <= refreshed_done) {
+        return 0u;
+    }
+
+    u64 final_unk = 0u;
+    if (unk > refreshed_done) {
+        if (unknown_scoped && any_ready_backed_fn != nullptr && !check_unk) {
+            unk_applies = any_ready_backed_fn(address, size);
+        }
+        if (unk_applies) {
+            final_unk = unk;
+        } else {
+            s.unknown_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (chunk_newest <= refreshed_done || address >= State::kChunkLimit ||
+        size > State::kChunkLimit - address) {
+        const u64 out = (address >= State::kChunkLimit || size > State::kChunkLimit - address)
+                            ? std::max(chunk_newest, final_unk)
+                            : final_unk;
+        return out > refreshed_done ? out : 0u;
+    }
+
+    // Refine `chunk_newest` against `fine_ring` if no active fine entry was evicted, eliminating
+    // false waits on unrelated neighbor writes sharing the same 64 KiB chunk.
+    u64 refined_chunk = chunk_newest;
+    if (s.evicted_fine_tick.load(std::memory_order_acquire) <= refreshed_done) {
+        const u64 fhead = s.fine_head.load(std::memory_order_acquire);
+        const u64 fstart = fhead > State::kFineRingSize ? (fhead - State::kFineRingSize) : 0ull;
+        const VAddr end = address + size;
+        u64 exact = 0u;
+        bool race_evicted = false;
+        for (u64 idx = fstart; idx < fhead; ++idx) {
+            const auto& fe = s.fine_ring[idx & (State::kFineRingSize - 1ull)];
+            const u64 ft1 = fe.tick.load(std::memory_order_acquire);
+            if (ft1 == 0ull) {
+                // Slot is mid-write by a concurrent producer: stay conservative with `chunk_newest`.
+                race_evicted = true;
+                break;
+            }
+            if (ft1 <= refreshed_done || ft1 <= exact) {
+                continue;
+            }
+            const VAddr fa = fe.addr.load(std::memory_order_relaxed);
+            const u64 fs = fe.size.load(std::memory_order_relaxed);
+            const u64 ft2 = fe.tick.load(std::memory_order_acquire);
+            if (ft1 != ft2) {
+                // Slot wrapped concurrently during scan: stay conservative with `chunk_newest`.
+                race_evicted = true;
+                break;
+            }
+            if (fs != 0u && fa < end && address < fa + fs) {
+                exact = std::max(exact, ft1);
+            }
+        }
+        if (!race_evicted &&
+            s.evicted_fine_tick.load(std::memory_order_acquire) <= refreshed_done) {
+            refined_chunk = exact;
+        }
+    }
+
+    const u64 res = std::max(refined_chunk, final_unk);
+    return res > refreshed_done ? res : 0u;
+}
+
+} // namespace
+
+#ifndef BINE_TASK1_STANDALONE_TEST
+namespace {
 template <typename OnRange>
 bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
                       const std::array<u32, 16>& ps_ud, const std::array<std::array<u32, 16>, 3>& aux_ud,
@@ -638,9 +928,9 @@ bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 
                 return NoteUnbounded(s, Unbounded::Resolve);
             }
             // As the module computes it (ReadyLoad): a 40-bit base, Gcn::Buffer::GetSize.
-            const VAddr base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
-            const u32 stride = (words[1] >> 16) & 0x3FFFu;
-            const u64 size = stride == 0 ? u64(words[2]) : u64(words[2]) * u64(stride);
+            VAddr base = 0;
+            u64 size = 0;
+            ComputeVSharpByteSpan(words.data(), base, size);
             if (base == 0 || size == 0) {
                 continue;
             }
@@ -745,7 +1035,7 @@ bool ForEachEntryReadFast(State* s, State::BatchMappedCache* mapped_cache, const
             continue;
         }
         const auto ud = ud_slots[r.ud_slot];
-        if (r.root + 1 >= ud.size() || r.bytes == 0) {
+        if (u32(r.root) + 1u >= ud.size() || r.bytes == 0) {
             return NoteUnbounded(s, Unbounded::Root);
         }
         const VAddr address = u64(ud[r.root]) | (u64(ud[r.root + 1] & 0xFFFFu) << 32);
@@ -762,7 +1052,7 @@ bool ForEachEntryReadFast(State* s, State::BatchMappedCache* mapped_cache, const
             continue;
         }
         const auto ud = ud_slots[c.ud_slot];
-        if (c.root + 1 >= ud.size()) {
+        if (u32(c.root) + 1u >= ud.size()) {
             return NoteUnbounded(s, Unbounded::Constants);
         }
         const VAddr address = u64(ud[c.root]) | (u64(ud[c.root + 1] & 0xFFFFu) << 32);
@@ -816,9 +1106,9 @@ bool ForEachEntryReadFast(State* s, State::BatchMappedCache* mapped_cache, const
             }
             on_table_check(0, 0, 0, 0, 0, false);
         }
-        const VAddr base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
-        const u32 stride = (words[1] >> 16) & 0x3FFFu;
-        const u64 size = stride == 0 ? u64(words[2]) : u64(words[2]) * u64(stride);
+        VAddr base = 0;
+        u64 size = 0;
+        ComputeVSharpByteSpan(words.data(), base, size);
         if (base == 0 || words[2] == 0 || size == 0) {
             continue;
         }
@@ -1061,6 +1351,81 @@ inline void PopulateRingEntryLocked(State& s, u64 slot_head, const Pipeline& pip
 
 } // namespace
 
+namespace {
+
+void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline& pipeline,
+                            const std::array<u32, 16>& vs_ud, const std::array<u32, 16>& ps_ud,
+                            u64 tick, bool include_vertex_inputs,
+                            const std::array<u16, 5>& ce_redirected_mask,
+                            u64 cpu_epoch) {
+    if (!pipeline.IsMultiStageReady() && flt.last_pipeline == &pipeline && flt.last_tick == tick &&
+        flt.last_cpu_epoch == cpu_epoch && flt.last_inc_vi == include_vertex_inputs &&
+        flt.last_ce_mask == ce_redirected_mask && flt.last_vs_ud == vs_ud &&
+        flt.last_ps_ud == ps_ud) {
+        return;
+    }
+    std::array<std::array<u32, 16>, 3> aux_ud{};
+    if (pipeline.IsMultiStageReady()) {
+        constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
+            {Shader::SwStage::TessellationControl, 0u},
+            {Shader::SwStage::TessellationEval, 1u},
+            {Shader::SwStage::Geometry, 2u},
+        }};
+        for (const auto& [sw, aux] : kAuxMap) {
+            if (const Shader::Info* st = pipeline.GetStages()[u32(sw)]) {
+                const auto src = st->UserData();
+                std::copy_n(src.begin(), std::min(aux_ud[aux].size(), src.size()),
+                            aux_ud[aux].begin());
+            }
+        }
+    }
+    s.resolved.fetch_add(1, std::memory_order_relaxed);
+    bool sharp = false;
+    bool overflow_range = false;
+    const auto on_range = [&](VAddr addr, u64 bytes, bool is_sharp) -> bool {
+        if (is_sharp) {
+            sharp = true;
+        }
+        if (!NoteChunkReadRange(s, flt, addr, bytes, tick)) {
+            overflow_range = true;
+            return false;
+        }
+        return true;
+    };
+    const auto on_table = [&](VAddr tbl_lo, u32, u32, u32, u8 tbl_bytes, bool used) {
+        if (used && tbl_lo != 0u && tbl_bytes != 0u) {
+            (void)NoteChunkReadRange(s, flt, tbl_lo, tbl_bytes, tick);
+        }
+    };
+    const bool bounded =
+        EntryCacheEnabled()
+            ? ForEachEntryReadFast(&s, &flt.mapped_cache, pipeline, vs_ud, ps_ud, aux_ud,
+                                   ce_redirected_mask, include_vertex_inputs, on_range, on_table)
+            : ForEachEntryRead(&s, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask,
+                               include_vertex_inputs, on_range);
+    if (!bounded || overflow_range) {
+        s.unknown.fetch_add(1, std::memory_order_relaxed);
+        RaiseUnknown(s, tick);
+        flt.last_pipeline = nullptr;
+    } else {
+        if (sharp) {
+            s.vsharp.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!pipeline.IsMultiStageReady()) {
+            flt.last_pipeline = &pipeline;
+            flt.last_tick = tick;
+            flt.last_cpu_epoch = cpu_epoch;
+            flt.last_inc_vi = include_vertex_inputs;
+            flt.last_ce_mask = ce_redirected_mask;
+            flt.last_vs_ud = vs_ud;
+            flt.last_ps_ud = ps_ud;
+        }
+    }
+    RaiseAtomicMaxRelease(s.max_noted, tick);
+}
+
+} // namespace
+
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs,
               const std::array<u16, 5>& ce_redirected_mask) {
@@ -1071,6 +1436,14 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
     if (DrawPipe::InPassWorker()) {
         // A pass worker's draw is waited for whole: it must not write the ring.
         RaiseUnknown(s, tick);
+        return;
+    }
+    if (ChunkTicksEnabled()) {
+        const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
+        flt.mapped_cache.BeginBatch();
+        NoteDrawChunkTicksImpl(s, flt, pipeline, vs_ud, ps_ud, tick, include_vertex_inputs,
+                               ce_redirected_mask, cpu_epoch);
         return;
     }
     const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
@@ -1094,6 +1467,19 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
     State& s = GetState();
     if (DrawPipe::InPassWorker()) {
         RaiseUnknown(s, tick);
+        return;
+    }
+    if (ChunkTicksEnabled()) {
+        const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
+        flt.mapped_cache.BeginBatch();
+        for (const GameVkDirect::ReadyDrawReads& d : draws) {
+            if (d.pipeline == nullptr) {
+                continue;
+            }
+            NoteDrawChunkTicksImpl(s, flt, *d.pipeline, d.vs_ud, d.ps_ud, tick,
+                                   include_vertex_inputs, d.ce_redirected_mask, cpu_epoch);
+        }
         return;
     }
     const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
@@ -1127,6 +1513,20 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
     State& s = GetState();
     static const bool fast_skip = !bb_env_off("BB_V2_READY_WAIT_FAST_SKIP");
     static const bool unknown_scoped = bb_env_on("BB_READY_UNKNOWN_SCOPED");
+    if (ChunkTicksEnabled()) {
+        auto* semaphore = scheduler.GetWorkSemaphore();
+        const u64 known_done = semaphore->KnownGpuTick();
+        const auto refresh_cb = +[](void* ctx) noexcept -> u64 {
+            auto* sem = static_cast<Semaphore*>(ctx);
+            sem->Refresh();
+            return sem->KnownGpuTick();
+        };
+        const auto backed_cb = +[](VAddr a, u64 sz) noexcept -> bool {
+            return V2Ready::AnyReadyRangeBacked(a, sz);
+        };
+        return NewestOverChunkTicksCore(s, known_done, refresh_cb, semaphore, backed_cb,
+                                        unknown_scoped, address, size);
+    }
     // Compact 40-byte TLS negative cache for repeated non-overlapping CPU writes when no new
     // Ready draw or unknown tick has been published since the previous check.
     struct NegCache {
@@ -1437,6 +1837,11 @@ u64 TestTick(Scheduler& scheduler) {
     auto* semaphore = scheduler.GetWorkSemaphore();
     semaphore->Refresh();
     const u64 done = semaphore->KnownGpuTick();
+    if (ChunkTicksEnabled()) {
+        const u64 newest = std::max(s.max_noted.load(std::memory_order_acquire),
+                                    s.unknown_tick.load(std::memory_order_acquire));
+        return newest > done ? newest : 0;
+    }
     std::scoped_lock lock{s.mutex};
     const u64 head = s.head.load(std::memory_order_acquire);
     u64 newest = s.unknown_tick.load(std::memory_order_relaxed);
@@ -1550,8 +1955,126 @@ void PrintSummary() {
     }
 }
 
+#endif // !BINE_TASK1_STANDALONE_TEST
+
+namespace TestApi {
+
+void ResetForTest() noexcept {
+    State& s = GetState();
+    if (s.chunk_read_tick != nullptr) {
+#ifndef _WIN32
+        const size_t bytes = size_t(State::kChunkSlots) * sizeof(std::atomic<u64>);
+        (void)::madvise(s.chunk_read_tick, bytes, MADV_DONTNEED);
+#else
+        std::memset(s.chunk_read_tick, 0, size_t(State::kChunkSlots) * sizeof(std::atomic<u64>));
+#endif
+    }
+    s.fine_head.store(0ull, std::memory_order_relaxed);
+    s.evicted_fine_tick.store(0ull, std::memory_order_relaxed);
+    s.head.store(0ull, std::memory_order_relaxed);
+    s.max_noted.store(0ull, std::memory_order_relaxed);
+    s.cursor = 0ull;
+    s.unknown_tick.store(0ull, std::memory_order_relaxed);
+    s.checks.store(0ull, std::memory_order_relaxed);
+    for (auto& u : s.unbounded) {
+        u.store(0ull, std::memory_order_relaxed);
+    }
+    std::fill(s.ranges.small.begin(), s.ranges.small.end(), 0ull);
+    std::fill(s.ranges.small_summary.begin(), s.ranges.small_summary.end(), 0ull);
+    std::fill(s.ranges.medium.begin(), s.ranges.medium.end(), 0ull);
+    std::fill(s.ranges.medium_summary.begin(), s.ranges.medium_summary.end(), 0ull);
+    std::fill(s.ranges.large.begin(), s.ranges.large.end(), 0ull);
+    for (auto& dset : s.ranges.dedup) {
+        dset[0] = {};
+        dset[1] = {};
+    }
+    s.ranges.min_va = ~VAddr{0};
+    s.ranges.max_va = 0;
+    s.ranges.region_mask = 0;
+    s.ranges.generation.store(0ull, std::memory_order_relaxed);
+    GetChunkNoteThreadFilter().Clear();
+}
+
+void NoteReadRange(VAddr address, u64 size, u64 tick) noexcept {
+    State& s = GetState();
+    if (size == 0u || address == 0u) {
+        return;
+    }
+    if (ChunkTicksEnabled()) {
+        ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
+        if (!NoteChunkReadRange(s, flt, address, size, tick)) {
+            RaiseUnknown(s, tick);
+        }
+        RaiseAtomicMaxRelease(s.max_noted, tick);
+        return;
+    }
+    std::scoped_lock lk{s.mutex};
+    if (size > MaxRangeBytes) {
+        (void)NoteUnbounded(&s, Unbounded::Large);
+        RaiseUnknown(s, tick);
+    } else {
+        const u64 g = s.ranges.Note(address, size, tick);
+        s.ranges.FinishNoteBatch(g);
+    }
+    RaiseAtomicMaxRelease(s.max_noted, tick);
+}
+
+bool NoteVSharpWords(const std::array<u32, 4>& words, u64 tick) noexcept {
+    State& s = GetState();
+    VAddr base = 0;
+    u64 size = 0;
+    ComputeVSharpByteSpan(words.data(), base, size);
+    if (base == 0u || words[2] == 0u || size == 0u) {
+        return true;
+    }
+    if (size > MaxRangeBytes) {
+        (void)NoteUnbounded(&s, Unbounded::Large);
+        RaiseUnknown(s, tick);
+        RaiseAtomicMaxRelease(s.max_noted, tick);
+        return false;
+    }
+    NoteReadRange(base, size, tick);
+    return true;
+}
+
+u64 NewestOverMock(u64 known_done, u64 (*refresh_fn)(void*) noexcept, void* refresh_ctx,
+                   VAddr address, u64 size,
+                   bool (*any_ready_backed_fn)(VAddr, u64) noexcept) noexcept {
+    State& s = GetState();
+    const bool unknown_scoped = bb_env_on("BB_READY_UNKNOWN_SCOPED");
+    if (ChunkTicksEnabled()) {
+        return NewestOverChunkTicksCore(s, known_done, refresh_fn, refresh_ctx,
+                                        any_ready_backed_fn, unknown_scoped, address, size);
+    }
+    // Legacy rollback (`BB_V2_READY_CHUNK_TICKS=0`): always refreshes semaphore before range check.
+    const u64 done = refresh_fn != nullptr ? std::max(known_done, refresh_fn(refresh_ctx)) : known_done;
+    std::scoped_lock lk{s.mutex};
+    s.checks.fetch_add(1, std::memory_order_relaxed);
+    u64 newest = s.ranges.Newest(address, size, done);
+    const u64 unk = s.unknown_tick.load(std::memory_order_acquire);
+    if (unk > done) {
+        const bool applies =
+            !unknown_scoped || any_ready_backed_fn == nullptr || any_ready_backed_fn(address, size);
+        if (applies) {
+            newest = std::max(newest, unk);
+        }
+    }
+    return newest > done ? newest : 0u;
+}
+
+u64 UnboundedLargeCount() noexcept {
+    return GetState().unbounded[u32(Unbounded::Large)].load(std::memory_order_relaxed);
+}
+
+u64 UnknownTickValue() noexcept {
+    return GetState().unknown_tick.load(std::memory_order_acquire);
+}
+
+} // namespace TestApi
+
 } // namespace Vulkan::V2ReadyReads
 
+#ifndef BINE_TASK1_STANDALONE_TEST
 namespace Vulkan {
 
 void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
@@ -1804,3 +2327,4 @@ void Rasterizer::WaitForReadyReadsOfNoSubmit(VAddr address, u64 size) {
 
 
 } // namespace Vulkan
+#endif // !BINE_TASK1_STANDALONE_TEST

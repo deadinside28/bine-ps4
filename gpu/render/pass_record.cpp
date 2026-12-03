@@ -659,24 +659,43 @@ void NoteDrawDelta(PassSlot& pass, const Gcn::Regs& regs, const Gcn::RegDirty& d
     end = u32(pass.dyn_blocks.size());
 }
 
+struct PassRecordEnvFlags {
+    u8 bits = 0; // bit 0: skip, bit 1: enabled, bit 2: shadow
+};
+
+PassRecordEnvFlags GetPassRecordEnvFlags() noexcept {
+    static std::atomic<u64> cached{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 tag = u64(ep) ^ 0x80000000ull;
+    const u64 cur = cached.load(std::memory_order_acquire);
+    if ((cur >> 32) == tag) {
+        return PassRecordEnvFlags{static_cast<u8>(cur & 0xFFu)};
+    }
+    const bool skip = bb_env_on("BB_PASS_RECORD_SKIP") != 0;
+    bool enabled = skip;
+    bool shadow = false;
+    if (!skip) {
+        const char* const value = bb_env("BB_PASS_RECORD_DECIDE");
+        if (value != nullptr) {
+            shadow = std::strcmp(value, "shadow") == 0;
+            enabled = shadow || value[0] == '1';
+        }
+    }
+    const u8 bits = u8((skip ? 1u : 0u) | (enabled ? 2u : 0u) | (shadow ? 4u : 0u));
+    cached.store((tag << 32) | u64(bits), std::memory_order_release);
+    return PassRecordEnvFlags{bits};
+}
+
 bool SkipOnce() {
-    return bb_env_on("BB_PASS_RECORD_SKIP") != 0;
+    return (GetPassRecordEnvFlags().bits & 1u) != 0u;
 }
 
 bool EnabledOnce() {
-    if (SkipOnce()) {
-        return true;
-    }
-    const char* const value = bb_env("BB_PASS_RECORD_DECIDE");
-    return value != nullptr && (std::strcmp(value, "shadow") == 0 || value[0] == '1');
+    return (GetPassRecordEnvFlags().bits & 2u) != 0u;
 }
 
 bool ShadowOnce() {
-    if (SkipOnce()) {
-        return false; // BB_PASS_RECORD_SKIP=1 is the authority mode
-    }
-    const char* const value = bb_env("BB_PASS_RECORD_DECIDE");
-    return value != nullptr && std::strcmp(value, "shadow") == 0;
+    return (GetPassRecordEnvFlags().bits & 4u) != 0u;
 }
 
 /// Marks one (packet, stamp) slot decided without making it a candidate: its pass is known to be

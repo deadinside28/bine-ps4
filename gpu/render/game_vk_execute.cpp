@@ -19,6 +19,7 @@
 #include "render/rasterizer.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_flat.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/vk_frame_capture.h"
 #include "shim/bb_env.h"
@@ -611,6 +612,16 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         ReportExecuteReject(ExecuteReject::Epoch, span, span.table_epoch,
                             V2Ready::PublishedEpoch(), detail);
         return reject(ExecuteReject::Epoch);
+    }
+    if (span.inputs_omitted) {
+        const u64 live_inv = V2Ready::InvalidationEpoch();
+        const u64 live_snap = V2Ready::ResolveSnapshot(rasterizer.GetBufferCache());
+        if (V2Ready::NeedsEpochSync() || V2Ready::CurrentEpoch() != span.table_epoch ||
+            live_inv != span.host_inv_epoch || live_snap != span.host_resolve_snapshot) {
+            ReportExecuteReject(ExecuteReject::Epoch, span, span.host_inv_epoch, live_inv,
+                                "inputs_omitted_reprep");
+            return reject(ExecuteReject::Epoch);
+        }
     }
     const bool had_ind_args = span.has_indirect_args;
     const u64 final_ind_args = span.final_indirect_args;

@@ -45,6 +45,14 @@ void SetAssemblerModeForTest(AssemblerMode mode) noexcept;
 [[nodiscard]] bool AllowUnmetWaitEnabled() noexcept;
 void SetAllowUnmetWaitForTest(bool enabled) noexcept;
 
+/// BB_ZERO_CP_TRACKER_RING (default 1): O(1) indexed ring for ZeroCpInFlightTracker.
+[[nodiscard]] bool TrackerRingEnabled() noexcept;
+void SetTrackerRingEnabledForTest(bool enabled) noexcept;
+
+/// BB_ZERO_CP_PLAN_POOL (default 1): 64-slot reusable plan pool, O(1) reg shadow & scratch reuse.
+[[nodiscard]] bool PlanPoolEnabled() noexcept;
+void SetPlanPoolEnabledForTest(bool enabled) noexcept;
+
 enum class UncoveredReason : std::uint8_t {
     None = 0,
     UncoveredDraw = 1,
@@ -319,6 +327,26 @@ struct MirrorSummary {
     std::array<std::uint16_t, kNumStages> ud_written{};
     std::array<std::uint16_t, kNumStages> ud_lib_set{};
     std::array<std::uint16_t, kNumStages> ud_from_initial_rollover{};
+
+    void ResetKeepCapacity() noexcept {
+        valid = false;
+        had_clear_state = false;
+        sh_written.fill(0ull);
+        sh_deltas.clear();
+        step_written_mask = 0u;
+        has_stage_enable = 0u;
+        used_initial_rollover = 0u;
+        initial_rollover_reaches_end = 0u;
+        end_nop_pending = 0u;
+        end_boundary_lib_ticket = 0u;
+        reserved = 0u;
+        step_rate_0 = 1u;
+        step_rate_1 = 1u;
+        stage_enable = 0u;
+        ud_written.fill(0u);
+        ud_lib_set.fill(0u);
+        ud_from_initial_rollover.fill(0u);
+    }
 };
 
 /// Compact per-write descriptor exported by `AssembledSubmissionPlan` into `ZeroCpInFlightTracker`.
@@ -401,6 +429,8 @@ struct AssembleOptions {
     void* peek_lib_set_reg_ctx = nullptr;
     /// Optional safe guest memory & GPU-modified range callbacks.
     GuestMemoryCallbacks mem_cb{};
+    /// Record wall-clock `assemble_ns` via `steady_clock::now()` when Zero-CP report/telemetry is on.
+    bool measure_timing = false;
 };
 
 struct AssembledSubmissionPlan {
@@ -472,13 +502,14 @@ struct AssembledSubmissionPlan {
     /// keeping `AssembledSubmissionPlan` ~240 B instead of 49 KiB on empty/read-only CCBs.
     using ConstRamArray = std::array<std::uint8_t, ZeroCpCeState::kConstRamBytes>;
     std::unique_ptr<ConstRamArray> final_ce_ram{};
+    std::unique_ptr<ConstRamArray> recycled_ce_ram{};
     std::uint64_t final_ce_dst_base = 0;
     std::uint32_t final_ce_count = 0;
     std::uint32_t final_de_count = 0;
 
     [[nodiscard]] bool Covered() const noexcept { return uncovered == UncoveredReason::None; }
 
-    void ClearForReuse() noexcept {
+    void ResetKeepCapacity() noexcept {
         uncovered = UncoveredReason::None;
         uncovered_dcb_off = 0;
         uncovered_opcode = 0;
@@ -518,15 +549,33 @@ struct AssembledSubmissionPlan {
         final_cp_strmout_cntl = 0;
         exported_writes.clear();
         exported_write_bytes.clear();
-        mirror_summary = {};
+        mirror_summary.ResetKeepCapacity();
         lib_set_reg_tickets.clear();
         ccb_staging_bytes.clear();
-        final_ce_ram.reset();
+        if (final_ce_ram) {
+            recycled_ce_ram = std::move(final_ce_ram);
+        }
         final_ce_dst_base = 0;
         final_ce_count = 0;
         final_de_count = 0;
     }
+
+    void ClearForReuse() noexcept {
+        if (PlanPoolEnabled()) {
+            ResetKeepCapacity();
+            return;
+        }
+        ResetKeepCapacity();
+        mirror_summary = {};
+        recycled_ce_ram.reset();
+    }
 };
+
+inline constexpr std::size_t kSubmissionPlanPoolCapacity = 64u;
+[[nodiscard]] std::unique_ptr<AssembledSubmissionPlan> AcquireSubmissionPlan() noexcept;
+void ReleaseSubmissionPlan(std::unique_ptr<AssembledSubmissionPlan>&& plan) noexcept;
+void ClearSubmissionPlanPoolForTest() noexcept;
+[[nodiscard]] std::size_t SubmissionPlanPoolSizeForTest() noexcept;
 
 /// Builds a complete `AssembledSubmissionPlan` from `(dcb_words, ccb_words)`, recorded draw
 /// `span_slices`, non-draw `hook_records`, and the initial Constant Engine state `initial_ce`
@@ -584,8 +633,7 @@ public:
     static constexpr std::size_t kDefaultMaxEntries = 4096u;
     static constexpr std::uint32_t kMaxStagedWriteBytes = 512u;
 
-    explicit ZeroCpInFlightTracker(std::size_t max_entries = kDefaultMaxEntries) noexcept
-        : max_entries_(max_entries) {}
+    explicit ZeroCpInFlightTracker(std::size_t max_entries = kDefaultMaxEntries) noexcept;
 
     static constexpr std::size_t kDefaultMaxActiveSubmits = 16384u;
 
@@ -679,12 +727,15 @@ public:
                                     bool forbid_compute_clobber = false) const noexcept;
 
 private:
+    static constexpr std::uint32_t kNullIdx = ~0u;
+
     struct Entry {
         ExportedMemWrite::Kind kind = ExportedMemWrite::Kind::KnownGfxOrdered;
         std::uint8_t inline_bytes = 0;
         bool is_asc = false;
-        std::uint8_t reserved1 = 0;
+        bool live = true;
         std::uint32_t bytes = 0;
+        std::uint32_t next_in_submit = kNullIdx;
         std::uint64_t submit_stamp = 0;
         std::uint64_t decode_seq = ~0ull;
         std::uint64_t order_seq = 0;
@@ -704,9 +755,44 @@ private:
         bool is_asc = false;
     };
 
+    struct SubmitSlot {
+        std::uint64_t submit_stamp = 0;
+        std::uint64_t decode_seq = ~0ull;
+        std::uint64_t last_compute_order_seq = 0;
+        std::uint32_t order_prev = kNullIdx;
+        std::uint32_t order_next = kNullIdx;
+        std::uint32_t decoded_prev = kNullIdx;
+        std::uint32_t decoded_next = kNullIdx;
+        std::uint32_t first_entry = kNullIdx;
+        std::uint32_t last_entry = kNullIdx;
+        bool occupied = false;
+        bool in_decoded_list = false;
+        bool evicted_writes = false;
+        bool has_compute = false;
+        bool has_writes = false;
+        bool recorded = false;
+        bool is_asc = false;
+    };
+
     static constexpr std::size_t kMaxEvictedBitmapBits = 1u << 20; // 1M stamps = 128 KiB max
 
     ActiveSubmit* GetOrCreateSubmitLocked(std::uint64_t submit_stamp, bool is_asc = false) noexcept;
+    void InitRingLocked() noexcept;
+    [[nodiscard]] std::uint32_t FindSlotIdxLocked(std::uint64_t submit_stamp) const noexcept;
+    SubmitSlot* GetOrCreateSlotLocked(std::uint64_t submit_stamp, bool is_asc = false,
+                                      std::uint32_t* out_idx = nullptr) noexcept;
+    void MoveSubmitSlotLocked(std::uint32_t from_idx, std::uint32_t to_idx) noexcept;
+    void EraseSlotTableEntryLocked(std::uint32_t slot_idx) noexcept;
+    void UnlinkSlotOrderLocked(std::uint32_t slot_idx) noexcept;
+    void UnlinkSlotDecodedLocked(std::uint32_t slot_idx) noexcept;
+    void LinkSlotDecodedTailLocked(std::uint32_t slot_idx) noexcept;
+    void NoteSlotStateDeltaLocked(const SubmitSlot& s, int sign) noexcept;
+    void RetireSlotEntriesLocked(SubmitSlot& s) noexcept;
+    void AdvanceEntryTailLocked() noexcept;
+    void CompactEntryRingLocked() noexcept;
+    void AppendRingEntryLocked(Entry&& e, bool is_asc = false) noexcept;
+    void PruneOrphanedRingEntriesLocked() noexcept;
+
     void MarkExistingRecordedLocked(std::uint64_t submit_stamp) noexcept;
     void MarkStampEvictedUndecodedLocked(std::uint64_t stamp) noexcept;
     [[nodiscard]] bool IsStampEvictedUndecodedLocked(std::uint64_t stamp) const noexcept;
@@ -716,6 +802,7 @@ private:
     void AppendEntryLocked(Entry&& e, bool is_asc = false) noexcept;
 
     mutable std::mutex mutex_;
+    bool use_ring_ = true;
     std::size_t max_entries_ = kDefaultMaxEntries;
     std::size_t max_active_submits_ = kDefaultMaxActiveSubmits;
     std::uint64_t retired_stamp_ = 0;
@@ -731,7 +818,30 @@ private:
     std::uint64_t submit_overflow_events_ = 0;
     bool evicted_entries_until_drain_ = false;
     bool sticky_unbounded_eviction_ = false;
+    bool has_orphaned_entries_ = false;
     std::vector<std::uint64_t> evicted_undecoded_bits_{};
+
+    // O(1) indexed ring storage (`BB_ZERO_CP_TRACKER_RING=1`):
+    std::vector<SubmitSlot> submit_ring_{};
+    std::uint32_t submit_ring_mask_ = 0u;
+    std::size_t active_submit_count_ = 0u;
+    std::uint32_t oldest_slot_ = kNullIdx;
+    std::uint32_t newest_slot_ = kNullIdx;
+    std::uint32_t decoded_head_ = kNullIdx;
+    std::uint32_t decoded_tail_ = kNullIdx;
+    std::size_t ring_compute_submits_ = 0u;
+    std::size_t ring_asc_unrecorded_ = 0u;
+    std::size_t ring_asc_compute_or_evicted_ = 0u;
+    std::size_t ring_evicted_write_submits_ = 0u;
+
+    std::vector<Entry> entry_ring_{};
+    std::uint32_t entry_ring_mask_ = 0u;
+    std::uint64_t entry_tail_ = 0ull;
+    std::uint64_t entry_head_ = 0ull;
+    std::size_t live_entry_count_ = 0u;
+    std::size_t ring_asc_live_entries_ = 0u;
+
+    // Legacy fallback storage (`BB_ZERO_CP_TRACKER_RING=0`):
     std::deque<Entry> entries_;
     std::deque<ActiveSubmit> active_submits_;
 };

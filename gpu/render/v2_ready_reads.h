@@ -78,4 +78,19 @@ void NoteWorkerStore(VAddr address, u64 size);
 void NoteWait(u64 cycles);
 void PrintSummary();
 
+/// BB_V2_READY_CHUNK_TICKS (default 1): flat 64 KiB chunk read ticks + lock-free KnownGpuTick check.
+[[nodiscard]] bool ChunkTicksEnabled() noexcept;
+void SetChunkTicksEnabledForTest(int mode_override) noexcept;
+
+namespace TestApi {
+void ResetForTest() noexcept;
+void NoteReadRange(VAddr address, u64 size, u64 tick) noexcept;
+[[nodiscard]] bool NoteVSharpWords(const std::array<u32, 4>& words, u64 tick) noexcept;
+[[nodiscard]] u64 NewestOverMock(u64 known_done, u64 (*refresh_fn)(void*) noexcept,
+                                 void* refresh_ctx, VAddr address, u64 size,
+                                 bool (*any_ready_backed_fn)(VAddr, u64) noexcept = nullptr) noexcept;
+[[nodiscard]] u64 UnboundedLargeCount() noexcept;
+[[nodiscard]] u64 UnknownTickValue() noexcept;
+} // namespace TestApi
+
 } // namespace Vulkan::V2ReadyReads

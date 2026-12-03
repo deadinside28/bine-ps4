@@ -16,6 +16,7 @@ void RecordCompactPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyCompact
                          u32 draw_id) {
     auto& state = scheduler.GetMultiDrawState();
     const auto layout = PipelineLayout();
+    const bool use_bda = PassParamsBdaUsable();
     if (state.v2_push_cb_epoch != scheduler.CommandBufferEpoch() ||
         state.v2_push_pass_epoch != scheduler.PassEpoch() ||
         state.v2_push_layout != VkPipelineLayout(layout)) {
@@ -29,20 +30,38 @@ void RecordCompactPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyCompact
     }
     state.push_pass_epoch = state.set0_pass_epoch = 0;
     constexpr u32 kPassWords = sizeof(Shader::AbiV2::ReadyCompactPassPush) / sizeof(u32);
+    constexpr u32 kCachedBdaLoWord = kPassWords + 1u;
+    constexpr u32 kCachedBdaHiWord = kPassWords + 2u;
     static_assert(kPassWords == 12);
-    static_assert(std::size(state.v2_push_words) >= 13, "the compact block needs words 0..12");
+    static_assert(sizeof(state.v2_push_words) / sizeof(state.v2_push_words[0]) >= 15,
+                  "the compact block needs words 0..12 plus cached BDA words 13..14");
     std::array<u32, kPassWords> words{};
     std::memcpy(words.data(), &pass, sizeof(pass));
     const u64 pass_mask = (u64{1} << kPassWords) - 1;
-    const bool pass_changed =
+    const u64 cached_bda_mask = (u64{3} << kCachedBdaLoWord);
+    bool pass_changed =
         (state.v2_push_mask & pass_mask) != pass_mask ||
         std::memcmp(state.v2_push_words.data(), words.data(), sizeof(pass)) != 0;
+    if (use_bda && (state.v2_push_mask & cached_bda_mask) != cached_bda_mask) {
+        pass_changed = true;
+    }
     const bool draw_changed =
         (state.v2_push_mask & (u64{1} << kPassWords)) == 0 ||
         state.v2_push_words[kPassWords] != draw_id;
+    u64 pass_slot_bda = 0;
     if (pass_changed) {
         std::copy_n(words.data(), kPassWords, state.v2_push_words.data());
         state.v2_push_mask |= pass_mask;
+        if (use_bda) {
+            u32 slot_idx = 0;
+            (void)AllocatePassParamsSlot(pass, slot_idx, pass_slot_bda);
+            state.v2_push_words[kCachedBdaLoWord] = u32(pass_slot_bda);
+            state.v2_push_words[kCachedBdaHiWord] = u32(pass_slot_bda >> 32);
+            state.v2_push_mask |= cached_bda_mask;
+        }
+    } else if (use_bda) {
+        pass_slot_bda = u64(state.v2_push_words[kCachedBdaLoWord]) |
+                        (u64(state.v2_push_words[kCachedBdaHiWord]) << 32);
     }
     if (draw_changed) {
         state.v2_push_words[kPassWords] = draw_id;
@@ -59,6 +78,34 @@ void RecordCompactPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyCompact
         state.v2_bound_set2 = VkDescriptorSet(set2);
     }
     if (!pass_changed && !draw_changed && !bind_set1 && !bind_set2) {
+        return;
+    }
+    if (use_bda) {
+        Shader::AbiV2::ReadyInlineCompactPush inline_push{};
+        inline_push.SetPassParamsBda(pass_slot_bda);
+        inline_push.draw_id = draw_id;
+        scheduler.Record([pass_changed, draw_changed, bind_set1, bind_set2, layout, set1, set2,
+                          inline_push](vk::CommandBuffer cmd) {
+            if (bind_set1) {
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
+                                       Shader::AbiV2::BindlessSet, set1, {});
+            }
+            if (bind_set2) {
+                cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
+                                       Shader::AbiV2::ReadySet, set2, {});
+            }
+            if (pass_changed && draw_changed) {
+                cmd.pushConstants(layout, AllGraphicsStageBits, 0,
+                                  Shader::AbiV2::ReadyInlineCompactPushBytes, &inline_push);
+            } else if (pass_changed) {
+                cmd.pushConstants(layout, AllGraphicsStageBits,
+                                  Shader::AbiV2::ReadyInlineCompactPassBdaOffset, 8u, &inline_push);
+            } else if (draw_changed) {
+                cmd.pushConstants(layout, AllGraphicsStageBits,
+                                  Shader::AbiV2::ReadyInlineCompactDrawIdOffset, sizeof(u32),
+                                  &inline_push.draw_id);
+            }
+        });
         return;
     }
     const u32 pass_draw_id = draw_id;
@@ -86,7 +133,7 @@ void RecordCompactPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyCompact
 
 void RecordPushes(Scheduler& scheduler, const Shader::AbiV2::ReadyPushData& push) {
     auto& state = scheduler.GetMultiDrawState();
-    const auto layout = PipelineLayout();
+    const auto layout = NonCompactPipelineLayout();
     if (state.v2_push_cb_epoch != scheduler.CommandBufferEpoch() ||
         state.v2_push_pass_epoch != scheduler.PassEpoch() || state.v2_push_layout != VkPipelineLayout(layout)) {
         state.v2_push_cb_epoch = scheduler.CommandBufferEpoch();

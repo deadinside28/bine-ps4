@@ -298,6 +298,7 @@ enum class StaticsMismatchKind : u32 {
 /// Dynamic state the secondary emits itself (viewports, scissors, depth/stencil, blend
 /// constants, depth bias, primitive assembly, line width). Returns 0 for a state that cannot be
 /// expressed (the recorder then refuses the draw).
+[[nodiscard]] bool DynHashActiveOnlyEnabled() noexcept;
 [[nodiscard]] u64 HashDynamicBaseState(
     const Gcn::Regs& regs,
     bool exec_hash_ext = ExecHashExtEnabled()) noexcept;

@@ -2237,13 +2237,42 @@ void TestReadyGpuFlatPrep() {
     // The compact modules: the push block shrinks to 13 members and the row BDA is computed from
     // the pass base and the draw id (one OpConvertUToPtr at least).
     const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
-    const auto member_offsets = [](std::span<const u32> words, std::vector<u32>& out) {
+    const auto push_block_member_offsets = [](std::span<const u32> words, std::vector<u32>& out) {
+        u32 push_ptr_type = 0;
+        u32 push_struct_type = 0;
+        for (size_t at = 5; at + 1 < words.size();) {
+            const u32 length = words[at] >> 16;
+            if (length == 0 || at + length > words.size()) {
+                break;
+            }
+            const u32 op = words[at] & 0xffffu;
+            if (op == u32(spv::Op::OpVariable) && length >= 4 &&
+                words[at + 3] == u32(spv::StorageClass::PushConstant)) {
+                push_ptr_type = words[at + 1];
+            }
+            at += length;
+        }
+        for (size_t at = 5; at + 1 < words.size();) {
+            const u32 length = words[at] >> 16;
+            if (length == 0 || at + length > words.size()) {
+                break;
+            }
+            const u32 op = words[at] & 0xffffu;
+            if (op == u32(spv::Op::OpTypePointer) && length >= 4 &&
+                words[at + 1] == push_ptr_type &&
+                words[at + 2] == u32(spv::StorageClass::PushConstant)) {
+                push_struct_type = words[at + 3];
+                break;
+            }
+            at += length;
+        }
         for (size_t at = 5; at + 1 < words.size();) {
             const u32 length = words[at] >> 16;
             if (length == 0 || at + length > words.size()) {
                 break;
             }
             if ((words[at] & 0xffffu) == u32(spv::Op::OpMemberDecorate) && length >= 5 &&
+                words[at + 1] == push_struct_type &&
                 words[at + 3] == u32(spv::Decoration::Offset)) {
                 out.push_back(words[at + 4]);
             }
@@ -2267,34 +2296,35 @@ void TestReadyGpuFlatPrep() {
         for (u32 i = 0; i < 4; ++i) {
             Src(position, i, OperandField::VectorGPR, 8 + i);
         }
+        const std::vector<GcnInst> code{root, position, end};
+
+        // 1. Default BB_PASS_PARAMS_BDA=1: 12-byte ReadyInlineCompactPush (u64 @ 0, u32 @ 8).
+        Spirv::SetPassParamsBdaRuntimeUsable(true);
         std::vector<u32> words;
         Spirv::Error error;
-        const std::vector<GcnInst> code{root, position, end};
         const bool ok = Generate(code, Spirv::Stage::Vertex, words, error, nullptr, nullptr, 64,
                                  nullptr, nullptr, false, nullptr, nullptr, nullptr, false,
                                  nullptr, nullptr, false, 0, &mode);
-        Expect(ok, "gpu prep compact vertex module builds: " + error.reason);
+        Expect(ok, "gpu prep compact 12B BDA vertex module builds: " + error.reason);
         if (ok) {
-            Expect(Validate(words), "gpu prep compact vertex module validates");
+            Expect(Validate(words), "gpu prep compact 12B BDA vertex module validates");
             Expect(HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
                                         Shader::AbiV2::ReadyPageTableBinding),
                    "gpu prep compact module binds the Ready page table");
             Expect(!HasDescriptorBinding(words, Shader::AbiV2::ReadySet,
                                          Shader::AbiV2::ReadyGpuPrepControlBinding),
                    "gpu prep graphics module declares no verify control binding");
-            Expect(CountOpcode(words, spv::Op::OpConvertUToPtr) >= 1,
-                   "gpu prep compact module converts the row BDA");
+            Expect(CountOpcode(words, spv::Op::OpConvertUToPtr) >= 2,
+                   "gpu prep 12B BDA module converts both pass_params_bda and row BDA");
             std::vector<u32> offsets;
-            member_offsets(words, offsets);
-            const auto has_offset = [&offsets](u32 want) {
-                return std::ranges::find(offsets, want) != offsets.end();
-            };
-            Expect(has_offset(0) && has_offset(48), "gpu prep push block offsets 0..48");
-            Expect(!has_offset(52) && !has_offset(232),
-                   "gpu prep compact push block stops at the draw id");
+            push_block_member_offsets(words, offsets);
+            ExpectEq(offsets.size(), 2u, "gpu prep 12B BDA push block has exactly 2 members");
+            if (offsets.size() == 2u) {
+                ExpectEq(offsets[0], 0u, "gpu prep 12B BDA push member 0 at offset 0");
+                ExpectEq(offsets[1], 8u, "gpu prep 12B BDA push member 1 at offset 8");
+            }
         }
-        // BB_V2_READY_GEOM_TESS: the multistage pipelines take the compact block too; the row
-        // stride and the flat block offsets come from ReadyGpuRowBytes/ReadyAuxRootsOffset.
+        // BB_V2_READY_GEOM_TESS multistage under 12B BDA push:
         Spirv::ReadyInfo multi = mode;
         multi.multistage = true;
         std::vector<u32> multi_words;
@@ -2307,15 +2337,33 @@ void TestReadyGpuFlatPrep() {
         if (multi_ok) {
             Expect(Validate(multi_words), "gpu prep compact multistage module validates");
             std::vector<u32> multi_offsets;
-            member_offsets(multi_words, multi_offsets);
-            const auto multi_has = [&multi_offsets](u32 want) {
-                return std::ranges::find(multi_offsets, want) != multi_offsets.end();
+            push_block_member_offsets(multi_words, multi_offsets);
+            ExpectEq(multi_offsets.size(), 2u,
+                     "gpu prep multistage 12B BDA push block has 2 members");
+            Expect(CountOpcode(multi_words, spv::Op::OpConvertUToPtr) >= 2,
+                   "gpu prep multistage module converts pass_params_bda and row BDA");
+        }
+
+        // 2. Fallback BB_PASS_PARAMS_BDA=0: classic 48+4B ReadyCompactPassPush (offsets 0..48).
+        Spirv::SetPassParamsBdaRuntimeUsable(false);
+        std::vector<u32> legacy_words;
+        Spirv::Error legacy_error;
+        const bool legacy_ok =
+            Generate(code, Spirv::Stage::Vertex, legacy_words, legacy_error, nullptr, nullptr, 64,
+                     nullptr, nullptr, false, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                     false, 0, &mode);
+        Spirv::ResetPassParamsBdaRuntimeUsable();
+        Expect(legacy_ok, "gpu prep legacy 48B vertex module builds: " + legacy_error.reason);
+        if (legacy_ok) {
+            Expect(Validate(legacy_words), "gpu prep legacy 48B vertex module validates");
+            std::vector<u32> legacy_offsets;
+            push_block_member_offsets(legacy_words, legacy_offsets);
+            const auto has_legacy = [&legacy_offsets](u32 want) {
+                return std::ranges::find(legacy_offsets, want) != legacy_offsets.end();
             };
-            Expect(multi_has(0) && multi_has(48),
-                   "gpu prep multistage push block offsets 0..48");
-            Expect(!multi_has(52), "gpu prep multistage push block stops at the draw id");
-            Expect(CountOpcode(multi_words, spv::Op::OpConvertUToPtr) >= 1,
-                   "gpu prep multistage module converts the row BDA");
+            Expect(has_legacy(0) && has_legacy(48), "gpu prep legacy push block offsets 0..48");
+            Expect(!has_legacy(52) && !has_legacy(232),
+                   "gpu prep legacy compact push block stops at draw_id 48");
         }
     }
     {

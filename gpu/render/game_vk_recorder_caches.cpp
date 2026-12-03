@@ -180,19 +180,22 @@ void GameThreadCtx::FlushLocalCounters() noexcept {
 namespace Detail {
 
 
-void NoteUnboundSpan(u64 start_addr, u32 dwords) noexcept {
+void NoteUnboundSpan(u64 start_addr, u32 dwords, u64 publish_seq) noexcept {
     if (g_unbound_pages == nullptr || start_addr == 0 || dwords == 0) {
         return;
     }
     UnboundStripe& stripe = UnboundStripeOf(start_addr >> 16);
     std::scoped_lock lock{stripe.mutex};
-    for (UnboundEntry& e : stripe.entries) {
-        if (e.start_addr == start_addr) {
-            e.dwords = dwords;
-            return;
+    if (!SpanNoUnboundEvictEnabled()) {
+        for (UnboundEntry& e : stripe.entries) {
+            if (e.start_addr == start_addr) {
+                e.dwords = dwords;
+                e.publish_seq = publish_seq;
+                return;
+            }
         }
     }
-    stripe.entries.push_back(UnboundEntry{start_addr, dwords});
+    stripe.entries.push_back(UnboundEntry{start_addr, dwords, publish_seq});
     stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
 }
 
@@ -292,11 +295,18 @@ void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexce
         for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
             if (it->start_addr >= guest_dcb_addr &&
                 it->start_addr + u64(it->dwords) * 4 <= end_addr) {
-                matched.push_back(*it);
-                it = stripe.entries.erase(it);
-            } else {
-                ++it;
+                const bool dup_addr = SpanNoUnboundEvictEnabled() &&
+                                      std::any_of(matched.begin(), matched.end(),
+                                                  [&](const UnboundEntry& m) {
+                                                      return m.start_addr == it->start_addr;
+                                                  });
+                if (!dup_addr) {
+                    matched.push_back(*it);
+                    it = stripe.entries.erase(it);
+                    continue;
+                }
             }
+            ++it;
         }
         stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
     }
@@ -335,6 +345,129 @@ bool TemplateExtEnabled() noexcept {
     return enabled;
 }
 
+bool PassScaleSlicedFixEnabled() noexcept {
+    return !bb_env_off("BB_PASS_SCALE_SLICED_FIX");
+}
+
+bool SpanNoUnboundEvictEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_SPAN_NO_UNBOUND_EVICT");
+    return enabled;
+}
+
+bool BatchExecuteCommandsEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_BATCH_EXECUTE_COMMANDS");
+    return enabled;
+}
+
+bool SkipUnusedPrepInputEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_SKIP_UNUSED_PREP_INPUT");
+    return enabled;
+}
+
+bool RecordDrawDeltaEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_RECORD_DRAW_DELTA");
+    return enabled;
+}
+
+bool SrtMaterialCacheEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_SRT_MATERIAL_CACHE");
+    return enabled;
+}
+
+namespace {
+struct ScenePassEnvSnapshot {
+    bool valid = false;
+    u32 scene_guest_width = 0;
+    u32 scene_guest_height = 0;
+    std::array<float, 2> configured_scene_scale{1.0f, 1.0f};
+    std::array<u64, Gcn::NUM_COLOR_BUFFERS> color_addrs{};
+    u64 depth_addr = 0;
+};
+std::atomic<u64> g_scene_env_seq{0};
+ScenePassEnvSnapshot g_scene_env_data{};
+
+bool ReadScenePassEnv(ScenePassEnvSnapshot& out) noexcept {
+    for (u32 spin = 0; spin < 4u; ++spin) {
+        const u64 s0 = g_scene_env_seq.load(std::memory_order_acquire);
+        if ((s0 & 1ull) != 0ull || s0 == 0ull) {
+            return false;
+        }
+        out = g_scene_env_data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_scene_env_seq.load(std::memory_order_relaxed) == s0) {
+            return out.valid;
+        }
+    }
+    return false;
+}
+} // namespace
+
+void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
+                         const Gcn::Regs& regs) noexcept {
+    if (scene_size == 0 || target_scale == nullptr) {
+        return;
+    }
+    const u32 sw = scene_size & 0xFFFFu;
+    const u32 sh = scene_size >> 16;
+    if (sw == 0 || sh == 0) {
+        return;
+    }
+    ScenePassEnvSnapshot next{};
+    next.valid = true;
+    next.scene_guest_width = sw;
+    next.scene_guest_height = sh;
+    next.configured_scene_scale = {target_scale[0], target_scale[1]};
+    const bool color_dis =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    if (!color_dis) {
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            if (regs.color_target_mask.GetMask(i) != 0 && regs.color_buffers[i]) {
+                next.color_addrs[i] = regs.color_buffers[i].Address();
+            }
+        }
+    }
+    next.depth_addr =
+        regs.depth_buffer.DepthValid()
+            ? regs.depth_buffer.DepthAddress()
+            : (regs.depth_buffer.StencilValid() ? regs.depth_buffer.StencilAddress() : 0);
+
+    const u64 prev = g_scene_env_seq.load(std::memory_order_relaxed);
+    g_scene_env_seq.store(prev + 1ull, std::memory_order_release);
+    g_scene_env_data = next;
+    g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
+}
+
+void PatchSpanPassParams(RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
+                         u32 live_table_epoch, u32 live_table_masks) noexcept {
+    if (!V2Ready::PassParamsBdaUsable() || span.pass_param_slots.empty()) {
+        return;
+    }
+    const u64 zero_bda = V2Ready::ZeroBda();
+    for (SpanPassParamSlot& entry : span.pass_param_slots) {
+        Shader::AbiV2::ReadyCompactPassPush updated = entry.cpass;
+        updated.scene_size = live_scene_size;
+        if (entry.motion_vectors) {
+            updated.motion_param = live_motion_param;
+        }
+        updated.table_epoch = live_table_epoch;
+        updated.table_masks = live_table_masks;
+        if (zero_bda != 0) {
+            updated.zero_bda_lo = u32(zero_bda);
+            updated.zero_bda_hi = u32(zero_bda >> 32);
+        }
+        if (std::memcmp(&updated, &entry.cpass, sizeof(updated)) != 0) {
+            entry.cpass = updated;
+            V2Ready::UpdatePassParamsSlot(entry.ring_slot, updated);
+        }
+    }
+    span.recorded_cpass.scene_size = live_scene_size;
+    if (span.published != nullptr && span.published->motion_vectors) {
+        span.recorded_cpass.motion_param = live_motion_param;
+    }
+    span.recorded_cpass.table_epoch = live_table_epoch;
+    span.recorded_cpass.table_masks = live_table_masks;
+}
+
 namespace Detail {
 
 namespace {
@@ -352,7 +485,7 @@ std::atomic<u64> g_publish_seq{0};
 [[nodiscard]] bool HasPooledCapacity(const RecordedSpan& sp) noexcept {
     return sp.slot_chunks.capacity() != 0 || sp.final_regs_delta.capacity() != 0 ||
            sp.ready_reads.capacity() != 0 || sp.upscaler_draws.capacity() != 0 ||
-           sp.in_place_ranges.capacity() != 0 || sp.zero_cp_summary.reg_deltas.capacity() != 0;
+           sp.in_place_ranges.capacity() != 0 || sp.zero_cp_summary.reg_deltas.capacity() != 0 || sp.pass_param_slots.capacity() != 0;
 }
 
 constexpr u32 kNegCacheSets = 128;
@@ -646,6 +779,7 @@ void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
     } else {
         static thread_local std::vector<UnboundEntry> matched;
         matched.clear();
+        const bool no_evict = SpanNoUnboundEvictEnabled();
         for (u64 page = first_page; page <= last_page; ++page) {
             UnboundStripe& stripe = UnboundStripeOf(page);
             std::scoped_lock lock{stripe.mutex};
@@ -653,19 +787,27 @@ void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
                 const UnboundEntry& ue = stripe.entries[i];
                 if (ue.start_addr >= guest_dcb_addr &&
                     ue.start_addr + u64(ue.dwords) * 4 <= end_addr) {
-                    matched.push_back(ue);
-                    if (pool_opt) {
-                        if (i + 1 < stripe.entries.size()) {
-                            stripe.entries[i] = stripe.entries.back();
+                    const bool dup_addr =
+                        no_evict && std::any_of(matched.begin(), matched.end(),
+                                                [&](const UnboundEntry& m) {
+                                                    return m.start_addr == ue.start_addr;
+                                                });
+                    if (!dup_addr) {
+                        matched.push_back(ue);
+                        if (pool_opt && !no_evict) {
+                            if (i + 1 < stripe.entries.size()) {
+                                stripe.entries[i] = stripe.entries.back();
+                            }
+                            stripe.entries.pop_back();
+                        } else {
+                            stripe.entries.erase(stripe.entries.begin() + std::ptrdiff_t(i));
                         }
-                        stripe.entries.pop_back();
-                    } else {
-                        stripe.entries.erase(stripe.entries.begin() + std::ptrdiff_t(i));
+                        continue;
                     }
-                } else {
-                    ++i;
                 }
+                ++i;
             }
+            stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
         }
         for (const UnboundEntry& e : matched) {
             SpanBucket& bucket = BucketOf(e.start_addr);
@@ -681,7 +823,7 @@ void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
                     entry.last_word = sp.last_word;
                     entry.span = std::move(sp);
                     out.push_back(std::move(entry));
-                    if (pool_opt) {
+                    if (pool_opt && !no_evict) {
                         if (i + 1 < bucket.spans.size()) {
                             bucket.spans[i] = std::move(bucket.spans.back());
                         }
@@ -773,15 +915,20 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
             for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
                 if (it->start_addr >= guest_dcb_addr &&
                     it->start_addr + u64(it->dwords) * 4u <= end_addr) {
-                    matched.push_back(*it);
-                    if (submit_stamp != 0) {
-                        it = stripe.entries.erase(it);
-                    } else {
-                        ++it;
+                    const bool dup_addr = SpanNoUnboundEvictEnabled() &&
+                                          std::any_of(matched.begin(), matched.end(),
+                                                      [&](const UnboundEntry& m) {
+                                                          return m.start_addr == it->start_addr;
+                                                      });
+                    if (!dup_addr) {
+                        matched.push_back(*it);
+                        if (submit_stamp != 0) {
+                            it = stripe.entries.erase(it);
+                            continue;
+                        }
                     }
-                } else {
-                    ++it;
                 }
+                ++it;
             }
             if (submit_stamp != 0) {
                 stripe.approx_count.store(u32(stripe.entries.size()), std::memory_order_release);
@@ -946,6 +1093,10 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_vb_offsets = {};
     build.last_vb_sizes = {};
     build.last_vb_count = 0;
+    build.chunk_inputs_omitted = false;
+    build.has_last_resolved_hw_vb = false;
+    build.last_resolved_hw_vb_pub = nullptr;
+    build.last_cpass_bda = 0;
     build.last_cpass = {};
     build.last_write_masks = {};
     build.has_last_write_masks = false;
@@ -1059,7 +1210,9 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         // unused tail of this one goes back to the arena.
         if (build.slots.held) {
             if (build.slots.used > 0) {
-                FlushInputs(build.slots.first, build.slots.used);
+                if (!build.chunk_inputs_omitted) {
+                    FlushInputs(build.slots.first, build.slots.used);
+                }
                 if (HostPrepEnabled()) {
                     if (ShaderV2::ReadyGpuFlatPrepVerify()) {
                         FlushVerifyRows(build.slots.first, build.slots.used);
@@ -1153,28 +1306,37 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         const u32 span_dwords = span.dwords;
         const bool pool_opt = SpanPoolOptEnabled();
         span.publish_seq = g_publish_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+        const u64 span_publish_seq = span.publish_seq;
+        const u64 cur_pub_frame = span.publish_frame;
+        const bool no_unbound_evict = SpanNoUnboundEvictEnabled();
+        constexpr std::size_t kMaxLiveSpansNoEvict = 4096u;
         {
             SpanBucket& bucket = BucketOf(span_start_addr);
             std::scoped_lock lock{bucket.mutex};
             for (std::size_t i = 0; i < bucket.spans.size();) {
                 RecordedSpan& cand = bucket.spans[i];
+                const bool expired_dead_branch =
+                    no_unbound_evict && cur_pub_frame > cand.publish_frame + 4u;
                 const bool same_unbound =
-                    stamp_bound_mode && cand.bound_stamp == 0 && cand.start_addr == span_start_addr;
-                const bool same_hashed =
-                    !stamp_bound_mode && cand.start_addr == span_start_addr &&
-                    cand.dwords == span_dwords && cand.packets_hash == span.packets_hash;
-                // BB_GAME_VK_DIRECT_RANGE_SKIP: the flat submit list matches by start offset
-                // only, so a same-address span from an earlier, never-submitted DCB must not
-                // survive next to the new one (a stale list entry could win the offset match).
-                const bool same_range_unbound =
-                    RangeSkipEnabled() && cand.bound_stamp == 0 &&
+                    !no_unbound_evict && stamp_bound_mode && cand.bound_stamp == 0 &&
                     cand.start_addr == span_start_addr;
-                if (!same_unbound && !same_hashed && !same_range_unbound) {
+                const bool same_hashed =
+                    !stamp_bound_mode && cand.packets_hash != 0 &&
+                    cand.start_addr == span_start_addr && cand.dwords == span_dwords &&
+                    cand.packets_hash == span.packets_hash &&
+                    (!no_unbound_evict || cand.bound_stamp == 0);
+                const bool same_range_unbound =
+                    !no_unbound_evict && RangeSkipEnabled() && cand.bound_stamp == 0 &&
+                    cand.start_addr == span_start_addr;
+                if (!expired_dead_branch && !same_unbound && !same_hashed && !same_range_unbound) {
                     ++i;
                     continue;
                 }
                 if (ReportEnabled()) {
                     NoteZeroAbSpanFate(cand.draw_addrs, ZeroAbInlineReason::ExecEvicted);
+                }
+                if (cand.bound_stamp == 0) {
+                    RemoveUnboundSpan(cand.start_addr);
                 }
                 RecycleSecondary(cand.owner, cand.secondary_cmdbuf, 0);
                 for (const SlotChunk& chunk : cand.slot_chunks) {
@@ -1185,19 +1347,23 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 }
                 if (pool_opt) {
                     RecordedSpan evicted = std::move(cand);
-                    if (i + 1 < bucket.spans.size()) {
+                    if (!no_unbound_evict && i + 1 < bucket.spans.size()) {
                         bucket.spans[i] = std::move(bucket.spans.back());
+                        bucket.spans.pop_back();
+                    } else {
+                        bucket.spans.erase(bucket.spans.begin() + std::ptrdiff_t(i));
                     }
-                    bucket.spans.pop_back();
                     RecyclePooledSpan(std::move(evicted));
                 } else {
                     bucket.spans.erase(bucket.spans.begin() + std::ptrdiff_t(i));
                 }
                 g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
             }
-            if (bucket.spans.size() >= kSpansPerStripe) {
+            const std::size_t max_stripe =
+                no_unbound_evict ? kMaxLiveSpansNoEvict : std::size_t(kSpansPerStripe);
+            if (bucket.spans.size() >= max_stripe) {
                 std::size_t victim_idx = 0;
-                if (pool_opt) {
+                if (pool_opt || no_unbound_evict) {
                     for (std::size_t k = 1; k < bucket.spans.size(); ++k) {
                         if (bucket.spans[k].publish_seq < bucket.spans[victim_idx].publish_seq) {
                             victim_idx = k;
@@ -1218,12 +1384,14 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 if (!old.occlusion_query_slots.empty()) {
                     DiscardSpanOcclusionSlots(old.occlusion_query_slots);
                 }
-                if (pool_opt) {
+                if (pool_opt || no_unbound_evict) {
                     RecordedSpan evicted = std::move(old);
-                    if (victim_idx + 1 < bucket.spans.size()) {
+                    if (!no_unbound_evict && victim_idx + 1 < bucket.spans.size()) {
                         bucket.spans[victim_idx] = std::move(bucket.spans.back());
+                        bucket.spans.pop_back();
+                    } else {
+                        bucket.spans.erase(bucket.spans.begin() + std::ptrdiff_t(victim_idx));
                     }
-                    bucket.spans.pop_back();
                     RecyclePooledSpan(std::move(evicted));
                 } else {
                     bucket.spans.erase(bucket.spans.begin());
@@ -1238,7 +1406,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
             bucket.spans.push_back(std::move(span));
             BB_GVK_INC(ctx, spans_published);
             if (stamp_bound_mode || (RangeSkipEnabled() && !VerifyMode())) {
-                NoteUnboundSpan(span_start_addr, span_dwords);
+                NoteUnboundSpan(span_start_addr, span_dwords, span_publish_seq);
             }
         }
     } else {
@@ -1811,24 +1979,37 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
                         u32& out_scene_size) noexcept {
     static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
     static const bool ui_scale_fix = bb_env_on("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
+    const bool sliced_fix = PassScaleSlicedFixEnabled();
+    const DcbStream& stream = ctx.streams.Active();
+    const bool cb0_known =
+        !sliced_fix || stream.clear_state_seen || stream.RangeKnown(0xA318u, 5u);
+    const bool db_known =
+        !sliced_fix || stream.clear_state_seen ||
+        (stream.RangeKnown(0xA010u, 1u) && stream.RangeKnown(0xA012u, 1u) &&
+         stream.RangeKnown(0xA016u, 1u));
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
-    const u64 raw_cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+    const u64 raw_cb0_addr =
+        (cb0_known && regs.color_buffers[0]) ? regs.color_buffers[0].Address() : 0;
     const u64 cb0_addr =
-        (!color_disabled && regs.color_target_mask.GetMask(0) != 0) ? raw_cb0_addr : 0;
+        (cb0_known && !color_disabled && regs.color_target_mask.GetMask(0) != 0) ? raw_cb0_addr : 0;
     u32 active_color_count = 0;
     if (!color_disabled) {
         for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
-            if (regs.color_target_mask.GetMask(i) != 0 && regs.color_buffers[i] &&
-                regs.color_buffers[i].Address() != 0) {
+            if (regs.color_target_mask.GetMask(i) != 0 &&
+                (!sliced_fix || stream.clear_state_seen ||
+                 stream.RangeKnown(0xA318u + i * 15u, 5u)) &&
+                regs.color_buffers[i] && regs.color_buffers[i].Address() != 0) {
                 ++active_color_count;
             }
         }
     }
     const u64 db_addr =
-        regs.depth_buffer.DepthValid()
-            ? regs.depth_buffer.DepthAddress()
-            : (regs.depth_buffer.StencilValid() ? regs.depth_buffer.StencilAddress() : 0);
+        !db_known
+            ? 0
+            : (regs.depth_buffer.DepthValid()
+                   ? regs.depth_buffer.DepthAddress()
+                   : (regs.depth_buffer.StencilValid() ? regs.depth_buffer.StencilAddress() : 0));
     u32 target_w = 0;
     u32 target_h = 0;
     if (cb0_addr != 0) {
@@ -1907,6 +2088,52 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
     in.scale_key_enabled = ScaleKeyEnabled();
     in.scale_predict_enabled = scale_predict;
     in.ui_scale_fix_enabled = ui_scale_fix;
+    in.sliced_fix_enabled = sliced_fix;
+    if (sliced_fix) {
+        in.has_ps = regs.ps_program.Address<u64>() != 0;
+        in.has_color_output =
+            !color_disabled && regs.color_target_mask.raw != 0 && regs.color_shader_mask.raw != 0;
+        u32 inf_w = 0;
+        u32 inf_h = 0;
+        if (!regs.IsClipDisabled() && regs.viewport_control.xscale_enable &&
+            regs.viewport_control.yscale_enable && vp.xscale != 0.0f && vp.yscale != 0.0f) {
+            const float vw = vp.xscale < 0.0f ? (-vp.xscale * 2.0f) : (vp.xscale * 2.0f);
+            const float vh = vp.yscale < 0.0f ? (-vp.yscale * 2.0f) : (vp.yscale * 2.0f);
+            if (vw >= 1.0f && vw <= 65536.0f && vh >= 1.0f && vh <= 65536.0f) {
+                inf_w = static_cast<u32>(vw + 0.5f);
+                inf_h = static_cast<u32>(vh + 0.5f);
+            }
+        }
+        if (inf_w == 0 || inf_h == 0) {
+            const u32 sw = regs.screen_scissor.GetWidth();
+            const u32 sh = regs.screen_scissor.GetHeight();
+            if (sw > 0 && sw < 16384u && sh > 0 && sh < 16384u) {
+                inf_w = sw;
+                inf_h = sh;
+            }
+        }
+        in.inferred_width = inf_w;
+        in.inferred_height = inf_h;
+        ScenePassEnvSnapshot scene_env{};
+        if (ReadScenePassEnv(scene_env)) {
+            in.scene_guest_width = scene_env.scene_guest_width;
+            in.scene_guest_height = scene_env.scene_guest_height;
+            if (in.env_configured_scene_size == 0 && scene_env.scene_guest_width != 0 &&
+                scene_env.scene_guest_height != 0) {
+                in.env_configured_scene_size =
+                    (scene_env.scene_guest_height << 16) | (scene_env.scene_guest_width & 0xFFFFu);
+                in.env_configured_scene_scale = scene_env.configured_scene_scale;
+            }
+            if (cb0_addr != 0) {
+                for (const u64 ca : scene_env.color_addrs) {
+                    if (ca != 0 && ca == cb0_addr) {
+                        in.matches_scene_rt_addr = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     const PassScaleOutput res = ResolveEffectivePassScale(in);
     out_scale = res.scale;
     out_scene_size = res.scene_size;

@@ -107,6 +107,8 @@ struct ModuleEntry {
     u64 state = 0;
     u64 pgm = 0;        ///< the program, to sum its states in the exit summary
     u64 dispatches = 0; ///< dispatches this entry was selected for (its state)
+    u64 cached_module_key = 0;
+    u64 cached_module_key_epoch = 0;
 };
 
 std::mutex& CacheMutex() {
@@ -760,8 +762,18 @@ void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) 
     selection.v2_descriptors[stage] = &entry.descriptors;
     // The store key the pipeline entry names (pipeline_store.h ShaderV2ModuleKey); the module
     // itself is saved by TryStage when it is translated.
-    selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
-        ShaderV2::StageHash(entry.pgm, stage, entry.state));
+    if (PipelineStore::ShaderV2ModuleKeyCacheEnabled()) {
+        const u64 cur_epoch = PipelineStore::ShaderV2ModuleKeyEpoch();
+        if (entry.cached_module_key_epoch != cur_epoch) {
+            entry.cached_module_key = PipelineStore::ShaderV2ModuleKey(
+                ShaderV2::StageHash(entry.pgm, stage, entry.state));
+            entry.cached_module_key_epoch = cur_epoch;
+        }
+        selection.v2_compute_module_key = entry.cached_module_key;
+    } else {
+        selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
+            ShaderV2::StageHash(entry.pgm, stage, entry.state));
+    }
     compute_key = HashCombine(compute_key, ComputeSalt ^ entry.state);
     State().bound.fetch_add(1, std::memory_order_relaxed);
 }

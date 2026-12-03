@@ -455,7 +455,9 @@ static void RegisterMonolithicBridge() {
     };
     mem.set_trap = +[](uint64_t addr, uint64_t size, uint32_t reason, int32_t enable) {
         if (runtime_memory_trap) {
+            BbMem::ChunkEpoch::BeginTrapChange();
             runtime_memory_trap(uintptr_t(addr), size, unsigned(reason), int(enable));
+            BbMem::ChunkEpoch::EndTrapChange();
         }
     };
     mem.trap_reasons = +[](uint64_t addr) -> uint32_t {
@@ -724,6 +726,7 @@ static void RegisterMonolithicBridge() {
 
     static BineCoreApi g_mono_core_api{};
     bine_core_api_init(&g_mono_core_api);
+    g_mono_core_api.env_ops = bb_env_bine_ops();
     g_mono_core_api.system_ops = &g_mono_sys_ops;
     g_mono_core_api.shader_core_api = bine_shader_core_get_api();
     g_mono_core_api.spirv_header_magic = BbContributors::SpirvHeaderMagic();

@@ -45,6 +45,7 @@
 #include "resources/ready_value_registry.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
+#include "shader/v2/spirv/spirv.h"
 #include "shader/info.h"
 #include "shader/profile.h"
 #include "shim/bb_env.h"
@@ -103,6 +104,12 @@ struct State {
     vk::UniqueDescriptorSetLayout empty_set0_layout;
     vk::UniqueDescriptorSetLayout layout;
     vk::UniquePipelineLayout pipeline_layout;
+    vk::UniquePipelineLayout compact_pipeline_layout;
+    static constexpr u32 kPassParamsRingSlots = 65536u;
+    std::unique_ptr<VideoCore::Buffer> pass_params_ring_buffer;
+    u64 pass_params_base_offset = 0;
+    vk::DeviceAddress pass_params_base_bda = 0;
+    std::atomic<u32> pass_params_cursor{0};
     std::vector<vk::UniqueDescriptorPool> pools;
     vk::DescriptorPool current_pool{};
     u32 pool_alloc_count = 0;
@@ -135,6 +142,7 @@ struct State {
     u32 sampler_sets = ReadySamplerSets;
     bool context_unavailable = false;
     bool gpu_flat_usable = false;
+    bool pass_params_bda_usable = false;
     /// BB_V2_GPU_FLAT_PREP: the compute prep's verify control buffer; binding 4 is rewritten with
     /// every Set 2 reallocation, when the descriptor set itself changes.
     const VideoCore::Buffer* gpu_prep_control = nullptr;
@@ -1085,7 +1093,47 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
             GpuPrepInitialize(instance, scheduler, *state->layout, state->zero_bda);
         state->gpu_prep_control =
             state->gpu_flat_usable ? GpuPrepControlBuffer() : nullptr;
+        if (state->gpu_flat_usable && PassParamsBdaRequested()) {
+            vk::PushConstantRange compact_push_range{};
+            compact_push_range.size = Shader::AbiV2::ReadyInlineCompactPushBytes;
+            compact_push_range.offset = 0;
+            compact_push_range.stageFlags = AllGraphicsStageBits;
+            auto [cres, cpipe_layout] = device.createPipelineLayoutUnique({
+                .setLayoutCount = static_cast<u32>(set_layouts.size()),
+                .pSetLayouts = set_layouts.data(),
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &compact_push_range,
+            });
+            if (cres == vk::Result::eSuccess) {
+                const u64 ring_bytes =
+                    u64(State::kPassParamsRingSlots) * sizeof(ReadyCompactPassParamsBda) + 64u;
+                auto ring_buf = std::make_unique<VideoCore::Buffer>(
+                    instance, 0, ring_bytes, VideoCore::MemoryType::Stream,
+                    "v2 ready pass params ring");
+                if (!ring_buf->Valid() || ring_buf->mapped_data.empty()) {
+                    ring_buf = std::make_unique<VideoCore::Buffer>(
+                        instance, 0, ring_bytes, VideoCore::MemoryType::HostCached,
+                        "v2 ready pass params ring");
+                }
+                if (ring_buf->Valid() && !ring_buf->mapped_data.empty() &&
+                    ring_buf->buffer.bda_addr != 0) {
+                    const u64 raw_bda = ring_buf->BufferDeviceAddress();
+                    const u64 aligned_bda = (raw_bda + 63ull) & ~63ull;
+                    const u64 base_off = aligned_bda - raw_bda;
+                    std::memset(ring_buf->mapped_data.data(), 0, ring_buf->mapped_data.size());
+                    if (!ring_buf->is_coherent) {
+                        ring_buf->Flush(0, ring_buf->mapped_data.size());
+                    }
+                    state->compact_pipeline_layout = std::move(cpipe_layout);
+                    state->pass_params_ring_buffer = std::move(ring_buf);
+                    state->pass_params_base_offset = base_off;
+                    state->pass_params_base_bda = aligned_bda;
+                    state->pass_params_bda_usable = true;
+                }
+            }
+        }
     }
+    GcnV2::Spirv::SetPassParamsBdaRuntimeUsable(state->pass_params_bda_usable);
     Scheduler::SetPassEndObserver(+[](void* caller) { NotePassEnd(caller); });
 
     static const bool atexit_reg = [] {
@@ -1098,10 +1146,12 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
                 "push %zu B%s, zero_bda %#llx\n",
                 ReadyImageSets, ReadyImageWays, (unsigned long long)(image_bytes >> 10),
                 ReadySamplerSets, ReadySamplerWays, (unsigned long long)(sampler_bytes >> 10),
-                size_t(state->flat_usable
-                           ? Shader::AbiV2::ReadyFlatPushBytes
-                           : state->index_usable ? Shader::AbiV2::ReadyIndexPushBytes
-                                                 : Shader::AbiV2::ReadyBasePushBytes),
+                size_t(state->pass_params_bda_usable
+                           ? Shader::AbiV2::ReadyInlineCompactPushBytes
+                           : state->flat_usable
+                                 ? Shader::AbiV2::ReadyFlatPushBytes
+                                 : state->index_usable ? Shader::AbiV2::ReadyIndexPushBytes
+                                                       : Shader::AbiV2::ReadyBasePushBytes),
                 state->flat_usable   ? " (T#/S# index, flat roots)"
                 : state->index_usable ? " (T#/S# index)"
                                       : "",
@@ -1132,7 +1182,19 @@ bool FlatRootsRequested() noexcept {
     return on;
 }
 
+namespace {
+std::atomic<int> g_flat_roots_usable_test_override{-1};
+} // namespace
+
+void SetFlatRootsUsableForTest(int override_usable) noexcept {
+    g_flat_roots_usable_test_override.store(override_usable, std::memory_order_release);
+}
+
 bool FlatRootsUsable() noexcept {
+    const int ov = g_flat_roots_usable_test_override.load(std::memory_order_acquire);
+    if (ov >= 0) {
+        return ov != 0;
+    }
     return Available() && state->flat_usable;
 }
 
@@ -1140,8 +1202,61 @@ bool GpuFlatPrepRequested() noexcept {
     return ShaderV2::ReadyGpuFlatPrepWanted();
 }
 
-bool GpuFlatPrepUsable() noexcept {
-    return Available() && state->gpu_flat_usable;
+GpuFlatPrepUsableFlag GpuFlatPrepUsable() noexcept {
+    if (!Available() || !state->gpu_flat_usable) {
+        return {};
+    }
+    return GpuFlatPrepUsableFlag{
+        .usable = true,
+        .pass_params_bda = state->pass_params_bda_usable,
+    };
+}
+
+bool PassParamsBdaRequested() noexcept {
+    static const bool on = !bb_env_off("BB_PASS_PARAMS_BDA");
+    return on;
+}
+
+bool PassParamsBdaUsable() noexcept {
+    return Available() && state->gpu_flat_usable && state->pass_params_bda_usable;
+}
+
+bool AllocatePassParamsSlot(const Shader::AbiV2::ReadyCompactPassPush& pass, u32& out_slot,
+                            u64& out_bda) noexcept {
+    if (!PassParamsBdaUsable() || state->pass_params_ring_buffer == nullptr) {
+        out_slot = 0;
+        out_bda = 0;
+        return false;
+    }
+    State& s = *state;
+    const u32 slot =
+        s.pass_params_cursor.fetch_add(1u, std::memory_order_relaxed) &
+        (State::kPassParamsRingSlots - 1u);
+    const u64 byte_off = s.pass_params_base_offset + u64(slot) * sizeof(ReadyCompactPassParamsBda);
+    ReadyCompactPassParamsBda rec{};
+    rec.pass = pass;
+    std::memcpy(s.pass_params_ring_buffer->mapped_data.data() + byte_off, &rec, sizeof(rec));
+    if (!s.pass_params_ring_buffer->is_coherent) {
+        s.pass_params_ring_buffer->Flush(byte_off, sizeof(rec));
+    }
+    out_slot = slot;
+    out_bda = s.pass_params_base_bda + u64(slot) * sizeof(ReadyCompactPassParamsBda);
+    return true;
+}
+
+void UpdatePassParamsSlot(u32 slot, const Shader::AbiV2::ReadyCompactPassPush& pass) noexcept {
+    if (!PassParamsBdaUsable() || state->pass_params_ring_buffer == nullptr) {
+        return;
+    }
+    State& s = *state;
+    const u32 idx = slot & (State::kPassParamsRingSlots - 1u);
+    const u64 byte_off = s.pass_params_base_offset + u64(idx) * sizeof(ReadyCompactPassParamsBda);
+    ReadyCompactPassParamsBda rec{};
+    rec.pass = pass;
+    std::memcpy(s.pass_params_ring_buffer->mapped_data.data() + byte_off, &rec, sizeof(rec));
+    if (!s.pass_params_ring_buffer->is_coherent) {
+        s.pass_params_ring_buffer->Flush(byte_off, sizeof(rec));
+    }
 }
 
 bool IndexOnWorkersWanted() noexcept {
@@ -1160,6 +1275,16 @@ vk::DescriptorSetLayout EmptySet0Layout() noexcept {
 }
 
 vk::PipelineLayout PipelineLayout() noexcept {
+    if (!Available()) {
+        return vk::PipelineLayout{};
+    }
+    if (state->pass_params_bda_usable && state->compact_pipeline_layout) {
+        return *state->compact_pipeline_layout;
+    }
+    return *state->pipeline_layout;
+}
+
+vk::PipelineLayout NonCompactPipelineLayout() noexcept {
     return Available() ? *state->pipeline_layout : vk::PipelineLayout{};
 }
 
@@ -1386,10 +1511,13 @@ void Shutdown() noexcept {
     owned->image_table_buffer.reset();
     owned->sampler_table_buffer.reset();
     owned->control_buffer.reset();
+    owned->pass_params_ring_buffer.reset();
     owned->pools.clear();
+    owned->compact_pipeline_layout.reset();
     owned->pipeline_layout.reset();
     owned->layout.reset();
     owned->empty_set0_layout.reset();
+    GcnV2::Spirv::ResetPassParamsBdaRuntimeUsable();
 }
 
 ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 spec_key) {

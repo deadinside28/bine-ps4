@@ -13,6 +13,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BB_LTO "Link-time optimization of the GPU library" ON)
+option(BB_NO_SEMANTIC_INTERPOSITION "Disable ELF semantic interposition on libbbgpu.so for LTO inlining and direct calls" ON)
 if (BB_LTO)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT bb_ipo_ok OUTPUT bb_ipo_error)
@@ -620,6 +621,10 @@ if (_bine_ps4_full_engine)
     if (NOT WIN32)
         target_compile_options(bbgpu PRIVATE -ftls-model=initial-exec)
         target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
+        if (BB_NO_SEMANTIC_INTERPOSITION)
+            target_compile_options(bbgpu PRIVATE -fno-semantic-interposition)
+            target_link_options(bbgpu PRIVATE -Wl,-Bsymbolic-functions)
+        endif()
     endif()
     target_link_libraries(bbgpu PUBLIC
         bine_ps4_shader
@@ -807,4 +812,37 @@ if (_bine_ps4_full_engine)
     set_target_properties(bb-gpu-capabilities PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
     target_compile_options(bb-gpu-capabilities PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan PkgConfig::SDL3)
+
+    add_executable(task3-draw-fast-inline-push-test
+        tests/test_task3_draw_fast_inline_push.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(task3-draw-fast-inline-push-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(task3-draw-fast-inline-push-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(task3-draw-fast-inline-push-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME task3-draw-fast-inline-push-test COMMAND task3-draw-fast-inline-push-test)
 endif()
+
+add_executable(task1-sys-sync-zerocp-test
+    tests/test_task1_sys_sync_zerocp.cpp
+    gpu/cp/zero_cp_assembler.cpp
+    gpu/cp/zero_cp_records.cpp
+    gpu/render/shader_hle.cpp
+    gpu/render/v2_ready_reads.cpp
+    gpu/render/v2_bind_tables.cpp
+    gpu/memory/chunk_epoch.cpp
+    gpu/shim/bine_host_bridge.cpp
+    gpu/shim/bbport_contributors.cpp)
+target_compile_definitions(task1-sys-sync-zerocp-test PRIVATE
+    BINE_TASK1_STANDALONE_TEST)
+target_compile_options(task1-sys-sync-zerocp-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(task1-sys-sync-zerocp-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(task1-sys-sync-zerocp-test PRIVATE PkgConfig::XXHASH Threads::Threads)
+add_test(NAME task1-sys-sync-zerocp-test COMMAND task1-sys-sync-zerocp-test)

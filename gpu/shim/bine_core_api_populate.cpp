@@ -1697,6 +1697,7 @@ int32_t RndGmHostImported() { return BbGuestMemory::HostImported() ? 1 : 0; }
 int32_t RndGmLazy() { return BbGuestMemory::Lazy() ? 1 : 0; }
 int32_t RndDrawPipeInPassWorker() { return Vulkan::DrawPipe::InPassWorker() ? 1 : 0; }
 
+BineEnvOps g_env_ops{};
 BineCoherenceOps g_coherence_ops{};
 BineTelemetryOps g_telemetry_ops{};
 BineSettingsOps g_settings_ops{};
@@ -1706,9 +1707,37 @@ BineRenderHostOps g_render_ops{};
 BinePs4RuntimeOps g_ps4_runtime_ops{};
 BineGpuHostApi g_gpu_host_api{};
 
+int EnvOpsExperimentBit(void*, uint64_t bit) {
+    return BbToggle::Experiment(bit) ? 1 : 0;
+}
+
+int EnvOpsVarKind(void*, const char* name) {
+    return name != nullptr ? bbgpu_env_var_kind(name, std::strlen(name)) : BINE_ENV_VAR_UNKNOWN;
+}
+
+int CoreGetEnvBool(const char* name, int default_value) {
+    return bb_env_cached_bool(name, default_value);
+}
+
+int64_t CoreGetEnvInt(const char* name, int64_t fallback) {
+    return static_cast<int64_t>(bb_env_cached_int(name, static_cast<long long>(fallback)));
+}
+
+const char* CoreGetEnvStr(const char* name) {
+    const char* v = bb_env_cached_get(name);
+    return v != nullptr ? v : "";
+}
+
+int CoreExperimentBit(uint64_t bit) {
+    return BbToggle::Experiment(bit) ? 1 : 0;
+}
+
 } // namespace
 
 void PopulateCoreApiTables(BineCoreApi& api) {
+    bb_env_populate_bine_ops(&g_env_ops);
+    g_env_ops.experiment_bit = EnvOpsExperimentBit;
+    g_env_ops.env_var_kind = EnvOpsVarKind;
     bine_coherence_ops_init(&g_coherence_ops);
     g_coherence_ops.chunk_shift = BbMem::ChunkEpoch::Shift;
     g_coherence_ops.chunk_limit = BbMem::ChunkEpoch::Limit;
@@ -2030,6 +2059,21 @@ void PopulateCoreApiTables(BineCoreApi& api) {
         return runtime_savedata_active_slot ? runtime_savedata_active_slot(d, s) : -1;
     };
 
+    if (api.env_ops == nullptr) {
+        api.env_ops = &g_env_ops;
+    }
+    if (api.get_env_bool == nullptr) {
+        api.get_env_bool = CoreGetEnvBool;
+    }
+    if (api.get_env_int == nullptr) {
+        api.get_env_int = CoreGetEnvInt;
+    }
+    if (api.get_env_str == nullptr) {
+        api.get_env_str = CoreGetEnvStr;
+    }
+    if (api.experiment_bit == nullptr) {
+        api.experiment_bit = CoreExperimentBit;
+    }
     api.coherence_ops = &g_coherence_ops;
     api.telemetry_ops = &g_telemetry_ops;
     api.settings_ops = &g_settings_ops;

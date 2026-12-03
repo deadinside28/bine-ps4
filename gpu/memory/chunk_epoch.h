@@ -130,5 +130,11 @@ struct ShadowStats {
 ShadowStats& Shadow();
 void PrintShadow(const char* when);
 
+/// BB_CHUNK_EPOCH_GATE (default 1): bracket runtime trap changes and deduplicate repeated
+/// untrapped runtime `guest_memcpy`/`memset` bumps within the same observation epoch.
+void BeginTrapChange() noexcept;
+void EndTrapChange() noexcept;
+[[nodiscard]] bool GateEnabled() noexcept;
+
 } // namespace ChunkEpoch
 } // namespace BbMem

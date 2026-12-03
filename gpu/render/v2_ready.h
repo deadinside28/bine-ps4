@@ -90,6 +90,7 @@ void Shutdown() noexcept;
 [[nodiscard]] vk::DescriptorSetLayout Layout() noexcept;
 [[nodiscard]] vk::DescriptorSetLayout EmptySet0Layout() noexcept;
 [[nodiscard]] vk::PipelineLayout PipelineLayout() noexcept;
+[[nodiscard]] vk::PipelineLayout NonCompactPipelineLayout() noexcept;
 [[nodiscard]] vk::DescriptorSet Set() noexcept;
 [[nodiscard]] vk::DeviceAddress ZeroBda() noexcept;
 [[nodiscard]] u32 CurrentEpoch() noexcept;
@@ -141,12 +142,38 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept;
 /// module key (StageState bit 18) and the pipeline layout's push range depend on the answer.
 [[nodiscard]] bool FlatRootsRequested() noexcept;
 [[nodiscard]] bool FlatRootsUsable() noexcept;
+void SetFlatRootsUsableForTest(int override_usable) noexcept;
+
+/// Carries both BB_V2_GPU_FLAT_PREP usability and BB_PASS_PARAMS_BDA ABI state so
+/// StageState (`u64(GpuFlatPrepUsable()) << 23` in v2_ready_gate.cpp) mixes bit 39 into the
+/// module/pipeline key whenever the 12-byte inline push ABI is active.
+struct GpuFlatPrepUsableFlag {
+    bool usable = false;
+    bool pass_params_bda = false;
+
+    constexpr operator bool() const noexcept { return usable; }
+    explicit constexpr operator int() const noexcept { return usable ? 1 : 0; }
+    explicit constexpr operator u64() const noexcept {
+        if (!usable) {
+            return 0ull;
+        }
+        return 1ull | (pass_params_bda ? (1ull << 16) : 0ull);
+    }
+};
 
 /// BB_V2_GPU_FLAT_PREP: the env switch, and whether this run has the compute prep module (flat
-/// roots and the index block are prerequisites; the compact block is 52 bytes). Both the module
-/// key (StageState bit 23) and the row transport depend on the answer.
+/// roots and the index block are prerequisites; the compact block is 52 bytes, or 12 bytes with
+/// BB_PASS_PARAMS_BDA=1). Both the module key (StageState bits 23 & 39) and the row transport
+/// depend on the answer.
 [[nodiscard]] bool GpuFlatPrepRequested() noexcept;
-[[nodiscard]] bool GpuFlatPrepUsable() noexcept;
+[[nodiscard]] GpuFlatPrepUsableFlag GpuFlatPrepUsable() noexcept;
+
+/// BB_PASS_PARAMS_BDA (default 1): 12-byte inline push constants + 64-byte PassParamsRing BDA slot.
+[[nodiscard]] bool PassParamsBdaRequested() noexcept;
+[[nodiscard]] bool PassParamsBdaUsable() noexcept;
+[[nodiscard]] bool AllocatePassParamsSlot(const Shader::AbiV2::ReadyCompactPassPush& pass,
+                                          u32& out_slot, u64& out_bda) noexcept;
+void UpdatePassParamsSlot(u32 slot, const Shader::AbiV2::ReadyCompactPassPush& pass) noexcept;
 
 /// BB_V2_GPU_FLAT_PREP: binds the compute prep's verify control buffer to Set 2 binding 4.
 void SetGpuPrepControl(const VideoCore::Buffer* buffer) noexcept;

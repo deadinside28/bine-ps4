@@ -60,12 +60,58 @@ struct ReservedFlatRow {
 /// flat block followed by ReadyFlatPullAttr[8] at ReadyFlatPullAttrRowOffset. Returns false when
 /// neither a root/V# nor an attribute resolved (a zero row means every read keeps the page-table
 /// reader). `pull` empty keeps the plain fill.
+/// BB_RECORD_DRAW_DELTA: compact per-pipeline SGPR [0..15] -> root / V# / nested-SRT / pull
+/// dependency map so per-draw row assembly only re-resolves entries whose input SGPRs changed.
+struct FlatRowDepMap {
+    bool valid = false;
+    bool has_nested_vsharp = false;
+    u16 used_vs_mask = 0;
+    u16 used_ps_mask = 0;
+    std::array<u16, 16> vs_sgpr_roots{};      ///< bit r (0..14) in vs_root_bda
+    std::array<u16, 16> ps_sgpr_roots{};      ///< bit r (0..14) in ps_root_bda
+    std::array<u16, 16> vs_sgpr_vsharp_ord{}; ///< bit k (0..15) into vs_vsharp_desc_idx
+    std::array<u16, 16> ps_sgpr_vsharp_ord{}; ///< bit k (0..15) into ps_vsharp_desc_idx
+    std::array<u8, 16> vs_sgpr_nested{};      ///< bit i (0..3) in ext->vs_nested_bda
+    std::array<u8, 16> ps_sgpr_nested{};      ///< bit i (0..3) in ext->ps_nested_bda
+    std::array<u16, 16> vs_sgpr_pull{};       ///< bit a (0..15) in pull[]
+    u8 vs_vsharp_count = 0;
+    u8 ps_vsharp_count = 0;
+    std::array<u16, 16> vs_vsharp_desc_idx{};
+    std::array<u16, 16> ps_vsharp_desc_idx{};
+};
+
+void BuildFlatRowDepMap(const Pipeline& pipeline, bool want_pull, bool want_ext,
+                        FlatRowDepMap& out) noexcept;
+
+[[nodiscard]] bool UpdateFlatRowDelta(
+    VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
+    const FlatRowDepMap& dep, u16 changed_vs_mask, u16 changed_ps_mask,
+    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+    Shader::AbiV2::ReadyFlatArgs& inout_flat,
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull = {},
+    bool allow_ce_ring = false,
+    Shader::AbiV2::ReadyFlatExtArgs* inout_ext = nullptr) noexcept;
+
 [[nodiscard]] bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                                 std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                                 Shader::AbiV2::ReadyFlatArgs& out,
                                 std::span<Shader::AbiV2::ReadyFlatPullAttr> pull,
                                 bool allow_ce_ring = true,
                                 Shader::AbiV2::ReadyFlatExtArgs* ext = nullptr) noexcept;
+
+[[nodiscard]] bool BuildFlatRowForTest(const Pipeline& pipeline,
+                                       std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+                                       Shader::AbiV2::ReadyFlatArgs& out,
+                                       std::span<Shader::AbiV2::ReadyFlatPullAttr> pull = {},
+                                       Shader::AbiV2::ReadyFlatExtArgs* ext = nullptr) noexcept;
+
+[[nodiscard]] bool UpdateFlatRowDeltaForTest(
+    const Pipeline& pipeline, const FlatRowDepMap& dep,
+    u16 changed_vs_mask, u16 changed_ps_mask,
+    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+    Shader::AbiV2::ReadyFlatArgs& inout_flat,
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull = {},
+    Shader::AbiV2::ReadyFlatExtArgs* inout_ext = nullptr) noexcept;
 
 /// The multistage variant: fills ReadyMultiStageFlatArgs (base + HS/DS/GS aux blocks) in
 /// ordinary memory, including the aux user data and T#/S# indices.

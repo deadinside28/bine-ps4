@@ -7,6 +7,7 @@
 
 #include "platform/ps4_core_api.h"
 
+#include <bit>
 #include <string>
 
 namespace GcnV2::Spirv {
@@ -344,8 +345,25 @@ Sirit::Id Ps4SpirvContext::ReadyPush() {
     const auto u32_type = T(Basic::U32);
     const auto f32 = T(Basic::F32);
     if (ready_ != nullptr && ready_->gpu_flat_prep) {
-        // BB_V2_GPU_FLAT_PREP: 48 bytes of pass constants and the 4-byte draw row id. Members 0..3
-        // are the viewport scale/offset pair the modules already read through ReadyPushWord(2..5).
+        if (ready_->PassParamsBdaActive()) {
+            // BB_PASS_PARAMS_BDA: 12-byte inline push block { Offset 0: u64 pass_params_bda,
+            // Offset 8: u32 draw_id } so RADV keeps all 3 dwords in user SGPRs without upload.
+            const auto u64_type = T(Basic::U64);
+            const std::vector<Sirit::Id> members{u64_type, u32_type};
+            const auto block = module_.TypeStruct(members);
+            module_.Decorate(block, spv::Decoration::Block);
+            module_.Name(block, "ReadyInlineCompactPush");
+            module_.MemberDecorate(block, 0u, spv::Decoration::Offset,
+                                   Shader::AbiV2::ReadyInlineCompactPassBdaOffset);
+            module_.MemberDecorate(block, 1u, spv::Decoration::Offset,
+                                   Shader::AbiV2::ReadyInlineCompactDrawIdOffset);
+            const Sirit::Id var = module_.AddGlobalVariable(
+                Ptr(spv::StorageClass::PushConstant, block), spv::StorageClass::PushConstant);
+            SetPushDataVar(var);
+            return var;
+        }
+        // BB_V2_GPU_FLAT_PREP (BB_PASS_PARAMS_BDA=0): 48 bytes of pass constants and the 4-byte
+        // draw row id. Members 0..3 are the viewport scale/offset pair read via ReadyPushWord(2..5).
         std::vector<Sirit::Id> members{f32, f32, f32, f32, u32_type, u32_type, u32_type,
                                        u32_type, u32_type, u32_type, u32_type, u32_type,
                                        u32_type};
@@ -389,6 +407,45 @@ Sirit::Id Ps4SpirvContext::ReadyPush() {
 }
 
 Sirit::Id Ps4SpirvContext::ReadyCompactWord(u32 member) {
+    if (ready_ != nullptr && ready_->gpu_flat_prep && ready_->PassParamsBdaActive()) {
+        const auto u32_type = T(Basic::U32);
+        if (member >= 12u) {
+            const auto value = module_.OpLoad(
+                u32_type, module_.OpAccessChain(Ptr(spv::StorageClass::PushConstant, u32_type),
+                                                ReadyPush(), ConstU32(1u)));
+            return NoteType(value, u32_type);
+        }
+        const auto u64_type = T(Basic::U64);
+        const auto f32_type = T(Basic::F32);
+        constexpr u32 kPassBlockCacheKey = 0xFFFFFFFFu;
+        auto it = bda_block_types_.find(kPassBlockCacheKey);
+        if (it == bda_block_types_.end()) {
+            const std::vector<Sirit::Id> pass_members{
+                f32_type, f32_type, f32_type, f32_type,
+                u32_type, u32_type, u32_type, u32_type,
+                u32_type, u32_type, u32_type, u32_type,
+            };
+            const auto pass_block = module_.TypeStruct(pass_members);
+            module_.Decorate(pass_block, spv::Decoration::Block);
+            module_.Name(pass_block, "ReadyCompactPassParamsBda");
+            for (u32 i = 0; i < pass_members.size(); ++i) {
+                module_.MemberDecorate(pass_block, i, spv::Decoration::Offset, i * 4u);
+                module_.MemberDecorate(pass_block, i, spv::Decoration::NonWritable);
+            }
+            it = bda_block_types_.emplace(kPassBlockCacheKey, pass_block).first;
+        }
+        const auto pass_bda = module_.OpLoad(
+            u64_type, module_.OpAccessChain(Ptr(spv::StorageClass::PushConstant, u64_type),
+                                            ReadyPush(), ConstU32(0u)));
+        const auto block_ptr = module_.OpConvertUToPtr(
+            Ptr(spv::StorageClass::PhysicalStorageBuffer, it->second), pass_bda);
+        const auto type = member <= 3u ? f32_type : u32_type;
+        const auto field_ptr = module_.OpAccessChain(
+            Ptr(spv::StorageClass::PhysicalStorageBuffer, type), block_ptr, ConstU32(member));
+        const u32 align = 1u << std::countr_zero(64u | (member * 4u));
+        const auto value = module_.OpLoad(type, field_ptr, spv::MemoryAccessMask::Aligned, align);
+        return AsU32(NoteType(value, type));
+    }
     const auto type = T(member <= 3 ? Basic::F32 : Basic::U32);
     const auto value = module_.OpLoad(type, module_.OpAccessChain(
         Ptr(spv::StorageClass::PushConstant, type), ReadyPush(), ConstU32(member)));

@@ -941,6 +941,69 @@ bool ClipSpaceAffectsDynamicState(const Gcn::Regs& regs, bool exec_hash_ext) noe
 }
 } // namespace
 
+bool DynHashActiveOnlyEnabled() noexcept {
+    return !bb_env_off("BB_DYN_HASH_ACTIVE_ONLY");
+}
+
+namespace {
+[[nodiscard]] bool IsConstantBlendFactor(Gcn::BlendControl::BlendFactor f) noexcept {
+    using BF = Gcn::BlendControl::BlendFactor;
+    return f == BF::ConstantColor || f == BF::OneMinusConstantColor ||
+           f == BF::ConstantAlpha || f == BF::OneMinusConstantAlpha;
+}
+
+[[nodiscard]] bool BlendControlUsesConstants(const Gcn::BlendControl& bc) noexcept {
+    if (!bc.enable) {
+        return false;
+    }
+    using Fn = Gcn::BlendControl::BlendFunc;
+    if (bc.color_func != Fn::Min && bc.color_func != Fn::Max) {
+        if (IsConstantBlendFactor(bc.color_src_factor) ||
+            IsConstantBlendFactor(bc.color_dst_factor)) {
+            return true;
+        }
+    }
+    if (bc.separate_alpha_blend && bc.alpha_func != Fn::Min && bc.alpha_func != Fn::Max) {
+        if (IsConstantBlendFactor(bc.alpha_src_factor) ||
+            IsConstantBlendFactor(bc.alpha_dst_factor)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool AnyActiveTargetUsesConstantBlend(const Gcn::Regs& regs) noexcept {
+    const bool any_rt_bound = bool(regs.color_buffers[0]) || regs.depth_buffer.DepthValid();
+    const bool has_target_setup =
+        any_rt_bound || regs.color_control.mode != Gcn::ColorControl::OperationMode::Disable ||
+        regs.color_target_mask.raw != 0;
+    if (has_target_setup &&
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable) {
+        return false;
+    }
+    const bool tmask_dyn = TmaskInPassActive();
+    for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+        if (!BlendControlUsesConstants(regs.blend_control[i])) {
+            continue;
+        }
+        if (has_target_setup) {
+            if (!tmask_dyn && regs.color_target_mask.raw != 0 &&
+                regs.color_target_mask.GetMask(i) == 0) {
+                continue;
+            }
+            if (any_rt_bound && !regs.color_buffers[i]) {
+                continue;
+            }
+            if (regs.color_buffers[i] && regs.color_buffers[i].info.blend_bypass) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+} // namespace
+
 u64 HashDynamicBaseState(const Gcn::Regs& regs, bool exec_hash_ext) noexcept {
     u64 hash = Mix(kMix, 0x44594E414D4943ull); // "DYNamic"
     // Only the state EmitDynamicState and FillPassTransform actually read: disabled registers
@@ -1026,8 +1089,18 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs, bool exec_hash_ext) noexcept {
                                  (u64(regs.stencil_ref_back.stencil_op_val) << 24));
         }
     }
-    for (const float c : regs.blend_constants) {
-        hash = Mix(hash, std::bit_cast<u32>(c));
+    if (DynHashActiveOnlyEnabled()) {
+        const bool uses_blend_constants = AnyActiveTargetUsesConstantBlend(regs);
+        hash = Mix(hash, uses_blend_constants ? 1u : 0u);
+        if (uses_blend_constants) {
+            for (const float c : regs.blend_constants) {
+                hash = Mix(hash, std::bit_cast<u32>(c));
+            }
+        }
+    } else {
+        for (const float c : regs.blend_constants) {
+            hash = Mix(hash, std::bit_cast<u32>(c));
+        }
     }
     hash = Mix(hash, std::bit_cast<u32>(regs.line_control.Width()));
     hash = Mix(hash, (regs.enable_primitive_restart & 1) != 0 ? 1u : 0u);
@@ -1470,11 +1543,14 @@ void DescribeHashDiff(bool is_static, const Gcn::Regs& expected, const Gcn::Regs
             return;
         }
     }
-    for (u32 i = 0; i < expected.blend_constants.size(); ++i) {
-        if (differs_at("blend_constants", i,
-                       std::bit_cast<u32>(expected.blend_constants[i]),
-                       std::bit_cast<u32>(live.blend_constants[i]))) {
-            return;
+    if (!DynHashActiveOnlyEnabled() || AnyActiveTargetUsesConstantBlend(expected) ||
+        AnyActiveTargetUsesConstantBlend(live)) {
+        for (u32 i = 0; i < expected.blend_constants.size(); ++i) {
+            if (differs_at("blend_constants", i,
+                           std::bit_cast<u32>(expected.blend_constants[i]),
+                           std::bit_cast<u32>(live.blend_constants[i]))) {
+                return;
+            }
         }
     }
     if (differs("line_width", std::bit_cast<u32>(expected.line_control.Width()),

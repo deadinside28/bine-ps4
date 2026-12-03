@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (512)
+## Tuning (528)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -132,7 +132,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_AUDIO` | =none: no audio device (headless runs) |
 | `BB_AUTO_NOHIZ` | =0 (run.sh): no automatic RADV_DEBUG=nohiz on the GPUs that need it |
 | `BB_AVPLAYER_ASYNC_READY` | =1: movie StateReady on the controller thread, as before (crashed at 200+ FPS) |
+| `BB_BATCH_EXECUTE_COMMANDS` | =0/1 (default 1): group consecutive compatible secondary command buffers inside an open render pass into a single vkCmdExecuteCommands call in FlushPendingGameVkSpans; =0 issues single-buffer executeCommands per span |
 | `BB_BDA_DEDICATED_MB` | =N: buffers with GPU addresses get dedicated memory from N MiB |
+| `BB_BINDING_WRITE_DEDUP` | =0 (default 1): deduplicate per-tick 64 KiB page and BbGpuWriteEpoch updates across sub-ranges in BufferCache::NoteBindingWriteTick while preserving 256-byte granule precision |
 | `BB_BINDLESS_READY_TICK` | on by default since 2026-11-21, =0 disables (with BB_V2_READY): Ready draws also keep the bindless retire tick current (RecordReadyBindings and PublishReadyResources call NotifyTick), so a view or sampler released while the GPU is still behind retires at the recording tick instead of a frozen one and its set-1 slot is not handed out again until the GPU passes it; a guest view released by the deferred image cleanup keeps its descriptor until Collect clears it, and ReleaseExternalView invalidates the memos that cached its slot |
 | `BB_BIND_MEMO` | =0: every resource binding takes the full path (no memo) |
 | `BB_BIND_MEMO_FAST` | =0: a reading binding's in-place answer is reused only while the global CPU-change epoch holds (as before); =verify: same-frame in-place hits are checked against the full path (mismatches must be 0) |
@@ -142,6 +144,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CAMERA_UBO_SIZE` | =bytes (default 864): scene camera constant buffer size for motion history classification |
 | `BB_CE_LAZY_ROOTS` | =1 (default 0): resolve v2 SRT root tables from live guest memory in a game whose constant engine never dumps (no packet blob and no private snapshot until the first DumpConstRam, which waits and switches the snapshots back on) |
 | `BB_CHUNK_COHERENCE` | =1 (default) / 0 / shadow: reading binding, constant-ring and v2 buffer memos keep the digest of their own 64 KiB chunks' change counters instead of the global CPU-change epoch, for ranges whose pages all have write traps (others stay on the global epoch); =0: global epoch everywhere; =shadow: counts the extra hits on BB_BIND_MEMO and checks each against the full path (mismatches must be 0) |
+| `BB_CHUNK_EPOCH_GATE` | =0 (default 1): bracket runtime trap updates and deduplicate repeated untrapped guest_memcpy/memset ChunkEpoch bumps within the same observation epoch |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
 | `BB_CHUNK_UPLOADS` | =0: uploads through CPU staging instead of binding guest memory in place |
 | `BB_CMD_DEDUP` | =0 (default 1): disable epoch-scoped deduplication of redundant graphics pipeline, push-constant, vertex-input and vertex/index-buffer commands |
@@ -157,6 +160,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_DEST_PRECISE` | =0: the whole bound destination of a copy shader counts as written |
 | `BB_COPY_FILTER_GATE` | =1 with BB_COPY_SKIP_SAME: the copy filter off while the draw recording thread is over 92% busy |
 | `BB_COPY_GPU_BUFFERS` | =0: command buffers decoded from guest memory instead of a copy per submission |
+| `BB_COPY_HLE_RADIX_MEMO` | =0 (default 1): sort copy-shader ranges with adaptive O(N) 8-bit LSD Radix Sort when runs > 34 and cache merged ranges in a 4-way 4096-slot 65536-entry ring arena without clear() |
 | `BB_COPY_MERGE_KB` | =N: copy shader ranges closer than N KiB merged (default 64) |
 | `BB_COPY_PAGED_RANGES` | =0: copy shader ranges whole instead of by page |
 | `BB_COPY_RANGES_SINGLE_PASS` | =1 (default 0, opt-in): extract copy-shader destination writes and 64 KiB source/destination paged ranges in a single linear pass over the guest control list |
@@ -184,6 +188,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DRIVER_PCACHE` | =0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache) |
 | `BB_DRIVER_PCACHE_MAX_MB` | =N (512): the driver cache file's limit in MiB (0: no limit) |
 | `BB_DYNAMIC_PRIMITIVE_TOPOLOGY` | =0 (default 1 with BB_GAME_VK_DIRECT) / =1: fold compatible VS+PS primitive topologies into canonical Vulkan 1.3 topology classes and emit vkCmdSetPrimitiveTopology dynamically |
+| `BB_DYN_HASH_ACTIVE_ONLY` | =0/1 (default 1): include blend_constants in HashDynamicBaseState only when an active colour target uses a constant blend factor (alongside active-only stencil_ref and poly_offset hashing); =0 always hashes blend_constants |
 | `BB_ENV_CACHE` | =0/1 (default 1): cache BB_* environment lookups in a lock-free seqlock hash table with O(1) environ mutation detection and bb_env_invalidate_cache() instead of scanning environ with strncmp on every call; =0 calls getenv directly |
 | `BB_FAST_DRAW_STATE` | =0: the draw's dynamic state (viewports, depth/stencil, blend, cull) is rebuilt at every draw even when its registers did not change; =verify: every reused state is checked against a rebuild without recording it (mismatches must be 0); =pipeline: a reused state is keyed on the pipeline pointer, as before the colour write masks (every pipeline switch rebuilds it) |
 | `BB_FAST_FETCH_CACHE` | =0: the pipeline lookup re-decodes each fetch shader and compares its whole code on every draw; =1 (default) keeps the parse in a flat per-thread table and validates it by the code range's ChunkEpoch stamp, falling back to the code copy where the range is not write-trapped |
@@ -369,6 +374,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_LIGHT_GRID_HOOK` | =0: without the light grid hook |
 | `BB_LIGHT_GRID_OPT` | =1 / 0: light grid optimization on / off, over the setting (tests) |
 | `BB_LIVE_HYBRID` | =1: the startup resolution patch with live presets over it |
+| `BB_MAPPED_RANGE_CACHE` | =0 (default 1): cache up to 16 coalesced mapped Direct Memory intervals plus a 1-slot MRU range per memory_generation in V2BindTables::IsMappedFast |
 | `BB_MEM_SEMAPHORE_ORDER` | =0: memory semaphores without ordering |
 | `BB_MIRROR_ALLOC_PERCENT` | =N (0 off): a mirror that would take device memory past N percent is refused |
 | `BB_MIRROR_COMPACT_AGE` | =N (default 30): mirrors younger than N seconds are left alone |
@@ -404,6 +410,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PASS_DB_CTL_FILTER` | =0 (default 1 with BB_GAME_VK_DIRECT): a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change stay inside a span, while a rising clear bit or a changed copy/resummarize/decompress bit still breaks; =exp:N: on while experiment bit N (1<<N) is set, for an A/B inside one run (BB_EXPERIMENT_CYCLE) |
 | `BB_PASS_LIGHT_VERTEX` | =memo (with BB_PASS_LIGHT): when the light draw's packet carries no V#s (a packet-less pool pass), it reads them from the fetch shader's attributes, memoizes the vertex layout and reuses the previous draw's resolved streams while its V#s are byte-identical and the buffer memo still holds; =pull: Ready vertex modules load their fetch attributes themselves (V2VertexPull), so the light draw binds no vertex streams. =pull needs BB_V2_READY=1 and switches every Ready vertex module to the pulled form, not only the light draws. Default off: the full vertex resolution |
 | `BB_PASS_MT` | =0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
+| `BB_PASS_PARAMS_BDA` | =0/1 (default 1): emit a 12-byte ReadyInlineCompactPush block (u64 pass_params_bda @ 0, u32 draw_id @ 8) with a 12-byte compact VkPipelineLayout push range and non-writable 64-byte PassParamsRing BDA loads so RADV keeps push constants inline in SGPRs and ExecuteGameVkSpan patches scene_size/motion_param in place without rejecting recorded spans; =0 falls back to the 48+4 byte ReadyCompactPassPush block |
 | `BB_PASS_POOL_LOCK` | =0: the pass workers run their packets concurrently (default 1: one at a time, the draw path's caches are not thread-safe yet); =calls: the lock only around each call into the shared caches (BufferCache::PoolLock, the texture cache's lock), the workers record in parallel (experimental: without plan 2's conflict handling the frame may be wrong) |
 | `BB_PASS_POOL_TASKS` | =signals (default off, BB_PASS_POOL=worker): the end-of-command-buffer submission and the EOP/EOS label tasks run on the sequencer without waiting for the pass workers |
 | `BB_PASS_POOL_WORKERS` | =N (1-4, default 1): BB_PASS_POOL=worker threads, each running whole passes |
@@ -415,6 +422,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PASS_RECORD_STREAM` | =1 (default off, with BB_PASS_RECORD_WORKERS): the admission pool publishes the pass stream of the front submission in prefixes as its draws' verdicts arrive, outside its own lock, instead of holding the whole submission and its record work until the fold closes it; stage A waits for the draw's own decided bit (its pass's close) rather than for the whole submission's done signal, within the same 3 ms per-submission budget. =0: the one-shot flush at the submission's end |
 | `BB_PASS_RECORD_VSHARP` | =1 (default off, with BB_PASS_RECORD_SKIP=1): the fold snapshots every replayed draw's vertex V#s while the draw's admission slot is still the draw's, and the replay installs them as its packet V#s: a pool worker never reads the game's SRT tables after the ring was reused (issue #44). A draw whose vertex attributes cannot be read or do not hash to the admission's ReadyFetchSpec is not certified; a pulled vertex module needs no snapshot |
 | `BB_PASS_RECORD_WORKERS` | =1 (default off, with BB_V2_READY_ADMIT_WORKERS and BB_PASS_RECORD_DECIDE/SKIP): the fold hands the pass stream of a submission to the admission pool instead of publishing it on the fold thread: events and draws wait in submission order and the pool publishes them, with each draw's admission bit, right before it signals the submission done. Without it ADMIT_WORKERS keeps its verdicts off the fold whenever a pass consumer is installed |
+| `BB_PASS_SCALE_SLICED_FIX` | =0/1 (default 1): publish stable scene guest dimensions and colour RT addresses in PassEnv and infer unknown target dimensions on sliced DCBs from viewport/scissor and PS/colour output so shadow and offscreen passes resolve 1:1 scale instead of inheriting stale scene scale; =0 disables |
 | `BB_PASS_WORKERS` | =N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md) |
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |
 | `BB_PENDING_SUMMARY` | =0: pending checks without the summary level |
@@ -441,6 +449,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_READY_CE_DUMP_SCOPED_WAIT` | =0/1 (default 1, with BB_V2_READY and !UseDrawPipe()): a constant RAM dump waits only for the newest queued Ready draw whose recorded read ranges overlap the dumped bytes via WaitForInPlaceReadsOf (or Finish() when V2ReadyReads::RangesWanted() is off); =0 keeps the unconditional Finish() |
 | `BB_READY_VALUE_REGISTRY` | =shadow (default off, with BB_V2_READY): the by-value T#/S# registry runs beside the command-processor admission scan and changes no decision; it derives each T#/S# Ready specialization from the resolved sharp words, caches it (growing, never evicting) together with the GPU registration memo keyed by table epoch/invalidation epoch/written-target generation/registration sequence, registers the CP's CB/DB render targets once per changed register signature, and prints hit rate, derivation mismatches, lookup cost and unique counts per window; off adds only cached-bool checks and no table work to the scan |
 | `BB_READY_WAIT_PIPE` | on by default since 2026-11-21, =0 disables (with BB_V2_READY_TRAP_TABLES): a trap write that finds the draw pipe busy (a draw committed but not recorded yet, so its reads are not in the table; this includes the case where the newest matching read found is an older draw the GPU already finished) asks the producer for an ordered flush task and waits for it before looking again and lifting the trap; =0 keeps the old early return that let the store land under a draw still being recorded |
+| `BB_RECORD_DRAW_DELTA` | =0/1 (default 1): incrementally update only dirty-SGPR roots, V# slots, nested SRTs, and pulled vertex attributes in ReadyGpuDrawRow via FlatRowDepMap instead of rebuilding the entire row; =0 always runs full BuildFlatRow on UD changes |
 | `BB_REGS_FULL_RESET` | set: the whole register file reset, as before |
 | `BB_RENDER_RESOURCE_CACHE_MB` | =N (160: the game's own): the game's render resource cache size |
 | `BB_REPAIRED_DRAWS` | =1: repaired command buffers still draw |
@@ -462,9 +471,12 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
 | `BB_SKIP_EMPTY_DRAWS` | =1 (experiment): draws that write nothing are left out |
 | `BB_SKIP_NOOP_DRAWS` | =1: draws without effect left out (#352, no gain measured) |
+| `BB_SKIP_UNUSED_PREP_INPUT` | =0/1 (default 1): run HostPrep row assembly first in RecordDrawCore and omit 384-byte ReadyGpuPrepInput writes and FlushInputs on chunks fully satisfied on host; =0 always writes ReadyGpuPrepInput |
 | `BB_SMALL_READS_IN_PLACE` | =1 / 0: small read-only buffers read in place instead of copied per draw (default: on integrated GPUs) |
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
+| `BB_SPAN_NO_UNBOUND_EVICT` | =0/1 (default 1): retain live unbound RecordedSpan entries in hash-mixed SpanBucket stripes in FIFO order instead of overwriting same-address ring rollovers or 128-entry stripe caps before GpuComm consumes them; =0 restores overwrite eviction |
 | `BB_SPEC_MATCH` | =0: shader specializations always built and compared |
+| `BB_SRT_MATERIAL_CACHE` | =0/1 (default 1): validate external SRT table roots via 64 KiB ChunkEpoch stamps in LastDrawToken and cache material descriptor hashes in a 256-slot GameThreadCtx SrtMaterialCache; =0 recomputes ComputeMaterialDescriptorHash per SRT draw |
 | `BB_STAGE_MEMO` | =census/verify/1 (default off): stage A replays a v2 stage's constant bindings and pending reads when the same program has the same user data and nothing changed the checks since (same tick, generations, no GPU write noted); census counts, verify compares with the full path |
 | `BB_STAGE_PRIORITY` | =0 (default) / 1 / 2: draw stage thread priority off / above normal / highest |
 | `BB_STAGING_KEEP_MB` | =N (default 512): upload staging kept when idle |
@@ -515,6 +527,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_LOCAL_PREDICATE` | =1 (default 0, with BB_SHADER_V2=on): eliminate Op::Ballot and 64-bit mask combinators for per-lane predicates whose transitive uses are all local (LaneMask, LaneSelect); rewrites them to per-lane Type::U1 booleans and Op::Select |
 | `BB_V2_MATERIAL_MEMO` | =0 (default 1): disable the v2 fragment stage's material bundle cache: the bindless image and sampler indices of a whole stage are reused while its SRT table pointers and their ChunkEpoch or stage A's snapshot, the draw state and the texture cache generations are unchanged |
 | `BB_V2_MEM_LIVE_WIDE` | =0 (default 1): emit all words of scalar and buffer multi-dword loads even when destination components have no live consumers |
+| `BB_V2_MODULE_KEY_CACHE` | =0 (default 1): cache the 18-flag ShaderV2 codegen bitmask by (env_epoch, game_hints) and memoize ShaderV2ModuleKey per compute ModuleEntry in the translation layer |
 | `BB_V2_MULTISTAGE` | =0 (default on, with BB_SHADER_V2=on): the LsHs (local+hull+domain) and EsGs (export+geometry) configurations are translated as a whole v2 pipeline, all stages or none; a motion-vector draw or a mod injection keeps the old modules |
 | `BB_V2_PASS_IMAGE_FAST` | =0 (default 1, with BB_V2_TEX_SET_MEMO / BB_V2_MATERIAL_MEMO): disable the O(1) hit of a v2 image set or material bundle already validated in the open render pass: while the render-pass serial and the image-state epoch are unchanged, a repeated bind skips the per-image layout, target, upload and range-generation checks (a layout transition, upload progress, a target/redirect flag or a CPU write into the image bumps the epoch) |
 | `BB_V2_PLAN_RING` | =0 (default 1): disable indexing a v2 stage's ring entries by its plan descriptor even when the stage still has an old buffer list (the legacy buffer walk is skipped; stage B binds by descriptor index) |
@@ -531,6 +544,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_B_VERTEX_TRIM` | =0 (default 1): disable it. Default on: a pulled Ready vertex draw skips the per-draw in-place-stream list reset (only the in-place diagnostic reads it); the vertex-buffer count is still reset so a stale binding cannot rebase firstVertex |
 | `BB_V2_READY_CE_RANGE` | =1 (default 0, with BB_V2_READY, only while the Ready range table is live - BB_V2_READY_WRITE_WAIT=1 and no BB_PASS_POOL=stream; otherwise ignored, the old whole-packet wait stays): a constant RAM dump waits for the newest queued Ready draw whose recorded read ranges (SRT roots, constants, V# buffers, vertex pulls) overlap the dumped bytes, not for the tick of the newest packet with a Ready stage; an unresolved read still waits for that whole packet |
 | `BB_V2_READY_CE_RING` | =0/1 (default 0, with BB_V2_READY, BB_V2_READY_FLAT_ROOTS and !UseDrawPipe()): snapshots Constant Engine dumps (DumpConstRam) into a versioned host-visible ring and redirects Ready/D1 constant-only roots to the immutable snapshot BDA so subsequent dumps do not wait for in-flight GPU draws |
+| `BB_V2_READY_CHUNK_TICKS` | =0 (default 1): track Ready draw reads in a flat 16M-slot 64 KiB chunk_read_tick mmap(MAP_NORESERVE) table with 16-slot per-thread deduplication and lock-free KnownGpuTick checks |
 | `BB_V2_READY_DEFER_ACTIVE_TARGETS` | =0 (default 1): keep written render-target image IDs queued while BindingState().is_target is active so PublishReadyResources skips no-op re-publications until the target is no longer active |
 | `BB_V2_READY_DRAW_POOL` | =shadow (default off): dry run of the Ready draw pool (stage 2b-2a); the libGnm record builds a RecordedPass per pass (signature, start, ordered draws with the GraphicsPipelineKey of the admission slot and the draw arguments), a read-only PipelineCache lookup resolves each key without compiling or waiting, and stage B's pipeline pointer is joined per packet/submission stamp; reports the share of whole passes in the pool's future class, the pipeline-pointer match and the producer/search cost; writes no commands (also turns the Ready pass/key capture on) |
 | `BB_V2_READY_ENTRY_CACHE` | =0/1 (default 1): precomputed per-Pipeline ReadyReadPlan (deduplicated vertex attributes and non-image descriptors), batch-local mapped-page cache, and 64 KiB coarse filter with exact ring tail verification in V2ReadyReads; =0 falls back to uncached ForEachEntryRead and 3-tier Ranges |
@@ -633,9 +647,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_ASSEMBLER` | =0 (default) / =dry_run / =1: run SubmitGfx Zero-CP assembler with versioned CCB constant-RAM snapshots and uncovered-packet fallback (=dry_run verifies all 5 state domains against live CommandProcessor execution; =1 bypasses PM4 walk on covered submissions; falls back to BB_ZERO_CP when unset) |
 | `BB_ZERO_CP_IDLE_SLEEP` | =0 (default 1 with BB_ZERO_CP_ASSEMBLER=1): skip the 200 us busy-spin on bb:GpuComm in WaitForWork so bb:GpuComm sleeps immediately on submit_cv on covered frames |
 | `BB_ZERO_CP_MAX_QUEUE` | =64 (default): bounded non-blocking capacity of ZeroCpSubmitQueue before clean fallback to CommandProcessor |
+| `BB_ZERO_CP_PLAN_POOL` | =0 (default 1): reuse 64-slot AssembledSubmissionPlan buffers, per-thread scratch + O(1) SubmissionRegShadow, and skip steady_clock::now() when Zero-CP telemetry is disabled |
 | `BB_ZERO_CP_RECORDS` | =0 (default) / =1 / =verify: emit 32-byte POD non-draw DCB records in Gnm::DrawCommandBuffer hooks (=verify checks bit-exact agreement against live PM4 packets in CommandProcessor::SubmitGfx) |
 | `BB_ZERO_CP_SKIP_COPY` | =0 (default 1 with BB_ZERO_CP_ASSEMBLER=1): skip SubmittedCopy allocation, memcpy, and InspectSubmittedCopy on covered Zero-CP submissions (lazily materializes SubmittedCopy only on fallback) |
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
+| `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
 ## Diagnostics (424)
 

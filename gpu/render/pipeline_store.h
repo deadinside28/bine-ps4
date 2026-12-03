@@ -7,14 +7,25 @@
 // another GPU, or damaged, make the whole cache be rebuilt.
 #pragma once
 
+#include <atomic>
 #include <vector>
 
 #include "common/hash.h"
 #include "common/types.h"
+#ifndef BINE_TASK1_STANDALONE_TEST
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
+#endif
 #include "shim/bb_env.h"
 #include "shim/bine_host_bridge.h"
+
+#ifdef BINE_TASK1_STANDALONE_TEST
+namespace Vulkan::ShaderV2 {
+[[nodiscard]] bool VsharpWritableOn();
+[[nodiscard]] bool VsharpFmtNullOn();
+[[nodiscard]] bool ReadyNestedSrtWanted();
+} // namespace Vulkan::ShaderV2
+#endif
 
 namespace Shader {
 struct Info;
@@ -123,40 +134,114 @@ constexpr u32 ShaderV2ModuleVersion = 45u;
 /// and the translator's source hash (a build with another translator never loads these modules).
 /// This is also the stage hash written into GraphicsPipelineKey, so a pipeline key names the
 /// exact module it was built from.
-[[nodiscard]] inline u64 ShaderV2ModuleKey(u64 stage_hash) {
-    // Code generation switches that change the emitted module (the variables, else the game
-    // hints: BineHost::V2DeferLaneSelect, BineHost::V2LaneRegions). Asked each time: the profile
-    // is chosen at start, a cached answer from before it would name modules wrongly.
-    const u64 codegen = (BineHost::V2DeferLaneSelect() ? 0x300000000ull : 0) ^
-                        (BineHost::V2LaneRegions() ? 0x400000000ull : 0) ^
-                        (ShaderV2::VsharpWritableOn() ? 0x500000000ull : 0) ^
-                        (ShaderV2::VsharpFmtNullOn() ? 0x600000000ull : 0) ^
-                        (BineHost::V2AccessWords() ? 0x800000000ull : 0) ^
-                        (BineHost::V2ExportF16Direct() ? 0x900000000ull : 0) ^
-                        (((bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) ||
-                          (!bb_env_off("BB_V2_SSA_OPT") && !bb_env_off("BB_V2_LOCAL_PREDICATE")))
-                             ? 0x1000000000ull
-                             : 0) ^
-                        (!bb_env_off("BB_V2_STRUCTURED_EXEC") ? 0x2000000000ull : 0) ^
-                        ((!bb_env_off("BB_V2_STRUCTURED_EXEC") &&
-                          !bb_env_off("BB_V2_STRUCTURED_EXEC_LOOP"))
-                             ? 0x4000000000ull
-                             : 0) ^
-                        (ShaderV2::ReadyNestedSrtWanted() ? 0x8000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_COND_WAVE_SYNC") ? 0x10000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_FAST_SPLIT_BALLOT") ? 0x20000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_TABLE_OPT") ? 0x40000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_UNIFORM_BINDLESS_PUSH") ? 0x80000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_MEM_LIVE_WIDE") ? 0x100000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_READY_GUARD_SECOND_DWORD") ? 0x200000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_GATHER_OPT") ? 0x400000000000ull : 0) ^
-                        (!bb_env_off("BB_V2_SSA_OPT") ? 0x10000ull : 0) ^
-                        (!bb_env_off("BB_V2_CFG_STRUCT_OPT") ? 0x20000ull : 0) ^
-                        (!bb_env_off("BB_V2_PULL_OPT") ? 0x40000ull : 0) ^
-                        (!bb_env_off("BB_V2_SMART_INTERP") ? 0x80000ull : 0);
-    return HashCombine(HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
-                       ShaderV2TranslatorHash());
+[[nodiscard]] inline u64 ComputeShaderV2CodegenMaskUncached() {
+    return (BineHost::V2DeferLaneSelect() ? 0x300000000ull : 0) ^
+           (BineHost::V2LaneRegions() ? 0x400000000ull : 0) ^
+           (ShaderV2::VsharpWritableOn() ? 0x500000000ull : 0) ^
+           (ShaderV2::VsharpFmtNullOn() ? 0x600000000ull : 0) ^
+           (BineHost::V2AccessWords() ? 0x800000000ull : 0) ^
+           (BineHost::V2ExportF16Direct() ? 0x900000000ull : 0) ^
+           (((bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) ||
+             (!bb_env_off("BB_V2_SSA_OPT") && !bb_env_off("BB_V2_LOCAL_PREDICATE")))
+                ? 0x1000000000ull
+                : 0) ^
+           (!bb_env_off("BB_V2_STRUCTURED_EXEC") ? 0x2000000000ull : 0) ^
+           ((!bb_env_off("BB_V2_STRUCTURED_EXEC") &&
+             !bb_env_off("BB_V2_STRUCTURED_EXEC_LOOP"))
+                ? 0x4000000000ull
+                : 0) ^
+           (ShaderV2::ReadyNestedSrtWanted() ? 0x8000000000ull : 0) ^
+           (!bb_env_off("BB_V2_COND_WAVE_SYNC") ? 0x10000000000ull : 0) ^
+           (!bb_env_off("BB_V2_FAST_SPLIT_BALLOT") ? 0x20000000000ull : 0) ^
+           (!bb_env_off("BB_V2_TABLE_OPT") ? 0x40000000000ull : 0) ^
+           (!bb_env_off("BB_V2_UNIFORM_BINDLESS_PUSH") ? 0x80000000000ull : 0) ^
+           (!bb_env_off("BB_V2_MEM_LIVE_WIDE") ? 0x100000000000ull : 0) ^
+           (!bb_env_off("BB_V2_READY_GUARD_SECOND_DWORD") ? 0x200000000000ull : 0) ^
+           (!bb_env_off("BB_V2_GATHER_OPT") ? 0x400000000000ull : 0) ^
+           (!bb_env_off("BB_V2_SSA_OPT") ? 0x10000ull : 0) ^
+           (!bb_env_off("BB_V2_CFG_STRUCT_OPT") ? 0x20000ull : 0) ^
+           (!bb_env_off("BB_V2_PULL_OPT") ? 0x40000ull : 0) ^
+           (!bb_env_off("BB_V2_SMART_INTERP") ? 0x80000ull : 0);
 }
+
+/// Composite epoch combining `bb_env_cache_epoch()` and the active `BineGameHints` flag mask so
+/// cached codegen masks and `ModuleEntry::cached_module_key` invalidate immediately on profile
+/// selection or `bb_env_invalidate_cache()`.
+[[nodiscard]] inline u64 ShaderV2ModuleKeyEpoch() noexcept {
+    const BineGameHints* const h = BineHost::GameHints();
+    const u64 hint_sig =
+        h != nullptr ? (h->flags ^ (u64(h->render_quirks) << 32)) : 0ull;
+    return (((u64(bb_env_cache_epoch()) << 32) ^ (hint_sig * 0xBF58476D1CE4E5B9ull)) ^
+            0x9E3779B97F4A7C15ull) |
+           1ull;
+}
+
+struct ShaderV2CodegenCacheState {
+    std::atomic<u64> seq{0};
+    std::atomic<u64> epoch{0};
+    std::atomic<u64> salt{0};
+    std::atomic<u64> translator_hash{0};
+    std::atomic<bool> cache_enabled{true};
+    std::atomic_flag write_lock = ATOMIC_FLAG_INIT;
+};
+
+[[nodiscard]] inline ShaderV2CodegenCacheState& GetShaderV2CodegenCacheState() noexcept {
+    static ShaderV2CodegenCacheState state;
+    return state;
+}
+
+[[nodiscard]] inline bool ShaderV2ModuleKeyCacheEnabled() noexcept {
+    auto& st = GetShaderV2CodegenCacheState();
+    const u64 cur_epoch = ShaderV2ModuleKeyEpoch();
+    const u64 s1 = st.seq.load(std::memory_order_acquire);
+    if (s1 != 0u && (s1 & 1u) == 0u && st.epoch.load(std::memory_order_acquire) == cur_epoch) {
+        const bool en = st.cache_enabled.load(std::memory_order_acquire);
+        if (st.seq.load(std::memory_order_acquire) == s1) {
+            return en;
+        }
+    }
+    return !bb_env_off("BB_V2_MODULE_KEY_CACHE");
+}
+
+[[nodiscard]] inline u64 ShaderV2ModuleKey(u64 stage_hash) {
+    auto& st = GetShaderV2CodegenCacheState();
+    const u64 cur_epoch = ShaderV2ModuleKeyEpoch();
+    const u64 s1 = st.seq.load(std::memory_order_acquire);
+    if (s1 != 0u && (s1 & 1u) == 0u && st.epoch.load(std::memory_order_acquire) == cur_epoch) {
+        const bool enabled = st.cache_enabled.load(std::memory_order_acquire);
+        const u64 cached_salt = st.salt.load(std::memory_order_acquire);
+        const u64 cached_th = st.translator_hash.load(std::memory_order_acquire);
+        if (st.seq.load(std::memory_order_acquire) == s1) {
+            if (enabled) {
+                return HashCombine(HashCombine(stage_hash, cached_salt), cached_th);
+            }
+            const u64 codegen = ComputeShaderV2CodegenMaskUncached();
+            return HashCombine(
+                HashCombine(stage_hash, (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen),
+                ShaderV2TranslatorHash());
+        }
+    }
+
+    const bool enabled = !bb_env_off("BB_V2_MODULE_KEY_CACHE");
+    const u64 codegen = ComputeShaderV2CodegenMaskUncached();
+    const u64 salt = (0x7632000000000000ull | ShaderV2ModuleVersion) ^ codegen;
+    const u64 th = ShaderV2TranslatorHash();
+
+    if (!st.write_lock.test_and_set(std::memory_order_acquire)) {
+        const u64 old_seq = st.seq.load(std::memory_order_relaxed);
+        const u64 odd_seq = (old_seq & ~1ull) + 1ull;
+        st.seq.store(odd_seq, std::memory_order_release);
+        st.epoch.store(cur_epoch, std::memory_order_relaxed);
+        st.cache_enabled.store(enabled, std::memory_order_relaxed);
+        st.salt.store(salt, std::memory_order_relaxed);
+        st.translator_hash.store(th, std::memory_order_relaxed);
+        st.seq.store(odd_seq + 1ull, std::memory_order_release);
+        st.write_lock.clear(std::memory_order_release);
+    }
+    return HashCombine(HashCombine(stage_hash, salt), th);
+}
+
+#ifndef BINE_TASK1_STANDALONE_TEST
 
 /// A v2 module read from or written to the cache. `key` is ShaderV2ModuleKey's value.
 struct V2Module {
@@ -225,5 +310,7 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     const ShaderV2::FragmentInterface& interp, const GcnV2::Plan::MotionPlan& motion, bool table,
     bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id = false,
     u32 elided_tcs_factors = 0, bool wave32 = false);
+
+#endif // BINE_TASK1_STANDALONE_TEST
 
 } // namespace Vulkan::PipelineStore

@@ -677,16 +677,40 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         const GameVkDirect::DirectProfScope bine_prof_es{GameVkDirect::DirectProf::FlushExecSec};
         prepare_inline_occlusion_before_pass();
         const bool keep_open = pre_dispatch_mode && !batch.has_inline_occlusion;
-        if (batch.occlusion_events.empty()) {
-            if (!keep_open) {
-                scheduler.ExecutePreRecordedSecondaries(batch.state, secondaries, initial_resume);
-            } else if (scheduler.IsRenderingWith(batch.state) &&
-                       scheduler.PassIsSecondaryContents()) {
-                scheduler.ExecutePreRecordedInOpenPass(secondaries);
-            } else {
-                scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, secondaries,
-                                                                initial_resume);
+        const bool batch_exec_cmds = GameVkDirect::BatchExecuteCommandsEnabled();
+        const auto dispatch_slice = [&](std::span<const vk::CommandBuffer> slice,
+                                        bool& io_resume) {
+            if (slice.empty()) {
+                return;
             }
+            if (batch_exec_cmds || slice.size() == 1) {
+                if (!keep_open) {
+                    scheduler.ExecutePreRecordedSecondaries(batch.state, slice, io_resume);
+                } else if (scheduler.IsRenderingWith(batch.state) &&
+                           scheduler.PassIsSecondaryContents()) {
+                    scheduler.ExecutePreRecordedInOpenPass(slice);
+                } else {
+                    scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, slice, io_resume);
+                }
+                io_resume = true;
+                return;
+            }
+            for (const vk::CommandBuffer cb : slice) {
+                const std::span<const vk::CommandBuffer> one(&cb, 1);
+                if (!keep_open) {
+                    scheduler.ExecutePreRecordedSecondaries(batch.state, one, io_resume);
+                } else if (scheduler.IsRenderingWith(batch.state) &&
+                           scheduler.PassIsSecondaryContents()) {
+                    scheduler.ExecutePreRecordedInOpenPass(one);
+                } else {
+                    scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, one, io_resume);
+                }
+                io_resume = true;
+            }
+        };
+        if (batch.occlusion_events.empty()) {
+            bool resume_flag = initial_resume;
+            dispatch_slice(secondaries, resume_flag);
             ingest_span_range_occlusion(0, u32(batch.spans.size()));
             return;
         }
@@ -704,16 +728,8 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             }
             const std::span<const vk::CommandBuffer> slice(secondaries.data() + begin_idx,
                                                            end_idx - begin_idx);
-            if (!keep_open) {
-                scheduler.ExecutePreRecordedSecondaries(batch.state, slice, resume_if_open);
-            } else if (scheduler.IsRenderingWith(batch.state) &&
-                       scheduler.PassIsSecondaryContents()) {
-                scheduler.ExecutePreRecordedInOpenPass(slice);
-            } else {
-                scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, slice, resume_if_open);
-            }
+            dispatch_slice(slice, resume_if_open);
             ingest_span_range_occlusion(begin_idx, end_idx);
-            resume_if_open = true;
         };
         for (const auto& ev : batch.occlusion_events) {
             exec_slice(cursor, ev.after_span_idx);
@@ -924,10 +940,13 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             join_unused_attachments_ok ||
             (span.formats_hash == pending_game_vk.formats_hash &&
              GameVkDirect::SameRenderingFormats(span.formats, pending_game_vk.formats));
+        const bool can_patch_join_bda =
+            V2Ready::PassParamsBdaUsable() && !span.pass_param_slots.empty();
         const bool ok_scale =
-            span.recorded_cpass.scene_size == pending_game_vk.scene_size &&
-            (!GameVkDirect::MotionKeyEnabled() ||
-             span.recorded_cpass.motion_param == pending_game_vk.motion_param) &&
+            (can_patch_join_bda ||
+             (span.recorded_cpass.scene_size == pending_game_vk.scene_size &&
+              (!GameVkDirect::MotionKeyEnabled() ||
+               span.recorded_cpass.motion_param == pending_game_vk.motion_param))) &&
             span.recorded_target_scale == pending_game_vk.target_scale &&
             target_scale[0] == pending_game_vk.target_scale[0] &&
             target_scale[1] == pending_game_vk.target_scale[1] &&
@@ -1017,6 +1036,11 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             }
         }
         if (joins) {
+            if (can_patch_join_bda) {
+                GameVkDirect::PatchSpanPassParams(
+                    span, pending_game_vk.scene_size, pending_game_vk.motion_param,
+                    V2Ready::PublishedEpoch(), live_table_masks);
+            }
             if (GameVkDirect::UpscalerEnabled()) {
                 CaptureSceneCameraConstants(*pipeline);
             }
@@ -1209,15 +1233,25 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // gated class records 0). The UI-edge value is the environment's and Execute ran no inline
     // draw to republish it, so the live value here is always 0; the recorder closes a UI span
     // when the environment value moves (BB_GAME_VK_DIRECT_MOTION_KEY) instead.
-    if (ctx.push_data.scene_size != span.recorded_cpass.scene_size ||
-        (published->motion_vectors &&
-         ctx.push_data.motion_param != span.recorded_cpass.motion_param) ||
+    const bool can_patch_pass_bda =
+        V2Ready::PassParamsBdaUsable() && !span.pass_param_slots.empty();
+    const bool scale_mismatch =
         target_scale[0] != span.recorded_target_scale[0] ||
-        target_scale[1] != span.recorded_target_scale[1]) {
+        target_scale[1] != span.recorded_target_scale[1];
+    const bool pass_params_mismatch =
+        ctx.push_data.scene_size != span.recorded_cpass.scene_size ||
+        (published->motion_vectors &&
+         ctx.push_data.motion_param != span.recorded_cpass.motion_param);
+    if (scale_mismatch || (pass_params_mismatch && !can_patch_pass_bda)) {
         GameVkDirect::ReportScaleOrSceneReject(
             span, ctx.push_data.scene_size, ctx.push_data.motion_param, target_scale.data(),
             upscaler->InUiPhase(), scene_started);
         return reject_after_begin(GameVkDirect::ExecuteReject::Other);
+    }
+    if (can_patch_pass_bda) {
+        GameVkDirect::PatchSpanPassParams(
+            span, ctx.push_data.scene_size, ctx.push_data.motion_param,
+            V2Ready::PublishedEpoch(), live_table_masks);
     }
     // The secondary was recorded with its own inheritance info; executing it inside this pass
     // is only legal while the live instance names exactly the same attachments (VUIDs
@@ -2624,6 +2658,7 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
         ui_redirect_env.guest_height, ui_redirect_env.output_width,
         ui_redirect_env.output_height, ui_redirect_env.native_ui, ui_phase_active,
         active_clip_space, ui_trigger_vs, ui_scaled_session);
+    GameVkDirect::PublishScenePassEnv(ctx.push_data.scene_size, target_scale.data(), Regs());
 }
 
 bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,

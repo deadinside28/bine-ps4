@@ -79,12 +79,18 @@ bool Rasterizer::BindHelperWanted() {
         return false;
     }
     // A spinning helper pays off only with cores to spare (the recording thread spins too).
-    const char* bine_env = bb_env("BB_TEXTURE_HELPER");
-    if (bine_env && bine_env[0]) {
-        return bine_env[0] == '1';
+    static std::atomic<u64> cached{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 tag = u64(ep) ^ 0x80000000ull;
+    const u64 cur = cached.load(std::memory_order_acquire);
+    if ((cur >> 32) == tag) {
+        return (cur & 1u) != 0u;
     }
+    const char* bine_env = bb_env("BB_TEXTURE_HELPER");
+    const bool wanted = (bine_env != nullptr && bine_env[0] == '1');
+    cached.store((tag << 32) | (wanted ? 1ull : 0ull), std::memory_order_release);
     // Measured neutral on 16 threads (docs/parallel_gpu.md): opt-in.
-    return false;
+    return wanted;
 }
 
 bool Rasterizer::HelperEligible(const Pipeline* bine_pipeline) const {

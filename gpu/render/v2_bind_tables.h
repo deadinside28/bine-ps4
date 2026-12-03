@@ -11,7 +11,9 @@
 #include <span>
 
 #include "common/types.h"
+#ifndef BINE_TASK1_STANDALONE_TEST
 #include "render/shader_v2.h"
+#endif
 
 namespace Vulkan::V2BindTables {
 
@@ -30,14 +32,20 @@ struct StagedTable {
 /// word covered by `staged` is read from that snapshot (BB_V2_STAGEA_TABLES). False when a word
 /// cannot be read (the caller binds an empty descriptor then, as a faulting walker load supplies
 /// zero in the old path).
+#ifndef BINE_TASK1_STANDALONE_TEST
 [[nodiscard]] bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
                            std::array<u32, 8>& dwords,
                            std::span<const StagedTable> staged = {});
+#endif
 
 /// Copies a guest table range into `out` (bytes/4 words) at bind time, supplying zero for a word
 /// whose address is not mapped. The old path's SRT walker copies the same values into the flat
 /// buffer at draw time; binding the live range instead would let the GPU read words the game
 /// rewrites for later draws.
 void Snapshot(VAddr address, u32 bytes, std::span<u32> out);
+
+/// BB_MAPPED_RANGE_CACHE (default 1): fast interval + MRU mapped-range query for guest tables.
+[[nodiscard]] bool QueryIsMappedFast(VAddr address, u32 bytes) noexcept;
+void ResetMappedRangeCacheForTest() noexcept;
 
 } // namespace Vulkan::V2BindTables

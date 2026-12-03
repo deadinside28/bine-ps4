@@ -577,6 +577,7 @@ struct CcbStepper {
     GuestMemoryCallbacks mem_cb{};
     const ZeroCpInFlightTracker* tracker = nullptr;
     bool strict_compute_sync = true;
+    bool use_plan_pool = true;
     std::vector<std::vector<std::uint32_t>> ib_storage{};
 
     void Init(std::span<const std::uint32_t> ccb, const ZeroCpCeState& initial,
@@ -585,10 +586,12 @@ struct CcbStepper {
               const PredecodedCcb* pre = nullptr,
               GuestMemoryCallbacks cb = {},
               const ZeroCpInFlightTracker* in_flight_trk = nullptr,
-              bool strict_cs = true) noexcept {
+              bool strict_cs = true,
+              bool pool_enabled = true) noexcept {
         base_ce = &initial;
         modified_ram.reset();
         ib_storage.clear();
+        use_plan_pool = pool_enabled;
         ce_dst_base = initial.ce_dst_base;
         ce_count = 0;
         de_count = 0;
@@ -646,8 +649,13 @@ struct CcbStepper {
                         return StepResult::BadPacket;
                     }
                     if (!modified_ram) {
-                        modified_ram = std::make_unique<AssembledSubmissionPlan::ConstRamArray>(
-                            base_ce->constant_ram);
+                        if (use_plan_pool && plan.recycled_ce_ram) {
+                            modified_ram = std::move(plan.recycled_ce_ram);
+                            *modified_ram = base_ce->constant_ram;
+                        } else {
+                            modified_ram = std::make_unique<AssembledSubmissionPlan::ConstRamArray>(
+                                base_ce->constant_ram);
+                        }
                     }
                     std::memcpy(modified_ram->data() + pop.ram_off,
                                 predecoded->write_bytes.data() + pop.payload_off,
@@ -753,8 +761,13 @@ struct CcbStepper {
                     return StepResult::BadPacket;
                 }
                 if (!modified_ram) {
-                    modified_ram = std::make_unique<AssembledSubmissionPlan::ConstRamArray>(
-                        base_ce->constant_ram);
+                    if (use_plan_pool && plan.recycled_ce_ram) {
+                        modified_ram = std::move(plan.recycled_ce_ram);
+                        *modified_ram = base_ce->constant_ram;
+                    } else {
+                        modified_ram = std::make_unique<AssembledSubmissionPlan::ConstRamArray>(
+                            base_ce->constant_ram);
+                    }
                 }
                 std::memcpy(modified_ram->data() + byte_off, body + 1u, write_bytes);
                 break;
@@ -865,6 +878,36 @@ struct CcbStepper {
     }
 };
 
+/// O(1) direct-indexed generation-stamped shadow of graphics registers written in current submit.
+struct SubmissionRegShadow {
+    std::array<std::uint32_t, AssembledSubmissionPlan::kNumGfxRegs> values{};
+    std::array<std::uint32_t, AssembledSubmissionPlan::kNumGfxRegs> gen{};
+    std::uint32_t cur_gen = 1u;
+    bool had_clear_state = false;
+
+    void BumpGen() noexcept {
+        if (++cur_gen == 0u) {
+            gen.fill(0u);
+            cur_gen = 1u;
+        }
+    }
+
+    void ResetSubmission() noexcept {
+        BumpGen();
+        had_clear_state = false;
+    }
+
+    void OnClearState() noexcept {
+        BumpGen();
+        had_clear_state = true;
+    }
+
+    void Write(std::uint32_t word, std::uint32_t value) noexcept {
+        values[word] = value;
+        gen[word] = cur_gen;
+    }
+};
+
 /// Deduplicating segment accumulator for graphics registers, compute SH words, and CB/DB extents.
 struct SegmentAccumulator {
     static constexpr std::size_t kRegIndexCap = 2048u;
@@ -879,6 +922,7 @@ struct SegmentAccumulator {
     std::uint16_t reg_cur_gen = 1u;
     std::uint32_t cur_vgt_dma_base_hi = 0;
     std::uint32_t cur_cp_strmout_cntl = 0;
+    SubmissionRegShadow* reg_shadow = nullptr;
 
     void ClearPendingRegs() noexcept {
         pending_regs.clear();
@@ -888,17 +932,25 @@ struct SegmentAccumulator {
         }
     }
 
-    void Reset(std::uint32_t vgt_hi, std::uint32_t strmout) noexcept {
+    void Reset(std::uint32_t vgt_hi, std::uint32_t strmout,
+               SubmissionRegShadow* shadow = nullptr) noexcept {
         ClearPendingRegs();
         pending_cs.clear();
         pending_extents.clear();
         cur_vgt_dma_base_hi = vgt_hi;
         cur_cp_strmout_cntl = strmout;
+        reg_shadow = shadow;
+        if (reg_shadow != nullptr) {
+            reg_shadow->ResetSubmission();
+        }
     }
 
     void WriteReg(std::uint32_t word, std::uint32_t value) {
         if (word >= AssembledSubmissionPlan::kNumGfxRegs) {
             return;
+        }
+        if (reg_shadow != nullptr) {
+            reg_shadow->Write(word, value);
         }
         if (word == Reg::VgtDmaBaseHi) {
             cur_vgt_dma_base_hi = value;
@@ -1047,6 +1099,13 @@ struct MirrorTracker {
     void Init(const AssembleOptions& opts) noexcept {
         peek_fn = opts.peek_lib_set_reg;
         peek_ctx = opts.peek_lib_set_reg_ctx;
+        sh_written.fill(0ull);
+        summary.ResetKeepCapacity();
+        tickets.clear();
+        nop_pending = true;
+        nop_from_initial_rollover = true;
+        nop_dwords = 0u;
+        top_level_chained = false;
     }
 
     void ClearNop() noexcept {
@@ -1237,8 +1296,25 @@ struct MirrorTracker {
             }
         }
         summary.valid = true;
-        out_plan.mirror_summary = std::move(summary);
-        out_plan.lib_set_reg_tickets = std::move(tickets);
+        auto& dst = out_plan.mirror_summary;
+        dst.valid = true;
+        dst.had_clear_state = summary.had_clear_state;
+        dst.sh_written = summary.sh_written;
+        dst.sh_deltas.assign(summary.sh_deltas.begin(), summary.sh_deltas.end());
+        dst.step_written_mask = summary.step_written_mask;
+        dst.has_stage_enable = summary.has_stage_enable;
+        dst.used_initial_rollover = summary.used_initial_rollover;
+        dst.initial_rollover_reaches_end = summary.initial_rollover_reaches_end;
+        dst.end_nop_pending = summary.end_nop_pending;
+        dst.end_boundary_lib_ticket = summary.end_boundary_lib_ticket;
+        dst.reserved = 0u;
+        dst.step_rate_0 = summary.step_rate_0;
+        dst.step_rate_1 = summary.step_rate_1;
+        dst.stage_enable = summary.stage_enable;
+        dst.ud_written = summary.ud_written;
+        dst.ud_lib_set = summary.ud_lib_set;
+        dst.ud_from_initial_rollover = summary.ud_from_initial_rollover;
+        out_plan.lib_set_reg_tickets.assign(tickets.begin(), tickets.end());
     }
 };
 
@@ -1285,6 +1361,9 @@ bool ApplyPacketRegsToSegment(Op op, const std::uint32_t* body, std::uint32_t bo
     switch (op) {
     case Op::ClearState:
         seg.ClearPendingRegs();
+        if (seg.reg_shadow != nullptr) {
+            seg.reg_shadow->OnClearState();
+        }
         seg.cur_vgt_dma_base_hi = 0;
         seg.cur_cp_strmout_cntl = 0;
         plan.had_clear_state = true;
@@ -1385,6 +1464,21 @@ bool ApplyPacketRegsToSegment(Op op, const std::uint32_t* body, std::uint32_t bo
                                          const AssembledSubmissionPlan& plan,
                                          const AssembleOptions& opts,
                                          std::uint32_t& out_val) noexcept {
+    if (seg.reg_shadow != nullptr) {
+        if (reg_idx < AssembledSubmissionPlan::kNumGfxRegs &&
+            seg.reg_shadow->gen[reg_idx] == seg.reg_shadow->cur_gen) {
+            out_val = seg.reg_shadow->values[reg_idx];
+            return true;
+        }
+        if (seg.reg_shadow->had_clear_state) {
+            return false;
+        }
+        if (opts.initial_regs != nullptr && reg_idx < opts.initial_regs_count) {
+            out_val = opts.initial_regs[reg_idx];
+            return true;
+        }
+        return false;
+    }
     for (auto it = seg.pending_regs.rbegin(); it != seg.pending_regs.rend(); ++it) {
         if (it->word == reg_idx) {
             out_val = it->value;
@@ -1443,6 +1537,46 @@ struct DcbWalkFrame {
     std::size_t span_cursor = 0;
 };
 
+struct AssemblerThreadScratch {
+    bool in_use = false;
+    std::vector<MemWriteEvent> mem_events{};
+    std::vector<const SpanZeroCpSummary*> summary_ptrs{};
+    CcbStepper ccb_stepper{};
+    SegmentAccumulator seg{};
+    SubmissionRegShadow reg_shadow{};
+    PredicationTracker pred{};
+    MirrorTracker mirror{};
+
+    AssemblerThreadScratch() {
+        mem_events.reserve(32u);
+        summary_ptrs.reserve(32u);
+        seg.pending_regs.reserve(256u);
+        seg.pending_cs.reserve(32u);
+        seg.pending_extents.reserve(16u);
+        pred.tests.reserve(8u);
+        mirror.summary.sh_deltas.reserve(64u);
+        mirror.tickets.reserve(32u);
+    }
+};
+
+std::mutex g_plan_pool_mutex;
+std::vector<std::unique_ptr<AssembledSubmissionPlan>> g_plan_pool;
+
+void ReservePlanBuffers(AssembledSubmissionPlan& p) {
+    p.spans.reserve(32u);
+    p.ops.reserve(128u);
+    p.op_aux_offs.reserve(128u);
+    p.aux_words.reserve(256u);
+    p.reg_deltas.reserve(256u);
+    p.cs_deltas.reserve(32u);
+    p.extent_hints.reserve(16u);
+    p.walk_slices.reserve(8u);
+    p.exported_writes.reserve(16u);
+    p.mirror_summary.sh_deltas.reserve(64u);
+    p.lib_set_reg_tickets.reserve(32u);
+    p.ccb_staging_bytes.reserve(512u);
+}
+
 } // namespace
 
 AssemblerMode GetAssemblerMode() noexcept {
@@ -1477,6 +1611,94 @@ void SetAllowUnmetWaitForTest(bool enabled) noexcept {
     g_allow_unmet_wait_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
 
+std::atomic<int> g_tracker_ring_override{-1};
+std::atomic<int> g_plan_pool_override{-1};
+
+bool TrackerRingEnabled() noexcept {
+    const int ov = g_tracker_ring_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static std::atomic<std::uint64_t> cached_state{0};
+    const std::uint32_t ep = bb_env_cache_epoch();
+    const std::uint64_t cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<std::uint32_t>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_ZERO_CP_TRACKER_RING");
+    cached_state.store((static_cast<std::uint64_t>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+void SetTrackerRingEnabledForTest(bool enabled) noexcept {
+    g_tracker_ring_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool PlanPoolEnabled() noexcept {
+    const int ov = g_plan_pool_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static std::atomic<std::uint64_t> cached_state{0};
+    const std::uint32_t ep = bb_env_cache_epoch();
+    const std::uint64_t cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<std::uint32_t>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_ZERO_CP_PLAN_POOL");
+    cached_state.store((static_cast<std::uint64_t>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+void SetPlanPoolEnabledForTest(bool enabled) noexcept {
+    g_plan_pool_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
+std::unique_ptr<AssembledSubmissionPlan> AcquireSubmissionPlan() noexcept {
+    if (!PlanPoolEnabled()) {
+        return std::make_unique<AssembledSubmissionPlan>();
+    }
+    {
+        std::scoped_lock lk{g_plan_pool_mutex};
+        if (!g_plan_pool.empty()) {
+            auto plan = std::move(g_plan_pool.back());
+            g_plan_pool.pop_back();
+            plan->ResetKeepCapacity();
+            return plan;
+        }
+    }
+    auto plan = std::make_unique<AssembledSubmissionPlan>();
+    ReservePlanBuffers(*plan);
+    return plan;
+}
+
+void ReleaseSubmissionPlan(std::unique_ptr<AssembledSubmissionPlan>&& plan) noexcept {
+    if (!plan) {
+        return;
+    }
+    if (!PlanPoolEnabled()) {
+        plan.reset();
+        return;
+    }
+    plan->ResetKeepCapacity();
+    std::scoped_lock lk{g_plan_pool_mutex};
+    if (g_plan_pool.size() < kSubmissionPlanPoolCapacity) {
+        g_plan_pool.push_back(std::move(plan));
+    }
+}
+
+void ClearSubmissionPlanPoolForTest() noexcept {
+    std::scoped_lock lk{g_plan_pool_mutex};
+    g_plan_pool.clear();
+}
+
+std::size_t SubmissionPlanPoolSizeForTest() noexcept {
+    std::scoped_lock lk{g_plan_pool_mutex};
+    return g_plan_pool.size();
+}
+
 const char* UncoveredReasonName(UncoveredReason r) noexcept {
     switch (r) {
     case UncoveredReason::None: return "None";
@@ -1505,9 +1727,16 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
                             const ZeroCpCeState& initial_ce,
                             const AssembleOptions& opts,
                             AssembledSubmissionPlan& out_plan) noexcept {
-    const auto t0 = std::chrono::steady_clock::now();
+    const bool use_plan_pool = PlanPoolEnabled();
+    const bool want_timing = opts.measure_timing || !use_plan_pool;
+    const auto t0 = want_timing ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
 
-    out_plan.ClearForReuse();
+    if (use_plan_pool) {
+        out_plan.ResetKeepCapacity();
+    } else {
+        out_plan.ClearForReuse();
+    }
     out_plan.guest_dcb_addr = guest_dcb_addr;
     out_plan.dcb_dwords = static_cast<std::uint32_t>(dcb_words.size());
     out_plan.ccb_dwords = static_cast<std::uint32_t>(ccb_words.size());
@@ -1527,10 +1756,12 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
         out_plan.uncovered = reason;
         out_plan.uncovered_dcb_off = off;
         out_plan.uncovered_opcode = op;
-        out_plan.assemble_ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - t0)
-                .count());
+        out_plan.assemble_ns =
+            want_timing ? static_cast<std::uint64_t>(
+                              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count())
+                        : 0ull;
     };
 
     // Validate non-overlapping sorted top-level spans within [0, dcb_dwords].
@@ -1557,7 +1788,23 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
     }
 
     const std::uint8_t va_bits = EffectiveVaBits(opts);
-    static thread_local std::vector<MemWriteEvent> mem_events;
+    static thread_local std::unique_ptr<AssemblerThreadScratch> tls_scratch;
+    if (!tls_scratch) {
+        tls_scratch = std::make_unique<AssemblerThreadScratch>();
+    }
+    std::unique_ptr<AssemblerThreadScratch> fallback_scratch;
+    AssemblerThreadScratch* scratch_ptr = tls_scratch.get();
+    if (!use_plan_pool || scratch_ptr->in_use) {
+        fallback_scratch = std::make_unique<AssemblerThreadScratch>();
+        scratch_ptr = fallback_scratch.get();
+    }
+    struct ScratchLease {
+        AssemblerThreadScratch* s;
+        explicit ScratchLease(AssemblerThreadScratch* p) noexcept : s(p) { s->in_use = true; }
+        ~ScratchLease() { s->in_use = false; }
+    } scratch_lease{scratch_ptr};
+
+    auto& mem_events = scratch_ptr->mem_events;
     mem_events.clear();
 
     // Open initial WalkSlice 0 for the top-level primary DCB.
@@ -1577,7 +1824,7 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
         return;
     }
 
-    static thread_local std::vector<const SpanZeroCpSummary*> summary_ptrs;
+    auto& summary_ptrs = scratch_ptr->summary_ptrs;
     summary_ptrs.clear();
     summary_ptrs.reserve(opts.span_summaries.size());
     for (const SpanZeroCpSummary& s : opts.span_summaries) {
@@ -1597,9 +1844,10 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
         }
     };
 
-    CcbStepper ccb_stepper;
+    CcbStepper& ccb_stepper = scratch_ptr->ccb_stepper;
     ccb_stepper.Init(ccb_words, initial_ce, va_bits, opts.min_mapped_guest_va, opts.predecoded_ccb,
-                     opts.mem_cb, opts.in_flight_tracker, opts.strict_compute_cond_sync);
+                     opts.mem_cb, opts.in_flight_tracker, opts.strict_compute_cond_sync,
+                     use_plan_pool);
     if (!ccb_stepper.Done()) {
         const auto st = ccb_stepper.RunUntilBlocked(out_plan, mem_events, PackPlanSliceInfo(false, 0u));
         if (st == CcbStepper::StepResult::BadPacket) {
@@ -1608,13 +1856,14 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
         }
     }
 
-    SegmentAccumulator seg;
-    seg.Reset(opts.initial_vgt_dma_base_hi, opts.initial_cp_strmout_cntl);
+    SegmentAccumulator& seg = scratch_ptr->seg;
+    seg.Reset(opts.initial_vgt_dma_base_hi, opts.initial_cp_strmout_cntl,
+              use_plan_pool ? &scratch_ptr->reg_shadow : nullptr);
 
-    PredicationTracker pred;
+    PredicationTracker& pred = scratch_ptr->pred;
     pred.Reset(opts.initial_predication_active);
 
-    MirrorTracker mirror;
+    MirrorTracker& mirror = scratch_ptr->mirror;
     mirror.Init(opts);
 
     std::size_t rec_cursor = 0;
@@ -4117,19 +4366,523 @@ void ReplayPlanState(const AssembledSubmissionPlan& plan,
     }
 }
 
+ZeroCpInFlightTracker::ZeroCpInFlightTracker(std::size_t max_entries) noexcept
+    : use_ring_(TrackerRingEnabled()),
+      max_entries_(std::max<std::size_t>(16u, max_entries)) {
+    if (use_ring_) {
+        InitRingLocked();
+    }
+}
+
+void ZeroCpInFlightTracker::InitRingLocked() noexcept {
+    const std::size_t sub_cap =
+        std::bit_ceil(std::max<std::size_t>(16u, max_active_submits_ * 2u));
+    submit_ring_.assign(sub_cap, SubmitSlot{});
+    submit_ring_mask_ = static_cast<std::uint32_t>(sub_cap - 1u);
+    active_submit_count_ = 0u;
+    oldest_slot_ = kNullIdx;
+    newest_slot_ = kNullIdx;
+    decoded_head_ = kNullIdx;
+    decoded_tail_ = kNullIdx;
+    ring_compute_submits_ = 0u;
+    ring_asc_unrecorded_ = 0u;
+    ring_asc_compute_or_evicted_ = 0u;
+    ring_evicted_write_submits_ = 0u;
+
+    const std::size_t ent_cap = std::bit_ceil(std::max<std::size_t>(32u, max_entries_ * 2u));
+    entry_ring_.assign(ent_cap, Entry{});
+    entry_ring_mask_ = static_cast<std::uint32_t>(ent_cap - 1u);
+    entry_tail_ = 0ull;
+    entry_head_ = 0ull;
+    live_entry_count_ = 0u;
+    ring_asc_live_entries_ = 0u;
+    has_orphaned_entries_ = false;
+}
+
+void ZeroCpInFlightTracker::NoteSlotStateDeltaLocked(const SubmitSlot& s, int sign) noexcept {
+    if (!s.occupied) {
+        return;
+    }
+    const auto adj = [sign](std::size_t& cnt) noexcept {
+        if (sign > 0) {
+            ++cnt;
+        } else if (cnt > 0u) {
+            --cnt;
+        }
+    };
+    if (s.has_compute) {
+        adj(ring_compute_submits_);
+    }
+    if (s.is_asc && !s.recorded) {
+        adj(ring_asc_unrecorded_);
+    }
+    if (s.is_asc && (s.has_compute || s.evicted_writes)) {
+        adj(ring_asc_compute_or_evicted_);
+    }
+    if (s.evicted_writes) {
+        adj(ring_evicted_write_submits_);
+    }
+}
+
+std::uint32_t ZeroCpInFlightTracker::FindSlotIdxLocked(std::uint64_t submit_stamp) const noexcept {
+    if (active_submit_count_ == 0u || submit_ring_.empty()) {
+        return kNullIdx;
+    }
+    std::uint32_t idx = static_cast<std::uint32_t>(submit_stamp) & submit_ring_mask_;
+    for (std::size_t step = 0u; step < submit_ring_.size(); ++step) {
+        const SubmitSlot& slot = submit_ring_[idx];
+        if (!slot.occupied) {
+            return kNullIdx;
+        }
+        if (slot.submit_stamp == submit_stamp) {
+            return idx;
+        }
+        idx = (idx + 1u) & submit_ring_mask_;
+    }
+    return kNullIdx;
+}
+
+void ZeroCpInFlightTracker::MoveSubmitSlotLocked(std::uint32_t from_idx,
+                                                 std::uint32_t to_idx) noexcept {
+    SubmitSlot& dst = submit_ring_[to_idx];
+    dst = submit_ring_[from_idx];
+    if (dst.order_prev != kNullIdx) {
+        submit_ring_[dst.order_prev].order_next = to_idx;
+    } else if (oldest_slot_ == from_idx) {
+        oldest_slot_ = to_idx;
+    }
+    if (dst.order_next != kNullIdx) {
+        submit_ring_[dst.order_next].order_prev = to_idx;
+    } else if (newest_slot_ == from_idx) {
+        newest_slot_ = to_idx;
+    }
+    if (dst.in_decoded_list) {
+        if (dst.decoded_prev != kNullIdx) {
+            submit_ring_[dst.decoded_prev].decoded_next = to_idx;
+        } else if (decoded_head_ == from_idx) {
+            decoded_head_ = to_idx;
+        }
+        if (dst.decoded_next != kNullIdx) {
+            submit_ring_[dst.decoded_next].decoded_prev = to_idx;
+        } else if (decoded_tail_ == from_idx) {
+            decoded_tail_ = to_idx;
+        }
+    }
+}
+
+void ZeroCpInFlightTracker::UnlinkSlotOrderLocked(std::uint32_t slot_idx) noexcept {
+    SubmitSlot& s = submit_ring_[slot_idx];
+    if (s.order_prev != kNullIdx) {
+        submit_ring_[s.order_prev].order_next = s.order_next;
+    } else if (oldest_slot_ == slot_idx) {
+        oldest_slot_ = s.order_next;
+    }
+    if (s.order_next != kNullIdx) {
+        submit_ring_[s.order_next].order_prev = s.order_prev;
+    } else if (newest_slot_ == slot_idx) {
+        newest_slot_ = s.order_prev;
+    }
+    s.order_prev = kNullIdx;
+    s.order_next = kNullIdx;
+}
+
+void ZeroCpInFlightTracker::UnlinkSlotDecodedLocked(std::uint32_t slot_idx) noexcept {
+    SubmitSlot& s = submit_ring_[slot_idx];
+    if (!s.in_decoded_list) {
+        return;
+    }
+    if (s.decoded_prev != kNullIdx) {
+        submit_ring_[s.decoded_prev].decoded_next = s.decoded_next;
+    } else if (decoded_head_ == slot_idx) {
+        decoded_head_ = s.decoded_next;
+    }
+    if (s.decoded_next != kNullIdx) {
+        submit_ring_[s.decoded_next].decoded_prev = s.decoded_prev;
+    } else if (decoded_tail_ == slot_idx) {
+        decoded_tail_ = s.decoded_prev;
+    }
+    s.decoded_prev = kNullIdx;
+    s.decoded_next = kNullIdx;
+    s.in_decoded_list = false;
+}
+
+void ZeroCpInFlightTracker::LinkSlotDecodedTailLocked(std::uint32_t slot_idx) noexcept {
+    SubmitSlot& s = submit_ring_[slot_idx];
+    if (s.in_decoded_list) {
+        return;
+    }
+    s.in_decoded_list = true;
+    s.decoded_prev = decoded_tail_;
+    s.decoded_next = kNullIdx;
+    if (decoded_tail_ != kNullIdx) {
+        submit_ring_[decoded_tail_].decoded_next = slot_idx;
+    } else {
+        decoded_head_ = slot_idx;
+    }
+    decoded_tail_ = slot_idx;
+}
+
+void ZeroCpInFlightTracker::EraseSlotTableEntryLocked(std::uint32_t slot_idx) noexcept {
+    SubmitSlot& target = submit_ring_[slot_idx];
+    NoteSlotStateDeltaLocked(target, -1);
+    UnlinkSlotDecodedLocked(slot_idx);
+    UnlinkSlotOrderLocked(slot_idx);
+    target = SubmitSlot{};
+    if (active_submit_count_ > 0u) {
+        --active_submit_count_;
+    }
+
+    // Knuth Algorithm R backward-shift deletion (zero tombstones, O(1)):
+    std::uint32_t i = slot_idx;
+    std::uint32_t j = i;
+    for (;;) {
+        j = (j + 1u) & submit_ring_mask_;
+        if (!submit_ring_[j].occupied) {
+            break;
+        }
+        const std::uint32_t k =
+            static_cast<std::uint32_t>(submit_ring_[j].submit_stamp) & submit_ring_mask_;
+        const bool should_move = (i <= j) ? (k <= i || k > j) : (k <= i && k > j);
+        if (should_move) {
+            MoveSubmitSlotLocked(j, i);
+            i = j;
+            submit_ring_[i] = SubmitSlot{};
+        }
+    }
+}
+
+void ZeroCpInFlightTracker::RetireSlotEntriesLocked(SubmitSlot& s) noexcept {
+    std::uint32_t cur = s.first_entry;
+    while (cur != kNullIdx) {
+        Entry& e = entry_ring_[cur];
+        const std::uint32_t next = e.next_in_submit;
+        e.next_in_submit = kNullIdx;
+        if (e.live) {
+            e.live = false;
+            e.staged.clear();
+            if (e.is_asc && ring_asc_live_entries_ > 0u) {
+                --ring_asc_live_entries_;
+            }
+            if (live_entry_count_ > 0u) {
+                --live_entry_count_;
+            }
+        }
+        cur = next;
+    }
+    s.first_entry = kNullIdx;
+    s.last_entry = kNullIdx;
+}
+
+void ZeroCpInFlightTracker::AdvanceEntryTailLocked() noexcept {
+    while (entry_tail_ < entry_head_) {
+        Entry& front = entry_ring_[static_cast<std::uint32_t>(entry_tail_) & entry_ring_mask_];
+        if (front.live) {
+            break;
+        }
+        front.staged.clear();
+        ++entry_tail_;
+    }
+}
+
+void ZeroCpInFlightTracker::CompactEntryRingLocked() noexcept {
+    std::size_t new_cap = entry_ring_.size();
+    const std::size_t needed = std::bit_ceil(std::max<std::size_t>(32u, std::max(max_entries_, live_entry_count_) * 2u));
+    if (new_cap < needed) {
+        new_cap = needed;
+    }
+    std::vector<Entry> compacted(new_cap);
+    std::uint32_t cur_slot = oldest_slot_;
+    while (cur_slot != kNullIdx) {
+        submit_ring_[cur_slot].first_entry = kNullIdx;
+        submit_ring_[cur_slot].last_entry = kNullIdx;
+        cur_slot = submit_ring_[cur_slot].order_next;
+    }
+    std::uint64_t new_head = 0ull;
+    std::size_t new_asc = 0u;
+    for (std::uint64_t pos = entry_tail_; pos < entry_head_; ++pos) {
+        Entry& old_e = entry_ring_[static_cast<std::uint32_t>(pos) & entry_ring_mask_];
+        if (!old_e.live) {
+            continue;
+        }
+        const auto dst_idx = static_cast<std::uint32_t>(new_head);
+        old_e.next_in_submit = kNullIdx;
+        if (old_e.is_asc) {
+            ++new_asc;
+        }
+        const std::uint32_t owner_idx = FindSlotIdxLocked(old_e.submit_stamp);
+        if (owner_idx != kNullIdx) {
+            SubmitSlot& sub = submit_ring_[owner_idx];
+            if (sub.last_entry != kNullIdx) {
+                compacted[sub.last_entry].next_in_submit = dst_idx;
+            } else {
+                sub.first_entry = dst_idx;
+            }
+            sub.last_entry = dst_idx;
+        } else {
+            has_orphaned_entries_ = true;
+        }
+        compacted[dst_idx] = std::move(old_e);
+        ++new_head;
+    }
+    entry_ring_.swap(compacted);
+    entry_ring_mask_ = static_cast<std::uint32_t>(new_cap - 1u);
+    entry_tail_ = 0ull;
+    entry_head_ = new_head;
+    live_entry_count_ = static_cast<std::size_t>(new_head);
+    ring_asc_live_entries_ = new_asc;
+}
+
+void ZeroCpInFlightTracker::PruneOrphanedRingEntriesLocked() noexcept {
+    if (!has_orphaned_entries_) {
+        return;
+    }
+    bool still_orphaned = false;
+    for (std::uint64_t pos = entry_tail_; pos < entry_head_; ++pos) {
+        Entry& e = entry_ring_[static_cast<std::uint32_t>(pos) & entry_ring_mask_];
+        if (!e.live) {
+            continue;
+        }
+        if (FindSlotIdxLocked(e.submit_stamp) != kNullIdx) {
+            continue;
+        }
+        if (e.submit_stamp <= retired_stamp_ ||
+            (e.decode_seq != ~0ull && e.decode_seq <= retired_decode_seq_)) {
+            e.live = false;
+            e.staged.clear();
+            if (e.is_asc && ring_asc_live_entries_ > 0u) {
+                --ring_asc_live_entries_;
+            }
+            if (live_entry_count_ > 0u) {
+                --live_entry_count_;
+            }
+        } else {
+            still_orphaned = true;
+        }
+    }
+    has_orphaned_entries_ = still_orphaned;
+    AdvanceEntryTailLocked();
+}
+
+ZeroCpInFlightTracker::SubmitSlot* ZeroCpInFlightTracker::GetOrCreateSlotLocked(
+    std::uint64_t submit_stamp, bool is_asc, std::uint32_t* out_idx) noexcept {
+    if (submit_ring_.empty()) {
+        InitRingLocked();
+    }
+    const std::uint32_t existing_idx = FindSlotIdxLocked(submit_stamp);
+    if (existing_idx != kNullIdx) {
+        SubmitSlot& s = submit_ring_[existing_idx];
+        if (is_asc && !s.is_asc) {
+            NoteSlotStateDeltaLocked(s, -1);
+            s.is_asc = true;
+            NoteSlotStateDeltaLocked(s, +1);
+        }
+        if (out_idx != nullptr) {
+            *out_idx = existing_idx;
+        }
+        return &s;
+    }
+
+    if (IsStampEvictedUndecodedLocked(submit_stamp)) {
+        if (out_idx != nullptr) {
+            *out_idx = kNullIdx;
+        }
+        return nullptr;
+    }
+
+    if (active_submit_count_ >= max_active_submits_) {
+        if (oldest_slot_ != kNullIdx &&
+            submit_stamp < submit_ring_[oldest_slot_].submit_stamp) {
+            ++submit_overflow_events_;
+            g_tracker_submit_overflows.fetch_add(1, std::memory_order_relaxed);
+            MarkStampEvictedUndecodedLocked(submit_stamp);
+            if (out_idx != nullptr) {
+                *out_idx = kNullIdx;
+            }
+            return nullptr;
+        }
+        if (oldest_slot_ != kNullIdx) {
+            ++submit_overflow_events_;
+            g_tracker_submit_overflows.fetch_add(1, std::memory_order_relaxed);
+            const std::uint32_t victim_idx = oldest_slot_;
+            SubmitSlot& victim = submit_ring_[victim_idx];
+            if (victim.first_entry != kNullIdx) {
+                has_orphaned_entries_ = true;
+                if (victim.decode_seq != ~0ull) {
+                    std::uint32_t cur = victim.first_entry;
+                    while (cur != kNullIdx) {
+                        entry_ring_[cur].decode_seq = victim.decode_seq;
+                        cur = entry_ring_[cur].next_in_submit;
+                    }
+                }
+            }
+            if (victim.decode_seq == ~0ull) {
+                MarkStampEvictedUndecodedLocked(victim.submit_stamp);
+            } else if (victim.decode_seq > retired_decode_seq_) {
+                max_evicted_decode_seq_ = std::max(max_evicted_decode_seq_, victim.decode_seq);
+                max_evicted_decoded_stamp_ =
+                    std::max(max_evicted_decoded_stamp_, victim.submit_stamp);
+            }
+            EraseSlotTableEntryLocked(victim_idx);
+        }
+    }
+
+    std::uint32_t ins_idx = static_cast<std::uint32_t>(submit_stamp) & submit_ring_mask_;
+    while (submit_ring_[ins_idx].occupied) {
+        ins_idx = (ins_idx + 1u) & submit_ring_mask_;
+    }
+
+    SubmitSlot& slot = submit_ring_[ins_idx];
+    slot = SubmitSlot{};
+    slot.submit_stamp = submit_stamp;
+    slot.occupied = true;
+    slot.is_asc = is_asc;
+    ++active_submit_count_;
+
+    // Link into stamp-ascending doubly linked list (99.999% O(1) tail append):
+    if (newest_slot_ == kNullIdx) {
+        oldest_slot_ = ins_idx;
+        newest_slot_ = ins_idx;
+    } else if (submit_stamp > submit_ring_[newest_slot_].submit_stamp) {
+        slot.order_prev = newest_slot_;
+        submit_ring_[newest_slot_].order_next = ins_idx;
+        newest_slot_ = ins_idx;
+    } else {
+        std::uint32_t cur = newest_slot_;
+        while (cur != kNullIdx && submit_ring_[cur].submit_stamp > submit_stamp) {
+            cur = submit_ring_[cur].order_prev;
+        }
+        if (cur == kNullIdx) {
+            slot.order_next = oldest_slot_;
+            submit_ring_[oldest_slot_].order_prev = ins_idx;
+            oldest_slot_ = ins_idx;
+        } else {
+            const std::uint32_t nxt = submit_ring_[cur].order_next;
+            slot.order_prev = cur;
+            slot.order_next = nxt;
+            submit_ring_[cur].order_next = ins_idx;
+            if (nxt != kNullIdx) {
+                submit_ring_[nxt].order_prev = ins_idx;
+            } else {
+                newest_slot_ = ins_idx;
+            }
+        }
+    }
+
+    NoteSlotStateDeltaLocked(slot, +1);
+    if (out_idx != nullptr) {
+        *out_idx = ins_idx;
+    }
+    return &slot;
+}
+
+void ZeroCpInFlightTracker::AppendRingEntryLocked(Entry&& e, bool is_asc) noexcept {
+    if (e.bytes == 0u || e.submit_stamp <= retired_stamp_) {
+        return;
+    }
+    e.is_asc = is_asc;
+    e.live = true;
+    e.next_in_submit = kNullIdx;
+
+    std::uint32_t sub_idx = kNullIdx;
+    SubmitSlot* sub = GetOrCreateSlotLocked(e.submit_stamp, is_asc, &sub_idx);
+    if (sub != nullptr) {
+        sub->has_writes = true;
+    }
+
+    AdvanceEntryTailLocked();
+    if (live_entry_count_ >= max_entries_ && entry_tail_ < entry_head_) {
+        const auto ev_phys = static_cast<std::uint32_t>(entry_tail_) & entry_ring_mask_;
+        const std::uint64_t oldest_stamp = entry_ring_[ev_phys].submit_stamp;
+        std::uint32_t old_sub_idx = kNullIdx;
+        (void)GetOrCreateSlotLocked(oldest_stamp, false, &old_sub_idx);
+        sub_idx = FindSlotIdxLocked(e.submit_stamp);
+        if (old_sub_idx != kNullIdx) {
+            SubmitSlot& os = submit_ring_[old_sub_idx];
+            if (os.first_entry == ev_phys) {
+                os.first_entry = entry_ring_[ev_phys].next_in_submit;
+                if (os.first_entry == kNullIdx) {
+                    os.last_entry = kNullIdx;
+                }
+            }
+            if (!os.evicted_writes) {
+                NoteSlotStateDeltaLocked(os, -1);
+                os.evicted_writes = true;
+                NoteSlotStateDeltaLocked(os, +1);
+            }
+        } else {
+            evicted_entries_until_drain_ = true;
+        }
+        Entry& victim = entry_ring_[ev_phys];
+        if (victim.live) {
+            victim.live = false;
+            victim.next_in_submit = kNullIdx;
+            victim.staged.clear();
+            if (victim.is_asc && ring_asc_live_entries_ > 0u) {
+                --ring_asc_live_entries_;
+            }
+            if (live_entry_count_ > 0u) {
+                --live_entry_count_;
+            }
+        }
+        ++entry_tail_;
+        AdvanceEntryTailLocked();
+    }
+
+    if ((entry_head_ - entry_tail_) >= entry_ring_.size()) {
+        CompactEntryRingLocked();
+        sub_idx = FindSlotIdxLocked(e.submit_stamp);
+    }
+
+    e.order_seq = ++next_order_seq_;
+    const auto dst_phys = static_cast<std::uint32_t>(entry_head_) & entry_ring_mask_;
+    if (sub_idx != kNullIdx) {
+        SubmitSlot& s = submit_ring_[sub_idx];
+        if (s.last_entry != kNullIdx) {
+            entry_ring_[s.last_entry].next_in_submit = dst_phys;
+        } else {
+            s.first_entry = dst_phys;
+        }
+        s.last_entry = dst_phys;
+    } else {
+        has_orphaned_entries_ = true;
+    }
+    if (e.is_asc) {
+        ++ring_asc_live_entries_;
+    }
+    entry_ring_[dst_phys] = std::move(e);
+    ++entry_head_;
+    ++live_entry_count_;
+}
+
 void ZeroCpInFlightTracker::SetMaxEntries(std::size_t max_entries) noexcept {
     std::scoped_lock lk{mutex_};
     max_entries_ = std::max<std::size_t>(16u, max_entries);
+    if (use_ring_) {
+        if (live_entry_count_ == 0u) {
+            const std::size_t ent_cap =
+                std::bit_ceil(std::max<std::size_t>(32u, max_entries_ * 2u));
+            entry_ring_.assign(ent_cap, Entry{});
+            entry_ring_mask_ = static_cast<std::uint32_t>(ent_cap - 1u);
+            entry_tail_ = 0ull;
+            entry_head_ = 0ull;
+            ring_asc_live_entries_ = 0u;
+        } else {
+            CompactEntryRingLocked();
+        }
+    }
 }
 
 void ZeroCpInFlightTracker::SetMaxActiveSubmitsForTest(std::size_t max_active_submits) noexcept {
     std::scoped_lock lk{mutex_};
     max_active_submits_ = max_active_submits > 0u ? max_active_submits : 1u;
+    if (use_ring_ && active_submit_count_ == 0u && live_entry_count_ == 0u) {
+        InitRingLocked();
+    }
 }
 
 std::size_t ZeroCpInFlightTracker::PendingCount() const noexcept {
     std::scoped_lock lk{mutex_};
-    return entries_.size();
+    return use_ring_ ? live_entry_count_ : entries_.size();
 }
 
 std::uint64_t ZeroCpInFlightTracker::RetiredStamp() const noexcept {
@@ -4144,6 +4897,7 @@ std::uint64_t ZeroCpInFlightTracker::SubmitOverflowCount() const noexcept {
 
 void ZeroCpInFlightTracker::Clear() noexcept {
     std::scoped_lock lk{mutex_};
+    use_ring_ = TrackerRingEnabled();
     entries_.clear();
     active_submits_.clear();
     evicted_undecoded_bits_.clear();
@@ -4160,6 +4914,15 @@ void ZeroCpInFlightTracker::Clear() noexcept {
     submit_overflow_events_ = 0;
     evicted_entries_until_drain_ = false;
     sticky_unbounded_eviction_ = false;
+    has_orphaned_entries_ = false;
+    if (use_ring_) {
+        InitRingLocked();
+    } else {
+        submit_ring_.clear();
+        entry_ring_.clear();
+        active_submit_count_ = 0u;
+        live_entry_count_ = 0u;
+    }
 }
 
 std::uint64_t ZeroCpInFlightTracker::AllocateAndReserveStamp(
@@ -4167,7 +4930,11 @@ std::uint64_t ZeroCpInFlightTracker::AllocateAndReserveStamp(
     std::scoped_lock lk{mutex_};
     const std::uint64_t stamp = stamp_counter.fetch_add(1, std::memory_order_acq_rel) + 1u;
     if (stamp > retired_stamp_) {
-        (void)GetOrCreateSubmitLocked(stamp, is_asc);
+        if (use_ring_) {
+            (void)GetOrCreateSlotLocked(stamp, is_asc);
+        } else {
+            (void)GetOrCreateSubmitLocked(stamp, is_asc);
+        }
     }
     return stamp;
 }
@@ -4175,11 +4942,27 @@ std::uint64_t ZeroCpInFlightTracker::AllocateAndReserveStamp(
 void ZeroCpInFlightTracker::ReserveSubmission(std::uint64_t submit_stamp, bool is_asc) noexcept {
     std::scoped_lock lk{mutex_};
     if (submit_stamp > retired_stamp_) {
-        (void)GetOrCreateSubmitLocked(submit_stamp, is_asc);
+        if (use_ring_) {
+            (void)GetOrCreateSlotLocked(submit_stamp, is_asc);
+        } else {
+            (void)GetOrCreateSubmitLocked(submit_stamp, is_asc);
+        }
     }
 }
 
 void ZeroCpInFlightTracker::MarkExistingRecordedLocked(std::uint64_t submit_stamp) noexcept {
+    if (use_ring_) {
+        const std::uint32_t idx = FindSlotIdxLocked(submit_stamp);
+        if (idx != kNullIdx) {
+            SubmitSlot& sub = submit_ring_[idx];
+            if (!sub.recorded) {
+                NoteSlotStateDeltaLocked(sub, -1);
+                sub.recorded = true;
+                NoteSlotStateDeltaLocked(sub, +1);
+            }
+        }
+        return;
+    }
     for (ActiveSubmit& sub : active_submits_) {
         if (sub.submit_stamp == submit_stamp) {
             sub.recorded = true;
@@ -4280,10 +5063,6 @@ ZeroCpInFlightTracker::ActiveSubmit* ZeroCpInFlightTracker::GetOrCreateSubmitLoc
             return &(*it);
         }
         if (it->submit_stamp < submit_stamp) {
-            // If `submit_stamp` was already evicted earlier (e.g. reserved early, evicted by a
-            // burst of >16,384 submits, and now committing writes late — #34), do NOT re-insert it
-            // or double-evict a newer active slot: its single undecoded obligation is already in
-            // `evicted_undecoded_bits_`!
             if (IsStampEvictedUndecodedLocked(submit_stamp)) {
                 return nullptr;
             }
@@ -4304,7 +5083,6 @@ ZeroCpInFlightTracker::ActiveSubmit* ZeroCpInFlightTracker::GetOrCreateSubmitLoc
             return &(*inserted);
         }
     }
-    // `submit_stamp` is older than all currently active slots:
     if (IsStampEvictedUndecodedLocked(submit_stamp)) {
         return nullptr;
     }
@@ -4330,6 +5108,9 @@ bool ZeroCpInFlightTracker::HasEvictedUnretiredLocked() const noexcept {
     if (HasUnretiredEvictedSubmitsLocked() || evicted_entries_until_drain_) {
         return true;
     }
+    if (use_ring_) {
+        return ring_evicted_write_submits_ != 0u;
+    }
     for (const ActiveSubmit& sub : active_submits_) {
         if (sub.evicted_writes) {
             return true;
@@ -4339,6 +5120,10 @@ bool ZeroCpInFlightTracker::HasEvictedUnretiredLocked() const noexcept {
 }
 
 void ZeroCpInFlightTracker::AppendEntryLocked(Entry&& e, bool is_asc) noexcept {
+    if (use_ring_) {
+        AppendRingEntryLocked(std::move(e), is_asc);
+        return;
+    }
     if (e.bytes == 0u || e.submit_stamp <= retired_stamp_) {
         return;
     }
@@ -4370,6 +5155,62 @@ void ZeroCpInFlightTracker::CommitPlanWrites(std::uint64_t submit_stamp,
     if (submit_stamp <= retired_stamp_) {
         return;
     }
+    if (use_ring_) {
+        std::uint32_t sub_idx = kNullIdx;
+        SubmitSlot* sub = GetOrCreateSlotLocked(submit_stamp, false, &sub_idx);
+        if (sub != nullptr && !sub->recorded) {
+            NoteSlotStateDeltaLocked(*sub, -1);
+            sub->recorded = true;
+            NoteSlotStateDeltaLocked(*sub, +1);
+        }
+        bool noted_compute_barrier = false;
+        for (const ExportedMemWrite& ew : plan.exported_writes) {
+            if (ew.kind == ExportedMemWrite::Kind::ComputeDispatchBarrier) {
+                sub_idx = FindSlotIdxLocked(submit_stamp);
+                if (sub_idx != kNullIdx) {
+                    SubmitSlot& s = submit_ring_[sub_idx];
+                    NoteSlotStateDeltaLocked(s, -1);
+                    s.has_compute = true;
+                    s.last_compute_order_seq = ++next_order_seq_;
+                    NoteSlotStateDeltaLocked(s, +1);
+                }
+                noted_compute_barrier = true;
+                continue;
+            }
+            Entry e{
+                .kind = ew.kind,
+                .inline_bytes = ew.inline_bytes,
+                .bytes = ew.bytes,
+                .submit_stamp = submit_stamp,
+                .addr = ew.addr,
+                .imm = ew.imm,
+            };
+            if (ew.kind == ExportedMemWrite::Kind::KnownGfxOrdered && ew.inline_bytes == 0u) {
+                const auto off = static_cast<std::size_t>(ew.imm);
+                if (off + ew.bytes <= plan.exported_write_bytes.size()) {
+                    e.staged.assign(
+                        plan.exported_write_bytes.begin() + static_cast<std::ptrdiff_t>(off),
+                        plan.exported_write_bytes.begin() +
+                            static_cast<std::ptrdiff_t>(off + ew.bytes));
+                } else {
+                    e.kind = ExportedMemWrite::Kind::UnknownGpuWrite;
+                }
+            }
+            AppendRingEntryLocked(std::move(e), false);
+        }
+        if (plan.has_compute_dispatch && !noted_compute_barrier) {
+            sub_idx = FindSlotIdxLocked(submit_stamp);
+            if (sub_idx != kNullIdx) {
+                SubmitSlot& s = submit_ring_[sub_idx];
+                NoteSlotStateDeltaLocked(s, -1);
+                s.has_compute = true;
+                s.last_compute_order_seq = ++next_order_seq_;
+                NoteSlotStateDeltaLocked(s, +1);
+            }
+        }
+        return;
+    }
+
     ActiveSubmit* const sub = GetOrCreateSubmitLocked(submit_stamp, false);
     if (sub != nullptr) {
         sub->recorded = true;
@@ -4428,7 +5269,6 @@ bool ZeroCpInFlightTracker::RecordFallbackGfxSubmission(
     const std::uint32_t pairs = num_counter_pairs != 0u ? num_counter_pairs : 8u;
     std::vector<FallbackMemWrite> collected;
 
-    // 1. Advance CCB shadow and capture any DumpConstRam / DumpConstRamOffset destinations.
     bool ccb_exact = true;
     if (!ccb_words.empty()) {
         std::vector<std::vector<std::uint32_t>> ccb_ib_storage;
@@ -4531,8 +5371,6 @@ bool ZeroCpInFlightTracker::RecordFallbackGfxSubmission(
         }
     }
 
-    // 2. Walk DCB (and up to 4 levels of IndirectBuffer) honoring resolved `COND_EXEC` skips and
-    // marking RMW shadow uncertain whenever an unresolved `COND_EXEC` or unreadable IB is hit.
     bool saw_compute_dispatch = false;
     const bool rmw_exact = WalkFallbackDcbImpl(
         dcb_words, this, inout_vgt_dma_base_hi, inout_cp_strmout_cntl, inout_predication_active,
@@ -4549,13 +5387,59 @@ bool ZeroCpInFlightTracker::RecordFallbackGfxSubmission(
     if (submit_stamp <= retired_stamp_) {
         return all_exact;
     }
+    if (use_ring_) {
+        std::uint32_t sub_idx = kNullIdx;
+        SubmitSlot* sub = GetOrCreateSlotLocked(submit_stamp, false, &sub_idx);
+        if (sub != nullptr) {
+            NoteSlotStateDeltaLocked(*sub, -1);
+            sub->recorded = true;
+            if (!ccb_exact) {
+                sub->evicted_writes = true;
+            }
+            NoteSlotStateDeltaLocked(*sub, +1);
+        }
+        bool noted_compute_barrier = false;
+        for (FallbackMemWrite& fw : collected) {
+            if (fw.kind == ExportedMemWrite::Kind::ComputeDispatchBarrier) {
+                sub_idx = FindSlotIdxLocked(submit_stamp);
+                if (sub_idx != kNullIdx) {
+                    SubmitSlot& s = submit_ring_[sub_idx];
+                    NoteSlotStateDeltaLocked(s, -1);
+                    s.has_compute = true;
+                    s.last_compute_order_seq = ++next_order_seq_;
+                    NoteSlotStateDeltaLocked(s, +1);
+                }
+                noted_compute_barrier = true;
+                continue;
+            }
+            Entry e{
+                .kind = fw.kind,
+                .inline_bytes = fw.inline_bytes,
+                .bytes = fw.bytes,
+                .submit_stamp = submit_stamp,
+                .addr = fw.addr,
+                .imm = fw.imm,
+                .staged = std::move(fw.staged),
+            };
+            AppendRingEntryLocked(std::move(e), false);
+        }
+        if (saw_compute_dispatch && !noted_compute_barrier) {
+            sub_idx = FindSlotIdxLocked(submit_stamp);
+            if (sub_idx != kNullIdx) {
+                SubmitSlot& s = submit_ring_[sub_idx];
+                NoteSlotStateDeltaLocked(s, -1);
+                s.has_compute = true;
+                s.last_compute_order_seq = ++next_order_seq_;
+                NoteSlotStateDeltaLocked(s, +1);
+            }
+        }
+        return all_exact;
+    }
+
     ActiveSubmit* const sub = GetOrCreateSubmitLocked(submit_stamp, false);
     if (sub != nullptr) {
         sub->recorded = true;
         if (!ccb_exact) {
-            // A nested CCB `IndirectBufferConst` could not be snapshotted (e.g. modified by a
-            // prior local `DumpConstRam` — #32): treat its uninspected dumps conservatively until
-            // CP retires `submit_stamp`!
             sub->evicted_writes = true;
         }
     }
@@ -4594,12 +5478,7 @@ void ZeroCpInFlightTracker::RecordComputeSubmission(std::uint64_t submit_stamp,
                                                     GuestMemoryCallbacks mem_cb) noexcept {
     if (acb_words.empty()) {
         std::scoped_lock lk{mutex_};
-        for (ActiveSubmit& sub : active_submits_) {
-            if (sub.submit_stamp == submit_stamp) {
-                sub.recorded = true;
-                break;
-            }
-        }
+        MarkExistingRecordedLocked(submit_stamp);
         return;
     }
     const std::uint8_t va_bits =
@@ -4742,9 +5621,6 @@ void ZeroCpInFlightTracker::RecordComputeSubmission(std::uint64_t submit_stamp,
             }
             break;
         case Op::DispatchIndirect:
-            // On compute rings (`cp_compute.cpp:406`), `body[0]` + `body[1] & 0xFFFF` form the
-            // 48-bit indirect argument VA while enablement lives in queue state (`GetCsRegs()`).
-            // Conservatively treat every well-formed ASC `DispatchIndirect` as an active dispatch!
             if (bw >= 2u) {
                 saw_acb_dispatch = true;
             }
@@ -4761,9 +5637,6 @@ void ZeroCpInFlightTracker::RecordComputeSubmission(std::uint64_t submit_stamp,
                     for (const Entry& le : collected) {
                         if (le.bytes != 0u && ib_addr < le.addr + le.bytes &&
                             le.addr < ib_addr + ib_bytes) {
-                            // A prior write inside this same ACB (e.g. `WriteData` patching the
-                            // enable bit of a nested `DispatchDirect` — #36) modifies the nested
-                            // ACB before execution: conservatively mark `saw_acb_dispatch`!
                             local_acb_hazard = true;
                             break;
                         }
@@ -4796,6 +5669,30 @@ void ZeroCpInFlightTracker::RecordComputeSubmission(std::uint64_t submit_stamp,
     if (submit_stamp <= retired_stamp_) {
         return;
     }
+    if (use_ring_) {
+        std::uint32_t sub_idx = kNullIdx;
+        SubmitSlot* sub = GetOrCreateSlotLocked(submit_stamp, true, &sub_idx);
+        if (sub != nullptr && !sub->recorded) {
+            NoteSlotStateDeltaLocked(*sub, -1);
+            sub->recorded = true;
+            NoteSlotStateDeltaLocked(*sub, +1);
+        }
+        for (Entry& e : collected) {
+            AppendRingEntryLocked(std::move(e), true);
+        }
+        if (saw_acb_dispatch) {
+            sub_idx = FindSlotIdxLocked(submit_stamp);
+            if (sub_idx != kNullIdx) {
+                SubmitSlot& s = submit_ring_[sub_idx];
+                NoteSlotStateDeltaLocked(s, -1);
+                s.has_compute = true;
+                s.last_compute_order_seq = ++next_order_seq_;
+                NoteSlotStateDeltaLocked(s, +1);
+            }
+        }
+        return;
+    }
+
     ActiveSubmit* const sub = GetOrCreateSubmitLocked(submit_stamp, true);
     if (sub != nullptr) {
         sub->recorded = true;
@@ -4812,6 +5709,43 @@ void ZeroCpInFlightTracker::RecordComputeSubmission(std::uint64_t submit_stamp,
 std::uint64_t ZeroCpInFlightTracker::MarkDecoded(std::uint64_t submit_stamp) noexcept {
     std::scoped_lock lk{mutex_};
     const std::uint64_t seq = ++next_decode_seq_;
+    if (use_ring_) {
+        if (submit_stamp <= retired_stamp_) {
+            return seq;
+        }
+        const std::uint32_t slot_idx = FindSlotIdxLocked(submit_stamp);
+        if (slot_idx != kNullIdx) {
+            SubmitSlot& sub = submit_ring_[slot_idx];
+            if (sub.decode_seq == ~0ull) {
+                sub.decode_seq = seq;
+                LinkSlotDecodedTailLocked(slot_idx);
+            }
+            return seq;
+        }
+        if (ClearStampEvictedUndecodedLocked(submit_stamp)) {
+            max_evicted_decode_seq_ = std::max(max_evicted_decode_seq_, seq);
+            max_evicted_decoded_stamp_ = std::max(max_evicted_decoded_stamp_, submit_stamp);
+            if (has_orphaned_entries_) {
+                for (std::uint64_t pos = entry_tail_; pos < entry_head_; ++pos) {
+                    Entry& e = entry_ring_[static_cast<std::uint32_t>(pos) & entry_ring_mask_];
+                    if (e.live && e.submit_stamp == submit_stamp && e.decode_seq == ~0ull) {
+                        e.decode_seq = seq;
+                    }
+                }
+            }
+        } else if (active_submit_count_ < max_active_submits_) {
+            std::uint32_t new_idx = kNullIdx;
+            if (SubmitSlot* sub = GetOrCreateSlotLocked(submit_stamp, false, &new_idx)) {
+                sub->decode_seq = seq;
+                LinkSlotDecodedTailLocked(new_idx);
+            }
+        } else {
+            max_evicted_decode_seq_ = std::max(max_evicted_decode_seq_, seq);
+            max_evicted_decoded_stamp_ = std::max(max_evicted_decoded_stamp_, submit_stamp);
+        }
+        return seq;
+    }
+
     for (Entry& e : entries_) {
         if (e.submit_stamp == submit_stamp && e.decode_seq == ~0ull) {
             e.decode_seq = seq;
@@ -4830,9 +5764,6 @@ std::uint64_t ZeroCpInFlightTracker::MarkDecoded(std::uint64_t submit_stamp) noe
         }
         if (!found_existing) {
             if (ClearStampEvictedUndecodedLocked(submit_stamp)) {
-                // An evicted submission just finished decoding on CP: clear its exact bit in
-                // `evicted_undecoded_bits_` without re-inserting into `active_submits_` so
-                // `RetireDecodedUpTo(seq)` self-heals once the GPU fence completes (#30, #34)!
                 max_evicted_decode_seq_ = std::max(max_evicted_decode_seq_, seq);
                 max_evicted_decoded_stamp_ = std::max(max_evicted_decoded_stamp_, submit_stamp);
             } else if (active_submits_.size() < max_active_submits_) {
@@ -4870,6 +5801,34 @@ void ZeroCpInFlightTracker::RetireDecodedUpTo(std::uint64_t completed_decode_seq
             max_evicted_decoded_stamp_ = 0u;
         }
     }
+
+    if (use_ring_) {
+        while (decoded_head_ != kNullIdx) {
+            const std::uint32_t idx = decoded_head_;
+            SubmitSlot& sub = submit_ring_[idx];
+            if (sub.decode_seq > retired_decode_seq_) {
+                break;
+            }
+            max_decoded_retired_stamp_ = std::max(max_decoded_retired_stamp_, sub.submit_stamp);
+            RetireSlotEntriesLocked(sub);
+            EraseSlotTableEntryLocked(idx);
+        }
+        const bool has_evicted = HasUnretiredEvictedSubmitsLocked();
+        if (active_submit_count_ == 0u && !has_evicted) {
+            evicted_entries_until_drain_ = false;
+            retired_stamp_ = std::max(retired_stamp_, max_decoded_retired_stamp_);
+        } else if (active_submit_count_ != 0u && !has_evicted && oldest_slot_ != kNullIdx) {
+            const std::uint64_t min_unretired = submit_ring_[oldest_slot_].submit_stamp;
+            if (min_unretired > 0u && min_unretired - 1u > retired_stamp_) {
+                retired_stamp_ = std::max(
+                    retired_stamp_, std::min(max_decoded_retired_stamp_, min_unretired - 1u));
+            }
+        }
+        PruneOrphanedRingEntriesLocked();
+        AdvanceEntryTailLocked();
+        return;
+    }
+
     for (const ActiveSubmit& sub : active_submits_) {
         if (sub.decode_seq != ~0ull && sub.decode_seq <= retired_decode_seq_) {
             max_decoded_retired_stamp_ = std::max(max_decoded_retired_stamp_, sub.submit_stamp);
@@ -4891,8 +5850,6 @@ void ZeroCpInFlightTracker::RetireDecodedUpTo(std::uint64_t completed_decode_seq
         evicted_entries_until_drain_ = false;
         retired_stamp_ = std::max(retired_stamp_, max_decoded_retired_stamp_);
     } else if (!active_submits_.empty() && !has_evicted) {
-        // `active_submits_` is maintained in ascending `submit_stamp` order: never advance
-        // `retired_stamp_` past an earlier submission that is still waiting in another queue!
         const std::uint64_t min_unretired = active_submits_.front().submit_stamp;
         if (min_unretired > 0u && min_unretired - 1u > retired_stamp_) {
             retired_stamp_ = std::max(retired_stamp_,
@@ -4908,6 +5865,37 @@ void ZeroCpInFlightTracker::RetireUpTo(std::uint64_t completed_submit_stamp) noe
     }
     retired_stamp_ = completed_submit_stamp;
     max_decoded_retired_stamp_ = std::max(max_decoded_retired_stamp_, completed_submit_stamp);
+    if (use_ring_) {
+        while (oldest_slot_ != kNullIdx) {
+            const std::uint32_t idx = oldest_slot_;
+            SubmitSlot& sub = submit_ring_[idx];
+            if (sub.submit_stamp > retired_stamp_) {
+                break;
+            }
+            RetireSlotEntriesLocked(sub);
+            EraseSlotTableEntryLocked(idx);
+        }
+        PruneOrphanedRingEntriesLocked();
+        AdvanceEntryTailLocked();
+        if (evicted_undecoded_submits_ != 0u) {
+            for (std::uint64_t s = evicted_bitmap_base_stamp_;
+                 s <= std::min(completed_submit_stamp, max_evicted_stamp_); ++s) {
+                (void)ClearStampEvictedUndecodedLocked(s);
+            }
+        }
+        if (completed_submit_stamp >= max_evicted_stamp_ && active_submit_count_ == 0u) {
+            evicted_undecoded_bits_.clear();
+            evicted_bitmap_base_stamp_ = 0u;
+            evicted_undecoded_submits_ = 0u;
+            max_evicted_stamp_ = 0u;
+            max_evicted_decode_seq_ = 0u;
+            max_evicted_decoded_stamp_ = 0u;
+            evicted_entries_until_drain_ = false;
+            sticky_unbounded_eviction_ = false;
+        }
+        return;
+    }
+
     std::erase_if(entries_, [&](const Entry& e) {
         return e.submit_stamp <= retired_stamp_;
     });
@@ -4938,6 +5926,20 @@ bool ZeroCpInFlightTracker::HasUnretiredComputeDispatch(
     if (HasUnretiredEvictedSubmitsLocked()) {
         return true;
     }
+    if (use_ring_) {
+        if (ring_compute_submits_ != 0u) {
+            return true;
+        }
+        if (ring_asc_unrecorded_ == 0u) {
+            return false;
+        }
+        if (ignore_unrecorded_stamp == 0u || ring_asc_unrecorded_ > 1u) {
+            return true;
+        }
+        const std::uint32_t ig_idx = FindSlotIdxLocked(ignore_unrecorded_stamp);
+        return ig_idx == kNullIdx ||
+               !(submit_ring_[ig_idx].is_asc && !submit_ring_[ig_idx].recorded);
+    }
     for (const ActiveSubmit& sub : active_submits_) {
         if (sub.has_compute ||
             (sub.is_asc && !sub.recorded && sub.submit_stamp != ignore_unrecorded_stamp)) {
@@ -4951,6 +5953,9 @@ bool ZeroCpInFlightTracker::HasUnretiredAsyncCompute() const noexcept {
     std::scoped_lock lk{mutex_};
     if (HasUnretiredEvictedSubmitsLocked()) {
         return true;
+    }
+    if (use_ring_) {
+        return ring_asc_unrecorded_ != 0u || ring_asc_compute_or_evicted_ != 0u;
     }
     for (const ActiveSubmit& sub : active_submits_) {
         if (sub.is_asc && (!sub.recorded || sub.has_compute || sub.evicted_writes)) {
@@ -4966,6 +5971,29 @@ bool ZeroCpInFlightTracker::HasAsyncWriteHazard(std::uint64_t addr,
     if (HasUnretiredEvictedSubmitsLocked()) {
         return true;
     }
+    if (use_ring_) {
+        if (ring_asc_unrecorded_ != 0u || ring_asc_compute_or_evicted_ != 0u) {
+            return true;
+        }
+        if (num_bytes == 0u) {
+            return false;
+        }
+        const std::uint64_t end = addr + num_bytes;
+        if (end < addr) {
+            return true;
+        }
+        if (ring_asc_live_entries_ == 0u) {
+            return false;
+        }
+        for (std::uint64_t pos = entry_tail_; pos < entry_head_; ++pos) {
+            const Entry& e = entry_ring_[static_cast<std::uint32_t>(pos) & entry_ring_mask_];
+            if (e.live && e.is_asc && e.bytes != 0u && addr < e.addr + e.bytes && e.addr < end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     for (const ActiveSubmit& sub : active_submits_) {
         if (sub.is_asc && (!sub.recorded || sub.has_compute || sub.evicted_writes)) {
             return true;
@@ -4996,10 +6024,35 @@ bool ZeroCpInFlightTracker::HasOverlappingWrite(
     if (HasEvictedUnretiredLocked()) {
         return true;
     }
+    if (use_ring_) {
+        if (ring_asc_unrecorded_ != 0u) {
+            if (ignore_unrecorded_stamp == 0u || ring_asc_unrecorded_ > 1u) {
+                return true;
+            }
+            const std::uint32_t ig_idx = FindSlotIdxLocked(ignore_unrecorded_stamp);
+            if (ig_idx == kNullIdx ||
+                !(submit_ring_[ig_idx].is_asc && !submit_ring_[ig_idx].recorded)) {
+                return true;
+            }
+        }
+        const std::uint64_t end = addr + num_bytes;
+        if (end < addr) {
+            return true;
+        }
+        if (live_entry_count_ == 0u) {
+            return false;
+        }
+        for (std::uint64_t pos = entry_tail_; pos < entry_head_; ++pos) {
+            const Entry& e = entry_ring_[static_cast<std::uint32_t>(pos) & entry_ring_mask_];
+            if (e.live && e.bytes != 0u && addr < e.addr + e.bytes && e.addr < end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     for (const ActiveSubmit& sub : active_submits_) {
         if (sub.is_asc && !sub.recorded && sub.submit_stamp != ignore_unrecorded_stamp) {
-            // An `AscQueue` submission has reserved its stamp (`AllocateAndReserveStamp`) and has
-            // not finished publishing its write ranges in `RecordComputeSubmission` yet (#33).
             return true;
         }
     }
@@ -5023,6 +6076,78 @@ bool ZeroCpInFlightTracker::ResolveBytes(std::uint64_t addr, std::size_t num_byt
     const bool has_overflow_hazard = HasEvictedUnretiredLocked();
     std::uint64_t max_gfx_compute_order = 0;
     bool has_async_compute_hazard = HasUnretiredEvictedSubmitsLocked();
+
+    if (use_ring_) {
+        if (forbid_compute_clobber) {
+            if (ring_asc_unrecorded_ != 0u || ring_asc_compute_or_evicted_ != 0u) {
+                has_async_compute_hazard = true;
+            }
+            if (ring_compute_submits_ != 0u) {
+                std::uint32_t cur = oldest_slot_;
+                while (cur != kNullIdx) {
+                    const SubmitSlot& sub = submit_ring_[cur];
+                    if (sub.has_compute) {
+                        max_gfx_compute_order =
+                            std::max(max_gfx_compute_order, sub.last_compute_order_seq);
+                    }
+                    cur = sub.order_next;
+                }
+            }
+        }
+        if (live_entry_count_ == 0u && !has_overflow_hazard && !has_async_compute_hazard &&
+            max_gfx_compute_order == 0u) {
+            return true;
+        }
+        for (std::size_t b = 0; b < num_bytes; ++b) {
+            if (inout_resolved_flags[b] != 0u) {
+                continue;
+            }
+            const std::uint64_t cur_va = addr + b;
+            if (ring_asc_live_entries_ != 0u) {
+                for (std::uint64_t pos = entry_tail_; pos < entry_head_; ++pos) {
+                    const Entry& ae =
+                        entry_ring_[static_cast<std::uint32_t>(pos) & entry_ring_mask_];
+                    if (ae.live && ae.is_asc && ae.bytes != 0u && cur_va >= ae.addr &&
+                        cur_va < ae.addr + ae.bytes) {
+                        return false;
+                    }
+                }
+            }
+            bool matched = false;
+            for (std::uint64_t pos = entry_head_; pos > entry_tail_; --pos) {
+                const Entry& e =
+                    entry_ring_[static_cast<std::uint32_t>(pos - 1ull) & entry_ring_mask_];
+                if (!e.live || e.bytes == 0u) {
+                    continue;
+                }
+                if (cur_va >= e.addr && cur_va < e.addr + e.bytes) {
+                    if (e.kind != ExportedMemWrite::Kind::KnownGfxOrdered) {
+                        return false;
+                    }
+                    if (forbid_compute_clobber &&
+                        (has_async_compute_hazard || max_gfx_compute_order > e.order_seq)) {
+                        return false;
+                    }
+                    const std::size_t rel = static_cast<std::size_t>(cur_va - e.addr);
+                    if (e.inline_bytes != 0u) {
+                        inout_dst[b] = static_cast<std::uint8_t>((e.imm >> (rel * 8u)) & 0xFFu);
+                    } else if (rel < e.staged.size()) {
+                        inout_dst[b] = e.staged[rel];
+                    } else {
+                        return false;
+                    }
+                    inout_resolved_flags[b] = 1u;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched && has_overflow_hazard) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     if (forbid_compute_clobber) {
         for (const ActiveSubmit& sub : active_submits_) {
             if (sub.is_asc && (!sub.recorded || sub.has_compute || sub.evicted_writes)) {
@@ -5059,8 +6184,6 @@ bool ZeroCpInFlightTracker::ResolveBytes(std::uint64_t addr, std::size_t num_byt
                 }
                 if (forbid_compute_clobber &&
                     (has_async_compute_hazard || max_gfx_compute_order > it->order_seq)) {
-                    // An unretired compute dispatch is newer than (or concurrent on `AscQueue`
-                    // with) this older `KnownGfxOrdered` store, so UAV stores may clobber it!
                     return false;
                 }
                 const std::size_t rel = static_cast<std::size_t>(cur_va - it->addr);
@@ -5077,8 +6200,6 @@ bool ZeroCpInFlightTracker::ResolveBytes(std::uint64_t addr, std::size_t num_byt
             }
         }
         if (!matched && has_overflow_hazard) {
-            // An unretired older entry was evicted when `entries_` exceeded `max_entries_`:
-            // conservatively refuse reading live RAM until that submission retires!
             return false;
         }
     }

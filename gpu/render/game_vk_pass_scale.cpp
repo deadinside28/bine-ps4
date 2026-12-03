@@ -8,6 +8,7 @@ namespace Vulkan::GameVkDirect {
 namespace {
 
 constexpr std::uint32_t kTilePadSlack = 128u;
+constexpr std::uint32_t kViewportMatchSlack = 16u;
 
 [[nodiscard]] std::array<float, 2> ComputeUiScale(std::uint32_t guest_w, std::uint32_t guest_h,
                                                   std::uint32_t out_w, std::uint32_t out_h,
@@ -31,6 +32,18 @@ constexpr std::uint32_t kTilePadSlack = 128u;
            target_w <= scene_w + kTilePadSlack && target_h <= scene_h + kTilePadSlack;
 }
 
+[[nodiscard]] bool InferredMatchesSceneDimensions(std::uint32_t inferred_w,
+                                                  std::uint32_t inferred_h,
+                                                  std::uint32_t scene_w,
+                                                  std::uint32_t scene_h) noexcept {
+    if (scene_w == 0 || scene_h == 0 || inferred_w == 0 || inferred_h == 0) {
+        return false;
+    }
+    const std::uint32_t dw = inferred_w > scene_w ? (inferred_w - scene_w) : (scene_w - inferred_w);
+    const std::uint32_t dh = inferred_h > scene_h ? (inferred_h - scene_h) : (scene_h - inferred_h);
+    return dw <= kViewportMatchSlack && dh <= kViewportMatchSlack;
+}
+
 } // namespace
 
 PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
@@ -49,11 +62,6 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
     } else if (in.env_ui_output_width != 0 && in.env_ui_output_height != 0 &&
                in.active_color_count <= 1u &&
                (in.ui_phase_active || in.ui_phase_predicted)) {
-        // Mirror ApplyTargetRedirect's exact redirect cancellation rules:
-        // 1) Depth-only passes (cb0_addr == 0) are UI targets ONLY when db_addr matches
-        //    env_ui_depth_addr (never via stale raw_cb0_addr left in CB_COLOR0_BASE).
-        // 2) Colour passes require cb0_addr == env_ui_color_addr, single colour target,
-        //    and if a depth target is bound it must match env_ui_depth_addr.
         const bool depth_ok =
             (in.db_addr == 0) || (in.env_ui_depth_addr == 0) ||
             (in.db_addr == in.env_ui_depth_addr);
@@ -74,9 +82,6 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
                 0u};
     }
 
-    // Non-UI target: pick the active scene reference. Across the frame N UI -> frame N+1 G-buffer
-    // boundary, live env_scene_size is temporarily 0; fall back to the sticky configured scene
-    // parameters so GXWorker predicts the G-buffer scene scale accurately.
     std::uint32_t ref_scene_size = in.env_scene_size;
     std::array<float, 2> ref_scale = in.env_target_scale;
     bool from_configured = false;
@@ -90,19 +95,36 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
     }
 
     if (in.scale_predict_enabled) {
-        const std::uint32_t scene_w = ref_scene_size & 0xFFFFu;
-        const std::uint32_t scene_h = ref_scene_size >> 16;
-        if (from_configured) {
-            // When extrapolating across a frame boundary from configured_scene_size, require an
-            // explicit target-dimension match to avoid mis-scaling offscreen/shadow passes.
-            if (!TargetMatchesSceneDimensions(in.target_width, in.target_height, scene_w,
+        const std::uint32_t scene_w =
+            in.scene_guest_width != 0 ? in.scene_guest_width : (ref_scene_size & 0xFFFFu);
+        const std::uint32_t scene_h =
+            in.scene_guest_height != 0 ? in.scene_guest_height : (ref_scene_size >> 16);
+        if (in.target_width != 0 && in.target_height != 0) {
+            if (scene_w != 0 && scene_h != 0 &&
+                !TargetMatchesSceneDimensions(in.target_width, in.target_height, scene_w,
                                               scene_h)) {
                 return {{1.0f, 1.0f}, 0u};
             }
-        } else if (scene_w != 0 && scene_h != 0 && in.target_width != 0 &&
-                   in.target_height != 0 &&
-                   !TargetMatchesSceneDimensions(in.target_width, in.target_height, scene_w,
-                                                 scene_h)) {
+        } else if (in.sliced_fix_enabled) {
+            if (!in.matches_scene_rt_addr && scene_w != 0 && scene_h != 0) {
+                const bool has_inferred = in.inferred_width != 0 && in.inferred_height != 0;
+                const bool inferred_matches =
+                    has_inferred &&
+                    InferredMatchesSceneDimensions(in.inferred_width, in.inferred_height, scene_w,
+                                                   scene_h);
+                if (has_inferred && !inferred_matches) {
+                    return {{1.0f, 1.0f}, 0u};
+                }
+                if (!has_inferred && (!in.has_ps || !in.has_color_output)) {
+                    return {{1.0f, 1.0f}, 0u};
+                }
+                if (from_configured && !inferred_matches) {
+                    return {{1.0f, 1.0f}, 0u};
+                }
+            } else if (from_configured && !in.matches_scene_rt_addr) {
+                return {{1.0f, 1.0f}, 0u};
+            }
+        } else if (from_configured) {
             return {{1.0f, 1.0f}, 0u};
         }
     }
@@ -143,7 +165,6 @@ bool CanDeferDmaBeforeBatch(bool defer_enabled, bool batch_active, bool batch_in
     if (src != 0 && DmaRangeOverlapsAny(src, num_bytes, target_ranges)) {
         return false;
     }
-    // WAR hazard: an already-accumulated span in the pending batch reads [dst, dst + num_bytes).
     if (any_ready_read_overlaps || DmaRangeOverlapsAny(dst, num_bytes, span_read_ranges)) {
         return false;
     }

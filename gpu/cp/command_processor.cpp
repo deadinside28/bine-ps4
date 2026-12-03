@@ -369,6 +369,9 @@ CommandProcessor::Work::~Work() {
         BinePs4::GameVk()->release_span_list(direct_spans);
         direct_spans = nullptr;
     }
+    if (zero_cp_plan && ZeroCp::PlanPoolEnabled()) {
+        ZeroCp::ReleaseSubmissionPlan(std::move(zero_cp_plan));
+    }
 }
 
 CommandProcessor::~CommandProcessor() {
@@ -859,9 +862,13 @@ void CommandProcessor::Run(std::stop_token stop) {
                 submit_cv.notify_all();
             }
             if (recycled_plan) {
-                std::scoped_lock pool_lk{zero_cp_plan_pool_mutex};
-                if (zero_cp_plan_pool.size() < 32u) {
-                    zero_cp_plan_pool.push_back(std::move(recycled_plan));
+                if (ZeroCp::PlanPoolEnabled()) {
+                    ZeroCp::ReleaseSubmissionPlan(std::move(recycled_plan));
+                } else {
+                    std::scoped_lock pool_lk{zero_cp_plan_pool_mutex};
+                    if (zero_cp_plan_pool.size() < 32u) {
+                        zero_cp_plan_pool.push_back(std::move(recycled_plan));
+                    }
                 }
             }
             // Tasks queued between submissions (the batch's cache work, frame-end signals) come
@@ -1214,14 +1221,24 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
         const ZeroCp::GuestMemoryCallbacks zcp_mem_cb = MakeZeroCpMemCallbacks();
 
         if (ZeroCp::RecordsCaptureWanted() || zero_cp_asm) {
-            std::vector<ZeroCp::DcbNonDrawRecord> hook_records;
+            struct SubmitHookScratch {
+                std::vector<ZeroCp::DcbNonDrawRecord> hook_records;
+                std::vector<ZeroCp::CcbHookRecord> ccb_records;
+            };
+            static thread_local std::unique_ptr<SubmitHookScratch> tls_hook_scratch;
+            if (!tls_hook_scratch) {
+                tls_hook_scratch = std::make_unique<SubmitHookScratch>();
+            }
+            auto& hook_records = tls_hook_scratch->hook_records;
+            auto& ccb_records = tls_hook_scratch->ccb_records;
+            hook_records.clear();
+            ccb_records.clear();
             const bool clean_records =
                 ZeroCp::RecordsCaptureWanted()
                     ? ZeroCp::OnSubmitGfxRecords(guest_dcb_addr, dcb, hook_records)
                     : true;
             const u64 guest_ccb_addr =
                 reinterpret_cast<u64>(work->copy ? work->copy->guest_ccb : guest_ccb_span.data());
-            std::vector<ZeroCp::CcbHookRecord> ccb_records;
             const bool clean_ccb_records =
                 ZeroCp::RecordsCaptureWanted()
                     ? ZeroCp::OnSubmitGfxCcbRecords(guest_ccb_addr, ccb, ccb_records)
@@ -1235,8 +1252,16 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     guest_dcb_addr, static_cast<u32>(dcb.size()), span_slices, &span_summaries);
                 // Shadow resync already ran before `PredecodeCcb` so both CE and RMW shadows
                 // recover together once CP retires `submit_rmw_unknown_until_stamp`.
+                const bool use_plan_pool = ZeroCp::PlanPoolEnabled();
                 if (tls_reusable_plan) {
                     pending_plan = std::move(tls_reusable_plan);
+                    if (use_plan_pool) {
+                        pending_plan->ResetKeepCapacity();
+                    } else {
+                        pending_plan->ClearForReuse();
+                    }
+                } else if (use_plan_pool) {
+                    pending_plan = ZeroCp::AcquireSubmissionPlan();
                 } else {
                     {
                         std::scoped_lock pool_lk{zero_cp_plan_pool_mutex};
@@ -1248,8 +1273,8 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     if (!pending_plan) {
                         pending_plan = std::make_unique<ZeroCp::AssembledSubmissionPlan>();
                     }
+                    pending_plan->ClearForReuse();
                 }
-                pending_plan->ClearForReuse();
                 if (!clean_records || !clean_ccb_records) {
                     pending_plan->uncovered = ZeroCp::UncoveredReason::RolloverHazard;
                     ZeroCp::NoteAssemblerSubmissionResult(*pending_plan, false);
@@ -1304,6 +1329,10 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     asm_opts.peek_lib_set_reg =
                         want_ready_prov ? &PeekReadyLibSetRegBridge : nullptr;
                     asm_opts.mem_cb = zcp_mem_cb;
+                    asm_opts.measure_timing =
+                        (BinePs4::GameVk() != nullptr &&
+                         BinePs4::GameVk()->report_enabled() != 0) ||
+                        ZeroCp::AssemblerDryRun();
                     {
                         const BbGnmReady::ScopedTicketScan ticket_scan{want_ready_prov};
                         ZeroCp::AssembleSubmissionPlan(guest_dcb_addr, dcb, ccb, span_slices,

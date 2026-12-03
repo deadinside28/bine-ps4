@@ -80,13 +80,20 @@ BB_ENV_INLINE void bb_env_invalidate_cache(void) {
     }
 }
 
-BB_ENV_INLINE uint32_t bb_env_cache_epoch(void) {
+BB_ENV_INLINE uint32_t bb_env_cache_epoch_direct(void) {
     BbEnvCacheState* st = bb_env_cache_state();
     return __atomic_load_n(&st->manual_epoch, __ATOMIC_ACQUIRE);
 }
 #else
 BB_ENV_INLINE void bb_env_invalidate_cache(void) {}
-BB_ENV_INLINE uint32_t bb_env_cache_epoch(void) { return 0u; }
+BB_ENV_INLINE uint32_t bb_env_cache_epoch_direct(void) { return 0u; }
+#endif
+
+#ifndef BINE_BB_ENV_EPOCH_DEFINED
+#define BINE_BB_ENV_EPOCH_DEFINED 1
+static inline uint32_t bb_env_cache_epoch(void) {
+    return bb_env_cache_epoch_direct();
+}
 #endif
 
 /// One switch of the BB_V2_READY=full preset.
@@ -311,10 +318,9 @@ BB_ENV_INLINE const char* bb_env_lookup_slow(BbEnvCacheState* st, const char* na
 #endif
 
 /// The variable's text, or NULL when it is not set. The first read also expands BB_V2_READY=full,
-/// so every later read (here or through getenv) sees the preset.
-#ifndef BINE_BB_ENV_CORE_HELPERS_DEFINED
-#define BINE_BB_ENV_CORE_HELPERS_DEFINED
-BB_ENV_INLINE const char* bb_env(const char* name) {
+/// so every later read (here or through getenv) sees the preset. Defined unconditionally so TUs
+/// that included `platform/ps4_core_api.h` before `shim/bb_env.h` still bind the seqlock cache.
+BB_ENV_INLINE const char* bb_env_cached_get(const char* name) {
     if (name == NULL) {
         return NULL;
     }
@@ -433,6 +439,58 @@ BB_ENV_INLINE const char* bb_env(const char* name) {
 #endif
 }
 
+BB_ENV_INLINE int bb_env_cached_bool(const char* name, int default_value) {
+    const char* v = bb_env_cached_get(name);
+    if (v == NULL || v[0] == '\0') {
+        return default_value;
+    }
+    if (v[0] == '1' || strcmp(v, "on") == 0 || strcmp(v, "true") == 0) {
+        return 1;
+    }
+    if (v[0] == '0' || strcmp(v, "off") == 0 || strcmp(v, "false") == 0) {
+        return 0;
+    }
+    return default_value;
+}
+
+BB_ENV_INLINE long long bb_env_cached_int(const char* name, long long fallback) {
+    const char* v = bb_env_cached_get(name);
+    if (v == NULL || v[0] == '\0') {
+        return fallback;
+    }
+    const int hex = v[0] == '0' && (v[1] == 'x' || v[1] == 'X');
+    return strtoll(v, NULL, hex ? 16 : 10);
+}
+
+BB_ENV_INLINE double bb_env_cached_float(const char* name, double fallback) {
+    const char* v = bb_env_cached_get(name);
+    return (v != NULL && v[0] != '\0') ? strtod(v, NULL) : fallback;
+}
+
+#ifdef __cplusplus
+extern "C" inline
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, used))
+#endif
+const char* bb_env_cached_lookup(const char* name) {
+    return bb_env_cached_get(name);
+}
+
+extern "C" inline
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, used))
+#endif
+uint32_t bb_env_cache_epoch_lookup(void) {
+    return bb_env_cache_epoch_direct();
+}
+#endif
+
+#ifndef BINE_BB_ENV_CORE_HELPERS_DEFINED
+#define BINE_BB_ENV_CORE_HELPERS_DEFINED
+BB_ENV_INLINE const char* bb_env(const char* name) {
+    return bb_env_cached_get(name);
+}
+
 /// Set and starting with '1' (BB_X=1).
 static inline int bb_env_on(const char* name) {
     const char* value = bb_env(name);
@@ -513,19 +571,74 @@ static inline BbEnvReadyMode bb_env_ready_mode(void) {
 #define BINE_BB_ENV_NUM_HELPERS_DEFINED
 /// The variable as a number (decimal, or hex after 0x), or `fallback` when it is not set or empty.
 static inline long long bb_env_int(const char* name, long long fallback) {
-    const char* value = bb_env(name);
-    if (!value || !value[0]) {
-        return fallback;
-    }
-    const int hex = value[0] == '0' && (value[1] == 'x' || value[1] == 'X');
-    return strtoll(value, NULL, hex ? 16 : 10);
+    return bb_env_cached_int(name, fallback);
 }
 
 /// The variable as a decimal fraction, or `fallback` when it is not set or empty.
 static inline double bb_env_float(const char* name, double fallback) {
-    const char* value = bb_env(name);
-    return value && value[0] ? strtod(value, NULL) : fallback;
+    return bb_env_cached_float(name, fallback);
 }
 #endif // BINE_BB_ENV_NUM_HELPERS_DEFINED
+
+#if defined(BINE_BASE_H) || (defined(__has_include) && __has_include("bine/base.h"))
+#include "bine/base.h"
+
+static inline const char* bb_env_ops_get_str_(void* user_data, const char* name) {
+    (void)user_data;
+    return bb_env_cached_get(name);
+}
+
+static inline int bb_env_ops_get_bool_(void* user_data, const char* name, int default_value) {
+    (void)user_data;
+    return bb_env_cached_bool(name, default_value);
+}
+
+static inline int64_t bb_env_ops_get_int_(void* user_data, const char* name, int64_t fallback) {
+    (void)user_data;
+    return (int64_t)bb_env_cached_int(name, (long long)fallback);
+}
+
+static inline double bb_env_ops_get_float_(void* user_data, const char* name, double fallback) {
+    (void)user_data;
+    return bb_env_cached_float(name, fallback);
+}
+
+static inline void bb_env_ops_apply_presets_(void* user_data) {
+    (void)user_data;
+    bb_env_apply_ready_preset();
+}
+
+static inline void bb_env_populate_bine_ops(BineEnvOps* ops) {
+    if (ops == NULL) {
+        return;
+    }
+    bine_env_ops_init(ops);
+    ops->get_str = bb_env_ops_get_str_;
+    ops->get_bool = bb_env_ops_get_bool_;
+    ops->get_int = bb_env_ops_get_int_;
+    ops->get_float = bb_env_ops_get_float_;
+    ops->apply_presets = bb_env_ops_apply_presets_;
+}
+
+BB_ENV_INLINE const BineEnvOps* bb_env_bine_ops(void) {
+    static BineEnvOps ops;
+    static int init_state = 0;
+    if (__atomic_load_n(&init_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&init_state, &expected, 1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            bb_env_populate_bine_ops(&ops);
+            __atomic_store_n(&init_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&init_state, __ATOMIC_ACQUIRE) != 2) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
+    }
+    return &ops;
+}
+#endif
 
 #endif

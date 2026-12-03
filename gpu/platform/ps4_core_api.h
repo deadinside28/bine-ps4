@@ -15,9 +15,22 @@
 #include <cstring>
 #include <string>
 
+#if __has_include(<fmt/format.h>)
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <fmt/std.h>
+#elif defined(BINE_TASK1_STANDALONE_TEST)
+namespace fmt {
+template <typename... Args>
+inline std::string format(const char* fmt_str, const Args&...) {
+    return fmt_str != nullptr ? std::string(fmt_str) : std::string{};
+}
+} // namespace fmt
+#else
+#include <fmt/format.h>
+#include <fmt/ranges.h>
+#include <fmt/std.h>
+#endif
 
 #include "bine/base.h"
 #include "bine/frontend.h"
@@ -205,19 +218,50 @@ inline void WriteLog(BineLogLevel level, const char* category, const char* file,
 
 } // namespace BinePs4
 
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+extern "C" __attribute__((weak)) const char* bb_env_cached_lookup(const char* name);
+extern "C" __attribute__((weak)) uint32_t bb_env_cache_epoch_lookup(void);
+#else
+extern "C" const char* bb_env_cached_lookup(const char* name);
+extern "C" uint32_t bb_env_cache_epoch_lookup(void);
+#endif
+
+#ifndef BINE_BB_ENV_EPOCH_DEFINED
+#define BINE_BB_ENV_EPOCH_DEFINED 1
+static inline uint32_t bb_env_cache_epoch(void) {
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+    return bb_env_cache_epoch_lookup != nullptr ? bb_env_cache_epoch_lookup() : 0u;
+#else
+    return bb_env_cache_epoch_lookup();
+#endif
+}
+#endif
+
 #ifndef BINE_BB_ENV_CORE_HELPERS_DEFINED
 #define BINE_BB_ENV_CORE_HELPERS_DEFINED
 
 static inline const char* bb_env(const char* name) {
-    return bine_env_get(BinePs4::EnvOps(), name);
+    if (const BineEnvOps* ops = BinePs4::EnvOps()) {
+        return bine_env_get(ops, name);
+    }
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+    if (bb_env_cached_lookup != nullptr) {
+        return bb_env_cached_lookup(name);
+    }
+    return bine_env_get(nullptr, name);
+#else
+    return bb_env_cached_lookup(name);
+#endif
 }
 
 static inline int bb_env_on(const char* name) {
-    return bine_env_on(BinePs4::EnvOps(), name);
+    const char* v = bb_env(name);
+    return v != nullptr && v[0] == '1';
 }
 
 static inline int bb_env_off(const char* name) {
-    return bine_env_off(BinePs4::EnvOps(), name);
+    const char* v = bb_env(name);
+    return v != nullptr && v[0] == '0';
 }
 
 static inline int bb_cpu_deck_opt(void) {
@@ -234,11 +278,23 @@ static inline int bb_cpu_deck_opt(void) {
 #define BINE_BB_ENV_NUM_HELPERS_DEFINED
 
 static inline long long bb_env_int(const char* name, long long fallback) {
-    return static_cast<long long>(bine_env_int(BinePs4::EnvOps(), name, fallback));
+    if (const BineEnvOps* ops = BinePs4::EnvOps()) {
+        return static_cast<long long>(bine_env_int(ops, name, fallback));
+    }
+    const char* v = bb_env(name);
+    if (!v || !v[0]) {
+        return fallback;
+    }
+    const int hex = v[0] == '0' && (v[1] == 'x' || v[1] == 'X');
+    return std::strtoll(v, nullptr, hex ? 16 : 10);
 }
 
 static inline double bb_env_float(const char* name, double fallback) {
-    return bine_env_float(BinePs4::EnvOps(), name, fallback);
+    if (const BineEnvOps* ops = BinePs4::EnvOps()) {
+        return bine_env_float(ops, name, fallback);
+    }
+    const char* v = bb_env(name);
+    return (v && v[0]) ? std::strtod(v, nullptr) : fallback;
 }
 
 #endif // BINE_BB_ENV_NUM_HELPERS_DEFINED
