@@ -1473,6 +1473,10 @@ void TakePendingAdmissions(std::vector<PendingImageSlot>& out_images,
         return;
     }
     State& s = *state;
+    if (DeferActiveTargetsEnabled() &&
+        !s.has_pending_admissions.load(std::memory_order_acquire)) {
+        return;
+    }
     std::scoped_lock lock{s.mutex};
     out_images.swap(s.pending_images);
     out_samplers.swap(s.pending_samplers);
@@ -2101,7 +2105,14 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept {
     s.modified_images_pending.store(true, std::memory_order_release);
 }
 
-void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
+bool DeferActiveTargetsEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_V2_READY_DEFER_ACTIVE_TARGETS");
+    return enabled;
+}
+
+void CollectModifiedRegisteredImages(
+    std::vector<PendingImageSlot>& out_slots,
+    bool (*is_active_target)(void* ctx, u32 image_index) noexcept, void* ctx) {
     out_slots.clear();
     if (!Available()) {
         return;
@@ -2110,11 +2121,32 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
     s.collect_ids_scratch.clear();
     {
         std::scoped_lock lock{s.modified_mutex};
-        s.collect_ids_scratch.swap(s.written_targets);
-        // The collect consumed the written set: re-arm every thread's write dedup so the next
-        // write of a target it already saw is recorded again (as the global generation did when
-        // the memo keyed on it).
-        s.written_targets_gen.fetch_add(1, std::memory_order_release);
+        if (DeferActiveTargetsEnabled() && is_active_target != nullptr) {
+            bool any_collected = false;
+            std::size_t keep = 0;
+            for (std::size_t i = 0; i < s.written_targets.size(); ++i) {
+                const u32 id = s.written_targets[i];
+                if (is_active_target(ctx, id)) {
+                    s.written_targets[keep++] = id;
+                } else {
+                    s.collect_ids_scratch.push_back(id);
+                    any_collected = true;
+                }
+            }
+            s.written_targets.resize(keep);
+            if (any_collected) {
+                // Re-arm per-thread write dedup only for targets that were actually drained.
+                s.written_targets_gen.fetch_add(1, std::memory_order_release);
+            }
+            s.written_targets_pending.store(!s.written_targets.empty(), std::memory_order_release);
+        } else {
+            s.collect_ids_scratch.swap(s.written_targets);
+            // The collect consumed the written set: re-arm every thread's write dedup so the next
+            // write of a target it already saw is recorded again (as the global generation did when
+            // the memo keyed on it).
+            s.written_targets_gen.fetch_add(1, std::memory_order_release);
+            s.written_targets_pending.store(false, std::memory_order_release);
+        }
         for (const u32 id : s.modified_images) {
             if (std::find(s.collect_ids_scratch.begin(), s.collect_ids_scratch.end(), id) ==
                 s.collect_ids_scratch.end()) {
@@ -2123,7 +2155,6 @@ void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots) {
         }
         s.modified_images.clear();
         s.modified_images_pending.store(false, std::memory_order_release);
-        s.written_targets_pending.store(false, std::memory_order_release);
     }
     if (s.collect_ids_scratch.empty()) {
         return;

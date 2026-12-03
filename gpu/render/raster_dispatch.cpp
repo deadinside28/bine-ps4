@@ -417,6 +417,38 @@ void ComputeDescriptorUdMasks(const ComputePipeline& pipeline, const Shader::Inf
     out_scalar_mask = scalar_mask;
 }
 
+template <typename Ctx>
+void PopulateCtxDescriptorsFromEntry(
+    Ctx& ctx, const DirectCompute::ComputeDispatchCache::Entry& entry) noexcept {
+    for (u32 i = 0; i < entry.buffer_info_count; ++i) {
+        const auto& bi = entry.buffer_infos[i];
+        ctx.buffer_infos.emplace_back(vk::Buffer{std::bit_cast<VkBuffer>(bi.vk_buffer)}, bi.offset,
+                                      bi.range);
+    }
+    for (u32 i = 0; i < entry.image_info_count; ++i) {
+        const auto& ii = entry.image_infos[i];
+        ctx.image_infos.emplace_back(vk::Sampler{std::bit_cast<VkSampler>(ii.vk_sampler)},
+                                     vk::ImageView{std::bit_cast<VkImageView>(ii.vk_image_view)},
+                                     static_cast<vk::ImageLayout>(ii.vk_image_layout));
+    }
+    ctx.set_writes.resize(entry.write_count);
+    for (u32 i = 0; i < entry.write_count; ++i) {
+        const auto& cw = entry.writes[i];
+        vk::WriteDescriptorSet w{};
+        w.dstBinding = cw.dst_binding;
+        w.dstArrayElement = cw.dst_array_element;
+        w.descriptorCount = cw.descriptor_count;
+        w.descriptorType = static_cast<vk::DescriptorType>(cw.vk_descriptor_type);
+        if (cw.is_image != 0) {
+            w.pImageInfo = &ctx.image_infos[cw.info_index];
+        } else {
+            w.pBufferInfo = &ctx.buffer_infos[cw.info_index];
+        }
+        ctx.set_writes[i] = w;
+    }
+    ctx.set_write_index = entry.write_count;
+}
+
 u64 HashLiveSet0Writes(vk::PipelineLayout layout,
                        const Pipeline::DescriptorWrites& set_writes) noexcept {
     std::array<DirectCompute::CachedWriteDesc, DirectCompute::ComputeDispatchCache::kMaxCachedWrites>
@@ -694,6 +726,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
     const bool direct_compute_on = DirectCompute::DirectComputeEnabled();
+    const bool direct_compute_fast =
+        direct_compute_on && DirectCompute::DirectComputeFastEnabled();
     const u16 changed_ud_mask =
         direct_compute_on ? direct_cache.DirtyTracker().SyncAndGetChangedMask(cs_program.user_data)
                           : 0xFFFFu;
@@ -708,6 +742,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     bool cache_hit = false;
     u64 cached_set0_hash = 0;
+    const DirectCompute::ComputeDispatchCache::Entry* hit_entry = nullptr;
+    bool deferred_hit_descriptors = false;
     if (cache_eligible) {
         if (auto* entry = direct_cache.Lookup(
                 pipeline, cs_program.user_data, buffer_cache.BindingGeneration(),
@@ -734,28 +770,37 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     }
                 }
             }
-            if (valid && entry->bound_image_count > 0 &&
-                entry->image_state_epoch != VideoCore::ImageStateEpoch()) {
+            const u64 cur_img_epoch = VideoCore::ImageStateEpoch();
+            const bool img_epoch_same = entry->image_state_epoch == cur_img_epoch;
+            if (valid && !direct_compute_fast && entry->bound_image_count > 0 && !img_epoch_same) {
                 valid = false;
             }
-            if (valid) {
+            if (valid && entry->bound_image_count > 0) {
                 for (u32 i = 0; i < entry->bound_image_count; ++i) {
                     const auto& im = entry->bound_images[i];
                     const VideoCore::ImageId img_id{im.image_id_index};
                     auto* img = texture_cache.TryGetImage(img_id, im.image_uid);
-                    if (img == nullptr || img->scene_proxy || !texture_cache.IsUpToDate(img_id) ||
-                        static_cast<u32>(img->GetStateLayout()) != im.expected_layout) {
+                    if (img == nullptr || img->scene_proxy || !texture_cache.IsUpToDate(img_id)) {
                         valid = false;
                         break;
                     }
-                    if (!im.is_storage_write &&
-                        im.expected_layout != static_cast<u32>(vk::ImageLayout::eGeneral) &&
-                        !img->WholeInState(static_cast<vk::ImageLayout>(im.expected_layout),
-                                           vk::AccessFlagBits2::eShaderRead,
-                                           vk::PipelineStageFlagBits2::eAllCommands)) {
-                        valid = false;
-                        break;
+                    if (!img_epoch_same || !direct_compute_fast) {
+                        if (static_cast<u32>(img->GetStateLayout()) != im.expected_layout) {
+                            valid = false;
+                            break;
+                        }
+                        if (!im.is_storage_write &&
+                            im.expected_layout != static_cast<u32>(vk::ImageLayout::eGeneral) &&
+                            !img->WholeInState(static_cast<vk::ImageLayout>(im.expected_layout),
+                                               vk::AccessFlagBits2::eShaderRead,
+                                               vk::PipelineStageFlagBits2::eAllCommands)) {
+                            valid = false;
+                            break;
+                        }
                     }
+                }
+                if (valid && direct_compute_fast && !img_epoch_same) {
+                    entry->image_state_epoch = cur_img_epoch;
                 }
             }
             if (valid) {
@@ -770,34 +815,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 ctx.bindless_push = {};
                 ctx.bindless_descriptor_written = false;
                 std::memcpy(&ctx.push_data, entry->push_bytes.data(), sizeof(ctx.push_data));
-                for (u32 i = 0; i < entry->buffer_info_count; ++i) {
-                    const auto& bi = entry->buffer_infos[i];
-                    ctx.buffer_infos.emplace_back(
-                        vk::Buffer{std::bit_cast<VkBuffer>(bi.vk_buffer)}, bi.offset, bi.range);
+                deferred_hit_descriptors = direct_compute_fast &&
+                                           pipeline->UsesPushDescriptors() &&
+                                           entry->write_count < instance.MaxPushDescriptors();
+                if (!deferred_hit_descriptors) {
+                    PopulateCtxDescriptorsFromEntry(ctx, *entry);
                 }
-                for (u32 i = 0; i < entry->image_info_count; ++i) {
-                    const auto& ii = entry->image_infos[i];
-                    ctx.image_infos.emplace_back(
-                        vk::Sampler{std::bit_cast<VkSampler>(ii.vk_sampler)},
-                        vk::ImageView{std::bit_cast<VkImageView>(ii.vk_image_view)},
-                        static_cast<vk::ImageLayout>(ii.vk_image_layout));
-                }
-                ctx.set_writes.resize(entry->write_count);
-                for (u32 i = 0; i < entry->write_count; ++i) {
-                    const auto& cw = entry->writes[i];
-                    vk::WriteDescriptorSet w{};
-                    w.dstBinding = cw.dst_binding;
-                    w.dstArrayElement = cw.dst_array_element;
-                    w.descriptorCount = cw.descriptor_count;
-                    w.descriptorType = static_cast<vk::DescriptorType>(cw.vk_descriptor_type);
-                    if (cw.is_image != 0) {
-                        w.pImageInfo = &ctx.image_infos[cw.info_index];
-                    } else {
-                        w.pBufferInfo = &ctx.buffer_infos[cw.info_index];
-                    }
-                    ctx.set_writes[i] = w;
-                }
-                ctx.set_write_index = entry->write_count;
                 for (u32 i = 0; i < entry->bound_buffer_count; ++i) {
                     const auto& b = entry->bound_buffers[i];
                     if (b.is_paged) {
@@ -844,6 +867,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     }
                 }
                 cached_set0_hash = entry->set0_hash;
+                hit_entry = entry;
                 cache_hit = true;
             } else {
                 entry->valid = false;
@@ -1050,10 +1074,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // BB_PASS_PRELUDE: a dispatch binding only buffers (no image, no paged binding) that nothing
     // since the last barrier touched runs before the open render pass instead of ending it. Its
     // commands go into the pass's prelude; the prelude's barrier stands for its accesses.
+    const bool ctx_has_images =
+        !ctx.bound_images.empty() ||
+        (deferred_hit_descriptors ? hit_entry->image_info_count != 0 : !ctx.image_infos.empty());
     bool prelude = false;
     if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() && !copy_shader &&
-        !writes_known && !skip_barriers && kept_groups == 0 &&
-        ctx.bound_images.empty() && ctx.image_infos.empty() && !ctx.bound_buffers.empty()) {
+        !writes_known && !skip_barriers && kept_groups == 0 && !ctx_has_images &&
+        !ctx.bound_buffers.empty()) {
         boost::container::static_vector<Runtime::PreludeRange,
                                         Shader::NUM_BUFFERS * Shader::MaxStageTypes>
             ranges;
@@ -1065,8 +1092,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // The game's copy shader: its accesses by the game's address (the precise destinations and
     // the source pages its control list names); its whole paged bindings are not checked.
     if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() && copy_shader &&
-        writes_known && !copy_ranges[0].empty() && !skip_barriers &&
-        ctx.bound_images.empty() && ctx.image_infos.empty()) {
+        writes_known && !copy_ranges[0].empty() && !skip_barriers && !ctx_has_images) {
         boost::container::static_vector<Runtime::PreludeRange,
                                         Shader::NUM_BUFFERS * Shader::MaxStageTypes>
             buffers;
@@ -1082,7 +1108,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         static auto last = std::chrono::steady_clock::now();
         const u32 reason = prelude                       ? 0
                            : copy_shader || writes_known ? 1
-                           : !ctx.bound_images.empty() || !ctx.image_infos.empty() ? 2
+                           : ctx_has_images              ? 2
                            : ctx.bound_buffers.empty()                              ? 3
                            : std::ranges::any_of(ctx.bound_buffers,
                                                  [](const auto& b) { return !b.buffer; })
@@ -1199,11 +1225,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         .count = {dim_x, dim_y, dim_z},
     };
     const Pipeline* const pipe = pipeline; // its handle taken where recorded
+    const u32 live_write_count =
+        deferred_hit_descriptors ? hit_entry->write_count : u32(ctx.set_writes.size());
     const bool single_lambda_ok =
         direct_compute_on && !prelude && !split_verify && !FrameCapture::Active() &&
         !pipeline->UsesReady() && !pipeline->UsesTable() && !pipeline->HasBindless() &&
         !pipeline->HasModPush() && pipeline->UsesPushDescriptors() &&
-        ctx.set_writes.size() < instance.MaxPushDescriptors();
+        live_write_count < instance.MaxPushDescriptors();
     if (single_lambda_ok) {
         const vk::PipelineLayout layout = pipe->GetLayout();
         const u64 set0_hash =
@@ -1221,7 +1249,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
         const Shader::PushData push = ctx.push_data;
         const bool need_bind = rec_plan.need_bind_pipeline;
-        const bool need_push_desc = rec_plan.need_push_descriptors && !ctx.set_writes.empty();
+        const bool need_push_desc = rec_plan.need_push_descriptors && live_write_count != 0;
         if (!need_push_desc) {
             scheduler.RecordCrumb(crumb, [layout, push, pipe, need_bind, dim_x, dim_y,
                                           dim_z](vk::CommandBuffer cmdbuf) {
@@ -1233,11 +1261,70 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 cmdbuf.dispatch(dim_x, dim_y, dim_z);
             });
         } else if (!scheduler.IsRecordingDeferred()) {
+            if (deferred_hit_descriptors) {
+                PopulateCtxDescriptorsFromEntry(ctx, *hit_entry);
+                deferred_hit_descriptors = false;
+            }
             const auto& writes_ref = ctx.set_writes;
             scheduler.RecordCrumb(crumb, [&](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push),
                                      &push);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes_ref);
+                if (need_bind) {
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
+                }
+                cmdbuf.dispatch(dim_x, dim_y, dim_z);
+            });
+        } else if (deferred_hit_descriptors) {
+            const auto& entry = *hit_entry;
+            std::array<vk::DescriptorImageInfo, DirectCompute::ComputeDispatchCache::kMaxCachedWrites>
+                tmp_imgs;
+            for (u32 i = 0; i < entry.image_info_count; ++i) {
+                const auto& ii = entry.image_infos[i];
+                tmp_imgs[i] = vk::DescriptorImageInfo{
+                    vk::Sampler{std::bit_cast<VkSampler>(ii.vk_sampler)},
+                    vk::ImageView{std::bit_cast<VkImageView>(ii.vk_image_view)},
+                    static_cast<vk::ImageLayout>(ii.vk_image_layout)};
+            }
+            std::array<vk::DescriptorBufferInfo,
+                       DirectCompute::ComputeDispatchCache::kMaxCachedWrites>
+                tmp_bufs;
+            for (u32 i = 0; i < entry.buffer_info_count; ++i) {
+                const auto& bi = entry.buffer_infos[i];
+                tmp_bufs[i] = vk::DescriptorBufferInfo{
+                    vk::Buffer{std::bit_cast<VkBuffer>(bi.vk_buffer)}, bi.offset, bi.range};
+            }
+            const std::span<const vk::DescriptorImageInfo> img_span{tmp_imgs.data(),
+                                                                    entry.image_info_count};
+            const std::span<const vk::DescriptorBufferInfo> buf_span{tmp_bufs.data(),
+                                                                     entry.buffer_info_count};
+            scheduler.ReserveRecordData(entry.write_count * sizeof(vk::WriteDescriptorSet) +
+                                        img_span.size_bytes() + buf_span.size_bytes() + 128);
+            const auto rec_imgs = scheduler.RecordData(img_span);
+            const auto rec_bufs = scheduler.RecordData(buf_span);
+            std::array<vk::WriteDescriptorSet, DirectCompute::ComputeDispatchCache::kMaxCachedWrites>
+                tmp_writes;
+            for (u32 i = 0; i < entry.write_count; ++i) {
+                const auto& cw = entry.writes[i];
+                vk::WriteDescriptorSet w{};
+                w.dstBinding = cw.dst_binding;
+                w.dstArrayElement = cw.dst_array_element;
+                w.descriptorCount = cw.descriptor_count;
+                w.descriptorType = static_cast<vk::DescriptorType>(cw.vk_descriptor_type);
+                if (cw.is_image != 0) {
+                    w.pImageInfo = rec_imgs.data() + cw.info_index;
+                } else {
+                    w.pBufferInfo = rec_bufs.data() + cw.info_index;
+                }
+                tmp_writes[i] = w;
+            }
+            const auto recorded = scheduler.RecordData(
+                std::span<const vk::WriteDescriptorSet>{tmp_writes.data(), entry.write_count});
+            scheduler.RecordCrumb(crumb, [layout, push, recorded, pipe, need_bind, dim_x, dim_y,
+                                          dim_z](vk::CommandBuffer cmdbuf) {
+                cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push),
+                                     &push);
+                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, recorded);
                 if (need_bind) {
                     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
                 }
@@ -1289,6 +1376,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             direct_cache.NoteRecordSerial(scheduler.RecordSerial());
         }
     } else {
+        if (deferred_hit_descriptors) {
+            PopulateCtxDescriptorsFromEntry(ctx, *hit_entry);
+            deferred_hit_descriptors = false;
+        }
         direct_cache.InvalidateStreamState();
         if (split_verify) {
             CaptureDrawSplit(ctx);

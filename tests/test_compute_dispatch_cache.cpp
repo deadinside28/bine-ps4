@@ -438,6 +438,38 @@ void TestBarrierPreservationOnCacheHit() {
     std::printf("PASS: TestBarrierPreservationOnCacheHit\n");
 }
 
+void TestPartialMaskSpreadAcrossSets() {
+    ComputeDispatchCache cache;
+    const void* const pipe = reinterpret_cast<const void*>(0x6000ull);
+    constexpr u16 kPartialMask = 0x0003u;
+    constexpr u32 kVariants = 12; // > kWays (4), would thrash a single 4-way home set
+
+    for (u32 i = 0; i < kVariants; ++i) {
+        std::array<u32, 16> ud{};
+        ud[0] = 0xA000u + i;
+        ud[1] = 0xB000u + (i * 17u);
+        ud[2] = i * 3u; // scalar slot, ignored by kPartialMask
+        const u64 rel_hash = ComputeDispatchCache::HashMaskedUserData(ud, kPartialMask);
+        auto& e = cache.Allocate(pipe, rel_hash, kPartialMask);
+        e.descriptor_ud_mask = kPartialMask;
+        e.buffer_binding_gen = 1;
+        e.push_bytes[0] = static_cast<u8>(i + 1u);
+        e.valid = true;
+    }
+
+    for (u32 i = 0; i < kVariants; ++i) {
+        std::array<u32, 16> ud{};
+        ud[0] = 0xA000u + i;
+        ud[1] = 0xB000u + (i * 17u);
+        ud[2] = 0xDEAD0000u + i; // different scalar slot must still hit
+        auto* hit = cache.Lookup(pipe, ud, 1, 0, 0);
+        assert(hit != nullptr);
+        assert(hit->push_bytes[0] == static_cast<u8>(i + 1u));
+    }
+
+    std::printf("PASS: TestPartialMaskSpreadAcrossSets\n");
+}
+
 } // namespace
 
 int main() {
@@ -446,6 +478,7 @@ int main() {
     TestComputeSpecWitnessAndCodeEpoch();
     TestStreamDeduplicationAndInvalidation();
     TestBarrierPreservationOnCacheHit();
+    TestPartialMaskSpreadAcrossSets();
     std::printf("ALL compute_dispatch_cache tests passed!\n");
     return 0;
 }

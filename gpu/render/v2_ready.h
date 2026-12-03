@@ -199,8 +199,18 @@ void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept;
 /// Records CPU/GPU modifications to an image in TextureCache.
 void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 
+/// BB_V2_READY_DEFER_ACTIVE_TARGETS (default 1): keeps written render-target ids queued while
+/// their BindingState().is_target bit is still set so PublishReadyResources skips no-op
+/// re-publications until the target is no longer active.
+[[nodiscard]] bool DeferActiveTargetsEnabled() noexcept;
+
 /// Collects previously registered image slots whose backing image was marked written or modified.
-void CollectModifiedRegisteredImages(std::vector<PendingImageSlot>& out_slots);
+/// When `is_active_target` is supplied and DeferActiveTargetsEnabled() is true, written targets
+/// that are still active (`is_active_target(ctx, image_index)`) remain queued for a later pass.
+void CollectModifiedRegisteredImages(
+    std::vector<PendingImageSlot>& out_slots,
+    bool (*is_active_target)(void* ctx, u32 image_index) noexcept = nullptr,
+    void* ctx = nullptr);
 [[nodiscard]] bool IsImageRegistered(VideoCore::ImageId image_id) noexcept;
 
 /// Coarse pass-boundary coherence before Scheduler::BeginRendering. Returns true if a coarse

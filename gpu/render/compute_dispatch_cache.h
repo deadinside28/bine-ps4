@@ -26,6 +26,11 @@ namespace DirectCompute {
 /// intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording.
 [[nodiscard]] bool DirectComputeEnabled() noexcept;
 
+/// BB_DIRECT_COMPUTE_FAST (default 1): spreads partial-mask ComputeDispatchCache entries across
+/// all sets using per-pipeline cached masks, validates bound images per-image instead of failing
+/// on global ImageStateEpoch bumps, and avoids redundant descriptor vector copies on cache hits.
+[[nodiscard]] bool DirectComputeFastEnabled() noexcept;
+
 /// BB_COMPUTE_MEMO_ALL (default 1): extends ComputePipelineMemo to all V2 compute shaders via
 /// ComputeSpecWitness and replaces full binary XXH3 hashing with O(1) ChunkEpoch code stamps.
 [[nodiscard]] bool ComputeMemoAllEnabled() noexcept;
@@ -284,8 +289,9 @@ struct ComputeStreamRecordPlan {
 
 class ComputeDispatchCache {
 public:
-    static constexpr u32 kSets = 16;
+    static constexpr u32 kSets = 32;
     static constexpr u32 kWays = 4;
+    static constexpr u32 kPipelineMaskSlots = 64;
     static constexpr u32 kMaxCachedBuffers = 32;
     static constexpr u32 kMaxCachedImages = 16;
     static constexpr u32 kMaxCachedWrites = 48;
@@ -415,7 +421,19 @@ private:
         return static_cast<u32>(h & (kSets - 1u));
     }
 
+    static u32 MaskSlot(const void* pipeline_key) noexcept {
+        const u64 p = reinterpret_cast<std::uintptr_t>(pipeline_key);
+        return static_cast<u32>(((p >> 4) ^ (p >> 12)) & (kPipelineMaskSlots - 1u));
+    }
+
+    struct PipelineMaskSlot {
+        const void* pipeline_key = nullptr;
+        u16 descriptor_ud_mask = 0xFFFFu;
+        bool valid = false;
+    };
+
     std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<PipelineMaskSlot, kPipelineMaskSlots> pipeline_masks{};
     u64 lru_clock = 0;
 
     // Intra-series compute command-stream deduplication state

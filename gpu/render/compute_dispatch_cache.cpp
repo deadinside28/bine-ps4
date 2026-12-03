@@ -82,6 +82,11 @@ bool DirectComputeEnabled() noexcept {
     return enabled;
 }
 
+bool DirectComputeFastEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_DIRECT_COMPUTE_FAST");
+    return enabled;
+}
+
 bool ComputeMemoAllEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_COMPUTE_MEMO_ALL");
     return enabled;
@@ -355,9 +360,36 @@ ComputeDispatchCache::Entry* ComputeDispatchCache::Lookup(
     if (pipeline_key == nullptr) {
         return nullptr;
     }
-    // Probe all sets? No — we hash by descriptor_ud_mask, which is uniform per pipeline_key.
-    // Fast scan across the set indexed by full hash when descriptor_ud_mask == 0xFFFF, or find
-    // any valid way matching pipeline_key whose descriptor_ud_mask produces the stored hash.
+    if (DirectComputeFastEnabled()) {
+        const auto& mslot = pipeline_masks[MaskSlot(pipeline_key)];
+        if (mslot.valid && mslot.pipeline_key == pipeline_key) {
+            const u16 cached_mask = mslot.descriptor_ud_mask;
+            const u64 h = HashMaskedUserData(user_data, cached_mask);
+            const u32 s = SetIndex(pipeline_key, h);
+            for (auto& e : sets[s]) {
+                if (!e.valid || e.pipeline_key != pipeline_key) {
+                    continue;
+                }
+                if (e.buffer_binding_gen != buffer_binding_gen) {
+                    continue;
+                }
+                if (e.bound_image_count > 0 &&
+                    (e.texture_registry_gen != texture_registry_gen ||
+                     e.texture_sampler_epoch != texture_sampler_epoch)) {
+                    continue;
+                }
+                const u64 eh = (e.descriptor_ud_mask == cached_mask)
+                                   ? h
+                                   : HashMaskedUserData(user_data, e.descriptor_ud_mask);
+                if (eh == e.relevant_ud_hash) {
+                    e.last_use = ++lru_clock;
+                    return &e;
+                }
+            }
+            return nullptr;
+        }
+    }
+    // Fallback path (or first lookup before pipeline_masks is populated):
     const u64 full_hash = HashMaskedUserData(user_data, 0xFFFFu);
     const u32 primary_set = SetIndex(pipeline_key, full_hash);
     auto check_set = [&](u32 s) -> Entry* {
@@ -387,8 +419,6 @@ ComputeDispatchCache::Entry* ComputeDispatchCache::Lookup(
     if (Entry* hit = check_set(primary_set)) {
         return hit;
     }
-    // If a pipeline uses a partial descriptor_ud_mask (< 0xFFFF), its set index was computed from
-    // HashMaskedUserData(user_data, descriptor_ud_mask). Probe the pipeline's home set as well.
     const u32 pipe_home_set =
         static_cast<u32>((reinterpret_cast<std::uintptr_t>(pipeline_key) >> 4) & (kSets - 1u));
     if (pipe_home_set != primary_set) {
@@ -416,10 +446,15 @@ void ComputeDispatchCache::ApplyScalarPushUpdates(Entry& entry, const std::array
 ComputeDispatchCache::Entry& ComputeDispatchCache::Allocate(const void* pipeline_key,
                                                             u64 relevant_ud_hash,
                                                             u16 descriptor_ud_mask) noexcept {
-    // Full-mask entries spread across all 16 sets; partial-mask entries live in the pipeline's
-    // home set so Lookup finds them in O(1) without knowing descriptor_ud_mask ahead of time.
+    const bool fast = DirectComputeFastEnabled();
+    if (fast) {
+        pipeline_masks[MaskSlot(pipeline_key)] =
+            PipelineMaskSlot{pipeline_key, descriptor_ud_mask, true};
+    }
+    // With DirectComputeFastEnabled(), pipeline_masks lets Lookup compute the exact set index
+    // for partial-mask pipelines so entries spread across all kSets instead of colliding in one.
     const u32 s =
-        (descriptor_ud_mask == 0xFFFFu)
+        (fast || descriptor_ud_mask == 0xFFFFu)
             ? SetIndex(pipeline_key, relevant_ud_hash)
             : static_cast<u32>((reinterpret_cast<std::uintptr_t>(pipeline_key) >> 4) &
                                (kSets - 1u));
@@ -451,6 +486,9 @@ void ComputeDispatchCache::ClearEntries() noexcept {
         for (auto& e : s) {
             e.valid = false;
         }
+    }
+    for (auto& m : pipeline_masks) {
+        m.valid = false;
     }
 }
 

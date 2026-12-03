@@ -1032,12 +1032,6 @@ u32 Rasterizer::PublishReadyResources() {
     if (!V2Ready::Available()) {
         return 0;
     }
-    // BB_BINDLESS_READY_TICK: the same reason as RecordReadyBindings: this is where a Ready
-    // draw's images and samplers are acquired, so the retire tick of a release must not fall
-    // behind the submission that will name the result.
-    if (Bindless::ReadyTickWanted()) {
-        Bindless::NotifyTick(scheduler.CurrentTick());
-    }
     thread_local std::vector<V2Ready::PendingImageSlot> pending_images;
     thread_local std::vector<V2Ready::PendingSamplerSlot> pending_samplers;
     thread_local std::vector<V2Ready::PendingImageSlot> modified_images;
@@ -1046,9 +1040,23 @@ u32 Rasterizer::PublishReadyResources() {
     modified_images.clear();
 
     V2Ready::TakePendingAdmissions(pending_images, pending_samplers);
-    V2Ready::CollectModifiedRegisteredImages(modified_images);
+    V2Ready::CollectModifiedRegisteredImages(
+        modified_images,
+        [](void* tc, u32 idx) noexcept -> bool {
+            return static_cast<VideoCore::TextureCache*>(tc)
+                       ->GetImage(VideoCore::ImageId{idx})
+                       .BindingState()
+                       .is_target != 0;
+        },
+        &texture_cache);
     if (pending_images.empty() && pending_samplers.empty() && modified_images.empty()) {
         return 0;
+    }
+    // BB_BINDLESS_READY_TICK: the same reason as RecordReadyBindings: this is where a Ready
+    // draw's images and samplers are acquired, so the retire tick of a release must not fall
+    // behind the submission that will name the result.
+    if (Bindless::ReadyTickWanted()) {
+        Bindless::NotifyTick(scheduler.CurrentTick());
     }
 
     const auto associate = [&](VideoCore::ImageId id) {

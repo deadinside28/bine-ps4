@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (498)
+## Tuning (500)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -174,6 +174,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
 | `BB_DIRECT_COMPUTE` | =0 (default 1): disable ComputeDispatchCache, single-lambda compute command recording, intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording in the compute translation layer path |
+| `BB_DIRECT_COMPUTE_FAST` | =0 (default 1): spread partial-mask ComputeDispatchCache entries across all sets via per-pipeline cached masks, validate bound images per-image instead of failing on global ImageStateEpoch bumps, and skip redundant descriptor vector copies on cache hits |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
 | `BB_DISPLAY_LUT_HASH` | =hash: shader program hash refused from the v2 ready path as KnownBad (e.g. a display LUT shader) |
@@ -520,6 +521,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_B_VERTEX_TRIM` | =0 (default 1): disable it. Default on: a pulled Ready vertex draw skips the per-draw in-place-stream list reset (only the in-place diagnostic reads it); the vertex-buffer count is still reset so a stale binding cannot rebase firstVertex |
 | `BB_V2_READY_CE_RANGE` | =1 (default 0, with BB_V2_READY, only while the Ready range table is live - BB_V2_READY_WRITE_WAIT=1 and no BB_PASS_POOL=stream; otherwise ignored, the old whole-packet wait stays): a constant RAM dump waits for the newest queued Ready draw whose recorded read ranges (SRT roots, constants, V# buffers, vertex pulls) overlap the dumped bytes, not for the tick of the newest packet with a Ready stage; an unresolved read still waits for that whole packet |
 | `BB_V2_READY_CE_RING` | =0/1 (default 0, with BB_V2_READY, BB_V2_READY_FLAT_ROOTS and !UseDrawPipe()): snapshots Constant Engine dumps (DumpConstRam) into a versioned host-visible ring and redirects Ready/D1 constant-only roots to the immutable snapshot BDA so subsequent dumps do not wait for in-flight GPU draws |
+| `BB_V2_READY_DEFER_ACTIVE_TARGETS` | =0 (default 1): keep written render-target image IDs queued while BindingState().is_target is active so PublishReadyResources skips no-op re-publications until the target is no longer active |
 | `BB_V2_READY_DRAW_POOL` | =shadow (default off): dry run of the Ready draw pool (stage 2b-2a); the libGnm record builds a RecordedPass per pass (signature, start, ordered draws with the GraphicsPipelineKey of the admission slot and the draw arguments), a read-only PipelineCache lookup resolves each key without compiling or waiting, and stage B's pipeline pointer is joined per packet/submission stamp; reports the share of whole passes in the pool's future class, the pipeline-pointer match and the producer/search cost; writes no commands (also turns the Ready pass/key capture on) |
 | `BB_V2_READY_ENTRY_CACHE` | =0/1 (default 1): precomputed per-Pipeline ReadyReadPlan (deduplicated vertex attributes and non-image descriptors), batch-local mapped-page cache, and 64 KiB coarse filter with exact ring tail verification in V2ReadyReads; =0 falls back to uncached ForEachEntryRead and 3-tier Ranges |
 | `BB_V2_READY_FLAT_CACHE` | =0/1 (default 1 with BB_GAME_VK_DIRECT && !verify, else 0; with BB_V2_READY and BB_V2_READY_FLAT_ROOTS): caches ReadyFlatBufferBda, buffer size and effective size within each straight-line basic block (label_epoch_) and hoists the zero-page OpSelect out of load_flat's chunk loop. Changes the module, so it is part of the stage state |
