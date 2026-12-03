@@ -71,9 +71,10 @@ void TestEffectivePassScale() {
               "1a: depth-only pass with stale raw_cb0_addr gets 1x1 scale");
         Check(out.scene_size == 0u, "1a: depth-only pass gets scene_size=0");
 
-        // Verify legacy mode (ui_scale_fix_enabled=false) reproduces the old 2x2 misprediction.
+        // Verify legacy mode (ui_scale_fix_enabled=false, sliced_fix_enabled=false) reproduces the old 2x2 misprediction.
         PassScaleInput legacy = in;
         legacy.ui_scale_fix_enabled = false;
+        legacy.sliced_fix_enabled = false;
         const PassScaleOutput legacy_out = ResolveEffectivePassScale(legacy);
         Check(Near(legacy_out.scale[0], 2.0f) && Near(legacy_out.scale[1], 2.0f),
               "1a: legacy rollback preserves pre-fix behaviour");

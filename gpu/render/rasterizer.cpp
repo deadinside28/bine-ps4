@@ -57,14 +57,6 @@
 namespace Vulkan {
 
 namespace {
-struct PendingPrimaryQueueSubmit {
-    const SubmitInfo* target_info = nullptr;
-    std::vector<vk::CommandBuffer> cmdbufs{};
-};
-std::atomic<bool> g_has_pending_primary_submit{false};
-std::mutex g_primary_submit_mutex;
-PendingPrimaryQueueSubmit g_pending_primary_submit{};
-
 using BoundTargetPair = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
 
 GameVkDirect::PrimaryPassSignature BuildLivePrimaryPassSignature(
@@ -256,53 +248,6 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         const PassPoolCaches::Scope caches;
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
-        std::vector<vk::CommandBuffer> primary_cbs;
-        if (GameVkDirect::PrimaryWorkerStreamsEnabled() &&
-            g_has_pending_primary_submit.load(std::memory_order_acquire)) [[unlikely]] {
-            std::scoped_lock lk{g_primary_submit_mutex};
-            if (g_pending_primary_submit.target_info == &info) {
-                primary_cbs = std::move(g_pending_primary_submit.cmdbufs);
-                g_pending_primary_submit.target_info = nullptr;
-                g_has_pending_primary_submit.store(false, std::memory_order_release);
-            }
-        }
-        if (!primary_cbs.empty()) {
-            std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores> waits{};
-            const u32 num_waits = info.num_wait_semas;
-            for (u32 i = 0; i < num_waits; ++i) {
-                waits[i] = {
-                    .semaphore = info.wait_semas[i],
-                    .value = info.wait_ticks[i],
-                    .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                };
-            }
-            info.num_wait_semas = 0;
-            auto shared_cbs =
-                std::make_shared<std::vector<vk::CommandBuffer>>(std::move(primary_cbs));
-            info.before_submit.push_back([this, shared_cbs, waits, num_waits]() {
-                std::vector<vk::CommandBufferSubmitInfo> cb_infos;
-                cb_infos.reserve(shared_cbs->size());
-                for (const vk::CommandBuffer cb : *shared_cbs) {
-                    cb_infos.push_back({.commandBuffer = cb});
-                }
-                const vk::SubmitInfo2 sub{
-                    .waitSemaphoreInfoCount = num_waits,
-                    .pWaitSemaphoreInfos = num_waits > 0 ? waits.data() : nullptr,
-                    .commandBufferInfoCount = u32(cb_infos.size()),
-                    .pCommandBufferInfos = cb_infos.data(),
-                };
-                if (SubmitSync::Enabled()) {
-                    SubmitSync::Record(
-                        instance.GetDevice(), instance.GetGraphicsQueue(), SubmitKind::Game,
-                        {waits.data(), num_waits}, {});
-                }
-                BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
-                const vk::Result res = instance.GetGraphicsQueue().submit2(sub, {});
-                if (res == vk::Result::eErrorDeviceLost) {
-                    Breadcrumbs::ReportDeviceLost("primary-worker-streams");
-                }
-            });
-        }
     });
 }
 
@@ -823,21 +768,13 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 u32(streams.size()), plan.merged_boundaries, plan.fixup_cbs_elided,
                 plan.fixup_cbs_used, slice_computes);
             if (!plan.submit_order.empty()) {
-                (void)scheduler.Flush();
+                scheduler.SubmitExternalPrimaryCommandBuffers(plan.submit_order);
                 for (u32 idx = begin_idx; idx < end_idx; ++idx) {
                     PendingGameVkSpan& sp = batch.spans[idx];
                     GameVkDirect::DeferSpanRetire(scheduler, sp.owner, sp.secondary_cmdbuf,
                                                   sp.slot_chunks, true,
                                                   sp.occlusion_query_slots);
                 }
-                SubmitInfo primary_info{};
-                {
-                    std::scoped_lock lk{g_primary_submit_mutex};
-                    g_pending_primary_submit.target_info = &primary_info;
-                    g_pending_primary_submit.cmdbufs = plan.submit_order;
-                    g_has_pending_primary_submit.store(true, std::memory_order_release);
-                }
-                (void)scheduler.Flush(primary_info);
                 scheduler.ResumeRendering(batch.state);
             }
             ingest_span_range_occlusion(begin_idx, end_idx);
