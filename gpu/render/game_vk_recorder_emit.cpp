@@ -34,6 +34,8 @@ void RefreshSessionFlags(GameThreadCtx& c, const PassEnv& e) noexcept {
     if (SkipUnusedPrepInputEnabled()) f |= GameThreadCtx::kSessSkipUnusedInput;
     if (RecordDrawDeltaEnabled()) f |= GameThreadCtx::kSessRecordDrawDelta;
     if (SrtMaterialCacheEnabled()) f |= GameThreadCtx::kSessSrtMaterialCache;
+    if (PrimaryWorkerStreamsEnabled()) f |= GameThreadCtx::kSessPrimaryStreams;
+    if (PrimaryStreamComputeEnabled()) f |= GameThreadCtx::kSessPrimaryCompute;
     c.session_flags = f;
     c.session_flags_frame = e.frame;
     c.session_flags_inv_epoch = e.invalidation_epoch;
@@ -257,6 +259,38 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     ctx.build.last_cpass_bda = 0;
     ctx.build.has_last_resolved_hw_vb = false;
     ctx.build.last_resolved_hw_vb_pub = nullptr;
+    ctx.build.primary_stream = nullptr;
+    ctx.build.has_primary_sig = false;
+    if ((ctx.session_flags & GameThreadCtx::kSessPrimaryStreams) != 0u &&
+        (ctx.session_flags & GameThreadCtx::kSessModeVerify) == 0u &&
+        (ctx.session_flags & GameThreadCtx::kSessSpanOcclusion) == 0u &&
+        (g_scheduler == nullptr || !g_scheduler->HasCarriedScope())) {
+        PrimaryPassSignature resolved_sig{};
+        if (ResolvePrimaryPassSignature(regs, effective_scale.data(), resolved_sig) &&
+            resolved_sig.color_count == formats.num_color_attachments) {
+            bool fmt_ok = true;
+            for (u32 i = 0; i < resolved_sig.color_count; ++i) {
+                if (resolved_sig.colors[i].format != formats.color_formats[i]) {
+                    fmt_ok = false;
+                    break;
+                }
+            }
+            const bool sig_has_depth = resolved_sig.has_depth && resolved_sig.depth.is_depth;
+            const bool sig_has_stencil = resolved_sig.has_depth && resolved_sig.depth.has_stencil;
+            const bool fmt_has_depth = formats.depth_format != vk::Format::eUndefined;
+            const bool fmt_has_stencil = formats.stencil_format != vk::Format::eUndefined;
+            if (sig_has_depth != fmt_has_depth || sig_has_stencil != fmt_has_stencil) {
+                fmt_ok = false;
+            }
+            if (fmt_ok && sig_has_depth && resolved_sig.depth.format != formats.depth_format) {
+                fmt_ok = false;
+            }
+            if (fmt_ok) {
+                ctx.build.primary_sig = resolved_sig;
+                ctx.build.has_primary_sig = true;
+            }
+        }
+    }
     NoteOpenSpan(ctx, true, start_addr);
     return true;
 }
@@ -343,6 +377,70 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
         return true;
     }
     const RecordProfScope<true> bine_secondary{ctx, RecordProf::SecondaryBegin};
+    if (ctx.build.has_primary_sig && PrimaryWorkerStreamsEnabled()) {
+        PassEnv penv{};
+        if (ReadPassEnv(penv) && penv.ready_layout && g_instance != nullptr) {
+            if (!ctx.primary_pool) {
+                ctx.primary_pool = std::make_unique<WorkerPrimaryPool>(
+                    g_instance->GetDevice(), g_instance->GetGraphicsQueueFamilyIndex());
+            }
+            WorkerCommandStream* const pstream = ctx.primary_pool->AcquireStream(
+                [](u64 tick) noexcept { return g_scheduler == nullptr || g_scheduler->IsFree(tick); });
+            if (pstream != nullptr) {
+                const RecordProfScope bine_vk_begin{ctx, RecordProf::VkBeginEnd};
+                if (BeginPrimaryStreamRendering(*pstream, ctx.build.primary_sig)) {
+                    RecordedSpan& span = ctx.build.span;
+                    span.inherited_queries = false;
+                    const vk::CommandBuffer pcmd = pstream->main_cb;
+                    const vk::PipelineLayout playout = penv.ready_layout;
+                    if (penv.bindless_set) {
+                        pcmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, playout,
+                                                Shader::AbiV2::BindlessSet, penv.bindless_set, {});
+                    }
+                    if (penv.ready_set) {
+                        pcmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, playout,
+                                                Shader::AbiV2::ReadySet, penv.ready_set, {});
+                    }
+                    if (V2Ready::PassParamsBdaUsable()) {
+                        u32 pass_slot = 0;
+                        u64 pass_bda = 0;
+                        (void)V2Ready::AllocatePassParamsSlot(span.recorded_cpass, pass_slot,
+                                                              pass_bda);
+                        span.pass_param_slots.push_back(SpanPassParamSlot{
+                            .ring_slot = pass_slot,
+                            .motion_vectors =
+                                span.published != nullptr && span.published->motion_vectors != 0,
+                            .cpass = span.recorded_cpass,
+                        });
+                        Shader::AbiV2::ReadyInlineCompactPush inline_push{};
+                        inline_push.SetPassParamsBda(pass_bda);
+                        pcmd.pushConstants(playout, AllGraphicsStageBits,
+                                           Shader::AbiV2::ReadyInlineCompactPassBdaOffset, 8u,
+                                           &inline_push);
+                        ctx.build.last_cpass_bda = pass_bda;
+                    } else {
+                        pcmd.pushConstants(playout, AllGraphicsStageBits, 0,
+                                           sizeof(span.recorded_cpass), &span.recorded_cpass);
+                    }
+                    ctx.build.last_cpass = span.recorded_cpass;
+                    ctx.build.has_last_resolved_hw_vb = false;
+                    ctx.build.last_resolved_hw_vb_pub = nullptr;
+                    ctx.build.has_last_write_masks = false;
+                    ctx.build.has_last_index = false;
+                    if (VbIbFastEnabled()) {
+                        ctx.build.has_last_vertex_input = false;
+                        ctx.build.last_vb_count = 0;
+                    }
+                    ctx.build.primary_stream = pstream;
+                    ctx.build.cmdbuf = pcmd;
+                    return true;
+                }
+                ctx.primary_pool->RecycleStream(pstream, 0);
+            }
+        }
+        // Seamless fallback to secondary command buffer when primary signature/stream is unavailable.
+        ctx.build.has_primary_sig = false;
+    }
     const vk::CommandBuffer cmd = AcquireSecondary(ctx);
     if (!cmd) {
         return false;
@@ -1907,8 +2005,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                   (use_hw_vi && (skip_hw_vb_rebind || hw_vi.count > 0) &&
                    g_gpu_memory != nullptr && span.gpu_write_seq != vb_source_version))) ||
                 ((span.has_mirror_ib || span.has_mirror_vb) && draw_has_mirror_vb &&
-                 span.expected_valid_version != draw_mirror_valid_version)) {
-                CloseSpan(ctx, CloseReason::EnvChange);
+                 span.expected_valid_version != draw_mirror_valid_version) ||
+                (ctx.build.primary_stream != nullptr && [&]() noexcept {
+                    PrimaryPassSignature cur_sig{};
+                    return !ResolvePrimaryPassSignature(*effective, effective_scale.data(), cur_sig) ||
+                           !ctx.build.primary_sig.CompatibleForSuspendResume(cur_sig);
+                }())) {
+                CloseSpanPrimaryAware(ctx, CloseReason::EnvChange);
                 if (skip_hw_vb_rebind) {
                     skip_hw_vb_rebind = false;
                     if (!run_resolve_hw_vb()) {
@@ -1982,7 +2085,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
 
         if (!ReserveSlot(ctx, slot)) {
             ReportDrawReject("limit", nullptr, stream, pub);
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
     }
@@ -1995,7 +2098,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             if (stream.ib_declared_indices == 0u) {
                 g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
                 ReportDrawReject("index", nullptr, stream, pub);
-                CloseSpan(ctx, CloseReason::DrawReject);
+                CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
                 return reject_fate(ZeroAbInlineReason::RecIndex);
             }
             override_index_count = stream.ib_declared_indices;
@@ -2003,7 +2106,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         if (!ResolveIndexCached(ctx, *effective, op, index_offset, index, override_index_count)) {
             g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
             ReportDrawReject("index", nullptr, stream, pub);
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecIndex);
         }
         RecordedSpan& span = ctx.build.span;
@@ -2011,7 +2114,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             if (((span.has_mirror_ib || span.has_mirror_vb) &&
                  span.expected_valid_version != index.valid_version) ||
                 (draw_has_mirror_vb && draw_mirror_valid_version != index.valid_version)) {
-                CloseSpan(ctx, CloseReason::DrawReject);
+                CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }
             span.has_mirror_ib = true;
@@ -2023,7 +2126,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             if (!span.has_in_place && g_gpu_memory != nullptr) {
                 if (use_hw_vi && hw_vi.count > 0 &&
                     g_gpu_memory->SourceVersion() != vb_source_version) {
-                    CloseSpan(ctx, CloseReason::DrawReject);
+                    CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
                     return reject_fate(ZeroAbInlineReason::RecOther);
                 }
                 span.gpu_write_seq = g_gpu_memory->SourceVersion();
@@ -2053,7 +2156,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     if (is_indirect) {
         if (g_gpu_memory == nullptr || indirect_spec->max_count == 0 ||
             indirect_spec->args_va == 0) {
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
         const auto resolve_ind_buf = [&](u64 va, u64 bytes, vk::Buffer& out_buf,
@@ -2103,19 +2206,19 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         };
         const u64 args_bytes = u64(indirect_spec->stride) * indirect_spec->max_count;
         if (!resolve_ind_buf(indirect_spec->args_va, args_bytes, ind_args_buf, ind_args_off)) {
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
         if (indirect_spec->count_va != 0 &&
             !resolve_ind_buf(indirect_spec->count_va, 4u, ind_cnt_buf, ind_cnt_off)) {
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
     }
     (void)draw_has_indirect_mirror;
 
     if (!BeginSecondary(ctx)) {
-        CloseSpan(ctx, CloseReason::DrawReject);
+        CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
         return reject_fate(ZeroAbInlineReason::RecOther);
     }
     const Pipeline* const draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
@@ -2166,13 +2269,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     if (need_chunk_split) {
         if (!SplitHostPrepChunk(ctx, slot)) {
             ReportDrawReject("limit", nullptr, stream, pub);
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
     }
     u32 row = slot;
     if (pub->multistage && !ReserveMultiRow(slot, row)) {
-        CloseSpan(ctx, CloseReason::DrawReject);
+        CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
         return reject_fate(ZeroAbInlineReason::RecMultistageRow);
     }
     vk::CommandBuffer cmd = ctx.build.cmdbuf;
@@ -2207,7 +2310,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             return true;
         };
         if (!want_skip_input && !ensure_prep_input()) {
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
 
@@ -2491,7 +2594,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     g_count.hp_fail_multi.fetch_add(1, std::memory_order_relaxed);
                 }
                 if (!ensure_prep_input()) {
-                    CloseSpan(ctx, CloseReason::DrawReject);
+                    CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
                     return reject_fate(ZeroAbInlineReason::RecOther);
                 }
                 if (verify_prep) {
@@ -2507,7 +2610,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 ctx.build.span.host_inv_epoch = cur_inv;
                 ctx.build.span.host_resolve_snapshot = cur_snapshot;
             } else if (!ensure_prep_input()) {
-                CloseSpan(ctx, CloseReason::DrawReject);
+                CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }
         }
@@ -2745,7 +2848,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             [&](u32 begin_slot) { cmd.beginQuery(qpool, begin_slot, qflags); },
             [&](u32 end_slot) { cmd.endQuery(qpool, end_slot); });
         if (!occ_ok) {
-            CloseSpan(ctx, CloseReason::DrawReject);
+            CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
     }

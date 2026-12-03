@@ -39,6 +39,7 @@
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_reads.h"
+#include "render/worker_command_stream.h"
 #include "resources/ready_image_values.h"
 #include "resources/ready_sampler_values.h"
 #include "shader/abi_v2/bindless.h"
@@ -544,6 +545,8 @@ struct GameThreadCtx {
     std::atomic<u64> open_span_addr{0};
     vk::UniqueCommandPool pool{};
     std::vector<vk::CommandBuffer> owned{};
+    /// Heap-allocated primary WorkerCommandStream pool (0 bytes in TLS).
+    std::unique_ptr<WorkerPrimaryPool> primary_pool{};
 
     /// Both lists live behind `return_mutex`: the GPU thread (and, on bucket eviction, another
     /// game thread) only pushes into `returned`; the owner drains it once per span close and
@@ -574,6 +577,9 @@ struct GameThreadCtx {
         RecordedSpan span{};
         SpanSlots slots{};
         vk::CommandBuffer cmdbuf{};
+        WorkerCommandStream* primary_stream = nullptr;
+        PrimaryPassSignature primary_sig{};
+        bool has_primary_sig = false;
         vk::CommandBufferInheritanceInfo inheritance{};
         vk::CommandBufferInheritanceRenderingInfo rendering{};
         vk::Pipeline last_pipeline{};
@@ -793,6 +799,8 @@ struct GameThreadCtx {
         kSessSkipUnusedInput   = 1u << 17,
         kSessRecordDrawDelta   = 1u << 18,
         kSessSrtMaterialCache  = 1u << 19,
+        kSessPrimaryStreams    = 1u << 20,
+        kSessPrimaryCompute    = 1u << 21,
         kSessInitialized       = 1u << 31,
     };
     u32 session_flags = 0;
@@ -1166,6 +1174,22 @@ bool ConsumeRecordedDraw(u64 addr) noexcept;
 void PublishBuild(GameThreadCtx& ctx) noexcept;
 void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept;
 void CloseSpanOther(GameThreadCtx& ctx, OtherClose what) noexcept;
+void FinalizePrimaryBuildBeforeClose(GameThreadCtx& ctx) noexcept;
+bool TryRecordPrimaryBuildCompute(GameThreadCtx& ctx, DcbStream& stream, u64 cs_pgm_addr,
+                                  const std::array<u32, 16>& cs_ud, u32 dim_x, u32 dim_y,
+                                  u32 dim_z) noexcept;
+inline void CloseSpanPrimaryAware(GameThreadCtx& ctx, CloseReason reason) noexcept {
+    if (ctx.build.primary_stream != nullptr) [[unlikely]] {
+        FinalizePrimaryBuildBeforeClose(ctx);
+    }
+    CloseSpan(ctx, reason);
+}
+inline void CloseSpanOtherPrimaryAware(GameThreadCtx& ctx, OtherClose what) noexcept {
+    if (ctx.build.primary_stream != nullptr) [[unlikely]] {
+        FinalizePrimaryBuildBeforeClose(ctx);
+    }
+    CloseSpanOther(ctx, what);
+}
 void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
                    std::vector<u32>* written = nullptr) noexcept;
 void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,

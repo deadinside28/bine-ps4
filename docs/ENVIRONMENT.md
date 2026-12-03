@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (530)
+## Tuning (537)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -443,6 +443,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers) |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
+| `BB_PRIMARY_STREAM_COMPUTE` | =0/1 (default 0, opt-in): record cached DISPATCH_DIRECT compute dispatches from ComputeDispatchCache directly into WorkerCommandStream prologue_cb or between suspend/resume passes when BB_PRIMARY_WORKER_STREAMS=1; =0 falls back to the command processor |
+| `BB_PRIMARY_WORKER_STREAMS` | =0/1 (default 0, opt-in): record parallel primary WorkerCommandStream command buffers per GameThreadCtx and stitch compatible render passes on submit via VK_RENDERING_SUSPENDING_BIT / VK_RENDERING_RESUMING_BIT with zero discarded command buffers; =0 keeps the secondary command buffer path |
 | `BB_PROMOTE_MB_PER_FRAME` | =N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame |
 | `BB_RANGE_GENERATIONS` | =0: memoized texture lookups expire with any image registered anywhere instead of over their own memory |
 | `BB_READBACKS` | =0 / 1 / 2: GPU readbacks off / relaxed (default) / precise |
@@ -496,6 +498,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SUBMIT_ORDER` | =1: a timeline tick, the submit callback and the ordered submission that signals it under one lock (two producers otherwise may enqueue their submissions in the other order than they took their ticks: the queue signals a lower value after a higher one) |
 | `BB_SUBM_CONSTS` | =1: small read-only constants are not copied into the constant ring but read in place until the submission's EOP (integrated GPUs, needs BB_LAYER_MEMORY; old binder only); =shadow: the copy stays, a sample of the copied bytes is compared against guest memory at bind time and at the submission's EOP, summary every 5 s; default 0 |
 | `BB_SWAPCHAIN_IMAGES` | =N: swapchain images |
+| `BB_TARGET_VIEW_DIR` | =0/1 (default 1): publish resolved render and depth targets into the lock-free TargetViewDirectory so worker command streams in the translation layer resolve SET_CONTEXT_REG target switches inline; =0 disables directory publication and lookups |
 | `BB_TEXTURE_HELPER` | =0 / 1: spinning texture helper thread (default: with cores to spare) |
 | `BB_TEXTURE_UPLOAD_MB_PER_FRAME` | =N (default 32, 0 off): texture bytes uploaded a frame before new textures start small |
 | `BB_TEX_DUMP` | =1: write each guest texture once per key into <user>/texture_dump (<key>.dds) for making replacements |
@@ -629,6 +632,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VERTEX_LAYOUT_MEMO` | =0: ResolveVertexBuffers recomputes the draw's vertex input layout (GetVertexInputs, merged stream ranges, stream range indices) at every draw; =verify checks every cache hit against the full computation (default on) |
 | `BB_VERTEX_READ_COPY` | =1 (experimental): vertex data bound in place copied into VRAM for the vertices each draw reads (once per guest submission) |
 | `BB_VERTEX_REBASE` | =0 (default 1): disable rebasing aligned vertex-buffer offsets of one base buffer into the draw's firstVertex (the series then keeps one vertex bind) |
+| `BB_VK_DIRECT_SUBMIT` | =1 (default 0, opt-in): record primary Vulkan command buffers directly on bb:GpuComm into a 16-slot DirectSubmitBatch pool and hand off completed batches over lock-free SPSC rings to lightweight thread bb:VkSubmit (vkQueueSubmit2 + timeline retirement); =0 keeps bb:VkRecorder and RecordChunk |
 | `BB_VK_GAME_SECONDARIES` | =1 (default off, with BB_PASS_RECORD_SKIP=1 and BB_V2_READY): the tail of a certified Ready pass (every draw after the pass-opening one) is recorded into one native Vulkan 1.3 secondary command buffer (VK_COMMAND_BUFFER_LEVEL_SECONDARY, RENDER_PASS_CONTINUE, VkCommandBufferInheritanceRenderingInfo taken from the GraphicsPipelineKey) and executed inside the primary's dynamic render pass; the pass-opening draw stays inline because it resolves the render targets. The secondary re-emits the whole dynamic state (secondaries do not inherit it). A draw that is not Ready+VertexPulled, an index buffer that would need a staging upload, a changed table epoch or any unexpected pass command refuses the secondary and replays the pass inline |
 | `BB_VK_RECORD_THREAD` | =0: Vulkan commands recorded on the calling thread |
 | `BB_VK_RECORD_THREADS` | =N (1-8): Vulkan recording threads (default 2 from 8 hardware threads) |
@@ -643,7 +647,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VRAM_PROMOTE_PERCENT` | =N (default 90): no new VRAM copies past this share of the budget |
 | `BB_VSHARP_SNAPSHOT` | =1: (default off) the draw's V#s resolved by the pipeline selection are reused by the constant ring's copies and the vertex-stream notes, not read again |
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
+| `BB_WORKER_DMA_HOIST` | =0/1 (default 1): hoist hazard-free guest-memory 0x50 DMA_DATA copies and fills into prologue_cb ahead of open render passes with an 8-slot WAW/RAW copy tracker; =0 keeps inline DMA in stream order via suspend/resume |
+| `BB_WORKER_INLINE_EOP` | =0/1 (default 1): emit 0x47 EVENT_WRITE_EOP labels inline inside active dynamic rendering passes via vkCmdWriteBufferMarker2AMD (with coalesced vkCmdUpdateBuffer fallback when unavailable) and record interrupt EOPs for bb:GpuSignals; =0 falls back to CommandProcessor |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
+| `BB_ZCP_COMPACT_ACCUM` | =0/1 (default 1): index Zero-CP SegmentAccumulator and LookupCurrentRegValue in O(1) via CompactRegIndex + known[28] + dirty_lines[2] with O(dirty cache lines) Clear() reset in the translation layer; =0 falls back to pending_regs |
 | `BB_ZERO_CP` | =0 (default) / =dry_run / =1: convenience alias for BB_ZERO_CP_ASSEMBLER when BB_ZERO_CP_ASSEMBLER is unset |
 | `BB_ZERO_CP_ALLOW_UNMET_WAIT` | =0 (default 1): allow unmet WaitRegMem labels inside Zero-CP plans (handled natively by RunZeroCpPlan Status::Wait) unless followed by CondExec or active SetPredication in the same submission |
 | `BB_ZERO_CP_ASSEMBLER` | =0 (default) / =dry_run / =1: run SubmitGfx Zero-CP assembler with versioned CCB constant-RAM snapshots and uncovered-packet fallback (=dry_run verifies all 5 state domains against live CommandProcessor execution; =1 bypasses PM4 walk on covered submissions; falls back to BB_ZERO_CP when unset) |

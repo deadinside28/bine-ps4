@@ -543,6 +543,7 @@ if (_bine_ps4_full_engine)
     list(APPEND BBGPU_RENDER_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/target_view_directory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/worker_inline_ops.cpp)
+    list(APPEND BBGPU_RENDER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/worker_command_stream.cpp)
     list(REMOVE_DUPLICATES BBGPU_RENDER_SOURCES)
     set(BBGPU_PS4_RENDER_SOURCES
         gpu/platforms/ps4/render/game_vk_idle_flush.cpp
@@ -863,7 +864,7 @@ target_link_libraries(task1-sys-sync-zerocp-test PRIVATE PkgConfig::XXHASH Threa
 add_test(NAME task1-sys-sync-zerocp-test COMMAND task1-sys-sync-zerocp-test)
 
 if (NOT TARGET Vulkan::Headers)
-    find_package(Vulkan QUIET)
+    find_package(Vulkan REQUIRED)
 endif()
 
 add_executable(wave5-direct-submit-and-zcp-pool-test
@@ -884,10 +885,9 @@ target_link_libraries(wave5-direct-submit-and-zcp-pool-test PRIVATE
     Boost::headers
     fmt::fmt
     Threads::Threads
-    $<$<TARGET_EXISTS:Vulkan::Headers>:Vulkan::Headers>)
+    Vulkan::Headers)
 add_test(NAME wave5-direct-submit-and-zcp-pool-test COMMAND wave5-direct-submit-and-zcp-pool-test)
-    find_package(Vulkan REQUIRED)
-endif()
+
 add_executable(wave5-inline-eop-dma-target-dir-test
     tests/test_wave5_inline_eop_dma_target_dir.cpp
     gpu/render/target_view_directory.cpp
@@ -898,3 +898,24 @@ target_include_directories(wave5-inline-eop-dma-target-dir-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
 target_link_libraries(wave5-inline-eop-dma-target-dir-test PRIVATE Vulkan::Headers Threads::Threads)
 add_test(NAME wave5-inline-eop-dma-target-dir-test COMMAND wave5-inline-eop-dma-target-dir-test)
+
+add_executable(wave5-primary-worker-streams-test
+    tests/test_wave5_primary_worker_streams.cpp
+    gpu/render/worker_command_stream.cpp
+    gpu/render/compute_dispatch_cache.cpp
+    gpu/gcn/regs.cpp
+    gpu/memory/chunk_epoch.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_definitions(wave5-primary-worker-streams-test PRIVATE
+    BINE_COMPUTE_CACHE_STANDALONE_TEST
+    BINE_PRIMARY_STREAM_STANDALONE_TEST)
+target_compile_options(wave5-primary-worker-streams-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave5-primary-worker-streams-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave5-primary-worker-streams-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+add_test(NAME wave5-primary-worker-streams-test COMMAND wave5-primary-worker-streams-test)

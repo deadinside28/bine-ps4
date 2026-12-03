@@ -586,7 +586,8 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
             ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "span_inline_occlusion");
             return reject(ExecuteReject::Other);
         }
-    } else if (scheduler.HasCarriedScope() && !span.inherited_queries) {
+    } else if (scheduler.HasCarriedScope() &&
+               (span.primary_stream != nullptr || !span.inherited_queries)) {
         ReportExecuteReject(ExecuteReject::Other, span, 0, 0, "carried_scope");
         return reject(ExecuteReject::Other);
     }
