@@ -59,6 +59,23 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
             ((in.cb0_addr != 0 && in.cb0_addr == in.env_ui_color_addr) ||
              (in.cb0_addr == 0 && in.db_addr != 0 &&
               (in.db_addr == in.env_ui_depth_addr || in.raw_cb0_addr == in.env_ui_color_addr)));
+        if (is_ui_target && in.sliced_fix_enabled && in.cb0_addr == 0 &&
+            in.env_ui_guest_width != 0 && in.env_ui_guest_height != 0) {
+            if (in.target_width != 0 && in.target_height != 0) {
+                if (!TargetMatchesSceneDimensions(in.target_width, in.target_height,
+                                                  in.env_ui_guest_width, in.env_ui_guest_height)) {
+                    is_ui_target = false;
+                }
+            } else if (in.inferred_width != 0 && in.inferred_height != 0 && !in.native_viewport) {
+                if (!InferredMatchesSceneDimensions(in.inferred_width, in.inferred_height,
+                                                    in.env_ui_guest_width,
+                                                    in.env_ui_guest_height)) {
+                    is_ui_target = false;
+                }
+            } else if (!in.has_ps && in.db_addr != in.env_ui_depth_addr) {
+                is_ui_target = false;
+            }
+        }
     } else if (in.env_ui_output_width != 0 && in.env_ui_output_height != 0 &&
                in.active_color_count <= 1u &&
                (in.ui_phase_active || in.ui_phase_predicted)) {

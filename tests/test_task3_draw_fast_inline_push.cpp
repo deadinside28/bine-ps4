@@ -515,6 +515,33 @@ void TestResolveEffectivePassScaleSlicedFix() {
         Expect(out.scale[0] == 2.0f && out.scale[1] == 2.0f,
                "sliced 1920x1080 Z-prepass preserves 2:2 scene scale");
     }
+
+    // 2f. Depth-only 2048x2048 shadow map with stale raw_cb0_addr == ui_color_addr resolves 1:1
+    //     under sliced_fix_enabled=true (instead of false-positive UI scale).
+    {
+        PassScaleInput shadow_ui_stale{};
+        shadow_ui_stale.scale_key_enabled = true;
+        shadow_ui_stale.scale_predict_enabled = true;
+        shadow_ui_stale.ui_scale_fix_enabled = false;
+        shadow_ui_stale.sliced_fix_enabled = true;
+        shadow_ui_stale.cb0_addr = 0u;
+        shadow_ui_stale.raw_cb0_addr = 0x10000000ull;
+        shadow_ui_stale.db_addr = 0x20000000ull;
+        shadow_ui_stale.target_width = 2048u;
+        shadow_ui_stale.target_height = 2048u;
+        shadow_ui_stale.env_ui_color_addr = 0x10000000ull;
+        shadow_ui_stale.env_ui_depth_addr = 0x11000000ull;
+        shadow_ui_stale.env_ui_guest_width = 768u;
+        shadow_ui_stale.env_ui_guest_height = 512u;
+        shadow_ui_stale.env_ui_output_width = 1280u;
+        shadow_ui_stale.env_ui_output_height = 800u;
+        shadow_ui_stale.has_ps = false;
+        shadow_ui_stale.has_color_output = false;
+        const PassScaleOutput out = ResolveEffectivePassScale(shadow_ui_stale);
+        Expect(out.scale[0] == 1.0f && out.scale[1] == 1.0f,
+               "depth-only 2048x2048 shadow map with stale UI cb0 resolves 1:1");
+        ExpectEq(out.scene_size, 0u, "depth-only shadow map keeps scene_size=0");
+    }
 }
 
 // ---------------------------------------------------------------------------

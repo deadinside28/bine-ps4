@@ -3344,7 +3344,7 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
         mix(ui_color_addr);
         mix(ui_depth_addr);
         mix((u64(ui_output_width) << 32) | u64(ui_output_height));
-        mix((u64(ui_phase_active ? 1u : 0u) << 8) | u64(ui_scaled_session ? 1u : 0u));
+        mix(u64(ui_scaled_session ? 1u : 0u));
         if (g_last_scale_env_sig.exchange(sig, std::memory_order_acq_rel) != sig) {
             BumpScaleSceneEpoch();
         }

@@ -1981,24 +1981,29 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
     static const bool ui_scale_fix = bb_env_on("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
     const bool sliced_fix = PassScaleSlicedFixEnabled();
     const DcbStream& stream = ctx.streams.Active();
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const u64 seeded_cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+    const bool cb0_seeded_ui =
+        sliced_fix && !stream.RangeKnown(0xA318u, 1u) && !color_disabled &&
+        regs.color_target_mask.GetMask(0) != 0 && env.ui_color_addr != 0 &&
+        seeded_cb0_addr == env.ui_color_addr;
     const bool cb0_known =
-        !sliced_fix || stream.clear_state_seen || stream.RangeKnown(0xA318u, 5u);
+        !sliced_fix || stream.clear_state_seen || stream.RangeKnown(0xA318u, 5u) || cb0_seeded_ui;
     const bool db_known =
         !sliced_fix || stream.clear_state_seen ||
         (stream.RangeKnown(0xA010u, 1u) && stream.RangeKnown(0xA012u, 1u) &&
          stream.RangeKnown(0xA016u, 1u));
-    const bool color_disabled =
-        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
-    const u64 raw_cb0_addr =
-        (cb0_known && regs.color_buffers[0]) ? regs.color_buffers[0].Address() : 0;
+    const u64 raw_cb0_addr = cb0_known ? seeded_cb0_addr : 0;
     const u64 cb0_addr =
         (cb0_known && !color_disabled && regs.color_target_mask.GetMask(0) != 0) ? raw_cb0_addr : 0;
     u32 active_color_count = 0;
     if (!color_disabled) {
         for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
-            if (regs.color_target_mask.GetMask(i) != 0 &&
-                (!sliced_fix || stream.clear_state_seen ||
-                 stream.RangeKnown(0xA318u + i * 15u, 5u)) &&
+            const bool slot_known =
+                !sliced_fix || stream.clear_state_seen ||
+                stream.RangeKnown(0xA318u + i * 15u, 5u) || (i == 0 && cb0_seeded_ui);
+            if (regs.color_target_mask.GetMask(i) != 0 && slot_known &&
                 regs.color_buffers[i] && regs.color_buffers[i].Address() != 0) {
                 ++active_color_count;
             }
