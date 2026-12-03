@@ -471,6 +471,12 @@ struct GameThreadCtx {
     u64 last_range_begin = 0;
     u64 last_range_end = 0;
 
+    /// Per-thread UI-phase prediction for `EffectivePassScale` ahead of `bb:GpuComm`.
+    bool predicted_ui_phase = false;
+    bool ui_phase_overridden_by_scene = false;
+    u32 last_env_ui_phase = 0;
+    u64 last_ui_env_frame = 0;
+
     struct Build {
         bool open = false;
         RecordedSpan span{};
@@ -977,8 +983,9 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
 bool PassStateKnown(const DcbStream& stream) noexcept;
 bool TargetFormatsKnown(const DcbStream& stream) noexcept;
 bool IsIndexedDraw(BbCp::Op op) noexcept;
-void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
-                        std::array<float, 2>& out_scale, u32& out_scene_size) noexcept;
+void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv& env,
+                        u64 vs_hash, std::array<float, 2>& out_scale,
+                        u32& out_scene_size) noexcept;
 void FillPassTransform(const Gcn::Regs& regs, const float target_scale[2],
                        Shader::AbiV2::ReadyCompactPassPush& push) noexcept;
 
@@ -1089,7 +1096,8 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
 // emit.cpp
 bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
                const PipelineRenderingFormats& formats, const PassEnv& env,
-               u64 start_addr, const Gcn::Regs& regs) noexcept;
+               u64 start_addr, const Gcn::Regs& regs,
+               const std::array<float, 2>& effective_scale, u32 effective_scene_size) noexcept;
 bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool BeginSecondary(GameThreadCtx& ctx) noexcept;

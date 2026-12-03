@@ -700,7 +700,8 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
                     bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
                     u64 ui_color_addr, u64 ui_depth_addr, u32 ui_guest_width, u32 ui_guest_height,
                     u32 ui_output_width, u32 ui_output_height, bool ui_native_ui,
-                    bool ui_phase_active = false, u8 active_clip_space = 0) noexcept;
+                    bool ui_phase_active = false, u8 active_clip_space = 0,
+                    u64 ui_trigger_vs = 0, bool ui_scaled_session = false) noexcept;
 
 /// Statistics from the execute side (game_vk_execute.cpp).
 void NoteSpanExecuted() noexcept;

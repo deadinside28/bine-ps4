@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/game_vk_pass_scale.h"
 #include "render/game_vk_recorder_internal.h"
+#include "upscale/ui_composition.h"
 
 namespace Vulkan::GameVkDirect {
 namespace Detail {
@@ -1180,8 +1181,9 @@ bool IsIndexedDraw(BbCp::Op op) noexcept {
 
 /// Resolves the `target_scale` and `scene_size` a draw will have at execute time so spans
 /// recorded ahead of `bb:GpuComm` across a scene<->UI pass boundary do not bake a stale scale.
-void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
-                        std::array<float, 2>& out_scale, u32& out_scene_size) noexcept {
+void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv& env,
+                        u64 vs_hash, std::array<float, 2>& out_scale,
+                        u32& out_scene_size) noexcept {
     static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
     static const bool ui_scale_fix = !bb_env_off("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
     const bool color_disabled =
@@ -1216,6 +1218,46 @@ void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
         UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
         (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
          !regs.viewport_control.yscale_enable);
+
+    if (env.ui_phase_active != ctx.last_env_ui_phase) {
+        ctx.last_env_ui_phase = env.ui_phase_active;
+        if (env.ui_phase_active != 0) {
+            ctx.predicted_ui_phase = true;
+            ctx.ui_phase_overridden_by_scene = false;
+        } else {
+            ctx.predicted_ui_phase = false;
+            ctx.ui_phase_overridden_by_scene = false;
+        }
+    } else if (env.frame != ctx.last_ui_env_frame) {
+        ctx.last_ui_env_frame = env.frame;
+        if (env.ui_phase_active == 0) {
+            ctx.predicted_ui_phase = false;
+        }
+    }
+    if (env.scene_size != 0 || active_color_count >= 5u) {
+        ctx.predicted_ui_phase = false;
+        if (env.ui_phase_active != 0) {
+            ctx.ui_phase_overridden_by_scene = true;
+        }
+    }
+    const bool depth_ok =
+        (db_addr == 0) || (env.ui_depth_addr == 0) || (db_addr == env.ui_depth_addr);
+    const bool target_size_ok =
+        env.ui_guest_width == 0 || env.ui_guest_height == 0 ||
+        (target_w >= env.ui_guest_width && target_w < env.ui_guest_width + 8u &&
+         target_h >= env.ui_guest_height && target_h < env.ui_guest_height + 8u);
+    const bool is_ui_trigger_draw =
+        env.ui_output_width != 0 && env.ui_output_height != 0 &&
+        active_color_count <= 1u && cb0_addr != 0 && cb0_addr == env.ui_color_addr && depth_ok &&
+        target_size_ok && vs_hash != 0 &&
+        (vs_hash == env.ui_trigger_vs || UiComposition::MovieShader(vs_hash) ||
+         (env.ui_scaled_session != 0 && native_viewport));
+    if (is_ui_trigger_draw) {
+        ctx.predicted_ui_phase = true;
+        ctx.ui_phase_overridden_by_scene = false;
+        ctx.last_ui_env_frame = env.frame;
+    }
+
     PassScaleInput in{};
     in.cb0_addr = cb0_addr;
     in.raw_cb0_addr = raw_cb0_addr;
@@ -1224,7 +1266,8 @@ void EffectivePassScale(const Gcn::Regs& regs, const PassEnv& env,
     in.target_width = target_w;
     in.target_height = target_h;
     in.native_viewport = native_viewport;
-    in.ui_phase_active = env.ui_phase_active != 0;
+    in.ui_phase_active = (env.ui_phase_active != 0) && !ctx.ui_phase_overridden_by_scene;
+    in.ui_phase_predicted = ctx.predicted_ui_phase;
     in.env_ui_color_addr = env.ui_color_addr;
     in.env_ui_depth_addr = env.ui_depth_addr;
     in.env_ui_guest_width = env.ui_guest_width;

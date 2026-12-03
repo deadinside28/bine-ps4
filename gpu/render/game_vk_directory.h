@@ -247,11 +247,13 @@ struct PassEnv {
     u32 ui_output_height = 0;
     u32 ui_native_ui = 0;
     u32 ui_phase_active = 0;
+    u64 ui_trigger_vs = 0;
+    u32 ui_scaled_session = 0;
     u32 configured_scene_size = 0;
-    u32 configured_scene_pad = 0;
     float configured_scene_scale[2] = {1.0f, 1.0f};
     u8 active_clip_space = 0;
     u8 clip_space_pad[3]{};
+    u32 env_tail_pad = 0;
     DynamicDeviceCaps caps{};
 };
 

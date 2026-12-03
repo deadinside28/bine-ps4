@@ -6,7 +6,8 @@ namespace Vulkan::GameVkDirect::Detail {
 
 bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
                const PipelineRenderingFormats& formats, const PassEnv& env,
-               u64 start_addr, const Gcn::Regs& regs) noexcept {
+               u64 start_addr, const Gcn::Regs& regs,
+               const std::array<float, 2>& effective_scale, u32 effective_scene_size) noexcept {
     RecordedSpan& span = ctx.build.span;
     span = {};
     span.start_addr = start_addr;
@@ -23,9 +24,6 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     span.gpu_write_seq = g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0;
     span.published = &pub;
     span.prim_topology = u32(regs.primitive_type);
-    std::array<float, 2> effective_scale{};
-    u32 effective_scene_size = 0;
-    EffectivePassScale(regs, env, effective_scale, effective_scene_size);
     span.recorded_target_scale = effective_scale;
     span.jitter_scene = env.jitter_scene;
     span.jitter_ndc = {env.jitter_ndc[0], env.jitter_ndc[1]};
@@ -1476,9 +1474,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
     }
 
+    const u64 draw_vs_hash =
+        (pub->pipeline != nullptr)
+            ? pub->pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash
+            : 0u;
     std::array<float, 2> effective_scale{};
     u32 effective_scene_size = 0;
-    EffectivePassScale(*effective, env, effective_scale, effective_scene_size);
+    EffectivePassScale(ctx, *effective, env, draw_vs_hash, effective_scale, effective_scene_size);
 
     // A span is one pass instance: everything the executor re-checks must still name it. The
     // invalidation epoch is deliberately absent: a bump only stales the rows, and
@@ -1547,7 +1549,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 stream.preamble.dwords != 0 && stream.preamble.end_addr == packet_addr;
             const u64 span_start = use_preamble ? stream.preamble.start_addr : packet_addr;
             const u32 preamble_first_word = use_preamble ? stream.preamble.first_word : 0u;
-            if (!BeginSpan(ctx, *pub, formats, env, span_start, *effective)) {
+            if (!BeginSpan(ctx, *pub, formats, env, span_start, *effective, effective_scale,
+                           effective_scene_size)) {
                 stream.preamble.Clear();
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }

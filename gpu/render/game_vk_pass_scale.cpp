@@ -47,7 +47,8 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
              (in.cb0_addr == 0 && in.db_addr != 0 &&
               (in.db_addr == in.env_ui_depth_addr || in.raw_cb0_addr == in.env_ui_color_addr)));
     } else if (in.env_ui_output_width != 0 && in.env_ui_output_height != 0 &&
-               in.active_color_count <= 1u) {
+               in.active_color_count <= 1u &&
+               (in.ui_phase_active || in.ui_phase_predicted)) {
         // Mirror ApplyTargetRedirect's exact redirect cancellation rules:
         // 1) Depth-only passes (cb0_addr == 0) are UI targets ONLY when db_addr matches
         //    env_ui_depth_addr (never via stale raw_cb0_addr left in CB_COLOR0_BASE).

@@ -1218,11 +1218,14 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         PipelineRenderingFormats key_formats{};
         FillPipelineRenderingFormats(instance, pipeline->GetGraphicsKey(), key_formats);
         const auto& ds = state.depth_stencil_attachment;
-        const bool no_live_depth =
-            ds.has_depth == 0 && ds.has_stencil == 0 && !regs.depth_control.depth_enable &&
-            !regs.depth_control.stencil_enable && !regs.depth_control.depth_bounds_enable;
+        const bool no_live_depth = ds.has_depth == 0 && ds.has_stencil == 0;
+        const bool no_key_depth =
+            key_formats.depth_format == vk::Format::eUndefined &&
+            key_formats.stencil_format == vk::Format::eUndefined &&
+            !regs.depth_control.depth_enable && !regs.depth_control.stencil_enable &&
+            !regs.depth_control.depth_bounds_enable;
         const bool allow_empty = GameVkDirect::DepthOnlyFmtEnabled();
-        bool color_match = no_live_depth &&
+        bool color_match = (no_live_depth || no_key_depth) &&
                            (allow_empty || live_formats.num_color_attachments > 0) &&
                            live_formats.num_color_attachments ==
                                key_formats.num_color_attachments &&
@@ -2579,7 +2582,11 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
         b_pass_pixel_jitter[0] != 0.0f || b_pass_pixel_jitter[1] != 0.0f;
     const std::array<float, 2> published_jitter =
         jitter_scene ? b_pass_jitter_ndc : std::array<float, 2>{};
-    const bool ui_phase_active = upscaler != nullptr && upscaler->Enabled() && upscaler->InUiPhase();
+    const bool ui_phase_active =
+        (upscaler != nullptr && upscaler->Enabled() && upscaler->InUiPhase()) ||
+        (inf_taa_fsr != nullptr && inf_taa_fsr->Enabled() && inf_taa_fsr->Active());
+    const u64 ui_trigger_vs = upscaler != nullptr ? upscaler->UiTriggerVs() : 0u;
+    const bool ui_scaled_session = upscaler != nullptr && upscaler->IsScaled();
     const u8 active_clip_space = static_cast<u8>(Regs().clipper_control.clip_space);
     GameVkDirect::PublishDrawEnv(
         instance, scheduler, pipeline_cache.GetProfile().sparse_page_shift,
@@ -2588,7 +2595,7 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
         ui_redirect_env.color_addr, ui_redirect_env.depth_addr, ui_redirect_env.guest_width,
         ui_redirect_env.guest_height, ui_redirect_env.output_width,
         ui_redirect_env.output_height, ui_redirect_env.native_ui, ui_phase_active,
-        active_clip_space);
+        active_clip_space, ui_trigger_vs, ui_scaled_session);
 }
 
 bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,

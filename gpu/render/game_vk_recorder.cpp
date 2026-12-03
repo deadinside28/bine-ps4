@@ -3007,7 +3007,8 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
                     bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
                     u64 ui_color_addr, u64 ui_depth_addr, u32 ui_guest_width, u32 ui_guest_height,
                     u32 ui_output_width, u32 ui_output_height, bool ui_native_ui,
-                    bool ui_phase_active, u8 active_clip_space) noexcept {
+                    bool ui_phase_active, u8 active_clip_space, u64 ui_trigger_vs,
+                    bool ui_scaled_session) noexcept {
     (void)scheduler;
     if (!g_initialized.load(std::memory_order_acquire)) {
         return;
@@ -3054,6 +3055,8 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
     env.ui_output_height = ui_output_height;
     env.ui_native_ui = ui_native_ui ? 1u : 0u;
     env.ui_phase_active = ui_phase_active ? 1u : 0u;
+    env.ui_trigger_vs = ui_trigger_vs;
+    env.ui_scaled_session = ui_scaled_session ? 1u : 0u;
     env.configured_scene_size =
         scene_size != 0 ? scene_size : g_last_scene_size.load(std::memory_order_relaxed);
     env.configured_scene_scale[0] =

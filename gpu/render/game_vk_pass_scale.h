@@ -25,6 +25,8 @@ struct PassScaleInput {
     bool native_viewport = false;
     /// True when the upscaler is currently in its UI phase for this frame.
     bool ui_phase_active = false;
+    /// True when the recorder predicted the UI phase has started ahead of `bb:GpuComm`.
+    bool ui_phase_predicted = false;
 
     std::uint64_t env_ui_color_addr = 0;
     std::uint64_t env_ui_depth_addr = 0;

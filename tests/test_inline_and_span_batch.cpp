@@ -79,8 +79,8 @@ void TestEffectivePassScale() {
               "1a: legacy rollback preserves pre-fix behaviour");
     }
 
-    // 1b. Pass into ui_color_addr recorded ahead of bb:GpuComm (!ui_phase_active) still resolves
-    //     UI redirect scale (GXWorker runs ahead of bb:GpuComm's UI phase transition).
+    // 1b. Pass into ui_color_addr recorded ahead of bb:GpuComm (!ui_phase_active) resolves
+    //     UI redirect scale when ui_phase_predicted is true, and 1x1 before UI phase begins.
     {
         PassScaleInput in{};
         in.cb0_addr = 0x10000000ull;
@@ -90,6 +90,7 @@ void TestEffectivePassScale() {
         in.target_width = 960;
         in.target_height = 540;
         in.ui_phase_active = false;
+        in.ui_phase_predicted = false;
         in.env_ui_color_addr = 0x10000000ull;
         in.env_ui_depth_addr = 0x11000000ull;
         in.env_ui_guest_width = 960;
@@ -99,9 +100,16 @@ void TestEffectivePassScale() {
         in.env_scene_size = PackSize(960, 540);
         in.env_target_scale = {1.0f, 1.0f};
 
+        const PassScaleOutput pre_ui = ResolveEffectivePassScale(in);
+        Check(Near(pre_ui.scale[0], 1.0f) && Near(pre_ui.scale[1], 1.0f),
+              "1b: pre-UI pass into ui_color_addr before UI phase gets 1x1 scale");
+        Check(pre_ui.scene_size == PackSize(960, 540),
+              "1b: pre-UI pass matching scene size keeps scene_size");
+
+        in.ui_phase_predicted = true;
         const PassScaleOutput out = ResolveEffectivePassScale(in);
         Check(Near(out.scale[0], 2.0f) && Near(out.scale[1], 2.0f),
-              "1b: UI pass recorded before bb:GpuComm ui_phase_active gets UI scale");
+              "1b: UI pass recorded before bb:GpuComm ui_phase_active gets UI scale when predicted");
         Check(out.scene_size == 0u,
               "1b: UI pass clears scene_size");
     }
@@ -389,12 +397,13 @@ MockStaticsResult EvalMockStatics(const MockStaticsState& st) noexcept {
     const bool snap_s_on = (st.snap_s_info & 0x1u) != 0 && st.snap_s_base != 0;
     const bool eff_s_on = (st.shadow_s_info & 0x1u) != 0 && st.shadow_s_base != 0;
     const u32 eff_depth_ctl = st.writes_depth_ctl ? st.shadow_depth_ctl : st.snap_depth_ctl;
-    const bool eff_stencil_en = (eff_depth_ctl & 0x1u) != 0;
-    const bool eff_depth_en = (eff_depth_ctl & 0x2u) != 0;
-    const bool eff_bounds_en = (eff_depth_ctl & 0x8u) != 0;
+    const bool eff_stencil_en = eff_s_on && ((eff_depth_ctl & 0x1u) != 0);
+    const bool eff_depth_en = eff_z_on && ((eff_depth_ctl & 0x2u) != 0);
+    const bool eff_bounds_en = (eff_z_on || eff_s_on) && ((eff_depth_ctl & 0x8u) != 0);
     const bool unused_depth_ok = st.unused_depth_match_flag && st.unused_attachments_cap &&
-                                 snap_z_on && !eff_z_on && !eff_s_on && !eff_depth_en &&
-                                 !eff_stencil_en && !eff_bounds_en;
+                                 ((snap_z_on && !eff_z_on && !eff_s_on) ||
+                                  (!snap_z_on && !snap_s_on && eff_z_on)) &&
+                                 !eff_depth_en && !eff_stencil_en && !eff_bounds_en;
     if (st.writes_z_info && ((st.shadow_z_info & 0xFu) != (st.snap_z_info & 0xFu))) {
         const bool samples_matter =
             (snap_s_on || eff_s_on) && ((st.shadow_z_info & 0xCu) != (st.snap_z_info & 0xCu));
@@ -444,10 +453,28 @@ void TestStaticsRelaxation() {
         Check(EvalMockStatics(st) == MockStaticsResult::Ok,
               "3b: DB_Z_INFO=0 with tests off and unused_attachments passes");
 
-        // Enabling depth_enable (bit 1) MUST reject with DbZInfoActive.
+        // Stale depth_enable=1 when DB_Z_INFO=0 (!eff_z_on) still passes because depth test is inactive.
         st.shadow_depth_ctl = 0x2u;
-        Check(EvalMockStatics(st) == MockStaticsResult::DbZInfoActive,
-              "3b: DB_Z_INFO=0 with depth_enable=1 rejects DbZInfoActive");
+        Check(EvalMockStatics(st) == MockStaticsResult::Ok,
+              "3b: DB_Z_INFO=0 with stale depth_enable=1 still passes");
+
+        // Symmetric case: !snap_z_on with live eff_z_on=true and depth_enable=0 passes, depth_enable=1 rejects.
+        MockStaticsState sym{};
+        sym.snap_z_info = 0u;
+        sym.snap_z_base = 0u;
+        sym.shadow_z_info = 0x3u;
+        sym.shadow_z_base = 0x500000u;
+        sym.writes_z_info = true;
+        sym.writes_z_base = true;
+        sym.writes_depth_ctl = true;
+        sym.shadow_depth_ctl = 0u;
+        sym.unused_attachments_cap = true;
+        sym.unused_depth_match_flag = true;
+        Check(EvalMockStatics(sym) == MockStaticsResult::Ok,
+              "3b: !snap_z_on with live depth and tests off passes");
+        sym.shadow_depth_ctl = 0x2u;
+        Check(EvalMockStatics(sym) == MockStaticsResult::DbZInfoActive,
+              "3b: !snap_z_on with live depth and depth_enable=1 rejects DbZInfoActive");
 
         // Disabling unused_attachments capability MUST reject with DbZInfoActive.
         st.shadow_depth_ctl = 0u;

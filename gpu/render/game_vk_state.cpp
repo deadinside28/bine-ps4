@@ -562,12 +562,13 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     const bool eff_s_on = (shadow.reg_array[0xA011] & 0x1u) != 0 && eff_s_base != 0;
     const u32 eff_depth_ctl =
         writes(0xA200) ? shadow.reg_array[0xA200] : SnapshotWord(snap, 0xA200);
-    const bool eff_stencil_en = (eff_depth_ctl & 0x1u) != 0;
-    const bool eff_depth_en = (eff_depth_ctl & 0x2u) != 0;
-    const bool eff_bounds_en = (eff_depth_ctl & 0x8u) != 0;
+    const bool eff_stencil_en = eff_s_on && ((eff_depth_ctl & 0x1u) != 0);
+    const bool eff_depth_en = eff_z_on && ((eff_depth_ctl & 0x2u) != 0);
+    const bool eff_bounds_en = (eff_z_on || eff_s_on) && ((eff_depth_ctl & 0x8u) != 0);
     const bool unused_depth_ok = UnusedDepthMatchEnabled() && g_dynamic_caps.unused_attachments &&
-                                 snap_z_on && !eff_z_on && !eff_s_on && !eff_depth_en &&
-                                 !eff_stencil_en && !eff_bounds_en;
+                                 ((snap_z_on && !eff_z_on && !eff_s_on) ||
+                                  (!snap_z_on && !snap_s_on && eff_z_on)) &&
+                                 !eff_depth_en && !eff_stencil_en && !eff_bounds_en;
     if (writes(0xA010)) { // DB_Z_INFO
         const u32 z_mask = statics_ext ? 0xFu : ~0u;
         if ((shadow.reg_array[0xA010] & z_mask) != (snap_z_info & z_mask)) {
