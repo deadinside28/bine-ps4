@@ -198,6 +198,14 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept;
 bool IsLibSetReg(u64 guest_write_addr) noexcept;
 bool ConsumeLibSetReg(u64 guest_write_addr) noexcept;
 
+/// Flushes per-thread libGnm ticket rings once on entry and suppresses redundant per-miss flushes
+/// inside `IsLibSetReg` / `ConsumeLibSetReg` for the duration of a submission scan/assembly.
+struct ScopedTicketScan {
+    bool prev = false;
+    explicit ScopedTicketScan(bool active = true) noexcept;
+    ~ScopedTicketScan();
+};
+
 /// True when the variant was not in the table (a new address, program hash or stage state); a
 /// republish of one the table already holds writes the same words and answers false. The caller
 /// uses it to move the program's Ready publication generation (BB_V2_READY_PLAIN_UPGRADE).

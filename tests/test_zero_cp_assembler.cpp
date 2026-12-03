@@ -3819,6 +3819,53 @@ int main() {
         assert(plan.inline_uncovered_draws == 0u);
         assert(plan.ops.empty());
     }
+    {
+        // Regression test (A.5.8): mutable nested IndirectBuffer after an unmet WaitRegMem must be
+        // rejected with UnmetWaitLabel BEFORE reading nested IB memory!
+        struct MockIbWaitMem {
+            u32 label_word = 0u;
+            std::vector<u32> nested_ib;
+        } mock_mem;
+        EmitPkt(mock_mem.nested_ib, Op::DrawIndexAuto, {3u, 0u});
+        constexpr u64 label_va = 0x500000ull; // 40-bit Orbis guest VA
+        constexpr u64 ib_va = 0x600000ull;
+        std::vector<u32> dcb;
+        // WaitRegMem: mem-space=1 (bit 4), func=3 (equal), poll addr, ref=1, mask=0xFFFFFFFF, interval=4
+        EmitPkt(dcb, Op::WaitRegMem,
+                {0x12u, u32(label_va), u32(label_va >> 32), 1u, 0xFFFFFFFFu, 4u});
+        EmitPkt(dcb, Op::IndirectBuffer,
+                {u32(ib_va), u32(ib_va >> 32), u32(mock_mem.nested_ib.size())});
+        ZeroCpCeState ce{};
+        AssembleOptions opts{};
+        opts.require_hook_records = false;
+        opts.allow_indirect_buffers = true;
+        opts.reject_unmet_waits = true;
+        opts.mem_cb.read_ctx = &mock_mem;
+        opts.mem_cb.read_bytes = [](void* ctx, u64 va, void* dst, std::size_t len) noexcept -> bool {
+            auto* m = static_cast<MockIbWaitMem*>(ctx);
+            if (va == 0x500000ull && len == sizeof(u32)) {
+                std::memcpy(dst, &m->label_word, sizeof(u32));
+                return true;
+            }
+            if (va == 0x600000ull && len == m->nested_ib.size() * sizeof(u32)) {
+                std::memcpy(dst, m->nested_ib.data(), len);
+                return true;
+            }
+            return false;
+        };
+        opts.mem_cb.is_read_only = [](void*, u64, std::size_t) noexcept -> bool { return false; };
+        AssembledSubmissionPlan plan{};
+        AssembleSubmissionPlan(0x300000ull, dcb, {}, {}, {}, ce, opts, plan);
+        assert(!plan.Covered());
+        assert(plan.uncovered == UncoveredReason::UnmetWaitLabel);
+
+        // Proven read-only nested IB after unmet WaitRegMem IS allowed:
+        opts.mem_cb.is_read_only = [](void*, u64, std::size_t) noexcept -> bool { return true; };
+        opts.allow_inline_draws = true;
+        AssembledSubmissionPlan plan_ro{};
+        AssembleSubmissionPlan(0x300000ull, dcb, {}, {}, {}, ce, opts, plan_ro);
+        assert(plan_ro.Covered());
+    }
     std::puts("PASS: zero-cp-assembler-test");
     return 0;
 }

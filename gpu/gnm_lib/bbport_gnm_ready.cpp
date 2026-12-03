@@ -530,18 +530,26 @@ void FlushAllLibTicketSlots() noexcept {
     }
 }
 
+constinit thread_local bool tls_lib_ticket_slot_destroyed = false;
+
 [[gnu::noinline]] LibTicketThreadSlot* AcquireLibTicketSlotSlow() noexcept {
+    if (tls_lib_ticket_slot_destroyed) [[unlikely]] {
+        return nullptr;
+    }
     struct SlotExitGuard {
         LibTicketThreadSlot* slot = nullptr;
         ~SlotExitGuard() {
+            tls_lib_ticket_slot_destroyed = true;
             if (slot != nullptr) {
                 DrainLibTicketSlot(*slot);
-                const u64 calls = slot->producer_calls.exchange(0, std::memory_order_relaxed);
+                const u64 calls = slot->producer_calls.load(std::memory_order_relaxed);
                 if (calls != 0) {
                     g_lib_set_regs.fetch_add(calls, std::memory_order_relaxed);
+                    slot->producer_calls.store(0, std::memory_order_relaxed);
                 }
                 tls_lib_ticket_slot = nullptr;
                 slot->in_use.store(false, std::memory_order_release);
+                slot = nullptr;
             }
         }
     };
@@ -550,19 +558,21 @@ void FlushAllLibTicketSlots() noexcept {
         LibTicketThreadSlot* slot = g_lib_ticket_pool[i].load(std::memory_order_acquire);
         if (slot == nullptr) {
             auto* fresh = new LibTicketThreadSlot{};
+            fresh->in_use.store(true, std::memory_order_relaxed);
             LibTicketThreadSlot* expected = nullptr;
             if (g_lib_ticket_pool[i].compare_exchange_strong(
                     expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                slot = fresh;
                 u32 prev = g_lib_ticket_slot_bound.load(std::memory_order_relaxed);
                 while (prev < i + 1u &&
                        !g_lib_ticket_slot_bound.compare_exchange_weak(
                            prev, i + 1u, std::memory_order_release, std::memory_order_relaxed)) {
                 }
-            } else {
-                delete fresh;
-                slot = expected;
+                tls_lib_ticket_slot = fresh;
+                guard.slot = fresh;
+                return fresh;
             }
+            delete fresh;
+            slot = expected;
         }
         if (!slot->in_use.exchange(true, std::memory_order_acq_rel)) {
             tls_lib_ticket_slot = slot;
@@ -2305,11 +2315,6 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept {
                 std::memory_order_relaxed);
             const u64 wseq = slot->write_seq.load(std::memory_order_relaxed);
             u64 rseq = slot->read_seq.load(std::memory_order_acquire);
-            if (wseq != rseq &&
-                slot->entries[(wseq - 1u) & kLibTicketRingMask].load(std::memory_order_relaxed) ==
-                    addr) {
-                return;
-            }
             if (wseq - rseq >= kLibTicketRingCap) [[unlikely]] {
                 DrainLibTicketSlot(*slot);
                 rseq = slot->read_seq.load(std::memory_order_acquire);
@@ -2355,6 +2360,19 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept {
     }
 }
 
+ScopedTicketScan::ScopedTicketScan(bool active) noexcept : prev{tls_in_lib_ticket_scan} {
+    if (active) {
+        if (LibTicketOptEnabled() && g_lib_ticket_slot_bound.load(std::memory_order_acquire) != 0) {
+            FlushAllLibTicketSlots();
+        }
+        tls_in_lib_ticket_scan = true;
+    }
+}
+
+ScopedTicketScan::~ScopedTicketScan() {
+    tls_in_lib_ticket_scan = prev;
+}
+
 bool IsLibSetReg(u64 guest_write_addr) noexcept {
     const u64 addr = guest_write_addr & kAddressMask;
     if (addr == 0) {
@@ -2366,7 +2384,8 @@ bool IsLibSetReg(u64 guest_write_addr) noexcept {
             return true;
         }
     }
-    if (LibTicketOptEnabled() && g_lib_ticket_slot_bound.load(std::memory_order_acquire) != 0) {
+    if (!tls_in_lib_ticket_scan && LibTicketOptEnabled() &&
+        g_lib_ticket_slot_bound.load(std::memory_order_acquire) != 0) {
         FlushAllLibTicketSlots();
         for (u32 w = 0; w < kLibWays; ++w) {
             if (bucket.addrs[w].load(std::memory_order_acquire) == addr) {

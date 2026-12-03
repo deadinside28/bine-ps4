@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "memory/chunk_epoch.h"
 #include "render/game_vk_recorder_internal.h"
 
 namespace Vulkan::GameVkDirect::Detail {
@@ -1543,6 +1544,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         }
         if (!ctx.build.open) {
+            const u64 neg_sig =
+                ComputeSpanNegCacheSig(*pub, HashRenderingFormats(formats), effective_scale,
+                                       effective_scene_size, *effective);
+            if (ShouldSkipNegCachedSpan(neg_sig)) {
+                stream.preamble.Clear();
+                return reject_fate(ZeroAbInlineReason::RecOther);
+            }
             const bool use_preamble =
                 (RangeSkipEnabled() ||
                  (SpanOccEdgeFixEnabled() && !stream.preamble.occlusion_events.empty())) &&
@@ -1554,6 +1562,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 stream.preamble.Clear();
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }
+            ctx.build.span.negcache_sig = neg_sig;
             if (use_preamble) {
                 ctx.build.span.preamble_regs_delta = std::move(stream.preamble.writes);
                 for (const auto& [word, value] : ctx.build.span.preamble_regs_delta) {
@@ -1906,37 +1915,158 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                          reinterpret_cast<u8*>(dst_row) +
                                          Shader::AbiV2::ReadyGpuRowExtOffset(false))
                                    : nullptr;
-                    if (draw_cache_opt) {
-                        if (typed_hw || verify_prep) {
-                            dst_row->pull.fill({});
+                    const bool tpl_ext_on = TemplateExtEnabled();
+                    const u64 cur_cpu_epoch =
+                        BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+                    const u64 cur_gpu_ver =
+                        g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0ull;
+                    const auto masked_ud_eq = [](std::span<const u32> live,
+                                                 const std::array<u32, 16>& ref,
+                                                 u16 mask) noexcept -> bool {
+                        u32 m = mask;
+                        while (m != 0u) {
+                            const u32 s = u32(std::countr_zero(m));
+                            m &= m - 1u;
+                            const u32 lv = s < live.size() ? live[s] : 0u;
+                            if (lv != ref[s]) {
+                                return false;
+                            }
                         }
-                        if (ext != nullptr) {
-                            std::memset(ext, 0, sizeof(*ext));
+                        return true;
+                    };
+                    const auto compute_used_ud_masks = [](const Pipeline& pipe, bool want_pull,
+                                                          u16& out_vs, u16& out_ps) noexcept {
+                        auto stage_mask = [&](u32 stage) noexcept -> u16 {
+                            u16 m = 0;
+                            u32 roots = u32(pipe.ReadyRootMask(stage)) & 0xFFFFu;
+                            while (roots != 0u) {
+                                const u32 r = u32(std::countr_zero(roots));
+                                roots &= roots - 1u;
+                                m |= (r < 15u) ? u16(3u << r) : u16(1u << 15);
+                            }
+                            for (const auto& ns : pipe.ReadyNestedSrts(stage)) {
+                                if (ns.bytes != 0 && ns.root < 15u) {
+                                    m |= u16(3u << ns.root);
+                                }
+                            }
+                            for (const auto& desc : pipe.V2Descriptors(stage)) {
+                                if (desc.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                                    continue;
+                                }
+                                const u32 dwords = std::min<u32>(desc.dwords, 8u);
+                                for (u32 i = 0; i < dwords; ++i) {
+                                    const u32 src = desc.source[i];
+                                    if ((desc.table_mask & (1u << i)) != 0u) {
+                                        if (src < 15u) {
+                                            m |= u16(3u << src);
+                                        }
+                                    } else if (src < 16u) {
+                                        m |= u16(1u << src);
+                                    }
+                                }
+                            }
+                            return m;
+                        };
+                        out_vs = stage_mask(u32(Shader::SwStage::Vertex));
+                        out_ps = stage_mask(u32(Shader::SwStage::Fragment));
+                        if (want_pull && !pipe.IsCompute() && pipe.VertexPulled()) {
+                            const auto& fetch =
+                                static_cast<const GraphicsPipeline&>(pipe).GetFetchShader();
+                            if (fetch.has_value()) {
+                                const std::size_t n = std::min<std::size_t>(
+                                    fetch->attributes.size(),
+                                    Shader::AbiV2::ReadyFlatPullAttrCount);
+                                for (std::size_t i = 0; i < n; ++i) {
+                                    const u32 b = fetch->attributes[i].sgpr_base;
+                                    if (b >= 15u) {
+                                        break;
+                                    }
+                                    out_vs |= u16(3u << b);
+                                }
+                            }
                         }
-                    } else {
-                        std::memset(dst_row, 0, row_bytes);
-                    }
+                    };
+                    auto& tpl = ctx.prep_row_template;
                     const bool can_reuse_template =
-                        PrepTemplateEnabled() && !typed_hw && ext == nullptr && !verify_prep &&
-                        ctx.prep_row_template.valid &&
-                        ctx.prep_row_template.pipeline == draw_pipeline &&
-                        ctx.prep_row_template.stream_serial == stream.serial &&
-                        (stream.dirty_flags & (DirtyFlags::kPrograms | DirtyFlags::kAuxUd)) == 0u &&
-                        stream.dirty_vs_ud_slots == 0u && stream.dirty_ps_ud_slots == 0u;
+                        PrepTemplateEnabled() && !verify_prep && tpl.valid &&
+                        tpl.pipeline == draw_pipeline && tpl.stream_serial == stream.serial &&
+                        (tpl_ext_on
+                             ? (tpl.has_typed_hw == typed_hw &&
+                                tpl.has_ext == (ext != nullptr) &&
+                                tpl.resolve_snapshot == cur_snapshot &&
+                                tpl.inv_epoch == cur_inv &&
+                                tpl.table_epoch == env.table_epoch &&
+                                tpl.cpu_change_epoch == cur_cpu_epoch &&
+                                tpl.gpu_written_ver == cur_gpu_ver &&
+                                (stream.dirty_flags &
+                                 (DirtyFlags::kPrograms | DirtyFlags::kAuxUd)) == 0u &&
+                                masked_ud_eq(vs_ud, tpl.vs_ud, tpl.used_vs_mask) &&
+                                masked_ud_eq(ps_ud, tpl.ps_ud, tpl.used_ps_mask))
+                             : (!typed_hw && ext == nullptr &&
+                                (stream.dirty_flags &
+                                 (DirtyFlags::kPrograms | DirtyFlags::kAuxUd)) == 0u &&
+                                stream.dirty_vs_ud_slots == 0u &&
+                                stream.dirty_ps_ud_slots == 0u));
                     if (can_reuse_template) {
-                        std::memcpy(&dst_row->flat, &ctx.prep_row_template.row.flat,
-                                    sizeof(dst_row->flat));
+                        if (!draw_cache_opt) {
+                            std::memset(dst_row, 0, row_bytes);
+                        }
+                        std::memcpy(&dst_row->flat, &tpl.row.flat, sizeof(dst_row->flat));
+                        if (tpl_ext_on) {
+                            if (typed_hw) {
+                                dst_row->pull = tpl.row.pull;
+                            }
+                            if (ext != nullptr) {
+                                std::memcpy(ext, &tpl.ext, sizeof(*ext));
+                            }
+                        }
                     } else {
+                        if (draw_cache_opt) {
+                            if (typed_hw || verify_prep) {
+                                dst_row->pull.fill({});
+                            }
+                            if (ext != nullptr) {
+                                std::memset(ext, 0, sizeof(*ext));
+                            }
+                        } else {
+                            std::memset(dst_row, 0, row_bytes);
+                        }
                         (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
                                                     dst_row->flat, pull, false, ext);
-                        if (PrepTemplateEnabled() && !typed_hw && ext == nullptr && !verify_prep) {
-                            std::memcpy(&ctx.prep_row_template.row.flat, &dst_row->flat,
-                                        sizeof(dst_row->flat));
-                            ctx.prep_row_template.pipeline = draw_pipeline;
-                            ctx.prep_row_template.stream_serial = stream.serial;
-                            ctx.prep_row_template.valid = true;
+                        if (PrepTemplateEnabled() && !verify_prep &&
+                            (tpl_ext_on || (!typed_hw && ext == nullptr))) {
+                            std::memcpy(&tpl.row.flat, &dst_row->flat, sizeof(dst_row->flat));
+                            if (tpl_ext_on) {
+                                if (typed_hw) {
+                                    tpl.row.pull = dst_row->pull;
+                                }
+                                if (ext != nullptr) {
+                                    std::memcpy(&tpl.ext, ext, sizeof(*ext));
+                                }
+                                if (tpl.pipeline != draw_pipeline ||
+                                    tpl.has_typed_hw != typed_hw) {
+                                    compute_used_ud_masks(*draw_pipeline, typed_hw,
+                                                          tpl.used_vs_mask, tpl.used_ps_mask);
+                                }
+                                tpl.has_typed_hw = typed_hw;
+                                tpl.has_ext = (ext != nullptr);
+                                tpl.resolve_snapshot = cur_snapshot;
+                                tpl.inv_epoch = cur_inv;
+                                tpl.table_epoch = env.table_epoch;
+                                tpl.cpu_change_epoch = cur_cpu_epoch;
+                                tpl.gpu_written_ver = cur_gpu_ver;
+                                tpl.vs_ud.fill(0u);
+                                tpl.ps_ud.fill(0u);
+                                std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), tpl.vs_ud.size()),
+                                            tpl.vs_ud.begin());
+                                std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), tpl.ps_ud.size()),
+                                            tpl.ps_ud.begin());
+                            }
+                            tpl.pipeline = draw_pipeline;
+                            tpl.stream_serial = stream.serial;
+                            tpl.valid = true;
                         } else {
-                            ctx.prep_row_template.valid = false;
+                            tpl.valid = false;
                         }
                     }
                     finish_host_row(*dst_row, VerifyRowsBaseBda(), slot, row_bytes);

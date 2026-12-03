@@ -497,7 +497,11 @@ ComputeDispatchCache::Entry* ComputeDispatchCache::Lookup(
 
 void ComputeDispatchCache::ApplyScalarPushUpdates(Entry& entry, const std::array<u32, 16>& cur_ud,
                                                   u16 changed_ud_mask) noexcept {
-    u32 to_update = u32(changed_ud_mask & entry.scalar_ud_mask);
+    (void)changed_ud_mask;
+    // Update all scalar push-constant slots of `entry`: `DirtyTracker` tracks the last dispatched
+    // UD vector globally across entries, so A -> B -> A can arrive with `changed_ud_mask == 0`
+    // while `entry.push_bytes` still holds A's older scalar values.
+    u32 to_update = u32(entry.scalar_ud_mask);
     while (to_update != 0) {
         const u32 slot = static_cast<u32>(__builtin_ctz(to_update));
         to_update &= to_update - 1u;

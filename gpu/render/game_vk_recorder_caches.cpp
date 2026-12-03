@@ -313,6 +313,296 @@ void BindSpansForSubmit(u64 guest_dcb_addr, u32 dwords, u64 submit_stamp) noexce
     }
 }
 
+} // namespace Detail
+
+bool SpanPoolOptEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SPAN_POOL_OPT");
+    return enabled;
+}
+
+bool SpanNegCacheEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SPAN_NEGCACHE");
+    return enabled;
+}
+
+bool Shadow1PassEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SHADOW_1PASS");
+    return enabled;
+}
+
+bool TemplateExtEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_TEMPLATE_EXT");
+    return enabled;
+}
+
+namespace Detail {
+
+namespace {
+
+constexpr std::size_t kMaxPooledSpans = 256;
+constexpr std::size_t kMaxHeapSpans = 64;
+constexpr std::size_t kMaxPooledSubmitLists = 32;
+
+std::mutex g_span_pool_mutex;
+std::vector<RecordedSpan> g_span_pool;
+std::vector<RecordedSpan*> g_heap_span_pool;
+std::vector<SubmitSpanList*> g_submit_list_pool;
+std::atomic<u64> g_publish_seq{0};
+
+[[nodiscard]] bool HasPooledCapacity(const RecordedSpan& sp) noexcept {
+    return sp.slot_chunks.capacity() != 0 || sp.final_regs_delta.capacity() != 0 ||
+           sp.ready_reads.capacity() != 0 || sp.upscaler_draws.capacity() != 0 ||
+           sp.in_place_ranges.capacity() != 0 || sp.zero_cp_summary.reg_deltas.capacity() != 0;
+}
+
+constexpr u32 kNegCacheSets = 128;
+constexpr u32 kNegCacheWays = 2;
+constexpr u32 kNegCacheStrikeThreshold = 3;
+constexpr u64 kNegCacheProbeIntervalFrames = 64;
+
+struct SpanNegCacheSlot {
+    std::atomic<u64> sig{0};
+    std::atomic<u64> epoch{0};
+    std::atomic<u32> strikes{0};
+    std::atomic<u64> last_probe_frame{0};
+};
+
+std::array<SpanNegCacheSlot, kNegCacheSets * kNegCacheWays> g_span_negcache{};
+std::atomic<u64> g_scale_scene_epoch{1};
+
+[[nodiscard]] inline u32 NegCacheSetIdx(u64 sig) noexcept {
+    u64 h = sig * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 32;
+    return u32(h) & (kNegCacheSets - 1u);
+}
+
+} // namespace
+
+void AcquirePooledSpan(RecordedSpan& dst) noexcept {
+    if (!SpanPoolOptEnabled()) {
+        dst = RecordedSpan{};
+        return;
+    }
+    if (HasPooledCapacity(dst)) {
+        dst.ResetForReuse();
+        return;
+    }
+    std::scoped_lock lk{g_span_pool_mutex};
+    if (!g_span_pool.empty()) {
+        dst = std::move(g_span_pool.back());
+        g_span_pool.pop_back();
+        dst.ResetForReuse();
+        return;
+    }
+    dst.ResetForReuse();
+}
+
+void RecyclePooledSpan(RecordedSpan&& src) noexcept {
+    if (!SpanPoolOptEnabled() || !HasPooledCapacity(src)) {
+        return;
+    }
+    src.ResetForReuse();
+    std::scoped_lock lk{g_span_pool_mutex};
+    if (g_span_pool.size() < kMaxPooledSpans) {
+        g_span_pool.push_back(std::move(src));
+    }
+}
+
+RecordedSpan* AcquireHeapSpanImpl() noexcept {
+    if (SpanPoolOptEnabled()) {
+        std::scoped_lock lk{g_span_pool_mutex};
+        if (!g_heap_span_pool.empty()) {
+            RecordedSpan* sp = g_heap_span_pool.back();
+            g_heap_span_pool.pop_back();
+            sp->ResetForReuse();
+            return sp;
+        }
+    }
+    return new RecordedSpan();
+}
+
+void RecycleHeapSpanImpl(RecordedSpan* span) noexcept {
+    if (span == nullptr) {
+        return;
+    }
+    if (SpanPoolOptEnabled()) {
+        span->ResetForReuse();
+        std::scoped_lock lk{g_span_pool_mutex};
+        if (g_heap_span_pool.size() < kMaxHeapSpans) {
+            g_heap_span_pool.push_back(span);
+            return;
+        }
+    }
+    delete span;
+}
+
+SubmitSpanList* AcquireSubmitSpanList() noexcept {
+    if (SpanPoolOptEnabled()) {
+        std::scoped_lock lk{g_span_pool_mutex};
+        if (!g_submit_list_pool.empty()) {
+            SubmitSpanList* list = g_submit_list_pool.back();
+            g_submit_list_pool.pop_back();
+            list->entries.clear();
+            return list;
+        }
+    }
+    return new SubmitSpanList();
+}
+
+void RecycleSubmitSpanList(SubmitSpanList* list) noexcept {
+    if (list == nullptr) {
+        return;
+    }
+    if (SpanPoolOptEnabled() && g_initialized.load(std::memory_order_acquire)) {
+        for (SubmitSpanEntry& entry : list->entries) {
+            if (!entry.consumed) {
+                ReleaseUnusedSpan(entry.span);
+                entry.consumed = true;
+            }
+            RecyclePooledSpan(std::move(entry.span));
+        }
+        list->entries.clear();
+        std::scoped_lock lk{g_span_pool_mutex};
+        if (g_submit_list_pool.size() < kMaxPooledSubmitLists) {
+            g_submit_list_pool.push_back(list);
+            return;
+        }
+    }
+    delete list;
+}
+
+void ClearSpanPools() noexcept {
+    std::vector<RecordedSpan> spans;
+    std::vector<RecordedSpan*> heap_spans;
+    std::vector<SubmitSpanList*> lists;
+    {
+        std::scoped_lock lk{g_span_pool_mutex};
+        spans.swap(g_span_pool);
+        heap_spans.swap(g_heap_span_pool);
+        lists.swap(g_submit_list_pool);
+    }
+    for (RecordedSpan* sp : heap_spans) {
+        delete sp;
+    }
+    for (SubmitSpanList* l : lists) {
+        l->entries.clear();
+        delete l;
+    }
+    for (auto& slot : g_span_negcache) {
+        slot.sig.store(0, std::memory_order_relaxed);
+        slot.strikes.store(0, std::memory_order_relaxed);
+    }
+}
+
+void BumpScaleSceneEpoch() noexcept {
+    g_scale_scene_epoch.fetch_add(1, std::memory_order_release);
+}
+
+u64 ComputeSpanNegCacheSig(const PublishedPipeline& pub, u64 formats_hash,
+                           const std::array<float, 2>& scale, u32 scene_size,
+                           const Gcn::Regs& regs) noexcept {
+    u64 h = 0xcbf29ce484222325ull;
+    auto mix = [&](u64 v) noexcept {
+        h ^= v;
+        h *= 0x100000001b3ull;
+    };
+    mix(reinterpret_cast<uintptr_t>(&pub));
+    mix(formats_hash);
+    mix(u64(std::bit_cast<u32>(scale[0])) | (u64(std::bit_cast<u32>(scale[1])) << 32));
+    mix(scene_size);
+    const bool color_off = regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    const u64 cb0 = (!color_off && regs.color_target_mask.GetMask(0) != 0 && regs.color_buffers[0])
+                        ? regs.color_buffers[0].Address()
+                        : 0ull;
+    const u64 db = regs.depth_buffer.DepthValid()
+                       ? regs.depth_buffer.DepthAddress()
+                       : (regs.depth_buffer.StencilValid() ? regs.depth_buffer.StencilAddress() : 0ull);
+    mix(cb0);
+    mix(db);
+    mix((u64(std::bit_cast<u32>(regs.viewports[0].xscale)) << 32) |
+        u64(std::bit_cast<u32>(regs.viewports[0].yscale)));
+    return h != 0 ? h : 1ull;
+}
+
+bool ShouldSkipNegCachedSpan(u64 sig) noexcept {
+    if (sig == 0 || !SpanNegCacheEnabled() || VerifyMode()) {
+        return false;
+    }
+    const u64 cur_ep = g_scale_scene_epoch.load(std::memory_order_acquire);
+    const u64 cur_frame = g_frame_index.load(std::memory_order_relaxed);
+    const u32 base = NegCacheSetIdx(sig) * kNegCacheWays;
+    for (u32 w = 0; w < kNegCacheWays; ++w) {
+        SpanNegCacheSlot& s = g_span_negcache[base + w];
+        if (s.sig.load(std::memory_order_acquire) != sig) {
+            continue;
+        }
+        if (s.epoch.load(std::memory_order_acquire) != cur_ep) {
+            s.strikes.store(0, std::memory_order_relaxed);
+            return false;
+        }
+        if (s.strikes.load(std::memory_order_relaxed) < kNegCacheStrikeThreshold) {
+            return false;
+        }
+        u64 prev_probe = s.last_probe_frame.load(std::memory_order_relaxed);
+        if (cur_frame >= prev_probe + kNegCacheProbeIntervalFrames &&
+            s.last_probe_frame.compare_exchange_strong(prev_probe, cur_frame,
+                                                       std::memory_order_relaxed)) {
+            return false; // Periodic 64-frame recovery probe.
+        }
+        return true;
+    }
+    return false;
+}
+
+void NoteSpanNegCacheRejectImpl(u64 sig) noexcept {
+    if (sig == 0 || !SpanNegCacheEnabled()) {
+        return;
+    }
+    const u64 cur_ep = g_scale_scene_epoch.load(std::memory_order_acquire);
+    const u64 cur_frame = g_frame_index.load(std::memory_order_relaxed);
+    const u32 base = NegCacheSetIdx(sig) * kNegCacheWays;
+    u32 target = base;
+    for (u32 w = 0; w < kNegCacheWays; ++w) {
+        SpanNegCacheSlot& s = g_span_negcache[base + w];
+        const u64 cur_sig = s.sig.load(std::memory_order_relaxed);
+        if (cur_sig == sig) {
+            if (s.epoch.load(std::memory_order_relaxed) != cur_ep) {
+                s.epoch.store(cur_ep, std::memory_order_release);
+                s.last_probe_frame.store(cur_frame, std::memory_order_relaxed);
+                s.strikes.store(1u, std::memory_order_relaxed);
+            } else {
+                const u32 st = s.strikes.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (st == kNegCacheStrikeThreshold) {
+                    s.last_probe_frame.store(cur_frame, std::memory_order_relaxed);
+                }
+            }
+            return;
+        }
+        if (cur_sig == 0 || s.epoch.load(std::memory_order_relaxed) != cur_ep) {
+            target = base + w;
+        }
+    }
+    SpanNegCacheSlot& dst = g_span_negcache[target];
+    dst.epoch.store(cur_ep, std::memory_order_relaxed);
+    dst.last_probe_frame.store(cur_frame, std::memory_order_relaxed);
+    dst.strikes.store(1u, std::memory_order_relaxed);
+    dst.sig.store(sig, std::memory_order_release);
+}
+
+void NoteSpanNegCacheSuccessImpl(u64 sig) noexcept {
+    if (sig == 0 || !SpanNegCacheEnabled()) {
+        return;
+    }
+    const u32 base = NegCacheSetIdx(sig) * kNegCacheWays;
+    for (u32 w = 0; w < kNegCacheWays; ++w) {
+        SpanNegCacheSlot& s = g_span_negcache[base + w];
+        if (s.sig.load(std::memory_order_acquire) == sig) {
+            s.strikes.store(0, std::memory_order_relaxed);
+            s.sig.store(0, std::memory_order_release);
+        }
+    }
+}
+
 void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
                             std::vector<SubmitSpanEntry>& out) noexcept {
     out.clear();
@@ -321,26 +611,35 @@ void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
         return;
     }
     const u64 end_addr = guest_dcb_addr + u64(dwords) * 4;
+    const bool pool_opt = SpanPoolOptEnabled();
     const u64 first_page = guest_dcb_addr >> 16;
     const u64 last_page = (end_addr - 1) >> 16;
     if (last_page - first_page > 64) {
         for (SpanBucket& bucket : *g_spans) {
             std::scoped_lock lock{bucket.mutex};
-            for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
-                if (it->bound_stamp == 0 && it->start_addr >= guest_dcb_addr &&
-                    it->start_addr + u64(it->dwords) * 4 <= end_addr) {
-                    const u64 start_addr = it->start_addr;
+            for (std::size_t i = 0; i < bucket.spans.size();) {
+                RecordedSpan& sp = bucket.spans[i];
+                if (sp.bound_stamp == 0 && sp.start_addr >= guest_dcb_addr &&
+                    sp.start_addr + u64(sp.dwords) * 4 <= end_addr) {
+                    const u64 start_addr = sp.start_addr;
                     SubmitSpanEntry entry{};
                     entry.start_off = u32((start_addr - guest_dcb_addr) / 4);
-                    entry.dwords = it->dwords;
-                    entry.first_word = it->first_word;
-                    entry.last_word = it->last_word;
-                    entry.span = std::move(*it);
+                    entry.dwords = sp.dwords;
+                    entry.first_word = sp.first_word;
+                    entry.last_word = sp.last_word;
+                    entry.span = std::move(sp);
                     out.push_back(std::move(entry));
-                    it = bucket.spans.erase(it);
+                    if (pool_opt) {
+                        if (i + 1 < bucket.spans.size()) {
+                            bucket.spans[i] = std::move(bucket.spans.back());
+                        }
+                        bucket.spans.pop_back();
+                    } else {
+                        bucket.spans.erase(bucket.spans.begin() + std::ptrdiff_t(i));
+                    }
                     RemoveUnboundSpan(start_addr);
                 } else {
-                    ++it;
+                    ++i;
                 }
             }
         }
@@ -350,30 +649,46 @@ void TakeSpansForSubmitList(u64 guest_dcb_addr, u32 dwords,
         for (u64 page = first_page; page <= last_page; ++page) {
             UnboundStripe& stripe = UnboundStripeOf(page);
             std::scoped_lock lock{stripe.mutex};
-            for (auto it = stripe.entries.begin(); it != stripe.entries.end();) {
-                if (it->start_addr >= guest_dcb_addr &&
-                    it->start_addr + u64(it->dwords) * 4 <= end_addr) {
-                    matched.push_back(*it);
-                    it = stripe.entries.erase(it);
+            for (std::size_t i = 0; i < stripe.entries.size();) {
+                const UnboundEntry& ue = stripe.entries[i];
+                if (ue.start_addr >= guest_dcb_addr &&
+                    ue.start_addr + u64(ue.dwords) * 4 <= end_addr) {
+                    matched.push_back(ue);
+                    if (pool_opt) {
+                        if (i + 1 < stripe.entries.size()) {
+                            stripe.entries[i] = stripe.entries.back();
+                        }
+                        stripe.entries.pop_back();
+                    } else {
+                        stripe.entries.erase(stripe.entries.begin() + std::ptrdiff_t(i));
+                    }
                 } else {
-                    ++it;
+                    ++i;
                 }
             }
         }
         for (const UnboundEntry& e : matched) {
             SpanBucket& bucket = BucketOf(e.start_addr);
             std::scoped_lock lock{bucket.mutex};
-            for (auto it = bucket.spans.begin(); it != bucket.spans.end(); ++it) {
-                if (it->bound_stamp == 0 && it->start_addr == e.start_addr &&
-                    it->dwords == e.dwords) {
+            for (std::size_t i = 0; i < bucket.spans.size(); ++i) {
+                RecordedSpan& sp = bucket.spans[i];
+                if (sp.bound_stamp == 0 && sp.start_addr == e.start_addr &&
+                    sp.dwords == e.dwords) {
                     SubmitSpanEntry entry{};
-                    entry.start_off = u32((it->start_addr - guest_dcb_addr) / 4);
-                    entry.dwords = it->dwords;
-                    entry.first_word = it->first_word;
-                    entry.last_word = it->last_word;
-                    entry.span = std::move(*it);
+                    entry.start_off = u32((sp.start_addr - guest_dcb_addr) / 4);
+                    entry.dwords = sp.dwords;
+                    entry.first_word = sp.first_word;
+                    entry.last_word = sp.last_word;
+                    entry.span = std::move(sp);
                     out.push_back(std::move(entry));
-                    bucket.spans.erase(it);
+                    if (pool_opt) {
+                        if (i + 1 < bucket.spans.size()) {
+                            bucket.spans[i] = std::move(bucket.spans.back());
+                        }
+                        bucket.spans.pop_back();
+                    } else {
+                        bucket.spans.erase(bucket.spans.begin() + std::ptrdiff_t(i));
+                    }
                     break;
                 }
             }
@@ -614,7 +929,7 @@ void NoteOpenSpan(GameThreadCtx& ctx, bool open, u64 addr) noexcept {
 /// a span close must not free and re-allocate them on every span.
 void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.open = false;
-    build.span = RecordedSpan{};
+    AcquirePooledSpan(build.span);
     build.slots = SpanSlots{};
     build.cmdbuf = vk::CommandBuffer{};
     build.inheritance = vk::CommandBufferInheritanceInfo{};
@@ -836,40 +1151,60 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
 
         const u64 span_start_addr = span.start_addr;
         const u32 span_dwords = span.dwords;
+        const bool pool_opt = SpanPoolOptEnabled();
+        span.publish_seq = g_publish_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
         {
             SpanBucket& bucket = BucketOf(span_start_addr);
             std::scoped_lock lock{bucket.mutex};
-            for (auto it = bucket.spans.begin(); it != bucket.spans.end();) {
+            for (std::size_t i = 0; i < bucket.spans.size();) {
+                RecordedSpan& cand = bucket.spans[i];
                 const bool same_unbound =
-                    stamp_bound_mode && it->bound_stamp == 0 && it->start_addr == span_start_addr;
+                    stamp_bound_mode && cand.bound_stamp == 0 && cand.start_addr == span_start_addr;
                 const bool same_hashed =
-                    !stamp_bound_mode && it->start_addr == span_start_addr &&
-                    it->dwords == span_dwords && it->packets_hash == span.packets_hash;
+                    !stamp_bound_mode && cand.start_addr == span_start_addr &&
+                    cand.dwords == span_dwords && cand.packets_hash == span.packets_hash;
                 // BB_GAME_VK_DIRECT_RANGE_SKIP: the flat submit list matches by start offset
                 // only, so a same-address span from an earlier, never-submitted DCB must not
                 // survive next to the new one (a stale list entry could win the offset match).
                 const bool same_range_unbound =
-                    RangeSkipEnabled() && it->bound_stamp == 0 &&
-                    it->start_addr == span_start_addr;
+                    RangeSkipEnabled() && cand.bound_stamp == 0 &&
+                    cand.start_addr == span_start_addr;
                 if (!same_unbound && !same_hashed && !same_range_unbound) {
-                    ++it;
+                    ++i;
                     continue;
                 }
                 if (ReportEnabled()) {
-                    NoteZeroAbSpanFate(it->draw_addrs, ZeroAbInlineReason::ExecEvicted);
+                    NoteZeroAbSpanFate(cand.draw_addrs, ZeroAbInlineReason::ExecEvicted);
                 }
-                RecycleSecondary(it->owner, it->secondary_cmdbuf, 0);
-                for (const SlotChunk& chunk : it->slot_chunks) {
+                RecycleSecondary(cand.owner, cand.secondary_cmdbuf, 0);
+                for (const SlotChunk& chunk : cand.slot_chunks) {
                     DiscardChunk(chunk.first_slot, chunk.count);
                 }
-                if (!it->occlusion_query_slots.empty()) {
-                    DiscardSpanOcclusionSlots(it->occlusion_query_slots);
+                if (!cand.occlusion_query_slots.empty()) {
+                    DiscardSpanOcclusionSlots(cand.occlusion_query_slots);
                 }
-                it = bucket.spans.erase(it);
+                if (pool_opt) {
+                    RecordedSpan evicted = std::move(cand);
+                    if (i + 1 < bucket.spans.size()) {
+                        bucket.spans[i] = std::move(bucket.spans.back());
+                    }
+                    bucket.spans.pop_back();
+                    RecyclePooledSpan(std::move(evicted));
+                } else {
+                    bucket.spans.erase(bucket.spans.begin() + std::ptrdiff_t(i));
+                }
                 g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
             }
             if (bucket.spans.size() >= kSpansPerStripe) {
-                RecordedSpan& old = bucket.spans.front();
+                std::size_t victim_idx = 0;
+                if (pool_opt) {
+                    for (std::size_t k = 1; k < bucket.spans.size(); ++k) {
+                        if (bucket.spans[k].publish_seq < bucket.spans[victim_idx].publish_seq) {
+                            victim_idx = k;
+                        }
+                    }
+                }
+                RecordedSpan& old = bucket.spans[victim_idx];
                 if (ReportEnabled()) {
                     NoteZeroAbSpanFate(old.draw_addrs, ZeroAbInlineReason::ExecEvicted);
                 }
@@ -880,7 +1215,19 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                 for (const SlotChunk& chunk : old.slot_chunks) {
                     DiscardChunk(chunk.first_slot, chunk.count);
                 }
-                bucket.spans.erase(bucket.spans.begin());
+                if (!old.occlusion_query_slots.empty()) {
+                    DiscardSpanOcclusionSlots(old.occlusion_query_slots);
+                }
+                if (pool_opt) {
+                    RecordedSpan evicted = std::move(old);
+                    if (victim_idx + 1 < bucket.spans.size()) {
+                        bucket.spans[victim_idx] = std::move(bucket.spans.back());
+                    }
+                    bucket.spans.pop_back();
+                    RecyclePooledSpan(std::move(evicted));
+                } else {
+                    bucket.spans.erase(bucket.spans.begin());
+                }
                 g_count.spans_evicted.fetch_add(1, std::memory_order_relaxed);
             }
             if (ShadowSkipEnabled() && !VerifyMode()) {
@@ -1161,6 +1508,284 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
     }
 }
 
+void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
+                        SpanDeltaTracker* open_delta, DcbStream::Preamble* preamble) noexcept {
+    if (op == BbCp::Op::ClearState) {
+        stream.shadow.SetDefaults();
+        stream.clear_state_seen = true;
+        stream.ib_declared_indices = 0;
+        stream.MarkAllKnown();
+        ++stream.seed_version;
+        ++stream.static_regs_version;
+        ++stream.dynamic_version;
+        stream.dirty_flags |= DirtyFlags::kAll;
+        stream.dirty_vs_ud_slots = 0xFFFFu;
+        stream.dirty_ps_ud_slots = 0xFFFFu;
+        return;
+    }
+
+    const u64 old_vs = stream.shadow.vs_program.Address<u64>();
+    const u64 old_ps = stream.shadow.ps_program.Address<u64>();
+    const u64 old_hs = stream.shadow.hs_program.Address<u64>();
+    const u64 old_gs = stream.shadow.gs_program.Address<u64>();
+    const u64 old_es = stream.shadow.es_program.Address<u64>();
+    const u64 old_ls = stream.shadow.ls_program.Address<u64>();
+    const u32 old_stage_en = stream.shadow.stage_enable.raw;
+
+    bool seed_changed = false;
+    bool static_reg_changed = false;
+    bool dynamic_reg_changed = false;
+    const bool mask_statics = StaticsMaskEnabled();
+    const bool statics_ext = StaticsExtEnabled();
+    const bool dyn_tmask = TmaskInPassActive();
+    const bool dyn_topo = DynamicTopologyEnabled();
+    const bool db_filter_en = DbCtlFilterEnabled();
+    const bool aux_stages = stream.shadow.stage_enable.hs_en || stream.shadow.stage_enable.gs_en ||
+                            stream.shadow.stage_enable.es_en || stream.shadow.stage_enable.ls_en;
+    const bool explicit_reg_op =
+        (op == BbCp::Op::SetConfigReg || op == BbCp::Op::SetContextReg ||
+         op == BbCp::Op::SetShReg || op == BbCp::Op::SetUconfigReg);
+
+    bool touched_dma_base = false;
+    auto apply_one = [&](u32 word, u32 new_val, bool record_delta, bool mark_known) noexcept {
+        if (word >= Gcn::Regs::NumRegs) {
+            return;
+        }
+        const u32 old_val = stream.shadow.reg_array[word];
+        stream.shadow.reg_array[word] = new_val;
+        if (!mark_known) {
+            return;
+        }
+        const u64 bit_mask = u64{1} << (word % 64);
+        const bool was_known = (stream.known[word / 64] & bit_mask) != 0;
+        stream.known[word / 64] |= bit_mask;
+
+        const bool db_ctl_kept_pass =
+            word == 0xA000u && was_known && db_filter_en &&
+            DbRenderControlKeepsPass(old_val, new_val);
+
+        if (!was_known || old_val != new_val) {
+            const RegDirtyInfo info = kRegDirtyInfoTable[word];
+            u32 d = info.dirty_flags;
+            if (word == 0xA08Eu && dyn_tmask) {
+                d = (d & ~(DirtyFlags::kStaticRegs | DirtyFlags::kPassTargets)) |
+                    DirtyFlags::kDynamicRegs;
+            } else if (word == 0xA000u && db_ctl_kept_pass) {
+                d &= ~DirtyFlags::kPassTargets;
+            } else if (was_known && info.InSnapshot() && info.HasStaticMask()) {
+                d = (d & ~DirtyFlags::kStaticRegs) | DirtyFlags::kDynamicRegs;
+            }
+            if (old_val != new_val && info.InSnapshot()) {
+                seed_changed = true;
+                if (word == 0xC242u && dyn_topo) {
+                    dynamic_reg_changed = true;
+                    if (!IsIntraClassPrimSwitch(Gcn::PrimitiveType(old_val),
+                                                Gcn::PrimitiveType(new_val), true, aux_stages)) {
+                        static_reg_changed = true;
+                    }
+                } else if (word == 0xA08Eu && dyn_tmask) {
+                    dynamic_reg_changed = true;
+                    const bool old_m5 = std::popcount(u32(NonZeroColorTargetMask(old_val))) >= 5;
+                    const bool new_m5 = std::popcount(u32(NonZeroColorTargetMask(new_val))) >= 5;
+                    if (old_m5 != new_m5) {
+                        static_reg_changed = true;
+                    }
+                } else {
+                    const u32 smask =
+                        info.HasStaticMask()
+                            ? StaticSeedWordMask(
+                                  word, mask_statics, statics_ext,
+                                  g_caps.dynamic_depth_clip_negative_one_to_one,
+                                  g_caps.dynamic_depth_clip_enable,
+                                  g_caps.dynamic_depth_clamp_enable, dyn_tmask)
+                            : 0u;
+                    if (smask != 0 && ((old_val & smask) != (new_val & smask))) {
+                        static_reg_changed = true;
+                    } else {
+                        dynamic_reg_changed = true;
+                    }
+                }
+            }
+            if (!was_known && info.InSnapshot()) {
+                stream.written_snapshot_words.push_back(word);
+                ++stream.seed_version;
+                const bool is_static = info.HasStaticMask() && StaticSeedWordMask(word) != 0 &&
+                                       (!dyn_tmask || word != 0xA08Eu);
+                if (is_static) {
+                    ++stream.static_regs_version;
+                } else {
+                    ++stream.dynamic_version;
+                }
+                if (word == 0xC242u && dyn_topo) {
+                    ++stream.dynamic_version;
+                }
+            }
+            stream.dirty_flags |= d;
+            if (info.IsVsUd()) {
+                stream.dirty_vs_ud_slots |= u16(1u << info.ud_slot);
+            } else if (info.IsPsUd()) {
+                stream.dirty_ps_ud_slots |= u16(1u << info.ud_slot);
+            }
+        }
+
+        if (record_delta) {
+            if (word == BbCp::Reg::VgtDmaBaseHi || word == BbCp::Reg::VgtDmaBase) {
+                touched_dma_base = true;
+            }
+            if (open_delta != nullptr) {
+                open_delta->RecordWrite(word, new_val, explicit_reg_op);
+            }
+            if (preamble != nullptr) {
+                if (word == BbCp::Reg::CpStrmoutCntl) {
+                    preamble->has_strmout_flush = false;
+                }
+                if (explicit_reg_op && word == BbCp::Reg::VgtDmaBaseHi) {
+                    preamble->explicit_vgt_dma_base_hi = true;
+                }
+                preamble->writes.emplace_back(word, new_val);
+            }
+        }
+    };
+
+    const u32* body = packet + 1;
+    switch (op) {
+    case BbCp::Op::SetConfigReg:
+    case BbCp::Op::SetContextReg:
+    case BbCp::Op::SetUconfigReg: {
+        if (body_words > 1u) {
+            const u32 bank = op == BbCp::Op::SetConfigReg    ? BbCp::Bank::Config
+                             : op == BbCp::Op::SetContextReg ? BbCp::Bank::Context
+                                                             : BbCp::Bank::Uconfig;
+            const u32 first = bank + (body[0] & 0xFFFFu);
+            const u32 count = body_words - 1u;
+            for (u32 i = 0; i < count; ++i) {
+                apply_one(first + i, body[1u + i], true, true);
+            }
+        }
+        break;
+    }
+    case BbCp::Op::SetShReg: {
+        if (body_words > 1u) {
+            const u32 sh_off = body[0] & 0xFFFFu;
+            const u32 count = body_words - 1u;
+            constexpr u32 kComputeWords = u32(sizeof(Gcn::ComputeProgram) / 4u);
+            const bool in_compute = sh_off >= 0x200u && sh_off <= 0x200u + kComputeWords;
+            for (u32 i = 0; i < count; ++i) {
+                const u32 sh_idx = sh_off + i;
+                const u32 word = BbCp::Bank::Sh + sh_idx;
+                const u32 val = body[1u + i];
+                if (sh_idx < 0x200u) {
+                    apply_one(word, val, true, true);
+                } else {
+                    if (!in_compute && word < Gcn::Regs::NumRegs) {
+                        stream.shadow.reg_array[word] = val;
+                    }
+                    if (sh_idx < 0x250u) {
+                        if (open_delta != nullptr) {
+                            open_delta->RecordWrite(word, val, true);
+                        }
+                        if (preamble != nullptr) {
+                            preamble->writes.emplace_back(word, val);
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case BbCp::Op::IndexType:
+        if (body_words >= 1u) {
+            stream.dirty_flags |= DirtyFlags::kIndexState;
+            apply_one(BbCp::Reg::VgtDmaIndexType, body[0], true, true);
+        }
+        break;
+    case BbCp::Op::NumInstances:
+        if (body_words >= 1u) {
+            stream.dirty_flags |= DirtyFlags::kInstances;
+            apply_one(BbCp::Reg::VgtNumInstances, body[0], true, true);
+        }
+        break;
+    case BbCp::Op::IndexBase:
+        if (body_words >= 2u) {
+            stream.dirty_flags |= DirtyFlags::kIndexState;
+            stream.ib_declared_indices = 0;
+            const u32 new_hi =
+                (stream.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] & ~0xFFu) | (body[1] & 0xFFu);
+            apply_one(BbCp::Reg::VgtDmaBase, body[0], false, true);
+            apply_one(BbCp::Reg::VgtDmaBaseHi, new_hi, false, true);
+        }
+        break;
+    case BbCp::Op::IndexBufferSize:
+        if (body_words >= 1u) {
+            stream.dirty_flags |= DirtyFlags::kIndexState;
+            stream.ib_declared_indices = body[0];
+            apply_one(BbCp::Reg::VgtNumIndices, body[0], true, true);
+        }
+        break;
+    case BbCp::Op::DrawIndex2:
+        if (body_words >= 5u) {
+            stream.ib_declared_indices = body[0];
+            const u32 new_hi =
+                (stream.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] & ~0xFFu) | (body[2] & 0xFFu);
+            apply_one(BbCp::Reg::VgtDmaMaxSize, body[0], false, true);
+            apply_one(BbCp::Reg::VgtDmaBase, body[1], false, true);
+            apply_one(BbCp::Reg::VgtDmaBaseHi, new_hi, false, true);
+            apply_one(BbCp::Reg::VgtNumIndices, body[3], false, true);
+            apply_one(BbCp::Reg::VgtDrawInitiator, body[4], false, true);
+        }
+        break;
+    case BbCp::Op::DrawIndexOffset2:
+        if (body_words >= 4u) {
+            stream.ib_declared_indices = body[0];
+            apply_one(BbCp::Reg::VgtDmaMaxSize, body[0], false, true);
+            apply_one(BbCp::Reg::VgtNumIndices, body[2], false, true);
+            apply_one(BbCp::Reg::VgtDrawInitiator, body[3], false, true);
+        }
+        break;
+    case BbCp::Op::DrawIndexAuto:
+        if (body_words >= 2u) {
+            apply_one(BbCp::Reg::VgtNumIndices, body[0], false, true);
+            apply_one(BbCp::Reg::VgtDrawInitiator, body[1], false, true);
+        }
+        break;
+    default:
+        break;
+    }
+
+    if (old_stage_en != stream.shadow.stage_enable.raw) {
+        seed_changed = true;
+        static_reg_changed = true;
+    }
+    if (old_vs != stream.shadow.vs_program.Address<u64>() ||
+        old_ps != stream.shadow.ps_program.Address<u64>() ||
+        old_hs != stream.shadow.hs_program.Address<u64>() ||
+        old_gs != stream.shadow.gs_program.Address<u64>() ||
+        old_es != stream.shadow.es_program.Address<u64>() ||
+        old_ls != stream.shadow.ls_program.Address<u64>()) {
+        seed_changed = true;
+    }
+    if (seed_changed) {
+        ++stream.seed_version;
+    }
+    if (static_reg_changed) {
+        ++stream.static_regs_version;
+        stream.dirty_flags |= DirtyFlags::kStaticRegs;
+    }
+    if (dynamic_reg_changed) {
+        ++stream.dynamic_version;
+    }
+    if (op == BbCp::Op::SetContextReg && touched_dma_base) {
+        const u64 ib_base = stream.shadow.index_base_address.Address<u64>();
+        if (open_delta != nullptr) {
+            open_delta->NoteIndexBase(ib_base);
+        }
+        if (preamble != nullptr) {
+            preamble->has_index_base = true;
+            preamble->index_base = ib_base;
+        }
+    }
+}
+
 bool PassStateKnown(const DcbStream& stream) noexcept {
     return stream.RangeKnown(0xA010, 8) && // DB_Z_INFO..DB_DEPTH_SLICE
            stream.RangeKnown(0xA08E, 2) && // target masks
@@ -1302,6 +1927,22 @@ void FillPassTransform(const Gcn::Regs& regs, const float target_scale[2],
 } // namespace Detail
 
 using namespace Detail;
+
+RecordedSpan* AcquireHeapSpan() noexcept {
+    return Detail::AcquireHeapSpanImpl();
+}
+
+void RecycleHeapSpan(RecordedSpan* span) noexcept {
+    Detail::RecycleHeapSpanImpl(span);
+}
+
+void NoteSpanNegCacheReject(u64 sig) noexcept {
+    Detail::NoteSpanNegCacheRejectImpl(sig);
+}
+
+void NoteSpanNegCacheSuccess(u64 sig) noexcept {
+    Detail::NoteSpanNegCacheSuccessImpl(sig);
+}
 
 u64 FetchWitnessSpec(const Shader::Gcn::FetchShaderData* fetch) noexcept {
     u64 hash = WitnessMix(0x4645544348574954ull, fetch != nullptr ? 1u : 0u); // "FETCHWIT"

@@ -17,6 +17,9 @@
 namespace Vulkan {
 class Pipeline;
 class Scheduler;
+namespace GameVkDirect {
+struct ReadyDrawReads;
+}
 }
 
 namespace Vulkan::V2ReadyReads {
@@ -40,9 +43,15 @@ void NotePipeBusy(bool tick_zero, bool flushed);
 /// Recording thread, after a Ready draw's pushes: `tick` is the submission that carries it.
 /// `include_vertex_inputs` tracks fetch-shader vertex buffers even when the pipeline is not
 /// vertex-pulled (D1 hardware vertex fetch binds guest memory in-place without BufferCache).
+[[nodiscard]] bool NoteBatchEnabled() noexcept;
+
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs = false,
               const std::array<u16, 5>& ce_redirected_mask = {});
+
+/// Batched insertion for D1 span flushes under a single `note_mutex` lock.
+void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tick,
+                    bool include_vertex_inputs = true);
 
 /// Returns true if a draw with these inputs may read [address, address + size) in-place (or if
 /// any of its reads cannot be bounded). Does not touch the ring or acquire its lock.

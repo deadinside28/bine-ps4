@@ -185,14 +185,27 @@ RegsState::RegsState(const Gcn::Regs& regs) : blocks{std::make_unique<Key[]>(Gcn
     reset_always_mask[target_mask_block / 64] |= u64{1} << (target_mask_block % 64);
 }
 
+namespace {
+template <size_t Words>
+[[nodiscard]] inline std::array<u64, Words> ExtractDirtyBlockWords(
+    const Gcn::RegDirty& dirty) noexcept {
+    std::array<u64, Words> out{};
+    dirty.ForEachBlock([&](size_t b) noexcept { out[b / 64] |= u64{1} << (b % 64); });
+    return out;
+}
+} // namespace
+
 void RegsState::Accumulate(const Gcn::RegDirty& dirty) {
     static const bool fast = !bb_env_off("BB_PIPELINE_MEMO_FAST");
+    const BlockMask bits = ExtractDirtyBlockWords<BitWords>(dirty);
     if (fast && dirty.reset) {
-        changed = dirty.blocks;
+        changed_words = bits;
         reset_seen = true;
         return;
     }
-    changed |= dirty.blocks;
+    for (size_t w = 0; w < BitWords; ++w) {
+        changed_words[w] |= bits[w];
+    }
     reset_seen |= dirty.reset;
 }
 
@@ -377,21 +390,18 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
                 }
             }
             valid = true;
-            changed.reset();
+            changed_words.fill(0);
             reset_seen = false;
             return sum;
         }
 
-        BlockMask pend_bits{};
-        std::memcpy(&pend_bits, &pending.blocks, sizeof(BlockMask));
+        const BlockMask pend_bits = ExtractDirtyBlockWords<BitWords>(pending);
         if (pending.reset || reset_seen) {
             ++resets;
             BlockMask post_reset = pend_bits;
             if (!pending.reset) {
-                BlockMask chg_bits{};
-                std::memcpy(&chg_bits, &changed, sizeof(BlockMask));
                 for (size_t w = 0; w < BitWords; ++w) {
-                    post_reset[w] |= chg_bits[w];
+                    post_reset[w] |= changed_words[w];
                 }
             }
             for (size_t w = 0; w < BitWords; ++w) {
@@ -402,19 +412,38 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
                     bits &= bits - 1;
                 }
             }
-            changed.reset();
+            changed_words.fill(0);
             reset_seen = false;
             return sum;
         }
 
-        BlockMask chg_bits{};
-        std::memcpy(&chg_bits, &changed, sizeof(BlockMask));
         BlockMask to_visit{};
         bool any = false;
         for (size_t w = 0; w < BitWords; ++w) {
-            const u64 m = (chg_bits[w] | pend_bits[w]) & significant_mask[w];
+            const u64 m = (changed_words[w] | pend_bits[w]) & significant_mask[w];
             to_visit[w] = m;
             any |= (m != 0);
+        }
+
+        const auto stages =
+            std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
+        const u32 want_ls_hs = [&]() -> u32 {
+            if (!stages.hs_en) {
+                return 0u;
+            }
+            const size_t first = ls_hs_config_block * Gcn::RegDirty::BlockWords;
+            const size_t off = ls_hs_config_word - first;
+            const s16 sidx = special_block_idx[ls_hs_config_block];
+            const u32 raw = regs.reg_array[ls_hs_config_word];
+            if (sidx < 0) {
+                return raw;
+            }
+            const SpecialBlockMask& sm = special_masks[static_cast<size_t>(sidx)];
+            return (raw & sm.keep[off]) | (raw != 0u ? sm.flag[off] : 0u);
+        }();
+        if (hashed[ls_hs_config_word] != want_ls_hs) {
+            to_visit[ls_hs_config_block / 64] |= u64{1} << (ls_hs_config_block % 64);
+            any = true;
         }
 
         const u32 want_prim = [&]() -> u32 {
@@ -422,8 +451,6 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
             if (!GameVkDirect::DynamicTopologyEnabled()) {
                 return raw;
             }
-            const auto stages =
-                std::bit_cast<Gcn::ShaderStageEnable>(regs.reg_array[stage_enable_word]);
             const bool aux_stages =
                 stages.hs_en || stages.gs_en || stages.es_en || stages.ls_en;
             return u32(GameVkDirect::CanonicalPipelinePrimType(Gcn::PrimitiveType(raw), true,
@@ -449,7 +476,7 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
                 }
             }
         }
-        changed.reset();
+        changed_words.fill(0);
         reset_seen = false;
         return sum;
     }
@@ -509,20 +536,17 @@ RegsState::Key RegsState::Update(const Gcn::Regs& regs, const Gcn::RegDirty& pen
             apply(block);
         }
     } else {
-        const auto all = changed | pending.blocks;
-#if defined(__GLIBCXX__)
-        for (size_t block = all._Find_first(); block < all.size(); block = all._Find_next(block)) {
-            apply(block);
-        }
-#else
-        for (size_t block = 0; block < all.size(); ++block) {
-            if (all.test(block)) {
-                apply(block);
+        const BlockMask pend_bits = ExtractDirtyBlockWords<BitWords>(pending);
+        for (size_t w = 0; w < BitWords; ++w) {
+            for (u64 bits = changed_words[w] | pend_bits[w]; bits != 0; bits &= bits - 1) {
+                const size_t block = w * 64 + static_cast<size_t>(std::countr_zero(bits));
+                if (block < Gcn::RegDirty::NumBlocks) {
+                    apply(block);
+                }
             }
         }
-#endif
     }
-    changed.reset();
+    changed_words.fill(0);
     reset_seen = false;
     if (why && (stats.updates & 63) == 0) {
         // The incremental key against a full one: blocks written without a dirty mark.

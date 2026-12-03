@@ -449,6 +449,97 @@ struct RecordedSpan {
     std::vector<std::pair<u32, u32>> preamble_regs_delta{};
     /// Pre-built register/extent/occlusion delta summary for `ZeroCpAssembler` (0 intra-span PM4 reads).
     BbCp::ZeroCp::SpanZeroCpSummary zero_cp_summary{};
+    u64 publish_seq = 0;
+    u64 negcache_sig = 0;
+
+    /// Resets all scalar/handle fields to defaults and `.clear()`s all internal vectors so their
+    /// heap capacities can be reused across spans without per-span malloc/free churn.
+    void ResetForReuse() noexcept {
+        start_addr = 0;
+        dwords = 0;
+        draws = 0;
+        secondary_cmdbuf = vk::CommandBuffer{};
+        owner = nullptr;
+        slot_chunks.clear();
+        ready_reads.clear();
+        upscaler_draws.clear();
+        dynamic_motion.clear();
+        ce_draws.clear();
+        formats = PipelineRenderingFormats{};
+        formats_hash = 0;
+        expected_static_hash = 0;
+        expected_inherited_hash = 0;
+        expected_dynamic_base_hash = 0;
+        recorded_cpass = {};
+        recorded_target_scale = {1.0f, 1.0f};
+        jitter_scene = false;
+        jitter_ndc = {0.0f, 0.0f};
+        table_epoch = 0;
+        table_masks = 0;
+        invalidation_epoch = 0;
+        set1 = vk::DescriptorSet{};
+        set2 = vk::DescriptorSet{};
+        gpu_write_seq = 0;
+        draw_addrs.clear();
+        in_place_ranges.clear();
+        exact_ib_ranges.clear();
+        exact_vb_ranges.clear();
+        has_in_place = false;
+        has_mirror_ib = false;
+        has_mirror_vb = false;
+        has_vb_barrier = false;
+        has_mirror_indirect = false;
+        has_indirect_barrier = false;
+        has_indirect_args = false;
+        final_indirect_args = 0;
+        any_gpu_prep_needed = false;
+        any_depth_write = false;
+        any_stencil_test = false;
+        any_stencil_write = false;
+        occlusion_covers_all_draws = false;
+        occlusion_open_at_end = false;
+        occlusion_query_slots.clear();
+        occlusion_events.clear();
+        expected_valid_version = 0;
+        hw_vb_pubs.clear();
+        final_regs_delta.clear();
+        has_index_base = false;
+        final_index_base = 0;
+        has_index_type = false;
+        final_index_type = 0;
+        has_num_instances = false;
+        final_num_instances = 1;
+        inherited_queries = false;
+        has_target_hint_reg = false;
+        end_cmdptr = 0;
+        packets_hash = 0;
+        first_word = 0;
+        last_word = 0;
+        bound_stamp = 0;
+        expected_first_header = 0;
+        publish_frame = 0;
+        published = nullptr;
+        prim_topology = 0;
+        ready_req_seq = 0;
+        draw_pipelines.clear();
+        preamble_regs_delta.clear();
+        zero_cp_summary.reg_deltas.clear();
+        zero_cp_summary.extent_hints.clear();
+        zero_cp_summary.occlusion_event_addrs.clear();
+        zero_cp_summary.final_index_base = 0;
+        zero_cp_summary.final_index_type = 0;
+        zero_cp_summary.final_num_instances = 1;
+        zero_cp_summary.final_indirect_args = 0;
+        zero_cp_summary.has_index_base = false;
+        zero_cp_summary.explicit_vgt_dma_base_hi = false;
+        zero_cp_summary.has_index_type = false;
+        zero_cp_summary.has_num_instances = false;
+        zero_cp_summary.has_strmout_flush = false;
+        zero_cp_summary.has_indirect_args = false;
+        zero_cp_summary.valid = false;
+        publish_seq = 0;
+        negcache_sig = 0;
+    }
 };
 
 struct SubmitSpanEntry {
@@ -575,6 +666,14 @@ void CollectPublishedPrepChunks(const PrepChunkPool& pool,
 /// enabled) no longer breaks a span (BB_GAME_VK_DIRECT_TMASK_SPAN; on unless set to 0). Needs
 /// the dynamic colour write mask, which is what lets a continuing secondary carry the change.
 [[nodiscard]] bool TmaskSpanEnabled() noexcept;
+[[nodiscard]] bool SpanPoolOptEnabled() noexcept;
+[[nodiscard]] bool SpanNegCacheEnabled() noexcept;
+[[nodiscard]] bool Shadow1PassEnabled() noexcept;
+[[nodiscard]] bool TemplateExtEnabled() noexcept;
+void NoteSpanNegCacheReject(u64 sig) noexcept;
+void NoteSpanNegCacheSuccess(u64 sig) noexcept;
+[[nodiscard]] RecordedSpan* AcquireHeapSpan() noexcept;
+void RecycleHeapSpan(RecordedSpan* span) noexcept;
 /// Whether a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change no longer break a
 /// span, while a rising clear bit or a changed copy/resummarize/decompress bit still does
 /// (BB_PASS_DB_CTL_FILTER; off). =exp:N: on while experiment bit N (1ull << N) is set, for an A/B

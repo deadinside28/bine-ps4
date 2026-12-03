@@ -827,7 +827,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
                 me.valid = false;
                 break;
             }
-            const bool memo_all = DirectCompute::ComputeMemoAllEnabled();
+            static const bool memo_all_default = !bb_env_off("BB_COMPUTE_MEMO_ALL");
+            const bool memo_all = memo_all_default;
             bool code_ok = false;
             if (memo_all && me.code_epoch_valid) {
                 const auto cur_epoch = DirectCompute::ComputeCodeEpochStamp(pgm_addr, code_bytes);
@@ -938,7 +939,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         DirectCompute::ComputeSpecWitnessDesc witness{};
         u64 witness_hash = 0;
         bool use_witness = false;
-        if (!legacy_memo && DirectCompute::ComputeMemoAllEnabled() && built->V2Stages() != 0) {
+        static const bool memo_all_default = !bb_env_off("BB_COMPUTE_MEMO_ALL");
+        if (!legacy_memo && memo_all_default && built->V2Stages() != 0) {
             const auto v2_descs = built->V2Descriptors(u32(Shader::SwStage::Compute));
             if (ShaderV2Compute::BuildComputeSpecWitness(last_compute_program->info, v2_descs,
                                                          witness) &&
@@ -970,7 +972,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             }
             const u64 code_bytes = u64(last_compute_code.size()) * sizeof(u32);
             const auto code_epoch =
-                DirectCompute::ComputeMemoAllEnabled()
+                memo_all_default
                     ? DirectCompute::ComputeCodeEpochStamp(pgm_addr, code_bytes)
                     : DirectCompute::CodeEpochStamp{};
             target->pgm_addr = pgm_addr;

@@ -84,6 +84,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
             return;
         }
     }
+    if (cpu_fill) {
+        FlushPendingGameVkSpans();
+    }
     const auto [buffer, offset] = is_gds ? BufferSlice{buffer_cache.GetGdsBuffer(), address}
                                          : buffer_cache.ObtainBuffer(address, num_bytes, true);
     runtime.FillBuffer(buffer, offset, num_bytes, value);
@@ -124,6 +127,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         RecordCpuDmaSideEffects(dst, num_bytes);
         NoteAssetWrite(dst, num_bytes);
         return;
+    }
+    if (cpu_copy) {
+        FlushPendingGameVkSpans();
     }
     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
     auto resolve = [&](VAddr addr, bool for_write, bool gds) -> BufferSlice {

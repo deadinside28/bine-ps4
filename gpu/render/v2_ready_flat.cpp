@@ -657,7 +657,7 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     // memory, where a field-by-field write would flush partial cache lines per root and V#.
     // BB_V2_READY_TYPED_HW grows the row by the pulled-attribute array; a plain row keeps the
     // exact 512-byte record it had.
-    std::array<u8, RowBytesNestedSrt> local{};
+    alignas(16) std::array<u8, RowBytesNestedSrt> local{};
     auto& flat = *reinterpret_cast<ReadyFlatArgs*>(local.data());
     std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
     if (RowBytes() >= RowBytesTypedHw) {

@@ -116,7 +116,8 @@ GplManager::~GplManager() {
 }
 
 bool GplManager::IsEnabledByEnv() noexcept {
-    return bb_gpl_precompile_enabled() != 0;
+    static const bool enabled = bb_gpl_precompile_enabled() != 0;
+    return enabled;
 }
 
 bool GplManager::IsSupported() const noexcept {

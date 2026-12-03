@@ -683,8 +683,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     static const bool paged_ranges = !bb_env_off("BB_COPY_PAGED_RANGES");
     const bool want_writes = buffer_cache.force_writes_in_place && CopyDestinationsPrecise();
     const bool want_paged = buffer_cache.force_writes_in_place && paged_ranges;
-    if (!ranges_given && (want_writes || want_paged) &&
-        DirectCompute::CopyRangesSinglePassEnabled()) {
+    static const bool single_pass_copy = !bb_env_off("BB_COPY_RANGES_SINGLE_PASS");
+    if (!ranges_given && (want_writes || want_paged) && single_pass_copy) {
         u64 src_base = 0;
         u64 dst_base = 0;
         if (ExtractCopyShaderSummary(cs, cs_program.dim_x, CopyDestinationGap(), 64_KB,

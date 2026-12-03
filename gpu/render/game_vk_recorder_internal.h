@@ -445,6 +445,9 @@ struct GameThreadCtx {
     /// span; the strict order is: g_registry_mutex before ctx_mutex, never held together, and
     /// only one ctx_mutex at a time. Report takes ctx_mutex then return_mutex.
     std::mutex ctx_mutex;
+    /// Lightweight exclusive gate between the owner thread's lock-free non-breaking setter fast
+    /// path and cross-thread `CloseSpan` / `RecorderShutdown` holding `ctx_mutex`.
+    std::atomic_flag fast_lock = ATOMIC_FLAG_INIT;
     std::atomic<bool> live{true};
     /// The open span's guest address, published so OnSubmitGfx can name another thread's span
     /// still open inside the submitted range without walking that context's build.
@@ -646,13 +649,25 @@ struct GameThreadCtx {
         bool indexed = false;
     } state_decode_memo{};
 
-    /// BB_GAME_VK_DIRECT_PREP_TEMPLATE: cached template of the last host-prepared draw row for
-    /// single-stage Ready draws with identical UD slots.
+    /// BB_GAME_VK_DIRECT_PREP_TEMPLATE / BB_GAME_VK_DIRECT_TEMPLATE_EXT: cached template of the
+    /// last host-prepared single-stage Ready draw row (including pull & nested-SRT ext blocks).
     struct PrepRowTemplate {
         bool valid = false;
+        bool has_typed_hw = false;
+        bool has_ext = false;
+        u16 used_vs_mask = 0;
+        u16 used_ps_mask = 0;
         const Pipeline* pipeline = nullptr;
         u64 stream_serial = 0;
+        u64 resolve_snapshot = 0;
+        u64 inv_epoch = 0;
+        u64 cpu_change_epoch = 0;
+        u64 gpu_written_ver = 0;
+        u32 table_epoch = 0;
+        std::array<u32, 16> vs_ud{};
+        std::array<u32, 16> ps_ud{};
         Shader::AbiV2::ReadyGpuDrawRow row{};
+        Shader::AbiV2::ReadyFlatExtArgs ext{};
     } prep_row_template{};
 
     /// BB_CPU_DECK_OPT=1: per-context non-atomic counters flushed in batches to g_count to
@@ -980,6 +995,19 @@ void CloseSpan(GameThreadCtx& ctx, CloseReason reason) noexcept;
 void CloseSpanOther(GameThreadCtx& ctx, OtherClose what) noexcept;
 void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
                    std::vector<u32>* written = nullptr) noexcept;
+void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
+                        SpanDeltaTracker* open_delta = nullptr,
+                        DcbStream::Preamble* preamble = nullptr) noexcept;
+void AcquirePooledSpan(RecordedSpan& dst) noexcept;
+void RecyclePooledSpan(RecordedSpan&& src) noexcept;
+void ClearSpanPools() noexcept;
+[[nodiscard]] SubmitSpanList* AcquireSubmitSpanList() noexcept;
+void RecycleSubmitSpanList(SubmitSpanList* list) noexcept;
+[[nodiscard]] u64 ComputeSpanNegCacheSig(const PublishedPipeline& pub, u64 formats_hash,
+                                         const std::array<float, 2>& scale, u32 scene_size,
+                                         const Gcn::Regs& regs) noexcept;
+[[nodiscard]] bool ShouldSkipNegCachedSpan(u64 sig) noexcept;
+void BumpScaleSceneEpoch() noexcept;
 bool PassStateKnown(const DcbStream& stream) noexcept;
 bool TargetFormatsKnown(const DcbStream& stream) noexcept;
 bool IsIndexedDraw(BbCp::Op op) noexcept;

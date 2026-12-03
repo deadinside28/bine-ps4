@@ -733,6 +733,15 @@ if (_bine_ps4_full_engine)
     target_link_libraries(submit-coalescer-test PRIVATE fmt::fmt bine::core)
     add_test(NAME submit-coalescer-test COMMAND submit-coalescer-test)
 
+    add_executable(wave2-audit-and-cpu-cuts-test
+        tests/test_wave2_audit_and_cpu_cuts.cpp)
+    target_compile_options(wave2-audit-and-cpu-cuts-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(wave2-audit-and-cpu-cuts-test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+    target_link_libraries(wave2-audit-and-cpu-cuts-test PRIVATE Threads::Threads)
+    add_test(NAME wave2-audit-and-cpu-cuts-test COMMAND wave2-audit-and-cpu-cuts-test)
+
     add_executable(compute-dispatch-cache-test
         tests/test_compute_dispatch_cache.cpp
         gpu/render/compute_dispatch_cache.cpp)

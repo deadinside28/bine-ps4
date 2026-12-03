@@ -94,7 +94,7 @@ void PendingGpuLabelTable::Record(std::uint64_t address, std::uint64_t value,
     }
     LockWriter();
     const std::uint64_t v = seq_lock_.load(std::memory_order_relaxed);
-    seq_lock_.store(v + 1u, std::memory_order_release);
+    (void)seq_lock_.exchange(v + 1u, std::memory_order_acq_rel);
 
     const std::uint16_t ring_idx = static_cast<std::uint16_t>(next_seq_ & kRingMask);
     const std::uint64_t new_seq = ++next_seq_;
@@ -150,16 +150,16 @@ bool PendingGpuLabelTable::LookupLatest(std::uint64_t address, std::uint64_t com
         std::uint64_t cand_tick = 0;
         std::uint32_t slot = HashAddr(address);
         for (std::uint32_t probe = 0; probe < kHashSize; ++probe) {
-            const std::uint16_t idx = hash_table_[slot].load(std::memory_order_relaxed);
+            const std::uint16_t idx = hash_table_[slot].load(std::memory_order_acquire);
             if (idx == kEmptySlot) {
                 break;
             }
             if (idx < kRingSize) {
                 const auto& entry = ring_[idx];
-                if (entry.seq.load(std::memory_order_relaxed) != 0 &&
-                    entry.address.load(std::memory_order_relaxed) == address) {
-                    cand_value = entry.value.load(std::memory_order_relaxed);
-                    cand_tick = entry.tick.load(std::memory_order_relaxed);
+                if (entry.seq.load(std::memory_order_acquire) != 0 &&
+                    entry.address.load(std::memory_order_acquire) == address) {
+                    cand_value = entry.value.load(std::memory_order_acquire);
+                    cand_tick = entry.tick.load(std::memory_order_acquire);
                     found = true;
                     break;
                 }
@@ -167,8 +167,7 @@ bool PendingGpuLabelTable::LookupLatest(std::uint64_t address, std::uint64_t com
             slot = (slot + 1u) & kHashMask;
         }
 
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const std::uint64_t v2 = seq_lock_.load(std::memory_order_relaxed);
+        const std::uint64_t v2 = seq_lock_.load(std::memory_order_acquire);
         if (v1 != v2) {
             CpuRelax();
             continue;
@@ -188,7 +187,7 @@ bool PendingGpuLabelTable::LookupLatest(std::uint64_t address, std::uint64_t com
 void PendingGpuLabelTable::Clear() noexcept {
     LockWriter();
     const std::uint64_t v = seq_lock_.load(std::memory_order_relaxed);
-    seq_lock_.store(v + 1u, std::memory_order_release);
+    (void)seq_lock_.exchange(v + 1u, std::memory_order_acq_rel);
 
     next_seq_ = 0;
     for (auto& entry : ring_) {

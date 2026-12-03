@@ -1198,14 +1198,20 @@ void* GvdTryTakeSubmitSpan(void* span_list_ptr, uint32_t* next_idx, uint32_t cur
                            BineGvdSpanInfo* out_info) {
     if (!span_list_ptr || !next_idx) return nullptr;
     auto* list = static_cast<Vulkan::GameVkDirect::SubmitSpanList*>(span_list_ptr);
+    const bool pool_opt = Vulkan::GameVkDirect::SpanPoolOptEnabled();
     auto* slot = !g_cp_active_span_used
                      ? (g_cp_active_span_used = true, &g_cp_active_span)
-                     : new Vulkan::GameVkDirect::RecordedSpan();
-    *slot = {};
+                     : (pool_opt ? Vulkan::GameVkDirect::AcquireHeapSpan()
+                                 : new Vulkan::GameVkDirect::RecordedSpan());
+    if (!pool_opt) {
+        *slot = {};
+    }
     if (!Vulkan::GameVkDirect::TryTakeSubmitSpan(*list, *next_idx, cur_off, packets, max_dwords,
                                                  *slot)) {
         if (slot == &g_cp_active_span) {
             g_cp_active_span_used = false;
+        } else if (pool_opt) {
+            Vulkan::GameVkDirect::RecycleHeapSpan(slot);
         } else {
             delete slot;
         }
@@ -1242,13 +1248,19 @@ void GvdNoteProfSample(uint32_t bucket, uint64_t ns) {
 }
 void* GvdTryTakeSpan(uint64_t start_addr, const uint32_t* packets, uint32_t max_dwords,
                      uint64_t submit_stamp, BineGvdSpanInfo* out_info) {
+    const bool pool_opt = Vulkan::GameVkDirect::SpanPoolOptEnabled();
     auto* slot = !g_cp_active_span_used
                      ? (g_cp_active_span_used = true, &g_cp_active_span)
-                     : new Vulkan::GameVkDirect::RecordedSpan();
-    *slot = {};
+                     : (pool_opt ? Vulkan::GameVkDirect::AcquireHeapSpan()
+                                 : new Vulkan::GameVkDirect::RecordedSpan());
+    if (!pool_opt) {
+        *slot = {};
+    }
     if (!Vulkan::GameVkDirect::TryTakeSpan(start_addr, packets, max_dwords, *slot, submit_stamp)) {
         if (slot == &g_cp_active_span) {
             g_cp_active_span_used = false;
+        } else if (pool_opt) {
+            Vulkan::GameVkDirect::RecycleHeapSpan(slot);
         } else {
             delete slot;
         }
@@ -1271,6 +1283,15 @@ void GvdReleaseUnusedSpan(void* span_ptr) {
     if (!span_ptr) return;
     auto* span = static_cast<Vulkan::GameVkDirect::RecordedSpan*>(span_ptr);
     Vulkan::GameVkDirect::ReleaseUnusedSpan(*span);
+    if (Vulkan::GameVkDirect::SpanPoolOptEnabled()) {
+        if (span == &g_cp_active_span) {
+            span->ResetForReuse();
+            g_cp_active_span_used = false;
+        } else {
+            Vulkan::GameVkDirect::RecycleHeapSpan(span);
+        }
+        return;
+    }
     *span = {};
     if (span == &g_cp_active_span) {
         g_cp_active_span_used = false;

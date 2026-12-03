@@ -1034,14 +1034,15 @@ extern "C" int bbgpu_env_var_kind(const char* name, size_t name_len) {
     if (!name) return BINE_ENV_VAR_UNKNOWN;
     static constexpr struct {
         const char* name;
-        int kind;
+        uint16_t len;
+        int16_t kind;
     } kKnownVars[] = {
-#define BB_ENV(n, kind, text) {#n, BINE_ENV_VAR_##kind},
+#define BB_ENV(n, kind, text) {#n, static_cast<uint16_t>(sizeof(#n) - 1u), static_cast<int16_t>(BINE_ENV_VAR_##kind)},
 #include "shim/bb_env_vars.def"
 #undef BB_ENV
     };
     for (const auto& entry : kKnownVars) {
-        if (std::strlen(entry.name) == name_len && std::strncmp(entry.name, name, name_len) == 0) {
+        if (entry.len == name_len && std::memcmp(entry.name, name, name_len) == 0) {
             return entry.kind;
         }
     }

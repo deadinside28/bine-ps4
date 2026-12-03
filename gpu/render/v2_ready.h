@@ -153,7 +153,7 @@ void SetGpuPrepControl(const VideoCore::Buffer* buffer) noexcept;
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id = {}, bool written_target = false,
-                   bool allow_zero = false);
+                   bool allow_zero = false, u64 image_uid = 0);
 void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
                      bool allow_zero = false);
 
@@ -194,7 +194,7 @@ void MarkProgramUnready(u64 program_hash);
 [[nodiscard]] bool IsProgramUnready(u64 program_hash);
 
 /// Records a render-target or depth-target image written by the current draw/pass.
-void NoteWrittenTarget(VideoCore::ImageId image_id) noexcept;
+void NoteWrittenTarget(VideoCore::ImageId image_id, u64 image_uid = 0) noexcept;
 
 /// Records CPU/GPU modifications to an image in TextureCache.
 void NoteImageModified(VideoCore::ImageId image_id) noexcept;
@@ -206,10 +206,10 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 
 /// Collects previously registered image slots whose backing image was marked written or modified.
 /// When `is_active_target` is supplied and DeferActiveTargetsEnabled() is true, written targets
-/// that are still active (`is_active_target(ctx, image_index)`) remain queued for a later pass.
+/// that are still active (`is_active_target(ctx, image_index, image_uid)`) remain queued for a later pass.
 void CollectModifiedRegisteredImages(
     std::vector<PendingImageSlot>& out_slots,
-    bool (*is_active_target)(void* ctx, u32 image_index) noexcept = nullptr,
+    bool (*is_active_target)(void* ctx, u32 image_index, u64 image_uid) noexcept = nullptr,
     void* ctx = nullptr);
 [[nodiscard]] bool IsImageRegistered(VideoCore::ImageId image_id) noexcept;
 

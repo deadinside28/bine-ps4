@@ -1695,7 +1695,8 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                                         HashRegisterPacket(gfx_reg_checksum, span_at, words + 1);
                                 }
                                 if (Header{packet_header}.Opcode() == Op::SetContextReg &&
-                                    (hash || words >= 5u)) {
+                                    words >= 2u &&
+                                    IsTargetHintReg(Bank::Context + (span_at[1] & 0xFFFFu))) {
                                     SetContextRegHints(span_at + 1, words);
                                 }
                                 span_at += 1 + words;

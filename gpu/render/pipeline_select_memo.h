@@ -59,7 +59,7 @@ private:
     void CanonicalizeBlock(const Gcn::Regs& regs, size_t block, u32* out_words) const noexcept;
 
     std::unique_ptr<Key[]> blocks;           ///< per block: its hash, mixed with its index
-    std::bitset<Gcn::RegDirty::NumBlocks> changed;
+    BlockMask changed_words{};
     std::bitset<Gcn::Regs::NumRegs> ignored; ///< words selection does not read
     std::bitset<Gcn::Regs::NumRegs> as_flag; ///< addresses selection only tests for zero
     // The same per block, one bit a word (BlockKey reads these, not the bitsets).

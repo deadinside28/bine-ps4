@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/raster_internal.h"
+#include "render/game_vk_dirty_cache.h"
 #include <algorithm>
 #include <cstring>
 #include "bbport_button_prompts.h"
@@ -1042,13 +1043,25 @@ u32 Rasterizer::PublishReadyResources() {
     V2Ready::TakePendingAdmissions(pending_images, pending_samplers);
     V2Ready::CollectModifiedRegisteredImages(
         modified_images,
-        [](void* tc, u32 idx) noexcept -> bool {
-            return static_cast<VideoCore::TextureCache*>(tc)
-                       ->GetImage(VideoCore::ImageId{idx})
-                       .BindingState()
-                       .is_target != 0;
+        [](void* rast_ptr, u32 idx, u64 uid) noexcept -> bool {
+            auto* self = static_cast<Rasterizer*>(rast_ptr);
+            const VideoCore::Image* img =
+                self->texture_cache.TryGetImage(VideoCore::ImageId{idx}, uid);
+            if (img == nullptr || img->BindingState().is_target == 0) {
+                return false;
+            }
+            if (img->info.props.is_depth) {
+                const auto& regs = self->Regs();
+                const bool depth_or_stencil_write =
+                    regs.depth_control.depth_write_enable ||
+                    (img->info.props.has_stencil && GameVkDirect::EffectiveStencilWrites(regs));
+                if (!depth_or_stencil_write) {
+                    return false;
+                }
+            }
+            return true;
         },
-        &texture_cache);
+        this);
     if (pending_images.empty() && pending_samplers.empty() && modified_images.empty()) {
         return 0;
     }
@@ -1181,10 +1194,12 @@ u32 Rasterizer::PublishReadyResources() {
 
         const bool external_view = choice.overridden;
         const VideoCore::ImageViewId bound_view_id = view_memo.view_id;
+        const u64 img_uid = image.image_uid;
         if (!choice.view || (!external_view && !bound_view_id)) {
-            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true);
+            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true,
+                                   img_uid);
             if (requeue_written_target) {
-                V2Ready::NoteWrittenTarget(image_id);
+                V2Ready::NoteWrittenTarget(image_id, img_uid);
             }
             return;
         }
@@ -1195,16 +1210,17 @@ u32 Rasterizer::PublishReadyResources() {
                 : Bindless::AcquireImage(kind, u64(bound_view_id.index) + 1, choice.view,
                                          choice.layout, &created);
         if (bindless_index == Bindless::InvalidIndex) {
-            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true);
+            V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true,
+                                   img_uid);
             if (requeue_written_target) {
-                V2Ready::NoteWrittenTarget(image_id);
+                V2Ready::NoteWrittenTarget(image_id, img_uid);
             }
             return;
         }
         V2Ready::RegisterImage(slot.tsharp, slot.spec_key, bindless_index, image_id, written_target,
-                               false);
+                               false, img_uid);
         if (requeue_written_target) {
-            V2Ready::NoteWrittenTarget(image_id);
+            V2Ready::NoteWrittenTarget(image_id, img_uid);
         }
     };
 

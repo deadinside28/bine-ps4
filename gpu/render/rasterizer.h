@@ -1878,8 +1878,12 @@ private:
             bool native_viewport = false;
             bool reduced = false;
             std::array<VideoCore::ImageId, Gcn::NUM_COLOR_BUFFERS> cb_ids{};
+            std::array<u64, Gcn::NUM_COLOR_BUFFERS> cb_uids{};
+            std::array<const VideoCore::Image::BackingImage*, Gcn::NUM_COLOR_BUFFERS> cb_backings{};
             std::array<VideoCore::TextureCache::ImageDesc, Gcn::NUM_COLOR_BUFFERS> cb_descs{};
             VideoCore::ImageId db_id{};
+            u64 db_uid = 0;
+            const VideoCore::Image::BackingImage* db_backing = nullptr;
             VideoCore::TextureCache::ImageDesc db_desc{};
             RenderState state{};
             u32 scene_size = 0;
@@ -1891,6 +1895,8 @@ private:
         std::unique_ptr<std::array<ClosedPassMemoEntry, 16>> closed_pass_memo;
         const ClosedPassMemoEntry* closed_pass_hit = nullptr;
         u64 closed_pass_clock = 0;
+        /// Explicit invalidation epoch for ClosedPassMemo (distinct from per-pass begin_memo_epoch).
+        u64 closed_pass_inval_epoch = 0;
         /// Bumped whenever the render-state memo is replaced or invalidated.
         u64 begin_memo_epoch = 0;
         /// What BeginRendering resolved on the full path (referenced until the next call).

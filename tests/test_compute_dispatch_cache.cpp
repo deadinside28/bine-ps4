@@ -485,6 +485,36 @@ int main() {
     TestStreamDeduplicationAndInvalidation();
     TestBarrierPreservationOnCacheHit();
     TestPartialMaskSpreadAcrossSets();
+    {
+        // Regression test (B.6.2): interleaved A -> B -> A where global DirtyTracker sees
+        // changed_ud_mask == 0 on A's second dispatch after B happened to share the last UD word!
+        ComputeDispatchCache cache;
+        const void* const pipe_a = reinterpret_cast<const void*>(0x7100ull);
+        std::array<u32, 16> ud_a1{};
+        ud_a1[0] = 0x100u; // descriptor slot
+        ud_a1[2] = 0xAAAA1111u; // scalar push slot
+        const u64 h_a = ComputeDispatchCache::HashMaskedUserData(ud_a1, 0x0001u);
+        auto& entry_a = cache.Allocate(pipe_a, h_a, 0x0001u);
+        entry_a.descriptor_ud_mask = 0x0001u;
+        entry_a.scalar_ud_mask = 0x0004u;
+        entry_a.scalar_ud_byte_offset[2] = 0u;
+        entry_a.push_size = 16u;
+        entry_a.buffer_binding_gen = 1u;
+        entry_a.valid = true;
+        ComputeDispatchCache::ApplyScalarPushUpdates(entry_a, ud_a1, 0xFFFFu);
+        u32 read_back = 0;
+        std::memcpy(&read_back, entry_a.push_bytes.data(), sizeof(u32));
+        assert(read_back == 0xAAAA1111u);
+
+        // Now dispatch A again with a NEW scalar ud[2] = 0xBBBB2222u, but suppose an interleaved
+        // dispatch B already updated DirtyTracker::prev_ud[2] to 0xBBBB2222u so changed_ud_mask==0!
+        std::array<u32, 16> ud_a2 = ud_a1;
+        ud_a2[2] = 0xBBBB2222u;
+        ComputeDispatchCache::ApplyScalarPushUpdates(entry_a, ud_a2, 0x0000u);
+        std::memcpy(&read_back, entry_a.push_bytes.data(), sizeof(u32));
+        assert(read_back == 0xBBBB2222u);
+        std::puts("PASS: TestInterleavedScalarPushUpdatesWithZeroChangedMask");
+    }
     std::printf("ALL compute_dispatch_cache tests passed!\n");
     return 0;
 }

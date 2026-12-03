@@ -522,11 +522,16 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         const GameVkDirect::DirectProfScope bine_prof_nd{GameVkDirect::DirectProf::FlushNoteDraw};
         const u64 tick = scheduler.CurrentTick();
         V2ReadyCeRing::TouchActiveSegments(tick);
+        const bool batch_notes = V2ReadyReads::NoteBatchEnabled();
         for (const PendingGameVkSpan& span : batch.spans) {
-            for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
-                if (read.pipeline != nullptr) {
-                    V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick, true,
-                                           read.ce_redirected_mask);
+            if (batch_notes) {
+                V2ReadyReads::NoteDrawsBatch(span.ready_reads, tick, true);
+            } else {
+                for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
+                    if (read.pipeline != nullptr) {
+                        V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick, true,
+                                               read.ce_redirected_mask);
+                    }
                 }
             }
         }
@@ -1018,8 +1023,13 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             PrepareSpanDynamicMotion(span);
             PrepareSpanCeConstants(span);
             const u32 chunks = u32(span.slot_chunks.size());
+            static const bool want_span_reads =
+                !GameVkDirect::SpanPoolOptEnabled() ||
+                bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA") != 0;
             std::vector<GameVkDirect::SpanByteRange> span_reads;
-            if (!span.exact_vb_ranges.empty() || !span.exact_ib_ranges.empty()) {
+            if (!want_span_reads) {
+                // Skip dead span_reads allocation when pre-pass DMA deferral is disabled.
+            } else if (!span.exact_vb_ranges.empty() || !span.exact_ib_ranges.empty()) {
                 span_reads.reserve(span.exact_vb_ranges.size() + span.exact_ib_ranges.size());
                 span_reads.insert(span_reads.end(), span.exact_vb_ranges.begin(),
                                   span.exact_vb_ranges.end());
@@ -1327,8 +1337,13 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.stencil_enable = eff_stencil_enable;
         pending_game_vk.native_viewport = native_viewport;
         GameVkDirect::CopyPassRangeWords(regs, pending_game_vk.pass_regs.data());
+        static const bool want_open_span_reads =
+            !GameVkDirect::SpanPoolOptEnabled() ||
+            bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA") != 0;
         std::vector<GameVkDirect::SpanByteRange> open_span_reads;
-        if (!span.exact_vb_ranges.empty() || !span.exact_ib_ranges.empty()) {
+        if (!want_open_span_reads) {
+            // Skip dead open_span_reads allocation when pre-pass DMA deferral is disabled.
+        } else if (!span.exact_vb_ranges.empty() || !span.exact_ib_ranges.empty()) {
             open_span_reads.reserve(span.exact_vb_ranges.size() + span.exact_ib_ranges.size());
             open_span_reads.insert(open_span_reads.end(), span.exact_vb_ranges.begin(),
                                    span.exact_vb_ranges.end());
@@ -2711,8 +2726,9 @@ void Rasterizer::CutPendingPassBefore(const RenderState& state) {
         static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
     last_flush_ns.store(now_ns, std::memory_order_relaxed);
     SubmitInfo info{};
+    static const bool labels_lockfree = !bb_env_off("BB_SUBMIT_LABELS_LOCKFREE");
     const u64 current_tick = scheduler.Flush(info);
-    if (submit_coalescer.Enabled()) {
+    if (submit_coalescer.Enabled() || labels_lockfree) {
         submit_coalescer.OnFlushed(scheduler.CurrentTick(), now_ns);
     }
     stream_dirty.store(false, std::memory_order_relaxed); // everything recorded so far is queued

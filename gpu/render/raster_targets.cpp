@@ -204,7 +204,7 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
         }
         bine_image.BindingState().is_target = 1u;
         if (bine_targetMask != 0) {
-            V2Ready::NoteWrittenTarget(image_id);
+            V2Ready::NoteWrittenTarget(image_id, bine_image.image_uid);
         }
     }
 
@@ -229,7 +229,7 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
         bine_image.BindingState().is_target = 1u;
         if (bine_regs.depth_control.depth_write_enable ||
             (bine_image.info.props.has_stencil && GameVkDirect::EffectiveStencilWrites(bine_regs))) {
-            V2Ready::NoteWrittenTarget(image_id);
+            V2Ready::NoteWrittenTarget(image_id, bine_image.image_uid);
         }
     } else {
         bine_dbDesc.first = {};
@@ -408,7 +408,7 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             texture_cache.MarkFound(bine_imageId);
             bine_img.BindingState().is_target = 1u;
             if (bine_targetMask != 0) {
-                V2Ready::NoteWrittenTarget(bine_imageId);
+                V2Ready::NoteWrittenTarget(bine_imageId, bine_img.image_uid);
             }
         }
     }
@@ -424,7 +424,7 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             db_img.BindingState().is_target = 1u;
             if (bine_regs.depth_control.depth_write_enable ||
                 (db_img.info.props.has_stencil && bine_regs.depth_control.stencil_enable)) {
-                V2Ready::NoteWrittenTarget(bine_dbDesc.first);
+                V2Ready::NoteWrittenTarget(bine_dbDesc.first, db_img.image_uid);
             }
         }
     } else {
@@ -517,7 +517,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
 
     DrawWorker::ClosedPassMemoEntry* match = nullptr;
     for (auto& entry : *W().closed_pass_memo) {
-        if (!entry.valid || entry.depth_control_raw != depth_ctl_raw ||
+        if (!entry.valid || entry.reduced || entry.depth_control_raw != depth_ctl_raw ||
             entry.depth_valid != depth_valid || entry.stencil_valid != stencil_valid ||
             entry.native_viewport != native_vp) {
             continue;
@@ -526,7 +526,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
                 entry.key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
                 bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, db_ext, reg_gen,
                 scene_started, upscaler_on, raster_scale, up_state, taa_state, cam_mode,
-                entry.key.memo_epoch, bine_keepTmaskZero)) {
+                W().closed_pass_inval_epoch, bine_keepTmaskZero)) {
             match = &entry;
             break;
         }
@@ -559,17 +559,18 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
         if (!id) {
             continue;
         }
-        const auto& img = texture_cache.GetImage(id);
-        if (img.BindingState().is_bound || img.BindingState().needs_rebind ||
-            (u32(img.Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
+        const VideoCore::Image* img = texture_cache.TryGetImage(id, match->cb_uids[bine_cb]);
+        if (img == nullptr || img->backing != match->cb_backings[bine_cb] ||
+            img->HasReplacement() || img->BindingState().is_bound ||
+            img->BindingState().needs_rebind ||
+            (u32(img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
             return false;
         }
         if (texture_cache.IsMetaCleared(bine_colBuf.CmaskAddress(),
                                         match->cb_descs[bine_cb].view_info.range.base.layer)) {
             return false;
         }
-        if (!match->reduced &&
-            !img.WholeInState(vk::ImageLayout::eColorAttachmentOptimal, kColorAccess, kColorStage)) {
+        if (!img->WholeInState(vk::ImageLayout::eColorAttachmentOptimal, kColorAccess, kColorStage)) {
             return false;
         }
     }
@@ -580,18 +581,20 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
         return false;
     }
     if (match->db_id) {
-        const auto& db_img = texture_cache.GetImage(match->db_id);
-        if (db_img.BindingState().is_bound || db_img.BindingState().needs_rebind ||
-            (u32(db_img.Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
+        const VideoCore::Image* db_img =
+            texture_cache.TryGetImage(match->db_id, match->db_uid);
+        if (db_img == nullptr || db_img->backing != match->db_backing ||
+            db_img->HasReplacement() || db_img->BindingState().is_bound ||
+            db_img->BindingState().needs_rebind ||
+            (u32(db_img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
             return false;
         }
         if (texture_cache.IsMetaCleared(bine_regs.depth_htile_data_base.GetAddress(),
                                         match->db_desc.view_info.range.base.layer)) {
             return false;
         }
-        if (!match->reduced &&
-            !db_img.WholeInState(match->state.depth_stencil_attachment.image_layout, kDepthAccess,
-                                 kDepthStage)) {
+        if (!db_img->WholeInState(match->state.depth_stencil_attachment.image_layout, kDepthAccess,
+                                  kDepthStage)) {
             return false;
         }
     }
@@ -608,9 +611,10 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
         bine_cbDescs[bine_cb].second = match->cb_descs[bine_cb];
         bine_boundImages.emplace_back(id);
         texture_cache.MarkFound(id);
-        texture_cache.GetImage(id).BindingState().is_target = 1u;
+        auto& cb_img = texture_cache.GetImage(id);
+        cb_img.BindingState().is_target = 1u;
         if (bine_regs.color_target_mask.GetMask(bine_cb) != 0) {
-            V2Ready::NoteWrittenTarget(id);
+            V2Ready::NoteWrittenTarget(id, cb_img.image_uid);
         }
     }
     bine_dbDesc.first = match->db_id;
@@ -622,7 +626,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
         db_img.BindingState().is_target = 1u;
         if (bine_regs.depth_control.depth_write_enable ||
             (db_img.info.props.has_stencil && GameVkDirect::EffectiveStencilWrites(bine_regs))) {
-            V2Ready::NoteWrittenTarget(match->db_id);
+            V2Ready::NoteWrittenTarget(match->db_id, db_img.image_uid);
         }
     }
     match->last_used = ++W().closed_pass_clock;
@@ -633,7 +637,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
 void Rasterizer::StoreClosedPassMemo(const GraphicsPipeline* bine_pipeline,
                                      const DrawBindingContext& bine_ctx,
                                      const RenderState& bine_state, bool bine_reduced) {
-    if (!GameVkDirect::ExecOptEnabled() ||
+    if (bine_reduced || !GameVkDirect::ExecOptEnabled() ||
         PassTargetFastPath::GetMode() != PassTargetFastPath::Mode::On ||
         FrameCapture::Active() || BbGnmObjects::Enabled() || draw_split_verify) {
         return;
@@ -672,6 +676,25 @@ void Rasterizer::StoreClosedPassMemo(const GraphicsPipeline* bine_pipeline,
         (bine_regs.IsClipDisabled() && !bine_regs.viewport_control.xscale_enable &&
          !bine_regs.viewport_control.yscale_enable);
 
+    const u32 bine_numColor = std::bit_width(bine_key.mrt_mask);
+    for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
+        const VideoCore::ImageId id = bine_ctx.cb_descs[bine_cb].first;
+        if (!id) {
+            continue;
+        }
+        const VideoCore::Image* img = texture_cache.TryGetImage(id, 0);
+        if (img == nullptr || img->backing == nullptr || img->HasReplacement() ||
+            (!img->info.props.is_tiled || img->info.size.width <= 8)) {
+            return;
+        }
+    }
+    if (bine_ctx.db_desc.first) {
+        const VideoCore::Image* db_img = texture_cache.TryGetImage(bine_ctx.db_desc.first, 0);
+        if (db_img == nullptr || db_img->backing == nullptr || db_img->HasReplacement()) {
+            return;
+        }
+    }
+
     DrawWorker::ClosedPassMemoEntry* dst = nullptr;
     for (auto& entry : *W().closed_pass_memo) {
         if (!entry.valid) {
@@ -684,7 +707,7 @@ void Rasterizer::StoreClosedPassMemo(const GraphicsPipeline* bine_pipeline,
                 entry.key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
                 bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, db_ext, reg_gen,
                 scene_started, upscaler_on, raster_scale, up_state, taa_state, cam_mode,
-                entry.key.memo_epoch, bine_keepTmaskZero)) {
+                W().closed_pass_inval_epoch, bine_keepTmaskZero)) {
             dst = &entry;
             break;
         }
@@ -697,26 +720,35 @@ void Rasterizer::StoreClosedPassMemo(const GraphicsPipeline* bine_pipeline,
     PassTargetFastPath::CaptureKey(
         dst->key, bine_regs, bine_key.mrt_mask, bine_key.num_samples, bine_key.color_samples,
         bine_key.motion_vectors, bine_cbExtent, db_ext, reg_gen, scene_started, upscaler_on,
-        raster_scale, up_state, taa_state, cam_mode, W().begin_memo_epoch);
+        raster_scale, up_state, taa_state, cam_mode, W().closed_pass_inval_epoch);
     dst->depth_control_raw = depth_ctl_raw;
     dst->depth_valid = depth_valid;
     dst->stencil_valid = stencil_valid;
     dst->native_viewport = native_vp;
-    dst->reduced = bine_reduced;
-    const u32 bine_numColor = std::bit_width(bine_key.mrt_mask);
+    dst->reduced = false;
     for (u32 bine_cb = 0; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
-        if (bine_cb < bine_numColor) {
-            dst->cb_ids[bine_cb] = bine_ctx.cb_descs[bine_cb].first;
-            if (dst->cb_ids[bine_cb]) {
-                dst->cb_descs[bine_cb] = bine_ctx.cb_descs[bine_cb].second;
-            }
+        if (bine_cb < bine_numColor && bine_ctx.cb_descs[bine_cb].first) {
+            const VideoCore::ImageId id = bine_ctx.cb_descs[bine_cb].first;
+            const auto& img = texture_cache.GetImage(id);
+            dst->cb_ids[bine_cb] = id;
+            dst->cb_uids[bine_cb] = img.image_uid;
+            dst->cb_backings[bine_cb] = img.backing;
+            dst->cb_descs[bine_cb] = bine_ctx.cb_descs[bine_cb].second;
         } else {
             dst->cb_ids[bine_cb] = {};
+            dst->cb_uids[bine_cb] = 0;
+            dst->cb_backings[bine_cb] = nullptr;
         }
     }
     dst->db_id = bine_ctx.db_desc.first;
     if (dst->db_id) {
+        const auto& db_img = texture_cache.GetImage(dst->db_id);
+        dst->db_uid = db_img.image_uid;
+        dst->db_backing = db_img.backing;
         dst->db_desc = bine_ctx.db_desc.second;
+    } else {
+        dst->db_uid = 0;
+        dst->db_backing = nullptr;
     }
     dst->state = bine_state;
     dst->scene_size = bine_ctx.push_data.scene_size;
@@ -926,13 +958,64 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
     if (W().closed_pass_hit != nullptr) {
         const auto* hit = W().closed_pass_hit;
         W().closed_pass_hit = nullptr;
-        ++W().begin_memo_hits;
-        bine_attachmentFeedbackLoop = false;
-        bine_pushData.scene_size = hit->scene_size;
-        target_scale = hit->target_scale;
-        ui_placement = hit->ui_placement;
-        W().current_state = hit->state;
-        return W().current_state;
+        const auto& bine_regs = Regs();
+        constexpr auto kColorAccess =
+            vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eColorAttachmentRead;
+        constexpr auto kColorStage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+        constexpr auto kDepthAccess = vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                                      vk::AccessFlagBits2::eDepthStencilAttachmentRead;
+        constexpr auto kDepthStage = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                     vk::PipelineStageFlagBits2::eLateFragmentTests;
+        bool hit_usable = !hit->reduced &&
+                          hit->key.memo_epoch == W().closed_pass_inval_epoch &&
+                          !bine_regs.depth_render_control.depth_clear_enable &&
+                          !bine_regs.depth_render_control.stencil_clear_enable;
+        for (u32 cb = 0; hit_usable && cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+            const VideoCore::ImageId id = hit->cb_ids[cb];
+            if (!id) {
+                continue;
+            }
+            VideoCore::Image* img = texture_cache.TryGetImage(id, hit->cb_uids[cb]);
+            hit_usable = img != nullptr && img->backing == hit->cb_backings[cb] &&
+                         !img->HasReplacement() && !img->BindingState().is_bound &&
+                         !img->BindingState().needs_rebind &&
+                         (u32(img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) == 0 &&
+                         img->WholeInState(vk::ImageLayout::eColorAttachmentOptimal, kColorAccess,
+                                           kColorStage);
+        }
+        if (hit_usable && hit->db_id) {
+            VideoCore::Image* db_img = texture_cache.TryGetImage(hit->db_id, hit->db_uid);
+            hit_usable = db_img != nullptr && db_img->backing == hit->db_backing &&
+                         !db_img->HasReplacement() && !db_img->BindingState().is_bound &&
+                         !db_img->BindingState().needs_rebind &&
+                         (u32(db_img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) == 0 &&
+                         db_img->WholeInState(hit->state.depth_stencil_attachment.image_layout,
+                                              kDepthAccess, kDepthStage);
+        }
+        if (hit_usable) {
+            const u64 cur_tick = scheduler.CurrentTick();
+            for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+                if (const VideoCore::ImageId id = hit->cb_ids[cb]; id) {
+                    auto& img = texture_cache.GetImage(id);
+                    img.Content().flags |= VideoCore::ImageFlagBits::GpuModified;
+                    img.Content().gpu_write_tick = cur_tick;
+                    img.Content().usage.render_target = 1;
+                }
+            }
+            if (hit->db_id) {
+                auto& db_img = texture_cache.GetImage(hit->db_id);
+                db_img.Content().flags |= VideoCore::ImageFlagBits::GpuModified;
+                db_img.Content().gpu_write_tick = cur_tick;
+                db_img.Content().usage.depth_target = 1;
+            }
+            ++W().begin_memo_hits;
+            bine_attachmentFeedbackLoop = false;
+            bine_pushData.scene_size = hit->scene_size;
+            target_scale = hit->target_scale;
+            ui_placement = hit->ui_placement;
+            W().current_state = hit->state;
+            return W().current_state;
+        }
     }
     if (bine_memoOn) {
         bool bine_fastUsable = false;
@@ -1153,7 +1236,7 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
         }
         texture_cache.UpdateImage(image_id);
         if (bine_regs.color_target_mask.GetMask(bine_cb) != 0) {
-            V2Ready::NoteWrittenTarget(image_id);
+            V2Ready::NoteWrittenTarget(image_id, bine_image->image_uid);
         }
         runtime.SetBackingSamples(bine_image, bine_key.color_samples[bine_cb]);
         if (!bine_reduced && bine_image->BindingState().is_bound &&
@@ -1299,7 +1382,7 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
         bine_hasStencil && GameVkDirect::EffectiveStencilWrites(bine_regs) && !bine_storage;
     if (bine_regs.depth_control.depth_write_enable || bine_stencilWrite || bine_isDepthClear ||
         bine_isStencilClear) {
-        V2Ready::NoteWrittenTarget(bine_imageId);
+        V2Ready::NoteWrittenTarget(bine_imageId, bine_image.image_uid);
     }
     const auto bine_layout = bine_storage ? (bine_hasStencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                : vk::ImageLayout::eDepthAttachmentOptimal)
@@ -1706,8 +1789,8 @@ void Rasterizer::Resolve() {
     VideoCore::TextureCache::ImageDesc bine_dstDesc{bine_regs.color_buffers[1], CbExtent(1)};
     auto& bine_src = texture_cache.GetImage(texture_cache.FindImage(bine_srcDesc, true));
     const auto bine_dstId = texture_cache.FindImage(bine_dstDesc, true);
-    V2Ready::NoteWrittenTarget(bine_dstId);
     auto& bine_dst = texture_cache.GetImage(bine_dstId);
+    V2Ready::NoteWrittenTarget(bine_dstId, bine_dst.image_uid);
     const VAddr bine_srcAddress = bine_regs.color_buffers[0].Address();
     const VAddr bine_dstAddress = bine_regs.color_buffers[1].Address();
     ScopeMarker("Resolve:MRT0={:#x}:MRT1={:#x}", fmt::make_format_args(bine_srcAddress, bine_dstAddress),
@@ -1730,8 +1813,8 @@ void Rasterizer::DepthStencilCopy(bool bine_isDepth, bool bine_isStencil) {
     auto bine_writeDesc = bine_desc(true);
     auto& bine_readImage = texture_cache.GetImage(texture_cache.FindImage(bine_readDesc));
     const auto bine_writeId = texture_cache.FindImage(bine_writeDesc);
-    V2Ready::NoteWrittenTarget(bine_writeId);
     auto& bine_writeImage = texture_cache.GetImage(bine_writeId);
+    V2Ready::NoteWrittenTarget(bine_writeId, bine_writeImage.image_uid);
     VideoCore::SubresourceRange bine_range;
     bine_range.base.layer = bine_regs.depth_view.slice_start;
     bine_range.extent.layers = bine_regs.depth_view.NumSlices() - bine_range.base.layer;

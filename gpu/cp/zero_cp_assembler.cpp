@@ -2483,6 +2483,13 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
             }
             const std::uint64_t ib_addr = ReadAddr64(body[0], body[1], 16u, ~0x3u);
             const std::uint32_t ib_dwords = body[2] & 0xFFFFFu;
+            const std::size_t ib_bytes =
+                static_cast<std::size_t>(ib_dwords) * sizeof(std::uint32_t);
+            if (has_unmet_wait && opts.reject_unmet_waits &&
+                !IsNestedIbProvenReadOnly(ib_addr, ib_bytes, opts.mem_cb)) {
+                finish(UncoveredReason::UnmetWaitLabel, i, u32(op));
+                return;
+            }
             const bool chain = ((body[2] >> 20) & 1u) != 0u;
             if (chain) {
                 if (f.depth == 0u) {

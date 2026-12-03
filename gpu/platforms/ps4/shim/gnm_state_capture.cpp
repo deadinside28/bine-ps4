@@ -246,14 +246,21 @@ void DrainShadowTicketSlot(ShadowTicketThreadSlot& slot) noexcept {
     slot.read_seq.store(w, std::memory_order_release);
 }
 
+constinit thread_local bool tls_shadow_ticket_slot_destroyed = false;
+
 [[gnu::noinline]] ShadowTicketThreadSlot* AcquireShadowTicketSlotSlow() noexcept {
+    if (tls_shadow_ticket_slot_destroyed) [[unlikely]] {
+        return nullptr;
+    }
     struct SlotExitGuard {
         ShadowTicketThreadSlot* slot = nullptr;
         ~SlotExitGuard() {
+            tls_shadow_ticket_slot_destroyed = true;
             if (slot != nullptr) {
                 DrainShadowTicketSlot(*slot);
                 tls_shadow_ticket_slot = nullptr;
                 slot->in_use.store(false, std::memory_order_release);
+                slot = nullptr;
             }
         }
     };
@@ -262,19 +269,21 @@ void DrainShadowTicketSlot(ShadowTicketThreadSlot& slot) noexcept {
         ShadowTicketThreadSlot* slot = g_shadow_ticket_pool[i].load(std::memory_order_acquire);
         if (slot == nullptr) {
             auto* fresh = new ShadowTicketThreadSlot{};
+            fresh->in_use.store(true, std::memory_order_relaxed);
             ShadowTicketThreadSlot* expected = nullptr;
             if (g_shadow_ticket_pool[i].compare_exchange_strong(
                     expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                slot = fresh;
                 u32 prev = g_shadow_ticket_bound.load(std::memory_order_relaxed);
                 while (prev < i + 1u &&
                        !g_shadow_ticket_bound.compare_exchange_weak(
                            prev, i + 1u, std::memory_order_release, std::memory_order_relaxed)) {
                 }
-            } else {
-                delete fresh;
-                slot = expected;
+                tls_shadow_ticket_slot = fresh;
+                guard.slot = fresh;
+                return fresh;
             }
+            delete fresh;
+            slot = expected;
         }
         if (!slot->in_use.exchange(true, std::memory_order_acq_rel)) {
             tls_shadow_ticket_slot = slot;
@@ -296,11 +305,6 @@ inline void PushShadowTicket(u64 addr) {
     }
     const u64 wseq = slot->write_seq.load(std::memory_order_relaxed);
     u64 rseq = slot->read_seq.load(std::memory_order_acquire);
-    if (wseq != rseq &&
-        slot->entries[(wseq - 1u) & kShadowTicketRingMask].load(std::memory_order_relaxed) ==
-            addr) {
-        return;
-    }
     if (wseq - rseq >= kShadowTicketRingCap) [[unlikely]] {
         DrainShadowTicketSlot(*slot);
         rseq = slot->read_seq.load(std::memory_order_acquire);

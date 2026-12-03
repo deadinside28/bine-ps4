@@ -345,13 +345,18 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                     RecordedSpan& span) noexcept {
     const DirectProfScope bine_prof{DirectProf::TryExecuteSpan};
     (void)cp;
-    const auto reject = [&span, &rasterizer](ExecuteReject reason,
-                                             ZeroAbInlineReason mem_reason =
-                                                 ZeroAbInlineReason::ExecOther) {
+    const u64 span_neg_sig = span.negcache_sig;
+    const auto reject = [&span, &rasterizer, span_neg_sig](ExecuteReject reason,
+                                                           ZeroAbInlineReason mem_reason =
+                                                               ZeroAbInlineReason::ExecOther) {
         // This span's fallback runs inline: a pending batch of earlier same-pass spans must
         // execute before it, in recording order.
         rasterizer.FlushPendingGameVkSpans();
         NoteExecuteReject(reason);
+        if (reason == ExecuteReject::HashStatic || reason == ExecuteReject::HashDynamic ||
+            reason == ExecuteReject::Formats || reason == ExecuteReject::Other) {
+            NoteSpanNegCacheReject(span_neg_sig);
+        }
         if (ReportEnabled()) {
             NoteZeroAbSpanFate(span.draw_addrs,
                                reason == ExecuteReject::Mem ? mem_reason
@@ -610,12 +615,14 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     const bool had_ind_args = span.has_indirect_args;
     const u64 final_ind_args = span.final_indirect_args;
     if (rasterizer.ExecuteGameVkSpan(span)) {
+        NoteSpanNegCacheSuccess(span_neg_sig);
         if (had_ind_args) {
             cp.SetIndirectArgsAddr(final_ind_args);
         }
         preamble_guard.committed = true;
         return true;
     }
+    NoteSpanNegCacheReject(span_neg_sig);
     rasterizer.FlushPendingGameVkSpans();
     ReleaseUnusedSpan(span);
     return false;

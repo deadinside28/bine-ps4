@@ -61,25 +61,35 @@ constinit thread_local ReplaceStatSlot* tls_replace_stat_slot = nullptr;
     return enabled;
 }
 
+constinit thread_local bool tls_replace_stat_slot_destroyed = false;
+
 [[gnu::noinline]] ReplaceStatSlot* AcquireReplaceStatSlotSlow() noexcept {
+    if (tls_replace_stat_slot_destroyed) [[unlikely]] {
+        return nullptr;
+    }
     struct SlotExitGuard {
         ReplaceStatSlot* slot = nullptr;
         ~SlotExitGuard() {
+            tls_replace_stat_slot_destroyed = true;
             if (slot != nullptr) {
-                const u64 calls = slot->replaced_calls.exchange(0, std::memory_order_relaxed);
-                const u64 emitted = slot->pm4_bytes_emitted.exchange(0, std::memory_order_relaxed);
-                const u64 elided = slot->pm4_bytes_elided.exchange(0, std::memory_order_relaxed);
+                const u64 calls = slot->replaced_calls.load(std::memory_order_relaxed);
+                const u64 emitted = slot->pm4_bytes_emitted.load(std::memory_order_relaxed);
+                const u64 elided = slot->pm4_bytes_elided.load(std::memory_order_relaxed);
                 if (calls != 0) {
                     g_replaced_calls.fetch_add(calls, std::memory_order_relaxed);
+                    slot->replaced_calls.store(0, std::memory_order_relaxed);
                 }
                 if (emitted != 0) {
                     g_pm4_bytes_emitted.fetch_add(emitted, std::memory_order_relaxed);
+                    slot->pm4_bytes_emitted.store(0, std::memory_order_relaxed);
                 }
                 if (elided != 0) {
                     g_pm4_bytes_elided.fetch_add(elided, std::memory_order_relaxed);
+                    slot->pm4_bytes_elided.store(0, std::memory_order_relaxed);
                 }
                 tls_replace_stat_slot = nullptr;
                 slot->in_use.store(false, std::memory_order_release);
+                slot = nullptr;
             }
         }
     };
@@ -88,19 +98,21 @@ constinit thread_local ReplaceStatSlot* tls_replace_stat_slot = nullptr;
         ReplaceStatSlot* slot = g_replace_stat_pool[i].load(std::memory_order_acquire);
         if (slot == nullptr) {
             auto* fresh = new ReplaceStatSlot{};
+            fresh->in_use.store(true, std::memory_order_relaxed);
             ReplaceStatSlot* expected = nullptr;
             if (g_replace_stat_pool[i].compare_exchange_strong(
                     expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                slot = fresh;
                 u32 prev = g_replace_stat_bound.load(std::memory_order_relaxed);
                 while (prev < i + 1u &&
                        !g_replace_stat_bound.compare_exchange_weak(
                            prev, i + 1u, std::memory_order_release, std::memory_order_relaxed)) {
                 }
-            } else {
-                delete fresh;
-                slot = expected;
+                tls_replace_stat_slot = fresh;
+                guard.slot = fresh;
+                return fresh;
             }
+            delete fresh;
+            slot = expected;
         }
         if (!slot->in_use.exchange(true, std::memory_order_acq_rel)) {
             tls_replace_stat_slot = slot;

@@ -8,13 +8,85 @@
 #define BB_ENV_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifndef _WIN32
 /* The preset writes its switches with setenv. A strict C translation unit (no _GNU_SOURCE) gets
  * no declaration from glibc's stdlib.h; this one is the same as glibc's. */
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern int setenv(const char* name, const char* value, int overwrite);
+extern int unsetenv(const char* name);
+extern char** environ;
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+#ifdef __cplusplus
+#define BB_ENV_INLINE inline
+#else
+#define BB_ENV_INLINE static inline
+#endif
+
+#ifndef _WIN32
+enum {
+    BB_ENV_CACHE_SLOTS = 1024,
+    BB_ENV_CACHE_MASK = BB_ENV_CACHE_SLOTS - 1,
+    BB_ENV_CACHE_WAYS = 8,
+    BB_ENV_CACHE_NAME_WORDS = 6,
+    BB_ENV_CACHE_MAX_NAME = BB_ENV_CACHE_NAME_WORDS * 8 - 1
+};
+
+typedef struct BbEnvCacheSlot {
+    uint64_t seq;
+    uint64_t name_hash;
+    uint32_t name_len;
+    uint32_t env_idx;
+    char** snap_environ;
+    const char* snap_entry;
+    uint32_t snap_count;
+    uint32_t manual_epoch;
+    const char* value;
+    uint64_t name_words[BB_ENV_CACHE_NAME_WORDS];
+} BbEnvCacheSlot;
+
+typedef struct BbEnvCacheState {
+    int init_state; /* 0 = uninit, 1 = initializing, 2 = enabled, 3 = disabled */
+    unsigned char write_lock;
+    uint32_t manual_epoch;
+    uint32_t victim_clock;
+    BbEnvCacheSlot slots[BB_ENV_CACHE_SLOTS];
+} BbEnvCacheState;
+
+BB_ENV_INLINE BbEnvCacheState* bb_env_cache_state(void) {
+    static BbEnvCacheState state;
+    return &state;
+}
+
+BB_ENV_INLINE void bb_env_invalidate_cache(void) {
+    BbEnvCacheState* st = bb_env_cache_state();
+    __atomic_fetch_add(&st->manual_epoch, 1u, __ATOMIC_ACQ_REL);
+    const int cur_state = __atomic_load_n(&st->init_state, __ATOMIC_ACQUIRE);
+    if (cur_state >= 2) {
+        const char* cache_env = getenv("BB_ENV_CACHE");
+        const int next_state = (cache_env != NULL && cache_env[0] == '0') ? 3 : 2;
+        if (next_state != cur_state) {
+            __atomic_store_n(&st->init_state, next_state, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+BB_ENV_INLINE uint32_t bb_env_cache_epoch(void) {
+    BbEnvCacheState* st = bb_env_cache_state();
+    return __atomic_load_n(&st->manual_epoch, __ATOMIC_ACQUIRE);
+}
+#else
+BB_ENV_INLINE void bb_env_invalidate_cache(void) {}
+BB_ENV_INLINE uint32_t bb_env_cache_epoch(void) { return 0u; }
 #endif
 
 /// One switch of the BB_V2_READY=full preset.
@@ -102,18 +174,24 @@ static inline void bb_env_apply_ready_preset(void) {
     if (ready == NULL || strcmp(ready, "full") != 0) {
         return;
     }
+    int changed = 0;
     for (size_t i = 0; i < sizeof(bb_env_ready_preset_entries) / sizeof(bb_env_ready_preset_entries[0]);
          ++i) {
         const BbEnvReadyPreset* entry = &bb_env_ready_preset_entries[i];
 #ifndef _WIN32
         if (getenv(entry->name) == NULL) {
             setenv(entry->name, entry->value, 0);
+            changed = 1;
         }
 #else
         if (getenv(entry->name) == NULL) {
             _putenv_s(entry->name, entry->value);
+            changed = 1;
         }
 #endif
+    }
+    if (changed) {
+        bb_env_invalidate_cache();
     }
 }
 
@@ -123,6 +201,7 @@ static inline void bb_env_apply_defaults(const BbEnvReadyPreset* defs, size_t co
     if (defs == NULL || count == 0) {
         return;
     }
+    int changed = 0;
     for (size_t i = 0; i < count; ++i) {
         if (defs[i].name == NULL || defs[i].value == NULL) {
             continue;
@@ -130,23 +209,214 @@ static inline void bb_env_apply_defaults(const BbEnvReadyPreset* defs, size_t co
 #ifndef _WIN32
         if (getenv(defs[i].name) == NULL) {
             setenv(defs[i].name, defs[i].value, 0);
+            changed = 1;
         }
 #else
         if (getenv(defs[i].name) == NULL) {
             _putenv_s(defs[i].name, defs[i].value);
+            changed = 1;
         }
 #endif
+    }
+    if (changed) {
+        bb_env_invalidate_cache();
     }
     bb_env_apply_ready_preset();
 }
 
-/// The variable's text, or NULL when it is not set. The first read in a translation unit also
-/// expands BB_V2_READY=full, so every later read (here or through getenv) sees the preset.
-/// 0: not expanded, 1: one thread is expanding, 2: done: setenv must not run beside a getenv
-/// (glibc moves environ), and two first reads may start on two threads of the same TU.
+#ifndef _WIN32
+BB_ENV_INLINE const char* bb_env_lookup_slow(BbEnvCacheState* st, const char* name,
+                                             uint64_t name_hash, uint32_t len,
+                                             const uint64_t* nw, uint32_t nwords,
+                                             uint32_t preferred_slot) {
+    char** const cur_env = __atomic_load_n(&environ, __ATOMIC_RELAXED);
+    const uint32_t cur_ep = __atomic_load_n(&st->manual_epoch, __ATOMIC_ACQUIRE);
+    uint32_t found_idx = 0xFFFFFFFFu;
+    const char* found_entry = NULL;
+    const char* found_val = NULL;
+    uint32_t env_count = 0;
+    if (cur_env != NULL) {
+        for (uint32_t i = 0; cur_env[i] != NULL; ++i) {
+            const char* entry = cur_env[i];
+            if (strncmp(entry, name, len) == 0 && entry[len] == '=') {
+                found_idx = i;
+                found_entry = entry;
+                found_val = entry + len + 1;
+                break;
+            }
+            env_count = i + 1u;
+        }
+    }
+    const char* snap_entry =
+        (found_idx != 0xFFFFFFFFu)
+            ? found_entry
+            : ((env_count > 0 && cur_env != NULL) ? cur_env[env_count - 1u] : NULL);
+
+    while (__atomic_test_and_set(&st->write_lock, __ATOMIC_ACQUIRE)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+    uint32_t target = preferred_slot;
+    if (target == 0xFFFFFFFFu) {
+        const uint32_t base = (uint32_t)((name_hash ^ (name_hash >> 32)) & BB_ENV_CACHE_MASK);
+        for (uint32_t w = 0; w < BB_ENV_CACHE_WAYS; ++w) {
+            const uint32_t idx = (base + w) & BB_ENV_CACHE_MASK;
+            BbEnvCacheSlot* s = &st->slots[idx];
+            const uint64_t sq = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
+            if (sq == 0) {
+                target = idx;
+                break;
+            }
+            if (s->name_hash == name_hash && s->name_len == len) {
+                uint32_t k = 0;
+                for (; k < nwords; ++k) {
+                    if (s->name_words[k] != nw[k]) {
+                        break;
+                    }
+                }
+                if (k == nwords) {
+                    target = idx;
+                    break;
+                }
+            }
+        }
+        if (target == 0xFFFFFFFFu) {
+            const uint32_t way = st->victim_clock++ & (BB_ENV_CACHE_WAYS - 1u);
+            target = (base + way) & BB_ENV_CACHE_MASK;
+        }
+    }
+
+    BbEnvCacheSlot* dst = &st->slots[target];
+    const uint64_t old_seq = __atomic_load_n(&dst->seq, __ATOMIC_RELAXED);
+    const uint64_t odd_seq = (old_seq & ~(uint64_t)1u) + 1u;
+    (void)__atomic_exchange_n(&dst->seq, odd_seq, __ATOMIC_ACQ_REL);
+
+    __atomic_store_n(&dst->name_hash, name_hash, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->name_len, len, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->env_idx, found_idx, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->snap_environ, cur_env, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->snap_entry, snap_entry, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->snap_count, env_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->manual_epoch, cur_ep, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->value, found_val, __ATOMIC_RELAXED);
+    for (uint32_t k = 0; k < BB_ENV_CACHE_NAME_WORDS; ++k) {
+        __atomic_store_n(&dst->name_words[k], k < nwords ? nw[k] : 0u, __ATOMIC_RELAXED);
+    }
+
+    __atomic_store_n(&dst->seq, odd_seq + 1u, __ATOMIC_RELEASE);
+    __atomic_clear(&st->write_lock, __ATOMIC_RELEASE);
+    return found_val;
+}
+#endif
+
+/// The variable's text, or NULL when it is not set. The first read also expands BB_V2_READY=full,
+/// so every later read (here or through getenv) sees the preset.
 #ifndef BINE_BB_ENV_CORE_HELPERS_DEFINED
 #define BINE_BB_ENV_CORE_HELPERS_DEFINED
-static inline const char* bb_env(const char* name) {
+BB_ENV_INLINE const char* bb_env(const char* name) {
+    if (name == NULL) {
+        return NULL;
+    }
+#ifndef _WIN32
+    BbEnvCacheState* st = bb_env_cache_state();
+    int state = __atomic_load_n(&st->init_state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(state < 2, 0)) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&st->init_state, &expected, 1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            bb_env_apply_ready_preset();
+            const char* cache_env = getenv("BB_ENV_CACHE");
+            const int next_state = (cache_env != NULL && cache_env[0] == '0') ? 3 : 2;
+            __atomic_store_n(&st->init_state, next_state, __ATOMIC_RELEASE);
+            state = next_state;
+        } else {
+            while ((state = __atomic_load_n(&st->init_state, __ATOMIC_ACQUIRE)) < 2) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
+    }
+    if (__builtin_expect(state == 3, 0)) {
+        return getenv(name);
+    }
+
+    const size_t raw_len = strlen(name);
+    if (__builtin_expect(raw_len == 0 || raw_len > BB_ENV_CACHE_MAX_NAME, 0)) {
+        return getenv(name);
+    }
+    const uint32_t len = (uint32_t)raw_len;
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t i = 0; i < len; ++i) {
+        h ^= (uint8_t)name[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+
+    uint64_t nw[BB_ENV_CACHE_NAME_WORDS];
+    for (uint32_t k = 0; k < BB_ENV_CACHE_NAME_WORDS; ++k) {
+        nw[k] = 0;
+    }
+    memcpy(nw, name, len);
+    const uint32_t nwords = (len + 8u) >> 3;
+
+    const uint32_t base = (uint32_t)((h ^ (h >> 32)) & BB_ENV_CACHE_MASK);
+    uint32_t matched_slot = 0xFFFFFFFFu;
+    char** const cur_env = __atomic_load_n(&environ, __ATOMIC_RELAXED);
+    const uint32_t cur_ep = __atomic_load_n(&st->manual_epoch, __ATOMIC_ACQUIRE);
+
+    for (uint32_t w = 0; w < BB_ENV_CACHE_WAYS; ++w) {
+        const uint32_t idx = (base + w) & BB_ENV_CACHE_MASK;
+        const BbEnvCacheSlot* slot = &st->slots[idx];
+        const uint64_t s1 = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) {
+            break;
+        }
+        if ((s1 & 1u) != 0) {
+            continue;
+        }
+        if (__atomic_load_n(&slot->name_hash, __ATOMIC_ACQUIRE) != h ||
+            __atomic_load_n(&slot->name_len, __ATOMIC_ACQUIRE) != len) {
+            continue;
+        }
+        uint32_t k = 0;
+        for (; k < nwords; ++k) {
+            if (__atomic_load_n(&slot->name_words[k], __ATOMIC_ACQUIRE) != nw[k]) {
+                break;
+            }
+        }
+        if (k != nwords) {
+            continue;
+        }
+        matched_slot = idx;
+        if (__atomic_load_n(&slot->manual_epoch, __ATOMIC_ACQUIRE) == cur_ep &&
+            __atomic_load_n(&slot->snap_environ, __ATOMIC_ACQUIRE) == cur_env) {
+            const uint32_t env_idx = __atomic_load_n(&slot->env_idx, __ATOMIC_ACQUIRE);
+            const char* snap_entry = __atomic_load_n(&slot->snap_entry, __ATOMIC_ACQUIRE);
+            const uint32_t snap_cnt = __atomic_load_n(&slot->snap_count, __ATOMIC_ACQUIRE);
+            const char* val = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE) == s1) {
+                int env_ok = 0;
+                if (cur_env == NULL) {
+                    env_ok = (env_idx == 0xFFFFFFFFu && snap_cnt == 0);
+                } else if (env_idx != 0xFFFFFFFFu) {
+                    env_ok = (cur_env[env_idx] == snap_entry);
+                } else {
+                    env_ok = (cur_env[snap_cnt] == NULL &&
+                              (snap_cnt == 0 || cur_env[snap_cnt - 1u] == snap_entry));
+                }
+                if (env_ok) {
+                    return val;
+                }
+            }
+        }
+        break;
+    }
+    return bb_env_lookup_slow(st, name, h, len, nw, nwords, matched_slot);
+#else
     static int preset_state = 0;
     if (__atomic_load_n(&preset_state, __ATOMIC_ACQUIRE) != 2) {
         int expected = 0;
@@ -156,11 +426,11 @@ static inline const char* bb_env(const char* name) {
             __atomic_store_n(&preset_state, 2, __ATOMIC_RELEASE);
         } else {
             while (__atomic_load_n(&preset_state, __ATOMIC_ACQUIRE) != 2) {
-                /* The other thread is writing the preset into the environment. */
             }
         }
     }
     return getenv(name);
+#endif
 }
 
 /// Set and starting with '1' (BB_X=1).

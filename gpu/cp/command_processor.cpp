@@ -1304,9 +1304,12 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     asm_opts.peek_lib_set_reg =
                         want_ready_prov ? &PeekReadyLibSetRegBridge : nullptr;
                     asm_opts.mem_cb = zcp_mem_cb;
-                    ZeroCp::AssembleSubmissionPlan(guest_dcb_addr, dcb, ccb, span_slices,
-                                                   hook_records, *submit_ce_shadow, asm_opts,
-                                                   *pending_plan);
+                    {
+                        const BbGnmReady::ScopedTicketScan ticket_scan{want_ready_prov};
+                        ZeroCp::AssembleSubmissionPlan(guest_dcb_addr, dcb, ccb, span_slices,
+                                                       hook_records, *submit_ce_shadow, asm_opts,
+                                                       *pending_plan);
+                    }
                     pending_plan_walk_valid = pending_plan->Covered();
                     if (pending_plan->Covered() && ZeroCp::AssemblerSwitchOn() &&
                         num_submits.load(std::memory_order_relaxed) >= max_zero_cp_q) {

@@ -360,6 +360,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
     static const bool memo_fast = !bb_env_off("BB_PIPELINE_MEMO_FAST");
     static const bool memo_why = bb_env_on("BB_PIPELINE_MEMO_WHY") != 0;
     if (memo_fast && !memo_why && regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs) {
+        select_regs->Accumulate(liverpool->pipe_dirty);
         return nullptr;
     }
     select_key = select_regs->Update(regs, liverpool->pipe_dirty);

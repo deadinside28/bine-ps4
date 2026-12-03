@@ -35,6 +35,14 @@ void Rasterizer::PublishSignals() {
     }
     // Fences of the packets before this one (stage B), or of all (stage A, drained).
     const u64 upto = draw_pipe ? (on_b ? draw_pipe->Consumed() : draw_pipe->Head()) : 0;
+    static const bool labels_lockfree_pub = !bb_env_off("BB_SUBMIT_LABELS_LOCKFREE");
+    if ((submit_coalescer.Enabled() || labels_lockfree_pub) &&
+        local_signal_count.load(std::memory_order_acquire) == 0) {
+        if (signals_published_upto.load(std::memory_order_relaxed) != upto) {
+            signals_published_upto.store(upto, std::memory_order_release);
+        }
+        return;
+    }
     // Pass workers may push signals too (BB_PASS_POOL_LOCK=0).
     std::unique_lock local_lk{local_signals_mutex};
     if (local_signals.empty()) {
@@ -184,21 +192,31 @@ bool Rasterizer::SignalsPublished(u64 position) const {
     return !draw_pipe || signals_published_upto.load(std::memory_order_acquire) >= position;
 }
 
+namespace {
+[[nodiscard]] inline bool SubmitLabelsLockfreeWanted() noexcept {
+    static const bool enabled = !bb_env_off("BB_SUBMIT_LABELS_LOCKFREE");
+    return enabled;
+}
+} // namespace
+
 bool Rasterizer::HasUnsubmittedSignals() {
     FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     if (local_signal_count.load(std::memory_order_acquire) != 0) {
         return true; // for the current tick, held by the recording thread
     }
     const u64 cur_tick = scheduler.CurrentTick();
-    if (submit_coalescer.Enabled()) {
+    const bool coalesce_on = submit_coalescer.Enabled();
+    if (coalesce_on || SubmitLabelsLockfreeWanted()) {
         if (submit_coalescer.HasUnsubmitted(cur_tick)) {
             return true;
         }
-        if (game_vk_idle_units_tick == cur_tick && game_vk_idle_units > 0) {
-            return true;
-        }
-        if (HasPendingGameVkSpans()) {
-            return true;
+        if (coalesce_on) {
+            if (game_vk_idle_units_tick == cur_tick && game_vk_idle_units > 0) {
+                return true;
+            }
+            if (HasPendingGameVkSpans()) {
+                return true;
+            }
         }
         if (submit_coalescer.PendingCpuSignals() == 0) {
             return false;
@@ -259,9 +277,12 @@ bool Rasterizer::WriteDataOnGpu(VAddr address, const void* data, u32 size) {
     if (size <= sizeof(u64)) {
         u64 value = 0;
         std::memcpy(&value, data, size);
-        if (submit_coalescer.Enabled() && PassTasks::tls_signals == nullptr) {
+        if ((submit_coalescer.Enabled() || SubmitLabelsLockfreeWanted()) &&
+            PassTasks::tls_signals == nullptr) {
             const u64 now_ns =
-                static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+                submit_coalescer.Enabled()
+                    ? static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count())
+                    : 0u;
             submit_coalescer.RecordGpuLabel(address, value, scheduler.CurrentTick(), now_ns);
         } else {
             SignalAfterGpu([] {}, address, value);
@@ -425,9 +446,12 @@ bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
     buffer_cache.NoteLateCommandWrite(address, &value, num_bytes);
     BbStats::gpu_labels.fetch_add(1, std::memory_order_relaxed);
     // In stream order for WAIT_REG_MEM, and the submission policy (HasUnsubmittedSignals).
-    if (submit_coalescer.Enabled() && PassTasks::tls_signals == nullptr) {
+    if ((submit_coalescer.Enabled() || SubmitLabelsLockfreeWanted()) &&
+        PassTasks::tls_signals == nullptr) {
         const u64 now_ns =
-            static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+            submit_coalescer.Enabled()
+                ? static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count())
+                : 0u;
         submit_coalescer.RecordGpuLabel(address, value, scheduler.CurrentTick(), now_ns);
     } else {
         SignalAfterGpu([] {}, address, value);
@@ -461,7 +485,8 @@ void Rasterizer::SubmitForSignals() {
 
 void Rasterizer::SubmitForSignalsNow() {
     const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::SubmitSignals};
-    if (!submit_coalescer.Enabled() || local_signal_count.load(std::memory_order_acquire) != 0) {
+    if ((!submit_coalescer.Enabled() && !SubmitLabelsLockfreeWanted()) ||
+        local_signal_count.load(std::memory_order_acquire) != 0) {
         BB_SECTION(SignalPublish);
         PublishSignals(); // the end of a guest submission
     }
@@ -672,7 +697,7 @@ void Rasterizer::FlushForIdleGpuGameVk() {
 }
 
 bool Rasterizer::PendingSignalValue(VAddr address, u64& value) {
-    if (submit_coalescer.Enabled()) {
+    if (submit_coalescer.Enabled() || SubmitLabelsLockfreeWanted()) {
         auto* const semaphore = scheduler.GetWorkSemaphore();
         const u64 completed_tick = semaphore ? semaphore->KnownGpuTick() : 0u;
         u64 gpu_val = 0;
