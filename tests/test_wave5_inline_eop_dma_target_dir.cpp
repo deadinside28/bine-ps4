@@ -464,7 +464,7 @@ void TestRecordInlineEopAndWbiBatch() {
     g_update_log = &update_calls;
     g_barrier2_calls = 0;
 
-    vk::DispatchLoaderDynamic dld{};
+    vk::detail::DispatchLoaderDynamic dld{};
     dld.vkCmdWriteBufferMarker2AMD = &MockCmdWriteBufferMarker2AMD;
     dld.vkCmdUpdateBuffer = &MockCmdUpdateBuffer;
     dld.vkCmdPipelineBarrier2 = &MockCmdPipelineBarrier2;

@@ -69,10 +69,10 @@ public:
     bool RecordInlineEop(vk::CommandBuffer main_cb, bool has_buffer_marker2,
                          vk::Buffer dst_buf, vk::DeviceSize dst_off,
                          u64 guest_addr, u64 value, u32 size_bytes, bool trigger_int,
-                         const vk::DispatchLoaderDynamic* dld = nullptr) noexcept;
+                         const vk::detail::DispatchLoaderDynamic* dld = nullptr) noexcept;
 
     void FlushPendingWbiWrites(vk::CommandBuffer cb,
-                               const vk::DispatchLoaderDynamic* dld = nullptr) noexcept;
+                               const vk::detail::DispatchLoaderDynamic* dld = nullptr) noexcept;
 
     // 0x50 DMA_DATA: классификация (HoistToPrologue vs EmitInMainSuspend vs FallbackToCp)
     // с проверкой пересечений против active_targets, pass_read_ranges ([begin, end) интервалы)

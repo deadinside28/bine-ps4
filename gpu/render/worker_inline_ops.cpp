@@ -25,7 +25,7 @@ constexpr u32 kMaxCoalescedWbiWords = 256; // 1024 B stack batch (well within 65
     return false;
 }
 
-void EmitMemoryBarrier2(VkCommandBuffer cb, const vk::DispatchLoaderDynamic& dld,
+void EmitMemoryBarrier2(VkCommandBuffer cb, const vk::detail::DispatchLoaderDynamic& dld,
                         VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
                         VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) noexcept {
     if (!dld.vkCmdPipelineBarrier2 && !dld.vkCmdPipelineBarrier2KHR) {
@@ -78,7 +78,7 @@ bool WorkerInlineOpsState::RecordInlineEop(vk::CommandBuffer main_cb, bool has_b
                                            vk::Buffer dst_buf, vk::DeviceSize dst_off,
                                            u64 guest_addr, u64 value, u32 size_bytes,
                                            bool trigger_int,
-                                           const vk::DispatchLoaderDynamic* dld) noexcept {
+                                           const vk::detail::DispatchLoaderDynamic* dld) noexcept {
     if (!WorkerInlineEopEnabled()) {
         return false;
     }
@@ -89,7 +89,7 @@ bool WorkerInlineOpsState::RecordInlineEop(vk::CommandBuffer main_cb, bool has_b
         return false;
     }
 
-    const vk::DispatchLoaderDynamic& dispatch = dld ? *dld : VULKAN_HPP_DEFAULT_DISPATCHER;
+    const vk::detail::DispatchLoaderDynamic& dispatch = dld ? *dld : VULKAN_HPP_DEFAULT_DISPATCHER;
     const bool use_marker2 = has_buffer_marker2 && dispatch.vkCmdWriteBufferMarker2AMD != nullptr;
     const bool use_marker1 =
         has_buffer_marker2 && !use_marker2 && dispatch.vkCmdWriteBufferMarkerAMD != nullptr;
@@ -145,12 +145,12 @@ bool WorkerInlineOpsState::RecordInlineEop(vk::CommandBuffer main_cb, bool has_b
 }
 
 void WorkerInlineOpsState::FlushPendingWbiWrites(
-    vk::CommandBuffer cb, const vk::DispatchLoaderDynamic* dld) noexcept {
+    vk::CommandBuffer cb, const vk::detail::DispatchLoaderDynamic* dld) noexcept {
     if (pending_wbi_writes.empty() || !cb) {
         return;
     }
 
-    const vk::DispatchLoaderDynamic& dispatch = dld ? *dld : VULKAN_HPP_DEFAULT_DISPATCHER;
+    const vk::detail::DispatchLoaderDynamic& dispatch = dld ? *dld : VULKAN_HPP_DEFAULT_DISPATCHER;
     const VkCommandBuffer raw_cb = static_cast<VkCommandBuffer>(cb);
 
     // Wait for all earlier graphics/compute work before publishing deferred EOP labels.
