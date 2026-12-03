@@ -275,6 +275,40 @@ public:
     [[nodiscard]] bool ReadyForceDegamma(u32 stage) const noexcept {
         return v2_ready_force_degamma[stage];
     }
+    /// Precomputed Ready read plan for V2ReadyReads (roots, constants, storage buffers, and
+    /// deduplicated vertex attribute slots), built lazily once per pipeline.
+    struct ReadyReadPlan {
+        struct RootRead {
+            u8 ud_slot; ///< 0=vs, 1=ps, 2=hs, 3=ds, 4=gs
+            u8 sw_stage;
+            u8 root;
+            u32 bytes;
+        };
+        struct ConstRead {
+            u8 ud_slot;
+            u8 sw_stage;
+            u8 root;
+            u64 bytes;
+        };
+        struct SbRead {
+            u8 ud_slot;
+            u8 sw_stage;
+            u16 desc_idx;
+        };
+        struct VertexAttrRead {
+            u8 sgpr_base;
+            u16 dword_offset;
+            u32 max_inst_offset;
+        };
+        std::vector<RootRead> roots;
+        std::vector<ConstRead> consts;
+        std::vector<SbRead> sbs;
+        std::vector<VertexAttrRead> vertex_attrs;
+        bool always_unbounded = false;
+        bool vertex_always_unbounded = false;
+        bool has_vertex_attrs = false;
+    };
+    [[nodiscard]] const ReadyReadPlan& GetReadyReadPlan() const;
     /// BB_V2_TABLE_DRAW_ID: a table pipeline whose modules add gl_DrawID to the pushed row, so
     /// consecutive draws with consecutive rows share one push constant and can merge.
     [[nodiscard]] bool UsesTableDrawId() const noexcept {
@@ -406,6 +440,8 @@ protected:
     mutable std::condition_variable compile_cv;
     bool deferred = false;
     std::atomic<bool> compiled{true};
+    mutable std::once_flag ready_read_plan_once;
+    mutable ReadyReadPlan ready_read_plan;
 };
 
 struct ComputePipelineKey {

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -29,6 +30,93 @@
 #include "cp/command_processor.h"
 #include "shader/info.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_contributors.h"
+#include "shim/bine_host_bridge.h"
+
+namespace Vulkan {
+
+const Pipeline::ReadyReadPlan& Pipeline::GetReadyReadPlan() const {
+    std::call_once(ready_read_plan_once, [this] {
+        auto& plan = ready_read_plan;
+        for (const auto* stage : GetStages()) {
+            if (!stage) {
+                continue;
+            }
+            u8 ud_slot = 0;
+            switch (stage->sw_stage) {
+            case Shader::SwStage::Vertex:
+                ud_slot = 0;
+                break;
+            case Shader::SwStage::Fragment:
+                ud_slot = 1;
+                break;
+            case Shader::SwStage::TessellationControl:
+                ud_slot = 2;
+                break;
+            case Shader::SwStage::TessellationEval:
+                ud_slot = 3;
+                break;
+            case Shader::SwStage::Geometry:
+                ud_slot = 4;
+                break;
+            default:
+                plan.always_unbounded = true;
+                return;
+            }
+            const u32 st = u32(stage->sw_stage);
+            const auto& summary = GetV2StageSummary(st);
+            const u32 mask = (u32(ReadyRootMask(st)) | summary.pending_read_mask) & 0xFFFFu;
+            const auto root_bytes = ReadyRootBytes(st);
+            for (u32 m = mask; m != 0; m &= m - 1) {
+                const u32 root = u32(std::countr_zero(m));
+                const u32 bytes = std::max(
+                    root < root_bytes.size() ? root_bytes[root] : 0u,
+                    root < summary.pending_read_bytes.size() ? summary.pending_read_bytes[root] : 0u);
+                plan.roots.push_back({ud_slot, u8(st), u8(root), bytes});
+            }
+            const auto descs = V2Descriptors(st);
+            for (const u16 idx : summary.non_image_descriptors) {
+                const auto& desc = descs[idx];
+                if (desc.kind == ShaderV2::DescriptorKind::Constants) {
+                    const u64 bytes = u64(desc.immediate[0]) + u64(desc.dwords) * 4;
+                    plan.consts.push_back({ud_slot, u8(st), u8(desc.source[0]), bytes});
+                } else if (desc.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+                    plan.sbs.push_back({ud_slot, u8(st), idx});
+                }
+            }
+            if (stage->sw_stage == Shader::SwStage::Vertex && !IsCompute()) {
+                const auto& fetch = static_cast<const GraphicsPipeline*>(this)->GetFetchShader();
+                if (fetch.has_value()) {
+                    plan.has_vertex_attrs = true;
+                    for (const auto& attrib : fetch->attributes) {
+                        if (u32(attrib.sgpr_base) + 1 >= 16) {
+                            plan.vertex_always_unbounded = true;
+                            break;
+                        }
+                        bool merged = false;
+                        for (auto& existing : plan.vertex_attrs) {
+                            if (existing.sgpr_base == attrib.sgpr_base &&
+                                existing.dword_offset == attrib.dword_offset) {
+                                existing.max_inst_offset =
+                                    std::max<u32>(existing.max_inst_offset, attrib.inst_offset);
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (!merged) {
+                            plan.vertex_attrs.push_back({u8(attrib.sgpr_base),
+                                                         u16(attrib.dword_offset),
+                                                         attrib.inst_offset});
+                        }
+                    }
+                }
+            }
+        }
+    });
+    return ready_read_plan;
+}
+
+} // namespace Vulkan
 
 namespace Vulkan::V2ReadyReads {
 namespace {
@@ -162,6 +250,45 @@ struct Ranges {
         return count;
     }
 
+    u64 NoteCoarse(VAddr address, u64 size, u64 tick) {
+        if (size == 0) {
+            return 0;
+        }
+        const VAddr end = address + size;
+        const u64 first = address >> LargeShift;
+        const u64 last = (end - 1) >> LargeShift;
+        const u64 h = (first * 0x9E3779B97F4A7C15ull) ^ (last * 0xBF58476D1CE4E5B9ull);
+        auto& set = dedup[(h >> 55) & DedupSetMask];
+        if ((set[0].tick == tick && set[0].first == first && set[0].last == last &&
+             set[0].tier == 2u) ||
+            (set[1].tick == tick && set[1].first == first && set[1].last == last &&
+             set[1].tier == 2u)) {
+            if (address < min_va) {
+                min_va = address;
+            }
+            if (end > max_va) {
+                max_va = end;
+            }
+            region_mask |= CoarseRegionMask(address, size);
+            return 0;
+        }
+        const u32 way = (set[0].tick < tick) ? 0u : ((set[1].tick < tick) ? 1u : (dedup_victim ^= 1u));
+        set[way] = {first, last, tick, 2u};
+        u64 count = 0;
+        for (u64 g = first; g <= last; ++g) {
+            Raise(large[Slot(g, LargeBits)], tick);
+            ++count;
+        }
+        if (address < min_va) {
+            min_va = address;
+        }
+        if (end > max_va) {
+            max_va = end;
+        }
+        region_mask |= CoarseRegionMask(address, size);
+        return count;
+    }
+
     void FinishNoteBatch(u64 added_granules) {
         if (added_granules != 0) {
             generation.store(generation.load(std::memory_order_relaxed) + 1,
@@ -228,6 +355,22 @@ struct Ranges {
         }
         return newest;
     }
+
+    u64 NewestCoarse(VAddr address, u64 size, u64 done) const {
+        const VAddr end = address + size;
+        if (size == 0 || end <= min_va || address >= max_va ||
+            (CoarseRegionMask(address, size) & region_mask) == 0) {
+            return 0;
+        }
+        u64 newest = 0;
+        for (u64 c = address >> LargeShift; c <= (end - 1) >> LargeShift; ++c) {
+            const u64 tick = large[Slot(c, LargeBits)];
+            if (tick > done) {
+                newest = std::max(newest, tick);
+            }
+        }
+        return newest;
+    }
 };
 
 constexpr u64 RingSize = 1u << 15;
@@ -262,6 +405,59 @@ struct State {
     /// alive for the spans D1 refuses. Uncontended in the default single-producer modes.
     std::mutex note_mutex;
     u32 logged = 0;
+
+    /// Batch-local 4 KiB mapped-page cache for descriptor-table reads under `mutex`.
+    struct BatchMappedCache {
+        const BineGuestMemoryOps* mem = nullptr;
+        const volatile u64* gen_ptr = nullptr;
+        u64 generation = 1; // odd = invalid
+        bool gen_valid = false;
+        std::array<uintptr_t, 16> pages{};
+
+        void BeginBatch() noexcept {
+            if (!mem) {
+                mem = BineHost::GuestMemory();
+                gen_ptr = mem && mem->memory_generation ? mem->memory_generation() : nullptr;
+            }
+            const u64 g = gen_ptr ? __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) : 0;
+            if (!gen_valid || g != generation || (g & 1u) != 0) {
+                generation = g;
+                gen_valid = (g & 1u) == 0;
+                pages.fill(~uintptr_t(0));
+            }
+        }
+
+        bool IsMapped(u64 lo, u32 bytes) noexcept {
+            if (bytes == 0) {
+                return true;
+            }
+            const uintptr_t page = lo & ~uintptr_t(0xFFF);
+            const uintptr_t end_page = (lo + bytes - 1) & ~uintptr_t(0xFFF);
+            if (!gen_valid || end_page != page) {
+                return mem && mem->is_mapped && mem->is_mapped(lo, bytes) != 0;
+            }
+            const unsigned slot = unsigned((page >> 12) & 15u);
+            if (pages[slot] == page) {
+                return true;
+            }
+            if (!mem || !mem->is_mapped || !mem->is_mapped(lo, bytes)) {
+                return false;
+            }
+            pages[slot] = page;
+            return true;
+        }
+    };
+
+    struct CleanCacheEntry {
+        VAddr addr = 0;
+        u64 size = 0;
+        u64 verified_cursor = 0;
+    };
+    std::atomic<u64> evicted_tick{0};
+    u64 active_tail = 0;
+    std::array<CleanCacheEntry, 16> clean_cache{};
+    u32 clean_cache_next = 0;
+    BatchMappedCache mapped_cache;
 };
 
 /// Why NoteEntry could not bound a draw's reads (diagnostics: the first branch that failed).
@@ -389,7 +585,7 @@ bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 
         // vertex input loads directly from guest memory (its V# tables are roots above).
         if (vertex) {
             struct VertexCtx {
-                OnRange* on_range;
+                std::remove_reference_t<OnRange>* on_range;
                 bool stopped;
             } vctx{&on_range, false};
             const bool ok = V2VertexPull::NoteReads(
@@ -430,6 +626,195 @@ bool NoteEntry(State& s, const Entry& e, VAddr& probe, bool& sharp, u64& granule
                                 }
                                 return true;
                             });
+}
+
+bool EntryCacheEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_V2_READY_ENTRY_CACHE");
+    return on;
+}
+
+u64 HashEntryKey(const Pipeline* pipeline, const std::array<u32, 16>& vs_ud,
+                 const std::array<u32, 16>& ps_ud, const std::array<u16, 5>& ce_redirected_mask,
+                 bool include_vertex_inputs) noexcept {
+    u64 h = u64(uintptr_t(pipeline)) * 0x9E3779B97F4A7C15ull;
+    h ^= u64(include_vertex_inputs) << 63;
+    for (u32 i = 0; i < 5; ++i) {
+        h ^= u64(ce_redirected_mask[i]) << (i * 12);
+    }
+    for (u32 i = 0; i < 16; i += 2) {
+        const u64 v = u64(vs_ud[i]) | (u64(vs_ud[i + 1]) << 32);
+        const u64 p = u64(ps_ud[i]) | (u64(ps_ud[i + 1]) << 32);
+        h = (h ^ v) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ p) * 0x94D049BB133111EBull;
+    }
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27;
+    return h;
+}
+
+template <typename OnRange, typename OnTableCheck>
+bool ForEachEntryReadFast(State* s, State::BatchMappedCache* mapped_cache, const Pipeline& pipeline,
+                          const std::array<u32, 16>& vs_ud, const std::array<u32, 16>& ps_ud,
+                          const std::array<std::array<u32, 16>, 3>& aux_ud,
+                          const std::array<u16, 5>& ce_redirected_mask, bool include_vertex_inputs,
+                          OnRange&& on_range, OnTableCheck&& on_table_check) {
+    const auto& plan = pipeline.GetReadyReadPlan();
+    if (plan.always_unbounded) {
+        return NoteUnbounded(s, Unbounded::Stage);
+    }
+    const bool ready_verify = ShaderV2::ReadyVerifyWanted();
+    const std::span<const u32> ud_slots[5] = {vs_ud, ps_ud, aux_ud[0], aux_ud[1], aux_ud[2]};
+    const u64 address_mask = BbContributors::OrbisVAddrMask();
+
+    for (const auto& r : plan.roots) {
+        const u16 ce_redir =
+            (!ready_verify && r.sw_stage < ce_redirected_mask.size()) ? ce_redirected_mask[r.sw_stage]
+                                                                      : 0;
+        if ((ce_redir & (1u << r.root)) != 0) {
+            continue;
+        }
+        const auto ud = ud_slots[r.ud_slot];
+        if (r.root + 1 >= ud.size() || r.bytes == 0) {
+            return NoteUnbounded(s, Unbounded::Root);
+        }
+        const VAddr address = u64(ud[r.root]) | (u64(ud[r.root + 1] & 0xFFFFu) << 32);
+        if (address != 0 && !on_range(address, r.bytes, false)) {
+            return true;
+        }
+    }
+
+    for (const auto& c : plan.consts) {
+        const u16 ce_redir =
+            (!ready_verify && c.sw_stage < ce_redirected_mask.size()) ? ce_redirected_mask[c.sw_stage]
+                                                                      : 0;
+        if (c.root < 16 && (ce_redir & (1u << c.root)) != 0) {
+            continue;
+        }
+        const auto ud = ud_slots[c.ud_slot];
+        if (c.root + 1 >= ud.size()) {
+            return NoteUnbounded(s, Unbounded::Constants);
+        }
+        const VAddr address = u64(ud[c.root]) | (u64(ud[c.root + 1] & 0xFFFFu) << 32);
+        if (address != 0 && c.bytes != 0 && !on_range(address, c.bytes, false)) {
+            return true;
+        }
+    }
+
+    for (const auto& sb : plan.sbs) {
+        const auto& desc = pipeline.V2Descriptors(sb.sw_stage)[sb.desc_idx];
+        const auto ud = ud_slots[sb.ud_slot];
+        if (desc.dwords < 3) {
+            return NoteUnbounded(s, Unbounded::Resolve);
+        }
+        std::array<u32, 8> words{};
+        const u32 count = std::min<u32>(desc.dwords, 8);
+        const u32 full_mask = (1u << count) - 1;
+        bool resolved_fast = false;
+        if (mapped_cache != nullptr && desc.nested_mask == 0 &&
+            (desc.table_mask & full_mask) == full_mask) {
+            const u32 base_off = desc.table_offset[0];
+            bool contiguous = true;
+            for (u32 i = 1; i < count; ++i) {
+                if (u64(desc.table_offset[i]) != u64(base_off) + u64(i) * sizeof(u32)) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (contiguous) {
+                const u32 root = desc.source[0];
+                if (root + 1 >= ud.size()) {
+                    return NoteUnbounded(s, Unbounded::Resolve);
+                }
+                const VAddr table = (u64(ud[root]) | (u64(ud[root + 1]) << 32)) & address_mask;
+                if (table == 0) {
+                    return NoteUnbounded(s, Unbounded::Resolve);
+                }
+                const u64 lo = table + base_off;
+                const u32 bytes = count * u32(sizeof(u32));
+                if (lo < table || !mapped_cache->IsMapped(lo, bytes)) {
+                    return NoteUnbounded(s, Unbounded::Resolve);
+                }
+                std::memcpy(words.data(), reinterpret_cast<const void*>(lo), 12);
+                on_table_check(lo, words[0], words[1], words[2], u8(bytes), true);
+                resolved_fast = true;
+            }
+        }
+        if (!resolved_fast) {
+            if (!V2BindTables::Resolve(desc, ud, words)) {
+                return NoteUnbounded(s, Unbounded::Resolve);
+            }
+            on_table_check(0, 0, 0, 0, 0, false);
+        }
+        const VAddr base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
+        const u32 stride = (words[1] >> 16) & 0x3FFFu;
+        const u64 size = stride == 0 ? u64(words[2]) : u64(u32(words[2] * stride));
+        if (base == 0 || words[2] == 0 || size == 0) {
+            continue;
+        }
+        if (size > MaxRangeBytes) {
+            return NoteUnbounded(s, Unbounded::Large);
+        }
+        if (!on_range(base, size, true)) {
+            return true;
+        }
+    }
+
+    if (plan.has_vertex_attrs && (pipeline.VertexPulled() || include_vertex_inputs)) {
+        if (plan.vertex_always_unbounded) {
+            return NoteUnbounded(s, Unbounded::VertexPull);
+        }
+        for (const auto& attr : plan.vertex_attrs) {
+            const VAddr table =
+                (u64(vs_ud[attr.sgpr_base]) | (u64(vs_ud[attr.sgpr_base + 1] & 0xFFFFu) << 32)) &
+                address_mask;
+            if (table == 0) {
+                continue;
+            }
+            const VAddr word_addr = table + u64(attr.dword_offset) * 4;
+            std::array<u32, 4> words{};
+            if (mapped_cache != nullptr && mapped_cache->IsMapped(word_addr, 16)) {
+                std::memcpy(words.data(), reinterpret_cast<const void*>(word_addr), 12);
+                on_table_check(word_addr, words[0], words[1], words[2], 16, true);
+            } else {
+                V2BindTables::Snapshot(word_addr, 16, words);
+                on_table_check(0, 0, 0, 0, 0, false);
+            }
+            const VAddr base = u64(words[0]) | (u64(words[1] & 0xFFu) << 32);
+            const u64 stride = (words[1] >> 16) & 0x3FFFu;
+            const u64 size = stride == 0 ? u64(words[2]) : u64(words[2]) * stride;
+            if (base == 0 || words[2] == 0) {
+                continue;
+            }
+            const u64 span = u64(attr.max_inst_offset) + size + 16;
+            if (span > (256ull << 20)) {
+                return NoteUnbounded(s, Unbounded::VertexPull);
+            }
+            if (!on_range(base, span, false)) {
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
+bool NoteEntryFast(State& s, const Entry& e, VAddr& probe, bool& sharp, u64& granules_added) {
+    if (!EntryCacheEnabled()) {
+        return NoteEntry(s, e, probe, sharp, granules_added);
+    }
+    Ranges& ranges = s.ranges;
+    return ForEachEntryReadFast(
+        &s, &s.mapped_cache, *e.pipeline, e.vs_ud, e.ps_ud, e.aux_ud, e.ce_redirected_mask,
+        e.include_vertex_inputs,
+        [&](VAddr address, u64 bytes, bool is_sharp) -> bool {
+            granules_added += ranges.NoteCoarse(address, bytes, e.tick);
+            probe = address;
+            if (is_sharp) {
+                sharp = true;
+            }
+            return true;
+        },
+        [](VAddr, u32, u32, u32, u8, bool) {});
 }
 
 } // namespace
@@ -542,15 +927,20 @@ bool EntryOverlapsRange(const Pipeline& pipeline, const std::array<u32, 16>& vs_
     }
     const VAddr end = address + size;
     bool overlaps = false;
-    const bool bounded = ForEachEntryRead(
-        nullptr, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask, include_vertex_inputs,
-        [&](VAddr r_addr, u64 r_size, bool) -> bool {
-            if (r_size != 0 && r_addr < end && address < r_addr + r_size) {
-                overlaps = true;
-                return false;
-            }
-            return true;
-        });
+    const auto on_range = [&](VAddr r_addr, u64 r_size, bool) -> bool {
+        if (r_size != 0 && r_addr < end && address < r_addr + r_size) {
+            overlaps = true;
+            return false;
+        }
+        return true;
+    };
+    const bool bounded =
+        EntryCacheEnabled()
+            ? ForEachEntryReadFast(nullptr, nullptr, pipeline, vs_ud, ps_ud, aux_ud,
+                                   ce_redirected_mask, include_vertex_inputs, on_range,
+                                   [](VAddr, u32, u32, u32, u8, bool) {})
+            : ForEachEntryRead(nullptr, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask,
+                               include_vertex_inputs, on_range);
     return overlaps || !bounded;
 }
 
@@ -569,6 +959,12 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
     std::scoped_lock note_lock{s.note_mutex};
     const u64 head = s.head.load(std::memory_order_relaxed);
     Entry& e = s.ring[head & (RingSize - 1)];
+    if (head >= RingSize) {
+        u64 ev = s.evicted_tick.load(std::memory_order_relaxed);
+        while (ev < e.tick &&
+               !s.evicted_tick.compare_exchange_weak(ev, e.tick, std::memory_order_release)) {
+        }
+    }
     e.tick = tick;
     e.pipeline = &pipeline;
     e.vs_ud = vs_ud;
@@ -648,6 +1044,7 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
 
     std::scoped_lock lock{s.mutex};
     s.checks.fetch_add(1, std::memory_order_relaxed);
+    s.mapped_cache.BeginBatch();
     const u64 head = s.head.load(std::memory_order_acquire);
     if (head - s.cursor > RingSize) {
         // Entries overwritten before a write resolved them: the oldest one kept does not bound
@@ -677,7 +1074,7 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
         }
         VAddr last = 0;
         bool sharp = false;
-        if (!NoteEntry(s, e, last, sharp, granules_added)) {
+        if (!NoteEntryFast(s, e, last, sharp, granules_added)) {
             s.unknown.fetch_add(1, std::memory_order_relaxed);
             RaiseUnknown(s, e.tick);
             prev_entry = nullptr;
@@ -693,7 +1090,61 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
         }
     }
     s.ranges.FinishNoteBatch(granules_added);
-    u64 newest = s.ranges.Newest(address, size, done);
+    const bool coarse_opt = EntryCacheEnabled();
+    u64 newest = coarse_opt ? s.ranges.NewestCoarse(address, size, done)
+                            : s.ranges.Newest(address, size, done);
+    if (coarse_opt && newest > done &&
+        s.evicted_tick.load(std::memory_order_acquire) <= done) {
+        std::scoped_lock note_lock{s.note_mutex};
+        const u64 cur_head = s.head.load(std::memory_order_relaxed);
+        const u64 ring_floor = cur_head > RingSize ? cur_head - RingSize : 0;
+        s.active_tail = std::max(s.active_tail, ring_floor);
+        while (s.active_tail < s.cursor &&
+               s.ring[s.active_tail & (RingSize - 1)].tick <= done) {
+            ++s.active_tail;
+        }
+        u64 scan_start = s.active_tail;
+        State::CleanCacheEntry* clean_slot = nullptr;
+        for (auto& ce : s.clean_cache) {
+            if (ce.addr == address && ce.size == size && ce.verified_cursor >= scan_start) {
+                scan_start = ce.verified_cursor;
+                clean_slot = &ce;
+                break;
+            }
+        }
+        u64 exact_newest = 0;
+        const VAddr end = address + size;
+        for (u64 idx = scan_start; idx < s.cursor; ++idx) {
+            const Entry& re = s.ring[idx & (RingSize - 1)];
+            if (re.tick <= done || re.tick <= exact_newest) {
+                continue;
+            }
+            bool overlaps = false;
+            const bool bounded = ForEachEntryReadFast(
+                nullptr, &s.mapped_cache, *re.pipeline, re.vs_ud, re.ps_ud, re.aux_ud,
+                re.ce_redirected_mask, re.include_vertex_inputs,
+                [&](VAddr r_addr, u64 r_size, bool) -> bool {
+                    if (r_size != 0 && r_addr < end && address < r_addr + r_size) {
+                        overlaps = true;
+                        return false;
+                    }
+                    return true;
+                },
+                [](VAddr, u32, u32, u32, u8, bool) {});
+            if (overlaps || !bounded) {
+                exact_newest = std::max(exact_newest, re.tick);
+            }
+        }
+        newest = exact_newest;
+        if (exact_newest == 0) {
+            if (clean_slot != nullptr) {
+                clean_slot->verified_cursor = s.cursor;
+            } else {
+                s.clean_cache[s.clean_cache_next] = {address, size, s.cursor};
+                s.clean_cache_next = (s.clean_cache_next + 1u) & 15u;
+            }
+        }
+    }
     if (const u64 unknown = s.unknown_tick.load(std::memory_order_relaxed); unknown > done) {
         // BB_READY_UNKNOWN_SCOPED: an unresolved draw's reads are unknown, not everywhere: the
         // module still reads guest memory only through the Ready page table. A CPU fallback write
@@ -710,7 +1161,9 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
         // Self-check of the live table: a range just noted (a root or a V# buffer) must be found
         // again at its tick. It only proves Note and Newest agree, not that every read is tabled.
         if (probe != 0) {
-            (s.ranges.Newest(probe, 4, done) >= probe_tick ? s.probe_ok : s.probe_bad)
+            const u64 probe_found = coarse_opt ? s.ranges.NewestCoarse(probe, 4, done)
+                                               : s.ranges.Newest(probe, 4, done);
+            (probe_found >= probe_tick ? s.probe_ok : s.probe_bad)
                 .fetch_add(1, std::memory_order_relaxed);
         }
         if (s.logged < 24) {

@@ -3,13 +3,17 @@
 // Unit tests for Phase 3 CPU-overhead slimming: EffectivePassScale shadow prediction,
 // V2ReadyReads O(1) coarse/negative fast-skip invariants, and MatchesPassRangeWords DB_CTL filter.
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
+using u8 = std::uint8_t;
+using u16 = std::uint16_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using VAddr = u64;
@@ -185,6 +189,108 @@ void TestReadyReadsThreeTierAndDedup() {
     Check(large_writes == 2, "shifted sub-range dedup performs 0 writes");
 }
 
+void TestReadyReadsEntryCacheAndTableInvalidation() {
+    // Verify EntryCache invariants:
+    // 1) Same key + same tick skips duplicate Ranges::Note while preserving overlap detection.
+    // 2) Same key + newer tick re-notes cached ranges at the new tick.
+    // 3) Modified descriptor table words invalidate the cache and pick up the new range.
+    // 4) Vertex attribute deduplication by (sgpr_base, dword_offset) with max(inst_offset)
+    //    never misses any original attribute range.
+    struct Range {
+        VAddr addr = 0;
+        u64 size = 0;
+        u64 tick = 0;
+    };
+    std::vector<Range> noted;
+    auto overlaps = [&](VAddr addr, u64 size, u64 done) -> u64 {
+        u64 newest = 0;
+        const VAddr end = addr + size;
+        for (const auto& r : noted) {
+            if (r.tick > done && r.size != 0 && r.addr < end && addr < r.addr + r.size) {
+                if (r.tick > newest) {
+                    newest = r.tick;
+                }
+            }
+        }
+        return newest;
+    };
+
+    // Simulated descriptor table in guest memory: [base_lo, base_hi_stride, count]
+    std::array<u32, 3> table_words{0x10000000u, 0x00100000u, 64u}; // base=0x10000000, stride=16, count=64 -> 1024 B
+    struct CacheSlot {
+        bool valid = false;
+        u64 pipeline = 0;
+        u64 vs_root = 0;
+        u64 last_tick = 0;
+        std::array<u32, 3> saved_words{};
+        VAddr cached_addr = 0;
+        u64 cached_size = 0;
+    } slot;
+
+    auto note_entry = [&](u64 pipeline, u64 vs_root, u64 tick) {
+        if (slot.valid && slot.pipeline == pipeline && slot.vs_root == vs_root &&
+            slot.saved_words == table_words) {
+            if (slot.last_tick == tick) {
+                return; // fast hit: already noted at this tick
+            }
+            slot.last_tick = tick;
+            noted.push_back({slot.cached_addr, slot.cached_size, tick});
+            return;
+        }
+        const VAddr base = u64(table_words[0]) | (u64(table_words[1] & 0xFFu) << 32);
+        const u64 stride = (table_words[1] >> 16) & 0x3FFFu;
+        const u64 size = (stride == 0 ? u64(table_words[2]) : u64(table_words[2]) * stride) + 16;
+        noted.push_back({base, size, tick});
+        slot = {true, pipeline, vs_root, tick, table_words, base, size};
+    };
+
+    note_entry(1, 0x50000000ull, 10);
+    Check(noted.size() == 1, "first entry resolves and notes");
+    Check(overlaps(0x10000100ull, 64, 5) == 10, "real overlap detected at tick 10");
+
+    // Same key, same tick -> skipped, overlap still detected.
+    note_entry(1, 0x50000000ull, 10);
+    Check(noted.size() == 1, "same tick cache hit skips duplicate note");
+    Check(overlaps(0x10000100ull, 64, 5) == 10, "overlap still detected after cache skip");
+
+    // Same key, newer tick -> re-noted at tick 12 without re-resolving.
+    note_entry(1, 0x50000000ull, 12);
+    Check(noted.size() == 2, "new tick re-notes cached range");
+    Check(overlaps(0x10000100ull, 64, 10) == 12, "overlap detected at new tick 12");
+
+    // Descriptor table modified in-place -> cache invalidated, new range noted at tick 15.
+    table_words[0] = 0x20000000u;
+    note_entry(1, 0x50000000ull, 15);
+    Check(noted.size() == 3, "table word mutation invalidates cache");
+    Check(overlaps(0x20000100ull, 64, 12) == 15, "new range overlap detected at tick 15");
+
+    // Vertex attribute deduplication: (sgpr_base=2, dword_offset=4) with inst_offset 0 and 12.
+    struct Attr {
+        u8 sgpr_base;
+        u16 dword_offset;
+        u32 inst_offset;
+    };
+    const std::array<Attr, 3> attrs{{{2, 4, 0}, {2, 4, 12}, {2, 8, 4}}};
+    std::vector<Attr> dedup;
+    for (const auto& a : attrs) {
+        bool merged = false;
+        for (auto& d : dedup) {
+            if (d.sgpr_base == a.sgpr_base && d.dword_offset == a.dword_offset) {
+                if (a.inst_offset > d.inst_offset) {
+                    d.inst_offset = a.inst_offset;
+                }
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            dedup.push_back(a);
+        }
+    }
+    Check(dedup.size() == 2 && dedup[0].inst_offset == 12 && dedup[1].dword_offset == 8,
+          "vertex attributes deduplicated with max inst_offset");
+}
+
 } // namespace
 
 int main() {
@@ -192,6 +298,7 @@ int main() {
     TestCoarseRegionSummaryAndNegCache();
     TestDbRenderControlInPassFilter();
     TestReadyReadsThreeTierAndDedup();
+    TestReadyReadsEntryCacheAndTableInvalidation();
     std::printf("PASS: test_cpu_slimming_phase3\n");
     return 0;
 }
