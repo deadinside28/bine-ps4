@@ -8,9 +8,154 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <string>
+#include "render/target_view_directory.h"
 #include "shim/bb_env.h"
+
+namespace Vulkan {
+
+/// BB_RASTER_FRAME_FLAGS=1 (opt-in, default 0): aggregate frame/display-pass flags in Rasterizer.
+[[nodiscard]] inline bool RasterFrameFlagsEnabled() noexcept {
+    return bb_env_cached_bool("BB_RASTER_FRAME_FLAGS", 0) != 0;
+}
+
+/// BB_SPAN_ADMIT_FRAME_START=1 (opt-in, default 0): publish live frame jitter in OnFrameStart().
+[[nodiscard]] inline bool SpanAdmitFrameStartEnabled() noexcept {
+    return bb_env_cached_bool("BB_SPAN_ADMIT_FRAME_START", 0) != 0;
+}
+
+enum RasterFastFlagBits : u32 {
+    kRasterFastSwitchOn              = 1u << 0,
+    kRasterFastV2MotionWanted        = 1u << 1,
+    kRasterFastUpscalerEnabled       = 1u << 2,
+    kRasterFastUpscalerRasterScaling = 1u << 3,
+    kRasterFastUpscalerAccumulating  = 1u << 4,
+    kRasterFastUpscalerInUiPhase     = 1u << 5,
+    kRasterFastUpscalerIsScaled      = 1u << 6,
+    kRasterFastInfTaaEnabled         = 1u << 7,
+    kRasterFastInfTaaActive          = 1u << 8,
+    kRasterFastInfTaaSceneJitter     = 1u << 9,
+    kRasterFastFrameCaptureActive    = 1u << 10,
+    kRasterFastDrawCensusEnabled     = 1u << 11,
+    kRasterFastCameraMotionEnabled   = 1u << 12,
+};
+
+struct RasterFrameFlagsInputs {
+    bool v2_motion_wanted = false;
+    bool upscaler_enabled = false;
+    bool upscaler_raster_scaling = false;
+    bool upscaler_accumulating = false;
+    bool upscaler_in_ui_phase = false;
+    bool upscaler_is_scaled = false;
+    bool inf_taa_enabled = false;
+    bool inf_taa_active = false;
+    bool inf_taa_scene_jitter = false;
+    bool frame_capture_active = false;
+    bool draw_census_enabled = false;
+    bool camera_motion_enabled = false;
+};
+
+[[nodiscard]] constexpr u32 PackRasterFrameFastFlags(bool switch_on,
+                                                     const RasterFrameFlagsInputs& in) noexcept {
+    if (!switch_on) {
+        return 0u;
+    }
+    u32 bits = kRasterFastSwitchOn;
+    if (in.v2_motion_wanted) bits |= kRasterFastV2MotionWanted;
+    if (in.upscaler_enabled) bits |= kRasterFastUpscalerEnabled;
+    if (in.upscaler_raster_scaling) bits |= kRasterFastUpscalerRasterScaling;
+    if (in.upscaler_accumulating) bits |= kRasterFastUpscalerAccumulating;
+    if (in.upscaler_in_ui_phase) bits |= kRasterFastUpscalerInUiPhase;
+    if (in.upscaler_is_scaled) bits |= kRasterFastUpscalerIsScaled;
+    if (in.inf_taa_enabled) bits |= kRasterFastInfTaaEnabled;
+    if (in.inf_taa_active) bits |= kRasterFastInfTaaActive;
+    if (in.inf_taa_scene_jitter) bits |= kRasterFastInfTaaSceneJitter;
+    if (in.frame_capture_active) bits |= kRasterFastFrameCaptureActive;
+    if (in.draw_census_enabled) bits |= kRasterFastDrawCensusEnabled;
+    if (in.camera_motion_enabled) bits |= kRasterFastCameraMotionEnabled;
+    return bits;
+}
+
+/// Epoch-aware tracker backing `Rasterizer::frame_fast_flags_` (refreshes on frame/display-pass
+/// boundaries and whenever `bb_env_cache_epoch()` advances).
+struct RasterFrameFlagsTracker {
+    u32 flags = 0;
+    u32 env_epoch = ~0u;
+
+    template <typename SampleFn>
+    void Refresh(SampleFn&& sample, u32 epoch_now = bb_env_cache_epoch()) noexcept {
+        const bool switch_on = RasterFrameFlagsEnabled();
+        const u32 packed = switch_on ? PackRasterFrameFastFlags(true, sample()) : 0u;
+        __atomic_store_n(&flags, packed, __ATOMIC_RELEASE);
+        __atomic_store_n(&env_epoch, epoch_now, __ATOMIC_RELEASE);
+    }
+
+    template <typename SampleFn>
+    [[nodiscard]] u32 Get(SampleFn&& sample) noexcept {
+        const u32 cur_ep = bb_env_cache_epoch();
+        if (__atomic_load_n(&env_epoch, __ATOMIC_ACQUIRE) != cur_ep) [[unlikely]] {
+            Refresh(sample, cur_ep);
+        }
+        return __atomic_load_n(&flags, __ATOMIC_ACQUIRE);
+    }
+};
+
+/// Validates a single-target ClosedPassMemo entry against `Wave5::TargetViewDirectory` generation
+/// so post-process and UI passes survive unrelated `TextureCache::RegistryGeneration()` bumps while
+/// invalidating immediately when the target itself is republished or removed in `TargetViewDirectory`.
+struct ClosedPassTargetDirStamp {
+    u64 entry_stamp = 0;
+    u64 cb0_dir_gen = 0;
+    u64 db_dir_gen = 0;
+};
+
+[[nodiscard]] inline bool ValidateSingleTargetDirGenerations(
+    const Wave5::TargetViewDirectory& dir, u64 expected_entry_stamp,
+    u64 cb0_addr, vk::Format cb0_fmt, u32 cb0_w, u32 cb0_h, vk::Image expected_cb0_img,
+    u32 cb0_mip, u32 cb0_layer, u32 cb0_layers,
+    bool has_depth, u64 db_addr, vk::Format db_fmt, u32 db_w, u32 db_h, vk::Image expected_db_img,
+    u32 db_mip, u32 db_layer, u32 db_layers,
+    ClosedPassTargetDirStamp& io_stamp) noexcept {
+    Wave5::TargetViewEntry tv_cb0{};
+    if (cb0_addr == 0 || !dir.Lookup(cb0_addr, cb0_fmt, cb0_w, cb0_h, /*is_depth=*/false, tv_cb0)) {
+        return false;
+    }
+    if (tv_cb0.generation == 0 || tv_cb0.image != expected_cb0_img ||
+        tv_cb0.base_mip_level != cb0_mip || tv_cb0.base_array_layer != cb0_layer ||
+        tv_cb0.layer_count != cb0_layers) {
+        return false;
+    }
+    Wave5::TargetViewEntry tv_db{};
+    if (has_depth) {
+        if (db_addr == 0 || !dir.Lookup(db_addr, db_fmt, db_w, db_h, /*is_depth=*/true, tv_db)) {
+            return false;
+        }
+        if (tv_db.generation == 0 || tv_db.image != expected_db_img ||
+            tv_db.base_mip_level != db_mip || tv_db.base_array_layer != db_layer ||
+            tv_db.layer_count != db_layers) {
+            return false;
+        }
+    }
+    if (io_stamp.entry_stamp != expected_entry_stamp || io_stamp.cb0_dir_gen == 0) {
+        io_stamp.entry_stamp = expected_entry_stamp;
+        io_stamp.cb0_dir_gen = tv_cb0.generation;
+        io_stamp.db_dir_gen = has_depth ? tv_db.generation : 0u;
+        return true;
+    }
+    if (tv_cb0.generation != io_stamp.cb0_dir_gen) {
+        return false;
+    }
+    if (has_depth && tv_db.generation != io_stamp.db_dir_gen) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace Vulkan
+
+#ifndef BINE_WAVE7B3_STANDALONE_TEST
 
 namespace BbCp {
 class CommandProcessor;
@@ -555,6 +700,16 @@ private:
     void ApplyTargetHints(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     bool TryFastPassTargets(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
     bool TryClosedPassTargets(const GraphicsPipeline* bine_pipeline, DrawBindingContext& bine_ctx);
+    struct DrawWorker;
+    [[nodiscard]] bool MatchesSingleTargetClosedPass(
+        const DrawWorker& worker, size_t entry_index, const Gcn::Regs& regs, u32 mrt_mask,
+        u8 num_samples, const std::array<u8, Gcn::NUM_COLOR_BUFFERS>& color_samples,
+        u32 motion_vectors,
+        const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& cb_extent,
+        Gcn::CbDbExtent db_extent, bool scene_started_now, bool upscaler_on, bool raster_scale,
+        u64 up_state, u64 taa_state, u8 cam_mode, u64 inval_epoch,
+        bool keep_tmask_zero) const noexcept;
+    void SeedSingleTargetClosedPassDir(const DrawWorker& worker, size_t entry_index) const noexcept;
     void StoreClosedPassMemo(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx,
                              const RenderState& bine_state, bool bine_reduced);
     void StoreTargetSnapshot(const GraphicsPipeline* bine_pipeline, const DrawBindingContext& bine_ctx);
@@ -1004,6 +1159,75 @@ private:
 
     /// Display pass: counts the frame (BbStats::gpu_frames) and, with BB_BUFFER_STATS, the lag.
     void NoteFrameStart();
+    /// Refreshes `frame_fast_flags_` and, under `BB_SPAN_ADMIT_FRAME_START=1`, publishes the
+    /// upcoming frame's live jitter phase in `PublishGameVkDrawEnv` so opening scene spans are not
+    /// rejected by `env.frame != BbStats::gpu_frames`.
+    void OnFrameStart(bool after_display_pass = false);
+    void RefreshFrameFastFlags(u32 env_epoch) noexcept;
+    void RefreshFrameFastFlags() noexcept {
+        RefreshFrameFastFlags(bb_env_cache_epoch());
+    }
+    [[nodiscard]] u32 FrameFastFlags() const noexcept {
+        const u32 cur_ep = bb_env_cache_epoch();
+        if (__atomic_load_n(&frame_fast_flags_epoch_, __ATOMIC_ACQUIRE) != cur_ep) [[unlikely]] {
+            const_cast<Rasterizer*>(this)->RefreshFrameFastFlags(cur_ep);
+        }
+        return __atomic_load_n(&frame_fast_flags_, __ATOMIC_ACQUIRE);
+    }
+    [[nodiscard]] bool FastV2MotionWanted() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastV2MotionWanted) != 0u)
+                                               : V2MotionWanted();
+    }
+    [[nodiscard]] bool FastUpscalerEnabled() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastUpscalerEnabled) != 0u)
+                                               : (upscaler != nullptr && upscaler->Enabled());
+    }
+    [[nodiscard]] bool FastUpscalerRasterScaling() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastUpscalerRasterScaling) != 0u)
+                                               : (upscaler != nullptr && upscaler->RasterScaling());
+    }
+    [[nodiscard]] bool FastUpscalerAccumulating() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastUpscalerAccumulating) != 0u)
+                                               : (upscaler != nullptr && upscaler->Accumulating());
+    }
+    [[nodiscard]] bool FastUpscalerInUiPhase() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastUpscalerInUiPhase) != 0u)
+                                               : (upscaler != nullptr && upscaler->InUiPhase());
+    }
+    [[nodiscard]] bool FastUpscalerIsScaled() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastUpscalerIsScaled) != 0u)
+                                               : (upscaler != nullptr && upscaler->IsScaled());
+    }
+    [[nodiscard]] bool FastInfTaaEnabled() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastInfTaaEnabled) != 0u)
+                                               : (inf_taa_fsr != nullptr && inf_taa_fsr->Enabled());
+    }
+    [[nodiscard]] bool FastInfTaaActive() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastInfTaaActive) != 0u)
+                                               : (inf_taa_fsr != nullptr && inf_taa_fsr->Active());
+    }
+    [[nodiscard]] bool FastInfTaaSceneJitterEnabled() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u
+                   ? ((f & kRasterFastInfTaaSceneJitter) != 0u)
+                   : (inf_taa_fsr != nullptr && inf_taa_fsr->SceneJitterEnabled());
+    }
+    [[nodiscard]] bool FastFrameCaptureActive() const noexcept;
+    [[nodiscard]] bool FastDrawCensusEnabled() const noexcept;
+    [[nodiscard]] bool FastCameraMotionEnabled() const noexcept {
+        const u32 f = FrameFastFlags();
+        return (f & kRasterFastSwitchOn) != 0u
+                   ? ((f & kRasterFastCameraMotionEnabled) != 0u)
+                   : (camera_motion != nullptr && camera_motion->Enabled());
+    }
     /// BB_GPU_PROFILE: a timestamp where a render pass starts (vk_gpu_profiler.h).
     void MarkPass(const GraphicsPipeline* bine_pipeline, const RenderState& bine_state,
                   const DrawBindingContext& bine_ctx);
@@ -1273,6 +1497,9 @@ private:
     /// do so when this matches; a span that opens its own pass writes its value first.
     std::array<float, 2> jitter_pass_ndc{};
     bool jitter_pass_valid = false;
+    bool suppress_ui_phase_for_frame_start_ = false;
+    u32 frame_fast_flags_ = 0;
+    u32 frame_fast_flags_epoch_ = ~0u;
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
     struct UiRedirectEnv {
         VAddr color_addr = 0;
@@ -1893,6 +2120,7 @@ private:
             u32 scene_size = 0;
             std::array<float, 2> target_scale{1.0f, 1.0f};
             UiPlacement ui_placement{};
+            mutable ClosedPassTargetDirStamp target_dir_stamp{};
             u64 last_used = 0;
             bool valid = false;
         };
@@ -2192,3 +2420,5 @@ private:
 };
 
 } // namespace Vulkan
+
+#endif // BINE_WAVE7B3_STANDALONE_TEST

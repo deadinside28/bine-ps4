@@ -1066,3 +1066,15 @@ target_include_directories(wave8-narrow-barriers-dcc-store-none-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave8-narrow-barriers-dcc-store-none-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 add_test(NAME wave8-narrow-barriers-dcc-store-none-test COMMAND wave8-narrow-barriers-dcc-store-none-test)
+
+add_executable(wave7b-layer-snapshot-raster-flags-test
+    tests/test_wave7b_layer_snapshot_raster_flags.cpp
+    gpu/render/target_view_directory.cpp)
+target_compile_definitions(wave7b-layer-snapshot-raster-flags-test PRIVATE
+    BINE_WAVE7B3_STANDALONE_TEST)
+target_compile_options(wave7b-layer-snapshot-raster-flags-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave7b-layer-snapshot-raster-flags-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+target_link_libraries(wave7b-layer-snapshot-raster-flags-test PRIVATE Vulkan::Headers Threads::Threads)
+add_test(NAME wave7b-layer-snapshot-raster-flags-test COMMAND wave7b-layer-snapshot-raster-flags-test)

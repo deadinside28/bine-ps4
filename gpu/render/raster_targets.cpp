@@ -499,8 +499,8 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
     const bool bine_keepTmaskZero =
         GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
     const u64 reg_gen = texture_cache.RegistryGeneration();
-    const bool upscaler_on = upscaler->Enabled();
-    const bool raster_scale = upscaler->RasterScaling();
+    const bool upscaler_on = FastUpscalerEnabled();
+    const bool raster_scale = FastUpscalerRasterScaling();
     const u64 up_state = upscaler->RedirectState();
     const u64 taa_state = inf_taa_fsr->RedirectState();
     const u8 cam_mode = static_cast<u8>(V2Camera::GetMode());
@@ -514,9 +514,13 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
                                       bine_regs.viewports[0].yscale * 2) ||
         (bine_regs.IsClipDisabled() && !bine_regs.viewport_control.xscale_enable &&
          !bine_regs.viewport_control.yscale_enable);
+    const bool single_target_dir_ext =
+        RasterFrameFlagsEnabled() && Wave5::TargetViewDirEnabled() && bine_key.mrt_mask == 1u;
 
+    DrawWorker& worker = W();
     DrawWorker::ClosedPassMemoEntry* match = nullptr;
-    for (auto& entry : *W().closed_pass_memo) {
+    for (size_t idx = 0; idx < worker.closed_pass_memo->size(); ++idx) {
+        auto& entry = (*worker.closed_pass_memo)[idx];
         if (!entry.valid || entry.reduced || entry.depth_control_raw != depth_ctl_raw ||
             entry.depth_valid != depth_valid || entry.stencil_valid != stencil_valid ||
             entry.native_viewport != native_vp) {
@@ -526,7 +530,19 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
                 entry.key, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
                 bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, db_ext, reg_gen,
                 scene_started, upscaler_on, raster_scale, up_state, taa_state, cam_mode,
-                W().closed_pass_inval_epoch, bine_keepTmaskZero)) {
+                worker.closed_pass_inval_epoch, bine_keepTmaskZero)) {
+            if (single_target_dir_ext) {
+                SeedSingleTargetClosedPassDir(worker, idx);
+            }
+            match = &entry;
+            break;
+        }
+        if (single_target_dir_ext &&
+            MatchesSingleTargetClosedPass(
+                worker, idx, bine_regs, bine_key.mrt_mask, bine_key.num_samples,
+                bine_key.color_samples, bine_key.motion_vectors, bine_cbExtent, db_ext,
+                scene_started, upscaler_on, raster_scale, up_state, taa_state, cam_mode,
+                worker.closed_pass_inval_epoch, bine_keepTmaskZero)) {
             match = &entry;
             break;
         }
