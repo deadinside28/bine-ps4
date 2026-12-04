@@ -99,7 +99,7 @@ struct SpanDedupReadSummary {
 /// Fixed-size compact open-addressing 64 KiB chunk deduplicator (0 heap allocations, 0 TLS;
 /// O(1) Reset() via generation++). Owned by heap-backed GameThreadCtx::Build or test stack.
 struct SpanChunkDedupSet {
-    static constexpr u32 kChunkSlots = 512u; // power of two
+    static constexpr u32 kChunkSlots = 2048u; // power of two
     static constexpr u32 kFineSlots = 256u;  // power of two
 
     std::array<u32, kChunkSlots> chunk_keys{};

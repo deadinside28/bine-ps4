@@ -1166,6 +1166,73 @@ void TestWave7SpanReadTickDedupO1Batch() {
     SetReadTickSpanDedupForTest(-1);
 }
 
+void TestWave7SpanReadTickDedup600ChunksAndOverflow() {
+    using namespace Vulkan::V2ReadyReads;
+
+    Vulkan::V2DirectBindless::SetFastEnabledForTest(1);
+    SetReadTickSpanDedupForTest(1);
+    SetChunkTicksEnabledForTest(1);
+    TestApi::ResetForTest();
+    ResetChunkTickStatsForTest();
+
+    SpanChunkDedupSet dedup{};
+    SpanDedupReadSummary summary{};
+    summary.unique_chunks.reserve(640u);
+    summary.unique_fine_ranges.reserve(640u);
+
+    constexpr VAddr kBaseVa = 0x0000'0020'0000'0000ull; // Aligned to 64 KiB chunks
+    constexpr u32 kChunkCount = 600u;
+    constexpr u64 kTick = 777ull;
+    for (u32 c = 0; c < kChunkCount; ++c) {
+        ++summary.total_draws;
+        CollectRangeChunksIntoSpan(dedup, summary, kBaseVa + u64(c) * 0x10000ull + 128u, 256u,
+                                   false);
+    }
+
+    Expect(summary.active && !summary.has_unknown,
+           "600 unique chunks in one span must NOT set summary.has_unknown");
+    ExpectEq(summary.unique_chunks.size(), kChunkCount,
+             "600 unique chunks in one span deduplicated to 600 chunk IDs");
+
+    NoteSpanDedupedChunks(summary, kTick);
+    ExpectEq(TestApi::UnknownTickValue(), 0ull,
+             "600 unique chunks in one span must NOT call RaiseUnknown");
+    ExpectEq(GetChunkTickAtomicUpdatesForTest(), kChunkCount,
+             "600 unique chunks in one span perform 600 chunk_read_tick updates");
+
+    const auto refresh_done_zero = +[](void*) noexcept -> u64 { return 0ull; };
+    for (u32 c = 0; c < kChunkCount; ++c) {
+        const VAddr probe = kBaseVa + u64(c) * 0x10000ull + 128u;
+        Expect(TestApi::NewestOverMock(0ull, refresh_done_zero, nullptr, probe, 64u) >= kTick,
+               "All 600 chunks must have chunk_read_tick >= tick");
+    }
+    ExpectEq(TestApi::NewestOverMock(0ull, refresh_done_zero, nullptr,
+                                     kBaseVa + u64(kChunkCount + 10u) * 0x10000ull, 64u),
+             0ull, "Untouched chunk remains at tick 0 (no RaiseUnknown)");
+
+    // Also verify overflow past kChunkSlots (2048) falls back to direct append without RaiseUnknown.
+    dedup.Reset();
+    summary.Clear();
+    constexpr u32 kOverflowCount = 2200u;
+    constexpr u64 kOverflowTick = 888ull;
+    for (u32 c = 0; c < kOverflowCount; ++c) {
+        ++summary.total_draws;
+        CollectRangeChunksIntoSpan(dedup, summary, kBaseVa + u64(c) * 0x10000ull + 64u, 128u,
+                                   false);
+    }
+    Expect(summary.active && !summary.has_unknown,
+           "Dedup set overflow (>2048 chunks) must NOT set summary.has_unknown");
+    NoteSpanDedupedChunks(summary, kOverflowTick);
+    ExpectEq(TestApi::UnknownTickValue(), 0ull,
+             "Dedup set overflow (>2048 chunks) must NOT call RaiseUnknown");
+    Expect(TestApi::NewestOverMock(0ull, refresh_done_zero, nullptr,
+                                   kBaseVa + u64(kOverflowCount - 1u) * 0x10000ull + 64u, 64u) >=
+               kOverflowTick,
+           "Chunks past dedup capacity still receive chunk_read_tick >= tick");
+
+    SetReadTickSpanDedupForTest(-1);
+}
+
 int main() {
     TestBitwiseRowParityAndActivePrefix();
     TestSlotChunkAndReadTicksElision();
@@ -1173,6 +1240,7 @@ int main() {
     TestFallbackRollbackBarrierAndThreads();
     TestWave7HudMotionParamAndSameTickBarriers();
     TestWave7SpanReadTickDedupO1Batch();
+    TestWave7SpanReadTickDedup600ChunksAndOverflow();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "wave6-direct-bindless-no-prep-test FAILED (%d failures)\n",

@@ -2116,11 +2116,8 @@ void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& 
     }
     for (u64 c = c0; c <= c1; ++c) {
         bool overflow = false;
-        if (dedup.TryInsertChunk(static_cast<u32>(c), overflow)) {
+        if (dedup.TryInsertChunk(static_cast<u32>(c), overflow) || overflow) {
             summary.unique_chunks.push_back(static_cast<u32>(c));
-        } else if (overflow) {
-            summary.has_unknown = true;
-            return;
         }
     }
 }
