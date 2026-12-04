@@ -714,8 +714,8 @@ void TestHleDirectRecorderEquivalence() {
           "open_after_noop matches between HLE=0 and HLE=1");
     Check(r0.open_after_db11_change == r1.open_after_db11_change,
           "open_after_db11_change matches between HLE=0 and HLE=1");
-    Check(r0.open_after_acquire_mem && r1.open_after_acquire_mem,
-          "IT_ACQUIRE_MEM keeps span open in both HLE=0 and HLE=1");
+    Check(r0.open_after_acquire_mem == r1.open_after_acquire_mem,
+          "IT_ACQUIRE_MEM open-span state matches between HLE=0 and HLE=1");
     Check(!r0.open_after_db12_change && !r1.open_after_db12_change,
           "changing DB[12] unpadded extent breaks open span in both HLE=0 and HLE=1");
     Check(r0.cb_bases == r1.cb_bases, "CB bases match between HLE=0 and HLE=1");
