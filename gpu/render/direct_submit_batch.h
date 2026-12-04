@@ -24,6 +24,7 @@
 namespace Vulkan {
 
 inline constexpr u32 kBatchPoolSize = 16u;
+inline constexpr u32 kHarvestWatermark = kBatchPoolSize / 2u;
 inline constexpr u32 kDirectSubmitRingSize = 32u;
 
 /// Queries `BB_VK_DIRECT_SUBMIT` (`=0` by default, opt-in `=1`) via the seqlock env cache.
@@ -31,6 +32,26 @@ inline constexpr u32 kDirectSubmitRingSize = 32u;
 
 /// Overrides `DirectSubmitEnabled()` in unit tests (`-1`: read env, `0`: force off, `1`: force on).
 void SetDirectSubmitEnabledForTest(int mode) noexcept;
+
+/// Queries `BB_SUBMIT_COALESCE_MULTI` (`=0` by default, opt-in `=1`) via the seqlock env cache.
+[[nodiscard]] bool SubmitCoalesceMultiEnabled() noexcept;
+
+/// Overrides `SubmitCoalesceMultiEnabled()` in unit tests (`-1`: env, `0`: off, `1`: on).
+void SetSubmitCoalesceMultiForTest(int mode) noexcept;
+
+/// Monotonic lock-free watermark helper used by `Scheduler::NoteSubmitted` and unit tests.
+/// Advances `target` to `max(target, candidate)` and returns `true` iff `target` increased.
+inline bool AdvanceSubmittedWatermark(std::atomic<u64>& target, u64 candidate,
+                                      std::memory_order success_order = std::memory_order_release) noexcept {
+    u64 noted = target.load(std::memory_order_relaxed);
+    while (noted < candidate) {
+        if (target.compare_exchange_weak(noted, candidate, success_order,
+                                         std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /// Reusable per-submission command-pool & primary command-buffer bundle (`DXVK` `DxvkCommandList` /
 /// `Mesa Zink` `zink_batch_state` hybrid).
@@ -281,15 +302,18 @@ private:
 struct DirectSubmitHooks {
     /// Invoked strictly on the producer thread when recycling a previously submitted batch,
     /// AFTER `bb:VkSubmit` has confirmed `completed_tick >= batch.timeline_tick`.
-    std::function<void(DirectSubmitBatch&)> reset_pool;
-    /// Invoked strictly on `bb:VkSubmit` to issue `vkQueueSubmit2` for `batch`.
-    std::function<void(DirectSubmitBatch&)> submit_batch;
+    std::function<void(DirectSubmitBatch&)> reset_pool{};
+    /// Invoked strictly on `bb:VkSubmit` to issue a single-batch `vkQueueSubmit2` (`BB_SUBMIT_COALESCE_MULTI=0`).
+    std::function<void(DirectSubmitBatch&)> submit_batch{};
+    /// Invoked strictly on `bb:VkSubmit` to issue one coalesced `vkQueueSubmit2` across a burst of
+    /// ready batches (`1 .. kBatchPoolSize`) under `BB_SUBMIT_COALESCE_MULTI=1`.
+    std::function<void(std::span<DirectSubmitBatch* const>)> submit_batches{};
     /// Non-blocking query of the latest GPU-completed timeline semaphore value.
-    std::function<u64()> query_completed_tick;
+    std::function<u64()> query_completed_tick{};
     /// Blocking host wait until the GPU timeline semaphore reaches at least `tick`.
-    std::function<void(u64)> wait_for_tick;
+    std::function<void(u64)> wait_for_tick{};
     /// Optional one-time thread initialization callback on `bb:VkSubmit` entry.
-    std::function<void()> on_worker_start;
+    std::function<void()> on_worker_start{};
 };
 
 /// Manages the 16-slot `DirectSubmitBatch` pool, lock-free `submit_ring` and `free_ring`, and the
@@ -344,6 +368,9 @@ public:
     [[nodiscard]] u64 SubmittedBatchCount() const noexcept {
         return submitted_batches_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] u64 SubmittedMultiCallCount() const noexcept {
+        return submitted_multi_calls_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] u64 RetiredBatchCount() const noexcept {
         return retired_batches_.load(std::memory_order_relaxed);
     }
@@ -353,15 +380,28 @@ public:
     [[nodiscard]] u64 ConsumerWakeups() const noexcept {
         return consumer_wakeups_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] u64 ConsumerPollWakeups() const noexcept {
+        return consumer_poll_wakeups_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] u64 HarvestCallCount() const noexcept {
+        return harvest_calls_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::thread::id WorkerThreadId() const noexcept {
         return worker_tid_.load(std::memory_order_acquire);
     }
 
 private:
+    static constexpr u32 kWakeConsumerSleeping = 1u << 0;
+    static constexpr u32 kWakeWorkPending = 1u << 1;
+
+    static constexpr u32 kRetireHasWaiters = 1u << 0;
+    static constexpr u32 kRetireBatchFreed = 1u << 1;
+
     void WorkerLoop();
-    void HarvestCompletedNonBlocking();
+    u32 HarvestCompletedNonBlocking();
     void WaitAndRetireOldest();
-    void RetireFrontBatch(DirectSubmitBatch* batch);
+    void RetireFrontBatchNoNotify(DirectSubmitBatch* batch);
+    void NotifyFreeWaitersIfNeeded();
 
     std::array<DirectSubmitBatch, kBatchPoolSize> batches_{};
     DirectSubmitBatchRing submit_ring_{};
@@ -378,17 +418,21 @@ private:
     std::condition_variable submit_cv_;
     std::condition_variable free_cv_;
 
-    alignas(64) std::atomic<bool> consumer_sleeping_{false};
-    alignas(64) std::atomic<u32> producer_waiting_free_{0};
+    alignas(64) std::atomic<u32> wake_state_{0};
+    alignas(64) std::atomic<u32> retire_state_{0};
+    std::atomic<u32> producer_waiting_free_{0};
     std::atomic<u32> drain_waiters_{0};
     std::atomic<bool> started_{false};
     std::atomic<bool> stop_requested_{false};
 
     alignas(64) std::atomic<u64> pending_batches_{0};
     std::atomic<u64> submitted_batches_{0};
+    std::atomic<u64> submitted_multi_calls_{0};
     std::atomic<u64> retired_batches_{0};
     std::atomic<u64> last_retired_tick_{0};
     std::atomic<u64> consumer_wakeups_{0};
+    std::atomic<u64> consumer_poll_wakeups_{0};
+    std::atomic<u64> harvest_calls_{0};
 
     std::atomic<std::thread::id> worker_tid_{};
     std::thread submit_thread_;

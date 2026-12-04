@@ -943,6 +943,25 @@ target_include_directories(wave6-zero-overhead-primary-pool-test PRIVATE
 target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)
 
+add_executable(wave7b-async-submit-present-test
+    tests/test_wave7b_async_submit_present.cpp
+    gpu/render/direct_submit_batch.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_options(wave7b-async-submit-present-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave7b-async-submit-present-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave7b-async-submit-present-test PRIVATE
+    Boost::headers
+    Threads::Threads
+    Vulkan::Headers)
+add_test(NAME wave7b-async-submit-present-test COMMAND wave7b-async-submit-present-test)
+
 add_executable(wave6-direct-hle-no-pm4-test
     tests/test_wave6_direct_hle_no_pm4.cpp
     gpu/gnm_lib/gnm_hle_direct_state.cpp
