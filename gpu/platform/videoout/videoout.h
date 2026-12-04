@@ -7,13 +7,16 @@
 
 #include "platform/ps4_common.h"
 
-#include <vector>
 #include <array>
 #include <atomic>
-#include <mutex>
+#include <chrono>
 #include <condition_variable>
+#include <mutex>
+#include <vector>
 
 namespace BbVideoOut {
+
+class Display;
 
 inline constexpr std::size_t MaxDisplayBufferGroups = 4;
 inline constexpr std::size_t MaxDisplayBuffers = 16;
@@ -119,23 +122,37 @@ struct Port {
     std::array<BufferAttributeGroup, MaxDisplayBufferGroups> groups{};
     FlipStatus flip_status;
     VblankStatus vblank_status;
-    std::vector<s64> flip_queues;   ///< event queues with a flip event
-    std::vector<s64> vblank_queues; ///< event queues with a vblank event
-    std::mutex vblank_mutex;        ///< vblank status, labels' waiters
-    std::mutex status_mutex;        ///< flip status, attributes
+    std::vector<s64> flip_queues;   ///< event queues with a flip event (protected by status_mutex)
+    std::vector<s64> vblank_queues; ///< event queues with a vblank event (protected by vblank_mutex)
+    std::mutex vblank_mutex;        ///< vblank status, vblank phase anchor, labels' waiters
+    std::mutex status_mutex;        ///< flip status, flip queues, attributes
     std::condition_variable label_cv;
     std::condition_variable vblank_cv;
-    int flip_rate = 0; ///< show a flip every (flip_rate + 1) vblanks
+    std::atomic<int> flip_rate{0}; ///< show a flip every (flip_rate + 1) vblanks
     int prev_index = -1;
     /// Buffers given back to the game when the flip after theirs was queued (Display::QueueFlip,
     /// BB_FLIP_AHEAD), per buffer: the release when that flip is shown is skipped.
     std::array<u32, MaxDisplayBuffers> released_ahead{};
     int last_queued = -1; ///< the buffer of the last flip queued (-1: a blank one or none)
     std::atomic<bool> is_open{false};
-    bool is_hdr = false;
+    std::atomic<bool> is_hdr{false};
     std::atomic<u64> open_generation{0};
     std::array<std::atomic<u64>, MaxDisplayBuffers> buffer_generations{};
     DeferredFlipWakeState* defer_wake = nullptr;
+
+    /// Monotonic drift-free vblank phase state (BB_VBLANK_DEADLINE_WAIT=1, under vblank_mutex).
+    std::chrono::steady_clock::time_point vblank_base_tp{};
+    std::chrono::steady_clock::time_point vblank_anchor_tp{};
+    u64 vblank_base_count = 0;
+    u64 vblank_total_ticks = 0;
+    u64 vblank_period_ns = 16'666'666ull;
+    u64 vblank_tsc_hz = 1'000'000'000ull;
+    u32 vblank_waiters = 0;
+    u64 vblank_phase_epoch = 0;
+
+    /// Lock-free observer mirrors read by VblankThread under request_mutex.
+    std::atomic<bool> has_vblank_equeue_listeners{false};
+    std::atomic<u32> vblank_waiters_active{0};
 
     /// `address` is one of the buffer labels (the command processor sleeps on those).
     bool IsVoLabel(const u64* bine_address) const {
@@ -166,9 +183,14 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 bine_handle, uintptr_t* bi
 /// for sceGnmSubmitAndFlipCommandBuffers.
 s32 sceVideoOutSubmitEopFlip(s32 bine_handle, u32 bine_bufId, u32 bine_mode, s64 bine_flipArg, void** bine_unk);
 
-class Display;
 Display* GetDisplay() noexcept;
 void ShutdownLib() noexcept;
+/// Wakes bb:Vblank when BbFrameRate::SetLimit() updates the live frame-rate limit.
+void NotifyFrameLimitChanged() noexcept;
+/// Returns the active VideoOut Display instance, or nullptr if uninitialized.
+Display* ActiveDisplay() noexcept;
+/// Destroys the module-global Display instance cleanly (used by tests and teardown).
+void ShutdownVideoOut() noexcept;
 void RegisterLib(BinePs4::SymbolsResolver* bine_sym);
 
 } // namespace BbVideoOut

@@ -6,6 +6,14 @@
 // (BB_PRESENT_THREAD=0 keeps it on the vblank thread) does the presenter work - acquire, blit,
 // present - in order: that work blocks while the GPU is the bottleneck, and on the vblank thread
 // it delayed the game's vblank events (its frame timing jumped).
+//
+// Lock hierarchy (strictly unidirectional, zero ABBA):
+//   0. g_active_display_mutex (Display registration / SetLimit notification)
+//   1. Display::request_mutex
+//   2. Port::vblank_mutex
+//   3. Port::status_mutex
+//   4. BbKernel::EventQueue::mutex
+//   (Display::present_mutex is an independent leaf lock.)
 #pragma once
 
 #include <atomic>
@@ -66,6 +74,33 @@ public:
         return pending_deferred_flips.load(std::memory_order_acquire) != 0u;
     }
 
+    [[nodiscard]] bool IsDeadlineWaitEnabled() const noexcept {
+        return deadline_wait_;
+    }
+    [[nodiscard]] bool IsStopping() const noexcept {
+        return stop_requested_.load(std::memory_order_acquire);
+    }
+
+    /// Wakes VblankThread when observer state, flip_rate, port open/close, or frame limit changes.
+    /// Must NOT be called while holding `Port::vblank_mutex` or `Port::status_mutex`.
+    void NotifyVblankStateChanged() noexcept;
+
+    /// Wakes the currently active Display instance (if any) in a lifetime-safe manner.
+    static void NotifyActiveDisplayStateChanged() noexcept;
+
+    /// Lazily materializes elapsed vblank ticks up to `now` on `port` (drift-free `base + total * P`
+    /// phase), replaying pending vblank equeue hints and waking `WaitVblank` waiters if present.
+    /// Caller MUST hold `port.vblank_mutex`.
+    u64 MaterializeVblankTicksLocked(Port& port,
+                                     std::chrono::steady_clock::time_point now) noexcept;
+
+    [[nodiscard]] u64 VblankWakeupCount() const noexcept {
+        return vblank_wakeups_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::thread::native_handle_type VblankThreadNativeHandle() noexcept {
+        return vblank_thread.native_handle();
+    }
+
 private:
     struct Request {
         void* frame = nullptr;
@@ -73,6 +108,7 @@ private:
         s64 flip_arg = 0;
         s32 index = -1;
         bool eop = false;
+        std::chrono::steady_clock::time_point queued_at{};
     };
 
     struct DeferredFlipEntry {
@@ -98,13 +134,27 @@ private:
     void RecycleDroppedPreparedFrame(void* frame);
     void DeferredFlipLoop(std::stop_token stop);
 
+    void InitVblankPhaseLocked(Port& port, std::chrono::steady_clock::time_point now,
+                               u64 initial_count) noexcept;
     void QueueFlip(Port* port, s32 index, s64 flip_arg, bool at_eop);
     bool TakeRequest(Request& request);
-    void Flip(const Request& request);
+    void Flip(const Request& request, std::chrono::steady_clock::time_point flip_now);
     void DrawBlankFrame();
     void VblankThread(std::stop_token stop);
+    void VblankThreadDeadlineWait(std::stop_token stop);
     void PresentThread(std::stop_token stop);
     void RunPresenter(std::function<void()> work, bool only_if_idle = false);
+
+    bool deadline_wait_ = false;
+    bool honest_flips_ = false;
+    bool pace_catchup_ = false;
+    bool frame_stats_enabled_ = false;
+    u32 flip_ahead_frames_ = 1u;
+    u64 world_draws_threshold_ = 150ull;
+    u64 last_world_draws_ = 0;
+    std::chrono::steady_clock::time_point last_world_flip_tp_{};
+    bool has_last_world_flip_ = false;
+    u64 flip_timeline_seq_ = 0;
 
     std::mutex present_mutex;
     std::condition_variable_any present_cv;
@@ -114,12 +164,15 @@ private:
     std::jthread present_thread; ///< before vblank_thread: destroyed after it
 
     std::mutex request_mutex;
-    std::condition_variable request_cv; ///< a flip was queued
+    std::condition_variable request_cv; ///< flip queued or vblank/pacing state changed
     std::queue<Request> requests;
     std::shared_ptr<DeferredFlipWakeState> wake_state;
     std::deque<DeferredFlipEntry> deferred_flips;
     std::atomic<u32> pending_deferred_flips{0};
     std::atomic<bool> deferred_flip_started{false};
+    u64 state_epoch_ = 0; ///< protected by request_mutex
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<u64> vblank_wakeups_{0};
     Port main_port;
     std::jthread vblank_thread;
     std::jthread deferred_flip_thread;

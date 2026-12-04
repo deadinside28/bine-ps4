@@ -20,6 +20,7 @@
 #include "platform/ps4_core_api.h"
 #include "bbport_frame_rate.h"
 #include "bbport_guest_code.h"
+#include "platform/videoout/videoout.h"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -626,7 +627,10 @@ bool Unlocked() {
     return unlocked.load(std::memory_order_relaxed);
 }
 void SetLimit(int fps) {
-    live_limit.store(fps, std::memory_order_relaxed);
+    const int prev = live_limit.exchange(fps, std::memory_order_acq_rel);
+    if (prev != fps) {
+        BbVideoOut::NotifyFrameLimitChanged();
+    }
     if (!unlocked.load(std::memory_order_relaxed) || !live) {
         return;
     }
@@ -635,6 +639,6 @@ void SetLimit(int fps) {
     std::printf("Frame rate: limit %d FPS (live)\n", rate);
 }
 int Limit() {
-    return live_limit.load(std::memory_order_relaxed);
+    return live_limit.load(std::memory_order_acquire);
 }
 } // namespace BbFrameRate

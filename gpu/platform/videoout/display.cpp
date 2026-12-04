@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <algorithm>
-#include "platform/ps4_common.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -23,6 +23,9 @@ extern std::unique_ptr<BbCp::CommandProcessor> liverpool;
 namespace BbVideoOut {
 
 namespace {
+
+constinit std::mutex g_active_display_mutex;
+constinit Display* g_active_display = nullptr;
 
 inline BineVoBufferGroup ToVoGroup(const BufferAttributeGroup& group) noexcept {
     BineVoBufferGroup out{};
@@ -71,13 +74,18 @@ s32 CheckAttribute(const BufferAttribute& attribute) {
     return BbErr::Ok;
 }
 
+bool TriggerEventHandle(s64 handle, InternalEvent event, u64 payload) {
+    if (auto* queue = BbKernel::FindQueue(handle)) {
+        // The hint: event id in the low byte, the flip argument or vblank count from bit 16.
+        return queue->Trigger(u64(event), BbKernel::Event::VideoOut,
+                              reinterpret_cast<void*>(u64(event) | (payload << 16)));
+    }
+    return false;
+}
+
 void TriggerEvents(const std::vector<s64>& queues, InternalEvent event, u64 payload) {
     for (const s64 handle : queues) {
-        if (auto* queue = BbKernel::FindQueue(handle)) {
-            // The hint: event id in the low byte, the flip argument or vblank count from bit 16.
-            queue->Trigger(u64(event), BbKernel::Event::VideoOut,
-                           reinterpret_cast<void*>(u64(event) | (payload << 16)));
-        }
+        TriggerEventHandle(handle, event, payload);
     }
 }
 
@@ -112,11 +120,36 @@ Display::Display(u32 width, u32 height)
     main_port.resolution.full_height = s32(height);
     main_port.resolution.pane_width = s32(width);
     main_port.resolution.pane_height = s32(height);
+
+    deadline_wait_ = bb_env_on("BB_VBLANK_DEADLINE_WAIT") != 0;
+    honest_flips_ = bb_env_on("BB_HONEST_FLIPS") != 0;
+    pace_catchup_ = bb_env_on("BB_PACE_CATCHUP") != 0;
+    frame_stats_enabled_ = FrameStatsEnabled();
     separate_present = !bb_env_off("BB_PRESENT_THREAD");
+    if (const char* env = bb_env("BB_FLIP_AHEAD")) {
+        flip_ahead_frames_ = u32(std::max(0, std::atoi(env)));
+    }
+    if (const char* env = bb_env("BB_PAD_WORLD_DRAWS"); env && *env) {
+        world_draws_threshold_ = std::strtoull(env, nullptr, 10);
+    }
+
+    if (deadline_wait_) {
+        std::scoped_lock lock{main_port.vblank_mutex};
+        InitVblankPhaseLocked(main_port, std::chrono::steady_clock::now(), 1ull);
+    }
+    {
+        std::scoped_lock lock{g_active_display_mutex};
+        g_active_display = this;
+    }
     if (separate_present) {
         present_thread = std::jthread([this](std::stop_token stop) { PresentThread(stop); });
     }
-    vblank_thread = std::jthread([this](std::stop_token stop) { VblankThread(stop); });
+    if (deadline_wait_) {
+        vblank_thread =
+            std::jthread([this](std::stop_token stop) { VblankThreadDeadlineWait(stop); });
+    } else {
+        vblank_thread = std::jthread([this](std::stop_token stop) { VblankThread(stop); });
+    }
 }
 
 Display::~Display() {
@@ -128,19 +161,166 @@ Display::~Display() {
         }
     }
     main_port.defer_wake = nullptr;
+    {
+        std::scoped_lock lock{g_active_display_mutex};
+        if (g_active_display == this) {
+            g_active_display = nullptr;
+        }
+    }
+    if (vblank_thread.joinable()) {
+        vblank_thread.request_stop();
+        {
+            std::scoped_lock lock{request_mutex};
+            stop_requested_.store(true, std::memory_order_release);
+            ++state_epoch_;
+        }
+        request_cv.notify_all();
+        main_port.vblank_cv.notify_all();
+        vblank_thread.join();
+    }
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+        present_thread.join();
+    }
+}
+
+void Display::NotifyVblankStateChanged() noexcept {
+    {
+        std::scoped_lock lock{request_mutex};
+        ++state_epoch_;
+    }
+    request_cv.notify_one();
+}
+
+void Display::NotifyActiveDisplayStateChanged() noexcept {
+    std::scoped_lock lock{g_active_display_mutex};
+    if (g_active_display && g_active_display->IsDeadlineWaitEnabled()) {
+        g_active_display->NotifyVblankStateChanged();
+    }
+}
+
+void Display::InitVblankPhaseLocked(Port& port, std::chrono::steady_clock::time_point now,
+                                    u64 initial_count) noexcept {
+    const u32 hz = std::max(1u, BinePs4::GetVblankFrequency());
+    port.vblank_period_ns = std::max<u64>(1ull, 1'000'000'000ull / hz);
+    const u64 tsc_hz = Libraries::Kernel::sceKernelGetTscFrequency();
+    port.vblank_tsc_hz = tsc_hz != 0 ? tsc_hz : BinePs4::Host::TscFrequency();
+    if (port.vblank_tsc_hz == 0) {
+        port.vblank_tsc_hz = 1'000'000'000ull;
+    }
+
+    port.vblank_base_tp = now;
+    port.vblank_anchor_tp = now;
+    port.vblank_base_count = initial_count;
+    port.vblank_total_ticks = 0;
+    ++port.vblank_phase_epoch;
+
+    if (initial_count > 0) {
+        const u64 pt_now = Libraries::Kernel::sceKernelGetProcessTime();
+        const u64 tsc_now = Libraries::Kernel::sceKernelReadTsc();
+        port.vblank_status.count = initial_count;
+        port.vblank_status.process_time = std::max(port.vblank_status.process_time, pt_now);
+        port.vblank_status.tsc = std::max(port.vblank_status.tsc, tsc_now);
+    } else {
+        port.vblank_status = {};
+    }
+}
+
+u64 Display::MaterializeVblankTicksLocked(Port& port,
+                                          std::chrono::steady_clock::time_point now) noexcept {
+    if (now <= port.vblank_anchor_tp) {
+        return 0;
+    }
+    const u64 delta_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - port.vblank_anchor_tp).count());
+    const u64 elapsed_ticks = delta_ns / port.vblank_period_ns;
+    if (elapsed_ticks == 0) {
+        return 0;
+    }
+
+    const u64 prev_count = port.vblank_status.count;
+    if (!port.vblank_queues.empty()) {
+        // DisplayData's event delivery counter is 4 bits (saturating at 15) and retains the latest
+        // payload in bits 16..63, so replaying at most the last 16 ticks is O(1) and bit-exact.
+        // Dead equeue handles (deleted via sceKernelDeleteEqueue or EV_DELETE without a preceding
+        // sceVideoOutDeleteVblankEvent) are pruned automatically so bb:Vblank returns to lazy wait.
+        const u64 replay = std::min<u64>(elapsed_ticks, 16ull);
+        const u64 first_payload = prev_count + (elapsed_ticks - replay);
+        bool any_dead = false;
+        for (u64 i = 0; i < replay; ++i) {
+            const u64 payload = first_payload + i;
+            for (std::size_t q = 0; q < port.vblank_queues.size();) {
+                if (TriggerEventHandle(port.vblank_queues[q], InternalEvent::Vblank, payload)) {
+                    ++q;
+                } else {
+                    port.vblank_queues.erase(port.vblank_queues.begin() +
+                                             static_cast<std::ptrdiff_t>(q));
+                    any_dead = true;
+                }
+            }
+            if (port.vblank_queues.empty()) {
+                break;
+            }
+        }
+        if (any_dead) {
+            port.has_vblank_equeue_listeners.store(!port.vblank_queues.empty(),
+                                                   std::memory_order_release);
+        }
+    }
+
+    port.vblank_total_ticks += elapsed_ticks;
+    const u64 total_ns = port.vblank_total_ticks * port.vblank_period_ns;
+    port.vblank_anchor_tp = port.vblank_base_tp + std::chrono::nanoseconds(total_ns);
+    const u64 rem_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - port.vblank_anchor_tp).count());
+
+    // Anchor process_time and tsc to the live kernel/hardware clocks minus the sub-period age
+    // (now - anchor_tp), preserving exact tick-boundary phase with zero multi-hour NTP/RDTSC skew.
+    const u64 pt_now = Libraries::Kernel::sceKernelGetProcessTime();
+    const u64 tsc_now = Libraries::Kernel::sceKernelReadTsc();
+    const u64 rem_us = rem_ns / 1'000ull;
+    const u64 rem_tsc = static_cast<u64>(
+        (static_cast<unsigned __int128>(rem_ns) * port.vblank_tsc_hz) / 1'000'000'000ull);
+    const u64 anchor_pt = pt_now > rem_us ? (pt_now - rem_us) : pt_now;
+    const u64 anchor_tsc = tsc_now > rem_tsc ? (tsc_now - rem_tsc) : tsc_now;
+
+    port.vblank_status.count = port.vblank_base_count + port.vblank_total_ticks;
+    if (pt_now != 0) {
+        port.vblank_status.process_time =
+            std::max<u64>(port.vblank_status.process_time + u64{1}, anchor_pt);
+    }
+    if (tsc_now != 0) {
+        port.vblank_status.tsc = std::max<u64>(port.vblank_status.tsc + u64{1}, anchor_tsc);
+    }
+
+    if (port.vblank_waiters > 0) {
+        port.vblank_cv.notify_all();
+    }
+    return elapsed_ticks;
 }
 
 s32 Display::Open() {
     {
-        std::scoped_lock lock{request_mutex};
+        std::scoped_lock req_lock{request_mutex};
         if (main_port.is_open.load(std::memory_order_acquire)) {
             return ErrorResourceBusy;
+        }
+        if (deadline_wait_) {
+            std::scoped_lock vb_lock{main_port.vblank_mutex};
+            const auto now = std::chrono::steady_clock::now();
+            MaterializeVblankTicksLocked(main_port, now);
+            if (main_port.vblank_status.count == 0) {
+                InitVblankPhaseLocked(main_port, now, 1ull);
+            }
         }
         main_port.open_generation.fetch_add(1u, std::memory_order_acq_rel);
         main_port.is_open.store(true, std::memory_order_release);
         if (liverpool) {
             liverpool->SetVoPort(&main_port);
         }
+    }
+    if (deadline_wait_) {
+        NotifyVblankStateChanged();
     }
     if (VoFlipDeferLabelWaitEnabled() && wake_state) {
         std::scoped_lock lk{wake_state->mutex};
@@ -154,28 +334,50 @@ s32 Display::Open() {
 }
 
 void Display::Close() {
+    Port& port = main_port;
+    std::vector<s64> flip_q;
+    std::vector<s64> vblank_q;
     {
-        std::scoped_lock lock{request_mutex, main_port.status_mutex, main_port.vblank_mutex};
-        Port& port = main_port;
+        std::scoped_lock req_lock{request_mutex};
+        while (!requests.empty()) {
+            requests.pop();
+        }
         port.is_open.store(false, std::memory_order_release);
         port.open_generation.fetch_add(1u, std::memory_order_acq_rel);
         for (auto& bgen : port.buffer_generations) {
             bgen.fetch_add(1u, std::memory_order_acq_rel);
         }
-        port.flip_rate = 0;
+        port.flip_rate.store(0, std::memory_order_release);
         port.prev_index = -1;
-        port.last_queued = -1;
-        port.released_ahead.fill(0);
-        port.buffer_labels.fill(0);
-        port.groups = {};
-        port.vblank_status = {};
-        port.flip_status = {};
-        port.buffers.fill({});
-        RemoveEvents(port.flip_queues, InternalEvent::Flip);
-        RemoveEvents(port.vblank_queues, InternalEvent::Vblank);
-        port.label_cv.notify_all();
+        ++state_epoch_;
     }
+    {
+        std::scoped_lock vb_lock{port.vblank_mutex};
+        port.buffer_labels.fill(0);
+        port.released_ahead.fill(0);
+        port.last_queued = -1;
+        port.vblank_status = {};
+        if (deadline_wait_) {
+            InitVblankPhaseLocked(port, std::chrono::steady_clock::now(), 0ull);
+        }
+        vblank_q.swap(port.vblank_queues);
+        port.has_vblank_equeue_listeners.store(false, std::memory_order_release);
+    }
+    {
+        std::scoped_lock st_lock{port.status_mutex};
+        port.groups = {};
+        port.buffers.fill({});
+        port.flip_status = {};
+        flip_q.swap(port.flip_queues);
+    }
+    RemoveEvents(flip_q, InternalEvent::Flip);
+    RemoveEvents(vblank_q, InternalEvent::Vblank);
+    port.label_cv.notify_all();
+    port.vblank_cv.notify_all();
     WakeDeferredFlips();
+    if (deadline_wait_) {
+        request_cv.notify_one();
+    }
 }
 
 Port* Display::GetPort(s32 handle) {
@@ -211,17 +413,18 @@ s32 Display::RegisterBuffers(Port* port, s32 start, void* const* addresses, s32 
     auto& slot = port->groups[group_index];
     slot.attrib = *attribute;
     slot.is_occupied = true;
+    const auto* render = BinePs4::Render();
     for (s32 i = 0; i < count; i++) {
         const auto address = reinterpret_cast<uintptr_t>(addresses[i]);
         port->buffers[start + i] = {group_index, address, 0};
         port->buffer_generations[start + i].fetch_add(1u, std::memory_order_acq_rel);
-        if (const auto* render = BinePs4::Render(); render && render->frame_capture_add_display_buffer) {
+        if (render && render->frame_capture_add_display_buffer) {
             render->frame_capture_add_display_buffer(nullptr, address);
         }
         __atomic_store_n(&port->buffer_labels[start + i], 0ull, __ATOMIC_RELEASE);
         port->SignalVoLabel();
         const BineVoBufferGroup vo_group = ToVoGroup(slot);
-        if (const auto* render = BinePs4::Render(); render && render->presenter_register_vo_surface) {
+        if (render && render->presenter_register_vo_surface) {
             render->presenter_register_vo_surface(&vo_group, address);
         }
     }
@@ -263,6 +466,7 @@ s32 Display::ChangeBufferAttribute(Port* port, s32 group, const BufferAttribute*
 }
 
 bool Display::SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
+    const u64 submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     {
         std::scoped_lock lock{port->status_mutex};
         if (index != -1 && port->flip_status.flip_pending_num > 16) {
@@ -275,15 +479,13 @@ bool Display::SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop) {
         if (at_eop) {
             status.gc_queue_num += 1;
         }
-        status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
+        status.submit_tsc = submit_tsc;
     }
-    if (at_eop) {
-        QueueFlip(port, index, flip_arg, true);
-    } else if (liverpool) {
+    if (at_eop || !liverpool) {
+        QueueFlip(port, index, flip_arg, at_eop);
+    } else {
         // The frame is prepared on the command processor's thread, in order with its work.
         liverpool->SendCommand([=, this] { QueueFlip(port, index, flip_arg, false); });
-    } else {
-        QueueFlip(port, index, flip_arg, false);
     }
     return true;
 }
@@ -327,30 +529,35 @@ void Display::EnqueuePreparedFlipRequest(Port* port, s32 index, s64 flip_arg, bo
     // garbage indirect draws lost the device, shader code read zero.) The frame has its own copy
     // of the buffer, recorded before any later drawing into it. At most BB_FLIP_AHEAD flips wait
     // to be shown.
-    static const u32 ahead_frames = [] {
-        const char* env = bb_env("BB_FLIP_AHEAD");
-        return env ? u32(std::max(0, std::atoi(env))) : 1u;
-    }();
-    bool ahead;
-    {
-        std::scoped_lock lock{request_mutex};
-        ahead = index >= 0 && at_eop && requests.size() < ahead_frames;
-        requests.push({frame, port, flip_arg, index, at_eop});
-    }
-    request_cv.notify_one();
+    const auto queued_at =
+        deadline_wait_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int released = -1;
+    bool notify_vblank = true;
     {
-        std::scoped_lock lock{port->vblank_mutex};
-        if (ahead && port->last_queued >= 0 && port->last_queued != index) {
-            released = port->last_queued;
-            ++port->released_ahead[released];
-            __atomic_store_n(&port->buffer_labels[released], 0ull, __ATOMIC_RELEASE);
+        // Strict lock hierarchy: Level 1 (request_mutex) -> Level 2 (vblank_mutex).
+        // Updating released_ahead before publishing the Request ensures VblankThread::Flip cannot
+        // pop and process the Request before released_ahead[released] is incremented.
+        std::scoped_lock req_lock{request_mutex};
+        const bool was_empty = requests.empty();
+        const bool ahead = index >= 0 && at_eop && requests.size() < flip_ahead_frames_;
+        {
+            std::scoped_lock vb_lock{port->vblank_mutex};
+            if (ahead && port->last_queued >= 0 && port->last_queued != index) {
+                released = port->last_queued;
+                ++port->released_ahead[released];
+                __atomic_store_n(&port->buffer_labels[released], 0ull, __ATOMIC_RELEASE);
+            }
+            port->last_queued = index;
         }
-        port->last_queued = index;
+        requests.push({frame, port, flip_arg, index, at_eop, queued_at});
+        notify_vblank = was_empty || !deadline_wait_;
     }
     if (released >= 0) {
         port->label_cv.notify_all();
         WakeDeferredFlips();
+    }
+    if (notify_vblank) {
+        request_cv.notify_one();
     }
 }
 
@@ -380,51 +587,58 @@ bool Display::SubmitPreparedFlip(Port* port, s32 index, s64 flip_arg, bool at_eo
         return true;
     }
 
-    static const u32 ahead_frames = [] {
-        const char* env = bb_env("BB_FLIP_AHEAD");
-        return env ? u32(std::max(0, std::atoi(env))) : 1u;
-    }();
-    bool ahead = false;
-    {
-        std::scoped_lock lock{request_mutex, port->status_mutex};
-        if (index >= 0 &&
-            !IsFlipTargetValid(port, expected_open_gen, static_cast<u32>(index),
-                               expected_buf_gen)) {
-            if (prepared_frame != nullptr) {
-                RecycleDroppedPreparedFrame(prepared_frame);
-            }
-            return true;
-        }
-        if (index != -1 && port->flip_status.flip_pending_num > 16) {
-            LOG_ERROR(Lib_VideoOut, "flip queue full");
-            if (prepared_frame != nullptr) {
-                RecycleDroppedPreparedFrame(prepared_frame);
-            }
-            return false;
-        }
-        auto& status = port->flip_status;
-        status.flip_pending_num += 1;
-        if (at_eop) {
-            status.gc_queue_num += 1;
-        }
-        status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
-        ahead = index >= 0 && at_eop && requests.size() < ahead_frames;
-        requests.push({prepared_frame, port, flip_arg, index, at_eop});
-    }
-    request_cv.notify_one();
+    const auto queued_at =
+        deadline_wait_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int released = -1;
+    bool notify_vblank = true;
     {
-        std::scoped_lock lock{port->vblank_mutex};
-        if (ahead && port->last_queued >= 0 && port->last_queued != index) {
-            released = port->last_queued;
-            ++port->released_ahead[released];
-            __atomic_store_n(&port->buffer_labels[released], 0ull, __ATOMIC_RELEASE);
+        // Strict lock hierarchy: Level 1 (request_mutex) -> Level 3 (status_mutex),
+        // then Level 1 (request_mutex) -> Level 2 (vblank_mutex).
+        std::scoped_lock req_lock{request_mutex};
+        {
+            std::scoped_lock st_lock{port->status_mutex};
+            if (index >= 0 &&
+                !IsFlipTargetValid(port, expected_open_gen, static_cast<u32>(index),
+                                   expected_buf_gen)) {
+                if (prepared_frame != nullptr) {
+                    RecycleDroppedPreparedFrame(prepared_frame);
+                }
+                return true;
+            }
+            if (index != -1 && port->flip_status.flip_pending_num > 16) {
+                LOG_ERROR(Lib_VideoOut, "flip queue full");
+                if (prepared_frame != nullptr) {
+                    RecycleDroppedPreparedFrame(prepared_frame);
+                }
+                return false;
+            }
+            auto& status = port->flip_status;
+            status.flip_pending_num += 1;
+            if (at_eop) {
+                status.gc_queue_num += 1;
+            }
+            status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
         }
-        port->last_queued = index;
+        const bool was_empty = requests.empty();
+        const bool ahead = index >= 0 && at_eop && requests.size() < flip_ahead_frames_;
+        {
+            std::scoped_lock vb_lock{port->vblank_mutex};
+            if (ahead && port->last_queued >= 0 && port->last_queued != index) {
+                released = port->last_queued;
+                ++port->released_ahead[released];
+                __atomic_store_n(&port->buffer_labels[released], 0ull, __ATOMIC_RELEASE);
+            }
+            port->last_queued = index;
+        }
+        requests.push({prepared_frame, port, flip_arg, index, at_eop, queued_at});
+        notify_vblank = was_empty || !deadline_wait_;
     }
     if (released >= 0) {
         port->label_cv.notify_all();
         WakeDeferredFlips();
+    }
+    if (notify_vblank) {
+        request_cv.notify_one();
     }
     return true;
 }
@@ -699,82 +913,120 @@ void Display::PresentThread(std::stop_token stop) {
     }
 }
 
-void Display::Flip(const Request& request) {
-    static u64 flips = 0;
+void Display::Flip(const Request& request, std::chrono::steady_clock::time_point flip_now) {
     // The game shows its world (a frame of BB_PAD_WORLD_DRAWS draws or more, 150): the clock of pad
     // recordings runs (bbgpu_world_active), loading screens and the title do not count.
     {
-        static const u64 world_draws = [] {
-            const char* env = bb_env("BB_PAD_WORLD_DRAWS");
-            return env && *env ? std::strtoull(env, nullptr, 10) : 150ull;
-        }();
-        static u64 last_draws = 0;
-        static auto last_flip = std::chrono::steady_clock::now();
-        const auto now = std::chrono::steady_clock::now();
-        const u64 draws = BinePs4::Stats::LoadU64(BINE_STAT_DRAWS);
-        const bool world = draws - last_draws >= world_draws;
-        if (world) {
-            world_us.fetch_add(u64(std::chrono::duration_cast<std::chrono::microseconds>(now - last_flip).count()),
-                               std::memory_order_relaxed);
+        if (!has_last_world_flip_) {
+            last_world_flip_tp_ = flip_now;
+            has_last_world_flip_ = true;
         }
-        last_flip = now;
+        const u64 draws = BinePs4::Stats::LoadU64(BINE_STAT_DRAWS);
+        const bool world = draws - last_world_draws_ >= world_draws_threshold_;
+        if (world) {
+            world_us.fetch_add(
+                u64(std::chrono::duration_cast<std::chrono::microseconds>(flip_now - last_world_flip_tp_)
+                        .count()),
+                std::memory_order_relaxed);
+        }
+        last_world_flip_tp_ = flip_now;
         world_active.store(world, std::memory_order_relaxed);
-        last_draws = draws;
+        last_world_draws_ = draws;
     }
-    BinePs4::Timeline::Note(BinePs4::Timeline::FlipProcessed, ++flips);
+    BinePs4::Timeline::Note(BinePs4::Timeline::FlipProcessed, ++flip_timeline_seq_);
     if (const auto* t = BinePs4::Telemetry(); t && t->sections_frame_end) {
         t->sections_frame_end(BinePs4::Host::TscFrequency());
     }
-    RunPresenter([frame = request.frame, hdr = request.port->is_hdr] {
-        if (const auto* render = BinePs4::Render()) {
-            if (render->presenter_set_hdr) {
-                render->presenter_set_hdr(hdr ? 1 : 0);
+    Port* port = request.port;
+    const bool hdr = port->is_hdr.load(std::memory_order_relaxed);
+    RunPresenter([frame = request.frame, hdr] {
+        if (const auto* r = BinePs4::Render()) {
+            if (r->presenter_set_hdr) {
+                r->presenter_set_hdr(hdr ? 1 : 0);
             }
-            if (render->presenter_present) {
-                render->presenter_present(frame, 0, 1);
+            if (r->presenter_present) {
+                r->presenter_present(frame, 0, 1);
             }
         }
     });
-    Port* port = request.port;
-    if (const auto* render = BinePs4::Render(); render && render->frame_capture_on_flip) {
+    const auto* render = BinePs4::Render();
+    if (render && render->frame_capture_on_flip) {
         render->frame_capture_on_flip(
             nullptr, request.index >= 0 ? port->buffers[request.index].address_left : 0);
     }
-    if (FrameStatsEnabled()) {
+    if (frame_stats_enabled_) {
         OnFlipStats();
     }
     // BB_HONEST_FLIPS=1 (an experiment): the flip completes once the GPU has finished the frame,
     // as on the console (a vblank after the frame's commands end), instead of when it is queued.
-    static const bool honest_flips = bb_env_on("BB_HONEST_FLIPS");
-    if (honest_flips) {
-        BinePs4::Render()->presenter_wait_rendered(request.frame);
+    if (honest_flips_ && render && render->presenter_wait_rendered) {
+        render->presenter_wait_rendered(request.frame);
     }
+    const auto completion_now =
+        (!separate_present || honest_flips_) ? std::chrono::steady_clock::now() : flip_now;
+
+    // Sample process_time and TSC outside status_mutex so guest status polls do not contend on
+    // clock_gettime / lfence+rdtsc.
+    const u64 flip_pt = Libraries::Kernel::sceKernelGetProcessTime();
+    const u64 flip_tsc = Libraries::Kernel::sceKernelReadTsc();
+
+    std::array<s64, 8> inline_flip_queues{};
+    std::size_t inline_flip_count = 0;
+    std::vector<s64> overflow_flip_queues;
     {
         std::scoped_lock lock{port->status_mutex};
         FlipStatus& status = port->flip_status;
         status.count++;
-        status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
-        status.tsc = Libraries::Kernel::sceKernelReadTsc();
+        status.process_time = flip_pt;
+        status.tsc = flip_tsc;
         status.flip_arg = request.flip_arg;
         status.current_buffer = request.index;
         if (request.eop) {
             --status.gc_queue_num;
         }
         --status.flip_pending_num;
+        const std::size_t n = port->flip_queues.size();
+        if (n <= inline_flip_queues.size()) {
+            for (std::size_t i = 0; i < n; ++i) {
+                inline_flip_queues[i] = port->flip_queues[i];
+            }
+            inline_flip_count = n;
+        } else {
+            overflow_flip_queues = port->flip_queues;
+        }
     }
-    TriggerEvents(port->flip_queues, InternalEvent::Flip, u64(request.flip_arg));
-    // The buffer shown before is free again.
-    if (port->prev_index != -1) {
+    if (!overflow_flip_queues.empty()) {
+        TriggerEvents(overflow_flip_queues, InternalEvent::Flip, u64(request.flip_arg));
+    } else {
+        for (std::size_t i = 0; i < inline_flip_count; ++i) {
+            TriggerEventHandle(inline_flip_queues[i], InternalEvent::Flip, u64(request.flip_arg));
+        }
+    }
+
+    // The buffer shown before is free again; under BB_VBLANK_DEADLINE_WAIT=1 also materialize
+    // vblank_status in the same critical section so vblank counters stay exact on every Flip.
+    if (deadline_wait_ || port->prev_index != -1) {
+        bool notify_label = false;
         {
             std::scoped_lock lock{port->vblank_mutex};
-            u32& ahead = port->released_ahead[port->prev_index];
-            if (ahead != 0) {
-                --ahead; // given back when its flip was queued
-            } else {
-                __atomic_store_n(&port->buffer_labels[port->prev_index], 0ull, __ATOMIC_RELEASE);
+            if (deadline_wait_) {
+                MaterializeVblankTicksLocked(*port, completion_now);
+            }
+            if (port->prev_index != -1) {
+                u32& ahead = port->released_ahead[port->prev_index];
+                if (ahead != 0) {
+                    --ahead; // given back when its flip was queued
+                } else {
+                    __atomic_store_n(&port->buffer_labels[port->prev_index], 0ull,
+                                     __ATOMIC_RELEASE);
+                    notify_label = true;
+                }
             }
         }
-        port->label_cv.notify_all();
+        if (notify_label) {
+            port->label_cv.notify_all();
+            WakeDeferredFlips();
+        }
     }
     port->prev_index = request.index;
 }
@@ -782,12 +1034,11 @@ void Display::Flip(const Request& request) {
 void Display::DrawBlankFrame() {
     RunPresenter(
         [] {
-            if (const auto* render = BinePs4::Render()) {
-                void* frame = render->presenter_prepare_blank_frame
-                                  ? render->presenter_prepare_blank_frame(1)
-                                  : nullptr;
-                if (render->presenter_present) {
-                    render->presenter_present(frame, 0, 0);
+            if (const auto* r = BinePs4::Render()) {
+                void* frame =
+                    r->presenter_prepare_blank_frame ? r->presenter_prepare_blank_frame(1) : nullptr;
+                if (r->presenter_present) {
+                    r->presenter_present(frame, 0, 0);
                 }
             }
         },
@@ -795,7 +1046,8 @@ void Display::DrawBlankFrame() {
 }
 
 void Display::VblankThread(std::stop_token stop) {
-    const std::chrono::nanoseconds vblank_period(1'000'000'000 / BinePs4::GetVblankFrequency());
+    const u32 vblank_hz = std::max(1u, BinePs4::GetVblankFrequency());
+    const std::chrono::nanoseconds vblank_period(1'000'000'000 / vblank_hz);
     BinePs4::SetCurrentThreadName("bb:Vblank");
     BinePs4::AccurateTimer timer{vblank_period};
 
@@ -804,15 +1056,14 @@ void Display::VblankThread(std::stop_token stop) {
     // (BB_PACE_CATCHUP=1: they advance by one period and may lag one behind, so a late frame was
     // followed by an early one: 48 ms then 18 ms at 30 FPS, a saw in the frame time graph).
     const u32 frame_limit = BinePs4::GetFrameLimit();
-    static const bool catch_up = bb_env_on("BB_PACE_CATCHUP");
+    const bool catch_up = pace_catchup_;
     const auto period_now = [&] {
         const int live = BbFrameRate::Limit();
         const u32 fps = live > 0 ? u32(std::clamp(live, 30, 480)) : frame_limit;
         return fps ? std::chrono::nanoseconds(1'000'000'000 / fps) : std::chrono::nanoseconds(0);
     };
     auto next_flip = std::chrono::steady_clock::now();
-    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                BinePs4::GetVblankFrequency(), frame_limit);
+    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n", vblank_hz, frame_limit);
     // With a frame limit or the uncapped presets a flip is shown as soon as it arrives (and its
     // slot allows), between vblanks, instead of at the next vblank.
     const auto immediate_flips = [&] {
@@ -823,20 +1074,24 @@ void Display::VblankThread(std::stop_token stop) {
             next_flip = catch_up ? std::max(next_flip + frame_period, now - frame_period)
                                  : std::max(next_flip, now) + frame_period;
         }
-        Flip(request);
+        Flip(request, now);
     };
 
     Port& port = main_port;
+    u64 local_wakeups = 0;
     while (!stop.stop_requested()) {
+        vblank_wakeups_.store(++local_wakeups, std::memory_order_relaxed);
         timer.Start();
         const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
         const auto now = std::chrono::steady_clock::now();
+        const int flip_rate = std::max(0, port.flip_rate.load(std::memory_order_relaxed));
         if ((!period_now().count() || now >= next_flip) &&
-            port.vblank_status.count % u64(port.flip_rate + 1) == 0) {
+            port.vblank_status.count % u64(flip_rate + 1) == 0) {
             Request request;
             if (TakeRequest(request)) {
                 flip(request, now);
-            } else if (timer.GetTotalWait().count() < 0 && !port.is_open) {
+            } else if (timer.GetTotalWait().count() < 0 &&
+                       !port.is_open.load(std::memory_order_relaxed)) {
                 DrawBlankFrame(); // nothing opened the display yet
             }
         }
@@ -849,7 +1104,7 @@ void Display::VblankThread(std::stop_token stop) {
             port.vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
             port.vblank_cv.notify_all();
         }
-        if (!immediate_flips() || port.flip_rate != 0) {
+        if (!immediate_flips() || port.flip_rate.load(std::memory_order_relaxed) != 0) {
             timer.End();
             continue;
         }
@@ -862,6 +1117,7 @@ void Display::VblankThread(std::stop_token stop) {
                     break;
                 }
             }
+            vblank_wakeups_.store(++local_wakeups, std::memory_order_relaxed);
             if (std::chrono::steady_clock::now() < next_flip) {
                 if (next_flip >= tick_deadline) {
                     break;
@@ -874,6 +1130,279 @@ void Display::VblankThread(std::stop_token stop) {
             }
         }
         BinePs4::SleepUntil(tick_deadline);
+    }
+}
+
+void Display::VblankThreadDeadlineWait(std::stop_token stop) {
+    const u32 vblank_hz = std::max(1u, BinePs4::GetVblankFrequency());
+    const u64 vblank_period_ns = std::max<u64>(1ull, 1'000'000'000ull / vblank_hz);
+    const std::chrono::nanoseconds vblank_period(vblank_period_ns);
+    // Pre-open blank frames never need to wake at 1000 Hz: cap their cadence to ~60 Hz.
+    const std::chrono::nanoseconds blank_period =
+        std::max(vblank_period, std::chrono::nanoseconds(16'666'667));
+    BinePs4::SetCurrentThreadName("bb:Vblank");
+
+    const u32 frame_limit = BinePs4::GetFrameLimit();
+    const bool catch_up = pace_catchup_;
+    const bool uncapped_vblank = BinePs4::IsUncappedVblank();
+    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n", vblank_hz, frame_limit);
+
+    std::stop_callback on_stop(stop, [this] {
+        {
+            std::scoped_lock lock{request_mutex};
+            stop_requested_.store(true, std::memory_order_release);
+            ++state_epoch_;
+        }
+        request_cv.notify_all();
+        main_port.vblank_cv.notify_all();
+    });
+
+    Port& port = main_port;
+    auto next_flip = std::chrono::steady_clock::time_point::min();
+    auto last_flip_tp = std::chrono::steady_clock::time_point{};
+    std::chrono::nanoseconds last_frame_period{0};
+    bool has_flipped = false;
+    bool has_vblank_flipped = false;
+    u64 last_vblank_flip_tick = 0;
+    u64 seen_phase_epoch = 0;
+    std::chrono::steady_clock::time_point base_tp{};
+    std::chrono::steady_clock::time_point anchor_tp{};
+    {
+        std::scoped_lock lock{port.vblank_mutex};
+        base_tp = port.vblank_base_tp;
+        anchor_tp = port.vblank_anchor_tp;
+        seen_phase_epoch = port.vblank_phase_epoch;
+    }
+    auto next_blank_tp = std::chrono::steady_clock::now() + blank_period;
+    u64 local_wakeups = 0;
+
+    const auto compute_frame_period = [&](int live) noexcept {
+        const u32 fps = live > 0 ? u32(std::clamp(live, 30, 480)) : frame_limit;
+        return fps ? std::chrono::nanoseconds(1'000'000'000 / fps) : std::chrono::nanoseconds(0);
+    };
+    const auto advance_flip_slot = [&](std::chrono::steady_clock::time_point now,
+                                       std::chrono::nanoseconds frame_period) noexcept {
+        if (frame_period.count()) {
+            next_flip = catch_up ? std::max(next_flip + frame_period, now - frame_period)
+                                 : std::max(next_flip, now) + frame_period;
+        }
+        last_flip_tp = now;
+        has_flipped = true;
+    };
+    const auto compute_vblank_flip_target =
+        [&](std::chrono::steady_clock::time_point queued_at, int flip_rate,
+            u64& out_target_tick) noexcept -> std::chrono::steady_clock::time_point {
+        const u64 divisor = static_cast<u64>(std::max(0, flip_rate) + 1);
+        u64 min_tick = 0;
+        if (queued_at > base_tp) {
+            const u64 ns_from_base = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(queued_at - base_tp).count());
+            min_tick = (ns_from_base + vblank_period_ns - 1ull) / vblank_period_ns;
+        }
+        if (has_vblank_flipped) {
+            min_tick = std::max<u64>(min_tick, last_vblank_flip_tick + u64{1});
+        }
+        const u64 target_tick = ((min_tick + divisor - 1ull) / divisor) * divisor;
+        out_target_tick = target_tick;
+        return base_tp + std::chrono::nanoseconds(target_tick * vblank_period_ns);
+    };
+
+    while (!stop.stop_requested() && !stop_requested_.load(std::memory_order_relaxed)) {
+        auto now = std::chrono::steady_clock::now();
+        int live_limit = BbFrameRate::Limit();
+        auto frame_period = compute_frame_period(live_limit);
+        if (frame_period != last_frame_period) {
+            last_frame_period = frame_period;
+            if (frame_period.count() == 0) {
+                next_flip = std::chrono::steady_clock::time_point::min();
+            } else if (has_flipped) {
+                next_flip = last_flip_tp + frame_period;
+            } else {
+                next_flip = now;
+            }
+        }
+
+        const bool imm_flips = (frame_limit != 0) || (live_limit > 0) || uncapped_vblank;
+        const int flip_rate = std::max(0, port.flip_rate.load(std::memory_order_acquire));
+        const bool vblank_observed =
+            port.has_vblank_equeue_listeners.load(std::memory_order_acquire) ||
+            (port.vblank_waiters_active.load(std::memory_order_acquire) > 0);
+        const bool need_vblank_phase = vblank_observed || !imm_flips || (flip_rate != 0);
+
+        if (need_vblank_phase) {
+            std::scoped_lock lock{port.vblank_mutex};
+            MaterializeVblankTicksLocked(port, now);
+            base_tp = port.vblank_base_tp;
+            anchor_tp = port.vblank_anchor_tp;
+            if (port.vblank_phase_epoch != seen_phase_epoch) {
+                seen_phase_epoch = port.vblank_phase_epoch;
+                has_vblank_flipped = false;
+                last_vblank_flip_tick = 0;
+                next_blank_tp = now + blank_period;
+            }
+        }
+
+        if (imm_flips && flip_rate == 0) {
+            // Immediate / frame-paced path: drain ready flips as soon as their slot allows
+            // without aligning to 1-ms vblank boundaries.
+            while (!stop.stop_requested()) {
+                if (frame_period.count() && now < next_flip) {
+                    break;
+                }
+                Request request;
+                if (!TakeRequest(request)) {
+                    break;
+                }
+                advance_flip_slot(now, frame_period);
+                Flip(request, now);
+                now = std::chrono::steady_clock::now();
+
+                // Re-check live knobs in case SetLimit / SetFlipRate / vblank observer changed
+                // while Flip() was running.
+                const int new_live = BbFrameRate::Limit();
+                if (new_live != live_limit ||
+                    port.flip_rate.load(std::memory_order_acquire) != 0 ||
+                    port.has_vblank_equeue_listeners.load(std::memory_order_acquire) ||
+                    port.vblank_waiters_active.load(std::memory_order_acquire) > 0) {
+                    break;
+                }
+            }
+        } else {
+            // Vblank-aligned or flip_rate-divided path.
+            std::chrono::steady_clock::time_point front_queued_at{};
+            bool has_front = false;
+            {
+                std::scoped_lock lock{request_mutex};
+                if (!requests.empty()) {
+                    front_queued_at = requests.front().queued_at;
+                    has_front = true;
+                }
+            }
+            if (has_front) {
+                u64 target_tick = 0;
+                const auto target_tp =
+                    compute_vblank_flip_target(front_queued_at, flip_rate, target_tick);
+                const auto ready_tp =
+                    frame_period.count() ? std::max(target_tp, next_flip) : target_tp;
+                if (now >= ready_tp) {
+                    Request request;
+                    if (TakeRequest(request)) {
+                        const u64 divisor = static_cast<u64>(flip_rate + 1);
+                        const u64 cur_tick =
+                            now > base_tp
+                                ? static_cast<u64>(
+                                      std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          now - base_tp)
+                                          .count()) /
+                                      vblank_period_ns
+                                : 0ull;
+                        last_vblank_flip_tick = (std::max(target_tick, cur_tick) / divisor) * divisor;
+                        has_vblank_flipped = true;
+                        advance_flip_slot(now, frame_period);
+                        Flip(request, now);
+                        now = std::chrono::steady_clock::now();
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (!port.is_open.load(std::memory_order_acquire) && now >= next_blank_tp) {
+            bool empty = false;
+            {
+                std::scoped_lock lock{request_mutex};
+                empty = requests.empty();
+            }
+            if (empty) {
+                DrawBlankFrame();
+            }
+            now = std::chrono::steady_clock::now();
+            next_blank_tp = now + blank_period;
+        }
+
+        // Block on request_cv until the single earliest concrete deadline (or indefinitely when
+        // open, idle, and unobserved) — zero 200-us active yield loop.
+        {
+            std::unique_lock lock{request_mutex};
+            if (stop.stop_requested() || stop_requested_.load(std::memory_order_relaxed)) {
+                break;
+            }
+            const u64 epoch_snapshot = state_epoch_;
+            const int cur_live_limit = BbFrameRate::Limit();
+            const int cur_flip_rate = std::max(0, port.flip_rate.load(std::memory_order_acquire));
+            const bool cur_observed =
+                port.has_vblank_equeue_listeners.load(std::memory_order_acquire) ||
+                (port.vblank_waiters_active.load(std::memory_order_acquire) > 0);
+            const bool cur_open = port.is_open.load(std::memory_order_acquire);
+
+            if (cur_live_limit != live_limit || cur_flip_rate != flip_rate) {
+                continue;
+            }
+            if ((cur_observed || !imm_flips || cur_flip_rate != 0) && !need_vblank_phase) {
+                continue;
+            }
+
+            now = std::chrono::steady_clock::now();
+            const bool has_req = !requests.empty();
+            bool has_deadline = false;
+            auto deadline = std::chrono::steady_clock::time_point::max();
+            const auto consider = [&](std::chrono::steady_clock::time_point tp) noexcept {
+                if (!has_deadline || tp < deadline) {
+                    deadline = tp;
+                    has_deadline = true;
+                }
+            };
+
+            if (has_req) {
+                if (imm_flips && cur_flip_rate == 0) {
+                    if (!frame_period.count() || now >= next_flip) {
+                        continue;
+                    }
+                    consider(next_flip);
+                } else {
+                    u64 target_tick = 0;
+                    const auto target_tp = compute_vblank_flip_target(
+                        requests.front().queued_at, cur_flip_rate, target_tick);
+                    const auto req_deadline =
+                        frame_period.count() ? std::max(target_tp, next_flip) : target_tp;
+                    if (now >= req_deadline) {
+                        continue;
+                    }
+                    consider(req_deadline);
+                }
+            }
+
+            if (cur_observed) {
+                const auto next_vblank_tp = anchor_tp + vblank_period;
+                if (now >= next_vblank_tp) {
+                    continue;
+                }
+                consider(next_vblank_tp);
+            }
+
+            if (!cur_open) {
+                if (now >= next_blank_tp) {
+                    continue;
+                }
+                consider(next_blank_tp);
+            }
+
+            if (!has_deadline) {
+                request_cv.wait(lock, [&] {
+                    return stop_requested_.load(std::memory_order_relaxed) ||
+                           state_epoch_ != epoch_snapshot ||
+                           !requests.empty();
+                });
+            } else {
+                const bool wake_on_new_request = !has_req;
+                request_cv.wait_until(lock, deadline, [&] {
+                    return stop_requested_.load(std::memory_order_relaxed) ||
+                           state_epoch_ != epoch_snapshot ||
+                           (wake_on_new_request && !requests.empty());
+                });
+            }
+        }
+        vblank_wakeups_.store(++local_wakeups, std::memory_order_relaxed);
     }
 }
 
