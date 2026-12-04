@@ -32,6 +32,7 @@
 #include <mutex>
 #include <string>
 #include <chrono>
+#include <csignal>
 #include <thread>
 #include <vector>
 #include <SDL3/SDL.h>
@@ -381,20 +382,17 @@ static void StartProfileWriter() {
 }
 #elif defined(BB_PGO_GENERATE)
 extern "C" void __gcov_dump(void);
-extern "C" void __gcov_reset(void);
-// Instrumented build (BB_PGO=generate): the game often ends through _exit (watchdog, guest
-// exit), which skips the profile write at exit. Write every 30 s and reset: the files sum the
-// intervals.
+// The benchmark stops the process with SIGTERM. Let the window thread handle the write:
+// libgcov does file I/O, and the normal shutdown calls _Exit without running destructors.
+static std::atomic<bool> g_pgo_stop_requested{false};
+static_assert(decltype(g_pgo_stop_requested)::is_always_lock_free);
+
 static void StartProfileWriter() {
-    std::thread([] {
-        Common::SetCurrentThreadName("bb:pgo");
-        for (;;) {
-            std::this_thread::sleep_for(std::chrono::seconds(30));
-            __gcov_dump();
-            __gcov_reset();
-            std::printf("PGO: profile written\n");
-        }
-    }).detach();
+    if (std::signal(SIGTERM, [](int) {
+            g_pgo_stop_requested.store(true, std::memory_order_relaxed);
+        }) == SIG_ERR) {
+        std::perror("PGO: SIGTERM handler");
+    }
 }
 #endif
 
@@ -854,8 +852,17 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         }
         g_window_cv.notify_all();
         while (window->PollEvents()) {
+#if defined(BB_PGO_GENERATE) && !defined(BB_PGO_CLANG)
+            if (g_pgo_stop_requested.load(std::memory_order_relaxed)) {
+                break;
+            }
+#endif
             SDL_Delay(2);
         }
+#if defined(BB_PGO_GENERATE) && !defined(BB_PGO_CLANG)
+        __gcov_dump();
+        std::puts("PGO: profile written");
+#endif
         LOG_INFO(Frontend, "Window closed by user");
         // _Exit runs no destructors: the driver's pipeline cache is saved here.
         Vulkan::DriverPcache::SaveOnExit();

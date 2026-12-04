@@ -15,6 +15,8 @@ Environment variables:
   BINE_BUILD_DIR              CMake build directory (default: <repo>/out/build)
   BINE_PS4_BUILD_FULL_ENGINE  Build libbbgpu.so + bb-probe in addition to libbine_ps4.so (default: ON)
   BB_LTO                      Link-time optimization of the GPU library (default: ON)
+  BB_PGO                      GCC profile-guided optimization: off, gen, use (default: off)
+  BB_PGO_DIR                  GCC profile directory (default: <repo>/pgo-data)
   CMAKE_BUILD_TYPE            CMake build type (default: RelWithDebInfo)
 USAGE
             exit 0
@@ -48,6 +50,7 @@ fi
 if [[ -n "${BB_LTO:-}" ]]; then
     CMAKE_ARGS+=("-DBB_LTO=$BB_LTO")
 fi
+CMAKE_ARGS+=("-DBB_PGO=${BB_PGO:-off}" "-DBB_PGO_DIR=${BB_PGO_DIR:-$ROOT/pgo-data}")
 
 cmake "${CMAKE_ARGS[@]}"
 cmake --build "$BUILD_DIR"
