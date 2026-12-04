@@ -18,6 +18,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/gnm_hle_direct_state.h"
 #include "platform/ps4_core_api.h"
 #include "render/v2_ready_hook_traps.h"
 #include "shim/bb_env.h"
@@ -284,6 +285,17 @@ inline bool IsElideMode() noexcept {
     return GetReplaceMode() == ReplaceMode::Elide;
 }
 
+[[nodiscard]] inline bool ShouldNotifyHookDirectPerCall(const BineGameVkDirectOps* gvk) noexcept {
+    if (!gvk || !gvk->hook_direct_enabled || gvk->hook_direct_enabled() == 0) {
+        return false;
+    }
+    if (BbGnmHle::GnmHleDirectRegsEnabled() && gvk->hook_direct_on &&
+        gvk->hook_direct_on() != 0) [[unlikely]] {
+        return false;
+    }
+    return true;
+}
+
 inline Outcome ReplaceSingleContextReg(u64 dcb, u32 reg_word, u32 val, u32 hook_id) noexcept {
     constexpr u32 kBytes = 12u;
     u64 beginptr = 0, endptr = 0, cmdptr = 0;
@@ -291,8 +303,11 @@ inline Outcome ReplaceSingleContextReg(u64 dcb, u32 reg_word, u32 val, u32 hook_
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(dcb, reg_word, val, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_reg(dcb, kBytes, reg_word, val, hook_id);
     }
     const bool elide = IsElideMode();
@@ -315,8 +330,15 @@ inline Outcome ReplacePairContextReg(u64 dcb, u32 reg_word, u32 v0, u32 v1, u32 
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (reg_word == 0xA00Cu) {
+            BbGnmHle::GnmHleDirectState::OnSetScreenScissorPacked(dcb, v0, v1, kBytes);
+        } else {
+            BbGnmHle::GnmHleDirectState::OnSetContextRegPair(dcb, reg_word, v0, v1, kBytes);
+        }
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_reg_pair(dcb, kBytes, reg_word, v0, v1, hook_id);
     }
     const bool elide = IsElideMode();
@@ -351,8 +373,12 @@ inline Outcome ReplaceUserDataBlock(u64 cb, u32 stage, u32 start_slot, u32 count
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(cb, stage, start_slot, values, count,
+                                                         kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_user_data(cb, kBytes, stage, start_slot, count, values, hook_id);
     }
     NoteLibTicket(cmdptr);
@@ -389,8 +415,11 @@ inline Outcome ReplaceVsShaderCommon(u64 dcb, const u32* vs_regs, u32 modifier,
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetVsShader(dcb, vs_regs, modifier, update, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_vs_shader(dcb, vs_regs, modifier, update);
     }
     const bool elide = IsElideMode();
@@ -429,8 +458,11 @@ inline Outcome ReplacePsShader350Common(u64 tag, u64 dcb, const u32* ps_regs,
         return RunOriginal();
     }
     const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPsShader(dcb, ps_regs, update, sdk350, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_ps_shader(dcb, ps_regs, update, sdk350, kBytes);
     }
     const bool elide = IsElideMode();
@@ -517,14 +549,22 @@ bool ShouldReplaceMethod(const char* name) noexcept {
     if (std::strncmp(name, "dcb.prepareFlip", 15) == 0) {
         return false;
     }
-    // In production mode (no test override), require HookDirect=On, ZeroCp=On, and no verify mode.
+    // In production mode (no test override), require HookDirect=On + ZeroCp=On (or non-elide
+    // BB_GNM_HLE_DIRECT_REGS=1, which emits valid PM4 into the guest DCB) and no verify mode.
     if (g_mode_override.load(std::memory_order_relaxed) < 0) {
-        if (BbGnmLib::VerifyEnabled() || !BbCp::ZeroCp::AssemblerSwitchOn()) {
+        if (BbGnmLib::VerifyEnabled()) {
             return false;
         }
-        const auto* gvk = BinePs4::GameVk();
-        if (!gvk || !gvk->hook_direct_on || gvk->hook_direct_on() == 0) {
-            return false;
+        const bool hle_direct_pm4 =
+            mode != ReplaceMode::Elide && BbGnmHle::GnmHleDirectRegsEnabled();
+        if (!hle_direct_pm4) {
+            if (!BbCp::ZeroCp::AssemblerSwitchOn()) {
+                return false;
+            }
+            const auto* gvk = BinePs4::GameVk();
+            if (!gvk || !gvk->hook_direct_on || gvk->hook_direct_on() == 0) {
+                return false;
+            }
         }
     }
     if (mode == ReplaceMode::State) {
@@ -747,8 +787,11 @@ Outcome __attribute__((sysv_abi)) ReplaceAllocateFast(u64, const Core::FastEntry
         NoteUnsupportedFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(cb_ptr, static_cast<u32>(total_bytes));
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_allocate(cb_ptr, bytes, align_pow2);
     }
     if (BbGnmAdmitContracts::Enabled()) {
@@ -788,8 +831,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetBlendColorFast(u64, const Core::Fast
         return RunOriginal();
     }
     const u32 c[4] = {FastXmmU32(a, 0), FastXmmU32(a, 1), FastXmmU32(a, 2), FastXmmU32(a, 3)};
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegRange(a->rdi, 0xA105u, c, 4u, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_blend_color(a->rdi, c[0], c[1], c[2], c[3]);
     }
     const bool elide = IsElideMode();
@@ -850,7 +896,10 @@ Outcome __attribute__((sysv_abi)) ReplaceSetRenderTargetFast(u64 tag, const Core
     if (gvk && gvk->enabled && gvk->enabled() != 0 && !defer_close) {
         gvk->close_dcb_span(a->rdi, 0u, 0u);
     }
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetRenderTarget(a->rdi, slot, target, sdk, kBytes);
+    }
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_render_target(a->rdi, slot, target, sdk);
     }
     if (target != nullptr && target[0] != 0u) {
@@ -906,7 +955,10 @@ ReplaceSetDepthRenderTargetFast(u64, const Core::FastEntryArgs* a) {
     if (gvk && gvk->enabled && gvk->enabled() != 0 && !defer_close) {
         gvk->close_dcb_span(a->rdi, 0u, 0u);
     }
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetDepthRenderTarget(a->rdi, target, kBytes);
+    }
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_depth_render_target(a->rdi, target);
     }
     if (target != nullptr) {
@@ -959,8 +1011,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetPrimitiveTypeFast(u64, const Core::F
         return RunOriginal();
     }
     const u32 val = u32(a->rsi) & 0x3Fu;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPrimitiveType(a->rdi, val, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_reg(a->rdi, kBytes, 0xC242u, val, 0x10751C0u);
     }
     const bool elide = IsElideMode();
@@ -984,8 +1039,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetIndexSizeFast(u64, const Core::FastE
         return RunOriginal();
     }
     const u32 val = u32(a->rsi);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetIndexSize(a->rdi, val, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_index_size(a->rdi, val);
     }
     const bool elide = IsElideMode();
@@ -1011,8 +1069,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetIndexBufferFast(u64, const Core::Fas
         return RunOriginal();
     }
     const u64 index_addr = a->rsi;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetIndexBuffer(a->rdi, index_addr, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_index_buffer(a->rdi, index_addr);
     }
     if (index_addr != 0u) {
@@ -1061,8 +1122,12 @@ Outcome __attribute__((sysv_abi)) ReplaceSetViewportFast(u64, const Core::FastEn
     }
     const u32 dmin = FastXmmU32(a, 0);
     const u32 dmax = FastXmmU32(a, 1);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetViewport(a->rdi, vp_id, dmin, dmax, scale, offset,
+                                                   kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_viewport(a->rdi, vp_id, dmin, dmax, scale, offset);
     }
     const bool elide = IsElideMode();
@@ -1136,8 +1201,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetNumInstancesFast(u64, const Core::Fa
         return RunOriginal();
     }
     const u32 count = u32(a->rsi);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetNumInstances(a->rdi, count, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_num_instances(a->rdi, count);
     }
     const bool elide = IsElideMode();
@@ -1302,8 +1370,12 @@ Outcome __attribute__((sysv_abi)) ReplaceSetPointerFast(u64, const Core::FastEnt
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPointerInUserData(a->rdi, stage, start_slot, pointer,
+                                                            kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_pointer_in_user_data(a->rdi, stage, start_slot, pointer);
     }
     NoteLibTicket(cmdptr);
@@ -1354,8 +1426,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetPsShaderUsageFast(u64, const Core::F
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPsShaderUsage(a->rdi, values, count, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_user_data(a->rdi, kBytes, 0u, 0u, count, values, 0x1075000u);
     }
     const bool elide = IsElideMode();
@@ -1402,8 +1477,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetEsShaderFast(u64, const Core::FastEn
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetEsShader(a->rdi, es_regs, modifier, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_es_shader(a->rdi, es_regs, modifier, 0);
     }
     const bool elide = IsElideMode();
@@ -1442,8 +1520,11 @@ Outcome __attribute__((sysv_abi)) ReplaceSetLsShaderFast(u64, const Core::FastEn
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetLsShader(a->rdi, ls_regs, modifier, kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_ls_shader(a->rdi, ls_regs, modifier, 0);
     }
     const bool elide = IsElideMode();
@@ -1700,8 +1781,12 @@ Outcome __attribute__((sysv_abi)) ReplaceAcbSetPointerFast(u64, const Core::Fast
         NoteOverflowFallback();
         return RunOriginal();
     }
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPointerInUserData(a->rdi, 0u /*Cs*/, start_slot, pointer,
+                                                            kBytes);
+    }
     const auto* gvk = BinePs4::GameVk();
-    if (gvk && gvk->hook_direct_enabled && gvk->hook_direct_enabled() != 0) {
+    if (ShouldNotifyHookDirectPerCall(gvk)) {
         gvk->observe_hook_set_pointer_in_user_data(a->rdi, 0u /*Cs*/, start_slot, pointer);
     }
     NoteLibTicket(cmdptr);

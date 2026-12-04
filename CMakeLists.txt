@@ -941,3 +941,19 @@ target_include_directories(wave6-zero-overhead-primary-pool-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)
+
+add_executable(wave6-direct-hle-no-pm4-test
+    tests/test_wave6_direct_hle_no_pm4.cpp
+    gpu/gnm_lib/gnm_hle_direct_state.cpp
+    gpu/gcn/regs.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_options(wave6-direct-hle-no-pm4-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave6-direct-hle-no-pm4-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave6-direct-hle-no-pm4-test PRIVATE Threads::Threads)
+add_test(NAME wave6-direct-hle-no-pm4-test COMMAND wave6-direct-hle-no-pm4-test)

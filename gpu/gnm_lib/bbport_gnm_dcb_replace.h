@@ -31,7 +31,8 @@ void SetNopGuardForTest(bool enabled) noexcept;
 void ClearNopGuardOverrideForTest() noexcept;
 
 /// True when `name` should be installed with Core::InstallFastGuestReplaceHook under the active
-/// BB_GNM_DCB_REPLACE mode and runtime prerequisites (HookDirect=On, ZeroCp=On, no verify mode).
+/// BB_GNM_DCB_REPLACE mode and runtime prerequisites (HookDirect=On + ZeroCp=On, or non-elide
+/// BB_GNM_HLE_DIRECT_REGS=1, with no verify mode).
 [[nodiscard]] bool ShouldReplaceMethod(const char* name) noexcept;
 
 /// Diagnostics & counters for A/B verification.
