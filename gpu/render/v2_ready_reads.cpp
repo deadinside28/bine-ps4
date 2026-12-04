@@ -25,7 +25,12 @@
 #include "shim/bbport_contributors.h"
 #include "shim/bine_host_bridge.h"
 
+#if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
+#include "render/v2_direct_bindless_row.h"
+#endif
+
 #ifndef BINE_TASK1_STANDALONE_TEST
+#include "render/v2_ready_gpu_prep.h"
 #include "render/vk_draw_pipe.h"
 #include "render/pass_pool.h"
 #include "render/pipeline.h"
@@ -1429,6 +1434,14 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs,
               const std::array<u16, 5>& ce_redirected_mask) {
+    if (V2Ready::Available()) {
+        V2DirectBindless::SyncObservedEpochs(V2Ready::PublishedEpoch(),
+                                             V2Ready::InvalidationEpoch(),
+                                             V2DirectBindless::CurrentBindlessGen());
+    }
+    if (V2DirectBindless::FastEnabled()) {
+        V2DirectBindless::FlushBatchHostWriteBarrier(V2Ready::GpuPrepScheduler(), tick);
+    }
     if (!RangesWanted()) {
         return;
     }
@@ -1461,6 +1474,15 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
 
 void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tick,
                     bool include_vertex_inputs) {
+    if (V2Ready::Available()) {
+        V2DirectBindless::SyncObservedEpochs(V2Ready::PublishedEpoch(),
+                                             V2Ready::InvalidationEpoch(),
+                                             V2DirectBindless::CurrentBindlessGen());
+    }
+    const bool direct_fast = V2DirectBindless::FastEnabled();
+    if (direct_fast) {
+        V2DirectBindless::FlushBatchHostWriteBarrier(V2Ready::GpuPrepScheduler(), tick);
+    }
     if (draws.empty() || !RangesWanted()) {
         return;
     }
@@ -2069,6 +2091,17 @@ u64 UnboundedLargeCount() noexcept {
 u64 UnknownTickValue() noexcept {
     return GetState().unknown_tick.load(std::memory_order_acquire);
 }
+
+#if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
+void NoteReadRangeDirectAware(VAddr address, u64 size, u64 tick,
+                              const std::array<u16, 5>& ce_redirected_mask) noexcept {
+    (void)ce_redirected_mask;
+    if (V2DirectBindless::FastEnabled()) {
+        V2DirectBindless::FlushBatchHostWriteBarrier(nullptr, tick);
+    }
+    NoteReadRange(address, size, tick);
+}
+#endif
 
 } // namespace TestApi
 

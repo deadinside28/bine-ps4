@@ -525,6 +525,9 @@ void Instance::CreateDevice() {
                         bine_enable(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
     ext.maintenance_8 = bine_enable(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     ext.buffer_marker = bine_enable(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); // GPU breadcrumbs
+    if (ext.buffer_marker && vk13_features.synchronization2) {
+        bine_enable(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    }
     // The feedback loop layout only with its dynamic state.
     ext.feedback_loop = bine_has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
                         bine_has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
@@ -956,6 +959,14 @@ void Instance::CreateDevice() {
     BbShaderStats::SetAvailable(bine_pipelineStats);
     bine_require(ext.buffer_marker, reinterpret_cast<const void*>(bine_dispatch.vkCmdWriteBufferMarkerAMD),
             VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    if (ext.buffer_marker && vk13_features.synchronization2 &&
+        !bine_dispatch.vkCmdWriteBufferMarker2AMD && bine_dispatch.vkGetDeviceProcAddr) {
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteBufferMarker2AMD =
+            reinterpret_cast<PFN_vkCmdWriteBufferMarker2AMD>(
+                bine_dispatch.vkGetDeviceProcAddr(*device, "vkCmdWriteBufferMarker2AMD"));
+    }
+    buffer_marker_2 = ext.buffer_marker && vk13_features.synchronization2 &&
+                      bine_dispatch.vkCmdWriteBufferMarker2AMD != nullptr;
     bine_require(ext.vertex_input_dynamic_state,
             reinterpret_cast<const void*>(bine_dispatch.vkCmdSetVertexInputEXT),
             VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);

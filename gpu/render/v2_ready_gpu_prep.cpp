@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_ready_gpu_prep.h"
+#include "render/v2_direct_bindless_row.h"
 
 #include <algorithm>
 #include <chrono>
@@ -518,6 +519,18 @@ bool GpuPrepAvailable() noexcept {
     return me != nullptr && me->pipeline;
 }
 
+Scheduler* GpuPrepScheduler() noexcept {
+    return me != nullptr ? me->scheduler : nullptr;
+}
+
+void GpuPrepCoalesceComputeSlotChunks(
+    std::span<const GameVkDirect::SlotChunk> input_chunks,
+    std::vector<GameVkDirect::SlotChunk>& out_compute_chunks,
+    std::vector<GameVkDirect::SlotChunk>* out_retire_chunks) noexcept {
+    V2DirectBindless::FilterAndCoalesceComputeChunks(input_chunks, out_compute_chunks,
+                                                     out_retire_chunks);
+}
+
 vk::Pipeline GpuPrepComputePipeline() noexcept {
     return GpuPrepAvailable() ? *me->pipeline : vk::Pipeline{};
 }
@@ -666,6 +679,11 @@ bool GpuPrepRingSlotForUnitTest(u32 cursor, u32 count, const u64* ticks, u64 cur
 }
 
 bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multistage, GpuPrepDraw& out) {
+    if (out.enabled && out.direct_ready && V2DirectBindless::FastEnabled()) {
+        out.gpu = false;
+        V2DirectBindless::FlushBatchHostWriteBarrier(&scheduler, scheduler.CurrentTick());
+        return true;
+    }
     if (!GpuPrepAvailable() || !out.enabled) {
         return false;
     }
@@ -865,6 +883,20 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     }
     batch.active = false;
     const u32 draws = u32(batch.draws.size());
+    if (V2DirectBindless::FastEnabled()) {
+        u32 direct_count = 0u;
+        for (u32 i = 0; i < draws; ++i) {
+            if (batch.draws[i].direct_ready) {
+                batch.draws[i].gpu = false;
+                ++direct_count;
+            }
+        }
+        if (direct_count == draws) {
+            V2DirectBindless::NoteComputeChunkElided(1ull);
+            V2DirectBindless::FlushBatchHostWriteBarrier(&scheduler, scheduler.CurrentTick());
+            return true;
+        }
+    }
     if (!SafeForGpu()) {
         me->dispatch_failures.fetch_add(draws, std::memory_order_relaxed);
         me->dispatch_unsafe.fetch_add(draws, std::memory_order_relaxed);
@@ -875,10 +907,23 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     // fallback (its gpu flag stays false), and Alloc leaves the ticks of the unused slots alone.
     thread_local std::vector<u32> row_ids;
     row_ids.resize(draws);
+    const bool direct_fast = V2DirectBindless::FastEnabled();
     const u32 prefix = ReserveBatchPrefix(
         draws, [&](u32 i) { return batch.draws[i].multistage; },
-        [&](u32 i) { return Alloc(me->device_single, scheduler, row_ids[i]); },
-        [&](u32 i) { return Alloc(me->device_multi, scheduler, row_ids[i]); });
+        [&](u32 i) {
+            if (direct_fast && batch.draws[i].direct_ready) {
+                row_ids[i] = batch.draws[i].row_id;
+                return true;
+            }
+            return Alloc(me->device_single, scheduler, row_ids[i]);
+        },
+        [&](u32 i) {
+            if (direct_fast && batch.draws[i].direct_ready) {
+                row_ids[i] = batch.draws[i].row_id;
+                return true;
+            }
+            return Alloc(me->device_multi, scheduler, row_ids[i]);
+        });
     if (prefix == 0) {
         me->dispatch_failures.fetch_add(draws, std::memory_order_relaxed);
         me->dispatch_row_ring_full.fetch_add(draws, std::memory_order_relaxed);
@@ -895,6 +940,10 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     bool verify = false;
     for (u32 i = 0; i < prefix; ++i) {
         GpuPrepDraw& draw = batch.draws[i];
+        if (direct_fast && draw.direct_ready) {
+            draw.gpu = false;
+            continue;
+        }
         const u64 offset = u64(draw.input) * sizeof(ReadyGpuPrepInput);
         auto* input = reinterpret_cast<ReadyGpuPrepInput*>(
             me->inputs.buffer->mapped_data.data() + offset);
@@ -937,6 +986,9 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     runs.clear();
     for (u32 i = 0; i < prefix; ++i) {
         const GpuPrepDraw& draw = batch.draws[i];
+        if (direct_fast && draw.direct_ready) {
+            continue;
+        }
         if (!runs.empty() && runs.back().multistage == draw.multistage &&
             draw.input == runs.back().first_input + runs.back().count) {
             ++runs.back().count;

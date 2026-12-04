@@ -539,6 +539,12 @@ if (_bine_ps4_full_engine)
     file(GLOB BBGPU_CORE_MEM_TEX_BUF_VK_SOURCES CONFIGURE_DEPENDS
         gpu/memory/*.cpp gpu/textures/*.cpp gpu/buffers/*.cpp gpu/vulkan/*.cpp)
     file(GLOB BBGPU_RENDER_SOURCES CONFIGURE_DEPENDS gpu/render/*.cpp)
+    list(APPEND BBGPU_RENDER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/direct_submit_batch.cpp)
+    list(APPEND BBGPU_RENDER_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/target_view_directory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/worker_inline_ops.cpp)
+    list(APPEND BBGPU_RENDER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/worker_command_stream.cpp)
+    list(REMOVE_DUPLICATES BBGPU_RENDER_SOURCES)
     set(BBGPU_PS4_RENDER_SOURCES
         gpu/platforms/ps4/render/game_vk_idle_flush.cpp
         gpu/platforms/ps4/render/ready_admission_shadow.cpp
@@ -856,3 +862,133 @@ target_include_directories(task1-sys-sync-zerocp-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(task1-sys-sync-zerocp-test PRIVATE PkgConfig::XXHASH Threads::Threads)
 add_test(NAME task1-sys-sync-zerocp-test COMMAND task1-sys-sync-zerocp-test)
+
+if (NOT TARGET Vulkan::Headers)
+    find_package(Vulkan REQUIRED)
+endif()
+
+add_executable(wave5-direct-submit-and-zcp-pool-test
+    tests/test_wave5_direct_submit_and_zcp_pool.cpp
+    gpu/render/direct_submit_batch.cpp
+    gpu/cp/zero_cp_assembler.cpp
+    gpu/cp/zero_cp_records.cpp)
+target_compile_options(wave5-direct-submit-and-zcp-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave5-direct-submit-and-zcp-pool-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave5-direct-submit-and-zcp-pool-test PRIVATE
+    Boost::headers
+    fmt::fmt
+    Threads::Threads
+    Vulkan::Headers)
+add_test(NAME wave5-direct-submit-and-zcp-pool-test COMMAND wave5-direct-submit-and-zcp-pool-test)
+
+add_executable(wave5-inline-eop-dma-target-dir-test
+    tests/test_wave5_inline_eop_dma_target_dir.cpp
+    gpu/render/target_view_directory.cpp
+    gpu/render/worker_inline_ops.cpp)
+target_compile_options(wave5-inline-eop-dma-target-dir-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave5-inline-eop-dma-target-dir-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+target_link_libraries(wave5-inline-eop-dma-target-dir-test PRIVATE Vulkan::Headers Threads::Threads)
+add_test(NAME wave5-inline-eop-dma-target-dir-test COMMAND wave5-inline-eop-dma-target-dir-test)
+
+add_executable(wave5-primary-worker-streams-test
+    tests/test_wave5_primary_worker_streams.cpp
+    gpu/render/worker_command_stream.cpp
+    gpu/render/compute_dispatch_cache.cpp
+    gpu/gcn/regs.cpp
+    gpu/memory/chunk_epoch.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_definitions(wave5-primary-worker-streams-test PRIVATE
+    BINE_COMPUTE_CACHE_STANDALONE_TEST
+    BINE_PRIMARY_STREAM_STANDALONE_TEST)
+target_compile_options(wave5-primary-worker-streams-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave5-primary-worker-streams-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave5-primary-worker-streams-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+add_test(NAME wave5-primary-worker-streams-test COMMAND wave5-primary-worker-streams-test)
+
+add_executable(wave6-zero-overhead-primary-pool-test
+    tests/test_wave6_zero_overhead_primary_pool.cpp
+    gpu/render/worker_command_stream.cpp
+    gpu/render/target_view_directory.cpp
+    gpu/render/worker_inline_ops.cpp
+    gpu/render/compute_dispatch_cache.cpp
+    gpu/gcn/regs.cpp
+    gpu/memory/chunk_epoch.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_definitions(wave6-zero-overhead-primary-pool-test PRIVATE
+    BINE_COMPUTE_CACHE_STANDALONE_TEST)
+target_compile_options(wave6-zero-overhead-primary-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave6-zero-overhead-primary-pool-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)
+
+add_executable(wave6-direct-hle-no-pm4-test
+    tests/test_wave6_direct_hle_no_pm4.cpp
+    gpu/gnm_lib/gnm_hle_direct_state.cpp
+    gpu/gcn/regs.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_options(wave6-direct-hle-no-pm4-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave6-direct-hle-no-pm4-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave6-direct-hle-no-pm4-test PRIVATE Threads::Threads)
+add_test(NAME wave6-direct-hle-no-pm4-test COMMAND wave6-direct-hle-no-pm4-test)
+
+if (TARGET bbgpu)
+    add_executable(wave6-direct-bindless-no-prep-test
+        tests/test_wave6_direct_bindless_no_prep.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(wave6-direct-bindless-no-prep-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(wave6-direct-bindless-no-prep-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(wave6-direct-bindless-no-prep-test PRIVATE bbgpu Threads::Threads)
+else()
+    add_executable(wave6-direct-bindless-no-prep-test
+        tests/test_wave6_direct_bindless_no_prep.cpp
+        gpu/render/v2_direct_bindless_row.cpp
+        gpu/render/v2_ready_reads.cpp
+        gpu/render/v2_bind_tables.cpp
+        gpu/memory/chunk_epoch.cpp
+        gpu/shim/bine_host_bridge.cpp
+        gpu/shim/bbport_contributors.cpp)
+    target_compile_definitions(wave6-direct-bindless-no-prep-test PRIVATE
+        BINE_TASK1_STANDALONE_TEST
+        BINE_DIRECT_BINDLESS_STANDALONE_TEST)
+    target_compile_options(wave6-direct-bindless-no-prep-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(wave6-direct-bindless-no-prep-test PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+    target_link_libraries(wave6-direct-bindless-no-prep-test PRIVATE
+        Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+endif()
+add_test(NAME wave6-direct-bindless-no-prep-test COMMAND wave6-direct-bindless-no-prep-test)

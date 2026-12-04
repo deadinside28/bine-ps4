@@ -287,7 +287,12 @@ private:
     void UnregisterImage(ImageId image_id);
     void RegisterImage(ImageId image_id);
 
+    void PublishTargetViewForImage(const Image& image, const ImageDesc& desc,
+                                   const ImageView& view, bool is_depth) noexcept;
+    void InvalidateTargetViewForImage(const Image& image) noexcept;
+
     void FreeImage(ImageId image_id) {
+        InvalidateTargetViewForImage(slot_images[image_id]);
         UntrackImage(image_id);
         UnregisterImage(image_id);
         DeleteImage(image_id);

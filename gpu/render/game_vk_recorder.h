@@ -61,6 +61,8 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
 void RecorderShutdown() noexcept;
 
 struct GameThreadCtx;
+struct WorkerCommandStream;
+class WorkerPrimaryPool;
 
 /// One guest block range a span's index buffer touched, in GpuMemory block units. TryExecuteSpan
 /// checks these ranges against BufferCache::HasGpuWrittenInRange: read-only VRAM mirrors keep the
@@ -464,6 +466,9 @@ struct RecordedSpan {
     BbCp::ZeroCp::SpanZeroCpSummary zero_cp_summary{};
     u64 publish_seq = 0;
     u64 negcache_sig = 0;
+    /// Non-null when BB_PRIMARY_WORKER_STREAMS=1 recorded this span into a primary stream
+    /// (`secondary_cmdbuf` then mirrors `primary_stream->main_cb` for owner/eviction tracking).
+    WorkerCommandStream* primary_stream = nullptr;
 
     /// Resets all scalar/handle fields to defaults and `.clear()`s all internal vectors so their
     /// heap capacities can be reused across spans without per-span malloc/free churn.
@@ -472,6 +477,7 @@ struct RecordedSpan {
         dwords = 0;
         draws = 0;
         secondary_cmdbuf = vk::CommandBuffer{};
+        primary_stream = nullptr;
         owner = nullptr;
         slot_chunks.clear();
         ready_reads.clear();
@@ -594,6 +600,8 @@ void ReleaseUnusedSpan(RecordedSpan& span) noexcept;
 /// GPU thread: hands a secondary back to its owner's return ring. The owner releases it into
 /// its pool once `retire_tick` is 0 (never submitted) or the scheduler says it is free.
 void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_tick) noexcept;
+[[nodiscard]] WorkerCommandStream* ResolveOwnerPrimaryStream(GameThreadCtx* owner,
+                                                             vk::CommandBuffer main_cb) noexcept;
 
 /// GPU thread: BB_GAME_VK_DIRECT_SUBMIT_TICK (default off) retires a flushed span's secondary and
 /// prep chunks at the tick of the submission that actually carries their commands, not at the

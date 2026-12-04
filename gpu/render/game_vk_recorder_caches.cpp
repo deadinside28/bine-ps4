@@ -1094,6 +1094,7 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_vb_sizes = {};
     build.last_vb_count = 0;
     build.chunk_inputs_omitted = false;
+    build.prologue_host_barrier_emitted = false;
     build.has_last_resolved_hw_vb = false;
     build.last_resolved_hw_vb_pub = nullptr;
     build.last_cpass_bda = 0;

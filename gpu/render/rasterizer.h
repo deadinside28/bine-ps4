@@ -59,6 +59,7 @@ class CommandProcessor;
 #include "render/pass_tasks.h"
 #include "render/game_vk_stream.h"
 #include "render/game_vk_recorder.h"
+#include "render/worker_command_stream.h"
 #include "render/submit_coalescer.h"
 
 
@@ -1039,6 +1040,7 @@ private:
     /// prep-arena chunks its draws read (dispatched once for the whole run).
     struct PendingGameVkSpan {
         vk::CommandBuffer secondary_cmdbuf{};
+        GameVkDirect::WorkerCommandStream* primary_stream = nullptr;
         GameVkDirect::GameThreadCtx* owner = nullptr;
         std::vector<GameVkDirect::SlotChunk> slot_chunks{};
         /// BB_V2_READY_WRITE_WAIT: the Ready draws the secondary carries, logged when the flush
@@ -2182,6 +2184,9 @@ private:
     /// BB_STREAM_SUBMIT: work recorded since the last submission, and the gate that paces the
     /// mid-decode checks (see stream_submit.h). Padded apart: the stores come from draw recording.
     alignas(64) std::atomic<bool> stream_dirty{false};
+    std::atomic<bool> primary_direct_target_dir_allowed{true};
+    GameVkDirect::PrimaryFixupPool primary_fixup_pool;
+    GameVkDirect::PrimaryStreamWave5HookState primary_stream_hook_state{};
 };
 
 } // namespace Vulkan

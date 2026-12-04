@@ -113,6 +113,43 @@ void BuildFlatRowDepMap(const Pipeline& pipeline, bool want_pull, bool want_ext,
     std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull = {},
     Shader::AbiV2::ReadyFlatExtArgs* inout_ext = nullptr) noexcept;
 
+/// Wave 6 Task 3 (BB_V2_DIRECT_BINDLESS_FAST): active byte prefixes and strict all-resolved check
+/// for Zero-Compute Direct Bindless Row assembly.
+struct DirectFlatLayout {
+    u16 flat_active_bytes = 0; ///< Active prefix [0 .. flat_active_bytes) inside ReadyFlatArgs
+    u16 pull_active_bytes = 0; ///< Active prefix [0 .. pull_active_bytes) inside pull[]
+    u16 ext_active_bytes = 0;  ///< Active prefix [0 .. ext_active_bytes) inside ReadyFlatExtArgs
+    bool unsupported = false;  ///< True if pipeline shape requires compute/page-table path
+};
+
+struct DirectFlatBuildResult {
+    bool any_resolved = false; ///< Identical boolean parity with BuildFlatRowImpl
+    bool all_resolved = false; ///< True iff every active root, V#, nested SRT, and pull resolved
+    u16 flat_active_bytes = 0;
+    u16 pull_active_bytes = 0;
+    u16 ext_active_bytes = 0;
+};
+
+#ifndef BINE_DIRECT_BINDLESS_STANDALONE_TEST
+void ComputeDirectFlatLayout(const Pipeline& pipeline, bool want_pull, bool want_ext,
+                             DirectFlatLayout& out) noexcept;
+
+[[nodiscard]] DirectFlatBuildResult BuildDirectFlatRow(
+    const VideoCore::BufferCache* buffer_cache, const Pipeline& pipeline,
+    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+    Shader::AbiV2::ReadyFlatArgs& out_flat,
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> out_pull = {},
+    Shader::AbiV2::ReadyFlatExtArgs* out_ext = nullptr) noexcept;
+
+[[nodiscard]] DirectFlatBuildResult UpdateDirectFlatRowDelta(
+    const VideoCore::BufferCache* buffer_cache, const Pipeline& pipeline,
+    const FlatRowDepMap& dep, u16 changed_vs_mask, u16 changed_ps_mask,
+    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+    Shader::AbiV2::ReadyFlatArgs& inout_flat,
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull = {},
+    Shader::AbiV2::ReadyFlatExtArgs* inout_ext = nullptr) noexcept;
+#endif
+
 /// The multistage variant: fills ReadyMultiStageFlatArgs (base + HS/DS/GS aux blocks) in
 /// ordinary memory, including the aux user data and T#/S# indices.
 [[nodiscard]] bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache,

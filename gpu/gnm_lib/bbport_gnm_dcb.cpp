@@ -22,6 +22,7 @@
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "gnm_lib/bbport_gnm_objects.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "gnm_lib/gnm_hle_direct_state.h"
 #include "gnm_lib/bbport_gnm_verify.h"
 #include "render/v2_ready_hook_traps.h"
 #include "platform/ps4_core_api.h"
@@ -161,6 +162,17 @@ u64 VerifiedPacketBody(u64 cmdptr) {
 
 // BB_GAME_VK_DIRECT: the recorder must know a DCB's range even when its first hook is a late
 // draw; a zero pointer or an unreadable range makes the call a no-op.
+[[nodiscard]] inline bool ShouldNotifyHookDirectObserver() noexcept {
+    const auto* const gvk = BinePs4::GameVk();
+    if (!gvk || gvk->hook_direct_enabled() == 0) {
+        return false;
+    }
+    if (BbGnmHle::GnmHleDirectRegsEnabled() && gvk->hook_direct_on() != 0) [[unlikely]] {
+        return false;
+    }
+    return true;
+}
+
 void NoteDcbRange(u64 dcb_ptr, const DcbState& state) {
     if ((BinePs4::GameVk()->enabled() != 0)) {
         BinePs4::GameVk()->observe_dcb_range(dcb_ptr, state.beginptr, state.endptr,
@@ -268,7 +280,10 @@ void ObserveIndexBufferCore(u64 rdi, u64 rsi) {
     const bool sampled = SampleCycles();
     const u64 start = sampled ? Now() : 0;
     TrackDcb(rdi, kSetIndexBuffer);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetIndexBuffer(rdi, rsi, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_index_buffer(rdi, rsi);
     }
     if (rsi) {
@@ -285,7 +300,11 @@ void ObserveRenderTargetCore(u64 tag, u64 rdi, u64 rsi, u64 rdx) {
     if ((BinePs4::GameVk()->enabled() != 0)) {
         BinePs4::GameVk()->close_dcb_span(rdi, 0u, 0u);
     }
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetRenderTarget(
+            rdi, u32(rsi), reinterpret_cast<const u32*>(rdx), BbGnmLib::MatchedSdk(tag));
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_render_target(rdi, u32(rsi),
                                                          reinterpret_cast<const u32*>(rdx),
                                                          BbGnmLib::MatchedSdk(tag));
@@ -313,7 +332,11 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
     if ((BinePs4::GameVk()->enabled() != 0)) {
         BinePs4::GameVk()->close_dcb_span(rdi, 0u, 0u);
     }
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetDepthRenderTarget(rdi,
+                                                            reinterpret_cast<const u32*>(rsi));
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_depth_render_target(rdi,
                                                               reinterpret_cast<const u32*>(rsi));
     }
@@ -340,7 +363,13 @@ void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const bool hook_direct = (gvk->hook_direct_enabled() != 0);
     const bool hook_direct_on = (gvk->hook_direct_on() != 0);
     const bool is_sdk400 = (BbGnmLib::MatchedSdk(tag) == kSdk400);
-    if (hook_direct && !is_sdk400) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (!is_sdk400) {
+            BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+                rdi, u32(rsi), u32(rdx), reinterpret_cast<const u32*>(rcx), 4u, 32u);
+        }
+    }
+    if (hook_direct && !is_sdk400 && !(BbGnmHle::GnmHleDirectRegsEnabled() && hook_direct_on)) {
         gvk->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10761A0u);
     }
@@ -407,7 +436,13 @@ void ObserveSetTsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     if (!(gvk->hook_direct_on() != 0 && !is_sdk400)) {
         NoteDcbRange(rdi, st);
     }
-    if ((gvk->hook_direct_enabled() != 0) && !is_sdk400) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (!is_sdk400) {
+            BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+                rdi, u32(rsi), u32(rdx), reinterpret_cast<const u32*>(rcx), 8u, 48u);
+        }
+    }
+    if (ShouldNotifyHookDirectObserver() && !is_sdk400) {
         gvk->observe_hook_set_user_data(
             rdi, 48u, u32(rsi), u32(rdx), 8u, reinterpret_cast<const u32*>(rcx), 0x1076240u);
     }
@@ -444,7 +479,13 @@ void ObserveSetSsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     if (!(gvk->hook_direct_on() != 0 && !is_sdk400)) {
         NoteDcbRange(rdi, st);
     }
-    if ((gvk->hook_direct_enabled() != 0) && !is_sdk400) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (!is_sdk400) {
+            BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+                rdi, u32(rsi), u32(rdx), reinterpret_cast<const u32*>(rcx), 4u, 32u);
+        }
+    }
+    if (ShouldNotifyHookDirectObserver() && !is_sdk400) {
         gvk->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x10762F0u);
     }
@@ -473,7 +514,10 @@ void ObserveSetPointerCore(u64 rdi, u64 rsi, u64 rdx, u64 pointer) {
     if (!(gvk->hook_direct_on() != 0)) {
         NoteDcbRange(rdi, st);
     }
-    if (gvk->hook_direct_enabled() != 0) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPointerInUserData(rdi, u32(rsi), u32(rdx), pointer, 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         gvk->observe_hook_set_pointer_in_user_data(rdi, u32(rsi), u32(rdx), pointer);
     }
     if (BbGnmReady::Wanted() && st.cmdptr != 0) {
@@ -491,7 +535,25 @@ void ObserveSetPointerCore(u64 rdi, u64 rsi, u64 rdx, u64 pointer) {
 }
 
 void ObserveAllocateCore(u64 rdi, u64 rsi, u64 rdx) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        const u32 bytes = u32(rsi);
+        const u32 align_pow2 = u32(rdx);
+        if (rdi != 0u && (rdi & 0x7u) == 0u && bytes != 0u && align_pow2 < 24u) {
+            u64 endptr = 0, cmdptr = 0;
+            std::memcpy(&endptr, reinterpret_cast<const void*>(rdi + 0x08u), sizeof(u64));
+            std::memcpy(&cmdptr, reinterpret_cast<const void*>(rdi + 0x10u), sizeof(u64));
+            if (cmdptr != 0u && endptr > cmdptr) {
+                const u64 align = u64(1) << align_pow2;
+                const u64 slice = (cmdptr + 8ull + align - 1ull) & ~(align - 1ull);
+                const u64 aligned_bytes = (u64(bytes) + 3ull) & ~3ull;
+                if (slice + aligned_bytes <= endptr) {
+                    BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(
+                        rdi, static_cast<u32>(slice + aligned_bytes - cmdptr));
+                }
+            }
+        }
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_allocate(rdi, u32(rsi), u32(rdx));
     }
     if (!BbGnmObjects::Enabled()) {
@@ -554,7 +616,11 @@ bool ReadDcbRange(u64 dcb_ptr, u64& out_beginptr, u64& out_endptr, u64& out_cmdp
 
 
 void ObserveSetVsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+            rdi, u32(rsi), u32(rdx), reinterpret_cast<const u32*>(rcx), 4u, 32u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x626220u);
     }
@@ -601,7 +667,11 @@ void ObserveSetVsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
 }
 
 void ObserveSetTsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+            rdi, u32(rsi), u32(rdx), reinterpret_cast<const u32*>(rcx), 8u, 48u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 48u, u32(rsi), u32(rdx), 8u, reinterpret_cast<const u32*>(rcx), 0x6262C0u);
     }
@@ -641,7 +711,11 @@ void ObserveSetTsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
 }
 
 void ObserveSetSsharpGfx4Core(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+            rdi, u32(rsi), u32(rdx), reinterpret_cast<const u32*>(rcx), 4u, 32u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, u32(rsi), u32(rdx), 4u, reinterpret_cast<const u32*>(rcx), 0x626360u);
     }
@@ -798,27 +872,41 @@ u32 XmmU32(const Core::GuestRegisterSnapshot& r, u32 idx) {
 
 void ObserveSetRenderTargetMask(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetRenderTargetMask, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA08Eu, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA08Eu, u32(r.rsi), 0x1072FD0u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetRenderTargetMaskFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetRenderTargetMask, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA08Eu, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA08Eu, u32(a->rsi), 0x1072FD0u);
     }
 }
 
 void ObserveSetBlendControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetBlendControl, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA1E0u + (u32(r.rsi) & 7u),
+                                                     u32(r.rdx) & 0xFFFF1FFFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA1E0u + (u32(r.rsi) & 7u),
                                                 u32(r.rdx) & 0xFFFF1FFFu, 0x1073090u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetBlendControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetBlendControl, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA1E0u + (u32(a->rsi) & 7u),
+                                                     u32(a->rdx) & 0xFFFF1FFFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA1E0u + (u32(a->rsi) & 7u),
                                                 u32(a->rdx) & 0xFFFF1FFFu, 0x1073090u);
     }
@@ -834,14 +922,22 @@ u32 FastXmmU32(const Core::FastEntryArgs* a, u32 idx) {
 
 void ObserveSetBlendColor(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetBlendColor, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        const u32 c[4] = {XmmU32(r, 0), XmmU32(r, 1), XmmU32(r, 2), XmmU32(r, 3)};
+        BbGnmHle::GnmHleDirectState::OnSetContextRegRange(r.rdi, 0xA105u, c, 4u, 24u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_blend_color(r.rdi, XmmU32(r, 0), XmmU32(r, 1),
                                                        XmmU32(r, 2), XmmU32(r, 3));
     }
 }
 void __attribute__((sysv_abi)) ObserveSetBlendColorFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetBlendColor, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        const u32 c[4] = {FastXmmU32(a, 0), FastXmmU32(a, 1), FastXmmU32(a, 2), FastXmmU32(a, 3)};
+        BbGnmHle::GnmHleDirectState::OnSetContextRegRange(a->rdi, 0xA105u, c, 4u, 24u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_blend_color(a->rdi, FastXmmU32(a, 0), FastXmmU32(a, 1),
                                                        FastXmmU32(a, 2), FastXmmU32(a, 3));
     }
@@ -849,14 +945,22 @@ void __attribute__((sysv_abi)) ObserveSetBlendColorFast(u64, const Core::FastEnt
 
 void ObserveSetStencil(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetStencil, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        const u32 v = u32(r.rsi);
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(r.rdi, 0xA10Cu, v, v, 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         const u32 v = u32(r.rsi);
         BinePs4::GameVk()->observe_hook_set_reg_pair(r.rdi, 16u, 0xA10Cu, v, v, 0x1073190u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetStencilFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetStencil, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        const u32 v = u32(a->rsi);
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(a->rdi, 0xA10Cu, v, v, 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         const u32 v = u32(a->rsi);
         BinePs4::GameVk()->observe_hook_set_reg_pair(a->rdi, 16u, 0xA10Cu, v, v, 0x1073190u);
     }
@@ -864,7 +968,10 @@ void __attribute__((sysv_abi)) ObserveSetStencilFast(u64, const Core::FastEntryA
 
 void ObserveSetDepthStencilControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetDepthStencilControl, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA200u, u32(r.rsi) & 0xC07007FFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA200u, u32(r.rsi) & 0xC07007FFu,
                                                 0x10733A0u);
     }
@@ -872,7 +979,11 @@ void ObserveSetDepthStencilControl(u32, const Core::GuestRegisterSnapshot& r) {
 void __attribute__((sysv_abi))
 ObserveSetDepthStencilControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetDepthStencilControl, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA200u, u32(a->rsi) & 0xC07007FFu,
+                                                     12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA200u, u32(a->rsi) & 0xC07007FFu,
                                                 0x10733A0u);
     }
@@ -880,14 +991,20 @@ ObserveSetDepthStencilControlFast(u64, const Core::FastEntryArgs* a) {
 
 void ObserveSetPrimitiveType(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetPrimitiveType, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPrimitiveType(r.rdi, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xC242u, u32(r.rsi) & 0x3Fu,
                                                 0x1073FE0u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetPrimitiveTypeFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetPrimitiveType, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPrimitiveType(a->rdi, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xC242u, u32(a->rsi) & 0x3Fu,
                                                 0x1073FE0u);
     }
@@ -895,51 +1012,74 @@ void __attribute__((sysv_abi)) ObserveSetPrimitiveTypeFast(u64, const Core::Fast
 
 void ObserveSetIndexSize(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetIndexSize, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetIndexSize(r.rdi, u32(r.rsi), 8u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_index_size(r.rdi, u32(r.rsi));
     }
 }
 void __attribute__((sysv_abi)) ObserveSetIndexSizeFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetIndexSize, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetIndexSize(a->rdi, u32(a->rsi), 8u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_index_size(a->rdi, u32(a->rsi));
     }
 }
 
 void ObserveSetVgtControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetVgtControl, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = (u32(r.rsi) & 0xFFFFu) | ((u32(r.rdx) & 1u) << 16) |
-                        ((u32(r.rcx) & 1u) << 20);
+    const u32 val =
+        (u32(r.rsi) & 0xFFFFu) | ((u32(r.rdx) & 1u) << 16) | ((u32(r.rcx) & 1u) << 20);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA2AAu, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA2AAu, val, 0x1075960u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetVgtControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetVgtControl, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = (u32(a->rsi) & 0xFFFFu) | ((u32(a->rdx) & 1u) << 16) |
-                        ((u32(a->rcx) & 1u) << 20);
+    const u32 val =
+        (u32(a->rsi) & 0xFFFFu) | ((u32(a->rdx) & 1u) << 16) | ((u32(a->rcx) & 1u) << 20);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA2AAu, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA2AAu, val, 0x1075960u);
     }
 }
 
 void ObserveSetActiveShaderStages(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetActiveShaderStages, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA2D5u, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA2D5u, u32(r.rsi), 0x1076030u);
     }
 }
 void __attribute__((sysv_abi))
 ObserveSetActiveShaderStagesFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetActiveShaderStages, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA2D5u, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA2D5u, u32(a->rsi), 0x1076030u);
     }
 }
 
 void ObserveSetViewport(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetViewport, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetViewport(
+            r.rdi, u32(r.rsi), XmmU32(r, 0), XmmU32(r, 1), reinterpret_cast<const u32*>(r.rdx),
+            reinterpret_cast<const u32*>(r.rcx), 48u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_viewport(
             r.rdi, u32(r.rsi), XmmU32(r, 0), XmmU32(r, 1),
             reinterpret_cast<const u32*>(r.rdx), reinterpret_cast<const u32*>(r.rcx));
@@ -947,7 +1087,12 @@ void ObserveSetViewport(u32, const Core::GuestRegisterSnapshot& r) {
 }
 void __attribute__((sysv_abi)) ObserveSetViewportFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetViewport, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetViewport(
+            a->rdi, u32(a->rsi), FastXmmU32(a, 0), FastXmmU32(a, 1),
+            reinterpret_cast<const u32*>(a->rdx), reinterpret_cast<const u32*>(a->rcx), 48u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_viewport(
             a->rdi, u32(a->rsi), FastXmmU32(a, 0), FastXmmU32(a, 1),
             reinterpret_cast<const u32*>(a->rdx), reinterpret_cast<const u32*>(a->rcx));
@@ -956,71 +1101,101 @@ void __attribute__((sysv_abi)) ObserveSetViewportFast(u64, const Core::FastEntry
 
 void ObserveSetScreenScissor(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetScreenScissor, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 tl = (u32(r.rsi) & 0xFFFFu) | ((u32(r.rdx) & 0xFFFFu) << 16);
-        const u32 br = (u32(r.rcx) & 0xFFFFu) | ((u32(r.r8) & 0xFFFFu) << 16);
+    const u32 tl = (u32(r.rsi) & 0xFFFFu) | ((u32(r.rdx) & 0xFFFFu) << 16);
+    const u32 br = (u32(r.rcx) & 0xFFFFu) | ((u32(r.r8) & 0xFFFFu) << 16);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetScreenScissorPacked(r.rdi, tl, br, 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(r.rdi, 16u, 0xA00Cu, tl, br, 0x1076790u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetScreenScissorFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetScreenScissor, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 tl = (u32(a->rsi) & 0xFFFFu) | ((u32(a->rdx) & 0xFFFFu) << 16);
-        const u32 br = (u32(a->rcx) & 0xFFFFu) | ((u32(a->r8) & 0xFFFFu) << 16);
+    const u32 tl = (u32(a->rsi) & 0xFFFFu) | ((u32(a->rdx) & 0xFFFFu) << 16);
+    const u32 br = (u32(a->rcx) & 0xFFFFu) | ((u32(a->r8) & 0xFFFFu) << 16);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetScreenScissorPacked(a->rdi, tl, br, 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(a->rdi, 16u, 0xA00Cu, tl, br, 0x1076790u);
     }
 }
 
 void ObserveSetDbRenderControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetDbRenderControl, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA000u, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA000u, u32(r.rsi), 0x10769E0u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetDbRenderControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetDbRenderControl, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA000u, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA000u, u32(a->rsi), 0x10769E0u);
     }
 }
 
 void ObserveSetClipControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetClipControl, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA204u, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA204u, u32(r.rsi), 0x1076B30u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetClipControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetClipControl, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA204u, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA204u, u32(a->rsi), 0x1076B30u);
     }
 }
 
 void ObserveSetPrimitiveSetup(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetPrimitiveSetup, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA205u, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA205u, u32(r.rsi), 0x1076E00u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetPrimitiveSetupFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetPrimitiveSetup, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA205u, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA205u, u32(a->rsi), 0x1076E00u);
     }
 }
 
 void ObserveSetScanModeControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveStateCore(kSetScanModeControl, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = (u32(r.rsi) & 1u) | ((u32(r.rdx) & 1u) << 1);
+    const u32 val = (u32(r.rsi) & 1u) | ((u32(r.rdx) & 1u) << 1);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA292u, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA292u, val, 0x1077150u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetScanModeControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveStateCore(kSetScanModeControl, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = (u32(a->rsi) & 1u) | ((u32(a->rdx) & 1u) << 1);
+    const u32 val = (u32(a->rsi) & 1u) | ((u32(a->rdx) & 1u) << 1);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA292u, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA292u, val, 0x1077150u);
     }
 }
@@ -1112,7 +1287,10 @@ void ObserveTriggerEventCore(u64 rdi, u64 rsi) {
     const u32 ev_type = u32(rsi) & 0x3Fu;
     if (ev_type == 0x1Fu /* SoVgtStreamoutFlush */) {
         ObserveSetLibOnlyCore(rdi);
-        if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+        if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+            BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(rdi, 8u, true);
+        }
+        if (ShouldNotifyHookDirectObserver()) {
             BinePs4::GameVk()->observe_hook_advance_raw(rdi, 8u, 0x1075DA0u);
         }
     } else {
@@ -1316,16 +1494,24 @@ void __attribute__((sysv_abi)) ObserveSetSsharpGfx4Fast(u64, const Core::FastEnt
 
 void ObserveSetUserData(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = u32(r.rcx);
+    const u32 val = u32(r.rcx);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(r.rdi, u32(r.rsi), u32(r.rdx), &val, 1u,
+                                                         12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(r.rdi, 12u, u32(r.rsi), u32(r.rdx), 1u, &val,
                                                      0x1076420u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetUserDataFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = u32(a->rcx);
+    const u32 val = u32(a->rcx);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(a->rdi, u32(a->rsi), u32(a->rdx), &val, 1u,
+                                                         12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(a->rdi, 12u, u32(a->rsi), u32(a->rdx), 1u,
                                                      &val, 0x1076420u);
     }
@@ -1333,13 +1519,20 @@ void __attribute__((sysv_abi)) ObserveSetUserDataFast(u64, const Core::FastEntry
 
 void ObserveSetUserDataRegion(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 start_slot = u32(r.rdx);
-        const u32 count = u32(r.r8);
-        const u32 packet_bytes =
-            (r.rcx != 0u && count != 0u && start_slot < 16u && start_slot + count <= 16u)
-                ? (4u + count) * 4u
-                : 0u;
+    const u32 start_slot = u32(r.rdx);
+    const u32 count = u32(r.r8);
+    const u32 packet_bytes =
+        (r.rcx != 0u && count != 0u && start_slot < 16u && start_slot + count <= 16u)
+            ? (4u + count) * 4u
+            : 0u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (packet_bytes != 0u) {
+            BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+                r.rdi, u32(r.rsi), start_slot, reinterpret_cast<const u32*>(r.rcx), count,
+                packet_bytes);
+        }
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             r.rdi, packet_bytes, u32(r.rsi), start_slot, count,
             reinterpret_cast<const u32*>(r.rcx), 0x10764A0u);
@@ -1347,13 +1540,20 @@ void ObserveSetUserDataRegion(u32, const Core::GuestRegisterSnapshot& r) {
 }
 void __attribute__((sysv_abi)) ObserveSetUserDataRegionFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 start_slot = u32(a->rdx);
-        const u32 count = u32(a->r8);
-        const u32 packet_bytes =
-            (a->rcx != 0u && count != 0u && start_slot < 16u && start_slot + count <= 16u)
-                ? (4u + count) * 4u
-                : 0u;
+    const u32 start_slot = u32(a->rdx);
+    const u32 count = u32(a->r8);
+    const u32 packet_bytes =
+        (a->rcx != 0u && count != 0u && start_slot < 16u && start_slot + count <= 16u)
+            ? (4u + count) * 4u
+            : 0u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (packet_bytes != 0u) {
+            BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+                a->rdi, u32(a->rsi), start_slot, reinterpret_cast<const u32*>(a->rcx), count,
+                packet_bytes);
+        }
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             a->rdi, packet_bytes, u32(a->rsi), start_slot, count,
             reinterpret_cast<const u32*>(a->rcx), 0x10764A0u);
@@ -1362,29 +1562,42 @@ void __attribute__((sysv_abi)) ObserveSetUserDataRegionFast(u64, const Core::Fas
 
 void ObserveSetCbControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = ((u32(r.rdx) << 16) & 0xFF0000u) | ((u32(r.rsi) << 4) & 0x70u);
+    const u32 val = ((u32(r.rdx) << 16) & 0xFF0000u) | ((u32(r.rsi) << 4) & 0x70u);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA202u, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA202u, val, 0x1073320u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetCbControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = ((u32(a->rdx) << 16) & 0xFF0000u) | ((u32(a->rsi) << 4) & 0x70u);
+    const u32 val = ((u32(a->rdx) << 16) & 0xFF0000u) | ((u32(a->rsi) << 4) & 0x70u);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA202u, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA202u, val, 0x1073320u);
     }
 }
 
 void ObserveSetStencilOpControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA10Bu, u32(r.rsi) & 0x00FFFFFFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA10Bu, u32(r.rsi) & 0x00FFFFFFu,
                                                 0x1073400u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetStencilOpControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA10Bu, u32(a->rsi) & 0x00FFFFFFu,
+                                                     12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA10Bu, u32(a->rsi) & 0x00FFFFFFu,
                                                 0x1073400u);
     }
@@ -1392,28 +1605,42 @@ void __attribute__((sysv_abi)) ObserveSetStencilOpControlFast(u64, const Core::F
 
 void ObserveSetDepthStencilDisable(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA200u, 0u, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA200u, 0u, 0x10734C0u);
     }
 }
 void __attribute__((sysv_abi))
 ObserveSetDepthStencilDisableFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA200u, 0u, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA200u, 0u, 0x10734C0u);
     }
 }
 
 void ObserveSetDepthBoundsRange(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(r.rdi, 0xA008u, XmmU32(r, 0), XmmU32(r, 1),
+                                                         16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(r.rdi, 16u, 0xA008u, XmmU32(r, 0),
                                                     XmmU32(r, 1), 0x1073520u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetDepthBoundsRangeFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(a->rdi, 0xA008u, FastXmmU32(a, 0),
+                                                         FastXmmU32(a, 1), 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(a->rdi, 16u, 0xA008u, FastXmmU32(a, 0),
                                                     FastXmmU32(a, 1), 0x1073520u);
     }
@@ -1434,49 +1661,70 @@ void __attribute__((sysv_abi)) ObserveSetViewportScissorFast(u64, const Core::Fa
 
 void ObserveSetIndexOffset(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA102u, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA102u, u32(r.rsi), 0x1074040u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetIndexOffsetFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA102u, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA102u, u32(a->rsi), 0x1074040u);
     }
 }
 
 void ObserveSetNumInstances(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetNumInstances(r.rdi, u32(r.rsi), 8u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_num_instances(r.rdi, u32(r.rsi));
     }
 }
 void __attribute__((sysv_abi)) ObserveSetNumInstancesFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetNumInstances(a->rdi, u32(a->rsi), 8u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_num_instances(a->rdi, u32(a->rsi));
     }
 }
 
 void ObserveSetVertexQuantization(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = (u32(r.rsi) & 3u) | ((u32(r.rdx) & 7u) << 2) | ((u32(r.rcx) & 3u) << 5);
+    const u32 val = (u32(r.rsi) & 3u) | ((u32(r.rdx) & 7u) << 2) | ((u32(r.rcx) & 3u) << 5);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA2F9u, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA2F9u, val, 0x1076560u);
     }
 }
 void __attribute__((sysv_abi))
 ObserveSetVertexQuantizationFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = (u32(a->rsi) & 3u) | ((u32(a->rdx) & 7u) << 2) | ((u32(a->rcx) & 3u) << 5);
+    const u32 val = (u32(a->rsi) & 3u) | ((u32(a->rdx) & 7u) << 2) | ((u32(a->rcx) & 3u) << 5);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA2F9u, val, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA2F9u, val, 0x1076560u);
     }
 }
 
 void ObserveSetViewportTransformControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA206u, u32(r.rsi) & 0xF3Fu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA206u, u32(r.rsi) & 0xF3Fu,
                                                 0x1076980u);
     }
@@ -1484,7 +1732,10 @@ void ObserveSetViewportTransformControl(u32, const Core::GuestRegisterSnapshot& 
 void __attribute__((sysv_abi))
 ObserveSetViewportTransformControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA206u, u32(a->rsi) & 0xF3Fu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA206u, u32(a->rsi) & 0xF3Fu,
                                                 0x1076980u);
     }
@@ -1505,14 +1756,20 @@ void __attribute__((sysv_abi)) ObserveSetDbCountControlFast(u64, const Core::Fas
 
 void ObserveSetLineWidth(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA282u, u32(r.rsi) & 0xFFFFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA282u, u32(r.rsi) & 0xFFFFu,
                                                 0x1076E60u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetLineWidthFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA282u, u32(a->rsi) & 0xFFFFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA282u, u32(a->rsi) & 0xFFFFu,
                                                 0x1076E60u);
     }
@@ -1520,14 +1777,20 @@ void __attribute__((sysv_abi)) ObserveSetLineWidthFast(u64, const Core::FastEntr
 
 void ObserveSetPolygonOffsetClamp(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA2DFu, XmmU32(r, 0), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA2DFu, XmmU32(r, 0), 0x1076FA0u);
     }
 }
 void __attribute__((sysv_abi))
 ObserveSetPolygonOffsetClampFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA2DFu, FastXmmU32(a, 0), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA2DFu, FastXmmU32(a, 0),
                                                 0x1076FA0u);
     }
@@ -1535,28 +1798,42 @@ ObserveSetPolygonOffsetClampFast(u64, const Core::FastEntryArgs* a) {
 
 void ObserveSetPolygonOffsetZFormat(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA2DEu, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA2DEu, u32(r.rsi), 0x1077000u);
     }
 }
 void __attribute__((sysv_abi))
 ObserveSetPolygonOffsetZFormatFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA2DEu, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA2DEu, u32(a->rsi), 0x1077000u);
     }
 }
 
 void ObserveSetPolygonOffsetFront(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(r.rdi, 0xA2E0u, XmmU32(r, 0), XmmU32(r, 1),
+                                                         16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(r.rdi, 16u, 0xA2E0u, XmmU32(r, 0),
                                                     XmmU32(r, 1), 0x1077070u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetPolygonOffsetFrontFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(a->rdi, 0xA2E0u, FastXmmU32(a, 0),
+                                                         FastXmmU32(a, 1), 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(a->rdi, 16u, 0xA2E0u, FastXmmU32(a, 0),
                                                     FastXmmU32(a, 1), 0x1077070u);
     }
@@ -1564,14 +1841,22 @@ void __attribute__((sysv_abi)) ObserveSetPolygonOffsetFrontFast(u64, const Core:
 
 void ObserveSetPolygonOffsetBack(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(r.rdi, 0xA2E2u, XmmU32(r, 0), XmmU32(r, 1),
+                                                         16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(r.rdi, 16u, 0xA2E2u, XmmU32(r, 0),
                                                     XmmU32(r, 1), 0x10770E0u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetPolygonOffsetBackFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(a->rdi, 0xA2E2u, FastXmmU32(a, 0),
+                                                         FastXmmU32(a, 1), 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(a->rdi, 16u, 0xA2E2u, FastXmmU32(a, 0),
                                                     FastXmmU32(a, 1), 0x10770E0u);
     }
@@ -1592,14 +1877,22 @@ void __attribute__((sysv_abi)) ObserveSetAaSampleCountFast(u64, const Core::Fast
 
 void ObserveSetVsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetVsShader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
+                                                   u32(r.rdx), false, 116u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_vs_shader(
             r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), false);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetVsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetVsShader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
+                                                   u32(a->rdx), false, 116u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_vs_shader(
             a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), false);
     }
@@ -1607,14 +1900,22 @@ void __attribute__((sysv_abi)) ObserveSetVsShaderFast(u64, const Core::FastEntry
 
 void ObserveUpdateVsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetVsShader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
+                                                   u32(r.rdx), true, 116u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_vs_shader(
             r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), true);
     }
 }
 void __attribute__((sysv_abi)) ObserveUpdateVsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetVsShader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
+                                                   u32(a->rdx), true, 116u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_vs_shader(
             a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), true);
     }
@@ -1622,16 +1923,24 @@ void __attribute__((sysv_abi)) ObserveUpdateVsShaderFast(u64, const Core::FastEn
 
 void ObserveSetPsShader350(u32 tag, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPsShader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
+                                                   false, sdk350, 160u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_ps_shader(
             r.rdi, reinterpret_cast<const u32*>(r.rsi), false, sdk350, 160u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetPsShader350Fast(u64 tag, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPsShader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
+                                                   false, sdk350, 160u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_ps_shader(
             a->rdi, reinterpret_cast<const u32*>(a->rsi), false, sdk350, 160u);
     }
@@ -1639,8 +1948,12 @@ void __attribute__((sysv_abi)) ObserveSetPsShader350Fast(u64 tag, const Core::Fa
 
 void ObserveUpdatePsShader350(u32 tag, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPsShader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
+                                                   true, sdk350, 160u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_ps_shader(
             r.rdi, reinterpret_cast<const u32*>(r.rsi), true, sdk350, 160u);
     }
@@ -1648,8 +1961,12 @@ void ObserveUpdatePsShader350(u32 tag, const Core::GuestRegisterSnapshot& r) {
 void __attribute__((sysv_abi))
 ObserveUpdatePsShader350Fast(u64 tag, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    const bool sdk350 = BbGnmLib::MatchedSdk(tag) >= 0x03500000u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPsShader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
+                                                   true, sdk350, 160u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_ps_shader(
             a->rdi, reinterpret_cast<const u32*>(a->rsi), true, sdk350, 160u);
     }
@@ -1657,14 +1974,22 @@ ObserveUpdatePsShader350Fast(u64 tag, const Core::FastEntryArgs* a) {
 
 void ObserveSetEsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetEsShader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
+                                                   u32(r.rdx), 80u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_es_shader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
                                                       u32(r.rdx), 0);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetEsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetEsShader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
+                                                   u32(a->rdx), 80u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_es_shader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
                                                       u32(a->rdx), 0);
     }
@@ -1702,14 +2027,22 @@ void __attribute__((sysv_abi)) ObserveUpdateHsShaderFast(u64, const Core::FastEn
 
 void ObserveSetLsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetLsShader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
+                                                   u32(r.rdx), 92u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_ls_shader(r.rdi, reinterpret_cast<const u32*>(r.rsi),
                                                       u32(r.rdx), 0);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetLsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetLsShader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
+                                                   u32(a->rdx), 92u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_ls_shader(a->rdi, reinterpret_cast<const u32*>(a->rsi),
                                                       u32(a->rdx), 0);
     }
@@ -1717,13 +2050,21 @@ void __attribute__((sysv_abi)) ObserveSetLsShaderFast(u64, const Core::FastEntry
 
 void ObserveSetCsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetCsShader(r.rdi, reinterpret_cast<const u32*>(r.rsi), 0u,
+                                                   100u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 100u, 0x1075840u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetCsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetCsShader(a->rdi, reinterpret_cast<const u32*>(a->rsi), 0u,
+                                                   100u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 100u, 0x1075840u);
     }
 }
@@ -1744,14 +2085,20 @@ void EmitSetPredicationRecord(u64 rdi, u64 rsi) {
 
 void ObserveSetPredication(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPredication(r.rdi, r.rsi != 0 ? 1u : 0u, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_predication(r.rdi, r.rsi != 0 ? 1u : 0u);
     }
     EmitSetPredicationRecord(r.rdi, r.rsi);
 }
 void __attribute__((sysv_abi)) ObserveSetPredicationFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPredication(a->rdi, a->rsi != 0 ? 1u : 0u, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_predication(a->rdi, a->rsi != 0 ? 1u : 0u);
     }
     EmitSetPredicationRecord(a->rdi, a->rsi);
@@ -1759,7 +2106,10 @@ void __attribute__((sysv_abi)) ObserveSetPredicationFast(u64, const Core::FastEn
 
 void ObserveWaitForGraphicsWrites(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(r.rdi, 28u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 28u, 0x1077F40u);
     }
     EmitAcquireMemRecord(r.rdi, 0x1077F40u);
@@ -1767,7 +2117,10 @@ void ObserveWaitForGraphicsWrites(u32, const Core::GuestRegisterSnapshot& r) {
 void __attribute__((sysv_abi))
 ObserveWaitForGraphicsWritesFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(a->rdi, 28u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 28u, 0x1077F40u);
     }
     EmitAcquireMemRecord(a->rdi, 0x1077F40u);
@@ -1859,14 +2212,20 @@ void EmitPrefetchIntoL2Record(u64 rdi) {
 }
 void ObservePrefetchIntoL2(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(r.rdi, 28u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 28u, 0x1073F50u);
     }
     EmitPrefetchIntoL2Record(r.rdi);
 }
 void __attribute__((sysv_abi)) ObservePrefetchIntoL2Fast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(a->rdi, 28u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 28u, 0x1073F50u);
     }
     EmitPrefetchIntoL2Record(a->rdi);
@@ -1876,7 +2235,11 @@ BB_DCB_ADVANCE_ONLY_HANDLER(SetGuardBandClip, 24u, 0x10736D0u)
 BB_DCB_ADVANCE_ONLY_HANDLER(SetGuardBandDiscard, 24u, 0x1073750u)
 void ObserveSetVertexReuseEnable(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(r.rdi, 0xA2A8u, u32(r.rsi), u32(r.rdx),
+                                                         16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(r.rdi, 16u, 0xA2A8u, u32(r.rsi), u32(r.rdx),
                                                     0x1074F90u);
     }
@@ -1884,7 +2247,11 @@ void ObserveSetVertexReuseEnable(u32, const Core::GuestRegisterSnapshot& r) {
 void __attribute__((sysv_abi))
 ObserveSetVertexReuseEnableFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextRegPair(a->rdi, 0xA2A8u, u32(a->rsi), u32(a->rdx),
+                                                         16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg_pair(a->rdi, 16u, 0xA2A8u, u32(a->rsi), u32(a->rdx),
                                                     0x1074F90u);
     }
@@ -1896,18 +2263,30 @@ BB_DCB_ADVANCE_ONLY_HANDLER(SetCentroidPriorityInternal, 88u, 0x10773B0u)
 
 void ObserveSetPsShaderUsage(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 count = u32(r.rdx);
-        const u32 packet_bytes = (count != 0 && count <= 32u) ? (2u + count) * 4u : 0u;
+    const u32 count = u32(r.rdx);
+    const u32 packet_bytes = (count != 0 && count <= 32u) ? (2u + count) * 4u : 0u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (packet_bytes != 0u) {
+            BbGnmHle::GnmHleDirectState::OnSetPsShaderUsage(
+                r.rdi, reinterpret_cast<const u32*>(r.rsi), count, packet_bytes);
+        }
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             r.rdi, packet_bytes, 0u, 0u, count, reinterpret_cast<const u32*>(r.rsi), 0x1075000u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetPsShaderUsageFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 count = u32(a->rdx);
-        const u32 packet_bytes = (count != 0 && count <= 32u) ? (2u + count) * 4u : 0u;
+    const u32 count = u32(a->rdx);
+    const u32 packet_bytes = (count != 0 && count <= 32u) ? (2u + count) * 4u : 0u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (packet_bytes != 0u) {
+            BbGnmHle::GnmHleDirectState::OnSetPsShaderUsage(
+                a->rdi, reinterpret_cast<const u32*>(a->rsi), count, packet_bytes);
+        }
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             a->rdi, packet_bytes, 0u, 0u, count, reinterpret_cast<const u32*>(a->rsi), 0x1075000u);
     }
@@ -1915,21 +2294,30 @@ void __attribute__((sysv_abi)) ObserveSetPsShaderUsageFast(u64, const Core::Fast
 
 void ObserveSetAlphaToMaskControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA2DCu, u32(r.rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA2DCu, u32(r.rsi), 0x1073030u);
     }
 }
 void __attribute__((sysv_abi))
 ObserveSetAlphaToMaskControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA2DCu, u32(a->rsi), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA2DCu, u32(a->rsi), 0x1073030u);
     }
 }
 
 void ObserveSetDepthEqaaControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA201u, u32(r.rsi) & 0x0F3F7777u, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA201u, u32(r.rsi) & 0x0F3F7777u,
                                                 0x1073460u);
     }
@@ -1937,7 +2325,11 @@ void ObserveSetDepthEqaaControl(u32, const Core::GuestRegisterSnapshot& r) {
 void __attribute__((sysv_abi))
 ObserveSetDepthEqaaControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA201u, u32(a->rsi) & 0x0F3F7777u,
+                                                     12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA201u, u32(a->rsi) & 0x0F3F7777u,
                                                 0x1073460u);
     }
@@ -1945,14 +2337,20 @@ ObserveSetDepthEqaaControlFast(u64, const Core::FastEntryArgs* a) {
 
 void ObserveSetDepthClearValue(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA00Bu, XmmU32(r, 0), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA00Bu, XmmU32(r, 0), 0x1073590u);
     }
 }
 void __attribute__((sysv_abi))
 ObserveSetDepthClearValueFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA00Bu, FastXmmU32(a, 0), 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA00Bu, FastXmmU32(a, 0),
                                                 0x1073590u);
     }
@@ -1960,7 +2358,10 @@ ObserveSetDepthClearValueFast(u64, const Core::FastEntryArgs* a) {
 
 void ObserveSetStencilClearValue(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(r.rdi, 0xA00Au, u32(r.rsi) & 0xFFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(r.rdi, 12u, 0xA00Au, u32(r.rsi) & 0xFFu,
                                                 0x10735F0u);
     }
@@ -1968,7 +2369,10 @@ void ObserveSetStencilClearValue(u32, const Core::GuestRegisterSnapshot& r) {
 void __attribute__((sysv_abi))
 ObserveSetStencilClearValueFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetContextReg(a->rdi, 0xA00Au, u32(a->rsi) & 0xFFu, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_reg(a->rdi, 12u, 0xA00Au, u32(a->rsi) & 0xFFu,
                                                 0x10735F0u);
     }
@@ -2352,7 +2756,11 @@ void __attribute__((sysv_abi)) ObserveAcbSetCsShaderFast(u64, const Core::FastEn
 
 // 0x108aad0: dispatch.setVsharpInUserData?(u32 startSlot [esi], const Buffer* [rdx]) -> 8 dwords (32B)
 void ObserveAcbSetVsharpCore(u64 rdi, u64 rsi, u64 rdx) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+            rdi, 0u /*Cs*/, u32(rsi), reinterpret_cast<const u32*>(rdx), 4u, 32u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, 0u /*Cs*/, u32(rsi), 4u, reinterpret_cast<const u32*>(rdx), 0x108AAD0u);
     }
@@ -2389,7 +2797,11 @@ void __attribute__((sysv_abi)) ObserveAcbSetVsharpFast(u64, const Core::FastEntr
 
 // 0x108ab60: dispatch.setTsharpInUserData?(u32 startSlot [esi], const Texture* [rdx]) -> 12 dwords (48B)
 void ObserveAcbSetTsharpCore(u64 rdi, u64 rsi, u64 rdx) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+            rdi, 0u /*Cs*/, u32(rsi), reinterpret_cast<const u32*>(rdx), 8u, 48u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 48u, 0u /*Cs*/, u32(rsi), 8u, reinterpret_cast<const u32*>(rdx), 0x108AB60u);
     }
@@ -2428,7 +2840,11 @@ void __attribute__((sysv_abi)) ObserveAcbSetTsharpFast(u64, const Core::FastEntr
 
 // 0x108ac00: dispatch.setSsharpInUserData(u32 startSlot [esi], const Sampler* [rdx]) -> 8 dwords (32B)
 void ObserveAcbSetSsharpCore(u64 rdi, u64 rsi, u64 rdx) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+            rdi, 0u /*Cs*/, u32(rsi), reinterpret_cast<const u32*>(rdx), 4u, 32u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, 32u, 0u /*Cs*/, u32(rsi), 4u, reinterpret_cast<const u32*>(rdx), 0x108AC00u);
     }
@@ -2451,7 +2867,10 @@ void __attribute__((sysv_abi)) ObserveAcbSetSsharpFast(u64, const Core::FastEntr
 // 0x108ac90: dispatch.setPointerInUserData?(u32 startSlot [esi], void* gpuAddr [rdx]) -> 4 dwords (16B)
 void ObserveAcbSetPointerCore(u64 rdi, u64 rsi, u64 pointer) {
     ObserveSetLibOnlyCore(rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetPointerInUserData(rdi, 0u /*Cs*/, u32(rsi), pointer, 16u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_pointer_in_user_data(rdi, 0u /*Cs*/, u32(rsi), pointer);
     }
     static const bool trap_on_hook = Vulkan::V2ReadyHookTraps::GetMode() !=
@@ -2470,13 +2889,19 @@ void __attribute__((sysv_abi)) ObserveAcbSetPointerFast(u64, const Core::FastEnt
 // 0x108ad00: dispatch.setUserDataRegion(u32 startSlot [esi], const u32* data [rdx], u32 numDwords [ecx])
 void ObserveAcbSetUserDataRegionCore(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     ObserveSetLibOnlyCore(rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 start_slot = u32(rsi);
-        const u32 count = u32(rcx);
-        const u32 pkt_bytes =
-            (rdx != 0u && count != 0u && start_slot < 16u && start_slot + count <= 16u)
-                ? (4u + count) * 4u
-                : 0u;
+    const u32 start_slot = u32(rsi);
+    const u32 count = u32(rcx);
+    const u32 pkt_bytes =
+        (rdx != 0u && count != 0u && start_slot < 16u && start_slot + count <= 16u)
+            ? (4u + count) * 4u
+            : 0u;
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        if (pkt_bytes != 0u) {
+            BbGnmHle::GnmHleDirectState::OnSetShaderUserData(
+                rdi, 0u /*Cs*/, start_slot, reinterpret_cast<const u32*>(rdx), count, pkt_bytes);
+        }
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(
             rdi, pkt_bytes, 0u /*Cs*/, start_slot, count, reinterpret_cast<const u32*>(rdx),
             0x108AD00u);
@@ -2492,8 +2917,11 @@ void __attribute__((sysv_abi)) ObserveAcbSetUserDataRegionFast(u64, const Core::
 // 0x108ada0: dispatch.setUserData(u32 slot [esi], u32 value [edx]) -> 3 dwords (12B)
 void ObserveAcbSetUserDataCore(u64 rdi, u64 rsi, u64 rdx) {
     ObserveSetLibOnlyCore(rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        const u32 val = u32(rdx);
+    const u32 val = u32(rdx);
+    if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
+        BbGnmHle::GnmHleDirectState::OnSetShaderUserData(rdi, 0u /*Cs*/, u32(rsi), &val, 1u, 12u);
+    }
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_user_data(rdi, 12u, 0u /*Cs*/, u32(rsi), 1u, &val,
                                                      0x108ADA0u);
     }
@@ -2960,6 +3388,7 @@ void Report() {
                 cov.needed_total, cov.hooked_needed, cov.by_import,
                 cov.inline_covered + cov.at_use_covered + cov.not_needed);
     BbGnmDcbReplace::Report();
+    BbGnmHle::GnmHleDirectState::Report();
     BbCp::ZeroCp::ReportZeroCpRecords();
 }
 

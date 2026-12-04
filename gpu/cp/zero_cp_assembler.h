@@ -53,6 +53,14 @@ void SetTrackerRingEnabledForTest(bool enabled) noexcept;
 [[nodiscard]] bool PlanPoolEnabled() noexcept;
 void SetPlanPoolEnabledForTest(bool enabled) noexcept;
 
+/// BB_ZCP_COMPACT_ACCUM (default 1, fallback 0): O(1) CompactRegIndex + known[28] + dirty_lines[2]
+/// accumulator and LookupCurrentRegValue without linear pending_regs scanning or memset resets.
+[[nodiscard]] bool CompactAccumEnabled() noexcept;
+void SetCompactAccumEnabledForTest(int mode) noexcept;
+inline void SetCompactAccumEnabledForTest(bool enabled) noexcept {
+    SetCompactAccumEnabledForTest(enabled ? 1 : 0);
+}
+
 enum class UncoveredReason : std::uint8_t {
     None = 0,
     UncoveredDraw = 1,
@@ -576,6 +584,132 @@ inline constexpr std::size_t kSubmissionPlanPoolCapacity = 64u;
 void ReleaseSubmissionPlan(std::unique_ptr<AssembledSubmissionPlan>&& plan) noexcept;
 void ClearSubmissionPlanPoolForTest() noexcept;
 [[nodiscard]] std::size_t SubmissionPlanPoolSizeForTest() noexcept;
+
+/// Legacy generation-stamped 0xD000-word shadow used only when `BB_ZCP_COMPACT_ACCUM=0`.
+struct SubmissionRegShadow {
+    std::array<std::uint32_t, AssembledSubmissionPlan::kNumGfxRegs> values{};
+    std::array<std::uint32_t, AssembledSubmissionPlan::kNumGfxRegs> gen{};
+    std::uint32_t cur_gen = 1u;
+    bool had_clear_state = false;
+
+    void BumpGen() noexcept {
+        if (++cur_gen == 0u) {
+            gen.fill(0u);
+            cur_gen = 1u;
+        }
+    }
+
+    void ResetSubmission() noexcept {
+        BumpGen();
+        had_clear_state = false;
+    }
+
+    void OnClearState() noexcept {
+        BumpGen();
+        had_clear_state = true;
+    }
+
+    void Write(std::uint32_t word, std::uint32_t value) noexcept {
+        values[word] = value;
+        gen[word] = cur_gen;
+    }
+};
+
+/// Compact cross-segment register shadow (`1792` words + `known[28]` + `dirty_lines[2]`) over
+/// `Gcn::CompactRegs` with O(dirty cache lines) reset and cold overflow list for unmapped MMIO.
+struct CompactRegShadow {
+    static constexpr std::uint32_t kCompactWords = 1792u;
+    static constexpr std::uint32_t kCompactSubPages = 28u;
+    static constexpr std::uint32_t kCompactLineWords = 16u;
+    static constexpr std::uint32_t kCompactLines = kCompactWords / kCompactLineWords; // 112
+    static constexpr std::uint32_t kDirtyLineWords = (kCompactLines + 63u) / 64u;     // 2
+
+    alignas(64) std::array<std::uint32_t, kCompactWords> compact_words{};
+    std::array<std::uint64_t, kCompactSubPages> known{};      // 224 B (1 bit per compact word)
+    std::array<std::uint64_t, kDirtyLineWords> dirty_lines{}; // 16 B  (1 bit per 64 B cache line)
+    std::vector<RegWordDelta> overflow_regs{};                // Cold unmapped MMIO (< 0xD000)
+    bool had_clear_state = false;
+
+    void Clear() noexcept;
+    void ResetSubmission() noexcept;
+    void OnClearState() noexcept;
+    void WriteOverflowReg(std::uint32_t word, std::uint32_t value);
+    [[nodiscard]] bool TryLookup(std::uint32_t reg_idx, std::uint32_t& out_val) const noexcept;
+};
+
+/// Deduplicating segment accumulator for graphics registers, compute SH words, and CB/DB extents.
+/// Under `BB_ZCP_COMPACT_ACCUM=1` (default), indexes mapped GCN registers in O(1) via
+/// `Gcn::CompactRegIndex(reg_idx)` + `known[28]` (`224 B`) and resets in O(dirty cache lines) via
+/// `dirty_lines[2]` (`16 B`). Under `BB_ZCP_COMPACT_ACCUM=0`, preserves the legacy `pending_regs`
+/// vector + open-addressed hash table path.
+struct SegmentAccumulator {
+    static constexpr std::uint32_t kCompactWords = CompactRegShadow::kCompactWords;
+    static constexpr std::uint32_t kCompactSubPages = CompactRegShadow::kCompactSubPages;
+    static constexpr std::uint32_t kCompactLineWords = CompactRegShadow::kCompactLineWords;
+    static constexpr std::uint32_t kCompactLines = CompactRegShadow::kCompactLines;
+    static constexpr std::uint32_t kDirtyLineWords = CompactRegShadow::kDirtyLineWords;
+
+    static constexpr std::size_t kRegIndexCap = 2048u;
+    static constexpr std::size_t kRegMaxProbes = 16u;
+
+    // Compact accumulator storage (`BB_ZCP_COMPACT_ACCUM=1`):
+    alignas(64) std::array<std::uint32_t, kCompactWords> compact_words{};
+    std::array<std::uint64_t, kCompactSubPages> known{};      // 224 B
+    std::array<std::uint64_t, kDirtyLineWords> dirty_lines{}; // 16 B
+    std::vector<RegWordDelta> overflow_regs{};
+
+    // Legacy accumulator storage (`BB_ZCP_COMPACT_ACCUM=0`):
+    std::vector<RegWordDelta> pending_regs{};
+    std::array<std::uint16_t, kRegIndexCap> reg_hash_words{};
+    std::array<std::uint16_t, kRegIndexCap> reg_hash_pos{};
+    std::array<std::uint16_t, kRegIndexCap> reg_hash_gen{};
+    std::uint16_t reg_cur_gen = 1u;
+
+    std::vector<CsWordDelta> pending_cs{};
+    std::vector<CbExtentHint> pending_extents{};
+    std::uint32_t cur_vgt_dma_base_hi = 0;
+    std::uint32_t cur_cp_strmout_cntl = 0;
+    CompactRegShadow* compact_shadow = nullptr;
+    SubmissionRegShadow* reg_shadow = nullptr;
+    bool compact_mode = CompactAccumEnabled();
+
+    /// Resets register state in O(dirty cache lines) via `dirty_lines[2]` (no `memset` or reallocs).
+    void Clear() noexcept;
+    void ClearPendingRegs() noexcept { Clear(); }
+
+    void ResetMode(std::uint32_t vgt_hi, std::uint32_t strmout,
+                   CompactRegShadow* c_shadow, SubmissionRegShadow* legacy_shadow,
+                   bool enable_compact) noexcept;
+    void Reset(std::uint32_t vgt_hi = 0, std::uint32_t strmout = 0,
+               CompactRegShadow* c_shadow = nullptr,
+               SubmissionRegShadow* legacy_shadow = nullptr) noexcept {
+        ResetMode(vgt_hi, strmout, c_shadow, legacy_shadow, CompactAccumEnabled());
+    }
+    void OnClearState() noexcept;
+
+    [[nodiscard]] bool HasPendingRegs() const noexcept;
+    [[nodiscard]] bool TryLookup(std::uint32_t reg_idx, std::uint32_t& out_val) const noexcept;
+
+    void WriteReg(std::uint32_t word, std::uint32_t value);
+    void WriteRegRange(std::uint32_t first_word, const std::uint32_t* vals, std::uint32_t count);
+    void WriteCs(std::uint16_t cs_word, std::uint32_t value);
+    void WriteExtent(std::uint8_t slot, bool is_db, std::uint32_t raw_extent);
+
+    void FlushRegsAndExtents(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
+                             std::uint16_t slice_info = 0);
+    void FlushCs(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
+                 std::uint16_t slice_info = 0);
+    void FlushAll(AssembledSubmissionPlan& plan, std::uint32_t dcb_off,
+                  std::uint16_t slice_info = 0);
+
+private:
+    void WriteOverflowReg(std::uint32_t word, std::uint32_t value);
+};
+
+[[nodiscard]] bool LookupCurrentRegValue(std::uint32_t reg_idx, const SegmentAccumulator& seg,
+                                         const AssembledSubmissionPlan& plan,
+                                         const AssembleOptions& opts,
+                                         std::uint32_t& out_val) noexcept;
 
 /// Builds a complete `AssembledSubmissionPlan` from `(dcb_words, ccb_words)`, recorded draw
 /// `span_slices`, non-draw `hook_records`, and the initial Constant Engine state `initial_ce`
