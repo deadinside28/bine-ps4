@@ -1,0 +1,13 @@
+[
+  "/nix/store/2d3l709s1prpmqdl8dfr2nmrzrcjfw0w-vulkan-loader-1.4.363.0"
+  "/nix/store/4xqn7w1bzyqq6sbdwsa2kq6718vj9f6g-gcc-16.2.0-lib"
+  "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57"
+  "/nix/store/c01kz6kjykhdzdj9ghb8gq7mprdd1jp4-xxhash-0.8.4"
+  "/nix/store/chbc3fmijyvb0nb60llgvdd9x7m71lm3-zlib-1.4"
+  "/nix/store/fxlfs0swyjyck10fq58hl7qbrbqzrzca-fmt-12.2.0"
+  "/nix/store/i38ws0wpymdl286mmc30fm0nrbqnri65-libx11-1.8.14"
+  "/nix/store/qgv8a4mhjrrsrjf8ycbcj4y2f7bkr875-sdl3-3.4.20-lib"
+  "/nix/store/riyapa7ii5bv910nr7gcdb5qz37371zw-openssl-3.5.9"
+  "/nix/store/yn9f8k73xkj16d45hv6zgg0grzxy4n0x-glslang-16.6.0"
+  "/nix/store/ypzxbg6cq942ckyl04i2k7l6w3jmiazh-ffmpeg-headless-9.0.2-lib"
+]

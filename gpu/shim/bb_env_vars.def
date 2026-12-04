@@ -1174,3 +1174,5 @@ BB_ENV(BB_WORKER_DMA_HOIST, TUNING, "=0|1 (default 1): hoist hazard-free guest-m
 // Wave 5 Task 3: Primary WorkerCommandStream + SUSPENDING/RESUMING
 BB_ENV(BB_PRIMARY_WORKER_STREAMS, TUNING, "=0|1 (default 0, opt-in): record parallel primary WorkerCommandStream command buffers per GameThreadCtx and stitch compatible render passes on submit via VK_RENDERING_SUSPENDING_BIT / VK_RENDERING_RESUMING_BIT with zero discarded command buffers; =0 keeps the secondary command buffer path")
 BB_ENV(BB_PRIMARY_STREAM_COMPUTE, TUNING, "=0|1 (default 0, opt-in): record cached DISPATCH_DIRECT compute dispatches from ComputeDispatchCache directly into WorkerCommandStream prologue_cb or between suspend/resume passes when BB_PRIMARY_WORKER_STREAMS=1; =0 falls back to the command processor")
+// Wave 6 Task 1: Zero-Overhead Primary Worker Pool + TargetViewDirectory / WorkerInlineOps wiring
+BB_ENV(BB_PRIMARY_POOL_BATCHED, TUNING, "=0|1 (default 1): allocate WorkerCommandStream slots in 32-stream PoolPages sharing a single transient VkCommandPool with epoch/tick-gated batched resets and O(1) lock-free retirement; =0 allocates 1 stream per pool page for A/B rollback")

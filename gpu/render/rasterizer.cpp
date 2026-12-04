@@ -35,6 +35,7 @@
 #include "render/v2_ready.h"
 #include "render/game_vk_execute.h"
 #include "render/game_vk_recorder.h"
+#include "render/game_vk_recorder_internal.h"
 #include "render/worker_command_stream.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_dirty_cache.h"
@@ -122,7 +123,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       liverpool{liverpool_}, memory{Core::Memory::Instance()},
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()},
-      host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()} {
+      host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
+      primary_fixup_pool{EmulatorSettings.IsNullGPU() ? vk::Device{} : instance.GetDevice(),
+                         instance.GetGraphicsQueueFamilyIndex()} {
     const BbGnmConsts::Mode direct_const_mode = BbGnmConsts::GetMode();
     const bool track_small_uma =
         direct_const_mode == BbGnmConsts::Mode::Uma &&
@@ -249,6 +252,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    primary_stream_hook_state.allow_direct_lookup = [](void* ctx) noexcept -> bool {
+        const auto* const self = static_cast<const Rasterizer*>(ctx);
+        return self == nullptr ||
+               self->primary_direct_target_dir_allowed.load(std::memory_order_relaxed);
+    };
+    primary_stream_hook_state.allow_ctx = this;
+    primary_stream_hook_state.dld = &VULKAN_HPP_DEFAULT_DISPATCHER;
+    primary_stream_hook_state.has_buffer_marker2 = instance.IsBufferMarker2Supported();
+    primary_stream_hook_state.defer_ambiguous_readonly_stencil = true;
+    GameVkDirect::SetPrimaryStreamHooks(
+        GameVkDirect::MakeWave5PrimaryStreamHooks(&primary_stream_hook_state));
 }
 
 Rasterizer::~Rasterizer() {
@@ -266,11 +280,16 @@ Rasterizer::~Rasterizer() {
             for (const GameVkDirect::SlotChunk& chunk : span.slot_chunks) {
                 GameVkDirect::DiscardChunk(chunk.first_slot, chunk.count);
             }
-            GameVkDirect::RecycleSecondary(span.owner, span.secondary_cmdbuf, 0);
+            GameVkDirect::RecyclePrimaryStreamDirect(span.owner, span.primary_stream,
+                                                     span.secondary_cmdbuf, 0);
         }
         pending_game_vk = {};
     }
+    if (GameVkDirect::GetPrimaryStreamHooks().user_data == &primary_stream_hook_state) {
+        GameVkDirect::SetPrimaryStreamHooks({});
+    }
     GameVkDirect::RecorderShutdown();
+    primary_fixup_pool.Shutdown();
     V2ReadyCeRing::Shutdown();
     V2Ready::Shutdown();
 }
@@ -734,8 +753,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     };
     const bool batch_is_primary =
         GameVkDirect::PrimaryWorkerStreamsEnabled() && !batch.spans.empty() &&
-        GameVkDirect::ResolveOwnerPrimaryStream(batch.spans[0].owner,
-                                                batch.spans[0].secondary_cmdbuf) != nullptr;
+        batch.spans[0].primary_stream != nullptr;
     bool retired_on_primary_submit = false;
     const auto execute_primary_batch = [&](bool initial_resume) {
         prepare_inline_occlusion_before_pass();
@@ -746,6 +764,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             scheduler.BeginRendering(batch.state);
             scheduler.EndRendering();
         }
+        const auto is_fixup_tick_free = [this](u64 tick) { return scheduler.IsFree(tick); };
         const auto flush_primary_slice = [&](u32 begin_idx, u32 end_idx) {
             if (begin_idx >= end_idx) {
                 return;
@@ -754,29 +773,36 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             streams.reserve(end_idx - begin_idx);
             u32 slice_computes = 0;
             for (u32 idx = begin_idx; idx < end_idx; ++idx) {
-                auto* const ws = GameVkDirect::ResolveOwnerPrimaryStream(
-                    batch.spans[idx].owner, batch.spans[idx].secondary_cmdbuf);
+                auto* const ws = batch.spans[idx].primary_stream;
                 if (ws != nullptr) {
                     streams.push_back(ws);
                     slice_computes += ws->compute_count;
                 }
             }
+            GameVkDirect::PrimaryFixupBatchToken fixup_token{};
             const GameVkDirect::PrimarySubmitPlan plan =
-                GameVkDirect::StitchPrimaryStreams(std::span<GameVkDirect::WorkerCommandStream* const>{
-                    streams.data(), streams.size()});
+                GameVkDirect::StitchPrimaryStreamsWithFixupPool(
+                    std::span<const GameVkDirect::WorkerCommandStream* const>{streams.data(),
+                                                                              streams.size()},
+                    primary_fixup_pool, is_fixup_tick_free, &fixup_token);
             GameVkDirect::NotePrimaryStreamsSubmitted(
                 u32(streams.size()), plan.merged_boundaries, plan.fixup_cbs_elided,
                 plan.fixup_cbs_used, slice_computes);
             if (!plan.submit_order.empty()) {
                 runtime.FlushBarriers();
                 scheduler.SubmitExternalPrimaryCommandBuffers(plan.submit_order);
+                if (!fixup_token.Empty()) {
+                    scheduler.DeferToSubmission(std::move(fixup_token));
+                }
                 for (u32 idx = begin_idx; idx < end_idx; ++idx) {
                     PendingGameVkSpan& sp = batch.spans[idx];
-                    GameVkDirect::DeferSpanRetire(scheduler, sp.owner, sp.secondary_cmdbuf,
-                                                  sp.slot_chunks, true,
-                                                  sp.occlusion_query_slots);
+                    GameVkDirect::DeferPrimarySpanRetire(scheduler, sp.owner, sp.primary_stream,
+                                                         sp.secondary_cmdbuf, sp.slot_chunks, true,
+                                                         sp.occlusion_query_slots);
                 }
                 scheduler.ResumeRendering(batch.state);
+            } else {
+                fixup_token.CompleteWithTick(0);
             }
             ingest_span_range_occlusion(begin_idx, end_idx);
         };
@@ -1052,18 +1078,14 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                 pending_game_vk.formats.sample_counts.depthStencilAttachmentSamples;
         const bool batch_primary =
             GameVkDirect::PrimaryWorkerStreamsEnabled() && !pending_game_vk.spans.empty() &&
-            GameVkDirect::ResolveOwnerPrimaryStream(
-                pending_game_vk.spans[0].owner,
-                pending_game_vk.spans[0].secondary_cmdbuf) != nullptr;
+            pending_game_vk.spans[0].primary_stream != nullptr;
         const bool span_primary = span.primary_stream != nullptr;
         const bool ok_primary_mode =
             (span_primary == batch_primary) &&
             (!span_primary || [&]() noexcept {
-                const auto* const first_ws = GameVkDirect::ResolveOwnerPrimaryStream(
-                    pending_game_vk.spans[0].owner,
-                    pending_game_vk.spans[0].secondary_cmdbuf);
-                return first_ws != nullptr &&
-                       first_ws->close_sig.CompatibleForSuspendResume(
+                const auto* const prev_ws = pending_game_vk.spans.back().primary_stream;
+                return prev_ws != nullptr &&
+                       prev_ws->close_sig.CompatibleForSuspendResume(
                            span.primary_stream->open_sig);
             }());
         const bool ok_basic =
@@ -1214,8 +1236,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                     }
                 }
             }
-            pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
-                                             std::move(span.slot_chunks),
+            pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.primary_stream,
+                                             span.owner, std::move(span.slot_chunks),
                                              std::move(span.ready_reads),
                                              std::move(span.occlusion_query_slots),
                                              std::move(span.occlusion_events),
@@ -1354,6 +1376,12 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     }
     GameVkDirect::PrimaryPassSignature live_primary_sig{};
     if (GameVkDirect::PrimaryWorkerStreamsEnabled()) {
+        const bool no_upscaler_redirect =
+            (upscaler == nullptr || !upscaler->Enabled() ||
+             (!upscaler->RasterScaling() && u32(upscaler->RedirectState()) == 0)) &&
+            (inf_taa_fsr == nullptr || !inf_taa_fsr->Enabled() ||
+             u32(inf_taa_fsr->RedirectState()) == 0);
+        primary_direct_target_dir_allowed.store(no_upscaler_redirect, std::memory_order_relaxed);
         live_primary_sig = BuildLivePrimaryPassSignature(
             texture_cache,
             std::span<const BoundTargetPair>{ctx.cb_descs.data(), ctx.cb_descs.size()},
@@ -1551,8 +1579,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                 }
             }
         }
-        pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.owner,
-                                         std::move(span.slot_chunks),
+        pending_game_vk.spans.push_back({span.secondary_cmdbuf, span.primary_stream,
+                                         span.owner, std::move(span.slot_chunks),
                                          std::move(span.ready_reads),
                                          std::move(span.occlusion_query_slots),
                                          std::move(span.occlusion_events),

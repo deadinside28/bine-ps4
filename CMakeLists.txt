@@ -919,3 +919,25 @@ target_include_directories(wave5-primary-worker-streams-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave5-primary-worker-streams-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 add_test(NAME wave5-primary-worker-streams-test COMMAND wave5-primary-worker-streams-test)
+
+add_executable(wave6-zero-overhead-primary-pool-test
+    tests/test_wave6_zero_overhead_primary_pool.cpp
+    gpu/render/worker_command_stream.cpp
+    gpu/render/target_view_directory.cpp
+    gpu/render/worker_inline_ops.cpp
+    gpu/render/compute_dispatch_cache.cpp
+    gpu/gcn/regs.cpp
+    gpu/memory/chunk_epoch.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_definitions(wave6-zero-overhead-primary-pool-test PRIVATE
+    BINE_COMPUTE_CACHE_STANDALONE_TEST)
+target_compile_options(wave6-zero-overhead-primary-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave6-zero-overhead-primary-pool-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)

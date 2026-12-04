@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
 #include "render/game_vk_recorder.h"
 
 #include <algorithm>
@@ -64,6 +65,7 @@ constexpr u32 kSpansPerStripe = 128;
 struct ReturnedCmd {
     vk::CommandBuffer cmd{};
     u64 retire_tick = 0;
+    WorkerCommandStream* primary_stream = nullptr;
 };
 
 /// Why an open span was closed: the breakdown Report prints tells a recording bottleneck (many
@@ -1357,5 +1359,89 @@ bool ReadDcb(u64 dcb_ptr, u64& beginptr, u64& endptr, u64& cmdptr) noexcept;
 bool ShadowSkipEnabled() noexcept;
 bool OnDemandAdmitEnabled() noexcept;
 u64 FetchWitnessSpec(const Shader::Gcn::FetchShaderData* fetch) noexcept;
+
+/// Wave 6 O(1) lock-free primary stream retirement helpers (bypass FindStreamByMainCb /
+/// TryRecycleByMainCb and slots_mutex_ while preserving std::weak_ptr<GameThreadCtx> safety).
+inline void RecyclePrimaryStreamDirect(GameThreadCtx* owner, WorkerCommandStream* primary_stream,
+                                       vk::CommandBuffer fallback_cmd, u64 retire_tick) noexcept {
+    if (primary_stream != nullptr) {
+        if (owner != nullptr && owner->primary_pool) {
+            owner->primary_pool->RecycleStream(primary_stream, retire_tick);
+            return;
+        }
+        if (primary_stream->owner_pool != nullptr) {
+            primary_stream->owner_pool->RecycleStream(primary_stream, retire_tick);
+            return;
+        }
+    }
+    RecycleSecondary(owner, fallback_cmd, retire_tick);
+}
+
+inline void DeferPrimarySpanRetire(Scheduler& scheduler, GameThreadCtx* owner,
+                                   WorkerCommandStream* primary_stream,
+                                   vk::CommandBuffer fallback_cmd,
+                                   std::span<const SlotChunk> chunks, bool at_submission,
+                                   std::span<const u32> occlusion_slots = {}) noexcept {
+    if (primary_stream == nullptr) {
+        DeferSpanRetire(scheduler, owner, fallback_cmd, chunks, at_submission, occlusion_slots);
+        return;
+    }
+    if (!at_submission && !Detail::SubmitTickEnabled()) {
+        const u64 tick = scheduler.CurrentTick();
+        for (const SlotChunk& chunk : chunks) {
+            TrackSubmittedRange(chunk.first_slot, chunk.count, tick);
+        }
+        Detail::TrackSubmittedOcclusionSlots(occlusion_slots, tick);
+        RecyclePrimaryStreamDirect(owner, primary_stream, fallback_cmd, tick);
+        return;
+    }
+    std::weak_ptr<GameThreadCtx> weak;
+    if (owner != nullptr) {
+        weak = owner->self;
+    }
+    if (SpanPoolOptEnabled() && chunks.size() <= 2 && occlusion_slots.empty()) {
+        struct InlinePrimaryRetire {
+            std::weak_ptr<GameThreadCtx> weak;
+            WorkerCommandStream* primary_stream = nullptr;
+            std::array<SlotChunk, 2> chunks{};
+            u32 count = 0;
+            void operator()(u64 tick) const noexcept {
+                for (u32 i = 0; i < count; ++i) {
+                    TrackSubmittedRange(chunks[i].first_slot, chunks[i].count, tick);
+                }
+                if (const std::shared_ptr<GameThreadCtx> alive = weak.lock()) {
+                    if (alive->primary_pool && primary_stream != nullptr) {
+                        alive->primary_pool->RecycleStream(primary_stream, tick);
+                    }
+                }
+            }
+        };
+        static_assert(sizeof(InlinePrimaryRetire) <= 48 &&
+                      std::is_nothrow_move_constructible_v<InlinePrimaryRetire>);
+        InlinePrimaryRetire inline_cb{
+            .weak = std::move(weak),
+            .primary_stream = primary_stream,
+            .count = u32(chunks.size()),
+        };
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            inline_cb.chunks[i] = chunks[i];
+        }
+        scheduler.DeferToSubmission(std::move(inline_cb));
+        return;
+    }
+    std::vector<SlotChunk> slots(chunks.begin(), chunks.end());
+    std::vector<u32> occ_slots(occlusion_slots.begin(), occlusion_slots.end());
+    scheduler.DeferToSubmission(
+        [weak = std::move(weak), primary_stream, fallback_cmd, slots = std::move(slots),
+         occ_slots = std::move(occ_slots)](u64 tick) {
+            for (const SlotChunk& chunk : slots) {
+                TrackSubmittedRange(chunk.first_slot, chunk.count, tick);
+            }
+            Detail::TrackSubmittedOcclusionSlots(occ_slots, tick);
+            if (const std::shared_ptr<GameThreadCtx> alive = weak.lock()) {
+                RecyclePrimaryStreamDirect(alive.get(), primary_stream, fallback_cmd, tick);
+            }
+        });
+}
 
 } // namespace Vulkan::GameVkDirect

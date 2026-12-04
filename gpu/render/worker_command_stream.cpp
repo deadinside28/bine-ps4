@@ -1,24 +1,42 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Wave 5 Task 3: Parallel primary WorkerCommandStream implementation, SUSPENDING/RESUMING stitching,
-// heap-backed WorkerPrimaryPool, and direct compute in stream for the bine-ps4 translation layer.
+// Wave 5 Task 3 + Wave 6 Task 1: Zero-overhead parallel primary WorkerCommandStream implementation,
+// lazy PrimaryFixupPool, batched epoch VkCommandPool pages, lock-free O(1) stream retirement, and
+// TargetViewDirectory / WorkerInlineOps integration for the bine-ps4 translation layer.
 
 #include "render/worker_command_stream.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 #include "memory/chunk_epoch.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan::GameVkDirect {
 
+struct PrimaryFixupPoolPage {
+    vk::UniqueCommandPool owned_pool{};
+    vk::CommandPool pool{};
+    std::array<vk::CommandBuffer, PrimaryFixupPool::kFixupsPerPage> cbs{};
+    u32 cursor = 0;
+    bool dirty = false;
+    std::atomic<u32> pending_submissions{0};
+    std::atomic<u64> max_retire_tick{0};
+};
+
+static_assert(sizeof(PrimaryFixupBatchToken) <= 48 &&
+                  std::is_nothrow_move_constructible_v<PrimaryFixupBatchToken>,
+              "PrimaryFixupBatchToken must fit in Scheduler::DeferToSubmission 48B SBO");
+
 namespace {
 
 std::atomic<u32> g_env_epoch{1};
 std::atomic<u8> g_cached_primary_streams{0xFFu};
 std::atomic<u8> g_cached_primary_compute{0xFFu};
+std::atomic<u8> g_cached_primary_pool_batched{0xFFu};
 
 bool ReadPrimaryStreamsEnvUncached() noexcept {
     return bb_env_on("BB_PRIMARY_WORKER_STREAMS") != 0;
@@ -28,11 +46,110 @@ bool ReadPrimaryComputeEnvUncached() noexcept {
     return bb_env_on("BB_PRIMARY_STREAM_COMPUTE") != 0;
 }
 
-std::mutex g_hooks_mutex;
+bool ReadPrimaryPoolBatchedEnvUncached() noexcept {
+#if defined(BINE_PRIMARY_STREAM_STANDALONE_TEST)
+    return bb_env_on("BB_PRIMARY_POOL_BATCHED") != 0;
+#else
+    return !bb_env_off("BB_PRIMARY_POOL_BATCHED");
+#endif
+}
+
+// Lock-free seqlock for PrimaryStreamHooks (0 mutexes on GXWorker hot path).
+std::atomic<u64> g_hooks_seq{0}; // even = stable, odd = writer active
 PrimaryStreamHooks g_hooks{};
 
-// Lock-free seqlock directory of recently resolved guest RT pass signatures so standalone Task 3
-// resolves PrimaryPassSignature on worker threads even before Task 2's TargetViewDirectory is wired.
+// Self-contained GCN -> Vulkan target format tables matching GcnToVk::TrySurfaceFormat /
+// GcnToVk::TryDepthFormat so worker lookups never depend on TextureCache locks.
+struct GcnSurfaceFmtPair {
+    Gcn::DataFormat data;
+    Gcn::NumberFormat num;
+    vk::Format vk_fmt;
+};
+
+constexpr auto kGcnColorTargetFormatIndex = [] {
+    using D = Gcn::DataFormat;
+    using N = Gcn::NumberFormat;
+    using F = vk::Format;
+
+    std::array<std::array<vk::Format, 16>, 64> idx{};
+    for (auto& row : idx) {
+        row.fill(F::eUndefined);
+    }
+    const auto add = [&](D d, N n, F f) {
+        idx[static_cast<u32>(d) & 63u][static_cast<u32>(n) & 15u] = f;
+    };
+
+    add(D::Format8, N::Unorm, F::eR8Unorm);
+    add(D::Format8, N::Snorm, F::eR8Snorm);
+    add(D::Format8, N::Uint, F::eR8Uint);
+    add(D::Format8, N::Sint, F::eR8Sint);
+    add(D::Format8, N::Srgb, F::eR8Srgb);
+
+    add(D::Format16, N::Unorm, F::eR16Unorm);
+    add(D::Format16, N::Snorm, F::eR16Snorm);
+    add(D::Format16, N::Uint, F::eR16Uint);
+    add(D::Format16, N::Sint, F::eR16Sint);
+    add(D::Format16, N::Float, F::eR16Sfloat);
+
+    add(D::Format8_8, N::Unorm, F::eR8G8Unorm);
+    add(D::Format8_8, N::Snorm, F::eR8G8Snorm);
+    add(D::Format8_8, N::Uint, F::eR8G8Uint);
+    add(D::Format8_8, N::Sint, F::eR8G8Sint);
+    add(D::Format8_8, N::Srgb, F::eR8G8Srgb);
+
+    add(D::Format32, N::Uint, F::eR32Uint);
+    add(D::Format32, N::Sint, F::eR32Sint);
+    add(D::Format32, N::Float, F::eR32Sfloat);
+
+    add(D::Format16_16, N::Unorm, F::eR16G16Unorm);
+    add(D::Format16_16, N::Snorm, F::eR16G16Snorm);
+    add(D::Format16_16, N::Uint, F::eR16G16Uint);
+    add(D::Format16_16, N::Sint, F::eR16G16Sint);
+    add(D::Format16_16, N::Float, F::eR16G16Sfloat);
+
+    add(D::Format10_11_11, N::Float, F::eB10G11R11UfloatPack32);
+
+    add(D::Format2_10_10_10, N::Unorm, F::eA2B10G10R10UnormPack32);
+    add(D::Format2_10_10_10, N::Snorm, F::eA2B10G10R10SnormPack32);
+    add(D::Format2_10_10_10, N::Uint, F::eA2B10G10R10UintPack32);
+    add(D::Format2_10_10_10, N::Sint, F::eA2B10G10R10SintPack32);
+
+    add(D::Format8_8_8_8, N::Unorm, F::eR8G8B8A8Unorm);
+    add(D::Format8_8_8_8, N::Snorm, F::eR8G8B8A8Snorm);
+    add(D::Format8_8_8_8, N::Uint, F::eR8G8B8A8Uint);
+    add(D::Format8_8_8_8, N::Sint, F::eR8G8B8A8Sint);
+    add(D::Format8_8_8_8, N::Srgb, F::eR8G8B8A8Srgb);
+
+    add(D::Format32_32, N::Uint, F::eR32G32Uint);
+    add(D::Format32_32, N::Sint, F::eR32G32Sint);
+    add(D::Format32_32, N::Float, F::eR32G32Sfloat);
+
+    add(D::Format16_16_16_16, N::Unorm, F::eR16G16B16A16Unorm);
+    add(D::Format16_16_16_16, N::Snorm, F::eR16G16B16A16Snorm);
+    add(D::Format16_16_16_16, N::Uint, F::eR16G16B16A16Uint);
+    add(D::Format16_16_16_16, N::Sint, F::eR16G16B16A16Sint);
+    add(D::Format16_16_16_16, N::SnormNz, F::eR16G16B16A16Snorm);
+    add(D::Format16_16_16_16, N::Float, F::eR16G16B16A16Sfloat);
+
+    add(D::Format32_32_32, N::Uint, F::eR32G32B32Uint);
+    add(D::Format32_32_32, N::Sint, F::eR32G32B32Sint);
+    add(D::Format32_32_32, N::Float, F::eR32G32B32Sfloat);
+
+    add(D::Format32_32_32_32, N::Uint, F::eR32G32B32A32Uint);
+    add(D::Format32_32_32_32, N::Sint, F::eR32G32B32A32Sint);
+    add(D::Format32_32_32_32, N::Float, F::eR32G32B32A32Sfloat);
+
+    add(D::Format5_6_5, N::Unorm, F::eR5G6B5UnormPack16);
+    add(D::Format1_5_5_5, N::Unorm, F::eA1R5G5B5UnormPack16);
+    add(D::Format5_5_5_1, N::Unorm, F::eR5G5B5A1UnormPack16);
+    add(D::Format4_4_4_4, N::Unorm, F::eB4G4R4A4UnormPack16);
+    add(D::Format5_9_9_9, N::Float, F::eE5B9G9R9UfloatPack32);
+
+    return idx;
+}();
+
+// Lock-free seqlock directory of recently resolved guest RT pass signatures used as fallback
+// when BB_TARGET_VIEW_DIR=0, targets are scaled/redirected, or TargetViewDirectory misses.
 constexpr std::size_t kPassDirSlots = 64;
 
 struct PassSignatureDirSlot {
@@ -79,7 +196,6 @@ std::array<PassSignatureDirSlot, kPassDirSlots> g_pass_dir{};
             (u64(regs.depth_buffer.stencil_info.format) << 8) |
             u64(regs.depth_buffer.z_info.num_samples));
         mix((u64(regs.depth_view.slice_start) << 16) | u64(regs.depth_view.slice_max));
-        // Writable vs read-only depth/stencil layout affects PrimaryAttachmentDesc::layout.
         const bool dw = regs.depth_control.depth_enable && regs.depth_control.depth_write_enable &&
                         !regs.depth_render_control.depth_clear_enable;
         mix(dw ? 1ull : 0ull);
@@ -209,6 +325,194 @@ struct PrimaryTelemetry {
 };
 
 PrimaryTelemetry g_telemetry{};
+std::atomic<u64> g_synthetic_fixup_seq{1};
+
+[[nodiscard]] vk::CommandBuffer NextSyntheticFixupHandle() noexcept {
+    const u64 seq = g_synthetic_fixup_seq.fetch_add(1u, std::memory_order_relaxed);
+    const std::uintptr_t raw = 0x5736F1000000ull + (seq * 0x100ull);
+    return vk::CommandBuffer{reinterpret_cast<VkCommandBuffer>(raw)};
+}
+
+[[nodiscard]] u32 HashCbHandle(VkCommandBuffer cb) noexcept {
+    u64 h = reinterpret_cast<std::uintptr_t>(cb) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 32;
+    return static_cast<u32>(h);
+}
+
+[[nodiscard]] PrimarySubmitPlan StitchPrimaryStreamsImpl(
+    std::span<const WorkerCommandStream* const> streams,
+    const PrimaryInitialPassState& initial_pass, PrimaryFixupPool* fixup_pool,
+    const PrimaryFixupPool::IsTickFreeFn* is_tick_free,
+    PrimaryFixupBatchToken* out_batch_token) {
+    PrimarySubmitPlan plan{};
+    if (streams.empty() && !initial_pass.active) {
+        return plan;
+    }
+    plan.submit_order.reserve(streams.size() * 2u + 2u);
+
+    std::vector<u8> hoisted_prologues(streams.size(), 0u);
+
+    bool chain_open = initial_pass.active &&
+                      (bool(initial_pass.suspend_fixup_cb) || fixup_pool != nullptr);
+    bool chain_from_initial = chain_open;
+    PrimaryPassSignature active_sig = initial_pass.sig;
+    const WorkerCommandStream* pending_suspend_stream = nullptr;
+
+    const auto emit_resume_fixup = [&](const WorkerCommandStream& cur) {
+        if (fixup_pool != nullptr) {
+            const vk::CommandBuffer cb =
+                fixup_pool->AcquireFixupCb(is_tick_free ? *is_tick_free : PrimaryFixupPool::IsTickFreeFn{},
+                                           out_batch_token);
+            if (cb && RecordResumeFixup(cb, cur.open_sig, true)) {
+                fixup_pool->NoteLazyFixupRecorded();
+                plan.lazy_fixups.push_back(
+                    PrimaryFixupEntry{.cb = cb, .is_resume = true, .sig = cur.open_sig});
+                plan.submit_order.push_back(cb);
+                ++plan.fixup_cbs_used;
+            }
+            return;
+        }
+        if (cur.resume_fixup_cb) {
+            plan.submit_order.push_back(cur.resume_fixup_cb);
+            ++plan.fixup_cbs_used;
+            return;
+        }
+        const vk::CommandBuffer synth = NextSyntheticFixupHandle();
+        plan.lazy_fixups.push_back(
+            PrimaryFixupEntry{.cb = synth, .is_resume = true, .sig = cur.open_sig});
+        plan.submit_order.push_back(synth);
+        ++plan.fixup_cbs_used;
+    };
+
+    const auto close_open_chain = [&]() {
+        if (!chain_open) {
+            return;
+        }
+        if (chain_from_initial && initial_pass.suspend_fixup_cb) {
+            plan.submit_order.push_back(initial_pass.suspend_fixup_cb);
+            ++plan.fixup_cbs_used;
+        } else if (fixup_pool != nullptr) {
+            const vk::CommandBuffer cb =
+                fixup_pool->AcquireFixupCb(is_tick_free ? *is_tick_free : PrimaryFixupPool::IsTickFreeFn{},
+                                           out_batch_token);
+            if (cb && RecordSuspendFixup(cb, active_sig, true)) {
+                fixup_pool->NoteLazyFixupRecorded();
+                plan.lazy_fixups.push_back(
+                    PrimaryFixupEntry{.cb = cb, .is_resume = false, .sig = active_sig});
+                plan.submit_order.push_back(cb);
+                ++plan.fixup_cbs_used;
+            }
+        } else if (pending_suspend_stream != nullptr &&
+                   pending_suspend_stream->suspend_fixup_cb) {
+            plan.submit_order.push_back(pending_suspend_stream->suspend_fixup_cb);
+            ++plan.fixup_cbs_used;
+        } else {
+            const vk::CommandBuffer synth = NextSyntheticFixupHandle();
+            plan.lazy_fixups.push_back(
+                PrimaryFixupEntry{.cb = synth, .is_resume = false, .sig = active_sig});
+            plan.submit_order.push_back(synth);
+            ++plan.fixup_cbs_used;
+        }
+        chain_open = false;
+        chain_from_initial = false;
+        pending_suspend_stream = nullptr;
+    };
+
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        const WorkerCommandStream* const cur = streams[i];
+        if (cur == nullptr) {
+            continue;
+        }
+        const bool cur_has_unhoisted_prologue =
+            cur->has_prologue && !hoisted_prologues[i] && bool(cur->prologue_cb);
+
+        // Stream carrying only a prologue CB (no graphics main_cb): close any open pass first.
+        if (!cur->main_cb) {
+            if (cur_has_unhoisted_prologue) {
+                close_open_chain();
+                plan.submit_order.push_back(cur->prologue_cb);
+                hoisted_prologues[i] = 1u;
+            }
+            continue;
+        }
+
+        const bool cur_can_resume = cur->starts_resuming;
+        const bool cur_can_suspend = cur->ends_suspending;
+
+        const bool can_merge = chain_open && cur_can_resume && !cur_has_unhoisted_prologue &&
+                               active_sig.CompatibleForSuspendResume(cur->open_sig) &&
+                               active_sig.RadvFastMergeEligible() &&
+                               cur->open_sig.RadvFastMergeEligible();
+
+        if (can_merge) {
+            // Both prev's suspend fixup and cur's resume fixup are elided without ever recording
+            // them: Mesa RADV merges prev->main_cb and cur->main_cb into one hardware render pass.
+            ++plan.merged_boundaries;
+            plan.fixup_cbs_elided += 2u;
+            plan.submit_order.push_back(cur->main_cb);
+        } else {
+            close_open_chain();
+
+            if (cur_has_unhoisted_prologue) {
+                plan.submit_order.push_back(cur->prologue_cb);
+                hoisted_prologues[i] = 1u;
+            }
+
+            // Lookahead hoist (vkd3d-proton command.c:24188-24230): hoist subsequent explicitly
+            // hazard-free `prologue_cb`s belonging to streams that will merge into this chain
+            // ahead of the opening resume fixup so they do not split the hardware render pass.
+            if (cur_can_suspend && cur->close_sig.RadvFastMergeEligible()) {
+                PrimaryPassSignature lookahead_sig = cur->close_sig;
+                for (std::size_t j = i + 1; j < streams.size(); ++j) {
+                    const WorkerCommandStream* const next = streams[j];
+                    if (next == nullptr) {
+                        continue;
+                    }
+                    if (!next->main_cb || !next->starts_resuming) {
+                        break;
+                    }
+                    if (next->has_prologue && next->prologue_cb && !next->prologue_hoistable) {
+                        break;
+                    }
+                    if (!lookahead_sig.CompatibleForSuspendResume(next->open_sig) ||
+                        !lookahead_sig.RadvFastMergeEligible() ||
+                        !next->open_sig.RadvFastMergeEligible()) {
+                        break;
+                    }
+                    if (next->has_prologue && next->prologue_hoistable && next->prologue_cb &&
+                        !hoisted_prologues[j]) {
+                        plan.submit_order.push_back(next->prologue_cb);
+                        hoisted_prologues[j] = 1u;
+                    }
+                    if (!next->ends_suspending || !next->close_sig.RadvFastMergeEligible()) {
+                        break;
+                    }
+                    lookahead_sig = next->close_sig;
+                }
+            }
+
+            if (cur_can_resume) {
+                emit_resume_fixup(*cur);
+            }
+            plan.submit_order.push_back(cur->main_cb);
+        }
+
+        if (cur_can_suspend) {
+            chain_open = true;
+            chain_from_initial = false;
+            active_sig = cur->close_sig;
+            pending_suspend_stream = cur;
+        } else {
+            chain_open = false;
+            chain_from_initial = false;
+            pending_suspend_stream = nullptr;
+        }
+    }
+
+    // Strict Vulkan 1.3 VUID guarantee: never leave a render pass suspended across vkQueueSubmit.
+    close_open_chain();
+    return plan;
+}
 
 } // namespace
 
@@ -218,6 +522,8 @@ void RefreshPrimaryStreamEnvForTest() noexcept {
                                    std::memory_order_release);
     g_cached_primary_compute.store(ReadPrimaryComputeEnvUncached() ? 1u : 0u,
                                    std::memory_order_release);
+    g_cached_primary_pool_batched.store(ReadPrimaryPoolBatchedEnvUncached() ? 1u : 0u,
+                                        std::memory_order_release);
     g_env_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
@@ -237,6 +543,43 @@ bool PrimaryStreamComputeEnabled() noexcept {
         g_cached_primary_compute.store(v, std::memory_order_release);
     }
     return v != 0u;
+}
+
+bool PrimaryPoolBatchedEnabled() noexcept {
+    u8 v = g_cached_primary_pool_batched.load(std::memory_order_acquire);
+    if (v == 0xFFu) [[unlikely]] {
+        v = ReadPrimaryPoolBatchedEnvUncached() ? 1u : 0u;
+        g_cached_primary_pool_batched.store(v, std::memory_order_release);
+    }
+    return v != 0u;
+}
+
+vk::Format TryGcnColorTargetFormat(Gcn::DataFormat data_format,
+                                   Gcn::NumberFormat num_format) noexcept {
+    return kGcnColorTargetFormatIndex[static_cast<u32>(data_format) & 63u]
+                                     [static_cast<u32>(num_format) & 15u];
+}
+
+vk::Format TryGcnDepthTargetFormat(Gcn::DepthBuffer::ZFormat z_format,
+                                   Gcn::DepthBuffer::StencilFormat stencil_format) noexcept {
+    using Z = Gcn::DepthBuffer::ZFormat;
+    using S = Gcn::DepthBuffer::StencilFormat;
+    if (z_format == Z::Invalid && stencil_format == S::Stencil8) {
+        return vk::Format::eD32SfloatS8Uint;
+    }
+    if (z_format == Z::Z16 && stencil_format == S::Invalid) {
+        return vk::Format::eD16Unorm;
+    }
+    if (z_format == Z::Z16 && stencil_format == S::Stencil8) {
+        return vk::Format::eD16UnormS8Uint;
+    }
+    if (z_format == Z::Z32Float && stencil_format == S::Invalid) {
+        return vk::Format::eD32Sfloat;
+    }
+    if (z_format == Z::Z32Float && stencil_format == S::Stencil8) {
+        return vk::Format::eD32SfloatS8Uint;
+    }
+    return vk::Format::eUndefined;
 }
 
 bool PrimaryPassSignature::CompatibleForSuspendResume(
@@ -297,134 +640,196 @@ bool PrimaryPassSignature::RadvFastMergeEligible() const noexcept {
     return any_active;
 }
 
-PrimarySubmitPlan StitchPrimaryStreams(std::span<const WorkerCommandStream* const> streams,
-                                       const PrimaryInitialPassState& initial_pass) {
-    PrimarySubmitPlan plan{};
-    if (streams.empty() && !initial_pass.active) {
-        return plan;
+// ---------------------------------------------------------------------------
+// PrimaryFixupBatchToken & PrimaryFixupPool
+// ---------------------------------------------------------------------------
+
+void PrimaryFixupBatchToken::AddPage(const std::shared_ptr<PrimaryFixupPoolPage>& page) noexcept {
+    if (!page) {
+        return;
     }
-    plan.submit_order.reserve(streams.size() * 2u + 2u);
-
-    std::vector<u8> hoisted_prologues(streams.size(), 0u);
-
-    bool chain_open = initial_pass.active && bool(initial_pass.suspend_fixup_cb);
-    PrimaryPassSignature active_sig = initial_pass.sig;
-    vk::CommandBuffer pending_suspend_fixup =
-        chain_open ? initial_pass.suspend_fixup_cb : vk::CommandBuffer{};
-
-    const auto close_open_chain = [&]() {
-        if (!chain_open) {
+    for (const auto& wp : inline_pages_) {
+        if (wp.lock().get() == page.get()) {
             return;
         }
-        if (pending_suspend_fixup) {
-            plan.submit_order.push_back(pending_suspend_fixup);
-            ++plan.fixup_cbs_used;
-        }
-        chain_open = false;
-        pending_suspend_fixup = vk::CommandBuffer{};
-    };
-
-    for (std::size_t i = 0; i < streams.size(); ++i) {
-        const WorkerCommandStream* const cur = streams[i];
-        if (cur == nullptr) {
-            continue;
-        }
-        const bool cur_has_unhoisted_prologue =
-            cur->has_prologue && !hoisted_prologues[i] && bool(cur->prologue_cb);
-
-        // Stream carrying only a prologue CB (no graphics main_cb): close any open pass first.
-        if (!cur->main_cb) {
-            if (cur_has_unhoisted_prologue) {
-                close_open_chain();
-                plan.submit_order.push_back(cur->prologue_cb);
-                hoisted_prologues[i] = 1u;
+    }
+    if (overflow_pages_) {
+        for (const auto& wp : *overflow_pages_) {
+            if (wp.lock().get() == page.get()) {
+                return;
             }
-            continue;
-        }
-
-        const bool cur_can_resume = cur->starts_resuming && bool(cur->resume_fixup_cb);
-        const bool cur_can_suspend = cur->ends_suspending && bool(cur->suspend_fixup_cb);
-
-        const bool can_merge = chain_open && cur_can_resume && !cur_has_unhoisted_prologue &&
-                               active_sig.CompatibleForSuspendResume(cur->open_sig) &&
-                               active_sig.RadvFastMergeEligible() &&
-                               cur->open_sig.RadvFastMergeEligible();
-
-        if (can_merge) {
-            // Both prev->suspend_fixup_cb and cur->resume_fixup_cb are elided: Mesa RADV merges
-            // prev->main_cb and cur->main_cb into one hardware render pass with zero CB/DB flush.
-            ++plan.merged_boundaries;
-            plan.fixup_cbs_elided += 2u;
-            plan.submit_order.push_back(cur->main_cb);
-        } else {
-            // Close any previously suspended pass before prologue commands or a new pass begins.
-            close_open_chain();
-
-            if (cur_has_unhoisted_prologue) {
-                plan.submit_order.push_back(cur->prologue_cb);
-                hoisted_prologues[i] = 1u;
-            }
-
-            // Lookahead hoist (vkd3d-proton command.c:24188-24230): hoist subsequent explicitly
-            // hazard-free `prologue_cb`s belonging to streams that will merge into this chain
-            // ahead of `cur->resume_fixup_cb` so they do not split the hardware render pass.
-            if (cur_can_suspend && cur->close_sig.RadvFastMergeEligible()) {
-                PrimaryPassSignature lookahead_sig = cur->close_sig;
-                for (std::size_t j = i + 1; j < streams.size(); ++j) {
-                    const WorkerCommandStream* const next = streams[j];
-                    if (next == nullptr) {
-                        continue;
-                    }
-                    if (!next->main_cb || !next->starts_resuming || !next->resume_fixup_cb) {
-                        break;
-                    }
-                    if (next->has_prologue && next->prologue_cb && !next->prologue_hoistable) {
-                        break;
-                    }
-                    if (!lookahead_sig.CompatibleForSuspendResume(next->open_sig) ||
-                        !lookahead_sig.RadvFastMergeEligible() ||
-                        !next->open_sig.RadvFastMergeEligible()) {
-                        break;
-                    }
-                    if (next->has_prologue && next->prologue_hoistable && next->prologue_cb &&
-                        !hoisted_prologues[j]) {
-                        plan.submit_order.push_back(next->prologue_cb);
-                        hoisted_prologues[j] = 1u;
-                    }
-                    if (!next->ends_suspending || !next->suspend_fixup_cb ||
-                        !next->close_sig.RadvFastMergeEligible()) {
-                        break;
-                    }
-                    lookahead_sig = next->close_sig;
-                }
-            }
-
-            if (cur_can_resume) {
-                plan.submit_order.push_back(cur->resume_fixup_cb);
-                ++plan.fixup_cbs_used;
-            }
-            plan.submit_order.push_back(cur->main_cb);
-        }
-
-        if (cur_can_suspend) {
-            chain_open = true;
-            active_sig = cur->close_sig;
-            pending_suspend_fixup = cur->suspend_fixup_cb;
-        } else {
-            chain_open = false;
-            pending_suspend_fixup = vk::CommandBuffer{};
         }
     }
+    page->pending_submissions.fetch_add(1u, std::memory_order_acq_rel);
+    for (auto& wp : inline_pages_) {
+        if (wp.expired()) {
+            wp = page;
+            return;
+        }
+    }
+    if (!overflow_pages_) {
+        overflow_pages_ = std::make_unique<std::vector<std::weak_ptr<PrimaryFixupPoolPage>>>();
+    }
+    overflow_pages_->push_back(page);
+}
 
-    // Strict Vulkan 1.3 VUID guarantee: never leave a render pass suspended across vkQueueSubmit.
-    close_open_chain();
-    return plan;
+void PrimaryFixupBatchToken::CompleteWithTick(u64 retire_tick) noexcept {
+    const auto finish_page = [&](std::weak_ptr<PrimaryFixupPoolPage>& wp) noexcept {
+        if (const std::shared_ptr<PrimaryFixupPoolPage> p = wp.lock()) {
+            u64 prev = p->max_retire_tick.load(std::memory_order_relaxed);
+            while (retire_tick > prev &&
+                   !p->max_retire_tick.compare_exchange_weak(
+                       prev, retire_tick, std::memory_order_release, std::memory_order_relaxed)) {}
+            p->pending_submissions.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        wp.reset();
+    };
+    finish_page(inline_pages_[0]);
+    finish_page(inline_pages_[1]);
+    if (overflow_pages_) {
+        for (auto& wp : *overflow_pages_) {
+            finish_page(wp);
+        }
+        overflow_pages_.reset();
+    }
+}
+
+PrimaryFixupPool::PrimaryFixupPool(vk::Device device, u32 queue_family_index) noexcept
+    : device_{device},
+      queue_family_index_{queue_family_index},
+      synthetic_handles_{!bool(device)} {}
+
+PrimaryFixupPool::~PrimaryFixupPool() {
+    Shutdown();
+}
+
+bool PrimaryFixupPool::AllocateNewPage() noexcept {
+    auto page = std::make_shared<PrimaryFixupPoolPage>();
+    if (synthetic_handles_) {
+        const std::uintptr_t raw_pool = 0x573680000000ull + ((next_synthetic_id_++) * 0x100ull);
+        page->pool = vk::CommandPool{std::bit_cast<VkCommandPool>(raw_pool)};
+        for (u32 i = 0; i < kFixupsPerPage; ++i) {
+            const std::uintptr_t raw_cb = 0x573600000000ull + ((next_synthetic_id_++) * 0x100ull);
+            page->cbs[i] = vk::CommandBuffer{reinterpret_cast<VkCommandBuffer>(raw_cb)};
+        }
+    } else {
+        const vk::CommandPoolCreateInfo pool_ci{
+            .flags = vk::CommandPoolCreateFlagBits::eTransient,
+            .queueFamilyIndex = queue_family_index_,
+        };
+        auto created_pool = device_.createCommandPoolUnique(pool_ci);
+        if (created_pool.result != vk::Result::eSuccess || !created_pool.value) {
+            return false;
+        }
+        const vk::CommandBufferAllocateInfo alloc_ci{
+            .commandPool = *created_pool.value,
+            .level = vk::CommandBufferLevel::ePrimary,
+            .commandBufferCount = kFixupsPerPage,
+        };
+        auto cbs = device_.allocateCommandBuffers(alloc_ci);
+        if (cbs.result != vk::Result::eSuccess || cbs.value.size() != kFixupsPerPage) {
+            return false;
+        }
+        page->owned_pool = std::move(created_pool.value);
+        page->pool = *page->owned_pool;
+        for (u32 i = 0; i < kFixupsPerPage; ++i) {
+            page->cbs[i] = cbs.value[i];
+        }
+    }
+    all_pages_.push_back(page);
+    active_page_ = std::move(page);
+    return true;
+}
+
+void PrimaryFixupPool::DrainRetired(const IsTickFreeFn& is_tick_free) noexcept {
+    std::size_t write_idx = 0;
+    for (std::size_t i = 0; i < in_flight_pages_.size(); ++i) {
+        std::shared_ptr<PrimaryFixupPoolPage>& page = in_flight_pages_[i];
+        if (page->pending_submissions.load(std::memory_order_acquire) != 0u) {
+            if (write_idx != i) {
+                in_flight_pages_[write_idx] = std::move(page);
+            }
+            ++write_idx;
+            continue;
+        }
+        const u64 max_tick = page->max_retire_tick.load(std::memory_order_acquire);
+        const bool free_now = max_tick == 0 || !is_tick_free || is_tick_free(max_tick);
+        if (free_now) {
+            if (page->dirty) {
+                if (!synthetic_handles_ && device_ && page->pool) {
+                    (void)device_.resetCommandPool(page->pool, {});
+                }
+                ++pool_reset_count_;
+                page->dirty = false;
+            }
+            page->cursor = 0;
+            page->max_retire_tick.store(0, std::memory_order_relaxed);
+            free_pages_.push_back(std::move(page));
+        } else {
+            if (write_idx != i) {
+                in_flight_pages_[write_idx] = std::move(page);
+            }
+            ++write_idx;
+        }
+    }
+    in_flight_pages_.resize(write_idx);
+}
+
+vk::CommandBuffer PrimaryFixupPool::AcquireFixupCb(const IsTickFreeFn& is_tick_free,
+                                                   PrimaryFixupBatchToken* batch_token) noexcept {
+    if (!active_page_ || active_page_->cursor >= kFixupsPerPage) {
+        if (active_page_) {
+            in_flight_pages_.push_back(std::move(active_page_));
+        }
+        if (free_pages_.empty()) {
+            DrainRetired(is_tick_free);
+        }
+        if (!free_pages_.empty()) {
+            active_page_ = std::move(free_pages_.back());
+            free_pages_.pop_back();
+        } else if (!AllocateNewPage()) {
+            return vk::CommandBuffer{};
+        }
+    }
+    active_page_->dirty = true;
+    if (batch_token != nullptr) {
+        batch_token->AddPage(active_page_);
+    }
+    const vk::CommandBuffer cb = active_page_->cbs[active_page_->cursor++];
+    if (active_page_->cursor >= kFixupsPerPage) {
+        in_flight_pages_.push_back(std::move(active_page_));
+    }
+    return cb;
+}
+
+void PrimaryFixupPool::Shutdown() noexcept {
+    active_page_.reset();
+    free_pages_.clear();
+    in_flight_pages_.clear();
+    all_pages_.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Stitching & VUID Validation
+// ---------------------------------------------------------------------------
+
+PrimarySubmitPlan StitchPrimaryStreams(std::span<const WorkerCommandStream* const> streams,
+                                       const PrimaryInitialPassState& initial_pass) {
+    return StitchPrimaryStreamsImpl(streams, initial_pass, nullptr, nullptr, nullptr);
+}
+
+PrimarySubmitPlan StitchPrimaryStreamsWithFixupPool(
+    std::span<const WorkerCommandStream* const> streams, PrimaryFixupPool& fixup_pool,
+    const PrimaryFixupPool::IsTickFreeFn& is_tick_free, PrimaryFixupBatchToken* out_batch_token,
+    const PrimaryInitialPassState& initial_pass) {
+    return StitchPrimaryStreamsImpl(streams, initial_pass, &fixup_pool, &is_tick_free,
+                                    out_batch_token);
 }
 
 bool ValidatePrimarySubmitPlanVuid(std::span<const WorkerCommandStream* const> streams,
                                    const PrimarySubmitPlan& plan,
                                    const PrimaryInitialPassState& initial_pass) noexcept {
-    bool suspended = initial_pass.active && bool(initial_pass.suspend_fixup_cb);
+    bool suspended = initial_pass.active;
     PrimaryPassSignature suspended_sig = initial_pass.sig;
 
     for (const vk::CommandBuffer cb : plan.submit_order) {
@@ -432,11 +837,31 @@ bool ValidatePrimarySubmitPlanVuid(std::span<const WorkerCommandStream* const> s
             return false;
         }
         bool matched = false;
-        if (initial_pass.active && cb == initial_pass.suspend_fixup_cb) {
+        if (initial_pass.active && initial_pass.suspend_fixup_cb &&
+            cb == initial_pass.suspend_fixup_cb) {
             if (!suspended || !suspended_sig.CompatibleForSuspendResume(initial_pass.sig)) {
                 return false;
             }
             suspended = false;
+            matched = true;
+        }
+        for (std::size_t k = 0; !matched && k < plan.lazy_fixups.size(); ++k) {
+            const PrimaryFixupEntry& fx = plan.lazy_fixups[k];
+            if (cb != fx.cb) {
+                continue;
+            }
+            if (fx.is_resume) {
+                if (suspended) {
+                    return false;
+                }
+                suspended = true;
+                suspended_sig = fx.sig;
+            } else {
+                if (!suspended || !suspended_sig.CompatibleForSuspendResume(fx.sig)) {
+                    return false;
+                }
+                suspended = false;
+            }
             matched = true;
         }
         for (std::size_t i = 0; !matched && i < streams.size(); ++i) {
@@ -444,20 +869,19 @@ bool ValidatePrimarySubmitPlanVuid(std::span<const WorkerCommandStream* const> s
             if (s == nullptr) {
                 continue;
             }
-            if (s->has_prologue && cb == s->prologue_cb) {
-                // Prologue commands (DMA / barriers / compute) must never run inside a suspended pass.
+            if (s->has_prologue && s->prologue_cb && cb == s->prologue_cb) {
                 if (suspended) {
                     return false;
                 }
                 matched = true;
-            } else if (cb == s->resume_fixup_cb) {
+            } else if (s->resume_fixup_cb && cb == s->resume_fixup_cb) {
                 if (suspended) {
                     return false;
                 }
                 suspended = true;
                 suspended_sig = s->open_sig;
                 matched = true;
-            } else if (cb == s->main_cb) {
+            } else if (s->main_cb && cb == s->main_cb) {
                 if (s->starts_resuming) {
                     if (!suspended || !suspended_sig.CompatibleForSuspendResume(s->open_sig)) {
                         return false;
@@ -470,7 +894,7 @@ bool ValidatePrimarySubmitPlanVuid(std::span<const WorkerCommandStream* const> s
                     suspended_sig = s->close_sig;
                 }
                 matched = true;
-            } else if (cb == s->suspend_fixup_cb) {
+            } else if (s->suspend_fixup_cb && cb == s->suspend_fixup_cb) {
                 if (!suspended || !suspended_sig.CompatibleForSuspendResume(s->close_sig)) {
                     return false;
                 }
@@ -537,7 +961,9 @@ bool BeginPrimaryStreamRendering(WorkerCommandStream& stream,
         return false;
     }
     const PrimaryStreamHooks hooks = GetPrimaryStreamHooks();
-    if (hooks.emit_prologue_ops != nullptr && stream.prologue_cb && !stream.prologue_recording) {
+    if (hooks.emit_prologue_ops != nullptr && stream.prologue_cb && !stream.prologue_recording &&
+        (hooks.has_pending_prologue_ops == nullptr ||
+         hooks.has_pending_prologue_ops(stream, hooks.user_data))) {
         const vk::CommandBufferBeginInfo pbegin{
             .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
         };
@@ -564,8 +990,7 @@ bool BeginPrimaryStreamRendering(WorkerCommandStream& stream,
 
     // RADV cb_mip guard (radv_cmd_buffer.c:11363): if any active attachment targets base_mip_level > 0
     // or lacks a valid image_view, do NOT mark RESUMING / SUSPENDING; record a self-contained pass.
-    const bool merge_eligible = sig.RadvFastMergeEligible() && bool(stream.resume_fixup_cb) &&
-                                bool(stream.suspend_fixup_cb);
+    const bool merge_eligible = sig.RadvFastMergeEligible();
     stream.starts_resuming = merge_eligible;
     stream.ends_suspending = merge_eligible;
 
@@ -594,27 +1019,34 @@ bool SealPrimaryStreamPassAndFixups(WorkerCommandStream& stream) noexcept {
             return false;
         }
     }
-    if (stream.starts_resuming) {
-        if (!RecordResumeFixup(stream.resume_fixup_cb, stream.open_sig, true)) {
-            return false;
-        }
-    }
-    if (stream.ends_suspending) {
-        if (!RecordSuspendFixup(stream.suspend_fixup_cb, stream.close_sig, true)) {
-            return false;
-        }
-    }
+    // Wave 6: 0 fixup recordings on GXWorker! Unmerged boundary fixups are recorded lazily on
+    // bb:GpuComm via PrimaryFixupPool inside StitchPrimaryStreamsWithFixupPool.
     return true;
 }
 
 void SetPrimaryStreamHooks(const PrimaryStreamHooks& hooks) noexcept {
-    std::scoped_lock lk{g_hooks_mutex};
+    u64 cur = g_hooks_seq.load(std::memory_order_relaxed);
+    while ((cur & 1ull) != 0ull ||
+           !g_hooks_seq.compare_exchange_weak(cur, cur + 1ull, std::memory_order_acq_rel,
+                                              std::memory_order_relaxed)) {
+        cur = g_hooks_seq.load(std::memory_order_relaxed);
+    }
     g_hooks = hooks;
+    g_hooks_seq.store(cur + 2ull, std::memory_order_release);
 }
 
 PrimaryStreamHooks GetPrimaryStreamHooks() noexcept {
-    std::scoped_lock lk{g_hooks_mutex};
-    return g_hooks;
+    for (;;) {
+        const u64 s1 = g_hooks_seq.load(std::memory_order_acquire);
+        if ((s1 & 1ull) != 0ull) {
+            continue;
+        }
+        const PrimaryStreamHooks snap = g_hooks;
+        const u64 s2 = g_hooks_seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            return snap;
+        }
+    }
 }
 
 void PublishLivePrimaryPassSignature(const Gcn::Regs& regs, const float target_scale[2],
@@ -634,8 +1066,9 @@ void PublishLivePrimaryPassSignature(const Gcn::Regs& regs, const float target_s
 bool ResolvePrimaryPassSignature(const Gcn::Regs& regs, const float target_scale[2],
                                  PrimaryPassSignature& out_sig) noexcept {
     const PrimaryStreamHooks hooks = GetPrimaryStreamHooks();
-    if (hooks.resolve_pass_signature != nullptr) {
-        return hooks.resolve_pass_signature(regs, target_scale, out_sig, hooks.user_data);
+    if (hooks.resolve_pass_signature != nullptr &&
+        hooks.resolve_pass_signature(regs, target_scale, out_sig, hooks.user_data)) {
+        return true;
     }
     if (hooks.lookup_color_attachment != nullptr || hooks.lookup_depth_attachment != nullptr) {
         PrimaryPassSignature built{};
@@ -643,6 +1076,7 @@ bool ResolvePrimaryPassSignature(const Gcn::Regs& regs, const float target_scale
         u32 max_color = 0;
         u32 min_w = ~0u;
         u32 min_h = ~0u;
+        bool hook_ok = true;
         if (!color_off) {
             for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
                 if (regs.color_target_mask.GetMask(cb) == 0 || !regs.color_buffers[cb]) {
@@ -651,7 +1085,8 @@ bool ResolvePrimaryPassSignature(const Gcn::Regs& regs, const float target_scale
                 if (hooks.lookup_color_attachment == nullptr ||
                     !hooks.lookup_color_attachment(regs.color_buffers[cb], target_scale,
                                                    built.colors[cb], hooks.user_data)) {
-                    return false;
+                    hook_ok = false;
+                    break;
                 }
                 max_color = cb + 1u;
                 if (built.colors[cb].width > 0 && built.colors[cb].height > 0) {
@@ -663,25 +1098,28 @@ bool ResolvePrimaryPassSignature(const Gcn::Regs& regs, const float target_scale
         built.color_count = max_color;
         const bool want_z = regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
         const bool want_s = regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
-        if (want_z || want_s) {
+        if (hook_ok && (want_z || want_s)) {
             if (hooks.lookup_depth_attachment == nullptr ||
                 !hooks.lookup_depth_attachment(regs.depth_buffer, regs.depth_view,
                                                regs.depth_control, target_scale, built.depth,
                                                hooks.user_data)) {
-                return false;
-            }
-            built.has_depth = true;
-            if (built.depth.width > 0 && built.depth.height > 0) {
-                min_w = std::min(min_w, built.depth.width);
-                min_h = std::min(min_h, built.depth.height);
+                hook_ok = false;
+            } else {
+                built.has_depth = true;
+                if (built.depth.width > 0 && built.depth.height > 0) {
+                    min_w = std::min(min_w, built.depth.width);
+                    min_h = std::min(min_h, built.depth.height);
+                }
             }
         }
-        if ((built.color_count == 0 && !built.has_depth) || min_w == ~0u || min_h == ~0u) {
-            return false;
+        if (hook_ok && (built.color_count > 0 || built.has_depth) && min_w != ~0u &&
+            min_h != ~0u) {
+            built.render_area = vk::Rect2D{.offset = {0, 0}, .extent = {min_w, min_h}};
+            out_sig = built;
+            return true;
         }
-        built.render_area = vk::Rect2D{.offset = {0, 0}, .extent = {min_w, min_h}};
-        out_sig = built;
-        return true;
+        // Clean fallback to g_pass_dir (PublishLivePrimaryPassSignature) when BB_TARGET_VIEW_DIR=0,
+        // targets are scaled/redirected, or an attachment is not yet in TargetViewDirectory.
     }
 
     const u64 key = HashRegsTargetKey(regs, target_scale);
@@ -856,8 +1294,6 @@ bool TryRecordStreamComputeDispatch(
         }
     }
 
-    // Apply per-dispatch inline scalar UD updates on a thread-local stack copy so concurrent
-    // worker threads never mutate shared cache-entry bytes.
     DirectCompute::ComputeDispatchCache::Entry local_entry = *hit;
     DirectCompute::ComputeDispatchCache::ApplyScalarPushUpdates(local_entry, cs_user_data, 0xFFFFu);
 
@@ -885,18 +1321,9 @@ bool TryRecordStreamComputeDispatch(
         return true;
     }
 
-    // RAW/WAW hazard with the open render pass on `main_cb`: close the current rendering instance
-    // cleanly, emit a graphics->compute barrier, record the cached compute dispatch, and reopen
-    // `main_cb`'s rendering instance if `main_cb` was keeping the pass open.
     if (!stream.main_cb) {
         return false;
     }
-    // Note: if `main_cb` was originally opened with `eSuspending`, Vulkan 1.3 requires a matching
-    // `eResuming` before ending the pass on the queue. Because `main_cb` itself reopens the same
-    // pass right after the barrier, first close the suspended sub-instance via an inline resuming
-    // fixup on `main_cb` if `ends_suspending` was set on the initial beginRendering, then emit the
-    // barrier + compute dispatch, and reopen `main_cb` with `eSuspending` (not `eResuming`) so the
-    // downstream stream boundary remains 100% VUID-compliant!
     stream.main_cb.endRendering();
     stream.main_rendering_active = false;
     if (stream.ends_suspending) {
@@ -920,8 +1347,7 @@ bool TryRecordStreamComputeDispatch(
 
     EmitCachedComputeCommands(stream.main_cb, comp_ctx, local_entry, dim_x, dim_y, dim_z);
 
-    const bool can_suspend_tail =
-        stream.close_sig.RadvFastMergeEligible() && bool(stream.suspend_fixup_cb);
+    const bool can_suspend_tail = stream.close_sig.RadvFastMergeEligible();
     stream.ends_suspending = can_suspend_tail;
     const vk::RenderingFlags reopen_flags =
         can_suspend_tail ? vk::RenderingFlags{vk::RenderingFlagBits::eSuspending}
@@ -935,8 +1361,43 @@ bool TryRecordStreamComputeDispatch(
 }
 
 // ---------------------------------------------------------------------------
-// WorkerPrimaryPool
+// WorkerPrimaryPool (lock-free O(1) retirement + batched VkCommandPool pages)
 // ---------------------------------------------------------------------------
+
+void WorkerPrimaryPool::PoolPage::InsertCbIndex(VkCommandBuffer cb, u32 slot) noexcept {
+    if (cb == nullptr) {
+        return;
+    }
+    const u32 mask = static_cast<u32>(cb_index.size() - 1u);
+    u32 idx = HashCbHandle(cb) & mask;
+    for (u32 probe = 0; probe < cb_index.size(); ++probe) {
+        if (cb_index[idx].slot_plus_1 == 0u) {
+            cb_index[idx].main_cb = cb;
+            cb_index[idx].slot_plus_1 = static_cast<u8>(slot + 1u);
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+WorkerCommandStream* WorkerPrimaryPool::PoolPage::LookupByMainCb(VkCommandBuffer cb) noexcept {
+    if (cb == nullptr) {
+        return nullptr;
+    }
+    const u32 mask = static_cast<u32>(cb_index.size() - 1u);
+    u32 idx = HashCbHandle(cb) & mask;
+    for (u32 probe = 0; probe < cb_index.size(); ++probe) {
+        const u8 sp1 = cb_index[idx].slot_plus_1;
+        if (sp1 == 0u) {
+            return nullptr;
+        }
+        if (cb_index[idx].main_cb == cb) {
+            return &streams[static_cast<u32>(sp1 - 1u)];
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return nullptr;
+}
 
 WorkerPrimaryPool::WorkerPrimaryPool(vk::Device device, u32 queue_family_index) noexcept
     : device_{device},
@@ -947,15 +1408,7 @@ WorkerPrimaryPool::~WorkerPrimaryPool() {
     Shutdown();
 }
 
-void WorkerPrimaryPool::ResetSlotForAcquire(Slot& slot) noexcept {
-    if (slot.needs_pool_reset) {
-        if (!synthetic_handles_ && device_ && slot.stream.pool) {
-            (void)device_.resetCommandPool(slot.stream.pool, {});
-        }
-        pool_reset_count_.fetch_add(1u, std::memory_order_relaxed);
-        slot.needs_pool_reset = false;
-    }
-    WorkerCommandStream& s = slot.stream;
+void WorkerPrimaryPool::ResetStreamStateForAcquire(WorkerCommandStream& s) noexcept {
     s.has_prologue = false;
     s.starts_resuming = false;
     s.ends_suspending = false;
@@ -968,63 +1421,50 @@ void WorkerPrimaryPool::ResetSlotForAcquire(Slot& slot) noexcept {
     s.prologue_hoistable = false;
     s.prologue_recording = false;
     s.main_rendering_active = false;
-    slot.pending_retire_tick = 0;
+    if (s.inline_ctx != nullptr) {
+        s.inline_ctx->ClearFast();
+    }
 }
 
-void WorkerPrimaryPool::DrainRetired(const IsTickFreeFn& is_tick_free) noexcept {
-    {
-        std::scoped_lock lk{return_mutex_};
-        if (!returned_.empty()) {
-            in_flight_.insert(in_flight_.end(), returned_.begin(), returned_.end());
-            returned_.clear();
+void WorkerPrimaryPool::ResetCompletedPage(PoolPage& page) noexcept {
+    if (page.dirty) {
+        if (!synthetic_handles_ && device_ && page.pool) {
+            (void)device_.resetCommandPool(page.pool, {});
         }
+        pool_reset_count_.fetch_add(1u, std::memory_order_relaxed);
+        page.dirty = false;
     }
-    std::size_t write_idx = 0;
-    for (std::size_t i = 0; i < in_flight_.size(); ++i) {
-        const ReturnedEntry entry = in_flight_[i];
-        const bool free_now =
-            entry.retire_tick == 0 || !is_tick_free || is_tick_free(entry.retire_tick);
-        if (free_now) {
-            entry.slot->pending_retire_tick = 0;
-            entry.slot->stream.retire_tick = 0;
-            entry.slot->needs_pool_reset = true;
-            free_slots_.push_back(entry.slot);
-        } else {
-            in_flight_[write_idx++] = entry;
-        }
-    }
-    in_flight_.resize(write_idx);
+    page.next_slot = 0;
+    page.max_retire_tick.store(0, std::memory_order_relaxed);
 }
 
-WorkerCommandStream* WorkerPrimaryPool::AcquireStream(const IsTickFreeFn& is_tick_free) noexcept {
-    if (!free_slots_.empty()) {
-        Slot* const slot = free_slots_.back();
-        free_slots_.pop_back();
-        ResetSlotForAcquire(*slot);
-        return &slot->stream;
-    }
+WorkerPrimaryPool::PoolPage* WorkerPrimaryPool::AllocatePage() noexcept {
+    const u32 cap = PrimaryPoolBatchedEnabled() ? kStreamsPerPage : 1u;
+    auto page = std::make_unique<PoolPage>();
+    page->page_idx = static_cast<u32>(owned_pages_.size());
+    page->capacity = cap;
 
-    DrainRetired(is_tick_free);
-    if (!free_slots_.empty()) {
-        Slot* const slot = free_slots_.back();
-        free_slots_.pop_back();
-        ResetSlotForAcquire(*slot);
-        return &slot->stream;
-    }
-
-    auto slot = std::make_unique<Slot>();
     if (synthetic_handles_) {
         const auto next_cb = [&]() noexcept -> vk::CommandBuffer {
-            const std::uintptr_t raw =
-                0x573500000000ull + ((next_synthetic_id_++) * 0x100ull);
+            const std::uintptr_t raw = 0x573500000000ull + ((next_synthetic_id_++) * 0x100ull);
             return vk::CommandBuffer{reinterpret_cast<VkCommandBuffer>(raw)};
         };
         const std::uintptr_t raw_pool = 0x573580000000ull + ((next_synthetic_id_++) * 0x100ull);
-        slot->stream.pool = vk::CommandPool{std::bit_cast<VkCommandPool>(raw_pool)};
-        slot->stream.prologue_cb = next_cb();
-        slot->stream.resume_fixup_cb = next_cb();
-        slot->stream.main_cb = next_cb();
-        slot->stream.suspend_fixup_cb = next_cb();
+        page->pool = vk::CommandPool{std::bit_cast<VkCommandPool>(raw_pool)};
+        for (u32 i = 0; i < cap; ++i) {
+            WorkerCommandStream& s = page->streams[i];
+            s.pool = page->pool;
+            s.prologue_cb = next_cb();
+            s.resume_fixup_cb = vk::CommandBuffer{};
+            s.main_cb = next_cb();
+            s.suspend_fixup_cb = vk::CommandBuffer{};
+            s.owner_pool = this;
+            s.owner_page = page.get();
+            s.page_idx = page->page_idx;
+            s.slot_in_page = i;
+            s.inline_ctx = &page->inline_ctxs[i];
+            page->InsertCbIndex(static_cast<VkCommandBuffer>(s.main_cb), i);
+        }
     } else {
         const vk::CommandPoolCreateInfo pool_ci{
             .flags = vk::CommandPoolCreateFlagBits::eTransient,
@@ -1037,73 +1477,125 @@ WorkerCommandStream* WorkerPrimaryPool::AcquireStream(const IsTickFreeFn& is_tic
         const vk::CommandBufferAllocateInfo alloc_ci{
             .commandPool = *created_pool.value,
             .level = vk::CommandBufferLevel::ePrimary,
-            .commandBufferCount = 4u,
+            .commandBufferCount = cap * 2u,
         };
         auto cbs = device_.allocateCommandBuffers(alloc_ci);
-        if (cbs.result != vk::Result::eSuccess || cbs.value.size() != 4u) {
+        if (cbs.result != vk::Result::eSuccess || cbs.value.size() != cap * 2u) {
             return nullptr;
         }
-        slot->owned_pool = std::move(created_pool.value);
-        slot->stream.pool = *slot->owned_pool;
-        slot->stream.prologue_cb = cbs.value[0];
-        slot->stream.resume_fixup_cb = cbs.value[1];
-        slot->stream.main_cb = cbs.value[2];
-        slot->stream.suspend_fixup_cb = cbs.value[3];
+        page->owned_pool = std::move(created_pool.value);
+        page->pool = *page->owned_pool;
+        for (u32 i = 0; i < cap; ++i) {
+            WorkerCommandStream& s = page->streams[i];
+            s.pool = page->pool;
+            s.prologue_cb = cbs.value[i * 2u + 0u];
+            s.resume_fixup_cb = vk::CommandBuffer{};
+            s.main_cb = cbs.value[i * 2u + 1u];
+            s.suspend_fixup_cb = vk::CommandBuffer{};
+            s.owner_pool = this;
+            s.owner_page = page.get();
+            s.page_idx = page->page_idx;
+            s.slot_in_page = i;
+            s.inline_ctx = &page->inline_ctxs[i];
+            page->InsertCbIndex(static_cast<VkCommandBuffer>(s.main_cb), i);
+        }
     }
 
-    Slot* const raw_slot = slot.get();
-    {
-        std::scoped_lock lk{slots_mutex_};
-        slots_.push_back(std::move(slot));
+    PoolPage* const raw = page.get();
+    owned_pages_.push_back(std::move(page));
+    total_allocated_streams_.fetch_add(cap, std::memory_order_release);
+    total_allocated_pages_.fetch_add(1u, std::memory_order_release);
+
+    PoolPage* head = head_page_.load(std::memory_order_relaxed);
+    do {
+        raw->next_page = head;
+    } while (!head_page_.compare_exchange_weak(head, raw, std::memory_order_release,
+                                               std::memory_order_relaxed));
+    return raw;
+}
+
+void WorkerPrimaryPool::DrainRetired(const IsTickFreeFn& is_tick_free) noexcept {
+    std::size_t write_idx = 0;
+    for (std::size_t i = 0; i < in_flight_pages_.size(); ++i) {
+        PoolPage* const page = in_flight_pages_[i];
+        if (page->leased_mask.load(std::memory_order_acquire) != 0u) {
+            in_flight_pages_[write_idx++] = page;
+            continue;
+        }
+        const u64 max_tick = page->max_retire_tick.load(std::memory_order_acquire);
+        const bool free_now = max_tick == 0 || !is_tick_free || is_tick_free(max_tick);
+        if (free_now) {
+            ResetCompletedPage(*page);
+            free_pages_.push_back(page);
+        } else {
+            in_flight_pages_[write_idx++] = page;
+        }
     }
-    ResetSlotForAcquire(*raw_slot);
-    return &raw_slot->stream;
+    in_flight_pages_.resize(write_idx);
+}
+
+WorkerCommandStream* WorkerPrimaryPool::AcquireStream(const IsTickFreeFn& is_tick_free) noexcept {
+    if (active_page_ == nullptr || active_page_->next_slot >= active_page_->capacity) {
+        if (active_page_ != nullptr) {
+            in_flight_pages_.push_back(active_page_);
+            active_page_ = nullptr;
+        }
+        if (free_pages_.empty()) {
+            DrainRetired(is_tick_free);
+        }
+        if (!free_pages_.empty()) {
+            active_page_ = free_pages_.back();
+            free_pages_.pop_back();
+        } else {
+            active_page_ = AllocatePage();
+            if (active_page_ == nullptr) {
+                return nullptr;
+            }
+        }
+    }
+
+    PoolPage* const page = active_page_;
+    const u32 slot = page->next_slot++;
+    page->dirty = true;
+    page->leased_mask.fetch_or(1u << slot, std::memory_order_acq_rel);
+
+    WorkerCommandStream& s = page->streams[slot];
+    ResetStreamStateForAcquire(s);
+
+    if (page->next_slot >= page->capacity) {
+        in_flight_pages_.push_back(page);
+        active_page_ = nullptr;
+    }
+    return &s;
 }
 
 void WorkerPrimaryPool::RecycleStream(WorkerCommandStream* stream, u64 retire_tick) noexcept {
-    if (stream == nullptr) {
+    if (stream == nullptr || stream->owner_pool != this || stream->owner_page == nullptr) {
         return;
     }
-    Slot* found = nullptr;
-    {
-        std::scoped_lock lk{slots_mutex_};
-        for (const auto& s : slots_) {
-            if (&s->stream == stream) {
-                found = s.get();
-                break;
-            }
-        }
-    }
-    if (found == nullptr) {
+    auto* const page = static_cast<PoolPage*>(stream->owner_page);
+    const u32 slot = stream->slot_in_page;
+    if (slot >= page->capacity) {
         return;
     }
-    found->stream.retire_tick = retire_tick;
-    found->pending_retire_tick = retire_tick;
-    std::scoped_lock lk{return_mutex_};
-    returned_.push_back(ReturnedEntry{.slot = found, .retire_tick = retire_tick});
+    const u32 bit = 1u << slot;
+    if ((page->leased_mask.load(std::memory_order_acquire) & bit) == 0u) {
+        return;
+    }
+    stream->retire_tick = retire_tick;
+    u64 prev_max = page->max_retire_tick.load(std::memory_order_relaxed);
+    while (retire_tick > prev_max &&
+           !page->max_retire_tick.compare_exchange_weak(
+               prev_max, retire_tick, std::memory_order_release, std::memory_order_relaxed)) {}
+    page->leased_mask.fetch_and(~bit, std::memory_order_acq_rel);
 }
 
 bool WorkerPrimaryPool::TryRecycleByMainCb(vk::CommandBuffer main_cb, u64 retire_tick) noexcept {
-    if (!main_cb) {
-        return false;
-    }
-    Slot* found = nullptr;
-    {
-        std::scoped_lock lk{slots_mutex_};
-        for (const auto& s : slots_) {
-            if (s->stream.main_cb == main_cb) {
-                found = s.get();
-                break;
-            }
-        }
-    }
+    WorkerCommandStream* const found = FindStreamByMainCb(main_cb);
     if (found == nullptr) {
         return false;
     }
-    found->stream.retire_tick = retire_tick;
-    found->pending_retire_tick = retire_tick;
-    std::scoped_lock lk{return_mutex_};
-    returned_.push_back(ReturnedEntry{.slot = found, .retire_tick = retire_tick});
+    RecycleStream(found, retire_tick);
     return true;
 }
 
@@ -1111,29 +1603,24 @@ WorkerCommandStream* WorkerPrimaryPool::FindStreamByMainCb(vk::CommandBuffer mai
     if (!main_cb) {
         return nullptr;
     }
-    std::scoped_lock lk{slots_mutex_};
-    for (const auto& s : slots_) {
-        if (s->stream.main_cb == main_cb) {
-            return &s->stream;
+    const VkCommandBuffer raw = static_cast<VkCommandBuffer>(main_cb);
+    for (PoolPage* page = head_page_.load(std::memory_order_acquire); page != nullptr;
+         page = page->next_page) {
+        if (WorkerCommandStream* const hit = page->LookupByMainCb(raw)) {
+            return hit;
         }
     }
     return nullptr;
 }
 
 void WorkerPrimaryPool::Shutdown() noexcept {
-    {
-        std::scoped_lock lk{return_mutex_};
-        returned_.clear();
-    }
-    free_slots_.clear();
-    in_flight_.clear();
-    std::scoped_lock lk{slots_mutex_};
-    slots_.clear();
-}
-
-std::size_t WorkerPrimaryPool::TotalAllocatedStreams() const noexcept {
-    std::scoped_lock lk{slots_mutex_};
-    return slots_.size();
+    head_page_.store(nullptr, std::memory_order_release);
+    active_page_ = nullptr;
+    free_pages_.clear();
+    in_flight_pages_.clear();
+    owned_pages_.clear();
+    total_allocated_streams_.store(0, std::memory_order_release);
+    total_allocated_pages_.store(0, std::memory_order_release);
 }
 
 void NotePrimaryStreamsSubmitted(u32 streams, u32 merged_boundaries, u32 fixups_elided,
