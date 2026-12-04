@@ -550,11 +550,13 @@ inline void FlushPrimaryStreamDeferredEops(WorkerCommandStream& stream,
         const auto* const cfg = static_cast<const PrimaryStreamWave5HookState*>(user_data);
         const vk::detail::DispatchLoaderDynamic* dld_ptr =
             (cfg != nullptr) ? cfg->dld : nullptr;
-        if constexpr (std::is_convertible_v<decltype((VULKAN_HPP_DEFAULT_DISPATCHER)),
-                                            const vk::detail::DispatchLoaderDynamic&>) {
-            if (dld_ptr == nullptr) {
-                dld_ptr = &VULKAN_HPP_DEFAULT_DISPATCHER;
-            }
+        if (dld_ptr == nullptr) {
+            [&dld_ptr](const auto& default_disp) noexcept {
+                if constexpr (std::is_same_v<std::decay_t<decltype(default_disp)>,
+                                             vk::detail::DispatchLoaderDynamic>) {
+                    dld_ptr = &default_disp;
+                }
+            }(VULKAN_HPP_DEFAULT_DISPATCHER);
         }
         if (dld_ptr == nullptr) {
             return false;
