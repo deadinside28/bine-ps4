@@ -61,6 +61,7 @@ std::atomic<CommandProcessor*> g_active_cp{nullptr};
 std::atomic<void*> g_active_rasterizer{nullptr};
 std::atomic<u32> g_more_queued_submits{0};
 std::atomic<bool> g_guest_wait_flush_pending{false};
+std::atomic<u32> g_cpu_observed_boundary{0};
 
 constexpr u32 kReasonSubmissionEnd = 259u;
 
@@ -317,6 +318,37 @@ u64 SubmitCoalesceMaxUs() noexcept {
     return max_us;
 }
 
+bool EopLatencyFlushEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if ((cur & 2ull) != 0ull && static_cast<u32>(cur >> 32) == ep) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = bb_env_on("BB_EOP_LATENCY_FLUSH") != 0;
+    cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+void MarkCpuObservedBoundary(u32 reason_mask) noexcept {
+    if (reason_mask != 0u) {
+        g_cpu_observed_boundary.fetch_or(reason_mask, std::memory_order_release);
+    }
+}
+
+u32 PeekCpuObservedBoundary() noexcept {
+    return g_cpu_observed_boundary.load(std::memory_order_acquire);
+}
+
+u32 ConsumeCpuObservedBoundary() noexcept {
+    return g_cpu_observed_boundary.exchange(0u, std::memory_order_acq_rel);
+}
+
+void* ActiveRasterizer() noexcept {
+    return g_active_rasterizer.load(std::memory_order_acquire);
+}
+
 void SetMoreQueuedSubmitsHint(u32 count) noexcept {
     g_more_queued_submits.store(count, std::memory_order_relaxed);
 }
@@ -326,13 +358,25 @@ u32 MoreQueuedSubmitsHint() noexcept {
 }
 
 void RequestGuestWaitFlush() noexcept {
-    if (!SubmitCoalesceEnabled()) {
+    const bool coalesce = SubmitCoalesceEnabled();
+    const bool eop_fast = EopLatencyFlushEnabled();
+    if (!coalesce && !eop_fast) {
         return;
+    }
+    if (eop_fast) {
+        MarkCpuObservedBoundary(static_cast<u32>(CpuBoundaryReason::GuestWait));
     }
     CommandProcessor* const cp = g_active_cp.load(std::memory_order_acquire);
     void* const rast = g_active_rasterizer.load(std::memory_order_acquire);
     const auto* const render = BinePs4::Render();
-    if (!cp || !rast || !render || render->rasterizer_has_unsubmitted_signals(rast) == 0) {
+    if (!cp || !rast || !render) {
+        return;
+    }
+    const bool has_unsub = render->rasterizer_has_unsubmitted_signals &&
+                           render->rasterizer_has_unsubmitted_signals(rast) != 0;
+    const bool has_spans = eop_fast && render->rasterizer_has_pending_game_vk_spans &&
+                           render->rasterizer_has_pending_game_vk_spans(rast) != 0;
+    if (!has_unsub && !has_spans) {
         return;
     }
     if (g_guest_wait_flush_pending.exchange(true, std::memory_order_acq_rel)) {
@@ -342,14 +386,25 @@ void RequestGuestWaitFlush() noexcept {
         g_guest_wait_flush_pending.store(false, std::memory_order_release);
         void* const r = g_active_rasterizer.load(std::memory_order_acquire);
         const auto* const ops = BinePs4::Render();
-        if (!r || !ops || ops->rasterizer_has_unsubmitted_signals(r) == 0) {
+        if (!r || !ops) {
             return;
         }
-        if (ops->rasterizer_pipe_signals(r) != 0) {
+        const bool unsub = ops->rasterizer_has_unsubmitted_signals &&
+                           ops->rasterizer_has_unsubmitted_signals(r) != 0;
+        const bool spans = EopLatencyFlushEnabled() && ops->rasterizer_has_pending_game_vk_spans &&
+                           ops->rasterizer_has_pending_game_vk_spans(r) != 0;
+        if (!unsub && !spans) {
+            return;
+        }
+        if (ops->rasterizer_pipe_signals && ops->rasterizer_pipe_signals(r) != 0) {
             ops->rasterizer_request_signal_flush(r);
         } else {
-            ops->rasterizer_flush_pending_game_vk_spans(r, 1);
-            ops->rasterizer_flush(r);
+            if (ops->rasterizer_flush_pending_game_vk_spans) {
+                ops->rasterizer_flush_pending_game_vk_spans(r, 1);
+            }
+            if (ops->rasterizer_flush) {
+                ops->rasterizer_flush(r);
+            }
         }
     });
 }
@@ -460,26 +515,47 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
     const auto has_work = [this] { return num_commands || num_submits || submit_done; };
     // Fences and GPU-written labels wait for work not submitted yet; flush once the coalescing
     // deadline expires (anti-spin-wait safeguard for guest user-space polling loops).
+    const bool eop_fast = EopLatencyFlushEnabled();
     if (rasterizer && (BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0 ||
-                       BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0)) {
+                       BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0 ||
+                       (eop_fast && BinePs4::Render()->rasterizer_has_pending_game_vk_spans &&
+                        BinePs4::Render()->rasterizer_has_pending_game_vk_spans(rasterizer) != 0))) {
         static const auto legacy_idle_wait = std::chrono::microseconds([] {
             const char* env = bb_env("BB_HONEST_IDLE_US");
             return env ? std::strtoll(env, nullptr, 10) : 200ll;
         }());
-        const auto wait_window = SubmitCoalesceEnabled()
-                                     ? std::chrono::microseconds(SubmitCoalesceMaxUs())
-                                     : legacy_idle_wait;
-        std::unique_lock lock{submit_mutex};
-        const bool woke = BinePs4::WaitFor(submit_cv, lock, wait_window,
-                                           [&] { return has_work() || stop.stop_requested(); });
+        constexpr auto kEopFastPauseWindow = std::chrono::microseconds(50);
+        const bool immediate_boundary = eop_fast && PeekCpuObservedBoundary() != 0u;
+        const auto wait_window =
+            immediate_boundary
+                ? std::chrono::microseconds(0)
+                : (eop_fast
+                       ? std::min(kEopFastPauseWindow,
+                                  SubmitCoalesceEnabled()
+                                      ? std::chrono::microseconds(SubmitCoalesceMaxUs())
+                                      : legacy_idle_wait)
+                       : (SubmitCoalesceEnabled()
+                              ? std::chrono::microseconds(SubmitCoalesceMaxUs())
+                              : legacy_idle_wait));
+        bool woke = false;
+        if (wait_window.count() > 0) {
+            std::unique_lock lock{submit_mutex};
+            woke = BinePs4::WaitFor(submit_cv, lock, wait_window,
+                                    [&] { return has_work() || stop.stop_requested(); });
+        } else {
+            std::scoped_lock lock{submit_mutex};
+            woke = has_work() || stop.stop_requested();
+        }
         if (!woke && !stop.stop_requested()) {
-            lock.unlock();
+            if (eop_fast) {
+                MarkCpuObservedBoundary(static_cast<u32>(CpuBoundaryReason::CpPause));
+            }
             if (BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
                 // The recording thread submits once it gets there (waiting for it to run dry,
                 // tens of ms in heavy scenes, held up the guest's next submission).
                 BinePs4::Render()->rasterizer_request_signal_flush(rasterizer);
             } else {
-                if (SubmitCoalesceEnabled()) {
+                if (SubmitCoalesceEnabled() || eop_fast) {
                     BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 1);
                 }
                 BinePs4::Render()->rasterizer_flush(rasterizer);
@@ -970,7 +1046,8 @@ void CommandProcessor::AfterBatch() {
         SignalAfterGpuBridge(rasterizer, [this, generation, batch_decode_seq] {
             SignalGpuIdle(generation, batch_decode_seq);
         });
-        if (BinePs4::GameVk()->idle_flush_enabled() != 0 && BinePs4::GameVk()->enabled() != 0) {
+        if ((BinePs4::GameVk()->idle_flush_enabled() != 0 && BinePs4::GameVk()->enabled() != 0) ||
+            EopLatencyFlushEnabled()) {
             BinePs4::Render()->rasterizer_submit_for_signals(rasterizer);
         }
         return;

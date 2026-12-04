@@ -18,6 +18,7 @@
 #include "platform/ps4_common.h"
 #include "cp/cp_packets.h"
 #include "cp/cp_diagnostics.h"
+#include "cp/command_processor.h"
 #include "cp/cp_tasks.h"
 #include "gnm_lib/bbport_game_async.h"
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
@@ -25,6 +26,7 @@
 #include "platform/kernel.h"
 #include "platform/interrupts.h"
 #include "platform/ps4_host_bridge.h"
+#include "platform/videoout/videoout.h"
 
 namespace BbCp {
 
@@ -112,6 +114,7 @@ void WriteLabel(void* address, u64 value, u32 num_bytes, BbFreeCheck::Source sou
         !sys->try_write_backing(reinterpret_cast<u64>(address), &value, num_bytes)) {
         StoreLabel(address, value, num_bytes);
     }
+    BbVideoOut::NotifyVoLabelWritten(reinterpret_cast<u64>(address), num_bytes);
     if (rasterizer) {
         BinePs4::Render()->rasterizer_note_late_command_write(
             rasterizer, reinterpret_cast<VAddr>(address), &value, num_bytes);
@@ -173,6 +176,9 @@ void EventWriteEopTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
         BinePs4::Stats::Add(BINE_STAT_EOP_WRITTEN, 1);
         return;
     }
+    if (EopLatencyFlushEnabled()) {
+        MarkCpuObservedBoundary(static_cast<u32>(CpuBoundaryReason::PendingIrq));
+    }
     const bool writes = eop.Data() != DataSel::None;
     SignalAfterGpuBridge(&rasterizer, [eop, seq, &rasterizer] { SignalEop(eop, seq, &rasterizer); },
                          writes ? eop.Address() : 0, eop.Value());
@@ -197,6 +203,9 @@ void EventWriteEosTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
             Diagnostics::NoteLabel(Diagnostics::LabelStep::GraphicsOnGpu, eos.Address(),
                                    eos.Value(), sizeof(u32));
             return;
+        }
+        if (EopLatencyFlushEnabled()) {
+            MarkCpuObservedBoundary(static_cast<u32>(CpuBoundaryReason::PendingIrq));
         }
         SignalAfterGpuBridge(
             &rasterizer,
@@ -227,6 +236,9 @@ void EventWriteEosTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
 void MemSemaphoreSignalTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     MemSemaphore semaphore;
     std::memcpy(&semaphore, data, sizeof(semaphore));
+    if (EopLatencyFlushEnabled()) {
+        MarkCpuObservedBoundary(static_cast<u32>(CpuBoundaryReason::PendingIrq));
+    }
     SignalAfterGpuBridge(&rasterizer, [semaphore] { semaphore.Signal(); });
 }
 
@@ -409,8 +421,10 @@ void WriteDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
         }
         std::vector<u32> copy(values, values + bytes / sizeof(u32));
         SignalAfterGpuBridge(&rasterizer, [address, copy = std::move(copy)] {
-            std::memcpy(reinterpret_cast<void*>(address), copy.data(), copy.size() * sizeof(u32));
-            BinePs4::ChunkEpoch::Bump(address, copy.size() * sizeof(u32));
+            const u32 copy_bytes = static_cast<u32>(copy.size() * sizeof(u32));
+            std::memcpy(reinterpret_cast<void*>(address), copy.data(), copy_bytes);
+            BinePs4::ChunkEpoch::Bump(address, copy_bytes);
+            BbVideoOut::NotifyVoLabelWritten(address, copy_bytes);
         });
         return;
     }
@@ -423,9 +437,16 @@ void WriteDataTask(Vulkan::Rasterizer& rasterizer, const u8* data) {
     BbFreeCheck::Check(address, bytes, values, BbFreeCheck::WriteData);
     BbWriteLog::Note(address, values, bytes, BbWriteLog::WriteData);
     BbGameAsync::BeginGpuMemWrite();
-    std::memcpy(reinterpret_cast<void*>(address), values, bytes);
+    if (bytes == sizeof(u64) && (address & 7u) == 0u) {
+        u64 word64 = 0;
+        std::memcpy(&word64, values, sizeof(word64));
+        __atomic_store_n(reinterpret_cast<u64*>(address), word64, __ATOMIC_RELEASE);
+    } else {
+        std::memcpy(reinterpret_cast<void*>(address), values, bytes);
+    }
     BinePs4::ChunkEpoch::Bump(address, bytes);
     BbGameAsync::EndGpuMemWrite();
+    BbVideoOut::NotifyVoLabelWritten(address, bytes);
     BinePs4::Render()->rasterizer_note_command_write(&rasterizer, address, values, bytes);
 }
 

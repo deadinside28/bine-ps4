@@ -868,6 +868,10 @@ void Scheduler::WaitSubmitted(u64 tick) {
         return;
     }
     static const bool watchdog = bb_env_on("BB_TICK_WAIT_WATCHDOG") != 0;
+    ActiveSubmitWaitScope active_waiter{*this};
+    if (direct_submit_mode && direct_submit_pool) {
+        direct_submit_pool->WakeConsumer();
+    }
     if (!watchdog) {
         while (submitted < tick) {
             submitted_tick.wait(submitted, std::memory_order_acquire);
@@ -1683,6 +1687,28 @@ void Scheduler::Wait(u64 tick) {
     work_semaphore.Wait(tick);
 }
 
+void Scheduler::FlushToTick(u64 target_tick) {
+    if (target_tick == 0 || IsSubmitted(target_tick) || work_semaphore.IsFree(target_tick)) {
+        return;
+    }
+    if (target_tick >= CurrentTick() && !S().secondary && !tls_pass_worker) {
+        Flush();
+    }
+    if (direct_submit_mode && direct_submit_pool && !IsSubmitted(target_tick)) {
+        direct_submit_pool->WakeConsumer();
+    }
+}
+
+void Scheduler::WakeDirectSubmit() noexcept {
+    if (direct_submit_mode && direct_submit_pool) {
+        direct_submit_pool->WakeConsumer();
+    }
+}
+
+u64 Scheduler::DirectPendingBatchCount() const noexcept {
+    return (direct_submit_mode && direct_submit_pool) ? direct_submit_pool->PendingBatchCount() : 0ull;
+}
+
 void Scheduler::PopPendingOperations() {
     // A pass pool worker records packets while another worker holds Image&/Buffer& from the
     // caches: deferred operations (dead images, buffers) erase those entries, so they run on the
@@ -2077,24 +2103,65 @@ void Scheduler::InitDirectSubmitPool() {
     };
     hooks.submit_batch = [this](DirectSubmitBatch& b) {
         const u64 tick = b.timeline_tick;
+        const bool trace_lat = SubmitLatencyTraceEnabled();
         NoteOrderedStage(1, tick);
-        BbCopy::WaitAsync();
+        if (!SubmitLatencyBoundEnabled() || b.needs_copy_wait || BbCopy::Pending() != 0u) {
+            const u64 copy_t0 = trace_lat ? SubmitLatencyTrace::NowNs() : 0ull;
+            BbCopy::WaitAsync();
+            if (trace_lat) [[unlikely]] {
+                const u64 copy_t1 = SubmitLatencyTrace::NowNs();
+                if (copy_t1 >= copy_t0) {
+                    SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::WaitCopy,
+                                                 copy_t1 - copy_t0);
+                }
+            }
+        } else if (trace_lat) [[unlikely]] {
+            SubmitLatencyTrace::RecordUs(SubmitLatencyTrace::Metric::WaitCopy, 0u);
+        }
         NoteOrderedStage(2, tick);
         SubmitInfo& info = direct_submit_infos[b.pool_index];
+        u64 post_submit_ns = 0ull;
         {
+            const u64 lock_t0 = trace_lat ? SubmitLatencyTrace::NowNs() : 0ull;
             SubmitLock lk{submit_mutex, "scheduler.direct-submit"};
+            if (trace_lat) [[unlikely]] {
+                const u64 lock_t1 = SubmitLatencyTrace::NowNs();
+                if (lock_t1 >= lock_t0) {
+                    SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::SubmitLock,
+                                                 lock_t1 - lock_t0);
+                }
+            }
             NoteOrderedStage(3, tick);
+            const u64 sub_t0 = trace_lat ? SubmitLatencyTrace::NowNs() : 0ull;
             QueueSubmit(b.SubmittedCommandBuffers(), info);
+            if (trace_lat) [[unlikely]] {
+                post_submit_ns = SubmitLatencyTrace::NowNs();
+                if (post_submit_ns >= sub_t0) {
+                    SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::VkSubmit,
+                                                 post_submit_ns - sub_t0);
+                }
+                SubmitLatencyTrace::NoteSubmitReturnedNs(post_submit_ns);
+            }
         }
         info.before_submit.clear();
         NoteOrderedStage(4, tick);
         BbTimeline::Note(BbTimeline::VulkanSubmit, tick, 2);
         NoteSubmitted(tick);
         RunSubmissionDeferred(b.batch_seq, tick);
+        if (trace_lat && post_submit_ns != 0ull) [[unlikely]] {
+            const u64 notify_done_ns = SubmitLatencyTrace::NowNs();
+            if (notify_done_ns >= post_submit_ns) {
+                SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::SubmitToNotify,
+                                             notify_done_ns - post_submit_ns);
+            }
+        }
         NoteOrderedStage(0, 0);
     };
     hooks.submit_batches = [this](std::span<DirectSubmitBatch* const> batches) {
         QueueSubmitBatch(batches);
+    };
+    hooks.has_urgent_waiter = [this]() -> bool {
+        return HasUrgentSubmitWaiters();
     };
     hooks.query_completed_tick = [this]() -> u64 {
         work_semaphore.Refresh();
@@ -2227,8 +2294,9 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
     S().pass_split_pending = false;
     EndRendering();
     CarrySuspend(false);
+    const bool is_frame_end = std::exchange(frame_end_submission, false);
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
-        if (std::exchange(frame_end_submission, false)) {
+        if (is_frame_end) {
             submission_in_frame = 0;
             profiler->Mark(0x5B319ull, [] {
                 return std::string{"(after a frame's last submission: presenter, GPU idle)"};
@@ -2261,12 +2329,15 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
     }
 
     BbCopy::FlushBatch();
+    const bool copy_pending = (BbCopy::Pending() != 0u);
     info.AddSignal(work_semaphore.Handle(), tick);
 
     const u64 submitted_seq = next_direct_batch_seq++;
     current_batch_seq.store(next_direct_batch_seq, std::memory_order_release);
     submitted->timeline_tick = tick;
     submitted->batch_seq = submitted_seq;
+    submitted->is_frame_end = is_frame_end;
+    submitted->needs_copy_wait = copy_pending;
 
     SubmitInfo& slot = direct_submit_infos[submitted->pool_index];
     slot.wait_semas = info.wait_semas;
@@ -2314,15 +2385,32 @@ void Scheduler::QueueSubmitBatch(std::span<DirectSubmitBatch* const> batches) {
         return;
     }
     const u32 count = static_cast<u32>(std::min<std::size_t>(batches.size(), kBatchPoolSize));
+    const bool latency_bound = SubmitLatencyBoundEnabled();
+    const bool trace_latency = SubmitLatencyTraceEnabled();
+
     u64 max_tick = 0;
     std::size_t total_cbs = 0;
+    bool any_needs_copy_wait = false;
     for (u32 i = 0; i < count; ++i) {
         max_tick = std::max(max_tick, batches[i]->timeline_tick);
         total_cbs += batches[i]->SubmittedCommandBuffers().size();
+        any_needs_copy_wait |= batches[i]->needs_copy_wait;
     }
 
     NoteOrderedStage(1, max_tick);
-    BbCopy::WaitAsync();
+    if (!latency_bound || any_needs_copy_wait || BbCopy::Pending() != 0u) {
+        const u64 copy_t0 = trace_latency ? SubmitLatencyTrace::NowNs() : 0ull;
+        BbCopy::WaitAsync();
+        if (trace_latency) [[unlikely]] {
+            const u64 copy_t1 = SubmitLatencyTrace::NowNs();
+            if (copy_t1 >= copy_t0) {
+                SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::WaitCopy,
+                                             copy_t1 - copy_t0);
+            }
+        }
+    } else if (trace_latency) [[unlikely]] {
+        SubmitLatencyTrace::RecordUs(SubmitLatencyTrace::Metric::WaitCopy, 0u);
+    }
     NoteOrderedStage(2, max_tick);
 
     std::array<std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores>, kBatchPoolSize> waits;
@@ -2342,6 +2430,7 @@ void Scheduler::QueueSubmitBatch(std::span<DirectSubmitBatch* const> batches) {
     auto& low_latency = LowLatency::Get();
     const bool ll_avail = renders_frames && low_latency.Available();
     const bool ll_reflex = low_latency.GetBackend() == LowLatency::Backend::Reflex;
+    const bool narrow_waits = GameVkDirect::VkNarrowBarriersEnabled();
 
     std::size_t cb_cursor = 0;
     for (u32 i = 0; i < count; ++i) {
@@ -2351,7 +2440,8 @@ void Scheduler::QueueSubmitBatch(std::span<DirectSubmitBatch* const> batches) {
             waits[i][w] = vk::SemaphoreSubmitInfo{
                 .semaphore = info.wait_semas[w],
                 .value = info.wait_ticks[w],
-                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .stageMask = GameVkDirect::SelectSubmitWaitStageMask(
+                    info.submit_kind == SubmitKind::Present, w, info.wait_ticks[w], narrow_waits),
             };
         }
         for (u32 s = 0; s < info.num_signal_semas; ++s) {
@@ -2382,68 +2472,99 @@ void Scheduler::QueueSubmitBatch(std::span<DirectSubmitBatch* const> batches) {
         };
     }
 
-    vk::Result result = vk::Result::eSuccess;
-    u32 submit_calls = 0;
-    {
-        SubmitLock lk{submit_mutex, "scheduler.direct-submit-batch"};
-        NoteOrderedStage(3, max_tick);
-        const GameVkDirect::DirectProfScope bine_queue_submit_prof{
-            GameVkDirect::DirectProf::QueueSubmit};
-        SubmitLock queue_lock{QueueMutex(), "scheduler.queue-submit-batch"};
+    const bool sync_diag = SubmitSync::Enabled();
+    const auto bounded_batches = batches.first(count);
 
-        const bool sync_diag = SubmitSync::Enabled();
-        u32 slice_begin = 0;
-        for (u32 i = 0; i < count; ++i) {
-            SubmitInfo& info = direct_submit_infos[batches[i]->pool_index];
-            if (i > slice_begin && !info.before_submit.empty()) [[unlikely]] {
-                BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
-                result = instance.GetGraphicsQueue().submit2(
-                    vk::ArrayProxy<const vk::SubmitInfo2>{i - slice_begin,
-                                                          submits.data() + slice_begin},
-                    vk::Fence{});
-                ++submit_calls;
-                if (result != vk::Result::eSuccess) {
-                    break;
-                }
-                slice_begin = i;
-            }
-            for (auto& operation : info.before_submit) {
-                operation();
-            }
-            if (sync_diag) {
-                SubmitSync::Record(instance.GetDevice(), instance.GetGraphicsQueue(),
-                                   info.submit_kind, {waits[i].data(), info.num_wait_semas},
-                                   {signals[i].data(), info.num_signal_semas});
-            }
-            if (info.fence || i + 1u == count) {
-                BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
-                result = instance.GetGraphicsQueue().submit2(
-                    vk::ArrayProxy<const vk::SubmitInfo2>{i + 1u - slice_begin,
-                                                          submits.data() + slice_begin},
-                    info.fence);
-                ++submit_calls;
-                slice_begin = i + 1u;
-                if (result != vk::Result::eSuccess) {
-                    break;
+    const DirectSubmitSliceOutcome outcome = ExecuteDirectSubmitBatchSlices(
+        bounded_batches, latency_bound, trace_latency,
+        [&](u32 idx) noexcept -> bool {
+            return !direct_submit_infos[bounded_batches[idx]->pool_index].before_submit.empty();
+        },
+        [&](u32 idx) noexcept -> vk::Fence {
+            return direct_submit_infos[bounded_batches[idx]->pool_index].fence;
+        },
+        [&](u32 idx) noexcept -> bool {
+            const DirectSubmitBatch* const b = bounded_batches[idx];
+            return b->is_frame_end || b->urgent_flush || HasUrgentSubmitWaiters();
+        },
+        [&](u32 begin, u32 end, bool trace_lat, auto&& body) -> vk::Result {
+            const u64 slice_tick = bounded_batches[end - 1u]->timeline_tick;
+            const u64 lock_t0 = trace_lat ? SubmitLatencyTrace::NowNs() : 0ull;
+            SubmitLock lk{submit_mutex, "scheduler.direct-submit-batch"};
+            NoteOrderedStage(3, slice_tick);
+            const GameVkDirect::DirectProfScope bine_queue_submit_prof{
+                GameVkDirect::DirectProf::QueueSubmit};
+            SubmitLock queue_lock{QueueMutex(), "scheduler.queue-submit-batch"};
+            if (trace_lat) [[unlikely]] {
+                const u64 lock_t1 = SubmitLatencyTrace::NowNs();
+                if (lock_t1 >= lock_t0) {
+                    SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::SubmitLock,
+                                                 lock_t1 - lock_t0);
                 }
             }
-        }
+            (void)begin;
+            return body();
+        },
+        [&](u32 begin, u32 end, vk::Fence fence, bool trace_lat, u64& out_post_submit_ns) -> vk::Result {
+            for (u32 k = begin; k < end; ++k) {
+                SubmitInfo& info = direct_submit_infos[bounded_batches[k]->pool_index];
+                for (auto& operation : info.before_submit) {
+                    operation();
+                }
+                if (sync_diag) {
+                    SubmitSync::Record(instance.GetDevice(), instance.GetGraphicsQueue(),
+                                       info.submit_kind, {waits[k].data(), info.num_wait_semas},
+                                       {signals[k].data(), info.num_signal_semas});
+                }
+            }
+            const u64 sub_t0 = trace_lat ? SubmitLatencyTrace::NowNs() : 0ull;
+            vk::Result sub_res = vk::Result::eSuccess;
+            {
+                BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
+                sub_res = instance.GetGraphicsQueue().submit2(
+                    vk::ArrayProxy<const vk::SubmitInfo2>{end - begin, submits.data() + begin},
+                    fence);
+            }
+            if (trace_lat) [[unlikely]] {
+                out_post_submit_ns = SubmitLatencyTrace::NowNs();
+                if (out_post_submit_ns >= sub_t0) {
+                    SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::VkSubmit,
+                                                 out_post_submit_ns - sub_t0);
+                }
+                if (sub_res == vk::Result::eSuccess) {
+                    SubmitLatencyTrace::NoteSubmitReturnedNs(out_post_submit_ns);
+                }
+            }
+            return sub_res;
+        },
+        [&](u32 idx) noexcept {
+            direct_submit_infos[bounded_batches[idx]->pool_index].before_submit.clear();
+        },
+        [&](u32 begin, u32 end, u64 slice_max_tick, u64 post_submit_ns) {
+            NoteOrderedStage(4, slice_max_tick);
+            BbTimeline::Note(BbTimeline::VulkanSubmit, slice_max_tick, 2);
+            NoteSubmitted(slice_max_tick);
+            RunSubmissionDeferredBatch(bounded_batches.subspan(begin, end - begin));
+            if (trace_latency && post_submit_ns != 0ull) [[unlikely]] {
+                const u64 notify_done_ns = SubmitLatencyTrace::NowNs();
+                if (notify_done_ns >= post_submit_ns) {
+                    SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::SubmitToNotify,
+                                                 notify_done_ns - post_submit_ns);
+                }
+            }
+        });
+
+    if (outcome.submitted_cb_count != 0u) {
+        recorded_segments.fetch_add(outcome.submitted_cb_count, std::memory_order_relaxed);
     }
-    for (u32 i = 0; i < count; ++i) {
-        direct_submit_infos[batches[i]->pool_index].before_submit.clear();
+    if (outcome.submit_calls != 0u) {
+        recorded_submissions.fetch_add(outcome.submit_calls, std::memory_order_relaxed);
     }
-    if (result == vk::Result::eErrorDeviceLost) {
+    NoteOrderedStage(0, 0);
+    if (outcome.result == vk::Result::eErrorDeviceLost) {
         Breadcrumbs::ReportDeviceLost("submit");
     }
-    Check<"submit commands">(result);
-    recorded_segments.fetch_add(total_cbs, std::memory_order_relaxed);
-    recorded_submissions.fetch_add(submit_calls, std::memory_order_relaxed);
-
-    NoteOrderedStage(4, max_tick);
-    BbTimeline::Note(BbTimeline::VulkanSubmit, max_tick, 2);
-    NoteSubmitted(max_tick);
-    RunSubmissionDeferredBatch(batches.first(count));
-    NoteOrderedStage(0, 0);
+    Check<"submit commands">(outcome.result);
 }
 
 void Scheduler::DeferBatchCleanup(std::function<void()> bine_cleanup) {

@@ -180,6 +180,16 @@ public:
     /// Waits until the GPU has finished `tick` (submitting it first if it is the current one).
     void Wait(u64 bine_tick);
 
+    /// Pushes/submits pending work up to `bine_targetTick` (and wakes `DirectSubmitPool` if queued)
+    /// without blocking for GPU execution completion.
+    void FlushToTick(u64 bine_targetTick);
+
+    /// Wakes `bb:VkSubmit` if `DirectSubmitPool` has queued unsubmitted batches.
+    void WakeDirectSubmit() noexcept;
+
+    /// Returns queued + in-flight batch count in `DirectSubmitPool` (`0` when disabled).
+    [[nodiscard]] u64 DirectPendingBatchCount() const noexcept;
+
     /// Runs the deferred operations whose tick the GPU has finished.
     void PopPendingOperations();
 
@@ -1156,6 +1166,23 @@ private:
         SubmittedCvWaitScope& operator=(const SubmittedCvWaitScope&) = delete;
     };
 
+    struct ActiveSubmitWaitScope {
+        Scheduler& self;
+        explicit ActiveSubmitWaitScope(Scheduler& s) noexcept : self{s} {
+            self.active_submit_waiters.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ~ActiveSubmitWaitScope() noexcept {
+            self.active_submit_waiters.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        ActiveSubmitWaitScope(const ActiveSubmitWaitScope&) = delete;
+        ActiveSubmitWaitScope& operator=(const ActiveSubmitWaitScope&) = delete;
+    };
+
+    [[nodiscard]] bool HasUrgentSubmitWaiters() const noexcept {
+        return active_submit_waiters.load(std::memory_order_acquire) != 0u ||
+               submitted_cv_waiters.load(std::memory_order_acquire) != 0u;
+    }
+
     void NoteSubmitted(u64 bine_tick) noexcept {
         if (!AdvanceSubmittedWatermark(submitted_tick, bine_tick, std::memory_order_seq_cst)) {
             return;
@@ -1167,6 +1194,7 @@ private:
         }
     }
     std::atomic<u64> submitted_tick{0};       ///< the last tick handed to the queue (WaitSubmitted)
+    std::atomic<u32> active_submit_waiters{0}; ///< fast-path WaitSubmitted waiters (Present / signals)
     std::atomic<u32> submitted_cv_waiters{0}; ///< slow-path CV waiters (watchdog / trap)
     std::mutex submitted_cv_mutex;            ///< orders CV waits on the slow watchdog/trap path
     std::condition_variable submitted_cv;

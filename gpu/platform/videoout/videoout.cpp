@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <algorithm>
+#include <chrono>
 #include <cstring>
-#include "platform/ps4_common.h"
 #include <memory>
 #include <utility>
 
+#include "platform/ps4_common.h"
 #include "bbport_frame_rate.h"
 #include "platform/errors.h"
 #include "platform/interrupts.h"
@@ -40,7 +42,7 @@ using BbKernel::Event;
 
 Port* OpenPort(s32 handle) {
     Port* port = display->GetPort(handle);
-    return port && port->is_open ? port : nullptr;
+    return port && port->is_open.load(std::memory_order_acquire) ? port : nullptr;
 }
 
 s32 AddEvent(s64 eq, s32 handle, void* udata, InternalEvent ident, bool vblank) {
@@ -58,7 +60,29 @@ s32 AddEvent(s64 eq, s32 handle, void* udata, InternalEvent ident, bool vblank) 
     event.flags = Event::Add;
     event.udata = udata;
     queue->Add(event);
-    (vblank ? port->vblank_queues : port->flip_queues).push_back(eq);
+    if (vblank) {
+        bool became_non_empty = false;
+        {
+            std::scoped_lock lock{port->vblank_mutex};
+            if (display->IsDeadlineWaitEnabled()) {
+                display->MaterializeVblankTicksLocked(*port, std::chrono::steady_clock::now());
+            }
+            became_non_empty = port->vblank_queues.empty();
+            if (std::ranges::find(port->vblank_queues, eq) == port->vblank_queues.end()) {
+                port->vblank_queues.push_back(eq);
+            }
+            port->has_vblank_equeue_listeners.store(!port->vblank_queues.empty(),
+                                                    std::memory_order_release);
+        }
+        if (became_non_empty && display->IsDeadlineWaitEnabled()) {
+            display->NotifyVblankStateChanged();
+        }
+    } else {
+        std::scoped_lock lock{port->status_mutex};
+        if (std::ranges::find(port->flip_queues, eq) == port->flip_queues.end()) {
+            port->flip_queues.push_back(eq);
+        }
+    }
     return BbErr::Ok;
 }
 
@@ -68,14 +92,36 @@ s32 DeleteEvent(s64 eq, s32 handle, InternalEvent ident, bool vblank) {
         return ErrorInvalidHandle;
     }
     auto* queue = BbKernel::FindQueue(eq);
-    if (!queue) {
-        return ErrorInvalidEventQueue;
+    if (vblank) {
+        bool transitioned_to_empty = false;
+        {
+            std::scoped_lock lock{port->vblank_mutex};
+            if (display->IsDeadlineWaitEnabled()) {
+                display->MaterializeVblankTicksLocked(*port, std::chrono::steady_clock::now());
+            }
+            const bool had_listeners = !port->vblank_queues.empty();
+            std::erase(port->vblank_queues, eq);
+            const bool now_empty = port->vblank_queues.empty();
+            transitioned_to_empty = had_listeners && now_empty;
+            port->has_vblank_equeue_listeners.store(!now_empty, std::memory_order_release);
+        }
+        if (queue) {
+            // (shadPS4 removed the event with the port handle as its ident: the event stayed.)
+            queue->Remove(u64(ident), Event::VideoOut);
+        }
+        if (transitioned_to_empty && display->IsDeadlineWaitEnabled()) {
+            display->NotifyVblankStateChanged();
+        }
+    } else {
+        {
+            std::scoped_lock lock{port->status_mutex};
+            std::erase(port->flip_queues, eq);
+        }
+        if (queue) {
+            queue->Remove(u64(ident), Event::VideoOut);
+        }
     }
-    // (shadPS4 removed the event with the port handle as its ident: the event stayed.)
-    queue->Remove(u64(ident), Event::VideoOut);
-    auto& queues = vblank ? port->vblank_queues : port->flip_queues;
-    std::erase(queues, eq);
-    return BbErr::Ok;
+    return queue ? BbErr::Ok : ErrorInvalidEventQueue;
 }
 
 void PS4_SYSV_ABI sceVideoOutSetBufferAttribute(BufferAttribute* attribute, PixelFormat format,
@@ -133,15 +179,23 @@ s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
     }
     // With the frame rate free (bbport_frame_rate) a frame is shown as soon as it comes; the
     // game asks for every second vblank (30 FPS).
-    port->flip_rate = BbFrameRate::Unlocked() ? 0 : rate;
+    s32 next_rate = BbFrameRate::Unlocked() ? 0 : rate;
     // BB_FLIP_RATE=n: the rate asked for is replaced (0: every vblank; games without frame rate
     // hooks, e.g. 60 FPS where a game asks for 30).
     if (const char* forced = bb_env("BB_FLIP_RATE"); forced && *forced) {
-        port->flip_rate = std::atoi(forced);
+        next_rate = std::atoi(forced);
         static s32 reported = -1;
         if (std::exchange(reported, rate) != rate) {
-            std::printf("VideoOut: flip rate %d asked, %d forced (BB_FLIP_RATE)\n", rate, port->flip_rate);
+            std::printf("VideoOut: flip rate %d asked, %d forced (BB_FLIP_RATE)\n", rate, next_rate);
         }
+    }
+    if (display->IsDeadlineWaitEnabled()) {
+        std::scoped_lock lock{port->vblank_mutex};
+        display->MaterializeVblankTicksLocked(*port, std::chrono::steady_clock::now());
+    }
+    const s32 prev_rate = port->flip_rate.exchange(next_rate, std::memory_order_acq_rel);
+    if (prev_rate != next_rate && display->IsDeadlineWaitEnabled()) {
+        display->NotifyVblankStateChanged();
     }
     return BbErr::Ok;
 }
@@ -168,7 +222,9 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 index, s32 flip_mode, s64
     if (flip_mode != 1) {
         LOG_WARNING(Lib_VideoOut, "flip mode {}", flip_mode);
     }
-    BinePs4::Render()->low_latency_game_frame_end(); // the game's thread: its frame is handed over
+    if (const auto* r = BinePs4::Render(); r && r->low_latency_game_frame_end) {
+        r->low_latency_game_frame_end(); // the game's thread: its frame is handed over
+    }
     return display->SubmitFlip(port, index, flip_arg) ? BbErr::Ok : ErrorFlipQueueFull;
 }
 
@@ -244,6 +300,9 @@ s32 PS4_SYSV_ABI sceVideoOutGetVblankStatus(s32 handle, VblankStatus* status) {
         return ErrorInvalidHandle;
     }
     std::scoped_lock lock{port->vblank_mutex};
+    if (display->IsDeadlineWaitEnabled()) {
+        display->MaterializeVblankTicksLocked(*port, std::chrono::steady_clock::now());
+    }
     *status = port->vblank_status;
     return BbErr::Ok;
 }
@@ -257,7 +316,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetResolutionStatus(s32 handle, ResolutionStatus* st
     return BbErr::Ok;
 }
 
-s32 PS4_SYSV_ABI sceVideoOutOpen(s32 user_id, s32 bus_type, s32 index, const void* param) {
+s32 PS4_SYSV_ABI sceVideoOutOpen(s32 /*user_id*/, s32 bus_type, s32 index, const void* /*param*/) {
     ASSERT_MSG(bus_type == BusTypeMain, "video out bus {}", bus_type);
     if (index != 0) {
         return ErrorInvalidValue;
@@ -280,9 +339,47 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
     if (!port) {
         return ErrorInvalidHandle;
     }
+    if (!display->IsDeadlineWaitEnabled()) {
+        std::unique_lock lock{port->vblank_mutex};
+        const u64 count = port->vblank_status.count;
+        port->vblank_cv.wait(lock, [&] { return port->vblank_status.count != count; });
+        return BbErr::Ok;
+    }
+
     std::unique_lock lock{port->vblank_mutex};
+    display->MaterializeVblankTicksLocked(*port, std::chrono::steady_clock::now());
     const u64 count = port->vblank_status.count;
-    port->vblank_cv.wait(lock, [&] { return port->vblank_status.count != count; });
+    const u64 phase_epoch = port->vblank_phase_epoch;
+    const bool became_observed = (port->vblank_waiters++ == 0);
+    port->vblank_waiters_active.store(port->vblank_waiters, std::memory_order_release);
+    if (became_observed) {
+        // Release vblank_mutex before acquiring request_mutex in NotifyVblankStateChanged so the
+        // lock hierarchy (request_mutex -> vblank_mutex) is strictly preserved.
+        lock.unlock();
+        display->NotifyVblankStateChanged();
+        lock.lock();
+    }
+    bool became_unobserved = false;
+    {
+        struct WaiterGuard {
+            Port* p;
+            bool* unobserved;
+            ~WaiterGuard() {
+                const u32 rem = --p->vblank_waiters;
+                p->vblank_waiters_active.store(rem, std::memory_order_release);
+                *unobserved = (rem == 0);
+            }
+        } guard{port, &became_unobserved};
+        port->vblank_cv.wait(lock, [&] {
+            return port->vblank_status.count != count ||
+                   port->vblank_phase_epoch != phase_epoch ||
+                   display->IsStopping();
+        });
+    }
+    lock.unlock();
+    if (became_unobserved && !display->IsStopping()) {
+        display->NotifyVblankStateChanged();
+    }
     return BbErr::Ok;
 }
 
@@ -351,11 +448,11 @@ s32 PS4_SYSV_ABI sceVideoOutConfigureOutputMode_(s32 handle, u32 reserved, const
     }
     switch (mode->colorimetry) {
     case ColorimetryAny:
-        port->is_hdr = false;
+        port->is_hdr.store(false, std::memory_order_relaxed);
         return BbErr::Ok;
     case ColorimetryBt2020Pq:
         if (BinePs4::GetPsfSupportHdr()) {
-            port->is_hdr = true;
+            port->is_hdr.store(true, std::memory_order_relaxed);
         }
         return BbErr::Ok;
     default:
@@ -381,10 +478,45 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 handle, uintptr_t* label_a
     return s32(MaxDisplayBuffers);
 }
 
+void NotifyVoLabelWritten(u64 address, u32 bytes) noexcept {
+    if (!VoFlipDeferLabelWaitEnabled() || !display || bytes == 0) {
+        return;
+    }
+    Port* const port = display->GetPort(1);
+    if (!port || !port->is_open.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto labels_begin = reinterpret_cast<u64>(port->buffer_labels.data());
+    const auto labels_end = labels_begin + sizeof(port->buffer_labels);
+    const u64 write_end = (bytes > ~u64{0} - address) ? ~u64{0} : (address + bytes);
+    if (address < labels_end && write_end > labels_begin) {
+        display->WakeDeferredFlips();
+    }
+}
+
 s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32, s64 flip_arg, void**) {
-    Port* port = display->GetPort(handle);
+    Port* port = display ? display->GetPort(handle) : nullptr;
     if (!port) {
         return ErrorInvalidHandle;
+    }
+    if (VoFlipDeferLabelWaitEnabled()) {
+        if (!port->is_open.load(std::memory_order_acquire) || buf_id >= MaxDisplayBuffers) {
+            return ErrorInvalidValue;
+        }
+        const u64 expected_open_gen = port->open_generation.load(std::memory_order_acquire);
+        const u64 expected_buf_gen =
+            port->buffer_generations[buf_id].load(std::memory_order_acquire);
+        BbIrq::Once(BbIrq::Line::GfxFlip,
+                    [handle, expected_open_gen, buf_id, expected_buf_gen, flip_arg](BbIrq::Line) {
+                        if (display) {
+                            display->HandleEopFlipIrq(handle, expected_open_gen, buf_id,
+                                                      expected_buf_gen, flip_arg);
+                        }
+                    });
+        if (const auto* render = BinePs4::Render(); render && render->low_latency_game_frame_end) {
+            render->low_latency_game_frame_end();
+        }
+        return BbErr::Ok;
     }
     BbIrq::Once(BbIrq::Line::GfxFlip, [port, buf_id, flip_arg](BbIrq::Line) {
         // The display buffer's label is written by the GPU (end-of-pipe labels): a slow GPU may not
@@ -407,13 +539,39 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32, s64 flip_arg, void**) 
         const bool queued = display->SubmitFlip(port, s32(buf_id), flip_arg, true);
         ASSERT_MSG(queued, "end-of-pipe flip refused");
     });
-    BinePs4::Render()->low_latency_game_frame_end(); // the game's thread: its frame is handed over
+    if (const auto* render = BinePs4::Render(); render && render->low_latency_game_frame_end) {
+        render->low_latency_game_frame_end(); // the game's thread: its frame is handed over
+    }
     return BbErr::Ok;
 }
 
+Display* GetDisplay() noexcept {
+    return display.get();
+}
+
+void ShutdownLib() noexcept {
+    display.reset();
+}
+
+void NotifyFrameLimitChanged() noexcept {
+    Display::NotifyActiveDisplayStateChanged();
+}
+
+Display* ActiveDisplay() noexcept {
+    return display.get();
+}
+
+void ShutdownVideoOut() noexcept {
+    display.reset();
+}
+
 void RegisterLib(BinePs4::SymbolsResolver* sym) {
+    display.reset();
     display = std::make_unique<Display>(BinePs4::GetInternalScreenWidth(),
                                         BinePs4::GetInternalScreenHeight());
+    if (!sym) {
+        return;
+    }
     const auto fn = [](auto* function) { return reinterpret_cast<u64>(function); };
     const std::pair<const char*, u64> exports[] = {
         {"SbU3dwp80lQ", fn(sceVideoOutGetFlipStatus)},

@@ -2820,8 +2820,22 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
                 continue;
             }
             // A fence from another queue may wait for work not submitted yet.
-            if (rasterizer && BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0) {
-                BinePs4::Render()->rasterizer_flush(rasterizer);
+            if (rasterizer) {
+                const bool eop_fast = EopLatencyFlushEnabled();
+                if (eop_fast) {
+                    MarkCpuObservedBoundary(static_cast<u32>(CpuBoundaryReason::WaitRegMemStall));
+                }
+                const bool has_unsub =
+                    BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0;
+                const bool has_spans =
+                    eop_fast && BinePs4::Render()->rasterizer_has_pending_game_vk_spans &&
+                    BinePs4::Render()->rasterizer_has_pending_game_vk_spans(rasterizer) != 0;
+                if (has_unsub || has_spans) {
+                    if (eop_fast && BinePs4::Render()->rasterizer_flush_pending_game_vk_spans) {
+                        BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 1);
+                    }
+                    BinePs4::Render()->rasterizer_flush(rasterizer);
+                }
             }
             return false;
         }
