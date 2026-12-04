@@ -13,6 +13,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include "shim/bb_env.h"
 #include <chrono>
 #include <functional>
@@ -63,19 +64,34 @@ public:
                      CameraMotion& camera_motion, SceneTargets& scene_targets);
     ~TemporalUpscaler();
 
+    enum FastStateBits : u64 {
+        kFastUiPhase         = 1ull << 0,
+        kFastDisplayRedirect = 1ull << 1,
+        kFastDoneThisFrame   = 1ull << 2,
+        kFastEnabled         = 1ull << 3,
+        kFastActive          = 1ull << 4,
+        kFastProxiesReduced  = 1ull << 5,
+    };
+
     [[nodiscard]] bool Enabled() const noexcept {
-        return enabled;
+        return (fast_state_word_.load(std::memory_order_relaxed) & kFastEnabled) != 0;
+    }
+    /// Available and switched on (menu setting, toggle 1 << 24).
+    [[nodiscard]] bool Active() const noexcept {
+        return (fast_state_word_.load(std::memory_order_relaxed) & kFastActive) != 0 && !failed;
     }
     /// Accumulates this frame: OnDraw follows the frame draw by draw and makes its images
     /// (EnsureResources waits for the GPU), so the pass pool keeps the draws in order. A scaled
     /// session without it (inFAMOUS on the Deck: the resolution patch, FSR off) only composes
     /// the UI, whose images are made without a wait (EnsureUiResources).
-    [[nodiscard]] bool FollowsFrame() const {
-        return enabled && Active();
+    [[nodiscard]] bool FollowsFrame() const noexcept {
+        return (fast_state_word_.load(std::memory_order_relaxed) &
+                (kFastEnabled | kFastActive)) == (kFastEnabled | kFastActive) &&
+               !failed;
     }
     /// A temporal upscaler accumulates this frame (Active), for passes whose noise it resolves
     /// (VBAO).
-    [[nodiscard]] bool Accumulating() const {
+    [[nodiscard]] bool Accumulating() const noexcept {
         return Active();
     }
     /// Called after a scaled upscale with the output image (RGBA8, General layout, before the
@@ -103,7 +119,10 @@ public:
 
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
-    bool RasterScaling() const;
+    [[nodiscard]] bool RasterScaling() const noexcept {
+        return (fast_state_word_.load(std::memory_order_relaxed) & kFastProxiesReduced) != 0 &&
+               !done_this_frame;
+    }
     /// bbport: LOD bias for scene materials: log2(render / output) - 1 for FSR (AMD's guides,
     /// Native AA included), log2(render / output) for DLSS; 0 for TAA, spatial and no upscaler.
     [[nodiscard]] float SceneMipBias() const;
@@ -246,8 +265,8 @@ private:
     [[nodiscard]] std::array<u32, 2> SceneSize(u32 w, u32 h) const;
     // The scene color is drawn into a reduced SceneTargets proxy (live presets).
     [[nodiscard]] bool ReducedScene(const VideoCore::Image& color) const;
-    /// Available and switched on (menu setting, toggle 1 << 24).
-    [[nodiscard]] bool Active() const;
+    [[nodiscard]] bool ComputeActiveNow() const noexcept;
+    void SyncFastState() noexcept;
     [[nodiscard]] bool ReactiveOn() const;
     bool EnsureResources(u32 width, u32 height, u32 out_width, u32 out_height, bool hdr);
     void CreatePipelines();
@@ -282,6 +301,7 @@ private:
     bool last_active = false, last_jitter = false;
 
 
+    std::atomic<u64> fast_state_word_{0};
     bool enabled = false;
     bool failed = false;
     /// An FSR 3 dispatch recorded on a recording thread failed; `failed` at the next frame.

@@ -1012,3 +1012,35 @@ else()
         Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 endif()
 add_test(NAME wave6-direct-bindless-no-prep-test COMMAND wave6-direct-bindless-no-prep-test)
+
+if (TARGET bbgpu)
+    add_executable(wave7b-session-flags-fast-env-test
+        tests/test_wave7b_session_flags_fast_env.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(wave7b-session-flags-fast-env-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(wave7b-session-flags-fast-env-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(wave7b-session-flags-fast-env-test PRIVATE bbgpu Threads::Threads)
+else()
+    add_executable(wave7b-session-flags-fast-env-test
+        tests/test_wave7b_session_flags_fast_env.cpp
+        gpu/gcn/regs.cpp
+        gpu/memory/chunk_epoch.cpp
+        gpu/shim/bine_host_bridge.cpp
+        gpu/shim/bbport_contributors.cpp)
+    target_compile_definitions(wave7b-session-flags-fast-env-test PRIVATE
+        BINE_WAVE7B_STANDALONE_TEST)
+    target_compile_options(wave7b-session-flags-fast-env-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(wave7b-session-flags-fast-env-test PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+    target_link_libraries(wave7b-session-flags-fast-env-test PRIVATE
+        Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+endif()
+add_test(NAME wave7b-session-flags-fast-env-test COMMAND wave7b-session-flags-fast-env-test)
