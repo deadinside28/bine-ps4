@@ -173,21 +173,21 @@ private:
 /// Exact pre-pass / post-compute synchronization barrier replacing eAllCommands -> eAllCommands
 /// in EmitDirectPreBarrierAndEnd, PassPrelude, and EmitCachedComputeCommands.
 [[nodiscard]] constexpr vk::MemoryBarrier2 MakeNarrowPrePassBarrier() noexcept {
-    return vk::MemoryBarrier2{
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
-                        vk::PipelineStageFlagBits2::eTransfer,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite |
-                         vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
-                        vk::PipelineStageFlagBits2::eVertexInput |
-                        vk::PipelineStageFlagBits2::eVertexShader |
-                        vk::PipelineStageFlagBits2::eFragmentShader |
-                        vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-                         vk::AccessFlagBits2::eIndexRead |
-                         vk::AccessFlagBits2::eVertexAttributeRead |
-                         vk::AccessFlagBits2::eShaderRead,
-    };
+    vk::MemoryBarrier2 b{};
+    b.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                     vk::PipelineStageFlagBits2::eTransfer;
+    b.srcAccessMask = vk::AccessFlagBits2::eShaderWrite |
+                      vk::AccessFlagBits2::eTransferWrite;
+    b.dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                     vk::PipelineStageFlagBits2::eVertexInput |
+                     vk::PipelineStageFlagBits2::eVertexShader |
+                     vk::PipelineStageFlagBits2::eFragmentShader |
+                     vk::PipelineStageFlagBits2::eComputeShader;
+    b.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+                      vk::AccessFlagBits2::eIndexRead |
+                      vk::AccessFlagBits2::eVertexAttributeRead |
+                      vk::AccessFlagBits2::eShaderRead;
+    return b;
 }
 
 /// Narrows the swapchain `image_acquired` binary wait semaphore (wait_index == 0, wait_value == 0
@@ -268,26 +268,20 @@ private:
 [[nodiscard]] constexpr vk::ImageMemoryBarrier2 MakePresentFrameReadBarrier(
     vk::Image image, const vk::ImageSubresourceRange& range, bool preserve_dcc_enabled,
     bool dump_or_uav_active) noexcept {
+    vk::ImageMemoryBarrier2 b{};
+    b.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+    b.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite;
+    b.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
+    b.image = image;
+    b.subresourceRange = range;
     if (preserve_dcc_enabled && !dump_or_uav_active) {
-        return vk::ImageMemoryBarrier2{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
-            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
-            .image = image,
-            .subresourceRange = range,
-        };
+        b.dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer;
+        b.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+        b.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+    } else {
+        b.newLayout = vk::ImageLayout::eGeneral;
     }
-    return vk::ImageMemoryBarrier2{
-        .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-        .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = image,
-        .subresourceRange = range,
-    };
+    return b;
 }
 
 /// Self-contained GCN -> Vulkan render-target format translation matching GcnToVk::TrySurfaceFormat

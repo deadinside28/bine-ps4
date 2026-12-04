@@ -2981,15 +2981,16 @@ void Rasterizer::SeedSingleTargetClosedPassDir(const DrawWorker& worker,
     if (!entry.valid || entry.key.mrt_mask != 1u || !entry.cb_ids[0]) {
         return;
     }
+    auto& tc = const_cast<VideoCore::TextureCache&>(texture_cache);
     const VideoCore::Image* const cb_img =
-        texture_cache.TryGetImage(entry.cb_ids[0], entry.cb_uids[0]);
+        tc.TryGetImage(entry.cb_ids[0], entry.cb_uids[0]);
     if (cb_img == nullptr || cb_img->backing != entry.cb_backings[0]) {
         return;
     }
     const bool has_db = bool(entry.db_id);
     const VideoCore::Image* db_img = nullptr;
     if (has_db) {
-        db_img = texture_cache.TryGetImage(entry.db_id, entry.db_uid);
+        db_img = tc.TryGetImage(entry.db_id, entry.db_uid);
         if (db_img == nullptr || db_img->backing != entry.db_backing) {
             return;
         }
@@ -3046,15 +3047,16 @@ bool Rasterizer::MatchesSingleTargetClosedPass(
         k.memo_epoch != inval_epoch) {
         return false;
     }
+    auto& tc = const_cast<VideoCore::TextureCache&>(texture_cache);
     const VideoCore::Image* const cb_img =
-        texture_cache.TryGetImage(entry.cb_ids[0], entry.cb_uids[0]);
+        tc.TryGetImage(entry.cb_ids[0], entry.cb_uids[0]);
     if (cb_img == nullptr || cb_img->backing != entry.cb_backings[0]) {
         return false;
     }
     const bool has_db = bool(entry.db_id);
     const VideoCore::Image* db_img = nullptr;
     if (has_db) {
-        db_img = texture_cache.TryGetImage(entry.db_id, entry.db_uid);
+        db_img = tc.TryGetImage(entry.db_id, entry.db_uid);
         if (db_img == nullptr || db_img->backing != entry.db_backing) {
             return false;
         }
