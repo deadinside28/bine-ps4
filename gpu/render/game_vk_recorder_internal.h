@@ -596,6 +596,7 @@ struct GameThreadCtx {
             u64 stamp = 0;
         };
         bool chunk_inputs_omitted = false;
+        bool prologue_host_barrier_emitted = false;
         bool has_last_resolved_hw_vb = false;
         const PublishedPipeline* last_resolved_hw_vb_pub = nullptr;
         u64 last_resolved_hw_vb_src_ver = 0;

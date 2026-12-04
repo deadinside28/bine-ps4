@@ -706,17 +706,39 @@ void TestSlotChunkAndReadTicksElision() {
                                                             42ull, fallback_mask);
 #endif
 
-    ExpectEq(GetStats().read_tick_calls_elided, 1u,
-             "Direct-ready draw skipped NoteDrawChunkTicksImpl and incremented counter");
+    ExpectEq(GetStats().read_tick_calls_elided, 0u,
+             "Direct-ready draw preserves guest memory read-tick tracking");
     const auto refresh_done_zero = +[](void*) noexcept -> u64 { return 0ull; };
     ExpectEq(Vulkan::V2ReadyReads::TestApi::UnknownTickValue(), 0ull,
              "No unbounded unknown_tick raised during NoteDrawsBatch");
     ExpectEq(Vulkan::V2ReadyReads::TestApi::NewestOverMock(0ull, refresh_done_zero, nullptr,
                                                            kDirectGuestVa + 0x2000ull, 256u),
-             0ull, "Direct-ready draw did not stamp chunk_read_tick");
+             42ull, "Direct-ready draw still stamps chunk_read_tick at tick 42");
     ExpectEq(Vulkan::V2ReadyReads::TestApi::NewestOverMock(0ull, refresh_done_zero, nullptr,
                                                            kFallbackGuestVa + 0x2000ull, 256u),
              42ull, "Compute-fallback draw still stamped chunk_read_tick at tick 42");
+
+#ifdef BINE_DIRECT_BINDLESS_STANDALONE_TEST
+    // Regression: EnsurePrimaryPrologueBarrier must emit a barrier on every call even when the
+    // same VkCommandBuffer handle is reused across frames.
+    const u64 barriers_before = GetStats().host_barriers_emitted;
+    const vk::CommandBuffer reused_cb{
+        reinterpret_cast<VkCommandBuffer>(uintptr_t{0x12345678u})};
+    EnsurePrimaryPrologueBarrier(reused_cb);
+    EnsurePrimaryPrologueBarrier(reused_cb);
+    ExpectEq(GetStats().host_barriers_emitted, barriers_before + 2u,
+             "EnsurePrimaryPrologueBarrier emits barrier on reused VkCommandBuffer");
+#endif
+    // Verify FlushBatchHostWriteBarrier still emits per-batch barriers after NoteHostRowWritten.
+    const u64 batch_barriers_before = GetStats().host_barriers_emitted;
+    NoteHostRowWritten();
+    ExpectEq(ConsumePendingHostRowWritesForBatch(100ull), true,
+             "ConsumePendingHostRowWritesForBatch consumes dirty flag for tick 100");
+    NoteHostRowWritten();
+    ExpectEq(ConsumePendingHostRowWritesForBatch(101ull), true,
+             "ConsumePendingHostRowWritesForBatch consumes dirty flag for tick 101");
+    ExpectEq(GetStats().host_barriers_emitted, batch_barriers_before + 2u,
+             "Per-batch host write barriers emit for distinct ticks");
 }
 
 // ---------------------------------------------------------------------------

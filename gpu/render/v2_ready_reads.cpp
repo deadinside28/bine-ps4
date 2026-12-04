@@ -1441,10 +1441,6 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
     }
     if (V2DirectBindless::FastEnabled()) {
         V2DirectBindless::FlushBatchHostWriteBarrier(V2Ready::GpuPrepScheduler(), tick);
-        if (IsDirectReadyDrawMask(ce_redirected_mask)) {
-            V2DirectBindless::NoteReadTickCallElided();
-            return;
-        }
     }
     if (!RangesWanted()) {
         return;
@@ -1500,10 +1496,6 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
         ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
         flt.mapped_cache.BeginBatch();
         for (const GameVkDirect::ReadyDrawReads& d : draws) {
-            if (direct_fast && IsDirectReadyDrawMask(d.ce_redirected_mask)) {
-                V2DirectBindless::NoteReadTickCallElided();
-                continue;
-            }
             if (d.pipeline == nullptr) {
                 continue;
             }
@@ -1517,10 +1509,6 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
     u64 head = s.head.load(std::memory_order_relaxed);
     const GameVkDirect::ReadyDrawReads* prev = nullptr;
     for (const GameVkDirect::ReadyDrawReads& d : draws) {
-        if (direct_fast && IsDirectReadyDrawMask(d.ce_redirected_mask)) {
-            V2DirectBindless::NoteReadTickCallElided();
-            continue;
-        }
         if (d.pipeline == nullptr) {
             continue;
         }
@@ -2107,12 +2095,9 @@ u64 UnknownTickValue() noexcept {
 #if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
 void NoteReadRangeDirectAware(VAddr address, u64 size, u64 tick,
                               const std::array<u16, 5>& ce_redirected_mask) noexcept {
+    (void)ce_redirected_mask;
     if (V2DirectBindless::FastEnabled()) {
         V2DirectBindless::FlushBatchHostWriteBarrier(nullptr, tick);
-        if (IsDirectReadyDrawMask(ce_redirected_mask)) {
-            V2DirectBindless::NoteReadTickCallElided();
-            return;
-        }
     }
     NoteReadRange(address, size, tick);
 }

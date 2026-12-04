@@ -70,6 +70,7 @@ struct CachedDirectRow {
     u16 core_end_bytes = 704;  ///< End offset [512 .. core_end_bytes) covering UD, indices, and pull[]
     u16 ext_active_bytes = 0;  ///< Active prefix [0 .. ext_active_bytes) inside ReadyFlatExtArgs
     u16 active_bytes = 0;      ///< Total active bytes copied on steady-state hit
+    bool has_guest_roots = false;
     u8 srt_root_count = 0;
     std::array<u64, 8> srt_roots{};
     std::array<u32, 8> srt_sizes{};

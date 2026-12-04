@@ -2375,16 +2375,16 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     ctx.build.span.host_inv_epoch = cur_inv;
                     ctx.build.span.host_resolve_snapshot = cur_snapshot;
                     if (ctx.build.primary_stream != nullptr) {
-                        V2DirectBindless::EnsurePrimaryPrologueBarrier(
-                            ctx.build.primary_stream->prologue_cb);
+                        if (!ctx.build.prologue_host_barrier_emitted) {
+                            V2DirectBindless::EnsurePrimaryPrologueBarrier(
+                                ctx.build.primary_stream->prologue_cb);
+                            ctx.build.prologue_host_barrier_emitted = true;
+                        }
                     } else {
                         // Ensure an already-open pass is closed before execution so the single
                         // per-batch HOST_WRITE -> ALL_GRAPHICS_SHADER_READ barrier executes
                         // outside dynamic rendering while preserving full multi-span batching.
                         ctx.build.span.has_indirect_barrier = true;
-                    }
-                    if (ranges_wanted) {
-                        V2DirectBindless::NoteReadTickCallElided();
                     }
                 }
             }
@@ -2732,7 +2732,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
 
         // BB_V2_READY_WRITE_WAIT: keep user data from cached host span rather than reading WC input.
-        if (!direct_bindless_emitted && ranges_wanted) {
+        if (ranges_wanted) {
             RecordedSpan& span = ctx.build.span;
             ReadyDrawReads reads{};
             reads.pipeline = draw_pipeline;

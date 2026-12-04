@@ -59,7 +59,6 @@ AtomicStats g_stats{};
 
 std::atomic<bool> g_host_rows_dirty{false};
 std::atomic<u64> g_last_barrier_tick{0};
-std::atomic<uintptr_t> g_last_prologue_cb{0};
 
 #ifdef BINE_DIRECT_BINDLESS_STANDALONE_TEST
 std::atomic<StandaloneFlatRowBuilderFn> g_standalone_builder{nullptr};
@@ -191,14 +190,20 @@ void ExtractPipelineSrtRanges(const Pipeline& pipeline,
                               const std::array<u32, 16>& vs_ud,
                               const std::array<u32, 16>& ps_ud,
                               u8& out_count,
+                              bool& out_has_guest_roots,
                               std::array<u64, 8>& out_roots,
                               std::array<u32, 8>& out_sizes,
-                              std::array<u64, 8>& out_epochs) noexcept {
-    out_count = 0;
+                              std::array<u64, 8>& out_epochs,
+                              bool append_mode = false) noexcept {
+    if (!append_mode) {
+        out_count = 0;
+        out_has_guest_roots = false;
+    }
     const auto add_span = [&](u64 va, u32 bytes) noexcept {
         if (va == 0 || bytes == 0) {
             return;
         }
+        out_has_guest_roots = true;
         const u64 end = va + bytes;
         if (end < va) {
             return;
@@ -224,6 +229,18 @@ void ExtractPipelineSrtRanges(const Pipeline& pipeline,
     };
 
     const auto scan_stage = [&](u32 stage, const std::array<u32, 16>& ud) noexcept {
+        const u16 root_mask = pipeline.ReadyRootMask(stage);
+        const auto root_bytes = pipeline.ReadyRootBytes(stage);
+        const u32 rlim = static_cast<u32>(std::min<std::size_t>(15u, root_bytes.size()));
+        for (u32 r = 0; r < rlim; ++r) {
+            if ((root_mask & (1u << r)) != 0u && root_bytes[r] != 0u) {
+                const u64 root_va =
+                    (u64(ud[r]) | (u64(ud[r + 1u] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFull;
+                if (root_va != 0) {
+                    add_span(root_va, root_bytes[r]);
+                }
+            }
+        }
         for (const auto& d : pipeline.V2Descriptors(stage)) {
             if (d.kind != ShaderV2::DescriptorKind::StorageBuffer || d.table_mask == 0u) {
                 continue;
@@ -423,6 +440,10 @@ const CachedDirectRow* DirectBindlessTemplateCache::Lookup(
             continue;
         }
         if (e.cpu_change_epoch != cpu_change_epoch) {
+            if (e.srt_root_count == 0u && e.has_guest_roots) {
+                e.stamp = 0u;
+                continue;
+            }
             bool srt_ok = true;
             for (u8 k = 0; k < e.srt_root_count; ++k) {
                 if (e.srt_roots[k] != 0 &&
@@ -738,6 +759,7 @@ bool TryEmitDirectBindlessRow(DirectBindlessTemplateCache& cache,
     stored.image_index = params.image_index;
     stored.sampler_index = params.sampler_index;
 
+    stored.has_guest_roots = (params.srt_root_count != 0u);
     if (params.srt_root_count != 0u) {
         stored.srt_root_count = std::min<u8>(params.srt_root_count, u8(stored.srt_roots.size()));
         stored.srt_roots = params.srt_roots;
@@ -752,13 +774,20 @@ bool TryEmitDirectBindlessRow(DirectBindlessTemplateCache& cache,
                         : 0ull;
             }
         }
+#ifndef BINE_DIRECT_BINDLESS_STANDALONE_TEST
+        if (params.pipeline != nullptr) {
+            ExtractPipelineSrtRanges(*params.pipeline, vs_ud_full, ps_ud_full,
+                                     stored.srt_root_count, stored.has_guest_roots,
+                                     stored.srt_roots, stored.srt_sizes, stored.srt_epochs, true);
+        }
+#endif
     } else {
         stored.srt_root_count = 0u;
 #ifndef BINE_DIRECT_BINDLESS_STANDALONE_TEST
         if (params.pipeline != nullptr) {
             ExtractPipelineSrtRanges(*params.pipeline, vs_ud_full, ps_ud_full,
-                                     stored.srt_root_count, stored.srt_roots, stored.srt_sizes,
-                                     stored.srt_epochs);
+                                     stored.srt_root_count, stored.has_guest_roots,
+                                     stored.srt_roots, stored.srt_sizes, stored.srt_epochs, false);
         }
 #endif
     }
@@ -848,7 +877,6 @@ void ResetArenaSlotTrackingForTest() noexcept {
     }
     g_host_rows_dirty.store(false, std::memory_order_relaxed);
     g_last_barrier_tick.store(0ull, std::memory_order_relaxed);
-    g_last_prologue_cb.store(0u, std::memory_order_relaxed);
     g_obs_seeded.store(false, std::memory_order_relaxed);
 }
 
@@ -974,12 +1002,6 @@ void EnsurePrimaryPrologueBarrier(vk::CommandBuffer prologue_cmd) noexcept {
     if (!prologue_cmd) {
         return;
     }
-    const auto raw = reinterpret_cast<uintptr_t>(static_cast<VkCommandBuffer>(prologue_cmd));
-    if (g_last_prologue_cb.load(std::memory_order_acquire) == raw) {
-        return;
-    }
-    g_last_prologue_cb.store(raw, std::memory_order_release);
-    (void)g_host_rows_dirty.exchange(false, std::memory_order_acq_rel);
     EmitHostWriteBarrier(prologue_cmd, false);
     g_stats.host_barriers_emitted.fetch_add(1ull, std::memory_order_relaxed);
 }
