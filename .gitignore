@@ -1,5 +1,6 @@
 # build output and local assets (never commit)
 out/
+pgo-data/
 dist/
 *.AppImage
 __pycache__/
