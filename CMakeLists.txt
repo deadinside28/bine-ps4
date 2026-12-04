@@ -1079,6 +1079,49 @@ target_include_directories(wave7b-layer-snapshot-raster-flags-test PRIVATE
 target_link_libraries(wave7b-layer-snapshot-raster-flags-test PRIVATE Vulkan::Headers Threads::Threads)
 add_test(NAME wave7b-layer-snapshot-raster-flags-test COMMAND wave7b-layer-snapshot-raster-flags-test)
 
+add_executable(wave9a-eop-flip-latency-test
+    tests/test_wave9a_eop_flip_latency.cpp
+    gpu/render/submit_coalescer.cpp
+    gpu/platform/interrupts.cpp
+    gpu/platform/videoout/videoout.cpp
+    gpu/platform/videoout/display.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_options(wave9a-eop-flip-latency-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave9a-eop-flip-latency-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cp
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave9a-eop-flip-latency-test PRIVATE
+    fmt::fmt
+    Threads::Threads)
+add_test(NAME wave9a-eop-flip-latency-test COMMAND wave9a-eop-flip-latency-test)
+
+add_executable(wave9b-vblank-deadline-test
+    tests/test_wave9b_vblank_deadline.cpp
+    gpu/platform/videoout/display.cpp
+    gpu/platform/videoout/videoout.cpp
+    gpu/platform/kernel/event_queue.cpp
+    gpu/platform/interrupts.cpp
+    gpu/platform/ps4_common.cpp
+    gpu/platforms/ps4/shim/bbport_frame_rate.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_options(wave9b-vblank-deadline-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave9b-vblank-deadline-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave9b-vblank-deadline-test PRIVATE fmt::fmt Threads::Threads)
 add_test(NAME wave9b-vblank-deadline-test COMMAND wave9b-vblank-deadline-test)
 
 if (TARGET bbgpu)

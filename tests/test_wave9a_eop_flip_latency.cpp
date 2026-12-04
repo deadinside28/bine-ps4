@@ -297,6 +297,9 @@ u64 PS4_SYSV_ABI sceKernelReadTsc() {
     return static_cast<u64>(
         std::chrono::steady_clock::now().time_since_epoch().count());
 }
+u64 PS4_SYSV_ABI sceKernelGetTscFrequency() {
+    return 1'000'000'000ull;
+}
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
