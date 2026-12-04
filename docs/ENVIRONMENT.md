@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (540)
+## Tuning (541)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -605,6 +605,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_VERTEX_PULL` | =0/1 (default 0, with BB_V2_READY): a Ready vertex module loads its fetch-shader attributes itself through the guest page table (V# read and data/number format decoded at run time) instead of Vulkan vertex input; the draw resolves and binds no vertex buffers. Only while every V# of the draw uses a decoded format (8..32-bit unorm/snorm/scaled/int, float 16/32, 10_11_11). Up to 2026-11-23 BB_GAME_VK_DIRECT=1 turned this on for every Ready pipeline, so inline draws paid the pull too; now a D1 catalog publication builds a pulled twin and the inline draw keeps the hardware fetch, and =1 is the explicit every-selection pull |
 | `BB_V2_READY_WAIT_FAST_SKIP` | =0/1 (default 1): O(1) fast-skip for V2ReadyReads::NewestOver via lock-free max_noted<=done check, 64-bit coarse 64 MiB region bitmap with [min_va, max_va) bounds, and 40-byte TLS negative cache for repeated non-overlapping CPU writes; =0 disables |
 | `BB_V2_READY_WRITE_WAIT` | =0/1 (default 1 when BB_V2_READY is active): a CPU fallback of an ordered command write (DMA fill/copy, WRITE_DATA, GPU clock copy) waits only for the newest queued Ready draw whose SRT roots or raw V# buffers overlap it; =0 finishes the GPU before every such write |
+| `BB_V2_READ_TICK_SPAN_DEDUP` | =1 (default when BB_V2_DIRECT_BINDLESS_FAST=1): deduplicate 64 KiB read chunks per span on worker threads and update chunk_read_tick in one O(1) batch on submit; =0 restores per-draw NoteDrawChunkTicksImpl |
 | `BB_V2_REFUSE_FS_MOTION` | =1 (default 0): keep the legacy refusal that puts motion draws on the v1 fragment module; the default uses the v2 object motion vector emitter, which measured slower on Bloodborne 2026-11-11 (88.0-88.7 vs 100.6-102.1 FPS for the v1 module), so =1 is the performance rollback |
 | `BB_V2_REFUSE_TABLE_IMAGE_MODS` | =1 (default 0): refuse v2 programs whose modified image opcodes are resolved through SRT tables; the default takes the combination now that the modifiers lower and the material table span keeps the table descriptors stable |
 | `BB_V2_SMART_INTERP` | =0 (default 1): disable per-attribute hardware interpolation promotion for standard VINTRP P1/P2 pairs when manual_interpolation is enabled on NVIDIA |

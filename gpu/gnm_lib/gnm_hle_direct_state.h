@@ -51,6 +51,30 @@ struct GnmHleExtentHint {
     u32 raw_extent = 0;
 };
 
+/// Extracts the unpadded CbDbExtent (`width | (height << 16)`) from a 14-dword guest
+/// DepthRenderTarget (`m_size` at dword 12), falling back safely to macro-tile dimensions
+/// from `DB_DEPTH_SIZE` (`target[6]`) when `has_unpadded_size` is false or `target[12]` is
+/// zero / outside the padded tile envelope.
+[[nodiscard]] inline u32 ExtractDepthRenderTargetExtent(
+    const u32* target, bool has_unpadded_size = true) noexcept {
+    if (target == nullptr) {
+        return 0u;
+    }
+    const u32 tile_w = ((target[6] & 0x7FFu) + 1u) * 8u;
+    const u32 tile_h = (((target[6] >> 11) & 0x7FFu) + 1u) * 8u;
+    if (has_unpadded_size) {
+        const u32 raw_size = target[12];
+        const u32 unpadded_w = raw_size & 0xFFFFu;
+        const u32 unpadded_h = raw_size >> 16;
+        if (unpadded_w != 0u && unpadded_h != 0u && unpadded_w <= tile_w &&
+            unpadded_h <= tile_h && (tile_w - unpadded_w) < 128u &&
+            (tile_h - unpadded_h) < 128u) {
+            return raw_size;
+        }
+    }
+    return (tile_w & 0xFFFFu) | ((tile_h & 0xFFFFu) << 16);
+}
+
 /// Dirty-group bitflags for fast inspection of accumulated HLE state per DCB.
 namespace HleDirtyGroup {
 inline constexpr u32 kNone          = 0u;

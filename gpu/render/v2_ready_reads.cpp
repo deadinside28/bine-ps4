@@ -578,6 +578,7 @@ struct State {
         std::atomic<u64> size{0};
     };
 
+    std::atomic<u64> chunk_atomic_updates{0};
     std::atomic<u64>* chunk_read_tick = nullptr;
     std::once_flag chunk_table_once{};
     std::unique_ptr<FineSpan[]> fine_ring = std::make_unique<FineSpan[]>(kFineRingSize);
@@ -738,6 +739,7 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
         c_slot = {c, tick};
         if (table[c].load(std::memory_order_relaxed) < tick) {
             RaiseAtomicMaxRelease(table[c], tick);
+            s.chunk_atomic_updates.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
     return true;
@@ -998,7 +1000,7 @@ bool EntryCacheEnabled() noexcept {
     return on;
 }
 
-u64 HashEntryKey(const Pipeline* pipeline, const std::array<u32, 16>& vs_ud,
+[[maybe_unused]] u64 HashEntryKey(const Pipeline* pipeline, const std::array<u32, 16>& vs_ud,
                  const std::array<u32, 16>& ps_ud, const std::array<u16, 5>& ce_redirected_mask,
                  bool include_vertex_inputs) noexcept {
     u64 h = u64(uintptr_t(pipeline)) * 0x9E3779B97F4A7C15ull;
@@ -1430,6 +1432,59 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
 }
 
 } // namespace
+
+void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
+                               const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
+                               const std::array<u32, 16>& ps_ud, bool include_vertex_inputs,
+                               const std::array<u16, 5>& ce_redirected_mask) {
+    summary.active = true;
+    ++summary.total_draws;
+    if (summary.has_unknown) {
+        return;
+    }
+    State& s = GetState();
+    ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
+    flt.mapped_cache.BeginBatch();
+    std::array<std::array<u32, 16>, 3> aux_ud{};
+    if (pipeline.IsMultiStageReady()) {
+        constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
+            {Shader::SwStage::TessellationControl, 0u},
+            {Shader::SwStage::TessellationEval, 1u},
+            {Shader::SwStage::Geometry, 2u},
+        }};
+        for (const auto& [sw, aux] : kAuxMap) {
+            if (const Shader::Info* st = pipeline.GetStages()[u32(sw)]) {
+                const auto src = st->UserData();
+                std::copy_n(src.begin(), std::min(aux_ud[aux].size(), src.size()),
+                            aux_ud[aux].begin());
+            }
+        }
+    }
+    bool sharp = false;
+    const auto on_range = [&](VAddr addr, u64 bytes, bool is_sharp) -> bool {
+        if (is_sharp) {
+            sharp = true;
+        }
+        CollectRangeChunksIntoSpan(dedup, summary, addr, bytes, false);
+        return !summary.has_unknown;
+    };
+    const auto on_table = [&](VAddr tbl_lo, u32, u32, u32, u8 tbl_bytes, bool used) {
+        if (used && tbl_lo != 0u && tbl_bytes != 0u && !summary.has_unknown) {
+            CollectRangeChunksIntoSpan(dedup, summary, tbl_lo, tbl_bytes, false);
+        }
+    };
+    const bool bounded =
+        EntryCacheEnabled()
+            ? ForEachEntryReadFast(&s, &flt.mapped_cache, pipeline, vs_ud, ps_ud, aux_ud,
+                                   ce_redirected_mask, include_vertex_inputs, on_range, on_table)
+            : ForEachEntryRead(&s, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask,
+                               include_vertex_inputs, on_range);
+    if (!bounded) {
+        summary.has_unknown = true;
+    } else if (sharp) {
+        ++summary.vsharp_draws;
+    }
+}
 
 void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs,
@@ -1978,6 +2033,162 @@ void PrintSummary() {
 }
 
 #endif // !BINE_TASK1_STANDALONE_TEST
+
+
+namespace {
+std::atomic<int> g_span_dedup_override{-1};
+} // namespace
+
+bool ReadTickSpanDedupEnabled() noexcept {
+    const int ov = g_span_dedup_override.load(std::memory_order_acquire);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    if (const char* env = bb_env("BB_V2_READ_TICK_SPAN_DEDUP")) {
+        return env[0] != '0' && env[0] != '\0';
+    }
+    return V2DirectBindless::FastEnabled();
+}
+
+void SetReadTickSpanDedupForTest(int mode_override) noexcept {
+    g_span_dedup_override.store(mode_override, std::memory_order_release);
+}
+
+bool SpanDedupOverlapsRange(const SpanDedupReadSummary& summary, VAddr dst,
+                            u64 num_bytes) noexcept {
+    if (!summary.active || num_bytes == 0u || dst == 0u) {
+        return false;
+    }
+    if (summary.has_unknown) {
+        return true;
+    }
+    const u64 end = (num_bytes > ~u64{0} - dst) ? ~u64{0} : (dst + num_bytes);
+    for (const SpanFineReadRange& r : summary.unique_fine_ranges) {
+        const u64 r_end = (r.size > ~u64{0} - r.addr) ? ~u64{0} : (r.addr + r.size);
+        if (dst < r_end && r.addr < end) {
+            return true;
+        }
+    }
+    const u64 c0 = dst >> 16;
+    const u64 c1 = (end - 1ull) >> 16;
+    for (const u32 ch : summary.unique_chunks) {
+        if (ch >= c0 && ch <= c1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ResetChunkTickStatsForTest() noexcept {
+    GetState().chunk_atomic_updates.store(0ull, std::memory_order_relaxed);
+}
+
+u64 GetChunkTickAtomicUpdatesForTest() noexcept {
+    return GetState().chunk_atomic_updates.load(std::memory_order_relaxed);
+}
+
+void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
+                                VAddr address, u64 bytes, bool is_sharp) noexcept {
+    summary.active = true;
+    if (bytes == 0u || address == 0u) {
+        return;
+    }
+    if (bytes > MaxRangeBytes || address >= State::kChunkLimit ||
+        bytes > State::kChunkLimit - address) {
+        summary.has_unknown = true;
+        return;
+    }
+    if (is_sharp) {
+        ++summary.vsharp_draws;
+    }
+    if (dedup.TryInsertFineRange(address, bytes)) {
+        summary.unique_fine_ranges.push_back(SpanFineReadRange{address, bytes});
+    }
+    const u64 c0 = address >> State::kChunkShift;
+    const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
+    if (c1 - c0 > 2048ull) {
+        summary.has_unknown = true;
+        return;
+    }
+    for (u64 c = c0; c <= c1; ++c) {
+        bool overflow = false;
+        if (dedup.TryInsertChunk(static_cast<u32>(c), overflow)) {
+            summary.unique_chunks.push_back(static_cast<u32>(c));
+        } else if (overflow) {
+            summary.has_unknown = true;
+            return;
+        }
+    }
+}
+
+void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick) noexcept {
+#ifndef BINE_TASK1_STANDALONE_TEST
+    if (V2Ready::Available()) {
+        V2DirectBindless::SyncObservedEpochs(V2Ready::PublishedEpoch(),
+                                             V2Ready::InvalidationEpoch(),
+                                             V2DirectBindless::CurrentBindlessGen());
+    }
+    if (V2DirectBindless::FastEnabled()) {
+        V2DirectBindless::FlushBatchHostWriteBarrier(V2Ready::GpuPrepScheduler(), tick);
+    }
+    if (!summary.active || !RangesWanted()) {
+        return;
+    }
+    State& s = GetState();
+    if (DrawPipe::InPassWorker()) {
+        RaiseUnknown(s, tick);
+        return;
+    }
+#else
+    if (V2DirectBindless::FastEnabled()) {
+        V2DirectBindless::FlushBatchHostWriteBarrier(nullptr, tick);
+    }
+    if (!summary.active) {
+        return;
+    }
+    State& s = GetState();
+#endif
+    if (summary.total_draws > 1u) {
+        V2DirectBindless::NoteReadTickCallElided(summary.total_draws - 1u);
+    }
+    if (summary.total_draws != 0u) {
+        s.resolved.fetch_add(summary.total_draws, std::memory_order_relaxed);
+    }
+    if (summary.vsharp_draws != 0u) {
+        s.vsharp.fetch_add(summary.vsharp_draws, std::memory_order_relaxed);
+    }
+    auto* const table = s.EnsureChunkTable();
+    if (table == nullptr || summary.has_unknown) {
+        s.unknown.fetch_add(1ull, std::memory_order_relaxed);
+        RaiseUnknown(s, tick);
+        RaiseAtomicMaxRelease(s.max_noted, tick);
+        return;
+    }
+    for (const SpanFineReadRange& fr : summary.unique_fine_ranges) {
+        if (fr.size == 0u || fr.addr == 0u) {
+            continue;
+        }
+        const u64 fidx = s.fine_head.fetch_add(1ull, std::memory_order_relaxed);
+        auto& fe = s.fine_ring[fidx & (State::kFineRingSize - 1ull)];
+        if (fidx >= State::kFineRingSize) {
+            const u64 old_tick = fe.tick.load(std::memory_order_relaxed);
+            if (old_tick != 0ull) {
+                RaiseAtomicMaxRelease(s.evicted_fine_tick, old_tick);
+            }
+        }
+        fe.tick.store(0ull, std::memory_order_relaxed);
+        fe.addr.store(fr.addr, std::memory_order_relaxed);
+        fe.size.store(fr.size, std::memory_order_relaxed);
+        fe.tick.store(tick, std::memory_order_release);
+    }
+    for (const u32 c : summary.unique_chunks) {
+        if (c < State::kChunkSlots && table[c].load(std::memory_order_relaxed) < tick) {
+            RaiseAtomicMaxRelease(table[c], tick);
+            s.chunk_atomic_updates.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
+    RaiseAtomicMaxRelease(s.max_noted, tick);
+}
 
 namespace TestApi {
 

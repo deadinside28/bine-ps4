@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/game_vk_hook_direct.h"
+#include "gnm_lib/gnm_hle_direct_state.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1226,6 +1227,84 @@ void ApplyHookSetViewport(HookDirectStateView& dst, u32 vp_id, u32 dmin_bits, u3
     }
 }
 
+namespace {
+
+struct StreamExtentEntry {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    u64 serial = 0u;
+    u64 walk_begin = 0u;
+    std::array<u32, 8> cb_extent{};
+    u32 db_extent = 0u;
+    u8 known_cb_mask = 0u;
+    bool known_db = false;
+};
+
+constexpr u32 kStreamExtentSlots = 64u;
+std::array<StreamExtentEntry, kStreamExtentSlots> g_stream_extents{};
+
+[[nodiscard]] inline u32 StreamExtentSlotIdx(const DcbStream& s) noexcept {
+    const u64 key = s.serial != 0u ? s.serial : reinterpret_cast<u64>(&s);
+    return static_cast<u32>((key ^ (key >> 6)) & (kStreamExtentSlots - 1u));
+}
+
+} // namespace
+
+void NoteStreamCbExtent(const DcbStream& s, u32 slot, u32 raw_extent) noexcept {
+    if (slot >= 8u) {
+        return;
+    }
+    const u64 key = s.serial != 0u ? s.serial : reinterpret_cast<u64>(&s);
+    auto& e = g_stream_extents[StreamExtentSlotIdx(s)];
+    while (e.lock.test_and_set(std::memory_order_acquire)) {}
+    if (e.serial != key || e.walk_begin != s.walk_begin) {
+        e.serial = key;
+        e.walk_begin = s.walk_begin;
+        e.known_cb_mask = 0u;
+        e.known_db = false;
+    }
+    e.cb_extent[slot] = raw_extent;
+    e.known_cb_mask |= static_cast<u8>(1u << slot);
+    e.lock.clear(std::memory_order_release);
+}
+
+void NoteStreamDbExtent(const DcbStream& s, u32 raw_extent) noexcept {
+    const u64 key = s.serial != 0u ? s.serial : reinterpret_cast<u64>(&s);
+    auto& e = g_stream_extents[StreamExtentSlotIdx(s)];
+    while (e.lock.test_and_set(std::memory_order_acquire)) {}
+    if (e.serial != key || e.walk_begin != s.walk_begin) {
+        e.serial = key;
+        e.walk_begin = s.walk_begin;
+        e.known_cb_mask = 0u;
+        e.known_db = false;
+    }
+    e.db_extent = raw_extent;
+    e.known_db = true;
+    e.lock.clear(std::memory_order_release);
+}
+
+bool StreamCbExtentDiffers(const DcbStream& s, u32 slot, u32 raw_extent) noexcept {
+    if (slot >= 8u) {
+        return false;
+    }
+    const u64 key = s.serial != 0u ? s.serial : reinterpret_cast<u64>(&s);
+    auto& e = g_stream_extents[StreamExtentSlotIdx(s)];
+    while (e.lock.test_and_set(std::memory_order_acquire)) {}
+    const bool diff = (e.serial == key && e.walk_begin == s.walk_begin &&
+                       (e.known_cb_mask & (1u << slot)) != 0u && e.cb_extent[slot] != raw_extent);
+    e.lock.clear(std::memory_order_release);
+    return diff;
+}
+
+bool StreamDbExtentDiffers(const DcbStream& s, u32 raw_extent) noexcept {
+    const u64 key = s.serial != 0u ? s.serial : reinterpret_cast<u64>(&s);
+    auto& e = g_stream_extents[StreamExtentSlotIdx(s)];
+    while (e.lock.test_and_set(std::memory_order_acquire)) {}
+    const bool diff = (e.serial == key && e.walk_begin == s.walk_begin &&
+                       e.known_db && e.db_extent != raw_extent);
+    e.lock.clear(std::memory_order_release);
+    return diff;
+}
+
 bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target, u32 sdk) noexcept {
     if (slot >= 8u) {
         return false;
@@ -1235,7 +1314,10 @@ bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target, u32 
     const u32 kBytes = RenderTargetPacketBytes(target, sdk);
     if (kBytes == 12u) {
         const u32 w = kColorBase + slot * kColorStride + 4u;
-        return s.Has(w) && s.shadow.reg_array[w] == 0u;
+        if (!s.Has(w) || s.shadow.reg_array[w] != 0u) {
+            return false;
+        }
+        return !StreamCbExtentDiffers(s, slot, 0u);
     }
     if (kBytes == 60u) {
         const u32 first = kColorBase + slot * kColorStride;
@@ -1245,7 +1327,8 @@ bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target, u32 
                 return false;
             }
         }
-        return true;
+        const u32 want_ext = (sdk >= 0x04000000u) ? target[15] : target[6];
+        return !StreamCbExtentDiffers(s, slot, want_ext);
     }
     return false;
 }
@@ -1254,8 +1337,11 @@ bool IsNoopSetDepthRenderTarget(const DcbStream& s, const u32* target) noexcept 
     const bool present =
         target != nullptr && (target[3] != 0u || ((target[6] >> 11) & 0x7FFu) != 0u);
     if (!present) {
-        return s.Has(0xA010u) && s.Has(0xA011u) &&
-               s.shadow.reg_array[0xA010u] == 0u && s.shadow.reg_array[0xA011u] == 0u;
+        if (!s.Has(0xA010u) || !s.Has(0xA011u) ||
+            s.shadow.reg_array[0xA010u] != 0u || s.shadow.reg_array[0xA011u] != 0u) {
+            return false;
+        }
+        return !StreamDbExtentDiffers(s, 0u);
     }
     for (u32 i = 0; i < 8u; ++i) {
         const u32 w = 0xA010u + i;
@@ -1263,10 +1349,13 @@ bool IsNoopSetDepthRenderTarget(const DcbStream& s, const u32* target) noexcept 
             return false;
         }
     }
-    return s.Has(0xA00Fu) && s.shadow.reg_array[0xA00Fu] == target[11] &&
-           s.Has(0xA002u) && s.shadow.reg_array[0xA002u] == target[8] &&
-           s.Has(0xA005u) && s.shadow.reg_array[0xA005u] == target[9] &&
-           s.Has(0xA2AFu) && s.shadow.reg_array[0xA2AFu] == target[10];
+    if (!s.Has(0xA00Fu) || s.shadow.reg_array[0xA00Fu] != target[11] ||
+        !s.Has(0xA002u) || s.shadow.reg_array[0xA002u] != target[8] ||
+        !s.Has(0xA005u) || s.shadow.reg_array[0xA005u] != target[9] ||
+        !s.Has(0xA2AFu) || s.shadow.reg_array[0xA2AFu] != target[10]) {
+        return false;
+    }
+    return !StreamDbExtentDiffers(s, BbGnmHle::ExtractDepthRenderTargetExtent(target));
 }
 
 u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* target,
@@ -1280,6 +1369,13 @@ u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* targ
     if (kBytes == 12u) {
         const u32 zero = 0u;
         WriteRegWordBatchView(dst, kColorBase + slot * kColorStride + 4u, 1, &zero, true);
+        if (dst.delta != nullptr) {
+            BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
+            ext.slot = static_cast<u8>(slot);
+            ext.is_db = 0u;
+            ext.raw_extent = 0u;
+            dst.delta->NoteExtentHint(ext);
+        }
         return 12u;
     }
     if (kBytes == 60u) {
@@ -1289,7 +1385,7 @@ u32 ApplyHookSetRenderTarget(HookDirectStateView& dst, u32 slot, const u32* targ
             BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
             ext.slot = static_cast<u8>(slot);
             ext.is_db = 0u;
-            ext.raw_extent = target[6];
+            ext.raw_extent = (sdk >= 0x04000000u) ? target[15] : target[6];
             dst.delta->NoteExtentHint(ext);
         }
         return 60u;
@@ -1303,6 +1399,13 @@ u32 ApplyHookSetDepthRenderTarget(HookDirectStateView& dst, const u32* target) n
     if (!present) {
         const u32 zeros[2] = {0u, 0u};
         WriteRegWordBatchView(dst, 0xA010u, 2u, zeros, true);
+        if (dst.delta != nullptr) {
+            BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
+            ext.slot = 0u;
+            ext.is_db = 1u;
+            ext.raw_extent = 0u;
+            dst.delta->NoteExtentHint(ext);
+        }
         return 24u;
     }
     WriteRegWordBatchView(dst, 0xA010u, 8u, target, true);
@@ -1312,12 +1415,10 @@ u32 ApplyHookSetDepthRenderTarget(HookDirectStateView& dst, const u32* target) n
     WriteRegWordBatchView(dst, 0xA2AFu, 1u, &target[10], true);
     if (dst.delta != nullptr) {
         dst.delta->NoteTargetHintReg();
-        const u32 db_w = ((target[6] & 0x7FFu) + 1u) * 8u;
-        const u32 db_h = (((target[6] >> 11) & 0x7FFu) + 1u) * 8u;
         BbCp::ZeroCp::SpanZeroCpExtentHint ext{};
         ext.slot = 0u;
         ext.is_db = 1u;
-        ext.raw_extent = (db_w & 0xFFFFu) | ((db_h & 0xFFFFu) << 16);
+        ext.raw_extent = BbGnmHle::ExtractDepthRenderTargetExtent(target);
         dst.delta->NoteExtentHint(ext);
     }
     return 96u;

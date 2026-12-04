@@ -59,6 +59,7 @@ class CommandProcessor;
 #include "render/pass_tasks.h"
 #include "render/game_vk_stream.h"
 #include "render/game_vk_recorder.h"
+#include "render/v2_ready_reads.h"
 #include "render/worker_command_stream.h"
 #include "render/submit_coalescer.h"
 
@@ -1049,6 +1050,7 @@ private:
         std::vector<u32> occlusion_query_slots{};
         std::vector<GameVkDirect::SpanOcclusionEventRecord> occlusion_events{};
         std::vector<GameVkDirect::SpanByteRange> exact_read_ranges{};
+        V2ReadyReads::SpanDedupReadSummary span_dedup_reads{};
     };
     /// BB_GAME_VK_DIRECT_BATCH: everything a run of same-pass spans must agree on before one pass
     /// instance (one compute prep dispatch + one executeCommands call) may hold all of them. The

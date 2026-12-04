@@ -22,6 +22,7 @@
 #include "render/game_vk_dirty_cache.h"
 #include "render/game_vk_directory.h"
 #include "render/game_vk_prep_arena.h"
+#include "render/v2_ready_reads.h"
 #include "render/pipeline_rendering_formats.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "vulkan/vk_common.h"
@@ -466,6 +467,7 @@ struct RecordedSpan {
     BbCp::ZeroCp::SpanZeroCpSummary zero_cp_summary{};
     u64 publish_seq = 0;
     u64 negcache_sig = 0;
+    V2ReadyReads::SpanDedupReadSummary span_dedup_reads{};
     /// Non-null when BB_PRIMARY_WORKER_STREAMS=1 recorded this span into a primary stream
     /// (`secondary_cmdbuf` then mirrors `primary_stream->main_cb` for owner/eviction tracking).
     WorkerCommandStream* primary_stream = nullptr;
@@ -562,6 +564,7 @@ struct RecordedSpan {
         zero_cp_summary.valid = false;
         publish_seq = 0;
         negcache_sig = 0;
+        span_dedup_reads.Clear();
     }
 };
 

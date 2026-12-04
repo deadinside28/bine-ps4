@@ -772,7 +772,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     u64 cached_set0_hash = 0;
     const DirectCompute::ComputeDispatchCache::Entry* hit_entry = nullptr;
     bool deferred_hit_descriptors = false;
+    DirectCompute::ComputeDispatchCache::Entry hit_snapshot{};
     if (cache_eligible) {
+        const auto cache_lk = direct_cache.Lock();
         if (auto* entry = direct_cache.Lookup(
                 pipeline, cs_program.user_data, buffer_cache.BindingGeneration(),
                 texture_cache.RegistryGeneration(), texture_cache.SamplerEpoch())) {
@@ -940,7 +942,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     }
                 }
                 cached_set0_hash = entry->set0_hash;
-                hit_entry = entry;
+                hit_snapshot = *entry;
+                hit_entry = &hit_snapshot;
                 cache_hit = true;
             } else {
                 entry->valid = false;
@@ -1059,7 +1062,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         if (writes_ok) {
             const u64 rel_hash = DirectCompute::ComputeDispatchCache::HashMaskedUserData(
                 cs_program.user_data, desc_mask);
-            auto& entry = direct_cache.Allocate(pipeline, rel_hash, desc_mask);
+            u64 cs_code_bytes = 0;
+            const VAddr cs_base = cs.ProgramBase();
+            if (cs_program.Address<u32*>() != nullptr) {
+                cs_code_bytes = Gcn::GetParams(cs_program).code.size_bytes();
+            }
+            const auto code_stamp =
+                DirectCompute::ComputeCodeEpochStamp(cs_base, cs_code_bytes);
+            {
+                const auto cache_lk = direct_cache.Lock();
+                auto& entry = direct_cache.Allocate(pipeline, rel_hash, desc_mask);
             entry.descriptor_ud_mask = desc_mask;
             entry.scalar_ud_mask = scalar_mask;
             entry.has_flat_ssbo = has_flat_ssbo;
@@ -1150,6 +1162,29 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 };
             }
             entry.valid = true;
+            }
+            if (!has_flat_ssbo && cs_base != 0 && cs_code_bytes != 0 &&
+                pipeline->IsCompiled() && pipeline->UsesPushDescriptors()) {
+                const bool use_fb_stamp = !code_stamp.valid;
+                const u64 fb_stamp =
+                    use_fb_stamp ? BbMem::ChunkEpoch::StampNow(cs_base, cs_code_bytes) : 0ull;
+                direct_cache.PublishComputeProgram(
+                    DirectCompute::ComputeDispatchCache::PublishedComputeProgram{
+                        .cs_pgm_addr = cs_base,
+                        .code_bytes = cs_code_bytes,
+                        .code_stamp = code_stamp,
+                        .fallback_chunk_stamp = fb_stamp,
+                        .has_fallback_chunk_stamp = use_fb_stamp,
+                        .pipeline_key = pipeline,
+                        .vk_pipeline = std::bit_cast<u64>(VkPipeline(pipeline->Handle())),
+                        .vk_layout = std::bit_cast<u64>(VkPipelineLayout(pipeline->GetLayout())),
+                        .descriptor_ud_mask = desc_mask,
+                        .relevant_ud_hash = rel_hash,
+                        .max_push_descriptors = instance.MaxPushDescriptors(),
+                        .uses_push_descriptors = true,
+                        .valid = true,
+                    });
+            }
         }
     }
     if (!bound) {

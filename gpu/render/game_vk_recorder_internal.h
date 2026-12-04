@@ -597,6 +597,7 @@ struct GameThreadCtx {
         };
         bool chunk_inputs_omitted = false;
         bool prologue_host_barrier_emitted = false;
+        V2ReadyReads::SpanChunkDedupSet read_chunk_dedup{};
         bool has_last_resolved_hw_vb = false;
         const PublishedPipeline* last_resolved_hw_vb_pub = nullptr;
         u64 last_resolved_hw_vb_src_ver = 0;
@@ -1411,9 +1412,7 @@ inline void DeferPrimarySpanRetire(Scheduler& scheduler, GameThreadCtx* owner,
                     TrackSubmittedRange(chunks[i].first_slot, chunks[i].count, tick);
                 }
                 if (const std::shared_ptr<GameThreadCtx> alive = weak.lock()) {
-                    if (alive->primary_pool && primary_stream != nullptr) {
-                        alive->primary_pool->RecycleStream(primary_stream, tick);
-                    }
+                    RecyclePrimaryStreamDirect(alive.get(), primary_stream, vk::CommandBuffer{}, tick);
                 }
             }
         };

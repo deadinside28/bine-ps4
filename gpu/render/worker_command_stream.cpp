@@ -1005,6 +1005,35 @@ bool BeginPrimaryStreamRendering(WorkerCommandStream& stream,
     return true;
 }
 
+bool EnsurePrimaryStreamHostBarrier(WorkerCommandStream& stream) noexcept {
+    if (!stream.prologue_cb) {
+        return false;
+    }
+    if (!stream.prologue_recording) {
+        const vk::CommandBufferBeginInfo pbegin{
+            .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        };
+        if (stream.prologue_cb.begin(pbegin) != vk::Result::eSuccess) {
+            return false;
+        }
+        stream.prologue_recording = true;
+    }
+    if (!stream.has_prologue) {
+        stream.has_prologue = true;
+        stream.prologue_hoistable = true;
+    }
+    const vk::MemoryBarrier2 host_barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eHost,
+        .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics,
+        .dstAccessMask =
+            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eUniformRead,
+    };
+    stream.prologue_cb.pipelineBarrier2(
+        {.memoryBarrierCount = 1u, .pMemoryBarriers = &host_barrier});
+    return true;
+}
+
 bool SealPrimaryStreamPassAndFixups(WorkerCommandStream& stream) noexcept {
     if (!stream.main_cb) {
         return false;
@@ -1245,14 +1274,21 @@ void EmitCachedComputeCommands(vk::CommandBuffer cb, const PrimaryComputeContext
 
     const vk::MemoryBarrier2 post_barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+        .srcAccessMask =
+            vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderRead,
         .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics |
                         vk::PipelineStageFlagBits2::eComputeShader |
-                        vk::PipelineStageFlagBits2::eDrawIndirect,
+                        vk::PipelineStageFlagBits2::eDrawIndirect |
+                        vk::PipelineStageFlagBits2::eVertexInput,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eUniformRead |
                          vk::AccessFlagBits2::eVertexAttributeRead |
                          vk::AccessFlagBits2::eIndexRead |
                          vk::AccessFlagBits2::eIndirectCommandRead |
+                         vk::AccessFlagBits2::eColorAttachmentRead |
+                         vk::AccessFlagBits2::eColorAttachmentWrite |
+                         vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                          vk::AccessFlagBits2::eShaderWrite,
     };
     cb.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &post_barrier});
@@ -1271,30 +1307,46 @@ bool TryRecordStreamComputeDispatch(
         !comp_ctx.layout || dim_x == 0 || dim_y == 0 || dim_z == 0) {
         return false;
     }
-    const DirectCompute::ComputeDispatchCache::Entry* const hit = comp_ctx.cache->Lookup(
-        comp_ctx.pipeline_key, cs_user_data, comp_ctx.buffer_binding_gen,
-        comp_ctx.texture_registry_gen, comp_ctx.texture_sampler_epoch);
-    if (hit == nullptr || !hit->valid || hit->has_flat_ssbo ||
-        hit->write_count > DirectCompute::ComputeDispatchCache::kMaxCachedWrites ||
-        (hit->write_count > 0 &&
-         (!comp_ctx.uses_push_descriptors || hit->write_count >= comp_ctx.max_push_descriptors))) {
+    DirectCompute::ComputeDispatchCache::Entry local_entry{};
+    if (!comp_ctx.cache->LookupSnapshot(
+            comp_ctx.pipeline_key, cs_user_data, comp_ctx.buffer_binding_gen,
+            comp_ctx.texture_registry_gen, comp_ctx.texture_sampler_epoch, local_entry)) {
         return false;
     }
-    for (u32 i = 0; i < hit->srt_root_count; ++i) {
-        const auto& r = hit->srt_roots[i];
+    if (!local_entry.valid || local_entry.has_flat_ssbo ||
+        local_entry.write_count > DirectCompute::ComputeDispatchCache::kMaxCachedWrites ||
+        (local_entry.write_count > 0 &&
+         (!comp_ctx.uses_push_descriptors ||
+          local_entry.write_count >= comp_ctx.max_push_descriptors))) {
+        return false;
+    }
+    if (local_entry.bound_image_count > 0) {
+        if (comp_ctx.image_state_epoch != local_entry.image_state_epoch) {
+            return false;
+        }
+        for (u32 i = 0; i < local_entry.bound_image_count; ++i) {
+            if (local_entry.bound_images[i].is_storage_write) {
+                return false;
+            }
+        }
+    }
+    for (u32 i = 0; i < local_entry.srt_root_count; ++i) {
+        const auto& r = local_entry.srt_roots[i];
         if (!BbMem::ChunkEpoch::StampHolds(r.epoch_stamp, r.address, r.bytes)) {
             return false;
         }
     }
-    for (u32 i = 0; i < hit->bound_buffer_count; ++i) {
-        const auto& b = hit->bound_buffers[i];
+    for (u32 i = 0; i < local_entry.bound_buffer_count; ++i) {
+        const auto& b = local_entry.bound_buffers[i];
+        if (b.is_paged && b.is_written) {
+            return false;
+        }
         if (!b.is_paged && b.buffer_ptr != nullptr && !b.is_written && b.guest_addr != 0 &&
             b.size != 0 && !BbMem::ChunkEpoch::StampHolds(b.epoch_stamp, b.guest_addr, b.size)) {
             return false;
         }
     }
 
-    DirectCompute::ComputeDispatchCache::Entry local_entry = *hit;
     DirectCompute::ComputeDispatchCache::ApplyScalarPushUpdates(local_entry, cs_user_data, 0xFFFFu);
 
     const bool pass_open_with_draws = stream.main_rendering_active && stream.draw_count > 0;
@@ -1317,6 +1369,9 @@ bool TryRecordStreamComputeDispatch(
         }
         EmitCachedComputeCommands(stream.prologue_cb, comp_ctx, local_entry, dim_x, dim_y, dim_z);
         stream.has_prologue = true;
+        // Compute dispatches in prologue_cb must execute in stream order rather than hoisting
+        // ahead of an earlier merged span's render pass.
+        stream.prologue_hoistable = false;
         ++stream.compute_count;
         return true;
     }

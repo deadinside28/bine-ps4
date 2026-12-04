@@ -329,6 +329,11 @@ bool BeginPrimaryStreamRendering(WorkerCommandStream& stream,
 /// or call `main_cb.end()`.
 bool SealPrimaryStreamPassAndFixups(WorkerCommandStream& stream) noexcept;
 
+/// Ensures `stream.prologue_cb` is begun, marked hoistable (unless a non-hoistable prologue op
+/// already ran), and records a `HOST_WRITE -> ALL_GRAPHICS_SHADER_READ` memory barrier so host-built
+/// `ReadyGpuDrawRow` slots are visible before `stream.main_cb` executes in `plan.submit_order`.
+[[nodiscard]] bool EnsurePrimaryStreamHostBarrier(WorkerCommandStream& stream) noexcept;
+
 /// Clean callback hooks connecting Task 2 (`GlobalTargetViewDirectory()` and `WorkerInlineOpsState`)
 /// to primary worker stream recording.
 struct PrimaryComputeContext {
@@ -339,6 +344,7 @@ struct PrimaryComputeContext {
     u64 buffer_binding_gen = 0;
     u64 texture_registry_gen = 0;
     u64 texture_sampler_epoch = 0;
+    u64 image_state_epoch = 0;
     bool uses_push_descriptors = true;
     u32 max_push_descriptors = 32;
 };
@@ -386,6 +392,7 @@ struct PrimaryStreamWave5HookState {
     const vk::detail::DispatchLoaderDynamic* dld = nullptr;
     bool has_buffer_marker2 = false;
     bool defer_ambiguous_readonly_stencil = false;
+    void* rasterizer_ctx = nullptr;
 };
 
 inline void QueuePrimaryStreamPrologueDma(WorkerCommandStream& stream,

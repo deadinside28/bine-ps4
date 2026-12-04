@@ -779,6 +779,12 @@ void GnmHleDirectState::OnSetRenderTarget(u64 dcb_ptr, u32 slot, const u32* targ
     if (kBytes == 12u) {
         AppendWrite(st, static_cast<u16>(kColorBase + slot * kColorStride + 4u), 0u);
         st.reg_delta.cb_bases[slot] = 0u;
+        RecordExtentHint(st.reg_delta, GnmHleExtentHint{
+                                           .slot = static_cast<u8>(slot),
+                                           .is_db = 0u,
+                                           .reserved = 0u,
+                                           .raw_extent = 0u,
+                                       });
     } else {
         AppendWriteRange(st, kColorBase + slot * kColorStride, target, 11u);
         st.reg_delta.cb_bases[slot] = static_cast<u64>(target[0]) << 8;
@@ -814,6 +820,13 @@ void GnmHleDirectState::OnSetDepthRenderTarget(u64 dcb_ptr, const u32* target,
         const u32 zeros[2] = {0u, 0u};
         AppendWriteRange(st, 0xA010u, zeros, 2u);
         st.reg_delta.db_base = 0u;
+        RecordExtentHint(st.reg_delta,
+                         GnmHleExtentHint{
+                             .slot = 0u,
+                             .is_db = 1u,
+                             .reserved = 0u,
+                             .raw_extent = 0u,
+                         });
     } else {
         AppendWriteRange(st, 0xA010u, target, 8u);
         AppendWrite(st, 0xA00Fu, target[11]);
@@ -822,14 +835,12 @@ void GnmHleDirectState::OnSetDepthRenderTarget(u64 dcb_ptr, const u32* target,
         AppendWrite(st, 0xA2AFu, target[10]);
         st.reg_delta.db_base = static_cast<u64>(target[2]) << 8;
         st.reg_delta.has_target_hint_reg = true;
-        const u32 db_w = ((target[6] & 0x7FFu) + 1u) * 8u;
-        const u32 db_h = (((target[6] >> 11) & 0x7FFu) + 1u) * 8u;
         RecordExtentHint(st.reg_delta,
                          GnmHleExtentHint{
                              .slot = 0u,
                              .is_db = 1u,
                              .reserved = 0u,
-                             .raw_extent = (db_w & 0xFFFFu) | ((db_h & 0xFFFFu) << 16),
+                             .raw_extent = ExtractDepthRenderTargetExtent(target),
                          });
     }
     st.reg_delta.db_dirty = true;

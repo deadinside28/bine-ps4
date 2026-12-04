@@ -551,7 +551,77 @@ ComputeDispatchCache::Entry& ComputeDispatchCache::Allocate(const void* pipeline
     return *victim;
 }
 
+bool ComputeDispatchCache::LookupSnapshot(const void* pipeline_key,
+                                          const std::array<u32, 16>& user_data,
+                                          u64 buffer_binding_gen, u64 texture_registry_gen,
+                                          u64 texture_sampler_epoch, Entry& out_entry) noexcept {
+    std::scoped_lock lk{cache_mutex_};
+    if (Entry* hit = Lookup(pipeline_key, user_data, buffer_binding_gen, texture_registry_gen,
+                            texture_sampler_epoch)) {
+        out_entry = *hit;
+        return true;
+    }
+    return false;
+}
+
+void ComputeDispatchCache::PublishComputeProgram(const PublishedComputeProgram& prog) noexcept {
+    if (prog.cs_pgm_addr == 0 || prog.pipeline_key == nullptr || prog.vk_pipeline == 0 ||
+        prog.vk_layout == 0) {
+        return;
+    }
+    std::scoped_lock lk{cache_mutex_};
+    const u32 idx = static_cast<u32>(((prog.cs_pgm_addr >> 8) ^ (prog.relevant_ud_hash >> 16)) &
+                                     (kPublishedPrograms - 1u));
+    published_programs_[idx] = prog;
+    published_programs_[idx].valid = true;
+}
+
+bool ComputeDispatchCache::LookupPublishedProgram(
+    VAddr cs_pgm_addr, const std::array<u32, 16>& user_data,
+    PublishedComputeProgram& out_prog) const noexcept {
+    if (cs_pgm_addr == 0) {
+        return false;
+    }
+    PublishedComputeProgram snap{};
+    {
+        std::scoped_lock lk{cache_mutex_};
+        bool found = false;
+        for (const auto& cand : published_programs_) {
+            if (!cand.valid || cand.cs_pgm_addr != cs_pgm_addr) {
+                continue;
+            }
+            const u64 ud_h = HashMaskedUserData(user_data, cand.descriptor_ud_mask);
+            if (ud_h == cand.relevant_ud_hash) {
+                snap = cand;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    if (snap.code_stamp.valid) {
+        const CodeEpochStamp live = ComputeCodeEpochStamp(snap.cs_pgm_addr, snap.code_bytes);
+        if (!live.valid || live.stamp != snap.code_stamp.stamp) {
+            return false;
+        }
+    }
+#ifndef BINE_COMPUTE_CACHE_STANDALONE_TEST
+    else if (snap.has_fallback_chunk_stamp) {
+        if (snap.code_bytes == 0 ||
+            !BbMem::ChunkEpoch::StampHolds(snap.fallback_chunk_stamp, snap.cs_pgm_addr,
+                                           snap.code_bytes)) {
+            return false;
+        }
+    }
+#endif
+    out_prog = snap;
+    return true;
+}
+
 void ComputeDispatchCache::ClearEntries() noexcept {
+    std::scoped_lock lk{cache_mutex_};
     for (auto& s : sets) {
         for (auto& e : s) {
             e.valid = false;
@@ -559,6 +629,9 @@ void ComputeDispatchCache::ClearEntries() noexcept {
     }
     for (auto& m : pipeline_masks) {
         m.valid = false;
+    }
+    for (auto& p : published_programs_) {
+        p.valid = false;
     }
 }
 

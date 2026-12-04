@@ -922,6 +922,7 @@ add_test(NAME wave5-primary-worker-streams-test COMMAND wave5-primary-worker-str
 
 add_executable(wave6-zero-overhead-primary-pool-test
     tests/test_wave6_zero_overhead_primary_pool.cpp
+    gpu/render/direct_submit_batch.cpp
     gpu/render/worker_command_stream.cpp
     gpu/render/target_view_directory.cpp
     gpu/render/worker_inline_ops.cpp

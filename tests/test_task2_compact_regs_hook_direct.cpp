@@ -547,7 +547,7 @@ void TestHleDirectRecorderEquivalence() {
                 dst[20] = 0x02AFu;
                 dst[21] = db[10];
                 dst[22] = 0xC0001000u;
-                dst[23] = 0u;
+                dst[23] = BbGnmHle::ExtractDepthRenderTargetExtent(db);
             }
             dcb.SetCmdPtr(c + kBytes);
         };
@@ -582,15 +582,16 @@ void TestHleDirectRecorderEquivalence() {
         rt_base[4] = 0x28u;
         rt_base[6] = (1080u << 16) | 1920u;
 
-        std::array<u32, 12> db0{};
+        std::array<u32, 14> db0{};
         db0[0] = 3u;
         db0[1] = 1u;
         db0[2] = 0x200000u;
         db0[3] = 0x210000u;
-        db0[6] = (134u << 11) | 239u;
+        db0[6] = (135u << 11) | 239u; // macro-tile height 136 * 8 = 1088
         db0[7] = 0x1FFFFu;
         db0[9] = 0x220000u;
         db0[11] = 1u;
+        db0[12] = (1080u << 16) | 1920u; // unpadded m_size = 1920x1080
 
         // Pass 1: 5-MRT G-buffer + DB
         for (u32 slot = 0; slot < 5u; ++slot) {
@@ -622,6 +623,39 @@ void TestHleDirectRecorderEquivalence() {
         emit_draw_auto(3u);
         const bool open_after_db11_change = GVK::IsThreadSpanOpenForTest();
 
+        // Wave 7A check 1: waitForGraphicsWrites (IT_ACQUIRE_MEM, 28B) keeps open span alive
+        // identically in both HLE=0 and HLE=1.
+        if (!GVK::IsThreadSpanOpenForTest()) {
+            GVK::OpenSyntheticSpanForTest(dcb.CmdPtr());
+        }
+        {
+            const u64 c_acq = dcb.CmdPtr();
+            auto* dst_acq = reinterpret_cast<u32*>(c_acq);
+            if (hle_mode) {
+                BbGnmHle::GnmHleDirectState::OnAdvanceNoReg(dcb.Ptr(), 28u);
+            } else {
+                GVK::ObserveHookAdvanceRaw(dcb.Ptr(), 28u, 0x1077F40u);
+            }
+            dst_acq[0] = MakeType3Hdr(BbCp::Op::AcquireMem, 6u);
+            for (u32 k = 1u; k < 7u; ++k) {
+                dst_acq[k] = 0u;
+            }
+            dcb.SetCmdPtr(c_acq + 28u);
+        }
+        emit_draw_auto(3u);
+        const bool open_after_acquire_mem = GVK::IsThreadSpanOpenForTest();
+
+        // Wave 7A check 2: changing DB[12] unpadded m_size (1080 -> 1088) while DB[0..11] stay
+        // bit-identical MUST NOT be misclassified as a no-op DB bind under an open span!
+        if (!GVK::IsThreadSpanOpenForTest()) {
+            GVK::OpenSyntheticSpanForTest(dcb.CmdPtr());
+        }
+        auto db_padded_ext = db1;
+        db_padded_ext[12] = (1088u << 16) | 1920u;
+        emit_db(db_padded_ext.data());
+        emit_draw_auto(3u);
+        const bool open_after_db12_change = GVK::IsThreadSpanOpenForTest();
+
         // Pass 2: Fog / post pass (1 MRT, no DB) while a span is open
         if (!GVK::IsThreadSpanOpenForTest()) {
             GVK::OpenSyntheticSpanForTest(dcb.CmdPtr());
@@ -643,6 +677,8 @@ void TestHleDirectRecorderEquivalence() {
             bool predicated;
             bool open_after_noop;
             bool open_after_db11_change;
+            bool open_after_acquire_mem;
+            bool open_after_db12_change;
             std::array<u32, 8> cb_bases;
             u32 db_z_info;
             u32 tmask;
@@ -652,6 +688,8 @@ void TestHleDirectRecorderEquivalence() {
         res.predicated = st->predicated;
         res.open_after_noop = open_after_noop;
         res.open_after_db11_change = open_after_db11_change;
+        res.open_after_acquire_mem = open_after_acquire_mem;
+        res.open_after_db12_change = open_after_db12_change;
         for (u32 i = 0; i < 8u; ++i) {
             res.cb_bases[i] = st->shadow.reg_array[0xA318u + i * 15u];
         }
@@ -676,6 +714,10 @@ void TestHleDirectRecorderEquivalence() {
           "open_after_noop matches between HLE=0 and HLE=1");
     Check(r0.open_after_db11_change == r1.open_after_db11_change,
           "open_after_db11_change matches between HLE=0 and HLE=1");
+    Check(r0.open_after_acquire_mem && r1.open_after_acquire_mem,
+          "IT_ACQUIRE_MEM keeps span open in both HLE=0 and HLE=1");
+    Check(!r0.open_after_db12_change && !r1.open_after_db12_change,
+          "changing DB[12] unpadded extent breaks open span in both HLE=0 and HLE=1");
     Check(r0.cb_bases == r1.cb_bases, "CB bases match between HLE=0 and HLE=1");
     Check(r0.db_z_info == r1.db_z_info, "DB_Z_INFO matches between HLE=0 and HLE=1");
     Check(r0.tmask == r1.tmask, "CB_TARGET_MASK matches between HLE=0 and HLE=1");

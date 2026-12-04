@@ -35,6 +35,8 @@
 #include "render/v2_ready.h"
 #include "render/game_vk_execute.h"
 #include "render/game_vk_recorder.h"
+#include "render/v2_direct_bindless_row.h"
+#include "render/compute_dispatch_cache.h"
 #include "render/game_vk_recorder_internal.h"
 #include "render/worker_command_stream.h"
 #include "render/game_vk_prep_arena.h"
@@ -261,8 +263,36 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     primary_stream_hook_state.dld = &VULKAN_HPP_DEFAULT_DISPATCHER;
     primary_stream_hook_state.has_buffer_marker2 = instance.IsBufferMarker2Supported();
     primary_stream_hook_state.defer_ambiguous_readonly_stencil = true;
-    GameVkDirect::SetPrimaryStreamHooks(
-        GameVkDirect::MakeWave5PrimaryStreamHooks(&primary_stream_hook_state));
+    primary_stream_hook_state.rasterizer_ctx = this;
+    auto primary_hooks = GameVkDirect::MakeWave5PrimaryStreamHooks(&primary_stream_hook_state);
+    primary_hooks.resolve_compute_context =
+        [](u64 cs_pgm_addr, const std::array<u32, 16>& cs_user_data,
+           GameVkDirect::PrimaryComputeContext& out_ctx, void* user_data) noexcept -> bool {
+        const auto* const cfg =
+            static_cast<const GameVkDirect::PrimaryStreamWave5HookState*>(user_data);
+        if (cfg == nullptr || cfg->rasterizer_ctx == nullptr ||
+            !DirectCompute::DirectComputeEnabled()) {
+            return false;
+        }
+        auto* const self = static_cast<Rasterizer*>(cfg->rasterizer_ctx);
+        auto& cache = DirectCompute::ComputeDispatchCache::For(self);
+        DirectCompute::ComputeDispatchCache::PublishedComputeProgram pub{};
+        if (!cache.LookupPublishedProgram(cs_pgm_addr, cs_user_data, pub)) {
+            return false;
+        }
+        out_ctx.cache = &cache;
+        out_ctx.pipeline_key = pub.pipeline_key;
+        out_ctx.pipeline = vk::Pipeline{std::bit_cast<VkPipeline>(pub.vk_pipeline)};
+        out_ctx.layout = vk::PipelineLayout{std::bit_cast<VkPipelineLayout>(pub.vk_layout)};
+        out_ctx.uses_push_descriptors = pub.uses_push_descriptors;
+        out_ctx.buffer_binding_gen = self->buffer_cache.BindingGeneration();
+        out_ctx.texture_registry_gen = self->texture_cache.RegistryGeneration();
+        out_ctx.texture_sampler_epoch = self->texture_cache.SamplerEpoch();
+        out_ctx.image_state_epoch = VideoCore::ImageStateEpoch();
+        out_ctx.max_push_descriptors = pub.max_push_descriptors;
+        return true;
+    };
+    GameVkDirect::SetPrimaryStreamHooks(primary_hooks);
 }
 
 Rasterizer::~Rasterizer() {
@@ -602,9 +632,12 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         V2ReadyCeRing::TouchActiveSegments(tick);
         const bool batch_notes = V2ReadyReads::NoteBatchEnabled();
         for (const PendingGameVkSpan& span : batch.spans) {
-            if (batch_notes) {
+            if (span.span_dedup_reads.active) {
+                V2ReadyReads::NoteSpanDedupedChunks(span.span_dedup_reads, tick);
+            }
+            if (!span.ready_reads.empty() && batch_notes) {
                 V2ReadyReads::NoteDrawsBatch(span.ready_reads, tick, true);
-            } else {
+            } else if (!span.ready_reads.empty()) {
                 for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
                     if (read.pipeline != nullptr) {
                         V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick, true,
@@ -927,9 +960,14 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             note_ready_coverage();
             const u64 dispatch_inv_epoch =
                 V2Ready::Available() ? V2Ready::InvalidationEpoch() : live_inv_epoch;
-            const GameVkDirect::PreDispatchResult pre = GameVkDirect::PreDispatchReadyChunks(
-                scheduler, batch.set2, batch.table_epoch, dispatch_inv_epoch, all_chunks);
-            GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
+            std::vector<GameVkDirect::SlotChunk> compute_chunks;
+            V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, compute_chunks);
+            GameVkDirect::PreDispatchResult pre{};
+            if (!compute_chunks.empty()) {
+                pre = GameVkDirect::PreDispatchReadyChunks(
+                    scheduler, batch.set2, batch.table_epoch, dispatch_inv_epoch, compute_chunks);
+                GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
+            }
             dispatch_count = pre.dispatches;
             // BB_GPU_PROFILE_SPLIT: the border before the secondaries' pass is charged here (a
             // Mark ends the open pass), with a label naming what runs next.
@@ -942,6 +980,9 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 });
             }
             log_ready_reads();
+            if (V2DirectBindless::FastEnabled()) {
+                V2DirectBindless::FlushBatchHostWriteBarrier(&scheduler, scheduler.CurrentTick());
+            }
             emit_mirror_barriers();
             execute_interleaved(true, batch.was_rendering_same_pass);
         }
@@ -965,21 +1006,24 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         prepare_ready_tables();
         note_ready_coverage();
         std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
-        GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
+        V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, coalesced_chunks);
         dispatch_count = u32(coalesced_chunks.size());
-        // The compute prep reads guest tables the game may have republished since the rows were
-        // recorded: patch the sealed inputs with the live epoch/masks and bind the live Set 2.
-        GameVkDirect::RefreshInputEnv(coalesced_chunks);
-        const vk::DescriptorSet ready_set =
-            V2Ready::Available() && V2Ready::Set() ? V2Ready::Set() : batch.set2;
-        // The prep rows every secondary's draws read, built by one dispatch per run for the whole
-        // batch (a dispatch may not sit inside a render pass).
-        const bool need_transfer = GameVkDirect::ConsumePrepTransferDirty();
-        scheduler.Record([chunks = std::move(coalesced_chunks),
-                          ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
-            GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks, 0, need_transfer);
-        });
+        if (!coalesced_chunks.empty()) {
+            // The compute prep reads guest tables the game may have republished since the rows were
+            // recorded: patch the sealed inputs with the live epoch/masks and bind the live Set 2.
+            GameVkDirect::RefreshInputEnv(coalesced_chunks);
+            const vk::DescriptorSet ready_set =
+                V2Ready::Available() && V2Ready::Set() ? V2Ready::Set() : batch.set2;
+            const bool need_transfer = GameVkDirect::ConsumePrepTransferDirty();
+            scheduler.Record([chunks = std::move(coalesced_chunks),
+                              ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
+                GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks, 0, need_transfer);
+            });
+        }
         log_ready_reads();
+        if (V2DirectBindless::FastEnabled()) {
+            V2DirectBindless::FlushBatchHostWriteBarrier(&scheduler, scheduler.CurrentTick());
+        }
         emit_mirror_barriers();
         execute_interleaved(false, batch.was_rendering_same_pass);
     }
@@ -1125,10 +1169,17 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             (pending_game_vk.invalidation_epoch == live_inv_epoch ||
              (GameVkDirect::BatchAcrossReadyWork() && !pending_game_vk.in_open_pass)) &&
             span.set1 == pending_game_vk.set1 && span.set2 == pending_game_vk.set2 &&
+            (!span.inputs_omitted ||
+             (span.host_inv_epoch == live_inv_epoch &&
+              span.host_resolve_snapshot == V2Ready::ResolveSnapshot(buffer_cache))) &&
             (!pending_game_vk.in_open_pass ||
-             (span.dynamic_motion.empty() && span.ce_draws.empty() &&
-              GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
-                                                   live_inv_epoch, span.set2))) &&
+             (span.dynamic_motion.empty() && span.ce_draws.empty() && [&]() noexcept {
+                 std::vector<GameVkDirect::SlotChunk> join_compute_chunks;
+                 V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
+                                                                   join_compute_chunks);
+                 return GameVkDirect::AreChunksPreDispatched(
+                     join_compute_chunks, span.table_epoch, live_inv_epoch, span.set2);
+             }())) &&
             V2Ready::Available() &&
             V2Ready::IsPublishedSeqCovered(span.ready_req_seq) &&
             ((!GameVkDirect::BatchAcrossReadyWork() || pending_game_vk.in_open_pass)
@@ -1241,7 +1292,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                                              std::move(span.ready_reads),
                                              std::move(span.occlusion_query_slots),
                                              std::move(span.occlusion_events),
-                                             std::move(span_reads)});
+                                             std::move(span_reads),
+                                             std::move(span.span_dedup_reads)});
             pending_game_vk.total_chunks += chunks;
             pending_game_vk.max_ready_req_seq =
                 std::max(pending_game_vk.max_ready_req_seq, span.ready_req_seq);
@@ -1584,7 +1636,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                                          std::move(span.ready_reads),
                                          std::move(span.occlusion_query_slots),
                                          std::move(span.occlusion_events),
-                                         std::move(open_span_reads)});
+                                         std::move(open_span_reads),
+                                         std::move(span.span_dedup_reads)});
         pending_game_vk.total_chunks = u32(pending_game_vk.spans[0].slot_chunks.size());
         // Cleanup of a taken span must not recycle it a second time.
         span.primary_stream = nullptr;
@@ -1608,8 +1661,18 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         // open for secondary contents: no EndRendering, no compute dispatch, no pass reopen.
         // The invalidation epoch is live, not the span's: a chunk dispatched before the bump is
         // stale and must not count as ready, while the span itself embeds no epoch.
-        const bool already_predispatched = GameVkDirect::AreChunksPreDispatched(
-            span.slot_chunks, span.table_epoch, live_inv_epoch, span.set2);
+        const bool already_predispatched = [&]() noexcept {
+            if (span.inputs_omitted &&
+                (span.host_inv_epoch != live_inv_epoch ||
+                 span.host_resolve_snapshot != V2Ready::ResolveSnapshot(buffer_cache))) {
+                return false;
+            }
+            std::vector<GameVkDirect::SlotChunk> open_compute_chunks;
+            V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
+                                                              open_compute_chunks);
+            return GameVkDirect::AreChunksPreDispatched(
+                open_compute_chunks, span.table_epoch, live_inv_epoch, span.set2);
+        }();
         const bool set1_ok = Bindless::Available() && bool(Bindless::Set()) && span.set1 &&
                              span.set1 == Bindless::Set();
         const bool ready_ok = V2Ready::Available() && !V2Ready::HasPendingWork() &&
@@ -1687,10 +1750,16 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
     // Read the masks fresh after PreparePass may have published a grown table: the rows the
     // secondary reads were hashed with the span's masks, and a changed mask makes them stale.
-    if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
+    const bool omitted_inputs_stale =
+        span.inputs_omitted &&
+        (span.host_inv_epoch != live_inv_epoch ||
+         span.host_resolve_snapshot != V2Ready::ResolveSnapshot(buffer_cache));
+    if (!V2Ready::Available() || omitted_inputs_stale ||
+        span.table_epoch != V2Ready::PublishedEpoch() ||
         span.table_masks != V2Ready::PublishedTableMasks() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
         const char* why = !V2Ready::Available()                                ? "!avail"
+                          : omitted_inputs_stale                               ? "omitted_inputs_stale"
                           : span.table_epoch != V2Ready::PublishedEpoch()      ? "table_epoch"
                           : span.table_masks != V2Ready::PublishedTableMasks() ? "table_masks"
                           : (!set1 || !span.set1)                              ? "!set1"
@@ -2878,6 +2947,10 @@ bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_b
     for (const PendingGameVkSpan& span : pending_game_vk.spans) {
         for (const GameVkDirect::SpanByteRange& r : span.exact_read_ranges) {
             read_ranges.push_back({r.begin, r.end});
+        }
+        if (!ready_overlaps && span.span_dedup_reads.active &&
+            V2ReadyReads::SpanDedupOverlapsRange(span.span_dedup_reads, dst, num_bytes)) {
+            ready_overlaps = true;
         }
         if (!ready_overlaps) {
             for (const GameVkDirect::ReadyDrawReads& rr : span.ready_reads) {

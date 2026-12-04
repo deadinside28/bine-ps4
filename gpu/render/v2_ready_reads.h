@@ -11,6 +11,7 @@
 
 #include <array>
 #include <span>
+#include <vector>
 
 #include "common/types.h"
 
@@ -65,6 +66,113 @@ inline constexpr void MarkDirectReadyDrawMask(std::array<u16, 5>& mask) noexcept
 /// Batched insertion for D1 span flushes under a single `note_mutex` lock.
 void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tick,
                     bool include_vertex_inputs = true);
+
+/// BB_V2_READ_TICK_SPAN_DEDUP (default: 1 when BB_V2_DIRECT_BINDLESS_FAST=1, =0 rollback):
+/// deduplicates 64 KiB read chunk IDs per span during worker recording so submit-time
+/// chunk_read_tick updates run in one O(U) batch without per-draw descriptor re-walks.
+[[nodiscard]] bool ReadTickSpanDedupEnabled() noexcept;
+void SetReadTickSpanDedupForTest(int mode_override) noexcept;
+
+struct SpanFineReadRange {
+    VAddr addr = 0;
+    u64 size = 0;
+};
+
+struct SpanDedupReadSummary {
+    std::vector<u32> unique_chunks{};
+    std::vector<SpanFineReadRange> unique_fine_ranges{};
+    u32 total_draws = 0;
+    u32 vsharp_draws = 0;
+    bool has_unknown = false;
+    bool active = false;
+
+    void Clear() noexcept {
+        unique_chunks.clear();
+        unique_fine_ranges.clear();
+        total_draws = 0;
+        vsharp_draws = 0;
+        has_unknown = false;
+        active = false;
+    }
+};
+
+/// Fixed-size compact open-addressing 64 KiB chunk deduplicator (0 heap allocations, 0 TLS;
+/// O(1) Reset() via generation++). Owned by heap-backed GameThreadCtx::Build or test stack.
+struct SpanChunkDedupSet {
+    static constexpr u32 kChunkSlots = 512u; // power of two
+    static constexpr u32 kFineSlots = 256u;  // power of two
+
+    std::array<u32, kChunkSlots> chunk_keys{};
+    std::array<u32, kChunkSlots> chunk_gens{};
+    std::array<VAddr, kFineSlots> fine_addrs{};
+    std::array<u64, kFineSlots> fine_sizes{};
+    std::array<u32, kFineSlots> fine_gens{};
+    u32 cur_gen = 1u;
+
+    void Reset() noexcept {
+        ++cur_gen;
+        if (cur_gen == 0u) [[unlikely]] {
+            chunk_gens.fill(0u);
+            fine_gens.fill(0u);
+            cur_gen = 1u;
+        }
+    }
+
+    [[nodiscard]] bool TryInsertChunk(u32 chunk_id, bool& out_overflow) noexcept {
+        out_overflow = false;
+        const u32 mask = kChunkSlots - 1u;
+        u32 idx = ((chunk_id * 0x9E3779B1u) ^ (chunk_id >> 11)) & mask;
+        for (u32 probe = 0u; probe < kChunkSlots; ++probe) {
+            if (chunk_gens[idx] != cur_gen) {
+                chunk_gens[idx] = cur_gen;
+                chunk_keys[idx] = chunk_id;
+                return true;
+            }
+            if (chunk_keys[idx] == chunk_id) {
+                return false;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        out_overflow = true;
+        return false;
+    }
+
+    [[nodiscard]] bool TryInsertFineRange(VAddr addr, u64 size) noexcept {
+        const u32 mask = kFineSlots - 1u;
+        const u64 h = (addr >> 4) ^ (addr >> 16) ^ (size * 0x9E3779B97F4A7C15ull);
+        u32 idx = static_cast<u32>((h ^ (h >> 32)) & mask);
+        for (u32 probe = 0u; probe < 8u; ++probe) {
+            if (fine_gens[idx] != cur_gen) {
+                fine_gens[idx] = cur_gen;
+                fine_addrs[idx] = addr;
+                fine_sizes[idx] = size;
+                return true;
+            }
+            if (fine_addrs[idx] == addr && fine_sizes[idx] == size) {
+                return false;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        return true;
+    }
+};
+
+void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
+                                VAddr address, u64 bytes, bool is_sharp = false) noexcept;
+
+#ifndef BINE_TASK1_STANDALONE_TEST
+void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
+                               const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
+                               const std::array<u32, 16>& ps_ud, bool include_vertex_inputs,
+                               const std::array<u16, 5>& ce_redirected_mask = {});
+#endif
+
+void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick) noexcept;
+[[nodiscard]] bool SpanDedupOverlapsRange(const SpanDedupReadSummary& summary, VAddr dst,
+                                          u64 num_bytes) noexcept;
+
+void ResetChunkTickStatsForTest() noexcept;
+[[nodiscard]] u64 GetChunkTickAtomicUpdatesForTest() noexcept;
 
 /// Returns true if a draw with these inputs may read [address, address + size) in-place (or if
 /// any of its reads cannot be bounded). Does not touch the ring or acquire its lock.

@@ -10,6 +10,9 @@
 //      to PublishLivePrimaryPassSignature) and Wave5::WorkerInlineOpsState (DMA hoist + inline EOP).
 
 #include "render/worker_command_stream.h"
+#include "render/compute_dispatch_cache.h"
+#include "render/direct_submit_batch.h"
+#include "memory/chunk_epoch.h"
 
 #include <array>
 #include <atomic>
@@ -113,11 +116,19 @@ struct RecordedCall {
         UpdateBuffer,
         WriteMarker2,
         Barrier2,
+        BindPipeline,
+        PushConstants,
+        PushDescriptorSet,
+        Dispatch,
         ResetPool,
     };
     Kind kind{};
     VkCommandBuffer cb = nullptr;
     VkRenderingFlags rendering_flags = 0;
+    VkPipelineStageFlags2 src_stage = 0;
+    VkAccessFlags2 src_access = 0;
+    VkPipelineStageFlags2 dst_stage = 0;
+    VkAccessFlags2 dst_access = 0;
     u64 size = 0;
     u32 marker_val = 0;
 };
@@ -170,8 +181,39 @@ VKAPI_ATTR void VKAPI_CALL MockCmdWriteBufferMarker2AMD(VkCommandBuffer cb, VkPi
         {.kind = RecordedCall::Kind::WriteMarker2, .cb = cb, .marker_val = marker});
 }
 
-VKAPI_ATTR void VKAPI_CALL MockCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo*) {
-    g_calls.push_back({.kind = RecordedCall::Kind::Barrier2, .cb = cb});
+VKAPI_ATTR void VKAPI_CALL MockCmdPipelineBarrier2(VkCommandBuffer cb,
+                                                   const VkDependencyInfo* dep) {
+    RecordedCall rc{.kind = RecordedCall::Kind::Barrier2, .cb = cb};
+    if (dep != nullptr && dep->memoryBarrierCount > 0 && dep->pMemoryBarriers != nullptr) {
+        rc.src_stage = dep->pMemoryBarriers[0].srcStageMask;
+        rc.src_access = dep->pMemoryBarriers[0].srcAccessMask;
+        rc.dst_stage = dep->pMemoryBarriers[0].dstStageMask;
+        rc.dst_access = dep->pMemoryBarriers[0].dstAccessMask;
+    }
+    g_calls.push_back(rc);
+}
+
+VKAPI_ATTR void VKAPI_CALL MockCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint,
+                                               VkPipeline) {
+    g_calls.push_back({.kind = RecordedCall::Kind::BindPipeline, .cb = cb});
+}
+
+VKAPI_ATTR void VKAPI_CALL MockCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout,
+                                                VkShaderStageFlags, uint32_t, uint32_t size,
+                                                const void*) {
+    g_calls.push_back({.kind = RecordedCall::Kind::PushConstants, .cb = cb, .size = size});
+}
+
+VKAPI_ATTR void VKAPI_CALL MockCmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBindPoint,
+                                                       VkPipelineLayout, uint32_t,
+                                                       uint32_t descriptorWriteCount,
+                                                       const VkWriteDescriptorSet*) {
+    g_calls.push_back(
+        {.kind = RecordedCall::Kind::PushDescriptorSet, .cb = cb, .size = descriptorWriteCount});
+}
+
+VKAPI_ATTR void VKAPI_CALL MockCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    g_calls.push_back({.kind = RecordedCall::Kind::Dispatch, .cb = cb, .size = u64(x) * y * z});
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL MockResetCommandPool(VkDevice, VkCommandPool,
@@ -190,6 +232,10 @@ void InstallMockDispatcher(vk::detail::DispatchLoaderDynamic& d) noexcept {
     d.vkCmdUpdateBuffer = &MockCmdUpdateBuffer;
     d.vkCmdWriteBufferMarker2AMD = &MockCmdWriteBufferMarker2AMD;
     d.vkCmdPipelineBarrier2 = &MockCmdPipelineBarrier2;
+    d.vkCmdBindPipeline = &MockCmdBindPipeline;
+    d.vkCmdPushConstants = &MockCmdPushConstants;
+    d.vkCmdPushDescriptorSetKHR = &MockCmdPushDescriptorSetKHR;
+    d.vkCmdDispatch = &MockCmdDispatch;
     d.vkResetCommandPool = &MockResetCommandPool;
 }
 
@@ -613,6 +659,260 @@ void TestHooksWithTargetViewDirAndWorkerInlineOps() {
 
 } // namespace
 
+// 5. Wave 7A B.1 + C: EnsurePrimaryStreamHostBarrier (begins & seals prologue_cb),
+//    BB_PRIMARY_STREAM_COMPUTE=1 (PublishComputeProgram + LookupSnapshot + full post_barrier +
+//    non-hoistable stream order + clean miss fallback), and DirectSubmitPool integration.
+void TestWave7PrologueHostBarrierComputeAndDirectSubmit() {
+    SetPrimaryStreamHooks({});
+    setenv("BB_PRIMARY_STREAM_COMPUTE", "1", 1);
+    bb_env_invalidate_cache();
+    SetDirectSubmitEnabledForTest(1);
+    RefreshPrimaryStreamEnvForTest();
+    BbMem::ChunkEpoch::Init();
+
+    const auto always_free = [](u64) { return true; };
+    WorkerPrimaryPool worker_pool{vk::Device{}, 0};
+    PrimaryFixupPool fixup_pool{vk::Device{}, 0};
+    const PrimaryPassSignature sig = MakeSig(77, 1920, 1080, 177);
+
+    // Stream 0: BeginPrimaryStreamRendering FIRST (prologue_cb still unbegun!), THEN emit
+    // EnsurePrimaryStreamHostBarrier(*s0) just as draw 0's TryEmitDirectBindlessRow does!
+    g_calls.clear();
+    WorkerCommandStream* s0 = worker_pool.AcquireStream(always_free);
+    Expect(BeginPrimaryStreamRendering(*s0, sig), "BeginPrimaryStreamRendering s0");
+    Expect(!s0->prologue_recording && !s0->has_prologue,
+           "s0.prologue_cb starts unbegun when no EmitPrologueOps hook wrote to it");
+    Expect(EnsurePrimaryStreamHostBarrier(*s0),
+           "EnsurePrimaryStreamHostBarrier begins prologue_cb and records host barrier");
+    Expect(s0->prologue_recording && s0->has_prologue && s0->prologue_hoistable,
+           "s0.prologue_cb is active, flagged has_prologue=true and prologue_hoistable=true");
+    s0->draw_count = 4u;
+    Expect(SealPrimaryStreamPassAndFixups(*s0), "Seal s0 closes both main pass and prologue_cb");
+    Expect(!s0->prologue_recording, "SealPrimaryStreamPassAndFixups ended s0.prologue_cb");
+    (void)s0->main_cb.end();
+
+    // Stream 1: BB_PRIMARY_STREAM_COMPUTE=1 with PublishedComputeProgram + LookupSnapshot.
+    DirectCompute::ComputeDispatchCache comp_cache{};
+    std::array<std::atomic<u32>, 16> mock_code_epochs{};
+    mock_code_epochs[2].store(7u, std::memory_order_relaxed);
+    const u64 cs_pgm_va = 0x20000ull; // chunk 2 (shift 16)
+    const u64 cs_code_bytes = 256u;
+    const auto explicit_stamp = DirectCompute::ComputeCodeEpochStamp(
+        cs_pgm_va, cs_code_bytes, mock_code_epochs.data(), mock_code_epochs.size(), 16u);
+    Expect(explicit_stamp.valid && explicit_stamp.stamp == 7u,
+           "ComputeCodeEpochStamp valid for mapped CS code");
+    const DirectCompute::CodeEpochStamp code_stamp{}; // standalone mode omits global ChunkEpoch::Trapped
+
+    std::array<u32, 16> cs_ud{};
+    cs_ud[0] = 0x12340000u;
+    cs_ud[1] = 0x00000008u;
+    cs_ud[4] = 42u; // scalar push-constant user data word
+    const u16 desc_mask = 0x0003u; // slots 0..1 describe buffer resource; slot 4 is scalar push
+    const u64 rel_hash = DirectCompute::ComputeDispatchCache::HashMaskedUserData(cs_ud, desc_mask);
+    const void* const fake_pipe_key = reinterpret_cast<const void*>(uintptr_t{0xC0DE1234u});
+    const VkPipeline fake_vk_pipe = std::bit_cast<VkPipeline>(0x55660000ull);
+    const VkPipelineLayout fake_vk_layout = std::bit_cast<VkPipelineLayout>(0x66770000ull);
+
+    {
+        const auto lk = comp_cache.Lock();
+        auto& entry = comp_cache.Allocate(fake_pipe_key, rel_hash, desc_mask);
+        entry.descriptor_ud_mask = desc_mask;
+        entry.buffer_binding_gen = 10ull;
+        entry.texture_registry_gen = 20ull;
+        entry.texture_sampler_epoch = 30ull;
+        entry.image_state_epoch = 40ull;
+        entry.push_size = 16u;
+        entry.scalar_ud_mask = u16(1u << 4u);
+        entry.scalar_ud_byte_offset.fill(0xFFu);
+        entry.scalar_ud_byte_offset[4] = 0u;
+        entry.buffer_info_count = 1u;
+        entry.buffer_infos[0] = DirectCompute::CachedBufferInfo{
+            .vk_buffer = std::bit_cast<u64>(VkBuffer(FakeBuffer(9))),
+            .offset = 0u,
+            .range = 4096u,
+        };
+        entry.write_count = 1u;
+        entry.writes[0] = DirectCompute::CachedWriteDesc{
+            .dst_binding = 0u,
+            .dst_array_element = 0u,
+            .descriptor_count = 1u,
+            .vk_descriptor_type = static_cast<u32>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+            .info_index = 0u,
+            .is_image = 0u,
+            .is_const_table = 0u,
+        };
+        entry.bound_buffer_count = 1u;
+        entry.bound_buffers[0] = DirectCompute::CachedBufferMeta{
+            .buffer_ptr = reinterpret_cast<const void*>(uintptr_t{1}),
+            .guest_addr = 0x0000'0020'0000'0000ull,
+            .offset = 0u,
+            .epoch_stamp = BbMem::ChunkEpoch::StampNow(0x0000'0020'0000'0000ull, 4096u),
+            .size = 4096u,
+            .is_written = true,
+            .is_in_place = false,
+            .is_paged = false,
+        };
+        entry.valid = true;
+    }
+    comp_cache.PublishComputeProgram(
+        DirectCompute::ComputeDispatchCache::PublishedComputeProgram{
+            .cs_pgm_addr = cs_pgm_va,
+            .code_bytes = cs_code_bytes,
+            .code_stamp = code_stamp,
+            .pipeline_key = fake_pipe_key,
+            .vk_pipeline = std::bit_cast<u64>(fake_vk_pipe),
+            .vk_layout = std::bit_cast<u64>(fake_vk_layout),
+            .descriptor_ud_mask = desc_mask,
+            .relevant_ud_hash = rel_hash,
+            .max_push_descriptors = 32u,
+            .uses_push_descriptors = true,
+            .valid = true,
+        });
+
+    DirectCompute::ComputeDispatchCache::PublishedComputeProgram resolved_pub{};
+    Expect(comp_cache.LookupPublishedProgram(cs_pgm_va, cs_ud, resolved_pub),
+           "LookupPublishedProgram resolves published CS program");
+
+    PrimaryComputeContext comp_ctx{
+        .pipeline_key = resolved_pub.pipeline_key,
+        .pipeline = vk::Pipeline{std::bit_cast<VkPipeline>(resolved_pub.vk_pipeline)},
+        .layout = vk::PipelineLayout{std::bit_cast<VkPipelineLayout>(resolved_pub.vk_layout)},
+        .cache = &comp_cache,
+        .buffer_binding_gen = 10ull,
+        .texture_registry_gen = 20ull,
+        .texture_sampler_epoch = 30ull,
+        .image_state_epoch = 40ull,
+        .uses_push_descriptors = resolved_pub.uses_push_descriptors,
+        .max_push_descriptors = resolved_pub.max_push_descriptors,
+    };
+
+    WorkerCommandStream* s1 = worker_pool.AcquireStream(always_free);
+    Expect(BeginPrimaryStreamRendering(*s1, sig), "BeginPrimaryStreamRendering s1");
+    // Before any draws on s1 (draw_count == 0), compute goes into s1->prologue_cb in stream order!
+    std::array<u32, 16> cs_ud_dispatch = cs_ud;
+    cs_ud_dispatch[4] = 99u; // Updated scalar push constant!
+    Expect(TryRecordStreamComputeDispatch(*s1, comp_ctx, cs_ud_dispatch, 8u, 4u, 1u, {}),
+           "TryRecordStreamComputeDispatch succeeds on cached CS hit");
+    Expect(s1->has_prologue && !s1->prologue_hoistable && s1->compute_count == 1u,
+           "Compute in s1.prologue_cb marks prologue_hoistable=false to preserve stream order");
+
+    // Verify clean fallback to false on uncached CS or generation mismatch (never crashes or corrupts):
+    PrimaryComputeContext stale_ctx = comp_ctx;
+    stale_ctx.buffer_binding_gen = 999ull;
+    Expect(!TryRecordStreamComputeDispatch(*s1, stale_ctx, cs_ud_dispatch, 8u, 4u, 1u, {}),
+           "TryRecordStreamComputeDispatch cleanly returns false on cache generation miss");
+
+    s1->draw_count = 3u;
+    Expect(SealPrimaryStreamPassAndFixups(*s1), "Seal s1");
+    (void)s1->main_cb.end();
+
+    // Verify full VkMemoryBarrier2 flags on s0->prologue_cb (host barrier) and s1->prologue_cb (compute barrier):
+    bool saw_host_bar = false;
+    bool saw_comp_bar = false;
+    for (const RecordedCall& c : g_calls) {
+        if (c.kind == RecordedCall::Kind::Barrier2 && c.cb == VkCommandBuffer(s0->prologue_cb)) {
+            if ((c.src_stage & VK_PIPELINE_STAGE_2_HOST_BIT) != 0 &&
+                (c.src_access & VK_ACCESS_2_HOST_WRITE_BIT) != 0 &&
+                (c.dst_stage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) != 0 &&
+                (c.dst_access & VK_ACCESS_2_SHADER_READ_BIT) != 0) {
+                saw_host_bar = true;
+            }
+        }
+        if (c.kind == RecordedCall::Kind::Barrier2 && c.cb == VkCommandBuffer(s1->prologue_cb)) {
+            const VkAccessFlags2 req_dst =
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+            if ((c.src_stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0 &&
+                (c.src_access & VK_ACCESS_2_SHADER_WRITE_BIT) != 0 &&
+                (c.dst_access & req_dst) == req_dst) {
+                saw_comp_bar = true;
+            }
+        }
+    }
+    Expect(saw_host_bar, "s0.prologue_cb recorded HOST_WRITE -> ALL_GRAPHICS_SHADER_READ barrier");
+    Expect(saw_comp_bar,
+           "s1.prologue_cb recorded full COMPUTE SHADER_WRITE -> GRAPHICS/VERTEX/INDEX/RT/DS barrier");
+
+    // Stitch [s0, s1]:
+    // - s0.prologue_cb (hoistable host barrier) runs BEFORE s0.main_cb!
+    // - s1.prologue_cb (non-hoistable compute dispatch) breaks s0->s1 pass merge and runs BETWEEN
+    //   s0's closed render pass and s1's resumed render pass!
+    const std::array<WorkerCommandStream*, 2> pair{s0, s1};
+    PrimaryFixupBatchToken tok{};
+    const PrimarySubmitPlan plan =
+        StitchPrimaryStreamsWithFixupPool(pair, fixup_pool, always_free, &tok);
+    Expect(ValidatePrimarySubmitPlanVuid(
+               std::span<const WorkerCommandStream* const>{pair.data(), pair.size()}, plan),
+           "Stitched [s0(host barrier), s1(compute)] plan satisfies Vulkan 1.3 VUIDs");
+
+    int idx_s0_pro = -1, idx_s0_main = -1, idx_s1_pro = -1, idx_s1_main = -1;
+    for (std::size_t i = 0; i < plan.submit_order.size(); ++i) {
+        if (plan.submit_order[i] == s0->prologue_cb) idx_s0_pro = int(i);
+        if (plan.submit_order[i] == s0->main_cb) idx_s0_main = int(i);
+        if (plan.submit_order[i] == s1->prologue_cb) idx_s1_pro = int(i);
+        if (plan.submit_order[i] == s1->main_cb) idx_s1_main = int(i);
+    }
+    Expect(idx_s0_pro >= 0 && idx_s0_pro < idx_s0_main,
+           "s0.prologue_cb (host barrier) executes strictly before s0.main_cb");
+    Expect(idx_s0_main < idx_s1_pro && idx_s1_pro < idx_s1_main,
+           "s1.prologue_cb (compute dispatch) executes strictly between s0.main_cb and s1.main_cb");
+
+    // Submit the stitched primary CB sequence through a live DirectSubmitPool (BB_VK_DIRECT_SUBMIT=1):
+    std::vector<vk::CommandBuffer> submitted_cbs;
+    std::atomic<u64> gpu_done_tick{0};
+    DirectSubmitPool submit_pool{DirectSubmitHooks{
+        .reset_pool = [](DirectSubmitBatch&) {},
+        .submit_batch = [&](DirectSubmitBatch& b) {
+            const auto cbs = b.SubmittedCommandBuffers();
+            submitted_cbs.assign(cbs.begin(), cbs.end());
+            gpu_done_tick.store(b.timeline_tick, std::memory_order_release);
+        },
+        .query_completed_tick = [&]() -> u64 {
+            return gpu_done_tick.load(std::memory_order_acquire);
+        },
+        .wait_for_tick = [&](u64 tick) {
+            while (gpu_done_tick.load(std::memory_order_acquire) < tick) {
+                std::this_thread::yield();
+            }
+        },
+        .on_worker_start = {},
+    }};
+
+    DirectSubmitBatch* batch = submit_pool.AcquireFreeBatch();
+    Expect(batch != nullptr, "Acquired DirectSubmitBatch from DirectSubmitPool");
+    batch->InitHandles(
+        batch->pool_index, vk::CommandPool{std::bit_cast<VkCommandPool>(0x770000ull)},
+        vk::CommandBuffer{std::bit_cast<VkCommandBuffer>(0x770010ull)},
+        vk::CommandBuffer{std::bit_cast<VkCommandBuffer>(0x770020ull)});
+    batch->AppendExternalPrimaryCommandBuffers(
+        plan.submit_order, [](vk::CommandBuffer cb) { (void)cb.end(); });
+    (void)batch->Finalize([](vk::CommandBuffer cb) { (void)cb.end(); },
+                          [](vk::CommandBuffer cb) { (void)cb.end(); });
+    batch->timeline_tick = 1u;
+    std::atomic<bool> cleanup_ran{false};
+    batch->deferred_cleanups.emplace_back([&]() {
+        tok.CompleteWithTick(1u);
+        cleanup_ran.store(true, std::memory_order_release);
+    });
+    submit_pool.EnqueueSubmit(batch);
+    submit_pool.Drain();
+    submit_pool.Shutdown();
+
+    ExpectEq(submitted_cbs.size(), plan.submit_order.size(),
+             "DirectSubmitPool submitted all stitched primary CBs in one VkSubmitInfo");
+    Expect(submitted_cbs == std::vector<vk::CommandBuffer>(plan.submit_order.begin(),
+                                                           plan.submit_order.end()),
+           "DirectSubmitPool preserved exact CB order (host prologue -> pass 0 -> compute -> pass 1)");
+    Expect(cleanup_ran.load(std::memory_order_acquire),
+           "DirectSubmitPool executed deferred retirement callbacks after GPU tick completion");
+
+    SetDirectSubmitEnabledForTest(-1);
+    unsetenv("BB_PRIMARY_STREAM_COMPUTE");
+    bb_env_invalidate_cache();
+    RefreshPrimaryStreamEnvForTest();
+}
+
 int main() {
     InstallMockDispatcher(VULKAN_HPP_DEFAULT_DISPATCHER);
 
@@ -620,6 +920,7 @@ int main() {
     TestBatchedWorkerPrimaryPoolEpochs();
     TestLockFreeO1RetireAndWeakOwnerLifecycle();
     TestHooksWithTargetViewDirAndWorkerInlineOps();
+    TestWave7PrologueHostBarrierComputeAndDirectSubmit();
 
     if (g_failures != 0) {
         std::printf("wave6-zero-overhead-primary-pool-test: %d failure(s)\n", g_failures);

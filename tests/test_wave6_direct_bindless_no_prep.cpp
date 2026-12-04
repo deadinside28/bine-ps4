@@ -987,11 +987,192 @@ void TestFallbackRollbackBarrierAndThreads() {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// 5. Wave 7A B.1: Reused arena slot clears stale motion_param (offset 960, HUD oil-urn split fix)
+//    & same-tick multi-batch host barrier preservation
+// ---------------------------------------------------------------------------
+void TestWave7HudMotionParamAndSameTickBarriers() {
+    using namespace Vulkan::V2DirectBindless;
+    constexpr u64 kSlabBytes = 2ull << 20;
+    ScopedGuestSlab slab{kSlabBytes};
+    const u64 slab_va = static_cast<u64>(slab.base) & 0xFFFFFFFFFFFFull;
+
+#ifndef BINE_DIRECT_BINDLESS_STANDALONE_TEST
+    int mirror_owner = 0;
+    auto& mem = BbLayer::GpuMemory::Get();
+    const u32 blk_shift = mem.BlockShift();
+    mem.AddMirror(slab_va, kSlabBytes, reinterpret_cast<VkBuffer>(uintptr_t{0xBEEF}),
+                  0x0000BCBC'00000000ull, &mirror_owner);
+    struct MirrorGuardW7 {
+        BbLayer::GpuMemory& m;
+        u64 va;
+        ~MirrorGuardW7() { m.RemoveMirror(va); }
+    } mirror_guard_w7{mem, slab_va};
+    mem.MarkValid(slab_va >> blk_shift, ((slab_va + kSlabBytes - 1ull) >> blk_shift) + 1ull);
+    Vulkan::V2Ready::SetFlatRootsUsableForTest(1);
+
+    alignas(64) std::byte dummy_inst[256]{};
+    alignas(64) std::byte dummy_sched[256]{};
+    alignas(64) std::byte dummy_heap[256]{};
+    Shader::Profile prof{};
+    TestDirectPipeline hud_pipe{*reinterpret_cast<const Vulkan::Instance*>(dummy_inst),
+                                *reinterpret_cast<Vulkan::Scheduler*>(dummy_sched),
+                                *reinterpret_cast<Vulkan::DescriptorHeap*>(dummy_heap), prof, true};
+    const Vulkan::Pipeline* const p_hud = &hud_pipe;
+#else
+    StandalonePipelineSpec hud_spec{true, slab_va, kSlabBytes, 0x0000BCBC'00000000ull};
+    SetStandaloneFlatRowBuilderForTest(&StandaloneBuilderThunk, &hud_spec);
+    const auto* const p_hud = reinterpret_cast<const Vulkan::Pipeline*>(&hud_spec);
+#endif
+
+    SetFastEnabledForTest(1);
+    ResetStats();
+    ResetArenaSlotTrackingForTest();
+
+    std::array<u32, 16> vs_ud{};
+    std::array<u32, 16> ps_ud{};
+    SetPtrInUd(vs_ud, 0u, slab_va + 0x1000ull);
+    SetPtrInUd(vs_ud, 2u, slab_va + 0x2000ull);
+    SetPtrInUd(ps_ud, 0u, slab_va + 0x3000ull);
+
+    DirectBindlessTemplateCache cache{};
+    alignas(64) Shader::AbiV2::ReadyGpuDrawRow row{};
+
+    DirectEmitParams p{};
+    p.pipeline = p_hud;
+    p.pipeline_id = 0x9101ull;
+    p.material_hash = 0x55AA11223344ull;
+    p.table_epoch = 3u;
+    p.bindless_gen = 4ull;
+    p.invalidation_epoch = 5ull;
+    p.resolve_snapshot = 6ull;
+    p.cpu_change_epoch = 1ull;
+    p.host_ok = true;
+    p.arena_slot = 77u;
+    p.vs_ud = vs_ud;
+    p.ps_ud = ps_ud;
+
+    // Seed slot 77 first, then simulate fallback/HostPrep contaminating motion_param at offset 960.
+    Expect(TryEmitDirectBindlessRow(cache, p, &row), "Initial emit on slot 77");
+    NoteArenaSlotFallback(77u);
+    row.motion_param = 0x3F800000u; // Stale non-zero UI-edge / motion parameter!
+    DirectEmitResult hit_res{};
+    Expect(TryEmitDirectBindlessRow(cache, p, &row, &hit_res) && hit_res.template_hit,
+           "Template hit on reused slot 77");
+    ExpectEq(row.motion_param, 0u,
+             "Template hit on reused arena slot clears stale motion_param at offset 960");
+
+    // Also contaminate motion_param WITHOUT calling NoteArenaSlotFallback (e.g. WriteInputMotionParam
+    // or prior slot write when prev_core_end <= 704) and verify it STILL clears motion_param!
+    row.motion_param = 0xDEADBEEFu;
+    Expect(TryEmitDirectBindlessRow(cache, p, &row, &hit_res) && hit_res.template_hit,
+           "Second template hit on slot 77");
+    ExpectEq(row.motion_param, 0u,
+             "WriteCachedRowToDestination unconditionally zeros motion_param (offset 960)");
+
+    // Same-tick multi-batch barrier check: two separate batches flushed within the same CurrentTick()
+    // (e.g. scene batch + HUD batch before queue submit advances tick) must BOTH emit host barriers!
+    ResetStats();
+    NoteHostRowWritten();
+    Expect(ConsumePendingHostRowWritesForBatch(777ull),
+           "Scene batch at tick 777 emits host write barrier");
+    Expect(!ConsumePendingHostRowWritesForBatch(777ull),
+           "Redundant check in same batch without new writes stays false");
+    NoteHostRowWritten(); // HUD worker writes new ReadyGpuDrawRows before HUD batch flushes at tick 777!
+    Expect(ConsumePendingHostRowWritesForBatch(777ull),
+           "HUD batch at same tick 777 MUST emit host write barrier for newly written HUD rows");
+    ExpectEq(GetStats().host_barriers_emitted, 2u,
+             "Both scene and HUD batches in tick 777 received host write barriers");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wave 7A B.2: BB_V2_READ_TICK_SPAN_DEDUP O(1) per-span 64 KiB chunk deduplication
+//    and single batched submit-time chunk_read_tick update
+// ---------------------------------------------------------------------------
+void TestWave7SpanReadTickDedupO1Batch() {
+    using namespace Vulkan::V2ReadyReads;
+
+    Vulkan::V2DirectBindless::SetFastEnabledForTest(1);
+    SetReadTickSpanDedupForTest(-1);
+    Expect(ReadTickSpanDedupEnabled(),
+           "BB_V2_READ_TICK_SPAN_DEDUP defaults to enabled when BB_V2_DIRECT_BINDLESS_FAST=1");
+
+    SetReadTickSpanDedupForTest(0);
+    Expect(!ReadTickSpanDedupEnabled(),
+           "BB_V2_READ_TICK_SPAN_DEDUP=0 cleanly disables span read-tick deduplication");
+    SetReadTickSpanDedupForTest(1);
+
+    SetChunkTicksEnabledForTest(1);
+    TestApi::ResetForTest();
+    ResetChunkTickStatsForTest();
+
+    SpanChunkDedupSet dedup{};
+    SpanDedupReadSummary summary{};
+    summary.unique_chunks.reserve(32u);
+    summary.unique_fine_ranges.reserve(32u);
+
+    constexpr VAddr kBaseVa = 0x0000'0018'0000'0000ull; // Aligned to 64 KiB chunks
+    // Record 1000 draws in one span touching the same 8 shared 64 KiB guest chunks!
+    for (u32 draw = 0; draw < 1000u; ++draw) {
+        ++summary.total_draws;
+        const u32 c_vs = draw & 3u;           // chunks 0..3
+        const u32 c_ps = 4u + (draw & 3u);    // chunks 4..7
+        CollectRangeChunksIntoSpan(dedup, summary, kBaseVa + u64(c_vs) * 0x10000ull + 256u, 512u,
+                                   true);
+        CollectRangeChunksIntoSpan(dedup, summary, kBaseVa + u64(c_ps) * 0x10000ull + 1024u, 256u,
+                                   false);
+    }
+
+    Expect(summary.active && !summary.has_unknown, "SpanDedupReadSummary active and bounded");
+    ExpectEq(summary.unique_chunks.size(), 8u,
+             "1000 draws across 8 64 KiB chunks deduplicated to exactly 8 unique chunk IDs");
+
+    // Submit 1 at tick 500: must perform exactly 8 atomic chunk_read_tick updates!
+    NoteSpanDedupedChunks(summary, 500ull);
+    ExpectEq(GetChunkTickAtomicUpdatesForTest(), 8u,
+             "1000-draw span performs exactly 8 atomic chunk_read_tick updates on submit");
+
+    // Re-submitting another span touching the same 8 chunks in the SAME submit_tick (500):
+    // early relaxed check (chunk_read_tick >= submit_tick) must perform 0 atomic updates!
+    NoteSpanDedupedChunks(summary, 500ull);
+    ExpectEq(GetChunkTickAtomicUpdatesForTest(), 8u,
+             "Repeat submit at same tick performs 0 redundant atomic RMWs");
+
+    // Verify 100% BB_V2_READY_WRITE_WAIT accuracy via NewestOverMock & SpanDedupOverlapsRange.
+    const auto refresh_done_zero = +[](void*) noexcept -> u64 { return 0ull; };
+    for (u32 c = 0; c < 8u; ++c) {
+        const VAddr probe = kBaseVa + u64(c) * 0x10000ull + ((c < 4u) ? 256u : 1024u);
+        ExpectEq(TestApi::NewestOverMock(0ull, refresh_done_zero, nullptr, probe, 64u), 500ull,
+                 "All 8 deduplicated chunks stamp exact tick 500 for BB_V2_READY_WRITE_WAIT");
+    }
+    ExpectEq(TestApi::NewestOverMock(0ull, refresh_done_zero, nullptr, kBaseVa + 9ull * 0x10000ull,
+                                     64u),
+             0ull, "Untouched chunk 9 remains at tick 0");
+
+    Expect(SpanDedupOverlapsRange(summary, kBaseVa + 3ull * 0x10000ull + 300u, 64u),
+           "SpanDedupOverlapsRange detects overlap with recorded fine range/chunk");
+    Expect(!SpanDedupOverlapsRange(summary, kBaseVa + 12ull * 0x10000ull, 4096u),
+           "SpanDedupOverlapsRange returns false for disjoint DMA destination");
+
+    // O(1) generation++ reset without zeroing arrays or reallocating vectors:
+    const std::size_t cap_before = summary.unique_chunks.capacity();
+    dedup.Reset();
+    summary.Clear();
+    CollectRangeChunksIntoSpan(dedup, summary, kBaseVa + 2ull * 0x10000ull, 128u, false);
+    ExpectEq(summary.unique_chunks.size(), 1u, "O(1) generation++ Reset() starts clean new span");
+    ExpectEq(summary.unique_chunks.capacity(), cap_before,
+             "Clear() preserves vector capacity (0 heap allocations across spans)");
+
+    SetReadTickSpanDedupForTest(-1);
+}
+
 int main() {
     TestBitwiseRowParityAndActivePrefix();
     TestSlotChunkAndReadTicksElision();
     TestEpochInvalidations();
     TestFallbackRollbackBarrierAndThreads();
+    TestWave7HudMotionParamAndSameTickBarriers();
+    TestWave7SpanReadTickDedupO1Batch();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "wave6-direct-bindless-no-prep-test FAILED (%d failures)\n",

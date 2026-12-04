@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/game_vk_pass_scale.h"
 #include "render/game_vk_recorder_internal.h"
+#include "gnm_lib/gnm_hle_direct_state.h"
+#include "render/v2_direct_bindless_row.h"
 #include "upscale/ui_composition.h"
 
 namespace Vulkan::GameVkDirect {
@@ -866,7 +868,7 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
             if (submit_stamp != 0) {
                 sp.bound_stamp = submit_stamp;
             }
-        } else if (sp.packets_hash == 0 && HookDirectOn() && submit_stamp != 0) {
+        } else if (sp.packets_hash == 0 && (HookDirectOn() || (Enabled() && BbGnmHle::GnmHleDirectRegsEnabled() && !VerifyMode() && !HookDirectVerify())) && submit_stamp != 0) {
             sp.bound_stamp = submit_stamp;
             if (remove_unbound) {
                 RemoveUnboundSpan(sp.start_addr);
@@ -888,12 +890,12 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
                                    sp.draw_addrs.end());
         }
     };
-    // Hashed spans (`!HookDirectOn()` or mixed spans with `packets_hash != 0`) are not indexed in
+    // Hashed spans (`!(HookDirectOn() || (Enabled() && BbGnmHle::GnmHleDirectRegsEnabled() && !VerifyMode() && !HookDirectVerify()))` or mixed spans with `packets_hash != 0`) are not indexed in
     // `g_unbound_pages` when `RangeSkipEnabled()` is off, so scan the stripe buckets unless pure
-    // `HookDirectOn()` unbound indexing is active on a compact range.
+    // `(HookDirectOn() || (Enabled() && BbGnmHle::GnmHleDirectRegsEnabled() && !VerifyMode() && !HookDirectVerify()))` unbound indexing is active on a compact range.
     const u64 first_page = guest_dcb_addr >> 16;
     const u64 last_page = (end_addr - 1u) >> 16;
-    if (!HookDirectOn() || g_unbound_pages == nullptr || last_page - first_page > 64u) {
+    if (!(HookDirectOn() || (Enabled() && BbGnmHle::GnmHleDirectRegsEnabled() && !VerifyMode() && !HookDirectVerify())) || g_unbound_pages == nullptr || last_page - first_page > 64u) {
         for (SpanBucket& bucket : *g_spans) {
             std::scoped_lock lock{bucket.mutex};
             for (RecordedSpan& sp : bucket.spans) {
@@ -1094,7 +1096,10 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_vb_sizes = {};
     build.last_vb_count = 0;
     build.chunk_inputs_omitted = false;
+    build.primary_stream = nullptr;
+    build.has_primary_sig = false;
     build.prologue_host_barrier_emitted = false;
+    build.read_chunk_dedup.Reset();
     build.has_last_resolved_hw_vb = false;
     build.last_resolved_hw_vb_pub = nullptr;
     build.last_cpass_bda = 0;
@@ -1229,8 +1234,13 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                                              build.slots.host_inv_epoch, build.slots.host_ready_set,
                                              build.slots.host_resolve_snapshot);
                     } else {
+                        if (V2DirectBindless::FastEnabled()) {
+                            FlushRows(build.slots.first, build.slots.used);
+                        }
                         span.any_gpu_prep_needed = true;
                     }
+                } else if (V2DirectBindless::FastEnabled()) {
+                    FlushRows(build.slots.first, build.slots.used);
                 }
                 span.slot_chunks.push_back(
                     SlotChunk{build.slots.first, build.slots.used});
@@ -1278,7 +1288,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         span.publish_frame = g_frame_index.load(std::memory_order_acquire);
         // The digest was folded while the packets were walked; under HOOK_DIRECT=1, spans are
         // bound to work->stamp in OnSubmitGfx without touching guest words or hashing packets.
-        const bool stamp_bound_mode = HookDirectOn() && build.committed_hash == 0;
+        const bool stamp_bound_mode = (HookDirectOn() || (Enabled() && BbGnmHle::GnmHleDirectRegsEnabled() && !VerifyMode() && !HookDirectVerify())) && build.committed_hash == 0;
         if (stamp_bound_mode) {
             span.first_word = 0;
             span.last_word = 0;

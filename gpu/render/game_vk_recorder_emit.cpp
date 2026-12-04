@@ -326,8 +326,13 @@ bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept {
                     MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
                                          slots.host_ready_set, slots.host_resolve_snapshot);
                 } else {
+                    if (V2DirectBindless::FastEnabled()) {
+                        FlushRows(slots.first, slots.used);
+                    }
                     ctx.build.span.any_gpu_prep_needed = true;
                 }
+            } else if (V2DirectBindless::FastEnabled()) {
+                FlushRows(slots.first, slots.used);
             }
             ctx.build.span.slot_chunks.push_back(slots.CompleteFull());
         }
@@ -361,6 +366,9 @@ bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept {
         MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
                              slots.host_ready_set, slots.host_resolve_snapshot);
     } else {
+        if (V2DirectBindless::FastEnabled()) {
+            FlushRows(slots.first, slots.used);
+        }
         ctx.build.span.any_gpu_prep_needed = true;
     }
     if (const u32 tail = slots.Tail(); tail != 0) {
@@ -2368,6 +2376,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                            ctx.build.slots.host_inv_epoch != cur_inv ||
                            ctx.build.slots.host_table_epoch != env.table_epoch ||
                            ctx.build.slots.host_ready_set != env.ready_set) {
+                    V2DirectBindless::MarkSlotDirectReady(slot, false);
+                    V2DirectBindless::NoteArenaSlotFallback(slot);
                     direct_bindless_emitted = false;
                 }
                 if (direct_bindless_emitted) {
@@ -2376,9 +2386,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     ctx.build.span.host_resolve_snapshot = cur_snapshot;
                     if (ctx.build.primary_stream != nullptr) {
                         if (!ctx.build.prologue_host_barrier_emitted) {
-                            V2DirectBindless::EnsurePrimaryPrologueBarrier(
-                                ctx.build.primary_stream->prologue_cb);
-                            ctx.build.prologue_host_barrier_emitted = true;
+                            if (V2DirectBindless::EnsurePrimaryPrologueBarrier(
+                                    *ctx.build.primary_stream)) {
+                                ctx.build.prologue_host_barrier_emitted = true;
+                            }
                         }
                     } else {
                         // Ensure an already-open pass is closed before execution so the single
@@ -2425,6 +2436,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
             return true;
         };
+        if (!direct_bindless_emitted) {
+            V2DirectBindless::MarkSlotDirectReady(slot, false);
+            V2DirectBindless::NoteArenaSlotFallback(slot);
+        }
         if (!direct_bindless_emitted && !want_skip_input && !ensure_prep_input()) {
             CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
@@ -2734,17 +2749,28 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         // BB_V2_READY_WRITE_WAIT: keep user data from cached host span rather than reading WC input.
         if (ranges_wanted) {
             RecordedSpan& span = ctx.build.span;
-            ReadyDrawReads reads{};
-            reads.pipeline = draw_pipeline;
-            std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), reads.vs_ud.size()),
-                        reads.vs_ud.begin());
-            std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), reads.ps_ud.size()),
-                        reads.ps_ud.begin());
-            const u32 read_idx = u32(span.ready_reads.size());
-            span.ready_reads.push_back(reads);
-            if (draw_touches_ce) {
-                span.ce_draws.push_back({slot, read_idx});
-                V2ReadyCeRing::NoteRecorderCeDraw();
+            std::array<u32, 16> vs_ud_arr{};
+            std::array<u32, 16> ps_ud_arr{};
+            std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), vs_ud_arr.size()),
+                        vs_ud_arr.begin());
+            std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), ps_ud_arr.size()),
+                        ps_ud_arr.begin());
+            if (!draw_touches_ce && V2ReadyReads::ReadTickSpanDedupEnabled() &&
+                V2ReadyReads::ChunkTicksEnabled()) {
+                V2ReadyReads::CollectDrawChunksIntoSpan(
+                    ctx.build.read_chunk_dedup, span.span_dedup_reads, *draw_pipeline,
+                    vs_ud_arr, ps_ud_arr, true);
+            } else {
+                ReadyDrawReads reads{};
+                reads.pipeline = draw_pipeline;
+                reads.vs_ud = vs_ud_arr;
+                reads.ps_ud = ps_ud_arr;
+                const u32 read_idx = u32(span.ready_reads.size());
+                span.ready_reads.push_back(reads);
+                if (draw_touches_ce) {
+                    span.ce_draws.push_back({slot, read_idx});
+                    V2ReadyCeRing::NoteRecorderCeDraw();
+                }
             }
         }
     }
