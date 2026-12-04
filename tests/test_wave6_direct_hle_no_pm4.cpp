@@ -908,6 +908,70 @@ void TestMultiDrawOverflowRolloverAndConcurrency() {
     GnmHleDirectState::ResetAllForTest();
 }
 
+void TestGbufferMrtAndDepthMetaDelta() {
+    GnmHleDirectState::ResetAllForTest();
+    GnmHleDirectState::ResetStatsForTest();
+    BbGnmHle::SetGnmHleDirectRegsForTest(1);
+
+    SimulatedGuestDcb dcb(2048);
+    CompactRegs regs_hle{}, regs_ref{};
+    regs_hle.SetDefaults();
+    regs_ref.SetDefaults();
+
+    // 5-MRT G-buffer + Depth Target + PS/VS + Blend + DepthStencil + Viewport + Scissor.
+    for (u32 slot = 0; slot < 5u; ++slot) {
+        const std::array<u32, 16> rt = {
+            0x00400000u + slot * 0x10000u,
+            0x000000EFu,
+            0x00011FFFu,
+            0x00000000u,
+            0x00000028u,
+            0x00000001u,
+            (1080u << 16) | 1920u,
+            0x00000000u,
+            0x00000000u,
+            0x00000000u,
+            0x00000000u,
+        };
+        dcb.HleSetRenderTarget(slot, &rt);
+    }
+    const std::array<u32, 12> db = {
+        0x00000027u, 0x00000001u, 0x00520000u, 0x00530000u,
+        0x000000EFu, 0x00011FFFu, ((134u << 11) | 239u), 0x00000000u,
+        0x00000000u, 0x00540000u, 0x00000020u, 0x00000100u,
+    };
+    dcb.HleSetDepthRenderTarget(&db);
+    dcb.HleSetContextReg(0xA08Eu, 0xFFFFFu);
+    dcb.HleSetContextReg(0xA200u, 0x7u);
+    dcb.HleSetViewport(0u, 0.0f, 1.0f, {960.0f, -540.0f, 1.0f}, {960.0f, 540.0f, 0.0f});
+    dcb.HleSetScreenScissor(0, 0, 1920, 1080);
+
+    std::array<RegWrite, GnmHleDirectState::kInlineWrites> inline_buf{};
+    u32 inline_count = 0u;
+    std::vector<RegWrite> overflow_buf{};
+    ConsumedDirectSlice slice{};
+    const bool zero_pm4 = GnmHleDirectState::ConsumeDirectDeltaForStream(
+        dcb.Ptr(), dcb.Begin(), dcb.Begin(), dcb.CmdPtr(), true, inline_buf.data(),
+        static_cast<u32>(inline_buf.size()), inline_count, overflow_buf, slice);
+    Check(zero_pm4 && slice.hle_applied, "5-MRT G-buffer + DB slice hits zero-PM4 HLE path");
+    Check(slice.delta_meta.db_dirty, "db_dirty recorded on 5-MRT G-buffer + DB");
+    Check(slice.delta_meta.has_target_hint_reg, "has_target_hint_reg recorded");
+    CheckEq(slice.delta_meta.cb_dirty_mask, 0x1Fu, "cb_dirty_mask has all 5 MRTs (0..4)");
+    CheckEq(slice.delta_meta.extent_count, 6u, "extent_count has 5 CB + 1 DB hints");
+
+    const RegWrite* wptr = overflow_buf.empty() ? inline_buf.data() : overflow_buf.data();
+    const std::size_t wcnt =
+        overflow_buf.empty() ? static_cast<std::size_t>(inline_count) : overflow_buf.size();
+    for (std::size_t i = 0; i < wcnt; ++i) {
+        GnmHleDirectState::ApplyRegWriteToCompactRegs(regs_hle, wptr[i]);
+    }
+    DecodeReferencePm4Range(regs_ref, dcb.Begin(), dcb.CmdPtr());
+    AssertCompactRegsBitIdentical(regs_hle, regs_ref, "5-MRT G-buffer + DB matches PM4");
+
+    BbGnmHle::SetGnmHleDirectRegsForTest(-1);
+    GnmHleDirectState::ResetAllForTest();
+}
+
 } // namespace
 
 int main() {
@@ -916,6 +980,7 @@ int main() {
     TestMixedHleAndDirectGuestRawPm4();
     TestStreamSlicePrefixAndInterleavedFallback();
     TestMultiDrawOverflowRolloverAndConcurrency();
+    TestGbufferMrtAndDepthMetaDelta();
     std::printf("wave6-direct-hle-no-pm4-test: ALL %d checks PASSED\n", g_checks);
     return 0;
 }

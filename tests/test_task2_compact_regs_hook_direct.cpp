@@ -14,6 +14,7 @@
 #include "cp/command_processor.h"
 #include "gnm_lib/bbport_gnm_dcb_replace.h"
 #include "gnm_lib/bbport_gnm_lib.h"
+#include "gnm_lib/gnm_hle_direct_state.h"
 #include "shim/fast_entry_hook.h"
 #include "cp/cp_packets.h"
 #include "gcn/regs.h"
@@ -475,6 +476,212 @@ void TestBug2DrawDedupAndBug3NoopRtClose() {
     GVK::SetHookDirectModeForTest(-1);
 }
 
+void TestHleDirectRecorderEquivalence() {
+    constexpr u32 kSdk250 = 0x02500000u;
+    auto run_sequence = [&](int hle_mode) {
+        BbGnmHle::SetGnmHleDirectRegsForTest(hle_mode);
+        BbGnmHle::GnmHleDirectState::ResetAllForTest();
+        GVK::SetHookDirectModeForTest(1);
+        GVK::SetSkipNoopRtCloseForTest(1);
+        BbGnmDcbReplace::SetReplaceModeForTest(BbGnmDcbReplace::ReplaceMode::FastPm4);
+
+        FakeGuestDcb dcb(2048);
+        GVK::ObserveDcbRange(dcb.Ptr(), dcb.Begin(), dcb.End(), dcb.CmdPtr());
+
+        auto emit_rt = [&](u32 slot, const u32* rt) {
+            const u32 kBytes = (rt == nullptr || rt[0] == 0u) ? 12u : 60u;
+            const u64 c = dcb.CmdPtr();
+            auto* dst = reinterpret_cast<u32*>(c);
+            if (hle_mode) {
+                BbGnmHle::GnmHleDirectState::OnSetRenderTarget(dcb.Ptr(), slot, rt, kSdk250, kBytes);
+            } else {
+                GVK::ObserveHookSetRenderTarget(dcb.Ptr(), slot, rt, kSdk250);
+            }
+            constexpr u32 kColorBase = 0xA318u;
+            constexpr u32 kColorStride = 15u;
+            if (kBytes == 12u) {
+                dst[0] = MakeType3Hdr(BbCp::Op::SetContextReg, 2u);
+                dst[1] = (kColorBase + slot * kColorStride + 4u) - 0xA000u;
+                dst[2] = 0u;
+            } else {
+                dst[0] = MakeType3Hdr(BbCp::Op::SetContextReg, 12u);
+                dst[1] = (kColorBase + slot * kColorStride) - 0xA000u;
+                std::memcpy(&dst[2], rt, 11u * sizeof(u32));
+                dst[13] = 0xC0001000u;
+                dst[14] = rt[6];
+            }
+            dcb.SetCmdPtr(c + kBytes);
+        };
+
+        auto emit_db = [&](const u32* db) {
+            const bool present = db != nullptr && (db[3] != 0u || ((db[6] >> 11) & 0x7FFu) != 0u);
+            const u32 kBytes = present ? 96u : 24u;
+            const u64 c = dcb.CmdPtr();
+            auto* dst = reinterpret_cast<u32*>(c);
+            if (hle_mode) {
+                BbGnmHle::GnmHleDirectState::OnSetDepthRenderTarget(dcb.Ptr(), db, kBytes);
+            } else {
+                GVK::ObserveHookSetDepthRenderTarget(dcb.Ptr(), db);
+            }
+            if (!present) {
+                dst[0] = MakeType3Hdr(BbCp::Op::SetContextReg, 3u);
+                dst[1] = 0x0010u;
+                dst[2] = 0u;
+                dst[3] = 0u;
+                dst[4] = 0xC0001000u;
+                dst[5] = 0u;
+            } else {
+                dst[0] = MakeType3Hdr(BbCp::Op::SetContextReg, 9u);
+                dst[1] = 0x0010u;
+                std::memcpy(&dst[2], db, 8u * sizeof(u32));
+                dst[10] = MakeType3Hdr(BbCp::Op::SetContextReg, 2u);
+                dst[11] = 0x000Fu;
+                dst[12] = db[11];
+                dst[13] = MakeType3Hdr(BbCp::Op::SetContextReg, 2u);
+                dst[14] = 0x0002u;
+                dst[15] = db[8];
+                dst[16] = MakeType3Hdr(BbCp::Op::SetContextReg, 2u);
+                dst[17] = 0x0005u;
+                dst[18] = db[9];
+                dst[19] = MakeType3Hdr(BbCp::Op::SetContextReg, 2u);
+                dst[20] = 0x02AFu;
+                dst[21] = db[10];
+                dst[22] = 0xC0001000u;
+                dst[23] = 0u;
+            }
+            dcb.SetCmdPtr(c + kBytes);
+        };
+
+        auto emit_ctx_reg = [&](u32 reg_word, u32 val, u32 hook_id) {
+            const u64 c = dcb.CmdPtr();
+            auto* dst = reinterpret_cast<u32*>(c);
+            if (hle_mode) {
+                BbGnmHle::GnmHleDirectState::OnSetContextReg(dcb.Ptr(), reg_word, val, 12u);
+            } else {
+                GVK::ObserveHookSetReg(dcb.Ptr(), 12u, reg_word, val, hook_id);
+            }
+            dst[0] = MakeType3Hdr(BbCp::Op::SetContextReg, 2u);
+            dst[1] = reg_word - 0xA000u;
+            dst[2] = val;
+            dcb.SetCmdPtr(c + 12u);
+        };
+
+        auto emit_draw_auto = [&](u32 count) {
+            const u64 c = dcb.CmdPtr();
+            auto* dst = reinterpret_cast<u32*>(c);
+            GVK::ObserveDcbDraw(dcb.Ptr(), 1u, dcb.Begin(), dcb.End(), c, 0u, count, 0u);
+            dst[0] = MakeType3Hdr(BbCp::Op::DrawIndexAuto, 2u);
+            dst[1] = count;
+            dst[2] = 2u;
+            dcb.SetCmdPtr(c + 12u);
+        };
+
+        std::array<u32, 11> rt_base{};
+        rt_base[1] = 0xFFu;
+        rt_base[2] = 0x1FFFu;
+        rt_base[4] = 0x28u;
+        rt_base[6] = (1080u << 16) | 1920u;
+
+        std::array<u32, 12> db0{};
+        db0[0] = 3u;
+        db0[1] = 1u;
+        db0[2] = 0x200000u;
+        db0[3] = 0x210000u;
+        db0[6] = (134u << 11) | 239u;
+        db0[7] = 0x1FFFFu;
+        db0[9] = 0x220000u;
+        db0[11] = 1u;
+
+        // Pass 1: 5-MRT G-buffer + DB
+        for (u32 slot = 0; slot < 5u; ++slot) {
+            rt_base[0] = 0x100000u + slot * 0x10000u;
+            emit_rt(slot, rt_base.data());
+        }
+        emit_db(db0.data());
+        emit_ctx_reg(0xA08Eu, 0xFFFFFu, 0x1072FD0u);
+        emit_ctx_reg(0xA200u, 0x7u, 0x10734C0u);
+        emit_draw_auto(3u);
+
+        // Open a synthetic span to verify span-break & no-op RT/DB behavior under open span.
+        GVK::OpenSyntheticSpanForTest(dcb.CmdPtr());
+        // No-op RT0 and DB must keep open span alive.
+        rt_base[0] = 0x100000u;
+        emit_rt(0u, rt_base.data());
+        emit_db(db0.data());
+        // Draw at current cmdptr so ConsumeAndWalkStream processes the buffered HLE ops!
+        emit_draw_auto(3u);
+        const bool open_after_noop = GVK::IsThreadSpanOpenForTest();
+
+        // Changing DB[11] (0xA00F) or DB[10] (0xA2AF) while DB[0..9] are identical:
+        if (!GVK::IsThreadSpanOpenForTest()) {
+            GVK::OpenSyntheticSpanForTest(dcb.CmdPtr());
+        }
+        auto db1 = db0;
+        db1[11] = 2u;
+        emit_db(db1.data());
+        emit_draw_auto(3u);
+        const bool open_after_db11_change = GVK::IsThreadSpanOpenForTest();
+
+        // Pass 2: Fog / post pass (1 MRT, no DB) while a span is open
+        if (!GVK::IsThreadSpanOpenForTest()) {
+            GVK::OpenSyntheticSpanForTest(dcb.CmdPtr());
+        }
+        rt_base[0] = 0x300000u;
+        emit_rt(0u, rt_base.data());
+        for (u32 slot = 1u; slot < 5u; ++slot) {
+            emit_rt(slot, nullptr);
+        }
+        emit_db(nullptr);
+        emit_ctx_reg(0xA08Eu, 0xFu, 0x1072FD0u);
+        emit_ctx_reg(0xA200u, 0u, 0x10734C0u);
+        emit_draw_auto(3u);
+
+        GVK::DcbStream* st = GVK::FindThreadDcbStreamForTest(dcb.Ptr());
+        Check(st != nullptr, "stream exists after HLE/HookDirect sequence");
+        struct Result {
+            u64 walk_cursor;
+            bool predicated;
+            bool open_after_noop;
+            bool open_after_db11_change;
+            std::array<u32, 8> cb_bases;
+            u32 db_z_info;
+            u32 tmask;
+            u32 depth_ctl;
+        } res{};
+        res.walk_cursor = st->walk_cursor - dcb.Begin();
+        res.predicated = st->predicated;
+        res.open_after_noop = open_after_noop;
+        res.open_after_db11_change = open_after_db11_change;
+        for (u32 i = 0; i < 8u; ++i) {
+            res.cb_bases[i] = st->shadow.reg_array[0xA318u + i * 15u];
+        }
+        res.db_z_info = st->shadow.reg_array[0xA010u];
+        res.tmask = st->shadow.reg_array[0xA08Eu];
+        res.depth_ctl = st->shadow.reg_array[0xA200u];
+
+        GVK::CloseDcbSpan(dcb.Ptr());
+        GVK::ClearThreadSpanForTest();
+        BbGnmDcbReplace::ClearReplaceModeOverrideForTest();
+        GVK::SetSkipNoopRtCloseForTest(-1);
+        GVK::SetHookDirectModeForTest(-1);
+        BbGnmHle::SetGnmHleDirectRegsForTest(-1);
+        return res;
+    };
+
+    const auto r0 = run_sequence(0);
+    const auto r1 = run_sequence(1);
+    Check(r0.walk_cursor == r1.walk_cursor, "walk_cursor matches between HLE=0 and HLE=1");
+    Check(r0.predicated == r1.predicated, "predicated matches between HLE=0 and HLE=1");
+    Check(r0.open_after_noop == r1.open_after_noop,
+          "open_after_noop matches between HLE=0 and HLE=1");
+    Check(r0.open_after_db11_change == r1.open_after_db11_change,
+          "open_after_db11_change matches between HLE=0 and HLE=1");
+    Check(r0.cb_bases == r1.cb_bases, "CB bases match between HLE=0 and HLE=1");
+    Check(r0.db_z_info == r1.db_z_info, "DB_Z_INFO matches between HLE=0 and HLE=1");
+    Check(r0.tmask == r1.tmask, "CB_TARGET_MASK matches between HLE=0 and HLE=1");
+    Check(r0.depth_ctl == r1.depth_ctl, "DB_DEPTH_CONTROL matches between HLE=0 and HLE=1");
+}
+
 } // namespace
 
 int main() {
@@ -488,6 +695,7 @@ int main() {
     GVK::InitHeadlessRecorderForTest();
     TestBug1NoDeadHookDirectStreamAllocation();
     TestBug2DrawDedupAndBug3NoopRtClose();
+    TestHleDirectRecorderEquivalence();
     GVK::ShutdownHeadlessRecorderForTest();
 
     std::printf("task2-compact-regs-hook-direct-test: ALL %d checks PASSED "

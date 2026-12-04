@@ -1886,6 +1886,17 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
 
     HookDirectStateView view = MakeStreamView(
         s, (ctx.build.open && &s == ctx.streams.active) ? &ctx.build.delta : nullptr);
+    const auto breaks_span_word = [&](u32 reg_word, u32 val) noexcept {
+        if (ShouldBreakSpanOnReg(s, reg_word, val)) {
+            return true;
+        }
+        // Match IsNoopSetDepthRenderTarget: DB_HTILE_SURFACE (0xA00F) and
+        // PA_SU_POLY_OFFSET_DB_FMT_CNTL (0xA2AF) also break an open span when changed.
+        if (slice.delta_meta.db_dirty && (reg_word == 0xA00Fu || reg_word == 0xA2AFu)) {
+            return !s.Has(reg_word) || s.shadow.reg_array[reg_word] != val;
+        }
+        return false;
+    };
 
     std::array<u32, 32> batch_vals{};
     std::size_t idx = 0;
@@ -1906,7 +1917,7 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
                 ++idx;
                 continue;
             }
-            if (ctx.build.open && &s == ctx.streams.active && ShouldBreakSpanOnReg(s, word, w.value)) {
+            if (ctx.build.open && &s == ctx.streams.active && breaks_span_word(word, w.value)) {
                 CloseSpanPrimaryAware(ctx, CloseReason::BreaksReg);
                 view.delta = nullptr;
             }
@@ -1919,7 +1930,7 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
                     break;
                 }
                 if (ctx.build.open && &s == ctx.streams.active &&
-                    ShouldBreakSpanOnReg(s, next_word, nw.value)) {
+                    breaks_span_word(next_word, nw.value)) {
                     break;
                 }
                 batch_vals[run++] = nw.value;
