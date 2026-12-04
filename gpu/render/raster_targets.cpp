@@ -1390,12 +1390,16 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
                         : bine_hasStencil   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                         : vk::ImageLayout::eDepthReadOnlyOptimal;
     if (!bine_reduced) {
+        const vk::AccessFlags2 bine_depthAccess =
+            (bine_isDepthClear || bine_isStencilClear)
+                ? (vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                   vk::AccessFlagBits2::eDepthStencilAttachmentRead)
+                : GameVkDirect::SelectDepthAttachmentTransitAccess(
+                      bine_layout, GameVkDirect::VkNarrowBarriersEnabled());
         bine_needsBarrier |= runtime.Transit(&bine_image, bine_layout,
                                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                              vk::PipelineStageFlagBits2::eLateFragmentTests,
-                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                                             vk::AccessFlagBits2::eDepthStencilAttachmentRead,
-                                         bine_desc.view_info.range);
+                                         bine_depthAccess, bine_desc.view_info.range);
     }
     bine_state.width = std::min<u32>(bine_state.width, bine_image.info.size.width);
     bine_state.height = std::min<u32>(bine_state.height, bine_image.info.size.height);

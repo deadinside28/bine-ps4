@@ -37,6 +37,10 @@ std::atomic<u32> g_env_epoch{1};
 std::atomic<u8> g_cached_primary_streams{0xFFu};
 std::atomic<u8> g_cached_primary_compute{0xFFu};
 std::atomic<u8> g_cached_primary_pool_batched{0xFFu};
+std::atomic<u64> g_cached_vk_readonly_store_none{0};
+std::atomic<u64> g_cached_vk_narrow_barriers{0};
+std::atomic<u64> g_cached_vk_preserve_dcc{0};
+std::atomic<u64> g_cached_present_dump_triggers{0};
 
 bool ReadPrimaryStreamsEnvUncached() noexcept {
     return bb_env_on("BB_PRIMARY_WORKER_STREAMS") != 0;
@@ -52,6 +56,65 @@ bool ReadPrimaryPoolBatchedEnvUncached() noexcept {
 #else
     return !bb_env_off("BB_PRIMARY_POOL_BATCHED");
 #endif
+}
+
+bool ReadVkReadonlyStoreNoneEnvUncached() noexcept {
+    return bb_env_on("BB_VK_READONLY_STORE_NONE") != 0;
+}
+
+bool ReadVkNarrowBarriersEnvUncached() noexcept {
+    return bb_env_on("BB_VK_NARROW_BARRIERS") != 0;
+}
+
+bool ReadVkPreserveDccEnvUncached() noexcept {
+    return bb_env_on("BB_VK_PRESERVE_DCC") != 0;
+}
+
+bool ReadPresentDumpTriggersUncached() noexcept {
+    return bb_env("BB_FINAL_DUMP_TRIGGER") != nullptr ||
+           bb_env("BB_SEQUENCE_DUMP_TRIGGER") != nullptr;
+}
+
+template <typename ReadFn>
+[[nodiscard]] bool ReadEpochCachedBool(std::atomic<u64>& slot, ReadFn&& read_fn) noexcept {
+    const u64 want_tag = (static_cast<u64>(bb_env_cache_epoch()) + 1ull) << 8;
+    const u64 cur = slot.load(std::memory_order_acquire);
+    if ((cur & ~0xFFull) == want_tag) [[likely]] {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool val = read_fn();
+    slot.store(want_tag | (val ? 1ull : 0ull), std::memory_order_release);
+    return val;
+}
+
+struct SpinBitGuard {
+    std::atomic<u8>& flag;
+    explicit SpinBitGuard(std::atomic<u8>& f) noexcept : flag{f} {
+        while (flag.exchange(1u, std::memory_order_acquire) != 0u) {
+            while (flag.load(std::memory_order_relaxed) != 0u) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
+    }
+    ~SpinBitGuard() noexcept {
+        flag.store(0u, std::memory_order_release);
+    }
+    SpinBitGuard(const SpinBitGuard&) = delete;
+    SpinBitGuard& operator=(const SpinBitGuard&) = delete;
+};
+
+[[nodiscard]] std::size_t HashImageUidSet(u64 image_uid) noexcept {
+    u64 h = image_uid * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 32;
+    return static_cast<std::size_t>(h) & (AttachmentContentsTracker::kNumSets - 1u);
+}
+
+[[nodiscard]] std::size_t HashImageViewSet(VkImageView view) noexcept {
+    u64 h = reinterpret_cast<std::uintptr_t>(view) * 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 32;
+    return static_cast<std::size_t>(h) & (AttachmentContentsTracker::kNumSets - 1u);
 }
 
 // Lock-free seqlock for PrimaryStreamHooks (0 mutexes on GXWorker hot path).
@@ -244,6 +307,9 @@ struct BuiltRenderingInfo {
     bool has_stencil_att = false;
 
     void Build(const PrimaryPassSignature& sig, vk::RenderingFlags flags) noexcept {
+        const bool ro_store_none = VkReadonlyStoreNoneEnabled();
+        const bool is_resuming = bool(flags & vk::RenderingFlagBits::eResuming);
+        auto& contents_tracker = GlobalAttachmentContentsTracker();
         const u32 count = std::min<u32>(sig.color_count, u32(colors.size()));
         u32 layers = 1;
         u32 fallback_w = 0;
@@ -251,10 +317,16 @@ struct BuiltRenderingInfo {
         for (u32 i = 0; i < count; ++i) {
             const PrimaryAttachmentDesc& c = sig.colors[i];
             if (c.image_view) {
+                const bool writable = IsColorAttachmentWritableInLayout(c.layout);
+                const bool has_defined =
+                    is_resuming ? true
+                                : contents_tracker.ConsumeViewDefinedContents(c.image_view,
+                                                                              writable);
                 colors[i] = vk::RenderingAttachmentInfo{
                     .imageView = c.image_view,
                     .imageLayout = c.layout,
-                    .loadOp = vk::AttachmentLoadOp::eLoad,
+                    .loadOp = SelectAttachmentLoadOp(/*is_clear=*/false, is_resuming, has_defined,
+                                                     writable, ro_store_none),
                     .storeOp = vk::AttachmentStoreOp::eStore,
                 };
                 if (c.layer_count > 0) {
@@ -276,15 +348,27 @@ struct BuiltRenderingInfo {
                         sig.depth.layout != vk::ImageLayout::eColorAttachmentOptimal
                     ? sig.depth.layout
                     : vk::ImageLayout::eDepthStencilAttachmentOptimal;
+            has_depth_att = sig.depth.is_depth || !sig.depth.has_stencil;
+            has_stencil_att = sig.depth.has_stencil;
+            const bool d_writable = has_depth_att && IsDepthAspectWritableInLayout(d_layout);
+            const bool s_writable = has_stencil_att && IsStencilAspectWritableInLayout(d_layout);
+            const bool ds_has_defined =
+                is_resuming ? true
+                            : contents_tracker.ConsumeViewDefinedContents(
+                                  sig.depth.image_view, d_writable || s_writable);
+            const DepthStencilStoreOps store_ops =
+                SelectDepthStencilStoreOps(d_layout, ro_store_none);
             depth = vk::RenderingAttachmentInfo{
                 .imageView = sig.depth.image_view,
                 .imageLayout = d_layout,
-                .loadOp = vk::AttachmentLoadOp::eLoad,
-                .storeOp = vk::AttachmentStoreOp::eStore,
+                .loadOp = SelectAttachmentLoadOp(/*is_clear=*/false, is_resuming, ds_has_defined,
+                                                 d_writable, ro_store_none),
+                .storeOp = store_ops.depth,
             };
             stencil = depth;
-            has_depth_att = sig.depth.is_depth || !sig.depth.has_stencil;
-            has_stencil_att = sig.depth.has_stencil;
+            stencil.loadOp = SelectAttachmentLoadOp(/*is_clear=*/false, is_resuming, ds_has_defined,
+                                                    s_writable, ro_store_none);
+            stencil.storeOp = store_ops.stencil;
             if (sig.depth.layer_count > 0 && count == 0) {
                 layers = sig.depth.layer_count;
             }
@@ -524,7 +608,266 @@ void RefreshPrimaryStreamEnvForTest() noexcept {
                                    std::memory_order_release);
     g_cached_primary_pool_batched.store(ReadPrimaryPoolBatchedEnvUncached() ? 1u : 0u,
                                         std::memory_order_release);
+    g_cached_vk_readonly_store_none.store(0ull, std::memory_order_release);
+    g_cached_vk_narrow_barriers.store(0ull, std::memory_order_release);
+    g_cached_vk_preserve_dcc.store(0ull, std::memory_order_release);
+    g_cached_present_dump_triggers.store(0ull, std::memory_order_release);
     g_env_epoch.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+bool VkReadonlyStoreNoneEnabled() noexcept {
+    return ReadEpochCachedBool(g_cached_vk_readonly_store_none, ReadVkReadonlyStoreNoneEnvUncached);
+}
+
+bool VkNarrowBarriersEnabled() noexcept {
+    return ReadEpochCachedBool(g_cached_vk_narrow_barriers, ReadVkNarrowBarriersEnvUncached);
+}
+
+bool VkPreserveDccEnabled() noexcept {
+    return ReadEpochCachedBool(g_cached_vk_preserve_dcc, ReadVkPreserveDccEnvUncached);
+}
+
+bool PresentFrameDumpOrUavActive(bool mod_uav_access) noexcept {
+    if (mod_uav_access) {
+        return true;
+    }
+    return ReadEpochCachedBool(g_cached_present_dump_triggers, ReadPresentDumpTriggersUncached);
+}
+
+void AttachmentContentsTracker::RegisterImageCreated(u64 image_uid, u64 guest_addr,
+                                                     u64 guest_size) noexcept {
+    SetImageDefinedContents(image_uid, guest_addr, guest_size, false);
+}
+
+void AttachmentContentsTracker::SetImageDefinedContents(u64 image_uid, u64 guest_addr,
+                                                        u64 guest_size,
+                                                        bool has_defined_contents) noexcept {
+    if (image_uid == 0) {
+        return;
+    }
+    const u64 stamp = clock_.fetch_add(1u, std::memory_order_relaxed);
+    ImageSet& set = img_sets_[HashImageUidSet(image_uid)];
+    SpinBitGuard guard{set.lock};
+    std::size_t victim = 0;
+    u64 oldest = ~0ull;
+    for (std::size_t i = 0; i < kWays; ++i) {
+        auto& slot = set.ways[i];
+        if (slot.image_uid == image_uid) {
+            slot.guest_addr = guest_addr;
+            slot.guest_size = guest_size;
+            slot.stamp = stamp;
+            slot.has_defined_contents = has_defined_contents;
+            return;
+        }
+        if (slot.image_uid == 0) {
+            victim = i;
+            oldest = 0;
+        } else if (slot.stamp < oldest) {
+            oldest = slot.stamp;
+            victim = i;
+        }
+    }
+    set.ways[victim] = ImageSlot{
+        .image_uid = image_uid,
+        .guest_addr = guest_addr,
+        .guest_size = guest_size,
+        .stamp = stamp,
+        .has_defined_contents = has_defined_contents,
+    };
+}
+
+void AttachmentContentsTracker::BindTargetView(vk::ImageView view, u64 image_uid, u64 guest_addr,
+                                               u64 guest_size) noexcept {
+    const VkImageView raw_view = static_cast<VkImageView>(view);
+    if (raw_view == nullptr || image_uid == 0) {
+        return;
+    }
+    {
+        ImageSet& iset = img_sets_[HashImageUidSet(image_uid)];
+        SpinBitGuard iguard{iset.lock};
+        bool found = false;
+        std::size_t ivictim = 0;
+        u64 ioldest = ~0ull;
+        for (std::size_t i = 0; i < kWays; ++i) {
+            auto& slot = iset.ways[i];
+            if (slot.image_uid == image_uid) {
+                if (guest_addr != 0) {
+                    slot.guest_addr = guest_addr;
+                }
+                if (guest_size != 0) {
+                    slot.guest_size = guest_size;
+                }
+                slot.stamp = clock_.fetch_add(1u, std::memory_order_relaxed);
+                found = true;
+                break;
+            }
+            if (slot.image_uid == 0) {
+                ivictim = i;
+                ioldest = 0;
+            } else if (slot.stamp < ioldest) {
+                ioldest = slot.stamp;
+                ivictim = i;
+            }
+        }
+        if (!found) {
+            iset.ways[ivictim] = ImageSlot{
+                .image_uid = image_uid,
+                .guest_addr = guest_addr,
+                .guest_size = guest_size,
+                .stamp = clock_.fetch_add(1u, std::memory_order_relaxed),
+                .has_defined_contents = true,
+            };
+        }
+    }
+    const u64 stamp = clock_.fetch_add(1u, std::memory_order_relaxed);
+    ViewSet& vset = view_sets_[HashImageViewSet(raw_view)];
+    SpinBitGuard vguard{vset.lock};
+    std::size_t victim = 0;
+    u64 oldest = ~0ull;
+    for (std::size_t i = 0; i < kWays; ++i) {
+        auto& slot = vset.ways[i];
+        if (slot.view == raw_view) {
+            slot.image_uid = image_uid;
+            slot.stamp = stamp;
+            return;
+        }
+        if (slot.view == nullptr) {
+            victim = i;
+            oldest = 0;
+        } else if (slot.stamp < oldest) {
+            oldest = slot.stamp;
+            victim = i;
+        }
+    }
+    vset.ways[victim] = ViewSlot{
+        .view = raw_view,
+        .image_uid = image_uid,
+        .stamp = stamp,
+    };
+}
+
+void AttachmentContentsTracker::BindTargetViewWithState(vk::ImageView view, u64 image_uid,
+                                                        u64 guest_addr, u64 guest_size,
+                                                        bool has_defined_contents) noexcept {
+    SetImageDefinedContents(image_uid, guest_addr, guest_size, has_defined_contents);
+    BindTargetView(view, image_uid, guest_addr, guest_size);
+}
+
+void AttachmentContentsTracker::InvalidateFullRange(u64 addr, u64 size) noexcept {
+    if (addr == 0 || size == 0) {
+        return;
+    }
+    const u64 range_end = (size > ~u64{0} - addr) ? ~u64{0} : (addr + size);
+    for (auto& set : img_sets_) {
+        SpinBitGuard guard{set.lock};
+        for (auto& slot : set.ways) {
+            if (slot.image_uid == 0 || slot.guest_addr == 0 || slot.guest_size == 0) {
+                continue;
+            }
+            const u64 img_end = (slot.guest_size > ~u64{0} - slot.guest_addr)
+                                    ? ~u64{0}
+                                    : (slot.guest_addr + slot.guest_size);
+            if (addr <= slot.guest_addr && img_end <= range_end) {
+                slot.has_defined_contents = false;
+            }
+        }
+    }
+}
+
+void AttachmentContentsTracker::EvictImage(u64 image_uid) noexcept {
+    if (image_uid == 0) {
+        return;
+    }
+    ImageSet& set = img_sets_[HashImageUidSet(image_uid)];
+    SpinBitGuard guard{set.lock};
+    for (auto& slot : set.ways) {
+        if (slot.image_uid == image_uid) {
+            slot = ImageSlot{};
+        }
+    }
+}
+
+void AttachmentContentsTracker::Clear() noexcept {
+    for (auto& set : img_sets_) {
+        SpinBitGuard guard{set.lock};
+        set.ways.fill(ImageSlot{});
+    }
+    for (auto& set : view_sets_) {
+        SpinBitGuard guard{set.lock};
+        set.ways.fill(ViewSlot{});
+    }
+}
+
+bool AttachmentContentsTracker::HasImageDefinedContents(u64 image_uid) const noexcept {
+    if (image_uid == 0) {
+        return true;
+    }
+    const ImageSet& set = img_sets_[HashImageUidSet(image_uid)];
+    SpinBitGuard guard{set.lock};
+    for (const auto& slot : set.ways) {
+        if (slot.image_uid == image_uid) {
+            return slot.has_defined_contents;
+        }
+    }
+    return true;
+}
+
+bool AttachmentContentsTracker::HasViewDefinedContents(vk::ImageView view) const noexcept {
+    const VkImageView raw_view = static_cast<VkImageView>(view);
+    if (raw_view == nullptr) {
+        return true;
+    }
+    u64 image_uid = 0;
+    {
+        const ViewSet& vset = view_sets_[HashImageViewSet(raw_view)];
+        SpinBitGuard vguard{vset.lock};
+        for (const auto& slot : vset.ways) {
+            if (slot.view == raw_view) {
+                image_uid = slot.image_uid;
+                break;
+            }
+        }
+    }
+    return HasImageDefinedContents(image_uid);
+}
+
+bool AttachmentContentsTracker::ConsumeViewDefinedContents(vk::ImageView view,
+                                                           bool mark_defined_after) noexcept {
+    const VkImageView raw_view = static_cast<VkImageView>(view);
+    if (raw_view == nullptr) {
+        return true;
+    }
+    u64 image_uid = 0;
+    {
+        const ViewSet& vset = view_sets_[HashImageViewSet(raw_view)];
+        SpinBitGuard vguard{vset.lock};
+        for (const auto& slot : vset.ways) {
+            if (slot.view == raw_view) {
+                image_uid = slot.image_uid;
+                break;
+            }
+        }
+    }
+    if (image_uid == 0) {
+        return true;
+    }
+    ImageSet& iset = img_sets_[HashImageUidSet(image_uid)];
+    SpinBitGuard iguard{iset.lock};
+    for (auto& slot : iset.ways) {
+        if (slot.image_uid == image_uid) {
+            const bool prior = slot.has_defined_contents;
+            if (mark_defined_after) {
+                slot.has_defined_contents = true;
+            }
+            return prior;
+        }
+    }
+    return true;
+}
+
+AttachmentContentsTracker& GlobalAttachmentContentsTracker() noexcept {
+    static AttachmentContentsTracker tracker{};
+    return tracker;
 }
 
 bool PrimaryWorkerStreamsEnabled() noexcept {
@@ -1272,25 +1615,28 @@ void EmitCachedComputeCommands(vk::CommandBuffer cb, const PrimaryComputeContext
     cb.bindPipeline(vk::PipelineBindPoint::eCompute, comp_ctx.pipeline);
     cb.dispatch(dim_x, dim_y, dim_z);
 
-    const vk::MemoryBarrier2 post_barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .srcAccessMask =
-            vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderRead,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics |
-                        vk::PipelineStageFlagBits2::eComputeShader |
-                        vk::PipelineStageFlagBits2::eDrawIndirect |
-                        vk::PipelineStageFlagBits2::eVertexInput,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
-                         vk::AccessFlagBits2::eUniformRead |
-                         vk::AccessFlagBits2::eVertexAttributeRead |
-                         vk::AccessFlagBits2::eIndexRead |
-                         vk::AccessFlagBits2::eIndirectCommandRead |
-                         vk::AccessFlagBits2::eColorAttachmentRead |
-                         vk::AccessFlagBits2::eColorAttachmentWrite |
-                         vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                         vk::AccessFlagBits2::eShaderWrite,
-    };
+    const vk::MemoryBarrier2 post_barrier =
+        VkNarrowBarriersEnabled()
+            ? MakeNarrowPrePassBarrier()
+            : vk::MemoryBarrier2{
+                  .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                  .srcAccessMask =
+                      vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderRead,
+                  .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics |
+                                  vk::PipelineStageFlagBits2::eComputeShader |
+                                  vk::PipelineStageFlagBits2::eDrawIndirect |
+                                  vk::PipelineStageFlagBits2::eVertexInput,
+                  .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                   vk::AccessFlagBits2::eUniformRead |
+                                   vk::AccessFlagBits2::eVertexAttributeRead |
+                                   vk::AccessFlagBits2::eIndexRead |
+                                   vk::AccessFlagBits2::eIndirectCommandRead |
+                                   vk::AccessFlagBits2::eColorAttachmentRead |
+                                   vk::AccessFlagBits2::eColorAttachmentWrite |
+                                   vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                   vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                                   vk::AccessFlagBits2::eShaderWrite,
+              };
     cb.pipelineBarrier2({.memoryBarrierCount = 1u, .pMemoryBarriers = &post_barrier});
 }
 

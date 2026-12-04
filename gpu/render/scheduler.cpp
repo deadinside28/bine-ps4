@@ -12,6 +12,7 @@
 #include "render/v2_set_skip.h"
 #include "render/vk_game_secondaries.h"
 #include "render/vk_low_latency.h"
+#include "render/worker_command_stream.h"
 
 #include <algorithm>
 #include <chrono>
@@ -354,29 +355,54 @@ void Scheduler::BeginRendering(const RenderState& state) {
             cmdbuf.beginRendering(info);
         }
     } pass{};
-    const auto load = [resume](bool clear) {
-        return clear && !resume ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
-    };
+    const bool ro_store_none = GameVkDirect::VkReadonlyStoreNoneEnabled();
+    auto& contents_tracker = GameVkDirect::GlobalAttachmentContentsTracker();
     for (u32 i = 0; i < state.num_color_attachments; ++i) {
         const auto& color = state.color_attachments[i];
+        const bool writable =
+            bool(color.image_view) &&
+            GameVkDirect::IsColorAttachmentWritableInLayout(color.image_layout);
+        const bool has_defined =
+            (resume || !color.image_view)
+                ? true
+                : contents_tracker.ConsumeViewDefinedContents(
+                      color.image_view, writable || bool(color.is_clear));
         pass.colors[i] = {
             .imageView = color.image_view,
             .imageLayout = color.image_layout,
-            .loadOp = load(color.is_clear),
+            .loadOp = GameVkDirect::SelectAttachmentLoadOp(
+                bool(color.is_clear), resume, has_defined, writable, ro_store_none),
             .storeOp = vk::AttachmentStoreOp::eStore,
             .clearValue = {.color = {.uint32 = color.clear_value}},
         };
     }
     const auto& ds = state.depth_stencil_attachment;
+    const bool d_writable =
+        ds.has_depth && bool(ds.image_view) &&
+        GameVkDirect::IsDepthAspectWritableInLayout(ds.image_layout);
+    const bool s_writable =
+        ds.has_stencil && bool(ds.image_view) &&
+        GameVkDirect::IsStencilAspectWritableInLayout(ds.image_layout);
+    const bool ds_has_defined =
+        (resume || !ds.image_view || (!ds.has_depth && !ds.has_stencil))
+            ? true
+            : contents_tracker.ConsumeViewDefinedContents(
+                  ds.image_view,
+                  d_writable || s_writable || bool(ds.depth_clear) || bool(ds.stencil_clear));
+    const auto ds_store_ops =
+        GameVkDirect::SelectDepthStencilStoreOps(ds.image_layout, ro_store_none);
     pass.depth = {
         .imageView = ds.image_view,
         .imageLayout = ds.image_layout,
-        .loadOp = load(ds.depth_clear),
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .loadOp = GameVkDirect::SelectAttachmentLoadOp(
+            bool(ds.depth_clear), resume, ds_has_defined, d_writable, ro_store_none),
+        .storeOp = ds_store_ops.depth,
         .clearValue = {.depthStencil = {.depth = std::bit_cast<float>(ds.clear_value[0])}},
     };
     pass.stencil = pass.depth;
-    pass.stencil.loadOp = load(ds.stencil_clear);
+    pass.stencil.loadOp = GameVkDirect::SelectAttachmentLoadOp(
+        bool(ds.stencil_clear), resume, ds_has_defined, s_writable, ro_store_none);
+    pass.stencil.storeOp = ds_store_ops.stencil;
     pass.stencil.clearValue = vk::ClearValue{.depthStencil = {.stencil = ds.clear_value[1]}};
     pass.info = {
         .flags = mixed_pass ? (vk::RenderingFlagBits::eContentsInlineKHR |
@@ -408,13 +434,16 @@ void Scheduler::BeginRendering(const RenderState& state) {
             for (auto& command : prelude->commands) {
                 command(vk::CommandBuffer{cmdbuf});
             }
-            const vk::MemoryBarrier2 barrier{
-                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .dstAccessMask =
-                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-            };
+            const vk::MemoryBarrier2 barrier =
+                GameVkDirect::VkNarrowBarriersEnabled()
+                    ? GameVkDirect::MakeNarrowPrePassBarrier()
+                    : vk::MemoryBarrier2{
+                          .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                          .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                          .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                          .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                                           vk::AccessFlagBits2::eMemoryWrite,
+                      };
             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         });
     }
@@ -1750,10 +1779,13 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
     // 26.2: our timeline signalled with 0, the device lost at the title screen), on
     // vkQueueSubmit2 it is right.
     std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores> waits;
+    const bool narrow_waits = GameVkDirect::VkNarrowBarriersEnabled();
     for (u32 i = 0; i < info.num_wait_semas; ++i) {
         waits[i] = {.semaphore = info.wait_semas[i],
                     .value = info.wait_ticks[i],
-                    .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+                    .stageMask = GameVkDirect::SelectSubmitWaitStageMask(
+                        info.submit_kind == SubmitKind::Present, i, info.wait_ticks[i],
+                        narrow_waits)};
     }
     std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores> signals;
     for (u32 i = 0; i < info.num_signal_semas; ++i) {
@@ -2169,12 +2201,16 @@ vk::CommandBuffer Scheduler::EnsureDirectMainOpen() {
 }
 
 void Scheduler::EmitDirectPreBarrierAndEnd(vk::CommandBuffer pre) {
-    const vk::MemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-    };
+    const vk::MemoryBarrier2 barrier =
+        GameVkDirect::VkNarrowBarriersEnabled()
+            ? GameVkDirect::MakeNarrowPrePassBarrier()
+            : vk::MemoryBarrier2{
+                  .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                  .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                  .dstAccessMask =
+                      vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+              };
     pre.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
     NoteStreamEnd(pre);
     Check(pre.end());

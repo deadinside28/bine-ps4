@@ -148,6 +148,10 @@ public:
     }
     ImageId GetAssociatedDepth(Image& image);
 
+    [[nodiscard]] bool HasDefinedContents(ImageId image_id) const noexcept;
+    void SetDefinedContents(ImageId image_id, bool has_defined_contents) noexcept;
+    void InvalidateDefinedContentsRange(VAddr addr, size_t size);
+
     [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
         return IsUpToDate(slot_images[image_id]);
     }
@@ -158,10 +162,18 @@ public:
         }
         std::scoped_lock guard{mutex};
         Image& img = slot_images[image_id];
+        const vk::ImageLayout layout_before = img.GetStateLayout();
+        const u8 res_before = img.Content().resident_level;
+        const bool was_dirty = True(img.Content().flags & ImageFlagBits::Dirty);
         TrackImage(image_id);
         TouchImage(img);
         WatchImage(img, "update image (slow path)");
         RefreshImage(img, partial_ok);
+        if (img.HasReplacement() || img.GetStateLayout() != layout_before ||
+            img.Content().resident_level < res_before ||
+            (was_dirty && img.GetStateLayout() != vk::ImageLayout::eUndefined)) {
+            SetDefinedContents(image_id, true);
+        }
     }
     void WatchImage(const Image& image, const char* what);
     void RefreshImage(Image& image, bool partial_ok = false);
@@ -385,6 +397,12 @@ private:
     u64 critical_gc_memory = 0;
 
     tsl::robin_map<VAddr, MetaInfo> surface_metas;
+
+    struct ImageDefinedState {
+        u64 image_uid = 0;
+        bool has_defined_contents = false;
+    };
+    std::vector<ImageDefinedState> image_defined_states_;
 };
 
 } // namespace VideoCore

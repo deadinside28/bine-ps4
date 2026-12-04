@@ -161,7 +161,11 @@ constexpr u32 ShaderV2ModuleVersion = 45u;
            (!bb_env_off("BB_V2_SSA_OPT") ? 0x10000ull : 0) ^
            (!bb_env_off("BB_V2_CFG_STRUCT_OPT") ? 0x20000ull : 0) ^
            (!bb_env_off("BB_V2_PULL_OPT") ? 0x40000ull : 0) ^
-           (!bb_env_off("BB_V2_SMART_INTERP") ? 0x80000ull : 0);
+           (!bb_env_off("BB_V2_SMART_INTERP") ? 0x80000ull : 0) ^
+           (bb_env_on("BB_V2_BRANCHLESS_TABLE_LOAD") ? 0x800000000000ull : 0) ^
+           (bb_env_on("BB_V2_READONLY_SSBO_DECOR") ? 0x1000000000000ull : 0) ^
+           (bb_env_on("BB_V2_SINK_BDA_ADDR") ? 0x2000000000000ull : 0) ^
+           (bb_env_on("BB_V2_SCOPED_LOCAL_BALLOT") ? 0x4000000000000ull : 0);
 }
 
 /// Composite epoch combining `bb_env_cache_epoch()` and the active `BineGameHints` flag mask so

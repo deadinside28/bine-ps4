@@ -509,16 +509,13 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& bine_attr
                 }
             }
         }
-        // Read by the present blit (or a dump) in the general layout, after a semaphore wait.
-        const vk::ImageMemoryBarrier2 bine_toGeneral{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .image = bine_frame->image,
-            .subresourceRange = ColorRange,
-        };
-        bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toGeneral});
+        // Read by the present blit in eTransferSrcOptimal when preserving DCC, or eGeneral for dumps/UAV.
+        const vk::ImageMemoryBarrier2 bine_toPresentRead =
+            GameVkDirect::MakePresentFrameReadBarrier(
+                bine_frame->image, ColorRange, GameVkDirect::VkPreserveDccEnabled(),
+                GameVkDirect::PresentFrameDumpOrUavActive());
+        bine_cmdbuf.pipelineBarrier2(
+            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toPresentRead});
         if (bine_crumb) {
             Breadcrumbs::Mark(bine_cmdbuf, bine_stream, bine_crumb, true);
         }
@@ -726,14 +723,9 @@ void Presenter::EncodeInterpolated(Frame* bine_frame, u32 bine_index, vk::Image 
                 .image = bine_image,
                 .subresourceRange = ColorRange,
             },
-            {
-                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .image = bine_interpImage,
-                .subresourceRange = ColorRange,
-            },
+            GameVkDirect::MakePresentFrameReadBarrier(
+                bine_interpImage, ColorRange, GameVkDirect::VkPreserveDccEnabled(),
+                GameVkDirect::PresentFrameDumpOrUavActive()),
         }};
         bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = bine_after.data()});
     };
@@ -784,7 +776,9 @@ void Presenter::RecordPresent(vk::CommandBuffer bine_cmdbuf, const Frame* bine_f
                                      vk::Offset3D{bine_rect.offset.x + s32(bine_rect.extent.width),
                                                   bine_rect.offset.y + s32(bine_rect.extent.height), 1}},
         };
-        bine_cmdbuf.blitImage(bine_source ? bine_source : bine_frame->image, vk::ImageLayout::eGeneral, bine_target,
+        const vk::ImageLayout bine_srcLayout = GameVkDirect::SelectPresentFrameLayout(
+            GameVkDirect::VkPreserveDccEnabled(), GameVkDirect::PresentFrameDumpOrUavActive());
+        bine_cmdbuf.blitImage(bine_source ? bine_source : bine_frame->image, bine_srcLayout, bine_target,
                          vk::ImageLayout::eTransferDstOptimal, bine_region, vk::Filter::eLinear);
     }
 
