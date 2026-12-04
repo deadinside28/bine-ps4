@@ -957,3 +957,38 @@ target_include_directories(wave6-direct-hle-no-pm4-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave6-direct-hle-no-pm4-test PRIVATE Threads::Threads)
 add_test(NAME wave6-direct-hle-no-pm4-test COMMAND wave6-direct-hle-no-pm4-test)
+
+if (TARGET bbgpu)
+    add_executable(wave6-direct-bindless-no-prep-test
+        tests/test_wave6_direct_bindless_no_prep.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(wave6-direct-bindless-no-prep-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(wave6-direct-bindless-no-prep-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(wave6-direct-bindless-no-prep-test PRIVATE bbgpu Threads::Threads)
+else()
+    add_executable(wave6-direct-bindless-no-prep-test
+        tests/test_wave6_direct_bindless_no_prep.cpp
+        gpu/render/v2_direct_bindless_row.cpp
+        gpu/render/v2_ready_reads.cpp
+        gpu/render/v2_bind_tables.cpp
+        gpu/memory/chunk_epoch.cpp
+        gpu/shim/bine_host_bridge.cpp
+        gpu/shim/bbport_contributors.cpp)
+    target_compile_definitions(wave6-direct-bindless-no-prep-test PRIVATE
+        BINE_TASK1_STANDALONE_TEST
+        BINE_DIRECT_BINDLESS_STANDALONE_TEST)
+    target_compile_options(wave6-direct-bindless-no-prep-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(wave6-direct-bindless-no-prep-test PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+    target_link_libraries(wave6-direct-bindless-no-prep-test PRIVATE
+        Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+endif()
+add_test(NAME wave6-direct-bindless-no-prep-test COMMAND wave6-direct-bindless-no-prep-test)

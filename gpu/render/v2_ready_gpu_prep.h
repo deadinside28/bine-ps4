@@ -27,6 +27,9 @@ class Instance;
 class Pipeline;
 class Rasterizer;
 class Scheduler;
+namespace GameVkDirect {
+struct SlotChunk;
+}
 
 namespace V2Ready {
 
@@ -39,8 +42,9 @@ inline constexpr u32 GpuPrepHostMultiCapacity = 8192;
 
 /// One draw's GPU-prep state, carried in the draw context from the gate to the record phase.
 struct GpuPrepDraw {
-    bool enabled = false; ///< the compact path was prepared for this draw
-    bool gpu = false;     ///< the row was dispatched to compute (false: host row)
+    bool enabled = false;      ///< the compact path was prepared for this draw
+    bool gpu = false;          ///< the row was dispatched to compute (false: host row)
+    bool direct_ready = false; ///< Wave 6 Task 3: host row emitted directly (skip compute)
     bool verify = false;  ///< the CPU reference row is built at the record phase
     bool multistage = false; ///< ReadyGpuMultiDrawRow (BB_V2_READY_GEOM_TESS)
     u32 plan_id = 0;      ///< the pipeline's immutable plan, saved by GpuPrepPrepare
@@ -76,6 +80,11 @@ struct GpuPrepDraw {
                               vk::DeviceAddress zero_bda);
 void GpuPrepShutdown() noexcept;
 [[nodiscard]] bool GpuPrepAvailable() noexcept;
+[[nodiscard]] Scheduler* GpuPrepScheduler() noexcept;
+void GpuPrepCoalesceComputeSlotChunks(
+    std::span<const GameVkDirect::SlotChunk> input_chunks,
+    std::vector<GameVkDirect::SlotChunk>& out_compute_chunks,
+    std::vector<GameVkDirect::SlotChunk>* out_retire_chunks = nullptr) noexcept;
 /// Whether the plan/table state may be read by a dispatch now: every deleted plan has been
 /// retired and no table epoch sync is pending. The draw path refuses to dispatch otherwise; a
 /// queued pre-dispatch wave is optional and waits for a later flush.

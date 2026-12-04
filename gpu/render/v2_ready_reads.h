@@ -49,6 +49,19 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
               const std::array<u32, 16>& ps_ud, u64 tick, bool include_vertex_inputs = false,
               const std::array<u16, 5>& ce_redirected_mask = {});
 
+/// Wave 6 Task 3: high sentinel bit in ce_redirected_mask[4] (SGPR root pairs occupy 0..14 only)
+/// marking a draw whose ReadyGpuDrawRow was emitted directly on the host without GPU table reads.
+inline constexpr u16 kDirectReadyReadSentinelBit = 0x8000u;
+
+inline constexpr void MarkDirectReadyDrawMask(std::array<u16, 5>& mask) noexcept {
+    mask[4] |= kDirectReadyReadSentinelBit;
+}
+
+[[nodiscard]] inline constexpr bool IsDirectReadyDrawMask(
+    const std::array<u16, 5>& mask) noexcept {
+    return (mask[4] & kDirectReadyReadSentinelBit) != 0u;
+}
+
 /// Batched insertion for D1 span flushes under a single `note_mutex` lock.
 void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tick,
                     bool include_vertex_inputs = true);
@@ -91,6 +104,10 @@ void NoteReadRange(VAddr address, u64 size, u64 tick) noexcept;
                                  bool (*any_ready_backed_fn)(VAddr, u64) noexcept = nullptr) noexcept;
 [[nodiscard]] u64 UnboundedLargeCount() noexcept;
 [[nodiscard]] u64 UnknownTickValue() noexcept;
+#if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
+void NoteReadRangeDirectAware(VAddr address, u64 size, u64 tick,
+                              const std::array<u16, 5>& ce_redirected_mask) noexcept;
+#endif
 } // namespace TestApi
 
 } // namespace Vulkan::V2ReadyReads

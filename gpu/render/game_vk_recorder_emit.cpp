@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "memory/chunk_epoch.h"
 #include "render/game_vk_recorder_internal.h"
+#include "render/v2_direct_bindless_row.h"
 
 namespace Vulkan::GameVkDirect::Detail {
 
@@ -66,14 +67,22 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
                             std::span<const u32> gs_ud,
                             SrtMaterialExtracted& out) noexcept {
     out = {};
+    const bool direct_mix_fast = V2DirectBindless::FastEnabled();
+    const auto mix_val = [direct_mix_fast](u64 cur, u64 v) noexcept -> u64 {
+        if (direct_mix_fast) {
+            u64 x = cur ^ (v + 0x9E3779B97F4A7C15ull + (cur << 6) + (cur >> 2));
+            return (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        }
+        return WitnessMix(cur, v);
+    };
     u64 h = 0x5352544D41543031ull;
     if (hs_pgm != 0 || ds_pgm != 0 || gs_pgm != 0) {
-        h = WitnessMix(h, hs_pgm);
-        h = WitnessMix(h, ds_pgm);
-        h = WitnessMix(h, gs_pgm);
+        h = mix_val(h, hs_pgm);
+        h = mix_val(h, ds_pgm);
+        h = mix_val(h, gs_pgm);
     }
     const auto add_span = [&](u64 va, u32 bytes) noexcept -> bool {
-        h = WitnessMix(h, va);
+        h = mix_val(h, va);
         if (bytes == 0) {
             return true;
         }
@@ -113,7 +122,7 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
                 (u64(vs_ud[attr.sgpr_base]) | (u64(vs_ud[u32(attr.sgpr_base) + 1u]) << 32)) &
                 kFetchAddressMask;
             if (table == 0) {
-                h = WitnessMix(h, 0x4E554C4C46544348ull);
+                h = mix_val(h, 0x4E554C4C46544348ull);
             } else if (!add_span(table + u64(attr.dword_offset) * 4u, 16u)) {
                 return false;
             }
@@ -140,9 +149,9 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
                     }
                 } else if (w == 3u) {
                     if (buf.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
-                        h = WitnessMix(h, buf.immediate[w]);
+                        h = mix_val(h, buf.immediate[w]);
                     } else if (buf.source[w] < ud.size()) {
-                        h = WitnessMix(h, ud[buf.source[w]]);
+                        h = mix_val(h, ud[buf.source[w]]);
                     } else {
                         return false;
                     }
@@ -163,9 +172,9 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
                         return false;
                     }
                 } else if (res.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
-                    h = WitnessMix(h, res.immediate[w]);
+                    h = mix_val(h, res.immediate[w]);
                 } else if (res.source[w] < ud.size()) {
-                    h = WitnessMix(h, ud[res.source[w]]);
+                    h = mix_val(h, ud[res.source[w]]);
                 } else {
                     return false;
                 }
@@ -790,6 +799,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     const ProgramWitness* token_vs_w = nullptr;
     const ProgramWitness* token_ps_w = nullptr;
     u64 token_mat_hash = 0;
+    bool last_token_hit = false;
+    SrtMaterialExtracted srt_extracted{};
 
     const auto apply_draw_regs_to = [&](Gcn::Regs& seeded) {
         seeded.vs_program = stream.shadow.vs_program;
@@ -843,7 +854,6 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         const u64 live_dir_gen = DirectoryGeneration();
         const ResCache::Epoch live_res_epoch_fast = CaptureResEpoch();
         const bool cur_instanced = stream.shadow.num_instances.NumInstances() > 1;
-        bool last_token_hit = false;
         if (LastTokenEnabled()) {
             auto& tok = ctx.last_draw_token;
             u64 check_hash = 0;
@@ -927,7 +937,6 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                            : ctx.draw_cache->witness_memo.Lookup(vs, ps, hs, ds, gs, fetch_addr,
                                                                  live_dir_gen);
         u64 cur_mat_hash = 0;
-        SrtMaterialExtracted srt_extracted{};
         if (last_token_hit) {
             // Fast O(1) hit: skipped witness_memo, ComputeMaterialDescriptorHash, and set probe.
         } else if (wmemo == nullptr) {
@@ -2258,9 +2267,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     const bool need_dyn_motion_input =
         sess_motion_dyn && effective_motion_class == MotionClass::Dynamic &&
         pub->pipeline != nullptr;
+    const bool direct_bindless_on = V2DirectBindless::FastEnabled();
+    const bool direct_bindless_eligible =
+        direct_bindless_on && sess_host_prep && sess_host_prep_v2 && !pub->multistage &&
+        !verify_prep && !sess_verify && PreDispatchEnabled() && host_eligible &&
+        !need_dyn_motion_input && !draw_touches_ce;
     const bool want_skip_input =
-        sess_skip_input && sess_host_prep && sess_host_prep_v2 && !verify_prep &&
-        PreDispatchEnabled() && host_eligible && !need_dyn_motion_input && !draw_touches_ce;
+        direct_bindless_eligible ||
+        (sess_skip_input && sess_host_prep && sess_host_prep_v2 && !verify_prep &&
+         PreDispatchEnabled() && host_eligible && !need_dyn_motion_input && !draw_touches_ce);
     const bool need_chunk_split =
         (sess_host_prep_v2 && !verify_prep &&
          ctx.build.slots.NeedsHostPrepSplit(host_eligible, cur_snapshot, cur_inv, env.table_epoch,
@@ -2288,6 +2303,107 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
              draw_cache_slot->prep_template.valid)
                 ? &draw_cache_slot->prep_template
                 : nullptr;
+        bool direct_bindless_emitted = false;
+        if (direct_bindless_on) {
+            Shader::AbiV2::ReadyGpuDrawRow* const direct_dst =
+                (!pub->multistage && !verify_prep) ? RowPtr(slot) : nullptr;
+            V2DirectBindless::DirectEmitParams dparams{};
+            dparams.buffer_cache = g_buffer_cache;
+            dparams.pipeline = draw_pipeline;
+            dparams.pipeline_id =
+                static_cast<u64>(reinterpret_cast<uintptr_t>(draw_pipeline));
+            dparams.material_hash =
+                token_mat_hash != 0 ? token_mat_hash : draw_cache_key.material_hash;
+            dparams.table_epoch = env.table_epoch;
+            dparams.bindless_gen = V2DirectBindless::CurrentBindlessGen();
+            dparams.invalidation_epoch = cur_inv;
+            dparams.resolve_snapshot = cur_snapshot;
+            dparams.cpu_change_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+            dparams.gpu_written_ver =
+                g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0ull;
+            dparams.host_ok = direct_bindless_eligible && direct_dst != nullptr;
+            dparams.typed_hw = ShaderV2::ReadyTypedHwWanted();
+            dparams.nested_srt = ShaderV2::ReadyNestedSrtWanted();
+            dparams.allow_row_delta = sess_row_delta;
+            dparams.arena_slot = slot;
+            dparams.vs_ud = vs_ud;
+            dparams.ps_ud = ps_ud;
+            if (dparams.host_ok) {
+                if (active_prep_tpl != nullptr) {
+                    active_prep_tpl->CopyPackedIndicesTo(dparams.image_index,
+                                                         dparams.sampler_index);
+                } else {
+                    for (u32 i = 0; i < dparams.image_index.size(); ++i) {
+                        dparams.image_index[i] =
+                            u32(active_host_indices->images[i * 2]) |
+                            (u32(active_host_indices->images[i * 2 + 1]) << 16);
+                        dparams.sampler_index[i] =
+                            u32(active_host_indices->samplers[i * 2]) |
+                            (u32(active_host_indices->samplers[i * 2 + 1]) << 16);
+                    }
+                }
+                if (last_token_hit && ctx.last_draw_token.srt_valid) {
+                    dparams.srt_root_count = ctx.last_draw_token.srt_root_count;
+                    dparams.srt_roots = ctx.last_draw_token.srt_roots;
+                    dparams.srt_sizes = ctx.last_draw_token.srt_sizes;
+                    dparams.srt_epochs = ctx.last_draw_token.srt_epochs;
+                    dparams.srt_epochs_precomputed = true;
+                } else if (srt_extracted.ok && srt_extracted.root_count != 0) {
+                    dparams.srt_root_count = srt_extracted.root_count;
+                    dparams.srt_roots = srt_extracted.roots;
+                    dparams.srt_sizes = srt_extracted.sizes;
+                }
+            }
+            if (V2DirectBindless::TryEmitDirectBindlessRow(dparams, direct_dst)) {
+                direct_bindless_emitted = true;
+                if (ctx.build.slots.used == 0) {
+                    ctx.build.slots.host_ok = true;
+                    ctx.build.slots.host_resolve_snapshot = cur_snapshot;
+                    ctx.build.slots.host_inv_epoch = cur_inv;
+                    ctx.build.slots.host_table_epoch = env.table_epoch;
+                    ctx.build.slots.host_ready_set = env.ready_set;
+                    ctx.build.chunk_inputs_omitted = true;
+                    V2DirectBindless::NoteComputeChunkElided();
+                } else if (ctx.build.slots.host_resolve_snapshot != cur_snapshot ||
+                           ctx.build.slots.host_inv_epoch != cur_inv ||
+                           ctx.build.slots.host_table_epoch != env.table_epoch ||
+                           ctx.build.slots.host_ready_set != env.ready_set) {
+                    direct_bindless_emitted = false;
+                }
+                if (direct_bindless_emitted) {
+                    ctx.build.span.inputs_omitted = true;
+                    ctx.build.span.host_inv_epoch = cur_inv;
+                    ctx.build.span.host_resolve_snapshot = cur_snapshot;
+                    if (ctx.build.primary_stream != nullptr) {
+                        V2DirectBindless::EnsurePrimaryPrologueBarrier(
+                            ctx.build.primary_stream->prologue_cb);
+                    } else {
+                        // Ensure an already-open pass is closed before execution so the single
+                        // per-batch HOST_WRITE -> ALL_GRAPHICS_SHADER_READ barrier executes
+                        // outside dynamic rendering while preserving full multi-span batching.
+                        ctx.build.span.has_indirect_barrier = true;
+                    }
+                    if (ranges_wanted) {
+                        V2DirectBindless::NoteReadTickCallElided();
+                    }
+                }
+            }
+            if (!direct_bindless_emitted && ctx.build.slots.used > 0 &&
+                ctx.build.chunk_inputs_omitted) {
+                // Seal completed direct_ready slots in their own host_prepped chunk so a fallback
+                // draw never causes compute pre-dispatch to read omitted PrepInput slots.
+                if (!SplitHostPrepChunk(ctx, slot)) {
+                    ReportDrawReject("limit", nullptr, stream, pub);
+                    CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
+                    return reject_fate(ZeroAbInlineReason::RecOther);
+                }
+                row = slot;
+                if (pub->multistage && !ReserveMultiRow(slot, row)) {
+                    CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
+                    return reject_fate(ZeroAbInlineReason::RecMultistageRow);
+                }
+            }
+        }
         Shader::AbiV2::ReadyGpuPrepInput* input = nullptr;
         const auto ensure_prep_input = [&]() noexcept -> bool {
             if (input != nullptr) {
@@ -2309,12 +2425,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
             return true;
         };
-        if (!want_skip_input && !ensure_prep_input()) {
+        if (!direct_bindless_emitted && !want_skip_input && !ensure_prep_input()) {
             CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
 
-        if (sess_host_prep) {
+        if (!direct_bindless_emitted && sess_host_prep) {
             const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
             const bool draw_cache_opt = DrawCacheOptEnabled();
             const auto finish_host_row = [&](auto& dst, u64 verify_base_bda, u32 verify_index,
@@ -2616,7 +2732,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
 
         // BB_V2_READY_WRITE_WAIT: keep user data from cached host span rather than reading WC input.
-        if (ranges_wanted) {
+        if (!direct_bindless_emitted && ranges_wanted) {
             RecordedSpan& span = ctx.build.span;
             ReadyDrawReads reads{};
             reads.pipeline = draw_pipeline;
@@ -3240,38 +3356,51 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
     if (LastTokenEnabled() && draw_cache_slot != nullptr && draw_cache_slot->valid) {
         auto& tok = ctx.last_draw_token;
-        tok.entry = draw_cache_slot;
-        tok.entry_generation = draw_cache_slot->entry_generation;
-        tok.stream_serial = stream.serial;
-        tok.static_regs_version = stream.static_regs_version;
-        tok.directory_generation = draw_cache_slot->directory_generation;
-        tok.res_epoch = draw_cache_slot->res_epoch;
-        tok.vs = vs;
-        tok.ps = ps;
-        tok.fetch_addr = fetch_addr;
-        tok.self_contained = self_contained;
-        tok.scene_mip_bias_active = env.scene_mip_bias_active;
-        tok.instanced = stream.shadow.num_instances.NumInstances() > 1;
-        tok.fetch_witness = token_fetch_w;
-        tok.vs_witness = token_vs_w;
-        tok.ps_witness = token_ps_w;
-        tok.material_hash = token_mat_hash;
-        tok.srt_valid = false;
-        tok.srt_root_count = 0;
-        if (sess_srt_cache && draw_cache_slot->ud_masks.has_external_table &&
-            !draw_cache_slot->ud_masks.has_aux_stage) {
-            SrtMaterialExtracted tok_srt{};
-            if (ExtractSrtMaterialInfo(token_fetch_w, token_vs_w, token_ps_w, nullptr, nullptr,
-                                       nullptr, 0, 0, 0, vs_ud, ps_ud, {}, {}, {}, tok_srt)) {
-                tok.srt_valid = true;
-                tok.srt_root_count = tok_srt.root_count;
-                tok.srt_roots = tok_srt.roots;
-                tok.srt_sizes = tok_srt.sizes;
-                for (u32 k = 0; k < tok_srt.root_count; ++k) {
-                    tok.srt_epochs[k] =
-                        tok_srt.roots[k] != 0
-                            ? BbMem::ChunkEpoch::StampNow(tok_srt.roots[k], tok_srt.sizes[k])
-                            : 0ull;
+        if (direct_bindless_on && last_token_hit && tok.entry == draw_cache_slot &&
+            tok.entry_generation == draw_cache_slot->entry_generation) {
+            // Fast path: LastDrawToken and its SRT ChunkEpoch stamps already matched this draw;
+            // skip re-running ExtractSrtMaterialInfo (WitnessMix) at the end of RecordDrawCore.
+            tok.stream_serial = stream.serial;
+            tok.static_regs_version = stream.static_regs_version;
+        } else {
+            tok.entry = draw_cache_slot;
+            tok.entry_generation = draw_cache_slot->entry_generation;
+            tok.stream_serial = stream.serial;
+            tok.static_regs_version = stream.static_regs_version;
+            tok.directory_generation = draw_cache_slot->directory_generation;
+            tok.res_epoch = draw_cache_slot->res_epoch;
+            tok.vs = vs;
+            tok.ps = ps;
+            tok.fetch_addr = fetch_addr;
+            tok.self_contained = self_contained;
+            tok.scene_mip_bias_active = env.scene_mip_bias_active;
+            tok.instanced = stream.shadow.num_instances.NumInstances() > 1;
+            tok.fetch_witness = token_fetch_w;
+            tok.vs_witness = token_vs_w;
+            tok.ps_witness = token_ps_w;
+            tok.material_hash = token_mat_hash;
+            tok.srt_valid = false;
+            tok.srt_root_count = 0;
+            if (sess_srt_cache && draw_cache_slot->ud_masks.has_external_table &&
+                !draw_cache_slot->ud_masks.has_aux_stage) {
+                SrtMaterialExtracted tok_srt{};
+                const bool have_srt =
+                    (direct_bindless_on && srt_extracted.ok)
+                        ? ((tok_srt = srt_extracted), true)
+                        : ExtractSrtMaterialInfo(token_fetch_w, token_vs_w, token_ps_w, nullptr,
+                                                 nullptr, nullptr, 0, 0, 0, vs_ud, ps_ud, {}, {},
+                                                 {}, tok_srt);
+                if (have_srt) {
+                    tok.srt_valid = true;
+                    tok.srt_root_count = tok_srt.root_count;
+                    tok.srt_roots = tok_srt.roots;
+                    tok.srt_sizes = tok_srt.sizes;
+                    for (u32 k = 0; k < tok_srt.root_count; ++k) {
+                        tok.srt_epochs[k] =
+                            tok_srt.roots[k] != 0
+                                ? BbMem::ChunkEpoch::StampNow(tok_srt.roots[k], tok_srt.sizes[k])
+                                : 0ull;
+                    }
                 }
             }
         }

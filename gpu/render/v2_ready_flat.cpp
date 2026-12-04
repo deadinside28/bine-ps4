@@ -1017,6 +1017,303 @@ bool UpdateFlatRowDeltaForTest(const Pipeline& pipeline, const FlatRowDepMap& de
                                   ps_ud, inout_flat, inout_pull, false, inout_ext);
 }
 
+void ComputeDirectFlatLayout(const Pipeline& pipeline, bool want_pull, bool want_ext,
+                             DirectFlatLayout& out) noexcept {
+    out = {};
+    if (pipeline.IsCompute() || pipeline.IsMultiStageReady()) {
+        out.unsupported = true;
+        return;
+    }
+    const u32 vertex = u32(Shader::SwStage::Vertex);
+    const u32 fragment = u32(Shader::SwStage::Fragment);
+
+    const auto scan_roots = [&](u32 stage, u16 base_off) {
+        const u16 mask = pipeline.ReadyRootMask(stage);
+        const auto bytes = pipeline.ReadyRootBytes(stage);
+        const u32 limit = static_cast<u32>(
+            std::min<std::size_t>(Shader::AbiV2::ReadyFlatRootsPerStage, bytes.size()));
+        for (u32 r = 0; r < limit; ++r) {
+            if ((mask & (1u << r)) != 0u && bytes[r] != 0u) {
+                if (r >= 15u) {
+                    out.unsupported = true;
+                    return;
+                }
+                out.flat_active_bytes =
+                    std::max<u16>(out.flat_active_bytes, static_cast<u16>(base_off + (r + 1u) * 8u));
+            }
+        }
+    };
+    scan_roots(vertex, 0u);
+    scan_roots(fragment, 128u);
+    if (out.unsupported) {
+        return;
+    }
+
+    const auto scan_vsharp = [&](u32 stage, u16 base_off, u16 ext_base_off) {
+        for (const auto& d : pipeline.V2Descriptors(stage)) {
+            if (d.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                continue;
+            }
+            if (d.table_index < Shader::AbiV2::ReadyFlatVSharpSlots) {
+                out.flat_active_bytes = std::max<u16>(
+                    out.flat_active_bytes, static_cast<u16>(base_off + (d.table_index + 1u) * 16u));
+            } else if (want_ext &&
+                       d.table_index < Shader::AbiV2::ReadyFlatVSharpSlots +
+                                           Shader::AbiV2::ReadyFlatVSharpExtSlots) {
+                const u32 ext_slot = d.table_index - Shader::AbiV2::ReadyFlatVSharpSlots;
+                out.ext_active_bytes = std::max<u16>(
+                    out.ext_active_bytes, static_cast<u16>(ext_base_off + (ext_slot + 1u) * 16u));
+            } else {
+                out.unsupported = true;
+                return;
+            }
+        }
+    };
+    scan_vsharp(vertex, 256u, 0u);
+    scan_vsharp(fragment, 384u, 128u);
+    if (out.unsupported) {
+        return;
+    }
+
+    const auto scan_nested = [&](u32 stage, u16 ext_base_off) {
+        const auto nested = pipeline.ReadyNestedSrts(stage);
+        for (std::size_t i = 0; i < nested.size(); ++i) {
+            if (nested[i].bytes == 0u) {
+                continue;
+            }
+            if (!want_ext || i >= Shader::AbiV2::ReadyFlatNestedSrtSlots ||
+                nested[i].root >= 15u) {
+                out.unsupported = true;
+                return;
+            }
+            out.ext_active_bytes = std::max<u16>(
+                out.ext_active_bytes, static_cast<u16>(ext_base_off + (i + 1u) * 8u));
+        }
+    };
+    scan_nested(vertex, 256u);
+    scan_nested(fragment, 320u);
+    if (out.unsupported) {
+        return;
+    }
+
+    if (pipeline.VertexPulled()) {
+        if (!want_pull || !ShaderV2::ReadyTypedHwWanted()) {
+            out.unsupported = true;
+            return;
+        }
+        const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
+        if (fetch.has_value()) {
+            if (fetch->attributes.size() > Shader::AbiV2::ReadyFlatPullAttrCount) {
+                out.unsupported = true;
+                return;
+            }
+            for (std::size_t i = 0; i < fetch->attributes.size(); ++i) {
+                if (fetch->attributes[i].sgpr_base >= 15u) {
+                    out.unsupported = true;
+                    return;
+                }
+                out.pull_active_bytes = static_cast<u16>(
+                    (i + 1u) * sizeof(Shader::AbiV2::ReadyFlatPullAttr));
+            }
+        }
+    }
+}
+
+namespace {
+
+[[nodiscard]] bool VerifyDirectRowAllResolved(
+    const Pipeline& pipeline, std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+    const Shader::AbiV2::ReadyFlatArgs& flat,
+    std::span<const Shader::AbiV2::ReadyFlatPullAttr> pull,
+    const Shader::AbiV2::ReadyFlatExtArgs* ext) noexcept {
+    const u32 vertex = u32(Shader::SwStage::Vertex);
+    const u32 fragment = u32(Shader::SwStage::Fragment);
+
+    const auto check_roots = [&](u32 stage, std::span<const u32> ud,
+                                 std::span<const u64> root_bdas) noexcept -> bool {
+        const u16 mask = pipeline.ReadyRootMask(stage);
+        const auto bytes = pipeline.ReadyRootBytes(stage);
+        const u32 limit = static_cast<u32>(std::min(root_bdas.size(), bytes.size()));
+        for (u32 r = 0; r < limit; ++r) {
+            if ((mask & (1u << r)) == 0u || bytes[r] == 0u) {
+                continue;
+            }
+            const VAddr addr = RootAddress(ud, r);
+            if (addr != 0u && root_bdas[r] == 0u) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!check_roots(vertex, vs_ud, flat.vs_root_bda) ||
+        !check_roots(fragment, ps_ud, flat.ps_root_bda)) {
+        return false;
+    }
+
+    const auto check_vsharp = [&](u32 stage, std::span<const u32> ud,
+                                  std::span<const ReadyFlatBufferSlot> slots,
+                                  std::span<const ReadyFlatBufferSlot> ext_slots) noexcept -> bool {
+        for (const auto& d : pipeline.V2Descriptors(stage)) {
+            if (d.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                continue;
+            }
+            const ReadyFlatBufferSlot* dst = nullptr;
+            if (d.table_index < slots.size()) {
+                dst = &slots[d.table_index];
+            } else if (d.table_index < slots.size() + ext_slots.size()) {
+                dst = &ext_slots[d.table_index - slots.size()];
+            } else {
+                return false;
+            }
+            if (dst->d1_tag != 0u) {
+                continue;
+            }
+            std::array<u32, 8> words{};
+            if (!V2BindTables::Resolve(d, ud, words)) {
+                return false;
+            }
+            Gcn::Buffer sharp;
+            std::memcpy(&sharp, words.data(), sizeof(sharp));
+            const u64 size = sharp.GetSize();
+            const VAddr base = sharp.base_address & 0xFFFFFFFFFFFFull;
+            if (size != 0u && base != 0u) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const std::span<const ReadyFlatBufferSlot> vs_ext =
+        ext != nullptr ? std::span<const ReadyFlatBufferSlot>{ext->vs_vsharp_ext}
+                       : std::span<const ReadyFlatBufferSlot>{};
+    const std::span<const ReadyFlatBufferSlot> ps_ext =
+        ext != nullptr ? std::span<const ReadyFlatBufferSlot>{ext->ps_vsharp_ext}
+                       : std::span<const ReadyFlatBufferSlot>{};
+    if (!check_vsharp(vertex, vs_ud, flat.vs_vsharp, vs_ext) ||
+        !check_vsharp(fragment, ps_ud, flat.ps_vsharp, ps_ext)) {
+        return false;
+    }
+
+    const auto check_nested = [&](u32 stage, std::span<const u32> ud,
+                                  std::span<const u64> nested_bdas) noexcept -> bool {
+        const auto nested = pipeline.ReadyNestedSrts(stage);
+        for (std::size_t i = 0; i < nested.size(); ++i) {
+            const auto& ns = nested[i];
+            if (ns.bytes == 0u) {
+                continue;
+            }
+            if (i >= nested_bdas.size() || ns.root >= 15u) {
+                return false;
+            }
+            const VAddr srt1 = RootAddress(ud, ns.root);
+            if (srt1 != 0u && nested_bdas[i] == 0u) {
+                std::array<u32, 2> ptr_words{};
+                V2BindTables::Snapshot(srt1 + ns.ptr_offset, sizeof(ptr_words), ptr_words);
+                const VAddr srt2 =
+                    (u64(ptr_words[0]) | (u64(ptr_words[1] & 0xFFFFu) << 32)) & 0xFFFFFFFFFFFFull;
+                if (srt2 != 0u) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    const std::span<const u64> vs_nested =
+        ext != nullptr ? std::span<const u64>{ext->vs_nested_bda} : std::span<const u64>{};
+    const std::span<const u64> ps_nested =
+        ext != nullptr ? std::span<const u64>{ext->ps_nested_bda} : std::span<const u64>{};
+    if (!check_nested(vertex, vs_ud, vs_nested) ||
+        !check_nested(fragment, ps_ud, ps_nested)) {
+        return false;
+    }
+
+    if (pipeline.VertexPulled()) {
+        const auto& fetch = static_cast<const GraphicsPipeline&>(pipeline).GetFetchShader();
+        if (fetch.has_value()) {
+            if (fetch->attributes.size() > pull.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < fetch->attributes.size(); ++i) {
+                const auto& entry = pull[i];
+                if (entry.valid == 0u) {
+                    continue;
+                }
+                const std::array<u32, 4> words{entry.d0, entry.d1, entry.d2, entry.d3};
+                Gcn::Buffer sharp;
+                std::memcpy(&sharp, words.data(), sizeof(sharp));
+                const u64 size = sharp.GetSize();
+                const VAddr base = sharp.base_address & 0xFFFFFFFFFFFFull;
+                if (size != 0u && base != 0u) {
+                    if (entry.resolved_dwords == 0u ||
+                        u64(entry.resolved_dwords) * 4ull < size) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+DirectFlatBuildResult BuildDirectFlatRow(
+    const VideoCore::BufferCache* buffer_cache, const Pipeline& pipeline,
+    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+    Shader::AbiV2::ReadyFlatArgs& out_flat,
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> out_pull,
+    Shader::AbiV2::ReadyFlatExtArgs* out_ext) noexcept {
+    DirectFlatBuildResult res{};
+    if (!FlatRootsUsable()) {
+        return res;
+    }
+    DirectFlatLayout layout{};
+    ComputeDirectFlatLayout(pipeline, !out_pull.empty(), out_ext != nullptr, layout);
+    if (layout.unsupported) {
+        return res;
+    }
+    if (!out_pull.empty()) {
+        std::fill(out_pull.begin(), out_pull.end(), Shader::AbiV2::ReadyFlatPullAttr{});
+    }
+    if (out_ext != nullptr) {
+        *out_ext = {};
+    }
+    res.any_resolved =
+        BuildFlatRowImpl(buffer_cache, pipeline, vs_ud, ps_ud, out_flat, out_pull, false, out_ext);
+    res.flat_active_bytes = layout.flat_active_bytes;
+    res.pull_active_bytes = layout.pull_active_bytes;
+    res.ext_active_bytes = layout.ext_active_bytes;
+    res.all_resolved =
+        VerifyDirectRowAllResolved(pipeline, vs_ud, ps_ud, out_flat, out_pull, out_ext);
+    return res;
+}
+
+DirectFlatBuildResult UpdateDirectFlatRowDelta(
+    const VideoCore::BufferCache* buffer_cache, const Pipeline& pipeline,
+    const FlatRowDepMap& dep, u16 changed_vs_mask, u16 changed_ps_mask,
+    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
+    Shader::AbiV2::ReadyFlatArgs& inout_flat,
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull,
+    Shader::AbiV2::ReadyFlatExtArgs* inout_ext) noexcept {
+    DirectFlatBuildResult res{};
+    if (!FlatRootsUsable()) {
+        return res;
+    }
+    DirectFlatLayout layout{};
+    ComputeDirectFlatLayout(pipeline, !inout_pull.empty(), inout_ext != nullptr, layout);
+    if (layout.unsupported) {
+        return res;
+    }
+    res.any_resolved = UpdateFlatRowDeltaImpl(buffer_cache, pipeline, dep, changed_vs_mask,
+                                              changed_ps_mask, vs_ud, ps_ud, inout_flat,
+                                              inout_pull, false, inout_ext);
+    res.flat_active_bytes = layout.flat_active_bytes;
+    res.pull_active_bytes = layout.pull_active_bytes;
+    res.ext_active_bytes = layout.ext_active_bytes;
+    res.all_resolved =
+        VerifyDirectRowAllResolved(pipeline, vs_ud, ps_ud, inout_flat, inout_pull, inout_ext);
+    return res;
+}
+
 bool BuildFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                    std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                    Shader::AbiV2::ReadyFlatArgs& out) noexcept {
