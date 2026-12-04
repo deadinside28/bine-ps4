@@ -621,6 +621,13 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     const bool has_parsed_ext =
         (op == BbCp::Op::SetContextReg) &&
         CapturePacketExtentHint(packet + 1, body_words, max_rem_dwords, parsed_ext);
+    if (has_parsed_ext) {
+        if (parsed_ext.is_db != 0u) {
+            NoteStreamDbExtent(stream, parsed_ext.raw_extent);
+        } else {
+            NoteStreamCbExtent(stream, parsed_ext.slot, parsed_ext.raw_extent);
+        }
+    }
     const bool is_strmout_flush =
         (op == BbCp::Op::EventWrite && body_words >= 1 &&
          (packet[1] & 0x3Fu) == BbCp::EventWrite::SoVgtStreamoutFlush);
@@ -1878,6 +1885,18 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
             CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
         }
     }
+    if (ctx.build.open && &s == ctx.streams.active && slice.delta_meta.extent_count != 0u) {
+        for (u32 e = 0; e < slice.delta_meta.extent_count; ++e) {
+            const auto& ext = slice.delta_meta.extents[e];
+            const bool diff = (ext.is_db != 0u)
+                                  ? StreamDbExtentDiffers(s, ext.raw_extent)
+                                  : StreamCbExtentDiffers(s, ext.slot, ext.raw_extent);
+            if (diff) {
+                CloseSpanPrimaryAware(ctx, CloseReason::BreaksReg);
+                break;
+            }
+        }
+    }
 
     const BbGnmHle::RegWrite* const writes =
         overflow_buf.empty() ? inline_buf.data() : overflow_buf.data();
@@ -2005,6 +2024,14 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
 
     if (slice.delta_meta.has_predication) {
         s.predicated = slice.delta_meta.predicated;
+    }
+    for (u32 e = 0; e < slice.delta_meta.extent_count; ++e) {
+        const auto& ext = slice.delta_meta.extents[e];
+        if (ext.is_db != 0u) {
+            NoteStreamDbExtent(s, ext.raw_extent);
+        } else {
+            NoteStreamCbExtent(s, ext.slot, ext.raw_extent);
+        }
     }
     if (view.delta != nullptr) {
         if (slice.delta_meta.has_target_hint_reg) {
@@ -2709,6 +2736,11 @@ void ObserveHookSetRenderTarget(u64 dcb_ptr, u32 slot, const u32* target, u32 sd
                     view.delta = nullptr;
                 }
                 ApplyHookSetRenderTarget(view, slot, target, sdk);
+                NoteStreamCbExtent(
+                    s, slot,
+                    (target == nullptr || target[0] == 0u)
+                        ? 0u
+                        : ((sdk >= 0x04000000u) ? target[15] : target[6]));
             });
         return;
     }
@@ -2733,6 +2765,11 @@ void ObserveHookSetDepthRenderTarget(u64 dcb_ptr, const u32* target) noexcept {
                     view.delta = nullptr;
                 }
                 ApplyHookSetDepthRenderTarget(view, target);
+                const bool db_pres =
+                    target != nullptr &&
+                    (target[3] != 0u || ((target[6] >> 11) & 0x7FFu) != 0u);
+                NoteStreamDbExtent(
+                    s, db_pres ? BbGnmHle::ExtractDepthRenderTargetExtent(target) : 0u);
             });
         return;
     }
@@ -3698,7 +3735,7 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
             case BbCp::Op::IndirectBuffer:
                 if (DirectNoHashSpanMode() && submit_stamp != 0 && body_words >= 3) {
                     const auto ib = BbCp::IndirectBuffer::From(words + i + 1);
-                    if (HookDirectOn()) {
+                    if (DirectNoHashSpanMode()) {
                         BindSpansForSubmit(reinterpret_cast<u64>(ib.Address()), ib.Dwords(),
                                            submit_stamp);
                     } else {
@@ -3777,10 +3814,10 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
                 BbCp::ZeroCp::PublishSubmitShadowDraws(pending_shadow_draws, &ConsumeRecordedDraw);
             }
         }
-        if (!zero_cp_asm && HookDirectOn() && submit_stamp != 0) {
+        if (!zero_cp_asm && DirectNoHashSpanMode() && submit_stamp != 0) {
             BindSpansForSubmit(guest_dcb_addr, dwords, submit_stamp);
         }
-        if (!HookDirectOn() && DirectHleActive() && submit_stamp != 0) {
+        if (!DirectNoHashSpanMode() && DirectHleActive() && submit_stamp != 0) {
             BindUnhashedSpansForSubmitInBuckets(guest_dcb_addr, dwords, submit_stamp);
         }
     }

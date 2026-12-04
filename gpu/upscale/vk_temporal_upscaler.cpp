@@ -132,6 +132,7 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     BbSettings::Get().upscaler != BbSettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
     }
+    SyncFastState();
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
@@ -142,15 +143,32 @@ TemporalUpscaler::~TemporalUpscaler() {
     }
 }
 
-bool TemporalUpscaler::Active() const {
+bool TemporalUpscaler::ComputeActiveNow() const noexcept {
     // Toggle 1 << 24 switches it off at run time (A/B); history restarts after.
+    const int upscaler = BbSettings::Get().upscaler.load(std::memory_order_relaxed);
     return enabled && !failed &&
-           (BbSettings::Get().upscaler == BbSettings::UpscalerFsr3 ||
-            BbSettings::IsFsr4(BbSettings::Get().upscaler) ||
-            BbSettings::Get().upscaler == BbSettings::UpscalerTaa ||
-            BbSettings::Get().upscaler == BbSettings::UpscalerFsr1 ||
-            BbSettings::Get().upscaler == BbSettings::UpscalerDlss) &&
+           (upscaler == BbSettings::UpscalerFsr3 ||
+            BbSettings::IsFsr4(upscaler) ||
+            upscaler == BbSettings::UpscalerTaa ||
+            upscaler == BbSettings::UpscalerFsr1 ||
+            upscaler == BbSettings::UpscalerDlss) &&
            !BbToggle::Disabled(1u << 24);
+}
+
+void TemporalUpscaler::SyncFastState() noexcept {
+    u64 word = u64(ui_phase) | (u64(display_redirect) << 1) | (u64(done_this_frame) << 2) |
+               ((u64(ui_color.index) & 0x0FFFFFFFull) << 8) |
+               (u64(ui_depth.index) << 36);
+    if (enabled) {
+        word |= kFastEnabled;
+    }
+    if (ComputeActiveNow()) {
+        word |= kFastActive;
+    }
+    if (ProxiesOn() && scene_targets.Reduced()) {
+        word |= kFastProxiesReduced;
+    }
+    fast_state_word_.store(word, std::memory_order_relaxed);
 }
 
 bool TemporalUpscaler::ReactiveOn() const {
@@ -185,10 +203,6 @@ bool TemporalUpscaler::ProxiesOn() const {
 
 bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
     return ProxiesOn() && scene_targets.Reduced() && scene_targets.EligibleScene(color);
-}
-
-bool TemporalUpscaler::RasterScaling() const {
-    return ProxiesOn() && scene_targets.Reduced() && !done_this_frame;
 }
 
 bool TemporalUpscaler::OnFrameStart() {
@@ -229,7 +243,7 @@ bool TemporalUpscaler::OnFrameStart() {
     if (dispatch_failed.exchange(false, std::memory_order_relaxed)) {
         failed = true;
     }
-    const bool active = Active();
+    const bool active = ComputeActiveNow();
     // FSR 1 is spatial: a jittered scene would only shimmer.
     const bool jitter_on = active && settings.jitter && !BbToggle::Disabled(1u << 25) &&
                            !BbSettings::IsSpatial(settings.upscaler);
@@ -378,6 +392,7 @@ bool TemporalUpscaler::OnFrameStart() {
     opaque_valid = false;
     mask_ready = false;
     // Halton(2, 3); the menu or toggle 1 << 25 disables it.
+    SyncFastState();
     if (!jitter_on) {
         jitter = {};
         return changed;
@@ -415,11 +430,13 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
         return;
     }
     done_this_frame = true;
-    if (!scene_color || !camera_motion.Ready() || !Active()) {
+    SyncFastState();
+    if (!scene_color || !camera_motion.Ready() || !ComputeActiveNow()) {
         NoteReset(!scene_color ? 2 : !camera_motion.Ready() ? 3 : 4);
         return;
     }
     Run();
+    SyncFastState();
 }
 
 void TemporalUpscaler::Run() {
@@ -575,7 +592,7 @@ void TemporalUpscaler::Run() {
         info.enableSharpening = BbSettings::Get().sharpen ? VK_TRUE : VK_FALSE;
         info.reset = reset ? VK_TRUE : VK_FALSE;
         info.frameId = frame_id++;
-    
+
         FfxVkPortableUpscaleCreateInfo create_info{};
         create_info.structSize = sizeof(create_info);
         create_info.flags = FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT | FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE;
@@ -726,6 +743,7 @@ void TemporalUpscaler::RunScaled() {
     }
     if (!EnsureResources(w, h, ow, oh, false)) {
         failed = true;
+        SyncFastState();
         return;
     }
     EnsureUiResources(ow, oh, color.info.pixel_format, depth.info.pixel_format);
@@ -1017,6 +1035,7 @@ void TemporalUpscaler::RunScaled() {
             ui_color = ldr_target;
             ui_depth = camera_motion.Depth();
         }
+        SyncFastState();
         return;
     }
 
@@ -1104,6 +1123,7 @@ void TemporalUpscaler::RunScaled() {
         ui_color = ldr_target;
         ui_depth = camera_motion.Depth();
     }
+    SyncFastState();
 }
 
 } // namespace Vulkan

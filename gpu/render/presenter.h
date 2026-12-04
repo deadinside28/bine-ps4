@@ -115,6 +115,8 @@ private:
     void RecreateFrame(Frame& frame, u32 width, u32 height);
     /// Frees the frame's generated-frame images (RecreateFrame, the destructor).
     void DestroyInterpolated(Frame& frame);
+    /// Lazily allocates the frame's mod-pass scratch images when a mod pass is active.
+    void EnsurePostImages(Frame& frame);
     /// Frees the frame's mod-pass scratch images (RecreateFrame, the destructor).
     void DestroyPostImages(Frame& frame);
     /// The frame size: the display buffer's aspect fitted into the swapchain.

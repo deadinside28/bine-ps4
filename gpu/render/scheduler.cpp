@@ -12,6 +12,7 @@
 #include "render/v2_set_skip.h"
 #include "render/vk_game_secondaries.h"
 #include "render/vk_low_latency.h"
+#include "render/worker_command_stream.h"
 
 #include <algorithm>
 #include <chrono>
@@ -330,8 +331,20 @@ void Scheduler::BeginRendering(const RenderState& state) {
     }
 
     // Owned by the recorded closure (it may run later, on a recording thread).
+    // `ColorSlots` leaves the 512-byte color attachment array uninitialized until `[0 .. N)` are
+    // written below, avoiding full 8-MRT zero-initialization on every render pass begin.
     struct Pass {
-        std::array<vk::RenderingAttachmentInfo, 8> colors;
+        struct ColorSlots {
+            ColorSlots() noexcept {}
+            alignas(vk::RenderingAttachmentInfo)
+                std::array<std::byte, 8 * sizeof(vk::RenderingAttachmentInfo)> raw;
+            vk::RenderingAttachmentInfo& operator[](u32 i) noexcept {
+                return reinterpret_cast<vk::RenderingAttachmentInfo*>(raw.data())[i];
+            }
+            const vk::RenderingAttachmentInfo* data() const noexcept {
+                return reinterpret_cast<const vk::RenderingAttachmentInfo*>(raw.data());
+            }
+        } colors;
         vk::RenderingAttachmentInfo depth;
         vk::RenderingAttachmentInfo stencil;
         vk::RenderingInfo info;
@@ -342,29 +355,54 @@ void Scheduler::BeginRendering(const RenderState& state) {
             cmdbuf.beginRendering(info);
         }
     } pass{};
-    const auto load = [resume](bool clear) {
-        return clear && !resume ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
-    };
+    const bool ro_store_none = GameVkDirect::VkReadonlyStoreNoneEnabled();
+    auto& contents_tracker = GameVkDirect::GlobalAttachmentContentsTracker();
     for (u32 i = 0; i < state.num_color_attachments; ++i) {
         const auto& color = state.color_attachments[i];
+        const bool writable =
+            bool(color.image_view) &&
+            GameVkDirect::IsColorAttachmentWritableInLayout(color.image_layout);
+        const bool has_defined =
+            (resume || !color.image_view)
+                ? true
+                : contents_tracker.ConsumeViewDefinedContents(
+                      color.image_view, writable || bool(color.is_clear));
         pass.colors[i] = {
             .imageView = color.image_view,
             .imageLayout = color.image_layout,
-            .loadOp = load(color.is_clear),
+            .loadOp = GameVkDirect::SelectAttachmentLoadOp(
+                bool(color.is_clear), resume, has_defined, writable, ro_store_none),
             .storeOp = vk::AttachmentStoreOp::eStore,
             .clearValue = {.color = {.uint32 = color.clear_value}},
         };
     }
     const auto& ds = state.depth_stencil_attachment;
+    const bool d_writable =
+        ds.has_depth && bool(ds.image_view) &&
+        GameVkDirect::IsDepthAspectWritableInLayout(ds.image_layout);
+    const bool s_writable =
+        ds.has_stencil && bool(ds.image_view) &&
+        GameVkDirect::IsStencilAspectWritableInLayout(ds.image_layout);
+    const bool ds_has_defined =
+        (resume || !ds.image_view || (!ds.has_depth && !ds.has_stencil))
+            ? true
+            : contents_tracker.ConsumeViewDefinedContents(
+                  ds.image_view,
+                  d_writable || s_writable || bool(ds.depth_clear) || bool(ds.stencil_clear));
+    const auto ds_store_ops =
+        GameVkDirect::SelectDepthStencilStoreOps(ds.image_layout, ro_store_none);
     pass.depth = {
         .imageView = ds.image_view,
         .imageLayout = ds.image_layout,
-        .loadOp = load(ds.depth_clear),
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .loadOp = GameVkDirect::SelectAttachmentLoadOp(
+            bool(ds.depth_clear), resume, ds_has_defined, d_writable, ro_store_none),
+        .storeOp = ds_store_ops.depth,
         .clearValue = {.depthStencil = {.depth = std::bit_cast<float>(ds.clear_value[0])}},
     };
     pass.stencil = pass.depth;
-    pass.stencil.loadOp = load(ds.stencil_clear);
+    pass.stencil.loadOp = GameVkDirect::SelectAttachmentLoadOp(
+        bool(ds.stencil_clear), resume, ds_has_defined, s_writable, ro_store_none);
+    pass.stencil.storeOp = ds_store_ops.stencil;
     pass.stencil.clearValue = vk::ClearValue{.depthStencil = {.stencil = ds.clear_value[1]}};
     pass.info = {
         .flags = mixed_pass ? (vk::RenderingFlagBits::eContentsInlineKHR |
@@ -396,13 +434,16 @@ void Scheduler::BeginRendering(const RenderState& state) {
             for (auto& command : prelude->commands) {
                 command(vk::CommandBuffer{cmdbuf});
             }
-            const vk::MemoryBarrier2 barrier{
-                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .dstAccessMask =
-                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-            };
+            const vk::MemoryBarrier2 barrier =
+                GameVkDirect::VkNarrowBarriersEnabled()
+                    ? GameVkDirect::MakeNarrowPrePassBarrier()
+                    : vk::MemoryBarrier2{
+                          .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                          .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                          .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                          .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                                           vk::AccessFlagBits2::eMemoryWrite,
+                      };
             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         });
     }
@@ -838,9 +879,10 @@ void Scheduler::WaitSubmitted(u64 tick) {
     // overtake the queued submission); print what the ticks are instead, so a wait that never
     // ends (an inverted or a lost submission) names itself.
     std::unique_lock lk{submitted_cv_mutex};
+    SubmittedCvWaitScope waiter{*this};
     const auto start = std::chrono::steady_clock::now();
     auto next_report = start + std::chrono::seconds(5);
-    while ((submitted = submitted_tick.load(std::memory_order_acquire)) < tick) {
+    while ((submitted = submitted_tick.load(std::memory_order_seq_cst)) < tick) {
         submitted_cv.wait_for(lk, std::chrono::seconds(1));
         const auto now = std::chrono::steady_clock::now();
         if (now < next_report) {
@@ -1410,9 +1452,13 @@ void Scheduler::DeferToSubmission(Common::UniqueFunction<void, u64>&& bine_func)
     const u64 seq = current_batch_seq.load(std::memory_order_acquire);
     std::scoped_lock lk{submit_defer_mutex};
     submit_deferred.push_back({seq, std::move(bine_func)});
+    num_submit_deferred.fetch_add(1u, std::memory_order_release);
 }
 
 void Scheduler::RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick) {
+    if (num_submit_deferred.load(std::memory_order_acquire) == 0u) {
+        return;
+    }
     std::vector<Common::UniqueFunction<void, u64>> ready;
     {
         std::scoped_lock lk{submit_defer_mutex};
@@ -1425,11 +1471,55 @@ void Scheduler::RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick) {
                 ready.push_back(std::move(entry.func));
             }
         }
+        const u32 removed = static_cast<u32>(submit_deferred.size() - keep);
         submit_deferred.resize(keep);
+        if (removed != 0u) {
+            num_submit_deferred.fetch_sub(removed, std::memory_order_release);
+        }
     }
     for (Common::UniqueFunction<void, u64>& func : ready) {
         u64 tick = bine_tick;
         func(std::move(tick));
+    }
+}
+
+void Scheduler::RunSubmissionDeferredBatch(std::span<DirectSubmitBatch* const> bine_batches) {
+    if (bine_batches.empty() || num_submit_deferred.load(std::memory_order_acquire) == 0u) {
+        return;
+    }
+    const u64 max_batch_seq = bine_batches.back()->batch_seq;
+    struct ReadyCallback {
+        Common::UniqueFunction<void, u64> func;
+        u64 tick;
+    };
+    std::vector<ReadyCallback> ready;
+    {
+        std::scoped_lock lk{submit_defer_mutex};
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < submit_deferred.size(); ++i) {
+            DeferredSubmission& entry = submit_deferred[i];
+            if (entry.batch_seq > max_batch_seq) {
+                submit_deferred[keep++] = std::move(entry);
+            } else {
+                u64 assigned_tick = bine_batches.back()->timeline_tick;
+                for (DirectSubmitBatch* const b : bine_batches) {
+                    if (entry.batch_seq <= b->batch_seq) {
+                        assigned_tick = b->timeline_tick;
+                        break;
+                    }
+                }
+                ready.push_back({std::move(entry.func), assigned_tick});
+            }
+        }
+        const u32 removed = static_cast<u32>(submit_deferred.size() - keep);
+        submit_deferred.resize(keep);
+        if (removed != 0u) {
+            num_submit_deferred.fetch_sub(removed, std::memory_order_release);
+        }
+    }
+    for (ReadyCallback& item : ready) {
+        u64 tick = item.tick;
+        item.func(std::move(tick));
     }
 }
 
@@ -1540,6 +1630,26 @@ u64 Scheduler::Flush() {
     return Flush(info);
 }
 
+u64 Scheduler::FlushLocked(SubmitInfo& info) {
+    const GameVkDirect::DirectProfScope bine_sched_flush_prof{
+        GameVkDirect::DirectProf::SchedulerFlush};
+    if (S().secondary) [[unlikely]] {
+        VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Submission);
+        S().secondary_abort = true;
+        (void)EndSecondary(S().render_state);
+    }
+    ASSERT(!direct_submit_mode && !async_submit);
+    PaceSubmitDepth();
+    if (tls_stream != nullptr) {
+        SealStream();
+    }
+    ProducerScope producer{*this, "FlushLocked"};
+    if (PassMt::Enabled()) {
+        PassMt::FinishSubmission();
+    }
+    return SubmitExecutionLocked(info);
+}
+
 void Scheduler::Finish() {
     const u64 tick = Flush();
     Wait(tick);
@@ -1550,15 +1660,23 @@ void Scheduler::Finish() {
 }
 
 void Scheduler::Wait(u64 tick) {
+    if (tick == 0 || work_semaphore.IsFree(tick)) {
+        return;
+    }
     const GameVkDirect::DirectProfScope bine_wait_fence_prof{
         GameVkDirect::DirectProf::WaitFence};
     if (tick >= CurrentTick()) {
         Flush(); // the tick is the one being recorded: nothing would ever signal it
     }
-    if (direct_submit_mode && direct_submit_pool && tick > 0 &&
+    if (direct_submit_mode && direct_submit_pool &&
         std::this_thread::get_id() != direct_submit_pool->WorkerThreadId()) {
-        direct_submit_pool->WakeConsumer();
-        WaitSubmitted(tick);
+        if (!IsSubmitted(tick)) {
+            direct_submit_pool->WakeConsumer();
+            WaitSubmitted(tick);
+        }
+        if (work_semaphore.IsFree(tick)) {
+            return;
+        }
     }
     BbWaitTrace::Scope trace;
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
@@ -1661,10 +1779,13 @@ void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitIn
     // 26.2: our timeline signalled with 0, the device lost at the title screen), on
     // vkQueueSubmit2 it is right.
     std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores> waits;
+    const bool narrow_waits = GameVkDirect::VkNarrowBarriersEnabled();
     for (u32 i = 0; i < info.num_wait_semas; ++i) {
         waits[i] = {.semaphore = info.wait_semas[i],
                     .value = info.wait_ticks[i],
-                    .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+                    .stageMask = GameVkDirect::SelectSubmitWaitStageMask(
+                        info.submit_kind == SubmitKind::Present, i, info.wait_ticks[i],
+                        narrow_waits)};
     }
     std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores> signals;
     for (u32 i = 0; i < info.num_signal_semas; ++i) {
@@ -1743,7 +1864,16 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     if (async_submit) {
         return SubmitAsync(info);
     }
-    SubmitLock lk{submit_mutex, "scheduler.SubmitExecution"};
+    u64 tick = 0;
+    {
+        SubmitLock lk{submit_mutex, "scheduler.SubmitExecution"};
+        tick = SubmitExecutionLocked(info);
+    }
+    PopPendingOperations();
+    return tick;
+}
+
+u64 Scheduler::SubmitExecutionLocked(SubmitInfo& info) {
     const u64 tick = work_semaphore.NextTick();
     info.scheduler_tick = tick;
     if (on_submit) {
@@ -1800,7 +1930,6 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
         });
     }
     CarryResume(false);
-    PopPendingOperations();
     return tick;
 }
 
@@ -1964,6 +2093,9 @@ void Scheduler::InitDirectSubmitPool() {
         RunSubmissionDeferred(b.batch_seq, tick);
         NoteOrderedStage(0, 0);
     };
+    hooks.submit_batches = [this](std::span<DirectSubmitBatch* const> batches) {
+        QueueSubmitBatch(batches);
+    };
     hooks.query_completed_tick = [this]() -> u64 {
         work_semaphore.Refresh();
         const u64 done = work_semaphore.KnownGpuTick();
@@ -1983,7 +2115,8 @@ void Scheduler::InitDirectSubmitPool() {
     direct_submit_pool->Start(std::move(hooks));
     next_direct_batch_seq = 1;
     current_batch_seq.store(next_direct_batch_seq, std::memory_order_release);
-    active_direct_batch = direct_submit_pool->AcquireFreeBatch();
+    active_direct_batch =
+        SubmitCoalesceMultiEnabled() ? nullptr : direct_submit_pool->AcquireFreeBatch();
     current_cmdbuf = vk::CommandBuffer{};
     direct_prelude_open = false;
     direct_records_in_batch = 0;
@@ -2068,12 +2201,16 @@ vk::CommandBuffer Scheduler::EnsureDirectMainOpen() {
 }
 
 void Scheduler::EmitDirectPreBarrierAndEnd(vk::CommandBuffer pre) {
-    const vk::MemoryBarrier2 barrier{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-    };
+    const vk::MemoryBarrier2 barrier =
+        GameVkDirect::VkNarrowBarriersEnabled()
+            ? GameVkDirect::MakeNarrowPrePassBarrier()
+            : vk::MemoryBarrier2{
+                  .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                  .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                  .dstAccessMask =
+                      vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+              };
     pre.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
     NoteStreamEnd(pre);
     Check(pre.end());
@@ -2148,7 +2285,9 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
     direct_submit_pool->EnqueueSubmit(submitted);
     {
         BB_SECTION(SubmitAlloc);
-        active_direct_batch = direct_submit_pool->AcquireFreeBatch();
+        if (!SubmitCoalesceMultiEnabled() || PassPreludeEnabled()) {
+            active_direct_batch = direct_submit_pool->AcquireFreeBatch();
+        }
         S().segment_bytes = 0;
         S().pass_split_pending = false;
         S().dynamic_state.Invalidate();
@@ -2168,6 +2307,143 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
         PopPendingOperations();
     }
     return tick;
+}
+
+void Scheduler::QueueSubmitBatch(std::span<DirectSubmitBatch* const> batches) {
+    if (batches.empty()) {
+        return;
+    }
+    const u32 count = static_cast<u32>(std::min<std::size_t>(batches.size(), kBatchPoolSize));
+    u64 max_tick = 0;
+    std::size_t total_cbs = 0;
+    for (u32 i = 0; i < count; ++i) {
+        max_tick = std::max(max_tick, batches[i]->timeline_tick);
+        total_cbs += batches[i]->SubmittedCommandBuffers().size();
+    }
+
+    NoteOrderedStage(1, max_tick);
+    BbCopy::WaitAsync();
+    NoteOrderedStage(2, max_tick);
+
+    std::array<std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores>, kBatchPoolSize> waits;
+    std::array<std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores>, kBatchPoolSize> signals;
+    std::array<vk::LatencySubmissionPresentIdNV, kBatchPoolSize> latency_ids;
+    std::array<vk::SubmitInfo2, kBatchPoolSize> submits;
+
+    constexpr std::size_t kStackCbCap = kBatchPoolSize * 16u;
+    std::array<vk::CommandBufferSubmitInfo, kStackCbCap> stack_cb_infos;
+    std::vector<vk::CommandBufferSubmitInfo> heap_cb_infos;
+    vk::CommandBufferSubmitInfo* cb_infos_base = stack_cb_infos.data();
+    if (total_cbs > kStackCbCap) [[unlikely]] {
+        heap_cb_infos.resize(total_cbs);
+        cb_infos_base = heap_cb_infos.data();
+    }
+
+    auto& low_latency = LowLatency::Get();
+    const bool ll_avail = renders_frames && low_latency.Available();
+    const bool ll_reflex = low_latency.GetBackend() == LowLatency::Backend::Reflex;
+
+    std::size_t cb_cursor = 0;
+    for (u32 i = 0; i < count; ++i) {
+        DirectSubmitBatch* const b = batches[i];
+        SubmitInfo& info = direct_submit_infos[b->pool_index];
+        for (u32 w = 0; w < info.num_wait_semas; ++w) {
+            waits[i][w] = vk::SemaphoreSubmitInfo{
+                .semaphore = info.wait_semas[w],
+                .value = info.wait_ticks[w],
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            };
+        }
+        for (u32 s = 0; s < info.num_signal_semas; ++s) {
+            signals[i][s] = vk::SemaphoreSubmitInfo{
+                .semaphore = info.signal_semas[s],
+                .value = info.signal_ticks[s],
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            };
+        }
+        const auto cbs = b->SubmittedCommandBuffers();
+        vk::CommandBufferSubmitInfo* const cb_start = cb_infos_base + cb_cursor;
+        for (const vk::CommandBuffer cb : cbs) {
+            cb_infos_base[cb_cursor++] = vk::CommandBufferSubmitInfo{.commandBuffer = cb};
+        }
+        if (ll_avail && info.present_id == 0) {
+            info.present_id = low_latency.RenderPresentId();
+            low_latency.RenderSubmitStart();
+        }
+        latency_ids[i] = vk::LatencySubmissionPresentIdNV{.presentID = info.present_id};
+        submits[i] = vk::SubmitInfo2{
+            .pNext = (info.present_id != 0 && ll_reflex) ? &latency_ids[i] : nullptr,
+            .waitSemaphoreInfoCount = info.num_wait_semas,
+            .pWaitSemaphoreInfos = waits[i].data(),
+            .commandBufferInfoCount = static_cast<u32>(cbs.size()),
+            .pCommandBufferInfos = cb_start,
+            .signalSemaphoreInfoCount = info.num_signal_semas,
+            .pSignalSemaphoreInfos = signals[i].data(),
+        };
+    }
+
+    vk::Result result = vk::Result::eSuccess;
+    u32 submit_calls = 0;
+    {
+        SubmitLock lk{submit_mutex, "scheduler.direct-submit-batch"};
+        NoteOrderedStage(3, max_tick);
+        const GameVkDirect::DirectProfScope bine_queue_submit_prof{
+            GameVkDirect::DirectProf::QueueSubmit};
+        SubmitLock queue_lock{QueueMutex(), "scheduler.queue-submit-batch"};
+
+        const bool sync_diag = SubmitSync::Enabled();
+        u32 slice_begin = 0;
+        for (u32 i = 0; i < count; ++i) {
+            SubmitInfo& info = direct_submit_infos[batches[i]->pool_index];
+            if (i > slice_begin && !info.before_submit.empty()) [[unlikely]] {
+                BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
+                result = instance.GetGraphicsQueue().submit2(
+                    vk::ArrayProxy<const vk::SubmitInfo2>{i - slice_begin,
+                                                          submits.data() + slice_begin},
+                    vk::Fence{});
+                ++submit_calls;
+                if (result != vk::Result::eSuccess) {
+                    break;
+                }
+                slice_begin = i;
+            }
+            for (auto& operation : info.before_submit) {
+                operation();
+            }
+            if (sync_diag) {
+                SubmitSync::Record(instance.GetDevice(), instance.GetGraphicsQueue(),
+                                   info.submit_kind, {waits[i].data(), info.num_wait_semas},
+                                   {signals[i].data(), info.num_signal_semas});
+            }
+            if (info.fence || i + 1u == count) {
+                BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
+                result = instance.GetGraphicsQueue().submit2(
+                    vk::ArrayProxy<const vk::SubmitInfo2>{i + 1u - slice_begin,
+                                                          submits.data() + slice_begin},
+                    info.fence);
+                ++submit_calls;
+                slice_begin = i + 1u;
+                if (result != vk::Result::eSuccess) {
+                    break;
+                }
+            }
+        }
+    }
+    for (u32 i = 0; i < count; ++i) {
+        direct_submit_infos[batches[i]->pool_index].before_submit.clear();
+    }
+    if (result == vk::Result::eErrorDeviceLost) {
+        Breadcrumbs::ReportDeviceLost("submit");
+    }
+    Check<"submit commands">(result);
+    recorded_segments.fetch_add(total_cbs, std::memory_order_relaxed);
+    recorded_submissions.fetch_add(submit_calls, std::memory_order_relaxed);
+
+    NoteOrderedStage(4, max_tick);
+    BbTimeline::Note(BbTimeline::VulkanSubmit, max_tick, 2);
+    NoteSubmitted(max_tick);
+    RunSubmissionDeferredBatch(batches.first(count));
+    NoteOrderedStage(0, 0);
 }
 
 void Scheduler::DeferBatchCleanup(std::function<void()> bine_cleanup) {

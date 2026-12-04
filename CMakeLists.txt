@@ -922,6 +922,7 @@ add_test(NAME wave5-primary-worker-streams-test COMMAND wave5-primary-worker-str
 
 add_executable(wave6-zero-overhead-primary-pool-test
     tests/test_wave6_zero_overhead_primary_pool.cpp
+    gpu/render/direct_submit_batch.cpp
     gpu/render/worker_command_stream.cpp
     gpu/render/target_view_directory.cpp
     gpu/render/worker_inline_ops.cpp
@@ -941,6 +942,25 @@ target_include_directories(wave6-zero-overhead-primary-pool-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)
+
+add_executable(wave7b-async-submit-present-test
+    tests/test_wave7b_async_submit_present.cpp
+    gpu/render/direct_submit_batch.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_options(wave7b-async-submit-present-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave7b-async-submit-present-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave7b-async-submit-present-test PRIVATE
+    Boost::headers
+    Threads::Threads
+    Vulkan::Headers)
+add_test(NAME wave7b-async-submit-present-test COMMAND wave7b-async-submit-present-test)
 
 add_executable(wave6-direct-hle-no-pm4-test
     tests/test_wave6_direct_hle_no_pm4.cpp
@@ -992,3 +1012,69 @@ else()
         Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 endif()
 add_test(NAME wave6-direct-bindless-no-prep-test COMMAND wave6-direct-bindless-no-prep-test)
+
+if (TARGET bbgpu)
+    add_executable(wave7b-session-flags-fast-env-test
+        tests/test_wave7b_session_flags_fast_env.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(wave7b-session-flags-fast-env-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(wave7b-session-flags-fast-env-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(wave7b-session-flags-fast-env-test PRIVATE bbgpu Threads::Threads)
+else()
+    add_executable(wave7b-session-flags-fast-env-test
+        tests/test_wave7b_session_flags_fast_env.cpp
+        gpu/gcn/regs.cpp
+        gpu/memory/chunk_epoch.cpp
+        gpu/shim/bine_host_bridge.cpp
+        gpu/shim/bbport_contributors.cpp)
+    target_compile_definitions(wave7b-session-flags-fast-env-test PRIVATE
+        BINE_WAVE7B_STANDALONE_TEST)
+    target_compile_options(wave7b-session-flags-fast-env-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(wave7b-session-flags-fast-env-test PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+    target_link_libraries(wave7b-session-flags-fast-env-test PRIVATE
+        Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+endif()
+add_test(NAME wave7b-session-flags-fast-env-test COMMAND wave7b-session-flags-fast-env-test)
+
+add_executable(wave8-narrow-barriers-dcc-store-none-test
+    tests/test_wave8_narrow_barriers_dcc_store_none.cpp
+    gpu/render/worker_command_stream.cpp
+    gpu/render/target_view_directory.cpp
+    gpu/render/worker_inline_ops.cpp
+    gpu/render/compute_dispatch_cache.cpp
+    gpu/gcn/regs.cpp
+    gpu/memory/chunk_epoch.cpp
+    gpu/shim/bine_host_bridge.cpp)
+target_compile_definitions(wave8-narrow-barriers-dcc-store-none-test PRIVATE
+    BINE_COMPUTE_CACHE_STANDALONE_TEST)
+target_compile_options(wave8-narrow-barriers-dcc-store-none-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave8-narrow-barriers-dcc-store-none-test PRIVATE
+    ${BINE_SDK_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+target_link_libraries(wave8-narrow-barriers-dcc-store-none-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+add_test(NAME wave8-narrow-barriers-dcc-store-none-test COMMAND wave8-narrow-barriers-dcc-store-none-test)
+
+add_executable(wave7b-layer-snapshot-raster-flags-test
+    tests/test_wave7b_layer_snapshot_raster_flags.cpp
+    gpu/render/target_view_directory.cpp)
+target_compile_definitions(wave7b-layer-snapshot-raster-flags-test PRIVATE
+    BINE_WAVE7B3_STANDALONE_TEST)
+target_compile_options(wave7b-layer-snapshot-raster-flags-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave7b-layer-snapshot-raster-flags-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
+target_link_libraries(wave7b-layer-snapshot-raster-flags-test PRIVATE Vulkan::Headers Threads::Threads)
+add_test(NAME wave7b-layer-snapshot-raster-flags-test COMMAND wave7b-layer-snapshot-raster-flags-test)

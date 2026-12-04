@@ -26,6 +26,9 @@ class BufferCache;
 namespace Vulkan {
 class Pipeline;
 class Scheduler;
+namespace GameVkDirect {
+struct WorkerCommandStream;
+}
 }
 
 namespace Vulkan::V2DirectBindless {
@@ -279,6 +282,7 @@ void NoteHostRowWritten() noexcept;
 [[nodiscard]] bool ConsumePendingHostRowWritesForBatch(u64 batch_tick) noexcept;
 void EmitHostWriteBarrier(vk::CommandBuffer cmd, bool include_transfer = false) noexcept;
 void EnsurePrimaryPrologueBarrier(vk::CommandBuffer prologue_cmd) noexcept;
+bool EnsurePrimaryPrologueBarrier(GameVkDirect::WorkerCommandStream& stream) noexcept;
 void FlushBatchHostWriteBarrier(Scheduler* scheduler, u64 tick) noexcept;
 
 /// Telemetry counters (reported under BB_GAME_VK_DIRECT_REPORT=1 or on shutdown when non-zero).

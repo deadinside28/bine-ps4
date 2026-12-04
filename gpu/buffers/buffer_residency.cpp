@@ -64,6 +64,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     BB_SECTION(EnsureResident);
     NoteUse(first_block << block_shift, (last_block - first_block + 1) << block_shift);
     if (maintained_epoch != packet_epoch) {
+        SyncLayerChunkSnapshotBeforeMaintain();
         Maintain();
     }
     // bbport: the blocks were all resident the last time and nothing changed since: no interval
@@ -866,8 +867,46 @@ const Buffer* BufferCache::GuestSourceBuffer(const BbLayer::MemorySource* source
     return buffer.get();
 }
 
+void BufferCache::SyncLayerChunkSnapshotBeforeMaintain() noexcept {
+    if (!LayerChunkTableEnabled()) {
+        return;
+    }
+    const LayerChunkSnapshot::Stamps live{
+        .owner_id = layer_snapshot_owner_id,
+        .unmaps_queued = unmaps_queued.load(std::memory_order_acquire),
+        .ready_maps_queued = ready_maps_queued.load(std::memory_order_acquire),
+        .source_version = BbLayer::GpuMemory::Get().SourceVersion(),
+    };
+    GlobalLayerChunkSnapshot().SyncStampsOrClear(live);
+}
+
 std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlace(VAddr address, u64 size,
                                                                       bool clamp_huge) {
+    if (LayerChunkTableEnabled()) {
+        const LayerChunkSnapshot::Stamps live{
+            .owner_id = layer_snapshot_owner_id,
+            .unmaps_queued = unmaps_queued.load(std::memory_order_acquire),
+            .ready_maps_queued = ready_maps_queued.load(std::memory_order_acquire),
+            .source_version = BbLayer::GpuMemory::Get().SourceVersion(),
+        };
+        std::pair<const Buffer*, u64> hit{};
+        if (GlobalLayerChunkSnapshot().TryLookup(address, size, live, hit)) {
+            BbLayer::NoteGpuTouch(address, size);
+            return hit;
+        }
+        // Slow path under PoolLock(): misses, chunk-boundary crossings, clamp_huge past chunk end,
+        // and lazy Widen. Avoids touching the 768-KiB thread_local memo (larger than Zen 2 L2).
+        const auto pool_lock = PoolLock();
+        const LayerChunkSnapshot::Stamps locked_live{
+            .owner_id = layer_snapshot_owner_id,
+            .unmaps_queued = unmaps_queued.load(std::memory_order_acquire),
+            .ready_maps_queued = ready_maps_queued.load(std::memory_order_acquire),
+            .source_version = BbLayer::GpuMemory::Get().SourceVersion(),
+        };
+        GlobalLayerChunkSnapshot().SyncStampsOrClear(locked_live);
+        return LayerInPlaceUncached(address, size, clamp_huge);
+    }
+
     const auto pool_lock = PoolLock(); // the pool's cache lock (BB_PASS_POOL_LOCK=calls)
     // Where a range is in place changes only when the game unmaps memory (counted when queued,
     // UnmapInPlace); each answer took a walk of its mappings (~2% of the draw recording thread).
@@ -900,6 +939,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlaceUncached(V
     if (!span) {
         return std::nullopt;
     }
+    bool did_widen = false;
     if (span->size != size) {
         // Shaders given (nearly) all memory as one buffer: the part the module has whole. Until
         // the paged path (MEMORY_MODULE_PLAN step 3) a range across chunks is not one buffer.
@@ -911,6 +951,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlaceUncached(V
         uintptr_t mapping_end = 0;
         if (BineHost::DirectPhys(address, &phys, &mapping_end) &&
             BbGuestMemory::Widen(phys, std::min<u64>(size, mapping_end - address))) {
+            did_widen = true;
             if (const auto wider = BbLayer::GpuMemory::Get().ResolvePrefix(address, size);
                 wider && wider->size > span->size) {
                 span = wider;
@@ -936,6 +977,72 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerInPlaceUncached(V
                                           fmt::format("bbport guest memory {:#x}", chunk->phys));
         buffer->is_chunk_buffer = true;
         chunk_buffer_owner[chunk->index % chunk_buffers.size()] = chunk->index;
+    }
+    if (LayerChunkTableEnabled() && span->source != nullptr && span->size != 0 &&
+        address <= ~u64{0} - span->size) {
+        const u64 phys_at_addr = span->source->base + span->offset;
+        u64 va_begin = address;
+        u64 base_off = span->offset;
+        u64 va_end = address + span->size;
+
+        u64 dp_phys = 0;
+        uintptr_t dp_end = 0;
+        if (BineHost::DirectPhys(address, &dp_phys, &dp_end) && dp_phys == phys_at_addr &&
+            dp_end > address) {
+            auto walk_contiguous_until = [](u64 start_va, u64 start_phys, u64 first_end,
+                                            u64 limit_va) noexcept -> u64 {
+                u64 cur = std::min<u64>(first_end, limit_va);
+                for (u32 step = 0; step < 256 && cur < limit_va; ++step) {
+                    u64 np = 0;
+                    uintptr_t ne = 0;
+                    if (!BineHost::DirectPhys(cur, &np, &ne) ||
+                        np != start_phys + (cur - start_va) || ne <= cur) {
+                        break;
+                    }
+                    cur = std::min<u64>(ne, limit_va);
+                }
+                return cur;
+            };
+
+            if (address >= span->offset) {
+                const u64 cand_va = address - span->offset;
+                u64 p0 = 0;
+                uintptr_t e0 = 0;
+                if (BineHost::DirectPhys(cand_va, &p0, &e0) && p0 == span->source->base &&
+                    e0 > cand_va && cand_va <= ~u64{0} - span->source->size) {
+                    const u64 max_va = cand_va + span->source->size;
+                    const u64 reached =
+                        walk_contiguous_until(cand_va, span->source->base, e0, max_va);
+                    if (reached >= address + span->size) {
+                        va_begin = cand_va;
+                        base_off = 0;
+                        va_end = reached;
+                    }
+                }
+            }
+            if (va_begin == address) {
+                const u64 rem_source = span->source->size - span->offset;
+                const u64 max_va =
+                    (address <= ~u64{0} - rem_source) ? (address + rem_source) : ~u64{0};
+                va_end = std::max(va_end,
+                                  walk_contiguous_until(address, phys_at_addr, dp_end, max_va));
+            }
+        }
+
+        const LayerChunkSnapshot::Stamps post_stamps{
+            .owner_id = layer_snapshot_owner_id,
+            .unmaps_queued = unmaps_queued.load(std::memory_order_acquire),
+            .ready_maps_queued = ready_maps_queued.load(std::memory_order_acquire),
+            .source_version = BbLayer::GpuMemory::Get().SourceVersion(),
+        };
+        GlobalLayerChunkSnapshot().SyncStampsOrClear(post_stamps);
+        if (did_widen) {
+            GlobalLayerChunkSnapshot().OnWiden(va_begin, va_end, buffer.get(), base_off,
+                                               &post_stamps);
+        } else {
+            GlobalLayerChunkSnapshot().OnMap(va_begin, va_end, buffer.get(), base_off,
+                                             &post_stamps);
+        }
     }
     return std::pair<const Buffer*, u64>{buffer.get(), span->offset};
 }

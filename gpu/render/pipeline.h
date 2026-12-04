@@ -66,14 +66,14 @@ public:
     virtual ~Pipeline();
 
     /// Waits for a deferred compile (the recording threads ask when they record the draw).
+    /// Latches `ready_handle_` once immutable so subsequent draws avoid acquire loads.
     vk::Pipeline Handle() const noexcept {
-        if (!compiled.load(std::memory_order_acquire)) [[unlikely]] {
-            WaitCompiled();
+        vk::Pipeline cached{};
+        __atomic_load(&ready_handle_, &cached, __ATOMIC_RELAXED);
+        if (cached) [[likely]] {
+            return cached;
         }
-        if (const VkPipeline active = active_handle.load(std::memory_order_acquire)) {
-            return vk::Pipeline{active};
-        }
-        return *pipeline;
+        return ResolveHandleSlow();
     }
 
     /// bbport: a pipeline the driver compiles on a worker thread (BB_DEFERRED_PIPELINES). Its
@@ -87,6 +87,10 @@ public:
     /// Whether the driver's compile went to a worker (its results are saved from there).
     [[nodiscard]] bool Deferred() const noexcept {
         return deferred;
+    }
+    /// Non-blocking check for whether the pipeline has finished compilation.
+    [[nodiscard]] bool IsCompiled() const noexcept {
+        return compiled.load(std::memory_order_acquire);
     }
     /// Non-blocking check for whether a completed (or synchronous) pipeline has no Vulkan handle
     /// (rejected by the driver). Returns false while a deferred compile is still in flight.
@@ -379,6 +383,10 @@ public:
 protected:
     void WaitCompiled() const;
     void MarkCompiled();
+    [[nodiscard]] virtual bool CanLatchActiveHandle() const noexcept {
+        return true;
+    }
+    [[nodiscard]] vk::Pipeline ResolveHandleSlow() const noexcept;
     /// Runs `build` now, or on `deferral`'s worker (Handle() waits for it).
     void BuildOrDefer(const Deferral* deferral, std::function<void()> build);
 
@@ -398,6 +406,7 @@ protected:
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniquePipeline pipeline;
     std::atomic<VkPipeline> active_handle{VK_NULL_HANDLE};
+    mutable vk::Pipeline ready_handle_{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool is_compute;
     bool uses_push_descriptors{};
@@ -641,9 +650,40 @@ private:
     mutable vk::UniquePipeline pick_pipeline;
     mutable const GraphicsPipeline* non_ready_fallback = nullptr;
     std::array<u64, MaxShaderStages> ready_module_stage_states{};
+    [[nodiscard]] bool CanLatchActiveHandle() const noexcept override {
+        if (!gpl_lto_state) {
+            return true;
+        }
+        std::unique_lock lk{gpl_lto_state->mutex, std::try_to_lock};
+        return lk.owns_lock() && gpl_shared_pipeline != nullptr;
+    }
+
     std::shared_ptr<GplLtoState> gpl_lto_state;
     std::shared_ptr<vk::UniquePipeline> gpl_shared_pipeline;
 };
+
+inline vk::Pipeline Pipeline::ResolveHandleSlow() const noexcept {
+    static_assert(sizeof(vk::Pipeline) == sizeof(VkPipeline));
+    if (!compiled.load(std::memory_order_acquire)) [[unlikely]] {
+        WaitCompiled();
+    }
+    if (VkPipeline active = active_handle.load(std::memory_order_acquire)) {
+        if (CanLatchActiveHandle()) {
+            active = active_handle.load(std::memory_order_acquire);
+            if (active != VK_NULL_HANDLE) {
+                const vk::Pipeline resolved{active};
+                __atomic_store(&ready_handle_, &resolved, __ATOMIC_RELAXED);
+                return resolved;
+            }
+        }
+        return vk::Pipeline{active};
+    }
+    const vk::Pipeline resolved = *pipeline;
+    if (resolved) {
+        __atomic_store(&ready_handle_, &resolved, __ATOMIC_RELAXED);
+    }
+    return resolved;
+}
 
 class ClipDistanceShaderKey {
 public:

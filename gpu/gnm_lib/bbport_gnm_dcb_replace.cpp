@@ -990,10 +990,9 @@ ReplaceSetDepthRenderTargetFast(u64, const Core::FastEntryArgs* a) {
             off += EmitSetContextReg1(dst + off, 0xA005u, target[9]);
             off += EmitSetContextReg1(dst + off, 0xA2AFu, target[10]);
             // CommandProcessor::SetContextRegHints & ZeroCp read CbDbExtent from the 2-dword
-            // IT_NOP at dword 22..23 (values[20..21]). Derive tile-aligned extent from DB_DEPTH_SIZE.
-            const u32 db_w = ((target[6] & 0x7FFu) + 1u) * 8u;
-            const u32 db_h = (((target[6] >> 11) & 0x7FFu) + 1u) * 8u;
-            const u32 db_extent = (db_w & 0xFFFFu) | ((db_h & 0xFFFFu) << 16);
+            // IT_NOP at dword 22..23 (values[20..21]). Preserve unpadded m_size (target[12])
+            // so 1920x1080 depth targets are not inflated to macro-tile height 1088.
+            const u32 db_extent = BbGnmHle::ExtractDepthRenderTargetExtent(target);
             dst[off] = 0xC0001000u;
             dst[off + 1u] = db_extent;
         }

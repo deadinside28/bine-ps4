@@ -275,6 +275,13 @@ BindingWriteDedupState& GetBindingWriteDedupState() {
 
 void BufferCache::NoteBindingWriteTick(VAddr address, u64 size) {
     if (!precise_writes || !force_writes_in_place) {
+        static const bool write_tick_diag =
+            bb_env("BB_TICK_LOG") != nullptr || bb_env("BB_GPU_WRITE_WATCH") != nullptr;
+        if (LayerChunkTableEnabled() && !write_tick_diag &&
+            TrySkipBindingWriteChunk(address, size, scheduler.CurrentTick(),
+                                     last_binding_write_chunk, last_binding_write_tick)) {
+            return;
+        }
         NoteWriteTick(address, size);
         return;
     }

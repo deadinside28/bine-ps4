@@ -210,6 +210,60 @@ bool Pipelined(Op op) {
 
 
 namespace {
+
+bool PacingOverlapCpEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = bb_env_on("BB_PACING_OVERLAP") != 0;
+    cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+// Tracks whether unsynchronized indirect draws/dispatches or writes overlapping the active
+// indirect-argument window occurred since the last draw-pipe drain on `bb:GpuComm`.
+struct CpVoIndirectGuard {
+    const CommandProcessor* owner = nullptr;
+    bool has_unsynced_indirect = false;
+};
+CpVoIndirectGuard g_vo_indirect_guard{};
+
+inline void NoteCpUnsyncedIndirect(const CommandProcessor* self) noexcept {
+    g_vo_indirect_guard.owner = self;
+    g_vo_indirect_guard.has_unsynced_indirect = true;
+}
+
+inline void NoteCpPotentialIndirectWrite(const CommandProcessor* self, VAddr dst_addr, u64 bytes,
+                                         VAddr indirect_base) noexcept {
+    if (indirect_base == 0 || bytes == 0) {
+        return;
+    }
+    constexpr u64 kIndirectWindowBytes = 1ull << 20;
+    const u64 ind_end = (kIndirectWindowBytes > ~u64{0} - indirect_base)
+                            ? ~u64{0}
+                            : (indirect_base + kIndirectWindowBytes);
+    const u64 dst_end = (bytes > ~u64{0} - dst_addr) ? ~u64{0} : (dst_addr + bytes);
+    if (dst_addr < ind_end && indirect_base < dst_end) {
+        NoteCpUnsyncedIndirect(self);
+    }
+}
+
+[[nodiscard]] inline bool HasCpUnsyncedIndirect(const CommandProcessor* self) noexcept {
+    return g_vo_indirect_guard.owner == self && g_vo_indirect_guard.has_unsynced_indirect;
+}
+
+inline void DrainDrawPipeFromCp(const CommandProcessor* self, Vulkan::Rasterizer* rast,
+                                u32 reason) {
+    if (g_vo_indirect_guard.owner == self) {
+        g_vo_indirect_guard.has_unsynced_indirect = false;
+    }
+    BinePs4::Render()->rasterizer_drain_draw_pipe(rast, reason);
+}
+
 /// BB_CE_WATCH=addr (diagnostics): constant RAM dumps and WRITE_DATA packets over that address.
 void WatchCommandWrite(const char* what, VAddr address, u64 bytes, const void* data) {
     static const VAddr watched = [] {
@@ -1144,7 +1198,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 BbGnmShadow::SetPortTaskContext(work.stamp, gva);
                 const bool is_retry = (work.waiting_at != nullptr && work.waiting_at == pkt);
                 if (!is_retry && rasterizer != nullptr && !Pipelined(raw_op) && !is_noop_dma) {
-                    BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(raw_op));
+                    DrainDrawPipeFromCp(this, rasterizer, u32(raw_op));
                 }
                 work.waiting_at = nullptr;
                 if (rasterizer != nullptr && raw_op != Op::DrawIndex2 &&
@@ -1177,6 +1231,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
             case ZeroCp::PlanOpKind::DispatchIndirect: {
                 (void)prepare_self_op(Op::DispatchIndirect);
                 if (!skip_repaired_work && rasterizer && (GetCsRegs().dispatch_initiator & 1u)) {
+                    NoteCpUnsyncedIndirect(this);
                     const void* at = reinterpret_cast<const void*>(gva);
                     ScopeMarker(rasterizer, "gfx:{}:DispatchIndirect", fmt::make_format_args(at),
                                 [&] {
@@ -1192,6 +1247,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 const Op dop = static_cast<Op>(op.flags);
                 (void)prepare_self_op(dop);
                 if (!skip_repaired_work && rasterizer != nullptr) {
+                    NoteCpUnsyncedIndirect(this);
                     const auto draw = DrawIndirect::From(body, bw);
                     const bool indexed = dop != Op::DrawIndirect && dop != Op::DrawIndirectMulti;
                     u32 stride = indexed ? 20u : 16u;
@@ -1395,6 +1451,8 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                         BbGameAsync::EndGpuMemWrite();
                     }
                     if (queued && dma.DstIsMemory()) {
+                        NoteCpPotentialIndirectWrite(this, dma.DstAddress(), dma.Bytes(),
+                                                     indirect_args_addr);
                         BinePs4::Render()->rasterizer_note_pending_gpu_write(
                             rasterizer, dma.DstAddress(), dma.Bytes());
                     }
@@ -1433,6 +1491,7 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                             (bw + 1u) * sizeof(u32), BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0;
                     BbGameAsync::EndGpuMemWrite();
                     if (queued) {
+                        NoteCpPotentialIndirectWrite(this, address, bytes, indirect_args_addr);
                         NotePendingWrite(address, values, bytes);
                         BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, address,
                                                                              bytes);
@@ -2007,7 +2066,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
         // Not before earlier fences either: these may write guest memory.
         if (rasterizer && !Pipelined(op) &&
             !(op == Op::DmaData && DmaData::From(body).DstLow() == 0x3022C)) {
-            BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(op));
+            DrainDrawPipeFromCp(this, rasterizer, u32(op));
         }
     }
     work.waiting_at = nullptr;
@@ -2161,6 +2220,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             break;
         }
         if (rasterizer && (GetCsRegs().dispatch_initiator & 1)) {
+            NoteCpUnsyncedIndirect(this);
             const void* at = packet;
             ScopeMarker(rasterizer, "gfx:{}:DispatchIndirect", fmt::make_format_args(at), [&] {
                 BinePs4::Render()->rasterizer_dispatch_indirect(
@@ -2285,6 +2345,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             BbGameAsync::EndGpuMemWrite();
         }
         if (queued && dma.DstIsMemory()) {
+            NoteCpPotentialIndirectWrite(this, dma.DstAddress(), dma.Bytes(), indirect_args_addr);
             BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, dma.DstAddress(),
                                                                  dma.Bytes());
         }
@@ -2326,6 +2387,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             0;
         BbGameAsync::EndGpuMemWrite();
         if (queued) {
+            NoteCpPotentialIndirectWrite(this, address, bytes, indirect_args_addr);
             NotePendingWrite(address, values, bytes);
             BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, address, bytes);
         }
@@ -2358,7 +2420,7 @@ CommandProcessor::Step CommandProcessor::Graphics(Work& work, Level& level, cons
             // A signal in stream order may wait for work still in the draw pipe or not submitted
             // yet; this thread would spin on it forever.
             if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
-                BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(op));
+                DrainDrawPipeFromCp(this, rasterizer, u32(op));
                 continue;
             }
             if (rasterizer &&
@@ -2648,6 +2710,7 @@ void CommandProcessor::Draw(Level& level, Op op, const u32* packet, u32 body_wor
     if (PredicationSkips(header) || skip_repaired_work || !rasterizer) {
         return;
     }
+    NoteCpUnsyncedIndirect(this);
     const auto draw = DrawIndirect::From(body, body_words);
     const bool indexed = op != Op::DrawIndirect && op != Op::DrawIndirectMulti;
     u32 stride = indexed ? 20 : 16; // the argument records
@@ -2694,8 +2757,12 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
         // BB_VO_LABEL_DRAIN=0: no catch-up when the buffer is free already (the recording side
         // keeps working on the frame while this thread decodes the next one).
         static const bool drain_free = !bb_env_off("BB_VO_LABEL_DRAIN");
-        if (rasterizer && (drain_free || !(wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register()))))) {
-            BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
+        const bool label_ready =
+            wait.Memory() ? wait.Test(nullptr) : wait.TestValue(regs.ReadPm4(wait.Register()));
+        const bool skip_free_drain =
+            PacingOverlapCpEnabled() && label_ready && !HasCpUnsyncedIndirect(this);
+        if (rasterizer && ((!skip_free_drain && drain_free) || !label_ready)) {
+            DrainDrawPipeFromCp(this, rasterizer, u32(Op::WaitRegMem));
         }
         if (stats) {
             Diagnostics::NoteWait(0);
@@ -2749,7 +2816,7 @@ bool CommandProcessor::WaitRegMemGraphics(Work& work, const u32* body, bool retr
             // The value may come from a fence the recording thread has yet to write: let it catch up
             // before yielding to the other queues.
             if (rasterizer && BinePs4::Render()->rasterizer_draw_pipe_idle(rasterizer) == 0) {
-                BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, u32(Op::WaitRegMem));
+                DrainDrawPipeFromCp(this, rasterizer, u32(Op::WaitRegMem));
                 continue;
             }
             // A fence from another queue may wait for work not submitted yet.
@@ -2841,6 +2908,7 @@ void CommandProcessor::CopyData(const u32* body) {
                 BinePs4::Toggle::PipelinedMemoryWrites, 0) != 0;
         BbGameAsync::EndGpuMemWrite();
         if (queued) {
+            NoteCpPotentialIndirectWrite(this, copy.DstAddress(), bytes, indirect_args_addr);
             NotePendingWrite(copy.DstAddress(), &packet[4], bytes);
             BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, copy.DstAddress(),
                                                                  bytes);
@@ -2868,6 +2936,7 @@ void CommandProcessor::CopyData(const u32* body) {
         BbGameAsync::EndGpuMemWrite();
     }
     if (!task.dst_gds) {
+        NoteCpPotentialIndirectWrite(this, task.dst, bytes, indirect_args_addr);
         BinePs4::Render()->rasterizer_note_pending_gpu_write(rasterizer, task.dst, bytes);
     }
 }
@@ -2878,7 +2947,7 @@ void CommandProcessor::SyncForCpuRead(VAddr address, u64 size) {
     }
     // The command processor reads memory when it reaches the packet; the GPU work recorded before
     // it may still be queued or running (this thread decodes ahead of it).
-    BinePs4::Render()->rasterizer_drain_draw_pipe(rasterizer, 260u /* ReasonRasterizer */);
+    DrainDrawPipeFromCp(this, rasterizer, 260u /* ReasonRasterizer */);
     BinePs4::Render()->rasterizer_finish(rasterizer);
     BinePs4::Render()->rasterizer_read_memory(rasterizer, reinterpret_cast<void*>(1), address, size);
 }

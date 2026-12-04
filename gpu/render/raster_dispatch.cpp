@@ -772,7 +772,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     u64 cached_set0_hash = 0;
     const DirectCompute::ComputeDispatchCache::Entry* hit_entry = nullptr;
     bool deferred_hit_descriptors = false;
+    DirectCompute::ComputeDispatchCache::Entry hit_snapshot{};
     if (cache_eligible) {
+        const auto cache_lk = direct_cache.Lock();
         if (auto* entry = direct_cache.Lookup(
                 pipeline, cs_program.user_data, buffer_cache.BindingGeneration(),
                 texture_cache.RegistryGeneration(), texture_cache.SamplerEpoch())) {
@@ -798,9 +800,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     }
                 }
             }
+            const bool narrow_barriers = GameVkDirect::VkNarrowBarriersEnabled();
             const u64 cur_img_epoch = VideoCore::ImageStateEpoch();
             const bool img_epoch_same = entry->image_state_epoch == cur_img_epoch;
-            if (valid && !direct_compute_fast && entry->bound_image_count > 0 && !img_epoch_same) {
+            if (valid && !direct_compute_fast && !narrow_barriers &&
+                entry->bound_image_count > 0 && !img_epoch_same) {
                 valid = false;
             }
             if (valid && entry->bound_image_count > 0) {
@@ -812,22 +816,36 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                         valid = false;
                         break;
                     }
-                    if (!img_epoch_same || !direct_compute_fast) {
+                    if (!img_epoch_same || (!direct_compute_fast && !narrow_barriers)) {
                         if (static_cast<u32>(img->GetStateLayout()) != im.expected_layout) {
                             valid = false;
                             break;
                         }
                         if (!im.is_storage_write &&
-                            im.expected_layout != static_cast<u32>(vk::ImageLayout::eGeneral) &&
-                            !img->WholeInState(static_cast<vk::ImageLayout>(im.expected_layout),
-                                               vk::AccessFlagBits2::eShaderRead,
-                                               vk::PipelineStageFlagBits2::eAllCommands)) {
-                            valid = false;
-                            break;
+                            im.expected_layout != static_cast<u32>(vk::ImageLayout::eGeneral)) {
+                            const auto expected =
+                                static_cast<vk::ImageLayout>(im.expected_layout);
+                            bool ready = false;
+                            if (img->HasReplacement()) {
+                                ready = GameVkDirect::IsComputeSampledReadStateReady(
+                                    img->replacement->state_layout, expected,
+                                    img->replacement->state_access,
+                                    img->replacement->state_stage, false, narrow_barriers);
+                            } else if (img->backing != nullptr) {
+                                const auto& layouts = img->Layouts();
+                                ready = GameVkDirect::IsComputeSampledReadStateReady(
+                                    layouts.state.layout, expected, layouts.state.access_mask,
+                                    layouts.state.pl_stage,
+                                    !layouts.subresource_states.empty(), narrow_barriers);
+                            }
+                            if (!ready) {
+                                valid = false;
+                                break;
+                            }
                         }
                     }
                 }
-                if (valid && direct_compute_fast && !img_epoch_same) {
+                if (valid && (direct_compute_fast || narrow_barriers) && !img_epoch_same) {
                     entry->image_state_epoch = cur_img_epoch;
                 }
             }
@@ -927,20 +945,23 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     const VideoCore::ImageId img_id{im.image_id_index};
                     texture_cache.GetImage(img_id).BindingState().is_bound = 1u;
                     ctx.bound_images.push_back(img_id);
-                    if (im.is_storage_write) {
-                        runtime.AccessGlobal(vk::PipelineStageFlagBits2::eComputeShader,
-                                             vk::AccessFlagBits2::eShaderRead |
-                                                 vk::AccessFlagBits2::eShaderWrite);
-                        ctx.needs_barrier = true;
-                    } else if (im.expected_layout ==
-                               static_cast<u32>(vk::ImageLayout::eGeneral)) {
-                        runtime.AccessGlobal(vk::PipelineStageFlagBits2::eComputeShader,
-                                             vk::AccessFlagBits2::eShaderRead);
-                        ctx.needs_barrier = true;
+                    const auto expected_layout =
+                        static_cast<vk::ImageLayout>(im.expected_layout);
+                    if (!GameVkDirect::ComputeImageBindingNeedsGlobalBarrier(
+                            expected_layout, im.is_storage_write, narrow_barriers)) {
+                        continue;
                     }
+                    runtime.AccessGlobal(
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        im.is_storage_write
+                            ? (vk::AccessFlagBits2::eShaderRead |
+                               vk::AccessFlagBits2::eShaderWrite)
+                            : vk::AccessFlagBits2::eShaderRead);
+                    ctx.needs_barrier = true;
                 }
                 cached_set0_hash = entry->set0_hash;
-                hit_entry = entry;
+                hit_snapshot = *entry;
+                hit_entry = &hit_snapshot;
                 cache_hit = true;
             } else {
                 entry->valid = false;
@@ -1059,7 +1080,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         if (writes_ok) {
             const u64 rel_hash = DirectCompute::ComputeDispatchCache::HashMaskedUserData(
                 cs_program.user_data, desc_mask);
-            auto& entry = direct_cache.Allocate(pipeline, rel_hash, desc_mask);
+            u64 cs_code_bytes = 0;
+            const VAddr cs_base = cs.ProgramBase();
+            if (cs_program.Address<u32*>() != nullptr) {
+                cs_code_bytes = Gcn::GetParams(cs_program).code.size_bytes();
+            }
+            const auto code_stamp =
+                DirectCompute::ComputeCodeEpochStamp(cs_base, cs_code_bytes);
+            {
+                const auto cache_lk = direct_cache.Lock();
+                auto& entry = direct_cache.Allocate(pipeline, rel_hash, desc_mask);
             entry.descriptor_ud_mask = desc_mask;
             entry.scalar_ud_mask = scalar_mask;
             entry.has_flat_ssbo = has_flat_ssbo;
@@ -1137,19 +1167,47 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     .is_paged = b.buffer == nullptr,
                 };
             }
+            const bool narrow_barriers = GameVkDirect::VkNarrowBarriersEnabled();
+            const bool cs_has_storage_image =
+                std::ranges::any_of(cs.images, [](const auto& res) { return res.is_written; });
             entry.bound_image_count = u32(ctx.bound_images.size());
             for (u32 i = 0; i < ctx.bound_images.size(); ++i) {
                 const VideoCore::ImageId img_id = ctx.bound_images[i];
                 const auto& img = texture_cache.GetImage(img_id);
+                const vk::ImageLayout cur_layout = img.GetStateLayout();
                 entry.bound_images[i] = DirectCompute::CachedImageMeta{
                     .image_id_index = img_id.index,
                     .view_id_index = 0,
                     .image_uid = img.image_uid,
-                    .expected_layout = static_cast<u32>(img.GetStateLayout()),
-                    .is_storage_write = img.GetStateLayout() == vk::ImageLayout::eGeneral,
+                    .expected_layout = static_cast<u32>(cur_layout),
+                    .is_storage_write = (cur_layout == vk::ImageLayout::eGeneral) &&
+                                        (!narrow_barriers || cs_has_storage_image),
                 };
             }
             entry.valid = true;
+            }
+            if (!has_flat_ssbo && cs_base != 0 && cs_code_bytes != 0 &&
+                pipeline->IsCompiled() && pipeline->UsesPushDescriptors()) {
+                const bool use_fb_stamp = !code_stamp.valid;
+                const u64 fb_stamp =
+                    use_fb_stamp ? BbMem::ChunkEpoch::StampNow(cs_base, cs_code_bytes) : 0ull;
+                direct_cache.PublishComputeProgram(
+                    DirectCompute::ComputeDispatchCache::PublishedComputeProgram{
+                        .cs_pgm_addr = cs_base,
+                        .code_bytes = cs_code_bytes,
+                        .code_stamp = code_stamp,
+                        .fallback_chunk_stamp = fb_stamp,
+                        .has_fallback_chunk_stamp = use_fb_stamp,
+                        .pipeline_key = pipeline,
+                        .vk_pipeline = std::bit_cast<u64>(VkPipeline(pipeline->Handle())),
+                        .vk_layout = std::bit_cast<u64>(VkPipelineLayout(pipeline->GetLayout())),
+                        .descriptor_ud_mask = desc_mask,
+                        .relevant_ud_hash = rel_hash,
+                        .max_push_descriptors = instance.MaxPushDescriptors(),
+                        .uses_push_descriptors = true,
+                        .valid = true,
+                    });
+            }
         }
     }
     if (!bound) {

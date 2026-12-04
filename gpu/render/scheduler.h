@@ -153,6 +153,9 @@ public:
     /// without it), CurrentTick() read before the call may name someone else's submission.
     u64 Flush(SubmitInfo& bine_info);
     u64 Flush();
+    /// Submits synchronous presentation commands while the caller already holds `submit_mutex`,
+    /// deferring `PopPendingOperations()` until after `swapchain.Present` releases the lock.
+    u64 FlushLocked(SubmitInfo& bine_info);
 
     /// Submits and waits until the GPU has run it.
     void Finish();
@@ -462,9 +465,13 @@ public:
     template <typename Watchdog>
     void WaitSubmittedNoSubmit(u64 bine_tick, std::chrono::milliseconds bine_interval,
                                Watchdog&& bine_watchdog) {
+        if (submitted_tick.load(std::memory_order_acquire) >= bine_tick) {
+            return;
+        }
         auto bine_next_report = std::chrono::steady_clock::now() + bine_interval;
         std::unique_lock bine_lk{submitted_cv_mutex};
-        while (submitted_tick.load(std::memory_order_acquire) < bine_tick) {
+        SubmittedCvWaitScope bine_waiter{*this};
+        while (submitted_tick.load(std::memory_order_seq_cst) < bine_tick) {
             if (submitted_cv.wait_for(bine_lk, bine_interval) != std::cv_status::timeout) {
                 continue;
             }
@@ -946,9 +953,11 @@ private:
     vk::CommandBuffer EnsureDirectMainOpen();
     void EmitDirectPreBarrierAndEnd(vk::CommandBuffer bine_pre);
     u64 SubmitDirect(SubmitInfo& bine_info);
+    void QueueSubmitBatch(std::span<DirectSubmitBatch* const> bine_batches);
 
     /// Runs the DeferToSubmission callbacks whose batch is covered by `bine_batch_seq`.
     void RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick);
+    void RunSubmissionDeferredBatch(std::span<DirectSubmitBatch* const> bine_batches);
 
     std::unique_ptr<RecordChunk> AcquireChunk();
 
@@ -1066,6 +1075,7 @@ private:
 
     /// Submits the recorded commands; both return the tick the submission signals.
     u64 SubmitExecution(SubmitInfo& bine_info);
+    u64 SubmitExecutionLocked(SubmitInfo& bine_info);
 
     void PriorityOpsThread(std::stop_token bine_stop);
     /// Submits `cmdbufs` with `info`'s waits and signals (submit_mutex held).
@@ -1118,6 +1128,7 @@ private:
     };
     std::mutex submit_defer_mutex;
     std::vector<DeferredSubmission> submit_deferred;
+    std::atomic<u32> num_submit_deferred{0};
     bool frame_end_submission = false;
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
@@ -1133,19 +1144,31 @@ private:
     /// Several producers post submissions in the order they took their ticks (BB_SUBMIT_ORDER);
     /// their ordered tasks still run one at a time, but the watermark only ever rises: a lower
     /// NoteSubmitted (a task ordered before one already noted) must not take WaitSubmitted back.
+    struct SubmittedCvWaitScope {
+        Scheduler& self;
+        explicit SubmittedCvWaitScope(Scheduler& s) noexcept : self{s} {
+            self.submitted_cv_waiters.fetch_add(1u, std::memory_order_seq_cst);
+        }
+        ~SubmittedCvWaitScope() noexcept {
+            self.submitted_cv_waiters.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        SubmittedCvWaitScope(const SubmittedCvWaitScope&) = delete;
+        SubmittedCvWaitScope& operator=(const SubmittedCvWaitScope&) = delete;
+    };
+
     void NoteSubmitted(u64 bine_tick) noexcept {
-        {
-            std::scoped_lock lk{submitted_cv_mutex};
-            const u64 noted = submitted_tick.load(std::memory_order_relaxed);
-            if (noted < bine_tick) {
-                submitted_tick.store(bine_tick, std::memory_order_release);
-            }
+        if (!AdvanceSubmittedWatermark(submitted_tick, bine_tick, std::memory_order_seq_cst)) {
+            return;
         }
         submitted_tick.notify_all();
-        submitted_cv.notify_all();
+        if (submitted_cv_waiters.load(std::memory_order_seq_cst) != 0u) [[unlikely]] {
+            std::scoped_lock lk{submitted_cv_mutex};
+            submitted_cv.notify_all();
+        }
     }
-    std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
-    std::mutex submitted_cv_mutex;      ///< orders the store above with the waiters' predicate
+    std::atomic<u64> submitted_tick{0};       ///< the last tick handed to the queue (WaitSubmitted)
+    std::atomic<u32> submitted_cv_waiters{0}; ///< slow-path CV waiters (watchdog / trap)
+    std::mutex submitted_cv_mutex;            ///< orders CV waits on the slow watchdog/trap path
     std::condition_variable submitted_cv;
     /// Diagnostics: the ordered submission running now (stage 1 host copies, 2 submit_mutex,
     /// 3 queue submit, 4 after-submit). 0: none; a queued task is described by its chunk.

@@ -35,6 +35,8 @@
 #include "render/v2_ready.h"
 #include "render/game_vk_execute.h"
 #include "render/game_vk_recorder.h"
+#include "render/v2_direct_bindless_row.h"
+#include "render/compute_dispatch_cache.h"
 #include "render/game_vk_recorder_internal.h"
 #include "render/worker_command_stream.h"
 #include "render/game_vk_prep_arena.h"
@@ -261,8 +263,37 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     primary_stream_hook_state.dld = &VULKAN_HPP_DEFAULT_DISPATCHER;
     primary_stream_hook_state.has_buffer_marker2 = instance.IsBufferMarker2Supported();
     primary_stream_hook_state.defer_ambiguous_readonly_stencil = true;
-    GameVkDirect::SetPrimaryStreamHooks(
-        GameVkDirect::MakeWave5PrimaryStreamHooks(&primary_stream_hook_state));
+    primary_stream_hook_state.rasterizer_ctx = this;
+    auto primary_hooks = GameVkDirect::MakeWave5PrimaryStreamHooks(&primary_stream_hook_state);
+    primary_hooks.resolve_compute_context =
+        [](u64 cs_pgm_addr, const std::array<u32, 16>& cs_user_data,
+           GameVkDirect::PrimaryComputeContext& out_ctx, void* user_data) noexcept -> bool {
+        const auto* const cfg =
+            static_cast<const GameVkDirect::PrimaryStreamWave5HookState*>(user_data);
+        if (cfg == nullptr || cfg->rasterizer_ctx == nullptr ||
+            !DirectCompute::DirectComputeEnabled()) {
+            return false;
+        }
+        auto* const self = static_cast<Rasterizer*>(cfg->rasterizer_ctx);
+        auto& cache = DirectCompute::ComputeDispatchCache::For(self);
+        DirectCompute::ComputeDispatchCache::PublishedComputeProgram pub{};
+        if (!cache.LookupPublishedProgram(cs_pgm_addr, cs_user_data, pub)) {
+            return false;
+        }
+        out_ctx.cache = &cache;
+        out_ctx.pipeline_key = pub.pipeline_key;
+        out_ctx.pipeline = vk::Pipeline{std::bit_cast<VkPipeline>(pub.vk_pipeline)};
+        out_ctx.layout = vk::PipelineLayout{std::bit_cast<VkPipelineLayout>(pub.vk_layout)};
+        out_ctx.uses_push_descriptors = pub.uses_push_descriptors;
+        out_ctx.buffer_binding_gen = self->buffer_cache.BindingGeneration();
+        out_ctx.texture_registry_gen = self->texture_cache.RegistryGeneration();
+        out_ctx.texture_sampler_epoch = self->texture_cache.SamplerEpoch();
+        out_ctx.image_state_epoch = VideoCore::ImageStateEpoch();
+        out_ctx.max_push_descriptors = pub.max_push_descriptors;
+        return true;
+    };
+    GameVkDirect::SetPrimaryStreamHooks(primary_hooks);
+    RefreshFrameFastFlags();
 }
 
 Rasterizer::~Rasterizer() {
@@ -345,6 +376,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipelined || !FilterDrawPasses()) {
         DrainDrawPipe(DrawPipe::ReasonDraw);
         FrameCapture::Poll();
+        RefreshFrameFastFlags();
         scheduler.PopPendingOperations();
         if (!FilterDraw()) {
             SkipCensus::NoteDraw(SkipCensus::Site::PassOperation);
@@ -602,9 +634,12 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         V2ReadyCeRing::TouchActiveSegments(tick);
         const bool batch_notes = V2ReadyReads::NoteBatchEnabled();
         for (const PendingGameVkSpan& span : batch.spans) {
-            if (batch_notes) {
+            if (span.span_dedup_reads.active) {
+                V2ReadyReads::NoteSpanDedupedChunks(span.span_dedup_reads, tick);
+            }
+            if (!span.ready_reads.empty() && batch_notes) {
                 V2ReadyReads::NoteDrawsBatch(span.ready_reads, tick, true);
-            } else {
+            } else if (!span.ready_reads.empty()) {
                 for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
                     if (read.pipeline != nullptr) {
                         V2ReadyReads::NoteDraw(*read.pipeline, read.vs_ud, read.ps_ud, tick, true,
@@ -927,9 +962,14 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             note_ready_coverage();
             const u64 dispatch_inv_epoch =
                 V2Ready::Available() ? V2Ready::InvalidationEpoch() : live_inv_epoch;
-            const GameVkDirect::PreDispatchResult pre = GameVkDirect::PreDispatchReadyChunks(
-                scheduler, batch.set2, batch.table_epoch, dispatch_inv_epoch, all_chunks);
-            GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
+            std::vector<GameVkDirect::SlotChunk> compute_chunks;
+            V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, compute_chunks);
+            GameVkDirect::PreDispatchResult pre{};
+            if (!compute_chunks.empty()) {
+                pre = GameVkDirect::PreDispatchReadyChunks(
+                    scheduler, batch.set2, batch.table_epoch, dispatch_inv_epoch, compute_chunks);
+                GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
+            }
             dispatch_count = pre.dispatches;
             // BB_GPU_PROFILE_SPLIT: the border before the secondaries' pass is charged here (a
             // Mark ends the open pass), with a label naming what runs next.
@@ -942,6 +982,9 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 });
             }
             log_ready_reads();
+            if (V2DirectBindless::FastEnabled()) {
+                V2DirectBindless::FlushBatchHostWriteBarrier(&scheduler, scheduler.CurrentTick());
+            }
             emit_mirror_barriers();
             execute_interleaved(true, batch.was_rendering_same_pass);
         }
@@ -965,21 +1008,24 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         prepare_ready_tables();
         note_ready_coverage();
         std::vector<GameVkDirect::SlotChunk> coalesced_chunks;
-        GameVkDirect::CoalesceSlotChunks(all_chunks, coalesced_chunks);
+        V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, coalesced_chunks);
         dispatch_count = u32(coalesced_chunks.size());
-        // The compute prep reads guest tables the game may have republished since the rows were
-        // recorded: patch the sealed inputs with the live epoch/masks and bind the live Set 2.
-        GameVkDirect::RefreshInputEnv(coalesced_chunks);
-        const vk::DescriptorSet ready_set =
-            V2Ready::Available() && V2Ready::Set() ? V2Ready::Set() : batch.set2;
-        // The prep rows every secondary's draws read, built by one dispatch per run for the whole
-        // batch (a dispatch may not sit inside a render pass).
-        const bool need_transfer = GameVkDirect::ConsumePrepTransferDirty();
-        scheduler.Record([chunks = std::move(coalesced_chunks),
-                          ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
-            GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks, 0, need_transfer);
-        });
+        if (!coalesced_chunks.empty()) {
+            // The compute prep reads guest tables the game may have republished since the rows were
+            // recorded: patch the sealed inputs with the live epoch/masks and bind the live Set 2.
+            GameVkDirect::RefreshInputEnv(coalesced_chunks);
+            const vk::DescriptorSet ready_set =
+                V2Ready::Available() && V2Ready::Set() ? V2Ready::Set() : batch.set2;
+            const bool need_transfer = GameVkDirect::ConsumePrepTransferDirty();
+            scheduler.Record([chunks = std::move(coalesced_chunks),
+                              ready_set, need_transfer](vk::CommandBuffer cmdbuf) {
+                GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks, 0, need_transfer);
+            });
+        }
         log_ready_reads();
+        if (V2DirectBindless::FastEnabled()) {
+            V2DirectBindless::FlushBatchHostWriteBarrier(&scheduler, scheduler.CurrentTick());
+        }
         emit_mirror_barriers();
         execute_interleaved(false, batch.was_rendering_same_pass);
     }
@@ -1023,7 +1069,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const auto& regs = Regs();
     // The display pass is the frame boundary (V2Ready::OnFrameBoundary and the profiler run
     // there); the game's own recorded draws do not describe it.
-    if (FrameCapture::Active() || !span.secondary_cmdbuf || published == nullptr ||
+    if (FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {
@@ -1125,10 +1171,17 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             (pending_game_vk.invalidation_epoch == live_inv_epoch ||
              (GameVkDirect::BatchAcrossReadyWork() && !pending_game_vk.in_open_pass)) &&
             span.set1 == pending_game_vk.set1 && span.set2 == pending_game_vk.set2 &&
+            (!span.inputs_omitted ||
+             (span.host_inv_epoch == live_inv_epoch &&
+              span.host_resolve_snapshot == V2Ready::ResolveSnapshot(buffer_cache))) &&
             (!pending_game_vk.in_open_pass ||
-             (span.dynamic_motion.empty() && span.ce_draws.empty() &&
-              GameVkDirect::AreChunksPreDispatched(span.slot_chunks, span.table_epoch,
-                                                   live_inv_epoch, span.set2))) &&
+             (span.dynamic_motion.empty() && span.ce_draws.empty() && [&]() noexcept {
+                 std::vector<GameVkDirect::SlotChunk> join_compute_chunks;
+                 V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
+                                                                   join_compute_chunks);
+                 return GameVkDirect::AreChunksPreDispatched(
+                     join_compute_chunks, span.table_epoch, live_inv_epoch, span.set2);
+             }())) &&
             V2Ready::Available() &&
             V2Ready::IsPublishedSeqCovered(span.ready_req_seq) &&
             ((!GameVkDirect::BatchAcrossReadyWork() || pending_game_vk.in_open_pass)
@@ -1175,7 +1228,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             inpass_pass_filter && GameVkDirect::DbCtlFilterEnabled());
         bool joins = ok_basic && ok_occ && ok_fmt && ok_scale && ok_ready && ok_mrt && ok_depth &&
                      ok_misc && ok_pass_regs;
-        if (joins && upscaler->Enabled() && !span.upscaler_draws.empty()) {
+        if (joins && FastUpscalerEnabled() && !span.upscaler_draws.empty()) {
             // The batch's pass was begun before this span's draws would reach the upscaler (its
             // UI phase is entered per frame). A draw that starts that phase, or that would
             // prepare the UI depth of this pass, must begin its own redirected pass: the hook's
@@ -1186,7 +1239,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             const VideoCore::ImageId batch_color = batch_ctx.cb_descs[0].first;
             const VideoCore::ImageId batch_depth = batch_ctx.db_desc.first;
             bool hook_changes_state =
-                upscaler->InUiPhase() && upscaler->UiDepthChange(batch_depth) &&
+                FastUpscalerInUiPhase() && upscaler->UiDepthChange(batch_depth) &&
                 (!batch_color || upscaler->IsUiColor(batch_color));
             for (const GameVkDirect::SpanUpscalerDraw& note : span.upscaler_draws) {
                 if (!hook_changes_state && note.pipeline != nullptr &&
@@ -1241,7 +1294,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                                              std::move(span.ready_reads),
                                              std::move(span.occlusion_query_slots),
                                              std::move(span.occlusion_events),
-                                             std::move(span_reads)});
+                                             std::move(span_reads),
+                                             std::move(span.span_dedup_reads)});
             pending_game_vk.total_chunks += chunks;
             pending_game_vk.max_ready_req_seq =
                 std::max(pending_game_vk.max_ready_req_seq, span.ready_req_seq);
@@ -1373,14 +1427,17 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         }
         NoteUpscalerSpan(span, ctx);
         state = BeginRendering(pipeline, ctx);
+        if ((__atomic_load_n(&frame_fast_flags_, __ATOMIC_RELAXED) & kRasterFastInfTaaActive) != 0u &&
+            inf_taa_fsr != nullptr && !inf_taa_fsr->Active()) {
+            RefreshFrameFastFlags();
+        }
     }
     GameVkDirect::PrimaryPassSignature live_primary_sig{};
     if (GameVkDirect::PrimaryWorkerStreamsEnabled()) {
         const bool no_upscaler_redirect =
-            (upscaler == nullptr || !upscaler->Enabled() ||
-             (!upscaler->RasterScaling() && u32(upscaler->RedirectState()) == 0)) &&
-            (inf_taa_fsr == nullptr || !inf_taa_fsr->Enabled() ||
-             u32(inf_taa_fsr->RedirectState()) == 0);
+            (!FastUpscalerEnabled() ||
+             (!FastUpscalerRasterScaling() && u32(upscaler->RedirectState()) == 0)) &&
+            (!FastInfTaaEnabled() || u32(inf_taa_fsr->RedirectState()) == 0);
         primary_direct_target_dir_allowed.store(no_upscaler_redirect, std::memory_order_relaxed);
         live_primary_sig = BuildLivePrimaryPassSignature(
             texture_cache,
@@ -1429,7 +1486,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     if (scale_mismatch || (pass_params_mismatch && !can_patch_pass_bda)) {
         GameVkDirect::ReportScaleOrSceneReject(
             span, ctx.push_data.scene_size, ctx.push_data.motion_param, target_scale.data(),
-            upscaler->InUiPhase(), scene_started);
+            FastUpscalerInUiPhase(), scene_started);
         return reject_after_begin(GameVkDirect::ExecuteReject::Other);
     }
     if (can_patch_pass_bda) {
@@ -1584,7 +1641,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                                          std::move(span.ready_reads),
                                          std::move(span.occlusion_query_slots),
                                          std::move(span.occlusion_events),
-                                         std::move(open_span_reads)});
+                                         std::move(open_span_reads),
+                                         std::move(span.span_dedup_reads)});
         pending_game_vk.total_chunks = u32(pending_game_vk.spans[0].slot_chunks.size());
         // Cleanup of a taken span must not recycle it a second time.
         span.primary_stream = nullptr;
@@ -1608,8 +1666,18 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         // open for secondary contents: no EndRendering, no compute dispatch, no pass reopen.
         // The invalidation epoch is live, not the span's: a chunk dispatched before the bump is
         // stale and must not count as ready, while the span itself embeds no epoch.
-        const bool already_predispatched = GameVkDirect::AreChunksPreDispatched(
-            span.slot_chunks, span.table_epoch, live_inv_epoch, span.set2);
+        const bool already_predispatched = [&]() noexcept {
+            if (span.inputs_omitted &&
+                (span.host_inv_epoch != live_inv_epoch ||
+                 span.host_resolve_snapshot != V2Ready::ResolveSnapshot(buffer_cache))) {
+                return false;
+            }
+            std::vector<GameVkDirect::SlotChunk> open_compute_chunks;
+            V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
+                                                              open_compute_chunks);
+            return GameVkDirect::AreChunksPreDispatched(
+                open_compute_chunks, span.table_epoch, live_inv_epoch, span.set2);
+        }();
         const bool set1_ok = Bindless::Available() && bool(Bindless::Set()) && span.set1 &&
                              span.set1 == Bindless::Set();
         const bool ready_ok = V2Ready::Available() && !V2Ready::HasPendingWork() &&
@@ -1687,10 +1755,16 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
     // Read the masks fresh after PreparePass may have published a grown table: the rows the
     // secondary reads were hashed with the span's masks, and a changed mask makes them stale.
-    if (!V2Ready::Available() || span.table_epoch != V2Ready::PublishedEpoch() ||
+    const bool omitted_inputs_stale =
+        span.inputs_omitted &&
+        (span.host_inv_epoch != live_inv_epoch ||
+         span.host_resolve_snapshot != V2Ready::ResolveSnapshot(buffer_cache));
+    if (!V2Ready::Available() || omitted_inputs_stale ||
+        span.table_epoch != V2Ready::PublishedEpoch() ||
         span.table_masks != V2Ready::PublishedTableMasks() || !set1 || !span.set1 ||
         span.set1 != set1 || span.set2 != V2Ready::Set()) {
         const char* why = !V2Ready::Available()                                ? "!avail"
+                          : omitted_inputs_stale                               ? "omitted_inputs_stale"
                           : span.table_epoch != V2Ready::PublishedEpoch()      ? "table_epoch"
                           : span.table_masks != V2Ready::PublishedTableMasks() ? "table_masks"
                           : (!set1 || !span.set1)                              ? "!set1"
@@ -1792,6 +1866,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (DrawPipe::OnStageB()) {
             FrameCapture::Poll();
+            RefreshFrameFastFlags();
             scheduler.PopPendingOperations();
         }
         // Deferred work (a dead image, an ordered task) had to run: nothing of this draw may
@@ -1806,19 +1881,25 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // Frame generation goes after the display pass's draw, so on leaving this function.
     struct AfterDisplayPass {
         Rasterizer* self = nullptr;
+        bool run_frame_gen = false;
         bool display_pass = false;
         ~AfterDisplayPass() {
             if (self) {
-                self->RecordPendingFrameGeneration();
-                if (self->inf_taa_fsr) {
-                    self->inf_taa_fsr->OnDisplayPassDrawn();
+                if (run_frame_gen) {
+                    self->RecordPendingFrameGeneration();
+                    if (self->inf_taa_fsr) {
+                        self->inf_taa_fsr->OnDisplayPassDrawn();
+                    }
+                    // Without the draw pipe stage A is this thread: the frame's phase ends here.
+                    if (display_pass && V2JitterShader::Enabled()) {
+                        self->EndStageBSceneJitterFrame();
+                    } else if (display_pass && !DrawPipe::OnStageB()) {
+                        ++self->scene_jitter.phase;
+                        self->scene_jitter.copies = 0;
+                    }
                 }
-                // Without the draw pipe stage A is this thread: the frame's phase ends here.
-                if (display_pass && V2JitterShader::Enabled()) {
-                    self->EndStageBSceneJitterFrame();
-                } else if (display_pass && !DrawPipe::OnStageB()) {
-                    ++self->scene_jitter.phase;
-                    self->scene_jitter.copies = 0;
+                if (display_pass) {
+                    self->OnFrameStart(/*after_display_pass=*/true);
                 }
             }
         }
@@ -1854,12 +1935,19 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             profiler->BeginFrame();
         }
     }
-    if (display_pass && (camera_motion->Enabled() || inf_taa_fsr->Enabled() ||
-                         inf_taa_fsr->SceneJitterEnabled())) {
-        after_display_pass.self = this;
-        after_display_pass.display_pass = true;
+    if (display_pass) {
+        const bool want_frame_gen = FastCameraMotionEnabled() || FastInfTaaEnabled() ||
+                                    FastInfTaaSceneJitterEnabled();
+        if (want_frame_gen) {
+            after_display_pass.self = this;
+            after_display_pass.run_frame_gen = true;
+            after_display_pass.display_pass = true;
+        } else if (RasterFrameFlagsEnabled() || SpanAdmitFrameStartEnabled()) {
+            after_display_pass.self = this;
+            after_display_pass.display_pass = true;
+        }
     }
-    if (camera_motion->Enabled() && regs.color_buffers[0] && display_pass) {
+    if (FastCameraMotionEnabled() && regs.color_buffers[0] && display_pass) {
         scene_started = false;
         DumpTracedInputs();
         DumpPassImages('p');
@@ -1873,6 +1961,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         camera_motion->SetJitter(upscaler->Jitter());
         object_motion->OnFrameStart();
         NoteFrameStart();
+        OnFrameStart(/*after_display_pass=*/false);
         static const char* scene_debug = bb_env("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
         scene_targets->debug = scene_debug_frame;
@@ -1882,18 +1971,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // One upscaler at a time: with the generic upscaler on, its (possibly reduced) scene is not
     // the finished frame this path expects, so leave the display pass alone (as the TAA hook).
     if (inf_display_fsr1 && regs.color_buffers[0] && display_pass &&
-        !upscaler->Accumulating() && !upscaler->RasterScaling()) {
+        !FastUpscalerAccumulating() && !FastUpscalerRasterScaling()) {
         const VideoCore::ImageInfo display_info{regs.color_buffers[0], CbExtent(0)};
         if (inf_display_fsr1->OnDisplayDraw(regs.color_buffers[0].Address(), ctx.cb_descs[0].first,
                                             display_info.pixel_format)) {
-            if (!camera_motion->Enabled()) {
+            if (!FastCameraMotionEnabled()) {
                 NoteFrameStart();
+                OnFrameStart(/*after_display_pass=*/false);
             }
             return;
         }
     }
-    if (display_pass && !camera_motion->Enabled()) {
+    if (display_pass && !FastCameraMotionEnabled()) {
         NoteFrameStart();
+        OnFrameStart(/*after_display_pass=*/false);
     }
     // BB_SKIP_PS=hash[,hash...] (diagnostics): draws with these pixel shaders are left out.
     static const std::vector<u64> skipped_ps = [] {
@@ -2239,7 +2330,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // dispatch lands where the guest draw would; its colour and depth are already bound.
     // One temporal upscaler at a time: with the generic upscaler on, its (possibly reduced)
     // scene is not the input this module expects, so leave the game's resolve alone.
-    if (inf_taa_fsr->Enabled() && !upscaler->Accumulating() && !upscaler->RasterScaling() &&
+    if (FastInfTaaEnabled() && !FastUpscalerAccumulating() && !FastUpscalerRasterScaling() &&
         std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1 && !ctx.db_desc.first) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         // The phase its packet carried on stage A: the scene draws of this frame had the same,
@@ -2272,6 +2363,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         if (ps && inf_taa_fsr->OnTaaDraw(ps->pgm_hash, ctx.cb_descs[0].first, ctx.bound_images,
                                          jitter_phase, jitter_copies, game_jitter)) {
+            RefreshFrameFastFlags();
             ctx.bind_prepared = nullptr;
             ctx.draw_inputs = {};
             read_draw = {};
@@ -2279,6 +2371,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             scheduler.KickRecording();
             return;
         }
+        RefreshFrameFastFlags();
     }
     // BB_EXP_EXTRA_BREAKS=N (experiment): the render pass ended before every Nth draw, to measure
     // what a break costs.
@@ -2315,6 +2408,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 light_targets_resolved = !W().fast_pass_hit;
             }
             begun_state = BeginRendering(pipeline, ctx);
+            if ((__atomic_load_n(&frame_fast_flags_, __ATOMIC_RELAXED) &
+                 kRasterFastInfTaaActive) != 0u &&
+                inf_taa_fsr != nullptr && !inf_taa_fsr->Active()) {
+                RefreshFrameFastFlags();
+            }
             // BB_VK_GAME_SECONDARIES: the pass beginning refused the capture (its targets belong
             // to the primary). Nothing after it (a pass cut, a light capture, an index/vertex
             // resolve, ScaleToTarget) may run for a draw that is dropped, and the replay must
@@ -2375,7 +2473,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     read_draw = {};
     ctx.emit_index_offset = ~0ull;
     u32 draw_first_index = 0;
-    if (is_indexed && IndexRebaseEnabled() && !FrameCapture::Active()) {
+    if (is_indexed && IndexRebaseEnabled() && !FastFrameCaptureActive()) {
         const u32 elem_bytes = (ctx.index_bind.type == vk::IndexType::eUint16) ? 2u : 4u;
         if ((ctx.index_bind.offset & (elem_bytes - 1u)) == 0) {
             const u64 base_idx = ctx.index_bind.offset / elem_bytes;
@@ -2468,7 +2566,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         traced_inputs_frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
     }
-    const bool census_pass_begins = DrawCensus::Enabled() && scheduler.WillBeginRendering(state);
+    const bool census_pass_begins =
+        FastDrawCensusEnabled() && scheduler.WillBeginRendering(state);
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_instance = instance_offset;
@@ -2531,7 +2630,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     ph_dynamic.End();
     V2Ready::DrawPhases::Phase ph_census{ready_cpu, V2Ready::PhB_Census};
 
-    if (DrawCensus::Enabled()) {
+    if (FastDrawCensusEnabled()) {
         NoteDrawCensus(pipeline, state, census_pass_begins, is_indexed, vertex_offset,
                        instance_offset, ctx);
     }
@@ -2588,7 +2687,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     if (!Breadcrumbs::DrawCrumbsEnabled() && !DynCheck::Enabled() &&
-        !FrameCapture::Active() && !gpu_profile_per_draw) {
+        !FastFrameCaptureActive() && !gpu_profile_per_draw) {
         MultiDrawEmitDraw(scheduler, instance, pipe, is_indexed, num_indices, num_instances,
                           draw_first_index, first_vertex, first_instance, ctx.table_row);
     } else {
@@ -2676,9 +2775,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 normals = entry.found_id;
             }
         }
-        vbao->OnAoPass(ctx.cb_descs[0].first, normals, upscaler->Accumulating());
+        vbao->OnAoPass(ctx.cb_descs[0].first, normals, FastUpscalerAccumulating());
     }
-    if (FrameCapture::Active()) {
+    if (FastFrameCaptureActive()) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         // The frame picker replays the draw with the game's depth (EQUAL, no write): a fragment
         // owns the pixel only if its depth equals what the real draw left there, so a pass with
@@ -2778,15 +2877,222 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     scheduler.KickRecording();
 }
 
+void Rasterizer::RefreshFrameFastFlags(u32 env_epoch) noexcept {
+    const bool switch_on = RasterFrameFlagsEnabled();
+    u32 packed = 0u;
+    if (switch_on) {
+        const RasterFrameFlagsInputs in{
+            .v2_motion_wanted = object_motion != nullptr && V2MotionWanted(),
+            .upscaler_enabled = upscaler != nullptr && upscaler->Enabled(),
+            .upscaler_raster_scaling = upscaler != nullptr && upscaler->RasterScaling(),
+            .upscaler_accumulating = upscaler != nullptr && upscaler->Accumulating(),
+            .upscaler_in_ui_phase = upscaler != nullptr && upscaler->InUiPhase(),
+            .upscaler_is_scaled = upscaler != nullptr && upscaler->IsScaled(),
+            .inf_taa_enabled = inf_taa_fsr != nullptr && inf_taa_fsr->Enabled(),
+            .inf_taa_active = inf_taa_fsr != nullptr && inf_taa_fsr->Active(),
+            .inf_taa_scene_jitter = inf_taa_fsr != nullptr && inf_taa_fsr->SceneJitterEnabled(),
+            .frame_capture_active = FrameCapture::Active(),
+            .draw_census_enabled = DrawCensus::Enabled(),
+            .camera_motion_enabled = camera_motion != nullptr && camera_motion->Enabled(),
+        };
+        packed = PackRasterFrameFastFlags(true, in);
+    }
+    __atomic_store_n(&frame_fast_flags_, packed, __ATOMIC_RELEASE);
+    __atomic_store_n(&frame_fast_flags_epoch_, env_epoch, __ATOMIC_RELEASE);
+}
+
+bool Rasterizer::FastFrameCaptureActive() const noexcept {
+    const u32 f = FrameFastFlags();
+    return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastFrameCaptureActive) != 0u)
+                                           : FrameCapture::Active();
+}
+
+bool Rasterizer::FastDrawCensusEnabled() const noexcept {
+    const u32 f = FrameFastFlags();
+    return (f & kRasterFastSwitchOn) != 0u ? ((f & kRasterFastDrawCensusEnabled) != 0u)
+                                           : DrawCensus::Enabled();
+}
+
+void Rasterizer::OnFrameStart(bool after_display_pass) {
+    RefreshFrameFastFlags();
+    if (!SpanAdmitFrameStartEnabled() || !GameVkDirect::Enabled()) {
+        return;
+    }
+    std::array<float, 2> frame_pixel_jitter{};
+    std::array<float, 2> frame_ndc_jitter{};
+    std::array<float, 2> scene_scale{1.0f, 1.0f};
+    if (FastUpscalerRasterScaling() && scene_targets != nullptr) {
+        const auto sz = scene_targets->Size();
+        const auto nat = scene_targets->Native();
+        if (nat.width != 0 && nat.height != 0) {
+            scene_scale = {float(sz.width) / float(nat.width),
+                           float(sz.height) / float(nat.height)};
+        }
+    }
+    if (v2_jitter_shader != nullptr && V2JitterShader::Enabled()) {
+        if (inf_taa_fsr != nullptr && FastInfTaaSceneJitterEnabled() && InOrder() &&
+            !FastUpscalerAccumulating() && !FastUpscalerRasterScaling()) {
+            const u32 next_phase =
+                after_display_pass ? b_scene_jitter.phase : (b_scene_jitter.phase + 1u);
+            frame_pixel_jitter = inf_taa_fsr->JitterForPhase(next_phase);
+        } else if (upscaler != nullptr && FastUpscalerEnabled()) {
+            frame_pixel_jitter = upscaler->Jitter();
+        }
+        frame_ndc_jitter = V2JitterShader::ComputeNdcJitter(
+            frame_pixel_jitter, b_scene_jitter.gbuffer_vp_scale[0],
+            b_scene_jitter.gbuffer_vp_scale[1], scene_scale);
+    }
+
+    const auto saved_pixel_jitter = b_pass_pixel_jitter;
+    const auto saved_ndc_jitter = b_pass_jitter_ndc;
+    const auto saved_target_scale = target_scale;
+    const auto saved_draw_jitter = draw_jitter;
+    auto& ctx = W().draw_bindings;
+    const u32 saved_scene_size = ctx.push_data.scene_size;
+    const u32 saved_motion_param = ctx.push_data.motion_param;
+
+    b_pass_pixel_jitter = frame_pixel_jitter;
+    b_pass_jitter_ndc = frame_ndc_jitter;
+    target_scale = scene_scale;
+    draw_jitter = {0.0f, 0.0f};
+    ctx.push_data.scene_size = 0;
+    ctx.push_data.motion_param = 0;
+    suppress_ui_phase_for_frame_start_ = !after_display_pass;
+
+    PublishGameVkDrawEnv(ctx);
+
+    suppress_ui_phase_for_frame_start_ = false;
+    ctx.push_data.scene_size = saved_scene_size;
+    ctx.push_data.motion_param = saved_motion_param;
+    draw_jitter = saved_draw_jitter;
+    target_scale = saved_target_scale;
+    if (!after_display_pass) {
+        b_pass_pixel_jitter = saved_pixel_jitter;
+        b_pass_jitter_ndc = saved_ndc_jitter;
+    }
+}
+
+void Rasterizer::SeedSingleTargetClosedPassDir(const DrawWorker& worker,
+                                               size_t entry_index) const noexcept {
+    if (!worker.closed_pass_memo || entry_index >= worker.closed_pass_memo->size()) {
+        return;
+    }
+    const auto& entry = (*worker.closed_pass_memo)[entry_index];
+    if (!entry.valid || entry.key.mrt_mask != 1u || !entry.cb_ids[0]) {
+        return;
+    }
+    auto& tc = const_cast<VideoCore::TextureCache&>(texture_cache);
+    const VideoCore::Image* const cb_img =
+        tc.TryGetImage(entry.cb_ids[0], entry.cb_uids[0]);
+    if (cb_img == nullptr || cb_img->backing != entry.cb_backings[0]) {
+        return;
+    }
+    const bool has_db = bool(entry.db_id);
+    const VideoCore::Image* db_img = nullptr;
+    if (has_db) {
+        db_img = tc.TryGetImage(entry.db_id, entry.db_uid);
+        if (db_img == nullptr || db_img->backing != entry.db_backing) {
+            return;
+        }
+    }
+    const u64 stamp = entry.key.generation ^ (entry.cb_uids[0] * 0x9E3779B97F4A7C15ull) ^
+                      (entry.db_uid * 0xBF58476D1CE4E5B9ull);
+    const auto& cb_desc = entry.cb_descs[0];
+    const auto& db_desc = entry.db_desc;
+    (void)ValidateSingleTargetDirGenerations(
+        Wave5::GlobalTargetViewDirectory(), stamp, cb_desc.info.guest_address,
+        cb_desc.view_info.format, cb_desc.info.size.width, cb_desc.info.size.height,
+        cb_img->GetImage(), cb_desc.view_info.range.base.level, cb_desc.view_info.range.base.layer,
+        std::max<u32>(1u, cb_desc.view_info.range.extent.layers), has_db,
+        has_db ? db_desc.info.guest_address : 0ull,
+        has_db ? db_desc.view_info.format : vk::Format::eUndefined,
+        has_db ? db_desc.info.size.width : 0u, has_db ? db_desc.info.size.height : 0u,
+        has_db ? db_img->GetImage() : vk::Image{},
+        has_db ? db_desc.view_info.range.base.level : 0u,
+        has_db ? db_desc.view_info.range.base.layer : 0u,
+        has_db ? std::max<u32>(1u, db_desc.view_info.range.extent.layers) : 1u,
+        entry.target_dir_stamp);
+}
+
+bool Rasterizer::MatchesSingleTargetClosedPass(
+    const DrawWorker& worker, size_t entry_index, const Gcn::Regs& regs, u32 mrt_mask,
+    u8 num_samples, const std::array<u8, Gcn::NUM_COLOR_BUFFERS>& color_samples,
+    u32 motion_vectors, const std::array<Gcn::CbDbExtent, Gcn::NUM_COLOR_BUFFERS>& cb_extent,
+    Gcn::CbDbExtent db_extent, bool scene_started_now, bool upscaler_on, bool raster_scale,
+    u64 up_state, u64 taa_state, u8 cam_mode, u64 inval_epoch,
+    bool keep_tmask_zero) const noexcept {
+    if (mrt_mask != 1u || !worker.closed_pass_memo ||
+        entry_index >= worker.closed_pass_memo->size()) {
+        return false;
+    }
+    const auto& entry = (*worker.closed_pass_memo)[entry_index];
+    const auto& k = entry.key;
+    if (!entry.cb_ids[0] || k.mrt_mask != 1u || k.num_samples != num_samples ||
+        k.motion_vectors != motion_vectors || k.color_samples != color_samples ||
+        k.cb_extent[0].raw != cb_extent[0].raw || k.db_extent.raw != db_extent.raw ||
+        std::memcmp(&k.color_buffers[0], &regs.color_buffers[0], sizeof(Gcn::ColorBuffer)) != 0 ||
+        std::memcmp(&k.color_control, &regs.color_control, sizeof(k.color_control)) != 0 ||
+        (!keep_tmask_zero && k.color_target_mask.raw != regs.color_target_mask.raw) ||
+        std::memcmp(&k.depth_render_control, &regs.depth_render_control,
+                    sizeof(k.depth_render_control)) != 0 ||
+        std::memcmp(&k.depth_control, &regs.depth_control, sizeof(k.depth_control)) != 0 ||
+        std::memcmp(&k.depth_buffer, &regs.depth_buffer, sizeof(k.depth_buffer)) != 0 ||
+        std::memcmp(&k.depth_view, &regs.depth_view, sizeof(k.depth_view)) != 0 ||
+        k.depth_htile != regs.depth_htile_data_base.GetAddress() ||
+        std::memcmp(&k.viewport_control, &regs.viewport_control, sizeof(k.viewport_control)) != 0 ||
+        std::memcmp(&k.clipper_control, &regs.clipper_control, sizeof(k.clipper_control)) != 0 ||
+        k.scene_started != scene_started_now || k.upscaler_enabled != upscaler_on ||
+        k.raster_scaling != raster_scale || k.camera_mode != cam_mode ||
+        k.upscaler_state != up_state || k.inf_taa_state != taa_state ||
+        k.memo_epoch != inval_epoch) {
+        return false;
+    }
+    auto& tc = const_cast<VideoCore::TextureCache&>(texture_cache);
+    const VideoCore::Image* const cb_img =
+        tc.TryGetImage(entry.cb_ids[0], entry.cb_uids[0]);
+    if (cb_img == nullptr || cb_img->backing != entry.cb_backings[0]) {
+        return false;
+    }
+    const bool has_db = bool(entry.db_id);
+    const VideoCore::Image* db_img = nullptr;
+    if (has_db) {
+        db_img = tc.TryGetImage(entry.db_id, entry.db_uid);
+        if (db_img == nullptr || db_img->backing != entry.db_backing) {
+            return false;
+        }
+    }
+    const u64 stamp = k.generation ^ (entry.cb_uids[0] * 0x9E3779B97F4A7C15ull) ^
+                      (entry.db_uid * 0xBF58476D1CE4E5B9ull);
+    const auto& cb_desc = entry.cb_descs[0];
+    const auto& db_desc = entry.db_desc;
+    return ValidateSingleTargetDirGenerations(
+        Wave5::GlobalTargetViewDirectory(), stamp, cb_desc.info.guest_address,
+        cb_desc.view_info.format, cb_desc.info.size.width, cb_desc.info.size.height,
+        cb_img->GetImage(), cb_desc.view_info.range.base.level, cb_desc.view_info.range.base.layer,
+        std::max<u32>(1u, cb_desc.view_info.range.extent.layers), has_db,
+        has_db ? db_desc.info.guest_address : 0ull,
+        has_db ? db_desc.view_info.format : vk::Format::eUndefined,
+        has_db ? db_desc.info.size.width : 0u, has_db ? db_desc.info.size.height : 0u,
+        has_db ? db_img->GetImage() : vk::Image{},
+        has_db ? db_desc.view_info.range.base.level : 0u,
+        has_db ? db_desc.view_info.range.base.layer : 0u,
+        has_db ? std::max<u32>(1u, db_desc.view_info.range.extent.layers) : 1u,
+        entry.target_dir_stamp);
+}
+
 void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
                                  const DrawBindingContext& ctx) {
     // Single-target passes: the upscaler looks for the scene's and the UI's (UiComposition).
-    if (upscaler->Enabled() && InOrder() &&
+    if (FastUpscalerEnabled() && InOrder() &&
         std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
+        const bool was_ui = upscaler->InUiPhase();
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                          ctx.cb_descs[0].first, ctx.db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
+        if (upscaler->InUiPhase() != was_ui) {
+            RefreshFrameFastFlags();
+        }
     }
 }
 
@@ -2799,11 +3105,11 @@ void Rasterizer::ComputeScenePassJitter(const DrawBindingContext& ctx,
         return;
     }
     bool is_scene_pass = false;
-    if (inf_taa_fsr && inf_taa_fsr->SceneJitterEnabled() && InOrder() &&
+    if (inf_taa_fsr && FastInfTaaSceneJitterEnabled() && InOrder() &&
         b_scene_jitter.scene_pass) {
         out_pixel_jitter = inf_taa_fsr->JitterForPhase(b_scene_jitter.phase);
         is_scene_pass = true;
-    } else if (upscaler->Enabled() && ctx.db_desc.first &&
+    } else if (FastUpscalerEnabled() && ctx.db_desc.first &&
                ctx.db_desc.first == camera_motion->Depth()) {
         out_pixel_jitter = upscaler->Jitter();
         is_scene_pass = true;
@@ -2831,10 +3137,10 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
     const std::array<float, 2> published_jitter =
         jitter_scene ? b_pass_jitter_ndc : std::array<float, 2>{};
     const bool ui_phase_active =
-        (upscaler != nullptr && upscaler->Enabled() && upscaler->InUiPhase()) ||
-        (inf_taa_fsr != nullptr && inf_taa_fsr->Enabled() && inf_taa_fsr->Active());
+        (FastUpscalerEnabled() && FastUpscalerInUiPhase()) ||
+        (FastInfTaaEnabled() && FastInfTaaActive() && !suppress_ui_phase_for_frame_start_);
     const u64 ui_trigger_vs = upscaler != nullptr ? upscaler->UiTriggerVs() : 0u;
-    const bool ui_scaled_session = upscaler != nullptr && upscaler->IsScaled();
+    const bool ui_scaled_session = FastUpscalerIsScaled();
     const u8 active_clip_space = static_cast<u8>(Regs().clipper_control.clip_space);
     GameVkDirect::PublishDrawEnv(
         instance, scheduler, pipeline_cache.GetProfile().sparse_page_shift,
@@ -2879,6 +3185,10 @@ bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_b
         for (const GameVkDirect::SpanByteRange& r : span.exact_read_ranges) {
             read_ranges.push_back({r.begin, r.end});
         }
+        if (!ready_overlaps && span.span_dedup_reads.active &&
+            V2ReadyReads::SpanDedupOverlapsRange(span.span_dedup_reads, dst, num_bytes)) {
+            ready_overlaps = true;
+        }
         if (!ready_overlaps) {
             for (const GameVkDirect::ReadyDrawReads& rr : span.ready_reads) {
                 if (rr.pipeline != nullptr &&
@@ -2904,15 +3214,19 @@ void Rasterizer::NoteUpscalerSpan(const GameVkDirect::RecordedSpan& span,
     // The span's draws replaced the inline walk that would have reported each of them: without
     // this the upscaler never runs its scene upscale at the first Ready UI draw, ui_phase stays
     // false, and ApplyTargetRedirect rolls the UI pass back to the guest buffer (HUD lost).
-    if (!upscaler->Enabled() || !InOrder()) {
+    if (!FastUpscalerEnabled() || !InOrder()) {
         return;
     }
+    const bool was_ui = upscaler->InUiPhase();
     for (const GameVkDirect::SpanUpscalerDraw& note : span.upscaler_draws) {
         if (note.pipeline == nullptr) {
             continue;
         }
         upscaler->OnDraw(note.pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                          ctx.cb_descs[0].first, ctx.db_desc.first, note.native_viewport);
+    }
+    if (upscaler->InUiPhase() != was_ui) {
+        RefreshFrameFastFlags();
     }
 }
 

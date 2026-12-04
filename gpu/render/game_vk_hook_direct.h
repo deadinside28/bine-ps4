@@ -40,6 +40,10 @@ void SetSkipNoopRtCloseForTest(int override_mode) noexcept; // -1 = env, 0 = off
 [[nodiscard]] bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target,
                                          u32 sdk) noexcept;
 [[nodiscard]] bool IsNoopSetDepthRenderTarget(const DcbStream& s, const u32* target) noexcept;
+void NoteStreamCbExtent(const DcbStream& s, u32 slot, u32 raw_extent) noexcept;
+void NoteStreamDbExtent(const DcbStream& s, u32 raw_extent) noexcept;
+[[nodiscard]] bool StreamCbExtentDiffers(const DcbStream& s, u32 slot, u32 raw_extent) noexcept;
+[[nodiscard]] bool StreamDbExtentDiffers(const DcbStream& s, u32 raw_extent) noexcept;
 
 // Lightweight test inspection hooks (implemented in game_vk_recorder.cpp) for unit tests.
 [[nodiscard]] DcbStream* FindThreadDcbStreamForTest(u64 dcb_ptr) noexcept;

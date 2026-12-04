@@ -246,6 +246,10 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
         flags |= u64(profile->supports_amd_shader_explicit_vertex_parameter) << 17;
         flags |= u64(profile->supports_fragment_shader_barycentric) << 18;
     }
+    flags |= u64(bb_env_on("BB_V2_BRANCHLESS_TABLE_LOAD") != 0) << 19;
+    flags |= u64(bb_env_on("BB_V2_READONLY_SSBO_DECOR") != 0) << 20;
+    flags |= u64(bb_env_on("BB_V2_SINK_BDA_ADDR") != 0) << 21;
+    flags |= u64(bb_env_on("BB_V2_SCOPED_LOCAL_BALLOT") != 0) << 22;
     return flags;
 }
 

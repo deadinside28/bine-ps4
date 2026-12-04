@@ -5,6 +5,7 @@
 #include "render/pass_deps.h"
 #include "render/pass_journal.h"
 #include "render/target_view_directory.h"
+#include "render/worker_command_stream.h"
 #include "gnm_lib/bbport_gnm_census.h"
 #include "shim/bb_env.h"
 #include "textures/image_spares.h"
@@ -56,8 +57,54 @@ TextureCache::TextureCache(const Vulkan::Instance& bine_instance, Vulkan::Schedu
 
 TextureCache::~TextureCache() {
     Vulkan::Wave5::GlobalTargetViewDirectory().Clear();
+    Vulkan::GameVkDirect::GlobalAttachmentContentsTracker().Clear();
+    image_defined_states_.clear();
     ImageSpares::Stop();
     HostImage::TrimRecycled(0);
+}
+
+bool TextureCache::HasDefinedContents(ImageId bine_imageId) const noexcept {
+    if (!slot_images.is_allocated(bine_imageId)) {
+        return true;
+    }
+    const Image& bine_image = slot_images[bine_imageId];
+    return Vulkan::GameVkDirect::GlobalAttachmentContentsTracker().HasImageDefinedContents(
+        bine_image.image_uid);
+}
+
+void TextureCache::SetDefinedContents(ImageId bine_imageId, bool bine_hasDefined) noexcept {
+    if (!slot_images.is_allocated(bine_imageId)) {
+        return;
+    }
+    const Image& bine_image = slot_images[bine_imageId];
+    if (bine_imageId.index >= image_defined_states_.size()) {
+        image_defined_states_.resize(static_cast<std::size_t>(bine_imageId.index) + 64u);
+    }
+    image_defined_states_[bine_imageId.index] = ImageDefinedState{
+        .image_uid = bine_image.image_uid,
+        .has_defined_contents = bine_hasDefined,
+    };
+    Vulkan::GameVkDirect::GlobalAttachmentContentsTracker().SetImageDefinedContents(
+        bine_image.image_uid, bine_image.info.guest_address, bine_image.info.guest_size,
+        bine_hasDefined);
+}
+
+void TextureCache::InvalidateDefinedContentsRange(VAddr bine_addr, size_t bine_size) {
+    if (bine_addr == 0 || bine_size == 0) {
+        return;
+    }
+    const VAddr bine_rangeEnd =
+        (bine_size > ~VAddr{0} - bine_addr) ? ~VAddr{0} : (bine_addr + bine_size);
+    std::scoped_lock bine_lk{mutex};
+    ForEachImageInRegion(bine_addr, bine_size, [&](ImageId bine_id, Image& bine_img) {
+        const VAddr bine_start = bine_img.info.guest_address;
+        const VAddr bine_end = bine_start + bine_img.info.guest_size;
+        if (bine_addr <= bine_start && bine_end <= bine_rangeEnd) {
+            SetDefinedContents(bine_id, false);
+        }
+    });
+    Vulkan::GameVkDirect::GlobalAttachmentContentsTracker().InvalidateFullRange(bine_addr,
+                                                                                bine_size);
 }
 
 void TextureCache::PublishTargetViewForImage(const Image& bine_image, const ImageDesc& bine_desc,
@@ -97,6 +144,7 @@ void TextureCache::PublishTargetViewForImage(const Image& bine_image, const Imag
 }
 
 void TextureCache::InvalidateTargetViewForImage(const Image& bine_image) noexcept {
+    Vulkan::GameVkDirect::GlobalAttachmentContentsTracker().EvictImage(bine_image.image_uid);
     const u64 bine_begin = bine_image.info.guest_address;
     if (bine_begin == 0) {
         return;
@@ -199,6 +247,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& bine_info) {
     }
     const ImageId bine_id = slot_images.insert(instance, runtime, slot_image_views, bine_info);
     RegisterImage(bine_id);
+    SetDefinedContents(bine_id, false);
     return bine_id;
 }
 
@@ -410,6 +459,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& bine_requested, Bindi
     // A depth buffer made from another image is not cleared on first use.
     bine_image.info.meta_info.htile_clear_mask = 0;
     runtime.CopyColorAndDepth(&bine_cached, &bine_image);
+    SetDefinedContents(bine_newId, true);
     FreeImage(bine_cacheId);
     return bine_newId;
 }
@@ -520,6 +570,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
                     }
                 }
                 runtime.CopyMip(&bine_cached, &bine_merged, bine_mip, bine_slice);
+                SetDefinedContents(bine_mergedId, true);
                 FreeImage(bine_cacheId);
             }
         }
@@ -542,6 +593,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& bine_info, ImageId bine_image
     bine_image.suppress_replacement = true;
     RefreshImage(bine_image);
     runtime.CopyImage(&bine_source, &bine_image);
+    SetDefinedContents(bine_newId, true);
     bine_image.suppress_replacement = false;
     if (bine_source.BindingState().is_bound || bine_source.BindingState().is_target) {
         bine_source.BindingState().needs_rebind = 1;
@@ -670,6 +722,10 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
     if (bine_refresh) {
         UpdateImage(bine_imageId, bine_wholeChain);
     }
+    if (bine_desc.type == BindingType::Storage || bine_image.HasReplacement() ||
+        bine_image.GetStateLayout() != vk::ImageLayout::eUndefined) {
+        SetDefinedContents(bine_imageId, true);
+    }
     // A mod file edited while the game runs: reload it on the next bind (the generation moves in
     // the 0.5 s poll), then the following draws sample the new data.
     if (bine_image.HasReplacement() &&
@@ -745,6 +801,11 @@ ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc&
         bine_image.info.meta_info.fmask_addr = bine_fmask;
     }
     ImageView& bine_view = bine_image.FindView(bine_desc.view_info, false);
+    if (bine_view.image_view) {
+        Vulkan::GameVkDirect::GlobalAttachmentContentsTracker().BindTargetView(
+            *bine_view.image_view, bine_image.image_uid, bine_image.info.guest_address,
+            bine_image.info.guest_size);
+    }
     PublishTargetViewForImage(bine_image, bine_desc, bine_view, false);
     return bine_view;
 }
@@ -799,6 +860,11 @@ ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& 
         bine_stencil.AssociateDepth(bine_imageId, bine_image.image_uid);
     }
     ImageView& bine_view = bine_image.FindView(bine_desc.view_info, false);
+    if (bine_view.image_view) {
+        Vulkan::GameVkDirect::GlobalAttachmentContentsTracker().BindTargetView(
+            *bine_view.image_view, bine_image.image_uid, bine_image.info.guest_address,
+            bine_image.info.guest_size);
+    }
     PublishTargetViewForImage(bine_image, bine_desc, bine_view, true);
     return bine_view;
 }

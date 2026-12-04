@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __cplusplus
+#include <atomic>
+#endif
+
 #ifndef _WIN32
 /* The preset writes its switches with setenv. A strict C translation unit (no _GNU_SOURCE) gets
  * no declaration from glibc's stdlib.h; this one is the same as glibc's. */
@@ -452,6 +456,73 @@ BB_ENV_INLINE int bb_env_cached_bool(const char* name, int default_value) {
     }
     return default_value;
 }
+
+#ifdef __cplusplus
+namespace bb_env_detail {
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline bool cached_bool_slow(std::atomic<uint64_t>& slot, const char* name,
+                             bool default_val) noexcept {
+#ifndef _WIN32
+    BbEnvCacheState* const st = bb_env_cache_state();
+    if (__builtin_expect(__atomic_load_n(&st->init_state, __ATOMIC_ACQUIRE) < 2, 0)) {
+        (void)bb_env_cached_get(name);
+    }
+    const uint32_t ep_before = __atomic_load_n(&st->manual_epoch, __ATOMIC_ACQUIRE);
+    const bool val = bb_env_cached_bool(name, default_val ? 1 : 0) != 0;
+    const int cur_state = __atomic_load_n(&st->init_state, __ATOMIC_ACQUIRE);
+    const uint32_t ep_after = __atomic_load_n(&st->manual_epoch, __ATOMIC_ACQUIRE);
+    const uint32_t tag = ep_after + 1u;
+    if (__builtin_expect(cur_state == 2 && ep_before == ep_after && tag != 0u, 1)) {
+        const uint64_t packed = (static_cast<uint64_t>(tag) << 32) | (val ? 1ULL : 0ULL);
+        slot.store(packed, std::memory_order_relaxed);
+    }
+    return val;
+#else
+    const bool val = bb_env_cached_bool(name, default_val ? 1 : 0) != 0;
+    slot.store((1ULL << 32) | (val ? 1ULL : 0ULL), std::memory_order_relaxed);
+    return val;
+#endif
+}
+
+inline bool cached_bool_fast(std::atomic<uint64_t>& slot, const char* name,
+                             bool default_val) noexcept {
+#ifndef _WIN32
+    const uint64_t word = slot.load(std::memory_order_relaxed);
+    const uint32_t cur_ep =
+        __atomic_load_n(&bb_env_cache_state()->manual_epoch, __ATOMIC_RELAXED);
+    const uint32_t want_tag = cur_ep + 1u;
+    if (__builtin_expect(want_tag != 0u && static_cast<uint32_t>(word >> 32) == want_tag, 1)) {
+        return (word & 1ULL) != 0ULL;
+    }
+    return cached_bool_slow(slot, name, default_val);
+#else
+    const uint64_t word = slot.load(std::memory_order_relaxed);
+    if (__builtin_expect(static_cast<uint32_t>(word >> 32) == 1u, 1)) {
+        return (word & 1ULL) != 0ULL;
+    }
+    return cached_bool_slow(slot, name, default_val);
+#endif
+}
+
+} // namespace bb_env_detail
+
+/// Lock-free per-call-site boolean environment switch cache in the translation layer:
+/// `[63:32] = manual_epoch + 1`, `[0] = bool_val`.
+/// Hot path performs 1 relaxed load of the static atomic slot and compares against `manual_epoch`
+/// (0 `strlen`, 0 FNV-1a, 0 TLS, 100% compatible with `bb_env_invalidate_cache()`).
+#define BB_ENV_CACHED_BOOL(name_literal, default_val)                                          \
+    ([]() noexcept -> bool {                                                                   \
+        static std::atomic<uint64_t> bb_env_bool_slot_{0ULL};                                  \
+        return ::bb_env_detail::cached_bool_fast(bb_env_bool_slot_, (name_literal ""),         \
+                                                 static_cast<bool>(default_val));              \
+    }())
+#else
+#define BB_ENV_CACHED_BOOL(name_literal, default_val)                                          \
+    (bb_env_cached_bool((name_literal ""), (default_val) ? 1 : 0) != 0)
+#endif
 
 BB_ENV_INLINE long long bb_env_cached_int(const char* name, long long fallback) {
     const char* v = bb_env_cached_get(name);

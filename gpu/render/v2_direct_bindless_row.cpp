@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_direct_bindless_row.h"
+#ifndef BINE_DIRECT_BINDLESS_STANDALONE_TEST
+#include "render/worker_command_stream.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -329,10 +332,18 @@ void WriteCachedRowToDestination(const CachedDirectRow& entry, u32 arena_slot,
     // 2. Copy active core tail [512 .. core_end_bytes) (vs_ud, ps_ud, image_index, sampler_index, pull).
     const u16 core_len = entry.core_end_bytes - 512u;
     std::memcpy(dst + 512u, entry.data.data() + 512u, core_len);
-    if (prev_core_end > entry.core_end_bytes) {
-        const u16 zero_end = std::min<u16>(prev_core_end, 1024u);
-        std::memset(dst + entry.core_end_bytes, 0, zero_end - entry.core_end_bytes);
+    const u16 core_limit = static_cast<u16>(
+        std::min<u32>(Shader::AbiV2::ReadyGpuRowExtOffset(false), row_bytes));
+    if (!prev_init || prev_core_end > entry.core_end_bytes) {
+        const u16 zero_end = !prev_init ? core_limit : std::min<u16>(prev_core_end, core_limit);
+        if (zero_end > entry.core_end_bytes) {
+            std::memset(dst + entry.core_end_bytes, 0, zero_end - entry.core_end_bytes);
+        }
     }
+    // Always clear motion_param (offset 960, above pull[16]): for UI/non-motion shaders this word
+    // carries the UI-edge parameter, and a reused arena slot written earlier by WriteInputMotionParam
+    // or HostPrep would otherwise retain stale non-zero bytes and clip HUD quads in half.
+    dst_ready_row->motion_param = 0u;
 
     // 3. Copy optional active ReadyFlatExtArgs [1024 .. 1024 + ext_active_bytes).
     if (entry.nested_srt && row_bytes > 1024u) {
@@ -977,10 +988,7 @@ bool ConsumePendingHostRowWritesForBatch(u64 batch_tick) noexcept {
         return false;
     }
     if (batch_tick != 0u) {
-        const u64 prev = g_last_barrier_tick.exchange(batch_tick, std::memory_order_acq_rel);
-        if (prev == batch_tick) {
-            return false;
-        }
+        g_last_barrier_tick.store(batch_tick, std::memory_order_release);
     }
     g_stats.host_barriers_emitted.fetch_add(1ull, std::memory_order_relaxed);
     return true;
@@ -1004,6 +1012,19 @@ void EnsurePrimaryPrologueBarrier(vk::CommandBuffer prologue_cmd) noexcept {
     }
     EmitHostWriteBarrier(prologue_cmd, false);
     g_stats.host_barriers_emitted.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+bool EnsurePrimaryPrologueBarrier(GameVkDirect::WorkerCommandStream& stream) noexcept {
+#ifndef BINE_DIRECT_BINDLESS_STANDALONE_TEST
+    if (!GameVkDirect::EnsurePrimaryStreamHostBarrier(stream)) {
+        return false;
+    }
+    g_stats.host_barriers_emitted.fetch_add(1ull, std::memory_order_relaxed);
+    return true;
+#else
+    (void)stream;
+    return false;
+#endif
 }
 
 void FlushBatchHostWriteBarrier(Scheduler* scheduler, u64 tick) noexcept {

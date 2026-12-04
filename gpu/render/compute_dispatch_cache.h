@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -361,11 +362,45 @@ public:
                                                  std::span<const CachedBufferInfo> buf_infos,
                                                  std::span<const CachedImageInfo> img_infos) noexcept;
 
+    struct PublishedComputeProgram {
+        VAddr cs_pgm_addr = 0;
+        u64 code_bytes = 0;
+        CodeEpochStamp code_stamp{};
+        u64 fallback_chunk_stamp = 0;
+        bool has_fallback_chunk_stamp = false;
+        const void* pipeline_key = nullptr;
+        u64 vk_pipeline = 0;
+        u64 vk_layout = 0;
+        u16 descriptor_ud_mask = 0xFFFFu;
+        u64 relevant_ud_hash = 0;
+        u32 max_push_descriptors = 0;
+        bool uses_push_descriptors = false;
+        bool valid = false;
+    };
+
     /// Looks up a matching valid entry for `(pipeline_key, user_data)` whose buffer/texture
     /// generations match. Caller must still validate `srt_roots` and `bound_images` live state.
     [[nodiscard]] Entry* Lookup(const void* pipeline_key, const std::array<u32, 16>& user_data,
                                 u64 buffer_binding_gen, u64 texture_registry_gen,
                                 u64 texture_sampler_epoch) noexcept;
+
+    /// Thread-safe snapshot lookup for worker threads recording `BB_PRIMARY_STREAM_COMPUTE=1`.
+    [[nodiscard]] bool LookupSnapshot(const void* pipeline_key,
+                                      const std::array<u32, 16>& user_data,
+                                      u64 buffer_binding_gen, u64 texture_registry_gen,
+                                      u64 texture_sampler_epoch, Entry& out_entry) noexcept;
+
+    /// Publishes a compiled compute pipeline's metadata so worker threads can resolve
+    /// `(cs_pgm_addr, cs_user_data)` without locking `PipelineCache`.
+    void PublishComputeProgram(const PublishedComputeProgram& prog) noexcept;
+
+    [[nodiscard]] bool LookupPublishedProgram(VAddr cs_pgm_addr,
+                                              const std::array<u32, 16>& user_data,
+                                              PublishedComputeProgram& out_prog) const noexcept;
+
+    [[nodiscard]] std::unique_lock<std::mutex> Lock() const noexcept {
+        return std::unique_lock<std::mutex>{cache_mutex_};
+    }
 
     /// Applies partial inline scalar push-constant updates to `entry` for any changed slots in
     /// `changed_ud_mask & entry.scalar_ud_mask` without invalidating set-0 descriptors.
@@ -454,6 +489,10 @@ private:
     u64 last_layout_token = 0;
     u64 last_set0_hash = 0;
     u32 dispatches_since_kick = 0;
+
+    static constexpr u32 kPublishedPrograms = 64;
+    mutable std::mutex cache_mutex_{};
+    std::array<PublishedComputeProgram, kPublishedPrograms> published_programs_{};
 
     CsDirtyTracker dirty_tracker{};
     CopySummaryScratch copy_scratch{};

@@ -39,9 +39,250 @@ class PrimaryFixupPool;
 [[nodiscard]] bool PrimaryStreamComputeEnabled() noexcept;
 [[nodiscard]] bool PrimaryPoolBatchedEnabled() noexcept;
 
-/// Re-reads BB_PRIMARY_WORKER_STREAMS, BB_PRIMARY_STREAM_COMPUTE, and BB_PRIMARY_POOL_BATCHED
-/// after environment changes in standalone unit tests (calling bb_env_invalidate_cache() first).
+/// Wave 8 Task 3 opt-in switches (all default =0 in the translation layer).
+[[nodiscard]] bool VkReadonlyStoreNoneEnabled() noexcept;
+[[nodiscard]] bool VkNarrowBarriersEnabled() noexcept;
+[[nodiscard]] bool VkPreserveDccEnabled() noexcept;
+
+/// Re-reads primary stream and Wave 8 Vulkan barrier/DCC/store-op switches after environment
+/// changes in standalone unit tests (calling bb_env_invalidate_cache() first).
 void RefreshPrimaryStreamEnvForTest() noexcept;
+
+struct DepthStencilStoreOps {
+    vk::AttachmentStoreOp depth = vk::AttachmentStoreOp::eStore;
+    vk::AttachmentStoreOp stencil = vk::AttachmentStoreOp::eStore;
+};
+
+/// Selects depth and stencil storeOp across all 4 read-only / read-write layout combinations when
+/// BB_VK_READONLY_STORE_NONE is enabled.
+[[nodiscard]] constexpr DepthStencilStoreOps SelectDepthStencilStoreOps(
+    vk::ImageLayout layout, bool readonly_store_none_enabled) noexcept {
+    if (!readonly_store_none_enabled) {
+        return {};
+    }
+    switch (layout) {
+    case vk::ImageLayout::eDepthStencilReadOnlyOptimal:
+    case vk::ImageLayout::eDepthReadOnlyOptimal:
+    case vk::ImageLayout::eStencilReadOnlyOptimal:
+        return {.depth = vk::AttachmentStoreOp::eNone, .stencil = vk::AttachmentStoreOp::eNone};
+    case vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal:
+        return {.depth = vk::AttachmentStoreOp::eNone, .stencil = vk::AttachmentStoreOp::eStore};
+    case vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal:
+        return {.depth = vk::AttachmentStoreOp::eStore, .stencil = vk::AttachmentStoreOp::eNone};
+    default:
+        return {.depth = vk::AttachmentStoreOp::eStore, .stencil = vk::AttachmentStoreOp::eStore};
+    }
+}
+
+[[nodiscard]] constexpr bool IsColorAttachmentWritableInLayout(vk::ImageLayout layout) noexcept {
+    return layout == vk::ImageLayout::eColorAttachmentOptimal ||
+           layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT ||
+           layout == vk::ImageLayout::eGeneral;
+}
+
+[[nodiscard]] constexpr bool IsDepthAspectWritableInLayout(vk::ImageLayout layout) noexcept {
+    return layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
+           layout == vk::ImageLayout::eDepthAttachmentOptimal ||
+           layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal ||
+           layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT ||
+           layout == vk::ImageLayout::eGeneral;
+}
+
+[[nodiscard]] constexpr bool IsStencilAspectWritableInLayout(vk::ImageLayout layout) noexcept {
+    return layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
+           layout == vk::ImageLayout::eStencilAttachmentOptimal ||
+           layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal ||
+           layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT ||
+           layout == vk::ImageLayout::eGeneral;
+}
+
+/// Selects Dynamic Rendering loadOp, allowing eDontCare strictly only when has_defined_contents is
+/// proven false on a non-resuming writable attachment aspect.
+[[nodiscard]] constexpr vk::AttachmentLoadOp SelectAttachmentLoadOp(
+    bool is_clear, bool is_resuming, bool has_defined_contents, bool aspect_writable_in_layout,
+    bool readonly_store_none_enabled) noexcept {
+    if (is_clear && !is_resuming) {
+        return vk::AttachmentLoadOp::eClear;
+    }
+    if (readonly_store_none_enabled && !is_resuming && aspect_writable_in_layout &&
+        !has_defined_contents) {
+        return vk::AttachmentLoadOp::eDontCare;
+    }
+    return vk::AttachmentLoadOp::eLoad;
+}
+
+/// Zero-TLS lock-free attachment contents tracker bridging TextureCache image creation / full-range
+/// invalidation to Scheduler::BeginRendering and BuiltRenderingInfo::Build. Any unknown or evicted
+/// view returns has_defined_contents == true (fail-safe eLoad).
+class AttachmentContentsTracker {
+public:
+    static constexpr std::size_t kNumSets = 256;
+    static constexpr std::size_t kWays = 4;
+
+    void RegisterImageCreated(u64 image_uid, u64 guest_addr, u64 guest_size) noexcept;
+    void SetImageDefinedContents(u64 image_uid, u64 guest_addr, u64 guest_size,
+                                 bool has_defined_contents) noexcept;
+    void BindTargetView(vk::ImageView view, u64 image_uid, u64 guest_addr,
+                        u64 guest_size) noexcept;
+    void BindTargetViewWithState(vk::ImageView view, u64 image_uid, u64 guest_addr,
+                                 u64 guest_size, bool has_defined_contents) noexcept;
+    void InvalidateFullRange(u64 addr, u64 size) noexcept;
+    void EvictImage(u64 image_uid) noexcept;
+    void Clear() noexcept;
+
+    [[nodiscard]] bool HasImageDefinedContents(u64 image_uid) const noexcept;
+    [[nodiscard]] bool HasViewDefinedContents(vk::ImageView view) const noexcept;
+
+    /// Atomically queries `has_defined_contents` for `view` and, when `mark_defined_after` is true,
+    /// marks the underlying image as holding defined contents for subsequent passes.
+    [[nodiscard]] bool ConsumeViewDefinedContents(vk::ImageView view,
+                                                  bool mark_defined_after) noexcept;
+
+private:
+    struct ImageSlot {
+        u64 image_uid = 0;
+        u64 guest_addr = 0;
+        u64 guest_size = 0;
+        u64 stamp = 0;
+        bool has_defined_contents = true;
+    };
+
+    struct ViewSlot {
+        VkImageView view = nullptr;
+        u64 image_uid = 0;
+        u64 stamp = 0;
+    };
+
+    struct alignas(64) ImageSet {
+        mutable std::atomic<u8> lock{0};
+        std::array<ImageSlot, kWays> ways{};
+    };
+
+    struct alignas(64) ViewSet {
+        mutable std::atomic<u8> lock{0};
+        std::array<ViewSlot, kWays> ways{};
+    };
+
+    std::atomic<u64> clock_{1};
+    std::array<ImageSet, kNumSets> img_sets_{};
+    std::array<ViewSet, kNumSets> view_sets_{};
+};
+
+[[nodiscard]] AttachmentContentsTracker& GlobalAttachmentContentsTracker() noexcept;
+
+/// Exact pre-pass / post-compute synchronization barrier replacing eAllCommands -> eAllCommands
+/// in EmitDirectPreBarrierAndEnd, PassPrelude, and EmitCachedComputeCommands.
+[[nodiscard]] constexpr vk::MemoryBarrier2 MakeNarrowPrePassBarrier() noexcept {
+    vk::MemoryBarrier2 b{};
+    b.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                     vk::PipelineStageFlagBits2::eTransfer;
+    b.srcAccessMask = vk::AccessFlagBits2::eShaderWrite |
+                      vk::AccessFlagBits2::eTransferWrite;
+    b.dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect |
+                     vk::PipelineStageFlagBits2::eVertexInput |
+                     vk::PipelineStageFlagBits2::eVertexShader |
+                     vk::PipelineStageFlagBits2::eFragmentShader |
+                     vk::PipelineStageFlagBits2::eComputeShader;
+    b.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+                      vk::AccessFlagBits2::eIndexRead |
+                      vk::AccessFlagBits2::eVertexAttributeRead |
+                      vk::AccessFlagBits2::eShaderRead;
+    return b;
+}
+
+/// Narrows the swapchain `image_acquired` binary wait semaphore (wait_index == 0, wait_value == 0
+/// on Present submissions) to eColorAttachmentOutput | eAllTransfer under BB_VK_NARROW_BARRIERS.
+[[nodiscard]] constexpr vk::PipelineStageFlags2 SelectSubmitWaitStageMask(
+    bool is_present_submit, u32 wait_index, u64 wait_value,
+    bool narrow_barriers_enabled) noexcept {
+    if (narrow_barriers_enabled && is_present_submit && wait_index == 0 && wait_value == 0) {
+        return vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+               vk::PipelineStageFlagBits2::eAllTransfer;
+    }
+    return vk::PipelineStageFlagBits2::eAllCommands;
+}
+
+[[nodiscard]] constexpr bool IsReadOnlyDepthStencilLayout(vk::ImageLayout layout) noexcept {
+    return layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+           layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+           layout == vk::ImageLayout::eStencilReadOnlyOptimal;
+}
+
+/// Returns strictly eDepthStencilAttachmentRead (no Write bit) for read-only depth/stencil layouts
+/// under BB_VK_NARROW_BARRIERS so RADV avoids false WAW HTILE flushes across read-only passes.
+[[nodiscard]] constexpr vk::AccessFlags2 SelectDepthAttachmentTransitAccess(
+    vk::ImageLayout layout, bool narrow_barriers_enabled) noexcept {
+    if (narrow_barriers_enabled && IsReadOnlyDepthStencilLayout(layout)) {
+        return vk::AccessFlagBits2::eDepthStencilAttachmentRead;
+    }
+    return vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+           vk::AccessFlagBits2::eDepthStencilAttachmentRead;
+}
+
+/// Returns true only when a compute image binding requires a global memory barrier (storage writes
+/// or general layout), skipping global barriers on read-only eShaderReadOnlyOptimal / read-only
+/// depth bindings.
+[[nodiscard]] constexpr bool ComputeImageBindingNeedsGlobalBarrier(
+    vk::ImageLayout expected_layout, bool is_storage_write,
+    bool narrow_barriers_enabled) noexcept {
+    if (is_storage_write) {
+        return true;
+    }
+    if (narrow_barriers_enabled &&
+        (expected_layout == vk::ImageLayout::eShaderReadOnlyOptimal ||
+         IsReadOnlyDepthStencilLayout(expected_layout))) {
+        return false;
+    }
+    return expected_layout == vk::ImageLayout::eGeneral;
+}
+
+/// Checks whether a read-only sampled image is already in a compute-visible read state without
+/// requiring its recorded stage mask to be widened to eAllCommands under BB_VK_NARROW_BARRIERS.
+[[nodiscard]] constexpr bool IsComputeSampledReadStateReady(
+    vk::ImageLayout current_layout, vk::ImageLayout expected_layout,
+    vk::AccessFlags2 current_access, vk::PipelineStageFlags2 current_stage,
+    bool subresources_split, bool narrow_barriers_enabled) noexcept {
+    if (subresources_split || current_layout != expected_layout ||
+        current_access != vk::AccessFlagBits2::eShaderRead) {
+        return false;
+    }
+    if (!narrow_barriers_enabled) {
+        return current_stage == vk::PipelineStageFlagBits2::eAllCommands;
+    }
+    constexpr vk::PipelineStageFlags2 kComputeReadyStages =
+        vk::PipelineStageFlagBits2::eComputeShader |
+        vk::PipelineStageFlagBits2::eAllCommands;
+    return bool(current_stage & kComputeReadyStages);
+}
+
+/// Checks whether a presenter frame dump trigger or UAV mod pass requires Frame::image in eGeneral.
+[[nodiscard]] bool PresentFrameDumpOrUavActive(bool mod_uav_access = false) noexcept;
+
+[[nodiscard]] constexpr vk::ImageLayout SelectPresentFrameLayout(
+    bool preserve_dcc_enabled, bool dump_or_uav_active) noexcept {
+    return (preserve_dcc_enabled && !dump_or_uav_active)
+               ? vk::ImageLayout::eTransferSrcOptimal
+               : vk::ImageLayout::eGeneral;
+}
+
+[[nodiscard]] constexpr vk::ImageMemoryBarrier2 MakePresentFrameReadBarrier(
+    vk::Image image, const vk::ImageSubresourceRange& range, bool preserve_dcc_enabled,
+    bool dump_or_uav_active) noexcept {
+    vk::ImageMemoryBarrier2 b{};
+    b.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+    b.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite;
+    b.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
+    b.image = image;
+    b.subresourceRange = range;
+    if (preserve_dcc_enabled && !dump_or_uav_active) {
+        b.dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer;
+        b.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+        b.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+    } else {
+        b.newLayout = vk::ImageLayout::eGeneral;
+    }
+    return b;
+}
 
 /// Self-contained GCN -> Vulkan render-target format translation matching GcnToVk::TrySurfaceFormat
 /// and GcnToVk::TryDepthFormat so worker threads and standalone tests resolve TargetViewDirectory
@@ -329,6 +570,11 @@ bool BeginPrimaryStreamRendering(WorkerCommandStream& stream,
 /// or call `main_cb.end()`.
 bool SealPrimaryStreamPassAndFixups(WorkerCommandStream& stream) noexcept;
 
+/// Ensures `stream.prologue_cb` is begun, marked hoistable (unless a non-hoistable prologue op
+/// already ran), and records a `HOST_WRITE -> ALL_GRAPHICS_SHADER_READ` memory barrier so host-built
+/// `ReadyGpuDrawRow` slots are visible before `stream.main_cb` executes in `plan.submit_order`.
+[[nodiscard]] bool EnsurePrimaryStreamHostBarrier(WorkerCommandStream& stream) noexcept;
+
 /// Clean callback hooks connecting Task 2 (`GlobalTargetViewDirectory()` and `WorkerInlineOpsState`)
 /// to primary worker stream recording.
 struct PrimaryComputeContext {
@@ -339,6 +585,7 @@ struct PrimaryComputeContext {
     u64 buffer_binding_gen = 0;
     u64 texture_registry_gen = 0;
     u64 texture_sampler_epoch = 0;
+    u64 image_state_epoch = 0;
     bool uses_push_descriptors = true;
     u32 max_push_descriptors = 32;
 };
@@ -386,6 +633,7 @@ struct PrimaryStreamWave5HookState {
     const vk::detail::DispatchLoaderDynamic* dld = nullptr;
     bool has_buffer_marker2 = false;
     bool defer_ambiguous_readonly_stencil = false;
+    void* rasterizer_ctx = nullptr;
 };
 
 inline void QueuePrimaryStreamPrologueDma(WorkerCommandStream& stream,

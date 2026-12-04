@@ -68,14 +68,52 @@ vk::Rect2D Letterbox(vk::Extent2D bine_frame, vk::Extent2D bine_target) {
     return {{s32(bine_target.width - bine_size.width) / 2, s32(bine_target.height - bine_size.height) / 2}, bine_size};
 }
 
-/// BB_FRAMES_AHEAD (default 1): how many guest frames the command processor thread may run
-/// ahead of the GPU (0: unbounded).
+bool PacingOverlapEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = bb_env_on("BB_PACING_OVERLAP") != 0;
+    cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+bool PresentDirectPathEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = bb_env_on("BB_PRESENT_DIRECT_PATH") != 0;
+    cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+/// BB_FRAMES_AHEAD (default 1, or 2 under BB_PACING_OVERLAP=1 when LowLatency is inactive):
+/// how many guest frames the command processor thread may run ahead of the GPU (0: unbounded).
 u32 FramesAhead() {
-    static const u32 bine_value = [] {
+    static std::atomic<u64> cached_env{0};
+    const u32 ep = bb_env_cache_epoch();
+    u64 cur = cached_env.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) != ep || (cur & (1ull << 31)) == 0ull) {
         const char* bine_env = bb_env("BB_FRAMES_AHEAD");
-        return bine_env ? u32(std::max(0, std::atoi(bine_env))) : 1u;
-    }();
-    return bine_value;
+        const u32 explicit_flag = bine_env != nullptr ? (1u << 30) : 0u;
+        const u32 parsed = bine_env != nullptr ? u32(std::max(0, std::atoi(bine_env))) : 0u;
+        cur = (static_cast<u64>(ep) << 32) | (1ull << 31) | explicit_flag | (parsed & 0x3FFFFFFFu);
+        cached_env.store(cur, std::memory_order_relaxed);
+    }
+    if ((cur & (1ull << 30)) != 0ull) {
+        return static_cast<u32>(cur & 0x3FFFFFFFu);
+    }
+    if (PacingOverlapEnabled() && !LowLatency::Get().Available()) {
+        return 2u;
+    }
+    return 1u;
 }
 
 void WaitFence(vk::Device bine_device, vk::Fence bine_fence) {
@@ -213,12 +251,35 @@ void Presenter::RecreateFrame(Frame& bine_frame, u32 bine_width, u32 bine_height
         .subresourceRange = ColorRange,
     }));
     SetObjectName(bine_device, bine_frame.image, "frame {}", bine_frame.id);
-    // Mod passes' scratch images: the encode target and the ping-pong partner.
+    // Frame generation's frames (made with the first ones generated: most sessions never need
+    // them).
+    DestroyInterpolated(bine_frame);
+    bine_frame.width = bine_width;
+    bine_frame.height = bine_height;
+    bine_frame.is_hdr = swapchain.GetHDR();
+    if (!PresentDirectPathEnabled()) {
+        EnsurePostImages(bine_frame);
+    }
+}
+
+void Presenter::EnsurePostImages(Frame& bine_frame) {
+    if (bine_frame.post_image[0] && bine_frame.post_image[1]) {
+        return;
+    }
+    const vk::Device bine_device = instance.GetDevice();
+    const vk::Format bine_format = swapchain.GetSurfaceFormat().format;
+    const VmaAllocationCreateInfo bine_allocInfo{
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+    };
     for (u32 bine_i = 0; bine_i < Frame::MaxPostImages; ++bine_i) {
+        if (bine_frame.post_image[bine_i]) {
+            continue;
+        }
         const VkImageCreateInfo bine_postInfo = vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
             .format = bine_format,
-            .extent = {bine_width, bine_height, 1},
+            .extent = {bine_frame.width, bine_frame.height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
@@ -239,12 +300,6 @@ void Presenter::RecreateFrame(Frame& bine_frame, u32 bine_width, u32 bine_height
         }));
         SetObjectName(bine_device, bine_frame.post_image[bine_i], "frame {} mod pass {}", bine_frame.id, bine_i);
     }
-    // Frame generation's frames (made with the first ones generated: most sessions never need
-    // them).
-    DestroyInterpolated(bine_frame);
-    bine_frame.width = bine_width;
-    bine_frame.height = bine_height;
-    bine_frame.is_hdr = swapchain.GetHDR();
 }
 
 Frame* Presenter::GetRenderFrame() {
@@ -281,6 +336,18 @@ void Presenter::ReleaseFrame(Frame* bine_frame) {
 Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& bine_attribute,
                                VAddr bine_cpuAddress) {
     BbTimeline::Note(BbTimeline::PipeTask, 4, draw_scheduler.CurrentTick());
+    if (PacingOverlapEnabled()) {
+        if (const u32 bine_ahead = FramesAhead()) {
+            while (recent_frame_ticks.size() >= bine_ahead) {
+                const u64 bine_tick = recent_frame_ticks.front();
+                recent_frame_ticks.pop_front();
+                BbStats::WaitTimer bine_timer{BbStats::present_wait_ns};
+                draw_scheduler.Wait(bine_tick);
+            }
+        } else {
+            recent_frame_ticks.clear();
+        }
+    }
     // Scaled upscaler presets: the output-size display buffer drawn by the port.
     TemporalUpscaler::Display bine_display{};
     auto& bine_upscaler = rasterizer->GetUpscaler();
@@ -368,6 +435,9 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& bine_attr
     // the plain encode path below is unchanged.
     ModPasses::PassList bine_modFrame =
         mod_passes.BeginFrame(swapchain.GetSurfaceFormat().format);
+    if (!bine_modFrame.empty()) {
+        EnsurePostImages(*bine_frame);
+    }
     // Numbered here, in command order; marked where the commands are recorded.
     const u32 bine_stream = draw_scheduler.CrumbStream();
     const u32 bine_crumb = Breadcrumbs::Enabled()
@@ -439,16 +509,13 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& bine_attr
                 }
             }
         }
-        // Read by the present blit (or a dump) in the general layout, after a semaphore wait.
-        const vk::ImageMemoryBarrier2 bine_toGeneral{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .image = bine_frame->image,
-            .subresourceRange = ColorRange,
-        };
-        bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toGeneral});
+        // Read by the present blit in eTransferSrcOptimal when preserving DCC, or eGeneral for dumps/UAV.
+        const vk::ImageMemoryBarrier2 bine_toPresentRead =
+            GameVkDirect::MakePresentFrameReadBarrier(
+                bine_frame->image, ColorRange, GameVkDirect::VkPreserveDccEnabled(),
+                GameVkDirect::PresentFrameDumpOrUavActive());
+        bine_cmdbuf.pipelineBarrier2(
+            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &bine_toPresentRead});
         if (bine_crumb) {
             Breadcrumbs::Mark(bine_cmdbuf, bine_stream, bine_crumb, true);
         }
@@ -511,12 +578,16 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& bine_attr
     // resource ran out, so flips (and the guest's frame timing) came in bursts.
     if (const u32 bine_ahead = FramesAhead()) {
         recent_frame_ticks.push_back(bine_frame->ready_tick);
-        if (recent_frame_ticks.size() > bine_ahead) {
-            const u64 bine_tick = recent_frame_ticks.front();
-            recent_frame_ticks.pop_front();
-            BbStats::WaitTimer bine_timer{BbStats::present_wait_ns};
-            draw_scheduler.Wait(bine_tick);
+        if (!PacingOverlapEnabled()) {
+            while (recent_frame_ticks.size() > bine_ahead) {
+                const u64 bine_tick = recent_frame_ticks.front();
+                recent_frame_ticks.pop_front();
+                BbStats::WaitTimer bine_timer{BbStats::present_wait_ns};
+                draw_scheduler.Wait(bine_tick);
+            }
         }
+    } else {
+        recent_frame_ticks.clear();
     }
     return bine_frame;
 }
@@ -652,14 +723,9 @@ void Presenter::EncodeInterpolated(Frame* bine_frame, u32 bine_index, vk::Image 
                 .image = bine_image,
                 .subresourceRange = ColorRange,
             },
-            {
-                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .image = bine_interpImage,
-                .subresourceRange = ColorRange,
-            },
+            GameVkDirect::MakePresentFrameReadBarrier(
+                bine_interpImage, ColorRange, GameVkDirect::VkPreserveDccEnabled(),
+                GameVkDirect::PresentFrameDumpOrUavActive()),
         }};
         bine_cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = bine_after.data()});
     };
@@ -710,7 +776,9 @@ void Presenter::RecordPresent(vk::CommandBuffer bine_cmdbuf, const Frame* bine_f
                                      vk::Offset3D{bine_rect.offset.x + s32(bine_rect.extent.width),
                                                   bine_rect.offset.y + s32(bine_rect.extent.height), 1}},
         };
-        bine_cmdbuf.blitImage(bine_source ? bine_source : bine_frame->image, vk::ImageLayout::eGeneral, bine_target,
+        const vk::ImageLayout bine_srcLayout = GameVkDirect::SelectPresentFrameLayout(
+            GameVkDirect::VkPreserveDccEnabled(), GameVkDirect::PresentFrameDumpOrUavActive());
+        bine_cmdbuf.blitImage(bine_source ? bine_source : bine_frame->image, bine_srcLayout, bine_target,
                          vk::ImageLayout::eTransferDstOptimal, bine_region, vk::Filter::eLinear);
     }
 
@@ -923,7 +991,12 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
 
     // The frame's submission goes out from a recording thread (BB_ASYNC_SUBMIT); the present
     // one, waiting for it on the same queue, must not get there first.
-    if (!bine_blank && bine_frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
+    const bool bine_directPresent = PresentDirectPathEnabled();
+    const bool bine_isDrawSemaphore =
+        !bine_blank && bine_frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle();
+    const bool bine_readyDone =
+        bine_directPresent && bine_isDrawSemaphore && draw_scheduler.IsFree(bine_frame->ready_tick);
+    if (bine_isDrawSemaphore && !bine_readyDone) {
         BbTimeline::Note(BbTimeline::WaitSubmitBegin);
         draw_scheduler.WaitSubmitted(bine_frame->ready_tick);
         BbTimeline::Note(BbTimeline::WaitSubmitEnd);
@@ -932,7 +1005,9 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
     bine_info.submit_kind = SubmitKind::Present;
     bine_info.AddWait(swapchain.GetImageAcquiredSemaphore());
     if (!bine_blank) {
-        bine_info.AddWait(bine_frame->ready_semaphore, bine_frame->ready_tick);
+        if (!bine_readyDone) {
+            bine_info.AddWait(bine_frame->ready_semaphore, bine_frame->ready_tick);
+        }
         if (bine_last) {
             bine_info.AddSignal(bine_frame->present_done);
         }
@@ -944,6 +1019,23 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
     bine_info.AddSignal(swapchain.GetPresentReadySemaphore());
     const u64 bine_presentId = !bine_blank && bine_last && !bine_source ? bine_frame->present_id : 0;
     bine_info.present_id = bine_presentId; // low latency: the frame's own present
+    if (PresentDirectPathEnabled()) {
+        bool bine_ok = true;
+        {
+            SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.submit-and-present"};
+            const u64 bine_presentTick = present_scheduler.FlushLocked(bine_info);
+            if (bine_generated) {
+                bine_generatedTick = bine_presentTick;
+            }
+            BbStats::WaitTimer bine_timer{BbStats::present_call_ns};
+            if (!swapchain.Present(bine_presentId)) {
+                swapchain.Recreate(bine_width, bine_height);
+                bine_ok = false;
+            }
+        }
+        present_scheduler.PopPendingOperations();
+        return bine_ok;
+    }
     const u64 bine_presentTick = present_scheduler.Flush(bine_info);
     if (bine_generated) {
         bine_generatedTick = bine_presentTick;

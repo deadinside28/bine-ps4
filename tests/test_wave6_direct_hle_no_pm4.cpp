@@ -345,7 +345,7 @@ struct SimulatedGuestDcb {
         }
     }
 
-    void HleSetDepthRenderTarget(const std::array<u32, 12>* db) noexcept {
+    void HleSetDepthRenderTarget(const std::array<u32, 14>* db) noexcept {
         const bool present = db != nullptr && ((*db)[3] != 0u || (((*db)[6] >> 11) & 0x7FFu) != 0u);
         const u32 kBytes = present ? 96u : 24u;
         const u64 before = CmdPtr();
@@ -353,15 +353,14 @@ struct SimulatedGuestDcb {
         if (!present) {
             const u32 zeros[2] = {0u, 0u};
             WriteRawSetContextReg(0xA010u, zeros, 2u);
-            WriteRawNop(2u);
+            WriteRawNop(2u, 0u);
         } else {
             WriteRawSetContextReg(0xA010u, db->data(), 8u);
             WriteRawSetContextReg(0xA00Fu, &(*db)[11], 1u);
             WriteRawSetContextReg(0xA002u, &(*db)[8], 1u);
             WriteRawSetContextReg(0xA005u, &(*db)[9], 1u);
             WriteRawSetContextReg(0xA2AFu, &(*db)[10], 1u);
-            const u32 used_dw = static_cast<u32>((CmdPtr() - before) / 4u);
-            WriteRawNop(24u - used_dw);
+            WriteRawNop(2u, BbGnmHle::ExtractDepthRenderTargetExtent(db->data()));
         }
         CheckEq(CmdPtr() - before, kBytes, "DB packet exact byte length");
     }
@@ -555,10 +554,11 @@ void TestFullHleBitExactEquivalence() {
     dcb.HleSetRenderTarget(0u, &rt0);
     dcb.HleSetRenderTarget(1u, nullptr);
 
-    const std::array<u32, 12> db = {
+    const std::array<u32, 14> db = {
         0x00000027u, 0x00000001u, 0x00520000u, 0x00530000u,
-        0x000000EFu, 0x00011FFFu, ((134u << 11) | 239u), 0x00000000u,
+        0x000000EFu, 0x00011FFFu, ((135u << 11) | 239u), 0x00000000u,
         0x00000000u, 0x00540000u, 0x00000020u, 0x00000100u,
+        (1080u << 16) | 1920u, 0u,
     };
     dcb.HleSetDepthRenderTarget(&db);
 
@@ -935,10 +935,11 @@ void TestGbufferMrtAndDepthMetaDelta() {
         };
         dcb.HleSetRenderTarget(slot, &rt);
     }
-    const std::array<u32, 12> db = {
+    const std::array<u32, 14> db = {
         0x00000027u, 0x00000001u, 0x00520000u, 0x00530000u,
-        0x000000EFu, 0x00011FFFu, ((134u << 11) | 239u), 0x00000000u,
+        0x000000EFu, 0x00011FFFu, ((135u << 11) | 239u), 0x00000000u,
         0x00000000u, 0x00540000u, 0x00000020u, 0x00000100u,
+        (1080u << 16) | 1920u, 0u,
     };
     dcb.HleSetDepthRenderTarget(&db);
     dcb.HleSetContextReg(0xA08Eu, 0xFFFFFu);
@@ -974,6 +975,128 @@ void TestGbufferMrtAndDepthMetaDelta() {
 
 } // namespace
 
+// 7. Wave 7A regression: macro-tile padded DepthRenderTarget (136*8=1088 vs m_size=1920x1080),
+//    waitForGraphicsWrites continuity, and transition to half-res 960x540 fog pass.
+void TestWave7DepthUnpaddedExtentAndFogPassSequence() {
+    GnmHleDirectState::ResetAllForTest();
+    GnmHleDirectState::ResetStatsForTest();
+    BbGnmHle::SetGnmHleDirectRegsForTest(1);
+
+    // 1920x1080 depth buffer uses 240x136 8x8 macro-tiles -> tile-padded height is 1088, while
+    // target[12] (m_size at +0x30) stores the true unpadded 1920x1080 extent.
+    std::array<u32, 14> db_1080 = {
+        0x00000027u, 0x00000001u, 0x00520000u, 0x00530000u,
+        0x000000EFu, 0x00011FFFu, ((135u << 11) | 239u), 0x00000000u,
+        0x00000000u, 0x00540000u, 0x00000020u, 0x00000100u,
+        (1080u << 16) | 1920u, 0u,
+    };
+    CheckEq(BbGnmHle::ExtractDepthRenderTargetExtent(db_1080.data()),
+            (1080u << 16) | 1920u,
+            "ExtractDepthRenderTargetExtent uses unpadded target[12] (1920x1080, not 1088)");
+
+    std::array<u32, 14> db_zero_msize = db_1080;
+    db_zero_msize[12] = 0u;
+    CheckEq(BbGnmHle::ExtractDepthRenderTargetExtent(db_zero_msize.data()),
+            (1088u << 16) | 1920u,
+            "ExtractDepthRenderTargetExtent falls back to macro-tile size when target[12] == 0");
+
+    SimulatedGuestDcb dcb(4096u);
+    CompactRegs regs_hle{}, regs_ref{};
+    regs_hle.SetDefaults();
+    regs_ref.SetDefaults();
+
+    // Pass 1: 5-MRT 1920x1080 G-buffer + 1920x1080 DB (macro-tile 1088).
+    for (u32 slot = 0; slot < 5u; ++slot) {
+        const std::array<u32, 16> rt = {
+            0x00400000u + slot * 0x10000u, 0x000000EFu, 0x00011FFFu, 0u,
+            0x00000028u, 0x00000001u, (1080u << 16) | 1920u, 0u,
+        };
+        dcb.HleSetRenderTarget(slot, &rt);
+    }
+    dcb.HleSetDepthRenderTarget(&db_1080);
+    dcb.HleSetContextReg(0xA08Eu, 0xFFFFFu);
+    dcb.HleSetViewport(0u, 0.0f, 1.0f, {960.0f, -540.0f, 1.0f}, {960.0f, 540.0f, 0.0f});
+    dcb.HleSetScreenScissor(0, 0, 1920, 1080);
+
+    std::array<RegWrite, GnmHleDirectState::kInlineWrites> inline_buf{};
+    u32 inline_count = 0u;
+    std::vector<RegWrite> overflow_buf{};
+    ConsumedDirectSlice slice1{};
+    Check(GnmHleDirectState::ConsumeDirectDeltaForStream(
+              dcb.Ptr(), dcb.Begin(), dcb.Begin(), dcb.CmdPtr(), true, inline_buf.data(),
+              static_cast<u32>(inline_buf.size()), inline_count, overflow_buf, slice1),
+          "Pass 1 G-buffer + DB slice zero-PM4");
+    bool saw_db_1080 = false;
+    for (u32 e = 0; e < slice1.delta_meta.extent_count; ++e) {
+        if (slice1.delta_meta.extents[e].is_db != 0u) {
+            CheckEq(slice1.delta_meta.extents[e].raw_extent, (1080u << 16) | 1920u,
+                    "DB extent hint carries unpadded 1920x1080 for SceneTargets::EligibleScene");
+            saw_db_1080 = true;
+        }
+    }
+    Check(saw_db_1080, "DB extent hint present in slice1");
+    for (u32 i = 0; i < inline_count; ++i) {
+        GnmHleDirectState::ApplyRegWriteToCompactRegs(regs_hle, inline_buf[i]);
+    }
+    DecodeReferencePm4Range(regs_ref, dcb.Begin(), dcb.CmdPtr());
+    AssertCompactRegsBitIdentical(regs_hle, regs_ref, "Pass 1 G-buffer regs match PM4");
+
+    const u64 draw1_before = dcb.CmdPtr();
+    dcb.EmitDrawIndex2(36u, 0x0000000810000000ull);
+    DecodeReferencePm4Range(regs_hle, draw1_before, dcb.CmdPtr());
+    DecodeReferencePm4Range(regs_ref, draw1_before, dcb.CmdPtr());
+    GnmHleDirectState::NoteRangeConsumed(dcb.Ptr(), dcb.Begin(), dcb.CmdPtr());
+
+    // Barrier + transition to Pass 2: half-res 960x540 fog pass (slot 0 = 960x540, slots 1..4 = null, DB = null).
+    const u64 pass2_walk_cursor = dcb.CmdPtr();
+    GnmHleDirectState::OnAdvanceNoReg(dcb.Ptr(), 28u); // waitForGraphicsWrites (IT_ACQUIRE_MEM, 7 dw)
+    {
+        u32* acq = dcb.AllocDwords(7u);
+        acq[0] = MakeType3(Pm4Op::kAcquireMem, 6u);
+        for (u32 k = 1u; k < 7u; ++k) acq[k] = 0u;
+    }
+    const std::array<u32, 16> fog_rt0 = {
+        0x00600000u, 0x00000077u, 0x00004FFFu, 0u,
+        0x00000028u, 0x00000001u, (540u << 16) | 960u, 0u,
+    };
+    dcb.HleSetRenderTarget(0u, &fog_rt0);
+    for (u32 slot = 1u; slot < 5u; ++slot) {
+        dcb.HleSetRenderTarget(slot, nullptr);
+    }
+    dcb.HleSetDepthRenderTarget(nullptr);
+    dcb.HleSetContextReg(0xA08Eu, 0xFu);
+    dcb.HleSetContextReg(0xA200u, 0u);
+    dcb.HleSetViewport(0u, 0.0f, 1.0f, {480.0f, -270.0f, 1.0f}, {480.0f, 270.0f, 0.0f});
+    dcb.HleSetScreenScissor(0, 0, 960, 540);
+
+    ConsumedDirectSlice slice2{};
+    inline_count = 0u;
+    overflow_buf.clear();
+    Check(GnmHleDirectState::ConsumeDirectDeltaForStream(
+              dcb.Ptr(), dcb.Begin(), pass2_walk_cursor, dcb.CmdPtr(), true, inline_buf.data(),
+              static_cast<u32>(inline_buf.size()), inline_count, overflow_buf, slice2),
+          "Pass 2 half-res fog transition with waitForGraphicsWrites hits zero-PM4 HLE path");
+    CheckEq(slice2.delta_meta.extent_count, 6u, "Pass 2 records 5 CB + 1 null DB extent hints");
+    for (u32 e = 0; e < slice2.delta_meta.extent_count; ++e) {
+        const auto& ext = slice2.delta_meta.extents[e];
+        if (ext.is_db != 0u) {
+            CheckEq(ext.raw_extent, 0u, "unbound DB resets extent hint to 0");
+        } else if (ext.slot == 0u) {
+            CheckEq(ext.raw_extent, (540u << 16) | 960u, "fog RT0 extent is 960x540");
+        } else {
+            CheckEq(ext.raw_extent, 0u, "unbound MRT slot resets extent hint to 0");
+        }
+    }
+    for (u32 i = 0; i < inline_count; ++i) {
+        GnmHleDirectState::ApplyRegWriteToCompactRegs(regs_hle, inline_buf[i]);
+    }
+    DecodeReferencePm4Range(regs_ref, pass2_walk_cursor, dcb.CmdPtr());
+    AssertCompactRegsBitIdentical(regs_hle, regs_ref, "Pass 2 half-res fog CompactRegs match PM4");
+
+    BbGnmHle::SetGnmHleDirectRegsForTest(-1);
+    GnmHleDirectState::ResetAllForTest();
+}
+
 int main() {
     TestRollbackAndDefaultDisabled();
     TestFullHleBitExactEquivalence();
@@ -981,6 +1104,7 @@ int main() {
     TestStreamSlicePrefixAndInterleavedFallback();
     TestMultiDrawOverflowRolloverAndConcurrency();
     TestGbufferMrtAndDepthMetaDelta();
+    TestWave7DepthUnpaddedExtentAndFogPassSequence();
     std::printf("wave6-direct-hle-no-pm4-test: ALL %d checks PASSED\n", g_checks);
     return 0;
 }

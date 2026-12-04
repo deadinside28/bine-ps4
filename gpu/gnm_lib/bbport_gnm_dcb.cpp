@@ -1648,13 +1648,13 @@ void __attribute__((sysv_abi)) ObserveSetDepthBoundsRangeFast(u64, const Core::F
 
 void ObserveSetViewportScissor(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 0u, 0x1073840u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetViewportScissorFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 0u, 0x1073840u);
     }
 }
@@ -1743,13 +1743,13 @@ ObserveSetViewportTransformControlFast(u64, const Core::FastEntryArgs* a) {
 
 void ObserveSetDbCountControl(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 0u, 0x1076AB0u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetDbCountControlFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 0u, 0x1076AB0u);
     }
 }
@@ -1864,13 +1864,13 @@ void __attribute__((sysv_abi)) ObserveSetPolygonOffsetBackFast(u64, const Core::
 
 void ObserveSetAaSampleCount(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 0u, 0x10771C0u);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetAaSampleCountFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 0u, 0x10771C0u);
     }
 }
@@ -1997,14 +1997,14 @@ void __attribute__((sysv_abi)) ObserveSetEsShaderFast(u64, const Core::FastEntry
 
 void ObserveSetHsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_hs_shader(
             r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), false);
     }
 }
 void __attribute__((sysv_abi)) ObserveSetHsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_hs_shader(
             a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), false);
     }
@@ -2012,14 +2012,14 @@ void __attribute__((sysv_abi)) ObserveSetHsShaderFast(u64, const Core::FastEntry
 
 void ObserveUpdateHsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_hs_shader(
             r.rdi, reinterpret_cast<const u32*>(r.rsi), u32(r.rdx), true);
     }
 }
 void __attribute__((sysv_abi)) ObserveUpdateHsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_set_hs_shader(
             a->rdi, reinterpret_cast<const u32*>(a->rsi), u32(a->rdx), true);
     }
@@ -2128,13 +2128,13 @@ ObserveWaitForGraphicsWritesFast(u64, const Core::FastEntryArgs* a) {
 
 void ObserveInitDefaultHwState(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSyncCore(kTriggerEvent, r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 0u, 0x10728D0u);
     }
 }
 void __attribute__((sysv_abi)) ObserveInitDefaultHwStateFast(u64, const Core::FastEntryArgs* a) {
     ObserveSyncCore(kTriggerEvent, a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 0u, 0x10728D0u);
     }
 }
@@ -2144,7 +2144,7 @@ void __attribute__((sysv_abi)) ObserveInitDefaultHwStateFast(u64, const Core::Fa
         if ((BinePs4::GameVk()->enabled() != 0)) {                                                 \
             BinePs4::GameVk()->close_dcb_span(r.rdi, 0u, 0u);                                      \
         }                                                                                          \
-        if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {                                     \
+        if (ShouldNotifyHookDirectObserver()) {                                                    \
             BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, Bytes, HookId);                     \
         }                                                                                          \
         if (BbCp::ZeroCp::RecordsCaptureWanted()) {                                                \
@@ -2161,7 +2161,7 @@ void __attribute__((sysv_abi)) ObserveInitDefaultHwStateFast(u64, const Core::Fa
         if ((BinePs4::GameVk()->enabled() != 0)) {                                                 \
             BinePs4::GameVk()->close_dcb_span(a->rdi, 0u, 0u);                                     \
         }                                                                                          \
-        if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {                                     \
+        if (ShouldNotifyHookDirectObserver()) {                                                    \
             BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, Bytes, HookId);                    \
         }                                                                                          \
         if (BbCp::ZeroCp::RecordsCaptureWanted()) {                                                \
@@ -2183,13 +2183,13 @@ BB_DCB_SYNC_CLOSE_ADVANCE(PrepareFlip, 256u, 0x10784A0u, PrepareFlip)
 #define BB_DCB_ADVANCE_ONLY_HANDLER(Name, Bytes, HookId)                                           \
     void Observe##Name(u32, const Core::GuestRegisterSnapshot& r) {                                \
         ObserveSetLibOnlyCore(r.rdi);                                                              \
-        if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {                                           \
+        if (ShouldNotifyHookDirectObserver()) {                                                    \
             BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, Bytes, HookId);                     \
         }                                                                                          \
     }                                                                                              \
     void __attribute__((sysv_abi)) Observe##Name##Fast(u64, const Core::FastEntryArgs* a) {        \
         ObserveSetLibOnlyCore(a->rdi);                                                             \
-        if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {                                           \
+        if (ShouldNotifyHookDirectObserver()) {                                                    \
             BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, Bytes, HookId);                    \
         }                                                                                          \
     }
@@ -2395,7 +2395,7 @@ void ObserveDrawIndexInlineCore(u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
         if ((BinePs4::GameVk()->enabled() != 0)) {
             BinePs4::GameVk()->observe_dcb_range(rdi, st.beginptr, st.endptr, st.cmdptr);
         }
-        if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+        if (ShouldNotifyHookDirectObserver()) {
             BinePs4::GameVk()->observe_hook_advance_raw(rdi, 0u, 0x10740A0u);
         }
         g_draw_calls.fetch_add(1, std::memory_order_relaxed);
@@ -2444,7 +2444,7 @@ void ObserveIndirectBufferCallCore(u64 rdi, u64 rsi, u64 rdx, bool chain, u32 ho
     if ((BinePs4::GameVk()->enabled() != 0)) {
         BinePs4::GameVk()->close_dcb_span(rdi, 0u, 0u);
     }
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (ShouldNotifyHookDirectObserver()) {
         // Leave expected_next_cmdptr at cmdptr (0 bytes) so WalkPm4Gap sees Op::IndirectBuffer and marks shadow_lost.
         BinePs4::GameVk()->observe_hook_advance_raw(rdi, 0u, hook_id);
     }

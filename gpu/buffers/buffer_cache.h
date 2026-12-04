@@ -8,6 +8,405 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <utility>
+
+#include "common/types.h"
+#include "shim/bb_env.h"
+
+namespace VideoCore {
+
+class Buffer;
+
+/// BB_LAYER_CHUNK_TABLE=1 (opt-in, default 0): lock-free L1-resident seqlock chunk table for
+/// BufferCache::LayerInPlace and 64-KiB chunk fast-skip in BufferCache::NoteBindingWriteTick.
+[[nodiscard]] inline bool LayerChunkTableEnabled() noexcept {
+    return bb_env_cached_bool("BB_LAYER_CHUNK_TABLE", 0) != 0;
+}
+
+/// Compact global seqlock snapshot of guest direct-memory chunks: 16 x 32B = 512B (8 L1d cache
+/// lines, 0 bytes in PT_TLS). Writers update under an odd/even sequence counter strictly before
+/// retiring any chunk buffer to the scheduler's deferred deletion queue.
+struct LayerChunkSnapshot {
+    static constexpr size_t kNumEntries = 16;
+    static constexpr u32 kMaxReadRetries = 4;
+
+    struct ChunkEntry {
+        u64 guest_va_begin = 0;
+        u64 guest_va_end = 0;
+        const Buffer* chunk_buf = nullptr;
+        u64 base_offset = 0;
+    };
+    static_assert(sizeof(ChunkEntry) == 32, "ChunkEntry must be exactly 32 bytes");
+    static_assert(sizeof(std::array<ChunkEntry, kNumEntries>) == 512,
+                  "LayerChunkSnapshot entry table must be 512 bytes (wholly L1d-resident)");
+
+    struct Stamps {
+        u64 owner_id = 0;
+        u64 unmaps_queued = 0;
+        u64 ready_maps_queued = 0;
+        u64 source_version = 0;
+        constexpr bool operator==(const Stamps&) const noexcept = default;
+    };
+
+    alignas(64) std::array<ChunkEntry, kNumEntries> entries{};
+    alignas(64) std::atomic<u64> seq{0}; // even = stable; odd = writer updating
+    Stamps stamps{};
+    u32 victim_clock = 0;
+    alignas(64) mutable std::mutex write_mutex{};
+
+    [[nodiscard]] u64 Sequence() const noexcept {
+        return seq.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool TryLookup(VAddr address, u64 size,
+                                 std::pair<const Buffer*, u64>& out) const noexcept {
+        return TryLookupImpl(address, size, nullptr, out);
+    }
+
+    [[nodiscard]] bool TryLookup(VAddr address, u64 size, const Stamps& expected,
+                                 std::pair<const Buffer*, u64>& out) const noexcept {
+        return TryLookupImpl(address, size, &expected, out);
+    }
+
+    void OnMap(u64 va_begin, u64 va_end, const Buffer* chunk_buf, u64 base_offset,
+               const Stamps* new_stamps = nullptr) noexcept {
+        if (va_begin >= va_end || chunk_buf == nullptr) {
+            return;
+        }
+        std::scoped_lock lk{write_mutex};
+        const u64 odd = BeginWriteLocked();
+        if (new_stamps != nullptr) {
+            StoreStampsRelease(*new_stamps);
+        }
+        InsertOrMergeLocked(va_begin, va_end, chunk_buf, base_offset);
+        EndWriteLocked(odd);
+    }
+
+    void OnWiden(u64 va_begin, u64 va_end, const Buffer* chunk_buf, u64 base_offset,
+                 const Stamps* new_stamps = nullptr) noexcept {
+        if (va_begin >= va_end || chunk_buf == nullptr) {
+            return;
+        }
+        std::scoped_lock lk{write_mutex};
+        const u64 odd = BeginWriteLocked();
+        if (new_stamps != nullptr) {
+            StoreStampsRelease(*new_stamps);
+        }
+        InsertOrMergeLocked(va_begin, va_end, chunk_buf, base_offset);
+        EndWriteLocked(odd);
+    }
+
+    void OnUnmap(u64 va_begin, u64 va_end, const Stamps* new_stamps = nullptr) noexcept {
+        if (va_begin >= va_end) {
+            return;
+        }
+        std::scoped_lock lk{write_mutex};
+        const u64 odd = BeginWriteLocked();
+        if (new_stamps != nullptr) {
+            StoreStampsRelease(*new_stamps);
+        }
+        CarveOutRangeLocked(va_begin, va_end);
+        EndWriteLocked(odd);
+    }
+
+    void InvalidateBuffer(const Buffer* retired_buf) noexcept {
+        if (retired_buf == nullptr) {
+            return;
+        }
+        std::scoped_lock lk{write_mutex};
+        const u64 odd = BeginWriteLocked();
+        for (size_t i = 0; i < kNumEntries; ++i) {
+            const ChunkEntry cur = LoadEntryRelaxed(entries[i]);
+            if (cur.chunk_buf == retired_buf) {
+                StoreEntryRelease(entries[i], ChunkEntry{});
+            }
+        }
+        EndWriteLocked(odd);
+    }
+
+    void SyncStampsOrClear(const Stamps& live_stamps) noexcept {
+        const u64 cur_seq = seq.load(std::memory_order_acquire);
+        if (cur_seq != 0 && (cur_seq & 1ull) == 0 && LoadStampsAcquire() == live_stamps) {
+            return;
+        }
+        std::scoped_lock lk{write_mutex};
+        if (seq.load(std::memory_order_relaxed) != 0 && LoadStampsRelaxed() == live_stamps) {
+            return;
+        }
+        const u64 odd = BeginWriteLocked();
+        for (size_t i = 0; i < kNumEntries; ++i) {
+            StoreEntryRelease(entries[i], ChunkEntry{});
+        }
+        StoreStampsRelease(live_stamps);
+        victim_clock = 0;
+        EndWriteLocked(odd);
+    }
+
+    void Clear() noexcept {
+        std::scoped_lock lk{write_mutex};
+        const u64 odd = BeginWriteLocked();
+        for (size_t i = 0; i < kNumEntries; ++i) {
+            StoreEntryRelease(entries[i], ChunkEntry{});
+        }
+        StoreStampsRelease(Stamps{});
+        victim_clock = 0;
+        EndWriteLocked(odd);
+    }
+
+private:
+    static void CpuRelax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+
+    [[nodiscard]] u64 BeginWriteLocked() noexcept {
+        return seq.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+    }
+
+    void EndWriteLocked(u64 odd) noexcept {
+        seq.store(odd + 1ull, std::memory_order_release);
+    }
+
+    static void StoreEntryRelease(ChunkEntry& dst, const ChunkEntry& val) noexcept {
+        __atomic_store_n(&dst.guest_va_begin, val.guest_va_begin, __ATOMIC_RELEASE);
+        __atomic_store_n(&dst.guest_va_end, val.guest_va_end, __ATOMIC_RELEASE);
+        __atomic_store_n(&dst.chunk_buf, val.chunk_buf, __ATOMIC_RELEASE);
+        __atomic_store_n(&dst.base_offset, val.base_offset, __ATOMIC_RELEASE);
+    }
+
+    [[nodiscard]] static ChunkEntry LoadEntryRelaxed(const ChunkEntry& src) noexcept {
+        return ChunkEntry{
+            .guest_va_begin = __atomic_load_n(&src.guest_va_begin, __ATOMIC_RELAXED),
+            .guest_va_end = __atomic_load_n(&src.guest_va_end, __ATOMIC_RELAXED),
+            .chunk_buf = __atomic_load_n(&src.chunk_buf, __ATOMIC_RELAXED),
+            .base_offset = __atomic_load_n(&src.base_offset, __ATOMIC_RELAXED),
+        };
+    }
+
+    void StoreStampsRelease(const Stamps& val) noexcept {
+        __atomic_store_n(&stamps.owner_id, val.owner_id, __ATOMIC_RELEASE);
+        __atomic_store_n(&stamps.unmaps_queued, val.unmaps_queued, __ATOMIC_RELEASE);
+        __atomic_store_n(&stamps.ready_maps_queued, val.ready_maps_queued, __ATOMIC_RELEASE);
+        __atomic_store_n(&stamps.source_version, val.source_version, __ATOMIC_RELEASE);
+    }
+
+    [[nodiscard]] Stamps LoadStampsAcquire() const noexcept {
+        return Stamps{
+            .owner_id = __atomic_load_n(&stamps.owner_id, __ATOMIC_ACQUIRE),
+            .unmaps_queued = __atomic_load_n(&stamps.unmaps_queued, __ATOMIC_ACQUIRE),
+            .ready_maps_queued = __atomic_load_n(&stamps.ready_maps_queued, __ATOMIC_ACQUIRE),
+            .source_version = __atomic_load_n(&stamps.source_version, __ATOMIC_ACQUIRE),
+        };
+    }
+
+    [[nodiscard]] Stamps LoadStampsRelaxed() const noexcept {
+        return Stamps{
+            .owner_id = __atomic_load_n(&stamps.owner_id, __ATOMIC_RELAXED),
+            .unmaps_queued = __atomic_load_n(&stamps.unmaps_queued, __ATOMIC_RELAXED),
+            .ready_maps_queued = __atomic_load_n(&stamps.ready_maps_queued, __ATOMIC_RELAXED),
+            .source_version = __atomic_load_n(&stamps.source_version, __ATOMIC_RELAXED),
+        };
+    }
+
+    void CarveOutRangeLocked(u64 cut_begin, u64 cut_end) noexcept {
+        for (size_t i = 0; i < kNumEntries; ++i) {
+            const ChunkEntry cur = LoadEntryRelaxed(entries[i]);
+            if (cur.chunk_buf == nullptr || cur.guest_va_begin >= cur.guest_va_end) {
+                continue;
+            }
+            if (cut_end <= cur.guest_va_begin || cut_begin >= cur.guest_va_end) {
+                continue;
+            }
+            if (cut_begin <= cur.guest_va_begin && cur.guest_va_end <= cut_end) {
+                StoreEntryRelease(entries[i], ChunkEntry{});
+            } else if (cut_begin <= cur.guest_va_begin && cut_end < cur.guest_va_end) {
+                const u64 delta = cut_end - cur.guest_va_begin;
+                StoreEntryRelease(entries[i], ChunkEntry{
+                                                  .guest_va_begin = cut_end,
+                                                  .guest_va_end = cur.guest_va_end,
+                                                  .chunk_buf = cur.chunk_buf,
+                                                  .base_offset = cur.base_offset + delta,
+                                              });
+            } else if (cur.guest_va_begin < cut_begin && cur.guest_va_end <= cut_end) {
+                StoreEntryRelease(entries[i], ChunkEntry{
+                                                  .guest_va_begin = cur.guest_va_begin,
+                                                  .guest_va_end = cut_begin,
+                                                  .chunk_buf = cur.chunk_buf,
+                                                  .base_offset = cur.base_offset,
+                                              });
+            } else {
+                // Unmap splits an interior window: keep prefix in `i` and place suffix in a free slot.
+                StoreEntryRelease(entries[i], ChunkEntry{
+                                                  .guest_va_begin = cur.guest_va_begin,
+                                                  .guest_va_end = cut_begin,
+                                                  .chunk_buf = cur.chunk_buf,
+                                                  .base_offset = cur.base_offset,
+                                              });
+                const u64 right_off = cur.base_offset + (cut_end - cur.guest_va_begin);
+                for (size_t j = 0; j < kNumEntries; ++j) {
+                    const ChunkEntry slot_j = LoadEntryRelaxed(entries[j]);
+                    if (slot_j.chunk_buf == nullptr || slot_j.guest_va_begin >= slot_j.guest_va_end) {
+                        StoreEntryRelease(entries[j], ChunkEntry{
+                                                          .guest_va_begin = cut_end,
+                                                          .guest_va_end = cur.guest_va_end,
+                                                          .chunk_buf = cur.chunk_buf,
+                                                          .base_offset = right_off,
+                                                      });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    void InsertOrMergeLocked(u64 va_begin, u64 va_end, const Buffer* buf, u64 base_off) noexcept {
+        u64 merged_begin = va_begin;
+        u64 merged_end = va_end;
+        u64 merged_base = base_off;
+        for (size_t i = 0; i < kNumEntries; ++i) {
+            const ChunkEntry cur = LoadEntryRelaxed(entries[i]);
+            if (cur.chunk_buf != buf || cur.guest_va_begin >= cur.guest_va_end) {
+                continue;
+            }
+            if (cur.guest_va_end < merged_begin || merged_end < cur.guest_va_begin) {
+                continue;
+            }
+            const bool linear_ok =
+                (merged_begin >= cur.guest_va_begin)
+                    ? (cur.base_offset + (merged_begin - cur.guest_va_begin) == merged_base)
+                    : (merged_base + (cur.guest_va_begin - merged_begin) == cur.base_offset);
+            if (linear_ok) {
+                if (cur.guest_va_begin < merged_begin) {
+                    merged_base = cur.base_offset;
+                    merged_begin = cur.guest_va_begin;
+                }
+                merged_end = std::max(merged_end, cur.guest_va_end);
+            }
+        }
+        CarveOutRangeLocked(merged_begin, merged_end);
+        size_t dst_idx = kNumEntries;
+        for (size_t i = 0; i < kNumEntries; ++i) {
+            const ChunkEntry cur = LoadEntryRelaxed(entries[i]);
+            if (cur.chunk_buf == nullptr || cur.guest_va_begin >= cur.guest_va_end) {
+                dst_idx = i;
+                break;
+            }
+        }
+        if (dst_idx == kNumEntries) {
+            dst_idx = static_cast<size_t>(victim_clock++ & (kNumEntries - 1u));
+        }
+        StoreEntryRelease(entries[dst_idx], ChunkEntry{
+                                                .guest_va_begin = merged_begin,
+                                                .guest_va_end = merged_end,
+                                                .chunk_buf = buf,
+                                                .base_offset = merged_base,
+                                            });
+    }
+
+    [[nodiscard]] bool TryLookupImpl(VAddr address, u64 size, const Stamps* expected,
+                                     std::pair<const Buffer*, u64>& out) const noexcept {
+        if (size == 0 || address > ~u64{0} - size) {
+            return false;
+        }
+        const u64 req_end = address + size;
+        for (u32 retry = 0; retry < kMaxReadRetries; ++retry) {
+            const u64 s1 = seq.load(std::memory_order_acquire);
+            if ((s1 & 1ull) != 0ull) {
+                CpuRelax();
+                continue;
+            }
+            if (s1 == 0ull) {
+                return false;
+            }
+            if (expected != nullptr) {
+                const Stamps cur_stamps = LoadStampsAcquire();
+                if (cur_stamps != *expected) {
+                    if (seq.load(std::memory_order_acquire) == s1) {
+                        return false;
+                    }
+                    CpuRelax();
+                    continue;
+                }
+            }
+            bool need_retry = false;
+            for (size_t i = 0; i < kNumEntries; ++i) {
+                const u64 b = __atomic_load_n(&entries[i].guest_va_begin, __ATOMIC_ACQUIRE);
+                const u64 e = __atomic_load_n(&entries[i].guest_va_end, __ATOMIC_ACQUIRE);
+                if (b < e && address >= b && req_end <= e) {
+                    const Buffer* const buf =
+                        __atomic_load_n(&entries[i].chunk_buf, __ATOMIC_ACQUIRE);
+                    const u64 base = __atomic_load_n(&entries[i].base_offset, __ATOMIC_ACQUIRE);
+                    const u64 s2 = seq.load(std::memory_order_acquire);
+                    if (s1 != s2) {
+                        need_retry = true;
+                        break;
+                    }
+                    if (buf != nullptr) {
+                        out = {buf, base + (address - b)};
+                        return true;
+                    }
+                }
+            }
+            if (!need_retry && seq.load(std::memory_order_acquire) == s1) {
+                return false;
+            }
+            CpuRelax();
+        }
+        return false;
+    }
+};
+
+inline LayerChunkSnapshot& GlobalLayerChunkSnapshot() noexcept {
+    static LayerChunkSnapshot snapshot{};
+    return snapshot;
+}
+
+/// Fast-skip helper for BufferCache::NoteBindingWriteTick: returns true when `[address, address + size)`
+/// lies wholly within the same 64-KiB fine page already noted for `scheduler_tick` (2 scalar fields
+/// on BufferCache, 0 bytes in PT_TLS).
+[[nodiscard]] inline bool TrySkipBindingWriteChunk(VAddr address, u64 size, u64 scheduler_tick,
+                                                   u64& io_last_chunk,
+                                                   u64& io_last_tick) noexcept {
+    static constexpr u64 kFineChunkShift = 16; // 64 KiB (GpuWriteTicks::FineShift)
+    static constexpr u64 kAddressBits = 40;    // GpuWriteTicks::AddressBits
+    if (size == 0) {
+        return true;
+    }
+    if (address > ~u64{0} - size) {
+        return false;
+    }
+    const u64 last_byte = address + size - 1u;
+    if ((last_byte >> kAddressBits) != 0u) {
+        return false;
+    }
+    const u64 c0 = address >> kFineChunkShift;
+    const u64 c1 = last_byte >> kFineChunkShift;
+    if (c0 != c1) {
+        return false;
+    }
+    const u64 prev_chunk = __atomic_load_n(&io_last_chunk, __ATOMIC_RELAXED);
+    const u64 prev_tick = __atomic_load_n(&io_last_tick, __ATOMIC_RELAXED);
+    if (prev_chunk == c0 && prev_tick == scheduler_tick) {
+        return true;
+    }
+    __atomic_store_n(&io_last_chunk, c0, __ATOMIC_RELAXED);
+    __atomic_store_n(&io_last_tick, scheduler_tick, __ATOMIC_RELAXED);
+    return false;
+}
+
+} // namespace VideoCore
+
+#ifndef BINE_WAVE7B3_STANDALONE_TEST
+
 namespace BbCp {
 class CommandProcessor;
 }
@@ -18,12 +417,9 @@ class DirtyTracker;
 
 #include "bbport_copy.h"
 
-#include <atomic>
 #include <deque>
 #include <future>
 #include <map>
-#include <mutex>
-#include <array>
 #include <memory>
 #include <optional>
 #include <source_location>
@@ -31,7 +427,6 @@ class DirtyTracker;
 #include <boost/container/small_vector.hpp>
 
 #include "common/interval_set.h"
-#include "common/types.h"
 #include "buffers/bind_memo.h"
 #include "buffers/buffer.h"
 #include "buffers/fault_buffer.h"
@@ -205,6 +600,7 @@ public:
     void PrepareBindingLookups() {
         const auto pool_lock = PoolLock();
         if (maintained_epoch != packet_epoch) {
+            SyncLayerChunkSnapshotBeforeMaintain();
             Maintain();
         }
         if (LayerActive()) {
@@ -460,6 +856,7 @@ private:
     void BindInPlace(u64 bine_start, u64 bine_end, std::vector<ResidentBind>& bine_out, IntervalList<>& bine_rest,
                      bool bine_anyType = false);
     /// bbport: the housekeeping EnsureResident did before every binding (Process*), once a packet.
+    void SyncLayerChunkSnapshotBeforeMaintain() noexcept;
     void Maintain();
     u64 packet_epoch = 1, maintained_epoch = 0;
     /// bbport: answers of EnsureResident ("all resident") and IsInPlace for block ranges, valid
@@ -937,6 +1334,11 @@ private:
     std::vector<std::pair<VAddr, u64>> pending_unmaps;
     std::atomic<bool> unmaps_pending{false};
     std::atomic<u64> unmaps_queued{0}; ///< every UnmapInPlace (LayerInPlace's memo)
+    static inline std::atomic<u64> next_layer_snapshot_owner_id{1};
+    u64 layer_snapshot_owner_id =
+        next_layer_snapshot_owner_id.fetch_add(1ull, std::memory_order_relaxed);
+    u64 last_binding_write_chunk = ~0ull;
+    u64 last_binding_write_tick = ~0ull;
     /// bbport: ranges the game's allocator freed (LayerDomainDead): their images go (ProcessDeadImages).
     struct DeadRange {
         VAddr addr;
@@ -1034,3 +1436,5 @@ private:
 };
 
 } // namespace VideoCore
+
+#endif // BINE_WAVE7B3_STANDALONE_TEST
