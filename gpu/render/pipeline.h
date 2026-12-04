@@ -88,6 +88,10 @@ public:
     [[nodiscard]] bool Deferred() const noexcept {
         return deferred;
     }
+    /// Non-blocking check for whether the pipeline has finished compilation.
+    [[nodiscard]] bool IsCompiled() const noexcept {
+        return compiled.load(std::memory_order_acquire);
+    }
     /// Non-blocking check for whether a completed (or synchronous) pipeline has no Vulkan handle
     /// (rejected by the driver). Returns false while a deferred compile is still in flight.
     [[nodiscard]] bool IsRejected() const noexcept {

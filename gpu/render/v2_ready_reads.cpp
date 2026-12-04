@@ -2047,7 +2047,11 @@ bool ReadTickSpanDedupEnabled() noexcept {
     if (const char* env = bb_env("BB_V2_READ_TICK_SPAN_DEDUP")) {
         return env[0] != '0' && env[0] != '\0';
     }
+#if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
     return V2DirectBindless::FastEnabled();
+#else
+    return false;
+#endif
 }
 
 void SetReadTickSpanDedupForTest(int mode_override) noexcept {
@@ -2140,17 +2144,21 @@ void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick) noexce
         return;
     }
 #else
+#ifdef BINE_DIRECT_BINDLESS_STANDALONE_TEST
     if (V2DirectBindless::FastEnabled()) {
         V2DirectBindless::FlushBatchHostWriteBarrier(nullptr, tick);
     }
+#endif
     if (!summary.active) {
         return;
     }
     State& s = GetState();
 #endif
+#if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
     if (summary.total_draws > 1u) {
         V2DirectBindless::NoteReadTickCallElided(summary.total_draws - 1u);
     }
+#endif
     if (summary.total_draws != 0u) {
         s.resolved.fetch_add(summary.total_draws, std::memory_order_relaxed);
     }
