@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The launcher's GPU choice: kept by name, passed to the game as its index (BB_GPU_ID)."""
+"""Headless tests for the launcher, including the GPU choice passed as BB_GPU_ID."""
 from paths import ROOT
-import importlib.util
+import ast
+import inspect
 import os
+from pathlib import Path
+import py_compile
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -21,9 +25,7 @@ gi.repository.Adw.Application = type("Application", (), {})
 sys.modules.setdefault("gi", gi)
 sys.modules.setdefault("gi.repository", gi.repository)
 sys.path.insert(0, str(ROOT / "launcher"))
-spec = importlib.util.spec_from_file_location("bbport_launcher", ROOT / "launcher/bbport_launcher.py")
-launcher = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(launcher)
+import bbport_launcher as launcher  # noqa: E402
 
 GPUS = ("0\t0x8086\tintegrated\tIntel(R) UHD Graphics 630\t0\n"
         "1\t0x10de\tdiscrete\tNVIDIA GeForce RTX 4060 Laptop GPU\t1\n"
@@ -104,6 +106,104 @@ class LauncherGpuTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BB_GAME_VK_DIRECT": "0"}, clear=False):
             os.environ.pop("BB_DRAW_PIPE", None)
             self.assertEqual(launcher.game_environment(self.settings).get("BB_DRAW_PIPE"), "1")
+
+
+class LauncherIntegrityTests(unittest.TestCase):
+    def test_all_launcher_python_compiles(self):
+        source_dir = ROOT / "launcher"
+        with tempfile.TemporaryDirectory() as work:
+            for path in sorted(source_dir.rglob("*.py")):
+                with self.subTest(path=path.relative_to(ROOT)):
+                    compiled = Path(work) / path.relative_to(source_dir).with_suffix(".pyc")
+                    py_compile.compile(str(path), str(compiled), doraise=True)
+
+    def test_window_and_mixins_have_no_dangling_self_references(self):
+        window = launcher.LauncherWindow
+        # Methods supplied by Adw.ApplicationWindow and its GTK/GObject bases.
+        defined = {"add_breakpoint", "connect", "get_clipboard", "get_current_breakpoint",
+                   "set_content", "set_default_size"}
+        # Widgets and startup state assigned by helpers called while building the window.
+        initializers = {"fill_displays", "game_problem", "on_section_selected"}
+        # This flag belongs to the asynchronous build lifecycle and is read with a default.
+        initializers.add("stop_fsr411_build")
+        references = []
+        for cls in window.__mro__[:window.__mro__.index(gi.repository.Adw.ApplicationWindow)]:
+            path = Path(inspect.getsourcefile(cls))
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            class_node = next(node for node in tree.body
+                              if isinstance(node, ast.ClassDef) and node.name == cls.__name__)
+            defined.update(vars(cls))
+            for method in class_node.body:
+                if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                initializes = (method.name == "__init__" or method.name.startswith("build")
+                               or method.name in initializers)
+                for node in ast.walk(method):
+                    if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                            and node.value.id == "self"):
+                        if isinstance(node.ctx, ast.Store) and initializes:
+                            defined.add(node.attr)
+                        elif not isinstance(node.ctx, ast.Store):
+                            references.append((node.attr, path.name, node.lineno))
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                            and node.func.id in {"getattr", "hasattr"} and len(node.args) >= 2
+                            and isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+                            and isinstance(node.args[1], ast.Constant)
+                            and isinstance(node.args[1].value, str)):
+                        references.append((node.args[1].value, path.name, node.lineno))
+        missing = [f"{file}:{line} self.{name}" for name, file, line in references
+                   if name not in defined]
+        self.assertFalse(missing, "\n".join(sorted(missing)))
+
+    def test_about_page_shows_version(self):
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        window = launcher.LauncherWindow.__new__(launcher.LauncherWindow)
+        with (mock.patch.object(launcher, "Adw") as adw,
+              mock.patch.object(launcher, "Gtk"),
+              mock.patch.object(launcher, "tr", side_effect=lambda text: text),
+              mock.patch.object(launcher, "load_contributors", return_value=[])):
+            window.build_about_page()
+        adw.ActionRow.assert_any_call(title="Версия", subtitle=version)
+
+    def test_trophy_summary_and_rows_for_all_grades(self):
+        grades = {"P": "Платиновый", "G": "Золотой", "S": "Серебряный", "B": "Бронзовый"}
+        self.assertEqual(launcher.LauncherWindow.TROPHY_GRADES, grades)
+        trophies = [
+            dict(id=index, grade=grade, hidden=grade == "B", unlocked=grade == "P",
+                 name=f"Trophy {grade}", detail=f"Detail {grade}", icon=None, time=None)
+            for index, grade in enumerate(grades)
+        ]
+        content = dict(total=4, unlocked=1, named=True, trophies=trophies,
+                       grades={grade: (int(grade == "P"), 1) for grade in grades})
+        window = launcher.LauncherWindow.__new__(launcher.LauncherWindow)
+        window.settings = {"user_dir": "/test/user", "language": "1"}
+        window.trophy_page = mock.Mock()
+        window.trophy_groups = []
+        page = sys.modules[launcher.TrophiesPage.__module__]
+        summary_row = mock.Mock()
+        rows = [mock.Mock() for _ in trophies]
+        with (mock.patch.object(page.trophy_list, "load", return_value=content) as load,
+              mock.patch.object(page, "tr", side_effect=lambda text: text),
+              mock.patch.object(page, "Adw") as adw,
+              mock.patch.object(page, "Gtk") as gtk,
+              mock.patch.object(page, "GLib") as glib):
+            adw.ActionRow.side_effect = [summary_row, *rows]
+            glib.markup_escape_text.side_effect = lambda text: text
+            window.refresh_trophies()
+
+        load.assert_called_once_with(Path("/test/user"), "1")
+        summary_row.set_subtitle.assert_called_once_with(
+            "Платиновый: 1/1, Золотой: 0/1, Серебряный: 0/1, Бронзовый: 0/1")
+        self.assertEqual(len(window.trophy_groups), 2)
+        self.assertEqual(adw.ActionRow.call_args_list[1:], [
+            mock.call(title="Trophy P", subtitle="Detail P"),
+            mock.call(title="Trophy G", subtitle="Detail G"),
+            mock.call(title="Trophy S", subtitle="Detail S"),
+            mock.call(title="Скрытый трофей", subtitle="Откроется, когда будет получен"),
+        ])
+        self.assertEqual([call.kwargs["label"] for call in gtk.Label.call_args_list],
+                         ["Платиновый\nПолучен", "Золотой", "Серебряный", "Бронзовый"])
+        rows[-1].set_opacity.assert_called_once_with(0.55)
 
 
 if __name__ == "__main__":

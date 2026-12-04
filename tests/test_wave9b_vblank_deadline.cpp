@@ -56,6 +56,9 @@
 namespace BbCp {
 class CommandProcessor {};
 void RequestGuestWaitFlush() noexcept {}
+void* ActiveRasterizer() noexcept {
+    return nullptr;
+}
 } // namespace BbCp
 
 std::unique_ptr<BbCp::CommandProcessor> liverpool;

@@ -8,6 +8,8 @@ from bbport_launcher_common import *  # noqa: F401,F403
 class TrophiesPage:
     """Part of LauncherWindow (bbport_launcher.py)."""
 
+    TROPHY_GRADES = {"P": "Платиновый", "G": "Золотой", "S": "Серебряный", "B": "Бронзовый"}
+
     def build_trophies_page(self):
         """The trophies the port keeps (launcher/trophy_list.py) and the player's trophy key."""
         page = Adw.PreferencesPage(description=tr(

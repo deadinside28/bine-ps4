@@ -18,6 +18,10 @@ from bbport_launcher_upscalers import UpscalerFiles
 from bbport_pc_games_page import PcGamesPage
 
 
+VERSION_FILE = PORT_DIR / "VERSION"
+APP_VERSION = VERSION_FILE.read_text(encoding="utf-8").strip() if VERSION_FILE.is_file() else ""
+
+
 # The window's pages and lists live in the bbport_launcher_*.py modules (mixins).
 class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGamesPage,
                      Adw.ApplicationWindow):
@@ -31,6 +35,11 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         self.stream = None
         self.fsr411_build = None  # tools/fsr4cap/build_assets.sh while it runs
         self.build()
+        # A narrow window shows one pane. Rebuilding the UI keeps this window breakpoint.
+        breakpoint = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 640sp"))
+        breakpoint.connect("apply", lambda _breakpoint: self.split.set_collapsed(True))
+        breakpoint.connect("unapply", lambda _breakpoint: self.split.set_collapsed(False))
+        self.add_breakpoint(breakpoint)
         self.connect("close-request", self.on_close)
 
     def build(self):
@@ -68,8 +77,8 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         # Sidebar: the sections; content: the section, the launch button in its header bar.
         side_header = Adw.HeaderBar()
         # The port's version (VERSION, issue #307).
-        if (PORT_DIR / "VERSION").is_file():
-            version = Gtk.Label(label="bbport " + (PORT_DIR / "VERSION").read_text().strip())
+        if APP_VERSION:
+            version = Gtk.Label(label="bbport " + APP_VERSION)
             version.add_css_class("dim-label")
             side_header.pack_start(version)
         side = Adw.ToolbarView()
@@ -86,17 +95,12 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         self.toasts.set_child(self.stack)
         content.set_content(self.toasts)
 
-        self.split = Adw.NavigationSplitView(min_sidebar_width=200, max_sidebar_width=260)
+        self.split = Adw.NavigationSplitView(min_sidebar_width=200, max_sidebar_width=260,
+                                             collapsed=self.get_current_breakpoint() is not None)
         self.split.set_sidebar(Adw.NavigationPage(title="Bloodborne", child=side))
-        self.content_page = Adw.NavigationPage(title="", child=content)
+        self.content_page = Adw.NavigationPage(
+            title=self.section_titles.get(selected, self.section_titles["game"]), child=content)
         self.split.set_content(self.content_page)
-        # Narrow windows: one pane at a time (the sidebar first, a section opens over it).
-        breakpoint = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 640sp"))
-        breakpoint.add_setter(self.split, "collapsed", True)
-        for old in list(getattr(self, "breakpoints", [])):
-            self.remove_breakpoint(old)
-        self.breakpoints = [breakpoint]
-        self.add_breakpoint(breakpoint)
         self.set_content(self.split)
 
         self.log_view.get_buffer().set_text(log_text)
