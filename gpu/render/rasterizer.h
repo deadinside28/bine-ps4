@@ -613,6 +613,9 @@ public:
     void UnmapMemory(VAddr bine_addr, u64 bine_size);
 
     u64 Flush();
+    /// Pushes pending work up to `bine_targetTick` at a safe span/pass boundary without waiting
+    /// for GPU completion.
+    void FlushToTick(u64 bine_targetTick);
     /// BB_STREAM_SUBMIT: the GPU work recorded since the last submission (a span run, an inline
     /// draw, a dispatch, an ordered copy). A relaxed store: only StreamSubmitAtBoundary reads it.
     void NoteStreamWork() noexcept {
@@ -2375,6 +2378,7 @@ private:
     /// handed to it before are in gpu_signals (or written).
     std::atomic<u64> signals_published_upto{0};
     std::atomic<bool> signal_flush_requested{false};
+    std::atomic<bool> next_flush_is_eop_latency{false};
     std::jthread gpu_signal_thread;
     /// gpu_signal_thread started (under gpu_signals_mutex): a flag, as joinable() is a system call
     /// on Windows (libc++ asks for the thread's id).

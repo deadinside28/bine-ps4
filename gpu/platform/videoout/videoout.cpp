@@ -258,6 +258,8 @@ s32 PS4_SYSV_ABI sceVideoOutGetResolutionStatus(s32 handle, ResolutionStatus* st
 }
 
 s32 PS4_SYSV_ABI sceVideoOutOpen(s32 user_id, s32 bus_type, s32 index, const void* param) {
+    (void)user_id;
+    (void)param;
     ASSERT_MSG(bus_type == BusTypeMain, "video out bus {}", bus_type);
     if (index != 0) {
         return ErrorInvalidValue;
@@ -381,10 +383,45 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 handle, uintptr_t* label_a
     return s32(MaxDisplayBuffers);
 }
 
+void NotifyVoLabelWritten(u64 address, u32 bytes) noexcept {
+    if (!VoFlipDeferLabelWaitEnabled() || !display || bytes == 0) {
+        return;
+    }
+    Port* const port = display->GetPort(1);
+    if (!port || !port->is_open.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto labels_begin = reinterpret_cast<u64>(port->buffer_labels.data());
+    const auto labels_end = labels_begin + sizeof(port->buffer_labels);
+    const u64 write_end = (bytes > ~u64{0} - address) ? ~u64{0} : (address + bytes);
+    if (address < labels_end && write_end > labels_begin) {
+        display->WakeDeferredFlips();
+    }
+}
+
 s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32, s64 flip_arg, void**) {
-    Port* port = display->GetPort(handle);
+    Port* port = display ? display->GetPort(handle) : nullptr;
     if (!port) {
         return ErrorInvalidHandle;
+    }
+    if (VoFlipDeferLabelWaitEnabled()) {
+        if (!port->is_open.load(std::memory_order_acquire) || buf_id >= MaxDisplayBuffers) {
+            return ErrorInvalidValue;
+        }
+        const u64 expected_open_gen = port->open_generation.load(std::memory_order_acquire);
+        const u64 expected_buf_gen =
+            port->buffer_generations[buf_id].load(std::memory_order_acquire);
+        BbIrq::Once(BbIrq::Line::GfxFlip,
+                    [handle, expected_open_gen, buf_id, expected_buf_gen, flip_arg](BbIrq::Line) {
+                        if (display) {
+                            display->HandleEopFlipIrq(handle, expected_open_gen, buf_id,
+                                                      expected_buf_gen, flip_arg);
+                        }
+                    });
+        if (const auto* render = BinePs4::Render(); render && render->low_latency_game_frame_end) {
+            render->low_latency_game_frame_end();
+        }
+        return BbErr::Ok;
     }
     BbIrq::Once(BbIrq::Line::GfxFlip, [port, buf_id, flip_arg](BbIrq::Line) {
         // The display buffer's label is written by the GPU (end-of-pipe labels): a slow GPU may not
@@ -407,13 +444,26 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32, s64 flip_arg, void**) 
         const bool queued = display->SubmitFlip(port, s32(buf_id), flip_arg, true);
         ASSERT_MSG(queued, "end-of-pipe flip refused");
     });
-    BinePs4::Render()->low_latency_game_frame_end(); // the game's thread: its frame is handed over
+    if (const auto* render = BinePs4::Render(); render && render->low_latency_game_frame_end) {
+        render->low_latency_game_frame_end(); // the game's thread: its frame is handed over
+    }
     return BbErr::Ok;
+}
+
+Display* GetDisplay() noexcept {
+    return display.get();
+}
+
+void ShutdownLib() noexcept {
+    display.reset();
 }
 
 void RegisterLib(BinePs4::SymbolsResolver* sym) {
     display = std::make_unique<Display>(BinePs4::GetInternalScreenWidth(),
                                         BinePs4::GetInternalScreenHeight());
+    if (!sym) {
+        return;
+    }
     const auto fn = [](auto* function) { return reinterpret_cast<u64>(function); };
     const std::pair<const char*, u64> exports[] = {
         {"SbU3dwp80lQ", fn(sceVideoOutGetFlipStatus)},

@@ -22,6 +22,8 @@
 
 namespace BbCp {
 std::uint32_t MoreQueuedSubmitsHint() noexcept;
+std::uint32_t PeekCpuObservedBoundary() noexcept;
+std::uint32_t ConsumeCpuObservedBoundary() noexcept;
 } // namespace BbCp
 
 namespace Vulkan {
@@ -498,10 +500,17 @@ void Rasterizer::SubmitForSignalsNow() {
         const char* env = bb_env("BB_HONEST_IDLE_BACKLOG");
         return env ? std::strtoull(env, nullptr, 10) : u64(64 * 1024);
     }();
+    const bool eop_fast = BB_ENV_CACHED_BOOL("BB_EOP_LATENCY_FLUSH", 0);
     if (submit_coalescer.Enabled()) {
         const u64 cur_tick = scheduler.CurrentTick();
         const u64 now_ns =
             static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+        if (eop_fast) {
+            const u32 cp_mask = BbCp::PeekCpuObservedBoundary();
+            if (cp_mask != 0u) {
+                submit_coalescer.MarkCpuObservedBoundaryMask(cur_tick, cp_mask);
+            }
+        }
         const u32 cur_units =
             (game_vk_idle_units_tick == cur_tick) ? game_vk_idle_units : 0u;
         const u32 unsub_labels = submit_coalescer.UnsubmittedGpuLabelCount(cur_tick);
@@ -518,12 +527,31 @@ void Rasterizer::SubmitForSignalsNow() {
         in.more_queued_submits = BbCp::MoreQueuedSubmitsHint();
         in.has_cpu_signals = has_cpu_signals;
         in.explicit_sync = false;
+        in.eop_latency_flush = eop_fast;
+        in.cpu_observed_boundary = eop_fast && submit_coalescer.HasCpuObservedBoundary(cur_tick);
         if (idle_flush) {
             in.is_gpu_idle_fn = [this, cur_tick] {
                 BB_SECTION(SignalFree);
-                return (!draw_pipe || !DrawPipe::OnStageB() ||
-                        draw_pipe->Backlog() < idle_backlog) &&
-                       cur_tick > 0 && scheduler.IsFree(cur_tick - 1);
+                if (draw_pipe && DrawPipe::OnStageB() && draw_pipe->Backlog() >= idle_backlog) {
+                    return false;
+                }
+                if (scheduler.IsDirectSubmitEnabled() &&
+                    scheduler.DirectPendingBatchCount() == 0ull) {
+                    return true;
+                }
+                return cur_tick > 0 && scheduler.IsFree(cur_tick - 1);
+            };
+        }
+        if (eop_fast) {
+            in.is_gpu_draining_fn = [this, cur_tick] {
+                BB_SECTION(SignalFree);
+                if (draw_pipe && DrawPipe::OnStageB() && draw_pipe->Backlog() >= idle_backlog) {
+                    return false;
+                }
+                if (scheduler.IsDirectSubmitEnabled()) {
+                    return scheduler.DirectPendingBatchCount() <= 1ull;
+                }
+                return cur_tick >= 2 && scheduler.IsFree(cur_tick - 2);
             };
         }
         const FlushDecision decision = submit_coalescer.DecideBoundary(in);
@@ -532,9 +560,17 @@ void Rasterizer::SubmitForSignalsNow() {
         }
         if (decision.reason == FlushReason::GpuIdle) {
             BbStats::idle_flushes.fetch_add(1, std::memory_order_relaxed);
+        } else if (decision.reason == FlushReason::GpuDraining) {
+            BbStats::drain_flushes.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (eop_fast && (decision.reason == FlushReason::GpuIdle ||
+                         decision.reason == FlushReason::GpuDraining ||
+                         decision.reason == FlushReason::CpuObservedBoundary)) {
+            next_flush_is_eop_latency.store(true, std::memory_order_relaxed);
         }
         {
             BB_SECTION(SignalFlush);
+            FlushPendingGameVkSpans(true);
             Flush();
         }
         submit_coalescer.OnFlushed(scheduler.CurrentTick(), now_ns);
@@ -554,20 +590,29 @@ void Rasterizer::SubmitForSignalsNow() {
         const char* env = bb_env("BB_HONEST_DRAIN_FLUSH");
         return !env || env[0] != '0';
     }();
+    const u32 more_queued = eop_fast ? BbCp::MoreQueuedSubmitsHint() : 1u;
+    const u32 cpu_boundary_mask = eop_fast ? BbCp::PeekCpuObservedBoundary() : 0u;
+    const bool force_cpu_boundary = eop_fast && cpu_boundary_mask != 0u && more_queued == 0u;
     bool gpu_idle, gpu_draining;
     {
         BB_SECTION(SignalFree);
-        gpu_idle =
-            idle_flush &&
-            (!draw_pipe || !DrawPipe::OnStageB() || draw_pipe->Backlog() < idle_backlog) &&
-            scheduler.IsFree(scheduler.CurrentTick() - 1);
-        gpu_draining = drain_flush && !gpu_idle && scheduler.CurrentTick() >= 2 &&
-                       scheduler.IsFree(scheduler.CurrentTick() - 2);
+        const bool pipe_ok =
+            !draw_pipe || !DrawPipe::OnStageB() || draw_pipe->Backlog() < idle_backlog;
+        const u64 cur_tick = scheduler.CurrentTick();
+        const bool direct_idle =
+            eop_fast && scheduler.IsDirectSubmitEnabled() &&
+            scheduler.DirectPendingBatchCount() == 0ull;
+        const bool direct_draining =
+            eop_fast && scheduler.IsDirectSubmitEnabled() &&
+            scheduler.DirectPendingBatchCount() <= 1ull;
+        gpu_idle = idle_flush && pipe_ok && (direct_idle || scheduler.IsFree(cur_tick - 1));
+        gpu_draining = drain_flush && !gpu_idle && pipe_ok &&
+                       (direct_draining || (cur_tick >= 2 && scheduler.IsFree(cur_tick - 2)));
     }
     const auto since_flush = std::chrono::nanoseconds(
         std::chrono::steady_clock::now().time_since_epoch().count() -
         last_flush_ns.load(std::memory_order_relaxed));
-    if (gpu_draining && bb_cpu_deck_opt()) {
+    if (gpu_draining && bb_cpu_deck_opt() && (!eop_fast || more_queued > 0u)) {
         const u32 cur_units =
             (game_vk_idle_units_tick == scheduler.CurrentTick()) ? game_vk_idle_units : 0;
         const auto since_us = std::chrono::duration_cast<std::chrono::microseconds>(since_flush).count();
@@ -575,7 +620,7 @@ void Rasterizer::SubmitForSignalsNow() {
             gpu_draining = false;
         }
     }
-    if (!gpu_idle && !gpu_draining && since_flush < interval) {
+    if (!force_cpu_boundary && !gpu_idle && !gpu_draining && since_flush < interval) {
         return;
     }
     if (gpu_draining) {
@@ -584,8 +629,14 @@ void Rasterizer::SubmitForSignalsNow() {
     if (gpu_idle) {
         BbStats::idle_flushes.fetch_add(1, std::memory_order_relaxed);
     }
+    if (eop_fast && (force_cpu_boundary || (more_queued == 0u && (gpu_idle || gpu_draining)))) {
+        next_flush_is_eop_latency.store(true, std::memory_order_relaxed);
+    }
     {
         BB_SECTION(SignalFlush);
+        if (eop_fast) {
+            FlushPendingGameVkSpans(true);
+        }
         Flush();
     }
 }
@@ -741,6 +792,7 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
     Common::SetCurrentThreadName("bb:GpuSignals");
     auto* semaphore = scheduler.GetWorkSemaphore();
     const vk::Semaphore handle = semaphore->Handle();
+    u64 poked_unsubmitted_tick = 0;
     while (!token.stop_requested()) {
         u64 tick = 0;
         {
@@ -759,6 +811,19 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
         const auto wait_start = std::chrono::steady_clock::now();
         bool watchdog_ran = false;
         auto last_poke = wait_start - std::chrono::seconds(1);
+        if (BB_ENV_CACHED_BOOL("BB_EOP_LATENCY_FLUSH", 0) && tick > scheduler.SubmittedTick()) {
+            if (tick < scheduler.CurrentTick()) {
+                scheduler.WakeDirectSubmit();
+            } else if (poked_unsubmitted_tick != tick && liverpool != nullptr) {
+                poked_unsubmitted_tick = tick;
+                last_poke = wait_start;
+                if (PipeSignalsEnabled()) {
+                    liverpool->SendLightCommand([this] { RequestSignalFlush(); });
+                } else {
+                    liverpool->SendLightCommand([this, tick] { FlushToTick(tick); });
+                }
+            }
+        }
         while (!token.stop_requested()) {
             constexpr u64 kPollNs = 2'000'000;
             const vk::Result wait_rc = instance.GetDevice().waitSemaphores(&wait_info, kPollNs);

@@ -21,12 +21,19 @@ inline void CpuRelax() noexcept {
 #endif
 }
 
+constexpr std::uint32_t kUrgentCpuBoundaryMask =
+    static_cast<std::uint32_t>(CpuBoundaryKind::GuestWait) |
+    static_cast<std::uint32_t>(CpuBoundaryKind::SubmitDone) |
+    static_cast<std::uint32_t>(CpuBoundaryKind::WaitRegMemStall) |
+    static_cast<std::uint32_t>(CpuBoundaryKind::CpPause);
+
 } // namespace
 
 SubmitCoalescerConfig SubmitCoalescerConfig::FromEnv() noexcept {
     static const SubmitCoalescerConfig cfg = [] {
         SubmitCoalescerConfig out{};
-        out.enabled = bb_env_on("BB_SUBMIT_COALESCE");
+        out.enabled = bb_env_on("BB_SUBMIT_COALESCE") != 0;
+        out.eop_latency_flush = bb_env_on("BB_EOP_LATENCY_FLUSH") != 0;
         const long long max_units = bb_env_int("BB_SUBMIT_COALESCE_MAX_UNITS", 768ll);
         out.max_units = static_cast<std::uint32_t>(std::clamp(max_units, 1ll, 1ll << 20));
         const long long idle_min = bb_env_int("BB_SUBMIT_COALESCE_IDLE_MIN_UNITS", 192ll);
@@ -35,7 +42,9 @@ SubmitCoalescerConfig SubmitCoalescerConfig::FromEnv() noexcept {
         out.max_coalesce_us = static_cast<std::uint64_t>(std::clamp(max_us, 0ll, 1'000'000ll));
         return out;
     }();
-    return cfg;
+    SubmitCoalescerConfig live = cfg;
+    live.eop_latency_flush = BB_ENV_CACHED_BOOL("BB_EOP_LATENCY_FLUSH", 0);
+    return live;
 }
 
 PendingGpuLabelTable::PendingGpuLabelTable() noexcept {
@@ -68,12 +77,14 @@ void PendingGpuLabelTable::RemoveFromHash(std::uint64_t address,
             for (std::uint32_t step = 0; step < kHashSize; ++step) {
                 const std::uint16_t next_idx = hash_table_[next].load(std::memory_order_relaxed);
                 if (next_idx == kEmptySlot) {
-                    break;
+                    hash_table_[hole].store(kEmptySlot, std::memory_order_relaxed);
+                    return;
                 }
-                const std::uint32_t home =
-                    HashAddr(ring_[next_idx].address.load(std::memory_order_relaxed));
-                const std::uint32_t dist_hole = (hole - home) & kHashMask;
-                const std::uint32_t dist_next = (next - home) & kHashMask;
+                const std::uint64_t next_addr =
+                    ring_[next_idx].address.load(std::memory_order_relaxed);
+                const std::uint32_t ideal = HashAddr(next_addr);
+                const std::uint32_t dist_next = (next - ideal) & kHashMask;
+                const std::uint32_t dist_hole = (hole - ideal) & kHashMask;
                 if (dist_hole < dist_next) {
                     hash_table_[hole].store(next_idx, std::memory_order_relaxed);
                     hole = next;
@@ -94,19 +105,26 @@ void PendingGpuLabelTable::Record(std::uint64_t address, std::uint64_t value,
     }
     LockWriter();
     const std::uint64_t v = seq_lock_.load(std::memory_order_relaxed);
-    (void)seq_lock_.exchange(v + 1u, std::memory_order_acq_rel);
+    seq_lock_.store(v + 1u, std::memory_order_release);
 
-    const std::uint16_t ring_idx = static_cast<std::uint16_t>(next_seq_ & kRingMask);
-    const std::uint64_t new_seq = ++next_seq_;
+    const std::uint64_t seq = ++next_seq_;
+    const std::uint16_t ring_idx = static_cast<std::uint16_t>((seq - 1u) & kRingMask);
 
-    // Evict any live occupant at `ring_idx` before reusing the ring slot.
-    if (ring_[ring_idx].seq.load(std::memory_order_relaxed) != 0) {
+    // Evict overwritten ring entry if it still owns a hash slot.
+    const std::uint64_t old_seq = ring_[ring_idx].seq.load(std::memory_order_relaxed);
+    if (old_seq != 0) {
         const std::uint64_t old_addr = ring_[ring_idx].address.load(std::memory_order_relaxed);
-        RemoveFromHash(old_addr, ring_idx);
-        ring_[ring_idx].seq.store(0, std::memory_order_relaxed);
+        if (old_addr != 0 && old_addr != address) {
+            RemoveFromHash(old_addr, ring_idx);
+        }
     }
 
-    // Update existing hash entry for `address` in place, or insert at the first empty slot.
+    ring_[ring_idx].address.store(address, std::memory_order_relaxed);
+    ring_[ring_idx].value.store(value, std::memory_order_relaxed);
+    ring_[ring_idx].tick.store(tick, std::memory_order_relaxed);
+    ring_[ring_idx].seq.store(seq, std::memory_order_relaxed);
+
+    // Upsert `address -> ring_idx` in the open-addressed table.
     std::uint32_t slot = HashAddr(address);
     for (std::uint32_t probe = 0; probe < kHashSize; ++probe) {
         const std::uint16_t cur = hash_table_[slot].load(std::memory_order_relaxed);
@@ -114,19 +132,13 @@ void PendingGpuLabelTable::Record(std::uint64_t address, std::uint64_t value,
             hash_table_[slot].store(ring_idx, std::memory_order_relaxed);
             break;
         }
-        if (ring_[cur].address.load(std::memory_order_relaxed) == address) {
-            // Supersede the previous ring entry so future eviction of `cur` does not disturb `slot`.
-            ring_[cur].seq.store(0, std::memory_order_relaxed);
+        if (cur == ring_idx ||
+            ring_[cur].address.load(std::memory_order_relaxed) == address) {
             hash_table_[slot].store(ring_idx, std::memory_order_relaxed);
             break;
         }
         slot = (slot + 1u) & kHashMask;
     }
-
-    ring_[ring_idx].address.store(address, std::memory_order_relaxed);
-    ring_[ring_idx].value.store(value, std::memory_order_relaxed);
-    ring_[ring_idx].tick.store(tick, std::memory_order_relaxed);
-    ring_[ring_idx].seq.store(new_seq, std::memory_order_relaxed);
 
     seq_lock_.store(v + 2u, std::memory_order_release);
     UnlockWriter();
@@ -139,27 +151,28 @@ bool PendingGpuLabelTable::LookupLatest(std::uint64_t address, std::uint64_t com
         return false;
     }
     for (;;) {
-        const std::uint64_t v1 = seq_lock_.load(std::memory_order_acquire);
-        if ((v1 & 1u) != 0) {
+        const std::uint64_t s1 = seq_lock_.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) {
             CpuRelax();
             continue;
         }
 
         bool found = false;
-        std::uint64_t cand_value = 0;
-        std::uint64_t cand_tick = 0;
+        std::uint64_t candidate_val = 0;
+        std::uint64_t candidate_tick = 0;
+
         std::uint32_t slot = HashAddr(address);
         for (std::uint32_t probe = 0; probe < kHashSize; ++probe) {
-            const std::uint16_t idx = hash_table_[slot].load(std::memory_order_acquire);
+            const std::uint16_t idx = hash_table_[slot].load(std::memory_order_relaxed);
             if (idx == kEmptySlot) {
                 break;
             }
             if (idx < kRingSize) {
-                const auto& entry = ring_[idx];
-                if (entry.seq.load(std::memory_order_acquire) != 0 &&
-                    entry.address.load(std::memory_order_acquire) == address) {
-                    cand_value = entry.value.load(std::memory_order_acquire);
-                    cand_tick = entry.tick.load(std::memory_order_acquire);
+                const std::uint64_t e_seq = ring_[idx].seq.load(std::memory_order_relaxed);
+                const std::uint64_t e_addr = ring_[idx].address.load(std::memory_order_relaxed);
+                if (e_seq != 0 && e_addr == address) {
+                    candidate_val = ring_[idx].value.load(std::memory_order_relaxed);
+                    candidate_tick = ring_[idx].tick.load(std::memory_order_relaxed);
                     found = true;
                     break;
                 }
@@ -167,18 +180,19 @@ bool PendingGpuLabelTable::LookupLatest(std::uint64_t address, std::uint64_t com
             slot = (slot + 1u) & kHashMask;
         }
 
-        const std::uint64_t v2 = seq_lock_.load(std::memory_order_acquire);
-        if (v1 != v2) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t s2 = seq_lock_.load(std::memory_order_relaxed);
+        if (s1 != s2) {
             CpuRelax();
             continue;
         }
 
-        if (!found || cand_tick <= completed_tick) {
+        if (!found || candidate_tick <= completed_tick) {
             return false;
         }
-        out_value = cand_value;
+        out_value = candidate_val;
         if (out_tick != nullptr) {
-            *out_tick = cand_tick;
+            *out_tick = candidate_tick;
         }
         return true;
     }
@@ -187,7 +201,7 @@ bool PendingGpuLabelTable::LookupLatest(std::uint64_t address, std::uint64_t com
 void PendingGpuLabelTable::Clear() noexcept {
     LockWriter();
     const std::uint64_t v = seq_lock_.load(std::memory_order_relaxed);
-    (void)seq_lock_.exchange(v + 1u, std::memory_order_acq_rel);
+    seq_lock_.store(v + 1u, std::memory_order_release);
 
     next_seq_ = 0;
     for (auto& entry : ring_) {
@@ -246,6 +260,32 @@ void SubmitCoalescer::RecordGpuLabel(std::uint64_t address, std::uint64_t value,
     }
 }
 
+void SubmitCoalescer::MarkCpuObservedBoundary(std::uint64_t tick, CpuBoundaryKind kind) noexcept {
+    MarkCpuObservedBoundaryMask(tick, static_cast<std::uint32_t>(kind));
+}
+
+void SubmitCoalescer::MarkCpuObservedBoundaryMask(std::uint64_t tick,
+                                                  std::uint32_t mask) noexcept {
+    if (mask == 0u) {
+        return;
+    }
+    const std::uint64_t prev_tick = cpu_boundary_tick_.load(std::memory_order_acquire);
+    if (prev_tick != tick) {
+        cpu_boundary_tick_.store(tick, std::memory_order_release);
+        cpu_boundary_flags_.store(mask, std::memory_order_release);
+    } else {
+        cpu_boundary_flags_.fetch_or(mask, std::memory_order_acq_rel);
+    }
+}
+
+std::uint32_t SubmitCoalescer::CpuObservedBoundaryFlags(
+    std::uint64_t current_tick) const noexcept {
+    if (cpu_boundary_tick_.load(std::memory_order_acquire) != current_tick) {
+        return 0u;
+    }
+    return cpu_boundary_flags_.load(std::memory_order_acquire);
+}
+
 bool SubmitCoalescer::LookupLatestGpuLabel(std::uint64_t address, std::uint64_t completed_tick,
                                            std::uint64_t& out_value,
                                            std::uint64_t* out_tick) const noexcept {
@@ -292,6 +332,18 @@ void SubmitCoalescer::OnFlushed(std::uint64_t next_tick, std::uint64_t /*now_ns*
     unflushed_gpu_labels_.store(0, std::memory_order_release);
     first_unflushed_ns_.store(0, std::memory_order_release);
     unflushed_deadline_ns_.store(0, std::memory_order_release);
+    cpu_boundary_tick_.store(next_tick, std::memory_order_release);
+    cpu_boundary_flags_.store(0, std::memory_order_release);
+}
+
+void SubmitCoalescer::NoteFlushTelemetry(std::uint32_t recorded_units,
+                                         bool eop_latency_triggered) noexcept {
+    if (eop_latency_triggered) {
+        eop_latency_flushes_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (recorded_units < config_.small_submit_units) {
+        small_submits_.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 FlushDecision SubmitCoalescer::DecideBoundary(const BoundaryInputs& in) noexcept {
@@ -299,11 +351,23 @@ FlushDecision SubmitCoalescer::DecideBoundary(const BoundaryInputs& in) noexcept
         return {FlushAction::FlushNow, FlushReason::ExplicitSync, 0};
     }
 
+    const bool latency_opt = config_.eop_latency_flush || in.eop_latency_flush;
     const std::uint32_t gpu_labels =
         std::max(in.unsubmitted_gpu_labels, UnsubmittedGpuLabelCount(in.current_tick));
-    const bool has_work = (in.recorded_units > 0) || (gpu_labels > 0) || in.has_cpu_signals;
+    const std::uint32_t boundary_flags =
+        latency_opt ? CpuObservedBoundaryFlags(in.current_tick) : 0u;
+    const bool has_cpu_dep =
+        latency_opt && (in.cpu_observed_boundary || boundary_flags != 0u);
+    const bool has_work =
+        (in.recorded_units > 0) || (gpu_labels > 0) || in.has_cpu_signals || has_cpu_dep;
     if (!has_work) {
         return {FlushAction::Defer, FlushReason::None, 0};
+    }
+
+    // Urgent guest wait (`SubmitDone`, `WaitGpuIdle`, `sceKernelWaitEqueue`, `WaitRegMem` stall,
+    // or CP pause): push accumulated commands immediately even if queued submits remain.
+    if (latency_opt && (boundary_flags & kUrgentCpuBoundaryMask) != 0u) {
+        return {FlushAction::FlushNow, FlushReason::CpuObservedBoundary, 0};
     }
 
     const std::uint64_t first_ns = EnsureFirstUnflushedNs(in.current_tick, in.now_ns);
@@ -320,12 +384,39 @@ FlushDecision SubmitCoalescer::DecideBoundary(const BoundaryInputs& in) noexcept
             in.is_gpu_idle_fn()) {
             return {FlushAction::FlushNow, FlushReason::GpuIdle, 0};
         }
+        if (latency_opt && (in.has_cpu_signals || has_cpu_dep)) {
+            if (in.is_gpu_idle_fn && in.is_gpu_idle_fn()) {
+                return {FlushAction::FlushNow, FlushReason::GpuIdle, 0};
+            }
+            if (in.is_gpu_draining_fn && in.is_gpu_draining_fn()) {
+                return {FlushAction::FlushNow, FlushReason::GpuDraining, 0};
+            }
+        }
         unflushed_deadline_ns_.store(deadline_ns, std::memory_order_release);
         return {FlushAction::Defer, FlushReason::None, deadline_ns};
     }
 
     if (elapsed_ns >= max_ns) {
         return {FlushAction::FlushNow, FlushReason::MaxCoalesceWindow, 0};
+    }
+
+    if (latency_opt) {
+        // No more guest submissions queued: flush immediately on pending IRQ / CPU-observed
+        // boundaries, or when unsubmitted EOP/GPU-markers exist and the GPU queue is idle or
+        // draining (bypassing `idle_min_units` and the 2 ms / 6 ms wait windows).
+        if (in.has_cpu_signals || has_cpu_dep) {
+            return {FlushAction::FlushNow, FlushReason::CpuObservedBoundary, 0};
+        }
+        if (gpu_labels > 0 || in.recorded_units >= config_.idle_min_units) {
+            if (in.is_gpu_idle_fn && in.is_gpu_idle_fn()) {
+                return {FlushAction::FlushNow, FlushReason::GpuIdle, 0};
+            }
+            if (gpu_labels > 0 && in.is_gpu_draining_fn && in.is_gpu_draining_fn()) {
+                return {FlushAction::FlushNow, FlushReason::GpuDraining, 0};
+            }
+        }
+        unflushed_deadline_ns_.store(deadline_ns, std::memory_order_release);
+        return {FlushAction::Defer, FlushReason::None, deadline_ns};
     }
 
     // Queue is momentarily empty (AfterBatch): flush immediately only when the GPU is idle and

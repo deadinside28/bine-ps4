@@ -126,6 +126,12 @@ void WaitPreviousFrame() {
     if (pacing.frames_retired >= pacing.frames_submitted) {
         return;
     }
+    lock.unlock();
+    BbCp::RequestGuestWaitFlush();
+    lock.lock();
+    if (pacing.frames_retired >= pacing.frames_submitted) {
+        return;
+    }
     BinePs4::Timeline::Note(BinePs4::Timeline::GuestWaitBegin, pacing.frames_submitted);
     const auto start = std::chrono::steady_clock::now();
     pacing.cv.wait(lock, [] { return pacing.frames_retired >= pacing.frames_submitted; });
@@ -538,6 +544,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(u32, u32 count, u3
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     BinePs4::Stats::Add(BINE_STAT_SUBMIT_DONE_CALLS, 1);
     BinePs4::Timeline::Note(BinePs4::Timeline::GuestSubmitDone, pacing.frames_submitted + 1);
+    if (BbCp::EopLatencyFlushEnabled()) {
+        BbCp::MarkCpuObservedBoundary(static_cast<u32>(BbCp::CpuBoundaryReason::SubmitDone));
+    }
     std::scoped_lock lock{submit_mutex};
     if (SubmitLockOnDecode()) {
         // A frame without submissions waits here, as the lock made sceGnmSubmitDone wait.

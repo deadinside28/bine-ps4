@@ -3257,18 +3257,47 @@ void Rasterizer::CutPendingPassBefore(const RenderState& state) {
                      u64(__builtin_return_address(0)) - FlushAnchorOffset());
     DrainDrawPipe();
     PublishSignals(); // the recording thread's (it is idle here, or this is it)
+    const u64 pre_tick = scheduler.CurrentTick();
+    const u32 cur_units = (game_vk_idle_units_tick == pre_tick) ? game_vk_idle_units : 0u;
+    const bool was_eop_latency =
+        next_flush_is_eop_latency.exchange(false, std::memory_order_relaxed);
     const u64 now_ns =
         static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
     last_flush_ns.store(now_ns, std::memory_order_relaxed);
     SubmitInfo info{};
     static const bool labels_lockfree = !bb_env_off("BB_SUBMIT_LABELS_LOCKFREE");
+    static const bool frame_stats_on = bb_env_on("BB_FRAME_STATS") != 0;
     const u64 current_tick = scheduler.Flush(info);
-    if (submit_coalescer.Enabled() || labels_lockfree) {
+    (void)BbCp::ConsumeCpuObservedBoundary();
+    if (submit_coalescer.Enabled() || labels_lockfree ||
+        BB_ENV_CACHED_BOOL("BB_EOP_LATENCY_FLUSH", 0)) {
         submit_coalescer.OnFlushed(scheduler.CurrentTick(), now_ns);
+        if (frame_stats_on) {
+            submit_coalescer.NoteFlushTelemetry(cur_units, was_eop_latency);
+        }
+    }
+    if (was_eop_latency) {
+        BbTimeline::Note(BbTimeline::VulkanSubmit, current_tick, 3);
     }
     stream_dirty.store(false, std::memory_order_relaxed); // everything recorded so far is queued
     BbTimeline::Note(BbTimeline::VulkanSubmit, current_tick, DrawPipe::OnStageB() ? 1 : 0);
     return current_tick;
+}
+
+void Rasterizer::FlushToTick(u64 target_tick) {
+    if (target_tick == 0 || scheduler.IsSubmitted(target_tick) || scheduler.IsFree(target_tick)) {
+        return;
+    }
+    PublishSignals();
+    if (target_tick >= scheduler.CurrentTick()) {
+        if (!scheduler.InSecondary() && !DrawPipe::InPassWorker()) {
+            FlushPendingGameVkSpans(true);
+            next_flush_is_eop_latency.store(true, std::memory_order_relaxed);
+            (void)Flush();
+        }
+        return;
+    }
+    scheduler.WakeDirectSubmit();
 }
 
 void Rasterizer::Finish() {
@@ -3338,6 +3367,29 @@ void Rasterizer::OnSubmit(u64 started_stamp) {
     }
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
+    static const bool frame_stats_on = bb_env_on("BB_FRAME_STATS") != 0;
+    if (frame_stats_on && BB_ENV_CACHED_BOOL("BB_EOP_LATENCY_FLUSH", 0)) {
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point win_start = Clock::now();
+        static u32 win_frames = 0;
+        ++win_frames;
+        const auto now = Clock::now();
+        const double elapsed_s = std::chrono::duration<double>(now - win_start).count();
+        if (elapsed_s >= 5.0) {
+            u64 eop_flushes = 0;
+            u64 small_submits = 0;
+            submit_coalescer.ExchangeTelemetry(eop_flushes, small_submits);
+            const double denom = static_cast<double>(std::max<u32>(win_frames, 1u));
+            std::printf("EOP latency flush: %.1f flushes/frame (%llu total), %.1f small submits/frame (<%u units, %llu total)\n",
+                        static_cast<double>(eop_flushes) / denom,
+                        static_cast<unsigned long long>(eop_flushes),
+                        static_cast<double>(small_submits) / denom,
+                        submit_coalescer.Config().small_submit_units,
+                        static_cast<unsigned long long>(small_submits));
+            win_start = now;
+            win_frames = 0;
+        }
+    }
 }
 
 } // namespace Vulkan

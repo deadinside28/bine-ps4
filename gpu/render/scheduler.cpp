@@ -1683,6 +1683,28 @@ void Scheduler::Wait(u64 tick) {
     work_semaphore.Wait(tick);
 }
 
+void Scheduler::FlushToTick(u64 target_tick) {
+    if (target_tick == 0 || IsSubmitted(target_tick) || work_semaphore.IsFree(target_tick)) {
+        return;
+    }
+    if (target_tick >= CurrentTick() && !S().secondary && !tls_pass_worker) {
+        Flush();
+    }
+    if (direct_submit_mode && direct_submit_pool && !IsSubmitted(target_tick)) {
+        direct_submit_pool->WakeConsumer();
+    }
+}
+
+void Scheduler::WakeDirectSubmit() noexcept {
+    if (direct_submit_mode && direct_submit_pool) {
+        direct_submit_pool->WakeConsumer();
+    }
+}
+
+u64 Scheduler::DirectPendingBatchCount() const noexcept {
+    return (direct_submit_mode && direct_submit_pool) ? direct_submit_pool->PendingBatchCount() : 0ull;
+}
+
 void Scheduler::PopPendingOperations() {
     // A pass pool worker records packets while another worker holds Image&/Buffer& from the
     // caches: deferred operations (dead images, buffers) erase those entries, so they run on the

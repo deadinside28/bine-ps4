@@ -180,6 +180,16 @@ public:
     /// Waits until the GPU has finished `tick` (submitting it first if it is the current one).
     void Wait(u64 bine_tick);
 
+    /// Pushes/submits pending work up to `bine_targetTick` (and wakes `DirectSubmitPool` if queued)
+    /// without blocking for GPU execution completion.
+    void FlushToTick(u64 bine_targetTick);
+
+    /// Wakes `bb:VkSubmit` if `DirectSubmitPool` has queued unsubmitted batches.
+    void WakeDirectSubmit() noexcept;
+
+    /// Returns queued + in-flight batch count in `DirectSubmitPool` (`0` when disabled).
+    [[nodiscard]] u64 DirectPendingBatchCount() const noexcept;
+
     /// Runs the deferred operations whose tick the GPU has finished.
     void PopPendingOperations();
 

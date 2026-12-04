@@ -8,9 +8,12 @@
 // it delayed the game's vblank events (its frame timing jumped).
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -52,6 +55,17 @@ public:
     /// queue is full.
     bool SubmitFlip(Port* port, s32 index, s64 flip_arg, bool at_eop = false);
 
+    /// Handles `GfxFlip` under `BB_VO_FLIP_DEFER_LABEL_WAIT=1`: fast-submits when the display
+    /// buffer label is already `1`, or snapshots the presenter frame in stream order and defers
+    /// the label readiness wait off the IRQ/CP thread with port and buffer generation guards.
+    void HandleEopFlipIrq(s32 port_handle, u64 expected_open_gen, u32 buf_id, u64 expected_buf_gen,
+                          s64 flip_arg);
+
+    void WakeDeferredFlips() noexcept;
+    [[nodiscard]] bool HasPendingDeferredFlips() const noexcept {
+        return pending_deferred_flips.load(std::memory_order_acquire) != 0u;
+    }
+
 private:
     struct Request {
         void* frame = nullptr;
@@ -60,6 +74,29 @@ private:
         s32 index = -1;
         bool eop = false;
     };
+
+    struct DeferredFlipEntry {
+        s32 port_handle = -1;
+        Port* port = nullptr;
+        u64 expected_open_gen = 0;
+        u32 buf_id = 0;
+        u64 expected_buf_gen = 0;
+        s64 flip_arg = 0;
+        u64 producer_submit_tick = 0;
+        void* prepared_frame = nullptr;
+        bool has_prepared_frame = false;
+        bool has_gpu_signal = false;
+        std::chrono::steady_clock::time_point deadline{};
+        bool executed = false;
+    };
+
+    [[nodiscard]] bool IsFlipTargetValid(const Port* port, u64 expected_open_gen, u32 buf_id,
+                                         u64 expected_buf_gen) const noexcept;
+    bool SubmitPreparedFlip(Port* port, s32 index, s64 flip_arg, bool at_eop, void* prepared_frame,
+                            bool has_prepared_frame, u64 expected_open_gen, u64 expected_buf_gen);
+    void EnqueuePreparedFlipRequest(Port* port, s32 index, s64 flip_arg, bool at_eop, void* frame);
+    void RecycleDroppedPreparedFrame(void* frame);
+    void DeferredFlipLoop(std::stop_token stop);
 
     void QueueFlip(Port* port, s32 index, s64 flip_arg, bool at_eop);
     bool TakeRequest(Request& request);
@@ -79,8 +116,13 @@ private:
     std::mutex request_mutex;
     std::condition_variable request_cv; ///< a flip was queued
     std::queue<Request> requests;
+    std::shared_ptr<DeferredFlipWakeState> wake_state;
+    std::deque<DeferredFlipEntry> deferred_flips;
+    std::atomic<u32> pending_deferred_flips{0};
+    std::atomic<bool> deferred_flip_started{false};
     Port main_port;
     std::jthread vblank_thread;
+    std::jthread deferred_flip_thread;
 };
 
 } // namespace BbVideoOut

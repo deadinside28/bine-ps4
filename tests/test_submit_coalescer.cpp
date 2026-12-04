@@ -283,6 +283,159 @@ void TestMoreQueuedSubmitsDefersPastWindow() {
     assert(d2.reason == FlushReason::MaxCoalesceWindow);
 }
 
+// 8. Wave 9A (BB_EOP_LATENCY_FLUSH=1): GPU idle or draining + unsubmitted EOP with no more queued
+//    submits flushes immediately without waiting 2 ms / 6 ms or requiring idle_min_units.
+void TestWave9AEopLatencyIdleAndDrainingFlush() {
+    SubmitCoalescerConfig cfg{};
+    cfg.enabled = true;
+    cfg.eop_latency_flush = true;
+    cfg.max_units = 768u;
+    cfg.idle_min_units = 192u;
+    cfg.max_coalesce_us = 6000ull;
+    SubmitCoalescer coalescer{cfg};
+
+    g_alloc_count.store(0, std::memory_order_relaxed);
+    g_track_allocs.store(true, std::memory_order_relaxed);
+
+    constexpr std::uint64_t kTick1 = 90u;
+    constexpr std::uint64_t kT0 = 100'000'000ull;
+    coalescer.RecordGpuLabel(0x6'0000'1000ull, 7u, kTick1, kT0);
+
+    BoundaryInputs idle_in{};
+    idle_in.current_tick = kTick1;
+    idle_in.now_ns = kT0 + 5'000ull; // 5 us (far below 2 ms / 6 ms)
+    idle_in.recorded_units = 8u;     // far below idle_min_units (192)
+    idle_in.unsubmitted_gpu_labels = coalescer.UnsubmittedGpuLabelCount(kTick1);
+    idle_in.more_queued_submits = 0u;
+    idle_in.is_gpu_idle_fn = [] { return true; };
+    idle_in.is_gpu_draining_fn = [] { return true; };
+
+    const FlushDecision d_idle = coalescer.DecideBoundary(idle_in);
+    assert(d_idle.action == FlushAction::FlushNow);
+    assert(d_idle.reason == FlushReason::GpuIdle);
+    coalescer.NoteFlushTelemetry(idle_in.recorded_units, true);
+    coalescer.OnFlushed(kTick1 + 1u, idle_in.now_ns);
+
+    // Draining GPU (1 batch left in flight, not yet completely idle) also flushes immediately.
+    constexpr std::uint64_t kTick2 = kTick1 + 1u;
+    coalescer.RecordGpuLabel(0x6'0000'1008ull, 8u, kTick2, kT0 + 10'000ull);
+
+    BoundaryInputs drain_in{};
+    drain_in.current_tick = kTick2;
+    drain_in.now_ns = kT0 + 12'000ull;
+    drain_in.recorded_units = 0u;
+    drain_in.unsubmitted_gpu_labels = coalescer.UnsubmittedGpuLabelCount(kTick2);
+    drain_in.more_queued_submits = 0u;
+    drain_in.is_gpu_idle_fn = [] { return false; };
+    drain_in.is_gpu_draining_fn = [] { return true; };
+
+    const FlushDecision d_drain = coalescer.DecideBoundary(drain_in);
+    assert(d_drain.action == FlushAction::FlushNow);
+    assert(d_drain.reason == FlushReason::GpuDraining);
+    coalescer.NoteFlushTelemetry(drain_in.recorded_units, true);
+    coalescer.OnFlushed(kTick2 + 1u, drain_in.now_ns);
+
+    assert(coalescer.EopLatencyFlushes() == 2u);
+    assert(coalescer.SmallSubmits() == 2u);
+
+    g_track_allocs.store(false, std::memory_order_relaxed);
+    assert(g_alloc_count.load(std::memory_order_relaxed) == 0u);
+}
+
+// 9. Wave 9A (BB_EOP_LATENCY_FLUSH=1): 50 ordinary intra-frame EOP labels in a row while GPU is
+//    active preserve submission batching (1 consolidated flush instead of 50 submits).
+void TestWave9A50IntraFrameEopBatchingPreserved() {
+    SubmitCoalescerConfig cfg{};
+    cfg.enabled = true;
+    cfg.eop_latency_flush = true;
+    cfg.max_units = 768u;
+    cfg.idle_min_units = 192u;
+    cfg.max_coalesce_us = 6000ull;
+    SubmitCoalescer coalescer{cfg};
+
+    std::uint64_t tick = 200u;
+    std::uint64_t now_ns = 300'000'000ull;
+    std::uint32_t units = 0u;
+    std::uint32_t flushes = 0u;
+
+    constexpr std::uint32_t kNumEops = 50u;
+    for (std::uint32_t i = 0; i < kNumEops; ++i) {
+        units += 10u; // 50 * 10 = 500 units (< max_units 768)
+        now_ns += 8'000ull;
+        coalescer.RecordGpuLabel(0x7'0000'0000ull + i * 8ull, i + 1u, tick, now_ns);
+
+        const bool is_last = (i + 1u == kNumEops);
+        BoundaryInputs in{};
+        in.current_tick = tick;
+        in.now_ns = now_ns;
+        in.recorded_units = units;
+        in.unsubmitted_gpu_labels = coalescer.UnsubmittedGpuLabelCount(tick);
+        in.more_queued_submits = is_last ? 0u : (kNumEops - 1u - i);
+        in.is_gpu_idle_fn = [] { return false; };
+        in.is_gpu_draining_fn = [is_last] { return is_last; };
+
+        const FlushDecision d = coalescer.DecideBoundary(in);
+        if (!is_last) {
+            assert(d.action == FlushAction::Defer);
+        } else {
+            assert(d.action == FlushAction::FlushNow);
+            assert(d.reason == FlushReason::GpuDraining);
+        }
+        if (d.action == FlushAction::FlushNow) {
+            ++flushes;
+            coalescer.NoteFlushTelemetry(units, true);
+            ++tick;
+            units = 0u;
+            coalescer.OnFlushed(tick, now_ns);
+        }
+    }
+
+    assert(flushes == 1u);
+    assert(coalescer.EopLatencyFlushes() == 1u);
+    assert(coalescer.SmallSubmits() == 0u);
+}
+
+// 10. Wave 9A: MarkCpuObservedBoundary urgent guest wait flushes immediately even with queued
+//     submits, while PendingIrq batches across busy queued submits and flushes on queue drain.
+void TestWave9ACpuObservedBoundarySemantics() {
+    SubmitCoalescerConfig cfg{};
+    cfg.enabled = true;
+    cfg.eop_latency_flush = true;
+    SubmitCoalescer coalescer{cfg};
+
+    constexpr std::uint64_t kTick = 300u;
+    coalescer.RecordGpuLabel(0x8'0000'0000ull, 1u, kTick, 1'000'000ull);
+    coalescer.MarkCpuObservedBoundary(kTick, CpuBoundaryKind::PendingIrq);
+    assert(coalescer.HasCpuObservedBoundary(kTick));
+
+    BoundaryInputs busy_irq{};
+    busy_irq.current_tick = kTick;
+    busy_irq.now_ns = 1'010'000ull;
+    busy_irq.recorded_units = 20u;
+    busy_irq.more_queued_submits = 2u;
+    busy_irq.is_gpu_idle_fn = [] { return false; };
+    busy_irq.is_gpu_draining_fn = [] { return false; };
+    assert(coalescer.DecideBoundary(busy_irq).action == FlushAction::Defer);
+
+    // Once queued submits hit 0, PendingIrq flushes immediately even if >=2 GPU batches run.
+    busy_irq.more_queued_submits = 0u;
+    const FlushDecision d_irq = coalescer.DecideBoundary(busy_irq);
+    assert(d_irq.action == FlushAction::FlushNow);
+    assert(d_irq.reason == FlushReason::CpuObservedBoundary);
+    coalescer.OnFlushed(kTick + 1u, busy_irq.now_ns);
+    assert(!coalescer.HasCpuObservedBoundary(kTick + 1u));
+
+    // Urgent GuestWait flushes immediately even while more_queued_submits > 0.
+    constexpr std::uint64_t kTick2 = kTick + 1u;
+    coalescer.RecordGpuLabel(0x8'0000'0008ull, 2u, kTick2, 1'020'000ull);
+    coalescer.MarkCpuObservedBoundary(kTick2, CpuBoundaryKind::GuestWait);
+    busy_irq.current_tick = kTick2;
+    busy_irq.more_queued_submits = 4u;
+    const FlushDecision d_wait = coalescer.DecideBoundary(busy_irq);
+    assert(d_wait.action == FlushAction::FlushNow);
+    assert(d_wait.reason == FlushReason::CpuObservedBoundary);
+}
+
 } // namespace
 
 int main() {
@@ -293,6 +446,9 @@ int main() {
     TestAntiSpinWaitDeadline();
     TestExplicitSyncAlwaysFlushes();
     TestMoreQueuedSubmitsDefersPastWindow();
-    std::printf("submit-coalescer-test: all 7 scenarios passed\n");
+    TestWave9AEopLatencyIdleAndDrainingFlush();
+    TestWave9A50IntraFrameEopBatchingPreserved();
+    TestWave9ACpuObservedBoundarySemantics();
+    std::printf("submit-coalescer-test: all 10 scenarios passed\n");
     return 0;
 }

@@ -13,8 +13,10 @@ namespace Vulkan {
 
 struct SubmitCoalescerConfig {
     bool enabled = true;
+    bool eop_latency_flush = false;
     std::uint32_t max_units = 768u;
     std::uint32_t idle_min_units = 192u;
+    std::uint32_t small_submit_units = 32u;
     std::uint64_t max_coalesce_us = 6000ull;
 
     [[nodiscard]] constexpr std::uint64_t MaxCoalesceNs() const noexcept {
@@ -35,6 +37,19 @@ enum class FlushReason : std::uint8_t {
     MaxUnits = 2,
     MaxCoalesceWindow = 3,
     GpuIdle = 4,
+    GpuDraining = 5,
+    CpuObservedBoundary = 6,
+};
+
+/// Explicit CPU-observed dependency flags marked on an open timeline tick under
+/// `BB_EOP_LATENCY_FLUSH=1` without breaking batching on ordinary intra-frame GPU markers.
+enum class CpuBoundaryKind : std::uint32_t {
+    None = 0u,
+    PendingIrq = 1u << 0,      ///< Interrupt EOP (`IntSel != None`), semaphore signal, or CPU label
+    GuestWait = 1u << 1,       ///< `WaitGpuIdle`, `WaitPreviousFrame`, or `sceKernelWaitEqueue`
+    SubmitDone = 1u << 2,      ///< `sceGnmSubmitDone` frame boundary
+    WaitRegMemStall = 1u << 3, ///< Unmet `WAIT_REG_MEM` stall on the command processor
+    CpPause = 1u << 4,         ///< Command processor pausing with unsubmitted EOP work
 };
 
 struct FlushDecision {
@@ -51,7 +66,10 @@ struct BoundaryInputs {
     std::uint32_t more_queued_submits = 0;
     bool has_cpu_signals = false;
     bool explicit_sync = false;
+    bool eop_latency_flush = false;
+    bool cpu_observed_boundary = false;
     std::function<bool()> is_gpu_idle_fn{};
+    std::function<bool()> is_gpu_draining_fn{};
 };
 
 /// Fixed-size, heap-allocation-free table of recent GPU-written label values (512-entry ring
@@ -116,6 +134,10 @@ public:
         return config_.enabled;
     }
 
+    [[nodiscard]] bool EopLatencyFlushEnabled() const noexcept {
+        return config_.eop_latency_flush;
+    }
+
     [[nodiscard]] const SubmitCoalescerConfig& Config() const noexcept {
         return config_;
     }
@@ -124,6 +146,16 @@ public:
     /// callback on bb:GpuSignals.
     void RecordGpuLabel(std::uint64_t address, std::uint64_t value, std::uint64_t tick,
                         std::uint64_t now_ns) noexcept;
+
+    /// Marks an explicit CPU-observed sync/IRQ/wait boundary on `tick` without forcing flushes on
+    /// ordinary intra-frame GPU markers.
+    void MarkCpuObservedBoundary(std::uint64_t tick, CpuBoundaryKind kind) noexcept;
+    void MarkCpuObservedBoundaryMask(std::uint64_t tick, std::uint32_t mask) noexcept;
+
+    [[nodiscard]] std::uint32_t CpuObservedBoundaryFlags(std::uint64_t current_tick) const noexcept;
+    [[nodiscard]] bool HasCpuObservedBoundary(std::uint64_t current_tick) const noexcept {
+        return CpuObservedBoundaryFlags(current_tick) != 0u;
+    }
 
     /// O(1) lock-free lookup of the newest GPU-written label for `address` with
     /// `tick > completed_tick`.
@@ -154,6 +186,23 @@ public:
     /// Resets per-tick unflushed tracking after `Rasterizer::Flush()` advances the timeline tick.
     void OnFlushed(std::uint64_t next_tick, std::uint64_t now_ns) noexcept;
 
+    /// Records flush telemetry when diagnostic counters are enabled.
+    void NoteFlushTelemetry(std::uint32_t recorded_units, bool eop_latency_triggered) noexcept;
+
+    [[nodiscard]] std::uint64_t EopLatencyFlushes() const noexcept {
+        return eop_latency_flushes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t SmallSubmits() const noexcept {
+        return small_submits_.load(std::memory_order_relaxed);
+    }
+
+    void ExchangeTelemetry(std::uint64_t& out_eop_flushes,
+                           std::uint64_t& out_small_submits) noexcept {
+        out_eop_flushes = eop_latency_flushes_.exchange(0, std::memory_order_relaxed);
+        out_small_submits = small_submits_.exchange(0, std::memory_order_relaxed);
+    }
+
     void SetPendingCpuSignals(std::uint32_t count) noexcept {
         pending_cpu_signals_.store(count, std::memory_order_release);
     }
@@ -177,6 +226,10 @@ private:
     std::atomic<std::uint64_t> first_unflushed_ns_{0};
     std::atomic<std::uint64_t> unflushed_deadline_ns_{0};
     std::atomic<std::uint32_t> pending_cpu_signals_{0};
+    std::atomic<std::uint64_t> cpu_boundary_tick_{0};
+    std::atomic<std::uint32_t> cpu_boundary_flags_{0};
+    std::atomic<std::uint64_t> eop_latency_flushes_{0};
+    std::atomic<std::uint64_t> small_submits_{0};
 };
 
 } // namespace Vulkan

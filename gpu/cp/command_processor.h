@@ -450,4 +450,20 @@ private:
     std::vector<std::unique_ptr<ZeroCp::AssembledSubmissionPlan>> zero_cp_plan_pool;
 };
 
+enum class CpuBoundaryReason : u32 {
+    None = 0u,
+    PendingIrq = 1u << 0,
+    GuestWait = 1u << 1,
+    SubmitDone = 1u << 2,
+    WaitRegMemStall = 1u << 3,
+    CpPause = 1u << 4,
+};
+
+[[nodiscard]] bool EopLatencyFlushEnabled() noexcept;
+void MarkCpuObservedBoundary(u32 reason_mask) noexcept;
+[[nodiscard]] u32 PeekCpuObservedBoundary() noexcept;
+[[nodiscard]] u32 ConsumeCpuObservedBoundary() noexcept;
+[[nodiscard]] void* ActiveRasterizer() noexcept;
+void RequestGuestWaitFlush() noexcept;
+
 } // namespace BbCp

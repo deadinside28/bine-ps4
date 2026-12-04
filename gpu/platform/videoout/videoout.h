@@ -9,6 +9,7 @@
 
 #include <vector>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 
@@ -104,6 +105,11 @@ enum class InternalEvent : u64 {
     SysVblank = 0x63,
 };
 
+struct DeferredFlipWakeState {
+    std::mutex mutex;
+    std::condition_variable_any cv;
+};
+
 /// The main display.
 struct Port {
     ResolutionStatus resolution;
@@ -125,8 +131,11 @@ struct Port {
     /// BB_FLIP_AHEAD), per buffer: the release when that flip is shown is skipped.
     std::array<u32, MaxDisplayBuffers> released_ahead{};
     int last_queued = -1; ///< the buffer of the last flip queued (-1: a blank one or none)
-    bool is_open = false;
+    std::atomic<bool> is_open{false};
     bool is_hdr = false;
+    std::atomic<u64> open_generation{0};
+    std::array<std::atomic<u64>, MaxDisplayBuffers> buffer_generations{};
+    DeferredFlipWakeState* defer_wake = nullptr;
 
     /// `address` is one of the buffer labels (the command processor sleeps on those).
     bool IsVoLabel(const u64* bine_address) const {
@@ -137,10 +146,19 @@ struct Port {
         label_cv.wait(bine_lock, bine_ready);
     }
     void SignalVoLabel() {
-        std::scoped_lock bine_lock{vblank_mutex};
-        label_cv.notify_one();
+        {
+            std::scoped_lock bine_lock{vblank_mutex};
+            label_cv.notify_one();
+        }
+        if (defer_wake) {
+            std::scoped_lock bine_wakeLock{defer_wake->mutex};
+            defer_wake->cv.notify_all();
+        }
     }
 };
+
+[[nodiscard]] bool VoFlipDeferLabelWaitEnabled() noexcept;
+void NotifyVoLabelWritten(u64 bine_address, u32 bine_bytes) noexcept;
 
 /// The address of the 16 buffer labels (returns 16, the count, as the console does).
 s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 bine_handle, uintptr_t* bine_labelAddr);
@@ -148,6 +166,9 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 bine_handle, uintptr_t* bi
 /// for sceGnmSubmitAndFlipCommandBuffers.
 s32 sceVideoOutSubmitEopFlip(s32 bine_handle, u32 bine_bufId, u32 bine_mode, s64 bine_flipArg, void** bine_unk);
 
+class Display;
+Display* GetDisplay() noexcept;
+void ShutdownLib() noexcept;
 void RegisterLib(BinePs4::SymbolsResolver* bine_sym);
 
 } // namespace BbVideoOut
