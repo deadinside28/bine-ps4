@@ -3079,15 +3079,27 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     ctx.build.read_chunk_dedup, span.span_dedup_reads, *draw_pipeline,
                     vs_ud_arr, ps_ud_arr, true);
             } else {
-                ReadyDrawReads reads{};
-                reads.pipeline = draw_pipeline;
-                reads.vs_ud = vs_ud_arr;
-                reads.ps_ud = ps_ud_arr;
-                const u32 read_idx = u32(span.ready_reads.size());
-                span.ready_reads.push_back(reads);
-                if (draw_touches_ce) {
-                    span.ce_draws.push_back({slot, read_idx});
-                    V2ReadyCeRing::NoteRecorderCeDraw();
+                const bool prev_not_ce =
+                    span.ce_draws.empty() ||
+                    span.ce_draws.back().ready_read_index + 1u != span.ready_reads.size();
+                const bool skip_dup_ready_read =
+                    !draw_touches_ce && prev_not_ce &&
+                    V2ReadyReads::SpanDedupBoundedEnabled() &&
+                    !draw_pipeline->IsMultiStageReady() && !span.ready_reads.empty() &&
+                    span.ready_reads.back().pipeline == draw_pipeline &&
+                    span.ready_reads.back().vs_ud == vs_ud_arr &&
+                    span.ready_reads.back().ps_ud == ps_ud_arr;
+                if (!skip_dup_ready_read) {
+                    ReadyDrawReads reads{};
+                    reads.pipeline = draw_pipeline;
+                    reads.vs_ud = vs_ud_arr;
+                    reads.ps_ud = ps_ud_arr;
+                    const u32 read_idx = u32(span.ready_reads.size());
+                    span.ready_reads.push_back(reads);
+                    if (draw_touches_ce) {
+                        span.ce_draws.push_back({slot, read_idx});
+                        V2ReadyCeRing::NoteRecorderCeDraw();
+                    }
                 }
             }
         }

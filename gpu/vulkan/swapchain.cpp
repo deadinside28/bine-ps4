@@ -11,6 +11,7 @@
 
 #include "bbport_timeline.h"
 #include "core/emulator_settings.h"
+#include "render/direct_submit_batch.h"
 #include "render/submit_mutex.h"
 #include "render/vk_low_latency.h"
 #include "sdl_window.h"
@@ -262,9 +263,17 @@ void Swapchain::SetHDR(bool enable_hdr) {
 }
 
 bool Swapchain::AcquireNextImage() {
+    const bool trace_lat = SubmitLatencyTraceEnabled();
+    const u64 acq_t0 = trace_lat ? SubmitLatencyTrace::NowNs() : 0ull;
     const vk::Result res = instance.GetDevice().acquireNextImageKHR(
         swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], VK_NULL_HANDLE,
         &image_index);
+    if (trace_lat) [[unlikely]] {
+        const u64 acq_t1 = SubmitLatencyTrace::NowNs();
+        if (acq_t1 >= acq_t0) {
+            SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::WsiAcquire, acq_t1 - acq_t0);
+        }
+    }
     if (res == vk::Result::eSuboptimalKHR || res == vk::Result::eErrorSurfaceLostKHR ||
         res == vk::Result::eErrorOutOfDateKHR || res == vk::Result::eErrorUnknown) {
         needs_recreation = true;
@@ -290,11 +299,19 @@ bool Swapchain::Present(u64 present_id) {
     present_ci.pSwapchains = &swapchain;
     present_ci.pImageIndices = &image_index;
 
+    const bool trace_lat = SubmitLatencyTraceEnabled();
+    const u64 pres_t0 = trace_lat ? SubmitLatencyTrace::NowNs() : 0ull;
     const auto start_ticks = BbTimeline::Now();
     vk::Result res = vk::Result::eSuccess;
     {
         SubmitLock queue_guard{QueueMutex(), "swapchain.present"};
         res = instance.GetPresentQueue().presentKHR(present_ci);
+    }
+    if (trace_lat) [[unlikely]] {
+        const u64 pres_t1 = SubmitLatencyTrace::NowNs();
+        if (pres_t1 >= pres_t0) {
+            SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::WsiPresent, pres_t1 - pres_t0);
+        }
     }
     BbTimeline::Note(BbTimeline::Presented, 0,
                      static_cast<u64>(BbTimeline::Now() - start_ticks));

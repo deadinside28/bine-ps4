@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (556)
+## Tuning (561)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -190,6 +190,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DYNAMIC_PRIMITIVE_TOPOLOGY` | =0 (default 1 with BB_GAME_VK_DIRECT) / =1: fold compatible VS+PS primitive topologies into canonical Vulkan 1.3 topology classes and emit vkCmdSetPrimitiveTopology dynamically |
 | `BB_DYN_HASH_ACTIVE_ONLY` | =0/1 (default 1): include blend_constants in HashDynamicBaseState only when an active colour target uses a constant blend factor (alongside active-only stencil_ref and poly_offset hashing); =0 always hashes blend_constants |
 | `BB_ENV_CACHE` | =0/1 (default 1): cache BB_* environment lookups in a lock-free seqlock hash table with O(1) environ mutation detection and bb_env_invalidate_cache() instead of scanning environ with strncmp on every call; =0 calls getenv directly |
+| `BB_EOP_LATENCY_FLUSH` | =0/1 (default 0, opt-in): flush CPU-observed EOP/IRQ/wait boundaries and draining or idle GPU tails immediately at safe span boundaries while preserving intra-frame EOP batching and accelerating bb:GpuSignals unsubmitted-tick wakeups; =0 keeps legacy flush timing |
 | `BB_FAST_DRAW_STATE` | =0: the draw's dynamic state (viewports, depth/stencil, blend, cull) is rebuilt at every draw even when its registers did not change; =verify: every reused state is checked against a rebuild without recording it (mismatches must be 0); =pipeline: a reused state is keyed on the pipeline pointer, as before the colour write masks (every pipeline switch rebuilds it) |
 | `BB_FAST_FETCH_CACHE` | =0: the pipeline lookup re-decodes each fetch shader and compares its whole code on every draw; =1 (default) keeps the parse in a flat per-thread table and validates it by the code range's ChunkEpoch stamp, falling back to the code copy where the range is not write-trapped |
 | `BB_FAST_PASS_TARGETS` | =0: PrepareRenderState re-resolves every render target of a draw and BeginRendering rebuilds its pass signature; =verify checks the cached targets and the fast pass check against the full paths (default on) |
@@ -504,6 +505,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SUBMIT_COALESCE_MAX_US` | =6000 (default): maximum microseconds an open tick with unflushed GPU labels or work may stay deferred before anti-spin-wait Flush |
 | `BB_SUBMIT_COALESCE_MULTI` | =1 (default 0, opt-in): drain ready DirectSubmitBatch bursts on bb:VkSubmit into a single multi-batch vkQueueSubmit2 under one SubmitLock with a single post-burst timeline harvest and event-driven sleep below kHarvestWatermark; =0 keeps single-batch submission |
 | `BB_SUBMIT_LABELS_LOCKFREE` | =0/1 (default 1): record GPU-written labels in SubmitCoalescer lock-free seqlock table and skip empty PublishSignals calls without enabling BB_SUBMIT_COALESCE submission deferral; =0 uses SignalAfterGpu mutex queue |
+| `BB_SUBMIT_LATENCY_BOUND` | =0/1 (default 0, opt-in): publish each completed vkQueueSubmit2 slice prefix immediately via NoteSubmitted and RunSubmissionDeferredBatch outside QueueMutex/submit_mutex, bound DirectSubmitPool burst size when GPU in-flight depth <= 1 or urgent waiters are blocked, fast-skip BbCopy::WaitAsync when no async copies are active, and apply narrow semaphore wait stage masks in QueueSubmitBatch; =0 keeps end-of-series publication |
 | `BB_SUBMIT_LOCK` | =frame: a frame's last submission decoded under the lock |
 | `BB_SUBMIT_ORDER` | =1: a timeline tick, the submit callback and the ordered submission that signals it under one lock (two producers otherwise may enqueue their submissions in the other order than they took their ticks: the queue signals a lower value after a higher one) |
 | `BB_SUBM_CONSTS` | =1: small read-only constants are not copied into the constant ring but read in place until the submission's EOP (integrated GPUs, needs BB_LAYER_MEMORY; old binder only); =shadow: the copy stays, a sample of the copied bytes is compared against guest memory at bind time and at the submission's EOP, summary every 5 s; default 0 |
@@ -622,6 +624,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_SINK_BDA_ADDR` | =0/1 (default 0, opt-in): sink Make64/IAdd BDA address constructs across image samples to reduce VGPR live ranges in shader/v2 |
 | `BB_V2_SMART_INTERP` | =0 (default 1): disable per-attribute hardware interpolation promotion for standard VINTRP P1/P2 pairs when manual_interpolation is enabled on NVIDIA |
 | `BB_V2_SMART_MIP_BIAS` | =0 (default on, with BB_SHADER_V2=on): every sampler of a G-buffer draw gets the upscaler's negative LOD bias, not only those sampled at interpolated surface UVs (screen buffers, LUTs and shadow maps keep LOD 0 otherwise) |
+| `BB_V2_SPAN_DEDUP_BOUNDED` | =0/1 (default 0, opt-in): bound SpanChunkDedupSet open-addressing probes to kMaxProbe=16 with a 4-entry register MRU chunk cache, conservative overflow append without setting has_unknown, per-span identical-draw range-walk elision, relaxed-load tick guards, and single per-batch host-write barrier flush; =0 keeps 2048-slot linear probing |
 | `BB_V2_SSA_OPT` | =0 (default 1): disable explicit SSA terminator operands, entry-EXEC writeback elision, trivial/dead Phi pruning, pure ALU CSE, and root-based DCE |
 | `BB_V2_STAGEA_SKIP` | =0 (default 1): disable skipping dead stage-A v1 buffer collection on v2 stages without storage or written buffers |
 | `BB_V2_STAGEA_TABLES` | =0 (default 1): disable snapshotting the v2 SRT root tables on stage A (GPU-side tables into the constant ring, CPU-only tables into the packet) instead of noting them as pending reads |
@@ -644,6 +647,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VBAO_POWER` | =f (default 1.5): VBAO strength |
 | `BB_VBAO_RADIUS` | =metres (default 1.5): VBAO radius |
 | `BB_VBAO_THICKNESS` | =metres (default 0.4): VBAO assumed thickness |
+| `BB_VBLANK_DEADLINE_WAIT` | =0/1 (default 0, opt-in): sleep bb:Vblank on absolute event deadlines via condition-variable wait_until without the 200 us active-yield tail and lazily materialize VblankStatus ticks when no vblank observers are active in the translation layer; =0 restores periodic vblank ticking |
 | `BB_VB_IB_RANGE_MEMO` | =0 (default 1): disable reusing a draw's vertex and index range lookups (BufferCache::ObtainBuffer) while the range's ChunkEpoch stamp, BindingGeneration and pass generation are unchanged; a hit still notes the in-place read and the access barrier |
 | `BB_VERTEX_LAYOUT_MEMO` | =0: ResolveVertexBuffers recomputes the draw's vertex input layout (GetVertexInputs, merged stream ranges, stream range indices) at every draw; =verify checks every cache hit against the full computation (default on) |
 | `BB_VERTEX_READ_COPY` | =1 (experimental): vertex data bound in place copied into VRAM for the vertices each draw reads (once per guest submission) |
@@ -658,6 +662,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VK_SEGMENT_KB` | =N (default 256): recording segment size in KiB |
 | `BB_VMA_BLOCK_MB` | =N (default 64): VMA block size |
 | `BB_VMA_DEDICATED_MB` | =N (default 4): images from this size get dedicated memory |
+| `BB_VO_FLIP_DEFER_LABEL_WAIT` | =0/1 (default 0, opt-in): defer VideoOut EOP flip buffer-label readiness waits off the GfxFlip IRQ mutex after snapshotting presenter frames in stream order, waking on GPU timeline or VO label completion with port and buffer generation guards; =0 keeps synchronous GfxFlip polling |
 | `BB_VO_LABEL_DRAIN` | =0: a display-buffer wait whose label is free already does not drain the draw pipe first (default 1: once a frame the recording side catches up) |
 | `BB_VRAM_FLOOR_IDLE_SECONDS` | =N (default 30): mirror floor idle time before textures make room |
 | `BB_VRAM_IDLE_SECONDS` | =N (default 60): VRAM copies unused this long are given back |
@@ -681,7 +686,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
 | `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
-## Diagnostics (424)
+## Diagnostics (425)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -1027,6 +1032,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_STALL_REPORT` | =0: no report when the queues stop making progress |
 | `BB_STALL_THREADS` | =0: a stall report covers the command thread only |
 | `BB_STREAM_STATS` | =1: what a frame streams |
+| `BB_SUBMIT_LATENCY_TRACE` | =0/1 (default 0, zero-cost when 0): collect lock-free ring-buffer microsecond latency samples across DirectSubmitPool enqueue/pop, BbCopy::WaitAsync, submit_mutex/QueueMutex lock wait, vkQueueSubmit2, NoteSubmitted/deferred callbacks, vkAcquireNextImageKHR, WaitSubmitted/RenderFrame waits, vkQueuePresentKHR, and inter-submit gaps, printing one compact p50/p95/max summary line per window |
 | `BB_SUBMIT_PROFILE` | =1: every 5 s, CommandProcessor::SubmitGfx's wall time on the submitting thread (steady_clock, includes waits) by site (DCB copy + submitted-copy inspection, draw-prep build, BB_GAME_ASYNC scan, BB_GAME_VK_DIRECT tail, Ready admission, record fold, submission order lock and queue) in us per submission and ms/s; off by default |
 | `BB_SUBMIT_SYNC_CHECK` | =1: at vkQueueSubmit2, report a timeline wait whose signal was not submitted before it, and a signal submitted after such a pending wait on the same queue (with stacks); implies BB_SUBMIT_SYNC_LOG |
 | `BB_SUBMIT_SYNC_LOG` | =1: keep the last 256 vkQueueSubmit2 calls (thread, queue, wait/signal semaphores and values); at a stall or device-lost report, print each queue's head (unfinished submission) with its waits, whether each signal was submitted and when, and the last 16 submissions |

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-// DirectSubmitBatch + DirectSubmitBatchRing + DirectSubmitPool:
+// DirectSubmitBatch + DirectSubmitBatchRing + DirectSubmitPool + SubmitLatencyTrace:
 // 16-slot reusable primary command-buffer batch pool recorded directly on the producer thread
 // (bb:GpuComm) and handed over lock-free SPSC rings to the lightweight bb:VkSubmit queue-submit
 // and timeline-retirement thread for the translation layer runtime.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -26,6 +29,7 @@ namespace Vulkan {
 inline constexpr u32 kBatchPoolSize = 16u;
 inline constexpr u32 kHarvestWatermark = kBatchPoolSize / 2u;
 inline constexpr u32 kDirectSubmitRingSize = 32u;
+inline constexpr u32 kLatencyBoundLowBurst = 2u;
 
 /// Queries `BB_VK_DIRECT_SUBMIT` (`=0` by default, opt-in `=1`) via the seqlock env cache.
 [[nodiscard]] bool DirectSubmitEnabled() noexcept;
@@ -38,6 +42,76 @@ void SetDirectSubmitEnabledForTest(int mode) noexcept;
 
 /// Overrides `SubmitCoalesceMultiEnabled()` in unit tests (`-1`: env, `0`: off, `1`: on).
 void SetSubmitCoalesceMultiForTest(int mode) noexcept;
+
+/// Queries `BB_SUBMIT_LATENCY_BOUND` (`=0` by default, opt-in `=1`) via the seqlock env cache.
+[[nodiscard]] bool SubmitLatencyBoundEnabled() noexcept;
+
+/// Overrides `SubmitLatencyBoundEnabled()` in unit tests (`-1`: env, `0`: off, `1`: on).
+void SetSubmitLatencyBoundForTest(int mode) noexcept;
+
+/// Queries `BB_SUBMIT_LATENCY_TRACE` (`=0` by default, opt-in `=1`, zero-cost when `=0`).
+[[nodiscard]] bool SubmitLatencyTraceEnabled() noexcept;
+
+/// Overrides `SubmitLatencyTraceEnabled()` in unit tests (`-1`: env, `0`: off, `1`: on).
+void SetSubmitLatencyTraceForTest(int mode) noexcept;
+
+/// Low-overhead lock-free critical-path latency breakdown for `VkSubmit` and WSI presentation
+/// boundaries (`BB_SUBMIT_LATENCY_TRACE=1`; zero heap allocations, zero TLS).
+namespace SubmitLatencyTrace {
+
+enum class Metric : u32 {
+    RingQueue = 0,      ///< `ring_q_us`: EnqueueSubmit -> pop on `bb:VkSubmit`
+    WaitCopy,           ///< `wait_copy_us`: `BbCopy::WaitAsync()`
+    SubmitLock,         ///< `submit_lock_us`: wait for `submit_mutex` + `QueueMutex()`
+    VkSubmit,           ///< `vk_submit_us`: driver `vkQueueSubmit2`
+    SubmitToNotify,     ///< `submit_to_notify_us`: `vkQueueSubmit2` return -> `NoteSubmitted` + deferred
+    WsiAcquire,         ///< `wsi_acquire_us`: `vkAcquireNextImageKHR`
+    WaitSubmitted,      ///< `wait_submitted_us`: `Presenter` wait in `WaitSubmitted`
+    WaitFramePool,      ///< `wait_frame_pool_us`: `GetRenderFrame` (`free_cv` + `present_done` fence)
+    WsiPresent,         ///< `wsi_present_us`: `vkQueuePresentKHR`
+    InterSubmitGap,     ///< `inter_submit_gap_us`: previous `submit2` return -> next enqueue/submit
+    Count,
+};
+
+inline constexpr u32 kMetricCount = static_cast<u32>(Metric::Count);
+inline constexpr u32 kRingSampleCapacity = 2048u;
+static_assert((kRingSampleCapacity & (kRingSampleCapacity - 1u)) == 0u,
+              "Latency trace sample ring capacity must be a power of two");
+
+struct Percentiles {
+    u32 sample_count = 0;
+    u32 p50_us = 0;
+    u32 p95_us = 0;
+    u32 p99_us = 0;
+    u32 max_us = 0;
+};
+
+struct Snapshot {
+    std::array<Percentiles, kMetricCount> metrics{};
+    [[nodiscard]] const Percentiles& operator[](Metric m) const noexcept {
+        return metrics[static_cast<u32>(m)];
+    }
+    [[nodiscard]] bool HasAnySamples() const noexcept {
+        for (const Percentiles& p : metrics) {
+            if (p.sample_count != 0u) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] u64 NowNs() noexcept;
+void RecordUs(Metric metric, u32 duration_us) noexcept;
+void RecordNs(Metric metric, u64 duration_ns) noexcept;
+void NoteSubmitReturnedNs(u64 submit_return_ns) noexcept;
+void NoteNextEnqueueOrSubmitNs(u64 ts_ns) noexcept;
+[[nodiscard]] Snapshot TakeWindowSnapshotAndReset() noexcept;
+std::size_t FormatSummaryLine(const Snapshot& snap, char* out_buf, std::size_t out_cap) noexcept;
+void OnFlipMaybePrint(std::chrono::steady_clock::time_point now) noexcept;
+void ResetForTest() noexcept;
+
+} // namespace SubmitLatencyTrace
 
 /// Monotonic lock-free watermark helper used by `Scheduler::NoteSubmitted` and unit tests.
 /// Advances `target` to `max(target, candidate)` and returns `true` iff `target` increased.
@@ -74,9 +148,14 @@ struct DirectSubmitBatch {
     // Internal ordering & pool-reuse state (preserves strict pre -> main_0 -> extra -> main_1 ...):
     u32 pool_index = 0;
     u64 batch_seq = 0;
+    u64 enqueue_ts_ns = 0;
     bool pre_open = false;
     bool initial_main_consumed = false;
     bool needs_pool_reset = false;
+    bool is_frame_end = false;
+    bool urgent_flush = false;
+    bool needs_copy_wait = false;
+    bool submit_aborted = false;
     vk::CommandBuffer initial_main_cmdbuf{};
     boost::container::small_vector<vk::CommandBuffer, 8> continuation_main_cbs;
     u32 used_continuation_cbs = 0;
@@ -92,11 +171,16 @@ struct DirectSubmitBatch {
         main_cmdbuf = main_cb;
         timeline_tick = 0;
         batch_seq = 0;
+        enqueue_ts_ns = 0;
         pre_used = false;
         pre_open = false;
         main_open = false;
         initial_main_consumed = false;
         needs_pool_reset = false;
+        is_frame_end = false;
+        urgent_flush = false;
+        needs_copy_wait = false;
+        submit_aborted = false;
         used_continuation_cbs = 0;
         extra_primary_cbs.clear();
         ordered_cbs.clear();
@@ -108,11 +192,16 @@ struct DirectSubmitBatch {
     void PrepareAfterPoolReset() noexcept {
         timeline_tick = 0;
         batch_seq = 0;
+        enqueue_ts_ns = 0;
         pre_used = false;
         pre_open = false;
         main_open = false;
         initial_main_consumed = false;
         needs_pool_reset = false;
+        is_frame_end = false;
+        urgent_flush = false;
+        needs_copy_wait = false;
+        submit_aborted = false;
         used_continuation_cbs = 0;
         main_cmdbuf = initial_main_cmdbuf;
         extra_primary_cbs.clear();
@@ -235,6 +324,139 @@ struct DirectSubmitBatch {
     }
 };
 
+struct DirectSubmitSliceOutcome {
+    vk::Result result = vk::Result::eSuccess;
+    u32 submit_calls = 0;
+    u32 submitted_prefix_count = 0;
+    std::size_t submitted_cb_count = 0;
+};
+
+/// Partitions `batches[0 .. count)` into `vkQueueSubmit2` slices respecting `before_submit` and
+/// `fence` boundaries (plus urgent/frame-end prefix splits under `latency_bound == true`).
+///
+/// Vulkan & concurrency invariants:
+/// - When `latency_bound == true` (`BB_SUBMIT_LATENCY_BOUND=1`), each slice acquires external queue
+///   synchronization via `with_submit_locks`, runs `submit_slice_locked(begin, end, fence, ...)`,
+///   and releases those locks BEFORE invoking `publish_slice(begin, end, slice_max_tick, post_ns)`
+///   (`NoteSubmitted` + `RunSubmissionDeferredBatch`).
+/// - `publish_slice` is invoked ONLY for contiguous prefixes whose `submit2` returned `eSuccess`,
+///   strictly monotonically without ever skipping an earlier producer tick.
+/// - If any slice returns a non-`eSuccess` result (such as `eErrorDeviceLost`), all unsubmitted
+///   batches `[failed_slice_begin .. count)` are marked `submit_aborted = true`, their
+///   `before_submit` lists are cleared via `clear_before_submit`, and `publish_slice` is NOT
+///   called for the failed or unsubmitted tail.
+template <typename HasBeforeSubmitFn, typename GetFenceFn, typename ShouldSplitAfterFn,
+          typename WithSubmitLocksFn, typename SubmitSliceLockedFn, typename ClearBeforeSubmitFn,
+          typename PublishSliceFn>
+DirectSubmitSliceOutcome ExecuteDirectSubmitBatchSlices(
+    std::span<DirectSubmitBatch* const> batches,
+    bool latency_bound,
+    bool trace_latency,
+    HasBeforeSubmitFn&& has_before_submit,
+    GetFenceFn&& get_fence,
+    ShouldSplitAfterFn&& should_split_after,
+    WithSubmitLocksFn&& with_submit_locks,
+    SubmitSliceLockedFn&& submit_slice_locked,
+    ClearBeforeSubmitFn&& clear_before_submit,
+    PublishSliceFn&& publish_slice) {
+    DirectSubmitSliceOutcome outcome{};
+    const u32 count = static_cast<u32>(std::min<std::size_t>(batches.size(), kBatchPoolSize));
+    if (count == 0u) {
+        return outcome;
+    }
+
+    struct PlannedSlice {
+        u32 begin = 0;
+        u32 end = 0;
+        vk::Fence fence{};
+    };
+    std::array<PlannedSlice, kBatchPoolSize> slices{};
+    u32 num_slices = 0u;
+    u32 slice_begin = 0u;
+
+    for (u32 i = 0u; i < count; ++i) {
+        if (i > slice_begin && has_before_submit(i)) {
+            slices[num_slices++] = PlannedSlice{slice_begin, i, vk::Fence{}};
+            slice_begin = i;
+        }
+        const vk::Fence fence = get_fence(i);
+        const bool urgent_cut = latency_bound && (i + 1u < count) && should_split_after(i);
+        if (fence || urgent_cut || i + 1u == count) {
+            slices[num_slices++] = PlannedSlice{slice_begin, i + 1u, fence};
+            slice_begin = i + 1u;
+        }
+    }
+
+    if (latency_bound) {
+        for (u32 s = 0u; s < num_slices; ++s) {
+            const PlannedSlice& sl = slices[s];
+            u64 post_submit_ns = 0ull;
+            const vk::Result res = with_submit_locks(sl.begin, sl.end, trace_latency, [&]() {
+                return submit_slice_locked(sl.begin, sl.end, sl.fence, trace_latency,
+                                           post_submit_ns);
+            });
+            ++outcome.submit_calls;
+            for (u32 k = sl.begin; k < sl.end; ++k) {
+                clear_before_submit(k);
+            }
+            if (res != vk::Result::eSuccess) {
+                outcome.result = res;
+                for (u32 k = sl.begin; k < count; ++k) {
+                    batches[k]->submit_aborted = true;
+                    if (k >= sl.end) {
+                        clear_before_submit(k);
+                    }
+                }
+                return outcome;
+            }
+            u64 slice_max_tick = 0ull;
+            for (u32 k = sl.begin; k < sl.end; ++k) {
+                slice_max_tick = std::max(slice_max_tick, batches[k]->timeline_tick);
+                outcome.submitted_cb_count += batches[k]->SubmittedCommandBuffers().size();
+            }
+            outcome.submitted_prefix_count = sl.end;
+            publish_slice(sl.begin, sl.end, slice_max_tick, post_submit_ns);
+        }
+        return outcome;
+    }
+
+    // Legacy `BB_SUBMIT_LATENCY_BOUND=0`: execute all planned slices under a single lock scope
+    // before publishing the completed prefix.
+    u64 last_post_submit_ns = 0ull;
+    const vk::Result res = with_submit_locks(0u, count, trace_latency, [&]() {
+        vk::Result sub_res = vk::Result::eSuccess;
+        for (u32 s = 0u; s < num_slices; ++s) {
+            const PlannedSlice& sl = slices[s];
+            sub_res = submit_slice_locked(sl.begin, sl.end, sl.fence, trace_latency,
+                                          last_post_submit_ns);
+            ++outcome.submit_calls;
+            if (sub_res != vk::Result::eSuccess) {
+                break;
+            }
+            outcome.submitted_prefix_count = sl.end;
+        }
+        return sub_res;
+    });
+    for (u32 k = 0u; k < count; ++k) {
+        clear_before_submit(k);
+    }
+    outcome.result = res;
+    if (res != vk::Result::eSuccess) {
+        for (u32 k = outcome.submitted_prefix_count; k < count; ++k) {
+            batches[k]->submit_aborted = true;
+        }
+    }
+    if (outcome.submitted_prefix_count != 0u) {
+        u64 prefix_max_tick = 0ull;
+        for (u32 k = 0u; k < outcome.submitted_prefix_count; ++k) {
+            prefix_max_tick = std::max(prefix_max_tick, batches[k]->timeline_tick);
+            outcome.submitted_cb_count += batches[k]->SubmittedCommandBuffers().size();
+        }
+        publish_slice(0u, outcome.submitted_prefix_count, prefix_max_tick, last_post_submit_ns);
+    }
+    return outcome;
+}
+
 /// Cache-line-isolated lock-free SPSC power-of-two ring (`kCapacity = 32`) of `DirectSubmitBatch*`.
 class DirectSubmitBatchRing {
 public:
@@ -312,6 +534,9 @@ struct DirectSubmitHooks {
     std::function<u64()> query_completed_tick{};
     /// Blocking host wait until the GPU timeline semaphore reaches at least `tick`.
     std::function<void(u64)> wait_for_tick{};
+    /// Optional lock-free query returning `true` when `Present`, `WaitSubmitted`, or EOP waiters
+    /// are actively blocked waiting for an unsubmitted batch (`BB_SUBMIT_LATENCY_BOUND=1`).
+    std::function<bool()> has_urgent_waiter{};
     /// Optional one-time thread initialization callback on `bb:VkSubmit` entry.
     std::function<void()> on_worker_start{};
 };

@@ -633,9 +633,15 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         const u64 tick = scheduler.CurrentTick();
         V2ReadyCeRing::TouchActiveSegments(tick);
         const bool batch_notes = V2ReadyReads::NoteBatchEnabled();
+        const bool bounded_dedup = V2ReadyReads::SpanDedupBoundedEnabled();
+        if (bounded_dedup && V2Ready::Available()) {
+            V2DirectBindless::SyncObservedEpochs(V2Ready::PublishedEpoch(),
+                                                 V2Ready::InvalidationEpoch(),
+                                                 V2DirectBindless::CurrentBindlessGen());
+        }
         for (const PendingGameVkSpan& span : batch.spans) {
             if (span.span_dedup_reads.active) {
-                V2ReadyReads::NoteSpanDedupedChunks(span.span_dedup_reads, tick);
+                V2ReadyReads::NoteSpanDedupedChunks(span.span_dedup_reads, tick, !bounded_dedup);
             }
             if (!span.ready_reads.empty() && batch_notes) {
                 V2ReadyReads::NoteDrawsBatch(span.ready_reads, tick, true);

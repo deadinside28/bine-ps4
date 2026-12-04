@@ -22,8 +22,9 @@ namespace BbCopy {
 namespace {
 
 thread_local bool in_copy_thread = false;
-/// Copies and tasks in flight, for the GPU watchdog: read without the pool's lock and without
-/// constructing the pool (the watchdog may fire before the first copy).
+/// Copies, tasks, and epoch callbacks in flight: read without the pool's lock and without
+/// constructing the pool. Drops to 0 with release ordering only when `pending == 0`,
+/// `epochs.size() == 1`, and `!draining`, allowing `WaitAsync()` to return lock-free when idle.
 std::atomic<std::size_t> pending_public{0};
 
 class Pool {
@@ -61,7 +62,8 @@ public:
             const u64 epoch = epoch_base + epochs.size() - 1;
             ++epochs.back().pending;
             ++pending;
-            pending_public.store(pending, std::memory_order_release);
+            pending_public.store(pending + (draining || epochs.size() > 1 ? 1u : 0u),
+                                 std::memory_order_release);
             async_tasks.push_back({std::move(task), epoch});
         }
         cv.notify_one();
@@ -72,6 +74,9 @@ public:
     }
 
     void WaitAll() {
+        if (pending_public.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
         // The waiting thread helps instead of only spinning.
         while (true) {
             Task task;
@@ -146,8 +151,8 @@ private:
         std::unique_lock lk{mutex};
         --epochs[epoch - epoch_base].pending;
         --pending;
-        pending_public.store(pending, std::memory_order_release);
         if (draining) {
+            pending_public.store(pending + 1u, std::memory_order_release);
             return;
         }
         draining = true;
@@ -163,6 +168,7 @@ private:
             if (ready.empty()) {
                 break;
             }
+            pending_public.store(pending + 1u, std::memory_order_release);
             lk.unlock();
             for (auto& callback : ready) {
                 callback();
@@ -170,6 +176,7 @@ private:
             lk.lock();
         }
         draining = false;
+        pending_public.store(pending + (epochs.size() > 1 ? 1u : 0u), std::memory_order_release);
     }
 
     static void Work(Job& job) {
@@ -287,6 +294,9 @@ void WaitAsync() {
         }
         batch.items.clear();
         batch.bytes = 0;
+    }
+    if (pending_public.load(std::memory_order_acquire) == 0u) {
+        return;
     }
     GetPool().WaitAll();
 }

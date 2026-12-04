@@ -73,6 +73,13 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
 [[nodiscard]] bool ReadTickSpanDedupEnabled() noexcept;
 void SetReadTickSpanDedupForTest(int mode_override) noexcept;
 
+/// BB_V2_SPAN_DEDUP_BOUNDED (default 0, opt-in =1): bounds open-addressing probes in
+/// SpanChunkDedupSet to kMaxProbe=16 with a 4-entry register MRU chunk cache, conservative
+/// overflow append without setting has_unknown, per-span identical-draw range-walk elision, and
+/// single per-batch host-write barrier flush.
+[[nodiscard]] bool SpanDedupBoundedEnabled() noexcept;
+void SetSpanDedupBoundedForTest(int mode_override) noexcept;
+
 struct SpanFineReadRange {
     VAddr addr = 0;
     u64 size = 0;
@@ -100,7 +107,10 @@ struct SpanDedupReadSummary {
 /// O(1) Reset() via generation++). Owned by heap-backed GameThreadCtx::Build or test stack.
 struct SpanChunkDedupSet {
     static constexpr u32 kChunkSlots = 2048u; // power of two
-    static constexpr u32 kFineSlots = 256u;  // power of two
+    static constexpr u32 kFineSlots = 256u;   // power of two
+    static constexpr u32 kMaxProbe = 16u;     // bounded open-addressing probe window
+    static constexpr u32 kMruSize = 4u;       // register-resident MRU chunk cache
+    static constexpr u32 kOverflowDedupSize = 4u;
 
     std::array<u32, kChunkSlots> chunk_keys{};
     std::array<u32, kChunkSlots> chunk_gens{};
@@ -109,6 +119,39 @@ struct SpanChunkDedupSet {
     std::array<u32, kFineSlots> fine_gens{};
     u32 cur_gen = 1u;
 
+    // 4-slot MRU chunk cache + 4-slot overflow local dedup (BB_V2_SPAN_DEDUP_BOUNDED=1):
+    std::array<u32, kMruSize> mru_chunks{};
+    u8 mru_count = 0u;
+    u8 mru_hand = 0u;
+    std::array<u32, kOverflowDedupSize> overflow_chunks{};
+    u8 overflow_count = 0u;
+    u8 overflow_hand = 0u;
+
+    // 2-slot MRU fine-range cache:
+    std::array<VAddr, 2> mru_fine_addrs{};
+    std::array<u64, 2> mru_fine_sizes{};
+    u8 mru_fine_count = 0u;
+    u8 mru_fine_hand = 0u;
+
+    // Telemetry / unit-test verification counters (reset per span in Reset()):
+    u32 mru_hits = 0u;
+    u32 max_probes_used = 0u;
+    u64 total_probes = 0ull;
+    u32 bounded_overflows = 0u;
+    u32 skipped_draw_walks = 0u;
+
+    // Per-span consecutive identical-draw memo (`BB_V2_SPAN_DEDUP_BOUNDED=1`):
+    bool last_draw_valid = false;
+    bool last_draw_inc_vi = false;
+    bool last_draw_sharp = false;
+    bool last_draw_srt_epoch_valid = false;
+    const Pipeline* last_draw_pipeline = nullptr;
+    u64 last_draw_cpu_epoch = 0ull;
+    u64 last_draw_srt_epoch_sum = 0ull;
+    std::array<u32, 16> last_draw_vs_ud{};
+    std::array<u32, 16> last_draw_ps_ud{};
+    std::array<u16, 5> last_draw_ce_mask{};
+
     void Reset() noexcept {
         ++cur_gen;
         if (cur_gen == 0u) [[unlikely]] {
@@ -116,28 +159,122 @@ struct SpanChunkDedupSet {
             fine_gens.fill(0u);
             cur_gen = 1u;
         }
+        mru_count = 0u;
+        mru_hand = 0u;
+        overflow_count = 0u;
+        overflow_hand = 0u;
+        mru_fine_count = 0u;
+        mru_fine_hand = 0u;
+        mru_hits = 0u;
+        max_probes_used = 0u;
+        total_probes = 0ull;
+        bounded_overflows = 0u;
+        skipped_draw_walks = 0u;
+        last_draw_valid = false;
+        last_draw_pipeline = nullptr;
     }
 
-    [[nodiscard]] bool TryInsertChunk(u32 chunk_id, bool& out_overflow) noexcept {
+    void PushMruChunk(u32 chunk_id) noexcept {
+        if (mru_count < kMruSize) {
+            mru_chunks[mru_count++] = chunk_id;
+        } else {
+            mru_chunks[mru_hand & (kMruSize - 1u)] = chunk_id;
+            mru_hand = static_cast<u8>((mru_hand + 1u) & (kMruSize - 1u));
+        }
+    }
+
+    [[nodiscard]] bool TryInsertChunk(u32 chunk_id, bool& out_overflow,
+                                      bool bounded_mode = false) noexcept {
         out_overflow = false;
         const u32 mask = kChunkSlots - 1u;
-        u32 idx = ((chunk_id * 0x9E3779B1u) ^ (chunk_id >> 11)) & mask;
-        for (u32 probe = 0u; probe < kChunkSlots; ++probe) {
+        if (!bounded_mode) {
+            u32 idx = ((chunk_id * 0x9E3779B1u) ^ (chunk_id >> 11)) & mask;
+            for (u32 probe = 0u; probe < kChunkSlots; ++probe) {
+                ++total_probes;
+                if (probe + 1u > max_probes_used) {
+                    max_probes_used = probe + 1u;
+                }
+                if (chunk_gens[idx] != cur_gen) {
+                    chunk_gens[idx] = cur_gen;
+                    chunk_keys[idx] = chunk_id;
+                    return true;
+                }
+                if (chunk_keys[idx] == chunk_id) {
+                    return false;
+                }
+                idx = (idx + 1u) & mask;
+            }
+            out_overflow = true;
+            return false;
+        }
+
+        // 1. Register-friendly 4-entry MRU check before hashing or touching the 2048-slot table.
+        for (u8 m = 0u; m < mru_count; ++m) {
+            if (mru_chunks[m] == chunk_id) {
+                ++mru_hits;
+                return false;
+            }
+        }
+
+        // 2. Bounded triangular/quadratic open-addressing probe (`<= kMaxProbe`).
+        u32 idx = ((chunk_id * 0x9E3779B1u) ^ (chunk_id >> 16) ^ (chunk_id >> 7)) & mask;
+        u32 probes_this_call = 0u;
+        for (u32 probe = 0u; probe < kMaxProbe; ++probe) {
+            ++probes_this_call;
             if (chunk_gens[idx] != cur_gen) {
                 chunk_gens[idx] = cur_gen;
                 chunk_keys[idx] = chunk_id;
+                total_probes += probes_this_call;
+                if (probes_this_call > max_probes_used) {
+                    max_probes_used = probes_this_call;
+                }
+                PushMruChunk(chunk_id);
                 return true;
             }
             if (chunk_keys[idx] == chunk_id) {
+                total_probes += probes_this_call;
+                if (probes_this_call > max_probes_used) {
+                    max_probes_used = probes_this_call;
+                }
+                PushMruChunk(chunk_id);
                 return false;
             }
-            idx = (idx + 1u) & mask;
+            idx = (idx + probe + 1u) & mask;
         }
+        total_probes += probes_this_call;
+        if (probes_this_call > max_probes_used) {
+            max_probes_used = probes_this_call;
+        }
+
+        // 3. Probe window exhausted: check small local overflow ring, else conservatively append
+        //    `chunk_id` WITHOUT setting `has_unknown = true` or dropping any range.
+        for (u8 k = 0u; k < overflow_count; ++k) {
+            if (overflow_chunks[k] == chunk_id) {
+                PushMruChunk(chunk_id);
+                return false;
+            }
+        }
+        if (overflow_count < kOverflowDedupSize) {
+            overflow_chunks[overflow_count++] = chunk_id;
+        } else {
+            overflow_chunks[overflow_hand & (kOverflowDedupSize - 1u)] = chunk_id;
+            overflow_hand = static_cast<u8>((overflow_hand + 1u) & (kOverflowDedupSize - 1u));
+        }
+        PushMruChunk(chunk_id);
+        ++bounded_overflows;
         out_overflow = true;
         return false;
     }
 
-    [[nodiscard]] bool TryInsertFineRange(VAddr addr, u64 size) noexcept {
+    [[nodiscard]] bool TryInsertFineRange(VAddr addr, u64 size,
+                                          bool bounded_mode = false) noexcept {
+        if (bounded_mode) {
+            for (u8 m = 0u; m < mru_fine_count; ++m) {
+                if (mru_fine_addrs[m] == addr && mru_fine_sizes[m] == size) {
+                    return false;
+                }
+            }
+        }
         const u32 mask = kFineSlots - 1u;
         const u64 h = (addr >> 4) ^ (addr >> 16) ^ (size * 0x9E3779B97F4A7C15ull);
         u32 idx = static_cast<u32>((h ^ (h >> 32)) & mask);
@@ -146,9 +283,31 @@ struct SpanChunkDedupSet {
                 fine_gens[idx] = cur_gen;
                 fine_addrs[idx] = addr;
                 fine_sizes[idx] = size;
+                if (bounded_mode) {
+                    if (mru_fine_count < 2u) {
+                        mru_fine_addrs[mru_fine_count] = addr;
+                        mru_fine_sizes[mru_fine_count] = size;
+                        ++mru_fine_count;
+                    } else {
+                        mru_fine_addrs[mru_fine_hand & 1u] = addr;
+                        mru_fine_sizes[mru_fine_hand & 1u] = size;
+                        mru_fine_hand ^= 1u;
+                    }
+                }
                 return true;
             }
             if (fine_addrs[idx] == addr && fine_sizes[idx] == size) {
+                if (bounded_mode) {
+                    if (mru_fine_count < 2u) {
+                        mru_fine_addrs[mru_fine_count] = addr;
+                        mru_fine_sizes[mru_fine_count] = size;
+                        ++mru_fine_count;
+                    } else {
+                        mru_fine_addrs[mru_fine_hand & 1u] = addr;
+                        mru_fine_sizes[mru_fine_hand & 1u] = size;
+                        mru_fine_hand ^= 1u;
+                    }
+                }
                 return false;
             }
             idx = (idx + 1u) & mask;
@@ -167,7 +326,8 @@ void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& s
                                const std::array<u16, 5>& ce_redirected_mask = {});
 #endif
 
-void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick) noexcept;
+void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick,
+                           bool flush_host_barrier = true) noexcept;
 [[nodiscard]] bool SpanDedupOverlapsRange(const SpanDedupReadSummary& summary, VAddr dst,
                                           u64 num_bytes) noexcept;
 

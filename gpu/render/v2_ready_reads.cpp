@@ -635,6 +635,9 @@ bool NoteUnbounded(State* s, Unbounded why) {
 
 inline void RaiseAtomicMaxRelease(std::atomic<u64>& target, u64 val) noexcept {
     u64 prev = target.load(std::memory_order_relaxed);
+    if (prev >= val) {
+        return;
+    }
     while (prev < val &&
            !target.compare_exchange_weak(prev, val, std::memory_order_acq_rel,
                                          std::memory_order_relaxed)) {
@@ -1442,6 +1445,28 @@ void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& s
     if (summary.has_unknown) {
         return;
     }
+    const bool bounded_dedup = SpanDedupBoundedEnabled();
+    u64 cpu_epoch = 0ull;
+    u64 srt_sum = 0ull;
+    bool srt_sum_ok = false;
+    if (bounded_dedup && !pipeline.IsMultiStageReady()) {
+        cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        if (dedup.last_draw_valid && dedup.last_draw_pipeline == &pipeline &&
+            dedup.last_draw_cpu_epoch == cpu_epoch &&
+            dedup.last_draw_inc_vi == include_vertex_inputs &&
+            dedup.last_draw_ce_mask == ce_redirected_mask &&
+            dedup.last_draw_vs_ud == vs_ud && dedup.last_draw_ps_ud == ps_ud) {
+            srt_sum_ok = CaptureSrtRootsEpochSum(pipeline, vs_ud, ps_ud, srt_sum);
+            if (!dedup.last_draw_srt_epoch_valid ||
+                (srt_sum_ok && srt_sum == dedup.last_draw_srt_epoch_sum)) {
+                if (dedup.last_draw_sharp) {
+                    ++summary.vsharp_draws;
+                }
+                ++dedup.skipped_draw_walks;
+                return;
+            }
+        }
+    }
     State& s = GetState();
     ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
     flt.mapped_cache.BeginBatch();
@@ -1479,10 +1504,29 @@ void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& s
                                    ce_redirected_mask, include_vertex_inputs, on_range, on_table)
             : ForEachEntryRead(&s, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask,
                                include_vertex_inputs, on_range);
-    if (!bounded) {
+    if (!bounded || summary.has_unknown) {
         summary.has_unknown = true;
-    } else if (sharp) {
-        ++summary.vsharp_draws;
+        dedup.last_draw_valid = false;
+        dedup.last_draw_pipeline = nullptr;
+    } else {
+        if (sharp) {
+            ++summary.vsharp_draws;
+        }
+        if (bounded_dedup && !pipeline.IsMultiStageReady()) {
+            if (!srt_sum_ok) {
+                srt_sum_ok = CaptureSrtRootsEpochSum(pipeline, vs_ud, ps_ud, srt_sum);
+            }
+            dedup.last_draw_valid = true;
+            dedup.last_draw_pipeline = &pipeline;
+            dedup.last_draw_cpu_epoch = cpu_epoch;
+            dedup.last_draw_srt_epoch_valid = srt_sum_ok;
+            dedup.last_draw_srt_epoch_sum = srt_sum;
+            dedup.last_draw_inc_vi = include_vertex_inputs;
+            dedup.last_draw_sharp = sharp;
+            dedup.last_draw_ce_mask = ce_redirected_mask;
+            dedup.last_draw_vs_ud = vs_ud;
+            dedup.last_draw_ps_ud = ps_ud;
+        }
     }
 }
 
@@ -2037,7 +2081,29 @@ void PrintSummary() {
 
 namespace {
 std::atomic<int> g_span_dedup_override{-1};
+std::atomic<int> g_span_dedup_bounded_override{-1};
 } // namespace
+
+bool SpanDedupBoundedEnabled() noexcept {
+    const int ov = g_span_dedup_bounded_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = bb_env_on("BB_V2_SPAN_DEDUP_BOUNDED") != 0;
+    cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
+}
+
+void SetSpanDedupBoundedForTest(int mode_override) noexcept {
+    g_span_dedup_bounded_override.store(mode_override, std::memory_order_relaxed);
+}
 
 bool ReadTickSpanDedupEnabled() noexcept {
     const int ov = g_span_dedup_override.load(std::memory_order_acquire);
@@ -2046,6 +2112,9 @@ bool ReadTickSpanDedupEnabled() noexcept {
     }
     if (const char* env = bb_env("BB_V2_READ_TICK_SPAN_DEDUP")) {
         return env[0] != '0' && env[0] != '\0';
+    }
+    if (SpanDedupBoundedEnabled()) {
+        return true;
     }
 #if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
     return V2DirectBindless::FastEnabled();
@@ -2105,31 +2174,33 @@ void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& 
     if (is_sharp) {
         ++summary.vsharp_draws;
     }
-    if (dedup.TryInsertFineRange(address, bytes)) {
+    const bool bounded_mode = SpanDedupBoundedEnabled();
+    if (dedup.TryInsertFineRange(address, bytes, bounded_mode)) {
         summary.unique_fine_ranges.push_back(SpanFineReadRange{address, bytes});
     }
     const u64 c0 = address >> State::kChunkShift;
     const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
-    if (c1 - c0 > 2048ull) {
+    if (!bounded_mode && c1 - c0 > 2048ull) {
         summary.has_unknown = true;
         return;
     }
     for (u64 c = c0; c <= c1; ++c) {
         bool overflow = false;
-        if (dedup.TryInsertChunk(static_cast<u32>(c), overflow) || overflow) {
+        if (dedup.TryInsertChunk(static_cast<u32>(c), overflow, bounded_mode) || overflow) {
             summary.unique_chunks.push_back(static_cast<u32>(c));
         }
     }
 }
 
-void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick) noexcept {
+void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick,
+                           bool flush_host_barrier) noexcept {
 #ifndef BINE_TASK1_STANDALONE_TEST
-    if (V2Ready::Available()) {
+    if (flush_host_barrier && V2Ready::Available()) {
         V2DirectBindless::SyncObservedEpochs(V2Ready::PublishedEpoch(),
                                              V2Ready::InvalidationEpoch(),
                                              V2DirectBindless::CurrentBindlessGen());
     }
-    if (V2DirectBindless::FastEnabled()) {
+    if (flush_host_barrier && V2DirectBindless::FastEnabled()) {
         V2DirectBindless::FlushBatchHostWriteBarrier(V2Ready::GpuPrepScheduler(), tick);
     }
     if (!summary.active || !RangesWanted()) {
@@ -2142,9 +2213,11 @@ void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick) noexce
     }
 #else
 #ifdef BINE_DIRECT_BINDLESS_STANDALONE_TEST
-    if (V2DirectBindless::FastEnabled()) {
+    if (flush_host_barrier && V2DirectBindless::FastEnabled()) {
         V2DirectBindless::FlushBatchHostWriteBarrier(nullptr, tick);
     }
+#else
+    (void)flush_host_barrier;
 #endif
     if (!summary.active) {
         return;
@@ -2353,6 +2426,11 @@ void Rasterizer::WaitForReadyReadsOf(VAddr address, u64 size) {
     if (pending_game_vk.active) {
         bool need_flush = false;
         for (const PendingGameVkSpan& span : pending_game_vk.spans) {
+            if (span.span_dedup_reads.active &&
+                V2ReadyReads::SpanDedupOverlapsRange(span.span_dedup_reads, address, size)) {
+                need_flush = true;
+                break;
+            }
             for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {
                 if (read.pipeline != nullptr &&
                     V2ReadyReads::EntryOverlapsRange(*read.pipeline, read.vs_ud, read.ps_ud, true,

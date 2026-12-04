@@ -304,6 +304,8 @@ void Presenter::EnsurePostImages(Frame& bine_frame) {
 
 Frame* Presenter::GetRenderFrame() {
     Frame* bine_frame;
+    const bool bine_traceLat = SubmitLatencyTraceEnabled();
+    const u64 bine_poolWaitT0 = bine_traceLat ? SubmitLatencyTrace::NowNs() : 0ull;
     BbStats::WaitTimer bine_timer{BbStats::frame_pool_wait_ns};
     {
         std::unique_lock bine_lock{free_mutex};
@@ -313,6 +315,13 @@ Frame* Presenter::GetRenderFrame() {
     }
     // Its last present has finished: the image, its FSR slot and the fence are free.
     WaitFence(instance.GetDevice(), bine_frame->present_done);
+    if (bine_traceLat) [[unlikely]] {
+        const u64 bine_poolWaitT1 = SubmitLatencyTrace::NowNs();
+        if (bine_poolWaitT1 >= bine_poolWaitT0) {
+            SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::WaitFramePool,
+                                         bine_poolWaitT1 - bine_poolWaitT0);
+        }
+    }
     const u32 bine_width = expected_width.load(std::memory_order_relaxed);
     const u32 bine_height = expected_height.load(std::memory_order_relaxed);
     if (bine_frame->width != bine_width || bine_frame->height != bine_height ||
@@ -892,6 +901,9 @@ void Presenter::Present(Frame* bine_frame, bool bine_isReusingFrame, bool) {
     LowLatency::Get().PresentStart(bine_blank ? 0 : bine_frame->present_id, false);
     PresentImage(bine_frame, {}, true);
     LowLatency::Get().PresentEnd(bine_blank ? 0 : bine_frame->present_id, false);
+    if (SubmitLatencyTraceEnabled()) [[unlikely]] {
+        SubmitLatencyTrace::OnFlipMaybePrint(bine_now);
+    }
     bine_release();
 }
 
@@ -996,10 +1008,21 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
         !bine_blank && bine_frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle();
     const bool bine_readyDone =
         bine_directPresent && bine_isDrawSemaphore && draw_scheduler.IsFree(bine_frame->ready_tick);
+    const bool bine_traceLat = SubmitLatencyTraceEnabled();
     if (bine_isDrawSemaphore && !bine_readyDone) {
+        const u64 bine_waitSubT0 = bine_traceLat ? SubmitLatencyTrace::NowNs() : 0ull;
         BbTimeline::Note(BbTimeline::WaitSubmitBegin);
         draw_scheduler.WaitSubmitted(bine_frame->ready_tick);
         BbTimeline::Note(BbTimeline::WaitSubmitEnd);
+        if (bine_traceLat) [[unlikely]] {
+            const u64 bine_waitSubT1 = SubmitLatencyTrace::NowNs();
+            if (bine_waitSubT1 >= bine_waitSubT0) {
+                SubmitLatencyTrace::RecordNs(SubmitLatencyTrace::Metric::WaitSubmitted,
+                                             bine_waitSubT1 - bine_waitSubT0);
+            }
+        }
+    } else if (bine_traceLat && !bine_blank) [[unlikely]] {
+        SubmitLatencyTrace::RecordUs(SubmitLatencyTrace::Metric::WaitSubmitted, 0u);
     }
     SubmitInfo bine_info{};
     bine_info.submit_kind = SubmitKind::Present;
