@@ -1053,7 +1053,7 @@ void TestTask2MultistageEsRingAndWritableVsharp() {
 
 /// Task 3: Dead/partial SMRD load pruning (4ca76892 pattern) + general runtime dynamic V#/Constant BDA compute.
 void TestTask3ComputePlanDynamic() {
-    // 3a. Multi-dword S_LOAD_DWORDX4 where word 0 (s4) is dead/unused while word 2..3 (s6..s7) are used:
+    // 3a. Multi-dword S_LOAD_DWORDX4 where word 0 (s4) is dead/unused while word 2 (s6) is used:
     // Previously BB_V2_SSA_OPT pruned s4 (inst.result == NoValue) and BuildPlan emitted a phantom
     // DynamicReason::Missing plan_dynamic refusal!
     std::vector<u32> partial_smrd_cs;

@@ -397,11 +397,13 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
             (VsharpBind::IsElidedHullFactorResource(resource, stage) ||
              (ir != nullptr &&
               GcnV2::Spirv::IsLoweredStageBufferResource(*ir, plan, stage, resource.slot)));
+        if (resource.kind == ResourceKind::Buffer) {
+            // A lowered stage-I/O buffer emits no descriptor, but the emitter's dense
+            // buffer_ordinal still counts it, so the cap must count it too.
+            ++num_buffers;
+        }
         if (lowered_stage_io) {
             continue;
-        }
-        if (resource.kind == ResourceKind::Buffer) {
-            ++num_buffers;
         }
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a pointer in the user data (a constant table): the binder turns
@@ -1456,19 +1458,13 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     if (multistage) {
         // The stages of one LsHs/EsGs pipeline share PushData::buf_offsets: each has its own
         // eight-entry slice, so a plan with more guest buffers than that is refused. Lowered
-        // stage I/O buffers (ES/GS rings and Hull factor V#s) emit no StorageBuffer.
+        // stage I/O buffers (ES/GS rings and Hull factor V#s) emit no StorageBuffer, but the
+        // module's dense buffer_ordinal still advances for them, so the slice must cover every
+        // plan Buffer: the ordinal of a descriptor after an elided one would otherwise spill
+        // into the neighbouring stage's slice.
         const u32 num_buffers = u32(std::ranges::count_if(
-            translation.plan.resources, [&](const GcnV2::Plan::Resource& resource) {
-                if (resource.kind != GcnV2::Plan::ResourceKind::Buffer) {
-                    return false;
-                }
-                if (!translation.table &&
-                    ((writable_on && VsharpBind::IsElidedHullFactorResource(resource, stage)) ||
-                     GcnV2::Spirv::IsLoweredStageBufferResource(
-                         translation.ir, translation.plan, stage, resource.slot))) {
-                    return false;
-                }
-                return true;
+            translation.plan.resources, [](const GcnV2::Plan::Resource& resource) {
+                return resource.kind == GcnV2::Plan::ResourceKind::Buffer;
             }));
         if (!Shader::AbiV2::MultistageBufferOffsetsFit(stage_slot, num_buffers)) {
             result.reason = "plan_buffer_offsets";
