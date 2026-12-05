@@ -470,6 +470,10 @@ void Report() noexcept {
     if (V2ReadyCensus::Enabled() && zero_ab.rec_nocand_nonready != 0) {
         ReportNonReadyGroups(zero_ab.frames, zero_ab.rec_nocand_nonready);
     }
+    if (const u64 draws = g_count.read_vb_mirror_draws.exchange(0, std::memory_order_relaxed)) {
+        std::printf("Game VK direct: %llu draws recorded with read-only vertex mirrors\n",
+                    static_cast<unsigned long long>(draws));
+    }
     const DirectoryCounters dir = GetDirectoryCounters();
     std::printf("Game VK direct (%s): %llu spans published, %llu taken, %llu executed, "
                 "%llu/%llu draws recorded, %.1f draws/span, directory %llu pipelines, %llu "

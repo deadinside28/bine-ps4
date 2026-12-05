@@ -174,7 +174,8 @@ public:
     }
     /// Bytes of valid blocks (statistics).
     std::uint64_t ValidBytes() const;
-    /// Changes with every MarkValid and MarkInvalid (lock-free: callers memoize answers by it).
+    /// Changes with MarkValid and MarkInvalid, and with mirror handle changes when D1 may bind
+    /// read-only mirrors. Callers memoize answers by this version without taking the lock.
     std::uint64_t ValidVersion() const {
         return valid_version.load(std::memory_order_acquire);
     }

@@ -6,7 +6,9 @@
 #include <cstdio>
 
 #include "buffers/buffer.h"
+#include "layer/bblayer_gpu_memory.h"
 #include "render/v2_ready.h"
+#include "shim/bb_env.h"
 
 int main() {
     int failures = 0;
@@ -73,6 +75,26 @@ int main() {
     expect(!VideoCore::NeedsWriteCombineDrain(false, true, false),
            "unmapped allocation has no CPU stores to drain");
     VideoCore::DrainHostWriteCombine();
+
+    // A mirror can retire or move without losing its valid guest blocks. A D1 secondary that
+    // captured the old handle must be rejected even when the new mirror contains the same bytes.
+    if (bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS")) {
+        BbLayer::GpuMemory mirror_memory;
+        constexpr u64 first_block = 7;
+        const u64 block_size = u64{1} << mirror_memory.BlockShift();
+        const u64 mirror_address = first_block * block_size;
+        mirror_memory.AddMirror(mirror_address, block_size, VK_NULL_HANDLE, 0, nullptr);
+        mirror_memory.MarkValid(first_block, first_block + 1);
+        const u64 recorded_version = mirror_memory.ValidVersion();
+        mirror_memory.RemoveMirror(mirror_address);
+        expect(mirror_memory.AllValid(first_block, first_block + 1),
+               "removing the mirror preserves the valid-block mask");
+        const u64 removed_version = mirror_memory.ValidVersion();
+        expect(removed_version != recorded_version, "removing a mirror invalidates recorded handles");
+        mirror_memory.AddMirror(mirror_address, block_size, VK_NULL_HANDLE, 0, nullptr);
+        expect(mirror_memory.ValidVersion() != removed_version,
+               "publishing a replacement mirror advances the version");
+    }
 
     if (failures == 0) {
         std::printf("PASS: v2_ready_dgpu_coherence\n");

@@ -259,6 +259,7 @@ struct Counters {
     std::atomic<u64> zero_ab_exec_mem_true_ib{0};
     std::atomic<u64> zero_ab_gpu_vb_twin_draws{0};
     std::atomic<u64> zero_ab_gpu_vb_hw_draws{0};
+    std::atomic<u64> read_vb_mirror_draws{0};
     std::atomic<u64> zero_ab_gpu_ib_mirror_draws{0};
     std::atomic<u64> zero_ab_no_a_draws{0};
     std::atomic<u64> dcb_dwords_skipped{0};
