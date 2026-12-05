@@ -670,9 +670,17 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     // ScopeCleanup of the opening span cleared is_target, so without this guard re-queued targets
     // would transit to sampled layouts right before the pass's own secondaries use them.
     const auto prepare_ready_tables = [&batch, this] {
+        const bool written_targets =
+            V2Ready::DccBarrierFixEnabled() && V2Ready::HasWrittenTargets();
         if (!V2Ready::Available() ||
-            !(V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() ||
+            !(V2Ready::HasPendingWork() || written_targets || V2Ready::NeedsEpochSync() ||
               !V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq))) {
+            if (V2Ready::DccBarrierFixEnabled() && runtime.HasPendingWriteBarriers()) {
+                if (scheduler.IsRendering()) {
+                    scheduler.EndRendering();
+                }
+                runtime.FlushBarriers();
+            }
             return;
         }
         boost::container::small_vector<std::pair<VideoCore::ImageId, u32>, 10> saved_targets;

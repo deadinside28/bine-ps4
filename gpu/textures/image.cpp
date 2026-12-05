@@ -536,9 +536,9 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& rt,
         }
         return bb_env_off("BB_IMAGE_DCC_RT") ? 0 : 1;
     }();
-    // Off unless explicitly asked for. A written DCC colour target sampled through a descriptor
-    // (the v2 Ready path) is never resolved by RADV, so RDNA3 reads its 8x8 compressed blocks.
-    const bool enable_dcc_rt = dcc_rt_env > 0;
+    static const bool dcc_fix_on = !bb_env_off("BB_V2_READY_DCC_FIX");
+    const bool enable_dcc_rt =
+        dcc_rt_env >= 0 ? (dcc_rt_env > 0) : (!instance.IsIntegrated() && dcc_fix_on);
     const bool has_feedback = instance.IsAttachmentFeedbackLoopLayoutSupported();
     usage_flags = ComputeImageUsage(info, has_feedback, enable_dcc_rt);
     format_features = DeriveRequiredFeatures(usage_flags);

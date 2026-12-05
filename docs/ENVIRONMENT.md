@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (565)
+## Tuning (566)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -336,7 +336,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HOT_PAGES` | =1: hot page tracking |
 | `BB_HOT_VERTEX_COPY` | =1: vertex data bound in place copied into VRAM once per submission (no reads over the bus per pass) |
 | `BB_IDLE_FLUSH_DRAWS` | =N (default 64 on integrated GPUs, else 0 = off): every N draws recorded, the work so far goes to an idle GPU without waiting for the guest submission's end |
-| `BB_IMAGE_DCC_RT` | =1: on (default 0): omit storage, feedback-loop, and unrestricted mutable flags on color render targets to preserve DCC |
+| `BB_IMAGE_DCC_RT` | =0/1 (default: on discrete GPUs when BB_V2_READY_DCC_FIX=1, off on integrated UMA): omit storage, feedback-loop, and unrestricted mutable flags on color render targets to preserve hardware DCC; =0 disables |
 | `BB_IMAGE_RECYCLE_MB` | =N (default 256, 0 off): memory of freed images kept for reuse |
 | `BB_IMAGE_RECYCLE_SECONDS` | =N (default 90): recycled images older than this go |
 | `BB_IMAGE_SPARES` | =1 / 0: spare images made ahead on a thread (default on on Windows) |
@@ -569,6 +569,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_CE_RANGE` | =1 (default 0, with BB_V2_READY, only while the Ready range table is live - BB_V2_READY_WRITE_WAIT=1 and no BB_PASS_POOL=stream; otherwise ignored, the old whole-packet wait stays): a constant RAM dump waits for the newest queued Ready draw whose recorded read ranges (SRT roots, constants, V# buffers, vertex pulls) overlap the dumped bytes, not for the tick of the newest packet with a Ready stage; an unresolved read still waits for that whole packet |
 | `BB_V2_READY_CE_RING` | =0/1 (default 0, with BB_V2_READY, BB_V2_READY_FLAT_ROOTS and !UseDrawPipe()): snapshots Constant Engine dumps (DumpConstRam) into a versioned host-visible ring and redirects Ready/D1 constant-only roots to the immutable snapshot BDA so subsequent dumps do not wait for in-flight GPU draws |
 | `BB_V2_READY_CHUNK_TICKS` | =0 (default 1): track Ready draw reads in a flat 16M-slot 64 KiB chunk_read_tick mmap(MAP_NORESERVE) table with 16-slot per-thread deduplication and lock-free KnownGpuTick checks |
+| `BB_V2_READY_DCC_FIX` | =0/1 (default 1): flush queued image layout/DCC barriers in V2Ready::PreparePass, PublishReadySubmissionInOrder, and FlushPendingGameVkSpans (including HasWrittenTargets before D1 batches); =0 restores buffer-only pending checks |
 | `BB_V2_READY_DEFER_ACTIVE_TARGETS` | =0 (default 1): keep written render-target image IDs queued while BindingState().is_target is active so PublishReadyResources skips no-op re-publications until the target is no longer active |
 | `BB_V2_READY_DRAW_POOL` | =shadow (default off): dry run of the Ready draw pool (stage 2b-2a); the libGnm record builds a RecordedPass per pass (signature, start, ordered draws with the GraphicsPipelineKey of the admission slot and the draw arguments), a read-only PipelineCache lookup resolves each key without compiling or waiting, and stage B's pipeline pointer is joined per packet/submission stamp; reports the share of whole passes in the pool's future class, the pipeline-pointer match and the producer/search cost; writes no commands (also turns the Ready pass/key capture on) |
 | `BB_V2_READY_ENTRY_CACHE` | =0/1 (default 1): precomputed per-Pipeline ReadyReadPlan (deduplicated vertex attributes and non-image descriptors), batch-local mapped-page cache, and 64 KiB coarse filter with exact ring tail verification in V2ReadyReads; =0 falls back to uncached ForEachEntryRead and 3-tier Ranges |

@@ -1412,15 +1412,23 @@ bool HasPendingAdmissions() noexcept {
     return Available() && state->has_pending_admissions.load(std::memory_order_acquire);
 }
 
+bool DccBarrierFixEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_V2_READY_DCC_FIX");
+    return on;
+}
+
 bool HasPendingWork() noexcept {
     if (!Available()) {
         return false;
     }
     const State& s = *state;
+    const bool pending_rt =
+        s.runtime != nullptr &&
+        (DccBarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
+                                : s.runtime->HasPendingWrites());
     if (s.dirty_or_pending_flush.load(std::memory_order_acquire) ||
         s.has_pending_admissions.load(std::memory_order_acquire) ||
-        s.modified_images_pending.load(std::memory_order_acquire) ||
-        (s.runtime != nullptr && s.runtime->HasPendingWrites())) {
+        s.modified_images_pending.load(std::memory_order_acquire) || pending_rt) {
         return true;
     }
     return s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending();
@@ -1444,7 +1452,9 @@ u32 PendingWorkMask() noexcept {
     if (s.written_targets_pending.load(std::memory_order_acquire)) {
         mask |= PendingWrittenTargets;
     }
-    if (s.runtime != nullptr && s.runtime->HasPendingWrites()) {
+    if (s.runtime != nullptr &&
+        (DccBarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
+                                : s.runtime->HasPendingWrites())) {
         mask |= PendingRuntimeWrites;
     }
     if (s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending()) {
@@ -2458,6 +2468,9 @@ bool PreparePass(Rasterizer& rasterizer) {
     rasterizer.UpdateReadyMipBias();
     bool updated = false;
     const u64 t0 = counters ? CpuNow() : 0;
+    if (state->buffer_cache != nullptr && state->buffer_cache->LayerHasPendingTrapsForD1()) {
+        state->buffer_cache->LayerProcessTrapsForD1();
+    }
     const bool layer_work = !step_gate || state->buffer_cache->LayerHasReadyPageTablePending();
     if (layer_work) {
         state->buffer_cache->LayerPrepareReadyPageTable(&updated);
@@ -2472,7 +2485,9 @@ bool PreparePass(Rasterizer& rasterizer) {
     const u64 t3 = counters ? CpuNow() : 0;
     // The barrier is the coarse-coherence contract of Ready writes: a page-table upload or a
     // shader write through the table must be visible before the next draw reads it.
-    const bool barrier = updated || state->runtime->HasPendingWrites();
+    const bool barrier =
+        updated || (DccBarrierFixEnabled() ? state->runtime->HasPendingWriteBarriers()
+                                           : state->runtime->HasPendingWrites());
     if (barrier) {
         state->runtime->FlushBarriers();
     }

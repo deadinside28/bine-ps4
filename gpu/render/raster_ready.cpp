@@ -1295,7 +1295,10 @@ void Rasterizer::PublishReadySubmissionInOrder() {
                 self.scheduler.EndRendering();
             }
             self.PublishReadyResources();
-            if (V2Ready::Available() && self.runtime.HasPendingWrites()) {
+            const bool has_barriers = V2Ready::DccBarrierFixEnabled()
+                                          ? self.runtime.HasPendingWriteBarriers()
+                                          : self.runtime.HasPendingWrites();
+            if (V2Ready::Available() && has_barriers) {
                 self.runtime.FlushBarriers();
             }
         },
