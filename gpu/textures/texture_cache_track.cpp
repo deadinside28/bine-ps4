@@ -223,6 +223,10 @@ void TextureCache::DeleteImage(ImageId image_id) {
             surface_metas.erase(meta_addr);
         }
     }
+    if (has_partial_uploads_.load(std::memory_order_relaxed)) {
+        std::erase(partial_upload_ids_, image_id);
+        has_partial_uploads_.store(!partial_upload_ids_.empty(), std::memory_order_release);
+    }
     {
         std::scoped_lock dl_lk{download_mutex};
         download_images.erase(image_id);

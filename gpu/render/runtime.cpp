@@ -20,6 +20,7 @@
 #include "upscale/vk_scene_resolution.h"
 #include "vulkan/instance.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 
 namespace Vulkan {
 
@@ -337,6 +338,18 @@ bool Runtime::Transit(VideoCore::Image* target, vk::ImageLayout new_layout,
     const size_t prev_count = barriers.size();
     target->GetBarriers(barriers, new_layout, dst_access_mask, dst_stage_mask, sub_range);
     const bool added = barriers.size() != prev_count;
+    if (V2Ready::DccBarrierFixEnabled() && target != nullptr && target->self_id &&
+        VideoCore::Image::tls_shadows == nullptr) {
+        const auto ro_layout = target->info.props.is_depth
+                                   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                   : vk::ImageLayout::eShaderReadOnlyOptimal;
+        constexpr vk::AccessFlags2 kWriteBits =
+            AccessBit::eMemoryWrite | AccessBit::eShaderWrite | AccessBit::eTransferWrite |
+            AccessBit::eColorAttachmentWrite | AccessBit::eDepthStencilAttachmentWrite;
+        if (new_layout != ro_layout || (dst_access_mask & kWriteBits) != vk::AccessFlags2{}) {
+            V2Ready::NoteWrittenTarget(target->self_id, target->image_uid);
+        }
+    }
     if (added && SettledCensus::Enabled()) {
         SettledCensus::OnTransit();
     }
@@ -1006,7 +1019,14 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         target->state.access_mask = Accesses;
         target->state.pl_stage = Stages;
     }
+    const bool changed = (backing != target);
     backing = target;
+    if (changed) {
+        VideoCore::BumpImageStateEpoch();
+        if (V2Ready::DccBarrierFixEnabled() && image->self_id) {
+            V2Ready::NoteImageModified(image->self_id);
+        }
+    }
 }
 
 bool Runtime::EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags add_usage,
@@ -1142,6 +1162,9 @@ bool Runtime::EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags ad
     image->usage_flags = new_usage;
     backing = target;
     VideoCore::BumpImageStateEpoch();
+    if (V2Ready::DccBarrierFixEnabled() && image->self_id) {
+        V2Ready::NoteImageModified(image->self_id);
+    }
     return true;
 }
 

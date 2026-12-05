@@ -49,6 +49,7 @@ struct ImageView {
 
     ImageViewInfo info{};
     vk::UniqueImageView image_view{};
+    ImageViewId self_id{};
 };
 
 } // namespace VideoCore

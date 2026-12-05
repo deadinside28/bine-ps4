@@ -8,8 +8,10 @@
 #include "shim/bb_env.h"
 #ifndef BINE_DGPU_STANDALONE_TEST
 #include "buffers/buffer_cache.h"
+#include "platforms/ps4/resources/ready_value_epoch.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "textures/image_view.h"
 #endif
 #include "layer/bblayer_gpu_memory.h"
 
@@ -101,6 +103,14 @@ void TestMirrorValidVersionAndSettledReadyTick() {
 int main() {
     TestDeviceClassEnvDefaults();
     TestMirrorValidVersionAndSettledReadyTick();
+    unsetenv("BB_IMAGE_DCC_RT");
+    assert(bb_env_on("BB_IMAGE_DCC_RT") == 0);
+    setenv("BB_IMAGE_DCC_RT", "1", 1);
+    assert(bb_env_on("BB_IMAGE_DCC_RT") != 0);
+    setenv("BB_IMAGE_DCC_RT", "0", 1);
+    assert(bb_env_on("BB_IMAGE_DCC_RT") == 0);
+    unsetenv("BB_IMAGE_DCC_RT");
+
 #ifndef BINE_DGPU_STANDALONE_TEST
     (void)Vulkan::V2Ready::ShouldEmitPassHostBarrier(true);
     assert(!Vulkan::V2Ready::ShouldEmitPassHostBarrier(true));
@@ -108,7 +118,45 @@ int main() {
     assert(Vulkan::V2Ready::ShouldEmitPassHostBarrier(true));
     assert(!Vulkan::V2Ready::ShouldEmitPassHostBarrier(true));
     assert(Vulkan::V2Ready::DccBarrierFixEnabled());
+    assert(Vulkan::V2Ready::PartialTexFixEnabled());
     assert(Vulkan::Scheduler::KeepUnusedColorPassEnabled());
+
+    // Problem A & B regression: in-place bindless_index upgrade (partial mip -> full mip or
+    // DCC backing #0 -> promoted backing #1) must bump ReadyValues::ImageWriteGen for that
+    // image tag and ImageRebindGeneration without disturbing unrelated images.
+    Vulkan::V2Ready::InitializeForUnitTest();
+    const std::array<std::uint32_t, 8> tsharp = {
+        0x12345678u, 0x00100008u, 0x00400200u, 0x9ABCDEF0u, 0u, 0u, 0u, 0u};
+    const VideoCore::ImageId img5{5, 1};
+    const VideoCore::ImageId img6{6, 1};
+    const std::uint64_t g6_before = BbResources::ReadyValues::ImageWriteGen(img6.index + 1u);
+    const std::uint64_t rebind0 = Vulkan::V2Ready::ImageRebindGeneration();
+
+    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 17u, img5, false, false, 1001ull);
+    auto r1 = Vulkan::V2Ready::PreRegisterImageSlot(tsharp, 0u);
+    assert(r1.table_slot == 17u);
+    assert(r1.image_tag == img5.index + 1u);
+    const std::uint64_t g5_after_coarse = r1.image_gen;
+
+    // Identical re-registration must NOT bump ImageRebindGeneration or ImageWriteGen.
+    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 17u, img5, false, false, 1001ull);
+    assert(Vulkan::V2Ready::ImageRebindGeneration() == rebind0);
+    assert(BbResources::ReadyValues::ImageWriteGen(img5.index + 1u) == g5_after_coarse);
+
+    // NoteImageModified (remaining mip upload / EnsureBackingUsage) bumps ImageWriteGen(img5).
+    Vulkan::V2Ready::NoteImageModified(img5);
+    const std::uint64_t g5_after_mod =
+        BbResources::ReadyValues::ImageWriteGen(img5.index + 1u);
+    assert(g5_after_mod > g5_after_coarse);
+    assert(BbResources::ReadyValues::ImageWriteGen(img6.index + 1u) == g6_before);
+
+    // In-place bindless slot upgrade (17 -> 42) updates slot, bumps ImageWriteGen & RebindGen.
+    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 42u, img5, false, false, 1001ull);
+    auto r2 = Vulkan::V2Ready::PreRegisterImageSlot(tsharp, 0u);
+    assert(r2.table_slot == 42u);
+    assert(r2.image_gen > g5_after_mod);
+    assert(Vulkan::V2Ready::ImageRebindGeneration() > rebind0);
+    assert(BbResources::ReadyValues::ImageWriteGen(img6.index + 1u) == g6_before);
 #endif
     std::printf("[PASS] dgpu-200fps-fixes-test: all coherence, ready_tick, and env checks passed\n");
     return 0;

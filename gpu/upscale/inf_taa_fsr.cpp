@@ -16,6 +16,7 @@
 // motionVectorScale {-render width, -render height} for its previous - current pixels.
 
 #include "upscale/inf_taa_fsr.h"
+#include "render/v2_ready.h"
 
 #include <algorithm>
 #include <atomic>
@@ -919,6 +920,15 @@ bool InfTaaFsr::OnTaaDraw(
                    vk::AccessFlagBits2::eShaderWrite);
     ui_layout = vk::ImageLayout::eGeneral;
 
+    if (V2Ready::DccBarrierFixEnabled()) {
+        runtime.Transit(&color, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.Transit(&velocity, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
     FfxVkPortableUpscaleDispatchInfo info{};
     info.structSize = sizeof(info);
     info.color = Describe(color, color.usage_flags | vk::ImageUsageFlagBits::eSampled, vk::ImageAspectFlagBits::eColor,

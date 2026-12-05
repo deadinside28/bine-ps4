@@ -1205,7 +1205,9 @@ u32 Rasterizer::PublishReadyResources() {
             });
 
         const bool external_view = choice.overridden;
-        const VideoCore::ImageViewId bound_view_id = view_memo.view_id;
+        const VideoCore::ImageViewId bound_view_id =
+            (!view_memo.view_id && V2Ready::PartialTexFixEnabled()) ? view.self_id
+                                                                    : view_memo.view_id;
         const u64 img_uid = image.image_uid;
         if (!choice.view || (!external_view && !bound_view_id)) {
             V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true,

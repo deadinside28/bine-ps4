@@ -197,6 +197,7 @@ struct State {
     std::atomic<BackingCheckFn> test_backing_fn{nullptr};
 
     u64 harvested_misses = 0;
+    std::atomic<u64> image_rebind_gen{0};
     u64 harvested_index_mismatch = 0;
     u64 harvested_flat_mismatch = 0;
     /// BB_V2_READY_TSHARP_INDEX: the flag is on and the push limit covers ReadyPushData.
@@ -588,10 +589,22 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                     s.image_tags[base + w] == image_id && same_uid) {
                     return true;
                 }
+                const bool slot_changed = e.bindless_index != bindless_index;
+                const VideoCore::ImageId old_tag = s.image_tags[base + w];
                 e.bindless_index = bindless_index;
                 e.flags = new_flags;
                 TagImageLocked(s, base + w, image_id, image_uid);
                 NoteBucketDirty(s.dirty_image_buckets, bucket);
+                if (slot_changed && (PartialTexFixEnabled() || DccBarrierFixEnabled())) {
+                    if (old_tag) {
+                        BbResources::ReadyValues::NoteImageWritten(old_tag.index);
+                    }
+                    if (image_id && image_id != old_tag) {
+                        BbResources::ReadyValues::NoteImageWritten(image_id.index);
+                    }
+                    BbResources::ReadyValues::NoteMemoEpoch();
+                    s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
+                }
                 s.dirty_any = true;
                 UpdatePendingFlushFlagLocked(s);
                 return true;
@@ -1416,6 +1429,15 @@ bool HasPendingAdmissions() noexcept {
 bool DccBarrierFixEnabled() noexcept {
     static const bool on = !bb_env_off("BB_V2_READY_DCC_FIX");
     return on;
+}
+
+bool PartialTexFixEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_V2_READY_PARTIAL_TEX_FIX");
+    return on;
+}
+
+u64 ImageRebindGeneration() noexcept {
+    return Available() ? state->image_rebind_gen.load(std::memory_order_acquire) : 0ull;
 }
 
 bool HasPendingWork() noexcept {
@@ -2336,7 +2358,13 @@ void NoteWrittenTarget(VideoCore::ImageId image_id, u64 image_uid) noexcept {
 }
 
 void NoteImageModified(VideoCore::ImageId image_id) noexcept {
-    if (!Available() || !image_id) {
+    if (!image_id) {
+        return;
+    }
+    if (PartialTexFixEnabled() || DccBarrierFixEnabled()) {
+        BbResources::ReadyValues::NoteImageWritten(image_id.index);
+    }
+    if (!Available()) {
         return;
     }
     State& s = *state;

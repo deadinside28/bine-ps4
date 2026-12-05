@@ -7,6 +7,7 @@
 
 #include "upscale/vk_temporal_upscaler.h"
 #include "shim/bb_env.h"
+#include "render/v2_ready.h"
 #include "render/vk_gpu_profiler.h"
 #include "upscale/motion_history.h"
 #include "upscale/vk_scene_resolution.h"
@@ -332,8 +333,12 @@ void TemporalUpscaler::OnSceneComposite() {
     if (w != width || h != height) {
         return;
     }
-    if (!reduced && !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
-        runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage);
+    const bool need_reactive_mutable =
+        V2Ready::DccBarrierFixEnabled() &&
+        color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat;
+    if (!reduced &&
+        (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage) || need_reactive_mutable)) {
+        runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage, need_reactive_mutable);
         if (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
             return;
         }

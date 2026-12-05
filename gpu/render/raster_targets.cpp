@@ -1292,6 +1292,12 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             ASSERT_MSG(!bine_image->BindingState().force_general,
                        "Having image both as storage and render target is unsupported");
             runtime.FlushBarriers();
+            if (V2Ready::DccBarrierFixEnabled() &&
+                instance.IsAttachmentFeedbackLoopLayoutSupported() &&
+                !(bine_image->usage_flags & vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
+                runtime.EnsureBackingUsage(bine_image,
+                                           vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT);
+            }
             const bool fb_supported =
                 instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                 bool(bine_image->usage_flags & vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT);

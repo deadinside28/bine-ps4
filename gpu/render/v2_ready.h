@@ -244,6 +244,8 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 [[nodiscard]] bool DeferActiveTargetsEnabled() noexcept;
 [[nodiscard]] bool IsMirrorSettledOrGpuModified(VAddr va, u64 size, u64 ready_tick) noexcept;
 [[nodiscard]] bool DccBarrierFixEnabled() noexcept;
+[[nodiscard]] bool PartialTexFixEnabled() noexcept;
+[[nodiscard]] u64 ImageRebindGeneration() noexcept;
 
 /// Collects previously registered image slots whose backing image was marked written or modified.
 /// When `is_active_target` is supplied and DeferActiveTargetsEnabled() is true, written targets

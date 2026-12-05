@@ -3377,6 +3377,7 @@ void Rasterizer::OnSubmit(u64 started_stamp) {
         buffer_cache.ProcessFaultBuffer();
     }
     texture_cache.ProcessDownloadImages();
+    texture_cache.PumpPartialUploads();
     {
         BB_SECTION(DeadImages);
         buffer_cache.ProcessDeadImages(started_stamp);
