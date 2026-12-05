@@ -620,15 +620,16 @@ void Rasterizer::SubmitForSignalsNow() {
         std::chrono::steady_clock::now().time_since_epoch().count() -
         last_flush_ns.load(std::memory_order_relaxed));
     static const bool dgpu_drain_coalesce = DgpuDrainCoalesceWanted(instance.IsIntegrated());
-    if (gpu_draining && (bb_cpu_deck_opt() || dgpu_drain_coalesce) &&
+    const bool deck_drain_coalesce = instance.IsIntegrated() && bb_cpu_deck_opt();
+    if (gpu_draining && (deck_drain_coalesce || dgpu_drain_coalesce) &&
         (!eop_fast || more_queued > 0u)) {
         const u32 cur_units =
             (game_vk_idle_units_tick == scheduler.CurrentTick()) ? game_vk_idle_units : 0;
         const auto since_us =
             std::chrono::duration_cast<std::chrono::microseconds>(since_flush).count();
-        const bool coalesce = bb_cpu_deck_opt()
-                                  ? ShouldCoalesceDrainFlush(cur_units, since_us)
-                                  : ShouldCoalesceDgpuDrainFlush(cur_units, since_us);
+        const bool coalesce = dgpu_drain_coalesce
+                                  ? ShouldCoalesceDgpuDrainFlush(cur_units, since_us)
+                                  : ShouldCoalesceDrainFlush(cur_units, since_us);
         if (coalesce) {
             gpu_draining = false;
         }
