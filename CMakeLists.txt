@@ -1224,3 +1224,14 @@ else()
         Boost::headers fmt::fmt Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 endif()
 add_test(NAME wave9c-submit-latency-and-dedup-test COMMAND wave9c-submit-latency-and-dedup-test)
+
+if (TARGET bbgpu)
+    add_executable(dgpu-200fps-fixes-test
+        tests/test_dgpu_200fps_fixes.cpp)
+    target_compile_options(dgpu-200fps-fixes-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(dgpu-200fps-fixes-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(dgpu-200fps-fixes-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME dgpu-200fps-fixes-test COMMAND dgpu-200fps-fixes-test)
+endif()

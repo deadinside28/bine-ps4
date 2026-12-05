@@ -5,6 +5,7 @@
 // TargetViewDirectory / WorkerInlineOps integration for the bine-ps4 translation layer.
 
 #include "render/worker_command_stream.h"
+#include "render/game_vk_recorder_internal.h"
 
 #include <algorithm>
 #include <bit>
@@ -615,12 +616,26 @@ void RefreshPrimaryStreamEnvForTest() noexcept {
     g_env_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
+bool DgpuRenderPassOptDefault() noexcept {
+    if (Detail::g_instance == nullptr) {
+        return bb_env_on("BB_DGPU_RENDER_PASS_OPT");
+    }
+    return VideoCore::DeviceClassEnvOn("BB_DGPU_RENDER_PASS_OPT",
+                                       Detail::g_instance->IsIntegrated());
+}
+
 bool VkReadonlyStoreNoneEnabled() noexcept {
-    return ReadEpochCachedBool(g_cached_vk_readonly_store_none, ReadVkReadonlyStoreNoneEnvUncached);
+    if (const char* v = bb_env("BB_VK_READONLY_STORE_NONE"); v != nullptr && v[0] != 0) {
+        return !bb_env_off("BB_VK_READONLY_STORE_NONE");
+    }
+    return DgpuRenderPassOptDefault();
 }
 
 bool VkNarrowBarriersEnabled() noexcept {
-    return ReadEpochCachedBool(g_cached_vk_narrow_barriers, ReadVkNarrowBarriersEnvUncached);
+    if (const char* v = bb_env("BB_VK_NARROW_BARRIERS"); v != nullptr && v[0] != 0) {
+        return !bb_env_off("BB_VK_NARROW_BARRIERS");
+    }
+    return DgpuRenderPassOptDefault();
 }
 
 bool VkPreserveDccEnabled() noexcept {

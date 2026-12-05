@@ -1221,7 +1221,8 @@ bool ShouldEmitPassHostBarrier(bool discrete_gpu) noexcept {
     if (!discrete_gpu) {
         return false;
     }
-    return pending || Available();
+    static const bool lazy_host_barrier = !bb_env_off("BB_V2_READY_LAZY_HOST_BARRIER");
+    return lazy_host_barrier ? pending : (pending || Available());
 }
 
 vk::MemoryBarrier2 MakeReadyHostWriteBarrier() noexcept {

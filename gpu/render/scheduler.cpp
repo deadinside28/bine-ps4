@@ -247,6 +247,43 @@ bool Scheduler::MixedPasses() const noexcept {
            instance.HasMaintenance7();
 }
 
+bool Scheduler::KeepUnusedColorPassEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_SCHED_KEEP_UNUSED_COLOR_PASS");
+    return on;
+}
+
+bool Scheduler::HasOpenWritableColorPassWithDepth(vk::ImageView depth_view) const noexcept {
+    if (!KeepUnusedColorPassEnabled() || !S().is_rendering || S().secondary ||
+        !S().pass_inline_contents || !depth_view || !instance.HasDynamicRenderingUnusedAttachments()) {
+        return false;
+    }
+    const RenderState& cur = S().render_state;
+    return cur.num_color_attachments > 0 &&
+           cur.depth_stencil_attachment.image_view == depth_view &&
+           cur.depth_stencil_attachment.image_layout ==
+               vk::ImageLayout::eDepthStencilAttachmentOptimal;
+}
+
+bool Scheduler::CanKeepOpenColorPassForDepthOnly(const RenderState& new_state) const noexcept {
+    if (!KeepUnusedColorPassEnabled() || !S().is_rendering || S().secondary ||
+        !S().pass_inline_contents || !instance.HasDynamicRenderingUnusedAttachments()) {
+        return false;
+    }
+    const RenderState& cur = S().render_state;
+    if (cur.num_color_attachments == 0 || new_state.num_color_attachments != 0 ||
+        cur.width != new_state.width || cur.height != new_state.height ||
+        cur.num_layers != new_state.num_layers) {
+        return false;
+    }
+    const RenderAttachment& cur_ds = cur.depth_stencil_attachment;
+    const RenderAttachment& new_ds = new_state.depth_stencil_attachment;
+    return cur_ds.image_view == new_ds.image_view &&
+           cur_ds.image_layout == new_ds.image_layout &&
+           cur_ds.has_depth == new_ds.has_depth &&
+           cur_ds.has_stencil == new_ds.has_stencil &&
+           new_ds.depth_clear == 0 && new_ds.stencil_clear == 0;
+}
+
 void Scheduler::BeginRendering(const RenderState& state) {
     // VK_KHR_maintenance7 + BB_GAME_VK_DIRECT_MIXED_PASS: a game span's executeCommands may join
     // a pass opened by an inline draw (and the other way around) instead of breaking it. The
@@ -261,6 +298,9 @@ void Scheduler::BeginRendering(const RenderState& state) {
         }
         VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PassBegin);
         S().secondary_abort = true;
+        return;
+    }
+    if (S().is_rendering && !S().next_pass_secondary && CanKeepOpenColorPassForDepthOnly(state)) {
         return;
     }
     if (S().is_rendering && SameOpenState(S().render_state, state)) {

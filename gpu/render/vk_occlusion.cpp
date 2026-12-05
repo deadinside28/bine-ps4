@@ -281,7 +281,19 @@ void OcclusionQueries::Resolve() {
                                                 vk::QueryResultFlagBits::eWait);
             }
         }
-        FullBarrier(cmdbuf);
+        if (!bb_env_off("BB_OCCLUSION_NARROW_BARRIERS")) {
+            const vk::MemoryBarrier2 pre_bar{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy |
+                                vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eShaderWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &pre_bar});
+        } else {
+            FullBarrier(cmdbuf);
+        }
         const std::array<vk::DescriptorBufferInfo, 4> infos{{
             {results->Handle(), 0, NumSlots * sizeof(u64)},
             {total->Handle(), 0, 8},
@@ -301,7 +313,22 @@ void OcclusionQueries::Resolve() {
         cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                              &push);
         cmdbuf.dispatch(1, 1, 1);
-        FullBarrier(cmdbuf);
+        if (!bb_env_off("BB_OCCLUSION_NARROW_BARRIERS")) {
+            const vk::MemoryBarrier2 post_bar{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eDrawIndirect |
+                                vk::PipelineStageFlagBits2::eAllGraphics |
+                                vk::PipelineStageFlagBits2::eHost,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eIndirectCommandRead |
+                                 vk::AccessFlagBits2::eHostRead,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &post_bar});
+        } else {
+            FullBarrier(cmdbuf);
+        }
     });
     resolved = ended;
     pending.clear();

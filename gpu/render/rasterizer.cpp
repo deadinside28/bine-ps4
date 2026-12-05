@@ -945,7 +945,9 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             !V2Ready::Available() ||
             (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync() &&
              V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq));
-        if (!batch_is_primary && batch.in_open_pass &&
+        const bool pending_db_host =
+            V2DirectBindless::FastEnabled() && V2DirectBindless::HasPendingHostRowWrites();
+        if (!batch_is_primary && batch.in_open_pass && !pending_db_host &&
             batch.invalidation_epoch == live_inv_epoch && ready_clean &&
             jitter_open_matches && scheduler.IsRenderingWith(batch.state) &&
             scheduler.PassIsSecondaryContents()) {

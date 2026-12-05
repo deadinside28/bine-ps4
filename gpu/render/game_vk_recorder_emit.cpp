@@ -2741,10 +2741,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             }
                         }
                     } else {
-                        // Ensure an already-open pass is closed before execution so the single
-                        // per-batch HOST_WRITE -> ALL_GRAPHICS_SHADER_READ barrier executes
-                        // outside dynamic rendering while preserving full multi-span batching.
-                        ctx.build.span.has_indirect_barrier = true;
+                        static const bool lazy_db_barrier =
+                            !bb_env_off("BB_V2_DIRECT_BINDLESS_LAZY_BARRIER");
+                        if (!lazy_db_barrier) {
+                            ctx.build.span.has_indirect_barrier = true;
+                        }
                     }
                 }
             }

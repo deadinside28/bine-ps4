@@ -672,10 +672,16 @@ public:
         return S().is_rendering;
     }
 
+    [[nodiscard]] static bool KeepUnusedColorPassEnabled() noexcept;
+    [[nodiscard]] bool CanKeepOpenColorPassForDepthOnly(const RenderState& bine_state) const noexcept;
+    [[nodiscard]] bool HasOpenWritableColorPassWithDepth(vk::ImageView bine_depthView) const noexcept;
+
     /// Whether the open pass is the one `bine_state` names: the consumed clears (the game's
     /// registers still request them) do not make it another pass.
     [[nodiscard]] bool IsRenderingWith(const RenderState& bine_state) const {
-        return S().is_rendering && SameOpenState(S().render_state, bine_state);
+        return S().is_rendering &&
+               (SameOpenState(S().render_state, bine_state) ||
+                (!S().next_pass_secondary && CanKeepOpenColorPassForDepthOnly(bine_state)));
     }
 
     /// Whether the open pass was begun for secondary command buffers only: without
@@ -745,7 +751,7 @@ public:
     /// Whether BeginRendering(state) would start a new render pass. Its consumed clears (still
     /// set in `bine_state`) name the open pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& bine_state) const {
-        return !(S().is_rendering && SameOpenState(S().render_state, bine_state));
+        return !IsRenderingWith(bine_state);
     }
 
     /// BB_PASS_MT: a cut was deferred to the next pass boundary.
