@@ -164,7 +164,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_MERGE_KB` | =N: copy shader ranges closer than N KiB merged (default 64) |
 | `BB_COPY_PAGED_RANGES` | =0: copy shader ranges whole instead of by page |
 | `BB_COPY_RANGES_SINGLE_PASS` | =1 (default 0, opt-in): extract copy-shader destination writes and 64 KiB source/destination paged ranges in a single linear pass over the guest control list |
-| `BB_COPY_SHADER_DEDUP_CTL` | =0/1 (default 1): deduplicate exact-duplicate and padded CopyControlWord entries in native BufferCopyShader dispatches before vkCmdDispatch; =0 runs raw dim_x workgroups |
+| `BB_COPY_SHADER_DEDUP_CTL` | =0/1 (default 1 on discrete GPUs, 0 on UMA): deduplicate exact-duplicate and padded CopyControlWord entries in BufferCopyShader dispatches before vkCmdDispatch |
 | `BB_COPY_SHADER_NATIVE` | =0: the copy shader's list read on the CPU |
 | `BB_COPY_SKIP_SAME` | =0: off (default on): of the game's copy shader calls only the copies that change their destinations run (checked on thread bb:CopyFilter) |
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |

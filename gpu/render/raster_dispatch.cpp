@@ -687,7 +687,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool want_writes = buffer_cache.force_writes_in_place && CopyDestinationsPrecise();
     const bool want_paged = buffer_cache.force_writes_in_place && paged_ranges;
     static const bool single_pass_copy = !bb_env_off("BB_COPY_RANGES_SINGLE_PASS");
-    static const bool dedup_copy_ctl = !bb_env_off("BB_COPY_SHADER_DEDUP_CTL");
+    static const bool dedup_copy_ctl =
+        bb_env_int("BB_COPY_SHADER_DEDUP_CTL", !instance.IsIntegrated()) != 0;
     if (!ranges_given && (want_writes || want_paged) && single_pass_copy) {
         u64 src_base = 0;
         u64 dst_base = 0;
