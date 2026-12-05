@@ -117,7 +117,17 @@ int main() {
     Vulkan::V2Ready::NoteHostWrite();
     assert(Vulkan::V2Ready::ShouldEmitPassHostBarrier(true));
     assert(!Vulkan::V2Ready::ShouldEmitPassHostBarrier(true));
-    assert(Vulkan::V2Ready::DccBarrierFixEnabled());
+    assert(!Vulkan::V2Ready::ResolveDccBarrierFixEnabled(nullptr, false));
+    assert(Vulkan::V2Ready::ResolveDccBarrierFixEnabled(nullptr, true));
+    assert(!Vulkan::V2Ready::ResolveDccBarrierFixEnabled("", false));
+    assert(Vulkan::V2Ready::ResolveDccBarrierFixEnabled("", true));
+    assert(!Vulkan::V2Ready::ResolveDccBarrierFixEnabled("auto", false));
+    assert(Vulkan::V2Ready::ResolveDccBarrierFixEnabled("auto", true));
+    assert(Vulkan::V2Ready::ResolveDccBarrierFixEnabled("1", false));
+    assert(!Vulkan::V2Ready::ResolveDccBarrierFixEnabled("0", true));
+
+    unsetenv("BB_V2_READY_DCC_FIX");
+    assert(!Vulkan::V2Ready::DccBarrierFixEnabled());
     assert(Vulkan::V2Ready::PartialTexFixEnabled());
     assert(Vulkan::Scheduler::KeepUnusedColorPassEnabled());
 

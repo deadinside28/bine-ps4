@@ -1426,8 +1426,17 @@ bool HasPendingAdmissions() noexcept {
     return Available() && state->has_pending_admissions.load(std::memory_order_acquire);
 }
 
+bool ResolveDccBarrierFixEnabled(const char* dcc_fix_env, bool dcc_rt_on) noexcept {
+    if (dcc_fix_env != nullptr && dcc_fix_env[0] != '\0' &&
+        std::strcmp(dcc_fix_env, "auto") != 0) {
+        return dcc_fix_env[0] != '0';
+    }
+    return dcc_rt_on;
+}
+
 bool DccBarrierFixEnabled() noexcept {
-    static const bool on = !bb_env_off("BB_V2_READY_DCC_FIX");
+    static const bool on = ResolveDccBarrierFixEnabled(bb_env("BB_V2_READY_DCC_FIX"),
+                                                       bb_env_on("BB_IMAGE_DCC_RT") != 0);
     return on;
 }
 
