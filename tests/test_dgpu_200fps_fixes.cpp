@@ -6,12 +6,12 @@
 #include <cstdlib>
 
 #include "shim/bb_env.h"
-#include "layer/bblayer_gpu_memory.h"
 #ifndef BINE_DGPU_STANDALONE_TEST
 #include "buffers/buffer_cache.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
 #endif
+#include "layer/bblayer_gpu_memory.h"
 
 namespace {
 

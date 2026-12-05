@@ -1227,7 +1227,8 @@ add_test(NAME wave9c-submit-latency-and-dedup-test COMMAND wave9c-submit-latency
 
 if (TARGET bbgpu)
     add_executable(dgpu-200fps-fixes-test
-        tests/test_dgpu_200fps_fixes.cpp)
+        tests/test_dgpu_200fps_fixes.cpp
+        tests/test_gpu_runtime_stubs.cpp)
     target_compile_options(dgpu-200fps-fixes-test PRIVATE
         -UNDEBUG -Wall -Wextra -Werror
         -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
