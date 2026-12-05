@@ -241,6 +241,85 @@ Origin RejectSamplerEdits(const Origin& origin) {
     return rejected;
 }
 
+Origin MakeDynamicOrigin(DynamicReason reason) noexcept {
+    Origin origin;
+    origin.kind = RefKind::Dynamic;
+    origin.reason = reason;
+    return origin;
+}
+
+Origin TraceScalarLoadFromInst(const Ps4Abi::IrProgram& program, Tracer& tracer,
+                               const Ps4Abi::InstInfo& inst, const MemInfo& mem) {
+    if (mem.kind == MemKind::Clock) {
+        return MakeDynamicOrigin(DynamicReason::Missing);
+    }
+    if (mem.resource_arg != NoArg) {
+        return MakeDynamicOrigin(DynamicReason::Chain);
+    }
+    const auto args = program.Args(inst);
+    const auto arg = [&args](u32 i) { return i < args.size() ? args[i] : NoValue; };
+    Origin base = MakeDynamicOrigin(DynamicReason::Missing);
+    if (mem.address_arg != NoArg) {
+        base = tracer.Trace(arg(mem.address_arg));
+    }
+    if (base.kind != RefKind::UserData && base.kind != RefKind::Immediate) {
+        return base.kind == RefKind::None ? MakeDynamicOrigin(DynamicReason::Missing) : base;
+    }
+    if (base.kind == RefKind::UserData && base.sampler_edits != 0) {
+        return MakeDynamicOrigin(DynamicReason::Offset);
+    }
+    u32 delta = mem.offset;
+    if ((mem.flags & MemFlags::MemImmOffset) == 0) {
+        if (mem.offset_arg == NoArg) {
+            return MakeDynamicOrigin(DynamicReason::Offset);
+        }
+        const Origin off_origin = tracer.Trace(arg(mem.offset_arg));
+        if (off_origin.kind != RefKind::Immediate) {
+            return MakeDynamicOrigin(DynamicReason::Offset);
+        }
+        delta += u32(off_origin.value);
+    }
+    if (base.kind == RefKind::UserData) {
+        if (base.nested_table) {
+            return MakeDynamicOrigin(DynamicReason::Chain);
+        }
+        if (base.table) {
+            u32 addr_val = arg(mem.address_arg);
+            const u32 val_count = program.ValueCount();
+            for (u32 d = 0; d < 16 && addr_val != NoValue && addr_val < val_count; ++d) {
+                const Ps4Abi::ValueInfo ai = program.Value(addr_val);
+                if (ai.kind != Ps4Abi::ValueKind::Inst || ai.block == Ps4Abi::NoBlock) {
+                    break;
+                }
+                const Ps4Abi::InstInfo ainst = program.Inst(ai.block, ai.index);
+                const auto aargs = program.Args(ainst);
+                if ((ainst.op == Ps4Abi::Op::Copy || ainst.op == Ps4Abi::Op::Bitcast) &&
+                    !aargs.empty()) {
+                    addr_val = aargs[0];
+                } else if (ainst.op == Ps4Abi::Op::Make64 && aargs.size() == 2) {
+                    const Origin hi = tracer.Trace(aargs[1]);
+                    if (hi.kind != RefKind::UserData || !hi.table || hi.nested_table ||
+                        hi.root != base.root || hi.offset != base.offset + 4u) {
+                        return MakeDynamicOrigin(DynamicReason::Chain);
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            base.nested_table = true;
+            base.ptr_offset = base.offset;
+            base.offset = delta;
+        } else {
+            base.offset += delta;
+            base.table = true;
+        }
+    } else if (base.kind == RefKind::Immediate) {
+        base.value += delta;
+    }
+    return base;
+}
+
 /// Adds the resource(s) of one machine instruction and reports their slots. A dynamic or
 /// explicitly unsupported use has no slot.
 void AddDescriptorUse(const Ps4Abi::IrProgram& program, Plan& plan, Tracer& tracer,
@@ -256,8 +335,12 @@ void AddDescriptorUse(const Ps4Abi::IrProgram& program, Plan& plan, Tracer& trac
     if (is_buffer) {
         if (mem.kind == MemKind::ScalarLoad && !has_descriptor) {
             // S_LOAD reads a constant table through a user-data pointer, not a V#.
-            // Trace the loaded value: its origin is the table pointer plus the SMRD offset.
-            const Origin origin = inst.result == NoValue ? Origin{} : tracer.Trace(inst.result);
+            // When DCE pruned word 0 (inst.result == NoValue) while higher words of the
+            // multi-dword load remain live, trace directly from the instruction's pointer
+            // and offset operands instead of reporting a phantom missing dynamic use.
+            const Origin origin = inst.result != NoValue
+                                      ? tracer.Trace(inst.result)
+                                      : TraceScalarLoadFromInst(program, tracer, inst, mem);
             ++plan.constant_uses;
             if (origin.kind == RefKind::Dynamic || origin.kind == RefKind::None ||
                 origin.sampler_edits != 0) {
@@ -323,6 +406,16 @@ void AddDescriptorUse(const Ps4Abi::IrProgram& program, Plan& plan, Tracer& trac
                 plan, AddTraced(plan, ResourceKind::Sampler, sampler, sampler_dwords,
                                 mem.sampler_dwords,
                                 UsageOf(mem) & ~(UsageR128 | UsageArray), sampler_mem));
+            if (sampler_slot != NoSlot && sampler_slot < plan.resources.size()) {
+                Resource& smp = plan.resources[sampler_slot];
+                if (slot == NoSlot || slot >= 0xFFFEu) {
+                    smp.dfmt = 0xFFFFu;
+                } else if (smp.dfmt == 0u) {
+                    smp.dfmt = u16(slot + 1u);
+                } else if (smp.dfmt != u16(slot + 1u)) {
+                    smp.dfmt = 0xFFFFu;
+                }
+            }
         }
     }
 }
@@ -345,8 +438,39 @@ Plan BuildPlan(const Ps4Abi::IrProgram& program) {
     plan.node_slots.assign(mem_count, NoSlot);
     plan.node_sampler_slots.assign(mem_count, NoSlot);
     plan.node_sampler_reasons.assign(mem_count, DynamicReason::None);
-    Tracer tracer{program};
+    bool has_observable_outputs = false;
+    std::vector<u8> group_has_live_result(mem_count, 0);
     const u32 block_count = program.BlockCount();
+    for (u32 b = 0; b < block_count; ++b) {
+        const Ps4Abi::IrBlockInfo block = program.Block(b);
+        for (u32 idx = 0; idx < block.inst_count; ++idx) {
+            const Ps4Abi::InstInfo inst = program.Inst(b, idx);
+            switch (inst.op) {
+            case Ps4Abi::Op::Export:
+            case Ps4Abi::Op::BufferStore:
+            case Ps4Abi::Op::BufferAtomic:
+            case Ps4Abi::Op::ImageStore:
+            case Ps4Abi::Op::ImageAtomic:
+            case Ps4Abi::Op::SharedStore:
+            case Ps4Abi::Op::SharedAtomic:
+            case Ps4Abi::Op::DataAppend:
+            case Ps4Abi::Op::DataConsume:
+            case Ps4Abi::Op::EmitVertex:
+            case Ps4Abi::Op::EndPrimitive:
+            case Ps4Abi::Op::Demote:
+                has_observable_outputs = true;
+                break;
+            default:
+                break;
+            }
+            if (IsMemoryOp(inst.op) && inst.imm < mem_count && inst.result != NoValue) {
+                const MemInfo m = program.Mem(inst.imm);
+                const u32 grp = m.group < mem_count ? m.group : inst.imm;
+                group_has_live_result[grp] = 1;
+            }
+        }
+    }
+    Tracer tracer{program};
     for (u32 b = 0; b < block_count; ++b) {
         const Ps4Abi::IrBlockInfo block = program.Block(b);
         for (u32 idx = 0; idx < block.inst_count; ++idx) {
@@ -357,6 +481,11 @@ Plan BuildPlan(const Ps4Abi::IrProgram& program) {
             const MemInfo mem = program.Mem(inst.imm);
             if (mem.word != 0) {
                 continue; // the machine instruction is counted once, on its first result word
+            }
+            const u32 grp = mem.group < mem_count ? mem.group : inst.imm;
+            if (has_observable_outputs && group_has_live_result[grp] == 0 &&
+                (mem.kind == MemKind::ScalarLoad || mem.kind == MemKind::BufferLoad)) {
+                continue; // all result words were pruned by DCE; SPIR-V emits no memory load
             }
             ++plan.memory_instructions;
             if (mem.kind == MemKind::Export) {

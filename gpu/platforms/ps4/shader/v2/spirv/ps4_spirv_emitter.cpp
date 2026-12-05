@@ -336,6 +336,47 @@ bool LocalConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 dep
     return program.MemName(mem.name);
 }
 
+[[nodiscard]] bool IsBindableComputeSources(const Plan::Resource& resource, u32 count) noexcept {
+    u32 table_root = ~0u;
+    for (u32 i = 0; i < count; ++i) {
+        const auto& source = resource.sources[i];
+        if (source.modified != 0) {
+            return false;
+        }
+        if (source.table) {
+            if (source.kind != Plan::RefKind::UserData) {
+                return false;
+            }
+            if (table_root != ~0u && table_root != source.root) {
+                return false;
+            }
+            table_root = source.root;
+            continue;
+        }
+        if (source.kind != Plan::RefKind::UserData &&
+            source.kind != Plan::RefKind::Immediate) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsDynamicComputePlanResource(const Plan::Resource& res) noexcept {
+    if (res.kind == Plan::ResourceKind::Constant) {
+        return res.ref != Plan::RefKind::UserData || res.source_count != 1 ||
+               res.sources[0].kind != Plan::RefKind::UserData ||
+               res.sources[0].modified != 0 || res.sources[0].table;
+    }
+    if (res.kind == Plan::ResourceKind::Buffer) {
+        if ((res.usage & Plan::UsageFormatted) != 0) {
+            return false;
+        }
+        return res.ref != Plan::RefKind::UserData || res.dwords != 4 ||
+               res.source_count != 4 || !IsBindableComputeSources(res, 4);
+    }
+    return false;
+}
+
 [[nodiscard]] bool AccessWordsEnabled() noexcept {
     static const bool enabled = bb_env_on("BB_V2_ACCESS_WORDS") != 0;
     return enabled;
@@ -384,14 +425,25 @@ std::vector<BineShaderResourceBinding> ConvertResources(
         desc.comp_swizzle[3] = u8(Ps4Abi::CoreComponentSwizzle::Alpha);
         desc.bindless_class = u32(::Shader::AbiV2::BindlessImageKind::Count);
 
+        if (res.kind == Plan::ResourceKind::Constant && stage == Stage::Compute &&
+            ready == nullptr && IsDynamicComputePlanResource(res)) {
+            desc.is_paged = 1u;
+        }
         if (res.kind == Plan::ResourceKind::Buffer) {
-            desc.buffer_ordinal = buffer_ordinal;
-            desc.table_buffer_index = stage_table_base + buffer_ordinal;
+            const bool dyn_compute =
+                stage == Stage::Compute && ready == nullptr && IsDynamicComputePlanResource(res);
+            if (dyn_compute) {
+                desc.kind = BINE_SHADER_RESOURCE_CONSTANT_BUF;
+            }
+            desc.buffer_ordinal = dyn_compute ? 0u : buffer_ordinal;
+            desc.table_buffer_index = stage_table_base + desc.buffer_ordinal;
             if (res.source_count >= 2 && res.sources[1].kind == Plan::RefKind::Immediate) {
                 desc.buffer_stride = (u32(res.sources[1].value) >> 16) & 0x3FFFu;
             }
-            desc.is_paged = (res.slot < paged_slots.size() && paged_slots[res.slot] != 0) ? 1u : 0u;
-            ++buffer_ordinal;
+            desc.is_paged = (dyn_compute || (res.slot < paged_slots.size() && paged_slots[res.slot] != 0)) ? 1u : 0u;
+            if (!dyn_compute) {
+                ++buffer_ordinal;
+            }
         } else if (res.kind == Plan::ResourceKind::Image) {
             const ImageSpecialization* spec = FindImageSpecialization(images_specs, res.slot);
             if (spec != nullptr) {
@@ -1080,6 +1132,23 @@ Ps4SpirvContext::Ps4SpirvContext(
             }
         }
     }
+    dynamic_slots_.assign(plan.resources.size(), 0);
+    if (stage_ == Stage::Compute && ready_ == nullptr) {
+        for (const auto& dyn : plan.dynamic) {
+            if (dyn.kind == Plan::ResourceKind::Constant ||
+                dyn.kind == Plan::ResourceKind::Buffer) {
+                has_dynamic_bda_ = true;
+            }
+        }
+        for (const Plan::Resource& resource : plan.resources) {
+            if (IsDynamicComputePlanResource(resource)) {
+                if (resource.slot < dynamic_slots_.size()) {
+                    dynamic_slots_[resource.slot] = 1;
+                }
+                has_dynamic_bda_ = true;
+            }
+        }
+    }
 }
 
 bool Ps4SpirvContext::CheckPreconditions() {
@@ -1090,12 +1159,14 @@ bool Ps4SpirvContext::CheckPreconditions() {
 }
 
 bool Ps4SpirvContext::RequiresPhysicalStorageBuffer() const noexcept {
-    return ready_ != nullptr;
+    return ready_ != nullptr || has_dynamic_bda_;
 }
 
 bool Ps4SpirvContext::RequiresInlineLoopControl() const noexcept {
-    return ready_ != nullptr &&
-           (!ready_->flat_only || ready_->verify || (ready_->allow_images && !ready_->index_only));
+    return has_dynamic_bda_ ||
+           (ready_ != nullptr &&
+            (!ready_->flat_only || ready_->verify ||
+             (ready_->allow_images && !ready_->index_only)));
 }
 
 bool Ps4SpirvContext::CheckProgramSupported() {
@@ -1554,6 +1625,13 @@ bool Ps4SpirvContext::TryEmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo&
 bool Ps4SpirvContext::TryEmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                          bool& handled) {
     handled = false;
+    if (mem.kind == Ir::MemKind::BufferAtomic) {
+        if (IsDynamicComputeSlot(MemSlot(inst))) {
+            handled = true;
+            return EmitDynamicComputeAtomic(inst, mem);
+        }
+        return true;
+    }
     const auto args = program_.Args(inst);
     if (stage_ == Stage::Hull && (mem.flags & (Ir::MemTyped | Ir::MemFormatted)) == 0 &&
         mem.soffset_arg != Ir::NoArg && TessFactorBuffer(args[mem.soffset_arg])) {
@@ -1602,6 +1680,10 @@ bool Ps4SpirvContext::TryEmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo
         handled = true;
         return EmitGeometryStore(inst, mem);
     }
+    if (IsDynamicComputeSlot(paged_slot)) {
+        handled = true;
+        return EmitDynamicComputeStore(inst, mem);
+    }
     return true;
 }
 
@@ -1610,6 +1692,10 @@ bool Ps4SpirvContext::TryLoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem, 
     if (ready_ != nullptr) {
         out_id = ReadyLoad(inst, mem, byte_address, 4);
         return true;
+    }
+    if (IsDynamicComputeSlot(slot)) {
+        out_id = DynamicComputeLoadWord(inst, mem, byte_address);
+        return out_id.value != 0;
     }
     if (slot != Plan::NoSlot && slot < paged_slots_.size() && paged_slots_[slot] != 0) {
         out_id = PagedLoadWord(inst, slot, byte_address);
@@ -1632,7 +1718,7 @@ bool Ps4SpirvContext::TryEmitPagedBufferStore(u32 slot, Sirit::Id byte_address, 
 
 bool Ps4SpirvContext::TryEmitBufferStride(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
                                           Sirit::Id& out_id) {
-    if (ready_ != nullptr) {
+    if (ready_ != nullptr || IsDynamicComputeSlot(slot)) {
         // Ready extracts stride from the runtime V# word 1[29:16].
         if (mem.resource_arg == Ir::NoArg) {
             return false;

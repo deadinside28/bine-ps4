@@ -204,6 +204,10 @@ void SetDescriptorSources(const GcnV2::Plan::Resource& resource,
             descriptor.source[i] = source.root;
             descriptor.table_offset[i] = source.offset;
             descriptor.table_mask |= u8(1u << i);
+            if (source.nested_table) {
+                descriptor.ptr_offset[i] = source.ptr_offset;
+                descriptor.nested_mask |= u8(1u << i);
+            }
         } else if (source.kind == GcnV2::Plan::RefKind::UserData) {
             descriptor.source[i] = FlatIndex(source);
         } else {
@@ -249,9 +253,12 @@ std::optional<u64> FormatSalt(const Shader::Info& info) {
         if (!buffer.is_formatted || buffer.IsSpecial()) {
             continue;
         }
-        Gcn::Buffer sharp;
+        Gcn::Buffer sharp{};
         if (flat.empty() || !buffer.sharp_fetch.Fetch(flat.data(), &sharp)) {
-            return std::nullopt;
+            if (!ShaderV2::VsharpFmtNullOn()) {
+                return std::nullopt;
+            }
+            sharp = {};
         }
         const auto format = GcnV2::Plan::FormatOfSharp(sharp);
         salt = HashCombine(salt, u64(u32(format.data_format)) |
@@ -278,6 +285,10 @@ bool FetchBufferFormat(const Shader::Info& info, const GcnV2::Plan::Resource& re
     // them through the user-data pointer, which a flat root + offset index cannot address.
     std::array<u32, 8> dwords{};
     if (!V2BindTables::Resolve(SourceBinding(resource), info.FlatUserData(), dwords)) {
+        if (ShaderV2::VsharpFmtNullOn()) {
+            sharp = {};
+            return true;
+        }
         return false;
     }
     std::memcpy(&sharp, dwords.data(), sizeof(sharp));
@@ -330,12 +341,68 @@ bool BindableSources(const GcnV2::Plan::Resource& resource, u32 count, std::stri
 /// The program-only part of the compute gate: the plan resources the compute binder rebuilds.
 /// The old compute path binds LDS as a storage buffer and GDS from its own buffer; v2 declares
 /// LDS as Workgroup storage (no descriptor) and GDS at a plan slot, so both are accepted here.
+bool IsDynamicComputeResource(const GcnV2::Plan::Resource& resource) {
+    using Kind = GcnV2::Plan::ResourceKind;
+    if (resource.kind == Kind::Constant) {
+        return resource.ref != GcnV2::Plan::RefKind::UserData || resource.source_count != 1 ||
+               resource.sources[0].kind != GcnV2::Plan::RefKind::UserData ||
+               resource.sources[0].modified != 0 || resource.sources[0].table;
+    }
+    if (resource.kind == Kind::Buffer) {
+        if ((resource.usage & GcnV2::Plan::UsageFormatted) != 0) {
+            return false;
+        }
+        std::string unused;
+        return resource.ref != GcnV2::Plan::RefKind::UserData || resource.dwords != 4 ||
+               resource.source_count != 4 || !BindableSources(resource, 4, unused);
+    }
+    return false;
+}
+
+bool ComputePlanUsesDynamicBda(const GcnV2::Plan::Plan& plan, const GcnV2::Ps4Abi::IrProgram* ir,
+                               bool& out_writes) {
+    using Kind = GcnV2::Plan::ResourceKind;
+    out_writes = false;
+    bool any_dynamic = false;
+    for (const auto& dyn : plan.dynamic) {
+        if (dyn.kind == Kind::Constant || dyn.kind == Kind::Buffer) {
+            any_dynamic = true;
+        }
+    }
+    for (const auto& resource : plan.resources) {
+        if (IsDynamicComputeResource(resource)) {
+            any_dynamic = true;
+            if ((resource.usage & (GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                                   GcnV2::Plan::UsageAtomic)) != 0) {
+                out_writes = true;
+            }
+        }
+    }
+    if (any_dynamic && !out_writes && ir != nullptr) {
+        const u32 mem_count = ir->MemCount();
+        for (u32 i = 0; i < mem_count; ++i) {
+            const auto m = ir->Mem(i);
+            if ((m.kind == GcnV2::Ps4Abi::MemKind::BufferStore ||
+                 m.kind == GcnV2::Ps4Abi::MemKind::BufferAtomic) &&
+                (i >= plan.node_slots.size() || plan.node_slots[i] == GcnV2::Plan::NoSlot)) {
+                out_writes = true;
+                break;
+            }
+        }
+    }
+    return any_dynamic;
+}
+
 bool BindableComputePlan(const GcnV2::Plan::Plan& plan, const GcnV2::Spirv::ComputeInfo& info,
                          std::string& reason) {
     using Kind = GcnV2::Plan::ResourceKind;
-    if (!plan.dynamic.empty()) {
-        reason = "plan_dynamic";
-        return false;
+    bool has_dynamic_bda = false;
+    for (const auto& dyn : plan.dynamic) {
+        if (dyn.kind != Kind::Constant && dyn.kind != Kind::Buffer) {
+            reason = "plan_dynamic";
+            return false;
+        }
+        has_dynamic_bda = true;
     }
     if (plan.shared_uses != 0 && info.lds_size == 0) {
         // A DS access without an allocated window cannot be given a Workgroup array.
@@ -352,15 +419,17 @@ bool BindableComputePlan(const GcnV2::Plan::Plan& plan, const GcnV2::Spirv::Comp
             ++buffers;
             break;
         case Kind::Constant:
-            if (resource.ref != GcnV2::Plan::RefKind::UserData || resource.source_count != 1 ||
-                resource.sources[0].kind != GcnV2::Plan::RefKind::UserData) {
-                reason = "plan_constant_ref";
-                return false;
+            if (IsDynamicComputeResource(resource)) {
+                has_dynamic_bda = true;
+                break;
             }
             ++buffers;
             break;
         case Kind::Buffer:
-            // A V# read from the user data, as the old compute path fetches it.
+            if (IsDynamicComputeResource(resource)) {
+                has_dynamic_bda = true;
+                break;
+            }
             if (resource.ref != GcnV2::Plan::RefKind::UserData || resource.dwords != 4 ||
                 resource.source_count != 4) {
                 reason = "plan_buffer_ref";
@@ -406,6 +475,9 @@ bool BindableComputePlan(const GcnV2::Plan::Plan& plan, const GcnV2::Spirv::Comp
             break;
         }
     }
+    if (has_dynamic_bda) {
+        ++buffers; // BdaPageTable at binding 16000
+    }
     if (buffers > Shader::NUM_BUFFERS) {
         reason = "plan_buffers";
         return false;
@@ -418,16 +490,15 @@ bool BindableComputePlan(const GcnV2::Plan::Plan& plan, const GcnV2::Spirv::Comp
     return true;
 }
 
-std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Plan& plan,
-                                                          u64 paged_mask) {
+std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(
+    const GcnV2::Plan::Plan& plan, u64 paged_mask,
+    const GcnV2::Ps4Abi::IrProgram* ir = nullptr) {
     using Kind = GcnV2::Plan::ResourceKind;
+    bool dyn_writes = false;
+    const bool has_dyn_bda = ComputePlanUsesDynamicBda(plan, ir, dyn_writes);
     std::vector<ShaderV2::DescriptorBinding> out;
-    out.reserve(plan.resources.size() + (paged_mask != 0 ? 1 : 0));
-    // The paged mask counts the plan's Buffer/GDS slots in plan order, as spirv_generate.cpp
-    // does when it maps the mask onto plan slots.
+    out.reserve(plan.resources.size() + ((paged_mask != 0 || has_dyn_bda) ? 1 : 0));
     u32 ordinal = 0;
-    // PushData::buf_offsets counts buffers, not plan slots (the draw binder and the module do
-    // the same); compute counts from 0 like the PS.
     u32 buffer_ordinal = 0;
     for (const auto& resource : plan.resources) {
         const bool ordinal_kind =
@@ -437,10 +508,10 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
         if (ordinal_kind) {
             ++ordinal;
         }
-        const u32 this_buffer = resource.kind == Kind::Buffer ? buffer_ordinal++ : 0;
-        if (resource.kind == Kind::Shared) {
-            continue; // Workgroup storage
+        if (resource.kind == Kind::Shared || IsDynamicComputeResource(resource)) {
+            continue;
         }
+        const u32 this_buffer = resource.kind == Kind::Buffer ? buffer_ordinal++ : 0;
         ShaderV2::DescriptorBinding descriptor{};
         descriptor.binding = resource.slot;
         descriptor.dwords = u8(resource.dwords);
@@ -486,11 +557,14 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
         }
         out.push_back(descriptor);
     }
-    if (paged_mask != 0) {
-        // One page table for every paged slot of the dispatch, at its reserved binding.
+    if (paged_mask != 0 || has_dyn_bda) {
         ShaderV2::DescriptorBinding table{};
         table.kind = ShaderV2::DescriptorKind::BdaPageTable;
         table.binding = Shader::AbiV2::BdaPageTableBinding;
+        if (has_dyn_bda) {
+            table.usage = u16(GcnV2::Plan::UsageRead |
+                              (dyn_writes ? GcnV2::Plan::UsageWrite : 0u));
+        }
         out.push_back(table);
     }
     return out;
@@ -808,6 +882,14 @@ bool CanMemoizeCompute(const Shader::Info& info, std::span<const u32> code) noex
     if (ShaderV2::TableFormatsState(info, code) != 0) {
         return false;
     }
+    if (!code.empty()) {
+        if (const auto fe = GcnV2::AcquireFrontEnd(code); fe != nullptr && fe->ok) {
+            bool dyn_writes = false;
+            if (ComputePlanUsesDynamicBda(fe->plan, &fe->ir, dyn_writes)) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -901,6 +983,9 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
                 return false;
             }
             break;
+        case ShaderV2::DescriptorKind::BdaPageTable:
+            out.Clear();
+            return false;
         default:
             break;
         }
@@ -1107,7 +1192,8 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     }
     if (reason.empty()) {
         entry.module = CompileSPV(translation.spirv, device);
-        entry.descriptors = BuildDescriptors(translation.plan, compute.paged_buffer_mask);
+        entry.descriptors = BuildDescriptors(translation.plan, compute.paged_buffer_mask,
+                                             &translation.ir);
         entry.ok = true;
         const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
                                  instance.CanAutoComputeWave32(info->pgm_hash) &&

@@ -707,13 +707,26 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     const auto bind_non_image_resource = [&](const ShaderV2::DescriptorBinding& resource,
                                              u32 desc_index) {
         if (resource.kind == ShaderV2::DescriptorKind::BdaPageTable) {
-            // BB_LAYER_MEMORY: the compute module follows the page table of every paged buffer
-            // slot. The table is one allocation for the session; only its contents change.
+            // BB_LAYER_MEMORY / dynamic compute BDA: the compute module translates guest
+            // addresses through the session's BDA page table.
             const auto* table = buffer_cache.GetBdaPageTableBuffer();
             if (table != nullptr) {
                 buffer_infos.emplace_back(table->Handle(), 0, table->SizeBytes());
                 set_writes[write_index++] =
                     MakeBufferDescWrite(resource.binding, &buffer_infos.back());
+            }
+            if (resource.usage != 0) {
+                uses_dma = true;
+                const bool dyn_write =
+                    (resource.usage &
+                     u16(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                         GcnV2::Plan::UsageAtomic)) != 0;
+                runtime.AccessGlobal(
+                    vk::PipelineStageFlagBits2::eComputeShader,
+                    dyn_write ? (vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eShaderWrite)
+                              : vk::AccessFlagBits2::eShaderRead);
+                ctx.needs_barrier = true;
             }
             return;
         }
@@ -1207,7 +1220,27 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 const bool surface_uv = resource.surface_uv || !UpscalerHints::SmartMipBias();
                 const bool force_aniso = ForceAnisoWanted();
                 const VAddr border_base = Regs().ta_bc_base.Address<VAddr>();
-                const u64 params = u64(resource.usage) | (u64(resource.sampler_edits) << 8) |
+                u32 effective_edits = resource.sampler_edits;
+                if ((effective_edits & GcnV2::Plan::SamplerEditAnisoOffAtLod0) != 0 &&
+                    resource.bindless_miss != 0) {
+                    ShaderV2::DescriptorBinding tsharp_dw3{};
+                    tsharp_dw3.dwords = 1;
+                    tsharp_dw3.source[0] = resource.source[4];
+                    tsharp_dw3.immediate[0] = resource.immediate[4];
+                    tsharp_dw3.table_offset[0] = resource.table_offset[4];
+                    tsharp_dw3.ptr_offset[0] = resource.ptr_offset[4];
+                    tsharp_dw3.table_mask = u8((resource.table_mask >> 4) & 1u);
+                    tsharp_dw3.nested_mask = u8((resource.nested_mask >> 4) & 1u);
+                    std::array<u32, 8> tdw{};
+                    const bool tdw_ok =
+                        tsharp_dw3.table_mask != 0
+                            ? V2BindTables::Resolve(tsharp_dw3, flat, tdw, staged)
+                            : ResolveFlat(tsharp_dw3, flat, tdw);
+                    if (!tdw_ok || ((tdw[0] >> 12) & 0xffu) != 0u) {
+                        effective_edits &= ~u32(GcnV2::Plan::SamplerEditAnisoOffAtLod0);
+                    }
+                }
+                const u64 params = u64(resource.usage) | (u64(effective_edits) << 8) |
                                    (u64(depth) << 16) | (u64(surface_uv) << 17) |
                                    (u64(force_aniso) << 18) |
                                    (u64(std::bit_cast<u32>(ctx.sampler_lod_bias)) << 32);
@@ -1228,7 +1261,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                     std::memcpy(&sharp, dwords.data(),
                                 std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
                     const auto choice = V2BindImage::PrepareSampler(
-                        resource.usage, resource.sampler_edits, sharp, depth, ctx.sampler_lod_bias,
+                        resource.usage, effective_edits, sharp, depth, ctx.sampler_lod_bias,
                         surface_uv);
                     if (ctx.sampler_lod_bias != 0.0f) {
                         UpscalerHints::NoteSampler(choice.extra_lod_bias != 0.0f);

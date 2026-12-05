@@ -323,10 +323,15 @@ private:
                                             bool append);
 
     // Paged buffers (spirv_paged.cpp)
+    [[nodiscard]] bool IsDynamicComputeSlot(u32 slot) const noexcept;
     Sirit::Id BdaPageTableVar();
     Sirit::Id PagedRecordWord(u32 slot, u32 word);
     Sirit::Id PagedLoadWord(const Ir::Inst& inst, u32 slot, Sirit::Id byte_address);
     void PagedStoreWord(u32 slot, Sirit::Id byte_address, Sirit::Id value, bool guest_write);
+    Sirit::Id DynamicComputeLoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                     Sirit::Id byte_address);
+    [[nodiscard]] bool EmitDynamicComputeStore(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    [[nodiscard]] bool EmitDynamicComputeAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem);
 
     // Tessellation (spirv_tess.cpp)
     [[nodiscard]] bool TessConstantDword(u32 index, u32& bits) const;
@@ -544,6 +549,8 @@ private:
 
     std::vector<const ImageSpecialization*> image_specs_;
     std::vector<u8> paged_slots_;
+    std::vector<u8> dynamic_slots_;
+    bool has_dynamic_bda_ = false;
     Sirit::Id bda_pagetable_var_{};
     Sirit::Id ready_read_fn_{};
     Sirit::Id ready_read_vec_fn_{};
