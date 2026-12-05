@@ -2140,10 +2140,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     u32 vb_merged_count = 0;
     std::array<bool, kMaxHwVertexAttributes> hw_vb_is_mirror;
     bool draw_has_mirror_vb = false;
+    bool draw_has_read_vb_mirror = false;
     bool draw_has_vb_barrier = false;
     u64 draw_mirror_valid_version = 0;
     u64 vb_source_version = 0;
     bool skip_hw_vb_rebind = false;
+    static const bool read_vb_mirrors = bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
+    const bool prefer_read_vb_mirrors = read_vb_mirrors && sess_gpu_vb_ib && sess_gpu_vb_hw;
 
     const auto run_resolve_hw_vb = [&]() noexcept -> bool {
         const RecordProfScope bine_prof{ctx, RecordProf::ResolveVb};
@@ -2180,14 +2183,18 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         break;
                     }
                 }
-            } else if (table_nonempty) {
+            } else if (table_nonempty || prefer_read_vb_mirrors) {
                 for (u32 i = 0; i < hw_vi.count; ++i) {
                     const u64 va = hw_vi.vas[i];
                     const u64 size = hw_vi.sizes[i];
-                    if (va == 0 || size == 0 || !IsGpuWrittenVbRange(va, size)) {
+                    if (va == 0 || size == 0) {
                         continue;
                     }
-                    gpu_vb_hit = true;
+                    const bool gpu_written = table_nonempty && IsGpuWrittenVbRange(va, size);
+                    if (!gpu_written && !prefer_read_vb_mirrors) {
+                        continue;
+                    }
+                    gpu_vb_hit |= gpu_written;
                     if (!hw_vb_ok) {
                         gpu_vb_need_twin = true;
                         break;
@@ -2197,6 +2204,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     u64 valid_version = 0;
                     if (TryResolveMirrorBuffer(va, size, mirror_buf, mirror_off, valid_version)) {
                         if (draw_has_mirror_vb && valid_version != draw_mirror_valid_version) {
+                            if (!gpu_written) {
+                                continue; // the original read-only binding is still usable
+                            }
                             gpu_vb_need_twin = true;
                             break;
                         }
@@ -2204,9 +2214,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         hw_vb_offsets[i] = mirror_off;
                         hw_vb_is_mirror[i] = true;
                         draw_has_mirror_vb = true;
+                        draw_has_read_vb_mirror |= !gpu_written;
                         draw_has_vb_barrier = true;
                         draw_mirror_valid_version = valid_version;
                         continue;
+                    }
+                    if (!gpu_written) {
+                        continue; // do not populate a mirror on the recording thread
                     }
                     const u32 block_shift =
                         g_gpu_memory != nullptr ? g_gpu_memory->BlockShift() : 16;
@@ -2245,7 +2259,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     };
 
     if (use_hw_vi) {
-        if (vbib_fast && ctx.build.open && ctx.build.cmdbuf && ctx.build.any_draw &&
+        if (vbib_fast && !prefer_read_vb_mirrors &&
+            ctx.build.open && ctx.build.cmdbuf && ctx.build.any_draw &&
             ctx.build.has_last_resolved_hw_vb && ctx.build.last_resolved_hw_vb_pub == pub &&
             !ctx.build.last_resolved_hw_vb_has_mirror &&
             !ctx.build.last_resolved_hw_vb_has_barrier && g_gpu_memory != nullptr &&
@@ -3697,6 +3712,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     if (draw_has_mirror_vb) {
         span.has_mirror_vb = true;
         span.expected_valid_version = draw_mirror_valid_version;
+        if (sess_report && draw_has_read_vb_mirror) {
+            g_count.read_vb_mirror_draws.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (draw_has_vb_barrier) {
         span.has_vb_barrier = true;

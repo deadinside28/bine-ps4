@@ -375,11 +375,21 @@ void GpuMemory::AddMirror(std::uint64_t start, std::uint64_t size, VkBuffer buff
     }
     mirrors[start] = MemorySource{MemorySource::Kind::Mirror, start, size, buffer, device_address,
                                   owner};
+    // A mirror move can preserve every valid block while changing the Vulkan handle that a
+    // recorded vertex binding captured.
+    static const bool track_read_bindings = bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
+    if (track_read_bindings) {
+        valid_version.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void GpuMemory::RemoveMirror(std::uint64_t start) {
     std::unique_lock lk{mirror_mutex};
-    mirrors.erase(start);
+    const auto removed = mirrors.erase(start);
+    static const bool track_read_bindings = bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
+    if (track_read_bindings && removed != 0) {
+        valid_version.fetch_add(1, std::memory_order_release);
+    }
 }
 
 std::optional<MemorySource> GpuMemory::MirrorAt(std::uint64_t va) const {

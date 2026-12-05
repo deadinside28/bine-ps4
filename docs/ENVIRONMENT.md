@@ -1178,7 +1178,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (37)
+## Experimental (38)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1204,6 +1204,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD` | =1: when FlushPendingGameVkSpans runs a prep-dispatch, include already-published future spans in the same wave so later passes reuse the pre-dispatched rows (default: off) |
 | `BB_GAME_VK_DIRECT_RANGE_SKIP` | =1 (default 0): capture contiguous setup preambles into BB_GAME_VK_DIRECT spans and match submitted spans in O(1) by dword offset on work->direct_spans without FastPackets/bucket.mutex/HashPacketDwords |
+| `BB_GAME_VK_DIRECT_READ_VB_MIRRORS` | =1 (default 0, with BB_GAME_VK_DIRECT_GPU_VB_IB and BB_GAME_VK_DIRECT_GPU_VB_HW): hardware vertex fetch also uses existing VRAM mirrors for read-only bindings whose entire range is valid. Missing or partial mirrors keep the in-place binding. Reuses the mirror version check and vertex input barrier; =0 restores in-place reads for these bindings |
 | `BB_GAME_VK_DIRECT_SHADOW_SKIP` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 skip BbGnmShadow::ObserveSubmission for GFX submissions where D1 recorded every draw (default: 0) |
 | `BB_GAME_VK_DIRECT_SMASK_IN_PASS` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): keep a BB_GAME_VK_DIRECT span and pending pass batch open across CB_SHADER_MASK (0xA08F) writes when attachment formats stay compatible or dynamic rendering unused attachments is supported |
 | `BB_GAME_VK_DIRECT_SPAN_OCCLUSION` | =0 (default 1 with BB_GAME_VK_DIRECT): coalesce occlusion EVENT_WRITE (ZPASS_DONE / PIXEL_PIPE_STAT_DUMP) packets directly inside a continuing secondary command buffer via a dedicated VkQueryPool without breaking the secondary buffer or Zero-CP ExecuteSpan |
