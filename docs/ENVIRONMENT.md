@@ -332,7 +332,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HOT_PAGES` | =1: hot page tracking |
 | `BB_HOT_VERTEX_COPY` | =1: vertex data bound in place copied into VRAM once per submission (no reads over the bus per pass) |
 | `BB_IDLE_FLUSH_DRAWS` | =N (default 64 on integrated GPUs, else 0 = off): every N draws recorded, the work so far goes to an idle GPU without waiting for the guest submission's end |
-| `BB_IMAGE_DCC_RT` | =0: off (default 1): omit storage, feedback-loop, and unrestricted mutable flags on color render targets to preserve DCC |
+| `BB_IMAGE_DCC_RT` | =1: on (default 0): omit storage, feedback-loop, and unrestricted mutable flags on color render targets to preserve DCC |
 | `BB_IMAGE_RECYCLE_MB` | =N (default 256, 0 off): memory of freed images kept for reuse |
 | `BB_IMAGE_RECYCLE_SECONDS` | =N (default 90): recycled images older than this go |
 | `BB_IMAGE_SPARES` | =1 / 0: spare images made ahead on a thread (default on on Windows) |
