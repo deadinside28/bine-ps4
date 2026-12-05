@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "vulkan/instance.h"
+#include "render/v2_ready.h"
 #include "shim/bb_env.h"
 
 #include <algorithm>
@@ -236,6 +237,7 @@ void Instance::ReadProperties() {
     gpl_independent_interpolation =
         bine_gplProps.graphicsPipelineLibraryIndependentInterpolationDecoration;
     memory_properties = physical_device.getMemoryProperties();
+    V2Ready::NoteDeviceIntegrated(IsIntegrated());
 
     const auto [result, extensions] = physical_device.enumerateDeviceExtensionProperties();
     Check<"list the GPU's extensions">(result);

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "buffers/buffer.h"
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
 #include "vulkan/platform.h"
 #include "vulkan/instance.h"
 #include "shim/bb_env.h"
@@ -323,6 +327,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
             mapped_data = std::span<u8>{static_cast<u8*>(vma_info.pMappedData), size_bytes};
         }
         is_coherent = (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+        is_host_cached = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u;
         if (size_bytes >= (16ull << 20)) {
             std::printf("Buffer: %.*s %llu MiB, %s\n", static_cast<int>(debug_name.size()),
                         debug_name.data(), static_cast<unsigned long long>(size_bytes >> 20),
@@ -367,11 +372,28 @@ Buffer::Buffer(const Vulkan::Instance& instance, u64 size_bytes_, vk::DeviceMemo
     }
     Vulkan::SetObjectName(dev, Handle(), debug_name);
     is_coherent = true;
+    is_host_cached = true;
+}
+
+void DrainHostWriteCombine() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_sfence();
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
 }
 
 void Buffer::Flush(u64 offset, u64 size) {
-    if (!mapped_data.empty() && !is_coherent) {
+    if (mapped_data.empty()) {
+        return;
+    }
+    if (!is_coherent) {
         vmaFlushAllocation(buffer.allocator, buffer.allocation, offset, size);
+    } else if (NeedsWriteCombineDrain(true, is_coherent, is_host_cached)) {
+        // ReBAR / HostUncached allocations are HOST_COHERENT without HOST_CACHED (x86 USWC):
+        // normal stores and mutex releases do not drain WC fill buffers before another thread
+        // calls vkQueueSubmit2 or before the GPU reads the slot over PCIe/VRAM.
+        DrainHostWriteCombine();
     }
 }
 

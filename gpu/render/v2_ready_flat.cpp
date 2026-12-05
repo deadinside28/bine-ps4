@@ -1357,6 +1357,7 @@ u64 RecordFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipelin
     std::memcpy(row, local.data(), RowBytes());
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
     stream.Flush(offset, RowBytes());
+    NoteHostWrite();
     BbStats::v2_ready_flat_rows.fetch_add(1u, std::memory_order_relaxed);
     return stream.BufferDeviceAddress() + offset;
 }
@@ -1503,6 +1504,7 @@ u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
     std::memcpy(reserved.data, &local, sizeof(local));
     VideoCore::StreamBuffer& stream = buffer_cache.GetStreamBuffer();
     stream.Flush(reserved.offset, reserved.rows * RowBytes());
+    NoteHostWrite();
     BbStats::v2_ready_flat_rows.fetch_add(reserved.rows, std::memory_order_relaxed);
     return reserved.bda;
 }

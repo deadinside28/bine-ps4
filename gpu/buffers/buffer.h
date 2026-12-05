@@ -39,6 +39,15 @@ enum class MemoryType : u8 {
     Sparse = 4,       ///< no memory: blocks bound later (arenas)
 };
 
+/// Drains CPU write-combining (USWC) store buffers so host writes to ReBAR / HostUncached memory
+/// are globally visible before cross-thread queue submissions or GPU reads.
+void DrainHostWriteCombine() noexcept;
+
+[[nodiscard]] constexpr bool NeedsWriteCombineDrain(bool bine_hasMapping, bool bine_isCoherent,
+                                                    bool bine_isHostCached) noexcept {
+    return bine_hasMapping && bine_isCoherent && !bine_isHostCached;
+}
+
 constexpr vk::BufferUsageFlags ReadFlags =
     (vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
      vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eTransferSrc |
@@ -118,6 +127,7 @@ struct Buffer {
 
     std::span<u8> mapped_data{};
     bool is_coherent{};
+    bool is_host_cached{};
     VAddr cpu_addr = 0;
     size_t size_bytes = 0;
     MemoryType mem_type{MemoryType::DeviceLocal};

@@ -192,6 +192,18 @@ bool FlushDirtyTables(bool inside_pass = false);
 /// Marks that at least one Ready pipeline draw was recorded in the current pass.
 void MarkBoundThisPass() noexcept;
 
+/// Records whether the active Vulkan physical device is integrated (UMA) so shader compilation
+/// and discrete-GPU barrier policies see the device class even before V2Ready::Initialize.
+void NoteDeviceIntegrated(bool is_integrated) noexcept;
+[[nodiscard]] bool DefaultFlatOnlyAllowed() noexcept;
+void SetDefaultFlatOnlyAllowedForTest(int override_allowed) noexcept;
+
+/// Tracks CPU writes to Ready BDA/SSBO rings and builds the host->graphics barrier that also
+/// invalidates RDNA 3's non-coherent scalar cache (K$ / eUniformRead).
+void NoteHostWrite() noexcept;
+[[nodiscard]] bool ShouldEmitPassHostBarrier(bool discrete_gpu) noexcept;
+[[nodiscard]] vk::MemoryBarrier2 MakeReadyHostWriteBarrier() noexcept;
+
 /// Tracks CE DumpConstRam writes to guest virtual ranges (for Ready draw fallback).
 [[nodiscard]] bool NoteCeDump(VAddr dst_va, u64 size) noexcept;
 [[nodiscard]] bool TouchesCeRange(VAddr dst_va, u64 size) noexcept;

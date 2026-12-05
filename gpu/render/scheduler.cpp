@@ -8,6 +8,8 @@
 #include "render/pass_pool.h"
 #include "render/pass_trace.h"
 #include "render/scheduler.h"
+#include "buffers/buffer.h"
+#include "render/v2_ready.h"
 #include "render/submit_coalescer.h"
 #include "render/v2_set_skip.h"
 #include "render/vk_game_secondaries.h"
@@ -461,6 +463,8 @@ void Scheduler::BeginRendering(const RenderState& state) {
     }
     S().pass_crumb_id = crumb_id;
     const u32 stream = crumb_stream;
+    const bool ready_host_barrier =
+        V2Ready::ShouldEmitPassHostBarrier(!instance.IsIntegrated());
     if (workers.empty()) {
         if (direct_submit_mode) {
             if (!current_cmdbuf) [[unlikely]] {
@@ -468,12 +472,22 @@ void Scheduler::BeginRendering(const RenderState& state) {
             }
             ++direct_records_in_batch;
         }
+        if (ready_host_barrier) {
+            const vk::MemoryBarrier2 host_barrier = V2Ready::MakeReadyHostWriteBarrier();
+            current_cmdbuf.pipelineBarrier2(
+                {.memoryBarrierCount = 1, .pMemoryBarriers = &host_barrier});
+        }
         if (crumb_id) {
             Breadcrumbs::Mark(current_cmdbuf, stream, crumb_id, false);
         }
         pass.Begin(current_cmdbuf);
     } else {
-        Record([pass, stream, crumb_id](vk::CommandBuffer cmdbuf) mutable {
+        Record([pass, stream, crumb_id, ready_host_barrier](vk::CommandBuffer cmdbuf) mutable {
+            if (ready_host_barrier) {
+                const vk::MemoryBarrier2 host_barrier = V2Ready::MakeReadyHostWriteBarrier();
+                cmdbuf.pipelineBarrier2(
+                    {.memoryBarrierCount = 1, .pMemoryBarriers = &host_barrier});
+            }
             if (crumb_id) {
                 Breadcrumbs::Mark(cmdbuf, stream, crumb_id, false);
             }
@@ -1148,6 +1162,9 @@ void Scheduler::HandOver() {
     // even for a fault handler recording on this thread meanwhile (issue #100).
     std::unique_ptr<RecordChunk> next_record = S().record_chunk->Empty() ? nullptr : AcquireChunk();
     std::unique_ptr<RecordChunk> next_ordered = !ordered || S().ordered_chunk->Empty() ? nullptr : AcquireChunk();
+    if (!instance.IsIntegrated()) {
+        VideoCore::DrainHostWriteCombine();
+    }
     const u32 segment = HandSegment();
     SubmissionBatch* const hand_batch = HandBatch();
     Worker& worker = *workers[segment % workers.size()];
@@ -2006,6 +2023,9 @@ u64 Scheduler::SubmitAsync(SubmitInfo& info) {
     }
     // Guest memory copies into staging this submission reads: on the copy threads by then.
     BbCopy::FlushBatch();
+    if (!instance.IsIntegrated()) {
+        VideoCore::DrainHostWriteCombine();
+    }
     info.AddSignal(work_semaphore.Handle(), tick);
     // Goes out once the commands handed over before it are recorded (an ordered task: in order
     // with the other submissions and after the copies and signals queued before it).
@@ -2353,6 +2373,9 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
     slot.before_submit.swap(info.before_submit);
     info.before_submit.clear();
 
+    if (!instance.IsIntegrated()) {
+        VideoCore::DrainHostWriteCombine();
+    }
     direct_submit_pool->EnqueueSubmit(submitted);
     {
         BB_SECTION(SubmitAlloc);

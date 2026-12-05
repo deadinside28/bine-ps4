@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 
 #include <vector>
 #include <unordered_map>
@@ -918,18 +919,31 @@ bool ReadyUniformFlatWanted() {
 bool DirectRequested() noexcept;
 
 bool ReadyFlatOnlyWanted() {
-    static const bool on = [] {
+    struct Flags {
+        bool explicit_on = false;
+        bool auto_eligible = false;
+    };
+    static const Flags flags = [] {
+        Flags f{};
         if (!ReadyWanted() || !ReadyFlatRootsWanted()) {
-            return false;
+            return f;
         }
         if (bb_env_on("BB_V2_READY_FLAT_ONLY")) {
-            return true;
+            f.explicit_on = true;
+            return f;
         }
-        // D1 (BB_GAME_VK_DIRECT) is GPU-bound and already enables flat roots; drop the
-        // page-table fallback arm unless BB_V2_READY=verify needs both arms or =0 is set.
-        return DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_ONLY");
+        // D1 (BB_GAME_VK_DIRECT) drops the page-table fallback arm automatically on integrated
+        // UMA GPUs (where guest buffers stay contiguous in place); on discrete GPUs, partial
+        // 64 KiB VRAM mirrors produce split ranges (ResolveBda == 0) that still require the
+        // page-table arm unless BB_V2_READY_FLAT_ONLY=1 is forced explicitly.
+        f.auto_eligible =
+            DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_ONLY");
+        return f;
     }();
-    return on;
+    if (flags.explicit_on) {
+        return true;
+    }
+    return flags.auto_eligible && V2Ready::DefaultFlatOnlyAllowed();
 }
 
 bool ReadyPullFlatOnlyWanted() {
