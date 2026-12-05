@@ -34,8 +34,19 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shader/v2/spirv/spirv_aux.h"
+
+// Declared at namespace scope, not inside the test's anonymous namespace: a nested
+// `namespace Vulkan` there would hide the real one from every check below it.
+namespace Vulkan::ShaderV2 {
+std::string FormatPairMissingModuleReason(bool vs_present, bool fs_present, bool vs_state_ok,
+                                          const std::string& vs_state_reason, u64 vs_key,
+                                          u64 vs_pgm_hash, bool fs_state_ok,
+                                          const std::string& fs_state_reason, u64 fs_key,
+                                          u64 fs_pgm_hash);
+} // namespace Vulkan::ShaderV2
 
 extern "C" {
 // test_gpu_runtime_stubs.cpp: the renderer tests have no guest process; a test installs the
@@ -353,7 +364,7 @@ constexpr u32 OpV_MBCNT_LO_U32_B32 = 35;
 constexpr u32 OpIMAGE_SAMPLE = 32;
 constexpr u32 OpIMAGE_STORE = 8;
 constexpr u32 OpV_CMPX_GT_F32 = 20;
-constexpr u32 OpV_CMP_EQ_U32 = 194;
+constexpr u32 OpV_CMPX_EQ_U32 = 210; // writes EXEC, so SSA DCE cannot drop the ballot
 constexpr u32 NullTarget = 9;
 constexpr u32 Position0Target = 12;
 constexpr u32 Param0Target = 32;
@@ -838,7 +849,7 @@ void TestComputeInfo() {
     std::memcpy(user_data.data(), &image, sizeof(image));
 
     std::vector<u32> code;
-    Append(code, Vopc(OpV_CMP_EQ_U32, 0, 1));           // VCC = v0 == v1, one subgroup ballot
+    Append(code, Vopc(OpV_CMPX_EQ_U32, 0, 1));          // EXEC/VCC = v0 == v1, one subgroup ballot
     Append(code, Vop2(OpV_MBCNT_LO_U32_B32, 0, 1, 2));  // v2 = mbcnt(v0, v1): lane id
     Append(code, Sopp(OpS_BARRIER));
     AppendWide(code, Mimg(OpIMAGE_STORE, 0xF, 4, 0, 0, 0)); // image_store v4, s[0:7]
@@ -906,14 +917,6 @@ void TestV2GenerateWaveSize() {
 /// gl_TessLevel* outputs, so `ShaderV2::Generate` elides its StorageBuffer descriptor, emits no
 /// set-0 binding, counts `elided_tcs_factors == 1`, and `StageNeedsStorageBuffers` stays false.
 
-namespace Vulkan::ShaderV2 {
-std::string FormatPairMissingModuleReason(bool vs_present, bool fs_present, bool vs_state_ok,
-                                          const std::string& vs_state_reason, u64 vs_key,
-                                          u64 vs_pgm_hash, bool fs_state_ok,
-                                          const std::string& fs_state_reason, u64 fs_key,
-                                          u64 fs_pgm_hash);
-} // namespace Vulkan::ShaderV2
-
 /// Task 1: Pair module diagnostic propagation + null/unreadable formatted SRT V# + SamplerEditAnisoOffAtLod0.
 void TestTask1FragmentModuleAndNullFormattedVsharp() {
     // 1a. Verify exact refusal propagation instead of anonymous missing_fragment_module / missing_vertex_module.
@@ -940,7 +943,7 @@ void TestTask1FragmentModuleAndNullFormattedVsharp() {
     Expect(Vulkan::ShaderV2::VsharpFmtNullOn(), "Task 1: BB_V2_VSHARP_FMT_NULL defaults to on");
     std::vector<u32> ps_code;
     // s_load_dwordx4 s[4:7], s[2:3], 0x10 (IMM=1, offset=4 dwords -> 16 bytes)
-    Append(ps_code, Smrd(0x02u, 4u, 1u, true, 4u));
+    Append(ps_code, Smrd(0x02u, 1u, 4u, 4u, true));
     // buffer_load_format_xyzw v[0:3], v0, s[4:7], 0 idxen (op=3)
     AppendWide(ps_code, (0x38u << 26) | (3u << 18) | (1u << 13) |
                             (u64(0u) << 32) | (u64(0u) << 40) | (u64(1u) << 48) | (u64(0x80u) << 56));
@@ -1055,7 +1058,7 @@ void TestTask3ComputePlanDynamic() {
     // DynamicReason::Missing plan_dynamic refusal!
     std::vector<u32> partial_smrd_cs;
     // s_load_dwordx4 s[4:7], s[2:3], 0x0 (IMM=1, offset=0)
-    Append(partial_smrd_cs, Smrd(0x02u, 4u, 1u, true, 0u));
+    Append(partial_smrd_cs, Smrd(0x02u, 1u, 4u, 0u, true));
     // v_mov_b32 v1, s6 (VOP1 op=1, vdst=1, src0=6) — uses word 2 (s6), leaving word 0 (s4) dead!
     Append(partial_smrd_cs, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 6u);
     // buffer_store_dword v1, off, s[8:11], 0
