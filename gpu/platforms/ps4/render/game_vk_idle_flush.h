@@ -45,6 +45,13 @@ inline bool ShouldCoalesceDrainFlush(u32 units, s64 since_flush_us) noexcept {
     return units < 192 && since_flush_us < 1000;
 }
 
+/// BB_DGPU_DRAIN_COALESCE=1: gate `gpu_draining` (`IsFree(tick - 2)`) signal flushes on discrete
+/// GPUs while `tick - 1` is still running so micro-submissions coalesce until `units >= 256` or
+/// `since_flush_us >= 500` (`IsFree(tick - 1)` still flushes immediately with zero delay).
+inline bool ShouldCoalesceDgpuDrainFlush(u32 units, s64 since_flush_us) noexcept {
+    return units < 256 && since_flush_us < 500;
+}
+
 struct GameVkIdleFlushPolicy {
     /// Draws recorded since the last submission between two asks to the GPU driver. Not the size
     /// of a submission: the pending run is emptied at every pass change, the decode is not.

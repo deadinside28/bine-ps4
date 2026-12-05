@@ -199,6 +199,13 @@ namespace {
     static const bool enabled = !bb_env_off("BB_SUBMIT_LABELS_LOCKFREE");
     return enabled;
 }
+
+[[nodiscard]] inline bool DgpuDrainCoalesceWanted(bool is_integrated) noexcept {
+    if (const char* v = bb_env("BB_DGPU_DRAIN_COALESCE"); v != nullptr && v[0] != '\0') {
+        return !bb_env_off("BB_DGPU_DRAIN_COALESCE");
+    }
+    return !is_integrated;
+}
 } // namespace
 
 bool Rasterizer::HasUnsubmittedSignals() {
@@ -612,11 +619,17 @@ void Rasterizer::SubmitForSignalsNow() {
     const auto since_flush = std::chrono::nanoseconds(
         std::chrono::steady_clock::now().time_since_epoch().count() -
         last_flush_ns.load(std::memory_order_relaxed));
-    if (gpu_draining && bb_cpu_deck_opt() && (!eop_fast || more_queued > 0u)) {
+    static const bool dgpu_drain_coalesce = DgpuDrainCoalesceWanted(instance.IsIntegrated());
+    if (gpu_draining && (bb_cpu_deck_opt() || dgpu_drain_coalesce) &&
+        (!eop_fast || more_queued > 0u)) {
         const u32 cur_units =
             (game_vk_idle_units_tick == scheduler.CurrentTick()) ? game_vk_idle_units : 0;
-        const auto since_us = std::chrono::duration_cast<std::chrono::microseconds>(since_flush).count();
-        if (ShouldCoalesceDrainFlush(cur_units, since_us)) {
+        const auto since_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(since_flush).count();
+        const bool coalesce = bb_cpu_deck_opt()
+                                  ? ShouldCoalesceDrainFlush(cur_units, since_us)
+                                  : ShouldCoalesceDgpuDrainFlush(cur_units, since_us);
+        if (coalesce) {
             gpu_draining = false;
         }
     }
@@ -670,7 +683,8 @@ void Rasterizer::NoteGameVkIdleWork(u32 units) {
     // Inline fallback draws and dispatches record into the same stream and count too: with the
     // whole frame's geometry rejected they are what the decode spends its time on.
     static const bool idle_flush_counts = GameVkIdleFlushCounts();
-    const bool coalesce_counts = submit_coalescer.Enabled();
+    static const bool dgpu_drain_counts = DgpuDrainCoalesceWanted(instance.IsIntegrated());
+    const bool coalesce_counts = submit_coalescer.Enabled() || dgpu_drain_counts;
     // The draw pipe (not used in a direct run, but a combination must not race) records on
     // stage B; a secondary capture must not be ended by a submission from inside it either.
     if ((!idle_flush_counts && !coalesce_counts) || UseDrawPipe() || DrawPipe::InPassWorker() ||

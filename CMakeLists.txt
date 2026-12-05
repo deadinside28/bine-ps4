@@ -815,6 +815,17 @@ if (_bine_ps4_full_engine)
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
     add_test(NAME compute-dispatch-cache-test COMMAND compute-dispatch-cache-test)
 
+    add_executable(task2-dgpu-200fps-test
+        tests/test_task2_dgpu_120_to_200fps.cpp
+        gpu/render/compute_dispatch_cache.cpp)
+    target_compile_definitions(task2-dgpu-200fps-test PRIVATE
+        BINE_COMPUTE_CACHE_STANDALONE_TEST)
+    target_compile_options(task2-dgpu-200fps-test PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-value)
+    target_include_directories(task2-dgpu-200fps-test PRIVATE
+        ${BB_PS4_DIAGNOSTIC_INCLUDES} . gpu gpu/shim gpu/third_party/half/include)
+    target_link_libraries(task2-dgpu-200fps-test PRIVATE fmt::fmt bine::core Threads::Threads)
+    add_test(NAME task2-dgpu-200fps-test COMMAND task2-dgpu-200fps-test)
+
     add_executable(gnm-dcb-replace-test
         tests/test_gnm_dcb_replace.cpp
         tests/test_gpu_runtime_stubs.cpp)
