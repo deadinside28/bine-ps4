@@ -2855,7 +2855,8 @@ bool Scheduler::PassPreludeEnabled() {
 }
 
 bool Scheduler::CopyShaderPreludeEnabled() {
-    static const bool on = !bb_env_off("BB_PASS_PRELUDE_COPY_SHADER");
+    // An open prelude defers recording handoff until the pass ends, even when no copy moves.
+    static const bool on = bb_env_on("BB_PASS_PRELUDE_COPY_SHADER") != 0;
     return on;
 }
 
