@@ -40,6 +40,7 @@ struct Me {
     std::unique_ptr<VideoCore::Buffer> verify_multi_rows;
     VideoCore::BufferCache* buffer_cache = nullptr;
     bool dgpu_vram_rows = false;
+    std::atomic<u64> last_queued_predispatch_tick{0};
     /// The packed slot lists of the compact pre-dispatch waves (host-cached, device addressable).
     std::unique_ptr<VideoCore::Buffer> slot_list;
     /// Guards slot_list writes and the ring's cursor: one GPU thread today, but a second caller
@@ -117,6 +118,11 @@ bool DgpuHostPrepVramRowsEnabled(bool is_integrated) noexcept {
 
 bool DgpuHostPrepVramRowsActive() noexcept {
     return PrepArenaAvailable() && me->dgpu_vram_rows;
+}
+
+bool TickHadQueuedPreDispatch(u64 tick) noexcept {
+    return tick != 0 && PrepArenaAvailable() &&
+           me->last_queued_predispatch_tick.load(std::memory_order_acquire) == tick;
 }
 
 bool PrepArenaInitialize(const Instance& instance) {
@@ -1010,6 +1016,7 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
     std::vector<SlotChunk> exact;
     exact.reserve(targets.size());
     const u64 tick = scheduler.CurrentTick();
+    bool dispatched_queued = false;
     for (std::size_t i = 0; i < targets.size();) {
         // One stripe per chunk for the whole group: validate, mark and collect under one lock.
         std::size_t j = i;
@@ -1073,6 +1080,7 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
                 continue;
             }
             any = true;
+            dispatched_queued |= !target.is_required;
             exact.push_back(SlotChunk{target.first_slot, target.count});
         }
         if (!any) {
@@ -1100,6 +1108,9 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
     }
     if (exact.empty()) {
         return result;
+    }
+    if (dispatched_queued && tick != 0) {
+        me->last_queued_predispatch_tick.store(tick, std::memory_order_release);
     }
     // Merge only what overlaps or touches: a gap is an unwritten slot whose input is garbage,
     // and the prep shader would read it as a draw.

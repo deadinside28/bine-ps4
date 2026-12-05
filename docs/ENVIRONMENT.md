@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (575)
+## Tuning (577)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -164,6 +164,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_COPY_MERGE_KB` | =N: copy shader ranges closer than N KiB merged (default 64) |
 | `BB_COPY_PAGED_RANGES` | =0: copy shader ranges whole instead of by page |
 | `BB_COPY_RANGES_SINGLE_PASS` | =1 (default 0, opt-in): extract copy-shader destination writes and 64 KiB source/destination paged ranges in a single linear pass over the guest control list |
+| `BB_COPY_SHADER_DEDUP_CTL` | =0/1 (default 1): deduplicate exact-duplicate and padded CopyControlWord entries in native BufferCopyShader dispatches before vkCmdDispatch; =0 runs raw dim_x workgroups |
 | `BB_COPY_SHADER_NATIVE` | =0: the copy shader's list read on the CPU |
 | `BB_COPY_SKIP_SAME` | =0: off (default on): of the game's copy shader calls only the copies that change their destinations run (checked on thread bb:CopyFilter) |
 | `BB_COPY_THREADS` | =N (0-16): threads for large guest memory copies |
@@ -430,6 +431,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PASS_POOL_TASKS` | =signals (default off, BB_PASS_POOL=worker): the end-of-command-buffer submission and the EOP/EOS label tasks run on the sequencer without waiting for the pass workers |
 | `BB_PASS_POOL_WORKERS` | =N (1-4, default 1): BB_PASS_POOL=worker threads, each running whole passes |
 | `BB_PASS_PRELUDE` | =1 (default off): buffer fills and buffer-only dispatches inside an open render pass run in a prelude before it instead of ending it |
+| `BB_PASS_PRELUDE_COPY_SHADER` | =0/1 (default 1): hoist hazard-free mid-pass BufferCopyShader dispatches (verified against Runtime accesses, V2ReadyReads, and D1 in-place reads) into the open render pass's prelude instead of calling EndRendering; =0 disables |
 | `BB_PASS_RECORD_DECIDE` | =shadow (default off; =1: the stage-A skip turned on like BB_PASS_RECORD_SKIP=1): the libGnm fold cuts the draw stream into passes and publishes each with its draws' pipeline keys, the read-only resolved pipeline pointer, the draw arguments and both stages' user data; a pass is certified when every draw was admitted from the record, its key resolved to a Ready pipeline and no task, port task or special draw crossed it. =shadow joins the certified passes with stage B's own pipeline pointer and prints the per-draw exclusion class (the share must stay >= 99.5% for S3); writes no commands and changes no draw. The flag turns the libGnm capture on by itself and fills both stages' user data; the draws' admission verdict is the fold's (BB_V2_READY_ADMIT_RECORD=1 reads it from the record, the scan otherwise), and the stage-B side of the comparison builds its key from the pipeline it actually chose |
 | `BB_PASS_RECORD_MIXED` | =1 (default off, with BB_PASS_RECORD_SKIP=1): a target pass whose draws are not all replayable is cut into subpasses: the certified Ready run keeps its record and is skipped/replayed, the draw that is not replayable (not a plain draw, no key, refused, special) forms its own one-draw uncertified subpass, and the next Ready run starts a clean certified subpass at draw 0 (one stage B pass, one pool segment). Off: one such draw excludes the whole target pass from the record (S3) |
 | `BB_PASS_RECORD_MOTION` | =0/1 (default 0, with BB_PASS_RECORD_SKIP=1, BB_V2_READY_MOTION=1 and BB_V2_JITTER_SHADER=1; otherwise ignored): the pass record admits draws with object motion vectors to its replay instead of refusing them as `motion`, so stage A can skip a pass that holds them (stage B still selects the motion attachment and binds the jitter and motion data) |

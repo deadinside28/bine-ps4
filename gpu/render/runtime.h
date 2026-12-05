@@ -120,6 +120,9 @@ public:
     /// BB_LAYER_MEMORY: a shader reached memory through the page table (any buffer of the
     /// game's memory). A write there makes every later access wait for a barrier.
     void AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
+    /// Marks a V2Ready read whose guest address ranges are tracked in V2ReadyReads (sets
+    /// `global_read` for barriers without setting `non_ready_global_read`).
+    void AccessReadyRead(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
     /// Whether any buffer write (tracked or through the page table) waits for a barrier: a read
     /// of unknown range (a paged binding) needs one then, and only then.
     bool HasPendingWrites() const {
@@ -197,7 +200,9 @@ public:
     /// its precise destinations and its source pages, (address, size)) plus its bound buffers.
     using GuestRanges = std::span<const std::pair<unsigned long long, unsigned long long>>;
     bool TakePreludeGuest(GuestRanges writes, GuestRanges reads,
-                          std::span<const PreludeRange> buffers);
+                          std::span<const PreludeRange> buffers,
+                          bool allow_ready_global_read = false,
+                          CopyShaderBatch::Range ctl_read = {0, 0});
     /// BB_COPY_SHADER_BATCH_BARRIER: true when a native copy shader dispatch is disjoint
     /// from the active consecutive copy-shader burst and no other barrier/write intervened.
     [[nodiscard]] bool CanBatchCopyShader(GuestRanges writes, GuestRanges reads,
@@ -239,6 +244,7 @@ public:
         vk::AccessFlags2 pending_writes{};         ///< their write accesses
         bool global_write = false;                 ///< AccessGlobal wrote since the last barrier
         bool global_read = false; ///< AccessGlobal read (no range) since the last barrier
+        bool non_ready_global_read = false;        ///< non-V2Ready paged read of unknown range
         bool unknown_write = false;                ///< a buffer write not known by the game's address
         AccessTracker guest_writes;                ///< binding writes by the game's address
         AccessTracker guest_reads; ///< binding reads by the game's address (BB_PASS_PRELUDE)

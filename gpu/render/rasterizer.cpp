@@ -1057,6 +1057,17 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                                           span.occlusion_query_slots);
         }
     }
+    if (Scheduler::CopyShaderPreludeEnabled() && scheduler.IsRendering()) {
+        const u64 cur_serial = scheduler.RenderPassSerial();
+        if (prelude_d1_pass_serial != cur_serial) {
+            prelude_d1_pass_serial = cur_serial;
+            prelude_d1_reads.clear();
+        }
+        for (const PendingGameVkSpan& sp : batch.spans) {
+            prelude_d1_reads.insert(prelude_d1_reads.end(), sp.exact_read_ranges.begin(),
+                                    sp.exact_read_ranges.end());
+        }
+    }
     GameVkDirect::NoteBatchFlushed(u32(batch.spans.size()), batch.total_chunks, dispatch_count);
     GameVkDirect::RetireCompleted(scheduler);
     if (GameVkDirect::ExecOptEnabled()) {
@@ -1288,7 +1299,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             const u32 chunks = u32(span.slot_chunks.size());
             static const bool want_span_reads =
                 !GameVkDirect::SpanPoolOptEnabled() ||
-                bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA") != 0;
+                bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA") != 0 ||
+                Scheduler::CopyShaderPreludeEnabled();
             std::vector<GameVkDirect::SpanByteRange> span_reads;
             if (!want_span_reads) {
                 // Skip dead span_reads allocation when pre-pass DMA deferral is disabled.
@@ -1635,7 +1647,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         GameVkDirect::CopyPassRangeWords(regs, pending_game_vk.pass_regs.data());
         static const bool want_open_span_reads =
             !GameVkDirect::SpanPoolOptEnabled() ||
-            bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA") != 0;
+            bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA") != 0 ||
+            Scheduler::CopyShaderPreludeEnabled();
         std::vector<GameVkDirect::SpanByteRange> open_span_reads;
         if (!want_open_span_reads) {
             // Skip dead open_span_reads allocation when pre-pass DMA deferral is disabled.

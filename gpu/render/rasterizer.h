@@ -2400,6 +2400,8 @@ private:
     /// Records GPU work of the direct decode (draws of a span, an inline fallback draw, a compute
     /// dispatch) and asks the policy whether the tick may be handed over now (raster_signals.cpp).
     void NoteGameVkIdleWork(u32 bine_units);
+    u64 prelude_d1_pass_serial = 0;
+    std::vector<GameVkDirect::SpanByteRange> prelude_d1_reads;
     /// Work the direct decode has recorded in the current timeline tick (a submission elsewhere
     /// resets it: see NoteGameVkIdleWork). Not the pending run: a pass change executes that run
     /// into the scheduler's stream long before the submission.

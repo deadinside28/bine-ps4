@@ -2025,9 +2025,9 @@ bool FlushDirtyTables(bool inside_pass) {
 void MarkBoundThisPass() noexcept {
     if (state != nullptr) {
         state->bound_this_pass.store(true, std::memory_order_relaxed);
-        state->runtime->AccessGlobal(vk::PipelineStageFlagBits2::eAllGraphics,
-                                     vk::AccessFlagBits2::eShaderRead |
-                                         vk::AccessFlagBits2::eUniformRead);
+        state->runtime->AccessReadyRead(vk::PipelineStageFlagBits2::eAllGraphics,
+                                        vk::AccessFlagBits2::eShaderRead |
+                                            vk::AccessFlagBits2::eUniformRead);
     }
 }
 

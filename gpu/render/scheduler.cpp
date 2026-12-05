@@ -461,11 +461,12 @@ void Scheduler::BeginRendering(const RenderState& state) {
         .pDepthAttachment = ds.has_depth ? &pass.depth : nullptr,
         .pStencilAttachment = ds.has_stencil ? &pass.stencil : nullptr,
     };
+    const bool any_prelude_enabled = PassPreludeEnabled() || CopyShaderPreludeEnabled();
     if (direct_submit_mode) {
-        direct_prelude_open = PassPreludeEnabled() && tls_stream == nullptr &&
+        direct_prelude_open = any_prelude_enabled && tls_stream == nullptr &&
                               direct_records_in_batch == 0 && active_direct_batch != nullptr &&
                               active_direct_batch->ordered_cbs.empty();
-    } else if (PassPreludeEnabled() && !workers.empty() && !direct_mode && tls_stream == nullptr &&
+    } else if (any_prelude_enabled && !workers.empty() && !direct_mode && tls_stream == nullptr &&
                !BbToggle::Disabled(BbToggle::ThreadedRecording)) {
         // BB_PASS_PRELUDE: a slot before vkCmdBeginRendering for what the pass cannot hold (deferred
         // recording on the main stream only: its chunks wait until the pass ends, KickRecording).
@@ -2421,7 +2422,7 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
     direct_submit_pool->EnqueueSubmit(submitted);
     {
         BB_SECTION(SubmitAlloc);
-        if (!SubmitCoalesceMultiEnabled() || PassPreludeEnabled()) {
+        if (!SubmitCoalesceMultiEnabled() || PassPreludeEnabled() || CopyShaderPreludeEnabled()) {
             active_direct_batch = direct_submit_pool->AcquireFreeBatch();
         }
         S().segment_bytes = 0;
@@ -2850,6 +2851,11 @@ namespace Vulkan {
 
 bool Scheduler::PassPreludeEnabled() {
     static const bool on = bb_env_on("BB_PASS_PRELUDE") != 0;
+    return on;
+}
+
+bool Scheduler::CopyShaderPreludeEnabled() {
+    static const bool on = !bb_env_off("BB_PASS_PRELUDE_COPY_SHADER");
     return on;
 }
 

@@ -475,6 +475,7 @@ void PrepArenaShutdown() noexcept;
 [[nodiscard]] bool DgpuHostPrepVramRowsActive() noexcept;
 void SyncHostPreppedRows(Scheduler& scheduler,
                          std::span<const SlotChunk> required_chunks = {}) noexcept;
+[[nodiscard]] bool TickHadQueuedPreDispatch(u64 tick) noexcept;
 
 /// Multi-producer bump allocation of `count` consecutive slots. False when the ring has no room
 /// for the whole chunk (the caller closes its span and keeps recording later).

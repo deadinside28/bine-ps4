@@ -353,6 +353,7 @@ public:
         std::vector<Common::UniqueFunction<void, vk::CommandBuffer>> commands;
     };
     [[nodiscard]] static bool PassPreludeEnabled();
+    [[nodiscard]] static bool CopyShaderPreludeEnabled();
     /// Records `func` into the open pass's prelude; false (nothing recorded) when there is none.
     /// The open pass's prelude takes commands now (and RecordBeforePass would succeed).
     [[nodiscard]] bool PreludeOpen() noexcept {
