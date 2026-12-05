@@ -238,6 +238,17 @@ u64 ResolveExact(VAddr va, u64 size) noexcept {
         const auto mirror = BbLayer::GpuMemory::Get().MirrorAt(va);
         if (mirror && va >= mirror->base && va + size <= mirror->base + mirror->size &&
             mirror->device_address != 0) {
+            static const bool safe_promote = !bb_env_off("BB_DGPU_SAFE_PROMOTE");
+            if (safe_promote && mirror->ready_tick != 0 &&
+                !V2Ready::IsMirrorSettledOrGpuModified(va, size, mirror->ready_tick)) {
+                BbLayer::InPlaceBinding in_place{};
+                if (BbLayer::GpuMemory::Get().ResolveInPlaceNoPopulate(va, size, in_place)) {
+                    const auto span = BbLayer::GpuMemory::Get().ResolveInPlace(va, size);
+                    if (span && span->source != nullptr && span->source->device_address != 0) {
+                        return span->source->device_address + span->offset;
+                    }
+                }
+            }
             return mirror->device_address + (va - mirror->base);
         }
         return 0;

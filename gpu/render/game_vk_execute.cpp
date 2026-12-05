@@ -451,6 +451,10 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
                           is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
         }
     }
+    static const bool safe_promote = !bb_env_off("BB_DGPU_SAFE_PROMOTE");
+    if (safe_promote && rasterizer.GetBufferCache().LayerHasPendingTrapsForD1()) {
+        rasterizer.GetBufferCache().LayerProcessTrapsForD1();
+    }
     if ((span.has_mirror_ib || span.has_mirror_vb || span.has_mirror_indirect) &&
         memory.ValidVersion() != span.expected_valid_version) {
         const bool is_vb = span.has_mirror_vb;

@@ -342,11 +342,27 @@ u64 BufferCache::LayerPromoteOne(u64 first, u64 end, bool domains_on) {
     return LayerPromoteInto(first, end, lo, hi, touching);
 }
 
-bool BufferCache::LayerMergeAcross(u64 first, u64 end) {
+bool BufferCache::LayerMergeAcross(u64 first, u64 end, bool force_merge) {
     std::scoped_lock promote_lk{layer_promote_mutex}; // see LayerPromote
+    if (DgpuSafePromoteOn() && LayerHasPendingTraps()) {
+        LayerProcessTraps();
+    }
     static const bool domains_on = !bb_env_off("BB_LAYER_DOMAINS");
-    if (!domains_on || !Layer().AllValid(first, end)) {
+    if ((!domains_on && !force_merge) || !Layer().AllValid(first, end)) {
         return false;
+    }
+    if (force_merge && domains_on) {
+        const auto dom = LayerDomainOf(first, end);
+        if (!dom) {
+            std::scoped_lock dlk{layer_domains_mutex};
+            auto it = layer_domains.upper_bound(first << block_shift);
+            if (it != layer_domains.begin() && std::prev(it)->second > (first << block_shift)) {
+                return false;
+            }
+            if (it != layer_domains.end() && it->first < (end << block_shift)) {
+                return false;
+            }
+        }
     }
     const auto mirrors = Layer().MirrorsIn(first << block_shift, end << block_shift);
     if (mirrors.size() < 2) {
@@ -387,10 +403,15 @@ bool BufferCache::LayerMergeAcross(u64 first, u64 end) {
             layer_retired.push_back({std::move(node.mapped()), scheduler.CurrentTick()});
         }
     }
-    Layer().AddMirror(start, bytes, merged->Handle(), merged->BufferDeviceAddress(), merged.get());
+    const u64 ready_tick = DgpuSafePromoteOn() ? scheduler.CurrentTick() : 0ull;
+    Layer().AddMirror(start, bytes, merged->Handle(), merged->BufferDeviceAddress(), merged.get(),
+                      ready_tick);
     layer_mirrors.emplace(start, std::move(merged));
     layer_mirror_born[start] = BbStats::coarse_second.load(std::memory_order_relaxed);
     BbStats::residency_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    if (DgpuSafePromoteOn()) {
+        Layer().ForEachValid(lo, hi, [&](u64 v_first, u64 v_end) { LayerArmTraps(v_first, v_end); });
+    }
     LayerRepublish(lo, hi); // paged bindings find the merged mirror
     ++layer_generation;
     return true;
@@ -398,11 +419,22 @@ bool BufferCache::LayerMergeAcross(u64 first, u64 end) {
 
 u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
                                   const std::vector<BbLayer::MemorySource>& touching) {
+    if (DgpuSafePromoteOn()) {
+        if (LayerHasPendingTraps()) {
+            LayerProcessTraps();
+        }
+        for (u64 b = first; b < end; ++b) {
+            if (!LayerTrapArmable(b)) {
+                return 0;
+            }
+        }
+    }
     // Page table entries that change: the run, and the blocks of mirrors replaced by a new one.
     std::vector<std::pair<u64, u64>> moved;
     Buffer* target = nullptr;
-    if (touching.size() == 1 && touching[0].base == (lo << block_shift) &&
-        touching[0].size == ((hi - lo) << block_shift)) {
+    const bool reuse_existing = touching.size() == 1 && touching[0].base == (lo << block_shift) &&
+                                touching[0].size == ((hi - lo) << block_shift);
+    if (reuse_existing) {
         target = static_cast<Buffer*>(touching[0].owner);
     } else {
         if (!LayerRoomFor((hi - lo) << block_shift)) {
@@ -456,10 +488,15 @@ u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
                 layer_retired.push_back({std::move(node.mapped()), scheduler.CurrentTick()});
             }
         }
-        Layer().AddMirror(start, bytes, target->Handle(), target->BufferDeviceAddress(), target);
+        const u64 ready_tick = DgpuSafePromoteOn() ? scheduler.CurrentTick() : 0ull;
+        Layer().AddMirror(start, bytes, target->Handle(), target->BufferDeviceAddress(), target,
+                          ready_tick);
         layer_mirrors.emplace(start, std::move(mirror));
         layer_mirror_born[start] = BbStats::coarse_second.load(std::memory_order_relaxed);
         BbStats::residency_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    if (reuse_existing && DgpuSafePromoteOn()) {
+        Layer().SetMirrorReadyTick(lo << block_shift, scheduler.CurrentTick());
     }
     // The run's data: copied from the game's memory now (SynchronizeMemory, which also arms the
     // tracking of later CPU writes there).
@@ -482,6 +519,13 @@ u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
     }
     SynchronizeMemory(target, from, static_cast<u32>(bytes), false, false);
     if (arm_first) {
+        if (DgpuSafePromoteOn()) {
+            for (const auto& [m_lo, m_hi] : moved) {
+                Layer().ForEachValid(m_lo, m_hi, [&](u64 v_first, u64 v_end) {
+                    LayerArmTraps(v_first, v_end);
+                });
+            }
+        }
         // A write the traps saw while the copy was recorded or run: those blocks go back in
         // place (their copy may hold the bytes from before the write) before anything binds it.
         // An announced one (the upload queue) is re-uploaded into the copy instead.
@@ -901,7 +945,30 @@ void BufferCache::LayerTrimMirrorPool(u64 keep) {
     }
 }
 
+bool BufferCache::LayerHasPendingTrapsForD1() const noexcept {
+    return LayerActive() && LayerHasPendingTraps();
+}
+
+void BufferCache::LayerProcessTrapsForD1() {
+    if (!LayerActive() || !LayerHasPendingTraps()) {
+        return;
+    }
+    const auto pool_lock = PoolLock();
+    LayerProcessTraps();
+}
+
+bool BufferCache::IsSchedulerTickFree(u64 tick) const noexcept {
+    return tick == 0 || scheduler.IsFree(tick);
+}
+
 void BufferCache::LayerMaintain() {
+    if (DgpuSafePromoteOn()) {
+        (void)Layer().ClearSettledMirrorReadyTicks(
+            [](void* ctx, std::uint64_t t) noexcept {
+                return static_cast<Vulkan::Scheduler*>(ctx)->IsFree(t);
+            },
+            &scheduler);
+    }
     LayerFinishPendingDemotes();
     LayerProcessTraps();
     // Pooled mirrors: all freed while VRAM is short, else those past the cap or a minute old.

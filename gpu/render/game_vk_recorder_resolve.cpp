@@ -24,7 +24,8 @@ bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out,
 /// after to guard against TOCTOU.
 bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 size,
                                 vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
-                                u64& out_valid_version) noexcept {
+                                u64& out_valid_version,
+                                bool allow_unsettled) noexcept {
     if (memory == nullptr || va == 0 || size == 0 || size > ~u64{0} - va) {
         return false;
     }
@@ -32,6 +33,10 @@ bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 si
     const auto mirror = memory->MirrorAt(va);
     if (!mirror || mirror->buffer == VK_NULL_HANDLE || va < mirror->base ||
         size > (mirror->base + mirror->size) - va) {
+        return false;
+    }
+    if (!allow_unsettled && mirror->ready_tick != 0 && g_scheduler != nullptr &&
+        !g_scheduler->IsFree(mirror->ready_tick)) {
         return false;
     }
     const u32 block_shift = memory->BlockShift();
@@ -47,9 +52,9 @@ bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 si
 }
 
 bool TryResolveMirrorBuffer(u64 va, u64 size, vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
-                            u64& out_valid_version) noexcept {
+                            u64& out_valid_version, bool allow_unsettled) noexcept {
     return TryResolveMirrorBufferFrom(g_gpu_memory, va, size, out_buffer, out_offset,
-                                      out_valid_version);
+                                      out_valid_version, allow_unsettled);
 }
 
 bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op /*op*/, u32 index_offset,
@@ -61,12 +66,15 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op /*op*/, u32 index_offset,
     if (!ResolveIndexRange(regs, index_offset, range, override_count)) {
         return false;
     }
-    if (GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size)) {
+    const bool gpu_ib = GpuVbIbEnabled() && IsGpuWrittenIbRange(range.base, range.byte_size);
+    const bool read_ib_mirrors = !gpu_ib && ReadIbMirrorsEnabled();
+    if (gpu_ib || read_ib_mirrors) {
+        static const bool safe_promote = !bb_env_off("BB_DGPU_SAFE_PROMOTE");
         vk::Buffer mirror_buf{};
         vk::DeviceSize mirror_off = 0;
         u64 valid_version = 0;
         if (TryResolveMirrorBuffer(range.base, range.byte_size, mirror_buf, mirror_off,
-                                   valid_version)) {
+                                   valid_version, gpu_ib || !safe_promote)) {
             out.buffer = mirror_buf;
             out.offset = mirror_off;
             out.type = range.index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
@@ -75,6 +83,7 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op /*op*/, u32 index_offset,
             out.va = range.base;
             out.byte_size = range.byte_size;
             out.is_mirror = true;
+            out.needs_barrier = gpu_ib;
             out.valid_version = valid_version;
             return true;
         }
@@ -82,6 +91,9 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op /*op*/, u32 index_offset,
     BbLayer::InPlaceBinding binding{};
     if (!g_gpu_memory->ResolveInPlaceNoPopulate(range.base, range.byte_size, binding)) {
         return false;
+    }
+    if (read_ib_mirrors && g_buffer_cache != nullptr) {
+        g_buffer_cache->QueueD1ReadPromotion(range.base, range.byte_size);
     }
     // A read-only mirror keeps the identical bytes in guest RAM, so the in-place binding stays
     // valid; a GPU write into the index range is checked by the executor (HasGpuWrittenInRange)
@@ -94,6 +106,7 @@ bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op /*op*/, u32 index_offset,
     out.va = range.base;
     out.byte_size = range.byte_size;
     out.is_mirror = false;
+    out.needs_barrier = false;
     out.valid_version = 0;
     return static_cast<bool>(out.buffer);
 }
@@ -134,8 +147,9 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
             out.first_index = 0;
             out.va = range.base;
             out.byte_size = range.byte_size;
-            out.is_mirror = false;
-            out.valid_version = 0;
+            out.is_mirror = cache.is_mirror;
+            out.needs_barrier = false;
+            out.valid_version = cache.is_mirror ? valid_version : 0;
             return true;
         }
         const u64 range_end = range.base + range.byte_size;
@@ -147,15 +161,16 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
             out.first_index = 0;
             out.va = range.base;
             out.byte_size = range.byte_size;
-            out.is_mirror = false;
-            out.valid_version = 0;
+            out.is_mirror = cache.is_mirror;
+            out.needs_barrier = false;
+            out.valid_version = cache.is_mirror ? valid_version : 0;
             return true;
         }
     }
     if (!ResolveIndex(regs, op, index_offset, out, override_count)) {
         return false;
     }
-    if (!out.is_mirror) {
+    if (!out.needs_barrier && (!out.is_mirror || out.valid_version == valid_version)) {
         const u64 out_end = out.va + out.byte_size;
         bool grew_cover = false;
         if (cover_on && cache.buffer == out.buffer && cache.source_version == source_version &&
@@ -201,6 +216,7 @@ bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op,
         cache.offset = out.offset;
         cache.buffer = out.buffer;
         cache.type = out.type;
+        cache.is_mirror = out.is_mirror;
     }
     return true;
 }

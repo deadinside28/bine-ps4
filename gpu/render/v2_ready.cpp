@@ -1394,6 +1394,20 @@ bool ContextUnavailable() noexcept {
     return !Available() || state->context_unavailable_atomic.load(std::memory_order_acquire);
 }
 
+bool IsMirrorSettledOrGpuModified(VAddr va, u64 size, u64 ready_tick) noexcept {
+    if (ready_tick == 0 || !Available()) {
+        return true;
+    }
+    const State& s = *state;
+    if (s.scheduler == nullptr || s.scheduler->IsFree(ready_tick)) {
+        return true;
+    }
+    if (s.buffer_cache != nullptr && s.buffer_cache->HasMirrorGpuModifiedInRange(va, size)) {
+        return true;
+    }
+    return false;
+}
+
 bool HasPendingAdmissions() noexcept {
     return Available() && state->has_pending_admissions.load(std::memory_order_acquire);
 }

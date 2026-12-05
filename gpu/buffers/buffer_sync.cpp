@@ -30,6 +30,7 @@
 #include "cp/command_processor.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "layer/buffer_cache_layer_internal.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
@@ -447,6 +448,10 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info) {
         if (bine_moves) {
             QueueCopyBacks(bine_submitted);
             QueuePromotions(bine_submitted);
+        if (DgpuSafePromoteOn() && runtime.HasPendingWriteBarriers()) {
+            scheduler.EndRendering();
+            runtime.FlushBarriers();
+        }
         }
         return;
     }
@@ -520,6 +525,10 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& bine_info) {
     if (bine_moves) {
         QueueCopyBacks(bine_submitted); // bound with the next submission
         QueuePromotions(bine_submitted);
+        if (DgpuSafePromoteOn() && runtime.HasPendingWriteBarriers()) {
+            scheduler.EndRendering();
+            runtime.FlushBarriers();
+        }
     }
 }
 

@@ -37,6 +37,7 @@ struct MemorySource {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceAddress device_address = 0; ///< 0 when the memory has no device address
     void* owner = nullptr;              ///< the caller's object for this source (its buffer wrapper)
+    std::uint64_t ready_tick = 0;       ///< scheduler tick whose copy populates this mirror (0: settled)
 };
 
 /// Part of a guest range in one source: [va, va + size) is at `offset` in `source`.
@@ -143,7 +144,13 @@ public:
 
     /// A mirror of guest addresses [start, start + size). Mirrors never overlap.
     void AddMirror(std::uint64_t start, std::uint64_t size, VkBuffer buffer,
-                   VkDeviceAddress device_address, void* owner);
+                   VkDeviceAddress device_address, void* owner,
+                   std::uint64_t ready_tick = 0);
+    /// Updates `ready_tick` on an existing mirror starting at `start` when new blocks are copied in.
+    void SetMirrorReadyTick(std::uint64_t start, std::uint64_t ready_tick);
+    /// Clears `ready_tick` on mirrors whose populating tick is free and advances ValidVersion once.
+    bool ClearSettledMirrorReadyTicks(bool (*is_tick_free)(void* ctx, std::uint64_t tick) noexcept,
+                                      void* ctx) noexcept;
     /// Forgets the mirror starting at `start` (its blocks must be invalid or moved first).
     void RemoveMirror(std::uint64_t start);
     /// The mirror holding guest address va, or null (a copy: valid until the next change).

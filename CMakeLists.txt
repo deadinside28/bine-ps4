@@ -899,8 +899,6 @@ if (_bine_ps4_full_engine)
     target_include_directories(v2-ready-dgpu-coherence-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(v2-ready-dgpu-coherence-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME v2-ready-dgpu-coherence-test COMMAND v2-ready-dgpu-coherence-test)
-    set_tests_properties(v2-ready-dgpu-coherence-test PROPERTIES
-        ENVIRONMENT "BB_GAME_VK_DIRECT_READ_VB_MIRRORS=1")
 endif()
 
 add_executable(task1-sys-sync-zerocp-test

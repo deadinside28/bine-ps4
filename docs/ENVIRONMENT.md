@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (561)
+## Tuning (565)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -177,6 +177,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
+| `BB_DGPU_PROMOTE_VB_MIRRORS` | =0/1 (default: on discrete GPUs, off on integrated UMA, with BB_LAYER_MEMORY and BB_GARLIC_VRAM): read-only vertex and index ranges that D1 binds in place or across split mirrors queue background VRAM mirror promotion and multi-mirror coalescing on the submission thread; =0 disables |
+| `BB_DGPU_SAFE_PROMOTE` | =0/1 (default 1): require armable write traps and arm-before-copy on mirror promotions, keep newly copied mirrors on in-place reads until their copy tick completes on the GPU, flush transfer barriers on submit, and drain pending write traps before D1 span execution and promotions; =0 restores legacy immediate mirror visibility |
 | `BB_DIRECT_COMPUTE` | =1 (default 0, opt-in): enable ComputeDispatchCache, single-lambda compute command recording, intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording in the compute translation layer path |
 | `BB_DIRECT_COMPUTE_FAST` | =1 (default 0, opt-in): spread partial-mask ComputeDispatchCache entries across all sets via per-pipeline cached masks, validate bound images per-image instead of failing on global ImageStateEpoch bumps, and skip redundant descriptor vector copies on cache hits |
 | `BB_DIRECT_COMPUTE_V2_CACHE` | =1 (default 0, opt-in): allow V2FlatStages() compute shaders into ComputeDispatchCache with cached flat user-data stream slices and single-pass monotonic copy-shader range merging |
@@ -250,6 +252,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_PREP_ROW_CACHE` | =0 (default 1 with BB_GAME_VK_DIRECT): cache pre-packed Ready T#/S# host index words and stage metadata in DrawCache::Entry to skip stage resolution and scalar index packing on DrawCache hits |
 | `BB_GAME_VK_DIRECT_PREP_TEMPLATE` | =0/1 (default 1): reuse a per-thread template copy of the last host-prepared ReadyGpuDrawRow when consecutive single-stage Ready draws share the same pipeline and unchanged UD slots; =0 always rebuilds via BuildFlatRow |
 | `BB_GAME_VK_DIRECT_RANGE_FAST` | =0 (default 1 with BB_GAME_VK_DIRECT): ObserveDcbRange's repeated-call fast path runs without the context lock; streams are owner-thread state and a submission only closes the build |
+| `BB_GAME_VK_DIRECT_READ_IB_MIRRORS` | =0/1 (default: on discrete GPUs, off on integrated UMA, with BB_GAME_VK_DIRECT_GPU_VB_IB): D1 index resolution binds GPU-settled VRAM mirrors for read-only index ranges whose blocks are all valid without emitting per-batch index write barriers; =0 restores in-place index reads |
+| `BB_GAME_VK_DIRECT_READ_VB_MIRRORS` | =0/1 (default: on discrete GPUs, off on integrated UMA, with BB_GAME_VK_DIRECT_GPU_VB_IB and BB_GAME_VK_DIRECT_GPU_VB_HW): hardware vertex fetch binds GPU-settled VRAM mirrors for read-only vertex ranges whose blocks are all valid without emitting per-batch vertex write barriers; =0 restores in-place reads |
 | `BB_GAME_VK_DIRECT_REG_TABLE` | =0/1 (default 1): use consteval O(1) kSnapshotSlotTable and kRegDirtyInfoTable with single-pass register classification in WriteRegWordBatchView and DcbStream::MarkKnown; =0 falls back to the legacy multi-pass loop |
 | `BB_GAME_VK_DIRECT_RES_CACHE` | =0 (default 1): cache per-GX-thread T#/S# Ready registration results keyed by sharp words, spec key, memo stamp and target write generation (default: on) |
 | `BB_GAME_VK_DIRECT_SCALE_KEY` | =0 (default 1): resolve each recorded draw's effective target_scale and scene_size from its render targets and published UI redirect so UI/scene transitions do not bake a stale scale (default: on; =0 restores raw PassEnv) |
@@ -1178,7 +1182,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (38)
+## Experimental (37)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1204,7 +1208,6 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_PREDISPATCH` | =0: dispatch prep chunks per flushed span batch instead of pre-dispatching queued chunks ahead of open secondary render passes (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_LOOKAHEAD` | =1: when FlushPendingGameVkSpans runs a prep-dispatch, include already-published future spans in the same wave so later passes reuse the pre-dispatched rows (default: off) |
 | `BB_GAME_VK_DIRECT_RANGE_SKIP` | =1 (default 0): capture contiguous setup preambles into BB_GAME_VK_DIRECT spans and match submitted spans in O(1) by dword offset on work->direct_spans without FastPackets/bucket.mutex/HashPacketDwords |
-| `BB_GAME_VK_DIRECT_READ_VB_MIRRORS` | =1 (default 0, with BB_GAME_VK_DIRECT_GPU_VB_IB and BB_GAME_VK_DIRECT_GPU_VB_HW): hardware vertex fetch also uses existing VRAM mirrors for read-only bindings whose entire range is valid. Missing or partial mirrors keep the in-place binding. Reuses the mirror version check and vertex input barrier; =0 restores in-place reads for these bindings |
 | `BB_GAME_VK_DIRECT_SHADOW_SKIP` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 skip BbGnmShadow::ObserveSubmission for GFX submissions where D1 recorded every draw (default: 0) |
 | `BB_GAME_VK_DIRECT_SMASK_IN_PASS` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): keep a BB_GAME_VK_DIRECT span and pending pass batch open across CB_SHADER_MASK (0xA08F) writes when attachment formats stay compatible or dynamic rendering unused attachments is supported |
 | `BB_GAME_VK_DIRECT_SPAN_OCCLUSION` | =0 (default 1 with BB_GAME_VK_DIRECT): coalesce occlusion EVENT_WRITE (ZPASS_DONE / PIXEL_PIPE_STAT_DUMP) packets directly inside a continuing secondary command buffer via a dedicated VkQueryPool without breaking the secondary buffer or Zero-CP ExecuteSpan |

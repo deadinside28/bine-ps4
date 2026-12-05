@@ -394,6 +394,7 @@ struct RecordedSpan {
     std::vector<SpanByteRange> exact_vb_ranges{};
     bool has_in_place = false;
     bool has_mirror_ib = false;
+    bool has_ib_barrier = false;
     bool has_mirror_vb = false;
     bool has_vb_barrier = false;
     bool has_mirror_indirect = false;
@@ -508,6 +509,7 @@ struct RecordedSpan {
         exact_vb_ranges.clear();
         has_in_place = false;
         has_mirror_ib = false;
+        has_ib_barrier = false;
         has_mirror_vb = false;
         has_vb_barrier = false;
         has_mirror_indirect = false;
@@ -941,6 +943,8 @@ enum class ZeroAbExecMemDetail : u8 {
 };
 [[nodiscard]] bool GpuVbIbEnabled() noexcept;
 [[nodiscard]] bool GpuVbHwEnabled() noexcept;
+[[nodiscard]] bool ReadVbMirrorsEnabled() noexcept;
+[[nodiscard]] bool ReadIbMirrorsEnabled() noexcept;
 [[nodiscard]] bool TryResolveMirrorBufferForTest(u64 va, u64 size, vk::Buffer& out_buffer,
                                                  u64& out_offset,
                                                  u64& out_valid_version) noexcept;

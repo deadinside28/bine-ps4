@@ -347,7 +347,8 @@ Resolution GpuMemory::Resolve(std::uint64_t va, std::uint64_t size) const {
 }
 
 void GpuMemory::AddMirror(std::uint64_t start, std::uint64_t size, VkBuffer buffer,
-                          VkDeviceAddress device_address, void* owner) {
+                          VkDeviceAddress device_address, void* owner,
+                          std::uint64_t ready_tick) {
     static const bool bda_log = bb_env("BB_BDA_LOG") != nullptr;
     if (bda_log) {
         std::printf("BDA: mirror %#llx+%#llx at GPU %#llx\n", (unsigned long long)start,
@@ -374,20 +375,61 @@ void GpuMemory::AddMirror(std::uint64_t start, std::uint64_t size, VkBuffer buff
         }
     }
     mirrors[start] = MemorySource{MemorySource::Kind::Mirror, start, size, buffer, device_address,
-                                  owner};
-    // A mirror move can preserve every valid block while changing the Vulkan handle that a
-    // recorded vertex binding captured.
-    static const bool track_read_bindings = bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
-    if (track_read_bindings) {
+                                  owner, ready_tick};
+    // A mirror move or replacement can preserve every valid block while changing the Vulkan
+    // handle or BDA that a lock-free D1 reader captured.
+    valid_version.fetch_add(1, std::memory_order_release);
+}
+
+void GpuMemory::SetMirrorReadyTick(std::uint64_t start, std::uint64_t ready_tick) {
+    if (ready_tick == 0) {
+        return;
+    }
+    std::unique_lock lk{mirror_mutex};
+    auto it = mirrors.find(start);
+    if (it != mirrors.end() && it->second.ready_tick < ready_tick) {
+        it->second.ready_tick = ready_tick;
+    }
+}
+
+bool GpuMemory::ClearSettledMirrorReadyTicks(
+    bool (*is_tick_free)(void* ctx, std::uint64_t tick) noexcept, void* ctx) noexcept {
+    if (is_tick_free == nullptr) {
+        return false;
+    }
+    {
+        std::shared_lock slk{mirror_mutex};
+        bool any_candidate = false;
+        for (const auto& [base, m] : mirrors) {
+            (void)base;
+            if (m.ready_tick != 0 && is_tick_free(ctx, m.ready_tick)) {
+                any_candidate = true;
+                break;
+            }
+        }
+        if (!any_candidate) {
+            return false;
+        }
+    }
+    std::unique_lock lk{mirror_mutex};
+    bool cleared = false;
+    for (auto& [base, m] : mirrors) {
+        (void)base;
+        if (m.ready_tick != 0 && is_tick_free(ctx, m.ready_tick)) {
+            m.ready_tick = 0;
+            cleared = true;
+        }
+    }
+    if (cleared) {
         valid_version.fetch_add(1, std::memory_order_release);
     }
+    return cleared;
 }
 
 void GpuMemory::RemoveMirror(std::uint64_t start) {
     std::unique_lock lk{mirror_mutex};
     const auto removed = mirrors.erase(start);
-    static const bool track_read_bindings = bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
-    if (track_read_bindings && removed != 0) {
+    if (removed != 0) {
         valid_version.fetch_add(1, std::memory_order_release);
     }
 }

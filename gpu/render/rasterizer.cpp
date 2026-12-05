@@ -1142,7 +1142,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             }());
         const bool ok_basic =
             ok_primary_mode && GameVkDirect::BatchEnabled() && !pending_game_vk.has_clear &&
-            !span.has_mirror_ib && !pending_game_vk.has_mirror_ib &&
+            !span.has_ib_barrier && !pending_game_vk.has_mirror_ib &&
             (!(span.has_vb_barrier || pending_game_vk.has_mirror_vb ||
                span.has_indirect_barrier || pending_game_vk.has_indirect_barrier) ||
              !pending_game_vk.in_open_pass) &&
@@ -1573,7 +1573,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.active = true;
         pending_game_vk.was_rendering_same_pass = was_open;
         pending_game_vk.has_clear = has_clear;
-        pending_game_vk.has_mirror_ib = span.has_mirror_ib;
+        pending_game_vk.has_mirror_ib = span.has_ib_barrier;
         pending_game_vk.has_mirror_vb = span.has_vb_barrier;
         pending_game_vk.has_indirect_barrier = span.has_indirect_barrier;
         pending_game_vk.has_inline_occlusion = span_has_inline_occ;
@@ -1694,7 +1694,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                               span.set2 == V2Ready::Set();
         if (already_predispatched && span.dynamic_motion.empty() && span.ce_draws.empty() &&
             !span_has_inline_occ && !has_clear &&
-            !span.has_mirror_ib && !span.has_vb_barrier && !span.has_indirect_barrier &&
+            !span.has_ib_barrier && !span.has_vb_barrier && !span.has_indirect_barrier &&
             !ctx.needs_barrier &&
             !SpanPendingBarriers(runtime) &&
             scheduler.IsRenderingWith(state) && scheduler.PassIsSecondaryContents() && set1_ok &&

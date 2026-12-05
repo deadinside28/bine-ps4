@@ -125,6 +125,7 @@ public:
     bool HasPendingWrites() const {
         return B().global_write || bool(B().pending_writes);
     }
+    [[nodiscard]] bool HasPendingWriteBarriers() const noexcept { return HasPendingWrites() || !B().image_barriers.empty(); }
     /// Whether a barrier recorded up to here has not been flushed yet: it cannot be recorded
     /// inside a render pass, so a span that skips its packets must not run before it.
     [[nodiscard]] bool HasPendingBarriers() {

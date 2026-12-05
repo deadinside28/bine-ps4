@@ -30,6 +30,8 @@
 #include "render/shader_v2.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "layer/buffer_cache_layer_internal.h"
+#include "layer/bblayer_gpu_memory.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
@@ -281,6 +283,58 @@ void BufferCache::QueuePromotions(u64 submitted) {
             return true;
         });
         LayerDrainMirrorFrees();
+    }
+    if (LayerMode()) {
+        if (DgpuSafePromoteOn()) {
+            if (LayerHasPendingTraps()) {
+                LayerProcessTraps();
+            }
+            (void)Layer().ClearSettledMirrorReadyTicks(
+                [](void* ctx, std::uint64_t t) noexcept {
+                    return static_cast<BufferCache*>(ctx)->IsSchedulerTickFree(t);
+                },
+                this);
+        }
+        if (d1_promote_pending.load(std::memory_order_acquire) && !VramPromotionsPaused()) {
+            std::vector<u64> d1_blocks;
+            std::vector<std::pair<u64, u64>> merges;
+            {
+                std::scoped_lock lk{d1_promote_mutex};
+                constexpr std::size_t kMaxD1BlocksPerSubmit = 512;
+                for (const auto& iv : d1_promote_blocks) {
+                    for (u64 b = iv.start; b < iv.end && d1_blocks.size() < kMaxD1BlocksPerSubmit; ++b) {
+                        d1_blocks.push_back(b);
+                    }
+                    if (d1_blocks.size() >= kMaxD1BlocksPerSubmit) {
+                        break;
+                    }
+                }
+                if (!d1_blocks.empty()) {
+                    d1_promote_blocks.Subtract(d1_blocks.front(), d1_blocks.back() + 1);
+                }
+                merges.swap(d1_merge_ranges);
+                if (d1_promote_blocks.Empty() && d1_merge_ranges.empty()) {
+                    d1_promote_pending.store(false, std::memory_order_release);
+                }
+            }
+            if (!d1_blocks.empty()) {
+                std::vector<u64> promote_vec;
+                promote_vec.reserve(d1_blocks.size());
+                for (const u64 b : d1_blocks) {
+                    if (!Layer().AnyValid(b, b + 1) && LayerEligible(b) && LayerTrapArmable(b)) {
+                        promote_vec.push_back(b);
+                    }
+                }
+                if (!promote_vec.empty()) {
+                    LayerPromote(promote_vec);
+                }
+            }
+            for (const auto& [m_first, m_end] : merges) {
+                if (Layer().AllValid(m_first, m_end)) {
+                    (void)LayerMergeAcross(m_first, m_end, true);
+                }
+            }
+        }
     }
     ReportInPlaceBlocks();
     if (promote_candidates.Empty()) {
