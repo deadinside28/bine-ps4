@@ -10,6 +10,7 @@
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_direct_bindless_row.h"
 #include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_flat.h"
 #include "render/v2_ready_gpu_prep.h"
@@ -32,10 +33,13 @@ constexpr u32 kInvalidMultiRow = ~0u;
 struct Me {
     std::unique_ptr<VideoCore::Buffer> inputs;
     std::unique_ptr<VideoCore::Buffer> rows;
+    std::unique_ptr<VideoCore::Buffer> host_rows;
     std::unique_ptr<VideoCore::Buffer> verify_rows;
     std::unique_ptr<VideoCore::Buffer> multi_rows;
+    std::unique_ptr<VideoCore::Buffer> host_multi_rows;
     std::unique_ptr<VideoCore::Buffer> verify_multi_rows;
     VideoCore::BufferCache* buffer_cache = nullptr;
+    bool dgpu_vram_rows = false;
     /// The packed slot lists of the compact pre-dispatch waves (host-cached, device addressable).
     std::unique_ptr<VideoCore::Buffer> slot_list;
     /// Guards slot_list writes and the ring's cursor: one GPU thread today, but a second caller
@@ -104,24 +108,44 @@ bool HostPrepMultiEnabled() noexcept {
     return on;
 }
 
+bool DgpuHostPrepVramRowsEnabled(bool is_integrated) noexcept {
+    if (const char* v = bb_env("BB_DGPU_HOST_PREP_VRAM_ROWS"); v != nullptr && v[0] != '\0') {
+        return !bb_env_off("BB_DGPU_HOST_PREP_VRAM_ROWS");
+    }
+    return !is_integrated;
+}
+
+bool DgpuHostPrepVramRowsActive() noexcept {
+    return PrepArenaAvailable() && me->dgpu_vram_rows;
+}
+
 bool PrepArenaInitialize(const Instance& instance) {
     if (me) {
         return me->available;
     }
     auto created = std::make_unique<Me>();
     const bool host_prep = HostPrepEnabled();
+    const bool dgpu_vram_rows =
+        host_prep && DgpuHostPrepVramRowsEnabled(instance.IsIntegrated());
+    created->dgpu_vram_rows = dgpu_vram_rows;
     const u32 single_row_bytes =
         Shader::AbiV2::ReadyGpuRowBytes(false, ShaderV2::ReadyNestedSrtWanted());
     const u32 multi_row_bytes =
         Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
     const VideoCore::MemoryType row_mem =
-        host_prep ? VideoCore::MemoryType::HostCached : VideoCore::MemoryType::DeviceLocal;
+        (host_prep && !dgpu_vram_rows) ? VideoCore::MemoryType::HostCached
+                                       : VideoCore::MemoryType::DeviceLocal;
     created->inputs = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kCapacity) * sizeof(ReadyGpuPrepInput), VideoCore::MemoryType::HostCached,
         "game vk direct inputs");
     created->rows = std::make_unique<VideoCore::Buffer>(
         instance, 0, u64(kCapacity) * single_row_bytes, row_mem,
         "game vk direct rows");
+    if (dgpu_vram_rows) {
+        created->host_rows = std::make_unique<VideoCore::Buffer>(
+            instance, 0, u64(kCapacity) * single_row_bytes,
+            VideoCore::MemoryType::HostCached, "game vk direct host rows");
+    }
     if (host_prep && ShaderV2::ReadyGpuFlatPrepVerify()) {
         created->verify_rows = std::make_unique<VideoCore::Buffer>(
             instance, 0, u64(kCapacity) * single_row_bytes,
@@ -131,10 +155,16 @@ bool PrepArenaInitialize(const Instance& instance) {
     const bool host_prep_multi = HostPrepMultiEnabled();
     if (multistage) {
         const VideoCore::MemoryType multi_mem =
-            host_prep_multi ? VideoCore::MemoryType::HostCached : VideoCore::MemoryType::DeviceLocal;
+            (host_prep_multi && !dgpu_vram_rows) ? VideoCore::MemoryType::HostCached
+                                                 : VideoCore::MemoryType::DeviceLocal;
         created->multi_rows = std::make_unique<VideoCore::Buffer>(
             instance, 0, u64(kMultiPrepCapacity) * multi_row_bytes, multi_mem,
             "game vk direct multi rows");
+        if (host_prep_multi && dgpu_vram_rows) {
+            created->host_multi_rows = std::make_unique<VideoCore::Buffer>(
+                instance, 0, u64(kMultiPrepCapacity) * multi_row_bytes,
+                VideoCore::MemoryType::HostCached, "game vk direct host multi rows");
+        }
         if (host_prep_multi && ShaderV2::ReadyGpuFlatPrepVerify()) {
             created->verify_multi_rows = std::make_unique<VideoCore::Buffer>(
                 instance, 0, u64(kMultiPrepCapacity) * multi_row_bytes,
@@ -147,10 +177,16 @@ bool PrepArenaInitialize(const Instance& instance) {
         instance, 0, u64(kSlotListCapacity) * sizeof(u32), VideoCore::MemoryType::HostCached,
         "game vk direct slot list");
     created->pool.Initialize();
+    VideoCore::Buffer* const mapped_rows =
+        dgpu_vram_rows ? created->host_rows.get() : created->rows.get();
+    VideoCore::Buffer* const mapped_multi_rows =
+        (host_prep_multi && dgpu_vram_rows) ? created->host_multi_rows.get()
+                                            : created->multi_rows.get();
     created->available = created->inputs->Valid() && created->rows->Valid() &&
                          (!host_prep ||
-                          created->rows->mapped_data.size() >=
-                              u64(kCapacity) * single_row_bytes) &&
+                          (mapped_rows != nullptr && mapped_rows->Valid() &&
+                           mapped_rows->mapped_data.size() >=
+                               u64(kCapacity) * single_row_bytes)) &&
                          (!created->verify_rows ||
                           (created->verify_rows->Valid() &&
                            created->verify_rows->mapped_data.size() >=
@@ -158,8 +194,9 @@ bool PrepArenaInitialize(const Instance& instance) {
                          (!multistage ||
                           (created->multi_rows && created->multi_rows->Valid() &&
                            (!host_prep_multi ||
-                            created->multi_rows->mapped_data.size() >=
-                                u64(kMultiPrepCapacity) * multi_row_bytes) &&
+                            (mapped_multi_rows != nullptr && mapped_multi_rows->Valid() &&
+                             mapped_multi_rows->mapped_data.size() >=
+                                 u64(kMultiPrepCapacity) * multi_row_bytes)) &&
                            (!created->verify_multi_rows ||
                             (created->verify_multi_rows->Valid() &&
                              created->verify_multi_rows->mapped_data.size() >=
@@ -254,12 +291,14 @@ void FlushInputs(u32 first_slot, u32 count) noexcept {
 ReadyGpuDrawRow* RowPtr(u32 slot) noexcept {
     const u32 stride =
         Shader::AbiV2::ReadyGpuRowBytes(false, ShaderV2::ReadyNestedSrtWanted());
-    if (!PrepArenaAvailable() || !HostPrepEnabled() || slot >= kCapacity ||
-        me->rows->mapped_data.size() < u64(slot + 1) * stride) {
+    if (!PrepArenaAvailable() || !HostPrepEnabled() || slot >= kCapacity) {
         return nullptr;
     }
-    return reinterpret_cast<ReadyGpuDrawRow*>(me->rows->mapped_data.data() +
-                                              u64(slot) * stride);
+    VideoCore::Buffer* const dst = me->host_rows ? me->host_rows.get() : me->rows.get();
+    if (dst == nullptr || dst->mapped_data.size() < u64(slot + 1) * stride) {
+        return nullptr;
+    }
+    return reinterpret_cast<ReadyGpuDrawRow*>(dst->mapped_data.data() + u64(slot) * stride);
 }
 
 ReadyGpuDrawRow* VerifyRowPtr(u32 slot) noexcept {
@@ -281,9 +320,13 @@ void FlushRows(u32 first_slot, u32 count) noexcept {
     if (!PrepArenaAvailable() || !HostPrepEnabled() || count == 0) {
         return;
     }
+    VideoCore::Buffer* const dst = me->host_rows ? me->host_rows.get() : me->rows.get();
+    if (dst == nullptr) {
+        return;
+    }
     const u32 stride =
         Shader::AbiV2::ReadyGpuRowBytes(false, ShaderV2::ReadyNestedSrtWanted());
-    me->rows->Flush(u64(first_slot) * stride, u64(count) * stride);
+    dst->Flush(u64(first_slot) * stride, u64(count) * stride);
 }
 
 void FlushVerifyRows(u32 first_slot, u32 count) noexcept {
@@ -298,11 +341,15 @@ void FlushVerifyRows(u32 first_slot, u32 count) noexcept {
 ReadyGpuMultiDrawRow* MultiRowPtr(u32 row_id) noexcept {
     const u32 stride =
         Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
-    if (!PrepArenaAvailable() || !HostPrepMultiEnabled() || !me->multi_rows ||
-        row_id >= kMultiPrepCapacity || me->multi_rows->mapped_data.size() < u64(row_id + 1) * stride) {
+    if (!PrepArenaAvailable() || !HostPrepMultiEnabled() || row_id >= kMultiPrepCapacity) {
         return nullptr;
     }
-    return reinterpret_cast<ReadyGpuMultiDrawRow*>(me->multi_rows->mapped_data.data() +
+    VideoCore::Buffer* const dst =
+        me->host_multi_rows ? me->host_multi_rows.get() : me->multi_rows.get();
+    if (dst == nullptr || dst->mapped_data.size() < u64(row_id + 1) * stride) {
+        return nullptr;
+    }
+    return reinterpret_cast<ReadyGpuMultiDrawRow*>(dst->mapped_data.data() +
                                                     u64(row_id) * stride);
 }
 
@@ -373,10 +420,12 @@ void FlushMultiBufferSlots(VideoCore::Buffer* buf, u32 first_slot, u32 count) no
 } // namespace
 
 void FlushMultiRows(u32 first_slot, u32 count) noexcept {
-    if (!HostPrepMultiEnabled()) {
+    if (!HostPrepMultiEnabled() || !me) {
         return;
     }
-    FlushMultiBufferSlots(me ? me->multi_rows.get() : nullptr, first_slot, count);
+    VideoCore::Buffer* const dst =
+        me->host_multi_rows ? me->host_multi_rows.get() : me->multi_rows.get();
+    FlushMultiBufferSlots(dst, first_slot, count);
 }
 
 void FlushMultiVerifyRows(u32 first_slot, u32 count) noexcept {
@@ -391,23 +440,40 @@ void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoc
     const u32 chunk_base = (first_slot / kPrepChunkSlots) * kPrepChunkSlots;
     FlushRows(chunk_base, kPrepChunkSlots);
     FlushMultiRows(chunk_base, kPrepChunkSlots);
-    V2Ready::NoteHostWrite();
-    const u32 c = first_slot / kPrepChunkSlots;
-    std::scoped_lock lk{me->pool.LockFor(c)};
-    PrepChunkPool::Chunk& slot = me->pool.chunks[c];
-    if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick) {
-        return;
+    if (!me->dgpu_vram_rows) {
+        V2Ready::NoteHostWrite();
     }
-    const u32 s = slot.host_prep_seq.load(std::memory_order_relaxed);
-    slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acq_rel);
-    slot.dispatched_table_epoch = table_epoch;
-    slot.dispatched_invalidation_epoch = invalidation_epoch;
-    slot.dispatched_ready_set = ready_set;
-    slot.host_resolve_snapshot = resolve_snapshot;
-    slot.host_prepped.store(true, std::memory_order_relaxed);
-    slot.host_prep_seq.store(s + 2, std::memory_order_release);
-    me->stat_chunks_marked.fetch_add(1, std::memory_order_relaxed);
+    const u32 c = first_slot / kPrepChunkSlots;
+    u32 enq_gen = 0;
+    bool enqueue_vram_sync = false;
+    {
+        std::scoped_lock lk{me->pool.LockFor(c)};
+        PrepChunkPool::Chunk& slot = me->pool.chunks[c];
+        if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick) {
+            return;
+        }
+        const u32 s = slot.host_prep_seq.load(std::memory_order_relaxed);
+        slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acq_rel);
+        slot.dispatched_table_epoch = table_epoch;
+        slot.dispatched_invalidation_epoch = invalidation_epoch;
+        slot.dispatched_ready_set = ready_set;
+        slot.host_resolve_snapshot = resolve_snapshot;
+        slot.vram_synced_seq.store(0, std::memory_order_relaxed);
+        slot.host_prepped.store(true, std::memory_order_relaxed);
+        slot.host_prep_seq.store(s + 2, std::memory_order_release);
+        if (me->dgpu_vram_rows) {
+            enq_gen = slot.gen.load(std::memory_order_relaxed);
+            enqueue_vram_sync = true;
+        }
+        me->stat_chunks_marked.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (enqueue_vram_sync) {
+        std::scoped_lock sync_lk{me->pool.vram_sync_mutex};
+        me->pool.pending_vram_sync.emplace_back(c, enq_gen);
+        me->pool.pending_vram_sync_count.store(u32(me->pool.pending_vram_sync.size()),
+                                               std::memory_order_release);
+    }
 }
 
 HostPrepStats TakeHostPrepStats() noexcept {
@@ -451,23 +517,52 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
         FlushVerifyRows(slot, 1);
     }
     const u32 c = slot / kPrepChunkSlots;
-    std::scoped_lock lk{me->pool.LockFor(c)};
-    if (me->pool.chunks[c].host_prepped.load(std::memory_order_relaxed)) {
-        if (multistage) {
-            if (auto* mrow = MultiRowPtr(row_id); mrow != nullptr) {
-                mrow->motion_param = motion_param;
-                const u32 stride =
-                    Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
-                me->multi_rows->Flush(u64(row_id) * stride, stride);
-                V2Ready::NoteHostWrite();
+    u32 enq_gen = 0;
+    bool enqueue_vram_sync = false;
+    {
+        std::scoped_lock lk{me->pool.LockFor(c)};
+        PrepChunkPool::Chunk& chunk_slot = me->pool.chunks[c];
+        if (chunk_slot.host_prepped.load(std::memory_order_relaxed)) {
+            bool wrote = false;
+            if (multistage) {
+                if (auto* mrow = MultiRowPtr(row_id); mrow != nullptr) {
+                    mrow->motion_param = motion_param;
+                    const u32 stride =
+                        Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
+                    VideoCore::Buffer* const mdst =
+                        me->host_multi_rows ? me->host_multi_rows.get() : me->multi_rows.get();
+                    if (mdst != nullptr) {
+                        mdst->Flush(u64(row_id) * stride, stride);
+                    }
+                    wrote = true;
+                }
+            } else if (auto* row = RowPtr(slot); row != nullptr) {
+                row->motion_param = motion_param;
+                FlushRows(slot, 1);
+                wrote = true;
             }
-        } else if (auto* row = RowPtr(slot); row != nullptr) {
-            row->motion_param = motion_param;
-            FlushRows(slot, 1);
-            V2Ready::NoteHostWrite();
+            if (wrote) {
+                if (me->dgpu_vram_rows) {
+                    const u32 s = chunk_slot.host_prep_seq.load(std::memory_order_relaxed);
+                    chunk_slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_acq_rel);
+                    chunk_slot.vram_synced_seq.store(0, std::memory_order_relaxed);
+                    chunk_slot.host_prep_seq.store(s + 2, std::memory_order_release);
+                    enq_gen = chunk_slot.gen.load(std::memory_order_relaxed);
+                    enqueue_vram_sync = true;
+                } else {
+                    V2Ready::NoteHostWrite();
+                }
+            }
+        } else {
+            chunk_slot.dispatched_tick.store(0, std::memory_order_relaxed);
         }
-    } else {
-        me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
+    }
+    if (enqueue_vram_sync) {
+        std::scoped_lock sync_lk{me->pool.vram_sync_mutex};
+        me->pool.pending_vram_sync.emplace_back(c, enq_gen);
+        me->pool.pending_vram_sync_count.store(u32(me->pool.pending_vram_sync.size()),
+                                               std::memory_order_release);
     }
 }
 
@@ -484,6 +579,7 @@ void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept {
     }
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
+    me->pool.chunks[c].vram_synced_seq.store(0, std::memory_order_relaxed);
     me->pool.chunks[c].host_prepped.store(false, std::memory_order_release);
     me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
 }
@@ -778,7 +874,7 @@ bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
         (HostPrepEnabled() && me->buffer_cache != nullptr)
             ? V2Ready::ResolveSnapshot(*me->buffer_cache)
             : 0;
-    const bool lock_free = bb_cpu_deck_opt() != 0;
+    const bool require_vram_synced = me->dgpu_vram_rows;
     for (const SlotChunk& chunk : chunks) {
         if (chunk.count == 0) {
             continue;
@@ -787,10 +883,9 @@ bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
             return false;
         }
         const u32 c = chunk.first_slot / kPrepChunkSlots;
-        if (lock_free &&
-            PrepChunkPool::TryMatchHostPreppedLockFree(me->pool.chunks[c], table_epoch,
-                                                      invalidation_epoch, ready_set,
-                                                      resolve_snapshot)) {
+        if (PrepChunkPool::TryMatchHostPreppedLockFree(me->pool.chunks[c], table_epoch,
+                                                       invalidation_epoch, ready_set,
+                                                       resolve_snapshot, require_vram_synced)) {
             continue;
         }
         // The dispatch hint is written by PreDispatchReadyChunks under this same lock: reading
@@ -801,7 +896,8 @@ bool AreChunksPreDispatched(std::span<const SlotChunk> chunks, u64 table_epoch,
         // already tracked for retirement and no live secondary names the chunk any more.
         if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick ||
             PrepChunkPool::NeedsDispatchLocked(slot, table_epoch, invalidation_epoch, ready_set,
-                                               resolve_snapshot)) {
+                                               resolve_snapshot) ||
+            (require_vram_synced && PrepChunkPool::NeedsVramSyncLocked(slot))) {
             return false;
         }
     }
@@ -852,7 +948,7 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         if (all_host_prepped) {
             if (host_prepped_chunks != 0) {
                 me->stat_chunks_skipped.fetch_add(host_prepped_chunks, std::memory_order_relaxed);
-                if (!V2Ready::DefaultFlatOnlyAllowed()) {
+                if (!me->dgpu_vram_rows && !V2Ready::DefaultFlatOnlyAllowed()) {
                     V2Ready::NoteHostWrite();
                 }
             }
@@ -921,12 +1017,11 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             ++j;
         }
         const u32 c = targets[i].c;
-        if (lock_free &&
-            PrepChunkPool::TryMatchHostPreppedLockFree(me->pool.chunks[c], table_epoch,
-                                                      invalidation_epoch, ready_set,
-                                                      resolve_snapshot)) {
+        if (PrepChunkPool::TryMatchHostPreppedLockFree(me->pool.chunks[c], table_epoch,
+                                                       invalidation_epoch, ready_set,
+                                                       resolve_snapshot)) {
             me->stat_chunks_skipped.fetch_add(1, std::memory_order_relaxed);
-            if (!V2Ready::DefaultFlatOnlyAllowed()) {
+            if (!me->dgpu_vram_rows && !V2Ready::DefaultFlatOnlyAllowed()) {
                 V2Ready::NoteHostWrite();
             }
             i = j;
@@ -943,7 +1038,7 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             if (slot.tick.load(std::memory_order_relaxed) == kRecordingTick &&
                 slot.host_prepped.load(std::memory_order_relaxed)) {
                 me->stat_chunks_skipped.fetch_add(1, std::memory_order_relaxed);
-                if (!V2Ready::DefaultFlatOnlyAllowed()) {
+                if (!me->dgpu_vram_rows && !V2Ready::DefaultFlatOnlyAllowed()) {
                     V2Ready::NoteHostWrite();
                 }
             }
@@ -993,6 +1088,7 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         const u32 s = slot.host_prep_seq.load(std::memory_order_relaxed);
         slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acq_rel);
+        slot.vram_synced_seq.store(0, std::memory_order_relaxed);
         slot.host_prepped.store(false, std::memory_order_relaxed);
         slot.dispatched_table_epoch = table_epoch;
         slot.dispatched_invalidation_epoch = invalidation_epoch;
@@ -1214,6 +1310,255 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         DispatchChunks(cmdbuf, ready_set, chunks, single_rows_bda, need_transfer);
     });
     return result;
+}
+
+void SyncHostPreppedRows(Scheduler& scheduler,
+                         std::span<const SlotChunk> required_chunks) noexcept {
+    if (!DgpuHostPrepVramRowsActive() || !me->host_rows) {
+        return;
+    }
+    const bool direct_bindless_dirty =
+        V2DirectBindless::FastEnabled() && V2DirectBindless::HasPendingHostRowWrites();
+    if (me->pool.pending_vram_sync_count.load(std::memory_order_acquire) == 0 &&
+        !direct_bindless_dirty) {
+        bool any_needed = false;
+        for (const SlotChunk& chunk : required_chunks) {
+            if (chunk.count == 0 || chunk.first_slot >= kPrepCapacity) {
+                continue;
+            }
+            const PrepChunkPool::Chunk& slot =
+                me->pool.chunks[chunk.first_slot / kPrepChunkSlots];
+            if (slot.host_prepped.load(std::memory_order_acquire) &&
+                slot.vram_synced_seq.load(std::memory_order_acquire) !=
+                    slot.host_prep_seq.load(std::memory_order_acquire)) {
+                any_needed = true;
+                break;
+            }
+        }
+        if (!any_needed) {
+            return;
+        }
+    }
+
+    std::vector<std::pair<u32, u32>> queued;
+    {
+        std::scoped_lock lk{me->pool.vram_sync_mutex};
+        queued.swap(me->pool.pending_vram_sync);
+        me->pool.pending_vram_sync_count.store(0, std::memory_order_release);
+    }
+
+    struct SyncCandidate {
+        u32 c = 0;
+        u32 expect_gen = 0;
+        bool is_required = false;
+    };
+    std::vector<SyncCandidate> candidates;
+    candidates.reserve(queued.size() + required_chunks.size());
+    for (const auto& [c, gen] : queued) {
+        if (c < kPrepNumChunks) {
+            candidates.push_back(SyncCandidate{c, gen, false});
+        }
+    }
+    for (const SlotChunk& chunk : required_chunks) {
+        if (chunk.count != 0 && chunk.first_slot < kPrepCapacity) {
+            candidates.push_back(SyncCandidate{chunk.first_slot / kPrepChunkSlots, 0u, true});
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const SyncCandidate& a, const SyncCandidate& b) {
+                  if (a.c != b.c) {
+                      return a.c < b.c;
+                  }
+                  if (a.is_required != b.is_required) {
+                      return a.is_required > b.is_required;
+                  }
+                  return a.expect_gen > b.expect_gen;
+              });
+
+    const u64 tick = scheduler.CurrentTick();
+    const u64 mark_tick = tick != 0 ? tick : 1;
+    std::vector<SlotChunk> raw_chunks;
+    raw_chunks.reserve(candidates.size() + 4);
+
+    for (std::size_t i = 0; i < candidates.size();) {
+        const u32 c = candidates[i].c;
+        bool has_required = false;
+        u32 latest_gen = 0;
+        std::size_t j = i;
+        while (j < candidates.size() && candidates[j].c == c) {
+            has_required |= candidates[j].is_required;
+            latest_gen = std::max(latest_gen, candidates[j].expect_gen);
+            ++j;
+        }
+        i = j;
+
+        std::scoped_lock lk{me->pool.LockFor(c)};
+        PrepChunkPool::Chunk& slot = me->pool.chunks[c];
+        if (slot.tick.load(std::memory_order_relaxed) != kRecordingTick) {
+            continue;
+        }
+        if (!has_required && slot.gen.load(std::memory_order_relaxed) != latest_gen) {
+            continue;
+        }
+        if (!PrepChunkPool::NeedsVramSyncLocked(slot)) {
+            continue;
+        }
+        const u32 live = slot.live_mask.load(std::memory_order_relaxed);
+        const u32 count =
+            live != 0 ? std::min<u32>(32u - u32(std::countl_zero(live)), kPrepChunkSlots)
+                      : kPrepChunkSlots;
+        raw_chunks.push_back(SlotChunk{c * kPrepChunkSlots, count});
+        slot.vram_synced_seq.store(slot.host_prep_seq.load(std::memory_order_relaxed),
+                                   std::memory_order_release);
+        const u64 existing = slot.dispatched_tick.load(std::memory_order_relaxed);
+        slot.dispatched_tick.store(std::max(mark_tick, existing), std::memory_order_release);
+    }
+
+    if (direct_bindless_dirty && V2DirectBindless::ConsumePendingHostRowWritesForBatch(tick)) {
+        for (const SlotChunk& chunk : required_chunks) {
+            u32 run_start = 0;
+            u32 run_len = 0;
+            for (u32 k = 0; k < chunk.count; ++k) {
+                const u32 s = chunk.first_slot + k;
+                if (s < kPrepCapacity && V2DirectBindless::IsSlotDirectReady(s)) {
+                    if (run_len == 0) {
+                        run_start = s;
+                    }
+                    ++run_len;
+                } else if (run_len != 0) {
+                    raw_chunks.push_back(SlotChunk{run_start, run_len});
+                    run_len = 0;
+                }
+            }
+            if (run_len != 0) {
+                raw_chunks.push_back(SlotChunk{run_start, run_len});
+            }
+        }
+    }
+
+    if (raw_chunks.empty()) {
+        return;
+    }
+
+    // Merge overlapping or adjacent slot ranges before issuing vkCmdCopyBuffer.
+    std::sort(raw_chunks.begin(), raw_chunks.end(),
+              [](const SlotChunk& a, const SlotChunk& b) { return a.first_slot < b.first_slot; });
+    std::vector<SlotChunk> coalesced;
+    coalesced.reserve(raw_chunks.size());
+    for (const SlotChunk& chunk : raw_chunks) {
+        if (chunk.count == 0) {
+            continue;
+        }
+        if (!coalesced.empty()) {
+            const u32 prev_end = coalesced.back().first_slot + coalesced.back().count;
+            const u32 end = chunk.first_slot + chunk.count;
+            if (chunk.first_slot <= prev_end) {
+                coalesced.back().count = std::max(prev_end, end) - coalesced.back().first_slot;
+                continue;
+            }
+        }
+        coalesced.push_back(chunk);
+    }
+    if (coalesced.empty()) {
+        return;
+    }
+
+    const u32 single_stride =
+        Shader::AbiV2::ReadyGpuRowBytes(false, ShaderV2::ReadyNestedSrtWanted());
+    std::vector<vk::BufferCopy> single_copies;
+    single_copies.reserve(coalesced.size());
+    u64 total_bytes = 0;
+    for (const SlotChunk& c : coalesced) {
+        const u64 off = u64(c.first_slot) * single_stride;
+        const u64 sz = u64(c.count) * single_stride;
+        single_copies.push_back(vk::BufferCopy{.srcOffset = off, .dstOffset = off, .size = sz});
+        total_bytes += sz;
+    }
+
+    std::vector<vk::BufferCopy> multi_copies;
+    if (me->host_multi_rows && me->multi_rows && !me->multi_row_for_slot.empty()) {
+        std::vector<u32> mrows;
+        {
+            std::scoped_lock lk{me->multi_pool_mutex};
+            for (const SlotChunk& c : coalesced) {
+                const u32 end = std::min(c.first_slot + c.count, kCapacity);
+                for (u32 s = c.first_slot; s < end; ++s) {
+                    const u32 r = me->multi_row_for_slot[s];
+                    if (r != kInvalidMultiRow) {
+                        mrows.push_back(r);
+                    }
+                }
+            }
+        }
+        if (!mrows.empty()) {
+            std::sort(mrows.begin(), mrows.end());
+            mrows.erase(std::unique(mrows.begin(), mrows.end()), mrows.end());
+            const u32 multi_stride =
+                Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
+            u32 run_start = mrows[0];
+            u32 run_len = 1;
+            for (std::size_t i = 1; i < mrows.size(); ++i) {
+                if (mrows[i] == run_start + run_len) {
+                    ++run_len;
+                } else {
+                    const u64 off = u64(run_start) * multi_stride;
+                    const u64 sz = u64(run_len) * multi_stride;
+                    multi_copies.push_back(
+                        vk::BufferCopy{.srcOffset = off, .dstOffset = off, .size = sz});
+                    total_bytes += sz;
+                    run_start = mrows[i];
+                    run_len = 1;
+                }
+            }
+            const u64 off = u64(run_start) * multi_stride;
+            const u64 sz = u64(run_len) * multi_stride;
+            multi_copies.push_back(
+                vk::BufferCopy{.srcOffset = off, .dstOffset = off, .size = sz});
+            total_bytes += sz;
+        }
+    }
+
+    const vk::Buffer src_single = me->host_rows->Handle();
+    const vk::Buffer dst_single = me->rows->Handle();
+    const vk::Buffer src_multi =
+        me->host_multi_rows ? me->host_multi_rows->Handle() : vk::Buffer{};
+    const vk::Buffer dst_multi = me->multi_rows ? me->multi_rows->Handle() : vk::Buffer{};
+
+    scheduler.RecordInternal(
+        "internal copy: prep arena host rows", total_bytes,
+        [src_single, dst_single, src_multi, dst_multi,
+         s_copies = std::move(single_copies),
+         m_copies = std::move(multi_copies)](vk::CommandBuffer cmd) {
+            const vk::MemoryBarrier2 before{
+                .srcStageMask = vk::PipelineStageFlagBits2::eHost,
+                .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy |
+                                vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            };
+            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+            if (!s_copies.empty()) {
+                cmd.copyBuffer(src_single, dst_single, s_copies);
+            }
+            if (!m_copies.empty() && src_multi && dst_multi) {
+                cmd.copyBuffer(src_multi, dst_multi, m_copies);
+            }
+            const vk::MemoryBarrier2 after{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy |
+                                vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eVertexShader |
+                                vk::PipelineStageFlagBits2::eTessellationControlShader |
+                                vk::PipelineStageFlagBits2::eTessellationEvaluationShader |
+                                vk::PipelineStageFlagBits2::eGeometryShader |
+                                vk::PipelineStageFlagBits2::eFragmentShader |
+                                vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eUniformRead,
+            };
+            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+        });
 }
 
 } // namespace Vulkan::GameVkDirect

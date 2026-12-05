@@ -267,10 +267,22 @@ u64 ResolveExact(VAddr va, u64 size) noexcept {
 /// lookup).
 struct RowContext {
     ResolveKey key;
+    VideoCore::BufferCache* buffer_cache = nullptr;
     u32 roots = 0;
     u32 vsharp = 0;
     u32 hits = 0;
 };
+
+[[nodiscard]] inline bool PromoteFlatReadsEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_DGPU_PROMOTE_V2_FLAT_READS");
+    return on;
+}
+
+inline void MaybePromoteFlatRead(const RowContext& ctx, VAddr va, u64 size) noexcept {
+    if (ctx.buffer_cache != nullptr && size >= 64u && PromoteFlatReadsEnabled()) {
+        ctx.buffer_cache->QueueD1ReadPromotion(va, size);
+    }
+}
 
 /// The device address of [va, va + size): a window one source holds whole (any request inside it
 /// is the window's BDA plus the offset), an exact answer for a larger V#, or 0 when nothing holds
@@ -438,10 +450,12 @@ void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descripto
     if (resolved_dwords == 0) {
         return;
     }
-    const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, size);
+    const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
+    const u64 bda = ResolveBda(ctx, base_va, size);
     if (bda == 0) {
         return;
     }
+    MaybePromoteFlatRead(ctx, base_va, size);
     ReadyFlatBufferSlot& slot_out = *dst_slot;
     slot_out.bda_lo = u32(bda);
     slot_out.bda_hi = u32(bda >> 32);
@@ -550,10 +564,12 @@ void FillPullAttrs(RowContext& ctx, const Pipeline& pipeline, std::span<const u3
         if (span < 4) {
             continue;
         }
-        const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, span);
+        const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
+        const u64 bda = ResolveBda(ctx, base_va, span);
         if (bda == 0) {
             continue;
         }
+        MaybePromoteFlatRead(ctx, base_va, size);
         entry.bda_lo = u32(bda);
         entry.bda_hi = u32(bda >> 32);
         entry.resolved_dwords = static_cast<u32>(std::min<u64>(span >> 2, 0xFFFFFFull));
@@ -751,7 +767,7 @@ bool BuildFlatRowImpl(const VideoCore::BufferCache* buffer_cache, const Pipeline
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
     out = {};
-    RowContext ctx{.key = CurrentKeyPtr(buffer_cache)};
+    RowContext ctx{.key = CurrentKeyPtr(buffer_cache), .buffer_cache = const_cast<VideoCore::BufferCache*>(buffer_cache)};
     u32 ce_redirects = 0;
     FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda, ce_redirects, allow_ce_ring);
     FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda, ce_redirects, allow_ce_ring);
@@ -816,7 +832,7 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
-    RowContext ctx{.key = CurrentKeyPtr(buffer_cache)};
+    RowContext ctx{.key = CurrentKeyPtr(buffer_cache), .buffer_cache = const_cast<VideoCore::BufferCache*>(buffer_cache)};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
 
@@ -977,10 +993,12 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
                 if (span < 4u) {
                     continue;
                 }
-                const u64 bda = ResolveBda(ctx, sharp.base_address & 0xFFFFFFFFFFFFull, span);
+                const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
+                const u64 bda = ResolveBda(ctx, base_va, span);
                 if (bda == 0) {
                     continue;
                 }
+                MaybePromoteFlatRead(ctx, base_va, size);
                 entry.bda_lo = u32(bda);
                 entry.bda_hi = u32(bda >> 32);
                 entry.resolved_dwords = static_cast<u32>(std::min<u64>(span >> 2, 0xFFFFFFull));
@@ -1417,7 +1435,7 @@ bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
         out.aux[s].image_index = aux_index.aux[s].image;
         out.aux[s].sampler_index = aux_index.aux[s].sampler;
     }
-    RowContext ctx{.key = CurrentKey(buffer_cache)};
+    RowContext ctx{.key = CurrentKey(buffer_cache), .buffer_cache = &buffer_cache};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
     u32 ce_redirects = 0;
@@ -1464,7 +1482,7 @@ bool BuildMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
         out.aux[s].image_index = aux_index.aux[s].image;
         out.aux[s].sampler_index = aux_index.aux[s].sampler;
     }
-    RowContext ctx{.key = CurrentKey(buffer_cache)};
+    RowContext ctx{.key = CurrentKey(buffer_cache), .buffer_cache = &buffer_cache};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
     u32 ce_redirects = 0;

@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (573)
+## Tuning (575)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -177,6 +177,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DEFERRED_PIPELINE_THREADS` | =N: threads compiling the pipelines the game needs at once (default 2: they share one malloc arena) |
 | `BB_DETILE_SKIPPED` | =1: texture levels the quality setting leaves out are still detiled and read |
 | `BB_DEV_MODULES` | =a.so:b.so: shared libraries of bine-dev-sdk modules (include/bine/dev_module.h, docs/DEV_SDK.md) loaded when the first import is resolved; their exports are asked before the built-in stubs |
+| `BB_DGPU_HOST_PREP_VRAM_ROWS` | =0/1 (default: 1 on discrete GPUs, 0 on integrated UMA): allocate GameVkDirect ReadyGpuDrawRow/ReadyGpuMultiDrawRow arenas in DeviceLocal VRAM and upload host-prepped chunks from a HostCached staging buffer via coalesced pre-pass vkCmdCopyBuffer, eliminating per-wavefront PCIe row fetches without RDNA3 USWC ReBAR hazards; =0 keeps rows in HostCached system memory |
+| `BB_DGPU_PROMOTE_V2_FLAT_READS` | =0/1 (default 1; active on discrete GPUs when BB_DGPU_PROMOTE_VB_MIRRORS=1): queue read-only V2Ready flat V# and ReadyTypedHw pulled-vertex guest blocks for background VRAM mirror promotion; =0 disables |
 | `BB_DGPU_PROMOTE_VB_MIRRORS` | =0/1 (default: on discrete GPUs, off on integrated UMA, with BB_LAYER_MEMORY and BB_GARLIC_VRAM): read-only vertex and index ranges that D1 binds in place or across split mirrors queue background VRAM mirror promotion and multi-mirror coalescing on the submission thread; =0 disables |
 | `BB_DGPU_RENDER_PASS_OPT` | =0/1 (default: 1 on discrete GPUs, 0 on integrated UMA): enable BB_VK_READONLY_STORE_NONE and BB_VK_NARROW_BARRIERS by default on discrete GPUs unless individually set to 0; =0 keeps both opt-in |
 | `BB_DGPU_SAFE_PROMOTE` | =0/1 (default 1): require armable write traps and arm-before-copy on mirror promotions, keep newly copied mirrors on in-place reads until their copy tick completes on the GPU, flush transfer barriers on submit, and drain pending write traps before D1 span execution and promotions; =0 restores legacy immediate mirror visibility |

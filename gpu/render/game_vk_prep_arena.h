@@ -157,6 +157,9 @@ struct PrepChunkPool {
         std::atomic<bool> host_prepped{false};
         /// Seqlock sequence for lock-free reader validation of host_prepped + dispatched_* fields.
         std::atomic<u32> host_prep_seq{0};
+        /// Last `host_prep_seq` uploaded to DeviceLocal `rows` via `SyncHostPreppedRows`
+        /// (`BB_DGPU_HOST_PREP_VRAM_ROWS`). 0 when not yet uploaded for the current recording.
+        std::atomic<u32> vram_synced_seq{0};
         u64 host_resolve_snapshot = 0;
     };
 
@@ -183,19 +186,30 @@ struct PrepChunkPool {
     std::mutex predispatch_mutex;
     std::vector<PendingPrepChunk> pending_predispatch;
     std::atomic<u32> pending_predispatch_count{0};
+    /// Host-prepped chunks `{chunk_index, gen}` queued by GX threads for coalesced DMA upload to
+    /// DeviceLocal VRAM (`BB_DGPU_HOST_PREP_VRAM_ROWS`) ahead of the next render pass.
+    std::mutex vram_sync_mutex;
+    std::vector<std::pair<u32, u32>> pending_vram_sync;
+    std::atomic<u32> pending_vram_sync_count{0};
 
     /// Lock-free fast check: true when this chunk is still in kRecordingTick, host_prepped is set,
-    /// and its epochs/ready_set/resolve_snapshot match without taking LockFor(chunk).
+    /// its epochs/ready_set/resolve_snapshot match, and (when `require_vram_synced` is true) its
+    /// current `host_prep_seq` has already been DMA-copied to DeviceLocal VRAM.
     [[nodiscard]] static bool TryMatchHostPreppedLockFree(const Chunk& slot, u64 table_epoch,
                                                           u64 invalidation_epoch,
                                                           vk::DescriptorSet ready_set,
-                                                          u64 resolve_snapshot = 0) noexcept {
+                                                          u64 resolve_snapshot = 0,
+                                                          bool require_vram_synced = false) noexcept {
         const u32 s1 = slot.host_prep_seq.load(std::memory_order_acquire);
         if ((s1 & 1u) != 0u) {
             return false;
         }
         if (slot.tick.load(std::memory_order_acquire) != kRecordingTick ||
             !slot.host_prepped.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (require_vram_synced &&
+            slot.vram_synced_seq.load(std::memory_order_acquire) != s1) {
             return false;
         }
         const bool match = slot.dispatched_table_epoch == table_epoch &&
@@ -208,7 +222,19 @@ struct PrepChunkPool {
             !slot.host_prepped.load(std::memory_order_acquire)) {
             return false;
         }
+        if (require_vram_synced &&
+            slot.vram_synced_seq.load(std::memory_order_relaxed) != s1) {
+            return false;
+        }
         return match;
+    }
+
+    /// True under `LockFor(chunk)` when a host-prepped chunk has not yet uploaded its latest
+    /// `host_prep_seq` to DeviceLocal VRAM.
+    [[nodiscard]] static bool NeedsVramSyncLocked(const Chunk& slot) noexcept {
+        return slot.host_prepped.load(std::memory_order_relaxed) &&
+               slot.vram_synced_seq.load(std::memory_order_relaxed) !=
+                   slot.host_prep_seq.load(std::memory_order_relaxed);
     }
 
     /// Whether a dispatch started now would read a different environment than the one this chunk
@@ -245,9 +271,14 @@ struct PrepChunkPool {
             std::scoped_lock lock{retire_mutex};
             retire_list.clear();
         }
-        std::scoped_lock lock{predispatch_mutex};
-        pending_predispatch.clear();
-        pending_predispatch_count.store(0, std::memory_order_release);
+        {
+            std::scoped_lock lock{predispatch_mutex};
+            pending_predispatch.clear();
+            pending_predispatch_count.store(0, std::memory_order_release);
+        }
+        std::scoped_lock lock{vram_sync_mutex};
+        pending_vram_sync.clear();
+        pending_vram_sync_count.store(0, std::memory_order_release);
     }
 
     [[nodiscard]] bool Initialized() const noexcept { return chunks != nullptr; }
@@ -279,6 +310,7 @@ struct PrepChunkPool {
             chunks[c].dispatched_invalidation_epoch = 0;
             chunks[c].dispatched_ready_set = vk::DescriptorSet{};
             chunks[c].host_prepped.store(false, std::memory_order_relaxed);
+            chunks[c].vram_synced_seq.store(0, std::memory_order_relaxed);
             chunks[c].host_resolve_snapshot = 0;
             chunks[c].gen.fetch_add(1, std::memory_order_release);
             chunks[c].live_mask.store(mask, std::memory_order_release);
@@ -439,6 +471,10 @@ void PrepArenaShutdown() noexcept;
 [[nodiscard]] bool HostPrepEnabled() noexcept;
 [[nodiscard]] bool HostPrepV2Enabled() noexcept;
 [[nodiscard]] bool HostPrepMultiEnabled() noexcept;
+[[nodiscard]] bool DgpuHostPrepVramRowsEnabled(bool is_integrated) noexcept;
+[[nodiscard]] bool DgpuHostPrepVramRowsActive() noexcept;
+void SyncHostPreppedRows(Scheduler& scheduler,
+                         std::span<const SlotChunk> required_chunks = {}) noexcept;
 
 /// Multi-producer bump allocation of `count` consecutive slots. False when the ring has no room
 /// for the whole chunk (the caller closes its span and keeps recording later).

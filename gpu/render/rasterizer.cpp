@@ -946,7 +946,10 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync() &&
              V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq));
         const bool pending_db_host =
-            V2DirectBindless::FastEnabled() && V2DirectBindless::HasPendingHostRowWrites();
+            (V2DirectBindless::FastEnabled() && V2DirectBindless::HasPendingHostRowWrites()) ||
+            (GameVkDirect::DgpuHostPrepVramRowsActive() &&
+             !GameVkDirect::AreChunksPreDispatched(all_chunks, batch.table_epoch, live_inv_epoch,
+                                                   batch.set2));
         if (!batch_is_primary && batch.in_open_pass && !pending_db_host &&
             batch.invalidation_epoch == live_inv_epoch && ready_clean &&
             jitter_open_matches && scheduler.IsRenderingWith(batch.state) &&
@@ -986,6 +989,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                     scheduler, batch.set2, batch.table_epoch, dispatch_inv_epoch, compute_chunks);
                 GameVkDirect::NotePreDispatch(pre.waves, pre.chunks, pre.dispatches);
             }
+            GameVkDirect::SyncHostPreppedRows(scheduler, all_chunks);
             dispatch_count = pre.dispatches;
             // BB_GPU_PROFILE_SPLIT: the border before the secondaries' pass is charged here (a
             // Mark ends the open pass), with a label naming what runs next.
@@ -1038,6 +1042,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 GameVkDirect::DispatchChunks(cmdbuf, ready_set, chunks, 0, need_transfer);
             });
         }
+        GameVkDirect::SyncHostPreppedRows(scheduler, all_chunks);
         log_ready_reads();
         if (V2DirectBindless::FastEnabled()) {
             V2DirectBindless::FlushBatchHostWriteBarrier(&scheduler, scheduler.CurrentTick());
