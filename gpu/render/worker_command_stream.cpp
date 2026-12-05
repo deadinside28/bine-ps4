@@ -5,6 +5,9 @@
 // TargetViewDirectory / WorkerInlineOps integration for the bine-ps4 translation layer.
 
 #include "render/worker_command_stream.h"
+#if !defined(BINE_PRIMARY_STREAM_STANDALONE_TEST) && !defined(BINE_COMPUTE_CACHE_STANDALONE_TEST)
+#include "render/game_vk_recorder_internal.h"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -37,8 +40,6 @@ std::atomic<u32> g_env_epoch{1};
 std::atomic<u8> g_cached_primary_streams{0xFFu};
 std::atomic<u8> g_cached_primary_compute{0xFFu};
 std::atomic<u8> g_cached_primary_pool_batched{0xFFu};
-std::atomic<u64> g_cached_vk_readonly_store_none{0};
-std::atomic<u64> g_cached_vk_narrow_barriers{0};
 std::atomic<u64> g_cached_vk_preserve_dcc{0};
 std::atomic<u64> g_cached_present_dump_triggers{0};
 
@@ -56,14 +57,6 @@ bool ReadPrimaryPoolBatchedEnvUncached() noexcept {
 #else
     return !bb_env_off("BB_PRIMARY_POOL_BATCHED");
 #endif
-}
-
-bool ReadVkReadonlyStoreNoneEnvUncached() noexcept {
-    return bb_env_on("BB_VK_READONLY_STORE_NONE") != 0;
-}
-
-bool ReadVkNarrowBarriersEnvUncached() noexcept {
-    return bb_env_on("BB_VK_NARROW_BARRIERS") != 0;
 }
 
 bool ReadVkPreserveDccEnvUncached() noexcept {
@@ -608,19 +601,35 @@ void RefreshPrimaryStreamEnvForTest() noexcept {
                                    std::memory_order_release);
     g_cached_primary_pool_batched.store(ReadPrimaryPoolBatchedEnvUncached() ? 1u : 0u,
                                         std::memory_order_release);
-    g_cached_vk_readonly_store_none.store(0ull, std::memory_order_release);
-    g_cached_vk_narrow_barriers.store(0ull, std::memory_order_release);
     g_cached_vk_preserve_dcc.store(0ull, std::memory_order_release);
     g_cached_present_dump_triggers.store(0ull, std::memory_order_release);
     g_env_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
+bool DgpuRenderPassOptDefault() noexcept {
+#if defined(BINE_PRIMARY_STREAM_STANDALONE_TEST) || defined(BINE_COMPUTE_CACHE_STANDALONE_TEST)
+    return bb_env_on("BB_DGPU_RENDER_PASS_OPT") != 0;
+#else
+    if (Detail::g_instance == nullptr) {
+        return bb_env_on("BB_DGPU_RENDER_PASS_OPT") != 0;
+    }
+    return VideoCore::DeviceClassEnvOn("BB_DGPU_RENDER_PASS_OPT",
+                                       Detail::g_instance->IsIntegrated());
+#endif
+}
+
 bool VkReadonlyStoreNoneEnabled() noexcept {
-    return ReadEpochCachedBool(g_cached_vk_readonly_store_none, ReadVkReadonlyStoreNoneEnvUncached);
+    if (const char* v = bb_env("BB_VK_READONLY_STORE_NONE"); v != nullptr && v[0] != 0) {
+        return !bb_env_off("BB_VK_READONLY_STORE_NONE");
+    }
+    return DgpuRenderPassOptDefault();
 }
 
 bool VkNarrowBarriersEnabled() noexcept {
-    return ReadEpochCachedBool(g_cached_vk_narrow_barriers, ReadVkNarrowBarriersEnvUncached);
+    if (const char* v = bb_env("BB_VK_NARROW_BARRIERS"); v != nullptr && v[0] != 0) {
+        return !bb_env_off("BB_VK_NARROW_BARRIERS");
+    }
+    return DgpuRenderPassOptDefault();
 }
 
 bool VkPreserveDccEnabled() noexcept {

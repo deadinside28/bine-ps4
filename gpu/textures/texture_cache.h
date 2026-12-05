@@ -179,6 +179,7 @@ public:
     void RefreshImage(Image& image, bool partial_ok = false);
 
     void ProcessDownloadImages();
+    void PumpPartialUploads();
     u64 FreeDeadImages(VAddr addr, size_t size, u64* gpu_made_bytes = nullptr);
     void UnmapMemory(VAddr cpu_addr, size_t size);
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
@@ -403,6 +404,9 @@ private:
         bool has_defined_contents = false;
     };
     std::vector<ImageDefinedState> image_defined_states_;
+    void EnqueuePartialUploadLocked(ImageId image_id);
+    std::vector<ImageId> partial_upload_ids_;
+    std::atomic<bool> has_partial_uploads_{false};
 };
 
 } // namespace VideoCore

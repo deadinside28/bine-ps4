@@ -2145,7 +2145,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     u64 draw_mirror_valid_version = 0;
     u64 vb_source_version = 0;
     bool skip_hw_vb_rebind = false;
-    static const bool read_vb_mirrors = bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
+    const bool read_vb_mirrors = ReadVbMirrorsEnabled();
     const bool prefer_read_vb_mirrors = read_vb_mirrors && sess_gpu_vb_ib && sess_gpu_vb_hw;
 
     const auto run_resolve_hw_vb = [&]() noexcept -> bool {
@@ -2202,7 +2202,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     vk::Buffer mirror_buf{};
                     vk::DeviceSize mirror_off = 0;
                     u64 valid_version = 0;
-                    if (TryResolveMirrorBuffer(va, size, mirror_buf, mirror_off, valid_version)) {
+                    static const bool safe_promote = !bb_env_off("BB_DGPU_SAFE_PROMOTE");
+                    if (TryResolveMirrorBuffer(va, size, mirror_buf, mirror_off, valid_version,
+                                               gpu_written || !safe_promote)) {
                         if (draw_has_mirror_vb && valid_version != draw_mirror_valid_version) {
                             if (!gpu_written) {
                                 continue; // the original read-only binding is still usable
@@ -2215,11 +2217,16 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         hw_vb_is_mirror[i] = true;
                         draw_has_mirror_vb = true;
                         draw_has_read_vb_mirror |= !gpu_written;
-                        draw_has_vb_barrier = true;
+                        if (gpu_written) {
+                            draw_has_vb_barrier = true;
+                        }
                         draw_mirror_valid_version = valid_version;
                         continue;
                     }
                     if (!gpu_written) {
+                        if (g_buffer_cache != nullptr) {
+                            g_buffer_cache->QueueD1ReadPromotion(va, size);
+                        }
                         continue; // do not populate a mirror on the recording thread
                     }
                     const u32 block_shift =
@@ -2259,11 +2266,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     };
 
     if (use_hw_vi) {
-        if (vbib_fast && !prefer_read_vb_mirrors &&
+        if (vbib_fast &&
             ctx.build.open && ctx.build.cmdbuf && ctx.build.any_draw &&
             ctx.build.has_last_resolved_hw_vb && ctx.build.last_resolved_hw_vb_pub == pub &&
-            !ctx.build.last_resolved_hw_vb_has_mirror &&
             !ctx.build.last_resolved_hw_vb_has_barrier && g_gpu_memory != nullptr &&
+            (!ctx.build.last_resolved_hw_vb_has_mirror ||
+             g_gpu_memory->ValidVersion() == ctx.build.last_resolved_hw_vb_mirror_ver) &&
             g_gpu_memory->SourceVersion() == ctx.build.last_resolved_hw_vb_src_ver &&
             (!sess_gpu_vb_ib ||
              g_gpu_vb_table.Version() == ctx.build.last_resolved_hw_vb_gpu_vb_ver) &&
@@ -2282,6 +2290,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             if (tables_hold) {
                 skip_hw_vb_rebind = true;
                 vb_source_version = ctx.build.last_resolved_hw_vb_src_ver;
+                if (ctx.build.last_resolved_hw_vb_has_mirror) {
+                    draw_has_mirror_vb = true;
+                    draw_has_read_vb_mirror = true;
+                    draw_mirror_valid_version = ctx.build.last_resolved_hw_vb_mirror_ver;
+                }
             }
         }
         if (!skip_hw_vb_rebind && !run_resolve_hw_vb()) {
@@ -2468,6 +2481,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }
             span.has_mirror_ib = true;
+            if (index.needs_barrier) {
+                span.has_ib_barrier = true;
+            }
             span.expected_valid_version = index.valid_version;
             if (sess_report) {
                 NoteZeroAbGpuIbMirrorDraw();
@@ -2725,10 +2741,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             }
                         }
                     } else {
-                        // Ensure an already-open pass is closed before execution so the single
-                        // per-batch HOST_WRITE -> ALL_GRAPHICS_SHADER_READ barrier executes
-                        // outside dynamic rendering while preserving full multi-span batching.
-                        ctx.build.span.has_indirect_barrier = true;
+                        static const bool lazy_db_barrier =
+                            !bb_env_off("BB_V2_DIRECT_BINDLESS_LAZY_BARRIER");
+                        if (!lazy_db_barrier) {
+                            ctx.build.span.has_indirect_barrier = true;
+                        }
                     }
                 }
             }
@@ -3469,7 +3486,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 std::copy_n(hw_vb_sizes.data(), hw_vi.count, ctx.build.last_vb_sizes.data());
                 ctx.build.last_vb_count = hw_vi.count;
             }
-            if (vbib_fast && !draw_has_mirror_vb && !draw_has_vb_barrier) {
+            if (vbib_fast && !draw_has_vb_barrier) {
                 u16 sgpr_mask = 0;
                 u8 tbl_count = 0;
                 std::array<GameThreadCtx::Build::HwVbTableStamp, 4> tbls{};
@@ -3523,9 +3540,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     ctx.build.last_resolved_hw_vb_sgpr_mask = sgpr_mask;
                     ctx.build.last_resolved_hw_vb_table_count = tbl_count;
                     ctx.build.last_resolved_hw_vb_tables = tbls;
-                    ctx.build.last_resolved_hw_vb_has_mirror = false;
-                    ctx.build.last_resolved_hw_vb_has_barrier = false;
-                    ctx.build.last_resolved_hw_vb_mirror_ver = 0;
+                    ctx.build.last_resolved_hw_vb_has_mirror = draw_has_mirror_vb;
+                    ctx.build.last_resolved_hw_vb_has_barrier = draw_has_vb_barrier;
+                    ctx.build.last_resolved_hw_vb_mirror_ver =
+                        draw_has_mirror_vb ? draw_mirror_valid_version : 0ull;
                 } else {
                     ctx.build.has_last_resolved_hw_vb = false;
                 }

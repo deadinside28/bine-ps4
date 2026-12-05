@@ -19,6 +19,7 @@
 #include "vulkan/shader_module.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 #include "bbgpu/shaders/vbao_comp.h"
 #include "bbgpu/shaders/vbao_blur_comp.h"
 #include "bbgpu/shaders/vbao_blur_rgba_comp.h"
@@ -307,6 +308,13 @@ void Vbao::OnDisplayPass(VideoCore::ImageId frame) {
     if (color.info.pixel_format != vk::Format::eR8G8B8A8Unorm ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         return;
+    }
+    if (V2Ready::DccBarrierFixEnabled() &&
+        !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage);
+        if (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+            return;
+        }
     }
     DrawView(ao_id, vk::Image(color.backing->image), color.info.size.width,
              color.info.size.height, &color);

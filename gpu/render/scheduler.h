@@ -78,6 +78,46 @@ struct RenderState {
 };
 static_assert(std::has_unique_object_representations_v<RenderState>);
 
+/// Pure state predicate for BB_SCHED_KEEP_UNUSED_COLOR_PASS: whether `bine_newState` is a
+/// clear-free depth-only pass (0 color slots, or `<= cur` unbound null-view `[- ]` color slots
+/// when dynamic colorWriteMaskEXT is active) sharing the exact extent, layer count, and depth
+/// attachment view/layout/aspects of `bine_openColorPass`.
+[[nodiscard]] inline bool IsCompatibleUnusedColorDepthState(
+    const RenderState& bine_openColorPass, const RenderState& bine_newState,
+    bool bine_allowNullColorSlots) noexcept {
+    if (bine_openColorPass.num_color_attachments == 0 ||
+        bine_newState.num_color_attachments > bine_openColorPass.num_color_attachments ||
+        (bine_newState.num_color_attachments > 0 && !bine_allowNullColorSlots) ||
+        bine_openColorPass.width != bine_newState.width ||
+        bine_openColorPass.height != bine_newState.height ||
+        bine_openColorPass.num_layers != bine_newState.num_layers) {
+        return false;
+    }
+    bool any_live_open_color = false;
+    for (u32 i = 0; i < bine_openColorPass.num_color_attachments; ++i) {
+        if (bine_openColorPass.color_attachments[i].image_view) {
+            any_live_open_color = true;
+            break;
+        }
+    }
+    if (!any_live_open_color) {
+        return false;
+    }
+    for (u32 i = 0; i < bine_newState.num_color_attachments; ++i) {
+        if (bine_newState.color_attachments[i].image_view ||
+            bine_newState.color_attachments[i].is_clear != 0) {
+            return false;
+        }
+    }
+    const RenderAttachment& cur_ds = bine_openColorPass.depth_stencil_attachment;
+    const RenderAttachment& new_ds = bine_newState.depth_stencil_attachment;
+    return bool(cur_ds.image_view) && cur_ds.image_view == new_ds.image_view &&
+           cur_ds.image_layout == new_ds.image_layout &&
+           cur_ds.has_depth == new_ds.has_depth &&
+           cur_ds.has_stencil == new_ds.has_stencil &&
+           new_ds.depth_clear == 0 && new_ds.stencil_clear == 0;
+}
+
 /// Clears the clear flags and clear values of an open pass's stored state. A pass consumes its
 /// clears when it begins; a later BeginRendering of the same attachments must not see them as a
 /// different state, or it would close and re-begin the pass (and clear again). has_depth and
@@ -313,6 +353,7 @@ public:
         std::vector<Common::UniqueFunction<void, vk::CommandBuffer>> commands;
     };
     [[nodiscard]] static bool PassPreludeEnabled();
+    [[nodiscard]] static bool CopyShaderPreludeEnabled();
     /// Records `func` into the open pass's prelude; false (nothing recorded) when there is none.
     /// The open pass's prelude takes commands now (and RecordBeforePass would succeed).
     [[nodiscard]] bool PreludeOpen() noexcept {
@@ -672,16 +713,26 @@ public:
         return S().is_rendering;
     }
 
+    [[nodiscard]] static bool KeepUnusedColorPassEnabled() noexcept;
+    [[nodiscard]] bool CanKeepOpenColorPassForDepthOnly(const RenderState& bine_state) const noexcept;
+    [[nodiscard]] bool HasOpenWritableColorPassWithDepth(vk::ImageView bine_depthView) const noexcept;
+
     /// Whether the open pass is the one `bine_state` names: the consumed clears (the game's
     /// registers still request them) do not make it another pass.
     [[nodiscard]] bool IsRenderingWith(const RenderState& bine_state) const {
-        return S().is_rendering && SameOpenState(S().render_state, bine_state);
+        return S().is_rendering &&
+               (SameOpenState(S().render_state, bine_state) ||
+                (!S().next_pass_secondary && CanKeepOpenColorPassForDepthOnly(bine_state)));
     }
 
     /// Whether the open pass was begun for secondary command buffers only: without
     /// VK_KHR_maintenance7 an inline draw (or a copy/barrier) may not enter it.
     [[nodiscard]] bool PassIsSecondaryContents() const noexcept {
         return S().is_rendering && S().pass_secondary_contents;
+    }
+
+    [[nodiscard]] bool PassIsInlineContents() const noexcept {
+        return S().is_rendering && S().pass_inline_contents;
     }
 
     /// Whether the passes this scheduler opens carry both CONTENTS bits (VK_KHR_maintenance7
@@ -745,7 +796,7 @@ public:
     /// Whether BeginRendering(state) would start a new render pass. Its consumed clears (still
     /// set in `bine_state`) name the open pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& bine_state) const {
-        return !(S().is_rendering && SameOpenState(S().render_state, bine_state));
+        return !IsRenderingWith(bine_state);
     }
 
     /// BB_PASS_MT: a cut was deferred to the next pass boundary.

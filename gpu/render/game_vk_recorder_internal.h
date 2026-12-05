@@ -718,6 +718,7 @@ struct GameThreadCtx {
         u64 offset = 0;
         vk::Buffer buffer{};
         vk::IndexType type = vk::IndexType::eUint16;
+        bool is_mirror = false;
     } index_cache;
 
     HwVbCache vb_cache{};
@@ -1032,6 +1033,7 @@ struct IndexSource {
     u64 va = 0;
     u64 byte_size = 0;
     bool is_mirror = false;
+    bool needs_barrier = false;
     u64 valid_version = 0;
 };
 
@@ -1255,9 +1257,9 @@ bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out,
                        u32 override_count = 0u) noexcept;
 bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 size,
                                 vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
-                                u64& out_valid_version) noexcept;
+                                u64& out_valid_version, bool allow_unsettled = true) noexcept;
 bool TryResolveMirrorBuffer(u64 va, u64 size, vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
-                            u64& out_valid_version) noexcept;
+                            u64& out_valid_version, bool allow_unsettled = true) noexcept;
 bool ResolveIndex(const Gcn::Regs& regs, BbCp::Op op, u32 index_offset, IndexSource& out,
                   u32 override_count = 0u) noexcept;
 bool ResolveIndexCached(GameThreadCtx& ctx, const Gcn::Regs& regs, BbCp::Op op, u32 index_offset,

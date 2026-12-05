@@ -108,14 +108,28 @@ inline bool LayerCopyBackSplitOn() {
 }
 /// - PROMOTE_ARM_FIRST (finding 1): write traps set before the snapshot copied into VRAM, and the
 ///   hits of the window handled before anything is bound to the copy.
+inline bool DgpuSafePromoteOn() noexcept {
+    static const bool on = !bb_env_off("BB_DGPU_SAFE_PROMOTE");
+    return on;
+}
 inline bool LayerPromoteArmFirstOn() {
-    static const bool on = bb_env_on("BB_LAYER_PROMOTE_ARM_FIRST") != 0;
+    static const bool on = [] {
+        if (const char* v = bb_env("BB_LAYER_PROMOTE_ARM_FIRST"); v && v[0] != 0) {
+            return !bb_env_off("BB_LAYER_PROMOTE_ARM_FIRST");
+        }
+        return DgpuSafePromoteOn();
+    }();
     return on;
 }
 /// - PROMOTE_ARMABLE (finding 3): a block gets a VRAM copy only when a write trap can protect it
 ///   whole (one writable mapping), else a CPU write there would never be seen.
 inline bool LayerPromoteArmableOn() {
-    static const bool on = bb_env_on("BB_LAYER_PROMOTE_ARMABLE") != 0;
+    static const bool on = [] {
+        if (const char* v = bb_env("BB_LAYER_PROMOTE_ARMABLE"); v && v[0] != 0) {
+            return !bb_env_off("BB_LAYER_PROMOTE_ARMABLE");
+        }
+        return DgpuSafePromoteOn();
+    }();
     return on;
 }
 /// - DEMOTE_COPY_WAIT (finding 5): a block is in place only once the copy-back recorded for it

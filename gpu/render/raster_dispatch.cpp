@@ -22,6 +22,8 @@
 #include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
+#include "render/game_vk_prep_arena.h"
+#include "render/v2_ready_reads.h"
 #include "render/shader_replace.h"
 #include "memory/chunk_epoch.h"
 #include "render/compute_dispatch_cache.h"
@@ -341,7 +343,8 @@ bool ExtractCopyShaderSummary(const Shader::Info& cs, u32 groups, u64 dest_gap, 
                               bool want_writes, bool want_paged, Ranges& out_writes,
                               u64& out_src_base, Ranges& out_src_ranges, u64& out_dst_base,
                               Ranges& out_dst_ranges,
-                              DirectCompute::CopySummaryScratch& scratch) noexcept {
+                              DirectCompute::CopySummaryScratch& scratch,
+                              bool dedup_ctl = false) noexcept {
     const u64 hle_hash = BineHost::BufferCopyShader();
     if (!hle_hash || cs.pgm_hash != hle_hash || cs.buffers.size() < 3 || groups == 0) {
         return false;
@@ -361,7 +364,7 @@ bool ExtractCopyShaderSummary(const Shader::Info& cs, u32 groups, u64 dest_gap, 
     return DirectCompute::ExtractCopyShaderSummaryRaw(
         ctl_ptr, groups, src_sharp.base_address, src_sharp.GetStride(), dst_sharp.base_address,
         dst_sharp.GetStride(), dest_gap, paged_gap, want_writes, want_paged, out_writes,
-        out_src_ranges, out_dst_ranges, scratch);
+        out_src_ranges, out_dst_ranges, scratch, dedup_ctl);
 }
 
 void ComputeDescriptorUdMasks(const ComputePipeline& pipeline, const Shader::Info& cs,
@@ -684,13 +687,25 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool want_writes = buffer_cache.force_writes_in_place && CopyDestinationsPrecise();
     const bool want_paged = buffer_cache.force_writes_in_place && paged_ranges;
     static const bool single_pass_copy = !bb_env_off("BB_COPY_RANGES_SINGLE_PASS");
+    static const bool dedup_copy_ctl =
+        bb_env_int("BB_COPY_SHADER_DEDUP_CTL", !instance.IsIntegrated()) != 0;
     if (!ranges_given && (want_writes || want_paged) && single_pass_copy) {
         u64 src_base = 0;
         u64 dst_base = 0;
+        const bool try_dedup = dedup_copy_ctl && copy_control.buffer == nullptr;
         if (ExtractCopyShaderSummary(cs, cs_program.dim_x, CopyDestinationGap(), 64_KB,
                                      want_writes, want_paged, copy_writes, src_base,
                                      copy_ranges[0], dst_base, copy_ranges[1],
-                                     direct_cache.CopyScratch())) {
+                                     direct_cache.CopyScratch(), try_dedup)) {
+            if (try_dedup && !direct_cache.CopyScratch().compacted_ctl.empty()) {
+                const auto& comp = direct_cache.CopyScratch().compacted_ctl;
+                auto& stream = buffer_cache.GetStreamBuffer();
+                const u64 bytes = comp.size() * sizeof(DirectCompute::CopyControlWord);
+                const u64 offset =
+                    stream.Copy(comp.data(), bytes, instance.StorageMinAlignment());
+                copy_control = {&stream, offset, bytes};
+                kept_groups = static_cast<u32>(comp.size());
+            }
             if (want_writes) {
                 buffer_cache.precise_writes = &copy_writes;
                 writes_known = true;
@@ -1253,15 +1268,62 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     // The game's copy shader: its accesses by the game's address (the precise destinations and
     // the source pages its control list names); its whole paged bindings are not checked.
-    if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() && copy_shader &&
+    const bool want_copy_prelude =
+        Scheduler::PassPreludeEnabled() || Scheduler::CopyShaderPreludeEnabled();
+    if (want_copy_prelude && scheduler.PreludeOpen() && copy_shader &&
         writes_known && !copy_ranges[0].empty() && !skip_barriers && !ctx_has_images) {
-        boost::container::static_vector<Runtime::PreludeRange,
-                                        Shader::NUM_BUFFERS * Shader::MaxStageTypes>
-            buffers;
-        for (const auto& bound : ctx.bound_buffers) {
-            buffers.push_back({bound.buffer, bound.offset, bound.size, bound.is_written});
+        const u64 cur_tick = scheduler.CurrentTick();
+        const bool allow_ready =
+            Scheduler::CopyShaderPreludeEnabled() && V2ReadyReads::RangesWanted() &&
+            !GameVkDirect::TickHadQueuedPreDispatch(cur_tick);
+        bool d1_overlap = false;
+        if (allow_ready) {
+            if (prelude_d1_pass_serial == scheduler.RenderPassSerial()) {
+                for (const auto& [w_addr, w_size] : copy_writes) {
+                    if (w_size == 0) {
+                        continue;
+                    }
+                    const u64 w_end = w_addr + w_size;
+                    for (const auto& r : prelude_d1_reads) {
+                        if (w_addr < r.end && r.begin < w_end) {
+                            d1_overlap = true;
+                            break;
+                        }
+                    }
+                    if (d1_overlap) {
+                        break;
+                    }
+                }
+            }
+            for (const auto& [w_addr, w_size] : copy_writes) {
+                if (d1_overlap) {
+                    break;
+                }
+                if (w_size != 0 &&
+                    V2ReadyReads::NewestOver(scheduler, w_addr, w_size) >= cur_tick) {
+                    d1_overlap = true;
+                }
+            }
         }
-        prelude = runtime.TakePreludeGuest(copy_writes, copy_ranges[0], buffers);
+        if (!d1_overlap) {
+            CopyShaderBatch::Range pre_ctl{0, 0};
+            if (!copy_control.buffer && !cs.buffers.empty()) {
+                const auto ctl_sharp = cs.buffers[0].GetSharp(cs);
+                if (ctl_sharp.base_address != 0) {
+                    pre_ctl = {ctl_sharp.base_address,
+                               u64(cs_program.dim_x) * ctl_sharp.GetStride()};
+                }
+            }
+            boost::container::static_vector<Runtime::PreludeRange,
+                                            Shader::NUM_BUFFERS * Shader::MaxStageTypes>
+                buffers;
+            for (const auto& bound_buf : ctx.bound_buffers) {
+                buffers.push_back(
+                    {bound_buf.buffer, bound_buf.offset, bound_buf.size, bound_buf.is_written});
+            }
+            prelude = runtime.TakePreludeGuest(copy_writes, copy_ranges[0], buffers, allow_ready,
+                                               pre_ctl);
+        }
     }
     // BB_PASS_PRELUDE_STATS=1: why dispatches inside a pass were not moved, every 5 s.
     static const bool prelude_stats = bb_env_on("BB_PASS_PRELUDE_STATS") != 0;

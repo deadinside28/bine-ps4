@@ -459,6 +459,16 @@ class TextureCache;
 
 /// bbport: an IntervalList whose every change advances `generation`: lookups of the buffer
 /// cache's residency remember their answers for as long as nothing changed (ResidencyMemo).
+/// Device-class default switch: enabled on discrete GPUs and disabled on integrated UMA GPUs
+/// unless explicitly overridden in the environment (`=0`/`off`/`false` vs `=1`/`on`/`true`).
+[[nodiscard]] inline bool DeviceClassEnvOn(const char* bine_name, bool bine_integrated) noexcept {
+    const char* v = bb_env(bine_name);
+    if (v == nullptr || v[0] == '\0') {
+        return !bine_integrated;
+    }
+    return !bb_env_off(bine_name);
+}
+
 template <class IV = Interval>
 class TrackedIntervalList : public IntervalList<IV> {
 public:
@@ -822,6 +832,13 @@ public:
     }
     /// bbport BB_LAYER_MEMORY: [addr, addr + size) whole in one VRAM mirror.
     [[nodiscard]] bool IsInVramLayer(VAddr bine_addr, u64 bine_size) const;
+    /// Queues loaded, trap-armable blocks (and split valid mirrors) of a D1 read-only VB/IB range
+    /// for promotion/coalescing on the submission thread (BB_DGPU_PROMOTE_VB_MIRRORS).
+    void QueueD1ReadPromotion(VAddr bine_addr, u64 bine_size);
+    /// Drains pending CPU write traps on the GPU thread before D1 span validation/execution.
+    [[nodiscard]] bool LayerHasPendingTrapsForD1() const noexcept;
+    void LayerProcessTrapsForD1();
+    [[nodiscard]] bool IsSchedulerTickFree(u64 bine_tick) const noexcept;
 
 private:
     struct ArenaBinds final {
@@ -1173,7 +1190,7 @@ private:
     /// The domain holding blocks [first, end) whole: its blocks [lo, hi) (edges rounded in).
     std::optional<std::pair<u64, u64>> LayerDomainOf(u64 bine_first, u64 bine_end);
     /// BB_LAYER_DOMAINS: mirrors over [first, end), all of it valid in VRAM, merged into one.
-    bool LayerMergeAcross(u64 bine_first, u64 bine_end);
+    bool LayerMergeAcross(u64 bine_first, u64 bine_end, bool bine_forceMerge = false);
     /// LayerPromoteRun for a run within one domain at most.
     u64 LayerPromoteOne(u64 bine_first, u64 bine_end, bool bine_domainsOn);
     /// LayerPromoteRun's second half: the run [first, end) into a mirror over [lo, hi) made of
@@ -1299,6 +1316,11 @@ private:
     /// The same question without copying anything (the caller drains its pipe before the sync).
     [[nodiscard]] bool LayerCpuReadPending(VAddr bine_address, u64 bine_size);
     std::atomic<u64> layer_read_trap_stale{0}; ///< recording thread hits on unsubmitted GPU data
+    std::mutex d1_promote_mutex;
+    IntervalList<> d1_promote_blocks;
+    std::vector<std::pair<u64, u64>> d1_merge_ranges;
+    std::atomic<bool> d1_promote_pending{false};
+    std::array<std::atomic<u64>, 512> d1_promote_memo{};
     /// Statistics: (2) GPU-modified bytes a copy-back had to leave marked; (5) demotions whose
     /// copies were not submitted yet (could not be waited for); (4) bytes copied back for CPU
     /// readers, and reads that could not be (unsubmitted GPU data).

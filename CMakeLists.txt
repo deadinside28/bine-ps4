@@ -815,6 +815,17 @@ if (_bine_ps4_full_engine)
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim)
     add_test(NAME compute-dispatch-cache-test COMMAND compute-dispatch-cache-test)
 
+    add_executable(task2-dgpu-200fps-test
+        tests/test_task2_dgpu_120_to_200fps.cpp
+        gpu/render/compute_dispatch_cache.cpp)
+    target_compile_definitions(task2-dgpu-200fps-test PRIVATE
+        BINE_COMPUTE_CACHE_STANDALONE_TEST)
+    target_compile_options(task2-dgpu-200fps-test PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-value)
+    target_include_directories(task2-dgpu-200fps-test PRIVATE
+        ${BB_PS4_DIAGNOSTIC_INCLUDES} . gpu gpu/shim gpu/third_party/half/include)
+    target_link_libraries(task2-dgpu-200fps-test PRIVATE fmt::fmt bine::core Threads::Threads)
+    add_test(NAME task2-dgpu-200fps-test COMMAND task2-dgpu-200fps-test)
+
     add_executable(gnm-dcb-replace-test
         tests/test_gnm_dcb_replace.cpp
         tests/test_gpu_runtime_stubs.cpp)
@@ -899,8 +910,6 @@ if (_bine_ps4_full_engine)
     target_include_directories(v2-ready-dgpu-coherence-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(v2-ready-dgpu-coherence-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME v2-ready-dgpu-coherence-test COMMAND v2-ready-dgpu-coherence-test)
-    set_tests_properties(v2-ready-dgpu-coherence-test PROPERTIES
-        ENVIRONMENT "BB_GAME_VK_DIRECT_READ_VB_MIRRORS=1")
 endif()
 
 add_executable(task1-sys-sync-zerocp-test
@@ -1226,3 +1235,15 @@ else()
         Boost::headers fmt::fmt Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 endif()
 add_test(NAME wave9c-submit-latency-and-dedup-test COMMAND wave9c-submit-latency-and-dedup-test)
+
+if (TARGET bbgpu)
+    add_executable(dgpu-200fps-fixes-test
+        tests/test_dgpu_200fps_fixes.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(dgpu-200fps-fixes-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(dgpu-200fps-fixes-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(dgpu-200fps-fixes-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME dgpu-200fps-fixes-test COMMAND dgpu-200fps-fixes-test)
+endif()

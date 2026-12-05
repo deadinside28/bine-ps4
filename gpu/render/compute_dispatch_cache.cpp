@@ -215,12 +215,109 @@ bool EvaluateComputeSpecWitness(const ComputeSpecWitnessDesc& desc, std::span<co
     return true;
 }
 
+u32 CompactCopyControlWords(const CopyControlWord* ctl, u32 groups,
+                            std::vector<CopyControlWord>& out_compacted) noexcept {
+    out_compacted.clear();
+    if (ctl == nullptr || groups <= 1) {
+        return groups;
+    }
+    static constexpr u32 kTableSize = 128;
+    static constexpr u32 kTableMask = kTableSize - 1u;
+    static constexpr u32 kMaxProbe = 4;
+    std::array<u32, kTableSize> table_idx{};
+    std::array<u8, kTableSize> table_occ{};
+
+    auto word_eq = [](const CopyControlWord& a, const CopyControlWord& b) noexcept {
+        return a.dst_idx == b.dst_idx && a.src_idx == b.src_idx && a.end == b.end;
+    };
+    auto word_hash = [](const CopyControlWord& w) noexcept -> u32 {
+        u64 h = (u64(w.dst_idx) << 32) | u64(w.src_idx);
+        h ^= u64(w.end) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDull;
+        return static_cast<u32>(h >> 32);
+    };
+
+    u32 first_dup = groups;
+    for (u32 i = 0; i < groups; ++i) {
+        const CopyControlWord w = ctl[i];
+        if (i > 0 && word_eq(w, ctl[i - 1])) {
+            first_dup = i;
+            break;
+        }
+        const u32 base = word_hash(w) & kTableMask;
+        bool dup = false;
+        u32 ins = ~0u;
+        for (u32 p = 0; p < kMaxProbe; ++p) {
+            const u32 slot = (base + p) & kTableMask;
+            if (!table_occ[slot]) {
+                if (ins == ~0u) {
+                    ins = slot;
+                }
+                break;
+            }
+            if (word_eq(w, ctl[table_idx[slot]])) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            first_dup = i;
+            break;
+        }
+        const u32 target = ins != ~0u ? ins : base;
+        table_occ[target] = 1u;
+        table_idx[target] = i;
+    }
+
+    if (first_dup >= groups) {
+        return groups;
+    }
+
+    out_compacted.reserve(groups);
+    out_compacted.insert(out_compacted.end(), ctl, ctl + first_dup);
+    for (u32 i = first_dup + 1; i < groups; ++i) {
+        const CopyControlWord w = ctl[i];
+        if (word_eq(w, out_compacted.back())) {
+            continue;
+        }
+        const u32 base = word_hash(w) & kTableMask;
+        bool dup = false;
+        u32 ins = ~0u;
+        for (u32 p = 0; p < kMaxProbe; ++p) {
+            const u32 slot = (base + p) & kTableMask;
+            if (!table_occ[slot]) {
+                if (ins == ~0u) {
+                    ins = slot;
+                }
+                break;
+            }
+            if (word_eq(w, ctl[table_idx[slot]])) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        const u32 target = ins != ~0u ? ins : base;
+        table_occ[target] = 1u;
+        table_idx[target] = i;
+        out_compacted.push_back(w);
+    }
+    if (out_compacted.size() >= groups) {
+        out_compacted.clear();
+        return groups;
+    }
+    return static_cast<u32>(out_compacted.size());
+}
+
 bool ExtractCopyShaderSummaryRaw(const CopyControlWord* ctl, u32 groups, u64 src_base,
                                  u64 src_stride, u64 dst_base, u64 dst_stride, u64 dest_gap,
                                  u64 paged_gap, bool want_writes, bool want_paged,
                                  CopyRangeList& out_writes, CopyRangeList& out_src_ranges,
                                  CopyRangeList& out_dst_ranges,
-                                 CopySummaryScratch& scratch) noexcept {
+                                 CopySummaryScratch& scratch, bool dedup_ctl) noexcept {
     if (ctl == nullptr || groups == 0) {
         return false;
     }
@@ -231,6 +328,14 @@ bool ExtractCopyShaderSummaryRaw(const CopyControlWord* ctl, u32 groups, u64 src
     }
     scratch.raw_src.clear();
     scratch.raw_dst.clear();
+    scratch.compacted_ctl.clear();
+    if (dedup_ctl) {
+        const u32 kept = CompactCopyControlWords(ctl, groups, scratch.compacted_ctl);
+        if (!scratch.compacted_ctl.empty()) {
+            ctl = scratch.compacted_ctl.data();
+            groups = kept;
+        }
+    }
     out_writes.clear();
     out_src_ranges.clear();
     out_dst_ranges.clear();

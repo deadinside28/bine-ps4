@@ -20,6 +20,7 @@
 #include "upscale/vk_scene_resolution.h"
 #include "vulkan/instance.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 
 namespace Vulkan {
 
@@ -211,12 +212,21 @@ bool Runtime::PagedReadNeedsBarrier(VAddr address, u64 size) const {
 void Runtime::AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
     B().copy_batch.Reset();
     B().pending_stages |= stage;
-    if (access & AccessBit::eShaderRead) {
+    if (access & (AccessBit::eShaderRead | AccessBit::eUniformRead)) {
         B().global_read = true;
+        B().non_ready_global_read = true;
     }
     if (access & AccessBit::eShaderWrite) {
         B().pending_writes |= AccessBit::eShaderWrite;
         B().global_write = true;
+    }
+}
+
+void Runtime::AccessReadyRead(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+    B().copy_batch.Reset();
+    B().pending_stages |= stage;
+    if (access & (AccessBit::eShaderRead | AccessBit::eUniformRead)) {
+        B().global_read = true;
     }
 }
 
@@ -317,6 +327,7 @@ void Runtime::FlushBarriers() {
     B().guest_reads.Clear();
     B().global_write = false;
     B().global_read = false;
+    B().non_ready_global_read = false;
     B().unknown_write = false;
     B().copy_batch.Reset();
 }
@@ -337,6 +348,18 @@ bool Runtime::Transit(VideoCore::Image* target, vk::ImageLayout new_layout,
     const size_t prev_count = barriers.size();
     target->GetBarriers(barriers, new_layout, dst_access_mask, dst_stage_mask, sub_range);
     const bool added = barriers.size() != prev_count;
+    if (V2Ready::DccBarrierFixEnabled() && target != nullptr && target->self_id &&
+        VideoCore::Image::tls_shadows == nullptr) {
+        const auto ro_layout = target->info.props.is_depth
+                                   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                   : vk::ImageLayout::eShaderReadOnlyOptimal;
+        constexpr vk::AccessFlags2 kWriteBits =
+            AccessBit::eMemoryWrite | AccessBit::eShaderWrite | AccessBit::eTransferWrite |
+            AccessBit::eColorAttachmentWrite | AccessBit::eDepthStencilAttachmentWrite;
+        if (new_layout != ro_layout || (dst_access_mask & kWriteBits) != vk::AccessFlags2{}) {
+            V2Ready::NoteWrittenTarget(target->self_id, target->image_uid);
+        }
+    }
     if (added && SettledCensus::Enabled()) {
         SettledCensus::OnTransit();
     }
@@ -432,7 +455,8 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* source, const VideoCore::Buffe
 }
 
 bool Runtime::PreludePassCurrent() {
-    if (!Scheduler::PassPreludeEnabled() || !scheduler.PreludeOpen() || tls_barriers != nullptr) {
+    if (!(Scheduler::PassPreludeEnabled() || Scheduler::CopyShaderPreludeEnabled()) ||
+        !scheduler.PreludeOpen() || tls_barriers != nullptr) {
         return false;
     }
     if (const u64 serial = scheduler.RenderPassSerial(); serial != prelude_pass_serial) {
@@ -1006,7 +1030,14 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         target->state.access_mask = Accesses;
         target->state.pl_stage = Stages;
     }
+    const bool changed = (backing != target);
     backing = target;
+    if (changed) {
+        VideoCore::BumpImageStateEpoch();
+        if (V2Ready::DccBarrierFixEnabled() && image->self_id) {
+            V2Ready::NoteImageModified(image->self_id);
+        }
+    }
 }
 
 bool Runtime::EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags add_usage,
@@ -1142,6 +1173,9 @@ bool Runtime::EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags ad
     image->usage_flags = new_usage;
     backing = target;
     VideoCore::BumpImageStateEpoch();
+    if (V2Ready::DccBarrierFixEnabled() && image->self_id) {
+        V2Ready::NoteImageModified(image->self_id);
+    }
     return true;
 }
 
@@ -1150,10 +1184,15 @@ bool Runtime::EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags ad
 namespace Vulkan {
 
 bool Runtime::TakePreludeGuest(GuestRanges writes, GuestRanges reads,
-                               std::span<const PreludeRange> buffers) {
+                               std::span<const PreludeRange> buffers,
+                               bool allow_ready_global_read,
+                               CopyShaderBatch::Range ctl_read) {
     // Paged accesses of unknown range, or a write not known by the game's address, since the
-    // last barrier: any of them may be one of these ranges.
-    if (!PreludePassCurrent() || B().global_write || B().global_read || B().unknown_write) {
+    // last barrier: any of them may be one of these ranges. When `allow_ready_global_read` is
+    // true, the caller already verified V2Ready/D1 reads via V2ReadyReads::NewestOver.
+    const bool blocked_global_read =
+        B().global_read && (!allow_ready_global_read || B().non_ready_global_read);
+    if (!PreludePassCurrent() || B().global_write || blocked_global_read || B().unknown_write) {
         return false;
     }
     const auto in = [](const std::vector<std::pair<u64, u64>>& list, u64 address, u64 size) {
@@ -1179,6 +1218,12 @@ bool Runtime::TakePreludeGuest(GuestRanges writes, GuestRanges reads,
             return false;
         }
     }
+    if (ctl_read.second != 0 &&
+        (B().guest_writes.Overlaps(0, ctl_read.first, ctl_read.first + ctl_read.second - 1,
+                                   AccessTracker::Kind::Write) ||
+         in(prelude_guest_writes, ctl_read.first, ctl_read.second))) {
+        return false;
+    }
     for (const auto& range : buffers) {
         if (range.buffer != nullptr &&
             (range.write ? IsBufferAccessed(range.buffer, range.offset, range.size, true) ||
@@ -1193,6 +1238,9 @@ bool Runtime::TakePreludeGuest(GuestRanges writes, GuestRanges reads,
     }
     for (const auto& [address, size] : reads) {
         prelude_guest_reads.emplace_back(address, size);
+    }
+    if (ctl_read.second != 0) {
+        prelude_guest_reads.emplace_back(ctl_read.first, ctl_read.second);
     }
     for (const auto& range : buffers) {
         if (range.buffer != nullptr) {

@@ -34,6 +34,7 @@
 #include "render/v2_cost.h"
 #include "render/v2_flat_stats.h"
 #include "render/v2_material_memo.h"
+#include "render/v2_ready.h"
 #include "render/v2_set_skip.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/sampler_edits.h"
@@ -962,6 +963,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         ro_layout, vk::AccessFlagBits2::eShaderRead,
                         vk::PipelineStageFlagBits2::eAllCommands);
                     if (!state_ok || img_content.resident_level != 0 || img.scene_proxy ||
+                        (V2Ready::DccBarrierFixEnabled() && img.backing != cached.backing) ||
                         img_bind.force_general || img_bind.is_target ||
                         img.MaybePromptIcon() || img_content.prompt_atlas ||
                         img_content.prompt_icon || upscaler->RedirectsSampled(resolved_id) ||
@@ -1498,6 +1500,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         VideoCore::TextureCache::ViewMemo view_memo{};
         const bool reuse_view = from_memo;
         vk::ImageView resolved_vk_view{};
+        VideoCore::ImageViewId fallback_view_id{};
         const VideoCore::ImageViewInfo* resolved_view_info = nullptr;
         if (reuse_view) {
             resolved_vk_view = image_memo.cached_view;
@@ -1508,6 +1511,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             if (find_memo != &view_memo) {
                 view_memo = *find_memo;
             }
+            fallback_view_id = view.self_id;
             resolved_vk_view = *view.image_view;
             resolved_view_info = &view.info;
         }
@@ -1667,7 +1671,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 const u64 material_size = material_raw.info.guest_size;
                 material_images[material_image_count++] = {
                     raw_image_id, image_id, material_address, material_size,
-                    texture_cache.RangeGeneration(material_address, material_size)};
+                    texture_cache.RangeGeneration(material_address, material_size),
+                    image.backing};
             }
         }
         if (can_populate_set) {
@@ -1696,8 +1701,11 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             // The generator stored the set-1 class with the descriptor: the module's image type
             // (dimension, arrayed, depth, sampled type) is module state, not the plan's usage.
             const auto kind = Shader::AbiV2::BindlessImageKind(resource.bindless_kind);
-            const VideoCore::ImageViewId bound_view_id =
+            VideoCore::ImageViewId bound_view_id =
                 reuse_view ? image_memo.view.view_id : view_memo.view_id;
+            if (!bound_view_id && V2Ready::PartialTexFixEnabled()) {
+                bound_view_id = fallback_view_id;
+            }
             const bool external_view = choice.overridden || used_proxy;
             const u64 cur_rel_epoch = Bindless::ReleaseEpoch();
             bool created = false;

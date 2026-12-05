@@ -7,6 +7,7 @@
 #include "textures/image_spares.h"
 #include "shim/bb_env.h"
 #include "render/runtime.h"
+#include "render/v2_ready.h"
 #include "render/gcn_to_vk.h"
 #include "common/assert.h"
 #include "bbport_toggles.h"
@@ -32,9 +33,13 @@ namespace {
 
 [[nodiscard]] bool TransitionRequired(const Image::State& current, vk::ImageLayout next_layout,
                                       vk::AccessFlags2 next_access) noexcept {
-    constexpr vk::AccessFlags2 write_bits = vk::AccessFlagBits2::eMemoryWrite |
-                                            vk::AccessFlagBits2::eShaderWrite |
-                                            vk::AccessFlagBits2::eTransferWrite;
+    vk::AccessFlags2 write_bits = vk::AccessFlagBits2::eMemoryWrite |
+                                  vk::AccessFlagBits2::eShaderWrite |
+                                  vk::AccessFlagBits2::eTransferWrite;
+    if (Vulkan::V2Ready::DccBarrierFixEnabled()) {
+        write_bits |= vk::AccessFlagBits2::eColorAttachmentWrite |
+                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+    }
     const bool has_pending_write = (current.access_mask & write_bits) != vk::AccessFlags2{};
     return has_pending_write || current.access_mask != next_access || current.layout != next_layout;
 }
@@ -232,6 +237,7 @@ ImageView& LookupOrInsertView(const Vulkan::Instance& vk_instance,
         return pool[ids[cached_idx]];
     }
     const ImageViewId id = pool.insert(vk_instance, key, owner);
+    pool[id].self_id = id;
     infos.push_back(key);
     ids.push_back(id);
     cached_idx = static_cast<u32>(ids.size() - 1);
@@ -529,16 +535,10 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& rt,
     image_uid = next_uid.Next();
     ASSERT(info.resources.levels <= Content().mip_hashes.size());
 
-    static const int dcc_rt_env = []() -> int {
-        const char* v = bb_env("BB_IMAGE_DCC_RT");
-        if (v == nullptr || v[0] == '\0') {
-            return -1;
-        }
-        return bb_env_off("BB_IMAGE_DCC_RT") ? 0 : 1;
-    }();
-    // Off unless explicitly asked for. A written DCC colour target sampled through a descriptor
-    // (the v2 Ready path) is never resolved by RADV, so RDNA3 reads its 8x8 compressed blocks.
-    const bool enable_dcc_rt = dcc_rt_env > 0;
+    // Keep BB_IMAGE_DCC_RT off by default unless explicitly opted in (=1 or game profile
+    // default): on RDNA3 multi-MRT + compute workloads, CB DCC transitions and storage/mutable
+    // backing promotions outweigh bandwidth savings unless explicitly requested.
+    const bool enable_dcc_rt = bb_env_on("BB_IMAGE_DCC_RT") != 0;
     const bool has_feedback = instance.IsAttachmentFeedbackLoopLayoutSupported();
     usage_flags = ComputeImageUsage(info, has_feedback, enable_dcc_rt);
     format_features = DeriveRequiredFeatures(usage_flags);

@@ -242,6 +242,11 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 /// their BindingState().is_target bit is still set so PublishReadyResources skips no-op
 /// re-publications until the target is no longer active.
 [[nodiscard]] bool DeferActiveTargetsEnabled() noexcept;
+[[nodiscard]] bool IsMirrorSettledOrGpuModified(VAddr va, u64 size, u64 ready_tick) noexcept;
+[[nodiscard]] bool ResolveDccBarrierFixEnabled(const char* dcc_fix_env, bool dcc_rt_on) noexcept;
+[[nodiscard]] bool DccBarrierFixEnabled() noexcept;
+[[nodiscard]] bool PartialTexFixEnabled() noexcept;
+[[nodiscard]] u64 ImageRebindGeneration() noexcept;
 
 /// Collects previously registered image slots whose backing image was marked written or modified.
 /// When `is_active_target` is supplied and DeferActiveTargetsEnabled() is true, written targets

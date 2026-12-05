@@ -349,6 +349,59 @@ void TextureCache::UploadImageLevels(Image& image, u32 first_level,
     ReportPartialUploads();
 }
 
+void TextureCache::EnqueuePartialUploadLocked(ImageId image_id) {
+    if (!image_id) {
+        return;
+    }
+    if (std::ranges::find(partial_upload_ids_, image_id) == partial_upload_ids_.end()) {
+        partial_upload_ids_.push_back(image_id);
+    }
+    has_partial_uploads_.store(true, std::memory_order_release);
+}
+
+void TextureCache::PumpPartialUploads() {
+    if (!has_partial_uploads_.load(std::memory_order_acquire) ||
+        !Vulkan::V2Ready::PartialTexFixEnabled() || scheduler.InSecondary()) {
+        return;
+    }
+    std::scoped_lock lk{mutex};
+    if (partial_upload_ids_.empty()) {
+        has_partial_uploads_.store(false, std::memory_order_release);
+        return;
+    }
+    upload_budget.Roll();
+    if (UploadBudgetBytes() != 0 && upload_budget.Remaining() == 0) {
+        return;
+    }
+    std::vector<ImageId> batch;
+    batch.swap(partial_upload_ids_);
+    for (const ImageId id : batch) {
+        if (!id || !slot_images.is_allocated(id)) {
+            continue;
+        }
+        Image& img = slot_images[id];
+        if (img.HasReplacement() || img.Content().resident_level == 0) {
+            continue;
+        }
+        if (UploadBudgetBytes() != 0 && upload_budget.Remaining() == 0) {
+            EnqueuePartialUploadLocked(id);
+            continue;
+        }
+        const u8 res_before = img.Content().resident_level;
+        TrackImage(id);
+        TouchImage(img);
+        WatchImage(img, "partial mip pump");
+        RefreshImage(img, true);
+        if (img.Content().resident_level < res_before) {
+            SetDefinedContents(id, true);
+        }
+        if (img.Content().resident_level != 0 && !img.HasReplacement()) {
+            EnqueuePartialUploadLocked(id);
+        }
+    }
+    has_partial_uploads_.store(!partial_upload_ids_.empty(), std::memory_order_release);
+}
+
 void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
     // holds the cache lock (one lock: two locks taken in either order deadlocked).
@@ -360,6 +413,9 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     // The rest of a partial upload (the guest's copy unchanged since).
     if (False(image.Content().flags & ImageFlagBits::Dirty) && image.Content().resident_level != 0) {
         UploadRemainingLevels(image, partial_ok);
+        if (image.Content().resident_level != 0 && Vulkan::V2Ready::PartialTexFixEnabled()) {
+            EnqueuePartialUploadLocked(image.self_id);
+        }
         return;
     }
     if (False(image.Content().flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
@@ -459,6 +515,9 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
         }
         partial_started.fetch_add(1, std::memory_order_relaxed);
         partial_deferred_bytes.fetch_add(deferred, std::memory_order_relaxed);
+        if (Vulkan::V2Ready::PartialTexFixEnabled()) {
+            EnqueuePartialUploadLocked(image.self_id);
+        }
         ReportPartialUploads();
     }
     if ((first != 0) != was_partial) {

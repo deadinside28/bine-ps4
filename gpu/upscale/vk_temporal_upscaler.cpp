@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "upscale/vk_temporal_upscaler.h"
 #include "shim/bb_env.h"
+#include "render/v2_ready.h"
 #include "render/vk_gpu_profiler.h"
 #include "upscale/motion_history.h"
 #include "upscale/vk_scene_resolution.h"
@@ -766,11 +767,19 @@ void TemporalUpscaler::RunScaled() {
         source_width = w;
         source_height = h;
     } else {
+        const bool spatial_in = BbSettings::IsSpatial(BbSettings::Get().upscaler);
+        const bool custom_general_color =
+            UseFsr4() || UseDlss() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa ||
+            spatial_in;
+        const auto color_read_layout =
+            (!custom_general_color && V2Ready::DccBarrierFixEnabled())
+                ? vk::ImageLayout::eShaderReadOnlyOptimal
+                : vk::ImageLayout::eGeneral;
         depth_view = CachedView(depth, depth_format, vk::ImageAspectFlagBits::eDepth);
         color_view = CachedView(color, color.info.pixel_format, vk::ImageAspectFlagBits::eColor);
         runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
-        runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+        runtime.Transit(&color, color_read_layout, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.FlushBarriers();
     }

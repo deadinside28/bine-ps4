@@ -281,7 +281,19 @@ void OcclusionQueries::Resolve() {
                                                 vk::QueryResultFlagBits::eWait);
             }
         }
-        FullBarrier(cmdbuf);
+        if (!bb_env_off("BB_OCCLUSION_NARROW_BARRIERS")) {
+            const vk::MemoryBarrier2 pre_bar{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy |
+                                vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eShaderWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &pre_bar});
+        } else {
+            FullBarrier(cmdbuf);
+        }
         const std::array<vk::DescriptorBufferInfo, 4> infos{{
             {results->Handle(), 0, NumSlots * sizeof(u64)},
             {total->Handle(), 0, 8},
@@ -301,7 +313,22 @@ void OcclusionQueries::Resolve() {
         cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
                              &push);
         cmdbuf.dispatch(1, 1, 1);
-        FullBarrier(cmdbuf);
+        if (!bb_env_off("BB_OCCLUSION_NARROW_BARRIERS")) {
+            const vk::MemoryBarrier2 post_bar{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                                vk::PipelineStageFlagBits2::eDrawIndirect |
+                                vk::PipelineStageFlagBits2::eAllGraphics |
+                                vk::PipelineStageFlagBits2::eHost,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eIndirectCommandRead |
+                                 vk::AccessFlagBits2::eHostRead,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &post_bar});
+        } else {
+            FullBarrier(cmdbuf);
+        }
     });
     resolved = ended;
     pending.clear();
@@ -472,8 +499,11 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
     // only flushes outside a render pass would then grow for a whole pass and resolve dozens of
     // queries where one is read. A pass kept open for executeCommands holds nothing the resolve
     // needs: end it, add the segments up, and let the next span reopen it.
-    if (pending.size() >= 64 &&
-        (!scheduler.IsRendering() || scheduler.PassIsSecondaryContents())) {
+    static const bool keep_mixed_pass = !bb_env_off("BB_OCCLUSION_KEEP_MIXED_PASS");
+    const bool can_break_open_pass =
+        scheduler.PassIsSecondaryContents() &&
+        (!keep_mixed_pass || !scheduler.PassIsInlineContents() || pending.size() >= 512);
+    if (pending.size() >= 64 && (!scheduler.IsRendering() || can_break_open_pass)) {
         if (scheduler.IsRendering()) {
             scheduler.EndRendering();
         }

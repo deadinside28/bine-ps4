@@ -1354,6 +1354,22 @@ bool GpuVbHwEnabled() noexcept {
     return on;
 }
 
+bool ReadVbMirrorsEnabled() noexcept {
+    if (!GpuVbHwEnabled() || Detail::g_instance == nullptr) {
+        return bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
+    }
+    return VideoCore::DeviceClassEnvOn("BB_GAME_VK_DIRECT_READ_VB_MIRRORS",
+                                       Detail::g_instance->IsIntegrated());
+}
+
+bool ReadIbMirrorsEnabled() noexcept {
+    if (!GpuVbIbEnabled() || Detail::g_instance == nullptr) {
+        return bb_env_on("BB_GAME_VK_DIRECT_READ_IB_MIRRORS");
+    }
+    return VideoCore::DeviceClassEnvOn("BB_GAME_VK_DIRECT_READ_IB_MIRRORS",
+                                       Detail::g_instance->IsIntegrated());
+}
+
 bool TryResolveMirrorBufferForTest(u64 va, u64 size, vk::Buffer& out_buffer, u64& out_offset,
                                    u64& out_valid_version) noexcept {
     vk::DeviceSize offset = 0;

@@ -157,9 +157,18 @@ static_assert(sizeof(CopyControlWord) == 12);
 struct CopySummaryScratch {
     CopyRangeList raw_src;
     CopyRangeList raw_dst;
+    std::vector<CopyControlWord> compacted_ctl;
     bool last_src_monotonic = false;
     bool last_dst_monotonic = false;
 };
+
+/// Deduplicates exact-duplicate `CopyControlWord` entries (including FD4 ring tail padding in
+/// 1024-group dispatches) using a stack-local open-addressed table. Populates `out_compacted`
+/// only when `kept < groups`; clears `out_compacted` and returns `groups` when all entries are
+/// distinct.
+[[nodiscard]] u32 CompactCopyControlWords(
+    const CopyControlWord* ctl, u32 groups,
+    std::vector<CopyControlWord>& out_compacted) noexcept;
 
 /// Single-pass extraction of copy-shader destination write ranges (`dest_gap`), source paged
 /// ranges (`paged_gap`), and destination paged ranges (`paged_gap`). Takes an O(N) sort-free
@@ -168,7 +177,7 @@ struct CopySummaryScratch {
     const CopyControlWord* ctl, u32 groups, u64 src_base, u64 src_stride, u64 dst_base,
     u64 dst_stride, u64 dest_gap, u64 paged_gap, bool want_writes, bool want_paged,
     CopyRangeList& out_writes, CopyRangeList& out_src_ranges, CopyRangeList& out_dst_ranges,
-    CopySummaryScratch& scratch) noexcept;
+    CopySummaryScratch& scratch, bool dedup_ctl = false) noexcept;
 
 // ---------------------------------------------------------------------------
 // 4. CS User-Data Dirty Tracking (0x2E40..0x2E4F)

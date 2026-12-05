@@ -247,6 +247,45 @@ bool Scheduler::MixedPasses() const noexcept {
            instance.HasMaintenance7();
 }
 
+bool Scheduler::KeepUnusedColorPassEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_SCHED_KEEP_UNUSED_COLOR_PASS");
+    return on;
+}
+
+bool Scheduler::HasOpenWritableColorPassWithDepth(vk::ImageView depth_view) const noexcept {
+    if (!KeepUnusedColorPassEnabled() || !S().is_rendering || S().secondary ||
+        !S().pass_inline_contents || !depth_view || !instance.HasDynamicRenderingUnusedAttachments()) {
+        return false;
+    }
+    const RenderState& cur = S().render_state;
+    if (cur.num_color_attachments == 0 || cur.depth_stencil_attachment.image_view != depth_view) {
+        return false;
+    }
+    bool any_live_color = false;
+    for (u32 i = 0; i < cur.num_color_attachments; ++i) {
+        if (cur.color_attachments[i].image_view) {
+            any_live_color = true;
+            break;
+        }
+    }
+    if (!any_live_color) {
+        return false;
+    }
+    const vk::ImageLayout layout = cur.depth_stencil_attachment.image_layout;
+    return layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
+           layout == vk::ImageLayout::eDepthAttachmentOptimal;
+}
+
+bool Scheduler::CanKeepOpenColorPassForDepthOnly(const RenderState& new_state) const noexcept {
+    if (!KeepUnusedColorPassEnabled() || !S().is_rendering || S().secondary ||
+        !S().pass_inline_contents || !instance.HasDynamicRenderingUnusedAttachments()) {
+        return false;
+    }
+    const bool allow_null_color_slots =
+        instance.IsDynamicColorWriteMaskSupported() && GameVkDirect::TmaskInPassEnabled();
+    return IsCompatibleUnusedColorDepthState(S().render_state, new_state, allow_null_color_slots);
+}
+
 void Scheduler::BeginRendering(const RenderState& state) {
     // VK_KHR_maintenance7 + BB_GAME_VK_DIRECT_MIXED_PASS: a game span's executeCommands may join
     // a pass opened by an inline draw (and the other way around) instead of breaking it. The
@@ -261,6 +300,9 @@ void Scheduler::BeginRendering(const RenderState& state) {
         }
         VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::PassBegin);
         S().secondary_abort = true;
+        return;
+    }
+    if (S().is_rendering && !S().next_pass_secondary && CanKeepOpenColorPassForDepthOnly(state)) {
         return;
     }
     if (S().is_rendering && SameOpenState(S().render_state, state)) {
@@ -419,11 +461,12 @@ void Scheduler::BeginRendering(const RenderState& state) {
         .pDepthAttachment = ds.has_depth ? &pass.depth : nullptr,
         .pStencilAttachment = ds.has_stencil ? &pass.stencil : nullptr,
     };
+    const bool any_prelude_enabled = PassPreludeEnabled() || CopyShaderPreludeEnabled();
     if (direct_submit_mode) {
-        direct_prelude_open = PassPreludeEnabled() && tls_stream == nullptr &&
+        direct_prelude_open = any_prelude_enabled && tls_stream == nullptr &&
                               direct_records_in_batch == 0 && active_direct_batch != nullptr &&
                               active_direct_batch->ordered_cbs.empty();
-    } else if (PassPreludeEnabled() && !workers.empty() && !direct_mode && tls_stream == nullptr &&
+    } else if (any_prelude_enabled && !workers.empty() && !direct_mode && tls_stream == nullptr &&
                !BbToggle::Disabled(BbToggle::ThreadedRecording)) {
         // BB_PASS_PRELUDE: a slot before vkCmdBeginRendering for what the pass cannot hold (deferred
         // recording on the main stream only: its chunks wait until the pass ends, KickRecording).
@@ -2379,7 +2422,7 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
     direct_submit_pool->EnqueueSubmit(submitted);
     {
         BB_SECTION(SubmitAlloc);
-        if (!SubmitCoalesceMultiEnabled() || PassPreludeEnabled()) {
+        if (!SubmitCoalesceMultiEnabled() || PassPreludeEnabled() || CopyShaderPreludeEnabled()) {
             active_direct_batch = direct_submit_pool->AcquireFreeBatch();
         }
         S().segment_bytes = 0;
@@ -2808,6 +2851,12 @@ namespace Vulkan {
 
 bool Scheduler::PassPreludeEnabled() {
     static const bool on = bb_env_on("BB_PASS_PRELUDE") != 0;
+    return on;
+}
+
+bool Scheduler::CopyShaderPreludeEnabled() {
+    // An open prelude defers recording handoff until the pass ends, even when no copy moves.
+    static const bool on = bb_env_on("BB_PASS_PRELUDE_COPY_SHADER") != 0;
     return on;
 }
 

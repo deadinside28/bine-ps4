@@ -48,6 +48,7 @@ struct V2MaterialImage {
     VAddr guest_address = 0;
     u64 guest_size = 0;
     u64 range_generation = 0;
+    const void* backing = nullptr;
 };
 
 /// The bundle of one stage at one material table state: the complete set-1 push block and the

@@ -338,6 +338,62 @@ bool BufferCache::IsInVramLayer(VAddr addr, u64 size) const {
     return Layer().Resolve(addr, size).kind == BbLayer::Resolution::Kind::Mirror;
 }
 
+void BufferCache::QueueD1ReadPromotion(VAddr addr, u64 size) {
+    if (!DeviceClassEnvOn("BB_DGPU_PROMOTE_VB_MIRRORS", instance.IsIntegrated())) {
+        return;
+    }
+    if (!LayerActive() || !GarlicInVramForLayer() || size == 0 || addr == 0 ||
+        size > (u64{256} << 20) || addr > ~u64{0} - size) {
+        return;
+    }
+    const u64 first = addr >> block_shift;
+    const u64 end = ((addr + size - 1) >> block_shift) + 1;
+    if (first >= end) {
+        return;
+    }
+    const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
+    const u64 gen = layer_generation.load(std::memory_order_relaxed);
+    const u64 sig = ((first * 0x9E3779B97F4A7C15ull) ^ (end * 0xC2B2AE3D27D4EB4Full) ^
+                     (gen * 0xBF58476D1CE4E5B9ull) ^ u64(second)) | 1ull;
+    auto& slot = d1_promote_memo[(sig >> 32) & (d1_promote_memo.size() - 1)];
+    if (slot.load(std::memory_order_relaxed) == sig) {
+        return;
+    }
+    slot.store(sig, std::memory_order_relaxed);
+
+    if (Layer().AllValid(first, end)) {
+        const auto mirrors = Layer().MirrorsIn(first << block_shift, end << block_shift);
+        if (mirrors.size() >= 2) {
+            std::scoped_lock lk{d1_promote_mutex};
+            if (d1_merge_ranges.size() < 256) {
+                d1_merge_ranges.emplace_back(first, end);
+                d1_promote_pending.store(true, std::memory_order_release);
+            }
+        }
+        return;
+    }
+
+    boost::container::small_vector<u64, 32> blocks_to_add;
+    for (u64 block = first; block < end; ++block) {
+        if (Layer().AnyValid(block, block + 1)) {
+            continue;
+        }
+        if (LayerEligible(block) && LayerTrapArmable(block)) {
+            blocks_to_add.push_back(block);
+        }
+    }
+    if (blocks_to_add.empty()) {
+        return;
+    }
+    {
+        std::scoped_lock lk{d1_promote_mutex};
+        for (const u64 block : blocks_to_add) {
+            d1_promote_blocks.Add({block, block + 1});
+        }
+        d1_promote_pending.store(true, std::memory_order_release);
+    }
+}
+
 
 void BufferCache::LayerMakeVolatile(const std::vector<u64>& blocks) {
     for (const u64 block : blocks) {
