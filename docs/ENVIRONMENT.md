@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (572)
+## Tuning (573)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -405,6 +405,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_NVIDIA_MAILBOX` | set: keep Mailbox presentation on NVIDIA Windows instead of FIFO |
 | `BB_NV_POWER` | =0: leave the NVIDIA driver profile of bb-probe.exe alone (Windows; by default its power management mode is set to prefer maximum performance unless the user chose one) |
 | `BB_OCCLUSION_INTERVALS` | =0: occlusion samples counted all the time, not only while a query is open |
+| `BB_OCCLUSION_KEEP_MIXED_PASS` | =0/1 (default 1): keep VK_KHR_maintenance7 mixed inline+secondary render passes open past 64 pending occlusion events (up to safety cap 512) instead of breaking active G-buffer passes; =0 flushes at 64 |
 | `BB_OCCLUSION_LABEL_ORDER` | =0: occlusion labels may go ahead |
 | `BB_OCCLUSION_NARROW_BARRIERS` | =0/1 (default 1): replace the two eAllCommands FullBarriers in OcclusionQueries::Resolve with narrow copy->compute and compute->indirect/host/compute barriers; =0 keeps FullBarrier |
 | `BB_OCCLUSION_QUERIES` | =0: a fixed occlusion result sequence instead of real queries |
@@ -484,7 +485,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
 | `BB_SCHED_CLEAR_NORM` | =0: keep an open render pass's clear flags in the scheduler's stored state (default: zeroed once the pass began, so a later identical state loads instead of clearing again) |
-| `BB_SCHED_KEEP_UNUSED_COLOR_PASS` | =0/1 (default 1): keep an open N-color dynamic render pass open across clear-free 0-color depth-testing draws when VK_EXT_dynamic_rendering_unused_attachments is supported, avoiding mid-G-buffer pass splits and synchronous occlusion resolves; =0 ends the color pass |
+| `BB_SCHED_KEEP_UNUSED_COLOR_PASS` | =0/1 (default 1): keep an open N-color dynamic render pass (and its writable depth layout) open across clear-free depth-only draws with 0 or unbound null-view color slots when VK_EXT_dynamic_rendering_unused_attachments is supported; =0 ends the color pass |
 | `BB_SEED_DIRTY_PAGES` | =0/1 (default 0, opt-in): copy only dirty 64-byte register cache lines on GameVkDirect seed-cache misses instead of full sizeof(Gcn::Regs) memcpy, with full reset on CLEAR_STATE or base epoch changes in the translation layer; =0 restores full memcpy |
 | `BB_SHADER_MERGE_LOAD_MS` | =N (default 64, 0: no per-frame merging): milliseconds a loading frame (draws/frame < 600) spends merging imported shader recipes |
 | `BB_SHADER_MERGE_MS` | =N (default 2, 0: no per-frame merging): milliseconds a frame in a level spends merging imported shader recipes |

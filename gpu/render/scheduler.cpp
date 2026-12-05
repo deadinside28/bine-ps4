@@ -258,10 +258,22 @@ bool Scheduler::HasOpenWritableColorPassWithDepth(vk::ImageView depth_view) cons
         return false;
     }
     const RenderState& cur = S().render_state;
-    return cur.num_color_attachments > 0 &&
-           cur.depth_stencil_attachment.image_view == depth_view &&
-           cur.depth_stencil_attachment.image_layout ==
-               vk::ImageLayout::eDepthStencilAttachmentOptimal;
+    if (cur.num_color_attachments == 0 || cur.depth_stencil_attachment.image_view != depth_view) {
+        return false;
+    }
+    bool any_live_color = false;
+    for (u32 i = 0; i < cur.num_color_attachments; ++i) {
+        if (cur.color_attachments[i].image_view) {
+            any_live_color = true;
+            break;
+        }
+    }
+    if (!any_live_color) {
+        return false;
+    }
+    const vk::ImageLayout layout = cur.depth_stencil_attachment.image_layout;
+    return layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
+           layout == vk::ImageLayout::eDepthAttachmentOptimal;
 }
 
 bool Scheduler::CanKeepOpenColorPassForDepthOnly(const RenderState& new_state) const noexcept {
@@ -269,19 +281,9 @@ bool Scheduler::CanKeepOpenColorPassForDepthOnly(const RenderState& new_state) c
         !S().pass_inline_contents || !instance.HasDynamicRenderingUnusedAttachments()) {
         return false;
     }
-    const RenderState& cur = S().render_state;
-    if (cur.num_color_attachments == 0 || new_state.num_color_attachments != 0 ||
-        cur.width != new_state.width || cur.height != new_state.height ||
-        cur.num_layers != new_state.num_layers) {
-        return false;
-    }
-    const RenderAttachment& cur_ds = cur.depth_stencil_attachment;
-    const RenderAttachment& new_ds = new_state.depth_stencil_attachment;
-    return cur_ds.image_view == new_ds.image_view &&
-           cur_ds.image_layout == new_ds.image_layout &&
-           cur_ds.has_depth == new_ds.has_depth &&
-           cur_ds.has_stencil == new_ds.has_stencil &&
-           new_ds.depth_clear == 0 && new_ds.stencil_clear == 0;
+    const bool allow_null_color_slots =
+        instance.IsDynamicColorWriteMaskSupported() && GameVkDirect::TmaskInPassEnabled();
+    return IsCompatibleUnusedColorDepthState(S().render_state, new_state, allow_null_color_slots);
 }
 
 void Scheduler::BeginRendering(const RenderState& state) {

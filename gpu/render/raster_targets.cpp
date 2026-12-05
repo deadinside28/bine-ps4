@@ -1406,11 +1406,23 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
         bine_isStencilClear) {
         V2Ready::NoteWrittenTarget(bine_imageId, bine_image.image_uid);
     }
-    const auto bine_layout = bine_storage ? (bine_hasStencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                                               : vk::ImageLayout::eDepthAttachmentOptimal)
-                        : bine_stencilWrite ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
-                        : bine_hasStencil   ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                        : vk::ImageLayout::eDepthReadOnlyOptimal;
+    const bool bine_noLiveColorViews = std::ranges::none_of(
+        std::span{bine_state.color_attachments}.first(bine_state.num_color_attachments),
+        [](const RenderAttachment& c) { return bool(c.image_view); });
+    const bool bine_keepOpenWritableDepth =
+        !bine_reduced && !bine_storage && !bine_stencilWrite && !bine_isDepthClear &&
+        !bine_isStencilClear && bine_noLiveColorViews && !bine_image.BindingState().is_bound &&
+        (bine_state.num_color_attachments == 0 ||
+         (instance.IsDynamicColorWriteMaskSupported() && GameVkDirect::TmaskInPassEnabled())) &&
+        scheduler.HasOpenWritableColorPassWithDepth(*bine_view.image_view);
+    const auto bine_layout = (bine_storage || bine_keepOpenWritableDepth)
+                                 ? (bine_hasStencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                                    : vk::ImageLayout::eDepthAttachmentOptimal)
+                                 : bine_stencilWrite
+                                       ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
+                                       : bine_hasStencil
+                                             ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                             : vk::ImageLayout::eDepthReadOnlyOptimal;
     if (!bine_reduced) {
         const vk::AccessFlags2 bine_depthAccess =
             (bine_isDepthClear || bine_isStencilClear)

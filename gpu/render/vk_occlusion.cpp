@@ -499,8 +499,11 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
     // only flushes outside a render pass would then grow for a whole pass and resolve dozens of
     // queries where one is read. A pass kept open for executeCommands holds nothing the resolve
     // needs: end it, add the segments up, and let the next span reopen it.
-    if (pending.size() >= 64 &&
-        (!scheduler.IsRendering() || scheduler.PassIsSecondaryContents())) {
+    static const bool keep_mixed_pass = !bb_env_off("BB_OCCLUSION_KEEP_MIXED_PASS");
+    const bool can_break_open_pass =
+        scheduler.PassIsSecondaryContents() &&
+        (!keep_mixed_pass || !scheduler.PassIsInlineContents() || pending.size() >= 512);
+    if (pending.size() >= 64 && (!scheduler.IsRendering() || can_break_open_pass)) {
         if (scheduler.IsRendering()) {
             scheduler.EndRendering();
         }
