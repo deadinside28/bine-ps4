@@ -68,21 +68,24 @@ using Shader::IR::Attribute;
 /// reads descriptors out of `Info::FlatUserData()` only, so those words are appended after the
 /// user-data registers and refilled at every `RefreshFlatBuf` by the generated walker below.
 struct TableRead {
-    u32 root = 0;   ///< user-data SGPR pair holding the 64-bit table pointer
-    u32 offset = 0; ///< byte offset of the dword in that table
-    u32 flat = 0;   ///< dword index in the flattened user data
+    u32 root = 0;       ///< user-data SGPR pair holding the 64-bit table pointer
+    u32 offset = 0;     ///< byte offset of the dword in that table (or SRT2 when nested)
+    u32 flat = 0;       ///< dword index in the flattened user data
+    bool nested = false;///< 2nd-level SRT: *(*(ud[root] + ptr_offset) + offset)
+    u32 ptr_offset = 0; ///< byte offset in SRT1 of the 64-bit SRT2 pointer
 };
 
 class TableReads {
 public:
     /// The flattened index of one table dword, shared by every descriptor that reads it.
-    u32 Slot(u32 root, u32 offset) {
+    u32 Slot(u32 root, u32 offset, bool nested = false, u32 ptr_offset = 0) {
         for (const TableRead& read : reads_) {
-            if (read.root == root && read.offset == offset) {
+            if (read.root == root && read.offset == offset && read.nested == nested &&
+                (!nested || read.ptr_offset == ptr_offset)) {
                 return read.flat;
             }
         }
-        reads_.push_back(TableRead{root, offset, next_});
+        reads_.push_back(TableRead{root, offset, next_, nested, nested ? ptr_offset : 0u});
         return next_++;
     }
 
@@ -119,7 +122,8 @@ template <typename Sharp>
             return false;
         }
         if (source.table) {
-            fetch.offsets[i] = Shader::SharpLocation(tables.Slot(source.root, source.offset));
+            fetch.offsets[i] = Shader::SharpLocation(
+                tables.Slot(source.root, source.offset, source.nested_table, source.ptr_offset));
         } else {
             // The tracer's roots and offsets address the flattened user data the same way the
             // old SharpFetch does: the SGPR of dword 0 plus the dword distance.
@@ -153,6 +157,11 @@ template <typename Sharp>
         code.mov(rdi, code.ptr[rdi + read.root * 4]);
         code.mov(r10, 0xFFFFFFFFFFFFull);
         code.and_(rdi, r10);
+        if (read.nested) {
+            code.mov(rdi, code.qword[rdi + read.ptr_offset]);
+            code.mov(r10, 0xFFFFFFFFFFFFull);
+            code.and_(rdi, r10);
+        }
         code.mov(r10d, code.dword[rdi + read.offset]);
         code.mov(code.dword[rsi + read.flat * 4], r10d);
         code.pop(rdi);

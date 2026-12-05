@@ -1035,7 +1035,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
         }
         for (const auto& w : ctx.set_writes) {
-            if (w.descriptorCount != 1 || w.pTexelBufferView != nullptr) {
+            if (w.descriptorCount != 1 || w.pTexelBufferView != nullptr ||
+                w.dstBinding == Shader::AbiV2::BdaPageTableBinding) {
                 writes_ok = false;
                 break;
             }

@@ -430,11 +430,17 @@ bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
     MakeRing(created->device_multi, instance, DeviceRowsMulti,
              ReadyGpuRowBytes(true, nested_srt), VideoCore::MemoryType::DeviceLocal,
              "v2 gpu prep multi rows");
+    // On discrete GPUs, Stream maps to uncached USWC ReBAR VRAM: keep CPU-built Ready rows in
+    // snooped HostCached system memory (matching D1's game_vk_prep_arena) while preserving
+    // Stream on integrated UMA (Steam Deck).
+    const VideoCore::MemoryType host_row_mem = instance.IsIntegrated()
+                                                   ? VideoCore::MemoryType::Stream
+                                                   : VideoCore::MemoryType::HostCached;
     MakeRing(created->host_single, instance, HostRowsSingle,
-             ReadyGpuRowBytes(false, nested_srt), VideoCore::MemoryType::Stream,
+             ReadyGpuRowBytes(false, nested_srt), host_row_mem,
              "v2 gpu prep host rows");
     MakeRing(created->host_multi, instance, HostRowsMulti,
-             ReadyGpuRowBytes(true, nested_srt), VideoCore::MemoryType::Stream,
+             ReadyGpuRowBytes(true, nested_srt), host_row_mem,
              "v2 gpu prep multi host rows");
     if (!created->plans->Valid() || !created->control->Valid() || !created->inputs.Valid() ||
         !created->device_single.Valid() || !created->device_multi.Valid() ||
@@ -1022,6 +1028,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
         after_stages = RowConsumerStages(stage_mask);
     }
     vk::AccessFlags2 after_access = vk::AccessFlagBits2::eShaderRead |
+                                    vk::AccessFlagBits2::eUniformRead |
                                     vk::AccessFlagBits2::eMemoryRead;
     if (verify) {
         // The host reads the verify counters and the reference row: make the dispatched writes
@@ -1118,6 +1125,7 @@ void GpuPrepFlushHostRow(u32 row_id, bool multistage) {
         return;
     }
     rows.buffer->Flush(u64(row_id) * rows.bytes, rows.bytes);
+    V2Ready::NoteHostWrite();
 }
 
 u64 GpuPrepRowBda(u64 rows_base, u32 row_id, bool multistage) noexcept {

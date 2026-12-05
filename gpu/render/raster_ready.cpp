@@ -520,9 +520,16 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
     if (data == nullptr) {
         return false;
     }
+    // Assemble the full row in cached stack memory before a single contiguous memcpy so we
+    // never issue partial writes or uncached readbacks (e.g. BuildFlatRow's pull.valid scan)
+    // against mapped GPU/WC memory.
     if (multistage) {
-        auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuMultiDrawRow*>(data);
-        std::memset(row, 0, sizeof(*row));
+        const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
+        const size_t row_bytes = Shader::AbiV2::ReadyGpuRowBytes(true, nested_srt);
+        alignas(64) std::array<u8, sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow) +
+                                       sizeof(Shader::AbiV2::ReadyFlatExtArgs)>
+            staging{};
+        auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuMultiDrawRow*>(staging.data());
         V2Ready::BuildMultiStageFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
                                          ctx.ready_aux_index, row->flat);
         row->vs_ud = push.vs_ud;
@@ -530,13 +537,17 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
         row->motion_param = push.motion_param;
+        std::memcpy(data, staging.data(), row_bytes);
     } else {
-        auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuDrawRow*>(data);
         const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
-        std::memset(row, 0, Shader::AbiV2::ReadyGpuRowBytes(false, nested_srt));
+        const size_t row_bytes = Shader::AbiV2::ReadyGpuRowBytes(false, nested_srt);
+        alignas(64) std::array<u8, sizeof(Shader::AbiV2::ReadyGpuDrawRow) +
+                                       sizeof(Shader::AbiV2::ReadyFlatExtArgs)>
+            staging{};
+        auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuDrawRow*>(staging.data());
         Shader::AbiV2::ReadyFlatExtArgs* ext =
             nested_srt ? reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(
-                             data + Shader::AbiV2::ReadyGpuRowExtOffset(false))
+                             staging.data() + Shader::AbiV2::ReadyGpuRowExtOffset(false))
                        : nullptr;
         (void)V2Ready::BuildFlatRow(buffer_cache, pipeline, push.vs_ud, push.ps_ud, row->flat,
                                     row->pull, true, ext);
@@ -545,6 +556,7 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
         row->motion_param = push.motion_param;
+        std::memcpy(data, staging.data(), row_bytes);
     }
     V2Ready::GpuPrepFlushHostRow(row_id, multistage);
     return true;

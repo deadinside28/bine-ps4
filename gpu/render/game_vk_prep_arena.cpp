@@ -388,6 +388,10 @@ void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoc
     if (!PrepArenaAvailable() || !HostPrepEnabled() || first_slot >= kPrepCapacity) {
         return;
     }
+    const u32 chunk_base = (first_slot / kPrepChunkSlots) * kPrepChunkSlots;
+    FlushRows(chunk_base, kPrepChunkSlots);
+    FlushMultiRows(chunk_base, kPrepChunkSlots);
+    V2Ready::NoteHostWrite();
     const u32 c = first_slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
     PrepChunkPool::Chunk& slot = me->pool.chunks[c];
@@ -455,10 +459,12 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
                 const u32 stride =
                     Shader::AbiV2::ReadyGpuRowBytes(true, ShaderV2::ReadyNestedSrtWanted());
                 me->multi_rows->Flush(u64(row_id) * stride, stride);
+                V2Ready::NoteHostWrite();
             }
         } else if (auto* row = RowPtr(slot); row != nullptr) {
             row->motion_param = motion_param;
             FlushRows(slot, 1);
+            V2Ready::NoteHostWrite();
         }
     } else {
         me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
@@ -668,6 +674,7 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
                         vk::PipelineStageFlagBits2::eFragmentShader |
                         vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eUniformRead |
                          vk::AccessFlagBits2::eShaderWrite,
     };
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
@@ -721,6 +728,7 @@ void EmitPrepBarrier(vk::CommandBuffer cmd) noexcept {
                         vk::PipelineStageFlagBits2::eFragmentShader |
                         vk::PipelineStageFlagBits2::eComputeShader,
         .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eUniformRead |
                          vk::AccessFlagBits2::eShaderWrite,
     };
     cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
@@ -844,6 +852,9 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         if (all_host_prepped) {
             if (host_prepped_chunks != 0) {
                 me->stat_chunks_skipped.fetch_add(host_prepped_chunks, std::memory_order_relaxed);
+                if (!V2Ready::DefaultFlatOnlyAllowed()) {
+                    V2Ready::NoteHostWrite();
+                }
             }
             return result;
         }
@@ -915,6 +926,9 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
                                                       invalidation_epoch, ready_set,
                                                       resolve_snapshot)) {
             me->stat_chunks_skipped.fetch_add(1, std::memory_order_relaxed);
+            if (!V2Ready::DefaultFlatOnlyAllowed()) {
+                V2Ready::NoteHostWrite();
+            }
             i = j;
             continue;
         }
@@ -929,6 +943,9 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
             if (slot.tick.load(std::memory_order_relaxed) == kRecordingTick &&
                 slot.host_prepped.load(std::memory_order_relaxed)) {
                 me->stat_chunks_skipped.fetch_add(1, std::memory_order_relaxed);
+                if (!V2Ready::DefaultFlatOnlyAllowed()) {
+                    V2Ready::NoteHostWrite();
+                }
             }
             i = j;
             continue;

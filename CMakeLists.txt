@@ -767,6 +767,15 @@ if (_bine_ps4_full_engine)
     target_link_libraries(v2-spirv-quality-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME v2-spirv-quality-test COMMAND v2-spirv-quality-test)
 
+    add_executable(v2-aux-and-info-test
+        tests/test_v2_aux_and_info.cpp tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(v2-aux-and-info-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(v2-aux-and-info-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(v2-aux-and-info-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME v2-aux-and-info-test COMMAND v2-aux-and-info-test)
+
     add_executable(dcb-dirty-row-cache-test
         tests/test_dcb_dirty_and_row_cache.cpp
         gpu/gcn/formats.cpp
@@ -880,6 +889,16 @@ if (_bine_ps4_full_engine)
     target_include_directories(task3-draw-fast-inline-push-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(task3-draw-fast-inline-push-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME task3-draw-fast-inline-push-test COMMAND task3-draw-fast-inline-push-test)
+
+    add_executable(v2-ready-dgpu-coherence-test
+        tests/test_v2_ready_dgpu_coherence.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(v2-ready-dgpu-coherence-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(v2-ready-dgpu-coherence-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(v2-ready-dgpu-coherence-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME v2-ready-dgpu-coherence-test COMMAND v2-ready-dgpu-coherence-test)
 endif()
 
 add_executable(task1-sys-sync-zerocp-test

@@ -19,6 +19,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_stage_info.h"
 #include "render/v2_vsharp_bind.h"
+#include "render/v2_bind_image.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
@@ -33,8 +34,19 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shader/v2/spirv/spirv_aux.h"
+
+// Declared at namespace scope, not inside the test's anonymous namespace: a nested
+// `namespace Vulkan` there would hide the real one from every check below it.
+namespace Vulkan::ShaderV2 {
+std::string FormatPairMissingModuleReason(bool vs_present, bool fs_present, bool vs_state_ok,
+                                          const std::string& vs_state_reason, u64 vs_key,
+                                          u64 vs_pgm_hash, bool fs_state_ok,
+                                          const std::string& fs_state_reason, u64 fs_key,
+                                          u64 fs_pgm_hash);
+} // namespace Vulkan::ShaderV2
 
 extern "C" {
 // test_gpu_runtime_stubs.cpp: the renderer tests have no guest process; a test installs the
@@ -352,7 +364,7 @@ constexpr u32 OpV_MBCNT_LO_U32_B32 = 35;
 constexpr u32 OpIMAGE_SAMPLE = 32;
 constexpr u32 OpIMAGE_STORE = 8;
 constexpr u32 OpV_CMPX_GT_F32 = 20;
-constexpr u32 OpV_CMP_EQ_U32 = 194;
+constexpr u32 OpV_CMPX_EQ_U32 = 210; // writes EXEC, so SSA DCE cannot drop the ballot
 constexpr u32 NullTarget = 9;
 constexpr u32 Position0Target = 12;
 constexpr u32 Param0Target = 32;
@@ -837,7 +849,7 @@ void TestComputeInfo() {
     std::memcpy(user_data.data(), &image, sizeof(image));
 
     std::vector<u32> code;
-    Append(code, Vopc(OpV_CMP_EQ_U32, 0, 1));           // VCC = v0 == v1, one subgroup ballot
+    Append(code, Vopc(OpV_CMPX_EQ_U32, 0, 1));          // EXEC/VCC = v0 == v1, one subgroup ballot
     Append(code, Vop2(OpV_MBCNT_LO_U32_B32, 0, 1, 2));  // v2 = mbcnt(v0, v1): lane id
     Append(code, Sopp(OpS_BARRIER));
     AppendWide(code, Mimg(OpIMAGE_STORE, 0xF, 4, 0, 0, 0)); // image_store v4, s[0:7]
@@ -904,6 +916,213 @@ void TestV2GenerateWaveSize() {
 /// `BB_V2_VSHARP_WRITABLE`: a store-only unformatted Hull (TCS) tess-factor V# lowers directly to
 /// gl_TessLevel* outputs, so `ShaderV2::Generate` elides its StorageBuffer descriptor, emits no
 /// set-0 binding, counts `elided_tcs_factors == 1`, and `StageNeedsStorageBuffers` stays false.
+
+/// Task 1: Pair module diagnostic propagation + null/unreadable formatted SRT V# + SamplerEditAnisoOffAtLod0.
+void TestTask1FragmentModuleAndNullFormattedVsharp() {
+    // 1a. Verify exact refusal propagation instead of anonymous missing_fragment_module / missing_vertex_module.
+    const u64 fake_vs_key = 0x1111222233334444ull;
+    const u64 fake_fs_key = 0x5555666677778888ull;
+    Vulkan::ShaderV2::NoteModuleRefusal(fake_fs_key, "buffer_form: test_detail");
+    const std::string fs_diag = Vulkan::ShaderV2::FormatPairMissingModuleReason(
+        /*vs_present=*/true, /*fs_present=*/false,
+        /*vs_state_ok=*/true, "", fake_vs_key, 0xABC01ull,
+        /*fs_state_ok=*/true, "", fake_fs_key, 0xDEF02ull);
+    Expect(fs_diag == "not_generated:ps buffer_form: test_detail",
+           "Task 1: missing PS module propagates exact NoteModuleRefusal reason");
+
+    const std::string fs_state_diag = Vulkan::ShaderV2::FormatPairMissingModuleReason(
+        /*vs_present=*/true, /*fs_present=*/false,
+        /*vs_state_ok=*/true, "", fake_vs_key, 0xABC01ull,
+        /*fs_state_ok=*/false, "fs_fixed_pos", fake_fs_key, 0xDEF02ull);
+    Expect(fs_state_diag == "not_generated:ps fs_fixed_pos",
+           "Task 1: failed fs_state_ok propagates exact fs_reason");
+
+    // 1b. Fragment shader reading an SRT-table formatted V# when the SRT pointer in user data is null (0):
+    // Under default BB_V2_VSHARP_FMT_NULL=1, Generate must succeed and emit zero-format semantics instead
+    // of failing format_fetcher and triggering missing_fragment_module.
+    Expect(Vulkan::ShaderV2::VsharpFmtNullOn(), "Task 1: BB_V2_VSHARP_FMT_NULL defaults to on");
+    std::vector<u32> ps_code;
+    // s_load_dwordx4 s[4:7], s[2:3], 0x10 (IMM=1, offset=4 dwords -> 16 bytes)
+    Append(ps_code, Smrd(0x02u, 1u, 4u, 4u, true));
+    // buffer_load_format_xyzw v[0:3], v0, s[4:7], 0 idxen (op=3)
+    AppendWide(ps_code, (0x38u << 26) | (3u << 18) | (1u << 13) |
+                            (u64(0u) << 32) | (u64(0u) << 40) | (u64(1u) << 48) | (u64(0x80u) << 56));
+    // exp mrt0 v0, v1, v2, v3 done vm
+    AppendWide(ps_code, (0x3Eu << 26) | (0u << 4) | 0xFu | (1u << 11) | (1u << 12) |
+                            (u64(0u) << 32) | (u64(1u) << 40) | (u64(2u) << 48) | (u64(3u) << 56));
+    Append(ps_code, Sopp(OpS_END_PGM));
+
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> null_ud{}; // s[2:3] == 0 (null SRT)
+    const auto ps_params = Shader::ShaderParams{std::span<const u32, 16>{null_ud},
+                                                std::span<const u32>{ps_code}, 0x8634B07701ull};
+    Shader::Info ps_info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, ps_params};
+    GcnV2::Spirv::FragmentStageInfo fs_stage{};
+    const auto ps_gen = Vulkan::ShaderV2::Generate(
+        ps_info, ps_code, Vulkan::ShaderV2::UserDataBindingFragment, nullptr, &fs_stage, true,
+        nullptr, nullptr, false, false, false, 64);
+    Expect(ps_gen.ok, "Task 1: PS with null SRT formatted V# compiles cleanly");
+    if (ps_gen.ok) {
+        Expect(Validate(ps_gen.spirv, SPV_ENV_VULKAN_1_3),
+               "Task 1: PS with null SRT formatted V# validates");
+    }
+
+    // 1c. SamplerEditAnisoOffAtLod0 (s_and_b32 s8, s8, 0xfffff1ff) associated with a single T# s[0:7]:
+    // Must no longer refuse with plan_sampler_tlod and must pack T# dword 3 source into slot 4.
+    std::vector<u32> tlod_code;
+    // s_and_b32 s8, s8, 0xfffff1ff (SOP2 op=14, sdst=8, ssrc0=8, ssrc1=255 literal)
+    Append(tlod_code, (2u << 30) | (14u << 23) | (8u << 16) | (255u << 8) | 8u);
+    Append(tlod_code, 0xfffff1ffu);
+    // image_sample v[0:3], v[0:1], s[0:7], s[8:11] dmask:0xf (MIMG op=0x20)
+    AppendWide(tlod_code, (0x3Cu << 26) | (0x20u << 18) | (0xFu << 8) |
+                              (u64(0u) << 32) | (u64(0u) << 40) | (u64(0u) << 48) | (u64(2u) << 53));
+    AppendWide(tlod_code, (0x3Eu << 26) | 0xFu | (1u << 11) | (1u << 12) |
+                              (u64(0u) << 32) | (u64(1u) << 40) | (u64(2u) << 48) | (u64(3u) << 56));
+    Append(tlod_code, Sopp(OpS_END_PGM));
+    const auto tlod_params = Shader::ShaderParams{std::span<const u32, 16>{null_ud},
+                                                  std::span<const u32>{tlod_code}, 0x710DA1150ull};
+    Shader::Info tlod_info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, tlod_params};
+    const auto tlod_gen = Vulkan::ShaderV2::Generate(
+        tlod_info, tlod_code, Vulkan::ShaderV2::UserDataBindingFragment, nullptr, &fs_stage, true,
+        nullptr, nullptr, false, false, false, 64);
+    Expect(tlod_gen.ok, "Task 1: SamplerEditAnisoOffAtLod0 with unique T# compiles without plan_sampler_tlod");
+    if (tlod_gen.ok) {
+        Expect(Validate(tlod_gen.spirv, SPV_ENV_VULKAN_1_3), "Task 1: SamplerEditAnisoOffAtLod0 validates");
+        const auto smp_it = std::ranges::find_if(tlod_gen.descriptors, [](const auto& d) {
+            return d.kind == Vulkan::ShaderV2::DescriptorKind::Sampler;
+        });
+        Expect(smp_it != tlod_gen.descriptors.end() && smp_it->bindless_miss == 1u &&
+                   smp_it->source[4] == 3u,
+               "Task 1: Sampler descriptor carries associated T# dword 3 source");
+    }
+}
+
+/// Task 2: Multistage ES ring buffer store elision + general writable V# in graphics/multistage.
+void TestTask2MultistageEsRingAndWritableVsharp() {
+    Expect(Vulkan::ShaderV2::VsharpWritableOn(), "Task 2: BB_V2_VSHARP_WRITABLE defaults to on");
+
+    // 2a. Export (ES) shader writing to ESGS ring buffer (GLC|SLC BUFFER_STORE_DWORD):
+    // Must elide the ring V# StorageBuffer even if writable_override=false, never refusing with plan_buffer_store!
+    std::vector<u32> es_code;
+    // buffer_store_dword v0, off, s[12:15], s4 offset:0 glc slc (op=28, glc=bit14, slc=bit54)
+    const u64 es_ring_store = Mubuf(28u, 0u, 0u, 3u, 4u, 0u, false) | (u64(1u) << 14) | (u64(1u) << 54);
+    AppendWide(es_code, es_ring_store);
+    Append(es_code, Sopp(OpS_END_PGM));
+
+    std::array<u32, Shader::ShaderParams::NumShaderUserData> ud{};
+    const auto es_params = Shader::ShaderParams{std::span<const u32, 16>{ud},
+                                                std::span<const u32>{es_code}, 0x16E3FA9F01ull};
+    Shader::Info es_info{Shader::HwStage::Export, Shader::SwStage::Vertex, es_params};
+    GcnV2::Spirv::VertexStageInfo vs_stage{};
+    const u32 vs_ud = Vulkan::ShaderV2::UserDataBinding(u32(Shader::SwStage::Vertex));
+
+    const auto es_gen = Vulkan::ShaderV2::Generate(
+        es_info, es_code, vs_ud, &vs_stage, nullptr, true, nullptr, nullptr, false, false,
+        false, 64, nullptr, nullptr, /*multistage=*/true, /*ready=*/nullptr,
+        /*vsharp_writable_override=*/false);
+    Expect(es_gen.ok, "Task 2: ES ring store compiles in multistage even with writable_override=false");
+    if (es_gen.ok) {
+        Expect(Validate(es_gen.spirv, SPV_ENV_VULKAN_1_3), "Task 2: ES ring store SPIR-V validates");
+        const bool has_ssbo = std::ranges::any_of(es_gen.descriptors, [](const auto& d) {
+            return d.kind == Vulkan::ShaderV2::DescriptorKind::StorageBuffer;
+        });
+        Expect(!has_ssbo, "Task 2: ESGS ring V# StorageBuffer descriptor is elided");
+    }
+
+    // 2b. Genuine guest-memory writable V# in a Vertex shader (non-ring BUFFER_STORE_DWORD):
+    std::vector<u32> vs_write_code;
+    AppendWide(vs_write_code, Mubuf(28u, 0u, 0u, 0u, 0x80u, 0u, false));
+    // exp pos0 v0, v0, v0, v0 done
+    AppendWide(vs_write_code, (0x3Eu << 26) | (12u << 4) | 0xFu | (1u << 11) |
+                                  (u64(0u) << 32) | (u64(0u) << 40) | (u64(0u) << 48) | (u64(0u) << 56));
+    Append(vs_write_code, Sopp(OpS_END_PGM));
+    const auto vs_w_params = Shader::ShaderParams{std::span<const u32, 16>{ud},
+                                                  std::span<const u32>{vs_write_code}, 0xBEEF0002ull};
+    Shader::Info vs_w_info{Shader::HwStage::Vertex, Shader::SwStage::Vertex, vs_w_params};
+    const auto vs_w_gen = Vulkan::ShaderV2::Generate(
+        vs_w_info, vs_write_code, vs_ud, &vs_stage, nullptr, true, nullptr, nullptr, false, false,
+        false, 64, nullptr, nullptr, /*multistage=*/false);
+    Expect(vs_w_gen.ok, "Task 2: Vertex shader with guest writable V# compiles by default");
+    if (vs_w_gen.ok) {
+        Expect(Validate(vs_w_gen.spirv, SPV_ENV_VULKAN_1_3),
+               "Task 2: Vertex shader with guest writable V# validates");
+        Expect(vs_w_gen.descriptors.size() == 1 &&
+                   (vs_w_gen.descriptors[0].usage & GcnV2::Plan::UsageStore) != 0,
+               "Task 2: Writable V# descriptor retains UsageStore for write tracking & barriers");
+    }
+}
+
+/// Task 3: Dead/partial SMRD load pruning (4ca76892 pattern) + general runtime dynamic V#/Constant BDA compute.
+void TestTask3ComputePlanDynamic() {
+    // 3a. Multi-dword S_LOAD_DWORDX4 where word 0 (s4) is dead/unused while word 2 (s6) is used:
+    // Previously BB_V2_SSA_OPT pruned s4 (inst.result == NoValue) and BuildPlan emitted a phantom
+    // DynamicReason::Missing plan_dynamic refusal!
+    std::vector<u32> partial_smrd_cs;
+    // s_load_dwordx4 s[4:7], s[2:3], 0x0 (IMM=1, offset=0)
+    Append(partial_smrd_cs, Smrd(0x02u, 1u, 4u, 0u, true));
+    // v_mov_b32 v1, s6 (VOP1 op=1, vdst=1, src0=6) — uses word 2 (s6), leaving word 0 (s4) dead!
+    Append(partial_smrd_cs, (0x3Fu << 25) | (1u << 17) | (1u << 9) | 6u);
+    // buffer_store_dword v1, off, s[8:11], 0
+    AppendWide(partial_smrd_cs, Mubuf(28u, 0u, 1u, 2u, 0x80u, 0u, false));
+    Append(partial_smrd_cs, Sopp(OpS_END_PGM));
+
+    GcnV2::Spirv::ComputeInfo cs_info{};
+    cs_info.num_thread = {64, 1, 1};
+    cs_info.user_data_dwords = 12;
+    cs_info.sparse_page_shift = 12;
+    cs_info.bda_pagetable_binding = Shader::AbiV2::BdaPageTableBinding;
+
+    GcnV2::TranslateOptions cs_opts{};
+    cs_opts.subgroup_size = 64;
+    cs_opts.compute = &cs_info;
+    cs_opts.user_data_binding = Vulkan::ShaderV2::UserDataBindingFragment;
+    cs_opts.buffer_offsets = true;
+    cs_opts.program_hash = 0x4CA7689201ull;
+
+    const auto partial_tr = GcnV2::Translate(partial_smrd_cs, GcnV2::Spirv::Stage::Compute, cs_opts);
+    Expect(partial_tr.ok, "Task 3a: CS with dead word-0 SMRD translates cleanly");
+    Expect(partial_tr.plan.dynamic.empty(),
+           "Task 3a: CS with dead word-0 SMRD produces zero phantom plan.dynamic entries");
+    if (partial_tr.ok) {
+        Expect(Validate(partial_tr.spirv, SPV_ENV_VULKAN_1_3),
+               "Task 3a: CS with dead word-0 SMRD validates");
+    }
+
+    // 3b. Genuine runtime-dynamic V# in compute (V# base modified by dynamic VGPR readfirstlane / runtime SGPR math)
+    // performing dynamic BUFFER_LOAD_DWORD, BUFFER_STORE_DWORD, and BUFFER_ATOMIC_ADD via BdaPageTable (16000)!
+    std::vector<u32> dyn_cs;
+    // v_readfirstlane_b32 s4, v0 (VOP1 op=2, vdst=4, src0=256+0) -> dynamic SGPR!
+    Append(dyn_cs, (0x3Fu << 25) | (4u << 17) | (2u << 9) | 256u);
+    // s_add_u32 s4, s0, s4 (SOP2 op=0, sdst=4, ssrc0=0, ssrc1=4) -> non-linear dynamic V# word 0
+    Append(dyn_cs, (2u << 30) | (0u << 23) | (4u << 16) | (4u << 8) | 0u);
+    // s_mov_b32 s5, s1; s_mov_b32 s6, s2; s_mov_b32 s7, s3 (SOP1 op=3)
+    Append(dyn_cs, (0xBE800000u) | (5u << 16) | (3u << 8) | 1u);
+    Append(dyn_cs, (0xBE800000u) | (6u << 16) | (3u << 8) | 2u);
+    Append(dyn_cs, (0xBE800000u) | (7u << 16) | (3u << 8) | 3u);
+    // buffer_load_dword v1, v0, s[4:7], 0 idxen (op=12, idxen=bit13)
+    AppendWide(dyn_cs, (0x38u << 26) | (12u << 18) | (1u << 13) |
+                           (u64(0u) << 32) | (u64(1u) << 40) | (u64(1u) << 48) | (u64(0x80u) << 56));
+    // buffer_store_dword v1, v0, s[4:7], 0 idxen (op=28, idxen=bit13)
+    AppendWide(dyn_cs, (0x38u << 26) | (28u << 18) | (1u << 13) |
+                           (u64(0u) << 32) | (u64(1u) << 40) | (u64(1u) << 48) | (u64(0x80u) << 56));
+    // buffer_atomic_add v1, v0, s[4:7], 0 idxen glc (op=50, idxen=bit13, glc=bit14)
+    AppendWide(dyn_cs, (0x38u << 26) | (50u << 18) | (1u << 13) | (1u << 14) |
+                           (u64(0u) << 32) | (u64(1u) << 40) | (u64(1u) << 48) | (u64(0x80u) << 56));
+    Append(dyn_cs, Sopp(OpS_END_PGM));
+
+    cs_opts.program_hash = 0xD74AC0DE02ull;
+    const auto dyn_tr = GcnV2::Translate(dyn_cs, GcnV2::Spirv::Stage::Compute, cs_opts);
+    Expect(dyn_tr.ok, "Task 3b: CS with genuine runtime-dynamic V# load/store/atomic translates");
+    Expect(!dyn_tr.plan.dynamic.empty(), "Task 3b: plan records genuine DynamicUse");
+    if (dyn_tr.ok) {
+        Expect(Validate(dyn_tr.spirv, SPV_ENV_VULKAN_1_3),
+               "Task 3b: CS with dynamic BDA load/store/atomic passes spirv-val");
+        Expect(HasDescriptorBinding(dyn_tr.spirv, 0u, Shader::AbiV2::BdaPageTableBinding),
+               "Task 3b: CS with dynamic BDA declares bda_page_table at binding 16000");
+        Expect(!HasDescriptorBinding(dyn_tr.spirv, 0u, 32768u + 256u),
+               "Task 3b: CS with dynamic BDA emits no unbindable FallbackBuffer at 32768+");
+    }
+}
+
 void TestHullWritableFactorElision() {
     GcnV2::Plan::Resource res{};
     res.kind = GcnV2::Plan::ResourceKind::Buffer;
@@ -990,6 +1209,9 @@ int main() {
     TestComputeInfo();
     TestV2GenerateWaveSize();
     TestHullWritableFactorElision();
+    TestTask1FragmentModuleAndNullFormattedVsharp();
+    TestTask2MultistageEsRingAndWritableVsharp();
+    TestTask3ComputePlanDynamic();
     if (failures != 0) {
         std::printf("v2-aux-and-info-test: %d failure(s)\n", failures);
         return 1;

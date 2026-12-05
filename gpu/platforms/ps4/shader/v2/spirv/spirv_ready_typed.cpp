@@ -456,7 +456,10 @@ void Ps4SpirvContext::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
                     }
                     load_dwords = std::max<u32>(1u, (sum_bits + 31u) / 32u);
                 }
-                const u32 load_bytes = load_dwords == 1u ? 4u : (load_dwords == 2u ? 8u : 16u);
+                const u32 load_bytes =
+                    load_dwords == 1u ? 4u
+                                      : (load_dwords == 2u ? 8u
+                                                           : (load_dwords == 3u ? 12u : 16u));
                 const auto flat_tail = module_.OpULessThanEqual(
                     b1, module_.OpIAdd(u64_type, offset, ConstU64(load_bytes)),
                     module_.OpUConvert(u64_type, buffer_size));
@@ -474,6 +477,12 @@ void Ps4SpirvContext::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
                     const auto v2 = ReadyBdaLoad(Vec(u32_type, 2), safe_addr, 4u);
                     words[0] = module_.OpCompositeExtract(u32_type, v2, 0);
                     words[1] = module_.OpCompositeExtract(u32_type, v2, 1);
+                } else if (load_dwords == 3u) {
+                    const auto v2 = ReadyBdaLoad(Vec(u32_type, 2), safe_addr, 4u);
+                    words[0] = module_.OpCompositeExtract(u32_type, v2, 0);
+                    words[1] = module_.OpCompositeExtract(u32_type, v2, 1);
+                    const auto tail_addr = module_.OpIAdd(u64_type, safe_addr, ConstU64(8));
+                    words[2] = ReadyBdaLoad(u32_type, tail_addr, 4u);
                 } else {
                     const auto v4 = ReadyBdaLoad(vec4_type, safe_addr, 4u);
                     for (u32 i = 0; i < 4; ++i) {

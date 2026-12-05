@@ -182,4 +182,324 @@ void Ps4SpirvContext::PagedStoreWord(u32 slot, Sirit::Id byte_address, Sirit::Id
     }
 }
 
+bool Ps4SpirvContext::IsDynamicComputeSlot(u32 slot) const noexcept {
+    if (!has_dynamic_bda_ || stage_ != Stage::Compute || ready_ != nullptr) {
+        return false;
+    }
+    return slot == Plan::NoSlot ||
+           (slot < dynamic_slots_.size() && dynamic_slots_[slot] != 0);
+}
+
+Sirit::Id Ps4SpirvContext::DynamicComputeLoadWord(const Ir::Inst& inst,
+                                                  const Ir::MemInfo& mem,
+                                                  Sirit::Id byte_address) {
+    const Sirit::Id u32_type = T(Basic::U32);
+    const Sirit::Id u64_type = T(Basic::U64);
+    const Sirit::Id bool_type = T(Basic::Bool);
+    const u32 shift = compute_ != nullptr && compute_->sparse_page_shift != 0
+                          ? compute_->sparse_page_shift
+                          : 12u;
+    const auto args = program_.Args(inst);
+    Sirit::Id base{};
+    Sirit::Id size{};
+    Sirit::Id valid{};
+    if (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg) {
+        if (mem.address_arg == Ir::NoArg || mem.address_arg >= args.size()) {
+            return ConstU32(0u);
+        }
+        base = module_.OpBitwiseAnd(u64_type, AsU64(Value(args[mem.address_arg])),
+                                    ConstU64(0xFFFFFFFFFFFFull));
+        size = ConstU64(0xFFFFFFFFFFFFull);
+        valid = module_.OpINotEqual(bool_type, base, ConstU64(0u));
+    } else {
+        if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 4 > args.size()) {
+            return ConstU32(0u);
+        }
+        const Sirit::Id w0 = AsU32(Value(args[mem.resource_arg + 0u]));
+        const Sirit::Id w1 = AsU32(Value(args[mem.resource_arg + 1u]));
+        const Sirit::Id w2 = AsU32(Value(args[mem.resource_arg + 2u]));
+        const Sirit::Id w3 = AsU32(Value(args[mem.resource_arg + 3u]));
+        const Sirit::Id hi16 = module_.OpBitwiseAnd(u32_type, w1, ConstU32(0xFFFFu));
+        base = module_.OpBitwiseOr(
+            u64_type, module_.OpUConvert(u64_type, w0),
+            module_.OpShiftLeftLogical(u64_type, module_.OpUConvert(u64_type, hi16),
+                                       ConstU32(32u)));
+        const Sirit::Id stride =
+            module_.OpBitFieldUExtract(u32_type, w1, ConstU32(16u), ConstU32(14u));
+        const Sirit::Id nrec64 = module_.OpUConvert(u64_type, w2);
+        const Sirit::Id stride64 = module_.OpUConvert(u64_type, stride);
+        size = module_.OpSelect(u64_type, module_.OpIEqual(bool_type, stride, ConstU32(0u)),
+                                nrec64, module_.OpIMul(u64_type, nrec64, stride64));
+        const Sirit::Id type_bits =
+            module_.OpShiftRightLogical(u32_type, w3, ConstU32(30u));
+        valid = module_.OpLogicalAnd(
+            bool_type, module_.OpINotEqual(bool_type, type_bits, ConstU32(0u)),
+            module_.OpINotEqual(bool_type, base, ConstU64(0u)));
+    }
+    const Sirit::Id offset = module_.OpUConvert(u64_type, AsU32(byte_address));
+    const Sirit::Id address = module_.OpIAdd(u64_type, base, offset);
+    const Sirit::Id in_range = module_.OpLogicalAnd(
+        bool_type, valid,
+        module_.OpULessThanEqual(bool_type, module_.OpIAdd(u64_type, offset, ConstU64(4u)),
+                                 size));
+    const Sirit::Id window =
+        module_.OpISub(u64_type, address, ConstU64(::Shader::PageTableBase));
+    const Sirit::Id in_window =
+        module_.OpULessThan(bool_type, window, ConstU64(::Shader::PageTableSpan));
+    const Sirit::Id page = module_.OpUConvert(
+        u32_type, module_.OpShiftRightLogical(u64_type, window, ConstU32(shift)));
+    const Sirit::Id safe_page = module_.OpSelect(u32_type, in_window, page, ConstU32(0u));
+    const Sirit::Id word_idx = module_.OpIMul(u32_type, safe_page, ConstU32(2u));
+    const Sirit::Id ptr_ty = Ptr(spv::StorageClass::StorageBuffer, u32_type);
+    const Sirit::Id tbl = BdaPageTableVar();
+    const Sirit::Id lo_ptr = module_.OpAccessChain(ptr_ty, tbl, ConstU32(0u), word_idx);
+    const Sirit::Id hi_ptr = module_.OpAccessChain(
+        ptr_ty, tbl, ConstU32(0u), module_.OpIAdd(u32_type, word_idx, ConstU32(1u)));
+    const Sirit::Id lo = NoteType(module_.OpLoad(u32_type, lo_ptr), u32_type);
+    const Sirit::Id hi = NoteType(module_.OpLoad(u32_type, hi_ptr), u32_type);
+    const Sirit::Id entry = module_.OpBitwiseOr(
+        u64_type, module_.OpUConvert(u64_type, lo),
+        module_.OpShiftLeftLogical(u64_type, module_.OpUConvert(u64_type, hi), ConstU32(32u)));
+    Sirit::Id guard = module_.OpLogicalAnd(bool_type, in_range, in_window);
+    guard = module_.OpLogicalAnd(bool_type, guard,
+                                 module_.OpINotEqual(bool_type, entry, ConstU64(0u)));
+    const Sirit::Id in_page =
+        module_.OpBitwiseAnd(u64_type, address, ConstU64((u64{1} << shift) - 1u));
+    const Sirit::Id from_bb = b_.CurrentLabel();
+    const Sirit::Id load_bb = module_.OpLabel();
+    const Sirit::Id merge_bb = module_.OpLabel();
+    module_.OpSelectionMerge(merge_bb, spv::SelectionControlMask::MaskNone);
+    module_.OpBranchConditional(guard, load_bb, merge_bb);
+    b_.AddLabel(load_bb);
+    const Sirit::Id target = module_.OpIAdd(u64_type, entry, in_page);
+    const Sirit::Id phys_ptr = module_.OpConvertUToPtr(
+        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), target);
+    const Sirit::Id loaded_word = NoteType(
+        module_.OpLoad(u32_type, phys_ptr, spv::MemoryAccessMask::Aligned, 4u), u32_type);
+    module_.OpBranch(merge_bb);
+    b_.AddLabel(merge_bb);
+    if (b_.CurrentBlock() != Ir::NoBlock) {
+        b_.SetBlockExitLabel(b_.CurrentBlock(), merge_bb);
+    } else {
+        b_.SetEntryLabel(merge_bb);
+    }
+    return NoteType(module_.OpPhi(u32_type, loaded_word, load_bb, ConstU32(0u), from_bb),
+                    u32_type);
+}
+
+bool Ps4SpirvContext::EmitDynamicComputeStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    const auto args = program_.Args(inst);
+    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 4 > args.size() ||
+        mem.data_arg == Ir::NoArg || mem.data_arg + mem.data_words > args.size()) {
+        return Fail("memory_payload", "dynamic compute store");
+    }
+    if (mem.size == 1 || mem.size == 2) {
+        return Fail("dynamic_subdword_store", std::to_string(mem.size));
+    }
+    const Sirit::Id u32_type = T(Basic::U32);
+    const Sirit::Id u64_type = T(Basic::U64);
+    const Sirit::Id bool_type = T(Basic::Bool);
+    const u32 shift = compute_ != nullptr && compute_->sparse_page_shift != 0
+                          ? compute_->sparse_page_shift
+                          : 12u;
+    const Sirit::Id w0 = AsU32(Value(args[mem.resource_arg + 0u]));
+    const Sirit::Id w1 = AsU32(Value(args[mem.resource_arg + 1u]));
+    const Sirit::Id w2 = AsU32(Value(args[mem.resource_arg + 2u]));
+    const Sirit::Id w3 = AsU32(Value(args[mem.resource_arg + 3u]));
+    const Sirit::Id hi16 = module_.OpBitwiseAnd(u32_type, w1, ConstU32(0xFFFFu));
+    const Sirit::Id base = module_.OpBitwiseOr(
+        u64_type, module_.OpUConvert(u64_type, w0),
+        module_.OpShiftLeftLogical(u64_type, module_.OpUConvert(u64_type, hi16), ConstU32(32u)));
+    const Sirit::Id stride =
+        module_.OpBitFieldUExtract(u32_type, w1, ConstU32(16u), ConstU32(14u));
+    const Sirit::Id nrec64 = module_.OpUConvert(u64_type, w2);
+    const Sirit::Id stride64 = module_.OpUConvert(u64_type, stride);
+    const Sirit::Id size =
+        module_.OpSelect(u64_type, module_.OpIEqual(bool_type, stride, ConstU32(0u)),
+                         nrec64, module_.OpIMul(u64_type, nrec64, stride64));
+    const Sirit::Id valid = module_.OpLogicalAnd(
+        bool_type,
+        module_.OpINotEqual(bool_type, module_.OpShiftRightLogical(u32_type, w3, ConstU32(30u)),
+                            ConstU32(0u)),
+        module_.OpINotEqual(bool_type, base, ConstU64(0u)));
+    const Sirit::Id base_off = BufferAddress(inst, mem);
+    for (u32 word = 0; word < mem.data_words; ++word) {
+        const Sirit::Id off_u32 = word == 0 ? base_off : AddU32(base_off, ConstU32(word * 4u));
+        const Sirit::Id offset = module_.OpUConvert(u64_type, AsU32(off_u32));
+        const Sirit::Id address = module_.OpIAdd(u64_type, base, offset);
+        const Sirit::Id in_range = module_.OpLogicalAnd(
+            bool_type, valid,
+            module_.OpULessThanEqual(bool_type, module_.OpIAdd(u64_type, offset, ConstU64(4u)),
+                                     size));
+        const Sirit::Id window =
+            module_.OpISub(u64_type, address, ConstU64(::Shader::PageTableBase));
+        const Sirit::Id in_window =
+            module_.OpULessThan(bool_type, window, ConstU64(::Shader::PageTableSpan));
+        const Sirit::Id page = module_.OpUConvert(
+            u32_type, module_.OpShiftRightLogical(u64_type, window, ConstU32(shift)));
+        const Sirit::Id safe_page = module_.OpSelect(u32_type, in_window, page, ConstU32(0u));
+        const Sirit::Id word_idx = module_.OpIMul(u32_type, safe_page, ConstU32(2u));
+        const Sirit::Id ptr_ty = Ptr(spv::StorageClass::StorageBuffer, u32_type);
+        const Sirit::Id tbl = BdaPageTableVar();
+        const Sirit::Id lo_ptr = module_.OpAccessChain(ptr_ty, tbl, ConstU32(0u), word_idx);
+        const Sirit::Id hi_ptr = module_.OpAccessChain(
+            ptr_ty, tbl, ConstU32(0u), module_.OpIAdd(u32_type, word_idx, ConstU32(1u)));
+        const Sirit::Id lo = NoteType(module_.OpLoad(u32_type, lo_ptr), u32_type);
+        const Sirit::Id hi = NoteType(module_.OpLoad(u32_type, hi_ptr), u32_type);
+        const Sirit::Id entry = module_.OpBitwiseOr(
+            u64_type, module_.OpUConvert(u64_type, lo),
+            module_.OpShiftLeftLogical(u64_type, module_.OpUConvert(u64_type, hi), ConstU32(32u)));
+        Sirit::Id guard = module_.OpLogicalAnd(bool_type, in_range, in_window);
+        guard = module_.OpLogicalAnd(bool_type, guard,
+                                     module_.OpINotEqual(bool_type, entry, ConstU64(0u)));
+        const Sirit::Id val_u32 = AsU32(Value(args[mem.data_arg + word]));
+        const Sirit::Id in_page =
+            module_.OpBitwiseAnd(u64_type, address, ConstU64((u64{1} << shift) - 1u));
+        Sirit::Id merge{};
+        if (!b_.BeginStoreGuard(inst, mem, guard, merge)) {
+            return false;
+        }
+        const Sirit::Id target = module_.OpIAdd(u64_type, entry, in_page);
+        const Sirit::Id phys_ptr = module_.OpConvertUToPtr(
+            Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), target);
+        module_.OpStore(phys_ptr, val_u32, spv::MemoryAccessMask::Aligned, 4u);
+        b_.EndExecGuard(merge);
+    }
+    return true;
+}
+
+bool Ps4SpirvContext::EmitDynamicComputeAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    const Ir::AtomicOp op = mem.atomic_op;
+    const bool implicit = op == Ir::AtomicOp::Inc || op == Ir::AtomicOp::Dec;
+    const u32 data_words = op == Ir::AtomicOp::CmpSwap ? 2u : implicit ? 0u : 1u;
+    const auto args = program_.Args(inst);
+    if (mem.size != 4 || mem.resource_arg == Ir::NoArg || mem.resource_arg + 4 > args.size() ||
+        (data_words != 0 && (mem.data_arg == Ir::NoArg || mem.data_arg + data_words > args.size()))) {
+        return Fail("buffer_atomic", "dynamic compute atomic");
+    }
+    const Sirit::Id u32_type = T(Basic::U32);
+    const Sirit::Id u64_type = T(Basic::U64);
+    const Sirit::Id bool_type = T(Basic::Bool);
+    const u32 shift = compute_ != nullptr && compute_->sparse_page_shift != 0
+                          ? compute_->sparse_page_shift
+                          : 12u;
+    const Sirit::Id w0 = AsU32(Value(args[mem.resource_arg + 0u]));
+    const Sirit::Id w1 = AsU32(Value(args[mem.resource_arg + 1u]));
+    const Sirit::Id w2 = AsU32(Value(args[mem.resource_arg + 2u]));
+    const Sirit::Id w3 = AsU32(Value(args[mem.resource_arg + 3u]));
+    const Sirit::Id hi16 = module_.OpBitwiseAnd(u32_type, w1, ConstU32(0xFFFFu));
+    const Sirit::Id base = module_.OpBitwiseOr(
+        u64_type, module_.OpUConvert(u64_type, w0),
+        module_.OpShiftLeftLogical(u64_type, module_.OpUConvert(u64_type, hi16), ConstU32(32u)));
+    const Sirit::Id stride =
+        module_.OpBitFieldUExtract(u32_type, w1, ConstU32(16u), ConstU32(14u));
+    const Sirit::Id nrec64 = module_.OpUConvert(u64_type, w2);
+    const Sirit::Id stride64 = module_.OpUConvert(u64_type, stride);
+    const Sirit::Id size =
+        module_.OpSelect(u64_type, module_.OpIEqual(bool_type, stride, ConstU32(0u)),
+                         nrec64, module_.OpIMul(u64_type, nrec64, stride64));
+    const Sirit::Id valid = module_.OpLogicalAnd(
+        bool_type,
+        module_.OpINotEqual(bool_type, module_.OpShiftRightLogical(u32_type, w3, ConstU32(30u)),
+                            ConstU32(0u)),
+        module_.OpINotEqual(bool_type, base, ConstU64(0u)));
+    const Sirit::Id byte_off = BufferAddress(inst, mem);
+    const Sirit::Id offset = module_.OpUConvert(u64_type, AsU32(byte_off));
+    const Sirit::Id address = module_.OpIAdd(u64_type, base, offset);
+    const Sirit::Id aligned4 = module_.OpIEqual(
+        bool_type, module_.OpBitwiseAnd(u64_type, address, ConstU64(3u)), ConstU64(0u));
+    const Sirit::Id in_range = module_.OpLogicalAnd(
+        bool_type, module_.OpLogicalAnd(bool_type, valid, aligned4),
+        module_.OpULessThanEqual(bool_type, module_.OpIAdd(u64_type, offset, ConstU64(4u)), size));
+    const Sirit::Id window =
+        module_.OpISub(u64_type, address, ConstU64(::Shader::PageTableBase));
+    const Sirit::Id in_window =
+        module_.OpULessThan(bool_type, window, ConstU64(::Shader::PageTableSpan));
+    const Sirit::Id page = module_.OpUConvert(
+        u32_type, module_.OpShiftRightLogical(u64_type, window, ConstU32(shift)));
+    const Sirit::Id safe_page = module_.OpSelect(u32_type, in_window, page, ConstU32(0u));
+    const Sirit::Id word_idx = module_.OpIMul(u32_type, safe_page, ConstU32(2u));
+    const Sirit::Id ptr_ty = Ptr(spv::StorageClass::StorageBuffer, u32_type);
+    const Sirit::Id tbl = BdaPageTableVar();
+    const Sirit::Id lo_ptr = module_.OpAccessChain(ptr_ty, tbl, ConstU32(0u), word_idx);
+    const Sirit::Id hi_ptr = module_.OpAccessChain(
+        ptr_ty, tbl, ConstU32(0u), module_.OpIAdd(u32_type, word_idx, ConstU32(1u)));
+    const Sirit::Id lo = NoteType(module_.OpLoad(u32_type, lo_ptr), u32_type);
+    const Sirit::Id hi = NoteType(module_.OpLoad(u32_type, hi_ptr), u32_type);
+    const Sirit::Id entry = module_.OpBitwiseOr(
+        u64_type, module_.OpUConvert(u64_type, lo),
+        module_.OpShiftLeftLogical(u64_type, module_.OpUConvert(u64_type, hi), ConstU32(32u)));
+    Sirit::Id guard = module_.OpLogicalAnd(bool_type, in_range, in_window);
+    guard = module_.OpLogicalAnd(bool_type, guard,
+                                 module_.OpINotEqual(bool_type, entry, ConstU64(0u)));
+    const Sirit::Id in_page =
+        module_.OpBitwiseAnd(u64_type, address, ConstU64((u64{1} << shift) - 1u));
+    const auto val = [&](u32 a) { return AsU32(Value(args[mem.data_arg + a])); };
+    const Sirit::Id v0 = data_words >= 1 ? val(0) : Sirit::Id{};
+    const Sirit::Id v1 = data_words >= 2 ? val(1) : Sirit::Id{};
+    const std::vector<u32> results = MemResults(inst.imm);
+    const bool has_result = !results.empty() && results[0] != Ir::NoValue;
+    Sirit::Id merge{};
+    Sirit::Id body{};
+    Sirit::Id from{};
+    if (!b_.BeginStoreGuard(inst, mem, guard, merge, &body, &from)) {
+        return false;
+    }
+    const Sirit::Id target = module_.OpIAdd(u64_type, entry, in_page);
+    const Sirit::Id pointer = module_.OpConvertUToPtr(
+        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), target);
+    const Sirit::Id scope = ConstU32(u32(spv::Scope::Device));
+    const Sirit::Id semantics = ConstU32(0u);
+    Sirit::Id old{};
+    switch (op) {
+    case Ir::AtomicOp::Swap:
+        old = module_.OpAtomicExchange(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::CmpSwap:
+        old = module_.OpAtomicCompareExchange(u32_type, pointer, scope, semantics, semantics, v0, v1);
+        break;
+    case Ir::AtomicOp::Add:
+        old = module_.OpAtomicIAdd(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::Sub:
+        old = module_.OpAtomicISub(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::SMin:
+        old = module_.OpAtomicSMin(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::UMin:
+        old = module_.OpAtomicUMin(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::SMax:
+        old = module_.OpAtomicSMax(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::UMax:
+        old = module_.OpAtomicUMax(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::And:
+        old = module_.OpAtomicAnd(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::Or:
+        old = module_.OpAtomicOr(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::Xor:
+        old = module_.OpAtomicXor(u32_type, pointer, scope, semantics, v0);
+        break;
+    case Ir::AtomicOp::Inc:
+        old = module_.OpAtomicIIncrement(u32_type, pointer, scope, semantics);
+        break;
+    case Ir::AtomicOp::Dec:
+        old = module_.OpAtomicIDecrement(u32_type, pointer, scope, semantics);
+        break;
+    default:
+        return Fail("buffer_atomic", "unsupported atomic op");
+    }
+    if (has_result) {
+        SetValue(results[0], b_.EndExecGuardValue(merge, body, from, old), u32_type);
+    } else {
+        b_.EndExecGuard(merge);
+    }
+    return true;
+}
+
 } // namespace GcnV2::Spirv

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 
 #include <vector>
 #include <unordered_map>
@@ -356,7 +357,8 @@ void Bootstrap() {
 }
 
 bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
-                  GcnV2::Spirv::Stage stage, bool writable_on, std::string& reason) {
+                  GcnV2::Spirv::Stage stage, bool writable_on, std::string& reason,
+                  const GcnV2::Ps4Abi::IrProgram* ir = nullptr) {
     // The draw-time binder rebuilds a sharp from the flattened user data and binds a Vulkan
     // sampled image, sampler or storage buffer (a read V#: the module addresses it from the
     // sharp's base address). A written V# needs the old path's write tracking, a formatted V#
@@ -390,8 +392,18 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
     u32 num_buffers = 0;
     for (const auto& resource : plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
+        const bool lowered_stage_io =
+            resource.kind == ResourceKind::Buffer &&
+            (VsharpBind::IsElidedHullFactorResource(resource, stage) ||
+             (ir != nullptr &&
+              GcnV2::Spirv::IsLoweredStageBufferResource(*ir, plan, stage, resource.slot)));
         if (resource.kind == ResourceKind::Buffer) {
+            // A lowered stage-I/O buffer emits no descriptor, but the emitter's dense
+            // buffer_ordinal still counts it, so the cap must count it too.
             ++num_buffers;
+        }
+        if (lowered_stage_io) {
+            continue;
         }
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a pointer in the user data (a constant table): the binder turns
@@ -466,11 +478,16 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
         }
         if (resource.kind == ResourceKind::Sampler &&
             (resource.sampler_edits & GcnV2::Plan::SamplerEditAnisoOffAtLod0) != 0) {
-            // The old path applies this mask only when the T# names a single mip
-            // (DisableAnisoIfSingleLod reads T# dword 3); the S# alone cannot tell, and the
-            // binder has no T# at bind time.
-            reason = "plan_sampler_tlod";
-            return false;
+            const u32 img_slot =
+                (resource.dfmt != 0u && resource.dfmt != 0xFFFFu) ? u32(resource.dfmt - 1u)
+                                                                  : GcnV2::Plan::NoSlot;
+            if (img_slot >= plan.resources.size() ||
+                plan.resources[img_slot].kind != ResourceKind::Image ||
+                plan.resources[img_slot].dwords < 4 ||
+                plan.resources[img_slot].source_count < 4) {
+                reason = "plan_sampler_tlod";
+                return false;
+            }
         }
         // The sampling modifiers (LOD, bias, derivatives, offsets, compare, LZ, LOD clamp)
         // select the value the module computes, not the descriptor; the one binding variant they
@@ -801,12 +818,12 @@ bool TableWanted() {
 }
 
 bool VsharpWritableOn() {
-    static const bool enabled = bb_env_on("BB_V2_VSHARP_WRITABLE") != 0;
+    static const bool enabled = !bb_env_off("BB_V2_VSHARP_WRITABLE");
     return enabled;
 }
 
 bool VsharpFmtNullOn() {
-    static const bool enabled = bb_env_on("BB_V2_VSHARP_FMT_NULL") != 0;
+    static const bool enabled = !bb_env_off("BB_V2_VSHARP_FMT_NULL");
     return enabled;
 }
 
@@ -918,18 +935,31 @@ bool ReadyUniformFlatWanted() {
 bool DirectRequested() noexcept;
 
 bool ReadyFlatOnlyWanted() {
-    static const bool on = [] {
+    struct Flags {
+        bool explicit_on = false;
+        bool auto_eligible = false;
+    };
+    static const Flags flags = [] {
+        Flags f{};
         if (!ReadyWanted() || !ReadyFlatRootsWanted()) {
-            return false;
+            return f;
         }
         if (bb_env_on("BB_V2_READY_FLAT_ONLY")) {
-            return true;
+            f.explicit_on = true;
+            return f;
         }
-        // D1 (BB_GAME_VK_DIRECT) is GPU-bound and already enables flat roots; drop the
-        // page-table fallback arm unless BB_V2_READY=verify needs both arms or =0 is set.
-        return DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_ONLY");
+        // D1 (BB_GAME_VK_DIRECT) drops the page-table fallback arm automatically on integrated
+        // UMA GPUs (where guest buffers stay contiguous in place); on discrete GPUs, partial
+        // 64 KiB VRAM mirrors produce split ranges (ResolveBda == 0) that still require the
+        // page-table arm unless BB_V2_READY_FLAT_ONLY=1 is forced explicitly.
+        f.auto_eligible =
+            DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_ONLY");
+        return f;
     }();
-    return on;
+    if (flags.explicit_on) {
+        return true;
+    }
+    return flags.auto_eligible && V2Ready::DefaultFlatOnlyAllowed();
 }
 
 bool ReadyPullFlatOnlyWanted() {
@@ -1291,7 +1321,10 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                     }
                     if (VsharpFmtNullOn()) {
                         const std::span<const u32> flat = info.FlatUserData();
-                        return !flat.empty() && buffer.sharp_fetch.Fetch(flat.data(), &sharp);
+                        if (flat.empty() || !buffer.sharp_fetch.Fetch(flat.data(), &sharp)) {
+                            sharp = {};
+                        }
+                        return true;
                     }
                     sharp = buffer.GetSharp(info);
                     return sharp.Valid();
@@ -1299,10 +1332,15 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
             // A V# in an SRT table: read its dwords through the table pointer exactly as the
             // binder will (V2BindTables::Resolve), so a table-formatted buffer lowers from the
-            // same sharp the draw binds.
+            // same sharp the draw binds. An unbound/unmapped SRT slot under VsharpFmtNullOn
+            // lowers to FormatInvalid (zero reads, dropped stores), matching TableFormatsState.
             const DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot);
             std::array<u32, 8> dwords{};
             if (!V2BindTables::Resolve(descriptor, info.FlatUserData(), dwords)) {
+                if (VsharpFmtNullOn()) {
+                    sharp = {};
+                    return true;
+                }
                 return false;
             }
             std::memcpy(&sharp, dwords.data(),
@@ -1412,13 +1450,18 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             }
         }
     }
-    if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason)) {
+    if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason,
+                      &translation.ir)) {
         Note(false, result.reason);
         return result;
     }
     if (multistage) {
         // The stages of one LsHs/EsGs pipeline share PushData::buf_offsets: each has its own
-        // eight-entry slice, so a plan with more buffers than that is refused, not aliased.
+        // eight-entry slice, so a plan with more guest buffers than that is refused. Lowered
+        // stage I/O buffers (ES/GS rings and Hull factor V#s) emit no StorageBuffer, but the
+        // module's dense buffer_ordinal still advances for them, so the slice must cover every
+        // plan Buffer: the ordinal of a descriptor after an elided one would otherwise spill
+        // into the neighbouring stage's slice.
         const u32 num_buffers = u32(std::ranges::count_if(
             translation.plan.resources, [](const GcnV2::Plan::Resource& resource) {
                 return resource.kind == GcnV2::Plan::ResourceKind::Buffer;
@@ -1472,18 +1515,13 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             resource.kind != ResourceKind::Sampler) {
             continue; // refused by BindablePlan
         }
-        // Hull factor stores lower directly to gl_TessLevelOuter/Inner with no BufferVar or
-        // V2Table access, so the store-only buffer needs no Vulkan StorageBuffer descriptor.
-        if (writable_on && !translation.table &&
-            VsharpBind::IsElidedHullFactorResource(resource, stage)) {
-            ++result.elided_tcs_factors;
-            continue;
-        }
-        // BB_V2_READY_GEOM_TESS: ES/GS ring loads & stores (and Hull factor stores) lower
-        // directly to stage I/O and never read or write guest memory through ReadyLoad.
-        if (ready != nullptr && ready->multistage &&
-            GcnV2::Spirv::IsLoweredStageBufferResource(translation.ir, translation.plan, stage,
-                                                       resource.slot)) {
+        // Hull factor stores and ES/GS hardware ring accesses lower directly to Vulkan stage
+        // inputs/outputs with no guest StorageBuffer access on both non-Ready and Ready paths.
+        if (!translation.table &&
+            ((writable_on && VsharpBind::IsElidedHullFactorResource(resource, stage)) ||
+             ((multistage || (ready != nullptr && ready->multistage)) &&
+              GcnV2::Spirv::IsLoweredStageBufferResource(translation.ir, translation.plan,
+                                                         stage, resource.slot)))) {
             if (stage == GcnV2::Spirv::Stage::Hull) {
                 ++result.elided_tcs_factors;
             }
@@ -1491,6 +1529,29 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         }
         DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot, ordinal);
         if (descriptor.kind == DescriptorKind::Sampler) {
+            if ((resource.sampler_edits & GcnV2::Plan::SamplerEditAnisoOffAtLod0) != 0 &&
+                resource.dfmt != 0u && resource.dfmt != 0xFFFFu) {
+                const u32 img_slot = u32(resource.dfmt - 1u);
+                if (img_slot < translation.plan.resources.size() &&
+                    translation.plan.resources[img_slot].source_count >= 4) {
+                    const auto& tsrc = translation.plan.resources[img_slot].sources[3];
+                    descriptor.bindless_miss = 1u;
+                    if (tsrc.table) {
+                        descriptor.source[4] = tsrc.root;
+                        descriptor.table_offset[4] = tsrc.offset;
+                        descriptor.table_mask |= u8(1u << 4);
+                        if (tsrc.nested_table) {
+                            descriptor.ptr_offset[4] = tsrc.ptr_offset;
+                            descriptor.nested_mask |= u8(1u << 4);
+                        }
+                    } else if (tsrc.kind == GcnV2::Plan::RefKind::UserData) {
+                        descriptor.source[4] = FlatIndex(tsrc);
+                    } else {
+                        descriptor.source[4] = DescriptorBinding::FlatNone;
+                        descriptor.immediate[4] = u32(tsrc.value);
+                    }
+                }
+            }
             if (fragment_class) {
                 descriptor.surface_uv = translation.upscale.SurfaceSampler(resource.slot);
             }
@@ -1792,6 +1853,32 @@ const char* ReadyResourceDetailName(ReadyResourceDetail detail) noexcept {
     case ReadyResourceDetail::ImageBindless: return "t#-bindless";
     default: return "?";
     }
+}
+
+std::string FormatPairMissingModuleReason(bool vs_present, bool fs_present, bool vs_state_ok,
+                                          const std::string& vs_state_reason, u64 vs_key,
+                                          u64 vs_pgm_hash, bool fs_state_ok,
+                                          const std::string& fs_state_reason, u64 fs_key,
+                                          u64 fs_pgm_hash) {
+    const auto stage_why = [](bool state_ok, const std::string& state_reason, u64 mod_key,
+                              u64 pgm_hash) -> std::string {
+        if (!state_ok) {
+            return state_reason.empty() ? "stage_state" : state_reason;
+        }
+        if (!Allowed(pgm_hash)) {
+            return "not_allowed";
+        }
+        std::string why = ModuleRefusal(mod_key);
+        return why.empty() ? "not_compiled" : why;
+    };
+    std::string detail = "not_generated";
+    if (!vs_present) {
+        detail += ":vs " + stage_why(vs_state_ok, vs_state_reason, vs_key, vs_pgm_hash);
+    }
+    if (!fs_present) {
+        detail += ":ps " + stage_why(fs_state_ok, fs_state_reason, fs_key, fs_pgm_hash);
+    }
+    return detail;
 }
 
 std::string ModuleRefusal(u64 stage_hash) {

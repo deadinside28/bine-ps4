@@ -46,6 +46,14 @@
 
 namespace Vulkan {
 
+namespace ShaderV2 {
+std::string FormatPairMissingModuleReason(bool vs_present, bool fs_present, bool vs_state_ok,
+                                          const std::string& vs_state_reason, u64 vs_key,
+                                          u64 vs_pgm_hash, bool fs_state_ok,
+                                          const std::string& fs_state_reason, u64 fs_key,
+                                          u64 fs_pgm_hash);
+} // namespace ShaderV2
+
 namespace {
 /// A v2 translator refusal class for the pipeline census (the detail stays in the program
 /// registry). The Ready-specific classes first, then the generic module refusals.
@@ -500,10 +508,10 @@ bool PipelineCache::ResolveV2PairModules(
     const GcnV2::Spirv::FloatModes& fs_float_modes, const GcnV2::Inject::Program* injection,
     bool table, bool table_draw_id, const V2ProgramModule*& vs_module,
     const V2ProgramModule*& fs_module, u64& vs_key, u64& fs_key, bool& table_pair) {
+    (void)vs_reason;
     const bool worker = selection.worker != nullptr;
-    if (!worker) {
-        CompileV2Module(fs, fs_code, fs_state_hash, nullptr, fs_state_ok ? &fs_state : nullptr,
-                        fs_float_modes);
+    if (!worker && fs_state_ok) {
+        CompileV2Module(fs, fs_code, fs_state_hash, nullptr, &fs_state, fs_float_modes);
     }
     if (table && !worker) {
         if (vs_state_ok) {
@@ -522,7 +530,7 @@ bool PipelineCache::ResolveV2PairModules(
     fs_key = PipelineStore::ShaderV2ModuleKey(
         ShaderV2::StageHash(fs.pgm_hash, u32(fs.sw_stage), fs_state_hash));
     vs_module = vs_state_ok && ShaderV2::Allowed(vs.pgm_hash) ? FindV2ModuleByKey(vs_key) : nullptr;
-    fs_module = ShaderV2::Allowed(fs.pgm_hash) ? FindV2ModuleByKey(fs_key) : nullptr;
+    fs_module = fs_state_ok && ShaderV2::Allowed(fs.pgm_hash) ? FindV2ModuleByKey(fs_key) : nullptr;
     u64 vs_table_key = 0;
     u64 fs_table_key = 0;
     const V2ProgramModule* vs_table_module = nullptr;
@@ -542,26 +550,10 @@ bool PipelineCache::ResolveV2PairModules(
                      vs_table_module->table && fs_table_module->table &&
                      vs_table_module->table_draw_id == fs_table_module->table_draw_id;
     }
-    if (vs_module == nullptr && fs_module == nullptr) {
-        if (!worker) {
-            ShaderV2::NotePair(false, "not_generated");
-            const std::string vs_why = vs_state_ok ? ShaderV2::ModuleRefusal(vs_key) : vs_reason;
-            const std::string fs_why = ShaderV2::ModuleRefusal(fs_key);
-            std::string detail = "not_generated";
-            if (!vs_why.empty()) detail += ":vs " + vs_why;
-            if (!fs_why.empty()) detail += ":ps " + fs_why;
-            ShaderV2::NotePairDraw(vs.pgm_hash, fs.pgm_hash, std::move(detail));
-        }
-        return false;
-    }
     static const bool refuse_fs_motion = bb_env_on("BB_V2_REFUSE_FS_MOTION");
     const auto& fs_runtime = selection.runtime_infos[u32(Shader::SwStage::Fragment)];
     if (refuse_fs_motion && table_pair && fs_runtime.hw.fs.motion_vectors) {
         table_pair = false;
-    }
-    if (refuse_fs_motion && vs_module != nullptr && fs_module != nullptr &&
-        fs_runtime.hw.fs.motion_vectors) {
-        fs_module = nullptr;
     }
     if (table_pair) {
         vs_module = vs_table_module;
@@ -569,7 +561,7 @@ bool PipelineCache::ResolveV2PairModules(
         vs_key = vs_table_key;
         fs_key = fs_table_key;
     }
-    return true;
+    return vs_module != nullptr && fs_module != nullptr;
 }
 
 bool PipelineCache::TryV2PairReady(
@@ -759,9 +751,9 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::Unknown;
         selection.ready_refusal_stage = 0xFF;
     }
-    if (!worker) {
-        CompileV2Module(*vs, vs_code, vs_state_hash, vs_state_ok ? &vs_state : nullptr, nullptr,
-                        vs_float_modes, injection);
+    if (!worker && vs_state_ok) {
+        CompileV2Module(*vs, vs_code, vs_state_hash, &vs_state, nullptr, vs_float_modes,
+                        injection);
     }
     // The fragment module depends on the draw's SPI_PS_INPUT_ADDR/ENA and SPI_PS_INPUT_CNTL
     // state: the old prologue's entry VGPRs and the inputs' locations are module content.
@@ -794,23 +786,28 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     u64 vs_key = 0;
     u64 fs_key = 0;
     bool table_pair = false;
-    if (!ResolveV2PairModules(selection, *vs, *fs, vs_code, fs_code, vs_state, fs_state,
-                              vs_state_hash, fs_state_hash, vs_state_ok, fs_state_ok, vs_reason,
-                              vs_float_modes, fs_float_modes, injection, table, table_draw_id,
-                              vs_module, fs_module, vs_key, fs_key, table_pair)) {
-        return;
-    }
+    (void)ResolveV2PairModules(selection, *vs, *fs, vs_code, fs_code, vs_state, fs_state,
+                               vs_state_hash, fs_state_hash, vs_state_ok, fs_state_ok, vs_reason,
+                               vs_float_modes, fs_float_modes, injection, table, table_draw_id,
+                               vs_module, fs_module, vs_key, fs_key, table_pair);
     const bool ready_pair = TryV2PairReady(
         selection, *vs, *fs, vs_code, fs_code, vs_state, fs_state, vs_state_hash, fs_state_hash,
         vs_state_ok, fs_state_ok, vs_float_modes, fs_float_modes, injection,
         row_crosses_generated_tessellation, vs_module, fs_module, vs_key, fs_key, table_pair,
         vs_pulled);
-    if (vs_module == nullptr && selection.infos[u32(Shader::SwStage::Vertex)] != nullptr) {
-        refuse("missing_vertex_module");
-        return;
-    }
-    if (fs_module == nullptr && selection.infos[u32(Shader::SwStage::Fragment)] != nullptr) {
-        refuse("missing_fragment_module");
+    if (vs_module == nullptr || fs_module == nullptr) {
+        if (!worker) {
+            ShaderV2::NotePair(false, "not_generated");
+            ShaderV2::NotePairDraw(
+                vs->pgm_hash, fs->pgm_hash,
+                ShaderV2::FormatPairMissingModuleReason(
+                    vs_module != nullptr, fs_module != nullptr, vs_state_ok, vs_reason, vs_key,
+                    vs->pgm_hash, fs_state_ok, fs_reason, fs_key, fs->pgm_hash));
+            if (selection.ready_refusal == ShaderV2::ReadyRefusal::Unknown ||
+                selection.ready_refusal == ShaderV2::ReadyRefusal::NotV2) {
+                selection.ready_refusal = ShaderV2::ReadyRefusal::ModuleOther;
+            }
+        }
         return;
     }
     std::string reason;

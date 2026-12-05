@@ -121,11 +121,14 @@ void Initialize(const Instance& instance, Scheduler& scheduler, bool use_draw_pi
     auto created = std::make_unique<Me>();
     created->scheduler = &scheduler;
     created->use_draw_pipe = use_draw_pipe;
+    const VideoCore::MemoryType ring_mem = instance.IsIntegrated()
+                                               ? VideoCore::MemoryType::Stream
+                                               : VideoCore::MemoryType::HostCached;
     created->snap_ring = std::make_unique<VideoCore::Buffer>(
-        instance, 0, u64(kSnapshotSegments) * kSnapshotSegBytes, VideoCore::MemoryType::Stream,
+        instance, 0, u64(kSnapshotSegments) * kSnapshotSegBytes, ring_mem,
         "v2 ready ce snapshot ring");
     created->ov_ring = std::make_unique<VideoCore::Buffer>(
-        instance, 0, u64(kOverrideSegments) * kOverrideSegBytes, VideoCore::MemoryType::Stream,
+        instance, 0, u64(kOverrideSegments) * kOverrideSegBytes, ring_mem,
         "v2 ready ce override ring");
     if (!created->snap_ring->Valid() || !created->ov_ring->Valid()) {
         std::printf("V2 Ready CE ring: disabled (buffer allocation failed)\n");
@@ -178,6 +181,7 @@ void RecordDump(VAddr addr, const void* src, u32 bytes) {
     const u64 offset = u64(me->snap_seg) * kSnapshotSegBytes + me->snap_seg_offset;
     std::memcpy(me->snap_ring->mapped_data.data() + offset, src, bytes);
     me->snap_ring->Flush(offset, bytes);
+    V2Ready::NoteHostWrite();
     me->snap_seg_offset += aligned;
     me->live_map.Insert(addr, bytes, me->snap_seg, me->snap_base_bda + offset);
     me->dumps.fetch_add(1, std::memory_order_relaxed);
@@ -252,6 +256,7 @@ u64 AllocOverrides(std::span<const OverrideEntry> entries, u64 touch_tick) {
         u64(me->ov_seg) * kOverrideSegBytes + u64(me->ov_seg_slot) * kOverrideStride;
     std::memcpy(me->ov_ring->mapped_data.data() + offset, &ov, sizeof(ov));
     me->ov_ring->Flush(offset, sizeof(ov));
+    V2Ready::NoteHostWrite();
     ++me->ov_seg_slot;
     me->ov_segment_tick[me->ov_seg] = std::max(me->ov_segment_tick[me->ov_seg], touch_tick);
     return me->ov_base_bda + offset;

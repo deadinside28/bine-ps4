@@ -106,6 +106,7 @@ struct State {
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniquePipelineLayout compact_pipeline_layout;
     static constexpr u32 kPassParamsRingSlots = 65536u;
+    static constexpr u64 kPassParamsSlotStride = 128ull;
     std::unique_ptr<VideoCore::Buffer> pass_params_ring_buffer;
     u64 pass_params_base_offset = 0;
     vk::DeviceAddress pass_params_base_bda = 0;
@@ -894,6 +895,7 @@ void TraceSamplerKey(const char* where, u64 pgm_hash, u32 sw_stage, u32 plan_slo
 
 void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                 VideoCore::BufferCache& buffer_cache) {
+    NoteDeviceIntegrated(instance.IsIntegrated());
     if (state != nullptr) {
         return;
     }
@@ -1105,25 +1107,30 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
                 .pPushConstantRanges = &compact_push_range,
             });
             if (cres == vk::Result::eSuccess) {
+                // Isolate each 64 B PassParams record onto its own 128 B RDNA 3 K$/GL2 sector
+                // pair and place the ring in snooped HostCached memory on discrete GPUs instead
+                // of USWC ReBAR Stream memory.
                 const u64 ring_bytes =
-                    u64(State::kPassParamsRingSlots) * sizeof(ReadyCompactPassParamsBda) + 64u;
+                    u64(State::kPassParamsRingSlots) * State::kPassParamsSlotStride + 128ull;
+                const VideoCore::MemoryType primary_mem = instance.IsIntegrated()
+                                                              ? VideoCore::MemoryType::Stream
+                                                              : VideoCore::MemoryType::HostCached;
+                const VideoCore::MemoryType fallback_mem = instance.IsIntegrated()
+                                                               ? VideoCore::MemoryType::HostCached
+                                                               : VideoCore::MemoryType::Stream;
                 auto ring_buf = std::make_unique<VideoCore::Buffer>(
-                    instance, 0, ring_bytes, VideoCore::MemoryType::Stream,
-                    "v2 ready pass params ring");
+                    instance, 0, ring_bytes, primary_mem, "v2 ready pass params ring");
                 if (!ring_buf->Valid() || ring_buf->mapped_data.empty()) {
                     ring_buf = std::make_unique<VideoCore::Buffer>(
-                        instance, 0, ring_bytes, VideoCore::MemoryType::HostCached,
-                        "v2 ready pass params ring");
+                        instance, 0, ring_bytes, fallback_mem, "v2 ready pass params ring");
                 }
                 if (ring_buf->Valid() && !ring_buf->mapped_data.empty() &&
                     ring_buf->buffer.bda_addr != 0) {
                     const u64 raw_bda = ring_buf->BufferDeviceAddress();
-                    const u64 aligned_bda = (raw_bda + 63ull) & ~63ull;
+                    const u64 aligned_bda = (raw_bda + 127ull) & ~127ull;
                     const u64 base_off = aligned_bda - raw_bda;
                     std::memset(ring_buf->mapped_data.data(), 0, ring_buf->mapped_data.size());
-                    if (!ring_buf->is_coherent) {
-                        ring_buf->Flush(0, ring_buf->mapped_data.size());
-                    }
+                    ring_buf->Flush(0, ring_buf->mapped_data.size());
                     state->compact_pipeline_layout = std::move(cpipe_layout);
                     state->pass_params_ring_buffer = std::move(ring_buf);
                     state->pass_params_base_offset = base_off;
@@ -1184,7 +1191,48 @@ bool FlatRootsRequested() noexcept {
 
 namespace {
 std::atomic<int> g_flat_roots_usable_test_override{-1};
+std::atomic<bool> g_device_integrated{true};
+std::atomic<int> g_flat_only_allowed_test_override{-1};
+std::atomic<bool> g_host_writes_pending{false};
 } // namespace
+
+void NoteDeviceIntegrated(bool is_integrated) noexcept {
+    g_device_integrated.store(is_integrated, std::memory_order_release);
+}
+
+void SetDefaultFlatOnlyAllowedForTest(int override_allowed) noexcept {
+    g_flat_only_allowed_test_override.store(override_allowed, std::memory_order_release);
+}
+
+bool DefaultFlatOnlyAllowed() noexcept {
+    const int ov = g_flat_only_allowed_test_override.load(std::memory_order_acquire);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    return g_device_integrated.load(std::memory_order_acquire);
+}
+
+void NoteHostWrite() noexcept {
+    g_host_writes_pending.store(true, std::memory_order_release);
+}
+
+bool ShouldEmitPassHostBarrier(bool discrete_gpu) noexcept {
+    const bool pending = g_host_writes_pending.exchange(false, std::memory_order_acq_rel);
+    if (!discrete_gpu) {
+        return false;
+    }
+    return pending || Available();
+}
+
+vk::MemoryBarrier2 MakeReadyHostWriteBarrier() noexcept {
+    return vk::MemoryBarrier2{
+        .srcStageMask = vk::PipelineStageFlagBits2::eHost,
+        .srcAccessMask = vk::AccessFlagBits2::eHostWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                         vk::AccessFlagBits2::eUniformRead,
+    };
+}
 
 void SetFlatRootsUsableForTest(int override_usable) noexcept {
     g_flat_roots_usable_test_override.store(override_usable, std::memory_order_release);
@@ -1232,15 +1280,14 @@ bool AllocatePassParamsSlot(const Shader::AbiV2::ReadyCompactPassPush& pass, u32
     const u32 slot =
         s.pass_params_cursor.fetch_add(1u, std::memory_order_relaxed) &
         (State::kPassParamsRingSlots - 1u);
-    const u64 byte_off = s.pass_params_base_offset + u64(slot) * sizeof(ReadyCompactPassParamsBda);
+    const u64 byte_off = s.pass_params_base_offset + u64(slot) * State::kPassParamsSlotStride;
     ReadyCompactPassParamsBda rec{};
     rec.pass = pass;
     std::memcpy(s.pass_params_ring_buffer->mapped_data.data() + byte_off, &rec, sizeof(rec));
-    if (!s.pass_params_ring_buffer->is_coherent) {
-        s.pass_params_ring_buffer->Flush(byte_off, sizeof(rec));
-    }
+    s.pass_params_ring_buffer->Flush(byte_off, sizeof(rec));
+    NoteHostWrite();
     out_slot = slot;
-    out_bda = s.pass_params_base_bda + u64(slot) * sizeof(ReadyCompactPassParamsBda);
+    out_bda = s.pass_params_base_bda + u64(slot) * State::kPassParamsSlotStride;
     return true;
 }
 
@@ -1250,13 +1297,12 @@ void UpdatePassParamsSlot(u32 slot, const Shader::AbiV2::ReadyCompactPassPush& p
     }
     State& s = *state;
     const u32 idx = slot & (State::kPassParamsRingSlots - 1u);
-    const u64 byte_off = s.pass_params_base_offset + u64(idx) * sizeof(ReadyCompactPassParamsBda);
+    const u64 byte_off = s.pass_params_base_offset + u64(idx) * State::kPassParamsSlotStride;
     ReadyCompactPassParamsBda rec{};
     rec.pass = pass;
     std::memcpy(s.pass_params_ring_buffer->mapped_data.data() + byte_off, &rec, sizeof(rec));
-    if (!s.pass_params_ring_buffer->is_coherent) {
-        s.pass_params_ring_buffer->Flush(byte_off, sizeof(rec));
-    }
+    s.pass_params_ring_buffer->Flush(byte_off, sizeof(rec));
+    NoteHostWrite();
 }
 
 bool IndexOnWorkersWanted() noexcept {
@@ -1933,7 +1979,8 @@ void MarkBoundThisPass() noexcept {
     if (state != nullptr) {
         state->bound_this_pass.store(true, std::memory_order_relaxed);
         state->runtime->AccessGlobal(vk::PipelineStageFlagBits2::eAllGraphics,
-                                     vk::AccessFlagBits2::eShaderRead);
+                                     vk::AccessFlagBits2::eShaderRead |
+                                         vk::AccessFlagBits2::eUniformRead);
     }
 }
 

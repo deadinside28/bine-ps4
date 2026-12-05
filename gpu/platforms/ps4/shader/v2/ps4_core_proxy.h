@@ -1608,14 +1608,36 @@ public:
     BINE_SPV_OP2(OpGroupNonUniformBroadcastFirst, spv::Op::OpGroupNonUniformBroadcastFirst)
     BINE_SPV_OP3(OpGroupNonUniformShuffle, spv::Op::OpGroupNonUniformShuffle)
     BINE_SPV_OP2(OpGroupNonUniformBallot, spv::Op::OpGroupNonUniformBallot)
+    BINE_SPV_OP3(OpAtomicIIncrement, spv::Op::OpAtomicIIncrement)
+    BINE_SPV_OP3(OpAtomicIDecrement, spv::Op::OpAtomicIDecrement)
+    BINE_SPV_OP4(OpAtomicExchange, spv::Op::OpAtomicExchange)
     BINE_SPV_OP4(OpAtomicIAdd, spv::Op::OpAtomicIAdd)
     BINE_SPV_OP4(OpAtomicISub, spv::Op::OpAtomicISub)
+    BINE_SPV_OP4(OpAtomicSMin, spv::Op::OpAtomicSMin)
+    BINE_SPV_OP4(OpAtomicUMin, spv::Op::OpAtomicUMin)
+    BINE_SPV_OP4(OpAtomicSMax, spv::Op::OpAtomicSMax)
+    BINE_SPV_OP4(OpAtomicUMax, spv::Op::OpAtomicUMax)
+    BINE_SPV_OP4(OpAtomicAnd, spv::Op::OpAtomicAnd)
+    BINE_SPV_OP4(OpAtomicOr, spv::Op::OpAtomicOr)
+    BINE_SPV_OP4(OpAtomicXor, spv::Op::OpAtomicXor)
 
 #undef BINE_SPV_OP1
 #undef BINE_SPV_OP2
 #undef BINE_SPV_OP3
 #undef BINE_SPV_OP4
 
+    template <typename... Ts>
+        requires(sizeof...(Ts) >= 2 && (std::same_as<std::decay_t<Ts>, SpvId> && ...))
+    SpvId OpPhi(SpvId rt, Ts... pairs) {
+        const std::array<uint32_t, sizeof...(Ts)> w{pairs.value...};
+        return EmitId(uint32_t(spv::Op::OpPhi), rt, w);
+    }
+    SpvId OpAtomicCompareExchange(SpvId rt, SpvId ptr, SpvId scope, SpvId eq_sem,
+                                  SpvId uneq_sem, SpvId val, SpvId cmp) {
+        const std::array<uint32_t, 6> w{ptr.value, scope.value, eq_sem.value,
+                                        uneq_sem.value, val.value, cmp.value};
+        return EmitId(uint32_t(spv::Op::OpAtomicCompareExchange), rt, w);
+    }
     SpvId OpGroupNonUniformBallotBitCount(SpvId rt, SpvId scope, spv::GroupOperation gop,
                                           SpvId val) {
         const std::array<uint32_t, 3> w{scope.value, uint32_t(gop), val.value};
