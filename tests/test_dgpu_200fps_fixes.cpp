@@ -127,8 +127,8 @@ int main() {
     Vulkan::V2Ready::InitializeForUnitTest();
     const std::array<std::uint32_t, 8> tsharp = {
         0x12345678u, 0x00100008u, 0x00400200u, 0x9ABCDEF0u, 0u, 0u, 0u, 0u};
-    const VideoCore::ImageId img5{5, 1};
-    const VideoCore::ImageId img6{6, 1};
+    const VideoCore::ImageId img5{5};
+    const VideoCore::ImageId img6{6};
     const std::uint64_t g6_before = BbResources::ReadyValues::ImageWriteGen(img6.index + 1u);
     const std::uint64_t rebind0 = Vulkan::V2Ready::ImageRebindGeneration();
 
