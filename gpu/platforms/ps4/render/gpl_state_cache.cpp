@@ -250,6 +250,7 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(bb_env_on("BB_V2_READONLY_SSBO_DECOR") != 0) << 20;
     flags |= u64(bb_env_on("BB_V2_SINK_BDA_ADDR") != 0) << 21;
     flags |= u64(bb_env_on("BB_V2_SCOPED_LOCAL_BALLOT") != 0) << 22;
+    flags |= u64(!bb_env_off("BB_V2_READY_ALIGNED_FAST")) << 23;
     return flags;
 }
 

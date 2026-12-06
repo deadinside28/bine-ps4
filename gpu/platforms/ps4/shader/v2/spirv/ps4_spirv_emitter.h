@@ -229,10 +229,12 @@ private:
     Sirit::Id ReadyCachedBase(Sirit::Id address, Sirit::Id relative = {});
     Sirit::Id ReadyWordAt(Sirit::Id base, Sirit::Id address, Sirit::Id relative = {});
     Sirit::Id ReadyCachedWord(Sirit::Id address);
-    Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4, bool uniform = false);
+    Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4, bool uniform = false,
+                        bool aligned4 = false);
     Sirit::Id ReadyReadVec(Sirit::Id address, bool uniform = false);
     std::array<Sirit::Id, 4> ReadyReadSharpWords(Sirit::Id table, u32 dword_offset);
-    std::array<Sirit::Id, 8> ReadyReadWide(Sirit::Id address, u32 words, bool uniform = false);
+    std::array<Sirit::Id, 8> ReadyReadWide(Sirit::Id address, u32 words, bool uniform = false,
+                                           bool aligned4 = false);
     std::array<Sirit::Id, 8> ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                            Sirit::Id offset, u32 words, bool uniform = false);
     Sirit::Id ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
