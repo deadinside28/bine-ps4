@@ -621,7 +621,7 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyRootWords(u32 root, u32 byte_offs
                                                  Sirit::Id address, bool uniform) {
     if (ready_ == nullptr || !ready_->flat_roots || root >= ready_flat_root_vars_.size() ||
         ready_flat_root_vars_[root].value == 0 || words == 0) {
-        return ReadyReadWide(address, words, uniform);
+        return ReadyReadWide(address, words, uniform, /*aligned4=*/true);
     }
     return ReadyFlatPtrWords(ready_flat_root_vars_[root], byte_offset, words, address, uniform);
 }
@@ -631,7 +631,7 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyNestedWords(u32 slot, u32 byte_of
     if (ready_ == nullptr || !ready_->flat_roots || !ready_->nested_srt ||
         slot >= ready_flat_nested_vars_.size() || ready_flat_nested_vars_[slot].value == 0 ||
         words == 0) {
-        return ReadyReadWide(address, words, uniform);
+        return ReadyReadWide(address, words, uniform, /*aligned4=*/true);
     }
     return ReadyFlatPtrWords(ready_flat_nested_vars_[slot], byte_offset, words, address, uniform);
 }
@@ -706,7 +706,7 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyFlatPtrWords(Sirit::Id bda_var, u
     if (ready_->flat_only) {
         load_flat(root_bda, flat);
     } else if (ready_->verify) {
-        const auto slow = ReadyReadWide(address, words, uniform);
+        const auto slow = ReadyReadWide(address, words, uniform, /*aligned4=*/true);
         for (u32 i = 0; i < words; ++i) {
             module_.OpStore(vars[i], slow[i]);
         }
@@ -735,7 +735,7 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyFlatPtrWords(Sirit::Id bda_var, u
         load_flat(root_bda, {});
         module_.OpBranch(merge);
         module_.AddLabel(slow);
-        const auto wide = ReadyReadWide(address, words, uniform);
+        const auto wide = ReadyReadWide(address, words, uniform, /*aligned4=*/true);
         for (u32 i = 0; i < words; ++i) {
             module_.OpStore(vars[i], wide[i]);
         }
@@ -841,7 +841,8 @@ std::array<Sirit::Id, 16> Ps4SpirvContext::ReadyFlatBufferWords(const Ir::Inst& 
         const auto address = module_.OpSelect(
             u64_type, word_in_range, module_.OpIAdd(u64_type, base, word_offset),
             ConstU64(0));
-        return module_.OpSelect(u32_type, word_in_range, ReadyRead(address, 4, uniform),
+        return module_.OpSelect(u32_type, word_in_range,
+                                ReadyRead(address, 4, uniform, /*aligned4=*/uniform),
                                 ConstU32(0));
     };
     const auto zero = ready_->flat_only ? ReadyZeroBda() : Sirit::Id{};
@@ -947,7 +948,7 @@ std::array<Sirit::Id, 16> Ps4SpirvContext::ReadyFlatBufferWords(const Ir::Inst& 
 Sirit::Id Ps4SpirvContext::ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id address, bool uniform) {
     if (ready_ == nullptr || !ready_->flat_roots || root >= ready_flat_root_vars_.size() ||
         ready_flat_root_vars_[root].value == 0) {
-        return ReadyRead(address, 4, uniform);
+        return ReadyRead(address, 4, uniform, /*aligned4=*/true);
     }
     return ReadyFlatPtrWord(ready_flat_root_vars_[root], byte_offset, address, uniform);
 }
@@ -955,7 +956,7 @@ Sirit::Id Ps4SpirvContext::ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id ad
 Sirit::Id Ps4SpirvContext::ReadyNestedWord(u32 slot, u32 byte_offset, Sirit::Id address, bool uniform) {
     if (ready_ == nullptr || !ready_->flat_roots || !ready_->nested_srt ||
         slot >= ready_flat_nested_vars_.size() || ready_flat_nested_vars_[slot].value == 0) {
-        return ReadyRead(address, 4, uniform);
+        return ReadyRead(address, 4, uniform, /*aligned4=*/true);
     }
     return ReadyFlatPtrWord(ready_flat_nested_vars_[slot], byte_offset, address, uniform);
 }

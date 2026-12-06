@@ -1090,7 +1090,9 @@ Sirit::Id Ps4SpirvContext::ReadyWordAt(Sirit::Id base, Sirit::Id address, Sirit:
     const auto mapped = module_.OpINotEqual(b1, base, ConstU64(0));
     const auto offset = module_.OpBitwiseAnd(u64_type, relative,
         ConstU64(((u64{1} << ready_->page_shift) - 1) & ~u64{3}));
-    const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+    const auto zero = !bb_env_off("BB_V2_READY_ALIGNED_FAST")
+                          ? ReadyZeroBda()
+                          : ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
     const auto safe = module_.OpSelect(u64_type, mapped,
         module_.OpIAdd(u64_type, base, offset), zero);
     const auto loaded = ReadyBdaLoad(u32_type, safe, 4u);
@@ -1110,7 +1112,7 @@ Sirit::Id Ps4SpirvContext::CombineDwords(Sirit::Id low, Sirit::Id high, Sirit::I
     return module_.OpUConvert(T(Basic::U32), combined);
 }
 
-Sirit::Id Ps4SpirvContext::ReadyRead(Sirit::Id address, u32 bytes, bool uniform) {
+Sirit::Id Ps4SpirvContext::ReadyRead(Sirit::Id address, u32 bytes, bool uniform, bool aligned4) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     if (ready_->cost == 1) {
@@ -1120,10 +1122,17 @@ Sirit::Id Ps4SpirvContext::ReadyRead(Sirit::Id address, u32 bytes, bool uniform)
         address = ReadyUniform(address);
     }
     const bool cached = ready_->page_cache && ready_->cost == 0;
+    const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{3}));
+    if (aligned4 && bytes == 4 && !bb_env_off("BB_V2_READY_ALIGNED_FAST")) {
+        // GCN SMRD (s_load_dword* / s_buffer_load_dword*) hardware-masks the low 2 address bits,
+        // so a 4-byte aligned dword never spills into the next dword or crosses a 64 KiB page.
+        const auto word = cached ? ReadyCachedWord(aligned)
+                                 : module_.OpFunctionCall(u32_type, ready_read_fn_, aligned);
+        return NoteType(uniform ? ReadyUniform(word) : word, u32_type);
+    }
     // The one-walk read takes both dwords through the cached base, so it exists only there.
     const bool one_walk = cached && ready_->one_walk && bytes <= 4 &&
                           ready_read_result_var_.value != 0;
-    const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{3}));
     Sirit::Id base{};
     Sirit::Id low{};
     if (one_walk) {
@@ -1281,7 +1290,8 @@ std::array<Sirit::Id, 4> Ps4SpirvContext::ReadyReadSharpWords(Sirit::Id table, u
     return words;
 }
 
-std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyReadWide(Sirit::Id address, u32 words, bool uniform) {
+std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyReadWide(Sirit::Id address, u32 words, bool uniform,
+                                                        bool aligned4) {
     std::array<Sirit::Id, 8> out{};
     if (ready_wide_vars_[0].value == 0) {
         return out;
@@ -1292,6 +1302,80 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyReadWide(Sirit::Id address, u32 w
     const auto& vars = ready_wide_vars_;
     if (uniform) {
         address = ReadyUniform(address);
+    }
+    if (aligned4 && ready_->page_cache && ready_->cost == 0 &&
+        !bb_env_off("BB_V2_READY_ALIGNED_FAST")) {
+        // BB_V2_READY_ALIGNED_FAST: a 4-byte-aligned SMRD run stays inside one 64 KiB page
+        // >99.9% of the time. Resolve the page base once and issue wide aligned-4 BDA loads,
+        // eliminating per-dword page-table checks and unaligned byte-spill branches.
+        const auto aligned_addr = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{3}));
+        const auto relative =
+            module_.OpISub(u64_type, aligned_addr, ConstU64(Shader::PageTableBase));
+        const u64 page_size = u64{1} << ready_->page_shift;
+        const auto page_offset =
+            module_.OpBitwiseAnd(u64_type, relative, ConstU64(page_size - 1));
+        const auto in_page = module_.OpULessThanEqual(
+            b1, module_.OpIAdd(u64_type, page_offset, ConstU64(u64(words) * 4)),
+            ConstU64(page_size));
+        const auto fast = module_.OpLabel();
+        const auto slow = module_.OpLabel();
+        const auto merge = module_.OpLabel();
+        module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(in_page, fast, slow);
+        module_.AddLabel(fast);
+        const auto base = ReadyCachedBase(aligned_addr, relative);
+        const auto mapped = module_.OpINotEqual(b1, base, ConstU64(0));
+        const auto zero = ReadyZeroBda();
+        const auto safe_base = module_.OpSelect(
+            u64_type, mapped, module_.OpIAdd(u64_type, base, page_offset), zero);
+        for (u32 chunk = 0; chunk * 4 < words; ++chunk) {
+            const u32 first = chunk * 4;
+            const u32 remain = words - first;
+            const auto chunk_addr =
+                chunk == 0 ? safe_base
+                           : module_.OpIAdd(u64_type, safe_base, ConstU64(u64(chunk) * 16u));
+            const auto store_word = [&](Sirit::Id val, u32 idx) {
+                auto masked = module_.OpSelect(u32_type, mapped, val, ConstU32(0));
+                if (uniform) {
+                    masked = ReadyUniform(masked);
+                }
+                module_.OpStore(vars[idx], masked);
+            };
+            if (remain >= 4) {
+                const auto vec = ReadyBdaLoad(Vec(u32_type, 4), chunk_addr, 4u);
+                for (u32 k = 0; k < 4; ++k) {
+                    store_word(module_.OpCompositeExtract(u32_type, vec, k), first + k);
+                }
+            } else if (remain == 2) {
+                const auto vec = ReadyBdaLoad(Vec(u32_type, 2), chunk_addr, 4u);
+                for (u32 k = 0; k < 2; ++k) {
+                    store_word(module_.OpCompositeExtract(u32_type, vec, k), first + k);
+                }
+            } else if (remain == 3) {
+                const auto vec = ReadyBdaLoad(Vec(u32_type, 2), chunk_addr, 4u);
+                store_word(module_.OpCompositeExtract(u32_type, vec, 0), first);
+                store_word(module_.OpCompositeExtract(u32_type, vec, 1), first + 1);
+                const auto last = ReadyBdaLoad(
+                    u32_type, module_.OpIAdd(u64_type, chunk_addr, ConstU64(8)), 4u);
+                store_word(last, first + 2);
+            } else {
+                store_word(ReadyBdaLoad(u32_type, chunk_addr, 4u), first);
+            }
+        }
+        module_.OpBranch(merge);
+        module_.AddLabel(slow);
+        for (u32 i = 0; i < words; ++i) {
+            module_.OpStore(vars[i],
+                            ReadyRead(module_.OpIAdd(u64_type, aligned_addr, ConstU64(u64(i) * 4)),
+                                      4, uniform, true));
+        }
+        module_.OpBranch(merge);
+        AddLabel(merge);
+        SetBlockExitLabel(CurrentBlock(), merge);
+        for (u32 i = 0; i < words; ++i) {
+            out[i] = NoteType(module_.OpLoad(u32_type, vars[i]), u32_type);
+        }
+        return out;
     }
     const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{15}));
     const auto is_aligned = module_.OpIEqual(
@@ -1364,7 +1448,7 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadySrtWords(const Ir::Inst& inst, co
             }
         }
     }
-    return ReadyReadWide(address, words, uniform);
+    return ReadyReadWide(address, words, uniform, /*aligned4=*/true);
 }
 
 Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
@@ -1401,7 +1485,7 @@ Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& me
                 }
             }
         }
-        return ReadyRead(address, bytes, uniform);
+        return ReadyRead(address, bytes, uniform, /*aligned4=*/bytes == 4);
     }
     const u32 slot = plan_.node_slots[inst.imm];
     if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
@@ -1448,7 +1532,9 @@ Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& me
             module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), ConstU64(0));
     }
     const auto slow_value = [&] {
-        return module_.OpSelect(u32_type, in_range, ReadyRead(address, bytes, uniform),
+        return module_.OpSelect(u32_type, in_range,
+                                ReadyRead(address, bytes, uniform,
+                                          /*aligned4=*/uniform && bytes == 4),
                                 ConstU32(0));
     };
     // BB_V2_READY_FLAT_ROOTS: a dword read whose V# the CPU resolved goes straight to the
