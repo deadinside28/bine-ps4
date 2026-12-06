@@ -125,7 +125,8 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(ShaderV2::ReadyIndexOnlyWanted() && IndexUsable() && !verify) << 36) |
                       (u64(ShaderV2::ReadyFlatCacheWanted() && FlatRootsUsable()) << 37) |
                       (u64(ShaderV2::ReadySlim6MrtWanted() && FlatRootsUsable() && !verify) << 38) |
-                      (u64(!bb_env_off("BB_V2_READY_ALIGNED_FAST")) << 39);
+                      (u64(!bb_env_off("BB_V2_READY_ALIGNED_FAST")) << 39) |
+                      (u64(!bb_env_off("BB_V2_READY_SLOW_OUTLINE")) << 40);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

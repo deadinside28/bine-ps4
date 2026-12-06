@@ -1355,19 +1355,43 @@ bool GpuVbHwEnabled() noexcept {
 }
 
 bool ReadVbMirrorsEnabled() noexcept {
-    if (!GpuVbHwEnabled() || Detail::g_instance == nullptr) {
-        return bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS");
+    const bool has_inst = Detail::g_instance != nullptr;
+    const bool integrated = has_inst && Detail::g_instance->IsIntegrated();
+    const bool gvh = GpuVbHwEnabled();
+    static std::atomic<u64> cache{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 tag = (u64(ep) << 4) | (u64(has_inst) << 3) | (u64(integrated) << 2) | (u64(gvh) << 1) | 1ull;
+    const u64 cur = cache.load(std::memory_order_relaxed);
+    if ((cur & ~1ull) == (tag & ~1ull) && (cur & 1ull) != 0) {
+        return (cur & 0x8000000000000000ull) != 0;
     }
-    return VideoCore::DeviceClassEnvOn("BB_GAME_VK_DIRECT_READ_VB_MIRRORS",
-                                       Detail::g_instance->IsIntegrated());
+    const bool on = (!gvh || !has_inst)
+                        ? (bb_env_on("BB_GAME_VK_DIRECT_READ_VB_MIRRORS") != 0)
+                        : VideoCore::DeviceClassEnvOn("BB_GAME_VK_DIRECT_READ_VB_MIRRORS",
+                                                      integrated);
+    cache.store((tag & ~0x8000000000000000ull) | (on ? 0x8000000000000000ull : 0ull),
+                std::memory_order_relaxed);
+    return on;
 }
 
 bool ReadIbMirrorsEnabled() noexcept {
-    if (!GpuVbIbEnabled() || Detail::g_instance == nullptr) {
-        return bb_env_on("BB_GAME_VK_DIRECT_READ_IB_MIRRORS");
+    const bool has_inst = Detail::g_instance != nullptr;
+    const bool integrated = has_inst && Detail::g_instance->IsIntegrated();
+    const bool gvi = GpuVbIbEnabled();
+    static std::atomic<u64> cache{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 tag = (u64(ep) << 4) | (u64(has_inst) << 3) | (u64(integrated) << 2) | (u64(gvi) << 1) | 1ull;
+    const u64 cur = cache.load(std::memory_order_relaxed);
+    if ((cur & ~1ull) == (tag & ~1ull) && (cur & 1ull) != 0) {
+        return (cur & 0x8000000000000000ull) != 0;
     }
-    return VideoCore::DeviceClassEnvOn("BB_GAME_VK_DIRECT_READ_IB_MIRRORS",
-                                       Detail::g_instance->IsIntegrated());
+    const bool on = (!gvi || !has_inst)
+                        ? (bb_env_on("BB_GAME_VK_DIRECT_READ_IB_MIRRORS") != 0)
+                        : VideoCore::DeviceClassEnvOn("BB_GAME_VK_DIRECT_READ_IB_MIRRORS",
+                                                      integrated);
+    cache.store((tag & ~0x8000000000000000ull) | (on ? 0x8000000000000000ull : 0ull),
+                std::memory_order_relaxed);
+    return on;
 }
 
 bool TryResolveMirrorBufferForTest(u64 va, u64 size, vk::Buffer& out_buffer, u64& out_offset,

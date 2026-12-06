@@ -690,6 +690,9 @@ int main() {
         ready.one_walk = false;
         ready.flat_roots = false;
         ready.srt_direct = false;
+        // BB_V2_READY_ALIGNED_FAST=1 skips unaligned spill selection for 4-byte aligned SMRD loads;
+        // test the legacy second-dword spill guard with ALIGNED_FAST=0.
+        ScopedEnv af_legacy{"BB_V2_READY_ALIGNED_FAST", "0"};
         Spirv::FragmentStageInfo frag{};
         std::vector<u32> w_guard, w_unguard;
         Spirv::Error err;

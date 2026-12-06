@@ -644,16 +644,6 @@ BuildRegDirtyInfoTable() noexcept {
 
 } // namespace Detail
 
-/// Intercepts unqualified `bb_env_off("BB_GAME_VK_DIRECT_SPAN_FAST")` inside untouched
-/// `game_vk_state.cpp` (`SnapshotSpanFastEnabled`) so `CaptureRegSnapshot`/`ApplyRegSnapshot`
-/// use `RegArrayProxy::operator[]` instead of flat PM4 offsets past the 7 KiB `Regs`.
-[[nodiscard]] inline bool bb_env_off(const char* name) noexcept {
-    if (name != nullptr && std::strcmp(name, "BB_GAME_VK_DIRECT_SPAN_FAST") == 0) {
-        return true;
-    }
-    return ::bb_env_off(name);
-}
-
 /// O(1) compact register classification table in .rodata (1792 * 4 = 7 KiB, zero TLS).
 alignas(64) inline constexpr Detail::CompactRegDirtyInfoTable kRegDirtyInfoTable =
     Detail::BuildRegDirtyInfoTable();

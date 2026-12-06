@@ -389,6 +389,7 @@ void GpuMemory::SetMirrorReadyTick(std::uint64_t start, std::uint64_t ready_tick
     auto it = mirrors.find(start);
     if (it != mirrors.end() && it->second.ready_tick < ready_tick) {
         it->second.ready_tick = ready_tick;
+        mirror_tick_version.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -445,6 +446,31 @@ std::optional<MemorySource> GpuMemory::MirrorAt(std::uint64_t va) const {
         return std::nullopt;
     }
     return mirror;
+}
+
+bool GpuMemory::ResolveValidMirror(std::uint64_t va, std::uint64_t size, MemorySource& out_mirror,
+                                   std::uint64_t& out_valid_version) const {
+    if (va == 0 || size == 0 || size > ~std::uint64_t{0} - va) {
+        return false;
+    }
+    std::shared_lock lk{mirror_mutex};
+    auto it = mirrors.upper_bound(va);
+    if (it == mirrors.begin()) {
+        return false;
+    }
+    const MemorySource& mirror = (--it)->second;
+    if (mirror.buffer == VK_NULL_HANDLE || va < mirror.base ||
+        size > (mirror.base + mirror.size) - va) {
+        return false;
+    }
+    const std::uint64_t first_block = va >> block_shift;
+    const std::uint64_t end_block = ((va + size - 1) >> block_shift) + 1;
+    if (!AllValidLocked(first_block, end_block)) {
+        return false;
+    }
+    out_mirror = mirror;
+    out_valid_version = valid_version.load(std::memory_order_acquire);
+    return true;
 }
 
 std::vector<MemorySource> GpuMemory::MirrorsIn(std::uint64_t start, std::uint64_t end) const {

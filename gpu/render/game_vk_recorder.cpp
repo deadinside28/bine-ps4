@@ -249,14 +249,21 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
     // every target-mask write still splits the span.
     const bool tmask_dynamic = g_caps.color_write_mask && TmaskSpanEnabled();
-    const bool tmask_in_pass = g_caps.color_write_mask && TmaskInPassEnabled();
-    const bool smask_in_pass = SmaskInPassEnabled();
-    const bool db_ctl_filter = DbCtlFilterEnabled();
+    static const bool s_tmask_in_pass = TmaskInPassEnabled();
+    const bool tmask_in_pass = g_caps.color_write_mask && s_tmask_in_pass;
+    static const bool s_smask_in_pass = SmaskInPassEnabled();
+    const bool smask_in_pass = s_smask_in_pass;
+    static const bool s_db_ctl_has_exp = [] {
+        const char* v = bb_env("BB_PASS_DB_CTL_FILTER");
+        return v != nullptr && std::strncmp(v, "exp:", 4) == 0;
+    }();
+    static const bool s_db_ctl_static = s_db_ctl_has_exp ? false : DbCtlFilterEnabled();
+    const bool db_ctl_filter = s_db_ctl_has_exp ? DbCtlFilterEnabled() : s_db_ctl_static;
     u64 occ_event_addr = 0;
     const bool is_occ_event =
         op == BbCp::Op::EventWrite && SpanOcclusionActive() &&
         IsOcclusionEventWrite(packet + 1, body_words, &occ_event_addr);
-    const bool occ_edge_fix = SpanOccEdgeFixEnabled();
+    static const bool occ_edge_fix = SpanOccEdgeFixEnabled();
     // Never pull ZPASS_DONE into an already-open span whose earlier draws were not covered by a
     // leading ZPASS_DONE: closing the uncovered prefix span before ZPASS_DONE lets the prefix run
     // under any open primary query via inherited_queries and starts a fresh covered span at this
@@ -269,8 +276,8 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         (!ctx.build.open ||
          (ctx.build.occ.CanAcceptEvent() &&
           ctx.build.occ_recorded_events.size() < SpanOcclusionCoalescer::kMaxEventsPerSpan));
-    const bool indirect_span_ok = IndirectSpanEnabled() && !VerifyMode();
-    const bool shadow_1pass = Shadow1PassEnabled();
+    static const bool indirect_span_ok = IndirectSpanEnabled() && !VerifyMode();
+    static const bool shadow_1pass = Shadow1PassEnabled();
     if (op == BbCp::Op::DispatchDirect && PrimaryWorkerStreamsEnabled() &&
         PrimaryStreamComputeEnabled() && (packet[0] & 1u) == 0u && body_words >= 4u &&
         (packet[4] & 1u) != 0u && !stream.predicated && ctx.build.open &&

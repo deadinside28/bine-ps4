@@ -264,12 +264,15 @@ struct MergedSnapshotSpan {
 
 consteval std::size_t CountMergedSnapshotSpans() noexcept {
     std::size_t count = 0;
-    u32 prev_last = ~0u;
+    u32 prev_compact = ~0u;
     for (const SnapshotRange& r : kSnapshotRanges) {
-        if (count == 0 || r.first != prev_last) {
-            ++count;
+        for (u32 w = r.first; w < r.last; ++w) {
+            const u32 ci = Gcn::CompactRegIndex(w);
+            if (count == 0 || ci != prev_compact + 1u) {
+                ++count;
+            }
+            prev_compact = ci;
         }
-        prev_last = r.last;
     }
     return count;
 }
@@ -282,13 +285,15 @@ BuildMergedSnapshotSpans() noexcept {
     std::size_t idx = 0;
     u32 slot = 0;
     for (const SnapshotRange& r : kSnapshotRanges) {
-        const u32 len = r.last - r.first;
-        if (idx > 0 && out[idx - 1].reg_offset + out[idx - 1].word_count == r.first) {
-            out[idx - 1].word_count += len;
-        } else {
-            out[idx++] = MergedSnapshotSpan{r.first, slot, len};
+        for (u32 w = r.first; w < r.last; ++w) {
+            const u32 ci = Gcn::CompactRegIndex(w);
+            if (idx > 0 && out[idx - 1].reg_offset + out[idx - 1].word_count == ci) {
+                ++out[idx - 1].word_count;
+            } else {
+                out[idx++] = MergedSnapshotSpan{ci, slot, 1u};
+            }
+            ++slot;
         }
-        slot += len;
     }
     return out;
 }

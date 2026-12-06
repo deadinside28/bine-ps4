@@ -925,14 +925,32 @@ bool ReadyUniformReadsWanted() {
     return on;
 }
 
-bool ReadyUniformFlatWanted() {
-    static const bool on = [] {
-        return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_FLAT") && ReadyFlatRootsWanted();
-    }();
-    return on;
-}
-
 bool DirectRequested() noexcept;
+
+bool ReadyUniformFlatWanted() {
+    struct Flags {
+        bool explicit_on = false;
+        bool auto_eligible = false;
+    };
+    static const Flags flags = [] {
+        Flags f{};
+        if (!ReadyWanted() || !ReadyFlatRootsWanted()) {
+            return f;
+        }
+        if (bb_env_on("BB_V2_READY_UNIFORM_FLAT")) {
+            f.explicit_on = true;
+            return f;
+        }
+        f.auto_eligible = DirectRequested() && !ReadyVerifyWanted() &&
+                          !bb_env_off("BB_V2_READY_UNIFORM_FLAT");
+        return f;
+    }();
+    if (flags.explicit_on) {
+        return true;
+    }
+    // Enable by default on discrete GPUs (where !DefaultFlatOnlyAllowed()); keep off on UMA/Deck.
+    return flags.auto_eligible && !V2Ready::DefaultFlatOnlyAllowed();
+}
 
 bool ReadyFlatOnlyWanted() {
     struct Flags {

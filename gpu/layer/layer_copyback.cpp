@@ -339,8 +339,23 @@ bool BufferCache::IsInVramLayer(VAddr addr, u64 size) const {
 }
 
 void BufferCache::QueueD1ReadPromotion(VAddr addr, u64 size) {
-    if (!DeviceClassEnvOn("BB_DGPU_PROMOTE_VB_MIRRORS", instance.IsIntegrated())) {
-        return;
+    {
+        static std::atomic<u64> promo_cache{0};
+        const bool integrated = instance.IsIntegrated();
+        const u32 ep = bb_env_cache_epoch();
+        const u64 key = (u64(ep) << 2) | (integrated ? 2ull : 0ull) | 1ull;
+        const u64 cur = promo_cache.load(std::memory_order_relaxed);
+        bool enabled = false;
+        if ((cur & ~0x8000000000000000ull) == key) {
+            enabled = (cur & 0x8000000000000000ull) != 0;
+        } else {
+            enabled = DeviceClassEnvOn("BB_DGPU_PROMOTE_VB_MIRRORS", integrated);
+            promo_cache.store(key | (enabled ? 0x8000000000000000ull : 0ull),
+                              std::memory_order_relaxed);
+        }
+        if (!enabled) {
+            return;
+        }
     }
     if (!LayerActive() || !GarlicInVramForLayer() || size == 0 || addr == 0 ||
         size > (u64{256} << 20) || addr > ~u64{0} - size) {

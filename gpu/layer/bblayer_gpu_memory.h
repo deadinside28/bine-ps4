@@ -155,6 +155,10 @@ public:
     void RemoveMirror(std::uint64_t start);
     /// The mirror holding guest address va, or null (a copy: valid until the next change).
     std::optional<MemorySource> MirrorAt(std::uint64_t va) const;
+    /// Single-lock lookup: resolves `[va, va + size)` to a single covering mirror whose spanned
+    /// blocks are all valid, returning the mirror and `valid_version` captured under the same lock.
+    bool ResolveValidMirror(std::uint64_t va, std::uint64_t size, MemorySource& out_mirror,
+                            std::uint64_t& out_valid_version) const;
     /// Mirrors overlapping [start, end), in address order.
     std::vector<MemorySource> MirrorsIn(std::uint64_t start, std::uint64_t end) const;
 
@@ -185,6 +189,10 @@ public:
     /// read-only mirrors. Callers memoize answers by this version without taking the lock.
     std::uint64_t ValidVersion() const {
         return valid_version.load(std::memory_order_acquire);
+    }
+    /// Changes whenever SetMirrorReadyTick raises a mirror's ready_tick without altering ValidVersion().
+    std::uint64_t MirrorTickVersion() const {
+        return mirror_tick_version.load(std::memory_order_acquire);
     }
 
     /// Changes whenever a guest source is added or removed: a cached {source, offset} answer
@@ -239,6 +247,7 @@ private:
 
     mutable std::shared_mutex mirror_mutex;
     std::atomic<std::uint64_t> valid_version{0};
+    std::atomic<std::uint64_t> mirror_tick_version{0};
     std::map<std::uint64_t, MemorySource> mirrors;   ///< by start (guest address)
     std::map<std::uint64_t, std::uint64_t> valid;    ///< valid block runs: first -> end
     std::uint64_t valid_blocks = 0;

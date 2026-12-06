@@ -584,7 +584,12 @@ void Ps4SpirvContext::DeclareReadyReader() {
     module_.Decorate(pt, spv::Decoration::Binding, Shader::AbiV2::ReadyPageTableBinding);
     module_.Decorate(pt, spv::Decoration::NonWritable);
     const auto type = module_.TypeFunction(u32_type, u64_type);
-    ready_read_fn_ = module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, type);
+    const bool slow_outline = page_cache && !ready_->flat_only && !ready_->verify &&
+                              !bb_env_off("BB_V2_READY_SLOW_OUTLINE");
+    ready_read_fn_ = module_.OpFunction(
+        u32_type,
+        slow_outline ? spv::FunctionControlMask::DontInline : spv::FunctionControlMask::Inline,
+        type);
     module_.Name(ready_read_fn_, "ready_read_aligned_u32");
     const auto address = module_.OpFunctionParameter(u64_type);
     module_.AddLabel(module_.OpLabel());
@@ -1532,6 +1537,14 @@ Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& me
             module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), ConstU64(0));
     }
     const auto slow_value = [&] {
+        if (!ready_->flat_only && !ready_->verify && flat_ordinal >= 0 && uniform && bytes == 4 &&
+            ready_->cost == 0 && !bb_env_off("BB_V2_READY_SLOW_OUTLINE")) {
+            const auto aligned_addr =
+                module_.OpBitwiseAnd(u64_type, ReadyUniform(address), ConstU64(~u64{3}));
+            const auto word =
+                ReadyUniform(module_.OpFunctionCall(u32_type, ready_read_fn_, aligned_addr));
+            return module_.OpSelect(u32_type, in_range, word, ConstU32(0));
+        }
         return module_.OpSelect(u32_type, in_range,
                                 ReadyRead(address, bytes, uniform,
                                           /*aligned4=*/uniform && bytes == 4),
