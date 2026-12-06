@@ -357,6 +357,25 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
         }
         for (const WitnessResource& res : witness->ready_resources) {
             const u32 count = std::min<u32>(res.dwords, 8u);
+            const u32 full_mask = (count == 32u) ? ~0u : ((1u << count) - 1u);
+            if (count > 1u && (res.table_mask & full_mask) == full_mask) {
+                const u32 root0 = res.source[0];
+                const u32 off0 = res.table_offset[0];
+                bool contig = (root0 + 1u < ud.size());
+                for (u32 w = 1; contig && w < count; ++w) {
+                    if (res.source[w] != root0 || res.table_offset[w] != off0 + w * 4u) {
+                        contig = false;
+                    }
+                }
+                if (contig) {
+                    const u64 table =
+                        (u64(ud[root0]) | (u64(ud[root0 + 1u]) << 32)) & kFetchAddressMask;
+                    if (table == 0 || !add_span(table + off0, count * 4u)) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
             for (u32 w = 0; w < count; ++w) {
                 if ((res.table_mask & (1u << w)) != 0u) {
                     const u32 root = res.source[w];

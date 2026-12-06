@@ -735,9 +735,25 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyFlatPtrWords(Sirit::Id bda_var, u
         load_flat(root_bda, {});
         module_.OpBranch(merge);
         module_.AddLabel(slow);
-        const auto wide = ReadyReadWide(address, words, uniform, /*aligned4=*/true);
-        for (u32 i = 0; i < words; ++i) {
-            module_.OpStore(vars[i], wide[i]);
+        if (ready_->cost == 0 && !bb_env_off("BB_V2_READY_SLOW_OUTLINE")) {
+            const auto base_addr =
+                module_.OpBitwiseAnd(u64_type, uniform ? ReadyUniform(address) : address,
+                                     ConstU64(~u64{3}));
+            for (u32 i = 0; i < words; ++i) {
+                const auto word_addr =
+                    i == 0 ? base_addr
+                           : module_.OpIAdd(u64_type, base_addr, ConstU64(u64(i) * 4u));
+                auto word = module_.OpFunctionCall(u32_type, ready_read_fn_, word_addr);
+                if (uniform) {
+                    word = ReadyUniform(word);
+                }
+                module_.OpStore(vars[i], word);
+            }
+        } else {
+            const auto wide = ReadyReadWide(address, words, uniform, /*aligned4=*/true);
+            for (u32 i = 0; i < words; ++i) {
+                module_.OpStore(vars[i], wide[i]);
+            }
         }
         module_.OpBranch(merge);
         AddLabel(merge);
@@ -841,6 +857,14 @@ std::array<Sirit::Id, 16> Ps4SpirvContext::ReadyFlatBufferWords(const Ir::Inst& 
         const auto address = module_.OpSelect(
             u64_type, word_in_range, module_.OpIAdd(u64_type, base, word_offset),
             ConstU64(0));
+        if (!ready_->flat_only && !ready_->verify && uniform && ready_->cost == 0 &&
+            !bb_env_off("BB_V2_READY_SLOW_OUTLINE")) {
+            const auto aligned_addr =
+                module_.OpBitwiseAnd(u64_type, ReadyUniform(address), ConstU64(~u64{3}));
+            const auto word =
+                ReadyUniform(module_.OpFunctionCall(u32_type, ready_read_fn_, aligned_addr));
+            return module_.OpSelect(u32_type, word_in_range, word, ConstU32(0));
+        }
         return module_.OpSelect(u32_type, word_in_range,
                                 ReadyRead(address, 4, uniform, /*aligned4=*/uniform),
                                 ConstU32(0));
@@ -1018,7 +1042,18 @@ Sirit::Id Ps4SpirvContext::ReadyFlatPtrWord(Sirit::Id bda_var, u32 byte_offset, 
         module_.OpStore(ready_flat_word_var_, load_flat());
         module_.OpBranch(merge);
         module_.AddLabel(slow);
-        module_.OpStore(ready_flat_word_var_, ReadyRead(address, 4, uniform));
+        if (ready_->cost == 0 && !bb_env_off("BB_V2_READY_SLOW_OUTLINE")) {
+            const auto aligned_addr =
+                module_.OpBitwiseAnd(u64_type, uniform ? ReadyUniform(address) : address,
+                                     ConstU64(~u64{3}));
+            auto word = module_.OpFunctionCall(u32_type, ready_read_fn_, aligned_addr);
+            if (uniform) {
+                word = ReadyUniform(word);
+            }
+            module_.OpStore(ready_flat_word_var_, word);
+        } else {
+            module_.OpStore(ready_flat_word_var_, ReadyRead(address, 4, uniform, /*aligned4=*/true));
+        }
         module_.OpBranch(merge);
         AddLabel(merge);
         SetBlockExitLabel(CurrentBlock(), merge);

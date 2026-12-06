@@ -663,8 +663,8 @@ struct ChunkNoteThreadFilter {
         u64 size = 0;
         u64 tick = 0;
     };
-    std::array<ChunkSlot, 16> chunks{};
-    std::array<SpanSlot, 32> spans{};
+    std::array<ChunkSlot, 64> chunks{};
+    std::array<SpanSlot, 128> spans{};
     State::BatchMappedCache mapped_cache{};
     const Pipeline* last_pipeline = nullptr;
     u64 last_tick = 0;
@@ -712,7 +712,7 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
 
     // Deduplicate fine-span publication per `(address, bytes, tick)` on this thread:
     const size_t sp_idx =
-        static_cast<size_t>(((address >> 4) ^ (address >> 16) ^ bytes) & 31ull);
+        static_cast<size_t>(((address >> 4) ^ (address >> 16) ^ bytes) & 127ull);
     auto& sp_slot = flt.spans[sp_idx];
     if (sp_slot.tick != tick || sp_slot.addr != address || sp_slot.size != bytes) {
         sp_slot = {address, bytes, tick};
@@ -734,7 +734,7 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
     const u64 c0 = address >> State::kChunkShift;
     const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
     for (u64 c = c0; c <= c1; ++c) {
-        const size_t c_idx = static_cast<size_t>((c ^ (c >> 4)) & 15ull);
+        const size_t c_idx = static_cast<size_t>((c ^ (c >> 6)) & 63ull);
         auto& c_slot = flt.chunks[c_idx];
         if (c_slot.chunk == c && c_slot.tick >= tick) {
             continue;
@@ -2110,17 +2110,27 @@ bool ReadTickSpanDedupEnabled() noexcept {
     if (ov >= 0) {
         return ov != 0;
     }
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    bool on = false;
     if (const char* env = bb_env("BB_V2_READ_TICK_SPAN_DEDUP")) {
-        return env[0] != '0' && env[0] != '\0';
-    }
-    if (SpanDedupBoundedEnabled()) {
-        return true;
-    }
+        on = env[0] != '0' && env[0] != '\0';
+    } else if (SpanDedupBoundedEnabled()) {
+        on = true;
+    } else {
 #if !defined(BINE_TASK1_STANDALONE_TEST) || defined(BINE_DIRECT_BINDLESS_STANDALONE_TEST)
-    return V2DirectBindless::FastEnabled();
+        on = V2DirectBindless::FastEnabled();
 #else
-    return false;
+        on = false;
 #endif
+    }
+    cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+                       std::memory_order_relaxed);
+    return on;
 }
 
 void SetReadTickSpanDedupForTest(int mode_override) noexcept {

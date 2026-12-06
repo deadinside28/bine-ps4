@@ -348,7 +348,16 @@ bool TemplateExtEnabled() noexcept {
 }
 
 bool PassScaleSlicedFixEnabled() noexcept {
-    return !bb_env_off("BB_PASS_SCALE_SLICED_FIX");
+    static std::atomic<u64> cached_epoch{0};
+    static std::atomic<bool> cached_val{true};
+    const u64 ep = bb_env_cache_epoch();
+    if (cached_epoch.load(std::memory_order_relaxed) != ep) {
+        const bool val = !bb_env_off("BB_PASS_SCALE_SLICED_FIX");
+        cached_val.store(val, std::memory_order_relaxed);
+        cached_epoch.store(ep, std::memory_order_release);
+        return val;
+    }
+    return cached_val.load(std::memory_order_relaxed);
 }
 
 bool SpanNoUnboundEvictEnabled() noexcept {

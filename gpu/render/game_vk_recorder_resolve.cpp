@@ -19,9 +19,49 @@ bool ResolveIndexRange(const Gcn::Regs& regs, u32 index_offset, IndexRange& out,
     return out.byte_size - 1 <= ~u64{0} - out.base;
 }
 
+namespace {
+
+[[nodiscard]] bool MirrorCacheEnabled() noexcept {
+    static std::atomic<u64> cached_epoch{0};
+    static std::atomic<bool> cached_val{true};
+    const u64 ep = bb_env_cache_epoch();
+    if (cached_epoch.load(std::memory_order_relaxed) != ep) {
+        const bool val = !bb_env_off("BB_GAME_VK_MIRROR_CACHE");
+        cached_val.store(val, std::memory_order_relaxed);
+        cached_epoch.store(ep, std::memory_order_release);
+        return val;
+    }
+    return cached_val.load(std::memory_order_relaxed);
+}
+
+struct MirrorResolveCacheEntry {
+    const BbLayer::GpuMemory* memory = nullptr;
+    u64 valid_version = 0;
+    u64 mirror_tick_version = 0;
+    u64 verified_start = 0;
+    u64 verified_end = 0;
+    u64 mirror_base = 0;
+    vk::Buffer buffer{};
+};
+
+struct MirrorResolveThreadCache {
+    static constexpr size_t kSlots = 16;
+    std::array<MirrorResolveCacheEntry, kSlots> slots{};
+};
+
+MirrorResolveThreadCache& GetMirrorResolveCache() noexcept {
+    static thread_local std::unique_ptr<MirrorResolveThreadCache> tls_cache;
+    if (!tls_cache) {
+        tls_cache = std::make_unique<MirrorResolveThreadCache>();
+    }
+    return *tls_cache;
+}
+
+} // namespace
+
 /// Resolves `[va, va + size)` to a valid GpuMemory VRAM mirror buffer if the entire range is
-/// covered by a single mirror and all spanned blocks are valid. Reads ValidVersion() before and
-/// after to guard against TOCTOU.
+/// covered by a single mirror and all spanned blocks are valid. Uses a single shared_lock lookup
+/// and a per-thread cache for settled mirrors keyed on `ValidVersion()`.
 bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 size,
                                 vk::Buffer& out_buffer, vk::DeviceSize& out_offset,
                                 u64& out_valid_version,
@@ -29,25 +69,47 @@ bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 si
     if (memory == nullptr || va == 0 || size == 0 || size > ~u64{0} - va) {
         return false;
     }
-    const u64 valid_version = memory->ValidVersion();
-    const auto mirror = memory->MirrorAt(va);
-    if (!mirror || mirror->buffer == VK_NULL_HANDLE || va < mirror->base ||
-        size > (mirror->base + mirror->size) - va) {
+    const u64 cur_ver = memory->ValidVersion();
+    const u64 cur_tick_ver = memory->MirrorTickVersion();
+    const bool use_cache = MirrorCacheEnabled();
+    const size_t slot_idx =
+        static_cast<size_t>(((va >> 12) ^ (va >> 20)) & (MirrorResolveThreadCache::kSlots - 1));
+    if (use_cache) {
+        const auto& e = GetMirrorResolveCache().slots[slot_idx];
+        if (e.memory == memory && e.valid_version == cur_ver &&
+            e.mirror_tick_version == cur_tick_ver && e.buffer &&
+            va >= e.verified_start && va + size <= e.verified_end) {
+            out_buffer = e.buffer;
+            out_offset = va - e.mirror_base;
+            out_valid_version = cur_ver;
+            return true;
+        }
+    }
+    BbLayer::MemorySource mirror{};
+    u64 valid_version = 0;
+    if (!memory->ResolveValidMirror(va, size, mirror, valid_version)) {
         return false;
     }
-    if (!allow_unsettled && mirror->ready_tick != 0 && g_scheduler != nullptr &&
-        !g_scheduler->IsFree(mirror->ready_tick)) {
+    if (!allow_unsettled && mirror.ready_tick != 0 && g_scheduler != nullptr &&
+        !g_scheduler->IsFree(mirror.ready_tick)) {
         return false;
     }
-    const u32 block_shift = memory->BlockShift();
-    const u64 first_block = va >> block_shift;
-    const u64 end_block = ((va + size - 1) >> block_shift) + 1;
-    if (!memory->AllValid(first_block, end_block) || memory->ValidVersion() != valid_version) {
-        return false;
-    }
-    out_buffer = vk::Buffer(mirror->buffer);
-    out_offset = va - mirror->base;
+    out_buffer = vk::Buffer(mirror.buffer);
+    out_offset = va - mirror.base;
     out_valid_version = valid_version;
+    if (use_cache && mirror.ready_tick == 0) {
+        const u32 block_shift = memory->BlockShift();
+        const u64 first_block = va >> block_shift;
+        const u64 end_block = ((va + size - 1) >> block_shift) + 1;
+        auto& e = GetMirrorResolveCache().slots[slot_idx];
+        e.memory = memory;
+        e.valid_version = valid_version;
+        e.mirror_tick_version = memory->MirrorTickVersion();
+        e.verified_start = std::max(mirror.base, first_block << block_shift);
+        e.verified_end = std::min(mirror.base + mirror.size, end_block << block_shift);
+        e.mirror_base = mirror.base;
+        e.buffer = out_buffer;
+    }
     return true;
 }
 
