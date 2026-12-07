@@ -977,7 +977,14 @@ bool ReadyFlatOnlyWanted() {
     if (flags.explicit_on) {
         return true;
     }
-    return flags.auto_eligible && V2Ready::DefaultFlatOnlyAllowed();
+    if (!flags.auto_eligible) {
+        return false;
+    }
+    if (V2Ready::DefaultFlatOnlyAllowed()) {
+        return true;
+    }
+    static const bool dgpu_flat_only = !bb_env_off("BB_V2_READY_DGPU_FLAT_ONLY");
+    return dgpu_flat_only && !V2Ready::DgpuSplitFlatSeen();
 }
 
 bool ReadyPullFlatOnlyWanted() {

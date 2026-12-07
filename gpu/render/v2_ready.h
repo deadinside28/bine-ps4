@@ -197,6 +197,13 @@ void MarkBoundThisPass() noexcept;
 void NoteDeviceIntegrated(bool is_integrated) noexcept;
 [[nodiscard]] bool DefaultFlatOnlyAllowed() noexcept;
 void SetDefaultFlatOnlyAllowedForTest(int override_allowed) noexcept;
+/// BB_V2_READY_DGPU_FLAT_ONLY: true once a discrete GPU observes a real split/mixed guest range
+/// (crossing a 64 KiB VRAM mirror boundary) in ResolveExact, triggering automatic fallback to
+/// flat_only=0 (page-table arm) for safety across all games.
+[[nodiscard]] bool DgpuSplitFlatSeen() noexcept;
+[[nodiscard]] u64 DgpuSplitFlatCount() noexcept;
+void NoteDgpuSplitFlat() noexcept;
+void ResetDgpuSplitFlatForTest() noexcept;
 
 /// Tracks CPU writes to Ready BDA/SSBO rings and builds the host->graphics barrier that also
 /// invalidates RDNA 3's non-coherent scalar cache (K$ / eUniformRead).
