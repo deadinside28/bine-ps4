@@ -9,11 +9,11 @@ namespace Vulkan::GameVkDirect::Detail {
 namespace {
 
 inline bool RecorderSessionPackEnabled() noexcept {
-    return BB_ENV_CACHED_BOOL("BB_RECORDER_SESSION_PACK", false);
+    return BB_ENV_CACHED_BOOL("BB_RECORDER_SESSION_PACK", true);
 }
 
 inline bool SeedDirtyPagesEnabled() noexcept {
-    return BB_ENV_CACHED_BOOL("BB_SEED_DIRTY_PAGES", false);
+    return BB_ENV_CACHED_BOOL("BB_SEED_DIRTY_PAGES", true);
 }
 
 void RefreshSessionFlags(GameThreadCtx& c, const PassEnv& e) noexcept {

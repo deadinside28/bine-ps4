@@ -501,7 +501,7 @@ void SetDynamicTopologyOverrideForTest(int mode) noexcept;
 [[nodiscard]] int DynamicTopologyOverrideForTest() noexcept;
 
 [[nodiscard]] inline bool DirtyFastEnabled() noexcept {
-    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_DIRTY_FAST");
+    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_DIRTY_FAST");
     return enabled;
 }
 [[nodiscard]] inline bool PrepRowCacheEnabled() noexcept {
