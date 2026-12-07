@@ -124,7 +124,22 @@ constinit thread_local bool tls_replace_stat_slot_destroyed = false;
     return nullptr;
 }
 
+std::atomic<int> g_replace_stats_override{-1};
+
+[[nodiscard]] inline bool ReplaceStatsEnabled() noexcept {
+    const int ov = g_replace_stats_override.load(std::memory_order_relaxed);
+    if (ov >= 0) [[unlikely]] {
+        return ov != 0;
+    }
+    static const bool on =
+        bb_env_on("BB_GAME_VK_DIRECT_REPORT") || bb_env_on("BB_GNM_DCB_REPLACE_STATS");
+    return on;
+}
+
 inline void AddReplaceStats(u64 calls, u64 emitted_bytes, u64 elided_bytes) noexcept {
+    if (!ReplaceStatsEnabled()) [[likely]] {
+        return;
+    }
     if (ReplaceTicketOptEnabled()) {
         ReplaceStatSlot* slot = tls_replace_stat_slot;
         if (slot == nullptr) [[unlikely]] {
@@ -258,7 +273,7 @@ inline u32 EmitSetShRegN(u32* dst, u32 reg_word, u32 count, const u32* vals,
 }
 
 inline void NoteLibTicket(u64 cmdptr) noexcept {
-    if (BbGnmReady::Wanted() && cmdptr != 0u) {
+    if (cmdptr != 0u && BbGnmReady::LibTicketsNeeded()) [[unlikely]] {
         BbGnmReady::NoteLibSetReg(cmdptr);
         BbGnmShadow::NoteLibSetReg(cmdptr);
     }
@@ -602,6 +617,7 @@ Stats GetStats() noexcept {
 }
 
 void ResetStatsForTest() noexcept {
+    g_replace_stats_override.store(1, std::memory_order_relaxed);
     const u32 bound = g_replace_stat_bound.load(std::memory_order_acquire);
     for (u32 i = 0; i < bound; ++i) {
         if (ReplaceStatSlot* slot = g_replace_stat_pool[i].load(std::memory_order_acquire)) {

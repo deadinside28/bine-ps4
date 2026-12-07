@@ -996,6 +996,201 @@ void TestParseHookDirectModeDefaultAndRollback() {
 #endif
 }
 
+void TestDirtyFastPathHitsAndInvalidations() {
+    SetDirtyFastPathForTest(-1);
+    Check(DirtyFastPathEnabled(), "BB_GAME_VK_DIRTY_FASTPATH defaults to enabled");
+
+    DcbStream stream{};
+    stream.serial = 42u;
+    stream.shadow.SetDefaults();
+    HookDirectStateView view{
+        stream.shadow,
+        stream.known,
+        stream.written_snapshot_words,
+        stream.seed_version,
+        stream.static_regs_version,
+        stream.dynamic_version,
+        stream.clear_state_seen,
+        stream.predicated,
+        nullptr,
+        &stream.dirty_flags,
+        &stream.dirty_vs_ud_slots,
+        &stream.dirty_ps_ud_slots,
+        &stream.dirty_lines,
+    };
+
+    // Seed baseline state via HookDirect writes, then clear dirty bits as after draw N-1.
+    const u32 blend_init = 0x12340001u;
+    const u32 depth_init = 0x00000007u;
+    const u32 vs_ud_init[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    const u32 ps_ud_init[4] = {10u, 20u, 30u, 40u};
+    ApplyHookWriteRegRange(view, 0xA1E0u, 1u, &blend_init);
+    ApplyHookWriteRegRange(view, 0xA200u, 1u, &depth_init);
+    ApplyHookWriteRegRange(view, 0x2C4Cu, 8u, vs_ud_init);
+    ApplyHookWriteRegRange(view, 0x2C0Cu, 4u, ps_ud_init);
+    stream.ClearDirty();
+
+    DirtyFastPathKey prev{};
+    prev.valid = true;
+    prev.self_contained = true;
+    prev.instanced = false;
+    prev.scene_mip_bias_active = false;
+    prev.stream_serial = stream.serial;
+    prev.pass_env_seq = 100u;
+    prev.directory_generation = 7u;
+    prev.static_regs_version = stream.static_regs_version;
+    prev.dynamic_version = stream.dynamic_version;
+    prev.vs = 0x80001000ull;
+    prev.ps = 0x80002000ull;
+    prev.fetch_addr = 0x80003000ull;
+    prev.vs_material_mask = u16(3u << 2); // VS slots 2..3
+    prev.ps_material_mask = u16(3u << 0); // PS slots 0..1
+    prev.fetch_ud_mask = u16(3u << 4);    // VS slots 4..5
+    prev.has_aux_stage = false;
+    prev.has_external_table = true;
+
+    auto make_live = [&]() -> DirtyFastPathLive {
+        return DirtyFastPathLive{
+            .enabled = DirtyFastPathEnabled(),
+            .span_open = true,
+            .any_draw = true,
+            .is_indirect = false,
+            .res_epoch_match = true,
+            .res_tags_valid = true,
+            .srt_stamps_hold = true,
+            .self_contained = true,
+            .instanced = false,
+            .scene_mip_bias_active = false,
+            .stream_serial = stream.serial,
+            .pass_env_seq = 100u,
+            .directory_generation = 7u,
+            .static_regs_version = stream.static_regs_version,
+            .dynamic_version = stream.dynamic_version,
+            .vs = prev.vs,
+            .ps = prev.ps,
+            .hs = 0u,
+            .ds = 0u,
+            .gs = 0u,
+            .fetch_addr = prev.fetch_addr,
+            .dirty_flags = stream.dirty_flags,
+            .dirty_vs_ud_slots = stream.dirty_vs_ud_slots,
+            .dirty_ps_ud_slots = stream.dirty_ps_ud_slots,
+        };
+    };
+
+    // 1. Clean consecutive draw -> all four fast paths hit.
+    {
+        const auto d = EvaluateDirtyFastPath(prev, make_live());
+        Check(d.same_pipeline && d.same_dynamic && d.same_vb && d.same_ud,
+              "clean consecutive draw hits all 4 dirty fast paths");
+    }
+
+    // 2. Rollback BB_GAME_VK_DIRTY_FASTPATH=0 disables all fast paths cleanly.
+    {
+        SetDirtyFastPathForTest(0);
+        Check(!DirtyFastPathEnabled(), "SetDirtyFastPathForTest(0) disables fastpath");
+        const auto d = EvaluateDirtyFastPath(prev, make_live());
+        Check(!d.same_pipeline && !d.same_dynamic && !d.same_vb && !d.same_ud,
+              "rollback=0 disables all dirty fast paths");
+        SetDirtyFastPathForTest(1);
+    }
+
+    // 3. Non-material / non-fetch VS UD slot (slot 0: per-draw transform CBV) -> same_pipeline,
+    //    same_dynamic, same_vb stay true; same_ud becomes false.
+    {
+        const u32 new_cbv[2] = {0x99990001u, 0x99990002u};
+        ApplyHookWriteRegRange(view, 0x2C4Cu + 0u, 2u, new_cbv);
+        const auto d = EvaluateDirtyFastPath(prev, make_live());
+        Check(d.same_pipeline && d.same_dynamic && d.same_vb && !d.same_ud,
+              "VS CBV slot change keeps pipeline/dynamic/VB fastpath and invalidates same_ud");
+        stream.ClearDirty();
+    }
+
+    // 4. VS fetch UD slot (slot 4) -> same_pipeline & same_dynamic hold; same_vb & same_ud miss.
+    {
+        const u32 new_vb_tbl[2] = {0xAAAA0001u, 0x00000002u};
+        ApplyHookWriteRegRange(view, 0x2C4Cu + 4u, 2u, new_vb_tbl);
+        const auto d = EvaluateDirtyFastPath(prev, make_live());
+        Check(d.same_pipeline && d.same_dynamic && !d.same_vb && !d.same_ud,
+              "VS fetch slot change invalidates same_vb and same_ud");
+        stream.ClearDirty();
+    }
+
+    // 5. PS material UD slot (slot 0) -> invalidates same_pipeline completely.
+    {
+        const u32 new_ps_mat = 0xBBBB0001u;
+        ApplyHookWriteRegRange(view, 0x2C0Cu + 0u, 1u, &new_ps_mat);
+        const auto d = EvaluateDirtyFastPath(prev, make_live());
+        Check(!d.same_pipeline && !d.same_dynamic && !d.same_vb && !d.same_ud,
+              "PS material slot change invalidates same_pipeline");
+        stream.ClearDirty();
+    }
+
+    // 6. Dynamic reg change (DB_DEPTH_CONTROL 0xA200) -> same_pipeline stays true; same_dynamic &
+    //    same_vb become false.
+    {
+        const u32 new_depth = 0x00000003u;
+        ApplyHookWriteRegRange(view, 0xA200u, 1u, &new_depth);
+        const auto d = EvaluateDirtyFastPath(prev, make_live());
+        Check(d.same_pipeline && !d.same_dynamic && !d.same_vb,
+              "dynamic reg write keeps same_pipeline and invalidates same_dynamic/same_vb");
+        prev.dynamic_version = stream.dynamic_version;
+        stream.ClearDirty();
+    }
+
+    // 7. Static reg change (CB_BLEND0_CONTROL 0xA1E0) -> invalidates same_pipeline.
+    {
+        const u32 new_blend = 0x12340009u;
+        ApplyHookWriteRegRange(view, 0xA1E0u, 1u, &new_blend);
+        const auto d = EvaluateDirtyFastPath(prev, make_live());
+        Check(!d.same_pipeline, "static reg write invalidates same_pipeline");
+        prev.static_regs_version = stream.static_regs_version;
+        stream.ClearDirty();
+    }
+
+    // 8. SRT ChunkEpoch invalidation -> invalidates same_pipeline.
+    {
+        auto live = make_live();
+        live.srt_stamps_hold = false;
+        const auto d = EvaluateDirtyFastPath(prev, live);
+        Check(!d.same_pipeline, "SRT ChunkEpoch invalidation invalidates same_pipeline");
+    }
+
+    // 9. ClearState / span close / gap fallback / epoch change / indirect -> all invalidate.
+    {
+        auto live_span_closed = make_live();
+        live_span_closed.span_open = false;
+        Check(!EvaluateDirtyFastPath(prev, live_span_closed).same_pipeline,
+              "span close invalidates fastpath");
+
+        auto live_dir = make_live();
+        live_dir.directory_generation = prev.directory_generation + 1u;
+        Check(!EvaluateDirtyFastPath(prev, live_dir).same_pipeline,
+              "directory_generation change invalidates fastpath");
+
+        auto live_env = make_live();
+        live_env.pass_env_seq = prev.pass_env_seq + 1u;
+        Check(!EvaluateDirtyFastPath(prev, live_env).same_pipeline,
+              "pass_env_seq change invalidates fastpath");
+
+        auto live_ind = make_live();
+        live_ind.is_indirect = true;
+        Check(!EvaluateDirtyFastPath(prev, live_ind).same_pipeline,
+              "indirect draw bypasses fastpath");
+
+        DirtyFastPathKey gap_invalid = prev;
+        gap_invalid.valid = false;
+        Check(!EvaluateDirtyFastPath(gap_invalid, make_live()).same_pipeline,
+              "gap fallback (prev.valid=false) invalidates fastpath");
+
+        stream.MarkAllDirty();
+        Check(!EvaluateDirtyFastPath(prev, make_live()).same_pipeline,
+              "ClearState (kAll dirty) invalidates fastpath");
+    }
+
+    SetDirtyFastPathForTest(-1);
+}
+
 int main() {
     TestParseHookDirectModeDefaultAndRollback();
     TestDirectSettersAndVersions();
@@ -1012,6 +1207,7 @@ int main() {
     TestStage1InitStateBitExact();
     TestStage1DirectHleShadersTagsAndDraws();
     TestHotpathOptStaticsAndBatchWrite();
+    TestDirtyFastPathHitsAndInvalidations();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }

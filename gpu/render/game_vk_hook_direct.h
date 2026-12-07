@@ -37,6 +37,11 @@ void SetHookDirectDedupDrawForTest(int override_mode) noexcept; // -1 = env, 0 =
 [[nodiscard]] bool SkipNoopRtCloseEnabled() noexcept;
 void SetSkipNoopRtCloseForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on
 
+/// `BB_GAME_VK_DIRTY_FASTPATH` (default 1; =0 rollback): VKD3D-style per-span dirty-bitmask fast
+/// path in `RecordDrawCore` (same-pipeline / same-dynamic / same-VB / same-UD).
+[[nodiscard]] bool DirtyFastPathEnabled() noexcept;
+void SetDirtyFastPathForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on
+
 /// Fast bit-exact comparison of incoming RT/DB words against already-known `DcbStream::shadow`.
 [[nodiscard]] bool IsNoopSetRenderTarget(const DcbStream& s, u32 slot, const u32* target,
                                          u32 sdk) noexcept;
