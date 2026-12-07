@@ -1003,6 +1003,10 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                 BbCeStats::NoteDump(address, bytes);
             }
             if (rasterizer) {
+                static const bool flush_spans = !bb_env_off("BB_ZERO_CP_FLUSH_SPANS");
+                if (flush_spans) {
+                    BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
+                }
                 BinePs4::Render()->rasterizer_flush_post_thread(rasterizer);
                 BinePs4::Render()->rasterizer_note_const_ram_dump(rasterizer, 0, nullptr, 0);
                 BinePs4::Render()->rasterizer_note_ready_ce_dump(rasterizer, address, bytes);
@@ -1603,6 +1607,15 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
     cblock.ce_count = plan.final_ce_count;
     cblock.de_count = plan.final_ce_count != 0u || plan.final_de_count != 0u ? plan.final_de_count : 0u;
     work.ce_started = false;
+
+    if (rasterizer != nullptr) {
+        static const bool flush_spans = !bb_env_off("BB_ZERO_CP_FLUSH_SPANS");
+        if (flush_spans) {
+            // Match RunGraphicsImpl (level.at >= level.end): flush pending D1 spans before
+            // EndGraphics -> rasterizer_retire_submission so no span outlives retired mirrors.
+            BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
+        }
+    }
 
     EndGraphics<Profile>(work);
     return Status::Done;
