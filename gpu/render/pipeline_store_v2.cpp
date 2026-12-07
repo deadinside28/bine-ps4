@@ -62,6 +62,48 @@ void WriteStableMotion(Serialization::Writer& writer, const GcnV2::Plan::MotionP
     writer.Write(plain); // a new MotionPlan member must be copied above too
 }
 
+void WriteStableReadyMetadata(Serialization::Writer& writer,
+                              const V2ReadyMetadata* ready_meta) {
+    const u8 is_ready = (ready_meta != nullptr && ready_meta->ready) ? 1u : 0u;
+    writer.Write(is_ready);
+    if (is_ready == 0u) {
+        return;
+    }
+    writer.Write(ready_meta->ready_root_mask);
+    writer.Write(ready_meta->ready_cpu_root_mask);
+    writer.Write(ready_meta->ready_const_only_root_mask);
+    writer.Write(ready_meta->ready_root_bytes.data(),
+                 ready_meta->ready_root_bytes.size() * sizeof(u32));
+    writer.Write(ready_meta->ready_sharp_ud_mask);
+    writer.Write(u8(ready_meta->ready_force_degamma ? 1u : 0u));
+    writer.Write(u8(ready_meta->ready_scene_mip_bias ? 1u : 0u));
+    std::vector<ShaderV2::ReadyNestedSrtSpan> stable_nested;
+    stable_nested.reserve(ready_meta->ready_nested_srts.size());
+    for (const auto& src : ready_meta->ready_nested_srts) {
+        ShaderV2::ReadyNestedSrtSpan dst;
+        std::memset(&dst, 0, sizeof(dst));
+        dst.root = src.root;
+        dst.ptr_offset = src.ptr_offset;
+        dst.bytes = src.bytes;
+        stable_nested.push_back(dst);
+    }
+    writer.Write(stable_nested);
+    std::vector<ShaderV2::ReadyResourceSlot> stable_resources;
+    stable_resources.reserve(ready_meta->ready_resources.size());
+    for (const auto& src : ready_meta->ready_resources) {
+        ShaderV2::ReadyResourceSlot dst;
+        std::memset(&dst, 0, sizeof(dst));
+        dst.binding = src.binding;
+        dst.plan_slot = src.plan_slot;
+        dst.ordinal = src.ordinal;
+        dst.expected_spec_key = src.expected_spec_key;
+        dst.bindless_kind = src.bindless_kind;
+        dst.is_depth = src.is_depth;
+        stable_resources.push_back(dst);
+    }
+    writer.Write(stable_resources);
+}
+
 } // namespace
 
 u64 ShaderV2TranslatorHash() {
@@ -77,7 +119,8 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
                                         const GcnV2::Plan::UpscaleHints& upscale,
                                         bool table_draw_id,
                                         u32 elided_tcs_factors,
-                                        bool wave32) {
+                                        bool wave32,
+                                        const V2ReadyMetadata* ready_meta) {
     Serialization::Archive ar;
     Serialization::Writer writer{ar};
     writer.Write(ShaderV2ModuleVersion);
@@ -99,6 +142,7 @@ std::vector<u8> SerializeShaderV2Module(const Shader::Info& info, u32 sw_stage, 
     WriteStableMotion(writer, motion);
     writer.Write(upscale);
     writer.Write(descriptors);
+    WriteStableReadyMetadata(writer, ready_meta);
     writer.Write(spirv);
     return ar.TakeOff();
 }
@@ -109,7 +153,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         const ShaderV2::FragmentInterface& interp,
                         const GcnV2::Plan::MotionPlan& motion, bool table, bool uses_flat_ud,
                         const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id,
-                        u32 elided_tcs_factors, bool wave32) {
+                        u32 elided_tcs_factors, bool wave32,
+                        const V2ReadyMetadata* ready_meta) {
     if (!BbCache::BlobStore::Instance().IsOpened()) {
         return;
     }
@@ -117,7 +162,7 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     auto bytes =
         SerializeShaderV2Module(info, sw_stage, stage_state, spirv, descriptors, interp, motion,
                                 table, uses_flat_ud, upscale, table_draw_id,
-                                elided_tcs_factors, wave32);
+                                elided_tcs_factors, wave32, ready_meta);
     BbCache::BlobStore::Instance().Save(BbCache::BlobType::ShaderV2Module,
                                         fmt::format("{:#018x}", key), std::move(bytes));
 }
@@ -166,6 +211,40 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
             return false;
         }
     }
+    u8 is_ready = 0;
+    reader.Read(is_ready);
+    module.ready = is_ready != 0;
+    if (module.ready) {
+        reader.Read(module.ready_root_mask);
+        reader.Read(module.ready_cpu_root_mask);
+        reader.Read(module.ready_const_only_root_mask);
+        reader.Read(module.ready_root_bytes.data(),
+                    module.ready_root_bytes.size() * sizeof(u32));
+        reader.Read(module.ready_sharp_ud_mask);
+        u8 force_degamma = 0;
+        u8 scene_mip_bias = 0;
+        reader.Read(force_degamma);
+        reader.Read(scene_mip_bias);
+        module.ready_force_degamma = force_degamma != 0;
+        module.ready_scene_mip_bias = scene_mip_bias != 0;
+        reader.Read(module.ready_nested_srts);
+        if (module.ready_nested_srts.size() > 8) {
+            return false;
+        }
+        for (const ShaderV2::ReadyNestedSrtSpan& span : module.ready_nested_srts) {
+            if (span.root >= 15 || span.ptr_offset > 4088u || span.bytes > 4096u) {
+                return false;
+            }
+        }
+        reader.Read(module.ready_resources);
+        for (const ShaderV2::ReadyResourceSlot& slot : module.ready_resources) {
+            if (slot.bindless_kind >= Shader::AbiV2::BindlessImageKindCount ||
+                slot.binding.bindless_kind >= Shader::AbiV2::BindlessImageKindCount ||
+                u32(slot.binding.bindless_miss) >= u32(ShaderV2::BindlessMiss::Count)) {
+                return false;
+            }
+        }
+    }
     reader.Read(module.spirv);
     // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged file.
     // The magic is derived from the contributor table: a hex-edited table rejects every cached
@@ -191,6 +270,9 @@ u32 PipelineCache::LoadShaderV2Modules() {
             try {
                 PipelineStore::V2Module loaded{};
                 if (!PipelineStore::ParseShaderV2Module(std::move(data), loaded)) {
+                    return;
+                }
+                if (loaded.ready && !ShaderV2::ReadyModuleCacheWanted()) {
                     return;
                 }
                 if (loaded.wave32 &&
@@ -222,6 +304,17 @@ u32 PipelineCache::LoadShaderV2Modules() {
                 V2ProgramModule cached{module, std::move(loaded.descriptors), loaded.interp,
                                        loaded.motion, loaded.table, loaded.uses_flat_ud,
                                        loaded.upscale, loaded.table_draw_id};
+                cached.ready = loaded.ready;
+                cached.stage_state = loaded.stage_state;
+                cached.ready_root_mask = loaded.ready_root_mask;
+                cached.ready_cpu_root_mask = loaded.ready_cpu_root_mask;
+                cached.ready_const_only_root_mask = loaded.ready_const_only_root_mask;
+                cached.ready_root_bytes = loaded.ready_root_bytes;
+                cached.ready_nested_srts = std::move(loaded.ready_nested_srts);
+                cached.ready_sharp_ud_mask = loaded.ready_sharp_ud_mask;
+                cached.ready_force_degamma = loaded.ready_force_degamma;
+                cached.ready_scene_mip_bias = loaded.ready_scene_mip_bias;
+                cached.ready_resources = std::move(loaded.ready_resources);
                 cached.elided_tcs_factors = loaded.elided_tcs_factors;
                 cached.subgroup_size =
                     loaded.wave32 ? 32u : profile.SubgroupSize(loaded.sw_stage);

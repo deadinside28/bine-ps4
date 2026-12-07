@@ -358,15 +358,24 @@ void Bootstrap() {
 
 bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
                   GcnV2::Spirv::Stage stage, bool writable_on, std::string& reason,
-                  const GcnV2::Ps4Abi::IrProgram* ir = nullptr) {
+                  const GcnV2::Ps4Abi::IrProgram* ir = nullptr,
+                  bool ready_dynamic_bda = false) {
     // The draw-time binder rebuilds a sharp from the flattened user data and binds a Vulkan
     // sampled image, sampler or storage buffer (a read V#: the module addresses it from the
     // sharp's base address). A written V# needs the old path's write tracking, a formatted V#
     // its draw-time format, a constant table a guest range, shared/GDS memory a backing buffer:
     // those stay on the old path until each has its own binder.
     if (!plan.dynamic.empty()) {
-        reason = "plan_dynamic";
-        return false;
+        const bool dynamic_bda_ok =
+            ready_dynamic_bda &&
+            std::all_of(plan.dynamic.begin(), plan.dynamic.end(), [](const auto& dyn) {
+                return dyn.kind == GcnV2::Plan::ResourceKind::Constant ||
+                       dyn.kind == GcnV2::Plan::ResourceKind::Buffer;
+            });
+        if (!dynamic_bda_ok) {
+            reason = "plan_dynamic";
+            return false;
+        }
     }
     // The tessellation stages' LDS accesses are the patch the emitter maps onto the stage
     // interface (LS stores become outputs, HS/DS reads the arrayed patch), not Workgroup
@@ -1008,6 +1017,21 @@ bool ReadyBdaConstWanted() {
     return on;
 }
 
+bool ReadyModuleCacheWanted() {
+    static const bool on = !bb_env_off("BB_V2_READY_MODULE_CACHE");
+    return on;
+}
+
+bool ReadyDynamicBdaWanted() {
+    static const bool on = !bb_env_off("BB_V2_READY_DYNAMIC_BDA");
+    return on;
+}
+
+bool ValidateWanted() {
+    return bb_env_on("BB_SHADER_V2_VALIDATE") != 0 ||
+           bb_env("BB_SHADER_V2_SPIRV_DUMP") != nullptr;
+}
+
 bool ReadyNestedSrtWanted() {
     static const bool on = [] {
         return ReadyWanted() && !bb_env_off("BB_V2_READY_NESTED_SRT") && ReadyFlatRootsWanted();
@@ -1476,7 +1500,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         }
     }
     if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason,
-                      &translation.ir)) {
+                      &translation.ir, ready != nullptr && ready->dynamic_bda)) {
         Note(false, result.reason);
         return result;
     }
@@ -1708,7 +1732,7 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     result.ready_cpu_root_mask &= result.ready_root_mask;
     result.ready_const_only_root_mask = result.ready_root_mask & ~result.ready_cpu_root_mask;
     std::string validation;
-    if (!GcnV2::ValidateModule(translation.spirv, validation)) {
+    if (ValidateWanted() && !GcnV2::ValidateModule(translation.spirv, validation)) {
         result.reason = "invalid";
         std::printf("V2 on: program %016llx: invalid module: %s\n",
                     static_cast<unsigned long long>(info.pgm_hash), validation.c_str());

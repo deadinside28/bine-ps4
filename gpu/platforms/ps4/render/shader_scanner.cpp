@@ -201,20 +201,6 @@ u64 ComputeReadyStageStateHash(u64 base_stage_hash, u64 pgm_hash, Shader::SwStag
     return base_stage_hash;
 }
 
-struct SpirvCacheItem {
-    static constexpr u8 StageFragment = 0;
-    static constexpr u8 StageVertex = 1;
-
-    u8 stage = StageFragment;
-    bool sample_shading_enable = false;
-    bool has_spec_constants = false;
-    u64 pgm_hash = 0;
-    u64 stage_state_hash = 0;
-    u32 subgroup_size = 64;
-    std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
-    std::vector<u32> spirv;
-};
-
 SpirvCacheItem MakeSpirvCacheEntry(
     u8 stage, u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size, bool sample_shading_enable,
     const std::array<u32, Shader::AbiV2::SpecConstantCount>* spec_values,
@@ -591,6 +577,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 stats.fragment_shader_compiled =
                     fragment_shader_compiled.load(std::memory_order_relaxed);
                 stats.stopped = stopped.load(std::memory_order_relaxed);
+            } else if (options.out_async_spirv != nullptr) {
+                *options.out_async_spirv = std::move(cached_spirv);
             }
         }
 
@@ -988,6 +976,47 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         stats.stopped ? " [stopped]" : "");
 
     return stats;
+}
+
+void ShaderScanner::WarmStageLibraries(const PrecompileOptions& options,
+                                         std::vector<SpirvCacheItem> items) {
+    if (items.empty() || !options.compile_spirv) {
+        return;
+    }
+    const u32 num_threads = std::min<u32>(
+        options.num_threads != 0 ? options.num_threads : 1u, static_cast<u32>(items.size()));
+    std::atomic<size_t> next_index{0};
+    auto worker = [&] {
+        LowerWorkerThreadPriority();
+        for (;;) {
+            if (StopRequested(options)) {
+                break;
+            }
+            const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= items.size()) {
+                break;
+            }
+            const SpirvCacheItem& e = items[idx];
+            const auto stage = (e.stage == SpirvCacheItem::StageVertex)
+                                   ? GcnV2::Spirv::Stage::Vertex
+                                   : GcnV2::Spirv::Stage::Fragment;
+            const auto* spec_ptr = e.has_spec_constants ? &e.spec_values : nullptr;
+            (void)CompileGplStageLibrary(options, e.pgm_hash, stage, e.stage_state_hash,
+                                         e.subgroup_size, e.sample_shading_enable, spec_ptr,
+                                         e.spirv);
+        }
+    };
+    std::vector<std::thread> workers;
+    if (num_threads > 1) {
+        workers.reserve(num_threads - 1);
+        for (u32 i = 1; i < num_threads; ++i) {
+            workers.emplace_back(worker);
+        }
+    }
+    worker();
+    for (auto& w : workers) {
+        w.join();
+    }
 }
 
 } // namespace Vulkan::ShaderV2

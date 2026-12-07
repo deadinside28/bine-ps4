@@ -314,7 +314,13 @@ bool Ps4SpirvContext::CheckReady() {
                                                         "read-only subset: ") +
                                                 MemKindLabel(mem.kind));
             }
+            const bool allow_dynamic_vsharp =
+                ready_->dynamic_bda &&
+                (mem.kind == Ir::MemKind::BufferLoad ||
+                 (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg != Ir::NoArg)) &&
+                (mem.flags & (Ir::MemTyped | Ir::MemFormatted | Ir::MemLds | Ir::MemTfe)) == 0;
             if (!lowered_stage_io && (mem.resource_arg != Ir::NoArg || is_image_op) &&
+                !allow_dynamic_vsharp &&
                 (mem_idx >= plan_.node_slots.size() || plan_.node_slots[mem_idx] == Plan::NoSlot ||
                  plan_.node_slots[mem_idx] >= plan_.resources.size())) {
                 return Fail("ready_dynamic", is_image_op ? "untraced T#" : "untraced V#");
@@ -1496,8 +1502,9 @@ Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& me
         }
         return ReadyRead(address, bytes, uniform, /*aligned4=*/bytes == 4);
     }
-    const u32 slot = plan_.node_slots[inst.imm];
-    if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
+    const u32 slot =
+        inst.imm < plan_.node_slots.size() ? plan_.node_slots[inst.imm] : Plan::NoSlot;
+    if ((slot == Plan::NoSlot || slot >= plan_.resources.size()) && !ready_->dynamic_bda) {
         Fail("ready_dynamic", "load has no V# plan slot");
         return ConstU32(0);
     }
@@ -1510,8 +1517,9 @@ Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& me
     const auto d0 = AsU32(Value(inst_args[mem.resource_arg]));
     const auto d1 = AsU32(Value(inst_args[mem.resource_arg + 1]));
     const auto records = AsU32(Value(inst_args[mem.resource_arg + 2]));
-    const int flat_ordinal = (ready_->flat_roots && bytes == 4)
-                                 ? ReadyBufferOrdinal(plan_.node_slots[inst.imm])
+    const int flat_ordinal = (ready_->flat_roots && bytes == 4 && slot != Plan::NoSlot &&
+                              slot < plan_.resources.size())
+                                 ? ReadyBufferOrdinal(slot)
                                  : -1;
     const bool flat_only_cache = ready_->flat_only && ready_->flat_cache && flat_ordinal >= 0;
     const auto size = ready_->flat_cache

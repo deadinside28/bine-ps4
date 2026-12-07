@@ -7,10 +7,13 @@
 // PreRaster (VS) / FragmentShader (PS) GPL libraries and CS SPIR-V modules into driver.pcache.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <filesystem>
+#include <vector>
 
 #include "platform/ps4_core_api.h"
+#include "shader/abi_v2/spec_constants.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace Shader {
@@ -18,6 +21,20 @@ struct Profile;
 } // namespace Shader
 
 namespace Vulkan::ShaderV2 {
+
+struct SpirvCacheItem {
+    static constexpr u8 StageFragment = 0;
+    static constexpr u8 StageVertex = 1;
+
+    u8 stage = StageFragment;
+    bool sample_shading_enable = false;
+    bool has_spec_constants = false;
+    u64 pgm_hash = 0;
+    u64 stage_state_hash = 0;
+    u32 subgroup_size = 64;
+    std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
+    std::vector<u32> spirv;
+};
 
 struct PrecompileOptions {
     /// Game root directory to scan. If empty, resolved via ResolveGameDirectory().
@@ -54,6 +71,9 @@ struct PrecompileOptions {
     bool load_gpl_states = true;
     /// When true, uses `gpl_spirv_cache.bin` for fast warm starts and saves it on cold starts.
     bool use_spirv_cache = true;
+    /// Optional output buffer for remaining uncompiled `SpirvCacheItem`s on a warm start when
+    /// `compile_stage_libraries == false`, for background low-priority warming.
+    std::vector<SpirvCacheItem>* out_async_spirv = nullptr;
 };
 
 struct PrecompileStats {
@@ -99,6 +119,10 @@ public:
     /// Runs the full startup scan, V2FrontEndCache warmup, canonical + gpl_states.bin
     /// StageInfo compilation, and GPL library precompilation.
     [[nodiscard]] static PrecompileStats RunStartupPrecompile(const PrecompileOptions& options);
+
+    /// Background low-priority warming of remaining cached SPIR-V stage libraries.
+    static void WarmStageLibraries(const PrecompileOptions& options,
+                                   std::vector<SpirvCacheItem> items);
 };
 
 } // namespace Vulkan::ShaderV2

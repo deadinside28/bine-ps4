@@ -111,6 +111,7 @@ GcnV2::Spirv::ReadyInfo BuildRuntimeReadyInfo(const Shader::Profile& profile, bo
         .bda_const = ShaderV2::ReadyBdaConstWanted(),
         .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
         .nested_srt = ShaderV2::ReadyNestedSrtWanted() && V2Ready::FlatRootsUsable(),
+        .dynamic_bda = ShaderV2::ReadyDynamicBdaWanted(),
     };
 }
 
@@ -248,6 +249,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     // A Ready module the game compiled is one of the stages of the full pipelines it records
     // (`gpl_pipelines.bin`). Keep its exact SPIR-V in the small runtime delta so the next start
     // LTO-links those pipelines without scanning the game again.
+    const bool save_ready = ready && ShaderV2::ReadyModuleCacheWanted();
     if (ready && GplManager::IsEnabledByEnv() &&
         (info.sw_stage == Shader::SwStage::Vertex ||
          info.sw_stage == Shader::SwStage::Fragment)) {
@@ -258,7 +260,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         rec.pgm_hash = info.pgm_hash;
         rec.stage_state_hash = stage_state;
         rec.subgroup_size = subgroup_size;
-        rec.spirv = std::move(generated.spirv);
+        rec.spirv = save_ready ? generated.spirv : std::move(generated.spirv);
         ShaderV2::GplSpirvCache::RecordRuntimeEntry(std::move(rec));
     }
     const u32 sw_stage = u32(info.sw_stage);
@@ -266,12 +268,27 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                              ShaderV2::AutoWave32StageSupported(sw_stage) &&
                              subgroup_size == 32 && profile.SubgroupSize(sw_stage) != 32;
     // Kept for the next start; a write failure leaves the translator to run again, not the game.
-    if (!ready) PipelineStore::SaveShaderV2Module(info, sw_stage, stage_state,
-                                      std::move(generated.spirv), generated.descriptors,
-                                      generated.interp, generated.motion, generated.table,
-                                      generated.uses_flat_ud, generated.upscale,
-                                      generated.table_draw_id, generated.elided_tcs_factors,
-                                      auto_wave32);
+    if (!ready || save_ready) {
+        PipelineStore::V2ReadyMetadata ready_meta{};
+        if (save_ready) {
+            ready_meta.ready = true;
+            ready_meta.ready_root_mask = generated.ready_root_mask;
+            ready_meta.ready_cpu_root_mask = generated.ready_cpu_root_mask;
+            ready_meta.ready_const_only_root_mask = generated.ready_const_only_root_mask;
+            ready_meta.ready_root_bytes = generated.ready_root_bytes;
+            ready_meta.ready_nested_srts = generated.ready_nested_srts;
+            ready_meta.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
+            ready_meta.ready_force_degamma = generated.ready_force_degamma;
+            ready_meta.ready_scene_mip_bias = generated.ready_scene_mip_bias;
+            ready_meta.ready_resources = generated.ready_resources;
+        }
+        PipelineStore::SaveShaderV2Module(info, sw_stage, stage_state,
+                                          std::move(generated.spirv), generated.descriptors,
+                                          generated.interp, generated.motion, generated.table,
+                                          generated.uses_flat_ud, generated.upscale,
+                                          generated.table_draw_id, generated.elided_tcs_factors,
+                                          auto_wave32, save_ready ? &ready_meta : nullptr);
+    }
     // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
     // draw state and the run's switches. An injected module is not recorded: its content comes
     // from the mod's file at run time, and an injected pipeline is never saved either.
