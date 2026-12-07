@@ -64,6 +64,12 @@ void Counters::Reset() {
         draw_cache_miss_tag.store(0, std::memory_order_relaxed);
         draw_cache_miss_indirect.store(0, std::memory_order_relaxed);
         draw_cache_miss_self_ver.store(0, std::memory_order_relaxed);
+        dirty_fp_total.store(0, std::memory_order_relaxed);
+        dirty_fp_pipe.store(0, std::memory_order_relaxed);
+        dirty_fp_mat.store(0, std::memory_order_relaxed);
+        dirty_fp_dyn.store(0, std::memory_order_relaxed);
+        dirty_fp_vb.store(0, std::memory_order_relaxed);
+        dirty_fp_ud.store(0, std::memory_order_relaxed);
         gate_unready.store(0, std::memory_order_relaxed);
         draw_base_vertex.store(0, std::memory_order_relaxed);
         draw_base_instance.store(0, std::memory_order_relaxed);
@@ -176,6 +182,12 @@ void GameThreadCtx::FlushLocalCounters() noexcept {
         flush_one(local_count.draw_cache_miss_tag, g_count.draw_cache_miss_tag);
         flush_one(local_count.draw_cache_miss_indirect, g_count.draw_cache_miss_indirect);
         flush_one(local_count.draw_cache_miss_self_ver, g_count.draw_cache_miss_self_ver);
+        flush_one(local_count.dirty_fp_total, g_count.dirty_fp_total);
+        flush_one(local_count.dirty_fp_pipe, g_count.dirty_fp_pipe);
+        flush_one(local_count.dirty_fp_mat, g_count.dirty_fp_mat);
+        flush_one(local_count.dirty_fp_dyn, g_count.dirty_fp_dyn);
+        flush_one(local_count.dirty_fp_vb, g_count.dirty_fp_vb);
+        flush_one(local_count.dirty_fp_ud, g_count.dirty_fp_ud);
         local_count.pending = 0;
 }
 

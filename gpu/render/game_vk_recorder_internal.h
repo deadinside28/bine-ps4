@@ -174,6 +174,12 @@ struct Counters {
     std::atomic<u64> draw_cache_miss_tag{0};
     std::atomic<u64> draw_cache_miss_indirect{0};
     std::atomic<u64> draw_cache_miss_self_ver{0};
+    std::atomic<u64> dirty_fp_total{0};
+    std::atomic<u64> dirty_fp_pipe{0};
+    std::atomic<u64> dirty_fp_mat{0};
+    std::atomic<u64> dirty_fp_dyn{0};
+    std::atomic<u64> dirty_fp_vb{0};
+    std::atomic<u64> dirty_fp_ud{0};
     std::atomic<u64> gate_unready{0};
     /// Draws with a nonzero base vertex/base instance read from the fetch shader's user-data
     /// SGPRs (the class the ordinary path's GetDrawOffsets passes as firstVertex/firstInstance).
@@ -789,15 +795,22 @@ struct GameThreadCtx {
             u32 last_direct_table_epoch = 0;
             bool last_direct_typed_hw = false;
             bool last_direct_nested_srt = false;
+            DrawResTags res_tags{};
+            HostRowIndices host_indices{};
+            bool has_material_snapshot = false;
+            bool material_from_draw_cache = false;
 
             void Reset() noexcept {
                 key.valid = false;
+                key.material_independent = false;
                 pub = nullptr;
                 draw_cache_slot = nullptr;
                 srt_valid = false;
                 srt_root_count = 0;
                 has_last_direct_row = false;
                 last_direct_slot = 0;
+                has_material_snapshot = false;
+                material_from_draw_cache = false;
             }
         } dirty_fastpath{};
     } build{};
@@ -1031,7 +1044,7 @@ struct GameThreadCtx {
         u32 table_epoch = 0;
         std::array<u32, 16> vs_ud{};
         std::array<u32, 16> ps_ud{};
-        V2Ready::FlatRowDepMap dep_map{};
+        const V2Ready::FlatRowDepMap* dep_map = nullptr;
         Shader::AbiV2::ReadyGpuDrawRow row{};
         Shader::AbiV2::ReadyFlatExtArgs ext{};
     } prep_row_template{};
@@ -1063,6 +1076,12 @@ struct GameThreadCtx {
         u64 draw_cache_miss_tag = 0;
         u64 draw_cache_miss_indirect = 0;
         u64 draw_cache_miss_self_ver = 0;
+        u64 dirty_fp_total = 0;
+        u64 dirty_fp_pipe = 0;
+        u64 dirty_fp_mat = 0;
+        u64 dirty_fp_dyn = 0;
+        u64 dirty_fp_vb = 0;
+        u64 dirty_fp_ud = 0;
     } local_count{};
 
     void FlushLocalCounters() noexcept;

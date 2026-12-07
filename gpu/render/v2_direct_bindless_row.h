@@ -163,7 +163,7 @@ public:
         u16 flat_active_bytes = 0;
         u16 pull_active_bytes = 0;
         u16 ext_active_bytes = 0;
-        V2Ready::FlatRowDepMap dep_map{};
+        const V2Ready::FlatRowDepMap* dep_map = nullptr;
         std::array<u32, 16> vs_ud{};
         std::array<u32, 16> ps_ud{};
         Shader::AbiV2::ReadyFlatArgs flat{};

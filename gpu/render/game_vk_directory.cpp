@@ -846,6 +846,38 @@ const PublishedPipeline* FindTemplate(u64 vs_pgm_addr, u64 ps_pgm_addr,
     return nullptr;
 }
 
+bool IsTemplateUnambiguous(u64 vs_pgm_addr, u64 ps_pgm_addr,
+                           const PublishedPipeline* expected, u64 hs_pgm_addr,
+                           u64 ds_pgm_addr, u64 gs_pgm_addr) noexcept {
+    if (expected == nullptr || !expected->eligible) {
+        return false;
+    }
+    Me& me = State();
+    const u64 key = TemplateKeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr,
+                                    gs_pgm_addr);
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots; ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        const TemplateSlot& slot = me.templates[index];
+        if (slot.used.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        if (slot.vs.load(std::memory_order_relaxed) != vs_pgm_addr ||
+            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr ||
+            slot.hs.load(std::memory_order_relaxed) != hs_pgm_addr ||
+            slot.ds.load(std::memory_order_relaxed) != ds_pgm_addr ||
+            slot.gs.load(std::memory_order_relaxed) != gs_pgm_addr) {
+            continue;
+        }
+        if (slot.ambiguous.load(std::memory_order_acquire) != 0 ||
+            slot.overflowed.load(std::memory_order_acquire) != 0 ||
+            slot.variant_count.load(std::memory_order_acquire) != 1) {
+            return false;
+        }
+        return slot.variants[0].load(std::memory_order_acquire) == expected;
+    }
+    return false;
+}
+
 u32 FindCandidates(u64 vs_pgm_addr, u64 ps_pgm_addr,
                    std::array<const PublishedPipeline*, kMaxTemplateVariants>& out,
                    u64 hs_pgm_addr, u64 ds_pgm_addr, u64 gs_pgm_addr) noexcept {

@@ -1305,44 +1305,35 @@ struct SpanDeltaTracker {
         pending_has_indirect_args = false;
     }
     /// The span's replay state: committed writes with last-write-wins per word, in ascending
-    /// word order (deterministic). BB_GAME_VK_DIRECT_DELTA_FAST dedupes through dense per-word
-    /// stamp/slot arrays and an in-place sort instead of a vector copy plus std::stable_sort
-    /// (which allocates a merge buffer and compares every write); the output is identical.
+    /// word order (deterministic). BB_GAME_VK_DIRECT_DELTA_FAST dedupes through a 28-word compact
+    /// dirty bitset + flat value table and scans set bits in ascending compact-page order (zero
+    /// `std::sort`, O(writes + unique_regs)); the output is bit-for-bit identical to `stable_sort`.
     void Finalize(std::vector<std::pair<u32, u32>>& out_delta, bool& out_has_index_base,
                   u64& out_index_base, bool& out_has_index_type, u32& out_index_type,
                   bool& out_has_num_instances, u32& out_num_instances,
                   bool& out_has_target_hint_reg, bool fast = false) {
+        static_assert(Gcn::kCompactShGfxBase == 64u);
+        static_assert(Gcn::kCompactNumWords == Gcn::kCompactNumSubPages * 64u);
         out_delta.clear();
         if (fast && !committed_writes.empty()) {
-            // Compact 1 792-word stamp/slot arrays (~14 KiB instead of 425 KiB per thread).
-            if (stamp_.size() != Gcn::Regs::CompactNumWords) {
-                stamp_.assign(Gcn::Regs::CompactNumWords, 0);
-                slot_.assign(Gcn::Regs::CompactNumWords, 0);
-                stamp_gen_ = 0;
+            // Compact 1 792-word value table (~7 KiB) + 28-word dirty bitset (224 B).
+            if (compact_values_.size() != Gcn::Regs::CompactNumWords) {
+                compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
             }
-            if (++stamp_gen_ == 0) {
-                stamp_.assign(Gcn::Regs::CompactNumWords, 0);
-                stamp_gen_ = 1;
-            }
-            unique_.clear();
+            hole_unique_.clear();
             for (const auto& [word, value] : committed_writes) {
                 if (word >= Gcn::Regs::NumRegs) {
                     continue;
                 }
                 const u32 c_idx = Gcn::CompactRegIndex(word);
                 if (c_idx >= Gcn::kCompactShGfxBase) {
-                    if (stamp_[c_idx] != stamp_gen_) {
-                        stamp_[c_idx] = stamp_gen_;
-                        slot_[c_idx] = u32(unique_.size());
-                        unique_.emplace_back(word, value);
-                    } else {
-                        unique_[slot_[c_idx]].second = value;
-                    }
+                    dirty_bits_[c_idx >> 6] |= (1ull << (c_idx & 63u));
+                    compact_values_[c_idx] = value;
                 } else {
                     // Unmapped PM4 hole word: linear scan among any rare hole writes so two
                     // distinct hole PM4 addresses never alias in `out_delta`.
                     bool found = false;
-                    for (auto& kv : unique_) {
+                    for (auto& kv : hole_unique_) {
                         if (kv.first == word) {
                             kv.second = value;
                             found = true;
@@ -1350,13 +1341,56 @@ struct SpanDeltaTracker {
                         }
                     }
                     if (!found) {
-                        unique_.emplace_back(word, value);
+                        hole_unique_.emplace_back(word, value);
                     }
                 }
             }
-            std::sort(unique_.begin(), unique_.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            out_delta.assign(unique_.begin(), unique_.end());
+            u32 unique_count = u32(hole_unique_.size());
+            for (u32 p = 1u; p < Gcn::kCompactNumSubPages; ++p) {
+                unique_count += u32(std::popcount(dirty_bits_[p]));
+            }
+            out_delta.reserve(unique_count);
+            if (hole_unique_.empty()) {
+                for (u32 p = 1u; p < Gcn::kCompactNumSubPages; ++p) {
+                    u64 bits = dirty_bits_[p];
+                    if (bits == 0u) {
+                        continue;
+                    }
+                    dirty_bits_[p] = 0u;
+                    const u32 pm4_base = Gcn::kCompactPageToPm4Base[p];
+                    const u32 c_base = p << 6;
+                    while (bits != 0u) {
+                        const u32 b = u32(std::countr_zero(bits));
+                        bits &= bits - 1ull;
+                        out_delta.emplace_back(pm4_base + b, compact_values_[c_base + b]);
+                    }
+                }
+            } else {
+                std::sort(hole_unique_.begin(), hole_unique_.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+                std::size_t hi = 0;
+                for (u32 p = 1u; p < Gcn::kCompactNumSubPages; ++p) {
+                    u64 bits = dirty_bits_[p];
+                    if (bits == 0u) {
+                        continue;
+                    }
+                    dirty_bits_[p] = 0u;
+                    const u32 pm4_base = Gcn::kCompactPageToPm4Base[p];
+                    const u32 c_base = p << 6;
+                    while (bits != 0u) {
+                        const u32 b = u32(std::countr_zero(bits));
+                        bits &= bits - 1ull;
+                        const u32 pm4 = pm4_base + b;
+                        while (hi < hole_unique_.size() && hole_unique_[hi].first < pm4) {
+                            out_delta.push_back(hole_unique_[hi++]);
+                        }
+                        out_delta.emplace_back(pm4, compact_values_[c_base + b]);
+                    }
+                }
+                while (hi < hole_unique_.size()) {
+                    out_delta.push_back(hole_unique_[hi++]);
+                }
+            }
         } else if (!committed_writes.empty()) {
             std::vector<std::pair<u32, u32>> ordered = committed_writes;
             std::stable_sort(ordered.begin(), ordered.end(),
@@ -1386,12 +1420,11 @@ struct SpanDeltaTracker {
         out_has_target_hint_reg = committed_has_target_hint_reg;
     }
 
-    /// Scratch of the fast finalize: per-word generation and position, and the deduped list.
-    /// Heap-allocated on the first non-empty finalize; never freed by Clear().
-    std::vector<u32> stamp_{};
-    std::vector<u32> slot_{};
-    std::vector<std::pair<u32, u32>> unique_{};
-    u32 stamp_gen_ = 0;
+    /// Scratch of the fast finalize: 28-word dirty bitset, compact value table, and rare hole list.
+    /// `compact_values_` is heap-allocated on the first non-empty finalize; never freed by Clear().
+    std::array<u64, Gcn::kCompactNumSubPages> dirty_bits_{};
+    std::vector<u32> compact_values_{};
+    std::vector<std::pair<u32, u32>> hole_unique_{};
 };
 
 /// Whether a continuing stream must reset: a fresh stream, a DCB reusing its buffer from a new
