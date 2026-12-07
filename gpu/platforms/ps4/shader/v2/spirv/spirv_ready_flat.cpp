@@ -478,33 +478,66 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
     SetEntryLabel(merge);
 }
 
+bool Ps4SpirvContext::ReadySlimBoundsActive() const noexcept {
+    return ready_ != nullptr && ready_->slim_6mrt && ready_->flat_only && !ready_->verify &&
+           !bb_env_off("BB_V2_READY_SLIM_BOUNDS");
+}
+
+void Ps4SpirvContext::EnsureReadyFlatCacheEpoch() {
+    if (ready_flat_cache_epoch_ != LabelEpoch()) {
+        ready_flat_bda_cache_.clear();
+        ready_buf_size_cache_.clear();
+        ready_eff_size_cache_.clear();
+        ready_flat_ptr_cache_.clear();
+        ready_flat_cache_epoch_ = LabelEpoch();
+    }
+}
+
 Sirit::Id Ps4SpirvContext::ReadyFlatBufferBda(u32 ordinal, Sirit::Id d0, Sirit::Id d1,
-                                      Sirit::Id* max_bytes_out, Sirit::Id* nonzero_out) {
+                                      Sirit::Id* max_bytes_out, Sirit::Id* nonzero_out,
+                                      Sirit::Id* flat_lo_out, Sirit::Id* flat_ready_out) {
     if (max_bytes_out != nullptr) {
         *max_bytes_out = ConstU32(0);
     }
     if (nonzero_out != nullptr) {
         *nonzero_out = Sirit::Id{};
     }
+    if (flat_lo_out != nullptr) {
+        *flat_lo_out = ConstU32(0);
+    }
+    if (flat_ready_out != nullptr) {
+        *flat_ready_out = ConstBool(false);
+    }
     if (ready_ == nullptr || !ready_->flat_roots ||
         ordinal >= ready_flat_vsharp_vars_.size() ||
         ready_flat_vsharp_vars_[ordinal].value == 0) {
         return ConstU64(0);
     }
+    const bool want_slim_ready =
+        (flat_ready_out != nullptr || flat_lo_out != nullptr) && ReadySlimBoundsActive();
     if (ready_->flat_cache) {
-        if (ready_flat_cache_epoch_ != LabelEpoch()) {
-            ready_flat_bda_cache_.clear();
-            ready_buf_size_cache_.clear();
-            ready_eff_size_cache_.clear();
-            ready_flat_cache_epoch_ = LabelEpoch();
-        }
-        for (const auto& entry : ready_flat_bda_cache_) {
+        EnsureReadyFlatCacheEpoch();
+        for (auto& entry : ready_flat_bda_cache_) {
             if (entry.ordinal == ordinal && entry.d0 == d0.value && entry.d1 == d1.value) {
                 if (max_bytes_out != nullptr) {
                     *max_bytes_out = entry.flat_max;
                 }
                 if (nonzero_out != nullptr) {
                     *nonzero_out = entry.flat_nonzero;
+                }
+                if (flat_lo_out != nullptr) {
+                    *flat_lo_out = entry.flat_lo;
+                }
+                if (flat_ready_out != nullptr) {
+                    if (entry.flat_ready.value == 0 && entry.flat_lo.value != 0) {
+                        const auto u32_type = T(Basic::U32);
+                        const auto b1 = T(Basic::Bool);
+                        const auto lo_aligned = module_.OpIEqual(
+                            b1, module_.OpBitwiseAnd(u32_type, entry.flat_lo, ConstU32(3u)),
+                            ConstU32(0u));
+                        entry.flat_ready = module_.OpLogicalAnd(b1, entry.flat_nonzero, lo_aligned);
+                    }
+                    *flat_ready_out = entry.flat_ready;
                 }
                 return entry.flat;
             }
@@ -516,6 +549,7 @@ Sirit::Id Ps4SpirvContext::ReadyFlatBufferBda(u32 ordinal, Sirit::Id d0, Sirit::
     const auto word = [&](u32 index) {
         return module_.OpCompositeExtract(u32_type, slot, index);
     };
+    const auto lo = word(0);
     const auto tag = word(3);
     const auto resolved_dwords = module_.OpShiftRightLogical(u32_type, tag, ConstU32(8));
     const auto flat_max = module_.OpShiftLeftLogical(u32_type, resolved_dwords, ConstU32(2));
@@ -530,27 +564,34 @@ Sirit::Id Ps4SpirvContext::ReadyFlatBufferBda(u32 ordinal, Sirit::Id d0, Sirit::
     const auto cond =
         module_.OpLogicalAnd(b1, filled, module_.OpLogicalAnd(b1, base_match, high_match));
     const auto flat =
-        module_.OpSelect(T(Basic::U64), cond, ReadyPointer(word(0), word(1)), ConstU64(0));
+        module_.OpSelect(T(Basic::U64), cond, ReadyPointer(lo, word(1)), ConstU64(0));
     Sirit::Id flat_nonzero{};
-    if (ready_->flat_cache) {
+    Sirit::Id flat_ready{};
+    if (ready_->flat_cache || want_slim_ready) {
         flat_nonzero = ready_->slim_6mrt ? cond : module_.OpINotEqual(b1, flat, ConstU64(0));
         if (nonzero_out != nullptr) {
             *nonzero_out = flat_nonzero;
         }
-        ready_flat_bda_cache_.push_back(
-            ReadyFlatBdaCacheEntry{ordinal, d0.value, d1.value, flat, flat_max, flat_nonzero});
+        if (flat_lo_out != nullptr) {
+            *flat_lo_out = lo;
+        }
+        if (want_slim_ready && flat_ready_out != nullptr) {
+            const auto lo_aligned = module_.OpIEqual(
+                b1, module_.OpBitwiseAnd(u32_type, lo, ConstU32(3u)), ConstU32(0u));
+            flat_ready = module_.OpLogicalAnd(b1, flat_nonzero, lo_aligned);
+            *flat_ready_out = flat_ready;
+        }
+        if (ready_->flat_cache) {
+            ready_flat_bda_cache_.push_back(ReadyFlatBdaCacheEntry{
+                ordinal, d0.value, d1.value, flat, flat_max, flat_nonzero, lo, flat_ready});
+        }
     }
     return flat;
 }
 
 Sirit::Id Ps4SpirvContext::ReadyBufferSize(Sirit::Id d1, Sirit::Id records) {
     if (ready_ != nullptr && ready_->flat_cache) {
-        if (ready_flat_cache_epoch_ != LabelEpoch()) {
-            ready_flat_bda_cache_.clear();
-            ready_buf_size_cache_.clear();
-            ready_eff_size_cache_.clear();
-            ready_flat_cache_epoch_ = LabelEpoch();
-        }
+        EnsureReadyFlatCacheEpoch();
         for (const auto& entry : ready_buf_size_cache_) {
             if (entry.d1 == d1.value && entry.records == records.value) {
                 return entry.size;
@@ -569,17 +610,49 @@ Sirit::Id Ps4SpirvContext::ReadyBufferSize(Sirit::Id d1, Sirit::Id records) {
     return size;
 }
 
+Sirit::Id Ps4SpirvContext::ReadyEffectiveSize32(Sirit::Id size, Sirit::Id flat_max) {
+    if (ready_ != nullptr && ready_->flat_cache) {
+        EnsureReadyFlatCacheEpoch();
+        for (const auto& entry : ready_eff_size_cache_) {
+            if (entry.size == size.value && entry.flat_max == flat_max.value &&
+                entry.eff_size32.value != 0) {
+                return entry.eff_size32;
+            }
+        }
+    }
+    const auto u32_type = T(Basic::U32);
+    const auto b1 = T(Basic::Bool);
+    const auto eff = module_.OpSelect(
+        u32_type, module_.OpULessThan(b1, size, flat_max), size, flat_max);
+    if (ready_ != nullptr && ready_->flat_cache) {
+        bool updated = false;
+        for (auto& entry : ready_eff_size_cache_) {
+            if (entry.size == size.value && entry.flat_max == flat_max.value) {
+                entry.eff_size32 = eff;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            ready_eff_size_cache_.push_back(
+                ReadyEffSizeCacheEntry{size.value, flat_max.value, eff, Sirit::Id{}});
+        }
+    }
+    return eff;
+}
+
 Sirit::Id Ps4SpirvContext::ReadyEffectiveSize64(Sirit::Id size, Sirit::Id flat_max) {
     if (ready_ != nullptr && ready_->flat_cache) {
-        if (ready_flat_cache_epoch_ != LabelEpoch()) {
-            ready_flat_bda_cache_.clear();
-            ready_buf_size_cache_.clear();
-            ready_eff_size_cache_.clear();
-            ready_flat_cache_epoch_ = LabelEpoch();
-        }
-        for (const auto& entry : ready_eff_size_cache_) {
+        EnsureReadyFlatCacheEpoch();
+        for (auto& entry : ready_eff_size_cache_) {
             if (entry.size == size.value && entry.flat_max == flat_max.value) {
-                return entry.eff_size64;
+                if (entry.eff_size64.value != 0) {
+                    return entry.eff_size64;
+                }
+                if (entry.eff_size32.value != 0) {
+                    entry.eff_size64 = module_.OpUConvert(T(Basic::U64), entry.eff_size32);
+                    return entry.eff_size64;
+                }
             }
         }
     }
@@ -591,9 +664,76 @@ Sirit::Id Ps4SpirvContext::ReadyEffectiveSize64(Sirit::Id size, Sirit::Id flat_m
     const auto eff64 = module_.OpUConvert(u64_type, eff);
     if (ready_ != nullptr && ready_->flat_cache) {
         ready_eff_size_cache_.push_back(
-            ReadyEffSizeCacheEntry{size.value, flat_max.value, eff64});
+            ReadyEffSizeCacheEntry{size.value, flat_max.value, eff, eff64});
     }
     return eff64;
+}
+
+Sirit::Id Ps4SpirvContext::ReadyFlatBoundsAndOk(Sirit::Id eff, Sirit::Id offset, u32 bytes,
+                                                Sirit::Id flat_nonzero, Sirit::Id flat_lo,
+                                                Sirit::Id flat_ready) {
+    const auto u32_type = T(Basic::U32);
+    const auto b1 = T(Basic::Bool);
+    u32 c_off = 0;
+    if (WordConstant(offset, c_off)) {
+        const u64 end = u64(c_off) + u64(bytes);
+        if (end > 0xFFFFFFFFull) {
+            return ConstBool(false);
+        }
+        const auto bounds_ok = module_.OpUGreaterThanEqual(b1, eff, ConstU32(u32(end)));
+        if ((c_off & 3u) == 0u) {
+            return module_.OpLogicalAnd(b1, flat_ready, bounds_ok);
+        }
+        const auto aligned = module_.OpIEqual(
+            b1,
+            module_.OpBitwiseAnd(u32_type, module_.OpIAdd(u32_type, flat_lo, ConstU32(c_off)),
+                                 ConstU32(3u)),
+            ConstU32(0u));
+        return module_.OpLogicalAnd(b1, flat_nonzero,
+                                    module_.OpLogicalAnd(b1, bounds_ok, aligned));
+    }
+    const auto bounds_ok = module_.OpLogicalAnd(
+        b1, module_.OpUGreaterThanEqual(b1, eff, ConstU32(bytes)),
+        module_.OpULessThanEqual(b1, offset, module_.OpISub(u32_type, eff, ConstU32(bytes))));
+    const auto aligned = module_.OpIEqual(
+        b1,
+        module_.OpBitwiseAnd(u32_type, module_.OpIAdd(u32_type, flat_lo, offset), ConstU32(3u)),
+        ConstU32(0u));
+    return module_.OpLogicalAnd(b1, flat_nonzero, module_.OpLogicalAnd(b1, bounds_ok, aligned));
+}
+
+Sirit::Id Ps4SpirvContext::ReadyFlatOffsetAddr(Sirit::Id flat, Sirit::Id offset) {
+    const auto u64_type = T(Basic::U64);
+    u32 c_off = 0;
+    if (WordConstant(offset, c_off)) {
+        return c_off == 0u ? flat : module_.OpIAdd(u64_type, flat, ConstU64(c_off));
+    }
+    return module_.OpIAdd(u64_type, flat, module_.OpUConvert(u64_type, offset));
+}
+
+void Ps4SpirvContext::ReadyFlatPtrLookup(Sirit::Id bda_var, Sirit::Id& root_bda_out,
+                                         Sirit::Id& valid_out) {
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    if (ready_ != nullptr && ready_->flat_cache && ReadySlimBoundsActive()) {
+        EnsureReadyFlatCacheEpoch();
+        for (const auto& entry : ready_flat_ptr_cache_) {
+            if (entry.bda_var == bda_var.value) {
+                root_bda_out = entry.root_bda;
+                valid_out = entry.valid;
+                return;
+            }
+        }
+    }
+    root_bda_out = module_.OpLoad(u64_type, bda_var);
+    const auto aligned = module_.OpIEqual(
+        b1, module_.OpBitwiseAnd(u64_type, root_bda_out, ConstU64(3)), ConstU64(0));
+    valid_out = module_.OpLogicalAnd(
+        b1, module_.OpINotEqual(b1, root_bda_out, ConstU64(0)), aligned);
+    if (ready_ != nullptr && ready_->flat_cache && ReadySlimBoundsActive()) {
+        ready_flat_ptr_cache_.push_back(
+            ReadyFlatPtrCacheEntry{bda_var.value, root_bda_out, valid_out});
+    }
 }
 
 void Ps4SpirvContext::ReadyFlatMismatch(Sirit::Id cond) {
@@ -643,20 +783,18 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadyFlatPtrWords(Sirit::Id bda_var, u
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
     const auto& vars = ready_flat_word_vars_;
-    const auto root_bda = module_.OpLoad(u64_type, bda_var);
     // A resolved root is 4-byte aligned; the admission's extent bounds every run the fast arm
     // reads, so no read can leave the CPU-resolved span.
-    const auto aligned = module_.OpIEqual(
-        b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
-    const auto flat = module_.OpLogicalAnd(
-        b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
+    Sirit::Id root_bda{};
+    Sirit::Id flat{};
+    ReadyFlatPtrLookup(bda_var, root_bda, flat);
     const auto zero = ready_->flat_only ? ReadyZeroBda() : Sirit::Id{};
     const auto load_flat = [&](Sirit::Id base, Sirit::Id valid) {
+        const auto base_off = byte_offset == 0u && ReadySlimBoundsActive()
+                                  ? base
+                                  : module_.OpIAdd(u64_type, base, ConstU64(byte_offset));
         const auto safe_base = (ready_->flat_cache && valid.value != 0)
-                                   ? module_.OpSelect(u64_type, valid,
-                                                      module_.OpIAdd(u64_type, base,
-                                                                     ConstU64(byte_offset)),
-                                                      zero)
+                                   ? module_.OpSelect(u64_type, valid, base_off, zero)
                                    : Sirit::Id{};
         for (u32 chunk = 0; chunk * 4 < words; ++chunk) {
             const u32 first = chunk * 4;
@@ -802,46 +940,62 @@ std::array<Sirit::Id, 16> Ps4SpirvContext::ReadyFlatBufferWords(const Ir::Inst& 
                             }();
     Sirit::Id flat_max{};
     Sirit::Id flat_nonzero{};
+    Sirit::Id flat_lo{};
+    Sirit::Id flat_ready{};
+    const bool slim_flat_only = ready_->slim_6mrt && ready_->flat_only && !ready_->verify;
+    const bool slim_bounds = slim_flat_only && ReadySlimBoundsActive();
     const auto flat = ReadyFlatBufferBda(
-        u32(ordinal), d0, d1, &flat_max, ready_->flat_cache ? &flat_nonzero : nullptr);
+        u32(ordinal), d0, d1, &flat_max, ready_->flat_cache ? &flat_nonzero : nullptr,
+        slim_bounds ? &flat_lo : nullptr, slim_bounds ? &flat_ready : nullptr);
     // One admission bounds the whole run: it must lie inside the sharp (the per-word reader's
     // own range check) and inside the span the CPU resolved (never read past the mapping), and
     // its first word must be 4-byte aligned (the page-table reader's tail semantics are
     // byte-addressed; a flat read starts at a dword).
-    const bool slim_flat_only = ready_->slim_6mrt && ready_->flat_only && !ready_->verify;
-    const auto offset64 = module_.OpUConvert(u64_type, byte_offset);
     Sirit::Id size64{};
-    Sirit::Id bounds_ok{};
-    if (slim_flat_only) {
-        const u32 total_bytes = words * 4u;
-        const auto eff =
-            module_.OpSelect(u32_type, module_.OpULessThan(b1, size, flat_max), size, flat_max);
-        bounds_ok = module_.OpLogicalAnd(
-            b1, module_.OpUGreaterThanEqual(b1, eff, ConstU32(total_bytes)),
-            module_.OpULessThanEqual(b1, byte_offset,
-                                     module_.OpISub(u32_type, eff, ConstU32(total_bytes))));
-    } else if (ready_->flat_cache) {
-        const auto end_bytes = module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
-        if (!ready_->flat_only) {
-            size64 = module_.OpUConvert(u64_type, size);
-        }
-        bounds_ok = module_.OpULessThanEqual(b1, end_bytes, ReadyEffectiveSize64(size, flat_max));
+    Sirit::Id flat_address{};
+    Sirit::Id flat_ok{};
+    if (slim_bounds) {
+        const auto eff = ReadyEffectiveSize32(size, flat_max);
+        flat_address = ReadyFlatOffsetAddr(flat, byte_offset);
+        flat_ok = ReadyFlatBoundsAndOk(eff, byte_offset, words * 4u, flat_nonzero, flat_lo,
+                                       flat_ready);
     } else {
-        const auto end_bytes = module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
-        size64 = module_.OpUConvert(u64_type, size);
-        const auto in_range = module_.OpULessThanEqual(b1, end_bytes, size64);
-        const auto within_resolved =
-            module_.OpULessThanEqual(b1, end_bytes, module_.OpUConvert(u64_type, flat_max));
-        bounds_ok = module_.OpLogicalAnd(b1, in_range, within_resolved);
+        const auto offset64 = module_.OpUConvert(u64_type, byte_offset);
+        Sirit::Id bounds_ok{};
+        if (slim_flat_only) {
+            const u32 total_bytes = words * 4u;
+            const auto eff = module_.OpSelect(
+                u32_type, module_.OpULessThan(b1, size, flat_max), size, flat_max);
+            bounds_ok = module_.OpLogicalAnd(
+                b1, module_.OpUGreaterThanEqual(b1, eff, ConstU32(total_bytes)),
+                module_.OpULessThanEqual(b1, byte_offset,
+                                         module_.OpISub(u32_type, eff, ConstU32(total_bytes))));
+        } else if (ready_->flat_cache) {
+            const auto end_bytes =
+                module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
+            if (!ready_->flat_only) {
+                size64 = module_.OpUConvert(u64_type, size);
+            }
+            bounds_ok =
+                module_.OpULessThanEqual(b1, end_bytes, ReadyEffectiveSize64(size, flat_max));
+        } else {
+            const auto end_bytes =
+                module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
+            size64 = module_.OpUConvert(u64_type, size);
+            const auto in_range = module_.OpULessThanEqual(b1, end_bytes, size64);
+            const auto within_resolved =
+                module_.OpULessThanEqual(b1, end_bytes, module_.OpUConvert(u64_type, flat_max));
+            bounds_ok = module_.OpLogicalAnd(b1, in_range, within_resolved);
+        }
+        flat_address = module_.OpIAdd(u64_type, flat, offset64);
+        const auto aligned = module_.OpIEqual(
+            b1, module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)), ConstU64(0));
+        if (flat_nonzero.value == 0) {
+            flat_nonzero = module_.OpINotEqual(b1, flat, ConstU64(0));
+        }
+        flat_ok = module_.OpLogicalAnd(
+            b1, flat_nonzero, module_.OpLogicalAnd(b1, bounds_ok, aligned));
     }
-    const auto flat_address = module_.OpIAdd(u64_type, flat, offset64);
-    const auto aligned = module_.OpIEqual(
-        b1, module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)), ConstU64(0));
-    if (flat_nonzero.value == 0) {
-        flat_nonzero = module_.OpINotEqual(b1, flat, ConstU64(0));
-    }
-    const auto flat_ok = module_.OpLogicalAnd(
-        b1, flat_nonzero, module_.OpLogicalAnd(b1, bounds_ok, aligned));
     const auto base = (!ready_->flat_only || !ready_->flat_cache)
                           ? ReadyPointer(d0, module_.OpBitwiseAnd(u32_type, d1, ConstU32(0xFF)))
                           : Sirit::Id{};
@@ -990,27 +1144,23 @@ Sirit::Id Ps4SpirvContext::ReadyFlatPtrWord(Sirit::Id bda_var, u32 byte_offset, 
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
-    const auto root_bda = module_.OpLoad(u64_type, bda_var);
+    Sirit::Id root_bda{};
+    Sirit::Id flat{};
+    ReadyFlatPtrLookup(bda_var, root_bda, flat);
     if (ready_->flat_only) {
         // One direct load; an unresolved or unaligned root falls back to the zero page at
         // offset 0, never to an address the CPU did not resolve.
-        const auto aligned = module_.OpIEqual(
-            b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
-        const auto valid = module_.OpLogicalAnd(
-            b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
         const auto zero = ReadyZeroBda();
-        const auto safe = module_.OpSelect(
-            u64_type, valid, module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset)), zero);
+        const auto target = byte_offset == 0u && ReadySlimBoundsActive()
+                                ? root_bda
+                                : module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset));
+        const auto safe = module_.OpSelect(u64_type, flat, target, zero);
         auto value = ReadyBdaLoad(u32_type, safe, 4u);
         if (uniform) {
             value = ReadyUniform(value);
         }
         return NoteType(value, u32_type);
     }
-    const auto aligned = module_.OpIEqual(
-        b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
-    const auto flat = module_.OpLogicalAnd(
-        b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
     const auto load_flat = [&] {
         auto value = ReadyBdaLoad(
             u32_type, module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset)), 4u);

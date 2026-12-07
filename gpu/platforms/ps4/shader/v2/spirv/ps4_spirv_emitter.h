@@ -253,9 +253,19 @@ private:
     void EmitReadyFlatPrologue();
     Sirit::Id ReadyFlatBufferBda(u32 ordinal, Sirit::Id d0, Sirit::Id d1,
                                  Sirit::Id* max_bytes_out = nullptr,
-                                 Sirit::Id* nonzero_out = nullptr);
+                                 Sirit::Id* nonzero_out = nullptr,
+                                 Sirit::Id* flat_lo_out = nullptr,
+                                 Sirit::Id* flat_ready_out = nullptr);
     Sirit::Id ReadyBufferSize(Sirit::Id d1, Sirit::Id records);
+    Sirit::Id ReadyEffectiveSize32(Sirit::Id size, Sirit::Id flat_max);
     Sirit::Id ReadyEffectiveSize64(Sirit::Id size, Sirit::Id flat_max);
+    [[nodiscard]] bool ReadySlimBoundsActive() const noexcept;
+    void EnsureReadyFlatCacheEpoch();
+    Sirit::Id ReadyFlatBoundsAndOk(Sirit::Id eff, Sirit::Id offset, u32 bytes,
+                                   Sirit::Id flat_nonzero, Sirit::Id flat_lo,
+                                   Sirit::Id flat_ready);
+    Sirit::Id ReadyFlatOffsetAddr(Sirit::Id flat, Sirit::Id offset);
+    void ReadyFlatPtrLookup(Sirit::Id bda_var, Sirit::Id& root_bda_out, Sirit::Id& valid_out);
     std::array<Sirit::Id, 8> ReadyRootWords(u32 root, u32 byte_offset, u32 words, Sirit::Id address,
                                             bool uniform);
     Sirit::Id ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id address, bool uniform);
@@ -599,6 +609,8 @@ private:
         Sirit::Id flat{};
         Sirit::Id flat_max{};
         Sirit::Id flat_nonzero{};
+        Sirit::Id flat_lo{};
+        Sirit::Id flat_ready{};
     };
     struct ReadyBufSizeCacheEntry {
         u32 d1 = 0;
@@ -608,12 +620,19 @@ private:
     struct ReadyEffSizeCacheEntry {
         u32 size = 0;
         u32 flat_max = 0;
+        Sirit::Id eff_size32{};
         Sirit::Id eff_size64{};
+    };
+    struct ReadyFlatPtrCacheEntry {
+        u32 bda_var = 0;
+        Sirit::Id root_bda{};
+        Sirit::Id valid{};
     };
     u64 ready_flat_cache_epoch_ = ~u64{0};
     std::vector<ReadyFlatBdaCacheEntry> ready_flat_bda_cache_;
     std::vector<ReadyBufSizeCacheEntry> ready_buf_size_cache_;
     std::vector<ReadyEffSizeCacheEntry> ready_eff_size_cache_;
+    std::vector<ReadyFlatPtrCacheEntry> ready_flat_ptr_cache_;
     std::unordered_map<u32, Sirit::Id> bda_block_types_;
     std::unordered_map<u32, Sirit::Id> tess_values_;
     u32 tess_constants_slot_ = Plan::NoSlot;
