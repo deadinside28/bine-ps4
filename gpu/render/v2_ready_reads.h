@@ -98,6 +98,7 @@ struct SpanDedupReadSummary {
     u32 vsharp_draws = 0;
     bool has_unknown = false;
     bool active = false;
+    u8 unknown_reason = 0xFFu; // Unbounded enum index (0=Stage,1=Root,2=Const,3=Resolve,4=Large,5=VP)
 
     void Clear() noexcept {
         unique_chunks.clear();
@@ -107,6 +108,7 @@ struct SpanDedupReadSummary {
         vsharp_draws = 0;
         has_unknown = false;
         active = false;
+        unknown_reason = 0xFFu;
     }
 };
 
@@ -390,8 +392,11 @@ struct FlatChunkSink {
     bool want_fine = false;
     bool saw_vsharp = false;
 
-    void MarkUnknown() noexcept {
+    void MarkUnknown(u8 reason = 0xFFu) noexcept {
         if (summary != nullptr) {
+            if (!summary->has_unknown && reason != 0xFFu) {
+                summary->unknown_reason = reason;
+            }
             summary->has_unknown = true;
         }
     }

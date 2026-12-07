@@ -2563,6 +2563,9 @@ void RecordLargeOrUnknownIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary
             return;
         }
     }
+    if (!summary.has_unknown) {
+        summary.unknown_reason = u8(Unbounded::Large);
+    }
     summary.has_unknown = true;
 }
 
@@ -2596,11 +2599,23 @@ void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& 
         LargeRangesEnabled() ? State::kLargeRangeLimit : MaxRangeBytes;
     if (bytes > range_limit || address >= State::kChunkLimit ||
         bytes > State::kChunkLimit - address) {
-        summary.has_unknown = true;
+        if (is_sharp) {
+            ++summary.vsharp_draws;
+        }
+        RecordLargeOrUnknownIntoSpan(dedup, summary, address, bytes);
         return;
     }
     if (is_sharp) {
         ++summary.vsharp_draws;
+    }
+    if (LargeRangesEnabled() && bytes > MaxRangeBytes) {
+        const u64 c0 = address >> State::kChunkShift;
+        const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
+        if (dedup.TryInsertChunkRange(static_cast<u32>(c0), static_cast<u32>(c1))) {
+            summary.unique_chunk_ranges.push_back(
+                SpanChunkRange{static_cast<u32>(c0), static_cast<u32>(c1)});
+        }
+        return;
     }
     const bool bounded_mode = SpanDedupBoundedEnabled();
     const State& st = GetState();
@@ -2672,6 +2687,9 @@ void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick,
     auto* const table = s.EnsureChunkTable();
     if (table == nullptr || summary.has_unknown) {
         s.unknown.fetch_add(1ull, std::memory_order_relaxed);
+        if (summary.has_unknown && summary.unknown_reason < u8(Unbounded::Count)) {
+            s.unbounded[summary.unknown_reason].fetch_add(1ull, std::memory_order_relaxed);
+        }
         RaiseUnknown(s, tick);
         RaiseAtomicMaxRelease(s.max_noted, tick);
         return;
