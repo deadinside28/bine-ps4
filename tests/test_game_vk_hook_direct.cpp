@@ -1188,7 +1188,121 @@ void TestDirtyFastPathHitsAndInvalidations() {
               "ClearState (kAll dirty) invalidates fastpath");
     }
 
+    // 10. Material-independent fast path (unambiguous template in Directory):
+    //     PS material UD slot change or SRT invalidation keeps same_pipeline/same_dynamic/same_vb
+    //     while setting same_material=false & same_ud=false; directory_generation bump invalidates.
+    {
+        stream.ClearDirty();
+        DirtyFastPathKey indep = prev;
+        indep.material_independent = true;
+
+        // 10a. PS material UD slot (slot 0) dirty -> same_pipeline, same_dynamic, same_vb hold;
+        //      same_material and same_ud are false.
+        const u32 new_ps_mat = 0xCCCC0001u;
+        ApplyHookWriteRegRange(view, 0x2C0Cu + 0u, 1u, &new_ps_mat);
+        {
+            const auto d = EvaluateDirtyFastPath(indep, make_live());
+            Check(d.same_pipeline && !d.same_material && d.same_dynamic && d.same_vb && !d.same_ud,
+                  "material_independent: PS material UD change keeps pipe/dyn/vb, drops mat/ud");
+        }
+
+        // 10b. VS fetch slot + PS material slot -> same_pipeline & same_dynamic hold; same_vb drops.
+        const u32 new_vb_tbl[2] = {0xDDDD0001u, 0x00000002u};
+        ApplyHookWriteRegRange(view, 0x2C4Cu + 4u, 2u, new_vb_tbl);
+        {
+            const auto d = EvaluateDirtyFastPath(indep, make_live());
+            Check(d.same_pipeline && !d.same_material && d.same_dynamic && !d.same_vb && !d.same_ud,
+                  "material_independent: VS fetch + PS mat keeps pipe/dyn, drops mat/vb/ud");
+        }
+        stream.ClearDirty();
+
+        // 10c. SRT ChunkEpoch invalidation -> same_pipeline/same_dynamic/same_vb hold, mat/ud drop.
+        {
+            auto live = make_live();
+            live.srt_stamps_hold = false;
+            const auto d = EvaluateDirtyFastPath(indep, live);
+            Check(d.same_pipeline && !d.same_material && d.same_dynamic && d.same_vb && !d.same_ud,
+                  "material_independent: SRT epoch change keeps pipe/dyn/vb, drops mat/ud");
+        }
+
+        // 10d. Fetch table stamp invalidated -> same_vb drops while pipe/mat/dyn hold.
+        {
+            auto live = make_live();
+            live.fetch_table_stamps_hold = false;
+            const auto d = EvaluateDirtyFastPath(indep, live);
+            Check(d.same_pipeline && d.same_material && d.same_dynamic && !d.same_vb && d.same_ud,
+                  "fetch_table_stamps_hold=false invalidates same_vb");
+        }
+
+        // 10e. directory_generation bump (pair became ambiguous) -> full invalidation.
+        {
+            auto live = make_live();
+            live.directory_generation = indep.directory_generation + 1u;
+            const auto d = EvaluateDirtyFastPath(indep, live);
+            Check(!d.same_pipeline && !d.same_material && !d.same_dynamic && !d.same_vb &&
+                      !d.same_ud,
+                  "material_independent: directory_generation bump invalidates all fast paths");
+        }
+    }
+
     SetDirtyFastPathForTest(-1);
+}
+
+void TestSpanDeltaTrackerBitsetFinalizeEquivalence() {
+    SpanDeltaTracker delta{};
+    auto run_case = [&](const char* label,
+                        const std::vector<std::pair<u32, u32>>& writes) {
+        delta.Clear();
+        for (const auto& [w, v] : writes) {
+            delta.RecordWrite(w, v);
+        }
+        delta.CommitDraw();
+
+        std::vector<std::pair<u32, u32>> fast_out{};
+        std::vector<std::pair<u32, u32>> slow_out{};
+        bool ib1 = false, it1 = false, ni1 = false, th1 = false;
+        bool ib2 = false, it2 = false, ni2 = false, th2 = false;
+        u64 ibv1 = 0, ibv2 = 0;
+        u32 itv1 = 0, itv2 = 0, niv1 = 0, niv2 = 0;
+        delta.Finalize(fast_out, ib1, ibv1, it1, itv1, ni1, niv1, th1, true);
+        delta.Finalize(slow_out, ib2, ibv2, it2, itv2, ni2, niv2, th2, false);
+        Check(fast_out == slow_out, label);
+    };
+
+    // Out-of-order writes across all 5 compact banks + heavy duplicate overwrites (latest wins).
+    run_case("SpanDeltaTracker bitset Finalize matches stable_sort across all banks with dups",
+             {
+                 {0xC24Du, 1u},
+                 {0x2C4Cu, 0x1111u},
+                 {0xA200u, 0xAAAAu},
+                 {0x2C0Cu, 0x2222u},
+                 {0x2E04u, 0x3333u},
+                 {0xC002u, 0x4444u},
+                 {0x2C4Cu, 0x5555u}, // overwrite VS UD 0
+                 {0xA200u, 0xBBBBu}, // overwrite DB_DEPTH_CONTROL
+                 {0xC24Du, 7u},      // overwrite VGT_NUM_INSTANCES
+                 {0x2C4Du, 0x6666u},
+                 {0x2C4Cu, 0x7777u}, // overwrite VS UD 0 again
+             });
+
+    // Interleaved unmapped PM4 hole words + compact words (sorted ascending merge).
+    run_case("SpanDeltaTracker bitset Finalize merges hole words in ascending order",
+             {
+                 {0xA200u, 0x10u},
+                 {0x0100u, 0x20u}, // low hole before 0x2C00
+                 {0x5000u, 0x30u}, // mid hole between 0x2E7F and 0xA000
+                 {0x2C0Cu, 0x40u},
+                 {0x5000u, 0x31u}, // overwrite mid hole
+                 {0xB000u, 0x50u}, // hole between 0xA3BF and 0xC000
+                 {0xC24Du, 0x60u},
+                 {0xD000u, 0x70u}, // high hole after 0xC27F
+             });
+
+    // Subsequent smaller span on the same tracker instance verifies dirty_bits_ was cleared.
+    run_case("SpanDeltaTracker bitset Finalize leaves no stale dirty bits across spans",
+             {
+                 {0x2C10u, 0xCAFEu},
+             });
 }
 
 int main() {
@@ -1208,6 +1322,7 @@ int main() {
     TestStage1DirectHleShadersTagsAndDraws();
     TestHotpathOptStaticsAndBatchWrite();
     TestDirtyFastPathHitsAndInvalidations();
+    TestSpanDeltaTrackerBitsetFinalizeEquivalence();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }

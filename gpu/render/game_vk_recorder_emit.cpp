@@ -1236,110 +1236,156 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     DirtyFastPathDecision fp_dec{};
     auto& fp = ctx.build.dirty_fastpath;
     if (sess_dirty_fastpath && !is_indirect && !sess_verify && !sess_gate_filter &&
-        ctx.build.open && ctx.build.any_draw && fp.key.valid && fp.pub != nullptr &&
-        fp.draw_cache_slot != nullptr && fp.draw_cache_slot->valid &&
-        fp.draw_cache_slot->entry_generation == fp.entry_generation) {
-        const u64 live_dir_gen_fp = DirectoryGeneration();
-        const ResCache::Epoch live_res_epoch_fp = CaptureResEpoch();
-        const bool cur_instanced_fp = stream.shadow.num_instances.NumInstances() > 1;
-        bool srt_holds_fp = !fp.key.has_external_table;
-        if (fp.key.has_external_table && fp.srt_valid) {
-            srt_holds_fp = true;
-            for (u32 k = 0; k < fp.srt_root_count; ++k) {
-                if (fp.srt_roots[k] != 0 &&
-                    !BbMem::ChunkEpoch::StampHolds(fp.srt_epochs[k], fp.srt_roots[k],
-                                                   fp.srt_sizes[k])) {
-                    srt_holds_fp = false;
-                    break;
+        ctx.build.open && ctx.build.any_draw) {
+        if (sess_report) {
+            BB_GVK_INC(ctx, dirty_fp_total);
+        }
+        if (fp.key.valid && fp.pub != nullptr) {
+            const u64 live_dir_gen_fp = DirectoryGeneration();
+            const ResCache::Epoch live_res_epoch_fp = CaptureResEpoch();
+            const bool cur_instanced_fp = stream.shadow.num_instances.NumInstances() > 1;
+            bool srt_holds_fp = !fp.key.has_external_table;
+            if (fp.key.has_external_table && fp.srt_valid) {
+                srt_holds_fp = true;
+                for (u32 k = 0; k < fp.srt_root_count; ++k) {
+                    if (fp.srt_roots[k] != 0 &&
+                        !BbMem::ChunkEpoch::StampHolds(fp.srt_epochs[k], fp.srt_roots[k],
+                                                       fp.srt_sizes[k])) {
+                        srt_holds_fp = false;
+                        break;
+                    }
                 }
             }
-        }
-        const DirtyFastPathLive fp_live{
-            .enabled = true,
-            .span_open = true,
-            .any_draw = true,
-            .is_indirect = false,
-            .res_epoch_match = (fp.res_epoch == live_res_epoch_fp),
-            .res_tags_valid = fp.draw_cache_slot->res_tags.StillValid(),
-            .srt_stamps_hold = srt_holds_fp,
-            .self_contained = self_contained,
-            .instanced = cur_instanced_fp,
-            .scene_mip_bias_active = env.scene_mip_bias_active,
-            .stream_serial = stream.serial,
-            .pass_env_seq = ctx.cached_pass_env_seq,
-            .directory_generation = live_dir_gen_fp,
-            .static_regs_version = stream.static_regs_version,
-            .dynamic_version = stream.dynamic_version,
-            .vs = vs,
-            .ps = ps,
-            .hs = hs,
-            .ds = ds,
-            .gs = gs,
-            .fetch_addr = fetch_addr,
-            .dirty_flags = stream.dirty_flags,
-            .dirty_vs_ud_slots = stream.dirty_vs_ud_slots,
-            .dirty_ps_ud_slots = stream.dirty_ps_ud_slots,
-        };
-        fp_dec = EvaluateDirtyFastPath(fp.key, fp_live);
-        if (fp_dec.same_pipeline) {
-            draw_cache_hit = true;
-            last_token_hit = true;
-            draw_cache_slot = fp.draw_cache_slot;
-            token_fetch_w = fp.fetch_witness;
-            token_vs_w = fp.vs_witness;
-            token_ps_w = fp.ps_witness;
-            token_mat_hash = fp.material_hash;
-            pub = fp.pub;
-            formats = fp_dec.same_dynamic ? fp.masked_formats : fp.pub->formats;
-            effective_motion_class = MotionClass(fp.effective_motion_class);
-            draw_ready_req_seq = fp.draw_ready_req_seq;
-            if (sess_host_prep) {
-                active_host_indices = &fp.draw_cache_slot->host_indices;
+            bool fetch_tables_hold_fp = true;
+            if (ctx.build.has_last_resolved_hw_vb) {
+                for (u32 k = 0; k < ctx.build.last_resolved_hw_vb_table_count; ++k) {
+                    const auto& ts = ctx.build.last_resolved_hw_vb_tables[k];
+                    if (ts.va != 0 &&
+                        !BbMem::ChunkEpoch::StampHolds(ts.stamp, ts.va, ts.bytes)) {
+                        fetch_tables_hold_fp = false;
+                        break;
+                    }
+                }
             }
-            if (sess_report) {
-                BB_GVK_INC(ctx, draw_cache_hits);
+            const DirtyFastPathLive fp_live{
+                .enabled = true,
+                .span_open = true,
+                .any_draw = true,
+                .is_indirect = false,
+                .res_epoch_match = fp.has_material_snapshot && (fp.res_epoch == live_res_epoch_fp),
+                .res_tags_valid = fp.has_material_snapshot && fp.res_tags.StillValid(),
+                .srt_stamps_hold = srt_holds_fp,
+                .fetch_table_stamps_hold = fetch_tables_hold_fp,
+                .self_contained = self_contained,
+                .instanced = cur_instanced_fp,
+                .scene_mip_bias_active = env.scene_mip_bias_active,
+                .stream_serial = stream.serial,
+                .pass_env_seq = ctx.cached_pass_env_seq,
+                .directory_generation = live_dir_gen_fp,
+                .static_regs_version = stream.static_regs_version,
+                .dynamic_version = stream.dynamic_version,
+                .vs = vs,
+                .ps = ps,
+                .hs = hs,
+                .ds = ds,
+                .gs = gs,
+                .fetch_addr = fetch_addr,
+                .dirty_flags = stream.dirty_flags,
+                .dirty_vs_ud_slots = stream.dirty_vs_ud_slots,
+                .dirty_ps_ud_slots = stream.dirty_ps_ud_slots,
+            };
+            fp_dec = EvaluateDirtyFastPath(fp.key, fp_live);
+            if (sess_report && fp_dec.same_pipeline) {
+                BB_GVK_INC(ctx, dirty_fp_pipe);
+                if (fp_dec.same_material) {
+                    BB_GVK_INC(ctx, dirty_fp_mat);
+                }
+                if (fp_dec.same_dynamic) {
+                    BB_GVK_INC(ctx, dirty_fp_dyn);
+                }
+                if (fp_dec.same_vb) {
+                    BB_GVK_INC(ctx, dirty_fp_vb);
+                }
+                if (fp_dec.same_ud) {
+                    BB_GVK_INC(ctx, dirty_fp_ud);
+                }
             }
-            const DrawResTags& hit_tags = fp.draw_cache_slot->res_tags;
-            for (u8 i = 0; i < hit_tags.count; ++i) {
-                V2Ready::NoteImageTagUsed(hit_tags.tags[i]);
-            }
-            if (self_contained) {
-                effective = &stream.shadow;
-            } else {
-                Gcn::Regs& seeded = *ctx.effective_regs;
-                if (!fp_dec.same_dynamic &&
-                    ctx.last_seeded_dynamic_version != stream.dynamic_version) {
-                    if (stream.clear_state_seen) {
-                        SyncSeededRegsFromStream(seeded, stream, sess_seed_dirty, seed_base_epoch);
-                    } else {
-                        InvalidateSeededDirtyPages(seeded);
-                        for (const u32 word : stream.written_snapshot_words) {
-                            if (word < Gcn::Regs::NumRegs) {
-                                seeded.reg_array[word] = stream.shadow.reg_array[word];
+            if (fp_dec.same_pipeline) {
+                pub = fp.pub;
+                formats = fp_dec.same_dynamic ? fp.masked_formats : fp.pub->formats;
+                effective_motion_class = MotionClass(fp.effective_motion_class);
+                if (fp_dec.same_material) {
+                    draw_cache_hit = true;
+                    const bool dc_slot_live =
+                        fp.material_from_draw_cache && fp.draw_cache_slot != nullptr &&
+                        fp.draw_cache_slot->valid &&
+                        fp.draw_cache_slot->entry_generation == fp.entry_generation;
+                    last_token_hit = dc_slot_live;
+                    draw_cache_slot = dc_slot_live ? fp.draw_cache_slot : nullptr;
+                    token_fetch_w = fp.fetch_witness;
+                    token_vs_w = fp.vs_witness;
+                    token_ps_w = fp.ps_witness;
+                    token_mat_hash = fp.material_hash;
+                    draw_ready_req_seq = fp.draw_ready_req_seq;
+                    if (sess_host_prep) {
+                        active_host_indices = &fp.host_indices;
+                    }
+                    if (sess_report) {
+                        BB_GVK_INC(ctx, draw_cache_hits);
+                    }
+                    const DrawResTags& hit_tags = fp.res_tags;
+                    for (u8 i = 0; i < hit_tags.count; ++i) {
+                        V2Ready::NoteImageTagUsed(hit_tags.tags[i]);
+                    }
+                } else {
+                    // Material-independent fast path: reuse PublishedPipeline* without Directory /
+                    // DrawCache / ComputeMaterialDescriptorHash, while RegisterDrawReadyResources
+                    // below still validates spec keys and registers this draw's fresh T#/S#.
+                    draw_cache_hit = false;
+                    last_token_hit = false;
+                    draw_cache_slot = nullptr;
+                    token_mat_hash = 0;
+                }
+                if (self_contained) {
+                    effective = &stream.shadow;
+                } else {
+                    Gcn::Regs& seeded = *ctx.effective_regs;
+                    if (!fp_dec.same_dynamic &&
+                        ctx.last_seeded_dynamic_version != stream.dynamic_version) {
+                        if (stream.clear_state_seen) {
+                            SyncSeededRegsFromStream(seeded, stream, sess_seed_dirty,
+                                                     seed_base_epoch);
+                        } else {
+                            InvalidateSeededDirtyPages(seeded);
+                            for (const u32 word : stream.written_snapshot_words) {
+                                if (word < Gcn::Regs::NumRegs) {
+                                    seeded.reg_array[word] = stream.shadow.reg_array[word];
+                                }
                             }
                         }
+                        ctx.last_seeded_dynamic_version = stream.dynamic_version;
+                        ctx.last_dynamic_hash = HashDynamicBaseState(seeded);
                     }
-                    ctx.last_seeded_dynamic_version = stream.dynamic_version;
-                    ctx.last_dynamic_hash = HashDynamicBaseState(seeded);
+                    seed_cache_hit = true;
+                    seed_dynamic_hash =
+                        fp_dec.same_dynamic ? fp.dynamic_hash : ctx.last_dynamic_hash;
+                    apply_draw_regs_to(seeded);
+                    if (sess_zero_index && seeded.num_indices == 0) {
+                        RecordedSpan& span = ctx.build.span;
+                        span.dwords =
+                            u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
+                        span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
+                        return true;
+                    }
+                    if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
+                                     seeded.num_indices == 0)) ||
+                        (!indexed && seeded.num_indices == 0)) {
+                        g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
+                        ReportDrawReject("index", "slice", stream, pub, 0);
+                        return reject_fate(ZeroAbInlineReason::RecIndex);
+                    }
+                    effective = &seeded;
                 }
-                seed_cache_hit = true;
-                seed_dynamic_hash = fp_dec.same_dynamic ? fp.dynamic_hash : ctx.last_dynamic_hash;
-                apply_draw_regs_to(seeded);
-                if (sess_zero_index && seeded.num_indices == 0) {
-                    RecordedSpan& span = ctx.build.span;
-                    span.dwords =
-                        u32((packet_addr + u64(1u + body_words) * 4 - span.start_addr) / 4);
-                    span.end_cmdptr = packet_addr + u64(1u + body_words) * 4;
-                    return true;
-                }
-                if ((indexed && (seeded.index_base_address.Address<u64>() == 0 ||
-                                 seeded.num_indices == 0)) ||
-                    (!indexed && seeded.num_indices == 0)) {
-                    g_count.spans_rejected_index.fetch_add(1, std::memory_order_relaxed);
-                    ReportDrawReject("index", "slice", stream, pub, 0);
-                    return reject_fate(ZeroAbInlineReason::RecIndex);
-                }
-                effective = &seeded;
             }
         }
     }
@@ -1844,7 +1890,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
 
     // Path A: the stream knows the whole pass, so the draw's own register file is authoritative.
-    if (!draw_cache_hit && self_contained) {
+    if (!draw_cache_hit && !fp_dec.same_pipeline && self_contained) {
         const RecordProfScope bine_path_a{ctx, RecordProf::PathALookup};
         bool formats_invalid = false;
         const bool formats_known = BuildFormatsFromRegs(*g_instance, stream.shadow, formats,
@@ -1923,7 +1969,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     // what this draw needs: only the per-draw index/program fields are refreshed.
     std::array<const PublishedPipeline*, kMaxTemplateVariants> matching{};
     u32 matching_count = 0;
-    if (!draw_cache_hit && effective == nullptr) {
+    if (!draw_cache_hit && !fp_dec.same_pipeline && effective == nullptr) {
         const bool seed_cache_enabled = sess_seed_cache;
         bool cached = !is_indirect && seed_cache_enabled && ctx.seed_cache.valid &&
                       ctx.seed_cache.serial == stream.serial &&
@@ -3312,7 +3358,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         (!tpl_ext_on || (diff_vs == 0u && diff_ps == 0u));
                     const bool can_delta_template =
                         !can_reuse_template && tpl_base_ok && tpl_chunks_ready && tpl_ext_on &&
-                        sess_row_delta && tpl.dep_map.valid;
+                        sess_row_delta && tpl.dep_map != nullptr && tpl.dep_map->valid;
                     if (can_reuse_template) {
                         if (!draw_cache_opt) {
                             std::memset(dst_row, 0, row_bytes);
@@ -3328,7 +3374,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         }
                     } else if (can_delta_template) {
                         (void)V2Ready::UpdateFlatRowDelta(
-                            *g_buffer_cache, *draw_pipeline, tpl.dep_map, diff_vs, diff_ps, vs_ud,
+                            *g_buffer_cache, *draw_pipeline, *tpl.dep_map, diff_vs, diff_ps, vs_ud,
                             ps_ud, tpl.row.flat,
                             typed_hw
                                 ? std::span<Shader::AbiV2::ReadyFlatPullAttr>{tpl.row.pull}
@@ -3380,13 +3426,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 if (ext != nullptr) {
                                     std::memcpy(&tpl.ext, ext, sizeof(*ext));
                                 }
-                                if (tpl.pipeline != draw_pipeline ||
+                                if (tpl.dep_map == nullptr || tpl.pipeline != draw_pipeline ||
                                     tpl.has_typed_hw != typed_hw ||
                                     tpl.has_ext != (ext != nullptr)) {
-                                    V2Ready::BuildFlatRowDepMap(*draw_pipeline, typed_hw,
-                                                                ext != nullptr, tpl.dep_map);
-                                    tpl.used_vs_mask = tpl.dep_map.used_vs_mask;
-                                    tpl.used_ps_mask = tpl.dep_map.used_ps_mask;
+                                    tpl.dep_map = &V2Ready::GetCachedFlatRowDepMap(
+                                        *draw_pipeline, typed_hw, ext != nullptr);
+                                    tpl.used_vs_mask = tpl.dep_map->used_vs_mask;
+                                    tpl.used_ps_mask = tpl.dep_map->used_ps_mask;
                                 }
                                 tpl.has_typed_hw = typed_hw;
                                 tpl.has_ext = (ext != nullptr);
@@ -3621,7 +3667,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 draw_cache_slot->dynamic_serial = stream.serial;
             }
         }
-        if (!draw_cache_hit && !sess_gate_filter) {
+        if (!draw_cache_hit && !fp_dec.same_pipeline && !sess_gate_filter) {
             const ProgramWitness* const vs_w = FindProgramWitness(pub->vs_pgm_addr);
             const ProgramWitness* const ps_w = FindProgramWitness(pub->ps_pgm_addr);
             const ProgramWitness* const hs_w = FindProgramWitness(pub->hs_pgm_addr);
@@ -4282,8 +4328,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
     }
     if (sess_dirty_fastpath && !is_indirect && !sess_verify && !sess_gate_filter &&
-        ctx.build.open && draw_cache_slot != nullptr && draw_cache_slot->valid &&
-        !draw_cache_slot->ud_masks.has_aux_stage) {
+        ctx.build.open &&
+        (fp_dec.same_pipeline || (draw_cache_slot != nullptr && draw_cache_slot->valid &&
+                                  !draw_cache_slot->ud_masks.has_aux_stage))) {
         if (!fp_dec.same_pipeline) {
             fp.key.valid = true;
             fp.key.self_contained = self_contained;
@@ -4310,6 +4357,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.key.fetch_ud_mask = fetch_mask;
             fp.key.has_aux_stage = false;
             fp.key.has_external_table = draw_cache_slot->ud_masks.has_external_table;
+            const u64 dir_gen_now = DirectoryGeneration();
+            const bool unambig = (dir_gen_now == draw_cache_slot->directory_generation) &&
+                                 IsTemplateUnambiguous(vs, ps, pub, hs, ds, gs);
+            fp.key.material_independent =
+                unambig && !pub->motion_vectors && !motion_possible &&
+                effective_motion_class == MotionClass::Plain &&
+                !PipelineStore::MotionPossibleFromRegs(*effective);
             fp.entry_generation = draw_cache_slot->entry_generation;
             fp.res_epoch = draw_cache_slot->res_epoch;
             fp.pub = pub;
@@ -4320,6 +4374,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.fetch_witness = token_fetch_w;
             fp.vs_witness = token_vs_w;
             fp.ps_witness = token_ps_w;
+            fp.res_tags = draw_cache_slot->res_tags;
+            fp.host_indices = draw_cache_slot->host_indices;
+            fp.has_material_snapshot = !draw_cache_slot->res_tags.overflow;
+            fp.material_from_draw_cache = true;
             fp.srt_valid = false;
             fp.srt_root_count = 0;
             if (fp.key.has_external_table && sess_last_token && ctx.last_draw_token.srt_valid &&
@@ -4330,6 +4388,18 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 fp.srt_sizes = ctx.last_draw_token.srt_sizes;
                 fp.srt_epochs = ctx.last_draw_token.srt_epochs;
             }
+        } else if (!fp_dec.same_material) {
+            // Material-independent fast-path draw ran RegisterDrawReadyResources: refresh the
+            // per-span material snapshot so a subsequent clean draw reuses THIS draw's textures.
+            fp.res_epoch = CaptureResEpoch();
+            fp.res_tags = draw_res_tags;
+            fp.host_indices = host_indices;
+            fp.draw_ready_req_seq = draw_ready_req_seq;
+            fp.has_material_snapshot = !draw_res_tags.overflow;
+            fp.material_from_draw_cache = false;
+            fp.material_hash = 0;
+            fp.srt_valid = false;
+            fp.srt_root_count = 0;
         }
         fp.key.dynamic_version = stream.dynamic_version;
         fp.scene_env_seq = cur_scene_seq;
@@ -4360,8 +4430,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         } else if (!reuse_direct_row) {
             fp.has_last_direct_row = false;
         }
-    } else if (!sess_dirty_fastpath || !ctx.build.open || draw_cache_slot == nullptr ||
-               !draw_cache_slot->valid) {
+    } else if (!sess_dirty_fastpath || !ctx.build.open ||
+               (!fp_dec.same_pipeline &&
+                (draw_cache_slot == nullptr || !draw_cache_slot->valid))) {
         fp.Reset();
     }
     stream.ClearDirty();

@@ -776,6 +776,11 @@ void BuildFlatRowDepMap(const Pipeline& pipeline, bool want_pull, bool want_ext,
     out.valid = !out.has_nested_vsharp;
 }
 
+const FlatRowDepMap& GetCachedFlatRowDepMap(const Pipeline& pipeline, bool want_pull,
+                                            bool want_ext) noexcept {
+    return pipeline.GetFlatRowDepMap(want_pull, want_ext);
+}
+
 namespace {
 
 bool BuildFlatRowImpl(const VideoCore::BufferCache* buffer_cache, const Pipeline& pipeline,
@@ -1593,3 +1598,19 @@ u64 RecordMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
     return CommitMultiStageFlatRow(buffer_cache, pipeline, vs_ud, ps_ud, aux_index, reserved);
 }
 } // namespace Vulkan::V2Ready
+
+namespace Vulkan {
+
+const V2Ready::FlatRowDepMap& Pipeline::GetFlatRowDepMap(bool want_pull,
+                                                         bool want_ext) const noexcept {
+    const bool eff_pull = want_pull && ShaderV2::ReadyTypedHwWanted();
+    const u32 slot = (eff_pull ? 1u : 0u) | (want_ext ? 2u : 0u);
+    std::call_once(flat_row_dep_once[slot], [this, slot, eff_pull, want_ext] {
+        auto dep = std::make_unique<V2Ready::FlatRowDepMap>();
+        V2Ready::BuildFlatRowDepMap(*this, eff_pull, want_ext, *dep);
+        flat_row_dep_cache[slot] = std::move(dep);
+    });
+    return *flat_row_dep_cache[slot];
+}
+
+} // namespace Vulkan

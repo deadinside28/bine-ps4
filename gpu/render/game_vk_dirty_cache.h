@@ -724,6 +724,11 @@ struct DirtyFastPathKey {
     u16 fetch_ud_mask = 0xFFFFu;
     bool has_aux_stage = false;
     bool has_external_table = false;
+    /// True when the `(vs, ps)` template is unambiguous in `Directory` at `directory_generation`
+    /// (no other pipeline variant exists for this shader pair and motion vectors cannot toggle),
+    /// so VS/PS UD or SRT material changes keep `same_pipeline` while `same_material` goes false
+    /// and `RegisterDrawReadyResources` still validates/registers the new draw's T#/S#.
+    bool material_independent = false;
 };
 
 struct DirtyFastPathLive {
@@ -734,6 +739,7 @@ struct DirtyFastPathLive {
     bool res_epoch_match = false;
     bool res_tags_valid = false;
     bool srt_stamps_hold = false;
+    bool fetch_table_stamps_hold = true;
     bool self_contained = false;
     bool instanced = false;
     bool scene_mip_bias_active = false;
@@ -754,7 +760,8 @@ struct DirtyFastPathLive {
 };
 
 struct DirtyFastPathDecision {
-    bool same_pipeline = false; ///< Skip Directory/SnapshotMatchesWrittenStatics/ExtractSrt/Register
+    bool same_pipeline = false; ///< Skip Directory/SnapshotMatchesWrittenStatics/HashStatic
+    bool same_material = false; ///< Also skip RegisterDrawReadyResources & reuse host_indices/tags
     bool same_dynamic = false;  ///< Also skip MaskDepthFormats/EffectivePassScale/HashDynamic/EmitDyn
     bool same_vb = false;       ///< Also skip ResolveHwVertexBuffers/BuildHwVi/HashHwVi/bindVB
     bool same_ud = false;       ///< Also skip PrepRow / V2DirectBindless row rebuild (reuse slot)
@@ -769,8 +776,7 @@ struct DirtyFastPathDecision {
     }
     if (prev.stream_serial != live.stream_serial || prev.pass_env_seq != live.pass_env_seq ||
         prev.directory_generation != live.directory_generation ||
-        prev.static_regs_version != live.static_regs_version ||
-        !live.res_epoch_match || !live.res_tags_valid) {
+        prev.static_regs_version != live.static_regs_version) {
         return d;
     }
     if ((live.dirty_flags & DirtyFlags::kMaterialMask) != 0u) {
@@ -782,18 +788,23 @@ struct DirtyFastPathDecision {
         prev.scene_mip_bias_active != live.scene_mip_bias_active) {
         return d;
     }
-    if ((live.dirty_vs_ud_slots & prev.vs_material_mask) != 0u ||
-        (live.dirty_ps_ud_slots & prev.ps_material_mask) != 0u) {
-        return d;
-    }
-    if (prev.has_external_table && !live.srt_stamps_hold) {
+    const bool material_ud_clean =
+        ((live.dirty_vs_ud_slots & prev.vs_material_mask) == 0u) &&
+        ((live.dirty_ps_ud_slots & prev.ps_material_mask) == 0u) &&
+        (!prev.has_external_table || live.srt_stamps_hold);
+    const bool material_same =
+        material_ud_clean && live.res_epoch_match && live.res_tags_valid;
+    if (!material_same && !prev.material_independent) {
         return d;
     }
     d.same_pipeline = true;
+    d.same_material = material_same;
     d.same_dynamic = (prev.dynamic_version == live.dynamic_version) &&
                      ((live.dirty_flags & DirtyFlags::kDynamicRegs) == 0u);
-    d.same_vb = d.same_dynamic && ((live.dirty_vs_ud_slots & prev.fetch_ud_mask) == 0u);
-    d.same_ud = ((live.dirty_flags & (DirtyFlags::kVsUd | DirtyFlags::kPsUd)) == 0u) &&
+    d.same_vb = d.same_dynamic && ((live.dirty_vs_ud_slots & prev.fetch_ud_mask) == 0u) &&
+                live.fetch_table_stamps_hold;
+    d.same_ud = d.same_material &&
+                ((live.dirty_flags & (DirtyFlags::kVsUd | DirtyFlags::kPsUd)) == 0u) &&
                 live.dirty_vs_ud_slots == 0u && live.dirty_ps_ud_slots == 0u;
     return d;
 }

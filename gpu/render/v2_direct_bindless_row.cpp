@@ -696,16 +696,18 @@ bool TryEmitDirectBindlessRow(DirectBindlessTemplateCache& cache,
                 params.pipeline, eff_pid, params.typed_hw, params.nested_srt, params.table_epoch,
                 params.invalidation_epoch, params.resolve_snapshot, params.cpu_change_epoch,
                 params.gpu_written_ver)) {
-            if (base->dep_map.valid) {
-                const u16 diff_vs = DiffUdMask(vs_ud_full, base->vs_ud, base->dep_map.used_vs_mask);
-                const u16 diff_ps = DiffUdMask(ps_ud_full, base->ps_ud, base->dep_map.used_ps_mask);
+            if (base->dep_map != nullptr && base->dep_map->valid) {
+                const u16 diff_vs =
+                    DiffUdMask(vs_ud_full, base->vs_ud, base->dep_map->used_vs_mask);
+                const u16 diff_ps =
+                    DiffUdMask(ps_ud_full, base->ps_ud, base->dep_map->used_ps_mask);
                 std::span<Shader::AbiV2::ReadyFlatPullAttr> base_pull_span =
                     params.typed_hw ? std::span<Shader::AbiV2::ReadyFlatPullAttr>{base->pull}
                                     : std::span<Shader::AbiV2::ReadyFlatPullAttr>{};
                 Shader::AbiV2::ReadyFlatExtArgs* const base_ext_ptr =
                     params.nested_srt ? &base->ext : nullptr;
                 build_res = V2Ready::UpdateDirectFlatRowDelta(
-                    params.buffer_cache, *params.pipeline, base->dep_map, diff_vs, diff_ps,
+                    params.buffer_cache, *params.pipeline, *base->dep_map, diff_vs, diff_ps,
                     vs_ud_full, ps_ud_full, base->flat, base_pull_span, base_ext_ptr);
                 base->vs_ud = vs_ud_full;
                 base->ps_ud = ps_ud_full;
@@ -729,12 +731,12 @@ bool TryEmitDirectBindlessRow(DirectBindlessTemplateCache& cache,
                                                 ps_ud_full, built_flat, pull_span, ext_ptr);
         if (build_res.all_resolved && params.allow_row_delta && params.pipeline != nullptr) {
             auto& base = cache.AcquireBaseMemoSlot(params.pipeline, eff_pid);
-            if (!base.valid || base.pipeline != params.pipeline ||
+            if (!base.valid || base.dep_map == nullptr || base.pipeline != params.pipeline ||
                 base.typed_hw != params.typed_hw || base.nested_srt != params.nested_srt) {
-                V2Ready::BuildFlatRowDepMap(*params.pipeline, params.typed_hw, params.nested_srt,
-                                            base.dep_map);
+                base.dep_map = &V2Ready::GetCachedFlatRowDepMap(*params.pipeline, params.typed_hw,
+                                                                params.nested_srt);
             }
-            base.valid = base.dep_map.valid;
+            base.valid = base.dep_map->valid;
             base.pipeline = params.pipeline;
             base.pipeline_id = eff_pid;
             base.typed_hw = params.typed_hw;

@@ -87,6 +87,11 @@ struct FlatRowDepMap {
 void BuildFlatRowDepMap(const Pipeline& pipeline, bool want_pull, bool want_ext,
                         FlatRowDepMap& out) noexcept;
 
+/// Returns the cached per-pipeline FlatRowDepMap for `(want_pull, want_ext)` (built once lazily
+/// on `Pipeline` via `std::call_once`, thread-safe and lock-free after first use).
+[[nodiscard]] const FlatRowDepMap& GetCachedFlatRowDepMap(const Pipeline& pipeline, bool want_pull,
+                                                          bool want_ext) noexcept;
+
 [[nodiscard]] bool UpdateFlatRowDelta(
     VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
     const FlatRowDepMap& dep, u16 changed_vs_mask, u16 changed_ps_mask,

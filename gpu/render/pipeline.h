@@ -43,6 +43,10 @@ struct Archive;
 
 namespace Vulkan {
 
+namespace V2Ready {
+struct FlatRowDepMap;
+}
+
 class Instance;
 class Scheduler;
 class DescriptorHeap;
@@ -319,6 +323,9 @@ public:
         bool has_vertex_attrs = false;
     };
     [[nodiscard]] const ReadyReadPlan& GetReadyReadPlan() const;
+    /// Precomputed FlatRowDepMap for `(want_pull, want_ext)`, built lazily once per pipeline.
+    [[nodiscard]] const V2Ready::FlatRowDepMap& GetFlatRowDepMap(bool want_pull,
+                                                                 bool want_ext) const noexcept;
     /// BB_V2_TABLE_DRAW_ID: a table pipeline whose modules add gl_DrawID to the pushed row, so
     /// consecutive draws with consecutive rows share one push constant and can merge.
     [[nodiscard]] bool UsesTableDrawId() const noexcept {
@@ -457,6 +464,8 @@ protected:
     std::atomic<bool> compiled{true};
     mutable std::once_flag ready_read_plan_once;
     mutable ReadyReadPlan ready_read_plan;
+    mutable std::array<std::once_flag, 4> flat_row_dep_once{};
+    mutable std::array<std::unique_ptr<V2Ready::FlatRowDepMap>, 4> flat_row_dep_cache{};
 };
 
 struct ComputePipelineKey {

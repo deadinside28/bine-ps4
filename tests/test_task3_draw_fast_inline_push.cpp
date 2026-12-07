@@ -825,6 +825,23 @@ void TestFlatRowDeltaBitwiseEquivalence() {
     Vulkan::V2Ready::BuildFlatRowDepMap(pipe, false, true, dep);
     Expect(dep.valid, "FlatRowDepMap valid for single-stage Ready pipeline");
 
+    // Verify GetCachedFlatRowDepMap matches BuildFlatRowDepMap bit-for-bit across all 4
+    // (want_pull, want_ext) combinations and returns the same cached instance on repeat calls.
+    for (const bool wp : {false, true}) {
+        for (const bool we : {false, true}) {
+            Vulkan::V2Ready::FlatRowDepMap ref_dep{};
+            Vulkan::V2Ready::BuildFlatRowDepMap(pipe, wp, we, ref_dep);
+            const Vulkan::V2Ready::FlatRowDepMap& cached_a =
+                Vulkan::V2Ready::GetCachedFlatRowDepMap(pipe, wp, we);
+            const Vulkan::V2Ready::FlatRowDepMap& cached_b =
+                Vulkan::V2Ready::GetCachedFlatRowDepMap(pipe, wp, we);
+            Expect(&cached_a == &cached_b,
+                   "GetCachedFlatRowDepMap returns identical cached pointer on repeat calls");
+            Expect(std::memcmp(&cached_a, &ref_dep, sizeof(ref_dep)) == 0,
+                   "GetCachedFlatRowDepMap matches BuildFlatRowDepMap bit-for-bit");
+        }
+    }
+
     Shader::AbiV2::ReadyFlatArgs delta_flat{};
     Shader::AbiV2::ReadyFlatExtArgs delta_ext{};
     const bool init_ok =

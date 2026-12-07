@@ -526,6 +526,21 @@ void Report() noexcept {
                     (unsigned long long)g_count.draw_cache_miss_indirect.exchange(0),
                     (unsigned long long)g_count.draw_cache_miss_self_ver.exchange(0));
     }
+    if (DirtyFastPathEnabled()) {
+        const u64 fp_total = g_count.dirty_fp_total.exchange(0);
+        const u64 fp_pipe = g_count.dirty_fp_pipe.exchange(0);
+        const u64 fp_mat = g_count.dirty_fp_mat.exchange(0);
+        const u64 fp_dyn = g_count.dirty_fp_dyn.exchange(0);
+        const u64 fp_vb = g_count.dirty_fp_vb.exchange(0);
+        const u64 fp_ud = g_count.dirty_fp_ud.exchange(0);
+        if (fp_total != 0) {
+            std::printf("Game VK direct dirty_fastpath: hits pipe=%llu (mat=%llu) dyn=%llu "
+                        "vb=%llu ud=%llu / total=%llu\n",
+                        (unsigned long long)fp_pipe, (unsigned long long)fp_mat,
+                        (unsigned long long)fp_dyn, (unsigned long long)fp_vb,
+                        (unsigned long long)fp_ud, (unsigned long long)fp_total);
+        }
+    }
     if (VerifyMode()) {
         std::printf("Game VK direct verify pipeline: %llu checked, %llu mismatch, %llu recorded "
                     "draws not reached\n",

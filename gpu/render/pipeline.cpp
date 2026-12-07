@@ -28,6 +28,7 @@
 #include "render/shader_v2.h"
 #include "render/v2_table.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_flat.h"
 #include "render/v2_vsharp_bind.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"

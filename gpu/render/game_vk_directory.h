@@ -333,6 +333,13 @@ void NoteWitnessMiss(bool resolved) noexcept;
                                                     u64 hs_pgm_addr = 0,
                                                     u64 ds_pgm_addr = 0,
                                                     u64 gs_pgm_addr = 0) noexcept;
+/// True when the `(vs, ps, hs, ds, gs)` template slot has exactly one published eligible variant
+/// matching `expected` (not ambiguous, not overflowed). Any subsequent publication for the pair
+/// bumps `DirectoryGeneration()`, invalidating callers that cached this fact at an earlier gen.
+[[nodiscard]] bool IsTemplateUnambiguous(u64 vs_pgm_addr, u64 ps_pgm_addr,
+                                         const PublishedPipeline* expected,
+                                         u64 hs_pgm_addr = 0, u64 ds_pgm_addr = 0,
+                                         u64 gs_pgm_addr = 0) noexcept;
 /// Every distinct variant published for a (vs, ps) pair (at most kMaxTemplateVariants); 0 when
 /// the pair is unknown or overflowed. A sliced DCB filters them by the static words it wrote.
 [[nodiscard]] u32 FindCandidates(
