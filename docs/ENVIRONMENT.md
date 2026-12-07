@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (607)
+## Tuning (608)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -724,6 +724,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP` | =0 (default) / =dry_run / =1: convenience alias for BB_ZERO_CP_ASSEMBLER when BB_ZERO_CP_ASSEMBLER is unset |
 | `BB_ZERO_CP_ALLOW_UNMET_WAIT` | =0 (default 1): allow unmet WaitRegMem labels inside Zero-CP plans (handled natively by RunZeroCpPlan Status::Wait) unless followed by CondExec or active SetPredication in the same submission |
 | `BB_ZERO_CP_ASSEMBLER` | =0 (default) / =dry_run / =1: run SubmitGfx Zero-CP assembler with versioned CCB constant-RAM snapshots and uncovered-packet fallback (=dry_run verifies all 5 state domains against live CommandProcessor execution; =1 bypasses PM4 walk on covered submissions; falls back to BB_ZERO_CP when unset) |
+| `BB_ZERO_CP_FLUSH_SPANS` | =1 (default) / =0: flush pending GameVkDirect spans in RunZeroCpPlan before CcbDump and before EndGraphics/retire_submission to match RunGraphicsImpl and prevent stale mirror BDA reads across submission retirement (=0 restores legacy Zero-CP behavior) |
 | `BB_ZERO_CP_IDLE_SLEEP` | =0 (default 1 with BB_ZERO_CP_ASSEMBLER=1): skip the 200 us busy-spin on bb:GpuComm in WaitForWork so bb:GpuComm sleeps immediately on submit_cv on covered frames |
 | `BB_ZERO_CP_MAX_QUEUE` | =64 (default): bounded non-blocking capacity of ZeroCpSubmitQueue before clean fallback to CommandProcessor |
 | `BB_ZERO_CP_PLAN_POOL` | =0 (default 1): reuse 64-slot AssembledSubmissionPlan buffers, per-thread scratch + O(1) SubmissionRegShadow, and skip steady_clock::now() when Zero-CP telemetry is disabled |
