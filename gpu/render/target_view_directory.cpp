@@ -62,7 +62,7 @@ inline void CpuRelax() noexcept {
 } // namespace
 
 bool TargetViewDirEnabled() noexcept {
-    return bb_env_cached_bool("BB_TARGET_VIEW_DIR", 1) != 0;
+    return BB_ENV_CACHED_BOOL("BB_TARGET_VIEW_DIR", true);
 }
 
 u32 TargetViewDirectory::SetIndexForAddress(u64 guest_addr) noexcept {

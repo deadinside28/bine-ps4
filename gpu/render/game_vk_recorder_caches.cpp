@@ -1740,6 +1740,60 @@ void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, Bb
             return;
         }
     }
+    if (BB_ENV_CACHED_BOOL("BB_SHADOW_FAST_NON_UD", true)) {
+        const u32* body = packet + 1;
+        if (op == BbCp::Op::IndexBase && body_words >= 2u) {
+            stream.dirty_flags |= DirtyFlags::kIndexState;
+            stream.ib_declared_indices = 0;
+            stream.shadow.reg_array[BbCp::Reg::VgtDmaBase] = body[0];
+            stream.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] =
+                (stream.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] & ~0xFFu) | (body[1] & 0xFFu);
+            stream.known[BbCp::Reg::VgtDmaBase >> 6] |=
+                (u64{1} << (BbCp::Reg::VgtDmaBase & 63u));
+            stream.known[BbCp::Reg::VgtDmaBaseHi >> 6] |=
+                (u64{1} << (BbCp::Reg::VgtDmaBaseHi & 63u));
+            return;
+        }
+        if ((op == BbCp::Op::SetContextReg || op == BbCp::Op::SetUconfigReg ||
+             op == BbCp::Op::SetConfigReg) &&
+            body_words > 1u) {
+            const u32 bank = op == BbCp::Op::SetConfigReg    ? BbCp::Bank::Config
+                             : op == BbCp::Op::SetContextReg ? BbCp::Bank::Context
+                                                             : BbCp::Bank::Uconfig;
+            const u32 first = bank + (body[0] & 0xFFFFu);
+            const u32 count = body_words - 1u;
+            if (first + count <= Gcn::Regs::NumRegs &&
+                (op != BbCp::Op::SetUconfigReg ||
+                 first > BbCp::Reg::VgtDmaBaseHi || first + count <= BbCp::Reg::VgtDmaBase)) {
+                bool unchanged = true;
+                for (u32 i = 0; i < count; ++i) {
+                    const u32 w = first + i;
+                    if (stream.shadow.reg_array[w] != body[1u + i] ||
+                        (stream.known[w >> 6] & (u64{1} << (w & 63u))) == 0) {
+                        unchanged = false;
+                        break;
+                    }
+                }
+                if (unchanged) {
+                    if (open_delta != nullptr) {
+                        for (u32 i = 0; i < count; ++i) {
+                            open_delta->RecordWrite(first + i, body[1u + i], true);
+                        }
+                    }
+                    if (preamble != nullptr) {
+                        for (u32 i = 0; i < count; ++i) {
+                            const u32 w = first + i;
+                            if (w == BbCp::Reg::CpStrmoutCntl) {
+                                preamble->has_strmout_flush = false;
+                            }
+                            preamble->writes.emplace_back(w, body[1u + i]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
     if (op == BbCp::Op::ClearState) {
         stream.shadow.SetDefaults();
         stream.clear_state_seen = true;

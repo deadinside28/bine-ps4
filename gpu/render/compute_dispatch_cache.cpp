@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,94 @@ namespace {
     return h;
 }
 
+[[nodiscard]] inline bool ComputeMergeRadixEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_COMPUTE_MERGE_RADIX");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
+
+void RadixSortIntervalsByFirst(CopyRangeList& raw) noexcept {
+    const std::size_t n = raw.size();
+    if (n <= 1) {
+        return;
+    }
+    bool sorted = true;
+    u64 min_b = raw[0].first;
+    u64 max_b = raw[0].first;
+    for (std::size_t i = 1; i < n; ++i) {
+        const u64 b = raw[i].first;
+        if (b < raw[i - 1].first) {
+            sorted = false;
+        }
+        if (b < min_b) {
+            min_b = b;
+        }
+        if (b > max_b) {
+            max_b = b;
+        }
+    }
+    if (sorted) {
+        return;
+    }
+    const u64 span = max_b - min_b;
+    if (span == 0) {
+        return;
+    }
+    using Item = CopyRangeList::value_type;
+    if (n < 64) {
+        std::sort(raw.begin(), raw.end(),
+                  [](const Item& a, const Item& b) noexcept { return a.first < b.first; });
+        return;
+    }
+    static thread_local std::unique_ptr<CopyRangeList> tls_scratch;
+    if (!tls_scratch) {
+        tls_scratch = std::make_unique<CopyRangeList>();
+    }
+    CopyRangeList& tmp = *tls_scratch;
+    tmp.resize(n);
+    Item* src = raw.data();
+    Item* dst = tmp.data();
+    u32 passes = 0;
+    for (u32 shift = 0; shift < 64u && (span >> shift) != 0ull; shift += 8u) {
+        std::array<u32, 256> counts{};
+        for (std::size_t i = 0; i < n; ++i) {
+            ++counts[((src[i].first - min_b) >> shift) & 0xFFu];
+        }
+        // Skip trivial pass where all keys share the same byte.
+        bool trivial = false;
+        for (u32 c : counts) {
+            if (c == n) {
+                trivial = true;
+                break;
+            }
+        }
+        if (trivial) {
+            continue;
+        }
+        u32 off = 0;
+        for (u32 b = 0; b < 256u; ++b) {
+            const u32 c = counts[b];
+            counts[b] = off;
+            off += c;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            const u32 bucket = static_cast<u32>(((src[i].first - min_b) >> shift) & 0xFFu);
+            dst[counts[bucket]++] = src[i];
+        }
+        std::swap(src, dst);
+        ++passes;
+    }
+    if ((passes & 1u) != 0u) {
+        std::copy_n(tmp.data(), n, raw.data());
+    }
+}
+
 void MergeIntervalsToAddrSize(CopyRangeList& raw, u64 gap, bool already_sorted,
                               CopyRangeList& out) noexcept {
     out.clear();
@@ -31,7 +120,11 @@ void MergeIntervalsToAddrSize(CopyRangeList& raw, u64 gap, bool already_sorted,
         return;
     }
     if (!already_sorted) {
-        std::sort(raw.begin(), raw.end());
+        if (ComputeMergeRadixEnabled()) {
+            RadixSortIntervalsByFirst(raw);
+        } else {
+            std::sort(raw.begin(), raw.end());
+        }
     }
     u64 cur_begin = raw[0].first;
     u64 cur_end = raw[0].second;
