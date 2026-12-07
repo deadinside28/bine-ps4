@@ -69,16 +69,24 @@ struct MappedRangeThreadCache {
     u64 legacy_gen = 1;
     std::array<uintptr_t, 4> legacy_pages{
         ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0)};
+    u64 mru2_lo = 1;
+    u64 mru2_hi = 0;
+    const BineGuestMemoryOps* cached_mem = nullptr;
+    const volatile u64* cached_gen_ptr = nullptr;
 
     void ClearIntervals() noexcept {
         mru_lo = 1;
         mru_hi = 0;
+        mru2_lo = 1;
+        mru2_hi = 0;
         count = 0;
         clock = 0;
     }
 
     void ResetAll() noexcept {
         generation = 1;
+        cached_mem = nullptr;
+        cached_gen_ptr = nullptr;
         ClearIntervals();
         legacy_gen = 1;
         legacy_pages.fill(~uintptr_t(0));
@@ -135,6 +143,11 @@ MappedRangeThreadCache& GetMappedRangeThreadCache() {
     return *tls_cache;
 }
 
+[[nodiscard]] inline bool FastMappedEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_BIND_TABLES_FAST_MAPPED");
+    return enabled;
+}
+
 inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
     if (bytes == 0u) {
         return true;
@@ -149,9 +162,27 @@ inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
     }
 
     MappedRangeThreadCache& cache = GetMappedRangeThreadCache();
-    const volatile u64* const gen_ptr =
-        mem->memory_generation ? mem->memory_generation() : nullptr;
+    const volatile u64* gen_ptr = nullptr;
+    if (FastMappedEnabled()) [[likely]] {
+        if (cache.cached_mem == mem) [[likely]] {
+            gen_ptr = cache.cached_gen_ptr;
+        } else {
+            gen_ptr = mem->memory_generation ? mem->memory_generation() : nullptr;
+            cache.cached_mem = mem;
+            cache.cached_gen_ptr = gen_ptr;
+        }
+    } else {
+        gen_ptr = mem->memory_generation ? mem->memory_generation() : nullptr;
+    }
     const u64 generation = gen_ptr ? __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) : 0ull;
+
+    if (FastMappedEnabled() && MappedRangeCacheEnabled() && gen_ptr != nullptr &&
+        generation == cache.generation && (generation & 1ull) == 0ull && generation != 0ull) [[likely]] {
+        if ((lo >= cache.mru_lo && hi <= cache.mru_hi) ||
+            (lo >= cache.mru2_lo && hi <= cache.mru2_hi)) [[likely]] {
+            return true;
+        }
+    }
 
     if (!MappedRangeCacheEnabled()) {
         const uintptr_t page = lo & ~uintptr_t(0xFFF);
@@ -205,6 +236,8 @@ inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
             }
             if (hi <= r.hi) {
                 r.stamp = ++cache.clock;
+                cache.mru2_lo = cache.mru_lo;
+                cache.mru2_hi = cache.mru_hi;
                 cache.mru_lo = r.lo;
                 cache.mru_hi = r.hi;
                 return true;

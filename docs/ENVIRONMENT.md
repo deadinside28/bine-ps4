@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (608)
+## Tuning (610)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -139,6 +139,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_BIND_MEMO` | =0: every resource binding takes the full path (no memo) |
 | `BB_BIND_MEMO_FAST` | =0: a reading binding's in-place answer is reused only while the global CPU-change epoch holds (as before); =verify: same-frame in-place hits are checked against the full path (mismatches must be 0) |
 | `BB_BIND_MEMO_SLOTS` | =2^n: slots of the reading-binding memo per thread (default 32768) |
+| `BB_BIND_TABLES_FAST_MAPPED` | =1 (default) / =0: cache guest memory_generation pointer per thread and use 2-slot MRU in V2BindTables::IsMappedFast (=0 restores per-call lookup) |
 | `BB_BREADCRUMBS` | =0: no GPU breadcrumbs (what the GPU was drawing at a hang) |
 | `BB_CAMERA_CUT` | =<distance>,<degrees> (default 2,45): camera jump that resets upscaler history; 0: off |
 | `BB_CAMERA_UBO_SIZE` | =bytes (default 864): scene camera constant buffer size for motion history classification |
@@ -518,6 +519,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SKIP_NOOP_DRAWS` | =1: draws without effect left out (#352, no gain measured) |
 | `BB_SKIP_UNUSED_PREP_INPUT` | =0/1 (default 1): run HostPrep row assembly first in RecordDrawCore and omit 384-byte ReadyGpuPrepInput writes and FlushInputs on chunks fully satisfied on host; =0 always writes ReadyGpuPrepInput |
 | `BB_SMALL_READS_IN_PLACE` | =1 / 0: small read-only buffers read in place instead of copied per draw (default: on integrated GPUs) |
+| `BB_SNAPSHOT_MATCH_FAST` | =1 (default) / =0: short-circuit equal register words before bitfield unpacking in SnapshotMatchesWrittenStaticsImpl (=0 restores full unpack) |
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
 | `BB_SPAN_ADMIT_FRAME_START` | =0/1 (default 1): publish the live frame jitter phase via PublishGameVkDrawEnv immediately in Rasterizer::OnFrameStart so opening draws of a frame's first scene pass are not rejected by env.frame != BbStats::gpu_frames; =0 disables |
 | `BB_SPAN_NO_UNBOUND_EVICT` | =0/1 (default 1): retain live unbound RecordedSpan entries in hash-mixed SpanBucket stripes in FIFO order instead of overwriting same-address ring rollovers or 128-entry stripe caps before GpuComm consumes them; =0 restores overwrite eviction |

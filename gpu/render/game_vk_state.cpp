@@ -372,10 +372,11 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     const auto same = [&](u32 word) noexcept {
         return !writes(word) || shadow.reg_array[word] == SnapshotWord(snap, word);
     };
+    static const bool fast_eq = !bb_env_off("BB_SNAPSHOT_MATCH_FAST");
     if (!same(0xA2D5)) { // VGT_SHADER_STAGES_EN
         return fail(StaticsMismatchKind::VgtShaderStages);
     }
-    if (writes(0xC242)) { // VGT_PRIMITIVE_TYPE
+    if (writes(0xC242) && (!fast_eq || shadow.reg_array[0xC242] != SnapshotWord(snap, 0xC242))) { // VGT_PRIMITIVE_TYPE
         const u32 snap_stages_w = SnapshotWord(snap, 0xA2D5);
         Gcn::ShaderStageEnable snap_st{};
         std::memcpy(&snap_st, &snap_stages_w, sizeof(snap_stages_w));
@@ -388,7 +389,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
             return fail(StaticsMismatchKind::VgtPrimitiveType);
         }
     }
-    if (writes(0xA205)) { // PA_SU_SC_MODE_CNTL
+    if (writes(0xA205) && (!fast_eq || shadow.reg_array[0xA205] != SnapshotWord(snap, 0xA205))) { // PA_SU_SC_MODE_CNTL
         const u32 snap_poly_word = SnapshotWord(snap, 0xA205);
         Gcn::PolygonControl snap_poly{};
         std::memcpy(&snap_poly, &snap_poly_word, sizeof(snap_poly_word));
@@ -400,10 +401,10 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
             return fail(StaticsMismatchKind::PolygonDynamic);
         }
     }
-    const u32 clip_word = SnapshotWord(snap, 0xA204);
-    Gcn::ClipperControl snap_clip{};
-    std::memcpy(&snap_clip, &clip_word, sizeof(clip_word));
-    if (writes(0xA204)) { // PA_CL_CLIP_CNTL
+    if (writes(0xA204) && (!fast_eq || shadow.reg_array[0xA204] != SnapshotWord(snap, 0xA204))) { // PA_CL_CLIP_CNTL
+        const u32 clip_word = SnapshotWord(snap, 0xA204);
+        Gcn::ClipperControl snap_clip{};
+        std::memcpy(&snap_clip, &clip_word, sizeof(clip_word));
         const bool dyn_clip_space =
             statics_ext && g_dynamic_caps.dynamic_depth_clip_negative_one_to_one;
         const bool dyn_depth_clip = statics_ext && g_dynamic_caps.dynamic_depth_clip_enable;
@@ -419,7 +420,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     if (!same(0xA203)) { // DB_SHADER_CONTROL
         return fail(StaticsMismatchKind::DbShaderControl);
     }
-    if (writes(0xA003)) { // DB_RENDER_OVERRIDE
+    if (writes(0xA003) && (!fast_eq || shadow.reg_array[0xA003] != SnapshotWord(snap, 0xA003))) { // DB_RENDER_OVERRIDE
         const u32 snap_ovr_word = SnapshotWord(snap, 0xA003);
         Gcn::DepthRenderOverride snap_ovr{};
         std::memcpy(&snap_ovr, &snap_ovr_word, sizeof(snap_ovr_word));
@@ -437,7 +438,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     const bool no_color_exports =
         statics_ext &&
         (shadow.ps_program.Address<u64>() == 0 || SnapshotWord(snap, 0xA08F) == 0);
-    if (writes(0xA202)) { // CB_COLOR_CONTROL
+    if (writes(0xA202) && (!fast_eq || shadow.reg_array[0xA202] != snap_color_control)) { // CB_COLOR_CONTROL
         Gcn::ColorControl snap_cc{};
         std::memcpy(&snap_cc, &snap_color_control, sizeof(snap_color_control));
         if (statics_ext) {
@@ -459,7 +460,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
             }
         }
     }
-    if (writes(0xA2D6)) { // VGT_LS_HS_CONFIG
+    if (writes(0xA2D6) && (!fast_eq || shadow.reg_array[0xA2D6] != SnapshotWord(snap, 0xA2D6))) { // VGT_LS_HS_CONFIG
         const u32 snap_stages_word = SnapshotWord(snap, 0xA2D5);
         Gcn::ShaderStageEnable snap_stages{};
         std::memcpy(&snap_stages, &snap_stages_word, sizeof(snap_stages_word));
@@ -548,7 +549,10 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     // The clip planes and the sample count are module content only when the module reads them:
     // a written plane of a draw without an enabled plane (or AA_CONFIG without sample coverage)
     // must not split an entry.
-    if (snap_clip.user_clip_plane_enable != 0) {
+    const u32 clip_word_ucp = SnapshotWord(snap, 0xA204);
+    Gcn::ClipperControl snap_clip_ucp{};
+    std::memcpy(&snap_clip_ucp, &clip_word_ucp, sizeof(clip_word_ucp));
+    if (snap_clip_ucp.user_clip_plane_enable != 0) {
         for (u32 word = 0xA16F; word < 0xA187; ++word) { // PA_CL_UCP_0_X..PA_CL_UCP_5_W
             if (!same(word)) {
                 return fail(StaticsMismatchKind::ClipUserPlanes);
