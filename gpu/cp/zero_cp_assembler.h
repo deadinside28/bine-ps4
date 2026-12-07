@@ -35,6 +35,7 @@ enum class AssemblerMode : std::uint8_t {
 inline constexpr std::uint32_t kReplacedPm4Magic = 0x6875BEEFu;
 
 [[nodiscard]] AssemblerMode GetAssemblerMode() noexcept;
+[[nodiscard]] AssemblerMode ParseAssemblerEnvModeForTest() noexcept;
 [[nodiscard]] bool AssemblerEnabled() noexcept;
 [[nodiscard]] bool AssemblerDryRun() noexcept;
 [[nodiscard]] bool AssemblerSwitchOn() noexcept;

@@ -958,7 +958,46 @@ void TestHotpathOptStaticsAndBatchWrite() {
     bb_env_invalidate_cache();
 }
 
+void TestParseHookDirectModeDefaultAndRollback() {
+#ifndef _WIN32
+    unsetenv("BB_GAME_VK_DIRECT_HOOK_DIRECT");
+    bb_env_invalidate_cache();
+    Check(ParseHookDirectModeForTest() == HookDirectMode::On,
+          "BB_GAME_VK_DIRECT_HOOK_DIRECT unset defaults to On");
+    Check(GetHookDirectMode() == HookDirectMode::On,
+          "GetHookDirectMode() defaults to On when unset");
+
+    setenv("BB_GAME_VK_DIRECT_HOOK_DIRECT", "", 1);
+    bb_env_invalidate_cache();
+    Check(ParseHookDirectModeForTest() == HookDirectMode::On,
+          "BB_GAME_VK_DIRECT_HOOK_DIRECT empty defaults to On");
+
+    for (const char* off_val : {"0", "off", "OFF"}) {
+        setenv("BB_GAME_VK_DIRECT_HOOK_DIRECT", off_val, 1);
+        bb_env_invalidate_cache();
+        Check(ParseHookDirectModeForTest() == HookDirectMode::Off,
+              "BB_GAME_VK_DIRECT_HOOK_DIRECT explicit off rolls back to Off");
+    }
+    for (const char* verify_val : {"verify", "VERIFY"}) {
+        setenv("BB_GAME_VK_DIRECT_HOOK_DIRECT", verify_val, 1);
+        bb_env_invalidate_cache();
+        Check(ParseHookDirectModeForTest() == HookDirectMode::Verify,
+              "BB_GAME_VK_DIRECT_HOOK_DIRECT verify selects Verify");
+    }
+    for (const char* on_val : {"1", "on", "ON", "true"}) {
+        setenv("BB_GAME_VK_DIRECT_HOOK_DIRECT", on_val, 1);
+        bb_env_invalidate_cache();
+        Check(ParseHookDirectModeForTest() == HookDirectMode::On,
+              "BB_GAME_VK_DIRECT_HOOK_DIRECT explicit on selects On");
+    }
+
+    unsetenv("BB_GAME_VK_DIRECT_HOOK_DIRECT");
+    bb_env_invalidate_cache();
+#endif
+}
+
 int main() {
+    TestParseHookDirectModeDefaultAndRollback();
     TestDirectSettersAndVersions();
     TestGapFallbackAndVerify();
     TestRenderAndDepthTargets();

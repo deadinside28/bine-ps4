@@ -34,14 +34,14 @@ constexpr ReplacementShader InfReplacementShaders[] = {
 };
 
 /// Safe production defaults for inFAMOUS Second Son:
-/// - `BB_V2_READY=full` + `BB_GAME_VK_DIRECT=1`; Stage 1/2 (`BB_GAME_VK_DIRECT_HOOK_DIRECT`,
-///   `BB_ZERO_CP_ASSEMBLER`) remain safe opt-in `"0"` until full hardware sign-off.
+/// - `BB_V2_READY=full` + `BB_GAME_VK_DIRECT=1` + Stage 1/2 (`BB_GAME_VK_DIRECT_HOOK_DIRECT=1`,
+///   `BB_ZERO_CP_ASSEMBLER=1`), each with explicit `=0` rollback.
 /// - `BB_IMAGE_DCC_RT=1`: achieves 48/48 (100%) DCC at 960x540 and 35/43 at 1280x720.
 constexpr EnvDefault InfamousEnvDefaults[] = {
     {"BB_V2_READY", "full"},
     {"BB_GAME_VK_DIRECT", "1"},
-    {"BB_GAME_VK_DIRECT_HOOK_DIRECT", "0"},
-    {"BB_ZERO_CP_ASSEMBLER", "0"},
+    {"BB_GAME_VK_DIRECT_HOOK_DIRECT", "1"},
+    {"BB_ZERO_CP_ASSEMBLER", "1"},
     {"BB_IMAGE_DCC_RT", "1"},
 };
 } // namespace

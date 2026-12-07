@@ -93,13 +93,17 @@ void RecordGapHist(u32 last_hook_id, u32 op, u32 /*reg_off*/, u32 pkt_bytes) noe
 
 HookDirectMode ParseHookDirectMode() noexcept {
     const char* v = bb_env("BB_GAME_VK_DIRECT_HOOK_DIRECT");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+    if (v == nullptr || v[0] == '\0') {
+        return HookDirectMode::On;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
         return HookDirectMode::Off;
     }
     if (std::strcmp(v, "verify") == 0 || std::strcmp(v, "VERIFY") == 0) {
         return HookDirectMode::Verify;
     }
-    if (std::strcmp(v, "1") == 0) {
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0 ||
+        std::strcmp(v, "true") == 0) {
         return HookDirectMode::On;
     }
     return HookDirectMode::Off;
@@ -906,6 +910,10 @@ std::atomic<int> g_hd_skip_noop_rt_override{-1};
 
 void SetHookDirectModeForTest(int override_mode) noexcept {
     g_hd_mode_override.store(override_mode, std::memory_order_relaxed);
+}
+
+HookDirectMode ParseHookDirectModeForTest() noexcept {
+    return ParseHookDirectMode();
 }
 
 HookDirectMode GetHookDirectMode() noexcept {

@@ -3,6 +3,7 @@
 // Standalone CPU unit tests for `gpu/cp/zero_cp_assembler.{h,cpp}` (Steps 3–4 of ZERO_CP_PLAN.md).
 
 #include "cp/zero_cp_assembler.h"
+#include "shim/bb_env.h"
 
 #include <array>
 #include <cassert>
@@ -3866,6 +3867,53 @@ int main() {
         AssembleSubmissionPlan(0x300000ull, dcb, {}, {}, {}, ce, opts, plan_ro);
         assert(plan_ro.Covered());
     }
+#ifndef _WIN32
+    {
+        // Default On + explicit =0 / =off rollback for BB_ZERO_CP_ASSEMBLER and BB_ZERO_CP alias.
+        unsetenv("BB_ZERO_CP_ASSEMBLER");
+        unsetenv("BB_ZERO_CP");
+        bb_env_invalidate_cache();
+        assert(ParseAssemblerEnvModeForTest() == AssemblerMode::On);
+        assert(GetAssemblerMode() == AssemblerMode::On);
+
+        setenv("BB_ZERO_CP_ASSEMBLER", "", 1);
+        bb_env_invalidate_cache();
+        assert(ParseAssemblerEnvModeForTest() == AssemblerMode::On);
+
+        for (const char* off_val : {"0", "off", "OFF"}) {
+            setenv("BB_ZERO_CP_ASSEMBLER", off_val, 1);
+            bb_env_invalidate_cache();
+            assert(ParseAssemblerEnvModeForTest() == AssemblerMode::Off);
+        }
+        for (const char* dry_val : {"dry_run", "DRY_RUN", "verify", "VERIFY"}) {
+            setenv("BB_ZERO_CP_ASSEMBLER", dry_val, 1);
+            bb_env_invalidate_cache();
+            assert(ParseAssemblerEnvModeForTest() == AssemblerMode::DryRun);
+        }
+        for (const char* on_val : {"1", "on", "ON", "true"}) {
+            setenv("BB_ZERO_CP_ASSEMBLER", on_val, 1);
+            bb_env_invalidate_cache();
+            assert(ParseAssemblerEnvModeForTest() == AssemblerMode::On);
+        }
+
+        unsetenv("BB_ZERO_CP_ASSEMBLER");
+        for (const char* off_val : {"0", "off", "OFF"}) {
+            setenv("BB_ZERO_CP", off_val, 1);
+            bb_env_invalidate_cache();
+            assert(ParseAssemblerEnvModeForTest() == AssemblerMode::Off);
+        }
+        setenv("BB_ZERO_CP", "dry_run", 1);
+        bb_env_invalidate_cache();
+        assert(ParseAssemblerEnvModeForTest() == AssemblerMode::DryRun);
+        setenv("BB_ZERO_CP", "1", 1);
+        bb_env_invalidate_cache();
+        assert(ParseAssemblerEnvModeForTest() == AssemblerMode::On);
+
+        unsetenv("BB_ZERO_CP_ASSEMBLER");
+        unsetenv("BB_ZERO_CP");
+        bb_env_invalidate_cache();
+    }
+#endif
     std::puts("PASS: zero-cp-assembler-test");
     return 0;
 }

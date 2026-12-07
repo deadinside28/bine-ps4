@@ -65,8 +65,10 @@ std::array<std::atomic<std::uint64_t>, 16> g_fallback_reasons{};
     if (v == nullptr || v[0] == '\0') {
         v = bb_env("BB_ZERO_CP");
     }
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 ||
-        std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+    if (v == nullptr || v[0] == '\0') {
+        return AssemblerMode::On;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
         return AssemblerMode::Off;
     }
     if (std::strcmp(v, "dry_run") == 0 || std::strcmp(v, "DRY_RUN") == 0 ||
@@ -1371,6 +1373,10 @@ AssemblerMode GetAssemblerMode() noexcept {
     }
     static const AssemblerMode mode = ParseAssemblerEnvMode();
     return mode;
+}
+
+AssemblerMode ParseAssemblerEnvModeForTest() noexcept {
+    return ParseAssemblerEnvMode();
 }
 
 bool AssemblerEnabled() noexcept { return GetAssemblerMode() != AssemblerMode::Off; }
