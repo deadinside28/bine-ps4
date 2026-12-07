@@ -651,6 +651,8 @@ struct GameThreadCtx {
         };
         bool chunk_inputs_omitted = false;
         bool prologue_host_barrier_emitted = false;
+        u64 span_seq = 0;
+        bool flat_chunk_dedup_ok = false;
         V2ReadyReads::SpanChunkDedupSet read_chunk_dedup{};
         bool has_last_resolved_hw_vb = false;
         const PublishedPipeline* last_resolved_hw_vb_pub = nullptr;
@@ -896,6 +898,8 @@ struct GameThreadCtx {
     u64 session_flags = 0;
     u64 session_flags_frame = ~u64{0};
     u64 session_flags_inv_epoch = ~u64{0};
+    u64 cached_pass_env_seq = 0;
+    PassEnv cached_pass_env{};
 
     /// BB_GAME_VK_DIRECT_STATE_MEMO: caches StateDecode results across consecutive draws on the
     /// same stream while program/static/motion-UD inputs are clean.
@@ -920,10 +924,12 @@ struct GameThreadCtx {
         bool valid = false;
         bool has_typed_hw = false;
         bool has_ext = false;
+        bool saw_vsharp = false;
         u16 used_vs_mask = 0;
         u16 used_ps_mask = 0;
         const Pipeline* pipeline = nullptr;
         u64 stream_serial = 0;
+        u64 chunk_span_seq = 0;
         u64 resolve_snapshot = 0;
         u64 inv_epoch = 0;
         u64 cpu_change_epoch = 0;

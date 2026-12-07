@@ -1170,6 +1170,9 @@ BB_ENV(BB_V2_READY_SURGICAL_RELEASE, TUNING, "=0 (default 1): avoid global V2Rea
 BB_ENV(BB_GC_V2_READY_TOUCH, TUNING, "=0 (default 1): stamp V2Ready/D1-sampled images per second so TextureCache LRU GC never evicts live on-screen D1 textures while still collecting genuinely unused textures on both 4-6 GiB and 16 GiB VRAM GPUs")
 BB_ENV(BB_MAPPED_RANGE_CACHE, TUNING, "=0 (default 1): cache up to 16 coalesced mapped Direct Memory intervals plus a 1-slot MRU range per memory_generation in V2BindTables::IsMappedFast")
 BB_ENV(BB_CHUNK_EPOCH_GATE, TUNING, "=0 (default 1): bracket runtime trap updates and deduplicate repeated untrapped guest_memcpy/memset ChunkEpoch bumps within the same observation epoch")
+BB_ENV(BB_CHUNK_BUMP_UNTRAPPED_CACHE, TUNING, "=0 (default 1): cache per-chunk untrapped status in a 32-slot thread filter keyed by g_trap_change_epoch inside ChunkEpoch::BumpFromRuntimeHook; =0 re-queries TrapCovered on every hit")
+BB_ENV(BB_PASS_ENV_CACHE, TUNING, "=0 (default 1): cache PassEnv per GameThreadCtx keyed by seqlock version in ReadPassEnvCached to skip copying ~200B on unchanged draws; =0 reads full seqlock every draw")
+BB_ENV(BB_V2_FLAT_ROW_CHUNKS, TUNING, "=0 (default 1): collect deduplicated 64 KiB read chunks directly inside BuildFlatRow/UpdateFlatRowDelta and HW-VB resolve so bb:GpuComm publishes span chunk ticks without re-walking guest V# descriptors; =0 falls back to NoteDrawsBatch")
 BB_ENV(BB_BINDING_WRITE_DEDUP, TUNING, "=0 (default 1): deduplicate per-tick 64 KiB page and BbGpuWriteEpoch updates across sub-ranges in BufferCache::NoteBindingWriteTick while preserving 256-byte granule precision")
 // Carbon Task 2: CompactRegs 7 KiB register file and HOOK_DIRECT fixes
 BB_ENV(BB_HOOK_DIRECT_DEDUP_DRAW, TUNING, "=0 (default 1): deduplicate nested/adjacent ObserveImportedDraw calls within the last draw range already observed by ObserveDcbDraw so rejected non-ready draws do not run RecordDrawCore twice")

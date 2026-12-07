@@ -311,6 +311,9 @@ public:
         std::vector<ConstRead> consts;
         std::vector<SbRead> sbs;
         std::vector<VertexAttrRead> vertex_attrs;
+        u32 max_sb_table_index = 0;
+        u8 vertex_pull_attr_count = 0;
+        bool flat_roots_cover_all = true;
         bool always_unbounded = false;
         bool vertex_always_unbounded = false;
         bool has_vertex_attrs = false;

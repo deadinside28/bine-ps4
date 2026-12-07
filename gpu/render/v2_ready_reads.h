@@ -85,8 +85,14 @@ struct SpanFineReadRange {
     u64 size = 0;
 };
 
+struct SpanChunkRange {
+    u32 first = 0;
+    u32 last = 0; // inclusive
+};
+
 struct SpanDedupReadSummary {
     std::vector<u32> unique_chunks{};
+    std::vector<SpanChunkRange> unique_chunk_ranges{};
     std::vector<SpanFineReadRange> unique_fine_ranges{};
     u32 total_draws = 0;
     u32 vsharp_draws = 0;
@@ -95,6 +101,7 @@ struct SpanDedupReadSummary {
 
     void Clear() noexcept {
         unique_chunks.clear();
+        unique_chunk_ranges.clear();
         unique_fine_ranges.clear();
         total_draws = 0;
         vsharp_draws = 0;
@@ -133,6 +140,13 @@ struct SpanChunkDedupSet {
     u8 mru_fine_count = 0u;
     u8 mru_fine_hand = 0u;
 
+    // 8-slot MRU multi-chunk range cache (avoids expanding multi-MiB V#/VB into 1000+ probes):
+    static constexpr u32 kRangeMruSize = 8u;
+    std::array<u32, kRangeMruSize> mru_range_first{};
+    std::array<u32, kRangeMruSize> mru_range_last{};
+    u8 mru_range_count = 0u;
+    u8 mru_range_hand = 0u;
+
     // Telemetry / unit-test verification counters (reset per span in Reset()):
     u32 mru_hits = 0u;
     u32 max_probes_used = 0u;
@@ -165,6 +179,8 @@ struct SpanChunkDedupSet {
         overflow_hand = 0u;
         mru_fine_count = 0u;
         mru_fine_hand = 0u;
+        mru_range_count = 0u;
+        mru_range_hand = 0u;
         mru_hits = 0u;
         max_probes_used = 0u;
         total_probes = 0ull;
@@ -266,6 +282,51 @@ struct SpanChunkDedupSet {
         return false;
     }
 
+    [[nodiscard]] bool TryInsertChunkRange(u32 first, u32 last) noexcept {
+        for (u8 i = 0u; i < mru_range_count; ++i) {
+            if (mru_range_first[i] <= first && last <= mru_range_last[i]) {
+                return false;
+            }
+        }
+        if (mru_range_count < kRangeMruSize) {
+            mru_range_first[mru_range_count] = first;
+            mru_range_last[mru_range_count] = last;
+            ++mru_range_count;
+        } else {
+            const u8 slot = mru_range_hand & (kRangeMruSize - 1u);
+            mru_range_first[slot] = first;
+            mru_range_last[slot] = last;
+            mru_range_hand = static_cast<u8>((mru_range_hand + 1u) & (kRangeMruSize - 1u));
+        }
+        return true;
+    }
+
+    /// Ultra-fast inline single-chunk dedup (no probe telemetry) for FlatChunkSink.
+    [[nodiscard]] bool TryInsertChunkFast(u32 chunk_id) noexcept {
+        for (u8 m = 0u; m < mru_count; ++m) {
+            if (mru_chunks[m] == chunk_id) {
+                return false;
+            }
+        }
+        const u32 mask = kChunkSlots - 1u;
+        u32 idx = ((chunk_id * 0x9E3779B1u) ^ (chunk_id >> 16) ^ (chunk_id >> 7)) & mask;
+        for (u32 probe = 0u; probe < 8u; ++probe) {
+            if (chunk_gens[idx] != cur_gen) {
+                chunk_gens[idx] = cur_gen;
+                chunk_keys[idx] = chunk_id;
+                PushMruChunk(chunk_id);
+                return true;
+            }
+            if (chunk_keys[idx] == chunk_id) {
+                PushMruChunk(chunk_id);
+                return false;
+            }
+            idx = (idx + probe + 1u) & mask;
+        }
+        PushMruChunk(chunk_id);
+        return true; // conservatively emit on rare 8-probe collision
+    }
+
     [[nodiscard]] bool TryInsertFineRange(VAddr addr, u64 size,
                                           bool bounded_mode = false) noexcept {
         if (bounded_mode) {
@@ -315,6 +376,64 @@ struct SpanChunkDedupSet {
         return true;
     }
 };
+
+struct FlatChunkSink {
+    static constexpr u64 kMaxRangeBytes = u64{256} << 20;
+    static constexpr u64 kChunkLimit = u64{1} << 40;
+    static constexpr u32 kChunkShift = 16u;
+
+    SpanChunkDedupSet* dedup = nullptr;
+    SpanDedupReadSummary* summary = nullptr;
+    bool want_fine = false;
+    bool saw_vsharp = false;
+
+    void MarkUnknown() noexcept {
+        if (summary != nullptr) {
+            summary->has_unknown = true;
+        }
+    }
+
+    void Record(VAddr address, u64 bytes, bool is_sharp = false) noexcept {
+        if (bytes == 0u || address == 0u || summary == nullptr || dedup == nullptr) {
+            return;
+        }
+        if (bytes > kMaxRangeBytes || address >= kChunkLimit || bytes > kChunkLimit - address) {
+            summary->has_unknown = true;
+            return;
+        }
+        if (is_sharp) {
+            saw_vsharp = true;
+        }
+        if (want_fine) [[unlikely]] {
+            if (dedup->TryInsertFineRange(address, bytes, true)) {
+                summary->unique_fine_ranges.push_back(SpanFineReadRange{address, bytes});
+            }
+        }
+        const u64 c0 = address >> kChunkShift;
+        const u64 c1 = (address + bytes - 1ull) >> kChunkShift;
+        if (c0 == c1) [[likely]] {
+            if (dedup->TryInsertChunkFast(static_cast<u32>(c0))) {
+                summary->unique_chunks.push_back(static_cast<u32>(c0));
+            }
+            return;
+        }
+        if (c1 - c0 >= 4ull) {
+            if (dedup->TryInsertChunkRange(static_cast<u32>(c0), static_cast<u32>(c1))) {
+                summary->unique_chunk_ranges.push_back(
+                    SpanChunkRange{static_cast<u32>(c0), static_cast<u32>(c1)});
+            }
+            return;
+        }
+        for (u64 c = c0; c <= c1; ++c) {
+            if (dedup->TryInsertChunkFast(static_cast<u32>(c))) {
+                summary->unique_chunks.push_back(static_cast<u32>(c));
+            }
+        }
+    }
+};
+
+[[nodiscard]] bool WantFineRingNow() noexcept;
+[[nodiscard]] bool FlatRowChunksEnabled() noexcept;
 
 void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
                                 VAddr address, u64 bytes, bool is_sharp = false) noexcept;

@@ -399,6 +399,55 @@ bool ReadPassEnv(PassEnv& out) noexcept {
     return false;
 }
 
+bool ReadPassEnvCached(u64& cached_seq, PassEnv& cached_env) noexcept {
+    static std::atomic<u64> flag_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = flag_state.load(std::memory_order_relaxed);
+    bool use_cache = false;
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        use_cache = (cur & 1ull) != 0ull;
+    } else {
+        use_cache = !bb_env_off("BB_PASS_ENV_CACHE");
+        flag_state.store((u64(ep) << 32) | 2ull | (use_cache ? 1ull : 0ull),
+                         std::memory_order_relaxed);
+    }
+    if (!use_cache) {
+        cached_seq = 0;
+        return ReadPassEnv(cached_env);
+    }
+    Me& me = State();
+    if (!me.initialized.load(std::memory_order_acquire)) {
+        cached_seq = 0;
+        return false;
+    }
+    EnvSlot& slot = me.env;
+    const u64 seq0 = slot.seq.load(std::memory_order_acquire);
+    if (seq0 != 0 && (seq0 & 1u) == 0u && seq0 == cached_seq) {
+        return true;
+    }
+    for (u32 attempt = 0; attempt < 64; ++attempt) {
+        const u64 before = slot.seq.load(std::memory_order_acquire);
+        if ((before & 1u) != 0u) {
+            continue;
+        }
+        if (before == 0) {
+            cached_seq = 0;
+            return false;
+        }
+        std::array<u64, kPassEnvWords> words{};
+        for (u32 i = 0; i < kPassEnvWords; ++i) {
+            words[i] = slot.words[i].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) == before) {
+            std::memcpy(&cached_env, words.data(), sizeof(cached_env));
+            cached_seq = before;
+            return true;
+        }
+    }
+    return false;
+}
+
 void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
     if (!entry) {
         return;

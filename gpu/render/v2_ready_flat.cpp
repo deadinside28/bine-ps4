@@ -17,6 +17,7 @@
 #include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_ce_ring.h"
+#include "render/v2_ready_reads.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/frontend/fetch_shader.h"
@@ -268,6 +269,7 @@ u64 ResolveExact(VAddr va, u64 size) noexcept {
 struct RowContext {
     ResolveKey key;
     VideoCore::BufferCache* buffer_cache = nullptr;
+    V2ReadyReads::FlatChunkSink* chunk_sink = nullptr;
     u32 roots = 0;
     u32 vsharp = 0;
     u32 hits = 0;
@@ -382,6 +384,9 @@ void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<c
                 continue;
             }
             const VAddr addr = RootAddress(ud, root);
+            if (ctx.chunk_sink != nullptr && addr != 0) {
+                ctx.chunk_sink->Record(addr, bytes[root], false);
+            }
             u64 bda = 0;
             if (ce_enabled && ce_redirects < 6 && (ce_const_mask & (1u << root)) != 0) {
                 bda = V2ReadyCeRing::Lookup(addr, bytes[root], 0);
@@ -404,6 +409,9 @@ void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<c
             continue;
         }
         const VAddr addr = RootAddress(ud, root);
+        if (ctx.chunk_sink != nullptr && addr != 0) {
+            ctx.chunk_sink->Record(addr, bytes[root], false);
+        }
         u64 bda = 0;
         if (ce_enabled && ce_redirects < 6 && (ce_const_mask & (1u << root)) != 0) {
             bda = V2ReadyCeRing::Lookup(addr, bytes[root], 0);
@@ -438,11 +446,18 @@ void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descripto
     }
     std::array<u32, 8> words{};
     if (!V2BindTables::Resolve(descriptor, ud, words)) {
+        if (ctx.chunk_sink != nullptr) {
+            ctx.chunk_sink->MarkUnknown();
+        }
         return;
     }
     Gcn::Buffer sharp;
     std::memcpy(&sharp, words.data(), sizeof(sharp));
     const u64 size = sharp.GetSize();
+    const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
+    if (ctx.chunk_sink != nullptr && base_va != 0 && words[2] != 0 && size != 0) {
+        ctx.chunk_sink->Record(base_va, size, true);
+    }
     if (size == 0 || size > BbLayer::WholeLimit) {
         return;
     }
@@ -450,7 +465,6 @@ void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descripto
     if (resolved_dwords == 0) {
         return;
     }
-    const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
     const u64 bda = ResolveBda(ctx, base_va, size);
     if (bda == 0) {
         return;
@@ -557,6 +571,11 @@ void FillPullAttrs(RowContext& ctx, const Pipeline& pipeline, std::span<const u3
         // zero values through the page-table fallback instead of pretending the V# was read.
         entry.valid = table != 0 ? 1u : 0u;
         const u64 size = sharp.GetSize();
+        const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
+        if (ctx.chunk_sink != nullptr && base_va != 0 && words[2] != 0) {
+            const u64 read_span = u64(attrib.inst_offset) + size + 16ull;
+            ctx.chunk_sink->Record(base_va, read_span, false);
+        }
         if (size == 0 || size > BbLayer::WholeLimit) {
             continue;
         }
@@ -564,7 +583,6 @@ void FillPullAttrs(RowContext& ctx, const Pipeline& pipeline, std::span<const u3
         if (span < 4) {
             continue;
         }
-        const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
         const u64 bda = ResolveBda(ctx, base_va, span);
         if (bda == 0) {
             continue;
@@ -757,7 +775,8 @@ bool BuildFlatRowImpl(const VideoCore::BufferCache* buffer_cache, const Pipeline
                       std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                       Shader::AbiV2::ReadyFlatArgs& out,
                       std::span<Shader::AbiV2::ReadyFlatPullAttr> pull,
-                      bool allow_ce_ring, Shader::AbiV2::ReadyFlatExtArgs* ext) noexcept {
+                      bool allow_ce_ring, Shader::AbiV2::ReadyFlatExtArgs* ext,
+                      V2ReadyReads::FlatChunkSink* chunk_sink = nullptr) noexcept {
     if (!FlatRootsUsable()) {
         return false;
     }
@@ -767,7 +786,9 @@ bool BuildFlatRowImpl(const VideoCore::BufferCache* buffer_cache, const Pipeline
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
     out = {};
-    RowContext ctx{.key = CurrentKeyPtr(buffer_cache), .buffer_cache = const_cast<VideoCore::BufferCache*>(buffer_cache)};
+    RowContext ctx{.key = CurrentKeyPtr(buffer_cache),
+                   .buffer_cache = const_cast<VideoCore::BufferCache*>(buffer_cache),
+                   .chunk_sink = chunk_sink};
     u32 ce_redirects = 0;
     FillRoots(ctx, pipeline, vertex, vs_ud, out.vs_root_bda, ce_redirects, allow_ce_ring);
     FillRoots(ctx, pipeline, fragment, ps_ud, out.ps_root_bda, ce_redirects, allow_ce_ring);
@@ -796,7 +817,8 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
                             Shader::AbiV2::ReadyFlatArgs& inout_flat,
                             std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull,
                             bool allow_ce_ring,
-                            Shader::AbiV2::ReadyFlatExtArgs* inout_ext) noexcept {
+                            Shader::AbiV2::ReadyFlatExtArgs* inout_ext,
+                            V2ReadyReads::FlatChunkSink* chunk_sink = nullptr) noexcept {
     if (!FlatRootsUsable()) {
         return false;
     }
@@ -808,7 +830,7 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
             *inout_ext = {};
         }
         return BuildFlatRowImpl(buffer_cache, pipeline, vs_ud, ps_ud, inout_flat, inout_pull,
-                                allow_ce_ring, inout_ext);
+                                allow_ce_ring, inout_ext, chunk_sink);
     }
     const auto row_has_any_resolved = [&]() noexcept -> bool {
         for (const u64 b : inout_flat.vs_root_bda) if (b != 0) return true;
@@ -832,7 +854,9 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
-    RowContext ctx{.key = CurrentKeyPtr(buffer_cache), .buffer_cache = const_cast<VideoCore::BufferCache*>(buffer_cache)};
+    RowContext ctx{.key = CurrentKeyPtr(buffer_cache),
+                   .buffer_cache = const_cast<VideoCore::BufferCache*>(buffer_cache),
+                   .chunk_sink = chunk_sink};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
 
@@ -870,6 +894,9 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
                 continue;
             }
             const VAddr addr = RootAddress(ud, r);
+            if (ctx.chunk_sink != nullptr && addr != 0) {
+                ctx.chunk_sink->Record(addr, bytes[r], false);
+            }
             const u64 bda = ResolveBda(ctx, addr, bytes[r]);
             dst_roots[r] = bda;
             if (bda != 0) {
@@ -985,6 +1012,11 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
                 entry.d3 = words[3];
                 entry.valid = table != 0 ? 1u : 0u;
                 const u64 size = sharp.GetSize();
+                const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
+                if (ctx.chunk_sink != nullptr && base_va != 0 && words[2] != 0) {
+                    const u64 read_span = u64(attrib.inst_offset) + size + 16ull;
+                    ctx.chunk_sink->Record(base_va, read_span, false);
+                }
                 if (size == 0 || size > BbLayer::WholeLimit) {
                     continue;
                 }
@@ -993,7 +1025,6 @@ bool UpdateFlatRowDeltaImpl(const VideoCore::BufferCache* buffer_cache, const Pi
                 if (span < 4u) {
                     continue;
                 }
-                const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
                 const u64 bda = ResolveBda(ctx, base_va, span);
                 if (bda == 0) {
                     continue;
@@ -1018,17 +1049,21 @@ bool UpdateFlatRowDelta(VideoCore::BufferCache& buffer_cache, const Pipeline& pi
                         Shader::AbiV2::ReadyFlatArgs& inout_flat,
                         std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull,
                         bool allow_ce_ring,
-                        Shader::AbiV2::ReadyFlatExtArgs* inout_ext) noexcept {
+                        Shader::AbiV2::ReadyFlatExtArgs* inout_ext,
+                        V2ReadyReads::FlatChunkSink* chunk_sink) noexcept {
     return UpdateFlatRowDeltaImpl(&buffer_cache, pipeline, dep, changed_vs_mask, changed_ps_mask,
-                                  vs_ud, ps_ud, inout_flat, inout_pull, allow_ce_ring, inout_ext);
+                                  vs_ud, ps_ud, inout_flat, inout_pull, allow_ce_ring, inout_ext,
+                                  chunk_sink);
 }
 
 bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                   std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                   Shader::AbiV2::ReadyFlatArgs& out,
                   std::span<Shader::AbiV2::ReadyFlatPullAttr> pull,
-                  bool allow_ce_ring, Shader::AbiV2::ReadyFlatExtArgs* ext) noexcept {
-    return BuildFlatRowImpl(&buffer_cache, pipeline, vs_ud, ps_ud, out, pull, allow_ce_ring, ext);
+                  bool allow_ce_ring, Shader::AbiV2::ReadyFlatExtArgs* ext,
+                  V2ReadyReads::FlatChunkSink* chunk_sink) noexcept {
+    return BuildFlatRowImpl(&buffer_cache, pipeline, vs_ud, ps_ud, out, pull, allow_ce_ring, ext,
+                            chunk_sink);
 }
 
 bool BuildFlatRowForTest(const Pipeline& pipeline,

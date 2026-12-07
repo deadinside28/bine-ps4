@@ -475,6 +475,12 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     pass.rows_base_bda_hi = u32(rows >> 32);
     ctx.build.open = true;
     ctx.build.any_draw = false;
+    ++ctx.build.span_seq;
+    ctx.build.flat_chunk_dedup_ok =
+        V2ReadyReads::FlatRowChunksEnabled() && V2ReadyReads::ChunkTicksEnabled();
+    if (ctx.build.flat_chunk_dedup_ok) {
+        ctx.build.read_chunk_dedup.Reset();
+    }
     ctx.build.last_pipeline = nullptr;
     ctx.build.last_dynamic_hash = 0;
     ctx.build.dyn_state.Reset();
@@ -833,12 +839,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     DcbStream& stream = ctx.streams.Active();
     const bool indexed = IsIndexedDraw(op);
 
-    PassEnv env{};
     bool env_ok = false;
     {
         const RecordProfScope bine_env{ctx, RecordProf::ReadPassEnv};
-        env_ok = ReadPassEnv(env);
+        env_ok = ReadPassEnvCached(ctx.cached_pass_env_seq, ctx.cached_pass_env);
     }
+    const PassEnv& env = ctx.cached_pass_env;
     if (!env_ok) {
         g_count.spans_rejected_env.fetch_add(1, std::memory_order_relaxed);
         g_count.env_no_env.fetch_add(1, std::memory_order_relaxed);
@@ -2865,6 +2871,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             return reject_fate(ZeroAbInlineReason::RecOther);
         }
 
+        bool flat_chunks_recorded = false;
         if (!direct_bindless_emitted && sess_host_prep) {
             const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
             const bool draw_cache_opt = sess_draw_cache_opt;
@@ -3029,11 +3036,31 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         diff_vs = diff_ud_mask(vs_ud, tpl.vs_ud, tpl.used_vs_mask);
                         diff_ps = diff_ud_mask(ps_ud, tpl.ps_ud, tpl.used_ps_mask);
                     }
+                    const auto& read_plan = draw_pipeline->GetReadyReadPlan();
+                    const u32 flat_sb_cap = ext != nullptr ? 16u : 8u;
+                    const bool flat_covers_pull =
+                        !read_plan.has_vertex_attrs ||
+                        (!draw_pipeline->VertexPulled() && use_hw_vi &&
+                         !read_plan.vertex_always_unbounded) ||
+                        (draw_pipeline->VertexPulled() && !read_plan.vertex_always_unbounded &&
+                         read_plan.vertex_pull_attr_count <= pull.size());
+                    const bool can_flat_chunks =
+                        ranges_wanted && ctx.build.flat_chunk_dedup_ok && !draw_touches_ce &&
+                        ctx.build.span.ce_draws.empty() && !verify_prep &&
+                        !read_plan.always_unbounded && read_plan.max_sb_table_index < flat_sb_cap &&
+                        flat_covers_pull &&
+                        (!ctx.build.any_draw || ctx.build.span.span_dedup_reads.active);
+                    V2ReadyReads::FlatChunkSink chunk_sink{
+                        &ctx.build.read_chunk_dedup, &ctx.build.span.span_dedup_reads,
+                        can_flat_chunks ? V2ReadyReads::WantFineRingNow() : false, false};
+                    const bool tpl_chunks_ready =
+                        !can_flat_chunks || (tpl.chunk_span_seq == ctx.build.span_seq);
                     const bool can_reuse_template =
-                        tpl_base_ok && (!tpl_ext_on || (diff_vs == 0u && diff_ps == 0u));
+                        tpl_base_ok && tpl_chunks_ready &&
+                        (!tpl_ext_on || (diff_vs == 0u && diff_ps == 0u));
                     const bool can_delta_template =
-                        !can_reuse_template && tpl_base_ok && tpl_ext_on && sess_row_delta &&
-                        tpl.dep_map.valid;
+                        !can_reuse_template && tpl_base_ok && tpl_chunks_ready && tpl_ext_on &&
+                        sess_row_delta && tpl.dep_map.valid;
                     if (can_reuse_template) {
                         if (!draw_cache_opt) {
                             std::memset(dst_row, 0, row_bytes);
@@ -3054,7 +3081,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             typed_hw
                                 ? std::span<Shader::AbiV2::ReadyFlatPullAttr>{tpl.row.pull}
                                 : std::span<Shader::AbiV2::ReadyFlatPullAttr>{},
-                            false, ext != nullptr ? &tpl.ext : nullptr);
+                            false, ext != nullptr ? &tpl.ext : nullptr,
+                            can_flat_chunks ? &chunk_sink : nullptr);
                         for (u32 bits = diff_vs; bits != 0u; bits &= bits - 1u) {
                             const u32 s = u32(std::countr_zero(bits));
                             tpl.vs_ud[s] = s < vs_ud.size() ? vs_ud[s] : 0u;
@@ -3062,6 +3090,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         for (u32 bits = diff_ps; bits != 0u; bits &= bits - 1u) {
                             const u32 s = u32(std::countr_zero(bits));
                             tpl.ps_ud[s] = s < ps_ud.size() ? ps_ud[s] : 0u;
+                        }
+                        if (can_flat_chunks && chunk_sink.saw_vsharp) {
+                            tpl.saw_vsharp = true;
                         }
                         if (!draw_cache_opt) {
                             std::memset(dst_row, 0, row_bytes);
@@ -3085,7 +3116,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             std::memset(dst_row, 0, row_bytes);
                         }
                         (void)V2Ready::BuildFlatRow(*g_buffer_cache, *draw_pipeline, vs_ud, ps_ud,
-                                                    dst_row->flat, pull, false, ext);
+                                                    dst_row->flat, pull, false, ext,
+                                                    can_flat_chunks ? &chunk_sink : nullptr);
                         if (sess_prep_template && !verify_prep &&
                             (tpl_ext_on || (!typed_hw && ext == nullptr))) {
                             std::memcpy(&tpl.row.flat, &dst_row->flat, sizeof(dst_row->flat));
@@ -3120,10 +3152,55 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             }
                             tpl.pipeline = draw_pipeline;
                             tpl.stream_serial = stream.serial;
+                            tpl.chunk_span_seq = can_flat_chunks ? ctx.build.span_seq : 0ull;
+                            tpl.saw_vsharp = chunk_sink.saw_vsharp;
                             tpl.valid = true;
                         } else {
                             tpl.valid = false;
                         }
+                    }
+                    if (can_flat_chunks) {
+                        if (!read_plan.flat_roots_cover_all) {
+                            for (const auto& r : read_plan.roots) {
+                                const std::span<const u32> ud =
+                                    (r.ud_slot == 0u) ? vs_ud : ((r.ud_slot == 1u) ? ps_ud : std::span<const u32>{});
+                                if (u32(r.root) + 1u >= ud.size() || r.bytes == 0u) {
+                                    chunk_sink.MarkUnknown();
+                                    break;
+                                }
+                                const VAddr addr =
+                                    u64(ud[r.root]) | (u64(ud[r.root + 1u] & 0xFFFFu) << 32);
+                                if (addr != 0) {
+                                    chunk_sink.Record(addr, r.bytes, false);
+                                }
+                            }
+                            for (const auto& c : read_plan.consts) {
+                                const std::span<const u32> ud =
+                                    (c.ud_slot == 0u) ? vs_ud : ((c.ud_slot == 1u) ? ps_ud : std::span<const u32>{});
+                                if (u32(c.root) + 1u >= ud.size()) {
+                                    chunk_sink.MarkUnknown();
+                                    break;
+                                }
+                                const VAddr addr =
+                                    u64(ud[c.root]) | (u64(ud[c.root + 1u] & 0xFFFFu) << 32);
+                                if (addr != 0 && c.bytes != 0) {
+                                    chunk_sink.Record(addr, c.bytes, false);
+                                }
+                            }
+                        }
+                        if (!draw_pipeline->VertexPulled() && use_hw_vi && !skip_hw_vb_rebind) {
+                            for (u32 i = 0; i < hw_vi.count; ++i) {
+                                if (hw_vi.vas[i] != 0 && hw_vi.sizes[i] != 0) {
+                                    chunk_sink.Record(hw_vi.vas[i], hw_vi.sizes[i] + 16ull, false);
+                                }
+                            }
+                        }
+                        ctx.build.span.span_dedup_reads.active = true;
+                        ++ctx.build.span.span_dedup_reads.total_draws;
+                        if (chunk_sink.saw_vsharp || (can_reuse_template && tpl.saw_vsharp)) {
+                            ++ctx.build.span.span_dedup_reads.vsharp_draws;
+                        }
+                        flat_chunks_recorded = true;
                     }
                     finish_host_row(*dst_row, VerifyRowsBaseBda(), slot, row_bytes);
                     filled = true;
@@ -3170,55 +3247,69 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         // BB_V2_READY_WRITE_WAIT: keep user data from cached host span rather than reading WC input.
         if (ranges_wanted) {
             RecordedSpan& span = ctx.build.span;
-            std::array<u32, 16> vs_ud_arr{};
-            std::array<u32, 16> ps_ud_arr{};
-            std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), vs_ud_arr.size()),
-                        vs_ud_arr.begin());
-            std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), ps_ud_arr.size()),
-                        ps_ud_arr.begin());
-            const bool worker_dedup =
-                !draw_touches_ce && span.ce_draws.empty() &&
-                V2ReadyReads::ChunkTicksEnabled() &&
-                (V2ReadyReads::ReadTickSpanDedupEnabled() ||
-                 (WorkerSpanReadDedupEnabled() && !IsProcessMainThread()));
-            if (worker_dedup) {
-                V2ReadyReads::CollectDrawChunksIntoSpan(
-                    ctx.build.read_chunk_dedup, span.span_dedup_reads, *draw_pipeline,
-                    vs_ud_arr, ps_ud_arr, true);
+            if (flat_chunks_recorded) {
                 if (span.inputs_omitted) {
-                    // Retain ready_reads only so TryReprepOmittedSpan can re-resolve flat BDAs
-                    // on ResolveSnapshot changes; FlushNoteDraw skips NoteDrawsBatch when
-                    // span_dedup_reads.active is true.
                     ReadyDrawReads reads{};
                     reads.pipeline = draw_pipeline;
-                    reads.vs_ud = vs_ud_arr;
-                    reads.ps_ud = ps_ud_arr;
+                    std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), reads.vs_ud.size()),
+                                reads.vs_ud.begin());
+                    std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), reads.ps_ud.size()),
+                                reads.ps_ud.begin());
                     span.ready_reads.push_back(reads);
                 }
             } else {
-                if (draw_touches_ce && span.span_dedup_reads.active) {
-                    span.span_dedup_reads.active = false;
-                }
-                const bool prev_not_ce =
-                    span.ce_draws.empty() ||
-                    span.ce_draws.back().ready_read_index + 1u != span.ready_reads.size();
-                const bool skip_dup_ready_read =
-                    !draw_touches_ce && prev_not_ce &&
-                    V2ReadyReads::SpanDedupBoundedEnabled() &&
-                    !draw_pipeline->IsMultiStageReady() && !span.ready_reads.empty() &&
-                    span.ready_reads.back().pipeline == draw_pipeline &&
-                    span.ready_reads.back().vs_ud == vs_ud_arr &&
-                    span.ready_reads.back().ps_ud == ps_ud_arr;
-                if (!skip_dup_ready_read) {
-                    ReadyDrawReads reads{};
-                    reads.pipeline = draw_pipeline;
-                    reads.vs_ud = vs_ud_arr;
-                    reads.ps_ud = ps_ud_arr;
-                    const u32 read_idx = u32(span.ready_reads.size());
-                    span.ready_reads.push_back(reads);
-                    if (draw_touches_ce) {
-                        span.ce_draws.push_back({slot, read_idx});
-                        V2ReadyCeRing::NoteRecorderCeDraw();
+                std::array<u32, 16> vs_ud_arr{};
+                std::array<u32, 16> ps_ud_arr{};
+                std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), vs_ud_arr.size()),
+                            vs_ud_arr.begin());
+                std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), ps_ud_arr.size()),
+                            ps_ud_arr.begin());
+                const bool worker_dedup =
+                    !draw_touches_ce && span.ce_draws.empty() &&
+                    V2ReadyReads::ChunkTicksEnabled() &&
+                    (span.span_dedup_reads.active ||
+                     V2ReadyReads::ReadTickSpanDedupEnabled() ||
+                     (WorkerSpanReadDedupEnabled() && !IsProcessMainThread()));
+                if (worker_dedup) {
+                    V2ReadyReads::CollectDrawChunksIntoSpan(
+                        ctx.build.read_chunk_dedup, span.span_dedup_reads, *draw_pipeline,
+                        vs_ud_arr, ps_ud_arr, true);
+                    if (span.inputs_omitted) {
+                        ReadyDrawReads reads{};
+                        reads.pipeline = draw_pipeline;
+                        reads.vs_ud = vs_ud_arr;
+                        reads.ps_ud = ps_ud_arr;
+                        span.ready_reads.push_back(reads);
+                    }
+                } else {
+                    if (draw_touches_ce && span.span_dedup_reads.active) {
+                        if (span.inputs_omitted) {
+                            span.span_dedup_reads.active = false;
+                        } else {
+                            span.span_dedup_reads.has_unknown = true;
+                        }
+                    }
+                    const bool prev_not_ce =
+                        span.ce_draws.empty() ||
+                        span.ce_draws.back().ready_read_index + 1u != span.ready_reads.size();
+                    const bool skip_dup_ready_read =
+                        !draw_touches_ce && prev_not_ce &&
+                        V2ReadyReads::SpanDedupBoundedEnabled() &&
+                        !draw_pipeline->IsMultiStageReady() && !span.ready_reads.empty() &&
+                        span.ready_reads.back().pipeline == draw_pipeline &&
+                        span.ready_reads.back().vs_ud == vs_ud_arr &&
+                        span.ready_reads.back().ps_ud == ps_ud_arr;
+                    if (!skip_dup_ready_read) {
+                        ReadyDrawReads reads{};
+                        reads.pipeline = draw_pipeline;
+                        reads.vs_ud = vs_ud_arr;
+                        reads.ps_ud = ps_ud_arr;
+                        const u32 read_idx = u32(span.ready_reads.size());
+                        span.ready_reads.push_back(reads);
+                        if (draw_touches_ce) {
+                            span.ce_draws.push_back({slot, read_idx});
+                            V2ReadyCeRing::NoteRecorderCeDraw();
+                        }
                     }
                 }
             }
