@@ -40,6 +40,7 @@ bool TickCheckWanted() {
 }
 
 std::atomic<u64> g_release_epoch{1};
+std::atomic<u64> g_table_reset_epoch{1};
 
 using Shader::AbiV2::BindlessImageKind;
 using Shader::AbiV2::BindlessImageKindCount;
@@ -445,7 +446,7 @@ u32 AcquireSampler(u64 key, vk::Sampler sampler) {
     return index;
 }
 
-void ReleaseView(u64 view_id) {
+void ReleaseView(u64 view_id, bool v2_ready_cleared) {
     if (!Available() || view_id == 0) {
         return;
     }
@@ -458,6 +459,9 @@ void ReleaseView(u64 view_id) {
     // the submission the view was last recorded in), so the element may stay until Collect.
     if (ReleaseViewLocked(s, view_id, !ReadyTickWanted())) {
         g_release_epoch.fetch_add(1, std::memory_order_relaxed);
+        if (!v2_ready_cleared) {
+            g_table_reset_epoch.fetch_add(1, std::memory_order_relaxed);
+        }
         // The Ready registry's memos hold bindless indices: a released slot invalidates them,
         // and its memo stamp carries that (the memo hit does not read the release epoch).
         BbResources::ReadyValues::NoteMemoEpoch();
@@ -483,6 +487,7 @@ void ReleaseExternalView(vk::ImageView view) {
     const bool released = ReleaseViewLocked(s, view_id, true);
     if (released && ReadyTickWanted()) {
         g_release_epoch.fetch_add(1, std::memory_order_relaxed);
+        g_table_reset_epoch.fetch_add(1, std::memory_order_relaxed);
         BbResources::ReadyValues::NoteMemoEpoch();
     }
 }
@@ -500,6 +505,7 @@ void ReleaseSampler(vk::Sampler sampler) {
             NoteRetireCheck(s, tick, true);
         }
         g_release_epoch.fetch_add(1, std::memory_order_relaxed);
+        g_table_reset_epoch.fetch_add(1, std::memory_order_relaxed);
         BbResources::ReadyValues::NoteMemoEpoch();
         // The sampler cache destroys the handle right after this call, so the element must not
         // keep naming it (a sampler descriptor with a dead VkSampler hangs RADV). Only the slot's
@@ -510,6 +516,10 @@ void ReleaseSampler(vk::Sampler sampler) {
 
 u64 ReleaseEpoch() noexcept {
     return g_release_epoch.load(std::memory_order_relaxed);
+}
+
+u64 TableResetEpoch() noexcept {
+    return g_table_reset_epoch.load(std::memory_order_relaxed);
 }
 
 void NotifyTick(u64 tick) {

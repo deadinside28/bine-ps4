@@ -228,7 +228,13 @@ void NotePageTableUnmapped() noexcept;
 [[nodiscard]] bool StageInlineBuffersBacked(
     std::span<const ShaderV2::DescriptorBinding> descriptors, std::span<const u32> ud) noexcept;
 
-void NoteImageDeleted(VideoCore::ImageId image_id);
+void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc = false);
+/// Stamps `image_tag` (`image_id.index + 1`) as sampled by a Ready/D1 draw in the current second
+/// so TextureCache LRU GC never evicts live D1-sampled textures.
+void NoteImageTagUsed(u32 image_tag) noexcept;
+/// True when `image_id` was sampled via V2Ready/D1 within the last `max_age_sec` seconds.
+[[nodiscard]] bool IsImageUsedWithinSeconds(VideoCore::ImageId image_id, u64 now_sec,
+                                            u64 max_age_sec) noexcept;
 void MarkProgramUnready(u64 program_hash);
 [[nodiscard]] bool IsProgramUnready(u64 program_hash);
 

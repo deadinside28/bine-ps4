@@ -1999,6 +1999,7 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
                         u32& out_scene_size) noexcept {
     static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
     static const bool ui_scale_fix = bb_env_on("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
+    static const bool depth_no_ui_scale = !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_NO_UI_SCALE");
     const bool sliced_fix = PassScaleSlicedFixEnabled();
     const DcbStream& stream = ctx.streams.Active();
     const bool color_disabled =
@@ -2114,6 +2115,7 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
     in.scale_predict_enabled = scale_predict;
     in.ui_scale_fix_enabled = ui_scale_fix;
     in.sliced_fix_enabled = sliced_fix;
+    in.depth_no_ui_scale_enabled = depth_no_ui_scale;
     if (sliced_fix) {
         in.has_ps = regs.ps_program.Address<u64>() != 0;
         in.has_color_output =

@@ -555,10 +555,16 @@ void CommandProcessor::WaitForWork(std::stop_token stop) {
                 // tens of ms in heavy scenes, held up the guest's next submission).
                 BinePs4::Render()->rasterizer_request_signal_flush(rasterizer);
             } else {
-                if (SubmitCoalesceEnabled() || eop_fast) {
-                    BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 1);
+                static const bool submit_gaps_cut = bb_env_on("BB_SUBMIT_GAPS_CUT") != 0;
+                const bool need_flush =
+                    !submit_gaps_cut || SubmitCoalesceEnabled() || eop_fast ||
+                    BinePs4::Render()->rasterizer_has_unsubmitted_signals(rasterizer) != 0;
+                if (need_flush) {
+                    if (SubmitCoalesceEnabled() || eop_fast) {
+                        BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 1);
+                    }
+                    BinePs4::Render()->rasterizer_flush(rasterizer);
                 }
-                BinePs4::Render()->rasterizer_flush(rasterizer);
             }
         }
     }
@@ -959,8 +965,15 @@ void CommandProcessor::Run(std::stop_token stop) {
 }
 
 void CommandProcessor::AfterBatch() {
+    static const bool submit_gaps_cut = bb_env_on("BB_SUBMIT_GAPS_CUT") != 0;
     const bool was_submit_done = submit_done.load(std::memory_order_acquire);
     if (was_submit_done) {
+        if (submit_gaps_cut && rasterizer &&
+            BinePs4::Render()->rasterizer_pipe_signals(rasterizer) == 0) {
+            // Queue NoteFramesRetired onto the same SubmitDone flush instead of issuing a
+            // second empty Vulkan submission immediately afterwards.
+            SignalDecodedFrames(/*skip_flush=*/true);
+        }
         if (rasterizer && BinePs4::Render()->rasterizer_pipe_signals(rasterizer) != 0) {
             // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
             // frame (this thread decodes the next one meanwhile).
@@ -1071,7 +1084,7 @@ void CommandProcessor::AfterBatch() {
     }
 }
 
-void CommandProcessor::SignalDecodedFrames() {
+void CommandProcessor::SignalDecodedFrames(bool skip_flush) {
     u64 frame = 0;
     {
         std::scoped_lock lock{submit_mutex};
@@ -1125,7 +1138,9 @@ void CommandProcessor::SignalDecodedFrames() {
         }
         BbGnm::NoteFramesRetired(frame);
     });
-    BinePs4::Render()->rasterizer_flush(rasterizer);
+    if (!skip_flush) {
+        BinePs4::Render()->rasterizer_flush(rasterizer);
+    }
 }
 
 void CommandProcessor::SignalGpuIdle(u64 generation, u64 retired_decode_seq) {

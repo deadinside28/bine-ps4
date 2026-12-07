@@ -809,10 +809,12 @@ bool WitnessResourceWords(const WitnessResource& resource, std::span<const u32> 
 /// sample class, and the Ready prep lookup would miss its table entry (NoIndex: null descriptors).
 /// A null T# is skipped like the admission scan skips it; a null S# is compared like any other.
 ResCache::Epoch CaptureResEpoch() noexcept {
+    static const bool surgical_release = !bb_env_off("BB_V2_READY_SURGICAL_RELEASE");
     return ResCache::Epoch{
         .table_epoch = V2Ready::CurrentEpoch(),
         .invalidation_epoch = V2Ready::InvalidationEpoch(),
-        .release_epoch = Bindless::ReleaseEpoch(),
+        .release_epoch =
+            surgical_release ? Bindless::TableResetEpoch() : Bindless::ReleaseEpoch(),
     };
 }
 

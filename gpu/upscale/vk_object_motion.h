@@ -57,6 +57,8 @@ public:
 
     /// Rendering of a motion pipeline: the motion attachment (render-target size).
     void Attach(RenderState& state, u32 width, u32 height);
+    /// Undo a pending first-frame clear when a D1 span rejects after BeginRendering().
+    void RestoreClear(u32 width, u32 height);
 
     /// Start of a frame (display pass).
     void OnFrameStart();

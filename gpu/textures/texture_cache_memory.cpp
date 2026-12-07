@@ -17,6 +17,7 @@
 #include "render/bindless.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 #include "shim/bb_env.h"
 #include "textures/image_spares.h"
 #include "vulkan/instance.h"
@@ -322,6 +323,15 @@ void TextureCache::GarbageCollectImages() {
             return true;
         }
         Image& img = slot_images[id];
+        static const bool gc_v2_ready_touch = !bb_env_off("BB_GC_V2_READY_TOUCH");
+        if (gc_v2_ready_touch) {
+            const u64 max_age_sec =
+                is_aggressive ? 1ull : (is_pressured ? pressure_idle_sec : idle_sec);
+            if (Vulkan::V2Ready::IsImageUsedWithinSeconds(id, now_sec, max_age_sec)) {
+                lru_cache.Touch(img.lru_id, gc_tick);
+                return false;
+            }
+        }
         const bool needs_writeback = KeepsGpuData(img, is_pressured && !img.info.IsTiled());
         if ((needs_writeback && img.info.IsTiled()) || (needs_writeback && !is_pressured)) {
             lru_cache.Touch(img.lru_id, gc_tick);
@@ -335,7 +345,7 @@ void TextureCache::GarbageCollectImages() {
         }
         ++gc_evictions;
         BbStats::gc_freed_images.fetch_add(1, std::memory_order_relaxed);
-        FreeImage(id);
+        FreeImage(id, true);
         if (total_used_memory < critical_mark) {
             if (is_aggressive) {
                 budget_deletions >>= 2;

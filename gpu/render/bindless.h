@@ -45,12 +45,18 @@ namespace Bindless {
 [[nodiscard]] u32 AcquireSampler(u64 key, vk::Sampler sampler);
 /// The view/sampler is going away: retire its slots at the current tick and clear their
 /// descriptors now (a destroyed handle must not stay in the set).
-void ReleaseView(u64 view_id);
+/// `v2_ready_cleared`: true when `V2Ready::NoteImageDeleted` already surgically cleared any
+/// V2Ready shadow/GPU table entries for this view's image, so V2Ready does not need a global
+/// table_epoch reset.
+void ReleaseView(u64 view_id, bool v2_ready_cleared = false);
 void ReleaseExternalView(vk::ImageView view);
 void ReleaseSampler(vk::Sampler sampler);
 /// Monotonic counter bumped whenever any view or sampler is released/evicted, allowing per-thread
 /// memos to reuse acquired bindless indices and cached samplers without locking.
 [[nodiscard]] u64 ReleaseEpoch() noexcept;
+/// Monotonic counter bumped only when a release was NOT already surgically cleared in V2Ready
+/// (samplers, external views, or views released without `V2Ready::NoteImageDeleted`).
+[[nodiscard]] u64 TableResetEpoch() noexcept;
 /// The submission tick the commands recorded now will signal, and the newest tick the GPU is
 /// known to have reached (retired slots are reused between them).
 void NotifyTick(u64 tick);

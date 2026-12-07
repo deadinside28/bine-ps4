@@ -57,6 +57,7 @@ struct PassScaleInput {
     bool scale_predict_enabled = true;
     bool ui_scale_fix_enabled = true;
     bool sliced_fix_enabled = true;
+    bool depth_no_ui_scale_enabled = true;
 };
 
 struct PassScaleOutput {

@@ -413,6 +413,16 @@ struct RecordedSpan {
     std::vector<u32> occlusion_query_slots{};
     std::vector<SpanOcclusionEventRecord> occlusion_events{};
     u64 expected_valid_version = 0;
+    /// Exact mirror bindings recorded in this span (VB, IB, indirect) so TryExecuteSpan can verify
+    /// only this span's mirrors when global ValidVersion() moves (BB_GAME_VK_DIRECT_MIRROR_RANGE_CHECK).
+    struct SpanMirrorRef {
+        u64 va = 0;
+        u64 size = 0;
+        vk::Buffer buffer{};
+        vk::DeviceSize offset = 0;
+        bool allow_unsettled = true;
+    };
+    std::vector<SpanMirrorRef> mirror_refs{};
     /// Published HW-vfetch pipelines and their VB block ranges in this span, so TryExecuteSpan can
     /// mark only the offending pipeline(s) when in_place_gpu_modified rejects the span.
     struct SpanHwVbPub {
@@ -528,6 +538,7 @@ struct RecordedSpan {
         occlusion_query_slots.clear();
         occlusion_events.clear();
         expected_valid_version = 0;
+        mirror_refs.clear();
         hw_vb_pubs.clear();
         final_regs_delta.clear();
         has_index_base = false;

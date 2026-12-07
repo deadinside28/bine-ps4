@@ -307,7 +307,7 @@ private:
     void WaitForWork(std::stop_token stop);
     void RunCommands();
     void AfterBatch();
-    void SignalDecodedFrames();
+    void SignalDecodedFrames(bool skip_flush = false);
     void SignalGpuIdle(u64 generation, u64 retired_decode_seq = 0);
     size_t QueueSize(u32 queue);
     /// Hands `command` to the GPU thread (submit_mutex; wakes it when it sleeps).

@@ -945,8 +945,12 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             !V2Ready::Available() ||
             (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync() &&
              V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq));
+        static const bool per_slot_vram_sync = !bb_env_off("BB_DGPU_DIRECT_ROW_VRAM_SYNC_FIX");
         const bool pending_db_host =
-            (V2DirectBindless::FastEnabled() && V2DirectBindless::HasPendingHostRowWrites()) ||
+            (V2DirectBindless::FastEnabled() &&
+             (V2DirectBindless::HasPendingHostRowWrites() ||
+              (per_slot_vram_sync && GameVkDirect::DgpuHostPrepVramRowsActive() &&
+               V2DirectBindless::HasAnyDirectVramDirty(all_chunks)))) ||
             (GameVkDirect::DgpuHostPrepVramRowsActive() &&
              !GameVkDirect::AreChunksPreDispatched(all_chunks, batch.table_epoch, live_inv_epoch,
                                                    batch.set2));
@@ -1454,6 +1458,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         const GameVkDirect::DirectProfScope bine_prof_targets{GameVkDirect::DirectProf::ExecTargets};
         DepthWritePromoteGuard promote_guard{liverpool, span.any_depth_write,
                                              span.any_stencil_test, span.any_stencil_write};
+        static const bool reset_motion_param = !bb_env_off("BB_GAME_VK_RESET_MOTION_PARAM");
+        if (reset_motion_param) {
+            ctx.push_data.motion_param = 0;
+        }
         PrepareRenderState(pipeline, ctx);
         if (GameVkDirect::UpscalerEnabled()) {
             CaptureSceneCameraConstants(*pipeline);
@@ -1481,11 +1489,18 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // BB_GAME_VK_DIRECT_CLEAR_KEEP: the begin above consumed the colour targets' clear meta. A
     // reject below lets the inline replay begin the same pass again, and without the bits put
     // back the game's requested clear would never execute (stale/white target contents).
-    const auto restore_kept_clears = [&ctx, this] {
+    const auto restore_kept_clears = [&ctx, &state, this] {
         for (const auto& kept : ctx.clear_keep) {
             texture_cache.TouchMeta(kept.first, kept.second, true);
         }
         ctx.clear_keep.clear();
+        static const bool restore_motion_clear = !bb_env_off("BB_OBJECT_MOTION_RESTORE_CLEAR");
+        constexpr u32 motion_slot = Shader::MotionVectors::Output;
+        if (restore_motion_clear && object_motion && object_motion->Enabled() &&
+            state.num_color_attachments > motion_slot &&
+            state.color_attachments[motion_slot].is_clear != 0) {
+            object_motion->RestoreClear(state.width, state.height);
+        }
     };
     const auto reject_after_begin = [&](GameVkDirect::ExecuteReject reason) {
         restore_kept_clears();
@@ -3176,9 +3191,12 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
     const u64 ui_trigger_vs = upscaler != nullptr ? upscaler->UiTriggerVs() : 0u;
     const bool ui_scaled_session = FastUpscalerIsScaled();
     const u8 active_clip_space = static_cast<u8>(Regs().clipper_control.clip_space);
+    static const bool fix_ui_motion = !bb_env_off("BB_GAME_VK_PUBLISH_UI_MOTION_FIX");
+    const u32 ui_motion_param =
+        (fix_ui_motion && (W().motion_draw || !ui_phase_active)) ? 0u : ctx.push_data.motion_param;
     GameVkDirect::PublishDrawEnv(
         instance, scheduler, pipeline_cache.GetProfile().sparse_page_shift,
-        ctx.push_data.scene_size, ctx.push_data.motion_param, target_scale.data(),
+        ctx.push_data.scene_size, ui_motion_param, target_scale.data(),
         draw_jitter[0] == 0.0f && draw_jitter[1] == 0.0f, jitter_scene, published_jitter.data(),
         ui_redirect_env.color_addr, ui_redirect_env.depth_addr, ui_redirect_env.guest_width,
         ui_redirect_env.guest_height, ui_redirect_env.output_width,
@@ -3287,6 +3305,51 @@ void Rasterizer::CutPendingPassBefore(const RenderState& state) {
     FlushPendingGameVkSpans();
     FlushPost(); // BB_POST_THREAD: after the draws queued for packing
     BB_SECTION(Flush);
+    {
+        static const bool caller_stats = bb_env_on("BB_SUBMIT_CALLER_STATS") != 0;
+        if (caller_stats) {
+            struct Entry {
+                const void* ra = nullptr;
+                u64 count = 0;
+            };
+            static std::mutex mutex;
+            static std::array<Entry, 64> entries{};
+            static u64 total = 0;
+            const void* ra = __builtin_return_address(0);
+            std::scoped_lock lk{mutex};
+            for (auto& e : entries) {
+                if (e.ra == ra) {
+                    ++e.count;
+                    break;
+                }
+                if (e.ra == nullptr) {
+                    e.ra = ra;
+                    e.count = 1;
+                    break;
+                }
+            }
+            if (++total % 300 == 0) {
+                std::printf("Rasterizer::Flush callers (last 300):\n");
+                for (auto& e : entries) {
+                    if (e.count == 0) {
+                        continue;
+                    }
+                    Dl_info info{};
+                    dladdr(e.ra, &info);
+                    std::printf("  [Rast::Flush] %llu <- %s+%#tx (%p)\n",
+                                static_cast<unsigned long long>(e.count),
+                                info.dli_sname ? info.dli_sname : "?",
+                                info.dli_saddr
+                                    ? (reinterpret_cast<const char*>(e.ra) -
+                                       reinterpret_cast<const char*>(info.dli_saddr))
+                                    : std::ptrdiff_t{0},
+                                e.ra);
+                    e.count = 0;
+                }
+                std::fflush(stdout);
+            }
+        }
+    }
     BbTimeline::Note(BbTimeline::FlushCaller, 0,
                      u64(__builtin_return_address(0)) - FlushAnchorOffset());
     DrainDrawPipe();

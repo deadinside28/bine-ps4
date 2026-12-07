@@ -654,6 +654,10 @@ inline void ComputeVSharpByteSpan(const u32* words, VAddr& out_base, u64& out_si
 /// Heap-allocated per-thread 16-slot `(chunk, tick)` filter + 32-slot fine-span dedup + mapped cache.
 /// TLS footprint: 8 bytes (`unique_ptr` pointer).
 struct ChunkNoteThreadFilter {
+    static constexpr size_t kChunkCacheSize = 512;
+    static constexpr size_t kSpanCacheSize = 512;
+    static constexpr size_t kDrawCacheSize = 8;
+
     struct ChunkSlot {
         u64 chunk = ~0ull;
         u64 tick = 0;
@@ -663,8 +667,18 @@ struct ChunkNoteThreadFilter {
         u64 size = 0;
         u64 tick = 0;
     };
-    std::array<ChunkSlot, 64> chunks{};
-    std::array<SpanSlot, 128> spans{};
+    struct DrawSlot {
+        const Pipeline* pipeline = nullptr;
+        u64 tick = 0;
+        u64 cpu_epoch = 0;
+        std::array<u32, 16> vs_ud{};
+        std::array<u32, 16> ps_ud{};
+        std::array<u16, 5> ce_mask{};
+        bool inc_vi = false;
+    };
+    std::array<ChunkSlot, kChunkCacheSize> chunks{};
+    std::array<SpanSlot, kSpanCacheSize> spans{};
+    std::array<DrawSlot, kDrawCacheSize> draw_cache{};
     State::BatchMappedCache mapped_cache{};
     const Pipeline* last_pipeline = nullptr;
     u64 last_tick = 0;
@@ -681,10 +695,26 @@ struct ChunkNoteThreadFilter {
         for (auto& sp : spans) {
             sp = SpanSlot{};
         }
+        for (auto& d : draw_cache) {
+            d = DrawSlot{};
+        }
         last_pipeline = nullptr;
         last_tick = 0;
     }
 };
+
+struct BatchNoteCounters {
+    u64 resolved = 0;
+    u64 vsharp = 0;
+    u64 unknown = 0;
+    u64 chunk_updates = 0;
+    bool noted_any = false;
+};
+
+[[nodiscard]] bool NoteBatchOptEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_V2_READY_NOTE_BATCH_OPT");
+    return on;
+}
 
 ChunkNoteThreadFilter& GetChunkNoteThreadFilter() {
     static thread_local std::unique_ptr<ChunkNoteThreadFilter> tls_filter;
@@ -695,7 +725,8 @@ ChunkNoteThreadFilter& GetChunkNoteThreadFilter() {
 }
 
 bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64 bytes,
-                        u64 tick) noexcept {
+                        u64 tick, std::atomic<u64>* table_override = nullptr,
+                        BatchNoteCounters* batch = nullptr) noexcept {
     if (bytes == 0u || address == 0u) {
         return true;
     }
@@ -705,14 +736,16 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
     if (address >= State::kChunkLimit || bytes > State::kChunkLimit - address) {
         return false;
     }
-    auto* const table = s.EnsureChunkTable();
+    auto* const table = table_override != nullptr ? table_override : s.EnsureChunkTable();
     if (table == nullptr) {
         return false;
     }
 
     // Deduplicate fine-span publication per `(address, bytes, tick)` on this thread:
+    const size_t span_mask =
+        NoteBatchOptEnabled() ? (ChunkNoteThreadFilter::kSpanCacheSize - 1u) : 127u;
     const size_t sp_idx =
-        static_cast<size_t>(((address >> 4) ^ (address >> 16) ^ bytes) & 127ull);
+        static_cast<size_t>(((address >> 4) ^ (address >> 16) ^ bytes) & span_mask);
     auto& sp_slot = flt.spans[sp_idx];
     if (sp_slot.tick != tick || sp_slot.addr != address || sp_slot.size != bytes) {
         sp_slot = {address, bytes, tick};
@@ -731,10 +764,12 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
         fe.tick.store(tick, std::memory_order_release);
     }
 
+    const size_t chunk_mask =
+        NoteBatchOptEnabled() ? (ChunkNoteThreadFilter::kChunkCacheSize - 1u) : 63u;
     const u64 c0 = address >> State::kChunkShift;
     const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
     for (u64 c = c0; c <= c1; ++c) {
-        const size_t c_idx = static_cast<size_t>((c ^ (c >> 6)) & 63ull);
+        const size_t c_idx = static_cast<size_t>((c ^ (c >> 6)) & chunk_mask);
         auto& c_slot = flt.chunks[c_idx];
         if (c_slot.chunk == c && c_slot.tick >= tick) {
             continue;
@@ -742,7 +777,11 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
         c_slot = {c, tick};
         if (table[c].load(std::memory_order_relaxed) < tick) {
             RaiseAtomicMaxRelease(table[c], tick);
-            s.chunk_atomic_updates.fetch_add(1ull, std::memory_order_relaxed);
+            if (batch != nullptr) {
+                ++batch->chunk_updates;
+            } else {
+                s.chunk_atomic_updates.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     }
     return true;
@@ -1367,15 +1406,29 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
                             const std::array<u32, 16>& vs_ud, const std::array<u32, 16>& ps_ud,
                             u64 tick, bool include_vertex_inputs,
                             const std::array<u16, 5>& ce_redirected_mask,
-                            u64 cpu_epoch) {
-    if (!pipeline.IsMultiStageReady() && flt.last_pipeline == &pipeline && flt.last_tick == tick &&
-        flt.last_cpu_epoch == cpu_epoch && flt.last_inc_vi == include_vertex_inputs &&
-        flt.last_ce_mask == ce_redirected_mask && flt.last_vs_ud == vs_ud &&
-        flt.last_ps_ud == ps_ud) {
-        return;
+                            u64 cpu_epoch, std::atomic<u64>* table_override = nullptr,
+                            BatchNoteCounters* batch = nullptr) {
+    const bool batch_opt = NoteBatchOptEnabled();
+    const bool multi_stage = pipeline.IsMultiStageReady();
+    if (!multi_stage) {
+        if (batch_opt) {
+            const size_t d_idx = (reinterpret_cast<uintptr_t>(&pipeline) >> 6) &
+                                 (ChunkNoteThreadFilter::kDrawCacheSize - 1u);
+            const auto& ds = flt.draw_cache[d_idx];
+            if (ds.pipeline == &pipeline && ds.tick == tick && ds.cpu_epoch == cpu_epoch &&
+                ds.inc_vi == include_vertex_inputs && ds.ce_mask == ce_redirected_mask &&
+                ds.vs_ud == vs_ud && ds.ps_ud == ps_ud) {
+                return;
+            }
+        } else if (flt.last_pipeline == &pipeline && flt.last_tick == tick &&
+                   flt.last_cpu_epoch == cpu_epoch && flt.last_inc_vi == include_vertex_inputs &&
+                   flt.last_ce_mask == ce_redirected_mask && flt.last_vs_ud == vs_ud &&
+                   flt.last_ps_ud == ps_ud) {
+            return;
+        }
     }
     std::array<std::array<u32, 16>, 3> aux_ud{};
-    if (pipeline.IsMultiStageReady()) {
+    if (multi_stage) {
         constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
             {Shader::SwStage::TessellationControl, 0u},
             {Shader::SwStage::TessellationEval, 1u},
@@ -1389,14 +1442,18 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
             }
         }
     }
-    s.resolved.fetch_add(1, std::memory_order_relaxed);
+    if (batch != nullptr) {
+        ++batch->resolved;
+    } else {
+        s.resolved.fetch_add(1, std::memory_order_relaxed);
+    }
     bool sharp = false;
     bool overflow_range = false;
     const auto on_range = [&](VAddr addr, u64 bytes, bool is_sharp) -> bool {
         if (is_sharp) {
             sharp = true;
         }
-        if (!NoteChunkReadRange(s, flt, addr, bytes, tick)) {
+        if (!NoteChunkReadRange(s, flt, addr, bytes, tick, table_override, batch)) {
             overflow_range = true;
             return false;
         }
@@ -1404,7 +1461,7 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
     };
     const auto on_table = [&](VAddr tbl_lo, u32, u32, u32, u8 tbl_bytes, bool used) {
         if (used && tbl_lo != 0u && tbl_bytes != 0u) {
-            (void)NoteChunkReadRange(s, flt, tbl_lo, tbl_bytes, tick);
+            (void)NoteChunkReadRange(s, flt, tbl_lo, tbl_bytes, tick, table_override, batch);
         }
     };
     const bool bounded =
@@ -1414,24 +1471,55 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
             : ForEachEntryRead(&s, pipeline, vs_ud, ps_ud, aux_ud, ce_redirected_mask,
                                include_vertex_inputs, on_range);
     if (!bounded || overflow_range) {
-        s.unknown.fetch_add(1, std::memory_order_relaxed);
+        if (batch != nullptr) {
+            ++batch->unknown;
+        } else {
+            s.unknown.fetch_add(1, std::memory_order_relaxed);
+        }
         RaiseUnknown(s, tick);
-        flt.last_pipeline = nullptr;
+        if (batch_opt && !multi_stage) {
+            const size_t d_idx = (reinterpret_cast<uintptr_t>(&pipeline) >> 6) &
+                                 (ChunkNoteThreadFilter::kDrawCacheSize - 1u);
+            flt.draw_cache[d_idx].pipeline = nullptr;
+        } else {
+            flt.last_pipeline = nullptr;
+        }
     } else {
         if (sharp) {
-            s.vsharp.fetch_add(1, std::memory_order_relaxed);
+            if (batch != nullptr) {
+                ++batch->vsharp;
+            } else {
+                s.vsharp.fetch_add(1, std::memory_order_relaxed);
+            }
         }
-        if (!pipeline.IsMultiStageReady()) {
-            flt.last_pipeline = &pipeline;
-            flt.last_tick = tick;
-            flt.last_cpu_epoch = cpu_epoch;
-            flt.last_inc_vi = include_vertex_inputs;
-            flt.last_ce_mask = ce_redirected_mask;
-            flt.last_vs_ud = vs_ud;
-            flt.last_ps_ud = ps_ud;
+        if (!multi_stage) {
+            if (batch_opt) {
+                const size_t d_idx = (reinterpret_cast<uintptr_t>(&pipeline) >> 6) &
+                                     (ChunkNoteThreadFilter::kDrawCacheSize - 1u);
+                auto& ds = flt.draw_cache[d_idx];
+                ds.pipeline = &pipeline;
+                ds.tick = tick;
+                ds.cpu_epoch = cpu_epoch;
+                ds.inc_vi = include_vertex_inputs;
+                ds.ce_mask = ce_redirected_mask;
+                ds.vs_ud = vs_ud;
+                ds.ps_ud = ps_ud;
+            } else {
+                flt.last_pipeline = &pipeline;
+                flt.last_tick = tick;
+                flt.last_cpu_epoch = cpu_epoch;
+                flt.last_inc_vi = include_vertex_inputs;
+                flt.last_ce_mask = ce_redirected_mask;
+                flt.last_vs_ud = vs_ud;
+                flt.last_ps_ud = ps_ud;
+            }
         }
     }
-    RaiseAtomicMaxRelease(s.max_noted, tick);
+    if (batch != nullptr) {
+        batch->noted_any = true;
+    } else {
+        RaiseAtomicMaxRelease(s.max_noted, tick);
+    }
 }
 
 } // namespace
@@ -1573,12 +1661,13 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
 
 void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tick,
                     bool include_vertex_inputs) {
-    if (V2Ready::Available()) {
+    const bool direct_fast = V2DirectBindless::FastEnabled();
+    const bool batch_opt = NoteBatchOptEnabled();
+    if ((!batch_opt || direct_fast) && V2Ready::Available()) {
         V2DirectBindless::SyncObservedEpochs(V2Ready::PublishedEpoch(),
                                              V2Ready::InvalidationEpoch(),
                                              V2DirectBindless::CurrentBindlessGen());
     }
-    const bool direct_fast = V2DirectBindless::FastEnabled();
     if (direct_fast) {
         V2DirectBindless::FlushBatchHostWriteBarrier(V2Ready::GpuPrepScheduler(), tick);
     }
@@ -1594,6 +1683,34 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
         const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
         ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
         flt.mapped_cache.BeginBatch();
+        if (batch_opt) {
+            auto* const table = s.EnsureChunkTable();
+            BatchNoteCounters batch{};
+            for (const GameVkDirect::ReadyDrawReads& d : draws) {
+                if (d.pipeline == nullptr) {
+                    continue;
+                }
+                NoteDrawChunkTicksImpl(s, flt, *d.pipeline, d.vs_ud, d.ps_ud, tick,
+                                       include_vertex_inputs, d.ce_redirected_mask, cpu_epoch,
+                                       table, &batch);
+            }
+            if (batch.resolved != 0) {
+                s.resolved.fetch_add(batch.resolved, std::memory_order_relaxed);
+            }
+            if (batch.vsharp != 0) {
+                s.vsharp.fetch_add(batch.vsharp, std::memory_order_relaxed);
+            }
+            if (batch.unknown != 0) {
+                s.unknown.fetch_add(batch.unknown, std::memory_order_relaxed);
+            }
+            if (batch.chunk_updates != 0) {
+                s.chunk_atomic_updates.fetch_add(batch.chunk_updates, std::memory_order_relaxed);
+            }
+            if (batch.noted_any) {
+                RaiseAtomicMaxRelease(s.max_noted, tick);
+            }
+            return;
+        }
         for (const GameVkDirect::ReadyDrawReads& d : draws) {
             if (d.pipeline == nullptr) {
                 continue;

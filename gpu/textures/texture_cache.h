@@ -288,7 +288,7 @@ private:
     ImageId InsertImage(const ImageInfo& info);
     void QueueDownload(ImageId image_id);
 
-    void DeleteImage(ImageId image_id);
+    void DeleteImage(ImageId image_id, bool idle_gc = false);
     void TouchImage(const Image& image);
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
     void UntrackImageTail(ImageId image_id);
@@ -304,11 +304,11 @@ private:
                                    const ImageView& view, bool is_depth) noexcept;
     void InvalidateTargetViewForImage(const Image& image) noexcept;
 
-    void FreeImage(ImageId image_id) {
+    void FreeImage(ImageId image_id, bool idle_gc = false) {
         InvalidateTargetViewForImage(slot_images[image_id]);
         UntrackImage(image_id);
         UnregisterImage(image_id);
-        DeleteImage(image_id);
+        DeleteImage(image_id, idle_gc);
     }
 
     static void AdjustView(const Image& image, ImageViewInfo& view);

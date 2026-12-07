@@ -607,15 +607,7 @@ void RefreshPrimaryStreamEnvForTest() noexcept {
 }
 
 bool DgpuRenderPassOptDefault() noexcept {
-#if defined(BINE_PRIMARY_STREAM_STANDALONE_TEST) || defined(BINE_COMPUTE_CACHE_STANDALONE_TEST)
     return bb_env_on("BB_DGPU_RENDER_PASS_OPT") != 0;
-#else
-    if (Detail::g_instance == nullptr) {
-        return bb_env_on("BB_DGPU_RENDER_PASS_OPT") != 0;
-    }
-    return VideoCore::DeviceClassEnvOn("BB_DGPU_RENDER_PASS_OPT",
-                                       Detail::g_instance->IsIntegrated());
-#endif
 }
 
 bool VkReadonlyStoreNoneEnabled() noexcept {

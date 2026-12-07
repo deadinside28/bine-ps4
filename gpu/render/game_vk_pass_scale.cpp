@@ -54,10 +54,13 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
     bool is_ui_target = false;
     if (!in.ui_scale_fix_enabled) {
         // Legacy behaviour (BB_GAME_VK_DIRECT_UI_SCALE_FIX=0).
+        // A depth-only or color-disabled pass (cb0_addr == 0) outside UI phase is never a UI
+        // redirect pass even when it binds the same depth buffer as the UI pass.
         is_ui_target =
             in.env_ui_output_width != 0 &&
             ((in.cb0_addr != 0 && in.cb0_addr == in.env_ui_color_addr) ||
              (in.cb0_addr == 0 && in.db_addr != 0 &&
+              (!in.depth_no_ui_scale_enabled || in.ui_phase_active || in.ui_phase_predicted) &&
               (in.db_addr == in.env_ui_depth_addr || in.raw_cb0_addr == in.env_ui_color_addr)));
         if (is_ui_target && in.sliced_fix_enabled && in.cb0_addr == 0 &&
             in.env_ui_guest_width != 0 && in.env_ui_guest_height != 0) {

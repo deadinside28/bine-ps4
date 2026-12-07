@@ -337,8 +337,20 @@ void ReclaimRetiredLocked(State& s) {
     }
 }
 
+[[nodiscard]] bool SurgicalReleaseEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_V2_READY_SURGICAL_RELEASE");
+    return on;
+}
+
+[[nodiscard]] u64 BindlessEpochForReady() noexcept {
+    return SurgicalReleaseEnabled() ? Bindless::TableResetEpoch() : Bindless::ReleaseEpoch();
+}
+
+constexpr u32 kMaxTrackedImageTags = 1u << 16;
+std::array<std::atomic<u32>, kMaxTrackedImageTags> g_image_last_used_sec{};
+
 void EnsureEpochLocked(State& s) {
-    const u32 bindless_ep = s.scheduler != nullptr ? u32(Bindless::ReleaseEpoch()) : 0u;
+    const u32 bindless_ep = s.scheduler != nullptr ? u32(BindlessEpochForReady()) : 0u;
     const u32 epoch = bindless_ep + 1u + s.extra_epoch_salt.load(std::memory_order_acquire);
     if (epoch == s.current_epoch.load(std::memory_order_relaxed)) {
         return;
@@ -1082,7 +1094,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     runtime.FillBuffer(created->sampler_table_buffer.get(), 0, sampler_bytes, 0u);
     runtime.FillBuffer(created->control_buffer.get(), 0, 256u, 0u);
     ReadyControlBuffer ctrl{};
-    ctrl.epoch = u32(Bindless::ReleaseEpoch()) + 1u;
+    ctrl.epoch = u32(BindlessEpochForReady()) + 1u;
     ctrl.image_set_mask = created->image_sets - 1u;
     ctrl.sampler_set_mask = created->sampler_sets - 1u;
     ctrl.zero_bda_lo = u32(created->zero_bda & 0xFFFFFFFFull);
@@ -1234,7 +1246,7 @@ bool ShouldEmitPassHostBarrier(bool discrete_gpu) noexcept {
     if (!discrete_gpu) {
         return false;
     }
-    static const bool lazy_host_barrier = !bb_env_off("BB_V2_READY_LAZY_HOST_BARRIER");
+    static const bool lazy_host_barrier = bb_env_on("BB_V2_READY_LAZY_HOST_BARRIER") != 0;
     return lazy_host_barrier ? pending : (pending || Available());
 }
 
@@ -1517,7 +1529,7 @@ bool NeedsEpochSync() noexcept {
     if (s.scheduler == nullptr) {
         return false;
     }
-    const u32 bindless_ep = u32(Bindless::ReleaseEpoch());
+    const u32 bindless_ep = u32(BindlessEpochForReady());
     const u32 expected = bindless_ep + 1u + s.extra_epoch_salt.load(std::memory_order_acquire);
     return expected != s.current_epoch.load(std::memory_order_acquire);
 }
@@ -1642,6 +1654,7 @@ ReadyRegisterResult PreRegisterImageSlot(const std::array<u32, 8>& tsharp, u32 s
         // The by-value registry keys the memo's written-target input on this tag and generation:
         // a write to another image leaves this answer alone (I1, per image).
         const u32 image_tag = s.image_tags[slot] ? s.image_tags[slot].index + 1u : 0u;
+        NoteImageTagUsed(image_tag);
         const u64 image_gen = BbResources::ReadyValues::ImageWriteGen(image_tag);
         const bool dirty = s.image_table_needs_realloc || s.table_needs_zero || s.epoch_dirty ||
                            s.dirty_image_buckets[bucket] != 0;
@@ -2249,7 +2262,40 @@ bool StageInlineBuffersBacked(std::span<const ShaderV2::DescriptorBinding> descr
     return true;
 }
 
-void NoteImageDeleted(VideoCore::ImageId image_id) {
+void NoteImageTagUsed(u32 image_tag) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return;
+    }
+    const u32 sec = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (sec == 0) {
+        return;
+    }
+    auto& slot = g_image_last_used_sec[image_tag];
+    if (slot.load(std::memory_order_relaxed) != sec) {
+        slot.store(sec, std::memory_order_relaxed);
+    }
+}
+
+bool IsImageUsedWithinSeconds(VideoCore::ImageId image_id, u64 now_sec,
+                              u64 max_age_sec) noexcept {
+    if (!image_id) {
+        return false;
+    }
+    const u32 tag = image_id.index + 1u;
+    if (tag >= kMaxTrackedImageTags) {
+        return false;
+    }
+    const u32 last = g_image_last_used_sec[tag].load(std::memory_order_relaxed);
+    return last != 0 && now_sec >= u64(last) && (now_sec - u64(last)) <= max_age_sec;
+}
+
+void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
+    if (image_id) {
+        const u32 tag = image_id.index + 1u;
+        if (tag < kMaxTrackedImageTags) {
+            g_image_last_used_sec[tag].store(0, std::memory_order_relaxed);
+        }
+    }
     if (!Available() || !image_id) {
         return;
     }
@@ -2292,8 +2338,10 @@ void NoteImageDeleted(VideoCore::ImageId image_id) {
         NoteImageIndexDeleted(image_id.index);
     }
     s.dirty_any = true;
-    s.warmup_epoch.fetch_add(1, std::memory_order_release);
-    NoteTableInvalidated(s);
+    if (!(idle_gc && SurgicalReleaseEnabled())) {
+        s.warmup_epoch.fetch_add(1, std::memory_order_release);
+        NoteTableInvalidated(s);
+    }
     UpdatePendingFlushFlagLocked(s);
 }
 
