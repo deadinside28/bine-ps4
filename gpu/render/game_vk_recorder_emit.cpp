@@ -23,7 +23,7 @@ inline bool IsProcessMainThread() noexcept {
 }
 
 inline bool WorkerSpanReadDedupEnabled() noexcept {
-    return BB_ENV_CACHED_BOOL("BB_V2_WORKER_SPAN_READ_DEDUP", true);
+    return BB_ENV_CACHED_BOOL("BB_V2_WORKER_SPAN_READ_DEDUP", false);
 }
 
 inline bool RecorderSessionPackEnabled() noexcept {
@@ -307,8 +307,8 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
         }
         const u64 chunk = va >> 16;
         const bool single_chunk = ((end - 1u) >> 16) == chunk;
-        if (single_chunk) {
-            for (u32 i = 0; i < out.root_count; ++i) {
+        if (single_chunk && out.root_count > 0) {
+            for (u32 i = out.root_count; i-- > 0;) {
                 const u64 cur_end = out.roots[i] + out.sizes[i];
                 if ((out.roots[i] >> 16) == chunk && ((cur_end - 1u) >> 16) == chunk) {
                     const u64 nb = std::min(out.roots[i], va);

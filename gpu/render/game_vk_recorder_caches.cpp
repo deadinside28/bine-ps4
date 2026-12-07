@@ -1698,6 +1698,48 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
 
 void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, BbCp::Op op,
                         SpanDeltaTracker* open_delta, DcbStream::Preamble* preamble) noexcept {
+    if (op == BbCp::Op::SetShReg && body_words > 1u &&
+        BB_ENV_CACHED_BOOL("BB_SHADOW_SH_UD_FAST", true)) {
+        const u32* body = packet + 1;
+        const u32 sh_off = body[0] & 0xFFFFu;
+        const u32 count = body_words - 1u;
+        const bool is_ps_ud = (sh_off >= 0x0Cu && sh_off + count <= 0x1Cu);
+        const bool is_vs_ud = (!is_ps_ud && sh_off >= 0x4Cu && sh_off + count <= 0x5Cu);
+        if (is_ps_ud || is_vs_ud) {
+            const u32 first_word = BbCp::Bank::Sh + sh_off;
+            const u32 base_slot = is_ps_ud ? (sh_off - 0x0Cu) : (sh_off - 0x4Cu);
+            u64& known_word = stream.known[first_word >> 6];
+            const u64 prev_known = known_word;
+            const u32 bit_shift = first_word & 63u;
+            u16 dirty_mask = 0;
+            for (u32 i = 0; i < count; ++i) {
+                const u32 word = first_word + i;
+                const u32 val = body[1u + i];
+                const u32 old_val = stream.shadow.reg_array[word];
+                stream.shadow.reg_array[word] = val;
+                if (old_val != val || (prev_known & (u64{1} << (bit_shift + i))) == 0) {
+                    dirty_mask |= u16(1u << (base_slot + i));
+                }
+                if (open_delta != nullptr) {
+                    open_delta->RecordWrite(word, val, true);
+                }
+                if (preamble != nullptr) {
+                    preamble->writes.emplace_back(word, val);
+                }
+            }
+            known_word = prev_known | (((u64{1} << count) - 1ull) << bit_shift);
+            if (dirty_mask != 0) {
+                if (is_ps_ud) {
+                    stream.dirty_flags |= DirtyFlags::kPsUd;
+                    stream.dirty_ps_ud_slots |= dirty_mask;
+                } else {
+                    stream.dirty_flags |= DirtyFlags::kVsUd;
+                    stream.dirty_vs_ud_slots |= dirty_mask;
+                }
+            }
+            return;
+        }
+    }
     if (op == BbCp::Op::ClearState) {
         stream.shadow.SetDefaults();
         stream.clear_state_seen = true;
