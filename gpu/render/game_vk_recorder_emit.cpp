@@ -282,7 +282,9 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
                             std::span<const u32> gs_ud,
                             SrtMaterialExtracted& out,
                             bool direct_mix_fast) noexcept {
-    out = {};
+    out.ok = false;
+    out.root_count = 0;
+    out.inline_hash = 0;
     const auto mix_val = [direct_mix_fast](u64 cur, u64 v) noexcept -> u64 {
         if (direct_mix_fast) {
             u64 x = cur ^ (v + 0x9E3779B97F4A7C15ull + (cur << 6) + (cur >> 2));
