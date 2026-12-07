@@ -58,7 +58,7 @@ cmake --build "$BUILD_DIR"
 # packaging/appimage.sh consumes the layout the monorepo build.sh produces: out/bb-probe,
 # out/bb-gpu-capabilities, out/gpu/libbbgpu.so and out/build-id.
 mkdir -p "$ROOT/out/gpu"
-for artifact in bb-probe bb-gpu-capabilities; do
+for artifact in bb-probe bb-gpu-capabilities sema-test; do
     [[ -f "$BUILD_DIR/$artifact" ]] && cp -f "$BUILD_DIR/$artifact" "$ROOT/out/"
 done
 [[ -f "$BUILD_DIR/libbbgpu.so" ]] && cp -f "$BUILD_DIR/libbbgpu.so" "$ROOT/out/gpu/"

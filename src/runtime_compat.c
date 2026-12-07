@@ -82,7 +82,8 @@ static ABI int32_t evf_delete(EventFlag *f) {
     f->deleted = 1;
     ++f->generation;
     const unsigned waiting = f->waiters;
-    pthread_cond_broadcast(&f->changed);
+    if (!runtime_fast_sync_enabled() || waiting > 0)
+        pthread_cond_broadcast(&f->changed);
     pthread_mutex_unlock(&f->lock);
     if (!waiting) { /* waiters free nothing; a flag deleted under them is leaked (rare) */
         pthread_cond_destroy(&f->changed);
@@ -96,7 +97,8 @@ static ABI int32_t evf_set(EventFlag *f, uint64_t bits) {
     if (!f) return KERNEL_ESRCH;
     pthread_mutex_lock(&f->lock);
     f->pattern |= bits;
-    pthread_cond_broadcast(&f->changed);
+    if (!runtime_fast_sync_enabled() || f->waiters > 0)
+        pthread_cond_broadcast(&f->changed);
     pthread_mutex_unlock(&f->lock);
     return 0;
 }
@@ -130,7 +132,8 @@ static ABI int32_t evf_wait(EventFlag *f, uint64_t bits, uint32_t mode, uint64_t
         deadline.tv_nsec = (long)(ns % 1000000000);
     }
     const uint64_t generation = f->generation;
-    const uint64_t start = runtime_wait_clock();
+    const int wait_stats = runtime_wait_stats_enabled();
+    const uint64_t start = (timeout_us || wait_stats) ? runtime_wait_clock() : 0;
     int32_t status = 0;
     ++f->waiters;
     while (!matches(f->pattern, bits, mode)) {
@@ -160,8 +163,8 @@ static ABI int32_t evf_wait(EventFlag *f, uint64_t bits, uint32_t mode, uint64_t
         pthread_mutex_destroy(&f->lock);
         free(f);
     }
-    __atomic_add_fetch(&flag_waits, 1, __ATOMIC_RELAXED);
-    runtime_wait_note(2, runtime_wait_clock() - start);
+    if (!runtime_fast_sync_enabled()) __atomic_add_fetch(&flag_waits, 1, __ATOMIC_RELAXED);
+    if (wait_stats) runtime_wait_note(2, runtime_wait_clock() - start);
     return status;
 }
 
@@ -181,7 +184,8 @@ static ABI int32_t evf_cancel(EventFlag *f, uint64_t pattern, int32_t *waiting) 
     if (waiting) *waiting = (int32_t)f->waiters;
     f->pattern = pattern;
     ++f->generation;
-    pthread_cond_broadcast(&f->changed);
+    if (!runtime_fast_sync_enabled() || f->waiters > 0)
+        pthread_cond_broadcast(&f->changed);
     pthread_mutex_unlock(&f->lock);
     return 0;
 }

@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (614)
+## Tuning (615)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -502,6 +502,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RING_DEDUP` | =1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
 | `BB_RING_MEMO` | =1/0: force on/off (default: on discrete GPUs, off integrated): a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
 | `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
+| `BB_RUNTIME_FAST_SYNC` | =0/1 (default 1): per-semaphore locks with O(1) ID lookup, per-thread cached condition variables, cached BB_TRACE_SEMA, gated sync stats counters, and waiter-gated event-flag broadcasts in PS4 sync HLE; =0 restores legacy global-lock and stats behavior |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
 | `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |

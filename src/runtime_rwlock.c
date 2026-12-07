@@ -104,8 +104,8 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
     pthread_mutex_lock(&registry_lock);
     --r->inflight; --h->pending;
     if (!e) {
-        if (writer) { h->writer=1; ++writes; }
-        else { ++h->readers; ++reads; }
+        if (writer) { h->writer=1; if (!runtime_fast_sync_enabled()) ++writes; }
+        else { ++h->readers; if (!runtime_fast_sync_enabled()) ++reads; }
     }
     prune_locked(r,h);
     pthread_mutex_unlock(&registry_lock); return error(e);
@@ -125,7 +125,7 @@ static ABI int32_t rw_unlock(Rwlock **handle) {
     while (h && !pthread_equal(h->thread,pthread_self())) h=h->next;
     if (!h || (!h->readers && !h->writer)) { pthread_mutex_unlock(&registry_lock); return error(EPERM); }
     int e=pthread_rwlock_unlock(&r->native);
-    if (!e) { if (h->writer) h->writer=0; else --h->readers; ++unlocks; }
+    if (!e) { if (h->writer) h->writer=0; else --h->readers; if (!runtime_fast_sync_enabled()) ++unlocks; }
     prune_locked(r,h);
     pthread_mutex_unlock(&registry_lock); return error(e);
 }

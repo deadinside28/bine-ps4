@@ -65,6 +65,19 @@ void runtime_wait_report(double frames);
 void runtime_guest_call_sites(uint64_t out[3]);
 /* bbport: times the game's heap asked for more memory (posix_mmap): a sign it leaks. */
 uint64_t runtime_heap_growths(void);
+/* Cached BB_RUNTIME_FAST_SYNC (default 1, =0 rollback) and BB_FRAME_STATS wait profiling. */
+extern int runtime_fast_sync_state;
+extern int runtime_wait_stats_state;
+int runtime_fast_sync_init(void);
+int runtime_wait_stats_init(void);
+static inline int runtime_fast_sync_enabled(void) {
+    int v = __atomic_load_n(&runtime_fast_sync_state, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : runtime_fast_sync_init();
+}
+static inline int runtime_wait_stats_enabled(void) {
+    int v = __atomic_load_n(&runtime_wait_stats_state, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : runtime_wait_stats_init();
+}
 static inline uint64_t runtime_wait_clock(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec; }
 const char *runtime_import_name(const char *name);
 uintptr_t runtime_rwlock_resolve(const char *name);

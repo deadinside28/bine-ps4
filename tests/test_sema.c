@@ -13,6 +13,7 @@ void runtime_restart(void) { abort(); }
 #include <string.h>
 #include <time.h>
 #include <limits.h>
+#include <stdatomic.h>
 typedef int32_t (ABI *Create)(uint32_t *,const char *,uint32_t,int32_t,int32_t,const void *);
 typedef int32_t (ABI *CountOp)(uint32_t,int32_t);
 typedef int32_t (ABI *Wait)(uint32_t,int32_t,uint32_t *);
@@ -120,6 +121,143 @@ static void cancellation(void) {
     assert(pthread_join(second,NULL)==0 && (uint32_t)b.result==0x8002000d);
     assert((uint32_t)poll_sem(id,1)==0x80020003);
 }
+typedef struct {
+    uint32_t *ids;
+    int n_sems;
+    int iters;
+    int tid;
+    atomic_int *acquired;
+} StressCtx;
+
+static void *stress_consumer(void *p) {
+    StressCtx *ctx = p;
+    for (int i = 0; i < ctx->iters; ++i) {
+        uint32_t id = ctx->ids[(i + ctx->tid) % ctx->n_sems];
+        int32_t need = (i % 7 == 0) ? 2 : 1;
+        uint32_t timeout = 5000000;
+        if (i % 5 == 0) {
+            int32_t pr = poll_sem(id, need);
+            if (pr == 0) {
+                atomic_fetch_add(ctx->acquired, need);
+                continue;
+            }
+            assert((uint32_t)pr == 0x80020010);
+        }
+        int32_t r = wait_sem(id, need, &timeout);
+        assert(r == 0);
+        atomic_fetch_add(ctx->acquired, need);
+    }
+    return NULL;
+}
+
+static void *stress_producer(void *p) {
+    StressCtx *ctx = p;
+    for (int i = 0; i < ctx->iters; ++i) {
+        uint32_t id = ctx->ids[(i + ctx->tid) % ctx->n_sems];
+        int32_t add = (i % 7 == 0) ? 2 : 1;
+        int32_t r = signal_sem(id, add);
+        assert(r == 0);
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint32_t id;
+    atomic_int *stop;
+} RaceCtx;
+
+static void *race_waiter(void *p) {
+    RaceCtx *ctx = p;
+    uint32_t timeout = 200000;
+    int32_t r = wait_sem(ctx->id, 1, &timeout);
+    assert(r == 0 || (uint32_t)r == 0x80020003 || (uint32_t)r == 0x8002000d ||
+           (uint32_t)r == 0x8002003c || (uint32_t)r == 0x80020055);
+    return NULL;
+}
+
+static void *race_hammer(void *p) {
+    RaceCtx *ctx = p;
+    while (!atomic_load(ctx->stop)) {
+        int32_t r1 = poll_sem(ctx->id, 1);
+        assert(r1 == 0 || (uint32_t)r1 == 0x80020003 || (uint32_t)r1 == 0x80020010);
+        int32_t r2 = signal_sem(ctx->id, 1);
+        assert(r2 == 0 || (uint32_t)r2 == 0x80020003 || (uint32_t)r2 == 0x80020016);
+        (void)runtime_sema_waiters(ctx->id);
+    }
+    return NULL;
+}
+
+static void stress(void) {
+    /* 1. Multi-semaphore high contention + per-thread condvar reuse across distinct semaphores. */
+    enum { N_SEMS = 16, N_PAIRS = 4, ITERS = 1000 };
+    uint32_t ids[N_SEMS];
+    for (int i = 0; i < N_SEMS; ++i) assert(create(&ids[i], "stress", 1, 0, 100000, NULL) == 0);
+    atomic_int total_acq = 0;
+    pthread_t prod[N_PAIRS], cons[N_PAIRS];
+    StressCtx pctx[N_PAIRS], cctx[N_PAIRS];
+    int expected = 0;
+    for (int i = 0; i < ITERS; ++i) expected += (i % 7 == 0) ? 2 : 1;
+    expected *= N_PAIRS;
+    for (int t = 0; t < N_PAIRS; ++t) {
+        pctx[t] = (StressCtx){ids, N_SEMS, ITERS, t, &total_acq};
+        cctx[t] = (StressCtx){ids, N_SEMS, ITERS, t, &total_acq};
+        assert(pthread_create(&cons[t], NULL, stress_consumer, &cctx[t]) == 0);
+        assert(pthread_create(&prod[t], NULL, stress_producer, &pctx[t]) == 0);
+    }
+    for (int t = 0; t < N_PAIRS; ++t) {
+        assert(pthread_join(prod[t], NULL) == 0);
+        assert(pthread_join(cons[t], NULL) == 0);
+    }
+    assert(atomic_load(&total_acq) == expected);
+    for (int i = 0; i < N_SEMS; ++i) {
+        assert(runtime_sema_waiters(ids[i]) == 0);
+        assert((uint32_t)poll_sem(ids[i], 1) == 0x80020010);
+        assert(delete_sem(ids[i]) == 0);
+    }
+
+    /* 2. Concurrent delete vs active waiters, signalers, pollers, and freelist reuse. */
+    for (int round = 0; round < 40; ++round) {
+        uint32_t id = 0;
+        assert(create(&id, "race", 1, 0, 100, NULL) == 0);
+        atomic_int stop = 0;
+        RaceCtx rctx = {id, &stop};
+        pthread_t w[4], h[2];
+        for (int i = 0; i < 4; ++i) assert(pthread_create(&w[i], NULL, race_waiter, &rctx) == 0);
+        for (int i = 0; i < 2; ++i) assert(pthread_create(&h[i], NULL, race_hammer, &rctx) == 0);
+        if (round % 3 == 0) {
+            int32_t n = 0;
+            (void)cancel_sem(id, 0, &n);
+        }
+        assert(delete_sem(id) == 0);
+        /* Immediately create & delete another semaphore to stress freelist reuse while hammers finish. */
+        uint32_t id2 = 0;
+        assert(create(&id2, "reuse", 1, 1, 1, NULL) == 0 && id2 != id);
+        assert(poll_sem(id2, 1) == 0);
+        assert(delete_sem(id2) == 0);
+        atomic_store(&stop, 1);
+        for (int i = 0; i < 4; ++i) assert(pthread_join(w[i], NULL) == 0);
+        for (int i = 0; i < 2; ++i) assert(pthread_join(h[i], NULL) == 0);
+    }
+
+    /* 3. Overflow IDs (>= 4096) path. */
+    uint32_t last_id = 0;
+    for (int i = 0; i < 4100; ++i) {
+        uint32_t id = 0;
+        assert(create(&id, "ovf", 1, 0, 4, NULL) == 0);
+        if (i < 4099) assert(delete_sem(id) == 0);
+        else last_id = id;
+    }
+    assert(last_id >= 4096);
+    Task ov = {last_id, 2, 99, 5000000};
+    pthread_t ovt;
+    assert(pthread_create(&ovt, NULL, waiter, &ov) == 0);
+    enrolled(last_id, 1);
+    assert(signal_sem(last_id, 2) == 0);
+    assert(pthread_join(ovt, NULL) == 0 && ov.result == 0);
+    assert(delete_sem(last_id) == 0);
+    assert((uint32_t)poll_sem(last_id, 1) == 0x80020003);
+}
+
 int main(int argc,char **argv) {
     setup();
     if (argc>1 && !strcmp(argv[1],"--priority")) {
@@ -133,6 +271,7 @@ int main(int argc,char **argv) {
     }
     if (argc>1 && !strcmp(argv[1],"--concurrency")) concurrency();
     else if (argc>1 && !strcmp(argv[1],"--cancel-delete")) cancellation();
+    else if (argc>1 && !strcmp(argv[1],"--stress")) stress();
     else lifecycle();
     puts("PASS: semaphore contracts");
     return 0;
