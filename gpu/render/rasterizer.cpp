@@ -322,6 +322,7 @@ Rasterizer::~Rasterizer() {
     GameVkDirect::RecorderShutdown();
     primary_fixup_pool.Shutdown();
     V2ReadyCeRing::Shutdown();
+    pipeline_cache.StopGplBackgroundTasks();
     V2Ready::Shutdown();
 }
 

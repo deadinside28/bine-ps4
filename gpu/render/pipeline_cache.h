@@ -222,6 +222,7 @@ public:
     explicit PipelineCache(const Instance& bine_instance, Scheduler& bine_scheduler,
                            BbCp::CommandProcessor* bine_liverpool, u32 bine_sparsePageShift);
     ~PipelineCache();
+    void StopGplBackgroundTasks();
 
     /// Preloads the pipeline cache on disk: after the object motion buffers exist (their
     /// addresses decide whether cached motion shaders are valid).
@@ -620,7 +621,6 @@ private:
     std::jthread gpl_flusher_thread;
     void RunStartupGplPrecompile();
     void StartGplStateFlusher();
-    void StopGplBackgroundTasks();
     Shader::Profile profile{};
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     std::function<void(VAddr, u64)> program_memory_sync;

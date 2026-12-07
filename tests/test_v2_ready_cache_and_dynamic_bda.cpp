@@ -160,6 +160,48 @@ void TestReadyModuleCacheRoundTrip() {
            "Non-Ready V2Module round-trip succeeds");
     Expect(!parsed_non_ready.ready, "Non-Ready V2Module keeps ready == false");
     Expect(parsed_non_ready.ready_resources.empty(), "Non-Ready V2Module has no ready_resources");
+
+    // Negative cases: corrupt/out-of-bounds ready_nested_srts must be rejected.
+    {
+        auto bad_count = ready_meta;
+        bad_count.ready_nested_srts.assign(9, Vulkan::ShaderV2::ReadyNestedSrtSpan{4, 64, 256});
+        auto bad_bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
+            info, u32(Shader::SwStage::Fragment), stage_state, spirv, descriptors, interp, motion,
+            false, true, upscale, false, 0, false, &bad_count);
+        Vulkan::PipelineStore::V2Module parsed_bad{};
+        Expect(!Vulkan::PipelineStore::ParseShaderV2Module(std::move(bad_bytes), parsed_bad),
+               "Reject ready_nested_srts with size > 8");
+    }
+    {
+        auto bad_root = ready_meta;
+        bad_root.ready_nested_srts = {Vulkan::ShaderV2::ReadyNestedSrtSpan{15, 64, 256}};
+        auto bad_bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
+            info, u32(Shader::SwStage::Fragment), stage_state, spirv, descriptors, interp, motion,
+            false, true, upscale, false, 0, false, &bad_root);
+        Vulkan::PipelineStore::V2Module parsed_bad{};
+        Expect(!Vulkan::PipelineStore::ParseShaderV2Module(std::move(bad_bytes), parsed_bad),
+               "Reject ready_nested_srts with root >= 15");
+    }
+    {
+        auto bad_offset = ready_meta;
+        bad_offset.ready_nested_srts = {Vulkan::ShaderV2::ReadyNestedSrtSpan{4, 4089, 256}};
+        auto bad_bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
+            info, u32(Shader::SwStage::Fragment), stage_state, spirv, descriptors, interp, motion,
+            false, true, upscale, false, 0, false, &bad_offset);
+        Vulkan::PipelineStore::V2Module parsed_bad{};
+        Expect(!Vulkan::PipelineStore::ParseShaderV2Module(std::move(bad_bytes), parsed_bad),
+               "Reject ready_nested_srts with ptr_offset + 8 > 4096");
+    }
+    {
+        auto bad_size = ready_meta;
+        bad_size.ready_nested_srts = {Vulkan::ShaderV2::ReadyNestedSrtSpan{4, 64, 4097}};
+        auto bad_bytes = Vulkan::PipelineStore::SerializeShaderV2Module(
+            info, u32(Shader::SwStage::Fragment), stage_state, spirv, descriptors, interp, motion,
+            false, true, upscale, false, 0, false, &bad_size);
+        Vulkan::PipelineStore::V2Module parsed_bad{};
+        Expect(!Vulkan::PipelineStore::ParseShaderV2Module(std::move(bad_bytes), parsed_bad),
+               "Reject ready_nested_srts with bytes > 4096");
+    }
 }
 
 void TestReadyDynamicBdaGraphics() {

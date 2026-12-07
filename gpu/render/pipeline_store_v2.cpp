@@ -228,6 +228,14 @@ bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
         module.ready_force_degamma = force_degamma != 0;
         module.ready_scene_mip_bias = scene_mip_bias != 0;
         reader.Read(module.ready_nested_srts);
+        if (module.ready_nested_srts.size() > 8) {
+            return false;
+        }
+        for (const ShaderV2::ReadyNestedSrtSpan& span : module.ready_nested_srts) {
+            if (span.root >= 15 || span.ptr_offset > 4088u || span.bytes > 4096u) {
+                return false;
+            }
+        }
         reader.Read(module.ready_resources);
         for (const ShaderV2::ReadyResourceSlot& slot : module.ready_resources) {
             if (slot.bindless_kind >= Shader::AbiV2::BindlessImageKindCount ||

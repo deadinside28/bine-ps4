@@ -132,7 +132,8 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(!bb_env_off("BB_V2_READY_PS_EXT_INDICES")) << 42) |
                       (u64(ShaderV2::ReadyDynamicBdaWanted()) << 43) |
                       (u64(PassParamsBdaUsable()) << 44) |
-                      (u64(UpscalerHints::SmartMipBias()) << 45);
+                      (u64(UpscalerHints::SmartMipBias()) << 45) |
+                      (u64(bb_env_on("BB_V2_READY_TYPED") != 0) << 46);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 
