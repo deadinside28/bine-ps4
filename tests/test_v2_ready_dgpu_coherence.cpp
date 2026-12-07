@@ -38,6 +38,16 @@ int main() {
     Vulkan::V2Ready::SetDefaultFlatOnlyAllowedForTest(-1);
     expect(!Vulkan::V2Ready::DefaultFlatOnlyAllowed(), "cleared test override restores the device class");
 
+    // BB_V2_READY_DGPU_FLAT_ONLY: split-range detector starts clear and latches once triggered.
+    Vulkan::V2Ready::ResetDgpuSplitFlatForTest();
+    expect(!Vulkan::V2Ready::DgpuSplitFlatSeen(), "dGPU split-flat detector starts clear");
+    expect(Vulkan::V2Ready::DgpuSplitFlatCount() == 0, "dGPU split-flat count starts at 0");
+    Vulkan::V2Ready::NoteDgpuSplitFlat();
+    expect(Vulkan::V2Ready::DgpuSplitFlatSeen(), "NoteDgpuSplitFlat latches fallback flag");
+    expect(Vulkan::V2Ready::DgpuSplitFlatCount() == 1, "NoteDgpuSplitFlat increments counter");
+    Vulkan::V2Ready::ResetDgpuSplitFlatForTest();
+    expect(!Vulkan::V2Ready::DgpuSplitFlatSeen(), "ResetDgpuSplitFlatForTest clears fallback flag");
+
     // A pass on a discrete GPU emits a host barrier only after a host write was noted, exactly
     // once; the integrated path never records one but still consumes the flag.
     expect(!Vulkan::V2Ready::ShouldEmitPassHostBarrier(true), "no host write: no discrete barrier");

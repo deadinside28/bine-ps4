@@ -1218,6 +1218,8 @@ namespace {
 std::atomic<int> g_flat_roots_usable_test_override{-1};
 std::atomic<bool> g_device_integrated{true};
 std::atomic<int> g_flat_only_allowed_test_override{-1};
+std::atomic<bool> g_dgpu_split_flat_seen{false};
+std::atomic<u64> g_dgpu_split_flat_count{0};
 std::atomic<bool> g_host_writes_pending{false};
 } // namespace
 
@@ -1235,6 +1237,29 @@ bool DefaultFlatOnlyAllowed() noexcept {
         return ov != 0;
     }
     return g_device_integrated.load(std::memory_order_acquire);
+}
+
+bool DgpuSplitFlatSeen() noexcept {
+    return g_dgpu_split_flat_seen.load(std::memory_order_acquire);
+}
+
+u64 DgpuSplitFlatCount() noexcept {
+    return g_dgpu_split_flat_count.load(std::memory_order_relaxed);
+}
+
+void NoteDgpuSplitFlat() noexcept {
+    g_dgpu_split_flat_count.fetch_add(1, std::memory_order_relaxed);
+    if (!g_dgpu_split_flat_seen.exchange(true, std::memory_order_acq_rel)) {
+        if (Available()) {
+            state->invalidation_epoch.fetch_add(1, std::memory_order_release);
+            state->warmup_epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+
+void ResetDgpuSplitFlatForTest() noexcept {
+    g_dgpu_split_flat_seen.store(false, std::memory_order_release);
+    g_dgpu_split_flat_count.store(0, std::memory_order_relaxed);
 }
 
 void NoteHostWrite() noexcept {

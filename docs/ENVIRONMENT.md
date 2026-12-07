@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (611)
+## Tuning (613)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -175,6 +175,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CPU_DECK_OPT` | =0: off (default 1): enable Steam Deck CPU/TDP optimization pack (submit coalescing, zero VkRecorder spin and 1 thread on <=8 cores, compact DrawCache, per-stream counters, reduced getrusage/WaitRegMem lock, compute SH span continuity, lock-free host_prepped, hash skip) |
 | `BB_CP_COND_EXEC_LEGACY` | =1: read every COND_EXEC with the old 3-body-dword layout (the 4-dword CIK form is read by default) |
 | `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
+| `BB_CP_FAST_LOOP_OPT` | =0/1 (default 1): hoist process-constant GameVkDirect/shadow/verify checks out of the inner PM4 packet loops in RunFastPackets and RunGraphics and skip RunCommands when the command queue is empty; =0 restores per-packet checks |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEDUP_SET0` | =1 (default 0): compare non-empty set-0 push descriptor writes against the previous draw in the same render pass |
@@ -606,6 +607,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_CPU_DIRTY_NOTIFY` | =0/1 (default 1): notify V2Ready::NoteImageModified when TextureCache::InvalidateMemory marks an image CpuDirty so CPU-updated textures (such as font glyph atlases) refresh immediately on the V2Ready/D1 path; =0 restores legacy delayed refresh |
 | `BB_V2_READY_DCC_FIX` | =0/1/auto (default auto: 1 when BB_IMAGE_DCC_RT=1, else 0): flush queued image layout/DCC barriers in V2Ready::PreparePass, PublishReadySubmissionInOrder, and FlushPendingGameVkSpans, notify V2Ready/MaterialMemo on EnsureBackingUsage/SetBackingSamples, track non-read-only Runtime::Transit layouts as written targets, match FSR 3 GENERIC_READ color layouts to SHADER_READ_ONLY_OPTIMAL, and include attachment writes in TransitionRequired; =1 forces on, =0 restores legacy transitions |
 | `BB_V2_READY_DEFER_ACTIVE_TARGETS` | =0 (default 1): keep written render-target image IDs queued while BindingState().is_target is active so PublishReadyResources skips no-op re-publications until the target is no longer active |
+| `BB_V2_READY_DGPU_FLAT_ONLY` | =0/1 (default 1 with BB_GAME_VK_DIRECT && !verify): enable BB_V2_READY_FLAT_ONLY automatically on discrete GPUs with dynamic fallback to flat_only=0 if ResolveExact observes a real mixed/split 64 KiB VRAM mirror range; =0 keeps the page-table fallback arm on discrete GPUs |
 | `BB_V2_READY_DRAW_POOL` | =shadow (default off): dry run of the Ready draw pool (stage 2b-2a); the libGnm record builds a RecordedPass per pass (signature, start, ordered draws with the GraphicsPipelineKey of the admission slot and the draw arguments), a read-only PipelineCache lookup resolves each key without compiling or waiting, and stage B's pipeline pointer is joined per packet/submission stamp; reports the share of whole passes in the pool's future class, the pipeline-pointer match and the producer/search cost; writes no commands (also turns the Ready pass/key capture on) |
 | `BB_V2_READY_ENTRY_CACHE` | =0/1 (default 1): precomputed per-Pipeline ReadyReadPlan (deduplicated vertex attributes and non-image descriptors), batch-local mapped-page cache, and 64 KiB coarse filter with exact ring tail verification in V2ReadyReads; =0 falls back to uncached ForEachEntryRead and 3-tier Ranges |
 | `BB_V2_READY_FINE_RING_LAZY` | =0 (default 1): after initial fine_ring warmup, publish V2ReadyReads fine_ring entries only when NewestOver slow-path recently demanded sub-chunk refinement (falling back conservatively to 64 KiB chunk_newest otherwise); =0 always publishes every read span into fine_ring |

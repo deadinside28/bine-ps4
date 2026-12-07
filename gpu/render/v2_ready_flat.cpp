@@ -230,7 +230,7 @@ ResolveKey CurrentKey(VideoCore::BufferCache& buffer_cache) noexcept {
 }
 
 /// The device address of [va, va + size) when one source holds it whole; 0 otherwise.
-u64 ResolveExact(VAddr va, u64 size) noexcept {
+u64 ResolveExact(VAddr va, u64 size, bool is_exact_request = false) noexcept {
     const BbLayer::Resolution resolution = BbLayer::GpuMemory::Get().Resolve(va, size);
     if (resolution.kind == BbLayer::Resolution::Kind::Mirror) {
         // Resolve's span points into the layer's mirror map; another thread may merge or drop
@@ -252,6 +252,9 @@ u64 ResolveExact(VAddr va, u64 size) noexcept {
             }
             return mirror->device_address + (va - mirror->base);
         }
+        if (is_exact_request && !V2Ready::DefaultFlatOnlyAllowed()) {
+            V2Ready::NoteDgpuSplitFlat();
+        }
         return 0;
     }
     if (resolution.kind == BbLayer::Resolution::Kind::InPlace &&
@@ -259,6 +262,10 @@ u64 ResolveExact(VAddr va, u64 size) noexcept {
         // A guest source stays allocated when its owner goes (RemoveGuestSource keeps the record),
         // so its device address is safe to read from the span.
         return resolution.span.source->device_address + resolution.span.offset;
+    }
+    if (is_exact_request && resolution.kind == BbLayer::Resolution::Kind::Mixed &&
+        !V2Ready::DefaultFlatOnlyAllowed()) {
+        V2Ready::NoteDgpuSplitFlat();
     }
     return 0;
 }
@@ -327,7 +334,7 @@ u64 ResolveBda(RowContext& ctx, VAddr va, u64 size) noexcept {
             }
         }
     }
-    bda = ResolveExact(va, size);
+    bda = ResolveExact(va, size, /*is_exact_request=*/true);
     CacheStore(cache, index, ctx.key, va, va + size, bda);
     return bda;
 }

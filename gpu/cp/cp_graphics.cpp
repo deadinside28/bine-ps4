@@ -492,6 +492,11 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         work.waiting_at = nullptr;
     }
     const bool hash = rasterizer && BinePs4::Render()->draw_prep_enabled(rasterizer) != 0;
+    static const bool cp_fast_loop_opt = !bb_env_off("BB_CP_FAST_LOOP_OPT");
+    const bool gvd_verify_mode =
+        !cp_fast_loop_opt || (BinePs4::GameVk()->verify_mode() != 0);
+    const bool reg_obs_shadow = !cp_fast_loop_opt || BbGnmShadow::Enabled();
+    const bool reg_obs_verify = !cp_fast_loop_opt || BbGnmVerify::Enabled();
     bool any = false;
 
     // Verify mode: the regular path's results, and the values before the packet (to restore).
@@ -607,9 +612,15 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         }
         if (count != 0) {
             fast_write(index, values, count);
-            const u64 pkt_guest = GuestPacket(level, packet);
-            BbGnmShadow::NoteRegisterPacket(index, count, pkt_guest);
-            BbGnmVerify::OnRegisterPacket(index, values, count, pkt_guest);
+            if (reg_obs_shadow || reg_obs_verify) {
+                const u64 pkt_guest = GuestPacket(level, packet);
+                if (reg_obs_shadow) {
+                    BbGnmShadow::NoteRegisterPacket(index, count, pkt_guest);
+                }
+                if (reg_obs_verify) {
+                    BbGnmVerify::OnRegisterPacket(index, values, count, pkt_guest);
+                }
+            }
         }
         if (hash) {
             gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum, packet, body_words + 1);
@@ -627,7 +638,7 @@ bool CommandProcessor::FastPackets(Work& work, Level& level, CpFastPath mode) {
         // span under verification also needs the regular walk: it owns the end pointer the verifier
         // compares against, and FastPackets must not step past it.
         if (num_commands.load(std::memory_order_relaxed) != 0 || at == work.waiting_at ||
-            BinePs4::GameVk()->verify_armed() != 0) {
+            (gvd_verify_mode && BinePs4::GameVk()->verify_armed() != 0)) {
             break;
         }
         const u32 header = *at;
@@ -1666,6 +1677,10 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
     // at a PM4 packet boundary (every 16 packets: a clock read per packet would cost more than the
     // gate saves). Off: one cached-flag check per submission.
     static const bool stream_submit = bb_env_on("BB_STREAM_SUBMIT");
+    static const bool cp_fast_loop_opt = !bb_env_off("BB_CP_FAST_LOOP_OPT");
+    const bool gvd_enabled = BinePs4::GameVk()->enabled() != 0;
+    const bool gvd_verify_mode = BinePs4::GameVk()->verify_mode() != 0;
+    const bool gvd_range_skip = BinePs4::GameVk()->range_skip_enabled() != 0;
     u32 stream_packets = 0;
     while (!walk.Done()) {
         if (stream_submit && rasterizer != nullptr && ++stream_packets >= 16) {
@@ -1676,12 +1691,15 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
                 BinePs4::Render()->rasterizer_stream_submit_at_boundary(rasterizer);
             }
         }
-        if (num_commands.load(std::memory_order_relaxed) != 0 && rasterizer != nullptr) {
+        const bool has_commands = num_commands.load(std::memory_order_relaxed) != 0;
+        if (has_commands && rasterizer != nullptr) {
             // The queue's commands may render, copy or wait for the GPU: a pending run of
             // recorded spans executes before them.
             BinePs4::Render()->rasterizer_flush_pending_game_vk_spans(rasterizer, 0);
         }
-        RunCommands();
+        if (!cp_fast_loop_opt || has_commands) {
+            RunCommands();
+        }
         BINE_PS4_SECTION(CParse);
         Level& level = walk.levels[walk.top];
         if (!level.entered) {
@@ -1699,17 +1717,22 @@ CommandProcessor::Status CommandProcessor::RunGraphicsImpl(Work& work) {
             --walk.top;
             continue;
         }
-        if (BinePs4::GameVk()->verify_mode() != 0) {
+        const bool verify_mode =
+            cp_fast_loop_opt ? gvd_verify_mode : (BinePs4::GameVk()->verify_mode() != 0);
+        if (verify_mode) {
             // The skipped span's packets are walked normally in verify mode; the walk reaching
             // its end must leave the registers the recorder predicted.
             BinePs4::GameVk()->verify_check(level.at, regs.reg_array.data(),
                                              Gcn::Regs::NumRegs);
         }
-        if (BinePs4::GameVk()->enabled() != 0 && work.waiting_at != level.at &&
-            BinePs4::GameVk()->verify_armed() == 0 && !(work.copy && work.copy->repaired)) {
+        const bool direct_on =
+            cp_fast_loop_opt ? gvd_enabled : (BinePs4::GameVk()->enabled() != 0);
+        if (direct_on && work.waiting_at != level.at &&
+            (!verify_mode || BinePs4::GameVk()->verify_armed() == 0) &&
+            !(work.copy && work.copy->repaired)) {
             const u32 hdr_type = level.at[0] >> 30;
-            const bool range_skip = BinePs4::GameVk()->range_skip_enabled() != 0;
-            const bool verify_mode = BinePs4::GameVk()->verify_mode() != 0;
+            const bool range_skip =
+                cp_fast_loop_opt ? gvd_range_skip : (BinePs4::GameVk()->range_skip_enabled() != 0);
             const bool on_primary = (level.depth == 0 && level.begin == work.dcb.data());
             bool try_span = false;
             if (range_skip && (on_primary || verify_mode)) {
