@@ -405,6 +405,7 @@ struct RecordedSpan {
     bool inputs_omitted = false;
     u64 host_inv_epoch = 0;
     u64 host_resolve_snapshot = 0;
+    u64 host_rebind_gen = 0;
     bool any_depth_write = false;
     bool any_stencil_test = false;
     bool any_stencil_write = false;
@@ -530,6 +531,7 @@ struct RecordedSpan {
         inputs_omitted = false;
         host_inv_epoch = 0;
         host_resolve_snapshot = 0;
+        host_rebind_gen = 0;
         any_depth_write = false;
         any_stencil_test = false;
         any_stencil_write = false;
@@ -713,6 +715,14 @@ void CollectPublishedPrepChunks(const PrepChunkPool& pool,
 [[nodiscard]] bool TemplateExtEnabled() noexcept;
 void NoteSpanNegCacheReject(u64 sig) noexcept;
 void NoteSpanNegCacheSuccess(u64 sig) noexcept;
+
+/// BB_GAME_VK_DIRECT_OMITTED_REPREP: when a host-prepped span with `inputs_omitted` sees a
+/// changed `ResolveSnapshot` (e.g. an unrelated LayerDemote/LayerPromote during 3D warmup or
+/// area streaming) while `invalidation_epoch` and `ImageRebindGeneration` still hold, re-resolve
+/// only its flat buffer BDAs in place on `bb:GpuComm` so the pre-recorded secondary executes in D1
+/// instead of falling back to inline.
+[[nodiscard]] bool TryReprepOmittedSpan(RecordedSpan& span, VideoCore::BufferCache& buffer_cache,
+                                        u64 live_inv, u64 live_snap) noexcept;
 [[nodiscard]] RecordedSpan* AcquireHeapSpan() noexcept;
 void RecycleHeapSpan(RecordedSpan* span) noexcept;
 /// Whether a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change no longer break a

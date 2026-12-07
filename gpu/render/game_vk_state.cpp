@@ -951,7 +951,16 @@ bool ClipSpaceAffectsDynamicState(const Gcn::Regs& regs, bool exec_hash_ext) noe
 } // namespace
 
 bool DynHashActiveOnlyEnabled() noexcept {
-    return !bb_env_off("BB_DYN_HASH_ACTIVE_ONLY");
+    static std::atomic<u64> cache{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 tag = (u64(ep) << 1) | 1ull;
+    const u64 cur = cache.load(std::memory_order_relaxed);
+    if ((cur & ~0x8000000000000000ull) == tag) {
+        return (cur & 0x8000000000000000ull) != 0;
+    }
+    const bool on = !bb_env_off("BB_DYN_HASH_ACTIVE_ONLY");
+    cache.store(tag | (on ? 0x8000000000000000ull : 0ull), std::memory_order_relaxed);
+    return on;
 }
 
 namespace {

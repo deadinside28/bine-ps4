@@ -1804,10 +1804,13 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const vk::DescriptorSet set1 = Bindless::Available() ? Bindless::Set() : vk::DescriptorSet{};
     // Read the masks fresh after PreparePass may have published a grown table: the rows the
     // secondary reads were hashed with the span's masks, and a changed mask makes them stale.
+    const u64 post_prep_snap = span.inputs_omitted ? V2Ready::ResolveSnapshot(buffer_cache) : 0ull;
     const bool omitted_inputs_stale =
         span.inputs_omitted &&
         (span.host_inv_epoch != live_inv_epoch ||
-         span.host_resolve_snapshot != V2Ready::ResolveSnapshot(buffer_cache));
+         (span.host_resolve_snapshot != post_prep_snap &&
+          !GameVkDirect::TryReprepOmittedSpan(span, buffer_cache, live_inv_epoch,
+                                              post_prep_snap)));
     if (!V2Ready::Available() || omitted_inputs_stale ||
         span.table_epoch != V2Ready::PublishedEpoch() ||
         span.table_masks != V2Ready::PublishedTableMasks() || !set1 || !span.set1 ||

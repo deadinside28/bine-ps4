@@ -584,6 +584,7 @@ struct State {
     std::unique_ptr<FineSpan[]> fine_ring = std::make_unique<FineSpan[]>(kFineRingSize);
     std::atomic<u64> fine_head{0};
     std::atomic<u64> evicted_fine_tick{0};
+    std::atomic<u64> fine_demand_until{0};
 
     std::atomic<u64>* EnsureChunkTable() noexcept {
         std::call_once(chunk_table_once, [this]() noexcept {
@@ -654,9 +655,9 @@ inline void ComputeVSharpByteSpan(const u32* words, VAddr& out_base, u64& out_si
 /// Heap-allocated per-thread 16-slot `(chunk, tick)` filter + 32-slot fine-span dedup + mapped cache.
 /// TLS footprint: 8 bytes (`unique_ptr` pointer).
 struct ChunkNoteThreadFilter {
-    static constexpr size_t kChunkCacheSize = 512;
-    static constexpr size_t kSpanCacheSize = 512;
-    static constexpr size_t kDrawCacheSize = 8;
+    static constexpr size_t kChunkCacheSize = 1024;
+    static constexpr size_t kSpanCacheSize = 2048;
+    static constexpr size_t kDrawCacheSize = 64;
 
     struct ChunkSlot {
         u64 chunk = ~0ull;
@@ -680,6 +681,7 @@ struct ChunkNoteThreadFilter {
     std::array<SpanSlot, kSpanCacheSize> spans{};
     std::array<DrawSlot, kDrawCacheSize> draw_cache{};
     State::BatchMappedCache mapped_cache{};
+    u64 known_evicted_fine_tick = 0;
     const Pipeline* last_pipeline = nullptr;
     u64 last_tick = 0;
     u64 last_cpu_epoch = 0;
@@ -698,6 +700,7 @@ struct ChunkNoteThreadFilter {
         for (auto& d : draw_cache) {
             d = DrawSlot{};
         }
+        known_evicted_fine_tick = 0;
         last_pipeline = nullptr;
         last_tick = 0;
     }
@@ -713,6 +716,11 @@ struct BatchNoteCounters {
 
 [[nodiscard]] bool NoteBatchOptEnabled() noexcept {
     static const bool on = !bb_env_off("BB_V2_READY_NOTE_BATCH_OPT");
+    return on;
+}
+
+[[nodiscard]] bool FineRingLazyEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_V2_READY_FINE_RING_LAZY");
     return on;
 }
 
@@ -741,31 +749,49 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
         return false;
     }
 
-    // Deduplicate fine-span publication per `(address, bytes, tick)` on this thread:
-    const size_t span_mask =
-        NoteBatchOptEnabled() ? (ChunkNoteThreadFilter::kSpanCacheSize - 1u) : 127u;
-    const size_t sp_idx =
-        static_cast<size_t>(((address >> 4) ^ (address >> 16) ^ bytes) & span_mask);
-    auto& sp_slot = flt.spans[sp_idx];
-    if (sp_slot.tick != tick || sp_slot.addr != address || sp_slot.size != bytes) {
-        sp_slot = {address, bytes, tick};
-        const u64 fidx = s.fine_head.fetch_add(1ull, std::memory_order_relaxed);
-        auto& fe = s.fine_ring[fidx & (State::kFineRingSize - 1ull)];
-        if (fidx >= State::kFineRingSize) {
-            const u64 old_tick = fe.tick.load(std::memory_order_relaxed);
-            if (old_tick != 0ull) {
-                RaiseAtomicMaxRelease(s.evicted_fine_tick, old_tick);
+    // Deduplicate fine-span publication per `(address, bytes, tick)` on this thread.
+    // When `BB_V2_READY_FINE_RING_LAZY=1`, skip high-rate `fine_ring` publication once the ring
+    // has warmed up unless a recent `NewestOver` slow path actually demanded sub-chunk refinement.
+    const bool batch_opt = NoteBatchOptEnabled();
+    const bool want_fine =
+        !FineRingLazyEnabled() ||
+        tick <= s.fine_demand_until.load(std::memory_order_relaxed) ||
+        s.fine_head.load(std::memory_order_relaxed) < (State::kFineRingSize / 4u);
+    if (want_fine) {
+        const size_t span_mask =
+            batch_opt ? (ChunkNoteThreadFilter::kSpanCacheSize - 1u) : 127u;
+        const size_t sp_idx =
+            static_cast<size_t>(((address >> 4) ^ (address >> 16) ^ bytes) & span_mask);
+        auto& sp_slot = flt.spans[sp_idx];
+        if (sp_slot.tick == tick && sp_slot.addr == address && sp_slot.size == bytes) {
+            if (batch_opt) {
+                // Both fine_ring and chunk table [c0..c1] were already published for this (addr, bytes, tick).
+                return true;
             }
+        } else {
+            sp_slot = {address, bytes, tick};
+            const u64 fidx = s.fine_head.fetch_add(1ull, std::memory_order_relaxed);
+            auto& fe = s.fine_ring[fidx & (State::kFineRingSize - 1ull)];
+            if (fidx >= State::kFineRingSize) {
+                const u64 old_tick = fe.tick.load(std::memory_order_relaxed);
+                if (old_tick > flt.known_evicted_fine_tick) {
+                    RaiseAtomicMaxRelease(s.evicted_fine_tick, old_tick);
+                    flt.known_evicted_fine_tick = old_tick;
+                }
+            }
+            // Temporarily mark slot invalid (`tick = 0`) while writing `(addr, size)`, then publish `tick`:
+            fe.tick.store(0ull, std::memory_order_relaxed);
+            fe.addr.store(address, std::memory_order_relaxed);
+            fe.size.store(bytes, std::memory_order_relaxed);
+            fe.tick.store(tick, std::memory_order_release);
         }
-        // Temporarily mark slot invalid (`tick = 0`) while writing `(addr, size)`, then publish `tick`:
-        fe.tick.store(0ull, std::memory_order_relaxed);
-        fe.addr.store(address, std::memory_order_relaxed);
-        fe.size.store(bytes, std::memory_order_relaxed);
-        fe.tick.store(tick, std::memory_order_release);
+    } else if (tick > flt.known_evicted_fine_tick) {
+        RaiseAtomicMaxRelease(s.evicted_fine_tick, tick);
+        flt.known_evicted_fine_tick = tick;
     }
 
     const size_t chunk_mask =
-        NoteBatchOptEnabled() ? (ChunkNoteThreadFilter::kChunkCacheSize - 1u) : 63u;
+        batch_opt ? (ChunkNoteThreadFilter::kChunkCacheSize - 1u) : 63u;
     const u64 c0 = address >> State::kChunkShift;
     const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
     for (u64 c = c0; c <= c1; ++c) {
@@ -856,6 +882,9 @@ u64 NewestOverChunkTicksCore(State& s, u64 known_done, u64 (*refresh_fn)(void*) 
 
     // Refine `chunk_newest` against `fine_ring` if no active fine entry was evicted, eliminating
     // false waits on unrelated neighbor writes sharing the same 64 KiB chunk.
+    if (FineRingLazyEnabled()) {
+        RaiseAtomicMaxRelease(s.fine_demand_until, chunk_newest + 128ull);
+    }
     u64 refined_chunk = chunk_newest;
     if (s.evicted_fine_tick.load(std::memory_order_acquire) <= refreshed_done) {
         const u64 fhead = s.fine_head.load(std::memory_order_acquire);
@@ -1410,10 +1439,11 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
                             BatchNoteCounters* batch = nullptr) {
     const bool batch_opt = NoteBatchOptEnabled();
     const bool multi_stage = pipeline.IsMultiStageReady();
+    const size_t d_idx = ((reinterpret_cast<uintptr_t>(&pipeline) >> 6) ^
+                          static_cast<size_t>(vs_ud[0]) ^ static_cast<size_t>(ps_ud[0])) &
+                         (ChunkNoteThreadFilter::kDrawCacheSize - 1u);
     if (!multi_stage) {
         if (batch_opt) {
-            const size_t d_idx = (reinterpret_cast<uintptr_t>(&pipeline) >> 6) &
-                                 (ChunkNoteThreadFilter::kDrawCacheSize - 1u);
             const auto& ds = flt.draw_cache[d_idx];
             if (ds.pipeline == &pipeline && ds.tick == tick && ds.cpu_epoch == cpu_epoch &&
                 ds.inc_vi == include_vertex_inputs && ds.ce_mask == ce_redirected_mask &&
@@ -1427,8 +1457,11 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
             return;
         }
     }
-    std::array<std::array<u32, 16>, 3> aux_ud{};
+    static constexpr std::array<std::array<u32, 16>, 3> kEmptyAuxUd{};
+    std::array<std::array<u32, 16>, 3> aux_ud_storage;
+    const std::array<std::array<u32, 16>, 3>* aux_ud_ptr = &kEmptyAuxUd;
     if (multi_stage) {
+        aux_ud_storage = {};
         constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
             {Shader::SwStage::TessellationControl, 0u},
             {Shader::SwStage::TessellationEval, 1u},
@@ -1437,11 +1470,13 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
         for (const auto& [sw, aux] : kAuxMap) {
             if (const Shader::Info* st = pipeline.GetStages()[u32(sw)]) {
                 const auto src = st->UserData();
-                std::copy_n(src.begin(), std::min(aux_ud[aux].size(), src.size()),
-                            aux_ud[aux].begin());
+                std::copy_n(src.begin(), std::min(aux_ud_storage[aux].size(), src.size()),
+                            aux_ud_storage[aux].begin());
             }
         }
+        aux_ud_ptr = &aux_ud_storage;
     }
+    const auto& aux_ud = *aux_ud_ptr;
     if (batch != nullptr) {
         ++batch->resolved;
     } else {
@@ -1478,8 +1513,6 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
         }
         RaiseUnknown(s, tick);
         if (batch_opt && !multi_stage) {
-            const size_t d_idx = (reinterpret_cast<uintptr_t>(&pipeline) >> 6) &
-                                 (ChunkNoteThreadFilter::kDrawCacheSize - 1u);
             flt.draw_cache[d_idx].pipeline = nullptr;
         } else {
             flt.last_pipeline = nullptr;
@@ -1494,8 +1527,6 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
         }
         if (!multi_stage) {
             if (batch_opt) {
-                const size_t d_idx = (reinterpret_cast<uintptr_t>(&pipeline) >> 6) &
-                                     (ChunkNoteThreadFilter::kDrawCacheSize - 1u);
                 auto& ds = flt.draw_cache[d_idx];
                 ds.pipeline = &pipeline;
                 ds.tick = tick;
@@ -2409,6 +2440,7 @@ void ResetForTest() noexcept {
     }
     s.fine_head.store(0ull, std::memory_order_relaxed);
     s.evicted_fine_tick.store(0ull, std::memory_order_relaxed);
+    s.fine_demand_until.store(0ull, std::memory_order_relaxed);
     s.head.store(0ull, std::memory_order_relaxed);
     s.max_noted.store(0ull, std::memory_order_relaxed);
     s.cursor = 0ull;
