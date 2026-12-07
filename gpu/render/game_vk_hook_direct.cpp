@@ -109,6 +109,26 @@ HookDirectMode ParseHookDirectMode() noexcept {
     return HookDirectMode::Off;
 }
 
+[[nodiscard]] constexpr u8 ShaderOwnedStaticStageMask(u32 word) noexcept {
+    switch (word) {
+    case 0xA207u: // PA_CL_VS_OUT_CNTL
+    case 0xA1B1u: // SPI_VS_OUT_CONFIG
+    case 0xA1C3u: // SPI_SHADER_POS_FORMAT
+        return 1u;
+    case 0xA1C4u: // SPI_SHADER_Z_FORMAT
+    case 0xA1C5u: // SPI_SHADER_COL_FORMAT
+    case 0xA1B3u: // SPI_PS_INPUT_ENA
+    case 0xA1B4u: // SPI_PS_INPUT_ADDR
+    case 0xA1B6u: // SPI_PS_IN_CONTROL
+    case 0xA1B8u: // SPI_BARYC_CNTL
+    case 0xA203u: // DB_SHADER_CONTROL
+    case 0xA08Fu: // CB_SHADER_MASK
+        return 2u;
+    default:
+        return 0u;
+    }
+}
+
 HookDirectStateView MakeView(HookDirectStream& hd) noexcept {
     return {
         hd.shadow,
@@ -123,6 +143,9 @@ HookDirectStateView MakeView(HookDirectStream& hd) noexcept {
         &hd.dirty_flags,
         &hd.dirty_vs_ud_slots,
         &hd.dirty_ps_ud_slots,
+        nullptr,
+        &hd.non_program_static_version,
+        &hd.shader_reg_override_mask,
     };
 }
 
@@ -152,6 +175,9 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
                     ++dst.seed_version;
                     if (info.HasStaticMask() && StaticSeedWordMask(bit) != 0) {
                         ++dst.static_regs_version;
+                        if (dst.non_program_static_version != nullptr) {
+                            ++*dst.non_program_static_version;
+                        }
                     } else {
                         ++dst.dynamic_version;
                     }
@@ -194,6 +220,9 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
             ++dst.seed_version;
             if (is_static) {
                 ++dst.static_regs_version;
+                if (dst.non_program_static_version != nullptr) {
+                    ++*dst.non_program_static_version;
+                }
             } else {
                 ++dst.dynamic_version;
             }
@@ -291,7 +320,7 @@ inline void WriteUserDataFastView(HookDirectStateView& dst, bool is_vs, u32 star
 }
 
 void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, const u32* values,
-                           bool record_delta) noexcept {
+                           bool record_delta, bool from_shader_setter = false) noexcept {
     if (count == 0 || first_word >= Gcn::Regs::NumRegs) {
         return;
     }
@@ -386,6 +415,7 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         // per-slot dirty masks, and open-span delta recording via O(1) kRegDirtyInfoTable.
         bool seed_changed = false;
         bool static_reg_changed = false;
+        bool non_prog_static_changed = false;
         bool dynamic_reg_changed = false;
         u32 local_dirty = 0u;
         u16 local_vs_ud = 0u;
@@ -456,6 +486,7 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
                         StaticSeedWordMask(word, mask_statics, false, false, false, false,
                                            dyn_tmask) != 0) {
                         static_reg_changed = true;
+                        non_prog_static_changed = true;
                         first_is_static = true;
                     } else {
                         dynamic_reg_changed = true;
@@ -521,9 +552,16 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
                 } else if (write_is_static) {
                     local_dirty |= DirtyFlags::kStaticRegs;
                 }
+                if (write_is_static && !from_shader_setter) {
+                    non_prog_static_changed = true;
+                    if (dst.shader_reg_override_mask != nullptr) {
+                        *dst.shader_reg_override_mask |= ShaderOwnedStaticStageMask(word);
+                    }
+                }
                 if (info.IsStageEn()) {
                     seed_changed = true;
                     static_reg_changed = true;
+                    non_prog_static_changed = true;
                 } else if (info.IsPgmLo() ||
                            (info.IsPgmHi() && ((old_val & 0xFFu) != (new_val & 0xFFu)))) {
                     seed_changed = true;
@@ -548,6 +586,9 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         if (static_reg_changed) {
             ++dst.static_regs_version;
             local_dirty |= DirtyFlags::kStaticRegs;
+        }
+        if (non_prog_static_changed && dst.non_program_static_version != nullptr) {
+            ++*dst.non_program_static_version;
         }
         if (dynamic_reg_changed) {
             ++dst.dynamic_version;
@@ -617,6 +658,16 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     }
     if (static_reg_changed) {
         ++dst.static_regs_version;
+        if (!from_shader_setter) {
+            if (dst.non_program_static_version != nullptr) {
+                ++*dst.non_program_static_version;
+            }
+            if (dst.shader_reg_override_mask != nullptr) {
+                for (u32 i = 0; i < count; ++i) {
+                    *dst.shader_reg_override_mask |= ShaderOwnedStaticStageMask(first_word + i);
+                }
+            }
+        }
         if (dst.dirty_flags != nullptr) {
             *dst.dirty_flags |= DirtyFlags::kStaticRegs;
         }
@@ -745,6 +796,8 @@ void ApplyPm4PacketToHookDirect(HookDirectStream& hd, const u32* packet, u32 bod
     }
     if (static_reg_changed) {
         ++hd.static_regs_version;
+        ++hd.non_program_static_version;
+        hd.shader_reg_override_mask |= 0x3u;
         hd.dirty_flags |= DirtyFlags::kStaticRegs;
     }
     if (dynamic_reg_changed) {
@@ -1146,6 +1199,8 @@ void ResetHookDirectFromStream(HookDirectStream& hd, const DcbStream& ref_stream
     hd.written_snapshot_words = ref_stream.written_snapshot_words;
     hd.seed_version = ref_stream.seed_version;
     hd.static_regs_version = ref_stream.static_regs_version;
+    hd.non_program_static_version = ref_stream.non_program_static_version;
+    hd.shader_reg_override_mask = ref_stream.shader_reg_override_mask;
     hd.dynamic_version = ref_stream.dynamic_version;
     hd.dirty_flags = ref_stream.dirty_flags;
     hd.clear_state_seen = ref_stream.clear_state_seen;
@@ -1248,26 +1303,43 @@ void ApplyHookWriteUserData(HookDirectStateView& dst, u32 stage, u32 start_slot,
 void ApplyHookSetVsShader(HookDirectStateView& dst, const u32* vs_regs, u32 modifier,
                           bool update) noexcept {
     if (vs_regs != nullptr && vs_regs[1] == 0u) {
+        const u64 old_vs = dst.shadow.vs_program.Address<u64>();
         const u32 pgm[2] = {vs_regs[0], 0u};
-        WriteRegWordBatchView(dst, 0x2C48u, 2, pgm, true);
+        WriteRegWordBatchView(dst, 0x2C48u, 2, pgm, true, true);
         const u32 rsrc1 = modifier == 0 ? vs_regs[2] : (vs_regs[2] & 0xFCFFFC3Fu) | modifier;
         const u32 rsrc[2] = {rsrc1, vs_regs[3]};
-        WriteRegWordBatchView(dst, 0x2C4Au, 2, rsrc, true);
+        WriteRegWordBatchView(dst, 0x2C4Au, 2, rsrc, true, true);
         if (!update) {
-            WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true); // PA_CL_VS_OUT_CNTL
-            WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true); // SPI_VS_OUT_CONFIG
-            WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true); // SPI_SHADER_POS_FORMAT
+            if (dst.shader_reg_override_mask != nullptr &&
+                (*dst.shader_reg_override_mask & 1u) != 0u) {
+                if (dst.non_program_static_version != nullptr) {
+                    ++*dst.non_program_static_version;
+                }
+                *dst.shader_reg_override_mask &= ~u8(1u);
+            }
+            WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true, true); // PA_CL_VS_OUT_CNTL
+            WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true, true); // SPI_VS_OUT_CONFIG
+            WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true, true); // SPI_SHADER_POS_FORMAT
+        } else if (dst.shadow.vs_program.Address<u64>() != old_vs &&
+                   dst.non_program_static_version != nullptr) {
+            ++*dst.non_program_static_version;
         }
     }
 }
 
 void ApplyHookSetEmbeddedVsShader(HookDirectStateView& dst, const u32* vs_regs) noexcept {
     if (vs_regs != nullptr && (vs_regs[1] & ~0xFFu) == 0u) {
-        WriteRegWordBatchView(dst, 0x2C48u, 2, &vs_regs[0], true);
-        WriteRegWordBatchView(dst, 0x2C4Au, 2, &vs_regs[2], true);
-        WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true); // PA_CL_VS_OUT_CNTL
-        WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true); // SPI_VS_OUT_CONFIG
-        WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true); // SPI_SHADER_POS_FORMAT
+        if (dst.shader_reg_override_mask != nullptr && (*dst.shader_reg_override_mask & 1u) != 0u) {
+            if (dst.non_program_static_version != nullptr) {
+                ++*dst.non_program_static_version;
+            }
+            *dst.shader_reg_override_mask &= ~u8(1u);
+        }
+        WriteRegWordBatchView(dst, 0x2C48u, 2, &vs_regs[0], true, true);
+        WriteRegWordBatchView(dst, 0x2C4Au, 2, &vs_regs[2], true, true);
+        WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true, true); // PA_CL_VS_OUT_CNTL
+        WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true, true); // SPI_VS_OUT_CONFIG
+        WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true, true); // SPI_SHADER_POS_FORMAT
     }
 }
 
@@ -1285,30 +1357,47 @@ void ApplyHookSetPsShader(HookDirectStateView& dst, const u32* ps_regs, bool sdk
             WriteRegWordBatchView(dst, 0xA08Fu, 1, &mask, true); // CB_SHADER_MASK
         }
     } else if (ps_regs[1] == 0u) {
+        const u64 old_ps = dst.shadow.ps_program.Address<u64>();
         const u32 pgm[2] = {ps_regs[0], 0u};
-        WriteRegWordBatchView(dst, 0x2C08u, 2, pgm, true);
-        WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true); // RSRC1/2
+        WriteRegWordBatchView(dst, 0x2C08u, 2, pgm, true, true);
+        WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true, true); // RSRC1/2
         if (!update) {
-            WriteRegWordBatchView(dst, 0xA1C4u, 2, &ps_regs[4], true); // SPI_SHADER_Z/COL_FORMAT
-            WriteRegWordBatchView(dst, 0xA1B3u, 2, &ps_regs[6], true); // SPI_PS_INPUT_ENA/ADDR
-            WriteRegWordBatchView(dst, 0xA1B6u, 1, &ps_regs[8], true); // SPI_PS_IN_CONTROL
-            WriteRegWordBatchView(dst, 0xA1B8u, 1, &ps_regs[9], true); // SPI_BARYC_CNTL
-            WriteRegWordBatchView(dst, 0xA203u, 1, &ps_regs[10], true); // DB_SHADER_CONTROL
-            WriteRegWordBatchView(dst, 0xA08Fu, 1, &ps_regs[11], true); // CB_SHADER_MASK
+            if (dst.shader_reg_override_mask != nullptr &&
+                (*dst.shader_reg_override_mask & 2u) != 0u) {
+                if (dst.non_program_static_version != nullptr) {
+                    ++*dst.non_program_static_version;
+                }
+                *dst.shader_reg_override_mask &= ~u8(2u);
+            }
+            WriteRegWordBatchView(dst, 0xA1C4u, 2, &ps_regs[4], true, true); // SPI_SHADER_Z/COL_FORMAT
+            WriteRegWordBatchView(dst, 0xA1B3u, 2, &ps_regs[6], true, true); // SPI_PS_INPUT_ENA/ADDR
+            WriteRegWordBatchView(dst, 0xA1B6u, 1, &ps_regs[8], true, true); // SPI_PS_IN_CONTROL
+            WriteRegWordBatchView(dst, 0xA1B8u, 1, &ps_regs[9], true, true); // SPI_BARYC_CNTL
+            WriteRegWordBatchView(dst, 0xA203u, 1, &ps_regs[10], true, true); // DB_SHADER_CONTROL
+            WriteRegWordBatchView(dst, 0xA08Fu, 1, &ps_regs[11], true, true); // CB_SHADER_MASK
+        } else if (dst.shadow.ps_program.Address<u64>() != old_ps &&
+                   dst.non_program_static_version != nullptr) {
+            ++*dst.non_program_static_version;
         }
     }
 }
 
 void ApplyHookSetEmbeddedPsShader(HookDirectStateView& dst, const u32* ps_regs) noexcept {
     if (ps_regs != nullptr && (ps_regs[1] & ~0xFFu) == 0u) {
-        WriteRegWordBatchView(dst, 0x2C08u, 2, &ps_regs[0], true);
-        WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true);
-        WriteRegWordBatchView(dst, 0xA1C4u, 2, &ps_regs[4], true); // SPI_SHADER_Z/COL_FORMAT
-        WriteRegWordBatchView(dst, 0xA1B3u, 2, &ps_regs[6], true); // SPI_PS_INPUT_ENA/ADDR
-        WriteRegWordBatchView(dst, 0xA1B6u, 1, &ps_regs[8], true); // SPI_PS_IN_CONTROL
-        WriteRegWordBatchView(dst, 0xA1B8u, 1, &ps_regs[9], true); // SPI_BARYC_CNTL
-        WriteRegWordBatchView(dst, 0xA203u, 1, &ps_regs[10], true); // DB_SHADER_CONTROL
-        WriteRegWordBatchView(dst, 0xA08Fu, 1, &ps_regs[11], true); // CB_SHADER_MASK
+        if (dst.shader_reg_override_mask != nullptr && (*dst.shader_reg_override_mask & 2u) != 0u) {
+            if (dst.non_program_static_version != nullptr) {
+                ++*dst.non_program_static_version;
+            }
+            *dst.shader_reg_override_mask &= ~u8(2u);
+        }
+        WriteRegWordBatchView(dst, 0x2C08u, 2, &ps_regs[0], true, true);
+        WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true, true);
+        WriteRegWordBatchView(dst, 0xA1C4u, 2, &ps_regs[4], true, true); // SPI_SHADER_Z/COL_FORMAT
+        WriteRegWordBatchView(dst, 0xA1B3u, 2, &ps_regs[6], true, true); // SPI_PS_INPUT_ENA/ADDR
+        WriteRegWordBatchView(dst, 0xA1B6u, 1, &ps_regs[8], true, true); // SPI_PS_IN_CONTROL
+        WriteRegWordBatchView(dst, 0xA1B8u, 1, &ps_regs[9], true, true); // SPI_BARYC_CNTL
+        WriteRegWordBatchView(dst, 0xA203u, 1, &ps_regs[10], true, true); // DB_SHADER_CONTROL
+        WriteRegWordBatchView(dst, 0xA08Fu, 1, &ps_regs[11], true, true); // CB_SHADER_MASK
     }
 }
 
@@ -1613,6 +1702,12 @@ void ApplyHookClearState(HookDirectStateView& dst) noexcept {
     dst.clear_state_seen = true;
     ++dst.seed_version;
     ++dst.static_regs_version;
+    if (dst.non_program_static_version != nullptr) {
+        ++*dst.non_program_static_version;
+    }
+    if (dst.shader_reg_override_mask != nullptr) {
+        *dst.shader_reg_override_mask = 0u;
+    }
     ++dst.dynamic_version;
 }
 

@@ -58,6 +58,20 @@ inline u64 TemplateKeyHash(u64 vs, u64 ps, u64 hs, u64 ds, u64 gs) noexcept {
     return hash;
 }
 
+inline u64 MaterialSignature(const PublishedPipeline& p) noexcept {
+    u64 sig = Mix(0x4D41545349473031ull, p.witness_valid ? p.witness : 0ull);
+    sig = Mix(sig, p.motion_vectors ? 1ull : 0ull);
+    sig = Mix(sig, u64(p.vs_ready_spec_keys.size()));
+    for (const u32 k : p.vs_ready_spec_keys) {
+        sig = Mix(sig, u64(k));
+    }
+    sig = Mix(sig, u64(p.ps_ready_spec_keys.size()));
+    for (const u32 k : p.ps_ready_spec_keys) {
+        sig = Mix(sig, u64(k));
+    }
+    return sig;
+}
+
 std::atomic<int> g_witness_key_override{-1};
 
 /// How many times an eligible entry's snapshot may be replaced by a publication with another
@@ -117,7 +131,9 @@ struct TemplateSlot {
     std::atomic<u32> variant_count{0};
     std::atomic<u8> ambiguous{0};
     std::atomic<u8> overflowed{0};
+    std::atomic<u8> has_material_variants{0};
     std::atomic<u8> used{0};
+    u64 first_material_sig = 0; ///< written/read only under publish_mutex
 };
 
 struct EnvSlot {
@@ -236,6 +252,9 @@ void ReplaceTemplateVariant(Me& me, const PublishedPipeline& from,
                 tslot.variants[i].store(to, std::memory_order_release);
             }
         }
+        if (to != nullptr && MaterialSignature(*to) != tslot.first_material_sig) {
+            tslot.has_material_variants.store(1, std::memory_order_release);
+        }
         return;
     }
 }
@@ -326,8 +345,10 @@ void Shutdown() noexcept {
         }
         slot.variant_count.store(0, std::memory_order_release);
         slot.overflowed.store(0, std::memory_order_release);
+        slot.has_material_variants.store(0, std::memory_order_release);
         slot.used.store(0, std::memory_order_release);
         slot.ambiguous.store(0, std::memory_order_release);
+        slot.first_material_sig = 0;
     }
 }
 
@@ -601,6 +622,7 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
     // The (vs, ps) template table learns from every kept publication, including the ones that
     // are not eligible for direct recording. Distinct variants stay selectable as candidates: a
     // sliced DCB picks the one whose static words its slice actually wrote.
+    const u64 raw_mat_sig = MaterialSignature(*raw);
     const u64 template_key = TemplateKeyHash(raw->vs_pgm_addr, raw->ps_pgm_addr, raw->hs_pgm_addr,
                                              raw->ds_pgm_addr, raw->gs_pgm_addr);
     u32 at = u32(template_key) & (kTemplateSlots - 1);
@@ -616,6 +638,8 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             slot.variant_count.store(1, std::memory_order_release);
             slot.ambiguous.store(0, std::memory_order_relaxed);
             slot.overflowed.store(0, std::memory_order_relaxed);
+            slot.first_material_sig = raw_mat_sig;
+            slot.has_material_variants.store(0, std::memory_order_relaxed);
             slot.used.store(1, std::memory_order_release);
             me.template_count.fetch_add(1, std::memory_order_relaxed);
             me.generation.fetch_add(1, std::memory_order_release);
@@ -633,6 +657,9 @@ void PublishPipeline(std::unique_ptr<PublishedPipeline> entry) {
             if (slot.variants[i].load(std::memory_order_relaxed) == raw) {
                 return; // the exact key was already published; the new copy is dropped
             }
+        }
+        if (raw_mat_sig != slot.first_material_sig) {
+            slot.has_material_variants.store(1, std::memory_order_release);
         }
         if (count < kMaxTemplateVariants) {
             slot.variants[count].store(raw, std::memory_order_relaxed);
@@ -874,6 +901,29 @@ bool IsTemplateUnambiguous(u64 vs_pgm_addr, u64 ps_pgm_addr,
             return false;
         }
         return slot.variants[0].load(std::memory_order_acquire) == expected;
+    }
+    return false;
+}
+
+bool IsMaterialIndependent(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 hs_pgm_addr,
+                           u64 ds_pgm_addr, u64 gs_pgm_addr) noexcept {
+    Me& me = State();
+    const u64 key = TemplateKeyHash(vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr,
+                                    gs_pgm_addr);
+    u32 index = u32(key) & (kTemplateSlots - 1);
+    for (u32 probe = 0; probe < kTemplateSlots; ++probe, index = (index + 1) & (kTemplateSlots - 1)) {
+        const TemplateSlot& slot = me.templates[index];
+        if (slot.used.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        if (slot.vs.load(std::memory_order_relaxed) != vs_pgm_addr ||
+            slot.ps.load(std::memory_order_relaxed) != ps_pgm_addr ||
+            slot.hs.load(std::memory_order_relaxed) != hs_pgm_addr ||
+            slot.ds.load(std::memory_order_relaxed) != ds_pgm_addr ||
+            slot.gs.load(std::memory_order_relaxed) != gs_pgm_addr) {
+            continue;
+        }
+        return slot.has_material_variants.load(std::memory_order_acquire) == 0;
     }
     return false;
 }

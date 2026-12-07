@@ -649,9 +649,15 @@ struct DcbStream {
     /// Granular versions for BB_GAME_VK_DIRECT_DRAW_CACHE:
     /// `static_regs_version` bumps only when a static pipeline register word/bit changes or becomes
     /// newly known (NOT on program switches or purely dynamic state like cull/depth/stencil/scissor).
+    /// `non_program_static_version` bumps only on static pipeline register changes outside shader
+    /// setters (`setVsShader`/`setPsShader`), so alternating shaders inside a pass keeps it stable.
     /// `dynamic_version` bumps when any snapshot-range dynamic register changes or becomes known.
     u64 static_regs_version = 0;
+    u64 non_program_static_version = 0;
     u64 dynamic_version = 0;
+    /// Bit 0: VS shader-owned static reg manually overridden outside setVsShader;
+    /// Bit 1: PS shader-owned static reg manually overridden outside setPsShader.
+    u8 shader_reg_override_mask = 0;
     /// Per-draw dirty bitmasks accumulated since the last draw consumed this stream.
     u32 dirty_flags = DirtyFlags::kAll;
     u16 dirty_vs_ud_slots = 0xFFFFu;
@@ -871,6 +877,7 @@ struct DcbStream {
                                            (!dynamic_tmask_active || bit != 0xA08Eu);
                     if (is_static) {
                         ++static_regs_version;
+                        ++non_program_static_version;
                     } else {
                         ++dynamic_version;
                     }
@@ -917,6 +924,7 @@ struct DcbStream {
                                        (!dynamic_tmask_active || bit != 0xA08Eu);
                 if (is_static) {
                     ++static_regs_version;
+                    ++non_program_static_version;
                 } else {
                     ++dynamic_version;
                 }

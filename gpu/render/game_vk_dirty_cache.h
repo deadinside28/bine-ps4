@@ -708,6 +708,7 @@ struct DirtyFastPathKey {
     bool self_contained = false;
     bool instanced = false;
     bool scene_mip_bias_active = false;
+    u8 motion_class = 0;
     u64 stream_serial = 0;
     u64 pass_env_seq = 0;
     u64 directory_generation = 0;
@@ -743,6 +744,7 @@ struct DirtyFastPathLive {
     bool self_contained = false;
     bool instanced = false;
     bool scene_mip_bias_active = false;
+    u8 motion_class = 0;
     u64 stream_serial = 0;
     u64 pass_env_seq = 0;
     u64 directory_generation = 0;
@@ -759,12 +761,24 @@ struct DirtyFastPathLive {
     u16 dirty_ps_ud_slots = 0xFFFFu;
 };
 
+enum class DirtyFastPathMiss : u8 {
+    None = 0,
+    InvalidOrAux,
+    StreamOrEnvOrDir,
+    StaticVer,
+    DirtyMaterialMask,
+    ProgramOrFetch,
+    AmbiguousMat,
+    Count,
+};
+
 struct DirtyFastPathDecision {
     bool same_pipeline = false; ///< Skip Directory/SnapshotMatchesWrittenStatics/HashStatic
     bool same_material = false; ///< Also skip RegisterDrawReadyResources & reuse host_indices/tags
     bool same_dynamic = false;  ///< Also skip MaskDepthFormats/EffectivePassScale/HashDynamic/EmitDyn
     bool same_vb = false;       ///< Also skip ResolveHwVertexBuffers/BuildHwVi/HashHwVi/bindVB
     bool same_ud = false;       ///< Also skip PrepRow / V2DirectBindless row rebuild (reuse slot)
+    DirtyFastPathMiss miss = DirtyFastPathMiss::None;
 };
 
 [[nodiscard]] constexpr DirtyFastPathDecision EvaluateDirtyFastPath(
@@ -772,20 +786,28 @@ struct DirtyFastPathDecision {
     DirtyFastPathDecision d{};
     if (!live.enabled || !live.span_open || !live.any_draw || live.is_indirect || !prev.valid ||
         prev.has_aux_stage) {
+        d.miss = DirtyFastPathMiss::InvalidOrAux;
         return d;
     }
     if (prev.stream_serial != live.stream_serial || prev.pass_env_seq != live.pass_env_seq ||
-        prev.directory_generation != live.directory_generation ||
-        prev.static_regs_version != live.static_regs_version) {
+        prev.directory_generation != live.directory_generation) {
+        d.miss = DirtyFastPathMiss::StreamOrEnvOrDir;
         return d;
     }
-    if ((live.dirty_flags & DirtyFlags::kMaterialMask) != 0u) {
+    if (prev.static_regs_version != live.static_regs_version) {
+        d.miss = DirtyFastPathMiss::StaticVer;
+        return d;
+    }
+    if ((live.dirty_flags & (DirtyFlags::kPassTargets | DirtyFlags::kAuxUd)) != 0u) {
+        d.miss = DirtyFastPathMiss::DirtyMaterialMask;
         return d;
     }
     if (prev.vs != live.vs || prev.ps != live.ps || prev.hs != live.hs || prev.ds != live.ds ||
         prev.gs != live.gs || prev.fetch_addr != live.fetch_addr ||
+        prev.motion_class != live.motion_class ||
         prev.self_contained != live.self_contained || prev.instanced != live.instanced ||
         prev.scene_mip_bias_active != live.scene_mip_bias_active) {
+        d.miss = DirtyFastPathMiss::ProgramOrFetch;
         return d;
     }
     const bool material_ud_clean =
@@ -795,6 +817,7 @@ struct DirtyFastPathDecision {
     const bool material_same =
         material_ud_clean && live.res_epoch_match && live.res_tags_valid;
     if (!material_same && !prev.material_independent) {
+        d.miss = DirtyFastPathMiss::AmbiguousMat;
         return d;
     }
     d.same_pipeline = true;
@@ -808,5 +831,118 @@ struct DirtyFastPathDecision {
                 live.dirty_vs_ud_slots == 0u && live.dirty_ps_ud_slots == 0u;
     return d;
 }
+
+struct PublishedPipeline;
+struct ProgramWitness;
+
+struct PipeMruLookupKey {
+    u64 vs = 0;
+    u64 ps = 0;
+    u64 fetch_addr = 0;
+    u64 stream_serial = 0;
+    u64 pass_env_seq = 0;
+    u64 directory_generation = 0;
+    u64 non_program_static_version = 0;
+    u8 motion_class = 0;
+    bool self_contained = false;
+    bool instanced = false;
+    bool scene_mip_bias_active = false;
+};
+
+struct PipeMruEntry {
+    bool valid = false;
+    bool self_contained = false;
+    bool instanced = false;
+    bool scene_mip_bias_active = false;
+    bool has_external_table = false;
+    bool motion_possible_in_pass = false;
+    u8 motion_class = 0;
+    u8 effective_motion_class = 0;
+    u16 vs_material_mask = 0xFFFFu;
+    u16 ps_material_mask = 0xFFFFu;
+    u16 fetch_ud_mask = 0xFFFFu;
+    u64 vs = 0;
+    u64 ps = 0;
+    u64 fetch_addr = 0;
+    u64 stream_serial = 0;
+    u64 pass_env_seq = 0;
+    u64 directory_generation = 0;
+    u64 non_program_static_version = 0;
+    const PublishedPipeline* pub = nullptr;
+    const ProgramWitness* vs_witness = nullptr;
+};
+
+/// 16-entry (4 sets x 4 ways) per-GameThreadCtx pipeline MRU cache for material-independent
+/// `(vs, ps, fetch_addr)` shader switches within a render pass (`non_program_static_version`
+/// unchanged). Heap-allocated inside `GameThreadCtx::build` (0 bytes in PT_TLS).
+struct PipeMruCache {
+    static constexpr u32 kSets = 4u;
+    static constexpr u32 kWays = 4u;
+    static constexpr u32 kEntries = kSets * kWays;
+
+    std::array<PipeMruEntry, kEntries> entries{};
+    std::array<u8, kSets> next_victim{};
+
+    void Reset() noexcept {
+        for (PipeMruEntry& e : entries) {
+            e.valid = false;
+            e.pub = nullptr;
+            e.vs_witness = nullptr;
+        }
+        next_victim.fill(0u);
+    }
+
+    [[nodiscard]] static constexpr u32 SetIndex(u64 vs, u64 ps, u64 fetch_addr) noexcept {
+        u64 h = vs ^ (ps * 0x9E3779B97F4A7C15ull) ^ (fetch_addr * 0xBF58476D1CE4E5B9ull);
+        h ^= h >> 27;
+        return u32(h) & (kSets - 1u);
+    }
+
+    template <typename Pred>
+    [[nodiscard]] const PipeMruEntry* Lookup(const PipeMruLookupKey& k, Pred&& pred) const noexcept {
+        const u32 base = SetIndex(k.vs, k.ps, k.fetch_addr) * kWays;
+        for (u32 w = 0; w < kWays; ++w) {
+            const PipeMruEntry& e = entries[base + w];
+            if (e.valid && e.pub != nullptr && e.vs == k.vs && e.ps == k.ps &&
+                e.fetch_addr == k.fetch_addr && e.motion_class == k.motion_class &&
+                e.stream_serial == k.stream_serial &&
+                e.pass_env_seq == k.pass_env_seq &&
+                e.directory_generation == k.directory_generation &&
+                e.non_program_static_version == k.non_program_static_version &&
+                e.self_contained == k.self_contained && e.instanced == k.instanced &&
+                e.scene_mip_bias_active == k.scene_mip_bias_active && pred(e)) {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const PipeMruEntry* Lookup(const PipeMruLookupKey& k) const noexcept {
+        return Lookup(k, [](const PipeMruEntry&) noexcept { return true; });
+    }
+
+    void Insert(const PipeMruEntry& entry) noexcept {
+        if (!entry.valid || entry.pub == nullptr) {
+            return;
+        }
+        const u32 set = SetIndex(entry.vs, entry.ps, entry.fetch_addr);
+        const u32 base = set * kWays;
+        u32 empty_way = kWays;
+        for (u32 w = 0; w < kWays; ++w) {
+            PipeMruEntry& e = entries[base + w];
+            if (e.valid && e.vs == entry.vs && e.ps == entry.ps &&
+                e.fetch_addr == entry.fetch_addr && e.motion_class == entry.motion_class &&
+                e.effective_motion_class == entry.effective_motion_class) {
+                e = entry;
+                return;
+            }
+            if (!e.valid && empty_way == kWays) {
+                empty_way = w;
+            }
+        }
+        const u32 way = (empty_way < kWays) ? empty_way : u32(next_victim[set]++ & (kWays - 1u));
+        entries[base + way] = entry;
+    }
+};
 
 } // namespace Vulkan::GameVkDirect

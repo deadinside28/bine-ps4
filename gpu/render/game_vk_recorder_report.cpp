@@ -530,15 +530,33 @@ void Report() noexcept {
         const u64 fp_total = g_count.dirty_fp_total.exchange(0);
         const u64 fp_pipe = g_count.dirty_fp_pipe.exchange(0);
         const u64 fp_mat = g_count.dirty_fp_mat.exchange(0);
+        const u64 fp_mru = g_count.dirty_fp_mru.exchange(0);
         const u64 fp_dyn = g_count.dirty_fp_dyn.exchange(0);
         const u64 fp_vb = g_count.dirty_fp_vb.exchange(0);
         const u64 fp_ud = g_count.dirty_fp_ud.exchange(0);
+        const u64 fp_miss_inv =
+            g_count.dirty_fp_miss[u32(DirtyFastPathMiss::InvalidOrAux)].exchange(0);
+        const u64 fp_miss_env =
+            g_count.dirty_fp_miss[u32(DirtyFastPathMiss::StreamOrEnvOrDir)].exchange(0);
+        const u64 fp_miss_sver =
+            g_count.dirty_fp_miss[u32(DirtyFastPathMiss::StaticVer)].exchange(0);
+        const u64 fp_miss_dmat =
+            g_count.dirty_fp_miss[u32(DirtyFastPathMiss::DirtyMaterialMask)].exchange(0);
+        const u64 fp_miss_pgm =
+            g_count.dirty_fp_miss[u32(DirtyFastPathMiss::ProgramOrFetch)].exchange(0);
+        const u64 fp_miss_amb =
+            g_count.dirty_fp_miss[u32(DirtyFastPathMiss::AmbiguousMat)].exchange(0);
         if (fp_total != 0) {
-            std::printf("Game VK direct dirty_fastpath: hits pipe=%llu (mat=%llu) dyn=%llu "
-                        "vb=%llu ud=%llu / total=%llu\n",
+            std::printf("Game VK direct dirty_fastpath: hits pipe=%llu (mat=%llu mru=%llu) "
+                        "dyn=%llu vb=%llu ud=%llu / total=%llu "
+                        "miss[inv=%llu env=%llu sver=%llu dmat=%llu pgm=%llu amb=%llu]\n",
                         (unsigned long long)fp_pipe, (unsigned long long)fp_mat,
-                        (unsigned long long)fp_dyn, (unsigned long long)fp_vb,
-                        (unsigned long long)fp_ud, (unsigned long long)fp_total);
+                        (unsigned long long)fp_mru, (unsigned long long)fp_dyn,
+                        (unsigned long long)fp_vb, (unsigned long long)fp_ud,
+                        (unsigned long long)fp_total,
+                        (unsigned long long)fp_miss_inv, (unsigned long long)fp_miss_env,
+                        (unsigned long long)fp_miss_sver, (unsigned long long)fp_miss_dmat,
+                        (unsigned long long)fp_miss_pgm, (unsigned long long)fp_miss_amb);
         }
     }
     if (VerifyMode()) {
