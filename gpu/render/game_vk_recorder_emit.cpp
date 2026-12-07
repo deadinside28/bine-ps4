@@ -3,10 +3,28 @@
 #include "memory/chunk_epoch.h"
 #include "render/game_vk_recorder_internal.h"
 #include "render/v2_direct_bindless_row.h"
+#ifndef _WIN32
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace Vulkan::GameVkDirect::Detail {
 
 namespace {
+
+inline bool IsProcessMainThread() noexcept {
+#ifndef _WIN32
+    static thread_local const bool main_thread =
+        (::getpid() == static_cast<pid_t>(::syscall(SYS_gettid)));
+    return main_thread;
+#else
+    return false;
+#endif
+}
+
+inline bool WorkerSpanReadDedupEnabled() noexcept {
+    return BB_ENV_CACHED_BOOL("BB_V2_WORKER_SPAN_READ_DEDUP", true);
+}
 
 inline bool RecorderSessionPackEnabled() noexcept {
     return BB_ENV_CACHED_BOOL("BB_RECORDER_SESSION_PACK", true);
@@ -3158,12 +3176,29 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         vs_ud_arr.begin());
             std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), ps_ud_arr.size()),
                         ps_ud_arr.begin());
-            if (!draw_touches_ce && V2ReadyReads::ReadTickSpanDedupEnabled() &&
-                V2ReadyReads::ChunkTicksEnabled()) {
+            const bool worker_dedup =
+                !draw_touches_ce && span.ce_draws.empty() &&
+                V2ReadyReads::ChunkTicksEnabled() &&
+                (V2ReadyReads::ReadTickSpanDedupEnabled() ||
+                 (WorkerSpanReadDedupEnabled() && !IsProcessMainThread()));
+            if (worker_dedup) {
                 V2ReadyReads::CollectDrawChunksIntoSpan(
                     ctx.build.read_chunk_dedup, span.span_dedup_reads, *draw_pipeline,
                     vs_ud_arr, ps_ud_arr, true);
+                if (span.inputs_omitted) {
+                    // Retain ready_reads only so TryReprepOmittedSpan can re-resolve flat BDAs
+                    // on ResolveSnapshot changes; FlushNoteDraw skips NoteDrawsBatch when
+                    // span_dedup_reads.active is true.
+                    ReadyDrawReads reads{};
+                    reads.pipeline = draw_pipeline;
+                    reads.vs_ud = vs_ud_arr;
+                    reads.ps_ud = ps_ud_arr;
+                    span.ready_reads.push_back(reads);
+                }
             } else {
+                if (draw_touches_ce && span.span_dedup_reads.active) {
+                    span.span_dedup_reads.active = false;
+                }
                 const bool prev_not_ce =
                     span.ce_draws.empty() ||
                     span.ce_draws.back().ready_read_index + 1u != span.ready_reads.size();
