@@ -77,12 +77,17 @@ const Pipeline::ReadyReadPlan& Pipeline::GetReadyReadPlan() const {
             const u32 st = u32(stage->sw_stage);
             const auto& summary = GetV2StageSummary(st);
             const u32 mask = (u32(ReadyRootMask(st)) | summary.pending_read_mask) & 0xFFFFu;
+            const u16 flat_mask = ReadyRootMask(st);
             const auto root_bytes = ReadyRootBytes(st);
             for (u32 m = mask; m != 0; m &= m - 1) {
                 const u32 root = u32(std::countr_zero(m));
+                const u32 rb = root < root_bytes.size() ? root_bytes[root] : 0u;
                 const u32 bytes = std::max(
-                    root < root_bytes.size() ? root_bytes[root] : 0u,
+                    rb,
                     root < summary.pending_read_bytes.size() ? summary.pending_read_bytes[root] : 0u);
+                if (root >= 15u || (flat_mask & (1u << root)) == 0u || rb < bytes || bytes == 0u) {
+                    plan.flat_roots_cover_all = false;
+                }
                 plan.roots.push_back({ud_slot, u8(st), u8(root), bytes});
             }
             const auto descs = V2Descriptors(st);
@@ -90,8 +95,18 @@ const Pipeline::ReadyReadPlan& Pipeline::GetReadyReadPlan() const {
                 const auto& desc = descs[idx];
                 if (desc.kind == ShaderV2::DescriptorKind::Constants) {
                     const u64 bytes = u64(desc.immediate[0]) + u64(desc.dwords) * 4;
+                    const u32 croot = desc.source[0];
+                    if (croot >= 15u || (flat_mask & (1u << croot)) == 0u ||
+                        croot >= root_bytes.size() || u64(root_bytes[croot]) < bytes) {
+                        plan.flat_roots_cover_all = false;
+                    }
                     plan.consts.push_back({ud_slot, u8(st), u8(desc.source[0]), bytes});
                 } else if (desc.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+                    if (desc.dwords < 3) {
+                        plan.max_sb_table_index = 0xFFFFFFFFu;
+                    } else if (desc.table_index > plan.max_sb_table_index) {
+                        plan.max_sb_table_index = desc.table_index;
+                    }
                     u8 fast_root = 0;
                     u8 fast_bytes = 0;
                     u16 fast_base_off = 0;
@@ -122,6 +137,8 @@ const Pipeline::ReadyReadPlan& Pipeline::GetReadyReadPlan() const {
                 const auto& fetch = static_cast<const GraphicsPipeline*>(this)->GetFetchShader();
                 if (fetch.has_value()) {
                     plan.has_vertex_attrs = true;
+                    plan.vertex_pull_attr_count =
+                        static_cast<u8>(std::min<size_t>(fetch->attributes.size(), 255u));
                     for (const auto& attrib : fetch->attributes) {
                         if (u32(attrib.sgpr_base) + 1 >= 16) {
                             plan.vertex_always_unbounded = true;
@@ -2378,6 +2395,11 @@ bool SpanDedupOverlapsRange(const SpanDedupReadSummary& summary, VAddr dst,
             return true;
         }
     }
+    for (const SpanChunkRange& r : summary.unique_chunk_ranges) {
+        if (r.first <= c1 && c0 <= r.last) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -2387,6 +2409,26 @@ void ResetChunkTickStatsForTest() noexcept {
 
 u64 GetChunkTickAtomicUpdatesForTest() noexcept {
     return GetState().chunk_atomic_updates.load(std::memory_order_relaxed);
+}
+
+bool WantFineRingNow() noexcept {
+    const State& st = GetState();
+    return !FineRingLazyEnabled() ||
+           st.fine_head.load(std::memory_order_relaxed) < (State::kFineRingSize / 4u) ||
+           st.fine_demand_until.load(std::memory_order_relaxed) >=
+               st.max_noted.load(std::memory_order_relaxed);
+}
+
+bool FlatRowChunksEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_V2_FLAT_ROW_CHUNKS");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
 }
 
 void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
@@ -2511,6 +2553,16 @@ void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick,
         if (c < State::kChunkSlots && table[c].load(std::memory_order_relaxed) < tick) {
             table[c].store(tick, std::memory_order_release);
             ++updates;
+        }
+    }
+    for (const SpanChunkRange& r : summary.unique_chunk_ranges) {
+        const u32 last = static_cast<u32>(
+            std::min<u64>(r.last, State::kChunkSlots - 1ull));
+        for (u32 c = r.first; c <= last; ++c) {
+            if (table[c].load(std::memory_order_relaxed) < tick) {
+                table[c].store(tick, std::memory_order_release);
+                ++updates;
+            }
         }
     }
     if (updates != 0u) {

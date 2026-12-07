@@ -21,6 +21,10 @@ namespace Vulkan {
 
 class Pipeline;
 
+namespace V2ReadyReads {
+struct FlatChunkSink;
+}
+
 namespace V2Ready {
 
 struct AuxStageIndex {
@@ -90,14 +94,16 @@ void BuildFlatRowDepMap(const Pipeline& pipeline, bool want_pull, bool want_ext,
     Shader::AbiV2::ReadyFlatArgs& inout_flat,
     std::span<Shader::AbiV2::ReadyFlatPullAttr> inout_pull = {},
     bool allow_ce_ring = false,
-    Shader::AbiV2::ReadyFlatExtArgs* inout_ext = nullptr) noexcept;
+    Shader::AbiV2::ReadyFlatExtArgs* inout_ext = nullptr,
+    V2ReadyReads::FlatChunkSink* chunk_sink = nullptr) noexcept;
 
 [[nodiscard]] bool BuildFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
                                 std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                                 Shader::AbiV2::ReadyFlatArgs& out,
                                 std::span<Shader::AbiV2::ReadyFlatPullAttr> pull,
                                 bool allow_ce_ring = true,
-                                Shader::AbiV2::ReadyFlatExtArgs* ext = nullptr) noexcept;
+                                Shader::AbiV2::ReadyFlatExtArgs* ext = nullptr,
+                                V2ReadyReads::FlatChunkSink* chunk_sink = nullptr) noexcept;
 
 [[nodiscard]] bool BuildFlatRowForTest(const Pipeline& pipeline,
                                        std::span<const u32> vs_ud, std::span<const u32> ps_ud,

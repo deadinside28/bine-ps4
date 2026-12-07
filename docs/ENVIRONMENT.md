@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (599)
+## Tuning (602)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -143,6 +143,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CAMERA_CUT` | =<distance>,<degrees> (default 2,45): camera jump that resets upscaler history; 0: off |
 | `BB_CAMERA_UBO_SIZE` | =bytes (default 864): scene camera constant buffer size for motion history classification |
 | `BB_CE_LAZY_ROOTS` | =1 (default 0): resolve v2 SRT root tables from live guest memory in a game whose constant engine never dumps (no packet blob and no private snapshot until the first DumpConstRam, which waits and switches the snapshots back on) |
+| `BB_CHUNK_BUMP_UNTRAPPED_CACHE` | =0 (default 1): cache per-chunk untrapped status in a 32-slot thread filter keyed by g_trap_change_epoch inside ChunkEpoch::BumpFromRuntimeHook; =0 re-queries TrapCovered on every hit |
 | `BB_CHUNK_COHERENCE` | =1 (default) / 0 / shadow: reading binding, constant-ring and v2 buffer memos keep the digest of their own 64 KiB chunks' change counters instead of the global CPU-change epoch, for ranges whose pages all have write traps (others stay on the global epoch); =0: global epoch everywhere; =shadow: counts the extra hits on BB_BIND_MEMO and checks each against the full path (mismatches must be 0) |
 | `BB_CHUNK_EPOCH_GATE` | =0 (default 1): bracket runtime trap updates and deduplicate repeated untrapped guest_memcpy/memset ChunkEpoch bumps within the same observation epoch |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
@@ -437,6 +438,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PAGED_MIN_MB` | =N (default 64): bindings from this size are paged |
 | `BB_PAGED_READ_RANGES` | =0: a paged read waits for a barrier after any buffer write (not only one over its range) |
 | `BB_PASS_DB_CTL_FILTER` | =0 (default 1 with BB_GAME_VK_DIRECT): a falling DB_RENDER_CONTROL clear bit and any CB_SHADER_MASK change stay inside a span, while a rising clear bit or a changed copy/resummarize/decompress bit still breaks; =exp:N: on while experiment bit N (1<<N) is set, for an A/B inside one run (BB_EXPERIMENT_CYCLE) |
+| `BB_PASS_ENV_CACHE` | =0 (default 1): cache PassEnv per GameThreadCtx keyed by seqlock version in ReadPassEnvCached to skip copying ~200B on unchanged draws; =0 reads full seqlock every draw |
 | `BB_PASS_LIGHT_VERTEX` | =memo (with BB_PASS_LIGHT): when the light draw's packet carries no V#s (a packet-less pool pass), it reads them from the fetch shader's attributes, memoizes the vertex layout and reuses the previous draw's resolved streams while its V#s are byte-identical and the buffer memo still holds; =pull: Ready vertex modules load their fetch attributes themselves (V2VertexPull), so the light draw binds no vertex streams. =pull needs BB_V2_READY=1 and switches every Ready vertex module to the pulled form, not only the light draws. Default off: the full vertex resolution |
 | `BB_PASS_MT` | =0: off (default 1): cut recording segments at render-pass ends, never inside a pass; pass slices are preflighted against their chunk stamps (docs/PASS_MT.md) |
 | `BB_PASS_PARAMS_BDA` | =0/1 (default 1): emit a 12-byte ReadyInlineCompactPush block (u64 pass_params_bda @ 0, u32 draw_id @ 8) with a 12-byte compact VkPipelineLayout push range and non-writable 64-byte PassParamsRing BDA loads so RADV keeps push constants inline in SGPRs and ExecuteGameVkSpan patches scene_size/motion_param in place without rejecting recorded spans; =0 falls back to the 48+4 byte ReadyCompactPassPush block |
@@ -561,6 +563,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_EXTENDED_IMAGES` | =0: keep 1D/1DArray/3D/Cube and integer images on the old shader backend |
 | `BB_V2_FAST_SPLIT_BALLOT` | =0 (default 1): revert SplitComputeWave dynamic WaveBallot from the 1-rendezvous 3-slot LDS ring back to the 3-rendezvous atomic-exchange path |
 | `BB_V2_FLAT_RESOLVER` | =0 (default 1, with BB_RESOLVE_WORKERS): disable building a v2 stage's flat user-data record on a resolve worker; stage A copies it into the constant ring instead |
+| `BB_V2_FLAT_ROW_CHUNKS` | =0 (default 1): collect deduplicated 64 KiB read chunks directly inside BuildFlatRow/UpdateFlatRowDelta and HW-VB resolve so bb:GpuComm publishes span chunk ticks without re-walking guest V# descriptors; =0 falls back to NoteDrawsBatch |
 | `BB_V2_FRONTEND_CACHE` | =0 (default 1): disable the thread-safe bounded v2 FrontEnd cache (decode, CFG, dominators, loops, structure, SSA IR and resource plan keyed by guest code hash and exact word comparison) |
 | `BB_V2_GATHER_OPT` | =0 (default 1): disable dead-channel pruning in level-zero gather emulation and native OpImageGather specialization on single-mip views |
 | `BB_V2_GPU_FLAT_PREP` | =0/1/verify (default 0, with BB_V2_READY, BB_V2_READY_TSHARP_INDEX and BB_V2_READY_FLAT_ROOTS): Ready draws take a compact 52-byte push block (48 bytes of pass constants plus a 4-byte draw row id) and a compute shader builds the per-draw row in device-local memory before the pass opens: flat roots, V# slots, T#/S# bindless indices and user data come from an immutable per-pipeline plan, the draw's input record and the same Set 2 tables the graphics modules read. The graphics module then reads user data, indices and flat arguments from the row through PhysicalStorageBuffer. =verify also builds the CPU row, has the compute shader compare every word and prints gpu_flat_mismatch (0 expected). Requires a compute pipeline and buffer device addresses; off keeps the pushed-block paths |

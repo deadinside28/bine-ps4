@@ -264,6 +264,9 @@ void Shutdown() noexcept;
 void PublishPassEnv(const PassEnv& env) noexcept;
 /// Any thread: copies the current environment; false when none was published yet.
 [[nodiscard]] bool ReadPassEnv(PassEnv& out) noexcept;
+/// Any thread (BB_PASS_ENV_CACHE=1): checks seqlock version first and skips copying PassEnv when
+/// unchanged since `cached_seq`.
+[[nodiscard]] bool ReadPassEnvCached(u64& cached_seq, PassEnv& cached_env) noexcept;
 
 /// GPU thread: adds an entry (a repeat of the same key is ignored). The template table learns
 /// the (vs, ps) pair and its ambiguity from every publication, eligible or not.
