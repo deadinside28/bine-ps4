@@ -21,6 +21,7 @@
 #include "render/v2_vsharp_bind.h"
 #include "render/v2_bind_image.h"
 #include "shader/abi_v2/bindings.h"
+#include "shader/frontend/copy_shader.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -40,6 +41,13 @@
 
 // Declared at namespace scope, not inside the test's anonymous namespace: a nested
 // `namespace Vulkan` there would hide the real one from every check below it.
+namespace Vulkan {
+bool BuildGeometryOutputs(const Shader::CopyShaderData& copy, u32 output_vertices,
+                          u32 dwords_per_vertex,
+                          std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs,
+                          std::string& refuse_reason, bool ring_offset_fix = true);
+} // namespace Vulkan
+
 namespace Vulkan::ShaderV2 {
 std::string FormatPairMissingModuleReason(bool vs_present, bool fs_present, bool vs_state_ok,
                                           const std::string& vs_state_reason, u64 vs_key,
@@ -1195,6 +1203,74 @@ void TestHullWritableFactorElision() {
     }
 }
 
+void TestGeometryRingOffsetFix() {
+    Shader::CopyShaderData copy{};
+    copy.output_vertices = 4;
+    copy.num_comps = 96;
+    const auto param = [](u32 loc) {
+        return static_cast<Shader::IR::Attribute>(u32(Shader::IR::Attribute::Param0) + loc);
+    };
+    copy.attr_map[0] = {Shader::IR::Attribute::Position0, 0};
+    copy.attr_map[256] = {Shader::IR::Attribute::Position0, 1};
+    copy.attr_map[12800] = {param(0), 2};
+    copy.attr_map[23040] = {param(3), 3};
+    // Multi-stream offset: stream 1 wraps modulo output_vertices * dwords_per_vertex * 64.
+    const u32 stream_bytes = 4u * 96u * 64u;
+    copy.attr_map[stream_bytes + 512] = {param(1), 0};
+
+    std::vector<GcnV2::Spirv::GeometryOutput> outputs;
+    std::string reason;
+    Expect(Vulkan::BuildGeometryOutputs(copy, /*output_vertices=*/4, /*dwords_per_vertex=*/96,
+                                        outputs, reason, /*ring_offset_fix=*/true),
+           "gs ring offset fix: BuildGeometryOutputs succeeds");
+    ExpectEq(outputs.size(), 5zu, "gs ring offset fix: 5 outputs");
+    if (outputs.size() == 5) {
+        ExpectEq(outputs[0].ring_offset, 0u, "gs ring offset fix: offset 0");
+        Expect(outputs[0].position && outputs[0].component == 0, "gs ring offset fix: pos.x");
+        ExpectEq(outputs[1].ring_offset, 256u, "gs ring offset fix: offset 256");
+        Expect(outputs[1].position && outputs[1].component == 1, "gs ring offset fix: pos.y");
+        ExpectEq(outputs[2].ring_offset, 12800u, "gs ring offset fix: offset 12800");
+        Expect(!outputs[2].position && outputs[2].location == 0 && outputs[2].component == 2,
+               "gs ring offset fix: param0.z");
+        ExpectEq(outputs[3].ring_offset, 23040u, "gs ring offset fix: offset 23040");
+        Expect(!outputs[3].position && outputs[3].location == 3 && outputs[3].component == 3,
+               "gs ring offset fix: param3.w");
+        ExpectEq(outputs[4].ring_offset, 512u, "gs ring offset fix: multi-stream wraps to 512");
+        Expect(!outputs[4].position && outputs[4].location == 1 && outputs[4].component == 0,
+               "gs ring offset fix: param1.x");
+    }
+
+    // Verify legacy mode reproduces the old x16 mismatch on non-zero offsets.
+    std::vector<GcnV2::Spirv::GeometryOutput> legacy_outputs;
+    Expect(Vulkan::BuildGeometryOutputs(copy, /*output_vertices=*/4, /*dwords_per_vertex=*/96,
+                                        legacy_outputs, reason, /*ring_offset_fix=*/false),
+           "gs ring offset legacy: BuildGeometryOutputs succeeds");
+    Expect(legacy_outputs.size() == 5 && legacy_outputs[1].ring_offset != 256u,
+           "gs ring offset legacy: non-zero offset is mismatched without fix");
+
+    // Verify ParseCopyShader handles S_MOV_B32 LiteralConst (12800, 23040) and S_ADD_U32.
+    // s_mov_b32 vcc_hi, 0x0; s_mov_b32 s0, 12800; s_mov_b32 s1, 23040; s_add_u32 s2, s0, 64;
+    // buffer_load_dword v0, v1, s[4:7], s0 offen; buffer_load_dword v2, v1, s[4:7], s1 offen;
+    // exp pos0, v0, off, off, off done; exp param0, v2, off, off, off; s_endpgm
+    const std::vector<u32> copy_code{
+        0xBEEB03FFu, 0x00000000u, // s_mov_b32 vcc_hi, 0
+        0xBE8003FFu, 12800u,      // s_mov_b32 s0, 12800
+        0xBE8103FFu, 23040u,      // s_mov_b32 s1, 23040
+        0x8002FF00u, 256u,        // s_add_u32 s2, s0, 256 (13056)
+        0xE0700000u, 0x00010001u, // buffer_load_dword v0, v1, s[4:7], s0 offen
+        0xE0700000u, 0x01010201u, // buffer_load_dword v2, v1, s[4:7], s1 offen
+        0xE0700000u, 0x02010301u, // buffer_load_dword v3, v1, s[4:7], s2 offen
+        0xF80018CFu, 0x00000000u, // exp pos0, v0, off, off, off done (en=1, target=12)
+        0xF8000201u, 0x00000302u, // exp param0, v2, v3, off, off (en=3, target=32)
+        0xBF810000u,              // s_endpgm
+    };
+    const Shader::CopyShaderData parsed = Shader::ParseCopyShader(copy_code);
+    ExpectEq(parsed.attr_map.size(), 3zu, "copy_shader: parsed 3 large-offset entries");
+    Expect(parsed.attr_map.contains(12800u), "copy_shader: contains 12800");
+    Expect(parsed.attr_map.contains(23040u), "copy_shader: contains 23040");
+    Expect(parsed.attr_map.contains(13056u), "copy_shader: contains S_ADD_U32 13056");
+}
+
 } // namespace
 
 int main() {
@@ -1212,6 +1288,7 @@ int main() {
     TestTask1FragmentModuleAndNullFormattedVsharp();
     TestTask2MultistageEsRingAndWritableVsharp();
     TestTask3ComputePlanDynamic();
+    TestGeometryRingOffsetFix();
     if (failures != 0) {
         std::printf("v2-aux-and-info-test: %d failure(s)\n", failures);
         return 1;

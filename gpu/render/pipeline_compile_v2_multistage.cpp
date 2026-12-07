@@ -31,8 +31,41 @@
 #include "shader/ir/attribute.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
+#include "shim/bb_env.h"
 
 namespace Vulkan {
+
+/// Maps `copy.attr_map` (whose keys are already copy-shader ring byte offsets, 16x GS
+/// `mem.offset`) into `GeometryOutput` entries for `GeometryInfo::outputs`.
+bool BuildGeometryOutputs(const Shader::CopyShaderData& copy, u32 output_vertices,
+                          u32 dwords_per_vertex,
+                          std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs,
+                          std::string& refuse_reason, bool ring_offset_fix = true) {
+    if (output_vertices == 0 || copy.output_vertices == 0 || dwords_per_vertex == 0) {
+        refuse_reason = "geometry_state";
+        return false;
+    }
+    const u64 unit_scale = ring_offset_fix ? 64 : 4;
+    const u64 ring_component = u64(copy.output_vertices) * unit_scale;
+    const u64 ring_bytes = u64(output_vertices) * dwords_per_vertex * unit_scale;
+    geometry_outputs.reserve(copy.attr_map.size());
+    for (const auto& [offset, entry] : copy.attr_map) {
+        GcnV2::Spirv::GeometryOutput output{};
+        const u64 folded = (u64(offset / ring_component) * ring_component) % ring_bytes;
+        output.ring_offset = ring_offset_fix ? u32(folded) : u32(folded * 16);
+        output.position = Shader::IR::IsPosition(entry.first);
+        if (!output.position) {
+            if (entry.first < Shader::IR::Attribute::Param0) {
+                refuse_reason = "geometry_attribute";
+                return false;
+            }
+            output.location = u16(u32(entry.first) - u32(Shader::IR::Attribute::Param0));
+        }
+        output.component = u8(entry.second);
+        geometry_outputs.push_back(output);
+    }
+    return true;
+}
 
 namespace {
 
@@ -269,28 +302,10 @@ bool BuildGeometryConfig(const PipelineSelection& selection, GeometryInfo& geome
     geometry.invocations = gs_runtime.hw.gs.num_invocations;
     geometry.ring_vertices = copy.output_vertices;
     geometry.dwords_per_vertex = std::max<u32>(regs.vgt_gs_vert_itemsize[0], copy.num_comps);
-    if (geometry.output_vertices == 0 || geometry.ring_vertices == 0 ||
-        geometry.dwords_per_vertex == 0) {
-        refuse_reason = "geometry_state";
+    static const bool ring_offset_fix = !bb_env_off("BB_V2_GS_RING_OFFSET_FIX");
+    if (!BuildGeometryOutputs(copy, geometry.output_vertices, geometry.dwords_per_vertex,
+                              geometry_outputs, refuse_reason, ring_offset_fix)) {
         return false;
-    }
-    const u32 ring_component = geometry.ring_vertices * 4;
-    const u64 ring_bytes = u64(geometry.output_vertices) * geometry.dwords_per_vertex * 4;
-    geometry_outputs.reserve(copy.attr_map.size());
-    for (const auto& [offset, entry] : copy.attr_map) {
-        GeometryOutput output{};
-        const u64 folded = (u64(offset / ring_component) * ring_component) % ring_bytes;
-        output.ring_offset = u32(folded * 16);
-        output.position = Shader::IR::IsPosition(entry.first);
-        if (!output.position) {
-            if (entry.first < Shader::IR::Attribute::Param0) {
-                refuse_reason = "geometry_attribute";
-                return false;
-            }
-            output.location = u16(u32(entry.first) - u32(Shader::IR::Attribute::Param0));
-        }
-        output.component = u8(entry.second);
-        geometry_outputs.push_back(output);
     }
     geometry.outputs = geometry_outputs;
     return true;
