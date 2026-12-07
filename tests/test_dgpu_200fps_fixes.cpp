@@ -98,11 +98,66 @@ void TestMirrorValidVersionAndSettledReadyTick() {
     mem.RemoveMirror(0x200000ull);
 }
 
+void TestResolveValidMirrorOrMissRange() {
+    BbLayer::GpuMemory mem{};
+    mem.SetBlockShift(16);
+    const VkBuffer fake_buf1 = reinterpret_cast<VkBuffer>(std::uintptr_t{0x3003});
+    const VkBuffer fake_buf2 = reinterpret_cast<VkBuffer>(std::uintptr_t{0x4004});
+
+    BbLayer::MemorySource out{};
+    std::uint64_t ver = 0;
+    std::uint64_t miss_lo = 0;
+    std::uint64_t miss_hi = 0;
+
+    // Empty fast path (valid_blocks == 0): reports full-space miss [0, ~0ull).
+    assert(!mem.ResolveValidMirrorOrMissRange(0x100000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(miss_lo == 0ull && miss_hi == ~std::uint64_t{0});
+
+    mem.AddMirror(0x200000ull, 0x40000ull, fake_buf1, 0x900000ull, nullptr, 0ull);
+    mem.AddMirror(0x400000ull, 0x40000ull, fake_buf2, 0xA00000ull, nullptr, 0ull);
+    // Still 0 valid blocks -> lock-free empty fast path.
+    assert(!mem.ResolveValidMirrorOrMissRange(0x200000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(miss_lo == 0ull && miss_hi == ~std::uint64_t{0});
+
+    // Mark first two 64 KiB blocks of mirror 1 valid ([0x200000, 0x220000)).
+    mem.MarkValid(0x200000ull >> 16, 0x220000ull >> 16);
+    assert(mem.ResolveValidMirrorOrMissRange(0x201000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(out.buffer == fake_buf1 && out.base == 0x200000ull);
+    assert(ver == mem.ValidVersion());
+
+    // Invalid single 64 KiB block inside mirror 1 ([0x220000, 0x230000)).
+    assert(!mem.ResolveValidMirrorOrMissRange(0x221000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(miss_lo == 0x220000ull && miss_hi == 0x230000ull);
+
+    // Gap before mirror 1 ([0, 0x200000)).
+    assert(!mem.ResolveValidMirrorOrMissRange(0x100000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(miss_lo == 0ull && miss_hi == 0x200000ull);
+
+    // Gap between mirror 1 and mirror 2 ([0x240000, 0x400000)).
+    assert(!mem.ResolveValidMirrorOrMissRange(0x250000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(miss_lo == 0x240000ull && miss_hi == 0x400000ull);
+
+    // Gap after mirror 2 ([0x440000, ~0ull)).
+    assert(!mem.ResolveValidMirrorOrMissRange(0x500000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(miss_lo == 0x440000ull && miss_hi == ~std::uint64_t{0});
+
+    // Invalidating all blocks restores empty fast path and bumps ValidVersion.
+    const std::uint64_t v_before = mem.ValidVersion();
+    mem.MarkInvalid(0x200000ull >> 16, 0x220000ull >> 16);
+    assert(mem.ValidVersion() > v_before);
+    assert(!mem.ResolveValidMirrorOrMissRange(0x201000ull, 256ull, out, ver, miss_lo, miss_hi));
+    assert(miss_lo == 0ull && miss_hi == ~std::uint64_t{0});
+
+    mem.RemoveMirror(0x200000ull);
+    mem.RemoveMirror(0x400000ull);
+}
+
 } // namespace
 
 int main() {
     TestDeviceClassEnvDefaults();
     TestMirrorValidVersionAndSettledReadyTick();
+    TestResolveValidMirrorOrMissRange();
     unsetenv("BB_IMAGE_DCC_RT");
     assert(bb_env_on("BB_IMAGE_DCC_RT") == 0);
     setenv("BB_IMAGE_DCC_RT", "1", 1);

@@ -159,6 +159,14 @@ public:
     /// blocks are all valid, returning the mirror and `valid_version` captured under the same lock.
     bool ResolveValidMirror(std::uint64_t va, std::uint64_t size, MemorySource& out_mirror,
                             std::uint64_t& out_valid_version) const;
+    /// Like ResolveValidMirror, but also uses a lock-free fast path when no blocks are valid and
+    /// returns a proven-empty `[out_miss_start, out_miss_end)` range on miss (valid until
+    /// `out_valid_version` changes) so callers can cache negative lookups over whole gaps/blocks.
+    bool ResolveValidMirrorOrMissRange(std::uint64_t va, std::uint64_t size,
+                                       MemorySource& out_mirror,
+                                       std::uint64_t& out_valid_version,
+                                       std::uint64_t& out_miss_start,
+                                       std::uint64_t& out_miss_end) const;
     /// Mirrors overlapping [start, end), in address order.
     std::vector<MemorySource> MirrorsIn(std::uint64_t start, std::uint64_t end) const;
 
@@ -251,6 +259,7 @@ private:
     std::map<std::uint64_t, MemorySource> mirrors;   ///< by start (guest address)
     std::map<std::uint64_t, std::uint64_t> valid;    ///< valid block runs: first -> end
     std::uint64_t valid_blocks = 0;
+    std::atomic<std::uint64_t> valid_blocks_atomic{0};
 };
 
 } // namespace BbLayer

@@ -411,6 +411,46 @@ bool ReadScenePassEnv(ScenePassEnvSnapshot& out) noexcept {
     }
     return false;
 }
+
+bool ReadScenePassEnvCached(GameThreadCtx& ctx, ScenePassEnvSnapshot& out,
+                            u64& out_seq) noexcept {
+    const u64 s0 = g_scene_env_seq.load(std::memory_order_acquire);
+    if (s0 != 0ull && (s0 & 1ull) == 0ull && ctx.scene_env_cache.seq == s0) {
+        out_seq = s0;
+        if (!ctx.scene_env_cache.valid) {
+            return false;
+        }
+        out.valid = true;
+        out.scene_guest_width = ctx.scene_env_cache.scene_guest_width;
+        out.scene_guest_height = ctx.scene_env_cache.scene_guest_height;
+        out.configured_scene_scale = ctx.scene_env_cache.configured_scene_scale;
+        out.color_addrs = ctx.scene_env_cache.color_addrs;
+        out.depth_addr = ctx.scene_env_cache.depth_addr;
+        return true;
+    }
+    for (u32 spin = 0; spin < 4u; ++spin) {
+        const u64 seq = g_scene_env_seq.load(std::memory_order_acquire);
+        if ((seq & 1ull) != 0ull || seq == 0ull) {
+            out_seq = 0ull;
+            return false;
+        }
+        out = g_scene_env_data;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_scene_env_seq.load(std::memory_order_relaxed) == seq) {
+            ctx.scene_env_cache.seq = seq;
+            ctx.scene_env_cache.valid = out.valid;
+            ctx.scene_env_cache.scene_guest_width = out.scene_guest_width;
+            ctx.scene_env_cache.scene_guest_height = out.scene_guest_height;
+            ctx.scene_env_cache.configured_scene_scale = out.configured_scene_scale;
+            ctx.scene_env_cache.color_addrs = out.color_addrs;
+            ctx.scene_env_cache.depth_addr = out.depth_addr;
+            out_seq = seq;
+            return out.valid;
+        }
+    }
+    out_seq = 0ull;
+    return false;
+}
 } // namespace
 
 void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
@@ -2096,8 +2136,34 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
     static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
     static const bool ui_scale_fix = bb_env_on("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
     static const bool depth_no_ui_scale = !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_NO_UI_SCALE");
-    const bool sliced_fix = PassScaleSlicedFixEnabled();
+    const bool hotpath_opt = GameVkHotpathOptEnabled();
     const DcbStream& stream = ctx.streams.Active();
+    const bool is_shadow_regs = (&regs == &stream.shadow);
+    const bool has_ps = regs.ps_program.Address<u64>() != 0;
+    const u64 cur_pass_seq = ctx.cached_pass_env_seq;
+    const u64 cur_scene_seq =
+        hotpath_opt ? g_scene_env_seq.load(std::memory_order_acquire) : 0ull;
+    const bool can_memo =
+        hotpath_opt && cur_pass_seq != 0ull && (cur_scene_seq & 1ull) == 0ull &&
+        (is_shadow_regs || ctx.last_seeded_pub != nullptr);
+    if (can_memo) {
+        const auto& m = ctx.pass_scale_memo;
+        if (m.valid && m.pass_env_seq == cur_pass_seq && m.scene_env_seq == cur_scene_seq &&
+            m.stream_serial == stream.serial && m.clear_state_seen == stream.clear_state_seen &&
+            m.is_shadow_regs == is_shadow_regs && m.has_ps == has_ps &&
+            m.seed_version == stream.seed_version && m.dynamic_version == stream.dynamic_version &&
+            m.predicted_ui_phase == ctx.predicted_ui_phase &&
+            m.ui_phase_overridden_by_scene == ctx.ui_phase_overridden_by_scene &&
+            (is_shadow_regs || (m.seeded_pub == ctx.last_seeded_pub &&
+                                m.seeded_static_version == ctx.last_seeded_static_version &&
+                                m.seeded_dynamic_version == ctx.last_seeded_dynamic_version)) &&
+            (!m.could_be_ui_trigger || m.vs_hash == vs_hash)) {
+            out_scale = m.scale;
+            out_scene_size = m.scene_size;
+            return;
+        }
+    }
+    const bool sliced_fix = PassScaleSlicedFixEnabled();
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const u64 seeded_cb0_addr = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
@@ -2174,10 +2240,12 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         env.ui_guest_width == 0 || env.ui_guest_height == 0 ||
         (target_w >= env.ui_guest_width && target_w < env.ui_guest_width + 8u &&
          target_h >= env.ui_guest_height && target_h < env.ui_guest_height + 8u);
-    const bool is_ui_trigger_draw =
+    const bool could_be_ui_trigger =
         env.ui_output_width != 0 && env.ui_output_height != 0 &&
         active_color_count <= 1u && cb0_addr != 0 && cb0_addr == env.ui_color_addr && depth_ok &&
-        target_size_ok && vs_hash != 0 &&
+        target_size_ok;
+    const bool is_ui_trigger_draw =
+        could_be_ui_trigger && vs_hash != 0 &&
         (vs_hash == env.ui_trigger_vs || UiComposition::MovieShader(vs_hash) ||
          (env.ui_scaled_session != 0 && native_viewport));
     if (is_ui_trigger_draw) {
@@ -2238,7 +2306,11 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         in.inferred_width = inf_w;
         in.inferred_height = inf_h;
         ScenePassEnvSnapshot scene_env{};
-        if (ReadScenePassEnv(scene_env)) {
+        u64 used_scene_seq = cur_scene_seq;
+        const bool have_scene_env =
+            hotpath_opt ? ReadScenePassEnvCached(ctx, scene_env, used_scene_seq)
+                        : ReadScenePassEnv(scene_env);
+        if (have_scene_env) {
             in.scene_guest_width = scene_env.scene_guest_width;
             in.scene_guest_height = scene_env.scene_guest_height;
             if (in.env_configured_scene_size == 0 && scene_env.scene_guest_width != 0 &&
@@ -2256,10 +2328,36 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
                 }
             }
         }
+        if (can_memo && used_scene_seq == cur_scene_seq) {
+            // Only populate memo when scene_env_seq did not race mid-call.
+        } else if (hotpath_opt) {
+            ctx.pass_scale_memo.valid = false;
+        }
     }
     const PassScaleOutput res = ResolveEffectivePassScale(in);
     out_scale = res.scale;
     out_scene_size = res.scene_size;
+    if (can_memo && (!sliced_fix || g_scene_env_seq.load(std::memory_order_acquire) == cur_scene_seq)) {
+        auto& m = ctx.pass_scale_memo;
+        m.valid = true;
+        m.clear_state_seen = stream.clear_state_seen;
+        m.is_shadow_regs = is_shadow_regs;
+        m.has_ps = has_ps;
+        m.could_be_ui_trigger = could_be_ui_trigger;
+        m.predicted_ui_phase = ctx.predicted_ui_phase;
+        m.ui_phase_overridden_by_scene = ctx.ui_phase_overridden_by_scene;
+        m.pass_env_seq = cur_pass_seq;
+        m.scene_env_seq = cur_scene_seq;
+        m.stream_serial = stream.serial;
+        m.seed_version = stream.seed_version;
+        m.dynamic_version = stream.dynamic_version;
+        m.seeded_pub = is_shadow_regs ? nullptr : ctx.last_seeded_pub;
+        m.seeded_static_version = is_shadow_regs ? 0ull : ctx.last_seeded_static_version;
+        m.seeded_dynamic_version = is_shadow_regs ? 0ull : ctx.last_seeded_dynamic_version;
+        m.vs_hash = vs_hash;
+        m.scale = out_scale;
+        m.scene_size = out_scene_size;
+    }
 }
 
 /// The viewport transform of the first viewport, as the pass push block carries it (raster_bind's
@@ -2370,6 +2468,19 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
             resource.source = descriptor.source;
             resource.table_offset = descriptor.table_offset;
             resource.immediate = descriptor.immediate;
+            {
+                const u32 cnt = std::min<u32>(resource.dwords, 8u);
+                const u32 full_mask = (cnt == 32u) ? ~0u : ((1u << cnt) - 1u);
+                bool contig = cnt > 1u && (resource.table_mask & full_mask) == full_mask;
+                const u32 root0 = resource.source[0];
+                const u32 off0 = resource.table_offset[0];
+                for (u32 w = 1; contig && w < cnt; ++w) {
+                    if (resource.source[w] != root0 || resource.table_offset[w] != off0 + w * 4u) {
+                        contig = false;
+                    }
+                }
+                resource.contiguous_table = contig;
+            }
             witness.ready_resources.push_back(resource);
             continue;
         }
@@ -2384,6 +2495,19 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
         buffer.source = descriptor.source;
         buffer.table_offset = descriptor.table_offset;
         buffer.immediate = descriptor.immediate;
+        {
+            const u32 cnt = std::min<u32>(buffer.dwords, 8u);
+            const u32 full_mask = (cnt == 32u) ? ~0u : ((1u << cnt) - 1u);
+            bool contig = cnt > 1u && (buffer.table_mask & full_mask) == full_mask;
+            const u32 root0 = buffer.source[0];
+            const u32 off0 = buffer.table_offset[0];
+            for (u32 w = 1; contig && w < cnt; ++w) {
+                if (buffer.source[w] != root0 || buffer.table_offset[w] != off0 + w * 4u) {
+                    contig = false;
+                }
+            }
+            buffer.contiguous_table = contig;
+        }
         // The motion class needs every V# the plan binds, not only the format-bearing ones:
         // a bone palette or an instance matrix is an unformatted buffer.
         witness.storage_buffers.push_back(buffer);

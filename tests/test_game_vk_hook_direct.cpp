@@ -853,6 +853,111 @@ void TestStage1DirectHleShadersTagsAndDraws() {
           "Stage 1 direct HLE sequence incurred 0 gap bytes and 0 mismatches");
 }
 
+void TestHotpathOptStaticsAndBatchWrite() {
+    // 1. SnapshotMatchesWrittenStaticsCompact parity vs legacy (BB_GAME_VK_HOTPATH_OPT=1 vs 0).
+    Gcn::Regs base{};
+    base.SetDefaults();
+    base.reg_array[0x2C08u] = 0x1000u; // PS program LO
+    base.reg_array[0xA08Fu] = 0xFFFu; // CB_SHADER_MASK (slots 0..2)
+    base.reg_array[0xA08Eu] = 0xFFFu; // CB_TARGET_MASK (slots 0..2)
+    base.reg_array[0xA1B6u] = 6u;   // SPI_PS_IN_CONTROL: 6 interpolators
+    base.reg_array[0xA202u] = 0x00CC0010u; // CB_COLOR_CONTROL: Normal
+    base.reg_array[0xA1E3u] = 0x00010101u; // CB_BLEND3_CONTROL
+    base.reg_array[0xA318u + 2u * 15u] = 0x1000u; // CB_COLOR2_BASE
+    base.reg_array[0xA318u + 2u * 15u + 4u] = 0x00000028u; // CB_COLOR2_INFO
+    base.reg_array[0xA010u] = 0x00000003u; // DB_Z_INFO
+    base.reg_array[0xA012u] = 0x2000u;     // DB_Z_READ_BASE
+    base.reg_array[0xA191u + 4u] = 0x00000014u; // SPI_PS_INPUT_CNTL_4
+
+    PipelineRegSnapshot snap{};
+    CaptureRegSnapshot(base, snap);
+
+    Gcn::Regs shadow = base;
+    CompactKnownMask written{};
+    // Empty written mask -> match in both modes.
+    Check(SnapshotMatchesWrittenStaticsCompact(snap, shadow, written.pages, Gcn::Regs::NumRegs),
+          "Compact statics match on empty written mask");
+
+    auto verify_parity = [&](u32 word, u32 new_val, StaticsMismatchKind expected) {
+        Gcn::Regs s = base;
+        s.reg_array[word] = new_val;
+        CompactKnownMask w{};
+        (void)w.TestAndSet(word);
+        setenv("BB_GAME_VK_HOTPATH_OPT", "1", 1);
+        bb_env_invalidate_cache();
+        const StaticsMismatchKind k_opt =
+            DiagnoseSnapshotStaticsMismatch(snap, s, w, Gcn::Regs::NumRegs);
+        const bool m_opt = SnapshotMatchesWrittenStatics(snap, s, w, Gcn::Regs::NumRegs);
+        setenv("BB_GAME_VK_HOTPATH_OPT", "0", 1);
+        bb_env_invalidate_cache();
+        const StaticsMismatchKind k_leg =
+            DiagnoseSnapshotStaticsMismatch(snap, s, w, Gcn::Regs::NumRegs);
+        const bool m_leg = SnapshotMatchesWrittenStatics(snap, s, w, Gcn::Regs::NumRegs);
+        unsetenv("BB_GAME_VK_HOTPATH_OPT");
+        bb_env_invalidate_cache();
+        Check(k_opt == expected && k_leg == expected && m_opt == m_leg && !m_opt,
+              "Compact and legacy SnapshotMatchesWrittenStatics match identically");
+    };
+    verify_parity(0xA1E3u, 0x00020202u, StaticsMismatchKind::BlendControl);
+    verify_parity(0xA318u + 2u * 15u + 4u, 0x0000003Cu, StaticsMismatchKind::ColorInfoBoundFormat);
+    verify_parity(0xA010u, 0x00000001u, StaticsMismatchKind::DbZInfoActive);
+    verify_parity(0xA191u + 4u, 0x00000099u, StaticsMismatchKind::SpiPsInputs);
+
+    // 2. Multi-word unchanged WriteRegWordBatchView fast path + deferred dirty_lines via ApplyHookSetVsShader.
+    setenv("BB_GAME_VK_HOTPATH_OPT", "1", 1);
+    bb_env_invalidate_cache();
+    DcbStream stream{};
+    stream.shadow.SetDefaults();
+    stream.known.fill(0ull);
+    stream.dirty_lines = {0ull, 0ull};
+    stream.dirty_lines_tracked = true;
+    SpanDeltaTracker delta{};
+    HookDirectStateView view{
+        stream.shadow,
+        stream.known,
+        stream.written_snapshot_words,
+        stream.seed_version,
+        stream.static_regs_version,
+        stream.dynamic_version,
+        stream.clear_state_seen,
+        stream.predicated,
+        &delta,
+        &stream.dirty_flags,
+        &stream.dirty_vs_ud_slots,
+        &stream.dirty_ps_ud_slots,
+        &stream.dirty_lines,
+    };
+
+    const std::array<u32, 7> vs_regs{0x80001000u, 0u, 0x11223344u, 0x55667788u, 0x10u, 0x20u, 0x30u};
+    ApplyHookSetVsShader(view, vs_regs.data(), 0u, false);
+    Check((stream.dirty_lines[0] | stream.dirty_lines[1]) != 0ull,
+          "First multi-word shader write marks dirty_lines");
+    const u64 seed_v1 = stream.seed_version;
+    const u64 static_v1 = stream.static_regs_version;
+
+    // Clear dirty_lines and rewrite identical shader -> fast skip must NOT dirty lines.
+    stream.dirty_lines = {0ull, 0ull};
+    delta.Clear();
+    ApplyHookSetVsShader(view, vs_regs.data(), 0u, false);
+    Check(stream.dirty_lines[0] == 0ull && stream.dirty_lines[1] == 0ull,
+          "Unchanged multi-word shader batch leaves dirty_lines clear");
+    Check(stream.seed_version == seed_v1 && stream.static_regs_version == static_v1,
+          "Unchanged multi-word shader batch leaves versions unchanged");
+    Check(delta.pending_writes.size() == 7u,
+          "Unchanged multi-word shader batch still records delta");
+
+    // Modify one word (program address LO) -> marks dirty_lines and bumps seed_version.
+    auto vs_regs2 = vs_regs;
+    vs_regs2[0] = 0x80002000u;
+    ApplyHookSetVsShader(view, vs_regs2.data(), 0u, false);
+    Check((stream.dirty_lines[0] | stream.dirty_lines[1]) != 0ull,
+          "Modified multi-word shader batch marks dirty_lines");
+    Check(stream.seed_version > seed_v1,
+          "Modified multi-word shader batch bumps seed_version");
+    unsetenv("BB_GAME_VK_HOTPATH_OPT");
+    bb_env_invalidate_cache();
+}
+
 int main() {
     TestDirectSettersAndVersions();
     TestGapFallbackAndVerify();
@@ -867,6 +972,7 @@ int main() {
     TestHookDirectDrawIndexInlineAndRollover();
     TestStage1InitStateBitExact();
     TestStage1DirectHleShadersTagsAndDraws();
+    TestHotpathOptStaticsAndBatchWrite();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }

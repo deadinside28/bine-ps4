@@ -59,6 +59,7 @@ struct MirrorResolveCacheEntry {
 
 struct MirrorResolveThreadCache {
     static constexpr size_t kSlots = 256;
+    MirrorResolveCacheEntry mru{};
     std::array<MirrorResolveCacheEntry, kSlots> slots{};
 };
 
@@ -87,17 +88,41 @@ bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 si
     const u64 cur_tick_ver = memory->MirrorTickVersion();
     const bool use_cache = MirrorCacheEnabled();
     const bool ext_cache = use_cache && MirrorCacheExtEnabled();
+    const bool hotpath_opt = GameVkHotpathOptEnabled();
     const size_t slot_mask = ext_cache ? (MirrorResolveThreadCache::kSlots - 1u) : 15u;
     const size_t slot_idx =
-        static_cast<size_t>(((va >> 12) ^ (va >> 20)) & slot_mask);
+        hotpath_opt ? static_cast<size_t>(((va >> 16) ^ (va >> 24)) & slot_mask)
+                    : static_cast<size_t>(((va >> 12) ^ (va >> 20)) & slot_mask);
     if (use_cache) {
-        const auto& e = GetMirrorResolveCache().slots[slot_idx];
+        auto& cache = GetMirrorResolveCache();
+        if (hotpath_opt) {
+            const auto& m = cache.mru;
+            if (m.memory == memory && m.valid_version == cur_ver &&
+                va >= m.verified_start && va + size <= m.verified_end) {
+                if (ext_cache && m.is_miss) {
+                    return false;
+                }
+                if (!m.is_miss && m.mirror_tick_version == cur_tick_ver && m.buffer) {
+                    out_buffer = m.buffer;
+                    out_offset = va - m.mirror_base;
+                    out_valid_version = cur_ver;
+                    return true;
+                }
+            }
+        }
+        const auto& e = cache.slots[slot_idx];
         if (e.memory == memory && e.valid_version == cur_ver &&
             va >= e.verified_start && va + size <= e.verified_end) {
             if (ext_cache && e.is_miss) {
+                if (hotpath_opt) {
+                    cache.mru = e;
+                }
                 return false;
             }
             if (!e.is_miss && e.mirror_tick_version == cur_tick_ver && e.buffer) {
+                if (hotpath_opt) {
+                    cache.mru = e;
+                }
                 out_buffer = e.buffer;
                 out_offset = va - e.mirror_base;
                 out_valid_version = cur_ver;
@@ -107,17 +132,29 @@ bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 si
     }
     BbLayer::MemorySource mirror{};
     u64 valid_version = 0;
-    if (!memory->ResolveValidMirror(va, size, mirror, valid_version)) {
-        if (ext_cache && memory->ValidVersion() == cur_ver) {
-            auto& e = GetMirrorResolveCache().slots[slot_idx];
+    u64 miss_start = va;
+    u64 miss_end = va + size;
+    const bool found =
+        hotpath_opt
+            ? memory->ResolveValidMirrorOrMissRange(va, size, mirror, valid_version, miss_start,
+                                                    miss_end)
+            : memory->ResolveValidMirror(va, size, mirror, valid_version);
+    if (!found) {
+        if (ext_cache && memory->ValidVersion() == cur_ver &&
+            (!hotpath_opt || valid_version == cur_ver)) {
+            auto& cache = GetMirrorResolveCache();
+            auto& e = cache.slots[slot_idx];
             e.memory = memory;
             e.valid_version = cur_ver;
             e.mirror_tick_version = cur_tick_ver;
-            e.verified_start = va;
-            e.verified_end = va + size;
+            e.verified_start = miss_start;
+            e.verified_end = miss_end;
             e.mirror_base = 0;
             e.buffer = VK_NULL_HANDLE;
             e.is_miss = true;
+            if (hotpath_opt) {
+                cache.mru = e;
+            }
         }
         return false;
     }
@@ -133,7 +170,8 @@ bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 si
         const u32 block_shift = memory->BlockShift();
         const u64 first_block = va >> block_shift;
         const u64 end_block = ((va + size - 1) >> block_shift) + 1;
-        auto& e = GetMirrorResolveCache().slots[slot_idx];
+        auto& cache = GetMirrorResolveCache();
+        auto& e = cache.slots[slot_idx];
         e.memory = memory;
         e.valid_version = valid_version;
         e.mirror_tick_version = memory->MirrorTickVersion();
@@ -142,6 +180,9 @@ bool TryResolveMirrorBufferFrom(const BbLayer::GpuMemory* memory, u64 va, u64 si
         e.mirror_base = mirror.base;
         e.buffer = out_buffer;
         e.is_miss = false;
+        if (hotpath_opt) {
+            cache.mru = e;
+        }
     }
     return true;
 }

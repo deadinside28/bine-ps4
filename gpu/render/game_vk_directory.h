@@ -60,6 +60,7 @@ struct WitnessBuffer {
     u8 dwords = 0;
     u16 usage = 0; ///< GcnV2::Plan::ResourceUsage bits
     u8 table_mask = 0;
+    bool contiguous_table = false; ///< All dwords read contiguously from source[0] + table_offset[0]
     std::array<u32, 8> source{};
     std::array<u32, 8> table_offset{};
     std::array<u32, 8> immediate{};
@@ -79,6 +80,7 @@ struct WitnessResource {
     u8 ordinal = 255;
     bool force_degamma = false;
     bool apply_scene_mip_bias = false;
+    bool contiguous_table = false; ///< All dwords read contiguously from source[0] + table_offset[0]
     u32 expected_spec_key = 0; ///< ReadyImageSpecKey / ReadySamplerSpecKey of the module
     std::array<u32, 8> source{};
     std::array<u32, 8> table_offset{};

@@ -542,7 +542,9 @@ inline UnboundStripe& UnboundStripeOf(u64 page) noexcept {
 
 extern std::atomic<u64> g_frame_index;
 extern std::atomic<u64> g_session;
+extern std::atomic<u64> g_active_session;
 extern thread_local std::shared_ptr<GameThreadCtx> t_ctx_owner;
+extern thread_local GameThreadCtx* t_ctx_fast;
 extern thread_local u64 t_ctx_session;
 extern std::atomic<int> g_witness_ext_override;
 
@@ -627,6 +629,39 @@ struct GameThreadCtx {
     bool ui_phase_overridden_by_scene = false;
     u32 last_env_ui_phase = 0;
     u64 last_ui_env_frame = 0;
+
+    /// Per-thread seqlock cache for `ScenePassEnvSnapshot` (avoids per-draw fence + copy).
+    struct ScenePassEnvCache {
+        u64 seq = 0;
+        bool valid = false;
+        u32 scene_guest_width = 0;
+        u32 scene_guest_height = 0;
+        std::array<float, 2> configured_scene_scale{1.0f, 1.0f};
+        std::array<u64, Gcn::NUM_COLOR_BUFFERS> color_addrs{};
+        u64 depth_addr = 0;
+    } scene_env_cache{};
+
+    /// 1-entry memo for `EffectivePassScale` across consecutive draws in the same pass.
+    struct PassScaleMemo {
+        bool valid = false;
+        bool clear_state_seen = false;
+        bool is_shadow_regs = false;
+        bool has_ps = false;
+        bool could_be_ui_trigger = false;
+        bool predicted_ui_phase = false;
+        bool ui_phase_overridden_by_scene = false;
+        u64 pass_env_seq = 0;
+        u64 scene_env_seq = 0;
+        u64 stream_serial = 0;
+        u64 seed_version = 0;
+        u64 dynamic_version = 0;
+        const PublishedPipeline* seeded_pub = nullptr;
+        u64 seeded_static_version = 0;
+        u64 seeded_dynamic_version = 0;
+        u64 vs_hash = 0;
+        std::array<float, 2> scale{1.0f, 1.0f};
+        u32 scene_size = 0;
+    } pass_scale_memo{};
 
     struct Build {
         bool open = false;
@@ -1444,7 +1479,19 @@ void NoteDrawFate(u64 addr, ZeroAbInlineReason reason) noexcept;
 
 // game_vk_recorder.cpp
 bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packet_addr) noexcept;
-GameThreadCtx* CtxForThread() noexcept;
+GameThreadCtx* CtxForThreadSlow() noexcept;
+inline GameThreadCtx* CtxForThread() noexcept {
+    if (GameVkHotpathOptEnabled()) [[likely]] {
+        const u64 active = g_active_session.load(std::memory_order_acquire);
+        if (active != 0ull && t_ctx_session == active) [[likely]] {
+            GameThreadCtx* const ctx = t_ctx_fast;
+            if (ctx != nullptr && ctx->live.load(std::memory_order_relaxed)) [[likely]] {
+                return ctx;
+            }
+        }
+    }
+    return CtxForThreadSlow();
+}
 void WalkTo(GameThreadCtx& ctx, u64 cmdptr) noexcept;
 void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept;
 bool ReadDcb(u64 dcb_ptr, u64& beginptr, u64& endptr, u64& cmdptr) noexcept;

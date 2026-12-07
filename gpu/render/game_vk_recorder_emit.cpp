@@ -292,6 +292,9 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
         }
         return WitnessMix(cur, v);
     };
+    const bool hotpath_opt = GameVkHotpathOptEnabled();
+    std::array<u64, 8> root_chunks{};
+    std::array<u64, 8> root_ends{};
     u64 h = 0x5352544D41543031ull;
     if (hs_pgm != 0 || ds_pgm != 0 || gs_pgm != 0) {
         h = mix_val(h, hs_pgm);
@@ -311,11 +314,11 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
         const bool single_chunk = ((end - 1u) >> 16) == chunk;
         if (single_chunk && out.root_count > 0) {
             for (u32 i = out.root_count; i-- > 0;) {
-                const u64 cur_end = out.roots[i] + out.sizes[i];
-                if ((out.roots[i] >> 16) == chunk && ((cur_end - 1u) >> 16) == chunk) {
+                if (root_chunks[i] == chunk) {
                     const u64 nb = std::min(out.roots[i], va);
-                    const u64 ne = std::max(cur_end, end);
+                    const u64 ne = std::max(root_ends[i], end);
                     out.roots[i] = nb;
+                    root_ends[i] = ne;
                     out.sizes[i] = static_cast<u32>(ne - nb);
                     return true;
                 }
@@ -325,19 +328,23 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
             return false;
         }
         out.roots[out.root_count] = va;
+        root_ends[out.root_count] = end;
+        root_chunks[out.root_count] = single_chunk ? chunk : ~0ull;
         out.sizes[out.root_count] = bytes;
         ++out.root_count;
         return true;
     };
 
     if (fetch_witness != nullptr) {
+        const u32* const vs_ptr = vs_ud.data();
+        const std::size_t vs_sz = vs_ud.size();
         for (const WitnessAttribute& attr : fetch_witness->attributes) {
-            if (u32(attr.sgpr_base) + 1u >= vs_ud.size()) {
+            const u32 sgpr = attr.sgpr_base;
+            if (sgpr + 1u >= vs_sz) {
                 return false;
             }
             const u64 table =
-                (u64(vs_ud[attr.sgpr_base]) | (u64(vs_ud[u32(attr.sgpr_base) + 1u]) << 32)) &
-                kFetchAddressMask;
+                (u64(vs_ptr[sgpr]) | (u64(vs_ptr[sgpr + 1u]) << 32)) & kFetchAddressMask;
             if (table == 0) {
                 h = mix_val(h, 0x4E554C4C46544348ull);
             } else if (!add_span(table + u64(attr.dword_offset) * 4u, 16u)) {
@@ -351,24 +358,38 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
         if (witness == nullptr) {
             return true;
         }
+        const u32* const ud_ptr = ud.data();
+        const std::size_t ud_sz = ud.size();
         for (const WitnessBuffer& buf : witness->formatted_buffers) {
             const u32 count = std::min<u32>(buf.dwords, 8u);
+            if (hotpath_opt && buf.contiguous_table) {
+                const u32 root0 = buf.source[0];
+                if (root0 + 1u >= ud_sz) {
+                    return false;
+                }
+                const u64 table =
+                    (u64(ud_ptr[root0]) | (u64(ud_ptr[root0 + 1u]) << 32)) & kFetchAddressMask;
+                if (table == 0 || !add_span(table + buf.table_offset[0], count * 4u)) {
+                    return false;
+                }
+                continue;
+            }
             for (u32 w = 0; w < count; ++w) {
                 if ((buf.table_mask & (1u << w)) != 0u) {
                     const u32 root = buf.source[w];
-                    if (root + 1u >= ud.size()) {
+                    if (root + 1u >= ud_sz) {
                         return false;
                     }
                     const u64 table =
-                        (u64(ud[root]) | (u64(ud[root + 1u]) << 32)) & kFetchAddressMask;
+                        (u64(ud_ptr[root]) | (u64(ud_ptr[root + 1u]) << 32)) & kFetchAddressMask;
                     if (table == 0 || !add_span(table + buf.table_offset[w], 4u)) {
                         return false;
                     }
                 } else if (w == 3u) {
                     if (buf.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
                         h = mix_val(h, buf.immediate[w]);
-                    } else if (buf.source[w] < ud.size()) {
-                        h = mix_val(h, ud[buf.source[w]]);
+                    } else if (buf.source[w] < ud_sz) {
+                        h = mix_val(h, ud_ptr[buf.source[w]]);
                     } else {
                         return false;
                     }
@@ -377,40 +398,55 @@ bool ExtractSrtMaterialInfo(const FetchWitness* fetch_witness,
         }
         for (const WitnessResource& res : witness->ready_resources) {
             const u32 count = std::min<u32>(res.dwords, 8u);
-            const u32 full_mask = (count == 32u) ? ~0u : ((1u << count) - 1u);
-            if (count > 1u && (res.table_mask & full_mask) == full_mask) {
+            if (hotpath_opt && res.contiguous_table) {
                 const u32 root0 = res.source[0];
-                const u32 off0 = res.table_offset[0];
-                bool contig = (root0 + 1u < ud.size());
-                for (u32 w = 1; contig && w < count; ++w) {
-                    if (res.source[w] != root0 || res.table_offset[w] != off0 + w * 4u) {
-                        contig = false;
-                    }
+                if (root0 + 1u >= ud_sz) {
+                    return false;
                 }
-                if (contig) {
-                    const u64 table =
-                        (u64(ud[root0]) | (u64(ud[root0 + 1u]) << 32)) & kFetchAddressMask;
-                    if (table == 0 || !add_span(table + off0, count * 4u)) {
-                        return false;
+                const u64 table =
+                    (u64(ud_ptr[root0]) | (u64(ud_ptr[root0 + 1u]) << 32)) & kFetchAddressMask;
+                if (table == 0 || !add_span(table + res.table_offset[0], count * 4u)) {
+                    return false;
+                }
+                continue;
+            }
+            if (!hotpath_opt) {
+                const u32 full_mask = (count == 32u) ? ~0u : ((1u << count) - 1u);
+                if (count > 1u && (res.table_mask & full_mask) == full_mask) {
+                    const u32 root0 = res.source[0];
+                    const u32 off0 = res.table_offset[0];
+                    bool contig = (root0 + 1u < ud_sz);
+                    for (u32 w = 1; contig && w < count; ++w) {
+                        if (res.source[w] != root0 || res.table_offset[w] != off0 + w * 4u) {
+                            contig = false;
+                        }
                     }
-                    continue;
+                    if (contig) {
+                        const u64 table =
+                            (u64(ud_ptr[root0]) | (u64(ud_ptr[root0 + 1u]) << 32)) &
+                            kFetchAddressMask;
+                        if (table == 0 || !add_span(table + off0, count * 4u)) {
+                            return false;
+                        }
+                        continue;
+                    }
                 }
             }
             for (u32 w = 0; w < count; ++w) {
                 if ((res.table_mask & (1u << w)) != 0u) {
                     const u32 root = res.source[w];
-                    if (root + 1u >= ud.size()) {
+                    if (root + 1u >= ud_sz) {
                         return false;
                     }
                     const u64 table =
-                        (u64(ud[root]) | (u64(ud[root + 1u]) << 32)) & kFetchAddressMask;
+                        (u64(ud_ptr[root]) | (u64(ud_ptr[root + 1u]) << 32)) & kFetchAddressMask;
                     if (table == 0 || !add_span(table + res.table_offset[w], 4u)) {
                         return false;
                     }
                 } else if (res.source[w] == ShaderV2::DescriptorBinding::FlatNone) {
                     h = mix_val(h, res.immediate[w]);
-                } else if (res.source[w] < ud.size()) {
-                    h = mix_val(h, ud[res.source[w]]);
+                } else if (res.source[w] < ud_sz) {
+                    h = mix_val(h, ud_ptr[res.source[w]]);
                 } else {
                     return false;
                 }

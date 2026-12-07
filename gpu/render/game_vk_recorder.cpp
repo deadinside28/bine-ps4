@@ -97,7 +97,9 @@ void RetireCompletedOcclusionSlots(Scheduler& scheduler, bool force_all) noexcep
 }
 std::atomic<u64> g_frame_index{0};
 std::atomic<u64> g_session{0};
+std::atomic<u64> g_active_session{0};
 thread_local std::shared_ptr<GameThreadCtx> t_ctx_owner;
+thread_local GameThreadCtx* t_ctx_fast = nullptr;
 thread_local u64 t_ctx_session = 0;
 std::atomic<int> g_witness_ext_override{-1};
 
@@ -192,7 +194,7 @@ bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packe
     return RecordDrawCore(ctx, op, body_words, packet_addr, index_offset);
 }
 
-GameThreadCtx* CtxForThread() noexcept {
+GameThreadCtx* CtxForThreadSlow() noexcept {
     // `t_ctx_owner` is only valid while the session is alive: RecorderShutdown destroys every
     // context after WaitIdle, so the shutdown flag must be checked before the pointer is
     // dereferenced. The shared_ptr keeps the context (and its mutex) alive through the hook even
@@ -206,6 +208,7 @@ GameThreadCtx* CtxForThread() noexcept {
     if (ctx != nullptr && t_ctx_session == session &&
         !g_recorder_shutting_down.load(std::memory_order_acquire) &&
         ctx->live.load(std::memory_order_acquire)) {
+        t_ctx_fast = ctx;
         return ctx;
     }
     std::scoped_lock lock{g_registry_mutex};
@@ -233,6 +236,7 @@ GameThreadCtx* CtxForThread() noexcept {
     // not the pipeline's static registers.
     g_registry.push_back(std::move(owned));
     t_ctx_owner = g_registry.back();
+    t_ctx_fast = t_ctx_owner.get();
     t_ctx_session = g_session.load(std::memory_order_acquire);
     for (u32 i = 0; i < kRecordProfCount; ++i) {
         t_ctx_owner->prof_ns[i].store(0, std::memory_order_relaxed);
@@ -1091,8 +1095,9 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
                     int(V2Ready::GpuFlatPrepUsable()), int(V2Ready::GpuPrepAvailable()));
     }
     g_recorder_shutting_down.store(false, std::memory_order_relaxed);
-    g_session.fetch_add(1, std::memory_order_acq_rel);
+    const u64 sess = g_session.fetch_add(1, std::memory_order_acq_rel) + 1u;
     g_initialized.store(true, std::memory_order_release);
+    g_active_session.store(sess, std::memory_order_release);
     std::printf("Game VK direct: %s, prep + directory ready\n", ModeName());
 }
 
@@ -1103,6 +1108,7 @@ void RecorderShutdown() noexcept {
     if (!g_initialized.load(std::memory_order_acquire)) {
         return;
     }
+    g_active_session.store(0ull, std::memory_order_release);
     g_recorder_shutting_down.store(true, std::memory_order_release);
     g_headless_test_mode.store(false, std::memory_order_release);
     g_initialized.store(false, std::memory_order_release);
@@ -1116,6 +1122,7 @@ void RecorderShutdown() noexcept {
     Report();
     PrintPrimaryStreamReportIfAny();
     ClearPrimaryPassSignatureDirectory();
+    t_ctx_fast = nullptr;
     t_ctx_owner = nullptr;
     std::vector<std::shared_ptr<GameThreadCtx>> doomed;
     {
@@ -3544,16 +3551,20 @@ void InitHeadlessRecorderForTest() noexcept {
     owned->live.store(true, std::memory_order_release);
     g_registry.push_back(owned);
     t_ctx_owner = std::move(owned);
+    t_ctx_fast = t_ctx_owner.get();
     t_ctx_session = sess;
     g_headless_test_mode.store(true, std::memory_order_release);
     g_initialized.store(true, std::memory_order_release);
+    g_active_session.store(sess, std::memory_order_release);
 }
 
 void ShutdownHeadlessRecorderForTest() noexcept {
     std::scoped_lock lock{g_registry_mutex};
+    g_active_session.store(0ull, std::memory_order_release);
     g_headless_test_mode.store(false, std::memory_order_release);
     g_initialized.store(false, std::memory_order_release);
     BbGnmHle::GnmHleDirectState::ResetAllForTest();
+    t_ctx_fast = nullptr;
     if (t_ctx_owner) {
         ResetBuildState(t_ctx_owner->build);
         t_ctx_owner->live.store(false, std::memory_order_release);
