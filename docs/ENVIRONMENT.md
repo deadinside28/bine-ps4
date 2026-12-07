@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (602)
+## Tuning (605)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -151,6 +151,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CMD_DEDUP` | =0 (default 1): disable epoch-scoped deduplication of redundant graphics pipeline, push-constant, vertex-input and vertex/index-buffer commands |
 | `BB_COMMIT_IMPORT_LOCKED` | =1: guest memory commits import under the lock |
 | `BB_COMPUTE_MEMO_ALL` | =1 (default 0, opt-in): extend ComputePipelineMemo to all V2 compute shaders (including PagedBuffer, images, samplers, and formatted V#) via ComputeSpecWitness and O(1) ChunkEpoch code stamps |
+| `BB_COMPUTE_MERGE_RADIX` | =0 (default 1): use 8-bit LSD radix sort with sorted fast-path instead of std::sort in DirectCompute MergeIntervalsToAddrSize; =0 restores std::sort |
 | `BB_COMPUTE_PIPE_MEMO` | =0 (default 1): 4-way per-PipelineCache ComputePipelineMemo keyed by (pgm_addr, settings, resource_limits, num_thread_x/y/z, v2_on, paged_active) to bypass program binary hashing and mutex lookups across repeated compute dispatches |
 | `BB_COMPUTE_RELEASE_FLUSH` | =0: work before a compute release waits for the rest of the frame |
 | `BB_CONSTANTS_IN_PLACE` | =1: shader constants bound in place from guest memory instead of copied |
@@ -403,6 +404,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_MAPPED_RANGE_CACHE` | =0 (default 1): cache up to 16 coalesced mapped Direct Memory intervals plus a 1-slot MRU range per memory_generation in V2BindTables::IsMappedFast |
 | `BB_MEM_SEMAPHORE_ORDER` | =0: memory semaphores without ordering |
 | `BB_MIRROR_ALLOC_PERCENT` | =N (0 off): a mirror that would take device memory past N percent is refused |
+| `BB_MIRROR_CACHE_EXT` | =0 (default 1): expand per-thread MirrorResolveThreadCache to 256 slots and cache settled mirrors and negative misses keyed on ValidVersion(); =0 keeps 16-slot ready_tick==0 positive-only cache |
 | `BB_MIRROR_COMPACT_AGE` | =N (default 30): mirrors younger than N seconds are left alone |
 | `BB_MIRROR_COMPACT_MB` | =N (default 64): mirror memory without valid blocks over this is given back |
 | `BB_MIRROR_COMPACT_SECONDS` | =N (default 1): mirror compaction interval |
@@ -509,6 +511,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SHADER_MERGE_LOAD_MS` | =N (default 64, 0: no per-frame merging): milliseconds a loading frame (draws/frame < 600) spends merging imported shader recipes |
 | `BB_SHADER_MERGE_MS` | =N (default 2, 0: no per-frame merging): milliseconds a frame in a level spends merging imported shader recipes |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
+| `BB_SHADOW_FAST_NON_UD` | =0 (default 1): fast-path IndexBase and unchanged SetContextReg/SetUconfigReg/SetConfigReg writes in ApplyToShadow1Pass without per-packet env queries, program address loads, or kRegDirtyInfoTable lookups; =0 uses generic path |
 | `BB_SHADOW_SH_UD_FAST` | =0 (default 1): fast-path PS/VS user_data SetShReg writes (0x2C0C..0x2C1B, 0x2C4C..0x2C5B) in ApplyToShadow1Pass without per-packet env queries, program address checks, or kRegDirtyInfoTable lookups; =0 restores generic register loop |
 | `BB_SKIP_EMPTY_DRAWS` | =1 (experiment): draws that write nothing are left out |
 | `BB_SKIP_NOOP_DRAWS` | =1: draws without effect left out (#352, no gain measured) |

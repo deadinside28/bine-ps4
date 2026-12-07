@@ -60,11 +60,11 @@ void EmitMemoryBarrier2(VkCommandBuffer cb, const vk::detail::DispatchLoaderDyna
 } // namespace
 
 bool WorkerInlineEopEnabled() noexcept {
-    return bb_env_cached_bool("BB_WORKER_INLINE_EOP", 1) != 0;
+    return BB_ENV_CACHED_BOOL("BB_WORKER_INLINE_EOP", true);
 }
 
 bool WorkerDmaHoistEnabled() noexcept {
-    return bb_env_cached_bool("BB_WORKER_DMA_HOIST", 1) != 0;
+    return BB_ENV_CACHED_BOOL("BB_WORKER_DMA_HOIST", true);
 }
 
 void WorkerInlineOpsState::Reset() noexcept {
