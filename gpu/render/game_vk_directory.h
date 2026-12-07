@@ -107,6 +107,14 @@ struct ProgramWitness {
     /// spec key: D1 must register the draw's own T#/S# and only record a draw whose live spec
     /// key matches the one the module was compiled for.
     std::vector<WitnessResource> ready_resources;
+    /// Precomputed UserData slot mask (0..15) and external SRT table spans read by
+    /// `ready_resources` for O(1) per-thread material resource caching (`BB_GAME_VK_MAT_RES_CACHE`).
+    u16 ready_res_ud_mask = 0;
+    u8 ready_res_table_root_count = 0;
+    bool ready_res_cacheable = true;
+    std::array<u8, 4> ready_res_table_roots{};
+    std::array<u32, 4> ready_res_table_min_off{};
+    std::array<u32, 4> ready_res_table_end_off{};
     /// False when the program's formats could not be named (a stage without a v2 plan, a
     /// bindless resource without a compile-time spec key): an entry that cannot witness them is
     /// published ineligible instead of aliasing another format/specialization.

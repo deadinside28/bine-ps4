@@ -2515,6 +2515,51 @@ ProgramWitness MakeProgramWitness(const GraphicsPipeline& graphics, u32 sw_stage
                 resource.contiguous_table = contig;
             }
             witness.ready_resources.push_back(resource);
+            {
+                const u32 cnt = std::min<u32>(resource.dwords, 8u);
+                for (u32 w = 0; w < cnt; ++w) {
+                    const u32 src = resource.source[w];
+                    if ((resource.table_mask & (1u << w)) != 0u) {
+                        if (src + 1u >= Gcn::NUM_USER_DATA) {
+                            witness.ready_res_cacheable = false;
+                            continue;
+                        }
+                        witness.ready_res_ud_mask |= u16(3u << src);
+                        const u32 off = resource.table_offset[w];
+                        const u32 end_off = off + 4u;
+                        if (end_off < off) {
+                            witness.ready_res_cacheable = false;
+                            continue;
+                        }
+                        bool found = false;
+                        for (u8 r = 0; r < witness.ready_res_table_root_count; ++r) {
+                            if (witness.ready_res_table_roots[r] == u8(src)) {
+                                witness.ready_res_table_min_off[r] =
+                                    std::min(witness.ready_res_table_min_off[r], off);
+                                witness.ready_res_table_end_off[r] =
+                                    std::max(witness.ready_res_table_end_off[r], end_off);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            if (witness.ready_res_table_root_count <
+                                witness.ready_res_table_roots.size()) {
+                                const u8 idx = witness.ready_res_table_root_count++;
+                                witness.ready_res_table_roots[idx] = u8(src);
+                                witness.ready_res_table_min_off[idx] = off;
+                                witness.ready_res_table_end_off[idx] = end_off;
+                            } else {
+                                witness.ready_res_cacheable = false;
+                            }
+                        }
+                    } else if (src < Gcn::NUM_USER_DATA) {
+                        witness.ready_res_ud_mask |= u16(1u << src);
+                    } else if (src != ~0u) {
+                        witness.ready_res_cacheable = false;
+                    }
+                }
+            }
             continue;
         }
         if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
