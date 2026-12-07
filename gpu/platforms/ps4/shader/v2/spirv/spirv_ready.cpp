@@ -1558,39 +1558,52 @@ Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& me
         if (ordinal >= 0) {
             Sirit::Id flat_max{};
             Sirit::Id flat_nonzero{};
+            Sirit::Id flat_lo{};
+            Sirit::Id flat_ready{};
+            const bool slim_bounds = slim_flat_only && ReadySlimBoundsActive();
             const auto flat = ReadyFlatBufferBda(
-                u32(ordinal), d0, d1, &flat_max, ready_->flat_cache ? &flat_nonzero : nullptr);
-            const auto flat_address =
-                module_.OpIAdd(u64_type, flat, module_.OpUConvert(u64_type, offset));
-            const auto aligned = module_.OpIEqual(
-                T(Basic::Bool), module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)),
-                ConstU64(0));
-            Sirit::Id bounds_ok{};
-            if (slim_flat_only) {
-                const auto b1 = T(Basic::Bool);
-                const auto eff = module_.OpSelect(
-                    u32_type, module_.OpULessThan(b1, size, flat_max), size, flat_max);
-                bounds_ok = module_.OpLogicalAnd(
-                    b1, module_.OpUGreaterThanEqual(b1, eff, ConstU32(bytes)),
-                    module_.OpULessThanEqual(b1, offset,
-                                             module_.OpISub(u32_type, eff, ConstU32(bytes))));
+                u32(ordinal), d0, d1, &flat_max, ready_->flat_cache ? &flat_nonzero : nullptr,
+                slim_bounds ? &flat_lo : nullptr, slim_bounds ? &flat_ready : nullptr);
+            Sirit::Id flat_address{};
+            Sirit::Id flat_ok{};
+            if (slim_bounds) {
+                const auto eff = ReadyEffectiveSize32(size, flat_max);
+                flat_address = ReadyFlatOffsetAddr(flat, offset);
+                flat_ok = ReadyFlatBoundsAndOk(eff, offset, bytes, flat_nonzero, flat_lo,
+                                               flat_ready);
             } else {
-                bounds_ok = ready_->flat_cache
-                                ? module_.OpULessThanEqual(
-                                      T(Basic::Bool), end_bytes,
-                                      ReadyEffectiveSize64(size, flat_max))
-                                : module_.OpLogicalAnd(
-                                      T(Basic::Bool), in_range,
-                                      module_.OpULessThanEqual(
+                flat_address =
+                    module_.OpIAdd(u64_type, flat, module_.OpUConvert(u64_type, offset));
+                const auto aligned = module_.OpIEqual(
+                    T(Basic::Bool), module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)),
+                    ConstU64(0));
+                Sirit::Id bounds_ok{};
+                if (slim_flat_only) {
+                    const auto b1 = T(Basic::Bool);
+                    const auto eff = module_.OpSelect(
+                        u32_type, module_.OpULessThan(b1, size, flat_max), size, flat_max);
+                    bounds_ok = module_.OpLogicalAnd(
+                        b1, module_.OpUGreaterThanEqual(b1, eff, ConstU32(bytes)),
+                        module_.OpULessThanEqual(b1, offset,
+                                                 module_.OpISub(u32_type, eff, ConstU32(bytes))));
+                } else {
+                    bounds_ok = ready_->flat_cache
+                                    ? module_.OpULessThanEqual(
                                           T(Basic::Bool), end_bytes,
-                                          module_.OpUConvert(u64_type, flat_max)));
+                                          ReadyEffectiveSize64(size, flat_max))
+                                    : module_.OpLogicalAnd(
+                                          T(Basic::Bool), in_range,
+                                          module_.OpULessThanEqual(
+                                              T(Basic::Bool), end_bytes,
+                                              module_.OpUConvert(u64_type, flat_max)));
+                }
+                if (flat_nonzero.value == 0) {
+                    flat_nonzero = module_.OpINotEqual(T(Basic::Bool), flat, ConstU64(0));
+                }
+                flat_ok = module_.OpLogicalAnd(
+                    T(Basic::Bool), flat_nonzero,
+                    module_.OpLogicalAnd(T(Basic::Bool), bounds_ok, aligned));
             }
-            if (flat_nonzero.value == 0) {
-                flat_nonzero = module_.OpINotEqual(T(Basic::Bool), flat, ConstU64(0));
-            }
-            const auto flat_ok = module_.OpLogicalAnd(
-                T(Basic::Bool), flat_nonzero,
-                module_.OpLogicalAnd(T(Basic::Bool), bounds_ok, aligned));
             const auto load_flat = [&] {
                 auto value = ReadyBdaLoad(u32_type, flat_address, 4u);
                 if (uniform) {

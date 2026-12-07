@@ -254,6 +254,7 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(ready.gpu_flat_prep.PassParamsBdaActive()) << 24;
     flags |= u64(!bb_env_off("BB_V2_READY_SLOW_OUTLINE")) << 25;
     flags |= u64(ready.uniform_flat) << 26;
+    flags |= u64(!bb_env_off("BB_V2_READY_SLIM_BOUNDS")) << 27;
     return flags;
 }
 
