@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "memory/chunk_epoch.h"
 #include "render/game_vk_recorder_internal.h"
 
 namespace Vulkan::GameVkDirect::Detail {
@@ -1352,6 +1353,12 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
         }
         return WitnessCheck::Match;
     }
+    static const bool mat_res_cache_on = !bb_env_off("BB_GAME_VK_MAT_RES_CACHE");
+    const bool plain_vs_ps =
+        entry.hs_pgm_addr == 0 && entry.ds_pgm_addr == 0 && entry.gs_pgm_addr == 0;
+    const bool can_use_mat_cache =
+        mat_res_cache_on && detail == nullptr && res_cache != nullptr && plain_vs_ps;
+
     const auto find_stage_witness = [](u64 pgm_addr, const ProgramWitness*& out) -> bool {
         if (pgm_addr == 0) {
             out = nullptr;
@@ -1365,13 +1372,131 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
     const ProgramWitness* hs_witness = nullptr;
     const ProgramWitness* ds_witness = nullptr;
     const ProgramWitness* gs_witness = nullptr;
-    if (!find_stage_witness(entry.vs_pgm_addr, vs_witness) || vs_witness == nullptr ||
-        !find_stage_witness(entry.ps_pgm_addr, ps_witness) ||
-        !find_stage_witness(entry.hs_pgm_addr, hs_witness) ||
-        !find_stage_witness(entry.ds_pgm_addr, ds_witness) ||
-        !find_stage_witness(entry.gs_pgm_addr, gs_witness)) {
-        return WitnessCheck::Unresolved;
+
+    DrawResCache* drc = nullptr;
+    if (can_use_mat_cache) {
+        if (!res_cache->draw_res_cache) {
+            res_cache->draw_res_cache = std::make_unique<DrawResCache>();
+        }
+        drc = res_cache->draw_res_cache.get();
+        if (!drc->LookupWitnessPtrs(&entry, vs_witness, ps_witness)) {
+            if (!find_stage_witness(entry.vs_pgm_addr, vs_witness) || vs_witness == nullptr ||
+                !find_stage_witness(entry.ps_pgm_addr, ps_witness)) {
+                return WitnessCheck::Unresolved;
+            }
+            drc->StoreWitnessPtrs(&entry, vs_witness, ps_witness);
+        }
+    } else {
+        if (!find_stage_witness(entry.vs_pgm_addr, vs_witness) || vs_witness == nullptr ||
+            !find_stage_witness(entry.ps_pgm_addr, ps_witness) ||
+            !find_stage_witness(entry.hs_pgm_addr, hs_witness) ||
+            !find_stage_witness(entry.ds_pgm_addr, ds_witness) ||
+            !find_stage_witness(entry.gs_pgm_addr, gs_witness)) {
+            return WitnessCheck::Unresolved;
+        }
     }
+
+    const bool stage_cacheable =
+        drc != nullptr && vs_witness->ready_res_cacheable &&
+        (ps_witness == nullptr || ps_witness->ready_res_cacheable);
+    ResCache::Epoch live_epoch{};
+    u16 vs_mask = 0;
+    u16 ps_mask = 0;
+    u32 drc_set = 0;
+    u8 srt_count = 0;
+    std::array<u64, 8> srt_va{};
+    std::array<u32, 8> srt_size{};
+    std::array<u64, 8> srt_stamp{};
+    bool srt_ok = true;
+
+    if (stage_cacheable) {
+        live_epoch = CaptureResEpoch();
+        vs_mask = vs_witness->ready_res_ud_mask;
+        ps_mask = ps_witness != nullptr ? ps_witness->ready_res_ud_mask : u16{0};
+        drc_set = DrawResCache::SetIndex(&entry, vs_mask, ps_mask, vs_ud, ps_ud);
+        auto& set = drc->sets[drc_set];
+        const bool want_host = host_indices != nullptr;
+        for (u32 w = 0; w < DrawResCache::kWays; ++w) {
+            auto& e = set[w];
+            if (!e.valid || e.entry != &entry || !(e.epoch == live_epoch) ||
+                (want_host && !e.has_host_indices) ||
+                !DrawResCache::MaskedUdEqual(vs_mask, e.vs_ud_vals, vs_ud) ||
+                !DrawResCache::MaskedUdEqual(ps_mask, e.ps_ud_vals, ps_ud)) {
+                continue;
+            }
+            if (!e.res_tags.StillValid()) {
+                e.valid = false;
+                continue;
+            }
+            bool stamps_ok = true;
+            for (u8 k = 0; k < e.srt_count; ++k) {
+                if (!BbMem::ChunkEpoch::StampHolds(e.srt_stamp[k], e.srt_va[k], e.srt_size[k])) {
+                    stamps_ok = false;
+                    break;
+                }
+            }
+            if (!stamps_ok) {
+                e.valid = false;
+                continue;
+            }
+            e.lru = 3;
+            for (u32 o = 0; o < DrawResCache::kWays; ++o) {
+                if (o != w && set[o].lru > 0) {
+                    --set[o].lru;
+                }
+            }
+            required_seq = std::max(required_seq, e.required_seq);
+            if (host_indices != nullptr) {
+                *host_indices = e.host_indices;
+            }
+            if (out_tags != nullptr) {
+                *out_tags = e.res_tags;
+            }
+            return WitnessCheck::Match;
+        }
+
+        // Capture external SRT chunk epochs BEFORE reading T#/S# descriptors so any concurrent
+        // guest write invalidates the cached entry on the very next draw.
+        const u64 addr_mask = kFetchAddressMask;
+        const auto capture_stage_srts = [&](const ProgramWitness* wit,
+                                            std::span<const u32> ud) noexcept {
+            if (wit == nullptr) {
+                return;
+            }
+            for (u8 r = 0; r < wit->ready_res_table_root_count; ++r) {
+                const u32 root = wit->ready_res_table_roots[r];
+                if (root + 1u >= ud.size() || srt_count >= srt_va.size()) {
+                    srt_ok = false;
+                    return;
+                }
+                const u64 base =
+                    (u64(ud[root]) | (u64(ud[root + 1u]) << 32)) & addr_mask;
+                if (base == 0) {
+                    continue;
+                }
+                const u32 min_off = wit->ready_res_table_min_off[r];
+                const u32 end_off = wit->ready_res_table_end_off[r];
+                const u32 sz = end_off > min_off ? (end_off - min_off) : 0u;
+                if (sz == 0u) {
+                    continue;
+                }
+                const u64 va = base + u64(min_off);
+                srt_va[srt_count] = va;
+                srt_size[srt_count] = sz;
+                srt_stamp[srt_count] = BbMem::ChunkEpoch::StampNow(va, sz);
+                ++srt_count;
+            }
+        };
+        capture_stage_srts(vs_witness, vs_ud);
+        capture_stage_srts(ps_witness, ps_ud);
+    }
+
+    DrawResTags local_tags{};
+    DrawResTags* const effective_tags =
+        stage_cacheable ? (out_tags != nullptr ? out_tags : &local_tags) : out_tags;
+    u64 local_req_seq = 0;
+    u64& stage_req_seq = stage_cacheable ? local_req_seq : required_seq;
+
     u32 images = 0;
     u32 samplers = 0;
     u64 res_key_hash = 0xcbf29ce484222325ull;
@@ -1384,8 +1509,8 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
         if (witness == nullptr) {
             return WitnessCheck::Match;
         }
-        return RegisterOneStageResources(*witness, expected_spec_keys, ud, required_seq, images,
-                                         samplers, res_key_hash, res_cache, out_tags,
+        return RegisterOneStageResources(*witness, expected_spec_keys, ud, stage_req_seq, images,
+                                         samplers, res_key_hash, res_cache, effective_tags,
                                          stage_host_indices, stage_image_base, aux_slot);
     };
     if (const WitnessCheck vs =
@@ -1414,6 +1539,64 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
                                           Shader::AbiV2::ReadyAuxSlotGeometry);
         gs != WitnessCheck::Match) {
         return gs;
+    }
+    if (stage_cacheable) {
+        required_seq = std::max(required_seq, local_req_seq);
+        const bool host_ok = host_indices == nullptr || !host_indices->has_pending;
+        if (srt_ok && host_ok && effective_tags != nullptr && !effective_tags->overflow) {
+            auto& set = drc->sets[drc_set];
+            u32 victim = 0;
+            u8 min_lru = 255;
+            for (u32 w = 0; w < DrawResCache::kWays; ++w) {
+                if (!set[w].valid) {
+                    victim = w;
+                    break;
+                }
+                if (set[w].lru < min_lru) {
+                    min_lru = set[w].lru;
+                    victim = w;
+                }
+            }
+            auto& dst = set[victim];
+            dst.entry = &entry;
+            dst.vs_ud_mask = vs_mask;
+            dst.ps_ud_mask = ps_mask;
+            {
+                u32 vm = vs_mask;
+                while (vm != 0u) {
+                    const u32 slot = u32(std::countr_zero(vm));
+                    vm &= vm - 1u;
+                    dst.vs_ud_vals[slot] = slot < vs_ud.size() ? vs_ud[slot] : 0u;
+                }
+                u32 pm = ps_mask;
+                while (pm != 0u) {
+                    const u32 slot = u32(std::countr_zero(pm));
+                    pm &= pm - 1u;
+                    dst.ps_ud_vals[slot] = slot < ps_ud.size() ? ps_ud[slot] : 0u;
+                }
+            }
+            dst.srt_count = srt_count;
+            dst.srt_va = srt_va;
+            dst.srt_size = srt_size;
+            dst.srt_stamp = srt_stamp;
+            dst.epoch = live_epoch;
+            dst.res_tags = *effective_tags;
+            if (host_indices != nullptr) {
+                dst.host_indices = *host_indices;
+                dst.has_host_indices = true;
+            } else {
+                dst.host_indices = {};
+                dst.has_host_indices = false;
+            }
+            dst.required_seq = local_req_seq;
+            dst.valid = true;
+            dst.lru = 3;
+            for (u32 o = 0; o < DrawResCache::kWays; ++o) {
+                if (o != victim && set[o].lru > 0) {
+                    --set[o].lru;
+                }
+            }
+        }
     }
     if (detail != nullptr) {
         detail->images = images;

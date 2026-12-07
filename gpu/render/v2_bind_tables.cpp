@@ -73,6 +73,8 @@ struct MappedRangeThreadCache {
     u64 mru2_hi = 0;
     const BineGuestMemoryOps* cached_mem = nullptr;
     const volatile u64* cached_gen_ptr = nullptr;
+    bool mapped_range_on = true;
+    bool mapped_range_valid = false;
 
     void ClearIntervals() noexcept {
         mru_lo = 1;
@@ -87,6 +89,7 @@ struct MappedRangeThreadCache {
         generation = 1;
         cached_mem = nullptr;
         cached_gen_ptr = nullptr;
+        mapped_range_valid = false;
         ClearIntervals();
         legacy_gen = 1;
         legacy_pages.fill(~uintptr_t(0));
@@ -175,8 +178,13 @@ inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
         gen_ptr = mem->memory_generation ? mem->memory_generation() : nullptr;
     }
     const u64 generation = gen_ptr ? __atomic_load_n(gen_ptr, __ATOMIC_ACQUIRE) : 0ull;
+    if (!cache.mapped_range_valid) [[unlikely]] {
+        cache.mapped_range_on = MappedRangeCacheEnabled();
+        cache.mapped_range_valid = true;
+    }
+    const bool range_cache_on = cache.mapped_range_on;
 
-    if (FastMappedEnabled() && MappedRangeCacheEnabled() && gen_ptr != nullptr &&
+    if (FastMappedEnabled() && range_cache_on && gen_ptr != nullptr &&
         generation == cache.generation && (generation & 1ull) == 0ull && generation != 0ull) [[likely]] {
         if ((lo >= cache.mru_lo && hi <= cache.mru_hi) ||
             (lo >= cache.mru2_lo && hi <= cache.mru2_hi)) [[likely]] {
@@ -184,7 +192,7 @@ inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
         }
     }
 
-    if (!MappedRangeCacheEnabled()) {
+    if (!range_cache_on) {
         const uintptr_t page = lo & ~uintptr_t(0xFFF);
         const uintptr_t end_page = (hi - 1u) & ~uintptr_t(0xFFF);
         if (end_page != page || gen_ptr == nullptr || generation == 0ull ||

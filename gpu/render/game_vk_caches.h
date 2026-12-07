@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
+#include <memory>
 
 #include "platform/ps4_core_api.h"
 #include "render/game_vk_dirty_cache.h"
@@ -32,10 +34,16 @@ struct LookupProfile {
     mutable std::array<u64, 2> counts{};
 };
 
+struct DrawResCache;
+
 /// Per-GX-thread cache for Ready T# and S# registration (BB_GAME_VK_DIRECT_RES_CACHE).
 /// Keyed by sharp dwords + specialization key + usage/flags, validated against the table/
 /// invalidation/bindless epochs and (for tagged render-target images) that image's write generation.
 struct ResCache {
+    ResCache() noexcept;
+    ~ResCache() noexcept;
+    ResCache(const ResCache&) = delete;
+    ResCache& operator=(const ResCache&) = delete;
     static constexpr u32 kImageSets = 1024;
     static constexpr u32 kImageWays = 2;
     static constexpr u32 kSamplerSets = 256;
@@ -274,6 +282,7 @@ struct ResCache {
     }
 
     LookupProfile res_lookup;
+    std::unique_ptr<DrawResCache> draw_res_cache;
 };
 
 /// Per-GX-thread memo for pipeline directory lookups (BB_GAME_VK_DIRECT_PIPE_MEMO).
@@ -675,5 +684,108 @@ struct DrawCache {
                a.scene_mip_bias_active == b.scene_mip_bias_active;
     }
 };
+
+/// Per-GX-thread 64-entry (16 sets x 4 ways) material resource cache for
+/// `RegisterDrawReadyResources` (`BB_GAME_VK_MAT_RES_CACHE`).
+/// Skips `FindProgramWitness`, `WitnessResourceWords`, `V2BindTables::Resolve`, `IsMappedFast`,
+/// and per-T#/S# `ResCache::LookupImage`/`LookupSampler` when the same `(PublishedPipeline,
+/// masked VS/PS UserData)` material repeats while `ResCache::Epoch`, `DrawResTags`, and external
+/// SRT `ChunkEpoch` stamps still hold.
+struct DrawResCache {
+    static constexpr u32 kSets = 16;
+    static constexpr u32 kWays = 4;
+    static constexpr u32 kWitnessSlots = 32;
+
+    struct WitnessPtrEntry {
+        const PublishedPipeline* entry = nullptr;
+        const ProgramWitness* vs_witness = nullptr;
+        const ProgramWitness* ps_witness = nullptr;
+        bool valid = false;
+    };
+
+    struct Entry {
+        const PublishedPipeline* entry = nullptr;
+        u16 vs_ud_mask = 0;
+        u16 ps_ud_mask = 0;
+        std::array<u32, 16> vs_ud_vals{};
+        std::array<u32, 16> ps_ud_vals{};
+        u8 srt_count = 0;
+        std::array<u64, 8> srt_va{};
+        std::array<u32, 8> srt_size{};
+        std::array<u64, 8> srt_stamp{};
+        ResCache::Epoch epoch{};
+        DrawResTags res_tags{};
+        HostRowIndices host_indices{};
+        u64 required_seq = 0;
+        bool has_host_indices = false;
+        bool valid = false;
+        u8 lru = 0;
+    };
+
+    std::array<WitnessPtrEntry, kWitnessSlots> witness_ptrs{};
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+
+    [[nodiscard]] static u32 WitnessSlot(const PublishedPipeline* entry) noexcept {
+        const u64 p = reinterpret_cast<uintptr_t>(entry);
+        return u32((p >> 6) ^ (p >> 14)) & (kWitnessSlots - 1u);
+    }
+
+    [[nodiscard]] bool LookupWitnessPtrs(const PublishedPipeline* entry,
+                                         const ProgramWitness*& out_vs,
+                                         const ProgramWitness*& out_ps) const noexcept {
+        const auto& s = witness_ptrs[WitnessSlot(entry)];
+        if (s.valid && s.entry == entry) {
+            out_vs = s.vs_witness;
+            out_ps = s.ps_witness;
+            return true;
+        }
+        return false;
+    }
+
+    void StoreWitnessPtrs(const PublishedPipeline* entry, const ProgramWitness* vs_w,
+                          const ProgramWitness* ps_w) noexcept {
+        auto& s = witness_ptrs[WitnessSlot(entry)];
+        s.entry = entry;
+        s.vs_witness = vs_w;
+        s.ps_witness = ps_w;
+        s.valid = true;
+    }
+
+    [[nodiscard]] static u32 SetIndex(const PublishedPipeline* entry, u16 vs_mask, u16 ps_mask,
+                                      std::span<const u32> vs_ud,
+                                      std::span<const u32> ps_ud) noexcept {
+        u64 h = reinterpret_cast<uintptr_t>(entry);
+        u32 vm = vs_mask;
+        while (vm != 0u) {
+            const u32 slot = u32(std::countr_zero(vm));
+            vm &= vm - 1u;
+            h = ResCache::Mix64(h, slot < vs_ud.size() ? vs_ud[slot] : 0u);
+        }
+        u32 pm = ps_mask;
+        while (pm != 0u) {
+            const u32 slot = u32(std::countr_zero(pm));
+            pm &= pm - 1u;
+            h = ResCache::Mix64(h, slot < ps_ud.size() ? ps_ud[slot] : 0u);
+        }
+        return u32(h ^ (h >> 32)) & (kSets - 1u);
+    }
+
+    [[nodiscard]] static bool MaskedUdEqual(u16 mask, const std::array<u32, 16>& cached,
+                                            std::span<const u32> live) noexcept {
+        u32 m = mask;
+        while (m != 0u) {
+            const u32 slot = u32(std::countr_zero(m));
+            m &= m - 1u;
+            const u32 lv = slot < live.size() ? live[slot] : 0u;
+            if (cached[slot] != lv) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+inline ResCache::ResCache() noexcept = default;
+inline ResCache::~ResCache() noexcept = default;
 
 } // namespace Vulkan::GameVkDirect
