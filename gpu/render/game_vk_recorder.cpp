@@ -1627,7 +1627,8 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     stream->clear_state_seen = false;
     stream->written_snapshot_words.clear();
     ++stream->seed_version;
-    ++stream->static_regs_version; stream->dirty_flags |= DirtyFlags::kStaticRegs;
+    ++stream->static_regs_version; ++stream->non_program_static_version;
+    stream->shader_reg_override_mask = 0; stream->dirty_flags |= DirtyFlags::kStaticRegs;
     ++stream->dynamic_version; stream->dirty_flags |= DirtyFlags::kDynamicRegs;
     if (stream->hook_direct && HookDirectVerify()) {
         ResetHookDirectFromStream(*stream->hook_direct, *stream, ptr, ptr, ptr);
@@ -1700,7 +1701,8 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
             s->ResetShadowToDefaults();
         }
         ++s->seed_version;
-        ++s->static_regs_version; s->dirty_flags |= DirtyFlags::kStaticRegs;
+        ++s->static_regs_version; ++s->non_program_static_version;
+        s->shader_reg_override_mask = 0; s->dirty_flags |= DirtyFlags::kStaticRegs;
         ++s->dynamic_version; s->dirty_flags |= DirtyFlags::kDynamicRegs;
     } else if (s->walk_begin != beginptr || s->walk_cursor == 0) {
         // A chunk rollover or a jump into the buffer keeps the stream's shadow; only the walk
@@ -1736,6 +1738,8 @@ namespace {
         &s.dirty_vs_ud_slots,
         &s.dirty_ps_ud_slots,
         &s.dirty_lines,
+        &s.non_program_static_version,
+        &s.shader_reg_override_mask,
     };
 }
 
@@ -3715,7 +3719,8 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
         stream->written_snapshot_words.clear();
         stream->preamble.Clear();
         ++stream->seed_version;
-        ++stream->static_regs_version; stream->dirty_flags |= DirtyFlags::kStaticRegs;
+        ++stream->static_regs_version; ++stream->non_program_static_version;
+        stream->shader_reg_override_mask = 0; stream->dirty_flags |= DirtyFlags::kStaticRegs;
         ++stream->dynamic_version; stream->dirty_flags |= DirtyFlags::kDynamicRegs;
         if (stream->hook_direct && HookDirectVerify()) {
             ResetHookDirectFromStream(*stream->hook_direct, *stream, 0, 0, 0);

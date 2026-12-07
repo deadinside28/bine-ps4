@@ -340,6 +340,14 @@ void NoteWitnessMiss(bool resolved) noexcept;
                                          const PublishedPipeline* expected,
                                          u64 hs_pgm_addr = 0, u64 ds_pgm_addr = 0,
                                          u64 gs_pgm_addr = 0) noexcept;
+/// True when all published pipelines for `(vs, ps, hs, ds, gs)` share the same material/format
+/// specialization signature (witness, motion_vectors, and Ready T#/S# spec keys), even if the
+/// shader pair appears in multiple render passes or static fixed-function states. Guarded by
+/// `DirectoryGeneration()`: any new publication with a different signature sets
+/// `has_material_variants = 1` and bumps `DirectoryGeneration()`.
+[[nodiscard]] bool IsMaterialIndependent(u64 vs_pgm_addr, u64 ps_pgm_addr,
+                                         u64 hs_pgm_addr = 0, u64 ds_pgm_addr = 0,
+                                         u64 gs_pgm_addr = 0) noexcept;
 /// Every distinct variant published for a (vs, ps) pair (at most kMaxTemplateVariants); 0 when
 /// the pair is unknown or overflowed. A sliced DCB filters them by the static words it wrote.
 [[nodiscard]] u32 FindCandidates(

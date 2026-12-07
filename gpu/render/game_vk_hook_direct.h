@@ -92,7 +92,9 @@ struct HookDirectStream {
     std::vector<u32> written_snapshot_words{};
     u64 seed_version = 0;
     u64 static_regs_version = 0;
+    u64 non_program_static_version = 0;
     u64 dynamic_version = 0;
+    u8 shader_reg_override_mask = 0;
     u32 dirty_flags = DirtyFlags::kAll;
     u16 dirty_vs_ud_slots = 0xFFFFu;
     u16 dirty_ps_ud_slots = 0xFFFFu;
@@ -134,6 +136,8 @@ struct HookDirectStateView {
     u16* dirty_vs_ud_slots = nullptr;
     u16* dirty_ps_ud_slots = nullptr;
     std::array<u64, 2>* dirty_lines = nullptr;
+    u64* non_program_static_version = nullptr;
+    u8* shader_reg_override_mask = nullptr;
 };
 
 /// Exact PM4 packet byte sizes matching `gnm_commands.cpp` and `libSceGnm` (`0` when invalid/variable).

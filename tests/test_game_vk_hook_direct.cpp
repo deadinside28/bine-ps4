@@ -8,6 +8,7 @@
 #include "cp/gnm_direct_tag.h"
 #include "platform/gnm/gnm_init_state.h"
 #include "platform/gnm/gnm_pm4.h"
+#include "render/game_vk_directory.h"
 #include "render/game_vk_hook_direct.h"
 #include "render/game_vk_stream.h"
 
@@ -1305,6 +1306,258 @@ void TestSpanDeltaTrackerBitsetFinalizeEquivalence() {
              });
 }
 
+void TestDirectoryIsMaterialIndependent() {
+    Shutdown();
+    Initialize();
+
+    const u64 vs1 = 0x10000100ull;
+    const u64 ps1 = 0x20000100ull;
+    Check(!IsMaterialIndependent(vs1, ps1), "unknown (vs, ps) is not material-independent");
+
+    auto make_pipe = [](u64 vs, u64 ps, u64 static_hash, u64 witness, bool witness_valid,
+                        std::vector<u32> ps_specs = {}) {
+        auto p = std::make_unique<PublishedPipeline>();
+        p->eligible = true;
+        p->vs_pgm_addr = vs;
+        p->ps_pgm_addr = ps;
+        p->static_regs_hash = static_hash;
+        p->plain_static_hash = static_hash;
+        p->witness = witness;
+        p->witness_valid = witness_valid;
+        p->ps_ready_spec_keys = std::move(ps_specs);
+        return p;
+    };
+
+    PublishPipeline(make_pipe(vs1, ps1, 0x1111ull, 0xABCDull, true, {10u, 20u}));
+    const PublishedPipeline* const p1 = FindPipeline(vs1, ps1, 0x1111ull, 0ull, false, 0, 0, 0, 0xABCDull);
+    Check(p1 != nullptr, "first pipeline published");
+    Check(IsTemplateUnambiguous(vs1, ps1, p1), "single variant is template-unambiguous");
+    Check(IsMaterialIndependent(vs1, ps1), "single variant is material-independent");
+
+    // Second static/pass variant with the SAME material signature: ambiguous template, still
+    // material-independent!
+    PublishPipeline(make_pipe(vs1, ps1, 0x2222ull, 0xABCDull, true, {10u, 20u}));
+    Check(!IsTemplateUnambiguous(vs1, ps1, p1),
+          "second static variant makes template ambiguous");
+    Check(IsMaterialIndependent(vs1, ps1),
+          "second static variant with same material signature stays material-independent");
+
+    // Third variant with a DIFFERENT witness: bumps DirectoryGeneration and clears
+    // material independence.
+    const u64 gen_before = DirectoryGeneration();
+    PublishPipeline(make_pipe(vs1, ps1, 0x3333ull, 0xDEADull, true, {10u, 20u}));
+    Check(DirectoryGeneration() > gen_before, "new material variant bumps DirectoryGeneration");
+    Check(!IsMaterialIndependent(vs1, ps1),
+          "different witness clears IsMaterialIndependent");
+
+    // Second shader pair: differing only in ps_ready_spec_keys also clears material independence.
+    const u64 vs2 = 0x10000200ull;
+    const u64 ps2 = 0x20000200ull;
+    PublishPipeline(make_pipe(vs2, ps2, 0x4444ull, 0ull, false, {1u}));
+    Check(IsMaterialIndependent(vs2, ps2), "pair2 single variant is material-independent");
+    PublishPipeline(make_pipe(vs2, ps2, 0x5555ull, 0ull, false, {2u}));
+    Check(!IsMaterialIndependent(vs2, ps2),
+          "different ps_ready_spec_keys clears IsMaterialIndependent");
+
+    Shutdown();
+}
+
+void TestDirtyFastPathDmatAndPipeMru() {
+    // Part A: Fix 2 — redundant kPrograms / kStaticRegs do not trigger DirtyMaterialMask when
+    // static_regs_version and programs/fetch match; kPassTargets / kAuxUd still invalidate.
+    {
+        DirtyFastPathKey prev{};
+        prev.valid = true;
+        prev.self_contained = true;
+        prev.stream_serial = 11u;
+        prev.pass_env_seq = 22u;
+        prev.directory_generation = 33u;
+        prev.static_regs_version = 44u;
+        prev.dynamic_version = 55u;
+        prev.vs = 0x1000ull;
+        prev.ps = 0x2000ull;
+        prev.fetch_addr = 0x3000ull;
+        prev.vs_material_mask = 0u;
+        prev.ps_material_mask = 0u;
+        prev.fetch_ud_mask = 0u;
+        prev.material_independent = true;
+
+        auto make_live = [&]() {
+            DirtyFastPathLive live{};
+            live.enabled = true;
+            live.span_open = true;
+            live.any_draw = true;
+            live.res_epoch_match = true;
+            live.res_tags_valid = true;
+            live.srt_stamps_hold = true;
+            live.fetch_table_stamps_hold = true;
+            live.self_contained = true;
+            live.stream_serial = prev.stream_serial;
+            live.pass_env_seq = prev.pass_env_seq;
+            live.directory_generation = prev.directory_generation;
+            live.static_regs_version = prev.static_regs_version;
+            live.dynamic_version = prev.dynamic_version;
+            live.vs = prev.vs;
+            live.ps = prev.ps;
+            live.fetch_addr = prev.fetch_addr;
+            live.dirty_flags = DirtyFlags::kNone;
+            live.dirty_vs_ud_slots = 0u;
+            live.dirty_ps_ud_slots = 0u;
+            return live;
+        };
+
+        {
+            auto live = make_live();
+            live.dirty_flags = DirtyFlags::kPrograms | DirtyFlags::kStaticRegs;
+            const auto d = EvaluateDirtyFastPath(prev, live);
+            Check(d.same_pipeline && d.same_material && d.same_dynamic,
+                  "dmat fix: redundant kPrograms|kStaticRegs keeps fastpath hit when versions match");
+        }
+        {
+            auto live = make_live();
+            live.dirty_flags = DirtyFlags::kPassTargets;
+            const auto d = EvaluateDirtyFastPath(prev, live);
+            Check(!d.same_pipeline && d.miss == DirtyFastPathMiss::DirtyMaterialMask,
+                  "dmat fix: kPassTargets still invalidates with DirtyMaterialMask");
+        }
+        {
+            auto live = make_live();
+            live.dirty_flags = DirtyFlags::kAuxUd;
+            const auto d = EvaluateDirtyFastPath(prev, live);
+            Check(!d.same_pipeline && d.miss == DirtyFastPathMiss::DirtyMaterialMask,
+                  "dmat fix: kAuxUd still invalidates with DirtyMaterialMask");
+        }
+    }
+
+    // Part B: Fix 3 — non_program_static_version + 16-entry PipeMruCache across A -> B -> A -> B
+    // shader switches and invalidation on non-program static register changes.
+    {
+        DcbStream stream{};
+        stream.serial = 99u;
+        HookDirectStateView view{
+            stream.shadow,
+            stream.known,
+            stream.written_snapshot_words,
+            stream.seed_version,
+            stream.static_regs_version,
+            stream.dynamic_version,
+            stream.clear_state_seen,
+            stream.predicated,
+            nullptr,
+            &stream.dirty_flags,
+            &stream.dirty_vs_ud_slots,
+            &stream.dirty_ps_ud_slots,
+            &stream.dirty_lines,
+            &stream.non_program_static_version,
+            &stream.shader_reg_override_mask,
+        };
+        ApplyHookClearState(view);
+
+        // Two shaders with distinct shader-owned static regs (PA_CL_VS_OUT_CNTL, DB_SHADER_CONTROL,
+        // CB_SHADER_MASK, etc.).
+        const u32 vsA[7] = {0x100u, 0u, 0x11u, 0x22u, 0x1u, 0x4u, 0x10u};
+        const u32 psA[12] = {0x200u, 0u, 0x33u, 0x44u, 0x0u, 0x4u, 0x1u, 0x1u, 0x1u, 0x0u, 0x10u, 0xFu};
+        const u32 vsB[7] = {0x300u, 0u, 0x55u, 0x66u, 0x2u, 0x5u, 0x20u};
+        const u32 psB[12] = {0x400u, 0u, 0x77u, 0x88u, 0x1u, 0x9u, 0x2u, 0x2u, 0x2u, 0x1u, 0x30u, 0xFFu};
+
+        ApplyHookSetVsShader(view, vsA, 0u, false);
+        ApplyHookSetPsShader(view, psA, false, false);
+        const u64 sver_a1 = stream.static_regs_version;
+        const u64 npver_a1 = stream.non_program_static_version;
+
+        PublishedPipeline pubA{};
+        PublishedPipeline pubB{};
+        PipeMruCache mru{};
+        auto make_key = [&](u64 vs, u64 ps) {
+            return PipeMruLookupKey{
+                .vs = vs,
+                .ps = ps,
+                .fetch_addr = 0x5000ull,
+                .stream_serial = stream.serial,
+                .pass_env_seq = 7u,
+                .directory_generation = 13u,
+                .non_program_static_version = stream.non_program_static_version,
+                .self_contained = true,
+                .instanced = false,
+                .scene_mip_bias_active = false,
+            };
+        };
+        auto insert_mru = [&](u64 vs, u64 ps, const PublishedPipeline* p) {
+            mru.Insert(PipeMruEntry{
+                .valid = true,
+                .self_contained = true,
+                .instanced = false,
+                .scene_mip_bias_active = false,
+                .vs = vs,
+                .ps = ps,
+                .fetch_addr = 0x5000ull,
+                .stream_serial = stream.serial,
+                .pass_env_seq = 7u,
+                .directory_generation = 13u,
+                .non_program_static_version = stream.non_program_static_version,
+                .pub = p,
+            });
+        };
+
+        const u64 vsA_addr = stream.shadow.vs_program.Address<u64>();
+        const u64 psA_addr = stream.shadow.ps_program.Address<u64>();
+        insert_mru(vsA_addr, psA_addr, &pubA);
+
+        // Switch to shader B: static_regs_version MUST bump (shader-owned regs changed),
+        // non_program_static_version MUST stay unchanged!
+        ApplyHookSetVsShader(view, vsB, 0u, false);
+        ApplyHookSetPsShader(view, psB, false, false);
+        Check(stream.static_regs_version > sver_a1,
+              "shader switch A->B bumped static_regs_version");
+        Check(stream.non_program_static_version == npver_a1,
+              "shader switch A->B kept non_program_static_version unchanged");
+        const u64 vsB_addr = stream.shadow.vs_program.Address<u64>();
+        const u64 psB_addr = stream.shadow.ps_program.Address<u64>();
+        insert_mru(vsB_addr, psB_addr, &pubB);
+
+        // Switch back to shader A -> PipeMruCache hits pubA!
+        ApplyHookSetVsShader(view, vsA, 0u, false);
+        ApplyHookSetPsShader(view, psA, false, false);
+        Check(stream.non_program_static_version == npver_a1,
+              "shader switch B->A kept non_program_static_version unchanged");
+        const PipeMruEntry* hitA = mru.Lookup(make_key(vsA_addr, psA_addr));
+        Check(hitA != nullptr && hitA->pub == &pubA, "PipeMruCache hit on A->B->A");
+
+        // Switch back to shader B -> PipeMruCache hits pubB!
+        ApplyHookSetVsShader(view, vsB, 0u, false);
+        ApplyHookSetPsShader(view, psB, false, false);
+        const PipeMruEntry* hitB = mru.Lookup(make_key(vsB_addr, psB_addr));
+        Check(hitB != nullptr && hitB->pub == &pubB, "PipeMruCache hit on A->B->A->B");
+
+        // Changing a non-program static reg (CB_BLEND0_CONTROL 0xA1E0) bumps
+        // non_program_static_version and invalidates PipeMruCache lookups.
+        ApplyHookWriteReg(view, 0xA1E0u, 0x40010001u);
+        Check(stream.non_program_static_version > npver_a1,
+              "CB_BLEND0_CONTROL change bumped non_program_static_version");
+        Check(mru.Lookup(make_key(vsB_addr, psB_addr)) == nullptr,
+              "PipeMruCache misses after CB_BLEND0_CONTROL change");
+
+        // Manual override of a PS shader-owned reg (DB_SHADER_CONTROL 0xA203) sets override bit
+        // and bumps non_program_static_version; the next setPsShader ALSO bumps it and clears bit.
+        const u64 npver_before_ov = stream.non_program_static_version;
+        ApplyHookWriteReg(view, 0xA203u, 0x99u);
+        const u64 npver_after_ov = stream.non_program_static_version;
+        Check(npver_after_ov > npver_before_ov,
+              "manual DB_SHADER_CONTROL write bumped non_program_static_version");
+        Check((stream.shader_reg_override_mask & 2u) != 0u,
+              "manual DB_SHADER_CONTROL write set PS override bit");
+        ApplyHookSetPsShader(view, psA, false, false);
+        const u64 npver_after_restore = stream.non_program_static_version;
+        Check(npver_after_restore > npver_after_ov,
+              "setPsShader after manual override bumped non_program_static_version");
+        Check((stream.shader_reg_override_mask & 2u) == 0u,
+              "setPsShader cleared PS override bit");
+        ApplyHookSetPsShader(view, psB, false, false);
+        Check(stream.non_program_static_version == npver_after_restore,
+              "subsequent setPsShader after override cleared keeps non_program_static_version");
+    }
+}
+
 int main() {
     TestParseHookDirectModeDefaultAndRollback();
     TestDirectSettersAndVersions();
@@ -1323,6 +1576,8 @@ int main() {
     TestHotpathOptStaticsAndBatchWrite();
     TestDirtyFastPathHitsAndInvalidations();
     TestSpanDeltaTrackerBitsetFinalizeEquivalence();
+    TestDirectoryIsMaterialIndependent();
+    TestDirtyFastPathDmatAndPipeMru();
     std::printf("PASS: game-vk-hook-direct-test\n");
     return 0;
 }

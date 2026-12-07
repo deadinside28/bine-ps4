@@ -67,9 +67,13 @@ void Counters::Reset() {
         dirty_fp_total.store(0, std::memory_order_relaxed);
         dirty_fp_pipe.store(0, std::memory_order_relaxed);
         dirty_fp_mat.store(0, std::memory_order_relaxed);
+        dirty_fp_mru.store(0, std::memory_order_relaxed);
         dirty_fp_dyn.store(0, std::memory_order_relaxed);
         dirty_fp_vb.store(0, std::memory_order_relaxed);
         dirty_fp_ud.store(0, std::memory_order_relaxed);
+        for (std::atomic<u64>& c : dirty_fp_miss) {
+            c.store(0, std::memory_order_relaxed);
+        }
         gate_unready.store(0, std::memory_order_relaxed);
         draw_base_vertex.store(0, std::memory_order_relaxed);
         draw_base_instance.store(0, std::memory_order_relaxed);
@@ -185,9 +189,13 @@ void GameThreadCtx::FlushLocalCounters() noexcept {
         flush_one(local_count.dirty_fp_total, g_count.dirty_fp_total);
         flush_one(local_count.dirty_fp_pipe, g_count.dirty_fp_pipe);
         flush_one(local_count.dirty_fp_mat, g_count.dirty_fp_mat);
+        flush_one(local_count.dirty_fp_mru, g_count.dirty_fp_mru);
         flush_one(local_count.dirty_fp_dyn, g_count.dirty_fp_dyn);
         flush_one(local_count.dirty_fp_vb, g_count.dirty_fp_vb);
         flush_one(local_count.dirty_fp_ud, g_count.dirty_fp_ud);
+        for (u32 i = 0; i < u32(DirtyFastPathMiss::Count); ++i) {
+            flush_one(local_count.dirty_fp_miss[i], g_count.dirty_fp_miss[i]);
+        }
         local_count.pending = 0;
 }
 
@@ -1674,6 +1682,8 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
     }
     if (static_reg_changed) {
         ++stream.static_regs_version;
+        ++stream.non_program_static_version;
+        stream.shader_reg_override_mask |= 0x3u;
         stream.dirty_flags |= DirtyFlags::kStaticRegs;
     }
     if (dynamic_reg_changed) {
@@ -1859,6 +1869,8 @@ void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, Bb
         stream.MarkAllKnown();
         ++stream.seed_version;
         ++stream.static_regs_version;
+        ++stream.non_program_static_version;
+        stream.shader_reg_override_mask = 0;
         ++stream.dynamic_version;
         stream.dirty_flags |= DirtyFlags::kAll;
         stream.dirty_vs_ud_slots = 0xFFFFu;
@@ -1955,6 +1967,7 @@ void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, Bb
                                        (!dyn_tmask || word != 0xA08Eu);
                 if (is_static) {
                     ++stream.static_regs_version;
+                    ++stream.non_program_static_version;
                 } else {
                     ++stream.dynamic_version;
                 }
@@ -2111,6 +2124,8 @@ void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, Bb
     }
     if (static_reg_changed) {
         ++stream.static_regs_version;
+        ++stream.non_program_static_version;
+        stream.shader_reg_override_mask |= 0x3u;
         stream.dirty_flags |= DirtyFlags::kStaticRegs;
     }
     if (dynamic_reg_changed) {

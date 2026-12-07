@@ -177,9 +177,11 @@ struct Counters {
     std::atomic<u64> dirty_fp_total{0};
     std::atomic<u64> dirty_fp_pipe{0};
     std::atomic<u64> dirty_fp_mat{0};
+    std::atomic<u64> dirty_fp_mru{0};
     std::atomic<u64> dirty_fp_dyn{0};
     std::atomic<u64> dirty_fp_vb{0};
     std::atomic<u64> dirty_fp_ud{0};
+    std::array<std::atomic<u64>, std::size_t(DirtyFastPathMiss::Count)> dirty_fp_miss{};
     std::atomic<u64> gate_unready{0};
     /// Draws with a nonzero base vertex/base instance read from the fetch shader's user-data
     /// SGPRs (the class the ordinary path's GetDrawOffsets passes as firstVertex/firstInstance).
@@ -799,6 +801,7 @@ struct GameThreadCtx {
             HostRowIndices host_indices{};
             bool has_material_snapshot = false;
             bool material_from_draw_cache = false;
+            PipeMruCache pipe_mru{};
 
             void Reset() noexcept {
                 key.valid = false;
@@ -811,6 +814,7 @@ struct GameThreadCtx {
                 last_direct_slot = 0;
                 has_material_snapshot = false;
                 material_from_draw_cache = false;
+                pipe_mru.Reset();
             }
         } dirty_fastpath{};
     } build{};
@@ -1079,9 +1083,11 @@ struct GameThreadCtx {
         u64 dirty_fp_total = 0;
         u64 dirty_fp_pipe = 0;
         u64 dirty_fp_mat = 0;
+        u64 dirty_fp_mru = 0;
         u64 dirty_fp_dyn = 0;
         u64 dirty_fp_vb = 0;
         u64 dirty_fp_ud = 0;
+        std::array<u64, std::size_t(DirtyFastPathMiss::Count)> dirty_fp_miss{};
     } local_count{};
 
     void FlushLocalCounters() noexcept;
