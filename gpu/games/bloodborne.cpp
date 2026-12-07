@@ -38,8 +38,8 @@ constexpr NamedCode ModFunctions[] = {
 };
 
 /// Safe production defaults for Bloodborne 1.09:
-/// - `BB_V2_READY=full` + `BB_GAME_VK_DIRECT=1`; Stage 1/2 (`BB_GAME_VK_DIRECT_HOOK_DIRECT`,
-///   `BB_ZERO_CP_ASSEMBLER`) remain safe opt-in `"0"` until full hardware sign-off.
+/// - `BB_V2_READY=full` + `BB_GAME_VK_DIRECT=1` + Stage 1/2 (`BB_GAME_VK_DIRECT_HOOK_DIRECT=1`,
+///   `BB_ZERO_CP_ASSEMBLER=1`), each with explicit `=0` rollback.
 /// - DCC RT (`BB_IMAGE_DCC_RT`): off by default, opt in with `=1`. RDNA2 DCC metadata cache
 ///   thrashing across the 6-MRT G-buffer regresses 1024x640 (`28.65 -> 25.70 FPS`) and gains
 ///   only ~2 FPS at 640x400; under the v2 Ready path a written DCC target sampled through a
@@ -47,8 +47,8 @@ constexpr NamedCode ModFunctions[] = {
 constexpr EnvDefault BloodborneEnvDefaults[] = {
     {"BB_V2_READY", "full"},
     {"BB_GAME_VK_DIRECT", "1"},
-    {"BB_GAME_VK_DIRECT_HOOK_DIRECT", "0"},
-    {"BB_ZERO_CP_ASSEMBLER", "0"},
+    {"BB_GAME_VK_DIRECT_HOOK_DIRECT", "1"},
+    {"BB_ZERO_CP_ASSEMBLER", "1"},
 };
 
 void InstallHooks(const CoreServices& services) {

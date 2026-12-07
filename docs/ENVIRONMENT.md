@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (615)
+## Tuning (616)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -729,9 +729,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_WORKER_INLINE_EOP` | =0/1 (default 1): emit 0x47 EVENT_WRITE_EOP labels inline inside active dynamic rendering passes via vkCmdWriteBufferMarker2AMD (with coalesced vkCmdUpdateBuffer fallback when unavailable) and record interrupt EOPs for bb:GpuSignals; =0 falls back to CommandProcessor |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 | `BB_ZCP_COMPACT_ACCUM` | =0/1 (default 1): index Zero-CP SegmentAccumulator and LookupCurrentRegValue in O(1) via CompactRegIndex + known[28] + dirty_lines[2] with O(dirty cache lines) Clear() reset in the translation layer; =0 falls back to pending_regs |
-| `BB_ZERO_CP` | =0 (default) / =dry_run / =1: convenience alias for BB_ZERO_CP_ASSEMBLER when BB_ZERO_CP_ASSEMBLER is unset |
+| `BB_ZERO_CP` | =1 (default) / =0 / =off / =dry_run: convenience alias for BB_ZERO_CP_ASSEMBLER when BB_ZERO_CP_ASSEMBLER is unset (=0 / =off rolls back) |
 | `BB_ZERO_CP_ALLOW_UNMET_WAIT` | =0 (default 1): allow unmet WaitRegMem labels inside Zero-CP plans (handled natively by RunZeroCpPlan Status::Wait) unless followed by CondExec or active SetPredication in the same submission |
-| `BB_ZERO_CP_ASSEMBLER` | =0 (default) / =dry_run / =1: run SubmitGfx Zero-CP assembler with versioned CCB constant-RAM snapshots and uncovered-packet fallback (=dry_run verifies all 5 state domains against live CommandProcessor execution; =1 bypasses PM4 walk on covered submissions; falls back to BB_ZERO_CP when unset) |
+| `BB_ZERO_CP_ASSEMBLER` | =1 (default) / =0 / =off / =dry_run: run SubmitGfx Zero-CP assembler with versioned CCB constant-RAM snapshots and uncovered-packet fallback (=dry_run verifies all 5 state domains against live CommandProcessor execution; =1 bypasses PM4 walk on covered submissions; =0 / =off rolls back; falls back to BB_ZERO_CP when unset) |
 | `BB_ZERO_CP_FLUSH_SPANS` | =1 (default) / =0: flush pending GameVkDirect spans in RunZeroCpPlan before CcbDump and before EndGraphics/retire_submission to match RunGraphicsImpl and prevent stale mirror BDA reads across submission retirement (=0 restores legacy Zero-CP behavior) |
 | `BB_ZERO_CP_IDLE_SLEEP` | =0 (default 1 with BB_ZERO_CP_ASSEMBLER=1): skip the 200 us busy-spin on bb:GpuComm in WaitForWork so bb:GpuComm sleeps immediately on submit_cv on covered frames |
 | `BB_ZERO_CP_MAX_QUEUE` | =64 (default): bounded non-blocking capacity of ZeroCpSubmitQueue before clean fallback to CommandProcessor |
@@ -1249,7 +1249,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_DRAW_CACHE_OPT` | =0 (default 1 with DrawCache since 2026-11-25): optimize BB_GAME_VK_DIRECT DrawCache/ResCache (split HostRowIndices pending vs ordinal_overflow, multi-pass lookup without ping-pong, self_contained validation across stream.serial, tag_refresh fast-path, 1024x8 DrawCache / 512x4 WitnessMemo / 2-way ResCache, and partial HostPrep row zeroing) |
 | `BB_GAME_VK_DIRECT_GATE_FILTER` | =1: a draw the per-draw Ready gates would refuse (a stage root or V# in CE RAM or not backed, an unready program, an unadmitted stage state) falls back to the old path instead of being recorded; the filter also evaluates the gates BB_GAME_VK_DIRECT_GATE_CHECK counts (default: off; on the 2026-11-23 Deck D1 scene it sent back 101.8k of 182.9k draws and coverage fell 64.1 % -> 7.9 %) |
 | `BB_GAME_VK_DIRECT_GPU_VB_HW` | =0 (default 1 with BB_GAME_VK_DIRECT and GPU_VB_IB since 2026-11-25): bind GPU-written vertex buffers that reside in valid GpuMemory mirrors directly via HW_VFETCH (with a compute/transfer/graphics-to-vertex-attribute-input barrier) instead of falling back to pulled CatalogTwin |
-| `BB_GAME_VK_DIRECT_HOOK_DIRECT` | =1 / =verify: update DcbStream state directly from libGnm hook arguments with automatic gap-fallback to WalkTo; =verify compares hook-updated state bit-for-bit against WalkTo on every draw (default: off) |
+| `BB_GAME_VK_DIRECT_HOOK_DIRECT` | =1 (default) / =0 / =off / =verify: update DcbStream state directly from libGnm hook arguments with automatic gap-fallback to WalkTo; =verify compares hook-updated state bit-for-bit against WalkTo on every draw (=0 / =off rolls back to WalkTo) |
 | `BB_GAME_VK_DIRECT_HW_VFETCH` | =0 (default 1 with BB_GAME_VK_DIRECT): publish and record non-pulled Ready pipelines in BB_GAME_VK_DIRECT secondaries using dynamic vertex input (VK_EXT_vertex_input_dynamic_state) and in-place vertex buffer bindings instead of pulled catalog twins (=0 restores pulled catalog twins) |
 | `BB_GAME_VK_DIRECT_INHERITED_QUERIES` | =0 / 1 (default 1): allow BB_GAME_VK_DIRECT secondaries to execute inside active Vulkan occlusion queries when the device supports inheritedQueries |
 | `BB_GAME_VK_DIRECT_MIXED_PASS` | =0: a game span's executeCommands and inline draws never share a render pass even where VK_KHR_maintenance7 allows it (default: on; the pinned bits also stop pass breaks) |

@@ -23,6 +23,7 @@ inline constexpr u32 kReplacedPm4Magic = 0x6875BEEFu;
 enum class HookDirectMode : u8 { Off, On, Verify };
 
 [[nodiscard]] HookDirectMode GetHookDirectMode() noexcept;
+[[nodiscard]] HookDirectMode ParseHookDirectModeForTest() noexcept;
 [[nodiscard]] bool HookDirectEnabled() noexcept;
 [[nodiscard]] bool HookDirectVerify() noexcept;
 [[nodiscard]] bool HookDirectOn() noexcept;
