@@ -377,8 +377,11 @@ struct SpanChunkDedupSet {
     }
 };
 
+void RecordLargeOrUnknownIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
+                                  VAddr address, u64 bytes) noexcept;
+
 struct FlatChunkSink {
-    static constexpr u64 kMaxRangeBytes = u64{256} << 20;
+    static constexpr u64 kMaxRangeBytes = u64{4} << 30;
     static constexpr u64 kChunkLimit = u64{1} << 40;
     static constexpr u32 kChunkShift = 16u;
 
@@ -397,12 +400,12 @@ struct FlatChunkSink {
         if (bytes == 0u || address == 0u || summary == nullptr || dedup == nullptr) {
             return;
         }
-        if (bytes > kMaxRangeBytes || address >= kChunkLimit || bytes > kChunkLimit - address) {
-            summary->has_unknown = true;
-            return;
-        }
         if (is_sharp) {
             saw_vsharp = true;
+        }
+        if (bytes > kMaxRangeBytes || address >= kChunkLimit || bytes > kChunkLimit - address) [[unlikely]] {
+            RecordLargeOrUnknownIntoSpan(*dedup, *summary, address, bytes);
+            return;
         }
         if (want_fine) [[unlikely]] {
             if (dedup->TryInsertFineRange(address, bytes, true)) {

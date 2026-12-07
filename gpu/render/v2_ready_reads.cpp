@@ -612,6 +612,8 @@ struct State {
     static constexpr u64 kChunkLimit = 1ull << 40;
     static constexpr u64 kChunkSlots = kChunkLimit >> kChunkShift; // 1 << 24 = 16,777,216
     static constexpr u64 kFineRingSize = 1ull << 15;               // 32,768 fine ranges
+    static constexpr u64 kLargeRangeLimit = u64{4} << 30;          // up to 4 GiB tracked precisely
+    static constexpr u32 kLargeRangeSlots = 64u;
 
     struct FineSpan {
         std::atomic<u64> tick{0};
@@ -626,6 +628,9 @@ struct State {
     std::atomic<u64> fine_head{0};
     std::atomic<u64> evicted_fine_tick{0};
     std::atomic<u64> fine_demand_until{0};
+    std::array<FineSpan, kLargeRangeSlots> large_ranges{};
+    std::atomic<u64> large_max_tick{0};
+    std::atomic<u64> evicted_large_tick{0};
 
     std::atomic<u64>* EnsureChunkTable() noexcept {
         std::call_once(chunk_table_once, [this]() noexcept {
@@ -765,6 +770,116 @@ struct BatchNoteCounters {
     return on;
 }
 
+[[nodiscard]] bool LargeRangesEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_V2_READY_LARGE_RANGES");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
+
+/// Clamps sentinel V# spans (`num_records * stride > 4 GiB`, e.g. `0xFFFFFFFF * 16`) to the
+/// actually mapped guest range at `address`. Returns `0` when host clamp is unavailable or the
+/// address is unmapped (preserving `Unbounded::Large` in standalone tests and invalid addresses).
+inline u64 ClampSentinelLargeRange(VAddr address, u64 bytes) noexcept {
+#ifndef BINE_TASK1_STANDALONE_TEST
+    const BineGuestMemoryOps* const mem = BineHost::GuestMemory();
+    if (mem != nullptr && mem->clamp_range != nullptr) {
+        const u64 clamped = mem->clamp_range(address, bytes);
+        if (clamped != 0ull && clamped <= State::kLargeRangeLimit) {
+            return clamped;
+        }
+    }
+#else
+    (void)address;
+    (void)bytes;
+#endif
+    return 0ull;
+}
+
+/// O(1) exact lock-free tracking for large buffers (`16 MiB < bytes <= 4 GiB`) so they do not
+/// trigger global `Unbounded::Large` -> `unknown_tick` waits on unrelated CPU writes.
+bool NoteLargeRange(State& s, VAddr address, u64 bytes, u64 tick) noexcept {
+    if (bytes == 0u || address == 0u) {
+        return true;
+    }
+    if (bytes > State::kLargeRangeLimit || bytes > ~u64{0} - address) {
+        const u64 clamped = ClampSentinelLargeRange(address, bytes);
+        if (clamped == 0ull || clamped > ~u64{0} - address) {
+            return NoteUnbounded(&s, Unbounded::Large);
+        }
+        bytes = clamped;
+    }
+    u32 victim_idx = 0u;
+    u64 victim_tick = ~u64{0};
+    for (u32 i = 0u; i < State::kLargeRangeSlots; ++i) {
+        auto& lr = s.large_ranges[i];
+        const u64 lt = lr.tick.load(std::memory_order_relaxed);
+        if (lt != 0ull && lr.addr.load(std::memory_order_relaxed) == address &&
+            lr.size.load(std::memory_order_relaxed) == bytes) {
+            if (lt < tick) {
+                lr.tick.store(tick, std::memory_order_release);
+            }
+            RaiseAtomicMaxRelease(s.large_max_tick, tick);
+            return true;
+        }
+        if (lt < victim_tick) {
+            victim_tick = lt;
+            victim_idx = i;
+        }
+    }
+    auto& lr = s.large_ranges[victim_idx];
+    if (victim_tick != 0ull) {
+        RaiseAtomicMaxRelease(s.evicted_large_tick, victim_tick);
+    }
+    lr.tick.store(0ull, std::memory_order_relaxed);
+    lr.addr.store(address, std::memory_order_relaxed);
+    lr.size.store(bytes, std::memory_order_relaxed);
+    lr.tick.store(tick, std::memory_order_release);
+    RaiseAtomicMaxRelease(s.large_max_tick, tick);
+    return true;
+}
+
+u64 NewestOverLargeRanges(const State& s, VAddr address, u64 size, u64 done) noexcept {
+    const u64 lmax = s.large_max_tick.load(std::memory_order_acquire);
+    if (lmax <= done) {
+        return 0ull;
+    }
+    const u64 ev = s.evicted_large_tick.load(std::memory_order_acquire);
+    u64 newest = (ev > done) ? ev : 0ull;
+    const VAddr end = (size > ~VAddr{0} - address) ? ~VAddr{0} : (address + size);
+    for (u32 i = 0u; i < State::kLargeRangeSlots; ++i) {
+        const auto& lr = s.large_ranges[i];
+        const u64 t1 = lr.tick.load(std::memory_order_acquire);
+        if (t1 == 0ull) {
+            // Empty slot (addr == 0) vs mid-write by producer (addr != 0 -> stay conservative).
+            if (lr.addr.load(std::memory_order_relaxed) != 0u) {
+                newest = std::max(newest, lmax);
+                break;
+            }
+            continue;
+        }
+        if (t1 <= done || t1 <= newest) {
+            continue;
+        }
+        const VAddr la = lr.addr.load(std::memory_order_relaxed);
+        const u64 ls = lr.size.load(std::memory_order_relaxed);
+        const u64 t2 = lr.tick.load(std::memory_order_acquire);
+        if (t1 != t2) {
+            newest = std::max(newest, lmax);
+            break;
+        }
+        if (ls != 0u && la < end && address < la + ls) {
+            newest = std::max(newest, t1);
+        }
+    }
+    return newest;
+}
+
 ChunkNoteThreadFilter& GetChunkNoteThreadFilter() {
     static thread_local std::unique_ptr<ChunkNoteThreadFilter> tls_filter;
     if (!tls_filter) {
@@ -780,6 +895,9 @@ inline bool NoteChunkReadRangeNoFine(State& s, ChunkNoteThreadFilter& flt, VAddr
         return true;
     }
     if (bytes > MaxRangeBytes) {
+        if (LargeRangesEnabled()) {
+            return NoteLargeRange(s, address, bytes, tick);
+        }
         return NoteUnbounded(&s, Unbounded::Large);
     }
     if (address >= State::kChunkLimit || bytes > State::kChunkLimit - address || table == nullptr) {
@@ -825,6 +943,9 @@ bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64
         return true;
     }
     if (bytes > MaxRangeBytes) {
+        if (LargeRangesEnabled()) {
+            return NoteLargeRange(s, address, bytes, tick);
+        }
         return NoteUnbounded(&s, Unbounded::Large);
     }
     if (address >= State::kChunkLimit || bytes > State::kChunkLimit - address) {
@@ -922,6 +1043,8 @@ u64 NewestOverChunkTicksCore(State& s, u64 known_done, u64 (*refresh_fn)(void*) 
         }
     }
 
+    const u64 large_newest =
+        LargeRangesEnabled() ? NewestOverLargeRanges(s, address, size, known_done) : 0ull;
     const u64 unk = s.unknown_tick.load(std::memory_order_acquire);
     const bool check_unk = (unk > known_done);
     bool unk_applies = true;
@@ -929,7 +1052,7 @@ u64 NewestOverChunkTicksCore(State& s, u64 known_done, u64 (*refresh_fn)(void*) 
         unk_applies = any_ready_backed_fn(address, size);
     }
     const u64 effective_unk = (check_unk && unk_applies) ? unk : 0u;
-    const u64 coarse_newest = std::max(chunk_newest, effective_unk);
+    const u64 coarse_newest = std::max(std::max(chunk_newest, effective_unk), large_newest);
 
     // Lock-free ~5 ns fast path: no semaphore Refresh() ioctl, no mutex!
     if (coarse_newest <= known_done) {
@@ -957,12 +1080,14 @@ u64 NewestOverChunkTicksCore(State& s, u64 known_done, u64 (*refresh_fn)(void*) 
             s.unknown_skipped.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    const u64 exact_non_chunk =
+        std::max<u64>(final_unk, large_newest > refreshed_done ? large_newest : u64{0});
 
     if (chunk_newest <= refreshed_done || address >= State::kChunkLimit ||
         size > State::kChunkLimit - address) {
         const u64 out = (address >= State::kChunkLimit || size > State::kChunkLimit - address)
-                            ? std::max(chunk_newest, final_unk)
-                            : final_unk;
+                            ? std::max(chunk_newest, exact_non_chunk)
+                            : exact_non_chunk;
         return out > refreshed_done ? out : 0u;
     }
 
@@ -1007,7 +1132,7 @@ u64 NewestOverChunkTicksCore(State& s, u64 known_done, u64 (*refresh_fn)(void*) 
         }
     }
 
-    const u64 res = std::max(refined_chunk, final_unk);
+    const u64 res = std::max(refined_chunk, exact_non_chunk);
     return res > refreshed_done ? res : 0u;
 }
 
@@ -1098,8 +1223,14 @@ bool ForEachEntryRead(State* s, const Pipeline& pipeline, const std::array<u32, 
             if (base == 0 || size == 0) {
                 continue;
             }
-            if (size > MaxRangeBytes) {
-                return NoteUnbounded(s, Unbounded::Large);
+            const bool allow_large = LargeRangesEnabled() && ChunkTicksEnabled();
+            const u64 sb_max_bytes = allow_large ? State::kLargeRangeLimit : MaxRangeBytes;
+            if (size > sb_max_bytes) {
+                const u64 clamped = allow_large ? ClampSentinelLargeRange(base, size) : 0ull;
+                if (clamped == 0ull) {
+                    return NoteUnbounded(s, Unbounded::Large);
+                }
+                size = clamped;
             }
             if (!on_range(base, size, true)) {
                 return true;
@@ -1256,8 +1387,14 @@ bool ForEachEntryReadFast(State* s, State::BatchMappedCache* mapped_cache, const
         if (base == 0 || words[2] == 0 || size == 0) {
             continue;
         }
-        if (size > MaxRangeBytes) {
-            return NoteUnbounded(s, Unbounded::Large);
+        const bool allow_large = LargeRangesEnabled() && ChunkTicksEnabled();
+        const u64 sb_max_bytes = allow_large ? State::kLargeRangeLimit : MaxRangeBytes;
+        if (size > sb_max_bytes) {
+            const u64 clamped = allow_large ? ClampSentinelLargeRange(base, size) : 0ull;
+            if (clamped == 0ull) {
+                return NoteUnbounded(s, Unbounded::Large);
+            }
+            size = clamped;
         }
         if (!on_range(base, size, true)) {
             return true;
@@ -2411,6 +2548,24 @@ u64 GetChunkTickAtomicUpdatesForTest() noexcept {
     return GetState().chunk_atomic_updates.load(std::memory_order_relaxed);
 }
 
+void RecordLargeOrUnknownIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& summary,
+                                  VAddr address, u64 bytes) noexcept {
+    if (LargeRangesEnabled() && address < State::kChunkLimit) {
+        const u64 clamped = ClampSentinelLargeRange(address, bytes);
+        if (clamped != 0ull && clamped <= State::kLargeRangeLimit &&
+            clamped <= State::kChunkLimit - address) {
+            const u64 c0 = address >> State::kChunkShift;
+            const u64 c1 = (address + clamped - 1ull) >> State::kChunkShift;
+            if (dedup.TryInsertChunkRange(static_cast<u32>(c0), static_cast<u32>(c1))) {
+                summary.unique_chunk_ranges.push_back(
+                    SpanChunkRange{static_cast<u32>(c0), static_cast<u32>(c1)});
+            }
+            return;
+        }
+    }
+    summary.has_unknown = true;
+}
+
 bool WantFineRingNow() noexcept {
     const State& st = GetState();
     return !FineRingLazyEnabled() ||
@@ -2437,7 +2592,9 @@ void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& 
     if (bytes == 0u || address == 0u) {
         return;
     }
-    if (bytes > MaxRangeBytes || address >= State::kChunkLimit ||
+    const u64 range_limit =
+        LargeRangesEnabled() ? State::kLargeRangeLimit : MaxRangeBytes;
+    if (bytes > range_limit || address >= State::kChunkLimit ||
         bytes > State::kChunkLimit - address) {
         summary.has_unknown = true;
         return;
@@ -2555,9 +2712,16 @@ void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick,
             ++updates;
         }
     }
+    const bool large_ranges_on = LargeRangesEnabled();
+    constexpr u32 kMaxRangeChunks = static_cast<u32>(MaxRangeBytes >> State::kChunkShift);
     for (const SpanChunkRange& r : summary.unique_chunk_ranges) {
         const u32 last = static_cast<u32>(
             std::min<u64>(r.last, State::kChunkSlots - 1ull));
+        if (large_ranges_on && last >= r.first && (last - r.first + 1u) > kMaxRangeChunks) {
+            (void)NoteLargeRange(s, u64(r.first) << State::kChunkShift,
+                                 u64(last - r.first + 1u) << State::kChunkShift, tick);
+            continue;
+        }
         for (u32 c = r.first; c <= last; ++c) {
             if (table[c].load(std::memory_order_relaxed) < tick) {
                 table[c].store(tick, std::memory_order_release);
@@ -2586,6 +2750,13 @@ void ResetForTest() noexcept {
     s.fine_head.store(0ull, std::memory_order_relaxed);
     s.evicted_fine_tick.store(0ull, std::memory_order_relaxed);
     s.fine_demand_until.store(0ull, std::memory_order_relaxed);
+    for (auto& lr : s.large_ranges) {
+        lr.tick.store(0ull, std::memory_order_relaxed);
+        lr.addr.store(0ull, std::memory_order_relaxed);
+        lr.size.store(0ull, std::memory_order_relaxed);
+    }
+    s.large_max_tick.store(0ull, std::memory_order_relaxed);
+    s.evicted_large_tick.store(0ull, std::memory_order_relaxed);
     s.head.store(0ull, std::memory_order_relaxed);
     s.max_noted.store(0ull, std::memory_order_relaxed);
     s.cursor = 0ull;
