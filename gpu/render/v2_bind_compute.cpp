@@ -1160,7 +1160,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (reason.empty() && !BindableComputePlan(translation.plan, compute, reason)) {
         // reason set
     }
-    if (reason.empty()) {
+    if (reason.empty() && ShaderV2::ValidateWanted()) {
         std::string validation;
         if (!GcnV2::ValidateModule(translation.spirv, validation)) {
             std::printf("V2 compute: program %016llx: invalid module: %s\n",

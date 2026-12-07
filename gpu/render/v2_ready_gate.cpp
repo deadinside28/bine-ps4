@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bit>
 #include "common/hash.h"
+#include "upscale/upscaler_hints.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/ready_root_spans.h"
@@ -128,7 +129,10 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(!bb_env_off("BB_V2_READY_ALIGNED_FAST")) << 39) |
                       (u64(!bb_env_off("BB_V2_READY_SLOW_OUTLINE")) << 40) |
                       (u64(!bb_env_off("BB_V2_READY_SLIM_BOUNDS")) << 41) |
-                      (u64(!bb_env_off("BB_V2_READY_PS_EXT_INDICES")) << 42);
+                      (u64(!bb_env_off("BB_V2_READY_PS_EXT_INDICES")) << 42) |
+                      (u64(ShaderV2::ReadyDynamicBdaWanted()) << 43) |
+                      (u64(PassParamsBdaUsable()) << 44) |
+                      (u64(UpscalerHints::SmartMipBias()) << 45);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

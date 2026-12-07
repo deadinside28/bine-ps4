@@ -382,15 +382,34 @@ void PipelineCache::RunStartupGplPrecompile() {
 
     const bool force_sync = bb_env_on("BB_SHADER_PRECOMPILE_SYNC");
     const bool warm_hit = ShaderV2::ShaderScanner::HasValidWarmCache(opts);
+    const bool async_libs = !bb_env_off("BB_SHADER_PRECOMPILE_ASYNC_LIBS");
 
     if (warm_hit || force_sync) {
+        std::vector<ShaderV2::SpirvCacheItem> async_items;
+        if (warm_hit && !opts.compile_stage_libraries && async_libs) {
+            opts.out_async_spirv = &async_items;
+        }
         const ShaderV2::PrecompileStats stats =
             ShaderV2::ShaderScanner::RunStartupPrecompile(opts);
+        opts.out_async_spirv = nullptr;
         if (stats.ran) {
             gpl_scan_fingerprint = stats.game_scan_fingerprint;
             if (driver_pcache) {
                 driver_pcache->SaveNow();
             }
+        }
+        if (!async_items.empty()) {
+            const u32 hw = std::thread::hardware_concurrency();
+            opts.num_threads = std::min<u32>(2u, std::max<u32>(1u, hw / 4u));
+            opts.stop_requested = &gpl_precompile_stop;
+            gpl_precompile_stop.store(false, std::memory_order_release);
+            gpl_precompile_thread = std::jthread([this, opts, items = std::move(async_items)]() mutable {
+                Common::SetCurrentThreadName("bb:GplWarmLibs");
+                ShaderV2::ShaderScanner::WarmStageLibraries(opts, std::move(items));
+                if (!gpl_precompile_stop.load(std::memory_order_acquire) && driver_pcache) {
+                    driver_pcache->SaveNow();
+                }
+            });
         }
     } else {
         const u32 hw = std::thread::hardware_concurrency();

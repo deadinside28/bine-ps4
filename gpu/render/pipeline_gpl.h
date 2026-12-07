@@ -202,22 +202,26 @@ public:
 
     /// Lazy-create or return cached VertexInput GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreateVertexInput(const GplVertexInputKey& key,
-                                                      vk::PipelineCache cache = {});
+                                                      vk::PipelineCache cache = {},
+                                                      bool* out_miss = nullptr);
 
     /// Lazy-create or return cached PreRasterization GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreatePreRaster(const GplPreRasterKey& key,
                                                     const GplPreRasterDesc& desc,
-                                                    vk::PipelineCache cache = {});
+                                                    vk::PipelineCache cache = {},
+                                                    bool* out_miss = nullptr);
 
     /// Lazy-create or return cached FragmentShader GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreateFragmentShader(const GplFragmentShaderKey& key,
                                                          const GplFragmentShaderDesc& desc,
-                                                         vk::PipelineCache cache = {});
+                                                         vk::PipelineCache cache = {},
+                                                         bool* out_miss = nullptr);
 
     /// Lazy-create or return cached FragmentOutput GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreateFragmentOutput(const GplFragmentOutputKey& key,
                                                          const GplFragmentOutputDesc& desc,
-                                                         vk::PipelineCache cache = {});
+                                                         vk::PipelineCache cache = {},
+                                                         bool* out_miss = nullptr);
 
     /// Fast-links the 4 GPL libraries into an executable graphics pipeline (no LTO).
     [[nodiscard]] vk::UniquePipeline LinkFast(vk::Pipeline vi, vk::Pipeline pre_raster,
@@ -267,7 +271,7 @@ private:
                                  const Hash& hasher, std::atomic<u64>& count_stat,
                                  std::atomic<u64>* hit_stat, std::atomic<u64>* miss_stat,
                                  std::atomic<u64>* bb_hit_stat, std::atomic<u64>* bb_miss_stat,
-                                 Builder&& builder);
+                                 Builder&& builder, bool* out_miss = nullptr);
 
     [[nodiscard]] vk::PipelineCreateFlags LibraryFlags() const noexcept;
 

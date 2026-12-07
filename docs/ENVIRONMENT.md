@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (619)
+## Tuning (622)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -517,6 +517,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SEED_DIRTY_PAGES` | =0/1 (default 1): copy only dirty 64-byte register cache lines on GameVkDirect seed-cache misses instead of full sizeof(Gcn::Regs) memcpy, with full reset on CLEAR_STATE or base epoch changes in the translation layer; =0 restores full memcpy |
 | `BB_SHADER_MERGE_LOAD_MS` | =N (default 64, 0: no per-frame merging): milliseconds a loading frame (draws/frame < 600) spends merging imported shader recipes |
 | `BB_SHADER_MERGE_MS` | =N (default 2, 0: no per-frame merging): milliseconds a frame in a level spends merging imported shader recipes |
+| `BB_SHADER_PRECOMPILE_ASYNC_LIBS` | =0/1 (default 1): on a warm gpl_spirv_cache.bin start with BB_SHADER_PRECOMPILE_LIBS=0, warm remaining uncompiled GPL stage libraries in a low-priority background thread (nice +10); =0 skips background warming |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
 | `BB_SHADOW_FAST_NON_UD` | =0 (default 1): fast-path IndexBase and unchanged SetContextReg/SetUconfigReg/SetConfigReg writes in ApplyToShadow1Pass without per-packet env queries, program address loads, or kRegDirtyInfoTable lookups; =0 uses generic path |
 | `BB_SHADOW_SH_UD_FAST` | =0 (default 1): fast-path PS/VS user_data SetShReg writes (0x2C0C..0x2C1B, 0x2C4C..0x2C5B) in ApplyToShadow1Pass without per-packet env queries, program address checks, or kRegDirtyInfoTable lookups; =0 restores generic register loop |
@@ -614,6 +615,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_DEFER_ACTIVE_TARGETS` | =0 (default 1): keep written render-target image IDs queued while BindingState().is_target is active so PublishReadyResources skips no-op re-publications until the target is no longer active |
 | `BB_V2_READY_DGPU_FLAT_ONLY` | =0/1 (default 1 with BB_GAME_VK_DIRECT && !verify): enable BB_V2_READY_FLAT_ONLY automatically on discrete GPUs with dynamic fallback to flat_only=0 if ResolveExact observes a real mixed/split 64 KiB VRAM mirror range; =0 keeps the page-table fallback arm on discrete GPUs |
 | `BB_V2_READY_DRAW_POOL` | =shadow (default off): dry run of the Ready draw pool (stage 2b-2a); the libGnm record builds a RecordedPass per pass (signature, start, ordered draws with the GraphicsPipelineKey of the admission slot and the draw arguments), a read-only PipelineCache lookup resolves each key without compiling or waiting, and stage B's pipeline pointer is joined per packet/submission stamp; reports the share of whole passes in the pool's future class, the pipeline-pointer match and the producer/search cost; writes no commands (also turns the Ready pass/key capture on) |
+| `BB_V2_READY_DYNAMIC_BDA` | =0/1 (default 1): allow read-only Constant and Buffer plan_dynamic resources in Ready graphics shaders via the BDA page table; =0 refuses plan_dynamic |
 | `BB_V2_READY_ENTRY_CACHE` | =0/1 (default 1): precomputed per-Pipeline ReadyReadPlan (deduplicated vertex attributes and non-image descriptors), batch-local mapped-page cache, and 64 KiB coarse filter with exact ring tail verification in V2ReadyReads; =0 falls back to uncached ForEachEntryRead and 3-tier Ranges |
 | `BB_V2_READY_FINE_RING_LAZY` | =0 (default 1): after initial fine_ring warmup, publish V2ReadyReads fine_ring entries only when NewestOver slow-path recently demanded sub-chunk refinement (falling back conservatively to 64 KiB chunk_newest otherwise); =0 always publishes every read span into fine_ring |
 | `BB_V2_READY_FLAT_CACHE` | =0/1 (default 1 with BB_GAME_VK_DIRECT && !verify, else 0; with BB_V2_READY and BB_V2_READY_FLAT_ROOTS): caches ReadyFlatBufferBda, buffer size and effective size within each straight-line basic block (label_epoch_) and hoists the zero-page OpSelect out of load_flat's chunk loop. Changes the module, so it is part of the stage state |
@@ -635,6 +637,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_LAZY_HOST_BARRIER` | =0/1 (default 0, opt-in): emit V2Ready::MakeReadyHostWriteBarrier at BeginRendering only when NoteHostWrite signaled a host ring/table write instead of unconditionally on every discrete-GPU pass; =0 emits on every Ready pass |
 | `BB_V2_READY_LAZY_SHARP` | =0/1 (default 0, with BB_V2_READY and BB_V2_READY_TSHARP_INDEX): a descriptor S_LOAD whose every result is read only by image T#/S# operands is emitted in the image's hash-fallback branch instead of its guest position. A draw with a current CPU index then never loads the descriptor at all; a missing/stale index still runs the old hash lookup with the same words. A load shared by several images (the guest's S_LOAD_DWORDX16) is re-emitted in each image's fallback arm; a load read anywhere else or built from a lane-varying value keeps its guest position. Changes the module, so it is part of the stage state |
 | `BB_V2_READY_MIP_BIAS` | =0/1 (default 0, with BB_V2_READY): admit G-buffer Ready draws while the temporal upscaler's scene LOD bias is active by plumbing sampler spec-key bit 8 (apply_scene_mip_bias) through Ready SPIR-V, stage publication, admission, index memo/push and sampler publication; =0 keeps the scene_mip_bias gate refusal |
+| `BB_V2_READY_MODULE_CACHE` | =0/1 (default 1): persist translated Ready V2 modules and Ready metadata in BlobStore::ShaderV2Module across runs; =0 skips saving/loading Ready modules |
 | `BB_V2_READY_MOTION` | =0/1 (default 0, with BB_V2_READY): admit Ready VS/PS and VertexPull draws with object motion vectors (selection.motion) and feed the G-buffer camera and bone/instance descriptors on Ready draws without BindResources or FlattenedBuf; =0 keeps motion draws on the plain path |
 | `BB_V2_READY_NESTED_SRT` | =0 (default 1 with BB_V2_READY and BB_V2_READY_FLAT_ROOTS since 2026-11-25): resolve 2nd-level nested SRTs (ud -> SRT1 -> SRT2 -> V#/CB) and extra flat V# slots (8..15) in the v2 plan, BuildFlatRow and ready_flat_prep.comp |
 | `BB_V2_READY_NOTE_BATCH` | =0/1 (default 1): batch V2ReadyReads ring insertions per span under a single note_mutex acquisition in FlushPendingGameVkSpans with adjacent-draw deduplication; =0 calls NoteDraw per draw |
@@ -744,7 +747,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
 | `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
-## Diagnostics (427)
+## Diagnostics (428)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -1083,6 +1086,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SHADER_V2_DENY` | =hash,... (with BB_SHADER_V2=on): replaces the built-in Bloodborne denylist (retest a subset); =none: nothing refused |
 | `BB_SHADER_V2_SPIRV_DUMP` | =dir (with BB_SHADER_V2=on): write every generated v2 module there as v2_<program>_<stage>_<module key>.spv for spirv-dis; one program has one module per draw/compute state, and the key keeps them apart |
 | `BB_SHADER_V2_TABLE_LIVE` | =1 (experiment, off): a v2 module's buffer table is bound through the buffer cache at draw time instead of the CPU snapshot, so a GPU writer earlier in the command buffer is visible |
+| `BB_SHADER_V2_VALIDATE` | =0/1 (default 0; implicitly 1 when BB_SHADER_V2_SPIRV_DUMP is set): run SPIRV-Tools spvValidate on translated V2 graphics and compute modules on bb:GpuComm |
 | `BB_SKIP_CS` | =hash,...: dispatches of these compute programs left out (measuring what they cost the GPU) |
 | `BB_SKIP_PS` | =hash,...: draws with these pixel shaders left out |
 | `BB_SLOW_BIND_LOG` | =microseconds: image memory binds slower than this |

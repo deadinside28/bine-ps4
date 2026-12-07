@@ -125,7 +125,9 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 //     pure ALU CSE/DCE (BB_V2_SSA_OPT), loop-guard continuation structuring + self-phi skip
 //     (BB_V2_CFG_STRUCT_OPT), Ready vertex pull u32 stride & lazy V# pointer (BB_V2_PULL_OPT),
 //     and per-attribute hardware interpolation under manual_interpolation (BB_V2_SMART_INTERP).
-constexpr u32 ShaderV2ModuleVersion = 45u;
+// 46: Ready V2 module persistence in BlobStore::ShaderV2Module (BB_V2_READY_MODULE_CACHE=1) and
+//     dynamic read-only BDA support in Ready graphics (BB_V2_READY_DYNAMIC_BDA=1).
+constexpr u32 ShaderV2ModuleVersion = 46u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -247,6 +249,20 @@ struct ShaderV2CodegenCacheState {
 
 #ifndef BINE_TASK1_STANDALONE_TEST
 
+/// Ready metadata persisted alongside a Ready V2 module (`BB_V2_READY_MODULE_CACHE`).
+struct V2ReadyMetadata {
+    bool ready = false;
+    u16 ready_root_mask = 0;
+    u16 ready_cpu_root_mask = 0;
+    u16 ready_const_only_root_mask = 0;
+    std::array<u32, 16> ready_root_bytes{};
+    std::vector<ShaderV2::ReadyNestedSrtSpan> ready_nested_srts;
+    u16 ready_sharp_ud_mask = 0;
+    bool ready_force_degamma = false;
+    bool ready_scene_mip_bias = false;
+    std::vector<ShaderV2::ReadyResourceSlot> ready_resources;
+};
+
 /// A v2 module read from or written to the cache. `key` is ShaderV2ModuleKey's value.
 struct V2Module {
     u64 key{};
@@ -267,6 +283,16 @@ struct V2Module {
     u32 elided_tcs_factors = 0;
     bool wave32 = false;
     GcnV2::Plan::UpscaleHints upscale;
+    bool ready = false;
+    u16 ready_root_mask = 0;
+    u16 ready_cpu_root_mask = 0;
+    u16 ready_const_only_root_mask = 0;
+    std::array<u32, 16> ready_root_bytes{};
+    std::vector<ShaderV2::ReadyNestedSrtSpan> ready_nested_srts;
+    u16 ready_sharp_ud_mask = 0;
+    bool ready_force_degamma = false;
+    bool ready_scene_mip_bias = false;
+    std::vector<ShaderV2::ReadyResourceSlot> ready_resources;
 };
 
 /// The shader binary version this process writes and accepts (BB_SHADER_OPT picks one).
@@ -301,7 +327,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
                         const GcnV2::Plan::UpscaleHints& upscale = {},
                         bool table_draw_id = false,
                         u32 elided_tcs_factors = 0,
-                        bool wave32 = false);
+                        bool wave32 = false,
+                        const V2ReadyMetadata* ready_meta = nullptr);
 /// Reads one cache entry (WarmUp). False: another module version (the modules are translated
 /// again); a damaged entry throws Serialization::CorruptData and the cache is rebuilt.
 [[nodiscard]] bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module);
@@ -313,7 +340,8 @@ void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
     const std::vector<ShaderV2::DescriptorBinding>& descriptors,
     const ShaderV2::FragmentInterface& interp, const GcnV2::Plan::MotionPlan& motion, bool table,
     bool uses_flat_ud, const GcnV2::Plan::UpscaleHints& upscale, bool table_draw_id = false,
-    u32 elided_tcs_factors = 0, bool wave32 = false);
+    u32 elided_tcs_factors = 0, bool wave32 = false,
+    const V2ReadyMetadata* ready_meta = nullptr);
 
 #endif // BINE_TASK1_STANDALONE_TEST
 

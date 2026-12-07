@@ -1273,4 +1273,19 @@ if (TARGET bbgpu)
     target_include_directories(dgpu-200fps-fixes-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(dgpu-200fps-fixes-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME dgpu-200fps-fixes-test COMMAND dgpu-200fps-fixes-test)
+
+    add_executable(v2-ready-cache-and-dynamic-bda-test
+        tests/test_v2_ready_cache_and_dynamic_bda.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(v2-ready-cache-and-dynamic-bda-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(v2-ready-cache-and-dynamic-bda-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(v2-ready-cache-and-dynamic-bda-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME v2-ready-cache-and-dynamic-bda-test COMMAND v2-ready-cache-and-dynamic-bda-test)
+    set_tests_properties(
+        v2-spirv-quality-test
+        v2-aux-and-info-test
+        v2-ready-cache-and-dynamic-bda-test
+        PROPERTIES ENVIRONMENT "BB_SHADER_V2_VALIDATE=1")
 endif()

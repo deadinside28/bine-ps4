@@ -840,16 +840,24 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         GplPipelineStateCache::Global().RecordPipeline(std::move(rec));
     }
 
-    const vk::Pipeline vi_lib = gpl_manager.GetOrCreateVertexInput(vi_key, cache);
-    const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache);
-    const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache);
-    const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache);
+    bool vi_miss = false;
+    bool pr_miss = false;
+    bool fs_miss = false;
+    bool fo_miss = false;
+    const vk::Pipeline vi_lib = gpl_manager.GetOrCreateVertexInput(vi_key, cache, &vi_miss);
+    const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache, &pr_miss);
+    const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache, &fs_miss);
+    const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache, &fo_miss);
 
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
     // A real vkCreateGraphicsPipelines link (the optimized-cache hit above returned early).
     // The background LTO link (LinkOptimized) is cache preparation, not this count.
+    // Only increment g_bb_compiles_total on an actual stage library miss so 6 us LinkFast
+    // hits do not spam the HUD shader-compile counter.
     ++g_bb_compiles;
-    g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
+    if (vi_miss || pr_miss || fs_miss || fo_miss) {
+        g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
+    }
     if (trace) {
         std::printf("Pipe trace: gpl_link %#llx\n", static_cast<unsigned long long>(trace_hash));
     }

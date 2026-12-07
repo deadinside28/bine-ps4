@@ -165,7 +165,8 @@ vk::Pipeline GplManager::GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>
                                          std::atomic<u64>& count_stat, std::atomic<u64>* hit_stat,
                                          std::atomic<u64>* miss_stat,
                                          std::atomic<u64>* bb_hit_stat,
-                                         std::atomic<u64>* bb_miss_stat, Builder&& builder) {
+                                         std::atomic<u64>* bb_miss_stat, Builder&& builder,
+                                         bool* out_miss) {
     const std::size_t shard_idx = hasher(key) % NumShards;
     auto& shard = shards[shard_idx];
     {
@@ -179,10 +180,16 @@ vk::Pipeline GplManager::GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>
             if (bb_hit_stat != nullptr) {
                 bb_hit_stat->fetch_add(1, std::memory_order_relaxed);
             }
+            if (out_miss != nullptr) {
+                *out_miss = false;
+            }
             return it->second;
         }
     }
 
+    if (out_miss != nullptr) {
+        *out_miss = true;
+    }
     misses.fetch_add(1, std::memory_order_relaxed);
     BbStats::gpl_lib_misses.fetch_add(1, std::memory_order_relaxed);
     if (miss_stat != nullptr) {
@@ -205,33 +212,35 @@ vk::Pipeline GplManager::GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>
 }
 
 vk::Pipeline GplManager::GetOrCreateVertexInput(const GplVertexInputKey& key,
-                                                vk::PipelineCache cache) {
+                                                vk::PipelineCache cache, bool* out_miss) {
     return GetOrCreateImpl(vi_shards, key, GplVertexInputKeyHash{}, vi_count, nullptr, nullptr,
-                           nullptr, nullptr, [&] { return BuildVertexInput(key, cache); });
+                           nullptr, nullptr, [&] { return BuildVertexInput(key, cache); },
+                           out_miss);
 }
 
 vk::Pipeline GplManager::GetOrCreatePreRaster(const GplPreRasterKey& key,
                                               const GplPreRasterDesc& desc,
-                                              vk::PipelineCache cache) {
+                                              vk::PipelineCache cache, bool* out_miss) {
     return GetOrCreateImpl(pre_raster_shards, key, GplPreRasterKeyHash{}, pre_raster_count,
                            &pre_raster_hits, &pre_raster_misses, &BbStats::gpl_pre_raster_hits,
                            &BbStats::gpl_pre_raster_misses,
-                           [&] { return BuildPreRaster(key, desc, cache); });
+                           [&] { return BuildPreRaster(key, desc, cache); }, out_miss);
 }
 
 vk::Pipeline GplManager::GetOrCreateFragmentShader(const GplFragmentShaderKey& key,
                                                    const GplFragmentShaderDesc& desc,
-                                                   vk::PipelineCache cache) {
+                                                   vk::PipelineCache cache, bool* out_miss) {
     return GetOrCreateImpl(fs_shards, key, GplFragmentShaderKeyHash{}, fs_count, &fs_hits,
                            &fs_misses, &BbStats::gpl_fs_hits, &BbStats::gpl_fs_misses,
-                           [&] { return BuildFragmentShader(key, desc, cache); });
+                           [&] { return BuildFragmentShader(key, desc, cache); }, out_miss);
 }
 
 vk::Pipeline GplManager::GetOrCreateFragmentOutput(const GplFragmentOutputKey& key,
                                                    const GplFragmentOutputDesc& desc,
-                                                   vk::PipelineCache cache) {
+                                                   vk::PipelineCache cache, bool* out_miss) {
     return GetOrCreateImpl(fo_shards, key, GplFragmentOutputKeyHash{}, fo_count, nullptr, nullptr,
-                           nullptr, nullptr, [&] { return BuildFragmentOutput(key, desc, cache); });
+                           nullptr, nullptr, [&] { return BuildFragmentOutput(key, desc, cache); },
+                           out_miss);
 }
 
 vk::Pipeline GplManager::BuildVertexInput(const GplVertexInputKey& key,

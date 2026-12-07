@@ -276,6 +276,8 @@ struct ReadyInfo {
     /// BB_V2_READY_NESTED_SRT: resolve 2nd-level nested SRTs (ud -> SRT1 -> SRT2 -> V#/CB) and
     /// extra flat V# slots (8..15) from the extended flat row.
     bool nested_srt = false;
+    /// BB_V2_READY_DYNAMIC_BDA: allow untraced read-only Constant/Buffer loads via BDA page table.
+    bool dynamic_bda = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
     /// BB_PASS_PARAMS_BDA: true when this ReadyInfo emits the 12-byte inline push block + 64B BDA pass params.

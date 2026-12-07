@@ -380,6 +380,15 @@ enum class ReadyResourceDetail : u8 {
 /// BB_V2_READY=verify: emit GPU miss-counter checks in Ready SPIR-V and read them back on CPU.
 [[nodiscard]] bool ReadyVerifyWanted();
 
+/// BB_V2_READY_MODULE_CACHE (default 1): persist Ready V2 modules in BlobStore::ShaderV2Module.
+[[nodiscard]] bool ReadyModuleCacheWanted();
+
+/// BB_V2_READY_DYNAMIC_BDA (default 1): allow read-only Constant/Buffer plan_dynamic in Ready graphics.
+[[nodiscard]] bool ReadyDynamicBdaWanted();
+
+/// BB_SHADER_V2_VALIDATE (default 0; enabled when BB_SHADER_V2_SPIRV_DUMP is set): run spvValidate on translated V2 modules.
+[[nodiscard]] bool ValidateWanted();
+
 /// BB_V2_READY_LOG=1 (default off): diagnostic logging for the ready path.
 [[nodiscard]] bool ReadyLog();
 
