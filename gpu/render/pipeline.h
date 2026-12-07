@@ -298,6 +298,9 @@ public:
             u8 ud_slot;
             u8 sw_stage;
             u16 desc_idx;
+            u8 fast_root;     ///< root SGPR pair when contiguous table-backed V#
+            u8 fast_bytes;    ///< non-zero (count*4) when fast path applies
+            u16 fast_base_off; ///< byte offset in root table
         };
         struct VertexAttrRead {
             u8 sgpr_base;

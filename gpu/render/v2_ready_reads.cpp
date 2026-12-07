@@ -92,7 +92,30 @@ const Pipeline::ReadyReadPlan& Pipeline::GetReadyReadPlan() const {
                     const u64 bytes = u64(desc.immediate[0]) + u64(desc.dwords) * 4;
                     plan.consts.push_back({ud_slot, u8(st), u8(desc.source[0]), bytes});
                 } else if (desc.kind == ShaderV2::DescriptorKind::StorageBuffer) {
-                    plan.sbs.push_back({ud_slot, u8(st), idx});
+                    u8 fast_root = 0;
+                    u8 fast_bytes = 0;
+                    u16 fast_base_off = 0;
+                    if (desc.dwords >= 3) {
+                        const u32 count = std::min<u32>(desc.dwords, 8);
+                        const u32 full_mask = (1u << count) - 1;
+                        if (desc.nested_mask == 0 && (desc.table_mask & full_mask) == full_mask &&
+                            desc.source[0] + 1 < 16 && desc.table_offset[0] <= 0xFFFFu) {
+                            const u32 base_off = desc.table_offset[0];
+                            bool contiguous = true;
+                            for (u32 i = 1; i < count; ++i) {
+                                if (u64(desc.table_offset[i]) != u64(base_off) + u64(i) * sizeof(u32)) {
+                                    contiguous = false;
+                                    break;
+                                }
+                            }
+                            if (contiguous) {
+                                fast_root = u8(desc.source[0]);
+                                fast_bytes = u8(count * sizeof(u32));
+                                fast_base_off = u16(base_off);
+                            }
+                        }
+                    }
+                    plan.sbs.push_back({ud_slot, u8(st), idx, fast_root, fast_bytes, fast_base_off});
                 }
             }
             if (stage->sw_stage == Shader::SwStage::Vertex && !IsCompute()) {
@@ -732,6 +755,49 @@ ChunkNoteThreadFilter& GetChunkNoteThreadFilter() {
     return *tls_filter;
 }
 
+inline bool NoteChunkReadRangeNoFine(State& s, ChunkNoteThreadFilter& flt, VAddr address,
+                                     u64 bytes, u64 tick, std::atomic<u64>* table,
+                                     BatchNoteCounters* batch) noexcept {
+    if (bytes == 0u || address == 0u) {
+        return true;
+    }
+    if (bytes > MaxRangeBytes) {
+        return NoteUnbounded(&s, Unbounded::Large);
+    }
+    if (address >= State::kChunkLimit || bytes > State::kChunkLimit - address || table == nullptr) {
+        return false;
+    }
+    constexpr size_t kChunkMask = ChunkNoteThreadFilter::kChunkCacheSize - 1u;
+    const u64 c0 = address >> State::kChunkShift;
+    const u64 c1 = (address + bytes - 1ull) >> State::kChunkShift;
+    if (c0 == c1) {
+        const size_t c_idx = static_cast<size_t>((c0 ^ (c0 >> 6)) & kChunkMask);
+        auto& c_slot = flt.chunks[c_idx];
+        if (c_slot.chunk == c0 && c_slot.tick >= tick) {
+            return true;
+        }
+        c_slot = {c0, tick};
+        if (table[c0].load(std::memory_order_relaxed) < tick) {
+            RaiseAtomicMaxRelease(table[c0], tick);
+            ++batch->chunk_updates;
+        }
+        return true;
+    }
+    for (u64 c = c0; c <= c1; ++c) {
+        const size_t c_idx = static_cast<size_t>((c ^ (c >> 6)) & kChunkMask);
+        auto& c_slot = flt.chunks[c_idx];
+        if (c_slot.chunk == c && c_slot.tick >= tick) {
+            continue;
+        }
+        c_slot = {c, tick};
+        if (table[c].load(std::memory_order_relaxed) < tick) {
+            RaiseAtomicMaxRelease(table[c], tick);
+            ++batch->chunk_updates;
+        }
+    }
+    return true;
+}
+
 bool NoteChunkReadRange(State& s, ChunkNoteThreadFilter& flt, VAddr address, u64 bytes,
                         u64 tick, std::atomic<u64>* table_override = nullptr,
                         BatchNoteCounters* batch = nullptr) noexcept {
@@ -1140,45 +1206,25 @@ bool ForEachEntryReadFast(State* s, State::BatchMappedCache* mapped_cache, const
     }
 
     for (const auto& sb : plan.sbs) {
-        const auto& desc = pipeline.V2Descriptors(sb.sw_stage)[sb.desc_idx];
         const auto ud = ud_slots[sb.ud_slot];
-        if (desc.dwords < 3) {
-            return NoteUnbounded(s, Unbounded::Resolve);
-        }
         std::array<u32, 8> words{};
-        const u32 count = std::min<u32>(desc.dwords, 8);
-        const u32 full_mask = (1u << count) - 1;
-        bool resolved_fast = false;
-        if (mapped_cache != nullptr && desc.nested_mask == 0 &&
-            (desc.table_mask & full_mask) == full_mask) {
-            const u32 base_off = desc.table_offset[0];
-            bool contiguous = true;
-            for (u32 i = 1; i < count; ++i) {
-                if (u64(desc.table_offset[i]) != u64(base_off) + u64(i) * sizeof(u32)) {
-                    contiguous = false;
-                    break;
-                }
+        if (mapped_cache != nullptr && sb.fast_bytes != 0) {
+            const VAddr table =
+                (u64(ud[sb.fast_root]) | (u64(ud[sb.fast_root + 1]) << 32)) & address_mask;
+            if (table == 0) {
+                return NoteUnbounded(s, Unbounded::Resolve);
             }
-            if (contiguous) {
-                const u32 root = desc.source[0];
-                if (root + 1 >= ud.size()) {
-                    return NoteUnbounded(s, Unbounded::Resolve);
-                }
-                const VAddr table = (u64(ud[root]) | (u64(ud[root + 1]) << 32)) & address_mask;
-                if (table == 0) {
-                    return NoteUnbounded(s, Unbounded::Resolve);
-                }
-                const u64 lo = table + base_off;
-                const u32 bytes = count * u32(sizeof(u32));
-                if (lo < table || !mapped_cache->IsMapped(lo, bytes)) {
-                    return NoteUnbounded(s, Unbounded::Resolve);
-                }
-                std::memcpy(words.data(), reinterpret_cast<const void*>(lo), 12);
-                on_table_check(lo, words[0], words[1], words[2], u8(bytes), true);
-                resolved_fast = true;
+            const u64 lo = table + sb.fast_base_off;
+            if (lo < table || !mapped_cache->IsMapped(lo, sb.fast_bytes)) {
+                return NoteUnbounded(s, Unbounded::Resolve);
             }
-        }
-        if (!resolved_fast) {
+            std::memcpy(words.data(), reinterpret_cast<const void*>(lo), 12);
+            on_table_check(lo, words[0], words[1], words[2], sb.fast_bytes, true);
+        } else {
+            const auto& desc = pipeline.V2Descriptors(sb.sw_stage)[sb.desc_idx];
+            if (desc.dwords < 3) {
+                return NoteUnbounded(s, Unbounded::Resolve);
+            }
             if (!V2BindTables::Resolve(desc, ud, words)) {
                 return NoteUnbounded(s, Unbounded::Resolve);
             }
@@ -1436,7 +1482,7 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
                             u64 tick, bool include_vertex_inputs,
                             const std::array<u16, 5>& ce_redirected_mask,
                             u64 cpu_epoch, std::atomic<u64>* table_override = nullptr,
-                            BatchNoteCounters* batch = nullptr) {
+                            BatchNoteCounters* batch = nullptr, bool want_fine = true) {
     const bool batch_opt = NoteBatchOptEnabled();
     const bool multi_stage = pipeline.IsMultiStageReady();
     const size_t d_idx = ((reinterpret_cast<uintptr_t>(&pipeline) >> 6) ^
@@ -1488,7 +1534,11 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
         if (is_sharp) {
             sharp = true;
         }
-        if (!NoteChunkReadRange(s, flt, addr, bytes, tick, table_override, batch)) {
+        const bool ok = (!want_fine && batch != nullptr && table_override != nullptr)
+                            ? NoteChunkReadRangeNoFine(s, flt, addr, bytes, tick, table_override,
+                                                       batch)
+                            : NoteChunkReadRange(s, flt, addr, bytes, tick, table_override, batch);
+        if (!ok) {
             overflow_range = true;
             return false;
         }
@@ -1496,7 +1546,12 @@ void NoteDrawChunkTicksImpl(State& s, ChunkNoteThreadFilter& flt, const Pipeline
     };
     const auto on_table = [&](VAddr tbl_lo, u32, u32, u32, u8 tbl_bytes, bool used) {
         if (used && tbl_lo != 0u && tbl_bytes != 0u) {
-            (void)NoteChunkReadRange(s, flt, tbl_lo, tbl_bytes, tick, table_override, batch);
+            if (!want_fine && batch != nullptr && table_override != nullptr) {
+                (void)NoteChunkReadRangeNoFine(s, flt, tbl_lo, tbl_bytes, tick, table_override,
+                                               batch);
+            } else {
+                (void)NoteChunkReadRange(s, flt, tbl_lo, tbl_bytes, tick, table_override, batch);
+            }
         }
     };
     const bool bounded =
@@ -1716,6 +1771,14 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
         flt.mapped_cache.BeginBatch();
         if (batch_opt) {
             auto* const table = s.EnsureChunkTable();
+            const bool want_fine =
+                !FineRingLazyEnabled() ||
+                tick <= s.fine_demand_until.load(std::memory_order_relaxed) ||
+                s.fine_head.load(std::memory_order_relaxed) < (State::kFineRingSize / 4u);
+            if (!want_fine && tick > flt.known_evicted_fine_tick) {
+                RaiseAtomicMaxRelease(s.evicted_fine_tick, tick);
+                flt.known_evicted_fine_tick = tick;
+            }
             BatchNoteCounters batch{};
             for (const GameVkDirect::ReadyDrawReads& d : draws) {
                 if (d.pipeline == nullptr) {
@@ -1723,7 +1786,7 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
                 }
                 NoteDrawChunkTicksImpl(s, flt, *d.pipeline, d.vs_ud, d.ps_ud, tick,
                                        include_vertex_inputs, d.ce_redirected_mask, cpu_epoch,
-                                       table, &batch);
+                                       table, &batch, want_fine);
             }
             if (batch.resolved != 0) {
                 s.resolved.fetch_add(batch.resolved, std::memory_order_relaxed);

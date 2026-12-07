@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (595)
+## Tuning (596)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -318,6 +318,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPU_WRITES_IN_PLACE` | =1: GPU-written buffers in place with write tracking, as before |
 | `BB_GPU_WRITE_TWINS` | =1: VRAM twins of GPU-written guest pages |
 | `BB_GPU_WRITE_TWINS_MAX` | =N: pages with at most N GPU-written ranges get twins (default 1024) |
+| `BB_GPU_WRITTEN_CHUNK_BLOOM` | =0 (default 1): accelerate GpuWrittenPageTable::ContainsRange with a 4 KiB L1-resident 64 KiB chunk bitfilter and avoid re-scanning large_ranges per page; =0 restores legacy per-page lookup |
 | `BB_GUEST_FPU` | =0: the main thread and guest threads keep the host's MXCSR/x87 state (default: the PS4's 0x9fc0/0x037f) |
 | `BB_GUEST_HOOKS` | =0: no guest code hooks at all (aspect ratio, HUD, mouse, fixes) |
 | `BB_GUEST_LAZY` | =1: lazy guest memory with the layer's memory module (off: broke buffers) |

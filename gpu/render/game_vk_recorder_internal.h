@@ -290,6 +290,9 @@ struct GpuWrittenPageTable {
     static constexpr u32 kSets = 1024;
     static constexpr u32 kWays = 8;
     static constexpr u32 kPageShift = 12;
+    static constexpr u32 kChunkPageShift = 4; ///< 16 pages = 64 KiB chunk bloom granularity
+    static constexpr u32 kChunkBloomWords = 512; ///< 32768 bits = 4 KiB L1-resident filter
+    static constexpr u32 kChunkBloomBits = kChunkBloomWords * 64;
     static constexpr u32 kSuperRegionShift = 26; ///< 64 MiB super-regions
     static constexpr u64 kMaxPagesPerRange = 256;
     static constexpr u32 kMaxLargeRanges = 32;
@@ -297,6 +300,8 @@ struct GpuWrittenPageTable {
     /// 32-byte L1 bitfilter over 256 x 64 MiB super-regions (16 GiB active window modulo-folded
     /// across the full 40-bit guest VA space so 0 false negatives occur at any guest address).
     alignas(64) std::array<std::atomic<u64>, 4> super_mask{};
+    /// 4 KiB L1 bitfilter over 32768 x 64 KiB chunks (2 GiB modulo-folded, 0 false negatives).
+    alignas(64) std::array<std::atomic<u64>, kChunkBloomWords> chunk_bloom{};
     std::array<std::atomic<u64>, kSets * kWays> pages{};
     struct LargePageRange {
         std::atomic<u64> first_page{0};
@@ -322,6 +327,17 @@ struct GpuWrittenPageTable {
         super_mask[idx >> 6].fetch_or(1ull << (idx & 63u), std::memory_order_release);
     }
 
+    void NoteChunkBloom(u64 page) noexcept {
+        const u32 cidx = u32(page >> kChunkPageShift) & (kChunkBloomBits - 1u);
+        chunk_bloom[cidx >> 6].fetch_or(1ull << (cidx & 63u), std::memory_order_release);
+    }
+
+    [[nodiscard]] bool ChunkBloomHas(u64 chunk_idx) const noexcept {
+        const u32 cidx = u32(chunk_idx) & (kChunkBloomBits - 1u);
+        return (chunk_bloom[cidx >> 6].load(std::memory_order_acquire) &
+                (1ull << (cidx & 63u))) != 0;
+    }
+
     void BumpVersion() noexcept {
         u64 v = version.load(std::memory_order_relaxed);
         while (!version.compare_exchange_weak(v, (v + 2) | 1ull, std::memory_order_release,
@@ -330,6 +346,7 @@ struct GpuWrittenPageTable {
 
     void InsertPage(u64 page) noexcept {
         NoteSuperRegion(page >> (kSuperRegionShift - kPageShift));
+        NoteChunkBloom(page);
         const u64 key = page + 1; // 0 means empty
         const u32 base = SetIndex(key) * kWays;
         u32 free_way = kWays;
@@ -351,13 +368,20 @@ struct GpuWrittenPageTable {
         BumpVersion();
     }
 
-    [[nodiscard]] bool ContainsPage(u64 page) const noexcept {
+    [[nodiscard]] bool ContainsPageOnly(u64 page) const noexcept {
         const u64 key = page + 1;
         const u32 base = SetIndex(key) * kWays;
         for (u32 w = 0; w < kWays; ++w) {
             if (pages[base + w].load(std::memory_order_acquire) == key) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ContainsPage(u64 page) const noexcept {
+        if (ContainsPageOnly(page)) {
+            return true;
         }
         const u32 n_large =
             std::min<u32>(large_range_count.load(std::memory_order_acquire), kMaxLargeRanges);
@@ -402,6 +426,10 @@ struct GpuWrittenPageTable {
         if (va == 0 || size == 0) {
             return false;
         }
+        static const bool use_bloom = !bb_env_off("BB_GPU_WRITTEN_CHUNK_BLOOM");
+        if (use_bloom && (version.load(std::memory_order_acquire) & 1ull) == 0) {
+            return false;
+        }
         const u64 last_byte = (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
         const u64 first_super = va >> kSuperRegionShift;
         const u64 last_super = last_byte >> kSuperRegionShift;
@@ -438,7 +466,29 @@ struct GpuWrittenPageTable {
             }
         }
         if (last_page - first_page >= kMaxPagesPerRange) {
+            if (use_bloom) {
+                return (ChunkBloomHas(first_page >> kChunkPageShift) &&
+                        ContainsPageOnly(first_page)) ||
+                       (ChunkBloomHas(last_page >> kChunkPageShift) &&
+                        ContainsPageOnly(last_page));
+            }
             return ContainsPage(first_page) || ContainsPage(last_page);
+        }
+        if (use_bloom) {
+            for (u64 p = first_page; p <= last_page;) {
+                const u64 chunk = p >> kChunkPageShift;
+                const u64 chunk_end = std::min<u64>(last_page, ((chunk + 1) << kChunkPageShift) - 1);
+                if (!ChunkBloomHas(chunk)) {
+                    p = chunk_end + 1;
+                    continue;
+                }
+                for (; p <= chunk_end; ++p) {
+                    if (ContainsPageOnly(p)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
         for (u64 p = first_page; p <= last_page; ++p) {
             if (ContainsPage(p)) {
@@ -450,6 +500,9 @@ struct GpuWrittenPageTable {
 
     void Reset() noexcept {
         for (std::atomic<u64>& m : super_mask) {
+            m.store(0, std::memory_order_relaxed);
+        }
+        for (std::atomic<u64>& m : chunk_bloom) {
             m.store(0, std::memory_order_relaxed);
         }
         for (std::atomic<u64>& slot : pages) {
