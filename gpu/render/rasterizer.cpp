@@ -642,8 +642,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         for (const PendingGameVkSpan& span : batch.spans) {
             if (span.span_dedup_reads.active) {
                 V2ReadyReads::NoteSpanDedupedChunks(span.span_dedup_reads, tick, !bounded_dedup);
-            }
-            if (!span.ready_reads.empty() && batch_notes) {
+            } else if (!span.ready_reads.empty() && batch_notes) {
                 V2ReadyReads::NoteDrawsBatch(span.ready_reads, tick, true);
             } else if (!span.ready_reads.empty()) {
                 for (const GameVkDirect::ReadyDrawReads& read : span.ready_reads) {

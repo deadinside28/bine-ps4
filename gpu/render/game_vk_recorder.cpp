@@ -245,6 +245,27 @@ GameThreadCtx* CtxForThread() noexcept {
 bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const u32* packet,
                   u32 body_words, u32 max_rem_dwords = 0xFFFFu) noexcept {
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
+    static const bool shadow_1pass = Shadow1PassEnabled();
+    // BB_HANDLE_SH_FAST=1 (default 1): graphics SetShReg (sh_off + reg_cnt <= 0x200) inside an
+    // already-open contiguous span never breaks the span, never carries occlusion/target/extent
+    // hints, and never touches preamble/indirect state. Bypass the full HandlePacket dispatch.
+    if (op == BbCp::Op::SetShReg && ctx.build.open && shadow_1pass && body_words >= 1u &&
+        BB_ENV_CACHED_BOOL("BB_HANDLE_SH_FAST", true)) {
+        const u32 sh_off = packet[1] & 0xFFFFu;
+        const u32 reg_cnt = body_words - 1u;
+        if (sh_off < 0x200u && sh_off + reg_cnt <= 0x200u &&
+            packet_addr == ctx.build.span.start_addr + u64(ctx.build.pending_dwords) * 4u) {
+            const u32 count = 1u + body_words;
+            if (!DirectNoHashSpanMode() || ctx.build.committed_hash != 0 ||
+                ctx.build.pending_hash != 0) {
+                ctx.build.pending_hash =
+                    HashPacketDwordsStep(ctx.build.pending_hash, packet, count);
+            }
+            ctx.build.pending_dwords += count;
+            ApplyToShadow1Pass(stream, packet, body_words, op, &ctx.build.delta, nullptr);
+            return true;
+        }
+    }
     // A changed CB_TARGET_MASK channel mask is expressible inside a continuing secondary only
     // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
     // every target-mask write still splits the span.
@@ -277,7 +298,6 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
          (ctx.build.occ.CanAcceptEvent() &&
           ctx.build.occ_recorded_events.size() < SpanOcclusionCoalescer::kMaxEventsPerSpan));
     static const bool indirect_span_ok = IndirectSpanEnabled() && !VerifyMode();
-    static const bool shadow_1pass = Shadow1PassEnabled();
     if (op == BbCp::Op::DispatchDirect && PrimaryWorkerStreamsEnabled() &&
         PrimaryStreamComputeEnabled() && (packet[0] & 1u) == 0u && body_words >= 4u &&
         (packet[4] & 1u) != 0u && !stream.predicated && ctx.build.open &&

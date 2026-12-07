@@ -1647,8 +1647,11 @@ void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& s
     State& s = GetState();
     ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
     flt.mapped_cache.BeginBatch();
-    std::array<std::array<u32, 16>, 3> aux_ud{};
+    static constexpr std::array<std::array<u32, 16>, 3> kEmptyAuxUd{};
+    std::array<std::array<u32, 16>, 3> aux_ud_storage;
+    const std::array<std::array<u32, 16>, 3>* aux_ud_ptr = &kEmptyAuxUd;
     if (pipeline.IsMultiStageReady()) {
+        aux_ud_storage = {};
         constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
             {Shader::SwStage::TessellationControl, 0u},
             {Shader::SwStage::TessellationEval, 1u},
@@ -1657,11 +1660,13 @@ void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& s
         for (const auto& [sw, aux] : kAuxMap) {
             if (const Shader::Info* st = pipeline.GetStages()[u32(sw)]) {
                 const auto src = st->UserData();
-                std::copy_n(src.begin(), std::min(aux_ud[aux].size(), src.size()),
-                            aux_ud[aux].begin());
+                std::copy_n(src.begin(), std::min(aux_ud_storage[aux].size(), src.size()),
+                            aux_ud_storage[aux].begin());
             }
         }
+        aux_ud_ptr = &aux_ud_storage;
     }
+    const auto& aux_ud = *aux_ud_ptr;
     bool sharp = false;
     const auto on_range = [&](VAddr addr, u64 bytes, bool is_sharp) -> bool {
         if (is_sharp) {
@@ -2399,7 +2404,13 @@ void CollectRangeChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& 
         ++summary.vsharp_draws;
     }
     const bool bounded_mode = SpanDedupBoundedEnabled();
-    if (dedup.TryInsertFineRange(address, bytes, bounded_mode)) {
+    const State& st = GetState();
+    const bool want_fine =
+        !FineRingLazyEnabled() ||
+        st.fine_head.load(std::memory_order_relaxed) < (State::kFineRingSize / 4u) ||
+        st.fine_demand_until.load(std::memory_order_relaxed) >=
+            st.max_noted.load(std::memory_order_relaxed);
+    if (want_fine && dedup.TryInsertFineRange(address, bytes, bounded_mode)) {
         summary.unique_fine_ranges.push_back(SpanFineReadRange{address, bytes});
     }
     const u64 c0 = address >> State::kChunkShift;
@@ -2466,28 +2477,44 @@ void NoteSpanDedupedChunks(const SpanDedupReadSummary& summary, u64 tick,
         RaiseAtomicMaxRelease(s.max_noted, tick);
         return;
     }
-    for (const SpanFineReadRange& fr : summary.unique_fine_ranges) {
-        if (fr.size == 0u || fr.addr == 0u) {
-            continue;
-        }
-        const u64 fidx = s.fine_head.fetch_add(1ull, std::memory_order_relaxed);
-        auto& fe = s.fine_ring[fidx & (State::kFineRingSize - 1ull)];
-        if (fidx >= State::kFineRingSize) {
-            const u64 old_tick = fe.tick.load(std::memory_order_relaxed);
-            if (old_tick != 0ull) {
-                RaiseAtomicMaxRelease(s.evicted_fine_tick, old_tick);
+    const bool want_fine =
+        !FineRingLazyEnabled() ||
+        tick <= s.fine_demand_until.load(std::memory_order_relaxed) ||
+        s.fine_head.load(std::memory_order_relaxed) < (State::kFineRingSize / 4u);
+    if (want_fine) {
+        for (const SpanFineReadRange& fr : summary.unique_fine_ranges) {
+            if (fr.size == 0u || fr.addr == 0u) {
+                continue;
             }
+            const u64 fidx = s.fine_head.fetch_add(1ull, std::memory_order_relaxed);
+            auto& fe = s.fine_ring[fidx & (State::kFineRingSize - 1ull)];
+            if (fidx >= State::kFineRingSize) {
+                const u64 old_tick = fe.tick.load(std::memory_order_relaxed);
+                if (old_tick != 0ull) {
+                    RaiseAtomicMaxRelease(s.evicted_fine_tick, old_tick);
+                }
+            }
+            fe.tick.store(0ull, std::memory_order_relaxed);
+            fe.addr.store(fr.addr, std::memory_order_relaxed);
+            fe.size.store(fr.size, std::memory_order_relaxed);
+            fe.tick.store(tick, std::memory_order_release);
         }
-        fe.tick.store(0ull, std::memory_order_relaxed);
-        fe.addr.store(fr.addr, std::memory_order_relaxed);
-        fe.size.store(fr.size, std::memory_order_relaxed);
-        fe.tick.store(tick, std::memory_order_release);
+    } else {
+        ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
+        if (tick > flt.known_evicted_fine_tick) {
+            RaiseAtomicMaxRelease(s.evicted_fine_tick, tick);
+            flt.known_evicted_fine_tick = tick;
+        }
     }
+    u64 updates = 0;
     for (const u32 c : summary.unique_chunks) {
         if (c < State::kChunkSlots && table[c].load(std::memory_order_relaxed) < tick) {
-            RaiseAtomicMaxRelease(table[c], tick);
-            s.chunk_atomic_updates.fetch_add(1ull, std::memory_order_relaxed);
+            table[c].store(tick, std::memory_order_release);
+            ++updates;
         }
+    }
+    if (updates != 0u) {
+        s.chunk_atomic_updates.fetch_add(updates, std::memory_order_relaxed);
     }
     RaiseAtomicMaxRelease(s.max_noted, tick);
 }
