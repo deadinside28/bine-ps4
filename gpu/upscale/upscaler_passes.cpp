@@ -71,12 +71,16 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
                                  vk::AccessFlagBits2::eShaderStorageWrite;
     const auto hist_dst_access =
         vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageWrite;
-    const std::array<vk::ImageMemoryBarrier2, 2> barriers{
+    const std::array<vk::ImageMemoryBarrier2, 3> barriers{
         UpscaleVk::MakeImageBarrier2(vk::Image(taa_history[0]), vk::ImageAspectFlagBits::eColor,
                                      old_layout, vk::PipelineStageFlagBits2::eAllCommands,
                                      hist_src_access, vk::ImageLayout::eGeneral,
                                      vk::PipelineStageFlagBits2::eComputeShader, hist_dst_access),
         UpscaleVk::MakeImageBarrier2(vk::Image(taa_history[1]), vk::ImageAspectFlagBits::eColor,
+                                     old_layout, vk::PipelineStageFlagBits2::eAllCommands,
+                                     hist_src_access, vk::ImageLayout::eGeneral,
+                                     vk::PipelineStageFlagBits2::eComputeShader, hist_dst_access),
+        UpscaleVk::MakeImageBarrier2(vk::Image(opaque_image), vk::ImageAspectFlagBits::eColor,
                                      old_layout, vk::PipelineStageFlagBits2::eAllCommands,
                                      hist_src_access, vk::ImageLayout::eGeneral,
                                      vk::PipelineStageFlagBits2::eComputeShader, hist_dst_access),

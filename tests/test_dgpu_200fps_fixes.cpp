@@ -9,8 +9,10 @@
 #ifndef BINE_DGPU_STANDALONE_TEST
 #include "buffers/buffer_cache.h"
 #include "platforms/ps4/resources/ready_value_epoch.h"
+#include "render/game_vk_recorder.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "textures/image.h"
 #include "textures/image_view.h"
 #endif
 #include "layer/bblayer_gpu_memory.h"
@@ -222,6 +224,15 @@ int main() {
     assert(r2.image_gen > g5_after_mod);
     assert(Vulkan::V2Ready::ImageRebindGeneration() > rebind0);
     assert(BbResources::ReadyValues::ImageWriteGen(img6.index + 1u) == g6_before);
+
+    // Live SceneTargets::SetSize() invalidation primitives:
+    const std::uint64_t epoch0 = VideoCore::ImageStateEpoch();
+    const std::uint64_t rebind_before = Vulkan::V2Ready::ImageRebindGeneration();
+    VideoCore::BumpImageStateEpoch();
+    Vulkan::V2Ready::BumpImageRebindGeneration();
+    Vulkan::GameVkDirect::InvalidateScenePassEnv();
+    assert(VideoCore::ImageStateEpoch() > epoch0);
+    assert(Vulkan::V2Ready::ImageRebindGeneration() > rebind_before);
 #endif
     std::printf("[PASS] dgpu-200fps-fixes-test: all coherence, ready_tick, and env checks passed\n");
     return 0;

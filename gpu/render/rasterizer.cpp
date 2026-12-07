@@ -3204,7 +3204,16 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
         ui_redirect_env.guest_height, ui_redirect_env.output_width,
         ui_redirect_env.output_height, ui_redirect_env.native_ui, ui_phase_active,
         active_clip_space, ui_trigger_vs, ui_scaled_session);
-    GameVkDirect::PublishScenePassEnv(ctx.push_data.scene_size, target_scale.data(), Regs());
+    static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
+    u32 guest_scene_size = 0;
+    if (taa_resize_fix && scene_targets != nullptr) {
+        const auto native = scene_targets->Native();
+        if (native.width != 0 && native.height != 0) {
+            guest_scene_size = (native.height << 16) | (native.width & 0xFFFFu);
+        }
+    }
+    GameVkDirect::PublishScenePassEnv(ctx.push_data.scene_size, target_scale.data(), Regs(),
+                                      guest_scene_size);
 }
 
 bool Rasterizer::CanExecuteDmaBeforePendingBatch(VAddr dst, VAddr src, u32 num_bytes,

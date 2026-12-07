@@ -108,6 +108,7 @@ void main() {
         }
     vec3 current = (variant & 8u) != 0u ? untonemap(filtered / filter_weight)
                                          : fetchLinear(color_tex, current_pos).rgb;
+    if (any(isnan(current)) || any(isinf(current))) current = vec3(0.0);
     rgb_lo = min(rgb_lo, current);
     rgb_hi = max(rgb_hi, current);
     lo = min(lo, toYCoCg(tonemap(current)));
@@ -211,8 +212,10 @@ void main() {
             }
         }
     }
+    if (any(isnan(result)) || any(isinf(result))) result = current;
     // Optional diagnostic alpha; normal output remains opaque.
     vec3 output_color = diag == 2 ? current : diag == 3 ? diagnostic_history : result;
+    if (any(isnan(output_color)) || any(isinf(output_color))) output_color = current;
     imageStore(result_img, p, vec4(output_color, diag != 0 ? history_weight : 1.0));
     imageStore(next_history, p, vec4(result, depth));
     if (diag != 0) imageStore(diagnostic_img,p,
