@@ -701,4 +701,101 @@ struct UdDependencyMasks {
     bool has_external_table = false; ///< True if SRT/indirect table pointers participate in material
 };
 
+/// Pure VKD3D-style dirty-bitmask fast-path evaluation input & decision (`BB_GAME_VK_DIRTY_FASTPATH`).
+/// Kept Vulkan-free so `RecordDrawCore` and unit tests share the exact same invalidation contract.
+struct DirtyFastPathKey {
+    bool valid = false;
+    bool self_contained = false;
+    bool instanced = false;
+    bool scene_mip_bias_active = false;
+    u64 stream_serial = 0;
+    u64 pass_env_seq = 0;
+    u64 directory_generation = 0;
+    u64 static_regs_version = 0;
+    u64 dynamic_version = 0;
+    u64 vs = 0;
+    u64 ps = 0;
+    u64 hs = 0;
+    u64 ds = 0;
+    u64 gs = 0;
+    u64 fetch_addr = 0;
+    u16 vs_material_mask = 0xFFFFu;
+    u16 ps_material_mask = 0xFFFFu;
+    u16 fetch_ud_mask = 0xFFFFu;
+    bool has_aux_stage = false;
+    bool has_external_table = false;
+};
+
+struct DirtyFastPathLive {
+    bool enabled = false;
+    bool span_open = false;
+    bool any_draw = false;
+    bool is_indirect = false;
+    bool res_epoch_match = false;
+    bool res_tags_valid = false;
+    bool srt_stamps_hold = false;
+    bool self_contained = false;
+    bool instanced = false;
+    bool scene_mip_bias_active = false;
+    u64 stream_serial = 0;
+    u64 pass_env_seq = 0;
+    u64 directory_generation = 0;
+    u64 static_regs_version = 0;
+    u64 dynamic_version = 0;
+    u64 vs = 0;
+    u64 ps = 0;
+    u64 hs = 0;
+    u64 ds = 0;
+    u64 gs = 0;
+    u64 fetch_addr = 0;
+    u32 dirty_flags = DirtyFlags::kAll;
+    u16 dirty_vs_ud_slots = 0xFFFFu;
+    u16 dirty_ps_ud_slots = 0xFFFFu;
+};
+
+struct DirtyFastPathDecision {
+    bool same_pipeline = false; ///< Skip Directory/SnapshotMatchesWrittenStatics/ExtractSrt/Register
+    bool same_dynamic = false;  ///< Also skip MaskDepthFormats/EffectivePassScale/HashDynamic/EmitDyn
+    bool same_vb = false;       ///< Also skip ResolveHwVertexBuffers/BuildHwVi/HashHwVi/bindVB
+    bool same_ud = false;       ///< Also skip PrepRow / V2DirectBindless row rebuild (reuse slot)
+};
+
+[[nodiscard]] constexpr DirtyFastPathDecision EvaluateDirtyFastPath(
+    const DirtyFastPathKey& prev, const DirtyFastPathLive& live) noexcept {
+    DirtyFastPathDecision d{};
+    if (!live.enabled || !live.span_open || !live.any_draw || live.is_indirect || !prev.valid ||
+        prev.has_aux_stage) {
+        return d;
+    }
+    if (prev.stream_serial != live.stream_serial || prev.pass_env_seq != live.pass_env_seq ||
+        prev.directory_generation != live.directory_generation ||
+        prev.static_regs_version != live.static_regs_version ||
+        !live.res_epoch_match || !live.res_tags_valid) {
+        return d;
+    }
+    if ((live.dirty_flags & DirtyFlags::kMaterialMask) != 0u) {
+        return d;
+    }
+    if (prev.vs != live.vs || prev.ps != live.ps || prev.hs != live.hs || prev.ds != live.ds ||
+        prev.gs != live.gs || prev.fetch_addr != live.fetch_addr ||
+        prev.self_contained != live.self_contained || prev.instanced != live.instanced ||
+        prev.scene_mip_bias_active != live.scene_mip_bias_active) {
+        return d;
+    }
+    if ((live.dirty_vs_ud_slots & prev.vs_material_mask) != 0u ||
+        (live.dirty_ps_ud_slots & prev.ps_material_mask) != 0u) {
+        return d;
+    }
+    if (prev.has_external_table && !live.srt_stamps_hold) {
+        return d;
+    }
+    d.same_pipeline = true;
+    d.same_dynamic = (prev.dynamic_version == live.dynamic_version) &&
+                     ((live.dirty_flags & DirtyFlags::kDynamicRegs) == 0u);
+    d.same_vb = d.same_dynamic && ((live.dirty_vs_ud_slots & prev.fetch_ud_mask) == 0u);
+    d.same_ud = ((live.dirty_flags & (DirtyFlags::kVsUd | DirtyFlags::kPsUd)) == 0u) &&
+                live.dirty_vs_ud_slots == 0u && live.dirty_ps_ud_slots == 0u;
+    return d;
+}
+
 } // namespace Vulkan::GameVkDirect

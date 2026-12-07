@@ -743,6 +743,63 @@ struct GameThreadCtx {
         const PublishedPipeline* last_hw_vb_pub = nullptr;
         u64 last_hw_vb_first_block = 0;
         u64 last_hw_vb_end_block = 0;
+        u32 last_emitted_draw_id = ~0u;
+
+        /// BB_GAME_VK_DIRTY_FASTPATH=1: VKD3D-style per-span last-draw cache (heap-allocated inside
+        /// GameThreadCtx, 0 bytes in PT_TLS). Reset on span open/close, gap fallback, or reject.
+        struct DirtyFastPath {
+            DirtyFastPathKey key{};
+            u32 entry_generation = 0;
+            u64 scene_env_seq = 0;
+            ResCache::Epoch res_epoch{};
+            const PublishedPipeline* pub = nullptr;
+            DrawCache::Entry* draw_cache_slot = nullptr;
+            PipelineRenderingFormats masked_formats{};
+            u64 formats_hash = 0;
+            u8 effective_motion_class = 0;
+            u64 draw_ready_req_seq = 0;
+            std::array<float, 2> effective_scale{1.0f, 1.0f};
+            u32 effective_scene_size = 0;
+            u64 dynamic_hash = 0;
+            std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> live_write_masks{};
+            bool use_pulled_twin = false;
+            bool use_hw_vi = false;
+            u64 vb_source_version = 0;
+            bool draw_has_mirror_vb = false;
+            bool draw_has_read_vb_mirror = false;
+            bool draw_has_vb_barrier = false;
+            u64 draw_mirror_valid_version = 0;
+            u64 gpu_vb_table_ver = 0;
+            u64 material_hash = 0;
+            const FetchWitness* fetch_witness = nullptr;
+            const ProgramWitness* vs_witness = nullptr;
+            const ProgramWitness* ps_witness = nullptr;
+            bool srt_valid = false;
+            u8 srt_root_count = 0;
+            std::array<u64, 8> srt_roots{};
+            std::array<u32, 8> srt_sizes{};
+            std::array<u64, 8> srt_epochs{};
+            bool has_last_direct_row = false;
+            u32 last_direct_slot = 0;
+            u64 last_direct_inv_epoch = 0;
+            u64 last_direct_resolve_snapshot = 0;
+            u64 last_direct_bindless_gen = 0;
+            u64 last_direct_cpu_epoch = 0;
+            u64 last_direct_gpu_ver = 0;
+            u32 last_direct_table_epoch = 0;
+            bool last_direct_typed_hw = false;
+            bool last_direct_nested_srt = false;
+
+            void Reset() noexcept {
+                key.valid = false;
+                pub = nullptr;
+                draw_cache_slot = nullptr;
+                srt_valid = false;
+                srt_root_count = 0;
+                has_last_direct_row = false;
+                last_direct_slot = 0;
+            }
+        } dirty_fastpath{};
     } build{};
     /// Template-seeded register state for a sliced DCB (heap: never a thread_local, the port's
     /// TLS is size-checked). Initialized once with the CLEAR_STATE defaults.
@@ -928,6 +985,8 @@ struct GameThreadCtx {
         kSessTemplateExt       = 1ull << 50,
         kSessSessionPack       = 1ull << 51,
         kSessSeedDirtyPages    = 1ull << 52,
+        kSessReadVbMirrors     = 1ull << 53,
+        kSessDirtyFastPath     = 1ull << 54,
         kSessInitialized       = 1ull << 63,
     };
     u64 session_flags = 0;
@@ -1337,6 +1396,7 @@ void RecycleSubmitSpanList(SubmitSpanList* list) noexcept;
                                          const Gcn::Regs& regs) noexcept;
 [[nodiscard]] bool ShouldSkipNegCachedSpan(u64 sig) noexcept;
 void BumpScaleSceneEpoch() noexcept;
+[[nodiscard]] u64 ScenePassEnvSeq() noexcept;
 bool PassStateKnown(const DcbStream& stream) noexcept;
 bool TargetFormatsKnown(const DcbStream& stream) noexcept;
 bool IsIndexedDraw(BbCp::Op op) noexcept;

@@ -682,6 +682,10 @@ void BumpScaleSceneEpoch() noexcept {
     g_scale_scene_epoch.fetch_add(1, std::memory_order_release);
 }
 
+u64 ScenePassEnvSeq() noexcept {
+    return g_scene_env_seq.load(std::memory_order_acquire);
+}
+
 u64 ComputeSpanNegCacheSig(const PublishedPipeline& pub, u64 formats_hash,
                            const std::array<float, 2>& scale, u32 scene_size,
                            const Gcn::Regs& regs) noexcept {
@@ -1174,6 +1178,8 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_hw_vb_pub = nullptr;
     build.last_hw_vb_first_block = 0;
     build.last_hw_vb_end_block = 0;
+    build.last_emitted_draw_id = ~0u;
+    build.dirty_fastpath.Reset();
 }
 
 void ResetBuild(GameThreadCtx& ctx) noexcept {

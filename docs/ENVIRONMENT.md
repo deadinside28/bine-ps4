@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (616)
+## Tuning (617)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -291,6 +291,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_WITNESS_EXT` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): use FetchWitnessSpec(nullptr) instead of 0 when fetch_addr == 0 in TryComputeDrawWitness so draws without a fetch shader match their published entry->witness |
 | `BB_GAME_VK_DIRECT_WRITE_BARRIERS` | =0 (default 1): a recorded span joins the open mixed pass unless a write or an image transition is pending; =0 also counts read-only stages as a pending barrier (the old check, which closed the pass after every Ready draw and left 0 in-pass spans on the 2026-11-23 Deck D1 scene) |
 | `BB_GAME_VK_DIRECT_ZERO_INDEX` | =0 (default 1 with BB_GAME_VK_DIRECT): absorb num_indices == 0 draws inside an open BB_GAME_VK_DIRECT span without closing the span |
+| `BB_GAME_VK_DIRTY_FASTPATH` | =0 (default 1): enable VKD3D-style per-span dirty-bitmask fast path in GameVkDirect::RecordDrawCore (same-pipeline, same-dynamic, same-VB, and same-UD direct-row reuse within an open span with automatic invalidation on state/epoch/gap changes); =0 restores the previous per-draw path |
 | `BB_GAME_VK_HOTPATH_OPT` | =0/1 (default 1): enable GameVkDirect CPU hotpath optimizations (direct compact SnapshotMatchesWrittenStatics without TLS expansion, multi-word unchanged fast skip and deferred dirty_lines in WriteRegWordBatchView, EffectivePassScale/ScenePassEnv per-thread memoization, precomputed contiguous SRT witness flags, fast CtxForThread TLS pointer, and 64 KiB block-aligned + MRU mirror cache with lock-free empty fast path); =0 restores legacy paths |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
@@ -741,7 +742,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
 | `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
-## Diagnostics (426)
+## Diagnostics (427)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -893,6 +894,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GNM_CENSUS` | =1: calls per Gnm function, printed |
 | `BB_GNM_CENSUS_FILE` | =path: every Gnm function's total calls written there |
 | `BB_GNM_CENSUS_RANGE` | =first:last: census only for those table indices (bisecting) |
+| `BB_GNM_DCB_REPLACE_STATS` | =1 (default 0): always accumulate per-call BbGnmDcbReplace counters even when BB_GAME_VK_DIRECT_REPORT=0 |
 | `BB_GNM_FAST_HOOKS` | =0: with BB_GNM_LIB, the libGnm observers use the full register-snapshot trampoline and keep a registry entry for every constant-buffer slice (default 1: the cheap entry trampoline, constant-buffer slices only in the recent cache) |
 | `BB_GNM_LIB` | =0: disable the libGnm replacement layer (default on): match the signature base in the loaded image and install the implementations; with BB_GNM_FAST_HOOKS only the constant producers are hooked and the rest is covered at near-zero cost |
 | `BB_GNM_LIB_MODE` | =replace: run every replaceable libGnm implementation instead of the game's function (default: observe) |

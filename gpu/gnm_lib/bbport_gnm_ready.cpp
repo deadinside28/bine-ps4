@@ -465,29 +465,6 @@ constinit thread_local bool tls_in_lib_ticket_scan = false;
     return enabled;
 }
 
-[[nodiscard]] inline bool ReadyLibTicketsNeeded() noexcept {
-    const int forced = g_test_wanted.load(std::memory_order_acquire);
-    if (forced >= 0) {
-        return forced != 0;
-    }
-    const auto* ready = BinePs4::Ready();
-    if (ready == nullptr) {
-        return true;
-    }
-    if (ready->ready_wanted() == 0 || ready->ready_images_wanted() == 0) {
-        return false;
-    }
-    const auto* gvk = BinePs4::GameVk();
-    const bool on_demand =
-        gvk != nullptr && gvk->on_demand_admit_enabled != nullptr &&
-        gvk->on_demand_admit_enabled() != 0;
-    if (on_demand && !BbGnmShadow::CaptureFoldsWords() &&
-        g_test_scan_off.load(std::memory_order_relaxed) <= 0) {
-        return false;
-    }
-    return true;
-}
-
 inline void InsertLibTicketGlobal(u64 addr, bool count_stat) noexcept {
     LibSetBucket& bucket = g_lib_regs[LibHash(addr)];
     for (u32 w = 0; w < kLibWays; ++w) {
@@ -2280,13 +2257,53 @@ SlotRefusal LastSlotRefusal() noexcept {
     return tls_slot_refusal;
 }
 
-bool Wanted() noexcept {
+namespace Detail {
+
+std::atomic<int8_t> g_wanted_fast{-1};
+std::atomic<int8_t> g_lib_tickets_fast{-1};
+
+bool WantedSlow() noexcept {
     const int forced = g_test_wanted.load(std::memory_order_acquire);
     if (forced >= 0) {
         return forced != 0;
     }
-    return BinePs4::Ready()->ready_wanted() != 0 && BinePs4::Ready()->ready_images_wanted() != 0;
+    const auto* ready = BinePs4::Ready();
+    if (ready == nullptr) {
+        return false;
+    }
+    const bool wanted = ready->ready_wanted() != 0 && ready->ready_images_wanted() != 0;
+    g_wanted_fast.store(wanted ? int8_t{1} : int8_t{0}, std::memory_order_relaxed);
+    return wanted;
 }
+
+bool LibTicketsNeededSlow() noexcept {
+    const int forced = g_test_wanted.load(std::memory_order_acquire);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    const auto* ready = BinePs4::Ready();
+    if (ready == nullptr) {
+        return true;
+    }
+    if (ready->ready_wanted() == 0 || ready->ready_images_wanted() == 0) {
+        g_lib_tickets_fast.store(0, std::memory_order_relaxed);
+        return false;
+    }
+    const auto* gvk = BinePs4::GameVk();
+    const bool on_demand =
+        gvk != nullptr && gvk->on_demand_admit_enabled != nullptr &&
+        gvk->on_demand_admit_enabled() != 0;
+    const int scan_off = g_test_scan_off.load(std::memory_order_relaxed);
+    const bool shadow_active =
+        BbGnmShadow::CaptureFoldsWords() || BbGnmShadow::CaptureEnabled();
+    const bool needed = !(on_demand && !shadow_active && scan_off <= 0);
+    if (gvk != nullptr && scan_off < 0) {
+        g_lib_tickets_fast.store(needed ? int8_t{1} : int8_t{0}, std::memory_order_relaxed);
+    }
+    return needed;
+}
+
+} // namespace Detail
 
 void NoteSharpHooksInstalled(u32 sharp_hook_mask) noexcept {
     g_sharp_hooks_mask.store(sharp_hook_mask, std::memory_order_release);
@@ -2302,7 +2319,7 @@ void NoteLibSetReg(u64 guest_write_addr) noexcept {
         return;
     }
     if (LibTicketOptEnabled()) {
-        if (!ReadyLibTicketsNeeded()) {
+        if (!LibTicketsNeeded()) {
             return;
         }
         LibTicketThreadSlot* slot = tls_lib_ticket_slot;
@@ -4039,10 +4056,14 @@ void ResetForTest() noexcept {
     g_sharp_hooks_mask.store(0);
     g_test_wanted.store(-1);
     g_test_scan_off.store(-1);
+    Detail::g_wanted_fast.store(-1, std::memory_order_release);
+    Detail::g_lib_tickets_fast.store(-1, std::memory_order_release);
 }
 
 void SetWantedForTest(int wanted) noexcept {
     g_test_wanted.store(wanted, std::memory_order_release);
+    Detail::g_wanted_fast.store(-1, std::memory_order_release);
+    Detail::g_lib_tickets_fast.store(-1, std::memory_order_release);
 }
 
 void SetAdmitRecordForTest(int wanted) noexcept {
@@ -4051,6 +4072,7 @@ void SetAdmitRecordForTest(int wanted) noexcept {
 
 void SetScanOffCapturedForTest(int wanted) noexcept {
     g_test_scan_off.store(wanted, std::memory_order_release);
+    Detail::g_lib_tickets_fast.store(-1, std::memory_order_release);
 }
 
 void SetSharpHooksInstalledForTest(u32 sharp_hook_mask) noexcept {

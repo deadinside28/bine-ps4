@@ -1846,6 +1846,7 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
         BbCp::GnmDirect::IsRawCmdbuf(dcb_ptr)) {
         const bool exact = (!s.walk_lost && s.walk_cursor == target_cmdptr);
         if (!exact && !s.walk_lost) {
+            ctx.build.dirty_fastpath.Reset();
             if (HookDirectOn() && s.walk_cursor != 0 && target_cmdptr > s.walk_cursor) {
                 ctx.hd_gap_bytes += (target_cmdptr - s.walk_cursor);
                 ctx.hd_gap_packets += 1;
@@ -1874,6 +1875,7 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
 
     if (!slice.hle_applied) {
         if (s.walk_cursor != target_cmdptr) {
+            ctx.build.dirty_fastpath.Reset();
             if (HookDirectOn() && s.walk_cursor != 0 && target_cmdptr > s.walk_cursor) {
                 ctx.hd_gap_bytes += (target_cmdptr - s.walk_cursor);
                 ctx.hd_gap_packets += 1;
@@ -1885,6 +1887,7 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
 
     // Phase 1: walk any unsynced raw PM4 prefix preceding the contiguous HLE window.
     if (slice.pm4_prefix_begin < slice.pm4_prefix_end) {
+        ctx.build.dirty_fastpath.Reset();
         if (HookDirectOn() && s.walk_cursor != 0 && slice.pm4_prefix_end > s.walk_cursor) {
             ctx.hd_gap_bytes += (slice.pm4_prefix_end - s.walk_cursor);
             ctx.hd_gap_packets += 1;
@@ -3294,12 +3297,12 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
     ++ctx->observed_draws;
     s->shadow.num_indices = index_count;
     s->shadow.reg_array[BbCp::Reg::VgtDrawInitiator] = (op == 1u) ? 2u : 0u;
-    s->MarkKnown(BbCp::Reg::VgtNumIndices, 1, &s->written_snapshot_words);
-    s->MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, &s->written_snapshot_words);
+    s->MarkKnown(BbCp::Reg::VgtNumIndices, 1, nullptr);
+    s->MarkKnown(BbCp::Reg::VgtDrawInitiator, 1, nullptr);
     const u32 dma_max_size = index_count;
     if (op != 1u) {
         s->shadow.reg_array[BbCp::Reg::VgtDmaMaxSize] = dma_max_size;
-        s->MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1, &s->written_snapshot_words);
+        s->MarkKnown(BbCp::Reg::VgtDmaMaxSize, 1, nullptr);
     }
     if (op == 0u) {
         s->ib_declared_indices = dma_max_size;
@@ -3308,7 +3311,7 @@ void ObserveImportedDraw(const u32* cmdbuf, u32 op, u32 index_count, u64 index_a
                        (u32(index_arg >> 32) & 0xFFu);
         s->shadow.reg_array[BbCp::Reg::VgtDmaBase] = lo;
         s->shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] = hi;
-        s->MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2, &s->written_snapshot_words);
+        s->MarkKnown(BbCp::Reg::VgtDmaBaseHi, 2, nullptr);
     }
 
     const bool pkt_predicated = (op == 2u) && ((flags & 1u) != 0u);

@@ -906,6 +906,7 @@ namespace {
 std::atomic<int> g_hd_mode_override{-1};
 std::atomic<int> g_hd_dedup_draw_override{-1};
 std::atomic<int> g_hd_skip_noop_rt_override{-1};
+std::atomic<int> g_dirty_fastpath_override{-1};
 } // namespace
 
 void SetHookDirectModeForTest(int override_mode) noexcept {
@@ -973,6 +974,19 @@ bool SkipNoopRtCloseEnabled() noexcept {
 
 void SetSkipNoopRtCloseForTest(int override_mode) noexcept {
     g_hd_skip_noop_rt_override.store(override_mode, std::memory_order_relaxed);
+}
+
+bool DirtyFastPathEnabled() noexcept {
+    const int ov = g_dirty_fastpath_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !::bb_env_off("BB_GAME_VK_DIRTY_FASTPATH");
+    return on;
+}
+
+void SetDirtyFastPathForTest(int override_mode) noexcept {
+    g_dirty_fastpath_override.store(override_mode, std::memory_order_relaxed);
 }
 
 void NoteHookDirectCoveredBytes(u64 bytes) noexcept {

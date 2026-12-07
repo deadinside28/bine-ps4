@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -189,7 +190,30 @@ struct Summary {
     u32 sharp_hooks_mask = 0;
 };
 
-bool Wanted() noexcept;
+namespace Detail {
+extern std::atomic<int8_t> g_wanted_fast;
+extern std::atomic<int8_t> g_lib_tickets_fast;
+bool WantedSlow() noexcept;
+bool LibTicketsNeededSlow() noexcept;
+} // namespace Detail
+
+[[nodiscard]] inline bool Wanted() noexcept {
+    const int8_t v = Detail::g_wanted_fast.load(std::memory_order_relaxed);
+    if (v >= 0) [[likely]] {
+        return v != 0;
+    }
+    return Detail::WantedSlow();
+}
+
+/// Fast inline check for whether `NoteLibSetReg` / `BbGnmShadow::NoteLibSetReg` tickets have any
+/// active consumer (avoids out-of-line calls and indirect ops-table probes on every libGnm hook).
+[[nodiscard]] inline bool LibTicketsNeeded() noexcept {
+    const int8_t v = Detail::g_lib_tickets_fast.load(std::memory_order_relaxed);
+    if (v >= 0) [[likely]] {
+        return v != 0;
+    }
+    return Detail::LibTicketsNeededSlow();
+}
 
 void NoteSharpHooksInstalled(u32 sharp_hook_mask) noexcept;
 u32 SharpHooksInstalled() noexcept;
