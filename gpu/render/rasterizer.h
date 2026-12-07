@@ -16,14 +16,14 @@
 
 namespace Vulkan {
 
-/// BB_RASTER_FRAME_FLAGS=1 (opt-in, default 0): aggregate frame/display-pass flags in Rasterizer.
+/// BB_RASTER_FRAME_FLAGS=0 (default 1): aggregate frame/display-pass flags in Rasterizer.
 [[nodiscard]] inline bool RasterFrameFlagsEnabled() noexcept {
-    return bb_env_cached_bool("BB_RASTER_FRAME_FLAGS", 0) != 0;
+    return BB_ENV_CACHED_BOOL("BB_RASTER_FRAME_FLAGS", true);
 }
 
-/// BB_SPAN_ADMIT_FRAME_START=1 (opt-in, default 0): publish live frame jitter in OnFrameStart().
+/// BB_SPAN_ADMIT_FRAME_START=0 (default 1): publish live frame jitter in OnFrameStart().
 [[nodiscard]] inline bool SpanAdmitFrameStartEnabled() noexcept {
-    return bb_env_cached_bool("BB_SPAN_ADMIT_FRAME_START", 0) != 0;
+    return BB_ENV_CACHED_BOOL("BB_SPAN_ADMIT_FRAME_START", true);
 }
 
 enum RasterFastFlagBits : u32 {

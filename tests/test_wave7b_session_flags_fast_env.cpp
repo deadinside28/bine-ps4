@@ -573,29 +573,29 @@ void TestSessionFlagsU64AndFastHandles() {
     GameThreadCtx ctx{};
     const u64 f0 = bb_test_refresh_session_flags_for_ctx(&ctx, 1ull, 1ull);
     Expect((f0 & GameThreadCtx::kSessInitialized) != 0ull, "kSessInitialized set on refresh");
-    Expect((f0 & GameThreadCtx::kSessSessionPack) == 0ull,
-           "kSessSessionPack off by default (=0)");
-    Expect((f0 & GameThreadCtx::kSessSeedDirtyPages) == 0ull,
-           "kSessSeedDirtyPages off by default (=0)");
+    Expect((f0 & GameThreadCtx::kSessSessionPack) != 0ull,
+           "kSessSessionPack on by default (=1)");
+    Expect((f0 & GameThreadCtx::kSessSeedDirtyPages) != 0ull,
+           "kSessSeedDirtyPages on by default (=1)");
 
-    setenv("BB_RECORDER_SESSION_PACK", "1", 1);
-    setenv("BB_SEED_DIRTY_PAGES", "1", 1);
+    setenv("BB_RECORDER_SESSION_PACK", "0", 1);
+    setenv("BB_SEED_DIRTY_PAGES", "0", 1);
     bb_env_invalidate_cache();
 
     // Same frame and invalidation_epoch: bb_env_invalidate_cache() epoch mix must force refresh!
     const u64 f1 = bb_test_refresh_session_flags_for_ctx(&ctx, 1ull, 1ull);
-    Expect((f1 & GameThreadCtx::kSessSessionPack) != 0ull,
-           "kSessSessionPack enabled after setenv + invalidate");
-    Expect((f1 & GameThreadCtx::kSessSeedDirtyPages) != 0ull,
-           "kSessSeedDirtyPages enabled after setenv + invalidate");
+    Expect((f1 & GameThreadCtx::kSessSessionPack) == 0ull,
+           "kSessSessionPack disabled after setenv=0 + invalidate");
+    Expect((f1 & GameThreadCtx::kSessSeedDirtyPages) == 0ull,
+           "kSessSeedDirtyPages disabled after setenv=0 + invalidate");
     ExpectEqU64(ctx.session_flags, f1, "ctx.session_flags stores full 64-bit mask");
 
     unsetenv("BB_RECORDER_SESSION_PACK");
     unsetenv("BB_SEED_DIRTY_PAGES");
     bb_env_invalidate_cache();
     const u64 f2 = bb_test_refresh_session_flags_for_ctx(&ctx, 1ull, 1ull);
-    Expect((f2 & GameThreadCtx::kSessSessionPack) == 0ull, "kSessSessionPack cleared on unset");
-    Expect((f2 & GameThreadCtx::kSessSeedDirtyPages) == 0ull,
+    Expect((f2 & GameThreadCtx::kSessSessionPack) != 0ull, "kSessSessionPack restored on unset");
+    Expect((f2 & GameThreadCtx::kSessSeedDirtyPages) != 0ull,
            "kSessSeedDirtyPages cleared on unset");
 
     // Verify Pipeline::Handle() ready_handle_ fast-path and GPL LTO deferred-latch safety.

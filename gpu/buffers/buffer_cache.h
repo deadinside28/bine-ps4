@@ -23,10 +23,10 @@ namespace VideoCore {
 
 class Buffer;
 
-/// BB_LAYER_CHUNK_TABLE=1 (opt-in, default 0): lock-free L1-resident seqlock chunk table for
+/// BB_LAYER_CHUNK_TABLE=0 (default 1): lock-free L1-resident seqlock chunk table for
 /// BufferCache::LayerInPlace and 64-KiB chunk fast-skip in BufferCache::NoteBindingWriteTick.
 [[nodiscard]] inline bool LayerChunkTableEnabled() noexcept {
-    return bb_env_cached_bool("BB_LAYER_CHUNK_TABLE", 0) != 0;
+    return BB_ENV_CACHED_BOOL("BB_LAYER_CHUNK_TABLE", true);
 }
 
 /// Compact global seqlock snapshot of guest direct-memory chunks: 16 x 32B = 512B (8 L1d cache

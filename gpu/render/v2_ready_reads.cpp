@@ -536,7 +536,8 @@ struct State {
         const volatile u64* gen_ptr = nullptr;
         u64 generation = 1; // odd = invalid
         bool gen_valid = false;
-        std::array<uintptr_t, 16> pages{};
+        static constexpr unsigned kPageSlots = 512u;
+        std::array<uintptr_t, kPageSlots> pages{};
 
         void BeginBatch() noexcept {
             mem = BineHost::GuestMemory();
@@ -563,7 +564,7 @@ struct State {
             if (!gen_valid || end_page != page) {
                 return mem && mem->is_mapped && mem->is_mapped(lo, bytes) != 0;
             }
-            const unsigned slot = unsigned((page >> 12) & 15u);
+            const unsigned slot = unsigned(((page >> 12) ^ (page >> 21)) & (kPageSlots - 1u));
             if (pages[slot] == page) {
                 return true;
             }
@@ -778,7 +779,9 @@ inline bool NoteChunkReadRangeNoFine(State& s, ChunkNoteThreadFilter& flt, VAddr
         }
         c_slot = {c0, tick};
         if (table[c0].load(std::memory_order_relaxed) < tick) {
-            RaiseAtomicMaxRelease(table[c0], tick);
+            // Single-producer on bb:GpuComm (InPassWorker() returned early in NoteDrawsBatch):
+            // release store avoids ~900k lock cmpxchg/s while keeping full acquire visibility.
+            table[c0].store(tick, std::memory_order_release);
             ++batch->chunk_updates;
         }
         return true;
@@ -791,7 +794,7 @@ inline bool NoteChunkReadRangeNoFine(State& s, ChunkNoteThreadFilter& flt, VAddr
         }
         c_slot = {c, tick};
         if (table[c].load(std::memory_order_relaxed) < tick) {
-            RaiseAtomicMaxRelease(table[c], tick);
+            table[c].store(tick, std::memory_order_release);
             ++batch->chunk_updates;
         }
     }

@@ -92,14 +92,6 @@ void TestOptInDefaultsAndEpochSwitch() {
     ScopedEnvVar g2{"BB_RASTER_FRAME_FLAGS", nullptr};
     ScopedEnvVar g3{"BB_SPAN_ADMIT_FRAME_START", nullptr};
 
-    assert(!VideoCore::LayerChunkTableEnabled());
-    assert(!Vulkan::RasterFrameFlagsEnabled());
-    assert(!Vulkan::SpanAdmitFrameStartEnabled());
-
-    ScopedEnvVar::Set("BB_LAYER_CHUNK_TABLE", "1");
-    ScopedEnvVar::Set("BB_RASTER_FRAME_FLAGS", "1");
-    ScopedEnvVar::Set("BB_SPAN_ADMIT_FRAME_START", "1");
-
     assert(VideoCore::LayerChunkTableEnabled());
     assert(Vulkan::RasterFrameFlagsEnabled());
     assert(Vulkan::SpanAdmitFrameStartEnabled());
@@ -111,6 +103,14 @@ void TestOptInDefaultsAndEpochSwitch() {
     assert(!VideoCore::LayerChunkTableEnabled());
     assert(!Vulkan::RasterFrameFlagsEnabled());
     assert(!Vulkan::SpanAdmitFrameStartEnabled());
+
+    ScopedEnvVar::Set("BB_LAYER_CHUNK_TABLE", "1");
+    ScopedEnvVar::Set("BB_RASTER_FRAME_FLAGS", "1");
+    ScopedEnvVar::Set("BB_SPAN_ADMIT_FRAME_START", "1");
+
+    assert(VideoCore::LayerChunkTableEnabled());
+    assert(Vulkan::RasterFrameFlagsEnabled());
+    assert(Vulkan::SpanAdmitFrameStartEnabled());
 }
 
 void TestLayerChunkSnapshotFunctional() {
