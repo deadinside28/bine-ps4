@@ -110,10 +110,8 @@ bool HostPrepMultiEnabled() noexcept {
 }
 
 bool DgpuHostPrepVramRowsEnabled(bool is_integrated) noexcept {
-    if (const char* v = bb_env("BB_DGPU_HOST_PREP_VRAM_ROWS"); v != nullptr && v[0] != '\0') {
-        return !bb_env_off("BB_DGPU_HOST_PREP_VRAM_ROWS");
-    }
-    return !is_integrated;
+    (void)is_integrated;
+    return bb_env_on("BB_DGPU_HOST_PREP_VRAM_ROWS") != 0;
 }
 
 bool DgpuHostPrepVramRowsActive() noexcept {
@@ -528,7 +526,8 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
     {
         std::scoped_lock lk{me->pool.LockFor(c)};
         PrepChunkPool::Chunk& chunk_slot = me->pool.chunks[c];
-        if (chunk_slot.host_prepped.load(std::memory_order_relaxed)) {
+        const bool is_direct_slot = V2DirectBindless::IsSlotDirectReady(slot);
+        if (chunk_slot.host_prepped.load(std::memory_order_relaxed) || is_direct_slot) {
             bool wrote = false;
             if (multistage) {
                 if (auto* mrow = MultiRowPtr(row_id); mrow != nullptr) {
@@ -548,6 +547,9 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept {
                 wrote = true;
             }
             if (wrote) {
+                if (is_direct_slot) {
+                    V2DirectBindless::MarkSlotDirectReady(slot, true);
+                }
                 if (me->dgpu_vram_rows) {
                     const u32 s = chunk_slot.host_prep_seq.load(std::memory_order_relaxed);
                     chunk_slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
@@ -1328,8 +1330,11 @@ void SyncHostPreppedRows(Scheduler& scheduler,
     if (!DgpuHostPrepVramRowsActive() || !me->host_rows) {
         return;
     }
+    static const bool per_slot_vram_sync = !bb_env_off("BB_DGPU_DIRECT_ROW_VRAM_SYNC_FIX");
     const bool direct_bindless_dirty =
-        V2DirectBindless::FastEnabled() && V2DirectBindless::HasPendingHostRowWrites();
+        V2DirectBindless::FastEnabled() &&
+        (per_slot_vram_sync ? V2DirectBindless::HasAnyDirectVramDirty(required_chunks)
+                            : V2DirectBindless::HasPendingHostRowWrites());
     if (me->pool.pending_vram_sync_count.load(std::memory_order_acquire) == 0 &&
         !direct_bindless_dirty) {
         bool any_needed = false;
@@ -1426,13 +1431,18 @@ void SyncHostPreppedRows(Scheduler& scheduler,
         slot.dispatched_tick.store(std::max(mark_tick, existing), std::memory_order_release);
     }
 
-    if (direct_bindless_dirty && V2DirectBindless::ConsumePendingHostRowWritesForBatch(tick)) {
+    if (direct_bindless_dirty &&
+        (per_slot_vram_sync || V2DirectBindless::ConsumePendingHostRowWritesForBatch(tick))) {
         for (const SlotChunk& chunk : required_chunks) {
             u32 run_start = 0;
             u32 run_len = 0;
             for (u32 k = 0; k < chunk.count; ++k) {
                 const u32 s = chunk.first_slot + k;
-                if (s < kPrepCapacity && V2DirectBindless::IsSlotDirectReady(s)) {
+                const bool need_slot =
+                    s < kPrepCapacity &&
+                    (per_slot_vram_sync ? V2DirectBindless::ConsumeSlotDirectVramDirty(s)
+                                        : V2DirectBindless::IsSlotDirectReady(s));
+                if (need_slot) {
                     if (run_len == 0) {
                         run_start = s;
                     }

@@ -349,7 +349,7 @@ void BufferCache::QueueD1ReadPromotion(VAddr addr, u64 size) {
         if ((cur & ~0x8000000000000000ull) == key) {
             enabled = (cur & 0x8000000000000000ull) != 0;
         } else {
-            enabled = DeviceClassEnvOn("BB_DGPU_PROMOTE_VB_MIRRORS", integrated);
+            enabled = bb_env_on("BB_DGPU_PROMOTE_VB_MIRRORS") != 0;
             promo_cache.store(key | (enabled ? 0x8000000000000000ull : 0ull),
                               std::memory_order_relaxed);
         }

@@ -274,7 +274,7 @@ struct RowContext {
 };
 
 [[nodiscard]] inline bool PromoteFlatReadsEnabled() noexcept {
-    static const bool on = !bb_env_off("BB_DGPU_PROMOTE_V2_FLAT_READS");
+    static const bool on = bb_env_on("BB_DGPU_PROMOTE_V2_FLAT_READS") != 0;
     return on;
 }
 

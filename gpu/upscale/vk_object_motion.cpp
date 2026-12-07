@@ -511,6 +511,13 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
     state.num_color_attachments = std::max<u16>(state.num_color_attachments, slot + 1);
 }
 
+void ObjectMotion::RestoreClear(u32 width, u32 height) {
+    std::scoped_lock lock{mutex};
+    if (Target* target = const_cast<Target*>(Find(width, height)); target != nullptr) {
+        target->written = false;
+    }
+}
+
 vk::ImageView ObjectMotion::PrepareRead(u32 width, u32 height, bool& valid) {
     std::scoped_lock lock{mutex};
     // The image of this size; otherwise any image (the pass binds one, its vectors unused).

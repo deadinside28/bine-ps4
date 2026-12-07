@@ -264,6 +264,9 @@ void SetStandaloneFlatRowBuilderForTest(StandaloneFlatRowBuilderFn fn, void* use
 /// Tracks per-arena-slot direct_ready state and previously written byte bounds on the heap.
 void MarkSlotDirectReady(u32 slot, bool direct_ready) noexcept;
 [[nodiscard]] bool IsSlotDirectReady(u32 slot) noexcept;
+[[nodiscard]] bool ConsumeSlotDirectVramDirty(u32 slot) noexcept;
+[[nodiscard]] bool HasAnyDirectVramDirty(
+    std::span<const GameVkDirect::SlotChunk> chunks) noexcept;
 void NoteArenaSlotFallback(u32 slot) noexcept;
 void ResetArenaSlotTrackingForTest() noexcept;
 

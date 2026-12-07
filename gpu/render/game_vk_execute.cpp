@@ -457,15 +457,36 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
     }
     if ((span.has_mirror_ib || span.has_mirror_vb || span.has_mirror_indirect) &&
         memory.ValidVersion() != span.expected_valid_version) {
-        const bool is_vb = span.has_mirror_vb;
-        if (ReportEnabled()) {
-            NoteZeroAbExecMemDetail(
-                is_vb ? ZeroAbExecMemDetail::SrcVb : ZeroAbExecMemDetail::SrcIb, span.draws);
+        static const bool mirror_range_check =
+            !bb_env_off("BB_GAME_VK_DIRECT_MIRROR_RANGE_CHECK");
+        bool mirrors_still_valid = false;
+        if (mirror_range_check && !span.mirror_refs.empty()) {
+            Scheduler& sched = rasterizer.GetScheduler();
+            mirrors_still_valid = true;
+            for (const RecordedSpan::SpanMirrorRef& ref : span.mirror_refs) {
+                BbLayer::MemorySource mirror{};
+                u64 cur_ver = 0;
+                if (!memory.ResolveValidMirror(ref.va, ref.size, mirror, cur_ver) ||
+                    (!ref.allow_unsettled && mirror.ready_tick != 0 &&
+                     !sched.IsFree(mirror.ready_tick)) ||
+                    vk::Buffer(mirror.buffer) != ref.buffer ||
+                    vk::DeviceSize(ref.va - mirror.base) != ref.offset) {
+                    mirrors_still_valid = false;
+                    break;
+                }
+            }
         }
-        ReportExecuteReject(ExecuteReject::Mem, span, span.expected_valid_version,
-                            memory.ValidVersion(), "mirror_valid_version");
-        return reject(ExecuteReject::Mem,
-                      is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
+        if (!mirrors_still_valid) {
+            const bool is_vb = span.has_mirror_vb;
+            if (ReportEnabled()) {
+                NoteZeroAbExecMemDetail(
+                    is_vb ? ZeroAbExecMemDetail::SrcVb : ZeroAbExecMemDetail::SrcIb, span.draws);
+            }
+            ReportExecuteReject(ExecuteReject::Mem, span, span.expected_valid_version,
+                                memory.ValidVersion(), "mirror_valid_version");
+            return reject(ExecuteReject::Mem,
+                          is_vb ? ZeroAbInlineReason::ExecMemVb : ZeroAbInlineReason::ExecMemIb);
+        }
     }
 
     Scheduler& scheduler = rasterizer.GetScheduler();

@@ -76,6 +76,7 @@ struct ArenaSlotMeta {
 struct ArenaSlotTable {
     static constexpr u32 kBitWords = GameVkDirect::kPrepCapacity / 64u;
     std::array<std::atomic<u64>, kBitWords> direct_ready_bits{};
+    std::array<std::atomic<u64>, kBitWords> vram_dirty_bits{};
     std::unique_ptr<ArenaSlotMeta[]> slot_meta{
         std::make_unique<ArenaSlotMeta[]>(GameVkDirect::kPrepCapacity)};
 
@@ -854,9 +855,11 @@ void MarkSlotDirectReady(u32 slot, bool direct_ready) noexcept {
     const u32 word = slot >> 6u;
     const u64 bit = 1ull << (slot & 63u);
     if (direct_ready) {
+        tbl.vram_dirty_bits[word].fetch_or(bit, std::memory_order_release);
         tbl.direct_ready_bits[word].fetch_or(bit, std::memory_order_release);
     } else {
         tbl.direct_ready_bits[word].fetch_and(~bit, std::memory_order_release);
+        tbl.vram_dirty_bits[word].fetch_and(~bit, std::memory_order_release);
     }
 }
 
@@ -867,6 +870,34 @@ bool IsSlotDirectReady(u32 slot) noexcept {
     const ArenaSlotTable& tbl = GetArenaSlotTable();
     return (tbl.direct_ready_bits[slot >> 6u].load(std::memory_order_acquire) &
             (1ull << (slot & 63u))) != 0ull;
+}
+
+bool ConsumeSlotDirectVramDirty(u32 slot) noexcept {
+    if (slot >= GameVkDirect::kPrepCapacity) {
+        return false;
+    }
+    ArenaSlotTable& tbl = GetArenaSlotTable();
+    const u32 word = slot >> 6u;
+    const u64 bit = 1ull << (slot & 63u);
+    if ((tbl.vram_dirty_bits[word].load(std::memory_order_acquire) & bit) == 0ull) {
+        return false;
+    }
+    return (tbl.vram_dirty_bits[word].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0ull;
+}
+
+bool HasAnyDirectVramDirty(std::span<const GameVkDirect::SlotChunk> chunks) noexcept {
+    const ArenaSlotTable& tbl = GetArenaSlotTable();
+    for (const GameVkDirect::SlotChunk& chunk : chunks) {
+        for (u32 k = 0; k < chunk.count; ++k) {
+            const u32 s = chunk.first_slot + k;
+            if (s < GameVkDirect::kPrepCapacity &&
+                (tbl.vram_dirty_bits[s >> 6u].load(std::memory_order_acquire) &
+                 (1ull << (s & 63u))) != 0ull) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void NoteArenaSlotFallback(u32 slot) noexcept {
@@ -881,6 +912,9 @@ void NoteArenaSlotFallback(u32 slot) noexcept {
 void ResetArenaSlotTrackingForTest() noexcept {
     ArenaSlotTable& tbl = GetArenaSlotTable();
     for (auto& w : tbl.direct_ready_bits) {
+        w.store(0ull, std::memory_order_relaxed);
+    }
+    for (auto& w : tbl.vram_dirty_bits) {
         w.store(0ull, std::memory_order_relaxed);
     }
     for (u32 i = 0; i < GameVkDirect::kPrepCapacity; ++i) {

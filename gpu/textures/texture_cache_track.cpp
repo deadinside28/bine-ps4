@@ -34,7 +34,8 @@ namespace {
 void ReleaseViewsForList(std::span<const ImageViewId> view_ids,
                          Common::SlotVector<ImageView>& pool) {
     for (const ImageViewId vid : view_ids) {
-        Vulkan::Bindless::ReleaseView(static_cast<u64>(vid.index) + 1u);
+        // DeleteImage already called V2Ready::NoteImageDeleted(image_id) synchronously.
+        Vulkan::Bindless::ReleaseView(static_cast<u64>(vid.index) + 1u, true);
         pool.erase(vid);
     }
 }
@@ -211,11 +212,11 @@ void TextureCache::TouchImage(const Image& image) {
     lru_cache.Touch(image.lru_id, gc_tick);
 }
 
-void TextureCache::DeleteImage(ImageId image_id) {
+void TextureCache::DeleteImage(ImageId image_id, bool idle_gc) {
     Image& img = slot_images[image_id];
     ASSERT_MSG(!img.IsTracked(), "image still watched");
     ASSERT_MSG(False(img.cache_flags & ImageFlagBits::Registered), "image still registered");
-    Vulkan::V2Ready::NoteImageDeleted(image_id);
+    Vulkan::V2Ready::NoteImageDeleted(image_id, idle_gc);
 
     const auto& meta = img.info.meta_info;
     for (const VAddr meta_addr : {meta.cmask_addr, meta.fmask_addr, meta.htile_addr}) {
@@ -265,6 +266,10 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
         if (img.Overlaps(addr, size)) {
             img.Content().flags |= ImageFlagBits::CpuDirty;
             img.content.CpuChanged(ImageFlagBits::CpuDirty);
+            static const bool cpu_dirty_notify = !bb_env_off("BB_V2_READY_CPU_DIRTY_NOTIFY");
+            if (cpu_dirty_notify) {
+                Vulkan::V2Ready::NoteImageModified(img_id);
+            }
             BbMem::FaultSites::NoteImage(start, img.info.guest_size, img.info.size.width,
                                          img.info.size.height,
                                          static_cast<u32>(img.info.pixel_format),

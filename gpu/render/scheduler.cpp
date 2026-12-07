@@ -1655,9 +1655,67 @@ std::string Scheduler::DescribeOrdered() {
     return out;
 }
 
+namespace {
+void RecordSubmitCaller(const char* tag, const void* ra, u32 records) noexcept {
+    static const bool enabled = bb_env_on("BB_SUBMIT_CALLER_STATS") != 0;
+    if (!enabled) {
+        return;
+    }
+    struct Entry {
+        const char* tag = nullptr;
+        const void* ra = nullptr;
+        u64 count = 0;
+        u64 empty = 0;
+    };
+    static std::mutex mutex;
+    static std::array<Entry, 64> entries{};
+    static u64 total = 0;
+    std::scoped_lock lk{mutex};
+    for (auto& e : entries) {
+        if (e.ra == ra && e.tag == tag) {
+            ++e.count;
+            if (records == 0) {
+                ++e.empty;
+            }
+            break;
+        }
+        if (e.ra == nullptr) {
+            e.tag = tag;
+            e.ra = ra;
+            e.count = 1;
+            e.empty = (records == 0) ? 1 : 0;
+            break;
+        }
+    }
+    if (++total % 300 == 0) {
+        std::printf("Submit callers (last 300):\n");
+        for (auto& e : entries) {
+            if (e.count == 0) {
+                continue;
+            }
+            Dl_info info{};
+            dladdr(e.ra, &info);
+            std::printf("  [%s] %llu (empty %llu) <- %s+%#tx (%p)\n", e.tag,
+                        static_cast<unsigned long long>(e.count),
+                        static_cast<unsigned long long>(e.empty),
+                        info.dli_sname ? info.dli_sname : "?",
+                        info.dli_saddr
+                            ? (reinterpret_cast<const char*>(e.ra) -
+                               reinterpret_cast<const char*>(info.dli_saddr))
+                            : std::ptrdiff_t{0},
+                        e.ra);
+            e.count = 0;
+            e.empty = 0;
+        }
+        std::fflush(stdout);
+    }
+}
+} // namespace
+
 u64 Scheduler::Flush(SubmitInfo& info) {
     const GameVkDirect::DirectProfScope bine_sched_flush_prof{
         GameVkDirect::DirectProf::SchedulerFlush};
+    RecordSubmitCaller("Sched::Flush", __builtin_return_address(0), direct_records_in_batch);
     if (S().secondary) [[unlikely]] {
         // A submission cannot be recorded from inside the secondary: leave the capture first (the
         // caller's buffer is discarded by its owner) and let the submission be recorded on the
