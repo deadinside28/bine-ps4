@@ -1244,7 +1244,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             BB_GVK_INC(ctx, dirty_fp_total);
         }
         const u64 live_dir_gen_fp = DirectoryGeneration();
-        const bool cur_instanced_fp = stream.shadow.num_instances.NumInstances() > 1;
+        const u32 cur_instances_fp = stream.shadow.num_instances.NumInstances();
+        const bool cur_instanced_fp = cur_instances_fp > 1;
         const u8 cur_motion_class_fp = u8(motion_class);
         if (fp.key.valid && fp.pub != nullptr) {
             const ResCache::Epoch live_res_epoch_fp = CaptureResEpoch();
@@ -1300,6 +1301,19 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 .dirty_ps_ud_slots = stream.dirty_ps_ud_slots,
             };
             fp_dec = EvaluateDirtyFastPath(fp.key, fp_live);
+            // Sliced DCB in a motion-capable pass: re-validate ClassifyMotion when material UDs
+            // changed (so Static/Dynamic/Plain switches never reuse the wrong motion variant).
+            if (fp_dec.same_pipeline && !fp_dec.same_material && !self_contained &&
+                fp.motion_possible_in_pass) {
+                const bool mc_ok =
+                    fp.vs_witness != nullptr && fp.vs_witness->valid &&
+                    ClassifyMotion(*fp.vs_witness, vs_ud, cur_instances_fp) ==
+                        MotionClass(fp.effective_motion_class);
+                if (!mc_ok) {
+                    fp_dec = DirtyFastPathDecision{};
+                    fp_dec.miss = DirtyFastPathMiss::ProgramOrFetch;
+                }
+            }
         } else {
             fp_dec.miss = DirtyFastPathMiss::InvalidOrAux;
         }
@@ -1318,7 +1332,18 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 .instanced = cur_instanced_fp,
                 .scene_mip_bias_active = env.scene_mip_bias_active,
             };
-            mru_hit_entry = fp.pipe_mru.Lookup(mru_key);
+            mru_hit_entry = fp.pipe_mru.Lookup(mru_key, [&](const PipeMruEntry& e) noexcept {
+                if (!self_contained && e.motion_possible_in_pass) {
+                    if (e.vs_witness == nullptr || !e.vs_witness->valid) {
+                        return false;
+                    }
+                    const MotionClass live_mc =
+                        ClassifyMotion(*e.vs_witness, vs_ud, cur_instances_fp);
+                    return live_mc != MotionClass::Unknown &&
+                           live_mc == MotionClass(e.effective_motion_class);
+                }
+                return true;
+            });
             if (mru_hit_entry != nullptr) {
                 pipe_mru_hit = true;
                 fp_dec = DirtyFastPathDecision{};
@@ -4433,15 +4458,21 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.key.has_external_table = draw_cache_slot->ud_masks.has_external_table;
             // Speculative material fast path: once (vs, ps, fetch_addr, motion_class) match,
             // RegisterDrawReadyResources validates T#/S# expected_spec_keys immediately and falls
-            // back to Directory::Lookup on any spec mismatch. For self-contained streams
-            // motion_class is authoritative for Plain/Static/Dynamic; sliced streams stay gated
-            // on non-motion draws so post-seed ClassifyMotion is never skipped.
-            const bool allow_speculative_mat =
-                self_contained ||
-                (!pub->motion_vectors && !motion_possible &&
-                 effective_motion_class == MotionClass::Plain &&
-                 !PipelineStore::MotionPossibleFromRegs(*effective));
+            // back to Directory::Lookup on any spec mismatch. For sliced DCBs in motion-capable
+            // passes, ClassifyMotion(*vs_witness, vs_ud, instances) is re-checked on material
+            // changes so Plain/Static/Dynamic sliced draws all hit their exact pipeline variant.
+            const bool effective_motion_possible = PipelineStore::MotionPossibleFromRegs(*effective);
+            const ProgramWitness* const cur_vs_witness =
+                (token_vs_w != nullptr && token_vs_w->valid) ? token_vs_w : FindProgramWitness(vs);
+            const bool valid_sliced_motion =
+                !effective_motion_possible ||
+                (cur_vs_witness != nullptr && cur_vs_witness->valid &&
+                 (effective_motion_class == MotionClass::Plain ||
+                  effective_motion_class == MotionClass::Static ||
+                  (sess_motion_dyn && effective_motion_class == MotionClass::Dynamic)));
+            const bool allow_speculative_mat = self_contained || valid_sliced_motion;
             fp.key.material_independent = allow_speculative_mat;
+            fp.motion_possible_in_pass = effective_motion_possible;
             if (allow_speculative_mat && hs == 0 && ds == 0 && gs == 0) {
                 fp.pipe_mru.Insert(PipeMruEntry{
                     .valid = true,
@@ -4449,6 +4480,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     .instanced = fp.key.instanced,
                     .scene_mip_bias_active = env.scene_mip_bias_active,
                     .has_external_table = fp.key.has_external_table,
+                    .motion_possible_in_pass = effective_motion_possible,
                     .motion_class = u8(motion_class),
                     .effective_motion_class = u8(effective_motion_class),
                     .vs_material_mask = fp.key.vs_material_mask,
@@ -4462,6 +4494,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     .directory_generation = draw_cache_slot->directory_generation,
                     .non_program_static_version = stream.non_program_static_version,
                     .pub = pub,
+                    .vs_witness = cur_vs_witness,
                 });
             }
             fp.entry_generation = draw_cache_slot->entry_generation;
@@ -4472,7 +4505,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.draw_ready_req_seq = draw_ready_req_seq;
             fp.material_hash = token_mat_hash;
             fp.fetch_witness = token_fetch_w;
-            fp.vs_witness = token_vs_w;
+            fp.vs_witness = cur_vs_witness;
             fp.ps_witness = token_ps_w;
             fp.res_tags = draw_cache_slot->res_tags;
             fp.host_indices = draw_cache_slot->host_indices;
@@ -4512,8 +4545,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.key.has_aux_stage = false;
             fp.key.has_external_table = mru_hit_entry->has_external_table;
             fp.key.material_independent = true;
+            fp.motion_possible_in_pass = mru_hit_entry->motion_possible_in_pass;
             fp.pub = pub;
             fp.draw_cache_slot = nullptr;
+            fp.vs_witness = mru_hit_entry->vs_witness;
             fp.effective_motion_class = mru_hit_entry->effective_motion_class;
             fp.res_epoch = CaptureResEpoch();
             fp.res_tags = draw_res_tags;

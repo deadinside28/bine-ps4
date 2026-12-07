@@ -1582,6 +1582,79 @@ void TestDirtyFastPathDmatAndPipeMru() {
                   "PipeMruCache preserves motion_class=Plain variant alongside Static");
         }
 
+        // Sliced DCB motion coexistence: Static and Dynamic effective_motion_class variants share
+        // the same pre-seed motion_class=0 on a sliced stream; predicate Lookup selects the exact
+        // live classified variant and returns nullptr (clean slow-path fallback) on mismatch.
+        {
+            PipeMruCache sliced_mru{};
+            PublishedPipeline pub_static{};
+            PublishedPipeline pub_dyn{};
+            ProgramWitness vs_w{};
+            vs_w.valid = true;
+            auto make_sliced_key = [&]() {
+                return PipeMruLookupKey{
+                    .vs = vsA_addr,
+                    .ps = psA_addr,
+                    .fetch_addr = 0x5000ull,
+                    .stream_serial = stream.serial,
+                    .pass_env_seq = 7u,
+                    .directory_generation = 13u,
+                    .non_program_static_version = stream.non_program_static_version,
+                    .motion_class = 0u,
+                    .self_contained = false,
+                    .instanced = false,
+                    .scene_mip_bias_active = false,
+                };
+            };
+            sliced_mru.Insert(PipeMruEntry{
+                .valid = true,
+                .self_contained = false,
+                .motion_possible_in_pass = true,
+                .motion_class = 0u,
+                .effective_motion_class = 1u, // Static
+                .vs = vsA_addr,
+                .ps = psA_addr,
+                .fetch_addr = 0x5000ull,
+                .stream_serial = stream.serial,
+                .pass_env_seq = 7u,
+                .directory_generation = 13u,
+                .non_program_static_version = stream.non_program_static_version,
+                .pub = &pub_static,
+                .vs_witness = &vs_w,
+            });
+            sliced_mru.Insert(PipeMruEntry{
+                .valid = true,
+                .self_contained = false,
+                .motion_possible_in_pass = true,
+                .motion_class = 0u,
+                .effective_motion_class = 2u, // Dynamic
+                .vs = vsA_addr,
+                .ps = psA_addr,
+                .fetch_addr = 0x5000ull,
+                .stream_serial = stream.serial,
+                .pass_env_seq = 7u,
+                .directory_generation = 13u,
+                .non_program_static_version = stream.non_program_static_version,
+                .pub = &pub_dyn,
+                .vs_witness = &vs_w,
+            });
+            const auto lookup_for_mc = [&](u8 live_mc) {
+                return sliced_mru.Lookup(make_sliced_key(), [&](const PipeMruEntry& e) noexcept {
+                    return e.vs_witness != nullptr && e.vs_witness->valid &&
+                           e.effective_motion_class == live_mc;
+                });
+            };
+            const PipeMruEntry* h_static = lookup_for_mc(1u);
+            const PipeMruEntry* h_dyn = lookup_for_mc(2u);
+            const PipeMruEntry* h_plain = lookup_for_mc(0u);
+            Check(h_static != nullptr && h_static->pub == &pub_static,
+                  "sliced motion PipeMru hits Static variant via predicate");
+            Check(h_dyn != nullptr && h_dyn->pub == &pub_dyn,
+                  "sliced motion PipeMru hits Dynamic variant via predicate");
+            Check(h_plain == nullptr,
+                  "sliced motion PipeMru returns nullptr (slow-path fallback) on unmatched class");
+        }
+
         // Changing a non-program static reg (CB_BLEND0_CONTROL 0xA1E0) bumps
         // non_program_static_version and invalidates PipeMruCache lookups.
         ApplyHookWriteReg(view, 0xA1E0u, 0x40010001u);

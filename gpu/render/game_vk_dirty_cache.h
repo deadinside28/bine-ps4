@@ -833,6 +833,7 @@ struct DirtyFastPathDecision {
 }
 
 struct PublishedPipeline;
+struct ProgramWitness;
 
 struct PipeMruLookupKey {
     u64 vs = 0;
@@ -854,6 +855,7 @@ struct PipeMruEntry {
     bool instanced = false;
     bool scene_mip_bias_active = false;
     bool has_external_table = false;
+    bool motion_possible_in_pass = false;
     u8 motion_class = 0;
     u8 effective_motion_class = 0;
     u16 vs_material_mask = 0xFFFFu;
@@ -867,6 +869,7 @@ struct PipeMruEntry {
     u64 directory_generation = 0;
     u64 non_program_static_version = 0;
     const PublishedPipeline* pub = nullptr;
+    const ProgramWitness* vs_witness = nullptr;
 };
 
 /// 16-entry (4 sets x 4 ways) per-GameThreadCtx pipeline MRU cache for material-independent
@@ -884,6 +887,7 @@ struct PipeMruCache {
         for (PipeMruEntry& e : entries) {
             e.valid = false;
             e.pub = nullptr;
+            e.vs_witness = nullptr;
         }
         next_victim.fill(0u);
     }
@@ -894,7 +898,8 @@ struct PipeMruCache {
         return u32(h) & (kSets - 1u);
     }
 
-    [[nodiscard]] const PipeMruEntry* Lookup(const PipeMruLookupKey& k) const noexcept {
+    template <typename Pred>
+    [[nodiscard]] const PipeMruEntry* Lookup(const PipeMruLookupKey& k, Pred&& pred) const noexcept {
         const u32 base = SetIndex(k.vs, k.ps, k.fetch_addr) * kWays;
         for (u32 w = 0; w < kWays; ++w) {
             const PipeMruEntry& e = entries[base + w];
@@ -905,11 +910,15 @@ struct PipeMruCache {
                 e.directory_generation == k.directory_generation &&
                 e.non_program_static_version == k.non_program_static_version &&
                 e.self_contained == k.self_contained && e.instanced == k.instanced &&
-                e.scene_mip_bias_active == k.scene_mip_bias_active) {
+                e.scene_mip_bias_active == k.scene_mip_bias_active && pred(e)) {
                 return &e;
             }
         }
         return nullptr;
+    }
+
+    [[nodiscard]] const PipeMruEntry* Lookup(const PipeMruLookupKey& k) const noexcept {
+        return Lookup(k, [](const PipeMruEntry&) noexcept { return true; });
     }
 
     void Insert(const PipeMruEntry& entry) noexcept {
@@ -922,7 +931,8 @@ struct PipeMruCache {
         for (u32 w = 0; w < kWays; ++w) {
             PipeMruEntry& e = entries[base + w];
             if (e.valid && e.vs == entry.vs && e.ps == entry.ps &&
-                e.fetch_addr == entry.fetch_addr && e.motion_class == entry.motion_class) {
+                e.fetch_addr == entry.fetch_addr && e.motion_class == entry.motion_class &&
+                e.effective_motion_class == entry.effective_motion_class) {
                 e = entry;
                 return;
             }

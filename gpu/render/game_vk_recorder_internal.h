@@ -801,6 +801,7 @@ struct GameThreadCtx {
             HostRowIndices host_indices{};
             bool has_material_snapshot = false;
             bool material_from_draw_cache = false;
+            bool motion_possible_in_pass = false;
             PipeMruCache pipe_mru{};
 
             void Reset() noexcept {
@@ -808,12 +809,14 @@ struct GameThreadCtx {
                 key.material_independent = false;
                 pub = nullptr;
                 draw_cache_slot = nullptr;
+                vs_witness = nullptr;
                 srt_valid = false;
                 srt_root_count = 0;
                 has_last_direct_row = false;
                 last_direct_slot = 0;
                 has_material_snapshot = false;
                 material_from_draw_cache = false;
+                motion_possible_in_pass = false;
                 pipe_mru.Reset();
             }
         } dirty_fastpath{};
