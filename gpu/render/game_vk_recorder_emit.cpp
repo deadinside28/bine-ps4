@@ -3165,7 +3165,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 const std::span<const u32> ud =
                                     (r.ud_slot == 0u) ? vs_ud : ((r.ud_slot == 1u) ? ps_ud : std::span<const u32>{});
                                 if (u32(r.root) + 1u >= ud.size() || r.bytes == 0u) {
-                                    chunk_sink.MarkUnknown();
+                                    chunk_sink.MarkUnknown(1u); // Unbounded::Root
                                     break;
                                 }
                                 const VAddr addr =
@@ -3178,7 +3178,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 const std::span<const u32> ud =
                                     (c.ud_slot == 0u) ? vs_ud : ((c.ud_slot == 1u) ? ps_ud : std::span<const u32>{});
                                 if (u32(c.root) + 1u >= ud.size()) {
-                                    chunk_sink.MarkUnknown();
+                                    chunk_sink.MarkUnknown(2u); // Unbounded::Constants
                                     break;
                                 }
                                 const VAddr addr =
@@ -3286,6 +3286,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         if (span.inputs_omitted) {
                             span.span_dedup_reads.active = false;
                         } else {
+                            if (!span.span_dedup_reads.has_unknown) {
+                                span.span_dedup_reads.unknown_reason = 2u; // Unbounded::Constants (CE)
+                            }
                             span.span_dedup_reads.has_unknown = true;
                         }
                     }

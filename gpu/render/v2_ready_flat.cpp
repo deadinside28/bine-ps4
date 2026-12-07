@@ -447,7 +447,7 @@ void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descripto
     std::array<u32, 8> words{};
     if (!V2BindTables::Resolve(descriptor, ud, words)) {
         if (ctx.chunk_sink != nullptr) {
-            ctx.chunk_sink->MarkUnknown();
+            ctx.chunk_sink->MarkUnknown(3u); // Unbounded::Resolve
         }
         return;
     }
