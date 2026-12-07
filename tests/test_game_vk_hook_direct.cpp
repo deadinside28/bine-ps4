@@ -1427,6 +1427,29 @@ void TestDirtyFastPathDmatAndPipeMru() {
             Check(!d.same_pipeline && d.miss == DirtyFastPathMiss::DirtyMaterialMask,
                   "dmat fix: kAuxUd still invalidates with DirtyMaterialMask");
         }
+        {
+            auto live = make_live();
+            live.motion_class = 1u; // Static vs prev Plain (0)
+            const auto d = EvaluateDirtyFastPath(prev, live);
+            Check(!d.same_pipeline && d.miss == DirtyFastPathMiss::ProgramOrFetch,
+                  "motion_class mismatch invalidates EvaluateDirtyFastPath");
+        }
+        {
+            // Speculative same_pipeline with changed PS material UD: hits same_pipeline with
+            // same_material=false so RegisterDrawReadyResources validates expected_spec_keys
+            // (and falls back to Directory::Lookup on spec mismatch).
+            DirtyFastPathKey spec = prev;
+            spec.ps_material_mask = 0x1u;
+            spec.motion_class = 1u;
+            spec.material_independent = true;
+            auto live = make_live();
+            live.motion_class = 1u;
+            live.dirty_flags = DirtyFlags::kPsUd;
+            live.dirty_ps_ud_slots = 0x1u;
+            const auto d = EvaluateDirtyFastPath(spec, live);
+            Check(d.same_pipeline && !d.same_material,
+                  "speculative same_pipeline hits when motion_class matches and material changes");
+        }
     }
 
     // Part B: Fix 3 — non_program_static_version + 16-entry PipeMruCache across A -> B -> A -> B
@@ -1528,6 +1551,36 @@ void TestDirtyFastPathDmatAndPipeMru() {
         ApplyHookSetPsShader(view, psB, false, false);
         const PipeMruEntry* hitB = mru.Lookup(make_key(vsB_addr, psB_addr));
         Check(hitB != nullptr && hitB->pub == &pubB, "PipeMruCache hit on A->B->A->B");
+
+        // Distinct motion_class for the same (vs, ps, fetch_addr) misses and coexists cleanly!
+        {
+            auto k_static = make_key(vsB_addr, psB_addr);
+            k_static.motion_class = 1u;
+            Check(mru.Lookup(k_static) == nullptr,
+                  "PipeMruCache misses when motion_class differs");
+            PublishedPipeline pubB_static{};
+            mru.Insert(PipeMruEntry{
+                .valid = true,
+                .self_contained = true,
+                .instanced = false,
+                .scene_mip_bias_active = false,
+                .motion_class = 1u,
+                .vs = vsB_addr,
+                .ps = psB_addr,
+                .fetch_addr = 0x5000ull,
+                .stream_serial = stream.serial,
+                .pass_env_seq = 7u,
+                .directory_generation = 13u,
+                .non_program_static_version = stream.non_program_static_version,
+                .pub = &pubB_static,
+            });
+            const PipeMruEntry* hitB_static = mru.Lookup(k_static);
+            Check(hitB_static != nullptr && hitB_static->pub == &pubB_static,
+                  "PipeMruCache hits motion_class=Static variant");
+            const PipeMruEntry* hitB_plain = mru.Lookup(make_key(vsB_addr, psB_addr));
+            Check(hitB_plain != nullptr && hitB_plain->pub == &pubB,
+                  "PipeMruCache preserves motion_class=Plain variant alongside Static");
+        }
 
         // Changing a non-program static reg (CB_BLEND0_CONTROL 0xA1E0) bumps
         // non_program_static_version and invalidates PipeMruCache lookups.

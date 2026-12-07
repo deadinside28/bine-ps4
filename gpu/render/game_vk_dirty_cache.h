@@ -708,6 +708,7 @@ struct DirtyFastPathKey {
     bool self_contained = false;
     bool instanced = false;
     bool scene_mip_bias_active = false;
+    u8 motion_class = 0;
     u64 stream_serial = 0;
     u64 pass_env_seq = 0;
     u64 directory_generation = 0;
@@ -743,6 +744,7 @@ struct DirtyFastPathLive {
     bool self_contained = false;
     bool instanced = false;
     bool scene_mip_bias_active = false;
+    u8 motion_class = 0;
     u64 stream_serial = 0;
     u64 pass_env_seq = 0;
     u64 directory_generation = 0;
@@ -802,6 +804,7 @@ struct DirtyFastPathDecision {
     }
     if (prev.vs != live.vs || prev.ps != live.ps || prev.hs != live.hs || prev.ds != live.ds ||
         prev.gs != live.gs || prev.fetch_addr != live.fetch_addr ||
+        prev.motion_class != live.motion_class ||
         prev.self_contained != live.self_contained || prev.instanced != live.instanced ||
         prev.scene_mip_bias_active != live.scene_mip_bias_active) {
         d.miss = DirtyFastPathMiss::ProgramOrFetch;
@@ -839,6 +842,7 @@ struct PipeMruLookupKey {
     u64 pass_env_seq = 0;
     u64 directory_generation = 0;
     u64 non_program_static_version = 0;
+    u8 motion_class = 0;
     bool self_contained = false;
     bool instanced = false;
     bool scene_mip_bias_active = false;
@@ -850,6 +854,7 @@ struct PipeMruEntry {
     bool instanced = false;
     bool scene_mip_bias_active = false;
     bool has_external_table = false;
+    u8 motion_class = 0;
     u8 effective_motion_class = 0;
     u16 vs_material_mask = 0xFFFFu;
     u16 ps_material_mask = 0xFFFFu;
@@ -894,7 +899,8 @@ struct PipeMruCache {
         for (u32 w = 0; w < kWays; ++w) {
             const PipeMruEntry& e = entries[base + w];
             if (e.valid && e.pub != nullptr && e.vs == k.vs && e.ps == k.ps &&
-                e.fetch_addr == k.fetch_addr && e.stream_serial == k.stream_serial &&
+                e.fetch_addr == k.fetch_addr && e.motion_class == k.motion_class &&
+                e.stream_serial == k.stream_serial &&
                 e.pass_env_seq == k.pass_env_seq &&
                 e.directory_generation == k.directory_generation &&
                 e.non_program_static_version == k.non_program_static_version &&
@@ -916,7 +922,7 @@ struct PipeMruCache {
         for (u32 w = 0; w < kWays; ++w) {
             PipeMruEntry& e = entries[base + w];
             if (e.valid && e.vs == entry.vs && e.ps == entry.ps &&
-                e.fetch_addr == entry.fetch_addr) {
+                e.fetch_addr == entry.fetch_addr && e.motion_class == entry.motion_class) {
                 e = entry;
                 return;
             }

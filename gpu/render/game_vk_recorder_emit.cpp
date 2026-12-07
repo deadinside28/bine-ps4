@@ -1235,6 +1235,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
 
     DirtyFastPathDecision fp_dec{};
     bool pipe_mru_hit = false;
+    bool fp_registered_ready = false;
     const PipeMruEntry* mru_hit_entry = nullptr;
     auto& fp = ctx.build.dirty_fastpath;
     if (sess_dirty_fastpath && !is_indirect && !sess_verify && !sess_gate_filter &&
@@ -1244,6 +1245,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
         const u64 live_dir_gen_fp = DirectoryGeneration();
         const bool cur_instanced_fp = stream.shadow.num_instances.NumInstances() > 1;
+        const u8 cur_motion_class_fp = u8(motion_class);
         if (fp.key.valid && fp.pub != nullptr) {
             const ResCache::Epoch live_res_epoch_fp = CaptureResEpoch();
             bool srt_holds_fp = !fp.key.has_external_table;
@@ -1281,6 +1283,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 .self_contained = self_contained,
                 .instanced = cur_instanced_fp,
                 .scene_mip_bias_active = env.scene_mip_bias_active,
+                .motion_class = cur_motion_class_fp,
                 .stream_serial = stream.serial,
                 .pass_env_seq = ctx.cached_pass_env_seq,
                 .directory_generation = live_dir_gen_fp,
@@ -1310,6 +1313,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 .pass_env_seq = ctx.cached_pass_env_seq,
                 .directory_generation = live_dir_gen_fp,
                 .non_program_static_version = stream.non_program_static_version,
+                .motion_class = cur_motion_class_fp,
                 .self_contained = self_contained,
                 .instanced = cur_instanced_fp,
                 .scene_mip_bias_active = env.scene_mip_bias_active,
@@ -1319,6 +1323,29 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 pipe_mru_hit = true;
                 fp_dec = DirtyFastPathDecision{};
                 fp_dec.same_pipeline = true;
+            }
+        }
+        // Speculative same_pipeline with changed material (1-entry or pipe_mru): validate T#/S#
+        // expected_spec_keys via RegisterDrawReadyResources right here. On any spec mismatch,
+        // fall back cleanly to the full DrawCache / Directory::Lookup slow path instead of
+        // rejecting the draw (another specialized variant may exist in Directory).
+        if (fp_dec.same_pipeline && !fp_dec.same_material) {
+            const PublishedPipeline* const spec_pub = pipe_mru_hit ? mru_hit_entry->pub : fp.pub;
+            const RecordProfScope bine_reg{ctx, RecordProf::RegisterRes};
+            const WitnessCheck registered = RegisterDrawReadyResources(
+                *spec_pub, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud, draw_ready_req_seq, nullptr,
+                res_cache, sess_draw_cache ? &draw_res_tags : nullptr,
+                sess_host_prep ? &host_indices : nullptr);
+            if (registered == WitnessCheck::Match) {
+                fp_registered_ready = true;
+            } else {
+                fp_dec = DirtyFastPathDecision{};
+                fp_dec.miss = DirtyFastPathMiss::AmbiguousMat;
+                pipe_mru_hit = false;
+                mru_hit_entry = nullptr;
+                draw_ready_req_seq = 0;
+                draw_res_tags = {};
+                host_indices = {};
             }
         }
         if (sess_report) {
@@ -2388,7 +2415,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     // prep lookup is by value, so a draw whose sharp was never published reads NoIndex (null
     // descriptors). A failed registration falls back to the old path, which registers and draws
     // with its own admission answer; registering the image here is the Step B half D1 never had.
-    if (!draw_cache_hit) {
+    if (!draw_cache_hit && !fp_registered_ready) {
         const RecordProfScope bine_reg{ctx, RecordProf::RegisterRes};
         if (const WitnessCheck registered = RegisterDrawReadyResources(
                 *pub, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud, draw_ready_req_seq,
@@ -4382,6 +4409,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.key.self_contained = self_contained;
             fp.key.instanced = stream.shadow.num_instances.NumInstances() > 1;
             fp.key.scene_mip_bias_active = env.scene_mip_bias_active;
+            fp.key.motion_class = u8(motion_class);
             fp.key.stream_serial = stream.serial;
             fp.key.pass_env_seq = ctx.cached_pass_env_seq;
             fp.key.directory_generation = draw_cache_slot->directory_generation;
@@ -4403,20 +4431,25 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.key.fetch_ud_mask = fetch_mask;
             fp.key.has_aux_stage = false;
             fp.key.has_external_table = draw_cache_slot->ud_masks.has_external_table;
-            const u64 dir_gen_now = DirectoryGeneration();
-            const bool mat_indep = (dir_gen_now == draw_cache_slot->directory_generation) &&
-                                   IsMaterialIndependent(vs, ps, hs, ds, gs);
-            fp.key.material_independent =
-                mat_indep && !pub->motion_vectors && !motion_possible &&
-                effective_motion_class == MotionClass::Plain &&
-                !PipelineStore::MotionPossibleFromRegs(*effective);
-            if (fp.key.material_independent && hs == 0 && ds == 0 && gs == 0) {
+            // Speculative material fast path: once (vs, ps, fetch_addr, motion_class) match,
+            // RegisterDrawReadyResources validates T#/S# expected_spec_keys immediately and falls
+            // back to Directory::Lookup on any spec mismatch. For self-contained streams
+            // motion_class is authoritative for Plain/Static/Dynamic; sliced streams stay gated
+            // on non-motion draws so post-seed ClassifyMotion is never skipped.
+            const bool allow_speculative_mat =
+                self_contained ||
+                (!pub->motion_vectors && !motion_possible &&
+                 effective_motion_class == MotionClass::Plain &&
+                 !PipelineStore::MotionPossibleFromRegs(*effective));
+            fp.key.material_independent = allow_speculative_mat;
+            if (allow_speculative_mat && hs == 0 && ds == 0 && gs == 0) {
                 fp.pipe_mru.Insert(PipeMruEntry{
                     .valid = true,
                     .self_contained = self_contained,
                     .instanced = fp.key.instanced,
                     .scene_mip_bias_active = env.scene_mip_bias_active,
                     .has_external_table = fp.key.has_external_table,
+                    .motion_class = u8(motion_class),
                     .effective_motion_class = u8(effective_motion_class),
                     .vs_material_mask = fp.key.vs_material_mask,
                     .ps_material_mask = fp.key.ps_material_mask,
@@ -4462,6 +4495,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.key.self_contained = mru_hit_entry->self_contained;
             fp.key.instanced = mru_hit_entry->instanced;
             fp.key.scene_mip_bias_active = mru_hit_entry->scene_mip_bias_active;
+            fp.key.motion_class = mru_hit_entry->motion_class;
             fp.key.stream_serial = mru_hit_entry->stream_serial;
             fp.key.pass_env_seq = mru_hit_entry->pass_env_seq;
             fp.key.directory_generation = mru_hit_entry->directory_generation;
