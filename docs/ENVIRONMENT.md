@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (598)
+## Tuning (599)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -507,6 +507,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SHADER_MERGE_LOAD_MS` | =N (default 64, 0: no per-frame merging): milliseconds a loading frame (draws/frame < 600) spends merging imported shader recipes |
 | `BB_SHADER_MERGE_MS` | =N (default 2, 0: no per-frame merging): milliseconds a frame in a level spends merging imported shader recipes |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
+| `BB_SHADOW_SH_UD_FAST` | =0 (default 1): fast-path PS/VS user_data SetShReg writes (0x2C0C..0x2C1B, 0x2C4C..0x2C5B) in ApplyToShadow1Pass without per-packet env queries, program address checks, or kRegDirtyInfoTable lookups; =0 restores generic register loop |
 | `BB_SKIP_EMPTY_DRAWS` | =1 (experiment): draws that write nothing are left out |
 | `BB_SKIP_NOOP_DRAWS` | =1: draws without effect left out (#352, no gain measured) |
 | `BB_SKIP_UNUSED_PREP_INPUT` | =0/1 (default 1): run HostPrep row assembly first in RecordDrawCore and omit 384-byte ReadyGpuPrepInput writes and FlushInputs on chunks fully satisfied on host; =0 always writes ReadyGpuPrepInput |
@@ -676,7 +677,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_VSHARP_FMT_NULL` | =0 (default 1): disable binding formatted v2 V# buffers in place via BDA/RingDirect without texel-buffer stream copies and serving null/zero-size v2 V# descriptors with GCN zero semantics without stream descriptors or aborting BB_V2_TABLE |
 | `BB_V2_VSHARP_INPLACE` | =0 (default off): =1 binds a read-only, unformatted v2 V# where the game's memory is (a RingDirect entry: no constant-ring copy, no ObtainBuffer on stage B, no per-binding BB_GNM_DIRECT_CONSTS proof; only a VRAM copy of the range and our own queued GPU writes keep it copied); =verify also hashes each such range when the draw is recorded and again once the GPU ran its tick (an upper bound where the GPU writes labels itself: the check runs after the guest could see the label and rebuild the range, so its next-frame rewrite counts as changed (98 %+ of the changes on Bloodborne; BB_GPU_LABELS=0 queues the check before the label); also a lower bound: a read whose packet lands in a later tick can be checked early and counts as verified, reads registered after the check are counted as late), prints the ranges that differ by then and returns those to the normal bind/copy path |
 | `BB_V2_VSHARP_WRITABLE` | =0 (default 1): disable binding writable and atomic v2 V# buffers in place in guest memory (via BDA with bounds-guarded stores/atomics in BB_V2_TABLE or set-0 descriptors) and eliding lowered TCS tess-factor V# descriptors |
-| `BB_V2_WORKER_SPAN_READ_DEDUP` | =0 (default 1): offload V2ReadyReads 64 KiB chunk deduplication onto non-main worker threads (keeping the main thread overhead-free) so bb:GpuComm updates chunk_read_tick in one compact batch per span instead of re-reading guest V# per draw; =0 restores per-draw NoteDrawsBatch on bb:GpuComm |
+| `BB_V2_WORKER_SPAN_READ_DEDUP` | =1 (default 0, opt-in): offload V2ReadyReads 64 KiB chunk deduplication onto non-main worker threads so bb:GpuComm updates chunk_read_tick in one compact batch per span; =0 keeps NoteDrawsBatch on bb:GpuComm (faster on high-FPS PC where worker critical path dominates) |
 | `BB_VBAO_BLUR` | =N (default 2, 0: raw): VBAO denoise taps per side |
 | `BB_VBAO_BLUR_DEPTH` | =f (default 0.05): relative depth difference that stops the VBAO blur |
 | `BB_VBAO_BLUR_NORMAL` | =f (default 8, 0 ignores normals): how sharply the VBAO blur stops at normal changes |
