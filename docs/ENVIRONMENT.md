@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (606)
+## Tuning (607)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -347,6 +347,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HONEST_IDLE_FLUSH` | =0: no flush for an idle GPU |
 | `BB_HONEST_IDLE_US` | =N (default 200): microseconds of GPU idle before the guest may be waiting |
 | `BB_HOOK_DIRECT_DEDUP_DRAW` | =0 (default 1): deduplicate nested/adjacent ObserveImportedDraw calls within the last draw range already observed by ObserveDcbDraw so rejected non-ready draws do not run RecordDrawCore twice |
+| `BB_HOOK_DIRECT_FAST_WRITE` | =1 (default) / =0: fast-path VS/PS UserData and unchanged single-register writes in WriteRegWordBatchView when BB_GAME_VK_DIRECT_HOOK_DIRECT=1 (=0 restores general loop) |
 | `BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE` | =0 (default 1): skip closing the open GameVkDirect span on ReplaceSetRenderTargetFast / ReplaceSetDepthRenderTargetFast when all written target register words are already known and bit-identical in DcbStream::shadow |
 | `BB_HOST_COPY_WAITS` | =all: host copies always wait, as before |
 | `BB_HOST_ONLY_DEFAULT` | =0: none of the game profile's allocations in host memory only |

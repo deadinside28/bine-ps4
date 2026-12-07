@@ -229,12 +229,98 @@ void NoteProgramChange(u32 word, u32 old_val, u32 new_val, bool& seed_changed,
     }
 }
 
+[[nodiscard]] inline bool HookDirectFastWriteEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_HOOK_DIRECT_FAST_WRITE");
+    return enabled;
+}
+
+inline void WriteUserDataFastView(HookDirectStateView& dst, bool is_vs, u32 start_slot, u32 count,
+                                  const u32* values, bool record_delta) noexcept {
+    const u32 base_word = is_vs ? 0x2C4Cu : 0x2C0Cu;
+    const u32 c_base = (is_vs ? (Gcn::kCompactShGfxBase + 0x4Cu) : (Gcn::kCompactShGfxBase + 0x0Cu)) +
+                       start_slot;
+    static_assert((Gcn::kCompactShGfxBase + 0x0Cu) >> 6 == 1u);
+    static_assert((Gcn::kCompactShGfxBase + 0x1Bu) >> 6 == 1u);
+    static_assert((Gcn::kCompactShGfxBase + 0x4Cu) >> 6 == 2u);
+    static_assert((Gcn::kCompactShGfxBase + 0x5Bu) >> 6 == 2u);
+    u64& kword = dst.known.pages[is_vs ? 2u : 1u];
+    u32* const compact = dst.shadow.CompactData();
+    SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
+    u16 dirty_mask = 0u;
+    for (u32 i = 0; i < count; ++i) {
+        const u32 c_idx = c_base + i;
+        const u32 new_val = values[i];
+        const u64 kbit = u64{1} << (c_idx & 63u);
+        const bool was_known = (kword & kbit) != 0ull;
+        const u32 old_val = compact[c_idx];
+        if (!was_known || old_val != new_val) {
+            kword |= kbit;
+            compact[c_idx] = new_val;
+            dirty_mask |= static_cast<u16>(1u << (start_slot + i));
+        }
+        if (delta != nullptr) {
+            delta->RecordWrite(base_word + start_slot + i, new_val, true);
+        }
+    }
+    if (dirty_mask != 0u) {
+        if (dst.dirty_lines != nullptr) {
+            const u32 l0 = c_base >> 4;
+            const u32 l1 = (c_base + count - 1u) >> 4;
+            (*dst.dirty_lines)[l0 >> 6] |= (1ull << (l0 & 63u));
+            if (l1 != l0) {
+                (*dst.dirty_lines)[l1 >> 6] |= (1ull << (l1 & 63u));
+            }
+        }
+        if (dst.dirty_flags != nullptr) {
+            *dst.dirty_flags |= is_vs ? DirtyFlags::kVsUd : DirtyFlags::kPsUd;
+        }
+        if (is_vs) {
+            if (dst.dirty_vs_ud_slots != nullptr) {
+                *dst.dirty_vs_ud_slots |= dirty_mask;
+            }
+        } else {
+            if (dst.dirty_ps_ud_slots != nullptr) {
+                *dst.dirty_ps_ud_slots |= dirty_mask;
+            }
+        }
+    }
+}
+
 void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, const u32* values,
                            bool record_delta) noexcept {
     if (count == 0 || first_word >= Gcn::Regs::NumRegs) {
         return;
     }
     count = std::min(count, Gcn::Regs::NumRegs - first_word);
+    if (HookDirectFastWriteEnabled()) [[likely]] {
+        // Fast path 1: VS/PS UserData (never in kSnapshotRanges, contiguous compact page).
+        if (first_word >= 0x2C0Cu && first_word + count <= 0x2C1Cu) {
+            WriteUserDataFastView(dst, false, first_word - 0x2C0Cu, count, values, record_delta);
+            return;
+        }
+        if (first_word >= 0x2C4Cu && first_word + count <= 0x2C5Cu) {
+            WriteUserDataFastView(dst, true, first_word - 0x2C4Cu, count, values, record_delta);
+            return;
+        }
+        // Fast path 2: unchanged single known register write (skip all env/table/dirty_lines work).
+        if (count == 1u) {
+            const u32 c_idx = Gcn::CompactRegIndex(first_word);
+            if (c_idx >= Gcn::kCompactShGfxBase) {
+                const u64 kbit = u64{1} << (c_idx & 63u);
+                if ((dst.known.pages[c_idx >> 6] & kbit) != 0ull &&
+                    dst.shadow.CompactData()[c_idx] == values[0]) {
+                    SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
+                    if (delta != nullptr) {
+                        delta->RecordWrite(first_word, values[0], true);
+                        if (kRegDirtyInfoTable.entries[c_idx].IsTargetHint()) {
+                            delta->NoteTargetHintReg();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
     const bool mask_statics = StaticsMaskEnabled();
     const bool dyn_tmask = TmaskInPassActive();
     const bool dyn_topo = DynamicTopologyEnabled();
