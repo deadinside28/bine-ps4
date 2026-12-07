@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <span>
@@ -243,6 +244,17 @@ enum class StaticsMismatchKind : u32 {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_CB_SMASK_BASE_MATCH");
     return enabled;
 }
+[[nodiscard]] inline bool GameVkHotpathOptEnabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) [[likely]] {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_GAME_VK_HOTPATH_OPT");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
 
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same
@@ -252,9 +264,21 @@ enum class StaticsMismatchKind : u32 {
     u32 written_words, bool mask_statics = StaticsMaskEnabled(),
     bool statics_ext = StaticsExtEnabled()) noexcept;
 
+/// Direct compact-mask overload (reads `CompactKnownMask::pages` without expanding to PM4 space).
+[[nodiscard]] bool SnapshotMatchesWrittenStaticsCompact(
+    const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, std::span<const u64> compact_pages,
+    u32 written_words, bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept;
+
 /// Diagnostic version of SnapshotMatchesWrittenStatics: returns the first mismatch reason.
 [[nodiscard]] StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(
     const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, std::span<const u64> written,
+    u32 written_words, bool mask_statics = StaticsMaskEnabled(),
+    bool statics_ext = StaticsExtEnabled()) noexcept;
+
+/// Direct compact-mask diagnostic overload.
+[[nodiscard]] StaticsMismatchKind DiagnoseSnapshotStaticsMismatchCompact(
+    const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, std::span<const u64> compact_pages,
     u32 written_words, bool mask_statics = StaticsMaskEnabled(),
     bool statics_ext = StaticsExtEnabled()) noexcept;
 

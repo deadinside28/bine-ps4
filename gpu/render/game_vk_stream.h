@@ -600,6 +600,10 @@ namespace Detail {
     const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, const CompactKnownMask& written,
     u32 written_words, bool mask_statics = StaticsMaskEnabled(),
     bool statics_ext = StaticsExtEnabled()) noexcept {
+    if (GameVkHotpathOptEnabled()) [[likely]] {
+        return SnapshotMatchesWrittenStaticsCompact(snap, shadow, written.pages, written_words,
+                                                    mask_statics, statics_ext);
+    }
     return SnapshotMatchesWrittenStatics(snap, shadow, Detail::ExpandCompactKnownForStatics(written),
                                          written_words, mask_statics, statics_ext);
 }
@@ -608,6 +612,10 @@ namespace Detail {
     const PipelineRegSnapshot& snap, const Gcn::Regs& shadow, const CompactKnownMask& written,
     u32 written_words, bool mask_statics = StaticsMaskEnabled(),
     bool statics_ext = StaticsExtEnabled()) noexcept {
+    if (GameVkHotpathOptEnabled()) [[likely]] {
+        return DiagnoseSnapshotStaticsMismatchCompact(snap, shadow, written.pages, written_words,
+                                                      mask_statics, statics_ext);
+    }
     return DiagnoseSnapshotStaticsMismatch(
         snap, shadow, Detail::ExpandCompactKnownForStatics(written), written_words, mask_statics,
         statics_ext);

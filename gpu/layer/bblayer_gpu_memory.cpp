@@ -453,6 +453,9 @@ bool GpuMemory::ResolveValidMirror(std::uint64_t va, std::uint64_t size, MemoryS
     if (va == 0 || size == 0 || size > ~std::uint64_t{0} - va) {
         return false;
     }
+    if (valid_blocks_atomic.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
     std::shared_lock lk{mirror_mutex};
     auto it = mirrors.upper_bound(va);
     if (it == mirrors.begin()) {
@@ -470,6 +473,54 @@ bool GpuMemory::ResolveValidMirror(std::uint64_t va, std::uint64_t size, MemoryS
     }
     out_mirror = mirror;
     out_valid_version = valid_version.load(std::memory_order_acquire);
+    return true;
+}
+
+bool GpuMemory::ResolveValidMirrorOrMissRange(std::uint64_t va, std::uint64_t size,
+                                              MemorySource& out_mirror,
+                                              std::uint64_t& out_valid_version,
+                                              std::uint64_t& out_miss_start,
+                                              std::uint64_t& out_miss_end) const {
+    out_miss_start = va;
+    out_miss_end = (size <= ~std::uint64_t{0} - va) ? (va + size) : ~std::uint64_t{0};
+    if (va == 0 || size == 0 || size > ~std::uint64_t{0} - va) {
+        return false;
+    }
+    if (valid_blocks_atomic.load(std::memory_order_acquire) == 0) {
+        out_valid_version = valid_version.load(std::memory_order_acquire);
+        out_miss_start = 0;
+        out_miss_end = ~std::uint64_t{0};
+        return false;
+    }
+    std::shared_lock lk{mirror_mutex};
+    out_valid_version = valid_version.load(std::memory_order_acquire);
+    auto it = mirrors.upper_bound(va);
+    if (it == mirrors.begin()) {
+        out_miss_start = 0;
+        out_miss_end = (it != mirrors.end()) ? it->first : ~std::uint64_t{0};
+        return false;
+    }
+    auto prev = std::prev(it);
+    const MemorySource& mirror = prev->second;
+    const std::uint64_t mirror_end = mirror.base + mirror.size;
+    if (va >= mirror_end) {
+        out_miss_start = mirror_end;
+        out_miss_end = (it != mirrors.end()) ? it->first : ~std::uint64_t{0};
+        return false;
+    }
+    if (mirror.buffer == VK_NULL_HANDLE || size > mirror_end - va) {
+        return false;
+    }
+    const std::uint64_t first_block = va >> block_shift;
+    const std::uint64_t end_block = ((va + size - 1) >> block_shift) + 1;
+    if (!AllValidLocked(first_block, end_block)) {
+        if (first_block + 1 == end_block) {
+            out_miss_start = first_block << block_shift;
+            out_miss_end = end_block << block_shift;
+        }
+        return false;
+    }
+    out_mirror = mirror;
     return true;
 }
 
@@ -493,7 +544,6 @@ void GpuMemory::MarkValid(std::uint64_t first, std::uint64_t end) {
         return;
     }
     std::unique_lock lk{mirror_mutex};
-    valid_version.fetch_add(1, std::memory_order_release);
     // Merge with every run touching [first, end).
     auto it = valid.upper_bound(first);
     if (it != valid.begin() && std::prev(it)->second >= first) {
@@ -508,6 +558,8 @@ void GpuMemory::MarkValid(std::uint64_t first, std::uint64_t end) {
     }
     valid[a] = b;
     valid_blocks += b - a;
+    valid_blocks_atomic.store(valid_blocks, std::memory_order_release);
+    valid_version.fetch_add(1, std::memory_order_release);
 }
 
 void GpuMemory::MarkInvalid(std::uint64_t first, std::uint64_t end) {
@@ -515,7 +567,6 @@ void GpuMemory::MarkInvalid(std::uint64_t first, std::uint64_t end) {
         return;
     }
     std::unique_lock lk{mirror_mutex};
-    valid_version.fetch_add(1, std::memory_order_release);
     auto it = valid.upper_bound(first);
     if (it != valid.begin()) {
         --it;
@@ -538,6 +589,8 @@ void GpuMemory::MarkInvalid(std::uint64_t first, std::uint64_t end) {
             ++it;
         }
     }
+    valid_blocks_atomic.store(valid_blocks, std::memory_order_release);
+    valid_version.fetch_add(1, std::memory_order_release);
 }
 
 bool GpuMemory::AnyValidLocked(std::uint64_t first, std::uint64_t end) const {

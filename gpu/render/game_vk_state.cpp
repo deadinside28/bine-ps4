@@ -349,6 +349,7 @@ void ApplyRegSnapshot(const PipelineRegSnapshot& snap, Gcn::Regs& dst) noexcept 
 
 namespace {
 
+template <bool IsCompact>
 bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,
                                        std::span<const u64> written, u32 written_words,
                                        bool mask_statics, bool statics_ext,
@@ -366,12 +367,32 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
         }
         return false;
     };
-    const auto writes = [&](u32 word) noexcept {
-        return word < written_words && (written[word / 64] & (u64{1} << (word % 64))) != 0;
+    const auto writes = [&](u32 word) noexcept -> bool {
+        if (word >= written_words) {
+            return false;
+        }
+        if constexpr (IsCompact) {
+            const u32 ci = Gcn::CompactRegIndex(word);
+            const u32 page = ci >> 6;
+            return page < written.size() && (written[page] & (u64{1} << (ci & 63u))) != 0ull;
+        } else {
+            const u32 page = word >> 6;
+            return page < written.size() && (written[page] & (u64{1} << (word & 63u))) != 0ull;
+        }
+    };
+    const auto subpage_word = [&](u32 aligned_base) noexcept -> u64 {
+        if constexpr (IsCompact) {
+            const u32 page = Gcn::CompactRegIndex(aligned_base) >> 6;
+            return page < written.size() ? written[page] : 0ull;
+        } else {
+            const u32 page = aligned_base >> 6;
+            return page < written.size() ? written[page] : 0ull;
+        }
     };
     const auto same = [&](u32 word) noexcept {
         return !writes(word) || shadow.reg_array[word] == SnapshotWord(snap, word);
     };
+    const bool hotpath_opt = GameVkHotpathOptEnabled();
     static const bool fast_eq = !bb_env_off("BB_SNAPSHOT_MATCH_FAST");
     if (!same(0xA2D5)) { // VGT_SHADER_STAGES_EN
         return fail(StaticsMismatchKind::VgtShaderStages);
@@ -540,9 +561,15 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     // above it are not module content and must not split an entry.
     if (!no_ps) {
         const u32 snap_num_interp = SnapshotWord(snap, 0xA1B6) & 0x3F;
-        for (u32 slot = 0; slot < snap_num_interp; ++slot) {
-            if (!same(0xA191 + slot)) { // SPI_PS_INPUT_CNTL_<slot>
-                return fail(StaticsMismatchKind::SpiPsInputs);
+        if (!hotpath_opt || snap_num_interp > 32u ||
+            (snap_num_interp > 0u &&
+             (subpage_word(0xA180u) &
+              (((snap_num_interp == 32u ? 0xFFFFFFFFull : ((u64{1} << snap_num_interp) - 1ull))
+                << 17))) != 0ull)) {
+            for (u32 slot = 0; slot < snap_num_interp; ++slot) {
+                if (!same(0xA191 + slot)) { // SPI_PS_INPUT_CNTL_<slot>
+                    return fail(StaticsMismatchKind::SpiPsInputs);
+                }
             }
         }
     }
@@ -570,121 +597,135 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
             return fail(StaticsMismatchKind::AaConfig); // PA_SC_AA_CONFIG
         }
     }
-    for (u32 i = 0; !no_color_exports && i < Gcn::NUM_COLOR_BUFFERS; ++i) {
-        if (!same(0xA1E0 + i)) { // CB_BLEND<i>_CONTROL
-            return fail(StaticsMismatchKind::BlendControl);
+    if (!no_color_exports &&
+        (!hotpath_opt || (subpage_word(0xA1C0u) & (0xFFull << 32)) != 0ull)) {
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            if (!same(0xA1E0 + i)) { // CB_BLEND<i>_CONTROL
+                return fail(StaticsMismatchKind::BlendControl);
+            }
         }
     }
-    const bool snap_color_disabled = ((snap_color_control >> 4) & 0x7) == 0; // Disable
-    const u32 snap_target_mask = SnapshotWord(snap, 0xA08E);
-    const u32 eff_target_mask = writes(0xA08E) ? shadow.reg_array[0xA08E] : snap_target_mask;
-    for (u32 i = 0; !no_color_exports && i < Gcn::NUM_COLOR_BUFFERS; ++i) {
-        const u32 base = 0xA318 + i * 15; // one CB_COLOR<i> block
-        const u32 snap_base = SnapshotWord(snap, base);
-        const u32 snap_info_word = SnapshotWord(snap, base + 4);
-        const bool snap_bound =
-            snap_base != 0 &&
-            ((snap_info_word >> kColorInfoFormatShift) & kColorInfoFormatMask) != 0;
-        const bool snap_target_enabled =
-            !snap_color_disabled &&
-            (keep_tmask_zero || ((snap_target_mask >> (i * 4)) & 0xF) != 0);
-        const u32 eff_base = writes(base) ? shadow.color_buffers[i].base_address : snap_base;
-        if (writes(base + 4)) { // info: format, number type, swizzle, blend bypass
-            const auto shadow_info = shadow.color_buffers[i].info;
-            Gcn::ColorBuffer::Color0Info snap_info{};
-            snap_info.raw = snap_info_word;
-            if (!snap_target_enabled || (eff_base == 0 && snap_base == 0)) {
-                if (!eff_mask && shadow_info.raw != snap_info.raw) {
-                    return fail(StaticsMismatchKind::ColorInfoUnbound);
+    if (!no_color_exports) {
+        const bool snap_color_disabled = ((snap_color_control >> 4) & 0x7) == 0; // Disable
+        const u32 snap_target_mask = SnapshotWord(snap, 0xA08E);
+        const u32 eff_target_mask = writes(0xA08E) ? shadow.reg_array[0xA08E] : snap_target_mask;
+        for (u32 i = 0; i < Gcn::NUM_COLOR_BUFFERS; ++i) {
+            const u32 base = 0xA318 + i * 15; // one CB_COLOR<i> block
+            const bool w_base = writes(base);
+            const bool w_info = writes(base + 4);
+            const bool w_attr = writes(base + 5);
+            if (hotpath_opt && !w_base && !w_info && !w_attr) {
+                continue;
+            }
+            const u32 snap_base = SnapshotWord(snap, base);
+            const u32 snap_info_word = SnapshotWord(snap, base + 4);
+            const bool snap_bound =
+                snap_base != 0 &&
+                ((snap_info_word >> kColorInfoFormatShift) & kColorInfoFormatMask) != 0;
+            const bool snap_target_enabled =
+                !snap_color_disabled &&
+                (keep_tmask_zero || ((snap_target_mask >> (i * 4)) & 0xF) != 0);
+            const u32 eff_base = w_base ? shadow.color_buffers[i].base_address : snap_base;
+            if (w_info) { // info: format, number type, swizzle, blend bypass
+                const auto shadow_info = shadow.color_buffers[i].info;
+                Gcn::ColorBuffer::Color0Info snap_info{};
+                snap_info.raw = snap_info_word;
+                if (!snap_target_enabled || (eff_base == 0 && snap_base == 0)) {
+                    if (!eff_mask && shadow_info.raw != snap_info.raw) {
+                        return fail(StaticsMismatchKind::ColorInfoUnbound);
+                    }
+                } else {
+                    if (shadow_info.format != snap_info.format ||
+                        shadow_info.number_type != snap_info.number_type ||
+                        shadow_info.comp_swap != snap_info.comp_swap ||
+                        shadow_info.blend_bypass != snap_info.blend_bypass) {
+                        return fail(StaticsMismatchKind::ColorInfoBoundFormat);
+                    }
+                    if (!eff_mask && shadow_info.raw != snap_info.raw) {
+                        return fail(StaticsMismatchKind::ColorInfoBoundDynamic);
+                    }
                 }
-            } else {
-                if (shadow_info.format != snap_info.format ||
-                    shadow_info.number_type != snap_info.number_type ||
-                    shadow_info.comp_swap != snap_info.comp_swap ||
-                    shadow_info.blend_bypass != snap_info.blend_bypass) {
-                    return fail(StaticsMismatchKind::ColorInfoBoundFormat);
-                }
-                if (!eff_mask && shadow_info.raw != snap_info.raw) {
-                    return fail(StaticsMismatchKind::ColorInfoBoundDynamic);
+            }
+            if (w_attr && snap_bound && static_cast<bool>(shadow.color_buffers[i])) {
+                const u32 mask = statics_ext ? 0x0001F000u : ~0u;
+                const u32 diff = shadow.reg_array[base + 5] ^ SnapshotWord(snap, base + 5);
+                if ((diff & mask) != 0) {
+                    return fail(StaticsMismatchKind::ColorAttrib);
                 }
             }
-        }
-        if (writes(base + 5) && snap_bound && static_cast<bool>(shadow.color_buffers[i])) {
-            const u32 mask = statics_ext ? 0x0001F000u : ~0u;
-            const u32 diff = shadow.reg_array[base + 5] ^ SnapshotWord(snap, base + 5);
-            if ((diff & mask) != 0) {
-                return fail(StaticsMismatchKind::ColorAttrib);
-            }
-        }
-        // When the live draw masks slot i off (eff_target_mask == 0 or CB_SHADER_MASK slot i == 0),
-        // VK_EXT_dynamic_rendering_unused_attachments allows running a pipeline whose snapshot had
-        // slot i bound, and when the snapshot had slot i unbound and CB_SHADER_MASK disables it
-        // live, neither binds slot i.
-        const bool eff_tmask_zero = ((eff_target_mask >> (i * 4)) & 0xFu) == 0;
-        const bool eff_smask_zero =
-            CbSmaskBaseMatchEnabled() && ((shadow.color_shader_mask.raw >> (i * 4)) & 0xFu) == 0;
-        if (writes(base) && snap_target_enabled) {
-            const bool shadow_nonnull = shadow.color_buffers[i].base_address != 0;
-            const bool snap_nonnull = snap_base != 0;
-            if (shadow_nonnull != snap_nonnull &&
-                !(UnusedDepthMatchEnabled() && g_dynamic_caps.unused_attachments &&
-                  (eff_tmask_zero || eff_smask_zero) && !shadow_nonnull) &&
-                !(eff_smask_zero && !snap_nonnull)) {
-                return fail(StaticsMismatchKind::ColorBaseBound);
-            }
-        }
-    }
-    const u32 snap_z_info = SnapshotWord(snap, 0xA010);
-    const u32 snap_s_info = SnapshotWord(snap, 0xA011);
-    const u32 snap_z_base = SnapshotWord(snap, 0xA012);
-    const u32 snap_s_base = SnapshotWord(snap, 0xA013);
-    const u32 eff_z_base = writes(0xA012) ? shadow.depth_buffer.z_read_base : snap_z_base;
-    const u32 eff_s_base = writes(0xA013) ? shadow.depth_buffer.stencil_read_base : snap_s_base;
-    const bool snap_z_on = (snap_z_info & 0x3u) != 0 && snap_z_base != 0;
-    const bool eff_z_on = (shadow.reg_array[0xA010] & 0x3u) != 0 && eff_z_base != 0;
-    const bool snap_s_on = (snap_s_info & 0x1u) != 0 && snap_s_base != 0;
-    const bool eff_s_on = (shadow.reg_array[0xA011] & 0x1u) != 0 && eff_s_base != 0;
-    const u32 eff_depth_ctl =
-        writes(0xA200) ? shadow.reg_array[0xA200] : SnapshotWord(snap, 0xA200);
-    const bool eff_stencil_en = eff_s_on && ((eff_depth_ctl & 0x1u) != 0);
-    const bool eff_depth_en = eff_z_on && ((eff_depth_ctl & 0x2u) != 0);
-    const bool eff_bounds_en = (eff_z_on || eff_s_on) && ((eff_depth_ctl & 0x8u) != 0);
-    const bool unused_depth_ok = UnusedDepthMatchEnabled() && g_dynamic_caps.unused_attachments &&
-                                 ((snap_z_on && !eff_z_on && !eff_s_on) ||
-                                  (!snap_z_on && !snap_s_on && eff_z_on)) &&
-                                 !eff_depth_en && !eff_stencil_en && !eff_bounds_en;
-    if (writes(0xA010)) { // DB_Z_INFO
-        const u32 z_mask = statics_ext ? 0xFu : ~0u;
-        if ((shadow.reg_array[0xA010] & z_mask) != (snap_z_info & z_mask)) {
-            const bool samples_matter = (snap_s_on || eff_s_on) &&
-                                        ((shadow.reg_array[0xA010] & 0xC) != (snap_z_info & 0xC));
-            if (snap_z_on || eff_z_on || samples_matter) {
-                if (samples_matter || !unused_depth_ok) {
-                    return fail(StaticsMismatchKind::DbZInfoActive);
+            // When the live draw masks slot i off (eff_target_mask == 0 or CB_SHADER_MASK slot i == 0),
+            // VK_EXT_dynamic_rendering_unused_attachments allows running a pipeline whose snapshot had
+            // slot i bound, and when the snapshot had slot i unbound and CB_SHADER_MASK disables it
+            // live, neither binds slot i.
+            if (w_base && snap_target_enabled) {
+                const bool eff_tmask_zero = ((eff_target_mask >> (i * 4)) & 0xFu) == 0;
+                const bool eff_smask_zero =
+                    CbSmaskBaseMatchEnabled() &&
+                    ((shadow.color_shader_mask.raw >> (i * 4)) & 0xFu) == 0;
+                const bool shadow_nonnull = shadow.color_buffers[i].base_address != 0;
+                const bool snap_nonnull = snap_base != 0;
+                if (shadow_nonnull != snap_nonnull &&
+                    !(UnusedDepthMatchEnabled() && g_dynamic_caps.unused_attachments &&
+                      (eff_tmask_zero || eff_smask_zero) && !shadow_nonnull) &&
+                    !(eff_smask_zero && !snap_nonnull)) {
+                    return fail(StaticsMismatchKind::ColorBaseBound);
                 }
-            } else if (!eff_mask) {
-                return fail(StaticsMismatchKind::DbZInfoInactive);
             }
         }
     }
-    if (writes(0xA011)) { // DB_STENCIL_INFO
-        const u32 s_mask = statics_ext ? 0xFu : ~0u;
-        if ((shadow.reg_array[0xA011] & s_mask) != (snap_s_info & s_mask)) {
-            if (snap_s_on || eff_s_on) {
-                return fail(StaticsMismatchKind::DbStencilInfoActive);
-            }
-            if (!eff_mask) {
-                return fail(StaticsMismatchKind::DbStencilInfoInactive);
+    if (!hotpath_opt || (subpage_word(0xA000u) & (0xFull << 16)) != 0ull) {
+        const u32 snap_z_info = SnapshotWord(snap, 0xA010);
+        const u32 snap_s_info = SnapshotWord(snap, 0xA011);
+        const u32 snap_z_base = SnapshotWord(snap, 0xA012);
+        const u32 snap_s_base = SnapshotWord(snap, 0xA013);
+        const u32 eff_z_base = writes(0xA012) ? shadow.depth_buffer.z_read_base : snap_z_base;
+        const u32 eff_s_base = writes(0xA013) ? shadow.depth_buffer.stencil_read_base : snap_s_base;
+        const bool snap_z_on = (snap_z_info & 0x3u) != 0 && snap_z_base != 0;
+        const bool eff_z_on = (shadow.reg_array[0xA010] & 0x3u) != 0 && eff_z_base != 0;
+        const bool snap_s_on = (snap_s_info & 0x1u) != 0 && snap_s_base != 0;
+        const bool eff_s_on = (shadow.reg_array[0xA011] & 0x1u) != 0 && eff_s_base != 0;
+        const u32 eff_depth_ctl =
+            writes(0xA200) ? shadow.reg_array[0xA200] : SnapshotWord(snap, 0xA200);
+        const bool eff_stencil_en = eff_s_on && ((eff_depth_ctl & 0x1u) != 0);
+        const bool eff_depth_en = eff_z_on && ((eff_depth_ctl & 0x2u) != 0);
+        const bool eff_bounds_en = (eff_z_on || eff_s_on) && ((eff_depth_ctl & 0x8u) != 0);
+        const bool unused_depth_ok = UnusedDepthMatchEnabled() && g_dynamic_caps.unused_attachments &&
+                                     ((snap_z_on && !eff_z_on && !eff_s_on) ||
+                                      (!snap_z_on && !snap_s_on && eff_z_on)) &&
+                                     !eff_depth_en && !eff_stencil_en && !eff_bounds_en;
+        if (writes(0xA010)) { // DB_Z_INFO
+            const u32 z_mask = statics_ext ? 0xFu : ~0u;
+            if ((shadow.reg_array[0xA010] & z_mask) != (snap_z_info & z_mask)) {
+                const bool samples_matter = (snap_s_on || eff_s_on) &&
+                                            ((shadow.reg_array[0xA010] & 0xC) != (snap_z_info & 0xC));
+                if (snap_z_on || eff_z_on || samples_matter) {
+                    if (samples_matter || !unused_depth_ok) {
+                        return fail(StaticsMismatchKind::DbZInfoActive);
+                    }
+                } else if (!eff_mask) {
+                    return fail(StaticsMismatchKind::DbZInfoInactive);
+                }
             }
         }
-    }
-    // DepthValid/StencilValid require a non-zero read base; the address is inherited state.
-    if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) != (snap_z_base != 0) &&
-        !unused_depth_ok) {
-        return fail(StaticsMismatchKind::DbZBaseBound);
-    }
-    if (writes(0xA013) && (shadow.depth_buffer.stencil_read_base != 0) != (snap_s_base != 0)) {
-        return fail(StaticsMismatchKind::DbStencilBaseBound);
+        if (writes(0xA011)) { // DB_STENCIL_INFO
+            const u32 s_mask = statics_ext ? 0xFu : ~0u;
+            if ((shadow.reg_array[0xA011] & s_mask) != (snap_s_info & s_mask)) {
+                if (snap_s_on || eff_s_on) {
+                    return fail(StaticsMismatchKind::DbStencilInfoActive);
+                }
+                if (!eff_mask) {
+                    return fail(StaticsMismatchKind::DbStencilInfoInactive);
+                }
+            }
+        }
+        // DepthValid/StencilValid require a non-zero read base; the address is inherited state.
+        if (writes(0xA012) && (shadow.depth_buffer.z_read_base != 0) != (snap_z_base != 0) &&
+            !unused_depth_ok) {
+            return fail(StaticsMismatchKind::DbZBaseBound);
+        }
+        if (writes(0xA013) && (shadow.depth_buffer.stencil_read_base != 0) != (snap_s_base != 0)) {
+            return fail(StaticsMismatchKind::DbStencilBaseBound);
+        }
     }
     return true;
 }
@@ -782,8 +823,15 @@ u8 SnapshotClipSpace(const PipelineRegSnapshot& snap) noexcept {
 bool SnapshotMatchesWrittenStatics(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,
                                    std::span<const u64> written, u32 written_words,
                                    bool mask_statics, bool statics_ext) noexcept {
-    return SnapshotMatchesWrittenStaticsImpl(snap, shadow, written, written_words, mask_statics,
-                                             statics_ext, nullptr);
+    return SnapshotMatchesWrittenStaticsImpl<false>(snap, shadow, written, written_words,
+                                                    mask_statics, statics_ext, nullptr);
+}
+
+bool SnapshotMatchesWrittenStaticsCompact(const PipelineRegSnapshot& snap, const Gcn::Regs& shadow,
+                                          std::span<const u64> compact_pages, u32 written_words,
+                                          bool mask_statics, bool statics_ext) noexcept {
+    return SnapshotMatchesWrittenStaticsImpl<true>(snap, shadow, compact_pages, written_words,
+                                                   mask_statics, statics_ext, nullptr);
 }
 
 StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(const PipelineRegSnapshot& snap,
@@ -791,8 +839,19 @@ StaticsMismatchKind DiagnoseSnapshotStaticsMismatch(const PipelineRegSnapshot& s
                                                    std::span<const u64> written, u32 written_words,
                                                    bool mask_statics, bool statics_ext) noexcept {
     StaticsMismatchKind kind = StaticsMismatchKind::None;
-    SnapshotMatchesWrittenStaticsImpl(snap, shadow, written, written_words, mask_statics,
-                                      statics_ext, &kind);
+    SnapshotMatchesWrittenStaticsImpl<false>(snap, shadow, written, written_words, mask_statics,
+                                             statics_ext, &kind);
+    return kind;
+}
+
+StaticsMismatchKind DiagnoseSnapshotStaticsMismatchCompact(const PipelineRegSnapshot& snap,
+                                                          const Gcn::Regs& shadow,
+                                                          std::span<const u64> compact_pages,
+                                                          u32 written_words, bool mask_statics,
+                                                          bool statics_ext) noexcept {
+    StaticsMismatchKind kind = StaticsMismatchKind::None;
+    SnapshotMatchesWrittenStaticsImpl<true>(snap, shadow, compact_pages, written_words,
+                                            mask_statics, statics_ext, &kind);
     return kind;
 }
 
