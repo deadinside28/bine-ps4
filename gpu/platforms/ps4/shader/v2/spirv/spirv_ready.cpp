@@ -938,8 +938,12 @@ void Ps4SpirvContext::DeclareReadyReader() {
                 ++smp_count;
             }
         }
-        need_image_lookup = img_count > Shader::AbiV2::ReadyIndexPerStage;
-        need_sampler_lookup = smp_count > Shader::AbiV2::ReadyIndexPerStage;
+        const u32 idx_limit = ReadyPsExtIndicesActive()
+                                  ? (Shader::AbiV2::ReadyIndexPerStage +
+                                     Shader::AbiV2::ReadyPsExtIndexCount)
+                                  : Shader::AbiV2::ReadyIndexPerStage;
+        need_image_lookup = img_count > idx_limit;
+        need_sampler_lookup = smp_count > idx_limit;
         if (!need_image_lookup || !need_sampler_lookup) {
             const u32 block_count = program_.BlockCount();
             const u32 mem_count = program_.MemCount();

@@ -77,6 +77,9 @@ inline constexpr u32 ReadyInlineCompactPassBdaOffset = 0;
 inline constexpr u32 ReadyInlineCompactDrawIdOffset = 8;
 inline constexpr u32 ReadyInlineCompactPushBytes = 12;
 
+inline constexpr u32 ReadyPsExtIndexCount = 8u; ///< PS extended ordinals 8..15
+inline constexpr u32 ReadyPsExtIndexWords = ReadyPsExtIndexCount / 2u; ///< 4 u32 = 8 u16
+
 /// One device-local row of a single-stage Ready draw, 64-byte aligned. The first 512 bytes are
 /// ReadyFlatArgs, so the existing flat-root/typed readers address it unchanged; the user data and
 /// the packed T#/S# indices follow it.
@@ -90,6 +93,11 @@ struct alignas(64) ReadyGpuDrawRow {
     std::array<ReadyFlatPullAttr, ReadyFlatPullAttrCount> pull{};
     /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: per-draw object motion parameter (0: static/off).
     u32 motion_param = 0;
+    std::array<u32, 3> pad_ps_ext_align{};
+    /// BB_V2_READY_PS_EXT_INDICES: packed u16 fragment image/sampler indices for ordinals 8..15
+    /// (fits inside the existing 60-byte alignment tail; sizeof stays 1024).
+    std::array<u32, ReadyPsExtIndexWords> ps_image_index_ext{};
+    std::array<u32, ReadyPsExtIndexWords> ps_sampler_index_ext{};
 };
 static_assert(offsetof(ReadyGpuDrawRow, vs_ud) == sizeof(ReadyFlatArgs));
 static_assert(offsetof(ReadyGpuDrawRow, ps_ud) == sizeof(ReadyFlatArgs) + 64);
@@ -97,6 +105,8 @@ static_assert(offsetof(ReadyGpuDrawRow, image_index) == sizeof(ReadyFlatArgs) + 
 static_assert(offsetof(ReadyGpuDrawRow, sampler_index) == sizeof(ReadyFlatArgs) + 160);
 static_assert(offsetof(ReadyGpuDrawRow, pull) == 704);
 static_assert(offsetof(ReadyGpuDrawRow, motion_param) == 960);
+static_assert(offsetof(ReadyGpuDrawRow, ps_image_index_ext) == 976);
+static_assert(offsetof(ReadyGpuDrawRow, ps_sampler_index_ext) == 992);
 static_assert(sizeof(ReadyGpuDrawRow) == 1024);
 static_assert((sizeof(ReadyGpuDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetSingle = offsetof(ReadyGpuDrawRow, pull);
@@ -115,11 +125,16 @@ struct alignas(64) ReadyGpuMultiDrawRow {
     std::array<ReadyFlatPullAttr, ReadyFlatPullAttrCount> pull{};
     /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: per-draw object motion parameter (0: static/off).
     u32 motion_param = 0;
+    std::array<u32, 3> pad_ps_ext_align{};
+    std::array<u32, ReadyPsExtIndexWords> ps_image_index_ext{};
+    std::array<u32, ReadyPsExtIndexWords> ps_sampler_index_ext{};
 };
 static_assert(offsetof(ReadyGpuMultiDrawRow, vs_ud) == sizeof(ReadyMultiStageFlatArgs));
 static_assert(offsetof(ReadyGpuMultiDrawRow, image_index) == sizeof(ReadyMultiStageFlatArgs) + 128);
 static_assert(offsetof(ReadyGpuMultiDrawRow, pull) == 1856);
 static_assert(offsetof(ReadyGpuMultiDrawRow, motion_param) == 2112);
+static_assert(offsetof(ReadyGpuMultiDrawRow, ps_image_index_ext) == 2128);
+static_assert(offsetof(ReadyGpuMultiDrawRow, ps_sampler_index_ext) == 2144);
 static_assert(sizeof(ReadyGpuMultiDrawRow) == 2176);
 static_assert((sizeof(ReadyGpuMultiDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDrawRow, pull);
@@ -153,6 +168,14 @@ inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDra
 [[nodiscard]] constexpr u32 ReadyGpuRowMotionParamOffset(bool multistage) noexcept {
     return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, motion_param))
                       : u32(offsetof(ReadyGpuDrawRow, motion_param));
+}
+[[nodiscard]] constexpr u32 ReadyGpuRowPsImageIndexExtOffset(bool multistage) noexcept {
+    return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, ps_image_index_ext))
+                      : u32(offsetof(ReadyGpuDrawRow, ps_image_index_ext));
+}
+[[nodiscard]] constexpr u32 ReadyGpuRowPsSamplerIndexExtOffset(bool multistage) noexcept {
+    return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, ps_sampler_index_ext))
+                      : u32(offsetof(ReadyGpuDrawRow, ps_sampler_index_ext));
 }
 
 /// The plan's descriptor resolve recipe: exactly the fields render/v2_bind_tables.cpp reads, so
@@ -266,6 +289,17 @@ struct ReadyGpuPrepStageExt {
 };
 static_assert(sizeof(ReadyGpuPrepStageExt) == 2120);
 
+/// BB_V2_READY_PS_EXT_INDICES: fragment image/sampler resolve slots for ordinals 8..15.
+struct ReadyGpuPrepPsExtIndices {
+    u32 image_count = 0;
+    u32 sampler_count = 0;
+    std::array<ReadyGpuPrepIndexSlot, ReadyPsExtIndexCount> images{};
+    std::array<ReadyGpuPrepIndexSlot, ReadyPsExtIndexCount> samplers{};
+    std::array<ReadyGpuPrepNestedDesc, ReadyPsExtIndexCount> image_nested{};
+    std::array<ReadyGpuPrepNestedDesc, ReadyPsExtIndexCount> sampler_nested{};
+};
+static_assert(sizeof(ReadyGpuPrepPsExtIndices) == 2504);
+
 /// The whole plan. Plans live in one persistent host-visible buffer at a fixed 24 KiB stride so
 /// a plan id is an array index the compute shader can scale without a table.
 struct alignas(64) ReadyGpuPrepPlan {
@@ -277,9 +311,12 @@ struct alignas(64) ReadyGpuPrepPlan {
     ReadyGpuPrepPull pull{};
     /// BB_V2_READY_NESTED_SRT: [0] = Vertex, [1] = Fragment.
     std::array<ReadyGpuPrepStageExt, 2> ext{};
+    /// BB_V2_READY_PS_EXT_INDICES: Fragment ordinals 8..15.
+    ReadyGpuPrepPsExtIndices ps_ext_indices{};
 };
 static_assert(sizeof(ReadyGpuPrepPlan) <= 24576);
 static_assert(offsetof(ReadyGpuPrepPlan, ext) == 14428);
+static_assert(offsetof(ReadyGpuPrepPlan, ps_ext_indices) == 18668);
 inline constexpr u32 ReadyGpuPrepPlanStride = 24576;
 
 /// Offsets the compute shader mirrors with layout(offset): the plan's stage array and the row's

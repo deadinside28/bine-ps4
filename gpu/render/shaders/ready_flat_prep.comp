@@ -87,6 +87,14 @@ const uint ExtVSharpNested = 242u;
 const uint ExtImageNested = 386u;
 const uint ExtSamplerNested = 458u;
 const uint ExtNestedDescStride = 9u;
+// BB_V2_READY_PS_EXT_INDICES: ReadyGpuPrepPsExtIndices follows ext[2] (14428 + 2 * 2120 = 18668 B = 4667 words).
+const uint PlanPsExt = 4667u;
+const uint PsExtImageCount = 0u;
+const uint PsExtSamplerCount = 1u;
+const uint PsExtImages = 2u;
+const uint PsExtSamplers = 242u;
+const uint PsExtImageNested = 482u;
+const uint PsExtSamplerNested = 554u;
 // BB_V2_READY_TYPED_HW: the contiguous prefix one V# or pulled attribute resolves.
 const uint TypedHwPrefixBytes = 1u << 20;
 
@@ -146,6 +154,10 @@ const uint RowMultiPull = 464u;
 const uint PullAttrWords = 8u;
 const uint RowSingleMotionParam = 240u;
 const uint RowMultiMotionParam = 528u;
+const uint RowSinglePsImageExt = 244u;
+const uint RowSinglePsSamplerExt = 248u;
+const uint RowMultiPsImageExt = 532u;
+const uint RowMultiPsSamplerExt = 536u;
 // BB_V2_READY_NESTED_SRT: ReadyFlatExtArgs follows ReadyGpuDrawRow (1024 B) / ReadyGpuMultiDrawRow (2176 B).
 const uint RowSingleExt = 256u;
 const uint RowMultiExt = 544u;
@@ -423,9 +435,15 @@ void Main() {
     }
     const uint main_image = multistage ? RowMultiImage : RowSingleImage;
     const uint main_sampler = multistage ? RowMultiSampler : RowSingleSampler;
+    const uint ps_image_ext = multistage ? RowMultiPsImageExt : RowSinglePsImageExt;
+    const uint ps_sampler_ext = multistage ? RowMultiPsSamplerExt : RowSinglePsSamplerExt;
     for (uint i = 0u; i < 8u; ++i) {
         row.words[main_image + i] = 0xFFFFFFFFu;
         row.words[main_sampler + i] = 0xFFFFFFFFu;
+    }
+    for (uint i = 0u; i < 4u; ++i) {
+        row.words[ps_image_ext + i] = 0xFFFFFFFFu;
+        row.words[ps_sampler_ext + i] = 0xFFFFFFFFu;
     }
 
     for (uint stage = 0u; stage < 5u; ++stage) {
@@ -666,6 +684,50 @@ void Main() {
             const uint shift = (entry % 2u) * 16u;
             const uint at = aux ? sampler_base + word : main_sampler + word;
             row.words[at] = (row.words[at] & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+        }
+        if (!aux && stage == 0u) {
+            const uint ext_img_count = plan.words[PlanPsExt + PsExtImageCount];
+            for (uint img = 0u; img < ext_img_count && img < 8u; ++img) {
+                const uint entry_word = PlanPsExt + PsExtImages + img * StIndexStride;
+                const uint ordinal = plan.words[entry_word + IsOrdinal];
+                if (ordinal < 8u || ordinal >= 16u) {
+                    continue;
+                }
+                const uint ext_ord = ordinal - 8u;
+                const uint nested_word =
+                    nested_srt ? (PlanPsExt + PsExtImageNested + ext_ord * ExtNestedDescStride) : 0u;
+                uint words[8];
+                if (!ResolveDescriptor(plan, entry_word + IsResolve, ud, page_shift, ce_bda, stage, nested_word, words)) {
+                    continue;
+                }
+                const uint index = LookupEntry(0u, 8u, plan.words[entry_word + IsSpecKey], words,
+                                               epoch, masks);
+                const uint word = ext_ord / 2u;
+                const uint shift = (ext_ord % 2u) * 16u;
+                const uint at = ps_image_ext + word;
+                row.words[at] = (row.words[at] & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+            }
+            const uint ext_smp_count = plan.words[PlanPsExt + PsExtSamplerCount];
+            for (uint smp = 0u; smp < ext_smp_count && smp < 8u; ++smp) {
+                const uint entry_word = PlanPsExt + PsExtSamplers + smp * StIndexStride;
+                const uint ordinal = plan.words[entry_word + IsOrdinal];
+                if (ordinal < 8u || ordinal >= 16u) {
+                    continue;
+                }
+                const uint ext_ord = ordinal - 8u;
+                const uint nested_word =
+                    nested_srt ? (PlanPsExt + PsExtSamplerNested + ext_ord * ExtNestedDescStride) : 0u;
+                uint words[8];
+                if (!ResolveDescriptor(plan, entry_word + IsResolve, ud, page_shift, ce_bda, stage, nested_word, words)) {
+                    continue;
+                }
+                const uint index = LookupEntry(1u, 4u, plan.words[entry_word + IsSpecKey], words,
+                                               epoch, masks);
+                const uint word = ext_ord / 2u;
+                const uint shift = (ext_ord % 2u) * 16u;
+                const uint at = ps_sampler_ext + word;
+                row.words[at] = (row.words[at] & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+            }
         }
     }
 

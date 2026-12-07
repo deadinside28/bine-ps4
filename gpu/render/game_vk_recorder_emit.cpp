@@ -1487,7 +1487,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 key_match->prep_template.Build(
                                     pub->plan_id, pub->twin_plan_id, pub->multistage,
                                     host_indices.images, host_indices.samplers,
-                                    host_indices.aux_images, host_indices.aux_samplers);
+                                    host_indices.aux_images, host_indices.aux_samplers,
+                                    host_indices.ps_images_ext, host_indices.ps_samplers_ext);
                             }
                             if (sess_verify) {
                                 key_match->verify_images = verify_draw.images;
@@ -2767,6 +2768,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (active_prep_tpl != nullptr) {
                     active_prep_tpl->CopyPackedIndicesTo(dparams.image_index,
                                                          dparams.sampler_index);
+                    active_prep_tpl->CopyPackedPsExtIndicesTo(dparams.ps_image_index_ext,
+                                                              dparams.ps_sampler_index_ext);
                 } else {
                     for (u32 i = 0; i < dparams.image_index.size(); ++i) {
                         dparams.image_index[i] =
@@ -2775,6 +2778,14 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         dparams.sampler_index[i] =
                             u32(active_host_indices->samplers[i * 2]) |
                             (u32(active_host_indices->samplers[i * 2 + 1]) << 16);
+                    }
+                    for (u32 i = 0; i < dparams.ps_image_index_ext.size(); ++i) {
+                        dparams.ps_image_index_ext[i] =
+                            u32(active_host_indices->ps_images_ext[i * 2]) |
+                            (u32(active_host_indices->ps_images_ext[i * 2 + 1]) << 16);
+                        dparams.ps_sampler_index_ext[i] =
+                            u32(active_host_indices->ps_samplers_ext[i * 2]) |
+                            (u32(active_host_indices->ps_samplers_ext[i * 2 + 1]) << 16);
                     }
                 }
                 if (last_token_hit && ctx.last_draw_token.srt_valid) {
@@ -2899,12 +2910,22 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 }
                 if (active_prep_tpl != nullptr) {
                     active_prep_tpl->CopyPackedIndicesTo(dst.image_index, dst.sampler_index);
+                    active_prep_tpl->CopyPackedPsExtIndicesTo(dst.ps_image_index_ext,
+                                                              dst.ps_sampler_index_ext);
                 } else {
                     for (u32 i = 0; i < dst.image_index.size(); ++i) {
                         dst.image_index[i] = u32(active_host_indices->images[i * 2]) |
                                              (u32(active_host_indices->images[i * 2 + 1]) << 16);
                         dst.sampler_index[i] = u32(active_host_indices->samplers[i * 2]) |
                                                (u32(active_host_indices->samplers[i * 2 + 1]) << 16);
+                    }
+                    for (u32 i = 0; i < dst.ps_image_index_ext.size(); ++i) {
+                        dst.ps_image_index_ext[i] =
+                            u32(active_host_indices->ps_images_ext[i * 2]) |
+                            (u32(active_host_indices->ps_images_ext[i * 2 + 1]) << 16);
+                        dst.ps_sampler_index_ext[i] =
+                            u32(active_host_indices->ps_samplers_ext[i * 2]) |
+                            (u32(active_host_indices->ps_samplers_ext[i * 2 + 1]) << 16);
                     }
                 }
                 if (verify_prep) {
@@ -3431,7 +3452,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     if (sess_prep_row_cache) {
                         e.prep_template.Build(pub->plan_id, pub->twin_plan_id, pub->multistage,
                                               host_indices.images, host_indices.samplers,
-                                              host_indices.aux_images, host_indices.aux_samplers);
+                                              host_indices.aux_images, host_indices.aux_samplers,
+                                              host_indices.ps_images_ext,
+                                              host_indices.ps_samplers_ext);
                     } else {
                         e.prep_template.valid = false;
                     }

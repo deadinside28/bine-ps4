@@ -1030,6 +1030,12 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             } else {
                 host_indices->images[image_base + ordinal] = val;
             }
+        } else if (image_base == 0u && ordinal >= 8u && ordinal < 16u) {
+            if (is_sampler) {
+                host_indices->ps_samplers_ext[ordinal - 8u] = val;
+            } else {
+                host_indices->ps_images_ext[ordinal - 8u] = val;
+            }
         } else {
             host_indices->ordinal_overflow = true;
         }

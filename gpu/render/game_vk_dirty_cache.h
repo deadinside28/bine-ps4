@@ -295,6 +295,8 @@ struct CachedPrepRowTemplate {
     u32 base_flags = 0;
     std::array<u32, Shader::AbiV2::ReadyIndexWords> packed_image_index{};
     std::array<u32, Shader::AbiV2::ReadyIndexWords> packed_sampler_index{};
+    std::array<u32, Shader::AbiV2::ReadyPsExtIndexWords> packed_ps_image_index_ext{};
+    std::array<u32, Shader::AbiV2::ReadyPsExtIndexWords> packed_ps_sampler_index_ext{};
     std::array<std::array<u32, 4>, Shader::AbiV2::ReadyAuxStageCount> packed_aux_image_index{};
     std::array<std::array<u32, 4>, Shader::AbiV2::ReadyAuxStageCount> packed_aux_sampler_index{};
 
@@ -303,7 +305,9 @@ struct CachedPrepRowTemplate {
                const std::array<std::array<u16, Shader::AbiV2::ReadyAuxStageImages>,
                                 Shader::AbiV2::ReadyAuxStageCount>& aux_images,
                const std::array<std::array<u16, Shader::AbiV2::ReadyAuxStageSamplers>,
-                                Shader::AbiV2::ReadyAuxStageCount>& aux_samplers) noexcept {
+                                Shader::AbiV2::ReadyAuxStageCount>& aux_samplers,
+               std::span<const u16> ps_images_ext = {},
+               std::span<const u16> ps_samplers_ext = {}) noexcept {
         plan_id = in_plan_id;
         twin_plan_id = in_twin_plan_id;
         multistage = in_multistage;
@@ -311,6 +315,17 @@ struct CachedPrepRowTemplate {
         for (u32 i = 0; i < packed_image_index.size(); ++i) {
             packed_image_index[i] = u32(images[i * 2]) | (u32(images[i * 2 + 1]) << 16);
             packed_sampler_index[i] = u32(samplers[i * 2]) | (u32(samplers[i * 2 + 1]) << 16);
+        }
+        if (ps_images_ext.size() == 8 && ps_samplers_ext.size() == 8) {
+            for (u32 i = 0; i < packed_ps_image_index_ext.size(); ++i) {
+                packed_ps_image_index_ext[i] =
+                    u32(ps_images_ext[i * 2]) | (u32(ps_images_ext[i * 2 + 1]) << 16);
+                packed_ps_sampler_index_ext[i] =
+                    u32(ps_samplers_ext[i * 2]) | (u32(ps_samplers_ext[i * 2 + 1]) << 16);
+            }
+        } else {
+            packed_ps_image_index_ext.fill(0xFFFFFFFFu);
+            packed_ps_sampler_index_ext.fill(0xFFFFFFFFu);
         }
         if (in_multistage) {
             for (u32 a = 0; a < Shader::AbiV2::ReadyAuxStageCount; ++a) {
@@ -387,6 +402,15 @@ struct CachedPrepRowTemplate {
         std::array<u32, Shader::AbiV2::ReadyIndexWords>& dst_samplers) const noexcept {
         std::memcpy(dst_images.data(), packed_image_index.data(), sizeof(packed_image_index));
         std::memcpy(dst_samplers.data(), packed_sampler_index.data(), sizeof(packed_sampler_index));
+    }
+
+    void CopyPackedPsExtIndicesTo(
+        std::array<u32, Shader::AbiV2::ReadyPsExtIndexWords>& dst_images,
+        std::array<u32, Shader::AbiV2::ReadyPsExtIndexWords>& dst_samplers) const noexcept {
+        std::memcpy(dst_images.data(), packed_ps_image_index_ext.data(),
+                    sizeof(packed_ps_image_index_ext));
+        std::memcpy(dst_samplers.data(), packed_ps_sampler_index_ext.data(),
+                    sizeof(packed_ps_sampler_index_ext));
     }
 };
 

@@ -290,6 +290,12 @@ private:
     [[nodiscard]] bool ReadyIndexPickLazy() const noexcept {
         return ready_ != nullptr && ready_->lazy_sharp && ready_->tsharp_index && !ready_->verify;
     }
+    [[nodiscard]] bool ReadyPsExtIndicesActive() const noexcept {
+        return ready_ != nullptr && stage_ == Stage::Fragment && ready_->gpu_flat_prep &&
+               ready_->slim_6mrt && ready_->index_only && ready_->index_prologue &&
+               ready_->flat_roots && ready_->allow_images && !ready_->verify &&
+               !bb_env_off("BB_V2_READY_PS_EXT_INDICES");
+    }
 
     // Ready uniform (spirv_ready_uniform.cpp)
     Sirit::Id ReadyUniform(Sirit::Id value);
@@ -602,6 +608,8 @@ private:
     Sirit::Id ready_index_epoch_ok_var_{};
     Sirit::Id ready_index_image_vec_var_{};
     Sirit::Id ready_index_sampler_vec_var_{};
+    Sirit::Id ready_index_image_ext_vec_var_{};
+    Sirit::Id ready_index_sampler_ext_vec_var_{};
     struct ReadyFlatBdaCacheEntry {
         u32 ordinal = 0;
         u32 d0 = 0;

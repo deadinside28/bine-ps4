@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (613)
+## Tuning (614)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -638,6 +638,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_PAGE_CACHE` | =0/1 (default 0, with BB_V2_READY): the Ready reader resolves a page once and keeps its base in a shader register, and loads the page-table entry as one 64-bit word instead of two 32-bit loads; a hit costs no page-table load and an unmapped page never enters the cache. Values and refusals are unchanged |
 | `BB_V2_READY_PARTIAL_TEX_FIX` | =0/1 (default 1): register partial-mip (resident_level > 0) and replacement ImageViews via ImageView::self_id instead of null bindless slot 0, invalidate per-image ReadyValues/ResolveSnapshot on in-place bindless slot updates and NoteImageModified, and pump remaining partial mip uploads per frame on submit; =0 restores legacy partial-upload binding |
 | `BB_V2_READY_PLAIN_UPGRADE` | =1 (default off, with BB_V2_READY): a remembered plain pipeline whose program and stage got a newly published Ready variant re-asks the Ready admission on its next draw (the full selection once, then its Ready gate; no compilation on the hot path) instead of drawing the plain path for the rest of the session; off adds one cached-bool check per remembered draw and changes no selection |
+| `BB_V2_READY_PS_EXT_INDICES` | =0/1 (default 1 with gpu_flat_prep && slim_6mrt && index_only && index_prologue && !verify): extend fragment stage bindless T#/S# indices from 8 to 16 (ordinals 8..15) using the existing 60-byte alignment tail of ReadyGpuDrawRow/ReadyGpuMultiDrawRow, eliminating 8-way hash lookup loops in 9..16-texture fragment shaders; =0 restores 8-slot limit |
 | `BB_V2_READY_PULL_DST_SEL` | =0/1 (experiment, default 0, with BB_V2_READY and BB_V2_READY_TYPED_SPEC): a pulled vertex attribute's V# DST_SEL is copied into the pulled stage state and VertexStageHash, so the folded per-format decoder emits the component selects as constants instead of reading the V# word per vertex. A draw with another select builds another module. Changes the module, so the flag is part of the pulled stage state |
 | `BB_V2_READY_PULL_FLAT_ONLY` | =0/1 (experiment, default 0, with BB_V2_READY and BB_V2_READY_FLAT_ROOTS): a pulled vertex module takes the BB_V2_READY_FLAT_ONLY flat-read form (the recorder's rows are complete), while the inline hardware-fetch modules keep the page-table arm. The bit is part of the stage state, so the two forms never share a module. Changes the module, so the flag is part of the stage state |
 | `BB_V2_READY_READS_OPT` | =0/1 (default 1): per-tick (addr,size) deduplication cache and 4 KiB medium tier (4 KiB < size <= 64 KiB) in V2ReadyReads::Ranges, plus batched generation/granule updates; =0 falls back to uncached 256 B / 64 KiB hashing |

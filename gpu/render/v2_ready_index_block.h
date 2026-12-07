@@ -27,6 +27,9 @@ struct IndexBlock {
     std::array<u32, IndexWords> image{};
     /// Members 20..27: the same split for samplers.
     std::array<u32, IndexWords> sampler{};
+    /// BB_V2_READY_PS_EXT_INDICES: fragment extended ordinals 8..15 (4 u32 = 8 u16).
+    std::array<u32, 4> ps_image_ext{};
+    std::array<u32, 4> ps_sampler_ext{};
     u32 epoch = 0;      ///< V2Ready::PublishedEpoch() the lookups ran under (push member 10)
     u64 generation = 0; ///< V2Ready::IndexGeneration() read before the lookups
     bool valid = false; ///< the worker built it with the switch on
@@ -39,6 +42,8 @@ struct IndexBlock {
         constexpr u32 kNoPair = IndexNoEntry | (IndexNoEntry << 16);
         image.fill(kNoPair);
         sampler.fill(kNoPair);
+        ps_image_ext.fill(kNoPair);
+        ps_sampler_ext.fill(kNoPair);
     }
 };
 

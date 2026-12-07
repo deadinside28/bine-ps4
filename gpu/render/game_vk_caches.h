@@ -558,6 +558,8 @@ struct WitnessMemo {
 struct HostRowIndices {
     std::array<u16, 16> images{};
     std::array<u16, 16> samplers{};
+    std::array<u16, 8> ps_images_ext{};
+    std::array<u16, 8> ps_samplers_ext{};
     std::array<std::array<u16, Shader::AbiV2::ReadyAuxStageImages>,
                Shader::AbiV2::ReadyAuxStageCount>
         aux_images{};
@@ -571,6 +573,8 @@ struct HostRowIndices {
     HostRowIndices() noexcept {
         images.fill(0xFFFFu);
         samplers.fill(0xFFFFu);
+        ps_images_ext.fill(0xFFFFu);
+        ps_samplers_ext.fill(0xFFFFu);
         for (auto& a : aux_images) {
             a.fill(0xFFFFu);
         }
