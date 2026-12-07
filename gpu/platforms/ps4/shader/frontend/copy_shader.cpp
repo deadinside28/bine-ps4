@@ -17,6 +17,34 @@ s32 PositiveConstant(const GcnIsa::InstOperand& operand) {
     return s32(operand.code - GcnIsa::OperandFieldRange::SignedConstIntPosMin + 1);
 }
 
+/// Evaluates a scalar operand (inline integer constant, literal, or tracked SGPR) to a 32-bit
+/// signed integer. Returns false if the operand is an untracked SGPR or unsupported field.
+bool EvalScalarOperand(const GcnIsa::InstOperand& operand, const std::array<s32, 256>& sgprs,
+                       s32& out) {
+    switch (operand.field) {
+    case GcnIsa::OperandField::ConstZero:
+        out = 0;
+        return true;
+    case GcnIsa::OperandField::SignedConstIntPos:
+        out = PositiveConstant(operand);
+        return true;
+    case GcnIsa::OperandField::SignedConstIntNeg:
+        out = -(s32(operand.code) - GcnIsa::OperandFieldRange::SignedConstIntNegMin + 1);
+        return true;
+    case GcnIsa::OperandField::LiteralConst:
+        out = s32(operand.code);
+        return true;
+    case GcnIsa::OperandField::ScalarGPR:
+        if (operand.code < sgprs.size() && sgprs[operand.code] != -1) {
+            out = sgprs[operand.code];
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
 } // namespace
 
 /// The copy shader loads each component with buffer_load_dword (offset, plus an SGPR that
@@ -43,9 +71,18 @@ CopyShaderData ParseCopyShader(std::span<const u32> code) {
         } else if (inst.opcode == Opcode::S_MOVK_I32) {
             sgpr_values[inst.dst[0].code] = inst.control.sopk.simm;
         } else if (inst.opcode == Opcode::S_MOV_B32) {
-            sgpr_values[inst.dst[0].code] = inst.src[0].code;
+            s32 val = 0;
+            sgpr_values[inst.dst[0].code] =
+                EvalScalarOperand(inst.src[0], sgpr_values, val) ? val : s32(inst.src[0].code);
         } else if (inst.opcode == Opcode::S_ADDK_I32) {
             sgpr_values[inst.dst[0].code] += inst.control.sopk.simm;
+        } else if (inst.opcode == Opcode::S_ADD_U32 || inst.opcode == Opcode::S_ADD_I32) {
+            s32 lhs = 0;
+            s32 rhs = 0;
+            if (EvalScalarOperand(inst.src[0], sgpr_values, lhs) &&
+                EvalScalarOperand(inst.src[1], sgpr_values, rhs)) {
+                sgpr_values[inst.dst[0].code] = lhs + rhs;
+            }
         } else if (inst.opcode == Opcode::S_BFM_B32) {
             const s32 width = PositiveConstant(inst.src[0]);
             const s32 shift = PositiveConstant(inst.src[1]);
