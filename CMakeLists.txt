@@ -873,6 +873,33 @@ if (_bine_ps4_full_engine)
             Threads::Threads
             ${CMAKE_DL_LIBS}
             $<$<NOT:$<BOOL:${WIN32}>>:m>)
+
+        add_executable(sema-test tests/test_sema.c)
+        set_target_properties(sema-test PROPERTIES
+            C_STANDARD 11
+            C_EXTENSIONS ON
+            ENABLE_EXPORTS ON)
+        target_include_directories(sema-test PRIVATE
+            ${BINE_SDK_INCLUDE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            src
+            include)
+        target_compile_definitions(sema-test PRIVATE BINE_STANDALONE_PS4)
+        target_compile_options(sema-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+        if (NOT WIN32)
+            target_link_options(sema-test PRIVATE -Wl,-rpath,$ORIGIN -Wl,-rpath,$ORIGIN/gpu)
+        endif()
+        target_link_libraries(sema-test PRIVATE
+            bbgpu
+            bine_ps4_runtime_core
+            bine_ps4_atrac9
+            PkgConfig::SDL3
+            Vulkan::Vulkan
+            ZLIB::ZLIB
+            Threads::Threads
+            ${CMAKE_DL_LIBS}
+            $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        add_test(NAME sema-test COMMAND sema-test)
     endif()
 
     add_executable(task2-compact-regs-hook-direct-test

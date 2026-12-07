@@ -375,10 +375,20 @@ static void guest_call_sites(uint64_t out[3]) {
     out[0]=out[1]=out[2]=0;
     for (int i=0;i<400 && found<3 && (uintptr_t)(sp+i+1)<=stack_hi;++i) if (sp[i]>=text_lo && sp[i]<text_hi) out[found++]=sp[i]-text_lo;
 }
+int runtime_fast_sync_state = -1;
+int runtime_wait_stats_state = -1;
+int runtime_fast_sync_init(void) {
+    int v = !bb_env_off("BB_RUNTIME_FAST_SYNC");
+    __atomic_store_n(&runtime_fast_sync_state, v, __ATOMIC_RELEASE);
+    return v;
+}
+int runtime_wait_stats_init(void) {
+    int v = bb_env("BB_FRAME_STATS") != NULL;
+    __atomic_store_n(&runtime_wait_stats_state, v, __ATOMIC_RELEASE);
+    return v;
+}
 void runtime_wait_note(int kind, uint64_t ns) {
-    static int enabled=-1;
-    if (enabled<0) enabled=bb_env("BB_FRAME_STATS")!=NULL;
-    if (!enabled) return;
+    if (!runtime_wait_stats_enabled()) return;
     if (!wait_tid) wait_tid=(int)syscall(SYS_gettid);
     uint64_t sites[3];
     guest_call_sites(sites);

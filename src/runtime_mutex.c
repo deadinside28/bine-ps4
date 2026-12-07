@@ -93,26 +93,30 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     if (e) return e;
     int r = pthread_mutex_trylock(&(*mutex)->native);
     if (r == EBUSY) { /* contended: timed for the wait profile */
-        const uint64_t start = runtime_wait_clock();
-        r = pthread_mutex_lock(&(*mutex)->native);
-        runtime_wait_note(1, runtime_wait_clock() - start);
+        if (runtime_wait_stats_enabled()) {
+            const uint64_t start = runtime_wait_clock();
+            r = pthread_mutex_lock(&(*mutex)->native);
+            runtime_wait_note(1, runtime_wait_clock() - start);
+        } else {
+            r = pthread_mutex_lock(&(*mutex)->native);
+        }
     }
     e = orbis_error(r);
-    if (!e) ++locks;
+    if (!e && !runtime_fast_sync_enabled()) ++locks;
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) ++locks;
+    if (!e && !runtime_fast_sync_enabled()) ++locks;
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
-    if (!e) ++unlocks;
+    if (!e && !runtime_fast_sync_enabled()) ++unlocks;
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
@@ -136,7 +140,7 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
-    if (!e) ++locks;
+    if (!e && !runtime_fast_sync_enabled()) ++locks;
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
@@ -176,20 +180,30 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
-    ++waits;
-    const uint64_t start = runtime_wait_clock();
-    const int e2 = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
-    runtime_wait_note(0, runtime_wait_clock() - start);
+    if (!runtime_fast_sync_enabled()) ++waits;
+    int e2;
+    if (runtime_wait_stats_enabled()) {
+        const uint64_t start = runtime_wait_clock();
+        e2 = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+        runtime_wait_note(0, runtime_wait_clock() - start);
+    } else {
+        e2 = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+    }
     return orbis_error(e2);
 }
 static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
-    ++waits;
-    const uint64_t start = runtime_wait_clock();
-    const int e2 = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
-    runtime_wait_note(0, runtime_wait_clock() - start);
+    if (!runtime_fast_sync_enabled()) ++waits;
+    int e2;
+    if (runtime_wait_stats_enabled()) {
+        const uint64_t start = runtime_wait_clock();
+        e2 = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+        runtime_wait_note(0, runtime_wait_clock() - start);
+    } else {
+        e2 = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+    }
     return timed_error(e2);
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
@@ -200,12 +214,14 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
 static ABI int32_t cond_signal(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_signal(&(*cond)->native));
+    if (!runtime_fast_sync_enabled()) ++wakeups;
+    return orbis_error(pthread_cond_signal(&(*cond)->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_broadcast(&(*cond)->native));
+    if (!runtime_fast_sync_enabled()) ++wakeups;
+    return orbis_error(pthread_cond_broadcast(&(*cond)->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
