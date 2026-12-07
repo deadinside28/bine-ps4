@@ -644,6 +644,7 @@ struct GameThreadCtx {
         bool valid = false;
         u32 scene_guest_width = 0;
         u32 scene_guest_height = 0;
+        u32 configured_scene_size = 0;
         std::array<float, 2> configured_scene_scale{1.0f, 1.0f};
         std::array<u64, Gcn::NUM_COLOR_BUFFERS> color_addrs{};
         u64 depth_addr = 0;

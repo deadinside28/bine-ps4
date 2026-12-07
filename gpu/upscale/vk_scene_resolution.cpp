@@ -9,8 +9,10 @@
 #include <string>
 #include "vulkan/instance.h"
 #include "render/bindless.h"
+#include "render/game_vk_recorder.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
+#include "render/v2_ready.h"
 #include "vulkan/shader_module.h"
 #include "textures/texture_cache.h"
 #include "upscale/upscale_vk_helpers.h"
@@ -159,6 +161,12 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
     entries.clear(); // no command buffer can still reference these images/views
     tracked.clear();
     ++generation;
+    static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
+    if (taa_resize_fix) {
+        VideoCore::BumpImageStateEpoch();
+        V2Ready::BumpImageRebindGeneration();
+        GameVkDirect::InvalidateScenePassEnv();
+    }
     recent = {};
     size = next;
     std::printf("Scene resolution: raster %ux%u, half-resolution targets %ux%u, the game's own "

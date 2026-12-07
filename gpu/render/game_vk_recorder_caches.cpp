@@ -410,6 +410,7 @@ struct ScenePassEnvSnapshot {
     bool valid = false;
     u32 scene_guest_width = 0;
     u32 scene_guest_height = 0;
+    u32 configured_scene_size = 0;
     std::array<float, 2> configured_scene_scale{1.0f, 1.0f};
     std::array<u64, Gcn::NUM_COLOR_BUFFERS> color_addrs{};
     u64 depth_addr = 0;
@@ -443,6 +444,7 @@ bool ReadScenePassEnvCached(GameThreadCtx& ctx, ScenePassEnvSnapshot& out,
         out.valid = true;
         out.scene_guest_width = ctx.scene_env_cache.scene_guest_width;
         out.scene_guest_height = ctx.scene_env_cache.scene_guest_height;
+        out.configured_scene_size = ctx.scene_env_cache.configured_scene_size;
         out.configured_scene_scale = ctx.scene_env_cache.configured_scene_scale;
         out.color_addrs = ctx.scene_env_cache.color_addrs;
         out.depth_addr = ctx.scene_env_cache.depth_addr;
@@ -461,6 +463,7 @@ bool ReadScenePassEnvCached(GameThreadCtx& ctx, ScenePassEnvSnapshot& out,
             ctx.scene_env_cache.valid = out.valid;
             ctx.scene_env_cache.scene_guest_width = out.scene_guest_width;
             ctx.scene_env_cache.scene_guest_height = out.scene_guest_height;
+            ctx.scene_env_cache.configured_scene_size = out.configured_scene_size;
             ctx.scene_env_cache.configured_scene_scale = out.configured_scene_scale;
             ctx.scene_env_cache.color_addrs = out.color_addrs;
             ctx.scene_env_cache.depth_addr = out.depth_addr;
@@ -474,7 +477,7 @@ bool ReadScenePassEnvCached(GameThreadCtx& ctx, ScenePassEnvSnapshot& out,
 } // namespace
 
 void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
-                         const Gcn::Regs& regs) noexcept {
+                         const Gcn::Regs& regs, u32 guest_scene_size) noexcept {
     if (scene_size == 0 || target_scale == nullptr) {
         return;
     }
@@ -483,10 +486,13 @@ void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
     if (sw == 0 || sh == 0) {
         return;
     }
+    const u32 gw = (guest_scene_size & 0xFFFFu) != 0 ? (guest_scene_size & 0xFFFFu) : sw;
+    const u32 gh = (guest_scene_size >> 16) != 0 ? (guest_scene_size >> 16) : sh;
     ScenePassEnvSnapshot next{};
     next.valid = true;
-    next.scene_guest_width = sw;
-    next.scene_guest_height = sh;
+    next.scene_guest_width = gw;
+    next.scene_guest_height = gh;
+    next.configured_scene_size = scene_size;
     next.configured_scene_scale = {target_scale[0], target_scale[1]};
     const bool color_dis =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
@@ -505,6 +511,13 @@ void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
     const u64 prev = g_scene_env_seq.load(std::memory_order_relaxed);
     g_scene_env_seq.store(prev + 1ull, std::memory_order_release);
     g_scene_env_data = next;
+    g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
+}
+
+void InvalidateScenePassEnv() noexcept {
+    const u64 prev = g_scene_env_seq.load(std::memory_order_relaxed);
+    g_scene_env_seq.store(prev + 1ull, std::memory_order_release);
+    g_scene_env_data = ScenePassEnvSnapshot{};
     g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
 }
 
@@ -2346,11 +2359,15 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         if (have_scene_env) {
             in.scene_guest_width = scene_env.scene_guest_width;
             in.scene_guest_height = scene_env.scene_guest_height;
-            if (in.env_configured_scene_size == 0 && scene_env.scene_guest_width != 0 &&
-                scene_env.scene_guest_height != 0) {
-                in.env_configured_scene_size =
-                    (scene_env.scene_guest_height << 16) | (scene_env.scene_guest_width & 0xFFFFu);
-                in.env_configured_scene_scale = scene_env.configured_scene_scale;
+            if (in.env_configured_scene_size == 0) {
+                if (scene_env.configured_scene_size != 0) {
+                    in.env_configured_scene_size = scene_env.configured_scene_size;
+                    in.env_configured_scene_scale = scene_env.configured_scene_scale;
+                } else if (scene_env.scene_guest_width != 0 && scene_env.scene_guest_height != 0) {
+                    in.env_configured_scene_size = (scene_env.scene_guest_height << 16) |
+                                                   (scene_env.scene_guest_width & 0xFFFFu);
+                    in.env_configured_scene_scale = scene_env.configured_scene_scale;
+                }
             }
             if (cb0_addr != 0) {
                 for (const u64 ca : scene_env.color_addrs) {

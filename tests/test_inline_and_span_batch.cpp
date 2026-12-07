@@ -669,6 +669,56 @@ void TestExecOptContracts() {
           "6b: CPU-only DMA overlapping target still flushes");
 }
 
+void TestProxyGtGuestPassScale() {
+    // 7a. NativeAA / TAA on 2560x1080 with 1920x1080 guest targets:
+    //     proxy (2560x1080) > guest (1920x1080). With true guest dimensions published
+    //     (scene_guest_width=1920, scene_guest_height=1080), TargetMatchesSceneDimensions
+    //     accepts the 1920x1080 render target and preserves the proxy scene_size + scale.
+    {
+        PassScaleInput in{};
+        in.cb0_addr = 0x20000000ull;
+        in.target_width = 1920;
+        in.target_height = 1080;
+        in.env_scene_size = PackSize(2560, 1080);
+        in.env_target_scale = {2560.0f / 1920.0f, 1.0f};
+        in.scene_guest_width = 1920;
+        in.scene_guest_height = 1080;
+
+        const PassScaleOutput out = ResolveEffectivePassScale(in);
+        Check(out.scene_size == PackSize(2560, 1080),
+              "7a: 1920x1080 guest with 2560x1080 proxy keeps proxy scene_size");
+        Check(Near(out.scale[0], 2560.0f / 1920.0f) && Near(out.scale[1], 1.0f),
+              "7a: 1920x1080 guest with 2560x1080 proxy keeps target_scale");
+
+        // Legacy bug: when proxy size (2560x1080) leaked into scene_guest_width/height,
+        // 1920 < 2560 caused TargetMatchesSceneDimensions to reject 100% of scene spans.
+        PassScaleInput legacy = in;
+        legacy.scene_guest_width = 2560;
+        legacy.scene_guest_height = 1080;
+        const PassScaleOutput legacy_out = ResolveEffectivePassScale(legacy);
+        Check(legacy_out.scene_size == 0u && Near(legacy_out.scale[0], 1.0f),
+              "7a: legacy proxy-as-guest rejects 1920x1080 scene target");
+    }
+
+    // 7b. Half-res / 1280x544 guest targets with 2560x1080 proxy (e.g. preset change):
+    {
+        PassScaleInput in{};
+        in.cb0_addr = 0x20000000ull;
+        in.target_width = 1280;
+        in.target_height = 544;
+        in.env_scene_size = PackSize(2560, 1080);
+        in.env_target_scale = {2.0f, 1080.0f / 544.0f};
+        in.scene_guest_width = 1280;
+        in.scene_guest_height = 544;
+
+        const PassScaleOutput out = ResolveEffectivePassScale(in);
+        Check(out.scene_size == PackSize(2560, 1080),
+              "7b: 1280x544 guest with 2560x1080 proxy keeps proxy scene_size");
+        Check(Near(out.scale[0], 2.0f) && Near(out.scale[1], 1080.0f / 544.0f),
+              "7b: 1280x544 guest with 2560x1080 proxy keeps target_scale");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -678,6 +728,7 @@ int main() {
     TestSpanOcclusionWithoutRangeSkip();
     TestDeferPrepassDmaSafety();
     TestExecOptContracts();
-    std::printf("PASS: test_inline_and_span_batch (all 6 suites)\n");
+    TestProxyGtGuestPassScale();
+    std::printf("PASS: test_inline_and_span_batch (all 7 suites)\n");
     return 0;
 }

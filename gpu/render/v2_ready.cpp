@@ -1486,6 +1486,12 @@ u64 ImageRebindGeneration() noexcept {
     return Available() ? state->image_rebind_gen.load(std::memory_order_acquire) : 0ull;
 }
 
+void BumpImageRebindGeneration() noexcept {
+    if (Available()) {
+        state->image_rebind_gen.fetch_add(1u, std::memory_order_release);
+    }
+}
+
 bool HasPendingWork() noexcept {
     if (!Available()) {
         return false;
