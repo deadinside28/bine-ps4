@@ -156,6 +156,8 @@ ThreadCacheRegistry& GetRegistry() noexcept {
                                     const std::array<u32, 16>& ps_ud,
                                     const std::array<u32, 8>& image_index,
                                     const std::array<u32, 8>& sampler_index,
+                                    const std::array<u32, 4>& ps_image_index_ext,
+                                    const std::array<u32, 4>& ps_sampler_index_ext,
                                     bool typed_hw, bool nested_srt) noexcept {
     u64 h = Mix64(0x44424C524F575636ull, material_hash);
     h ^= (typed_hw ? 0x100ull : 0ull) | (nested_srt ? 0x200ull : 0ull);
@@ -168,6 +170,12 @@ ThreadCacheRegistry& GetRegistry() noexcept {
     for (std::size_t i = 0; i < 8; i += 2) {
         const u64 iw = u64(image_index[i]) | (u64(image_index[i + 1]) << 32);
         const u64 sw = u64(sampler_index[i]) | (u64(sampler_index[i + 1]) << 32);
+        h = (h ^ iw) * 0xD6E8FEB86659FD93ull;
+        h = (h ^ sw) * 0xA5A35625AA3F8129ull;
+    }
+    for (std::size_t i = 0; i < 4; i += 2) {
+        const u64 iw = u64(ps_image_index_ext[i]) | (u64(ps_image_index_ext[i + 1]) << 32);
+        const u64 sw = u64(ps_sampler_index_ext[i]) | (u64(ps_sampler_index_ext[i + 1]) << 32);
         h = (h ^ iw) * 0xD6E8FEB86659FD93ull;
         h = (h ^ sw) * 0xA5A35625AA3F8129ull;
     }
@@ -345,6 +353,8 @@ void WriteCachedRowToDestination(const CachedDirectRow& entry, u32 arena_slot,
     // carries the UI-edge parameter, and a reused arena slot written earlier by WriteInputMotionParam
     // or HostPrep would otherwise retain stale non-zero bytes and clip HUD quads in half.
     dst_ready_row->motion_param = 0u;
+    dst_ready_row->ps_image_index_ext = entry.ps_image_index_ext;
+    dst_ready_row->ps_sampler_index_ext = entry.ps_sampler_index_ext;
 
     // 3. Copy optional active ReadyFlatExtArgs [1024 .. 1024 + ext_active_bytes).
     if (entry.nested_srt && row_bytes > 1024u) {
@@ -437,7 +447,9 @@ const CachedDirectRow* DirectBindlessTemplateCache::Lookup(
     u64 resolve_snapshot, u64 cpu_change_epoch, u64 gpu_written_ver, bool typed_hw,
     bool nested_srt, const std::array<u32, 16>& vs_ud, const std::array<u32, 16>& ps_ud,
     const std::array<u32, 8>& image_index,
-    const std::array<u32, 8>& sampler_index) noexcept {
+    const std::array<u32, 8>& sampler_index,
+    const std::array<u32, 4>& ps_image_index_ext,
+    const std::array<u32, 4>& ps_sampler_index_ext) noexcept {
     const u32 set_idx = SetIndex(key, effective_ud_hash);
     auto& ways = entries_[set_idx];
     const u8 first_way = mru_way_[set_idx] & 1u;
@@ -448,7 +460,9 @@ const CachedDirectRow* DirectBindlessTemplateCache::Lookup(
             !(e.key == key) || e.invalidation_epoch != invalidation_epoch ||
             e.resolve_snapshot != resolve_snapshot || e.gpu_written_ver != gpu_written_ver ||
             e.typed_hw != typed_hw || e.nested_srt != nested_srt || e.vs_ud != vs_ud ||
-            e.ps_ud != ps_ud || e.image_index != image_index || e.sampler_index != sampler_index) {
+            e.ps_ud != ps_ud || e.image_index != image_index || e.sampler_index != sampler_index ||
+            e.ps_image_index_ext != ps_image_index_ext ||
+            e.ps_sampler_index_ext != ps_sampler_index_ext) {
             continue;
         }
         if (e.cpu_change_epoch != cpu_change_epoch) {
@@ -631,12 +645,15 @@ bool TryEmitDirectBindlessRow(DirectBindlessTemplateCache& cache,
     };
     const u64 eff_ud_hash = HashRowInputsFast(params.material_hash, vs_ud_full, ps_ud_full,
                                               params.image_index, params.sampler_index,
+                                              params.ps_image_index_ext,
+                                              params.ps_sampler_index_ext,
                                               params.typed_hw, params.nested_srt);
 
     if (const CachedDirectRow* hit = cache.Lookup(
             key, eff_ud_hash, params.invalidation_epoch, params.resolve_snapshot,
             params.cpu_change_epoch, params.gpu_written_ver, params.typed_hw, params.nested_srt,
-            vs_ud_full, ps_ud_full, params.image_index, params.sampler_index)) {
+            vs_ud_full, ps_ud_full, params.image_index, params.sampler_index,
+            params.ps_image_index_ext, params.ps_sampler_index_ext)) {
         WriteCachedRowToDestination(*hit, params.arena_slot, dst_ready_row);
         if (params.arena_slot != kNoArenaSlot) {
             MarkSlotDirectReady(params.arena_slot, true);
@@ -770,6 +787,8 @@ bool TryEmitDirectBindlessRow(DirectBindlessTemplateCache& cache,
     stored.ps_ud = ps_ud_full;
     stored.image_index = params.image_index;
     stored.sampler_index = params.sampler_index;
+    stored.ps_image_index_ext = params.ps_image_index_ext;
+    stored.ps_sampler_index_ext = params.ps_sampler_index_ext;
 
     stored.has_guest_roots = (params.srt_root_count != 0u);
     if (params.srt_root_count != 0u) {
@@ -817,6 +836,8 @@ bool TryEmitDirectBindlessRow(DirectBindlessTemplateCache& cache,
         std::memcpy(row_img->pull.data(), built_pull.data(), eff_pull_bytes);
     }
     row_img->motion_param = 0u;
+    row_img->ps_image_index_ext = params.ps_image_index_ext;
+    row_img->ps_sampler_index_ext = params.ps_sampler_index_ext;
     if (params.nested_srt && stored.ext_active_bytes != 0u) {
         std::memcpy(stored.data.data() + Shader::AbiV2::ReadyGpuRowExtOffset(false), &built_ext,
                     stored.ext_active_bytes);

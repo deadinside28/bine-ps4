@@ -82,6 +82,8 @@ struct CachedDirectRow {
     std::array<u32, 16> ps_ud{};
     std::array<u32, 8> image_index{};
     std::array<u32, 8> sampler_index{};
+    std::array<u32, 4> ps_image_index_ext{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    std::array<u32, 4> ps_sampler_index_ext{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
     alignas(64) std::array<u8, kMaxRowBytes> data{};
 };
 
@@ -140,7 +142,9 @@ public:
                                                 const std::array<u32, 16>& vs_ud,
                                                 const std::array<u32, 16>& ps_ud,
                                                 const std::array<u32, 8>& image_index,
-                                                const std::array<u32, 8>& sampler_index) noexcept;
+                                                const std::array<u32, 8>& sampler_index,
+                                                const std::array<u32, 4>& ps_image_index_ext,
+                                                const std::array<u32, 4>& ps_sampler_index_ext) noexcept;
 
     CachedDirectRow& AllocateSlot(const DirectBindlessTemplateKey& key,
                                   u64 effective_ud_hash) noexcept;
@@ -222,6 +226,8 @@ struct DirectEmitParams {
     std::span<const u32> ps_ud{};
     std::array<u32, 8> image_index{};
     std::array<u32, 8> sampler_index{};
+    std::array<u32, 4> ps_image_index_ext{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    std::array<u32, 4> ps_sampler_index_ext{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
     u8 srt_root_count = 0;
     std::array<u64, 8> srt_roots{};
     std::array<u32, 8> srt_sizes{};

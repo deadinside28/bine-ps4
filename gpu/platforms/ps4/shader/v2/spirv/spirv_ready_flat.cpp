@@ -248,19 +248,28 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
     std::array<bool, 16> buffers{};
     bool need_img_idx = false;
     bool need_smp_idx = false;
+    bool need_img_ext_idx = false;
+    bool need_smp_ext_idx = false;
     if (ready_->tsharp_index && ready_->index_prologue && ready_->allow_images &&
         (aux_slot >= 0 || ready_->gpu_flat_prep)) {
+        const bool ps_ext = ReadyPsExtIndicesActive();
         u32 img_count = 0;
         u32 smp_count = 0;
         for (const Plan::Resource& res : plan_.resources) {
             if (res.kind == Plan::ResourceKind::Image) {
                 if (img_count < Shader::AbiV2::ReadyIndexPerStage) {
                     need_img_idx = true;
+                } else if (ps_ext && img_count < Shader::AbiV2::ReadyIndexPerStage +
+                                                     Shader::AbiV2::ReadyPsExtIndexCount) {
+                    need_img_ext_idx = true;
                 }
                 ++img_count;
             } else if (res.kind == Plan::ResourceKind::Sampler) {
                 if (smp_count < Shader::AbiV2::ReadyIndexPerStage) {
                     need_smp_idx = true;
+                } else if (ps_ext && smp_count < Shader::AbiV2::ReadyIndexPerStage +
+                                                     Shader::AbiV2::ReadyPsExtIndexCount) {
+                    need_smp_ext_idx = true;
                 }
                 ++smp_count;
             }
@@ -346,7 +355,7 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
         }
         module_.OpStore(ready_index_epoch_ok_var_,
                         module_.OpIEqual(b1, ctrl_epoch, ReadyPushWord(10)));
-        if (need_img_idx || need_smp_idx) {
+        if (need_img_idx || need_smp_idx || need_img_ext_idx || need_smp_ext_idx) {
             const std::vector<Sirit::Id> no_idx(4, ConstU32(0xFFFFFFFFu));
             const auto no_idx_vec = module_.ConstantComposite(Vec(u32_type, 4), no_idx);
             if (need_img_idx && ready_index_image_vec_var_.value != 0) {
@@ -354,6 +363,12 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
             }
             if (need_smp_idx && ready_index_sampler_vec_var_.value != 0) {
                 module_.OpStore(ready_index_sampler_vec_var_, no_idx_vec);
+            }
+            if (need_img_ext_idx && ready_index_image_ext_vec_var_.value != 0) {
+                module_.OpStore(ready_index_image_ext_vec_var_, no_idx_vec);
+            }
+            if (need_smp_ext_idx && ready_index_sampler_ext_vec_var_.value != 0) {
+                module_.OpStore(ready_index_sampler_ext_vec_var_, no_idx_vec);
             }
         }
     }
@@ -470,6 +485,24 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
         module_.OpStore(
             ready_index_sampler_vec_var_,
             uniform_value(ReadyBdaLoad(Vec(u32_type, 4), smp_ptr, 16u, true), Vec(u32_type, 4)));
+    }
+    if (need_img_ext_idx && ready_index_image_ext_vec_var_.value != 0) {
+        const u32 img_ext_off =
+            Shader::AbiV2::ReadyGpuRowPsImageIndexExtOffset(ready_->multistage);
+        const auto img_ext_ptr = module_.OpIAdd(u64_type, row, ConstU64(img_ext_off));
+        module_.OpStore(
+            ready_index_image_ext_vec_var_,
+            uniform_value(ReadyBdaLoad(Vec(u32_type, 4), img_ext_ptr, 16u, true),
+                          Vec(u32_type, 4)));
+    }
+    if (need_smp_ext_idx && ready_index_sampler_ext_vec_var_.value != 0) {
+        const u32 smp_ext_off =
+            Shader::AbiV2::ReadyGpuRowPsSamplerIndexExtOffset(ready_->multistage);
+        const auto smp_ext_ptr = module_.OpIAdd(u64_type, row, ConstU64(smp_ext_off));
+        module_.OpStore(
+            ready_index_sampler_ext_vec_var_,
+            uniform_value(ReadyBdaLoad(Vec(u32_type, 4), smp_ext_ptr, 16u, true),
+                          Vec(u32_type, 4)));
     }
     module_.OpBranch(merge);
     AddLabel(merge);

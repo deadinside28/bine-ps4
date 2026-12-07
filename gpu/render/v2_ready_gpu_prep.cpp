@@ -309,6 +309,30 @@ bool BuildPlan(const Pipeline& pipeline, ReadyGpuPrepPlan& plan) {
             }
             const u32 ordinal = image ? image_ordinal++ : sampler_ordinal++;
             if (ordinal >= Shader::AbiV2::ReadyGpuPrepMaxIndices) {
+                if (sw == u32(Shader::SwStage::Fragment) &&
+                    ordinal < Shader::AbiV2::ReadyGpuPrepMaxIndices +
+                                  Shader::AbiV2::ReadyPsExtIndexCount) {
+                    const u32 ext_ord = ordinal - Shader::AbiV2::ReadyGpuPrepMaxIndices;
+                    auto& ps_ext = plan.ps_ext_indices;
+                    auto& slots = image ? ps_ext.images : ps_ext.samplers;
+                    auto& count = image ? ps_ext.image_count : ps_ext.sampler_count;
+                    auto& slot = slots[count++];
+                    slot.ordinal = ordinal;
+                    FillResolve(descriptor, slot.resolve);
+                    if (nested_srt) {
+                        fill_nested(descriptor, image ? ps_ext.image_nested[ext_ord]
+                                                      : ps_ext.sampler_nested[ext_ord]);
+                    }
+                    if (descriptor.has_ready_spec_key) {
+                        slot.spec_key = descriptor.ready_spec_key;
+                    }
+                    if (descriptor.apply_scene_mip_bias) {
+                        slot.flags |= Shader::AbiV2::ReadyGpuPrepIndexApplySceneMipBias;
+                    }
+                    if (force_degamma) {
+                        slot.flags |= Shader::AbiV2::ReadyGpuPrepIndexForceDegamma;
+                    }
+                }
                 continue;
             }
             auto& slots = image ? stage.images : stage.samplers;

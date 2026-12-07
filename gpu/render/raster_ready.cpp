@@ -110,7 +110,11 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
             // The picker's dense ordinal counts every plan image (storage-only ones included);
             // this loop sees the same plan order the module was generated from.
             const u32 ordinal = image ? image_ordinal++ : sampler_ordinal++;
-            if (ordinal >= Shader::AbiV2::ReadyIndexPerStage) {
+            const bool is_ps_ext =
+                stage->sw_stage == Shader::SwStage::Fragment &&
+                ordinal >= Shader::AbiV2::ReadyIndexPerStage &&
+                ordinal < Shader::AbiV2::ReadyIndexPerStage + Shader::AbiV2::ReadyPsExtIndexCount;
+            if (ordinal >= Shader::AbiV2::ReadyIndexPerStage && !is_ps_ext) {
                 continue;
             }
             std::array<u32, 8> words{};
@@ -239,10 +243,21 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                                                            std::memory_order_relaxed);
             }
             note_part(V2Ready::IndexStats, stats_start);
-            const u32 entry = base + ordinal;
-            u32& word = image ? push.image_index[entry / 2u] : push.sampler_index[entry / 2u];
-            const u32 shift = (entry % 2u) * 16u;
-            word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+            if (is_ps_ext) {
+                if (block != nullptr) {
+                    const u32 ext_ord = ordinal - Shader::AbiV2::ReadyIndexPerStage;
+                    u32& word =
+                        image ? block->ps_image_ext[ext_ord / 2u]
+                              : block->ps_sampler_ext[ext_ord / 2u];
+                    const u32 shift = (ext_ord % 2u) * 16u;
+                    word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+                }
+            } else {
+                const u32 entry = base + ordinal;
+                u32& word = image ? push.image_index[entry / 2u] : push.sampler_index[entry / 2u];
+                const u32 shift = (entry % 2u) * 16u;
+                word = (word & ~(0xFFFFu << shift)) | ((index & 0xFFFFu) << shift);
+            }
         }
         if (timed) {
             walk_ticks += __rdtsc() - walk_start;
@@ -537,6 +552,8 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
         row->motion_param = push.motion_param;
+        row->ps_image_index_ext = ctx.ready_index.ps_image_ext;
+        row->ps_sampler_index_ext = ctx.ready_index.ps_sampler_ext;
         std::memcpy(data, staging.data(), row_bytes);
     } else {
         const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
@@ -556,6 +573,8 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
         row->motion_param = push.motion_param;
+        row->ps_image_index_ext = ctx.ready_index.ps_image_ext;
+        row->ps_sampler_index_ext = ctx.ready_index.ps_sampler_ext;
         std::memcpy(data, staging.data(), row_bytes);
     }
     V2Ready::GpuPrepFlushHostRow(row_id, multistage);

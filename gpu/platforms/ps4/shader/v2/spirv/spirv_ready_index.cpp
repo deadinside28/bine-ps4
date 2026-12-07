@@ -54,6 +54,14 @@ void Ps4SpirvContext::DeclareReadyIndexScratch() {
         ready_index_sampler_vec_var_ =
             module_.AddLocalVariable(vec4_ptr, spv::StorageClass::Function);
         module_.Name(ready_index_sampler_vec_var_, "ready_index_sampler_vec");
+        if (ReadyPsExtIndicesActive()) {
+            ready_index_image_ext_vec_var_ =
+                module_.AddLocalVariable(vec4_ptr, spv::StorageClass::Function);
+            module_.Name(ready_index_image_ext_vec_var_, "ready_index_image_ext_vec");
+            ready_index_sampler_ext_vec_var_ =
+                module_.AddLocalVariable(vec4_ptr, spv::StorageClass::Function);
+            module_.Name(ready_index_sampler_ext_vec_var_, "ready_index_sampler_ext_vec");
+        }
     }
     if (!ready_->tsharp_index || !ready_->lazy_sharp || ready_->verify) {
         return;
@@ -501,16 +509,24 @@ Sirit::Id Ps4SpirvContext::ReadyIndexPick(u32 slot, bool sampler,
         ready_index_epoch_ok_var_.value != 0) {
         const auto kind = sampler ? Plan::ResourceKind::Sampler : Plan::ResourceKind::Image;
         const u32 ordinal = OrdinalOf(plan_, slot, kind);
-        if (ordinal < Shader::AbiV2::ReadyIndexPerStage) {
+        const bool ps_ext = ReadyPsExtIndicesActive() &&
+                            ordinal >= Shader::AbiV2::ReadyIndexPerStage &&
+                            ordinal < Shader::AbiV2::ReadyIndexPerStage +
+                                          Shader::AbiV2::ReadyPsExtIndexCount;
+        if (ordinal < Shader::AbiV2::ReadyIndexPerStage || ps_ext) {
+            const u32 local_ord =
+                ps_ext ? (ordinal - Shader::AbiV2::ReadyIndexPerStage) : ordinal;
             const u32 base = IsVertexClass(stage_) ? Shader::AbiV2::ReadyIndexPerStage : 0;
-            const u32 entry = base + ordinal;
-            const u32 shift = ((aux_slot >= 0 ? ordinal : entry) % 2u) * 16u;
+            const u32 entry = ps_ext ? local_ord : (base + ordinal);
+            const u32 shift = ((aux_slot >= 0 || ps_ext ? local_ord : entry) % 2u) * 16u;
             const auto u32_type = T(Basic::U32);
             const auto b1 = T(Basic::Bool);
-            const auto vec = module_.OpLoad(
-                Vec(u32_type, 4),
-                sampler ? ready_index_sampler_vec_var_ : ready_index_image_vec_var_);
-            const auto packed = module_.OpCompositeExtract(u32_type, vec, ordinal / 2u);
+            const Sirit::Id vec_var =
+                ps_ext ? (sampler ? ready_index_sampler_ext_vec_var_
+                                  : ready_index_image_ext_vec_var_)
+                       : (sampler ? ready_index_sampler_vec_var_ : ready_index_image_vec_var_);
+            const auto vec = module_.OpLoad(Vec(u32_type, 4), vec_var);
+            const auto packed = module_.OpCompositeExtract(u32_type, vec, local_ord / 2u);
             const auto index = module_.OpBitFieldUExtract(u32_type, packed, ConstU32(shift),
                                                           ConstU32(16));
             const auto epoch_ok = module_.OpLoad(b1, ready_index_epoch_ok_var_);
