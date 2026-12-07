@@ -3142,6 +3142,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 ctx.build.span.inputs_omitted = true;
                 ctx.build.span.host_inv_epoch = cur_inv;
                 ctx.build.span.host_resolve_snapshot = cur_snapshot;
+                ctx.build.span.host_rebind_gen = V2Ready::ImageRebindGeneration();
             } else if (!ensure_prep_input()) {
                 CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
                 return reject_fate(ZeroAbInlineReason::RecOther);

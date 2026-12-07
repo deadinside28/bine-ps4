@@ -14,10 +14,12 @@
 #include "vulkan/vk_common.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "render/bindless.h"
+#include "render/game_vk_prep_arena.h"
 #include "render/game_vk_recorder.h"
 #include "render/pipeline.h"
 #include "render/rasterizer.h"
 #include "render/scheduler.h"
+#include "render/shader_v2.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_flat.h"
 #include "render/v2_ready_gpu_prep.h"
@@ -342,6 +344,60 @@ void VerifyCheck(const u32* at, const Gcn::Regs& regs) noexcept {
     g_verify.end = nullptr;
 }
 
+bool TryReprepOmittedSpan(RecordedSpan& span, VideoCore::BufferCache& buffer_cache, u64 live_inv,
+                          u64 live_snap) noexcept {
+    static const bool omitted_reprep = !bb_env_off("BB_GAME_VK_DIRECT_OMITTED_REPREP");
+    if (!omitted_reprep || VerifyMode() || !PrepArenaAvailable() || !span.inputs_omitted ||
+        !span.ce_draws.empty() || span.ready_reads.empty() || span.slot_chunks.empty() ||
+        live_inv != span.host_inv_epoch ||
+        V2Ready::ImageRebindGeneration() != span.host_rebind_gen) {
+        return false;
+    }
+    u32 total_slots = 0;
+    for (const SlotChunk& chunk : span.slot_chunks) {
+        total_slots += chunk.count;
+    }
+    if (total_slots != span.ready_reads.size()) {
+        return false;
+    }
+    for (const ReadyDrawReads& read : span.ready_reads) {
+        if (read.pipeline == nullptr || read.pipeline->IsMultiStageReady()) {
+            return false;
+        }
+    }
+    const bool typed_hw = ShaderV2::ReadyTypedHwWanted();
+    const bool nested_srt = ShaderV2::ReadyNestedSrtWanted();
+    const u32 ext_offset = nested_srt ? Shader::AbiV2::ReadyGpuRowExtOffset(false) : 0u;
+    u32 draw_idx = 0;
+    for (const SlotChunk& chunk : span.slot_chunks) {
+        for (u32 i = 0; i < chunk.count; ++i) {
+            const u32 slot = chunk.first_slot + i;
+            Shader::AbiV2::ReadyGpuDrawRow* const dst_row = RowPtr(slot);
+            if (dst_row == nullptr) {
+                return false;
+            }
+            std::span<Shader::AbiV2::ReadyFlatPullAttr> pull;
+            if (typed_hw) {
+                dst_row->pull.fill({});
+                pull = dst_row->pull;
+            }
+            Shader::AbiV2::ReadyFlatExtArgs* const ext =
+                nested_srt ? reinterpret_cast<Shader::AbiV2::ReadyFlatExtArgs*>(
+                                 reinterpret_cast<u8*>(dst_row) + ext_offset)
+                           : nullptr;
+            if (ext != nullptr) {
+                std::memset(ext, 0, sizeof(*ext));
+            }
+            const ReadyDrawReads& read = span.ready_reads[draw_idx++];
+            (void)V2Ready::BuildFlatRow(buffer_cache, *read.pipeline, read.vs_ud, read.ps_ud,
+                                        dst_row->flat, pull, false, ext);
+        }
+        MarkChunkHostPrepped(chunk.first_slot, span.table_epoch, live_inv, span.set2, live_snap);
+    }
+    span.host_resolve_snapshot = live_snap;
+    return true;
+}
+
 bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Regs& regs,
                     RecordedSpan& span) noexcept {
     const DirectProfScope bine_prof{DirectProf::TryExecuteSpan};
@@ -643,7 +699,9 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         const u64 live_inv = V2Ready::InvalidationEpoch();
         const u64 live_snap = V2Ready::ResolveSnapshot(rasterizer.GetBufferCache());
         if (V2Ready::NeedsEpochSync() || V2Ready::CurrentEpoch() != span.table_epoch ||
-            live_inv != span.host_inv_epoch || live_snap != span.host_resolve_snapshot) {
+            live_inv != span.host_inv_epoch ||
+            (live_snap != span.host_resolve_snapshot &&
+             !TryReprepOmittedSpan(span, rasterizer.GetBufferCache(), live_inv, live_snap))) {
             ReportExecuteReject(ExecuteReject::Epoch, span, span.host_inv_epoch, live_inv,
                                 "inputs_omitted_reprep");
             return reject(ExecuteReject::Epoch);

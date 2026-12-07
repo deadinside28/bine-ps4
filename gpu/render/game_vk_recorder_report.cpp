@@ -1362,7 +1362,7 @@ bool ReadVbMirrorsEnabled() noexcept {
     const u32 ep = bb_env_cache_epoch();
     const u64 tag = (u64(ep) << 4) | (u64(has_inst) << 3) | (u64(integrated) << 2) | (u64(gvh) << 1) | 1ull;
     const u64 cur = cache.load(std::memory_order_relaxed);
-    if ((cur & ~1ull) == (tag & ~1ull) && (cur & 1ull) != 0) {
+    if ((cur & ~0x8000000000000000ull) == tag) {
         return (cur & 0x8000000000000000ull) != 0;
     }
     const bool on = (!gvh || !has_inst)
@@ -1382,7 +1382,7 @@ bool ReadIbMirrorsEnabled() noexcept {
     const u32 ep = bb_env_cache_epoch();
     const u64 tag = (u64(ep) << 4) | (u64(has_inst) << 3) | (u64(integrated) << 2) | (u64(gvi) << 1) | 1ull;
     const u64 cur = cache.load(std::memory_order_relaxed);
-    if ((cur & ~1ull) == (tag & ~1ull) && (cur & 1ull) != 0) {
+    if ((cur & ~0x8000000000000000ull) == tag) {
         return (cur & 0x8000000000000000ull) != 0;
     }
     const bool on = (!gvi || !has_inst)
