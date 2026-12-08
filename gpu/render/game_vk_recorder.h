@@ -782,7 +782,15 @@ void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u3
 /// by Report(). Off by default: a disabled bucket does no clock read at all. The ids are shared
 /// with libbine_ps4's command processor (platform/game_vk_prof_buckets.h).
 using DirectProf = BineVkProf::Bucket;
-[[nodiscard]] bool ProfileEnabled() noexcept;
+extern std::atomic<int> g_profile_enabled_cache;
+[[nodiscard]] bool ProfileEnabledSlow() noexcept;
+[[nodiscard]] inline bool ProfileEnabled() noexcept {
+    const int cached = g_profile_enabled_cache.load(std::memory_order_relaxed);
+    if (cached >= 0) [[likely]] {
+        return cached != 0;
+    }
+    return ProfileEnabledSlow();
+}
 void NoteProfSample(DirectProf bucket, u64 ns) noexcept;
 
 /// Times one direct-path call in a bucket when BB_GAME_VK_DIRECT_PROFILE=1; a disabled scope is

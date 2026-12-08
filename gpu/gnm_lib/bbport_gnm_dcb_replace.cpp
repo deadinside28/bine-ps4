@@ -300,8 +300,28 @@ inline bool IsElideMode() noexcept {
     return GetReplaceMode() == ReplaceMode::Elide;
 }
 
+[[nodiscard]] inline bool HookDirectEnabledFast(const BineGameVkDirectOps* gvk) noexcept {
+    if (!gvk) {
+        return false;
+    }
+    if (gvk->hook_direct_enabled_ptr != nullptr) [[likely]] {
+        return *gvk->hook_direct_enabled_ptr != 0;
+    }
+    return gvk->hook_direct_enabled != nullptr && gvk->hook_direct_enabled() != 0;
+}
+
+[[nodiscard]] inline bool GameVkEnabledFast(const BineGameVkDirectOps* gvk) noexcept {
+    if (!gvk) {
+        return false;
+    }
+    if (gvk->enabled_ptr != nullptr) [[likely]] {
+        return *gvk->enabled_ptr != 0;
+    }
+    return gvk->enabled != nullptr && gvk->enabled() != 0;
+}
+
 [[nodiscard]] inline bool ShouldNotifyHookDirectPerCall(const BineGameVkDirectOps* gvk) noexcept {
-    if (!gvk || !gvk->hook_direct_enabled || gvk->hook_direct_enabled() == 0) {
+    if (!HookDirectEnabledFast(gvk)) {
         return false;
     }
     if (BbGnmHle::GnmHleDirectRegsEnabled() && gvk->hook_direct_on &&
@@ -906,10 +926,9 @@ Outcome __attribute__((sysv_abi)) ReplaceSetRenderTargetFast(u64 tag, const Core
         s_skip_noop_rt_close = !bb_env_off("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE");
     }
     const auto* gvk = BinePs4::GameVk();
-    const bool defer_close = s_skip_noop_rt_close && gvk && gvk->hook_direct_on &&
-                             gvk->hook_direct_on() != 0 && gvk->hook_direct_enabled &&
-                             gvk->hook_direct_enabled() != 0;
-    if (gvk && gvk->enabled && gvk->enabled() != 0 && !defer_close) {
+    const bool defer_close = s_skip_noop_rt_close && HookDirectEnabledFast(gvk) &&
+                             gvk->hook_direct_on && gvk->hook_direct_on() != 0;
+    if (GameVkEnabledFast(gvk) && !defer_close) {
         gvk->close_dcb_span(a->rdi, 0u, 0u);
     }
     if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
@@ -965,10 +984,9 @@ ReplaceSetDepthRenderTargetFast(u64, const Core::FastEntryArgs* a) {
         s_skip_noop_db_close = !bb_env_off("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE");
     }
     const auto* gvk = BinePs4::GameVk();
-    const bool defer_close = s_skip_noop_db_close && gvk && gvk->hook_direct_on &&
-                             gvk->hook_direct_on() != 0 && gvk->hook_direct_enabled &&
-                             gvk->hook_direct_enabled() != 0;
-    if (gvk && gvk->enabled && gvk->enabled() != 0 && !defer_close) {
+    const bool defer_close = s_skip_noop_db_close && HookDirectEnabledFast(gvk) &&
+                             gvk->hook_direct_on && gvk->hook_direct_on() != 0;
+    if (GameVkEnabledFast(gvk) && !defer_close) {
         gvk->close_dcb_span(a->rdi, 0u, 0u);
     }
     if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {

@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (634)
+## Tuning (635)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -295,6 +295,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_ZERO_INDEX` | =0 (default 1 with BB_GAME_VK_DIRECT): absorb num_indices == 0 draws inside an open BB_GAME_VK_DIRECT span without closing the span |
 | `BB_GAME_VK_DIRTY_FASTPATH` | =0 (default 1): enable VKD3D-style per-span dirty-bitmask fast path in GameVkDirect::RecordDrawCore (same-pipeline, same-dynamic, same-VB, and same-UD direct-row reuse within an open span with automatic invalidation on state/epoch/gap changes); =0 restores the previous per-draw path |
 | `BB_GAME_VK_HOTPATH_OPT` | =0/1 (default 1): enable GameVkDirect CPU hotpath optimizations (direct compact SnapshotMatchesWrittenStatics without TLS expansion, multi-word unchanged fast skip and deferred dirty_lines in WriteRegWordBatchView, EffectivePassScale/ScenePassEnv per-thread memoization, precomputed contiguous SRT witness flags, fast CtxForThread TLS pointer, and 64 KiB block-aligned + MRU mirror cache with lock-free empty fast path); =0 restores legacy paths |
+| `BB_GAME_VK_HOTPATH_V2` | =0/1 (default 1): enable GameVkDirect main-thread/GXWorker CPU hotpath v2 optimizations (inline ProfileEnabled/HookDirectEnabledFast, StreamElidedTracker::Seal scratch reuse + move, WriteRegWordBatchView early UserData fast path, FlatChunkSink last-chunk fast skip, mirror_refs pre-reserve); =0 restores legacy paths |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
 | `BB_GAME_VK_INDIRECT_BARRIER_FIX` | =0/1 (default 1): unconditionally arm the compute-to-indirect barrier (has_indirect_barrier) on in-place DrawIndirect* draws in GameVkDirect::RecordDrawCore so same-frame compute dispatches writing indirect arguments are visible without waiting for GPU-thread HasGpuWrittenInRange tracking; =0 restores HasGpuWrittenInRange-only detection |
@@ -759,7 +760,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
 | `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
-## Diagnostics (428)
+## Diagnostics (429)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -1177,6 +1178,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_VRAM_ACCESS_TRAP` | set: blocks moved to VRAM are closed to the CPU |
 | `BB_VRAM_TRAP_RANGE` | =addr:size: BB_VRAM_ACCESS_TRAP only over that range |
 | `BB_WAIT_LOG` | =file: the game's kernel waits written there |
+| `BB_WAIT_STATS` | =0/1 (default 0): enable per-callsite mutex/cond/sema wait timing via runtime_wait_note (also enabled when BB_WAIT_LOG is set) |
 | `BB_WAIT_TRACE` | =1: where the time waiting for GPU ticks goes |
 | `BB_WARN_META_TEXTURE` | set: warn about textures read from metadata memory |
 | `BB_WATCH` | =addr:size: what the translator reads from that range |

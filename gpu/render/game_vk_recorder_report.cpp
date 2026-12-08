@@ -1131,8 +1131,11 @@ bool ClearKeepEnabled() noexcept {
     return enabled;
 }
 
-bool ProfileEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_PROFILE");
+std::atomic<int> g_profile_enabled_cache{-1};
+
+bool ProfileEnabledSlow() noexcept {
+    const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_PROFILE");
+    g_profile_enabled_cache.store(enabled ? 1 : 0, std::memory_order_relaxed);
     return enabled;
 }
 

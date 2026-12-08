@@ -383,7 +383,9 @@ int runtime_fast_sync_init(void) {
     return v;
 }
 int runtime_wait_stats_init(void) {
-    int v = bb_env("BB_FRAME_STATS") != NULL;
+    const char *ws = bb_env("BB_WAIT_STATS");
+    const char *wl = bb_env("BB_WAIT_LOG");
+    int v = (ws && ws[0] != '\0' && ws[0] != '0') || (wl && wl[0] != '\0');
     __atomic_store_n(&runtime_wait_stats_state, v, __ATOMIC_RELEASE);
     return v;
 }

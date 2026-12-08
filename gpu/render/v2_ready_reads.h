@@ -391,6 +391,7 @@ struct FlatChunkSink {
     SpanDedupReadSummary* summary = nullptr;
     bool want_fine = false;
     bool saw_vsharp = false;
+    u32 last_chunk = ~0u;
 
     void MarkUnknown(u8 reason = 0xFFu) noexcept {
         if (summary != nullptr) {
@@ -412,16 +413,29 @@ struct FlatChunkSink {
             RecordLargeOrUnknownIntoSpan(*dedup, *summary, address, bytes);
             return;
         }
+        const u64 c0 = address >> kChunkShift;
+        const u64 c1 = (address + bytes - 1ull) >> kChunkShift;
+        if (!want_fine && c0 == c1) [[likely]] {
+            const u32 c = static_cast<u32>(c0);
+            if (c == last_chunk) [[likely]] {
+                return;
+            }
+            last_chunk = c;
+            if (dedup->TryInsertChunkFast(c)) {
+                summary->unique_chunks.push_back(c);
+            }
+            return;
+        }
         if (want_fine) [[unlikely]] {
             if (dedup->TryInsertFineRange(address, bytes, true)) {
                 summary->unique_fine_ranges.push_back(SpanFineReadRange{address, bytes});
             }
         }
-        const u64 c0 = address >> kChunkShift;
-        const u64 c1 = (address + bytes - 1ull) >> kChunkShift;
         if (c0 == c1) [[likely]] {
-            if (dedup->TryInsertChunkFast(static_cast<u32>(c0))) {
-                summary->unique_chunks.push_back(static_cast<u32>(c0));
+            const u32 c = static_cast<u32>(c0);
+            last_chunk = c;
+            if (dedup->TryInsertChunkFast(c)) {
+                summary->unique_chunks.push_back(c);
             }
             return;
         }
