@@ -372,6 +372,7 @@ void PipelineCache::RunStartupGplPrecompile() {
     opts.ready_info = ShaderV2::BuildRuntimeReadyInfo(profile);
     opts.has_ready_info = true;
     opts.compile_stage_libraries = !bb_env_off("BB_SHADER_PRECOMPILE_LIBS");
+    opts.compile_compute = !bb_env_off("BB_SHADER_PRECOMPILE_COMPUTE");
     opts.gpl_manager = gpl_manager.get();
     opts.device_handle =
         static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance.GetDevice())));
@@ -398,6 +399,19 @@ void PipelineCache::RunStartupGplPrecompile() {
                 return StorePrecompiledReadyV2Module(pgm_hash, sw_stage, stage_state_hash,
                                                      subgroup_size, ud_mask, vertex, fragment,
                                                      ready_info, translation);
+            };
+        }
+        if (opts.compile_compute) {
+            opts.on_compute_module = [this](u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
+                                            const GcnV2::Spirv::ComputeInfo& compute_info,
+                                            GcnV2::Translation& translation) {
+                return StorePrecompiledComputeV2Module(pgm_hash, stage_state_hash, subgroup_size,
+                                                       compute_info, translation);
+            };
+            opts.on_compute_warm = [this](u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
+                                          std::span<const u32> spirv) {
+                return WarmPrecompiledComputeSpirv(pgm_hash, stage_state_hash, subgroup_size,
+                                                    spirv);
             };
         }
         std::vector<ShaderV2::SpirvCacheItem> async_items;

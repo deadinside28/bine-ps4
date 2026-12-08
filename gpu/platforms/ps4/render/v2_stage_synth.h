@@ -44,7 +44,8 @@ namespace Vulkan::ShaderV2 {
 /// Game-agnostic synthesis of `ComputeInfo` directly from `GcnV2::FrontEnd` (canonical {64,1,1}
 /// workgroup size, LDS size from shared memory ops, user-data dwords, Cube/3D image dims).
 [[nodiscard]] GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(
-    const GcnV2::FrontEnd& front, std::span<const u32> code);
+    const GcnV2::FrontEnd& front, std::span<const u32> code,
+    std::optional<std::array<u32, 3>> num_thread_override = std::nullopt);
 
 struct CanonicalStageCompileResult {
     bool ok = false;
@@ -65,11 +66,13 @@ struct CanonicalStageCompileResult {
 /// `stage` (`Vertex`, `Fragment`, or `Compute`).
 [[nodiscard]] CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage, const Shader::Profile& profile,
-    const GcnV2::Spirv::ReadyInfo& ready_info, u64 program_hash = 0, u32 subgroup_size = 0);
+    const GcnV2::Spirv::ReadyInfo& ready_info, u64 program_hash = 0, u32 subgroup_size = 0,
+    std::optional<std::array<u32, 3>> compute_num_thread = std::nullopt);
 
 /// Convenience overload using a `CachedFrontEnd` from `V2FrontEndCache`.
 [[nodiscard]] CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     const CachedFrontEnd& cached, const Shader::Profile& profile,
-    const GcnV2::Spirv::ReadyInfo& ready_info);
+    const GcnV2::Spirv::ReadyInfo& ready_info,
+    std::optional<std::array<u32, 3>> compute_num_thread = std::nullopt);
 
 } // namespace Vulkan::ShaderV2

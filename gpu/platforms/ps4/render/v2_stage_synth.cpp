@@ -496,11 +496,12 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(const GcnV2::Fr
     return out;
 }
 
-GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(const GcnV2::FrontEnd& front,
-                                                         std::span<const u32> code) {
+GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(
+    const GcnV2::FrontEnd& front, std::span<const u32> code,
+    std::optional<std::array<u32, 3>> num_thread_override) {
     (void)code;
     GcnV2::Spirv::ComputeInfo out{};
-    out.num_thread = {64u, 1u, 1u};
+    out.num_thread = num_thread_override.value_or(std::array<u32, 3>{64u, 1u, 1u});
     out.tgid_enable = {true, true, true};
 
     u32 max_ud = 0;
@@ -549,7 +550,8 @@ GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(const GcnV2::FrontEnd& 
 
 CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage, const Shader::Profile& profile,
-    const GcnV2::Spirv::ReadyInfo& ready_info, u64 program_hash, u32 subgroup_size) {
+    const GcnV2::Spirv::ReadyInfo& ready_info, u64 program_hash, u32 subgroup_size,
+    std::optional<std::array<u32, 3>> compute_num_thread) {
     CanonicalStageCompileResult res{};
     res.stage = stage;
     res.ready_info = ready_info;
@@ -617,7 +619,8 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         options.vertex = &*res.vertex_info;
         options.exports = &res.vertex_info->exports;
     } else if (stage == GcnV2::Spirv::Stage::Compute) {
-        res.compute_info = SynthesizeCanonicalComputeInfo(front, front.code);
+        res.compute_info =
+            SynthesizeCanonicalComputeInfo(front, front.code, compute_num_thread);
         options.compute = &*res.compute_info;
         options.ready = nullptr;
     } else {
@@ -636,7 +639,8 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
 
 CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     const CachedFrontEnd& cached, const Shader::Profile& profile,
-    const GcnV2::Spirv::ReadyInfo& ready_info) {
+    const GcnV2::Spirv::ReadyInfo& ready_info,
+    std::optional<std::array<u32, 3>> compute_num_thread) {
     if (cached.front == nullptr) {
         CanonicalStageCompileResult res{};
         res.stage = cached.stage;
@@ -644,7 +648,8 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         return res;
     }
     return TryCompileCanonicalStageSpirv(*cached.front, cached.stage, profile, ready_info,
-                                         cached.code_hash, cached.subgroup_size);
+                                         cached.code_hash, cached.subgroup_size,
+                                         compute_num_thread);
 }
 
 } // namespace Vulkan::ShaderV2

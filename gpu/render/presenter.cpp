@@ -152,6 +152,34 @@ Presenter::Presenter(Frontend::WindowSDL& bine_window, BbCp::CommandProcessor* b
     // Low latency (NVIDIA Reflex): the draw scheduler's submissions are the game's frames.
     LowLatency::Get().Initialize(instance);
     draw_scheduler.SetRendersFrames(true);
+
+    // Run startup shader precompilation after BbOverlay::Init so a visible ImGui progress bar
+    // renders at ~30 Hz during cold/warm precompile before gameplay begins.
+    const bool sync_precompile = !bb_env_off("BB_SHADER_PRECOMPILE_SYNC");
+    const bool ui_precompile = !bb_env_off("BB_SHADER_PRECOMPILE_UI");
+    const bool can_present_ui =
+        window.GetWindowInfo().type != Frontend::WindowSystemType::Headless &&
+        swapchain.IsPresentable();
+    if (sync_precompile && ui_precompile && can_present_ui) {
+        std::atomic<bool> precompile_done{false};
+        std::thread precompile_thread([this, &precompile_done] {
+            rasterizer->GetPipelineCache().RunStartupGplPrecompile();
+            precompile_done.store(true, std::memory_order_release);
+        });
+        while (!precompile_done.load(std::memory_order_acquire)) {
+            if (!window.IsOpen()) {
+                rasterizer->GetPipelineCache().StopGplBackgroundTasks();
+                break;
+            }
+            Present(PrepareBlankFrame(true), true, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+        }
+        if (precompile_thread.joinable()) {
+            precompile_thread.join();
+        }
+    } else {
+        rasterizer->GetPipelineCache().RunStartupGplPrecompile();
+    }
 }
 
 Presenter::~Presenter() {
