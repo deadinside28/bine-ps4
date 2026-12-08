@@ -286,7 +286,7 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
     }
     if (!EnsureResources(w, h, Scaled() ? target_width : ow,
                          Scaled() ? target_height : oh, !Scaled())) {
-        failed = true;
+        MarkEnsureResourcesFailed();
         return;
     }
     scheduler.EndRendering();

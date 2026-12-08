@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (624)
+## Tuning (625)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -295,6 +295,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_HOTPATH_OPT` | =0/1 (default 1): enable GameVkDirect CPU hotpath optimizations (direct compact SnapshotMatchesWrittenStatics without TLS expansion, multi-word unchanged fast skip and deferred dirty_lines in WriteRegWordBatchView, EffectivePassScale/ScenePassEnv per-thread memoization, precomputed contiguous SRT witness flags, fast CtxForThread TLS pointer, and 64 KiB block-aligned + MRU mirror cache with lock-free empty fast path); =0 restores legacy paths |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
+| `BB_GAME_VK_INDIRECT_BARRIER_FIX` | =0/1 (default 1): unconditionally arm the compute-to-indirect barrier (has_indirect_barrier) on in-place DrawIndirect* draws in GameVkDirect::RecordDrawCore so same-frame compute dispatches writing indirect arguments are visible without waiting for GPU-thread HasGpuWrittenInRange tracking; =0 restores HasGpuWrittenInRange-only detection |
 | `BB_GAME_VK_MAT_RES_CACHE` | =0 (default 1): enable 64-entry per-thread material resource cache in RegisterDrawReadyResources (validated by ResCache::Epoch, DrawResTags, and external SRT ChunkEpoch); =0 restores per-draw T#/S# registration |
 | `BB_GAME_VK_MIRROR_CACHE` | =0/1 (default 1): cache settled GpuMemory VRAM mirror buffer resolutions per-thread keyed on GpuMemory::ValidVersion() in TryResolveMirrorBufferFrom; =0 disables the per-thread cache |
 | `BB_GAME_VK_PUBLISH_UI_MOTION_FIX` | =0/1 (default 1): do not publish an ObjectMotion history slot (when W().motion_draw is true) into D1 env.ui_motion_param so non-motion D1 spans (clouds, fog, HUD) never inherit a bogus UI-edge parameter; =0 restores legacy raw ctx.push_data.motion_param publication |

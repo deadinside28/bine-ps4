@@ -36,6 +36,7 @@
 #pragma GCC diagnostic pop
 #endif
 #include "shader/v2/pipeline.h"
+#include "render/pipeline_cache.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shader/v2/spirv/spirv_aux.h"
 
@@ -46,6 +47,10 @@ bool BuildGeometryOutputs(const Shader::CopyShaderData& copy, u32 output_vertice
                           u32 dwords_per_vertex,
                           std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs,
                           std::string& refuse_reason, bool ring_offset_fix = true);
+bool BuildGeometryConfig(const PipelineSelection& selection,
+                         GcnV2::Spirv::GeometryInfo& geometry,
+                         std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs,
+                         std::string& refuse_reason);
 } // namespace Vulkan
 
 namespace Vulkan::ShaderV2 {
@@ -1257,11 +1262,11 @@ void TestGeometryRingOffsetFix() {
         0xBE8003FFu, 12800u,      // s_mov_b32 s0, 12800
         0xBE8103FFu, 23040u,      // s_mov_b32 s1, 23040
         0x8002FF00u, 256u,        // s_add_u32 s2, s0, 256 (13056)
-        0xE0700000u, 0x00010001u, // buffer_load_dword v0, v1, s[4:7], s0 offen
-        0xE0700000u, 0x01010201u, // buffer_load_dword v2, v1, s[4:7], s1 offen
-        0xE0700000u, 0x02010301u, // buffer_load_dword v3, v1, s[4:7], s2 offen
-        0xF80018CFu, 0x00000000u, // exp pos0, v0, off, off, off done (en=1, target=12)
-        0xF8000201u, 0x00000302u, // exp param0, v2, v3, off, off (en=3, target=32)
+        0xE0301000u, 0x00010001u, // buffer_load_dword v0, v1, s[4:7], s0 offen
+        0xE0301000u, 0x01010201u, // buffer_load_dword v2, v1, s[4:7], s1 offen
+        0xE0301000u, 0x02010301u, // buffer_load_dword v3, v1, s[4:7], s2 offen
+        0xF80008C1u, 0x00000000u, // exp pos0, v0, off, off, off done (en=1, target=12)
+        0xF8000203u, 0x00000302u, // exp param0, v2, v3, off, off (en=3, target=32)
         0xBF810000u,              // s_endpgm
     };
     const Shader::CopyShaderData parsed = Shader::ParseCopyShader(copy_code);
@@ -1269,6 +1274,31 @@ void TestGeometryRingOffsetFix() {
     Expect(parsed.attr_map.contains(12800u), "copy_shader: contains 12800");
     Expect(parsed.attr_map.contains(23040u), "copy_shader: contains 23040");
     Expect(parsed.attr_map.contains(13056u), "copy_shader: contains S_ADD_U32 13056");
+
+    // Warm-start ShaderMeta deserialization leaves gs->gs_copy_data zeroed; BuildGeometryConfig
+    // must re-parse gs_runtime.hw.gs.vs_copy instead of refusing with "geometry_state".
+    Gcn::Regs gs_regs{};
+    gs_regs.primitive_type = Gcn::PrimitiveType::PointList;
+    gs_regs.vgt_gs_vert_itemsize[0] = 96u;
+    Shader::Info gs_info{};
+    gs_info.gs_copy_data = {};
+    Vulkan::PipelineSelection selection{};
+    selection.regs = &gs_regs;
+    selection.infos[u32(Shader::SwStage::Geometry)] = &gs_info;
+    auto& gs_rt = selection.runtime_infos[u32(Shader::SwStage::Geometry)];
+    gs_rt.hw.gs.output_vertices = 4u;
+    gs_rt.hw.gs.num_invocations = 1u;
+    gs_rt.hw.gs.out_primitive[0] = Gcn::GsOutputPrimitiveType::TriangleStrip;
+    gs_rt.hw.gs.vs_copy = copy_code;
+    GcnV2::Spirv::GeometryInfo geometry{};
+    std::vector<GcnV2::Spirv::GeometryOutput> cfg_outputs;
+    std::string cfg_reason;
+    Expect(Vulkan::BuildGeometryConfig(selection, geometry, cfg_outputs, cfg_reason),
+           "BuildGeometryConfig re-parses empty gs_copy_data from vs_copy");
+    Expect(cfg_reason != "geometry_state", "BuildGeometryConfig does not refuse geometry_state");
+    ExpectEq(geometry.ring_vertices, parsed.output_vertices,
+             "BuildGeometryConfig populates ring_vertices from parsed copy shader");
+    ExpectEq(cfg_outputs.size(), 3zu, "BuildGeometryConfig populates 3 geometry outputs");
 }
 
 } // namespace

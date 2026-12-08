@@ -12,6 +12,7 @@
 #include "render/game_vk_recorder.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "render/worker_command_stream.h"
 #include "textures/image.h"
 #include "textures/image_view.h"
 #endif
@@ -231,8 +232,18 @@ int main() {
     VideoCore::BumpImageStateEpoch();
     Vulkan::V2Ready::BumpImageRebindGeneration();
     Vulkan::GameVkDirect::InvalidateScenePassEnv();
+    Vulkan::GameVkDirect::ClearPrimaryPassSignatureDirectory();
     assert(VideoCore::ImageStateEpoch() > epoch0);
     assert(Vulkan::V2Ready::ImageRebindGeneration() > rebind_before);
+
+    // BB_GAME_VK_INDIRECT_BARRIER_FIX: default 1 (on), =0 disables.
+    unsetenv("BB_GAME_VK_INDIRECT_BARRIER_FIX");
+    assert(!bb_env_off("BB_GAME_VK_INDIRECT_BARRIER_FIX"));
+    setenv("BB_GAME_VK_INDIRECT_BARRIER_FIX", "0", 1);
+    assert(bb_env_off("BB_GAME_VK_INDIRECT_BARRIER_FIX"));
+    setenv("BB_GAME_VK_INDIRECT_BARRIER_FIX", "1", 1);
+    assert(!bb_env_off("BB_GAME_VK_INDIRECT_BARRIER_FIX"));
+    unsetenv("BB_GAME_VK_INDIRECT_BARRIER_FIX");
 #endif
     std::printf("[PASS] dgpu-200fps-fixes-test: all coherence, ready_tick, and env checks passed\n");
     return 0;

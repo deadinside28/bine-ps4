@@ -464,7 +464,7 @@ void TemporalUpscaler::Run() {
         }
     }
     if (!EnsureResources(w, h, ow, oh, true)) {
-        failed = true;
+        MarkEnsureResourcesFailed();
         return;
     }
     const auto depth_format = depth.info.pixel_format;
@@ -743,7 +743,7 @@ void TemporalUpscaler::RunScaled() {
         return;
     }
     if (!EnsureResources(w, h, ow, oh, false)) {
-        failed = true;
+        MarkEnsureResourcesFailed();
         SyncFastState();
         return;
     }
