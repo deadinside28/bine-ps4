@@ -11,9 +11,13 @@ namespace GcnV2::Plan {
 
 bool AnalyzeReadyRootSpans(const Ps4Abi::IrProgram& program, uint16_t& mask,
                            std::array<uint32_t, 16>& bytes, std::string& reason,
-                           std::vector<ReadyNestedSrtSpanRaw>* nested_spans, bool allow_nested) {
+                           std::vector<ReadyNestedSrtSpanRaw>* nested_spans, bool allow_nested,
+                           bool allow_unbounded, bool* out_has_unbounded) {
     using namespace Ps4Abi;
     using Ir::GcnReg;
+    if (out_has_unbounded != nullptr) {
+        *out_has_unbounded = false;
+    }
     const u32 value_count = program.ValueCount();
     const u32 mem_count = program.MemCount();
     const auto def = [&](u32 value) -> std::optional<InstInfo> {
@@ -82,24 +86,48 @@ bool AnalyzeReadyRootSpans(const Ps4Abi::IrProgram& program, uint16_t& mask,
             if (!IsMemoryOp(inst.op) || inst.imm >= mem_count) continue;
             const MemInfo mem = program.Mem(inst.imm);
             if (mem.kind != MemKind::ScalarLoad || mem.resource_arg != NoArg) continue;
-            const auto reject = [&] {
+            const auto handle_unbounded = [&]() -> bool {
+                if (allow_unbounded) {
+                    if (out_has_unbounded != nullptr) {
+                        *out_has_unbounded = true;
+                    }
+                    return true;
+                }
                 reason = "ready_srt_unbounded";
                 return false;
             };
             const auto args = program.Args(inst);
-            if (mem.address_arg == NoArg || mem.address_arg >= args.size()) return reject();
+            if (mem.address_arg == NoArg || mem.address_arg >= args.size()) {
+                if (!handle_unbounded()) return false;
+                continue;
+            }
             const auto pointer = def(strip(args[mem.address_arg]));
-            if (!pointer.has_value() || pointer->op != Op::Make64) return reject();
+            if (!pointer.has_value() || pointer->op != Op::Make64) {
+                if (!handle_unbounded()) return false;
+                continue;
+            }
             const auto ptr_args = program.Args(*pointer);
-            if (ptr_args.size() != 2) return reject();
+            if (ptr_args.size() != 2) {
+                if (!handle_unbounded()) return false;
+                continue;
+            }
             u64 extent = u64(mem.offset) + u64(mem.words) * 4u;
             if (mem.offset_arg != NoArg) {
-                if (mem.offset_arg >= args.size()) return reject();
+                if (mem.offset_arg >= args.size()) {
+                    if (!handle_unbounded()) return false;
+                    continue;
+                }
                 const auto offset = def(strip(args[mem.offset_arg]));
-                if (!offset.has_value() || offset->op != Op::Const) return reject();
+                if (!offset.has_value() || offset->op != Op::Const) {
+                    if (!handle_unbounded()) return false;
+                    continue;
+                }
                 extent += offset->imm;
             }
-            if (extent > 4096u) return reject();
+            if (extent > 4096u) {
+                if (!handle_unbounded()) return false;
+                continue;
+            }
             const u32 root = sgpr(ptr_args[0]);
             if (root < 15 && sgpr(ptr_args[1]) == root + 1) {
                 mask |= u16(1u << root);
@@ -118,7 +146,8 @@ bool AnalyzeReadyRootSpans(const Ps4Abi::IrProgram& program, uint16_t& mask,
                                        });
                 if (it == nested_spans->end()) {
                     if (nested_spans->size() >= 8) {
-                        return reject();
+                        if (!handle_unbounded()) return false;
+                        continue;
                     }
                     nested_spans->push_back(ReadyNestedSrtSpanRaw{
                         .root = u8(r0),
@@ -130,7 +159,8 @@ bool AnalyzeReadyRootSpans(const Ps4Abi::IrProgram& program, uint16_t& mask,
                 }
                 continue;
             }
-            return reject();
+            if (!handle_unbounded()) return false;
+            continue;
         }
     }
     return true;

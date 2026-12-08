@@ -1416,9 +1416,28 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     options.program_hash = info.pgm_hash;
     options.table_writable = writable_on;
     options.table_fmt_null = VsharpFmtNullOn();
-    options.ready = ready;
+    GcnV2::Spirv::ReadyInfo effective_ready{};
+    if (ready != nullptr) {
+        effective_ready = *ready;
+        options.ready = &effective_ready;
+    } else {
+        options.ready = nullptr;
+    }
     const auto cached_fe =
         V2FrontEndCache::Global().GetOrBuild(info.pgm_hash, stage, subgroup_size, code);
+    bool has_unbounded_srt = false;
+    if (ready != nullptr && cached_fe != nullptr && cached_fe->front != nullptr &&
+        cached_fe->front->ok) {
+        if (!V2Ready::RootSpans(cached_fe->front->ir, result.ready_root_mask,
+                                result.ready_root_bytes, result.reason,
+                                &result.ready_nested_srts, ready->nested_srt,
+                                ready->dynamic_bda, &has_unbounded_srt)) {
+            return result;
+        }
+        if (has_unbounded_srt) {
+            effective_ready.flat_only = false;
+        }
+    }
     GcnV2::Translation translation =
         (cached_fe != nullptr && cached_fe->front != nullptr)
             ? GcnV2::Translate(*cached_fe->front, stage, options)
@@ -1458,10 +1477,24 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         Note(false, result.reason);
         return result;
     }
-    if (ready != nullptr && !V2Ready::RootSpans(translation.ir, result.ready_root_mask,
-                                              result.ready_root_bytes, result.reason,
-                                              &result.ready_nested_srts, ready->nested_srt)) {
-        return result;
+    if (ready != nullptr) {
+        bool post_unbounded = false;
+        if (!V2Ready::RootSpans(translation.ir, result.ready_root_mask,
+                                result.ready_root_bytes, result.reason,
+                                &result.ready_nested_srts, ready->nested_srt,
+                                ready->dynamic_bda, &post_unbounded)) {
+            return result;
+        }
+        if (post_unbounded && effective_ready.flat_only) {
+            effective_ready.flat_only = false;
+            translation = GcnV2::Translate(code, stage, options);
+            if (!translation.ok) {
+                result.reason = translation.reason;
+                result.detail = translation.detail;
+                Note(false, result.reason);
+                return result;
+            }
+        }
     }
     if (ready != nullptr && ready->nested_srt) {
         for (const auto& ns : result.ready_nested_srts) {

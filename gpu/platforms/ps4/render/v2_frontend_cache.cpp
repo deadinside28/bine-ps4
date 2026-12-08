@@ -93,7 +93,7 @@ std::shared_ptr<const CachedFrontEnd> BuildCachedEntry(u64 code_hash, GcnV2::Spi
     std::vector<GcnV2::Plan::ReadyNestedSrtSpanRaw> raw_nested;
     entry->ready_roots_ok = GcnV2::Plan::AnalyzeReadyRootSpans(
         fe.ir, entry->ready_root_mask, entry->ready_root_bytes, entry->ready_refusal_reason,
-        &raw_nested, true);
+        &raw_nested, true, !bb_env_off("BB_V2_READY_DYNAMIC_BDA"));
     entry->ready_nested_srts.reserve(raw_nested.size());
     for (const auto& s : raw_nested) {
         entry->ready_nested_srts.push_back(ReadyNestedSrtSpan{

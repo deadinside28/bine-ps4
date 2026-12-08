@@ -7372,6 +7372,195 @@ void TestDeterministicOutput() {
            "determinism: the module bytes ignore the motion plan's padding");
 }
 
+void TestReadyUnboundedScalarLoad() {
+    // 1. ScalarLoad with offset > 4096 is rejected when allow_unbounded=false, admitted when
+    //    allow_unbounded=true (with has_unbounded=true), and compiles to valid SPIR-V in Ready
+    //    mode with flat_only=false.
+    GcnInst load_static = MakeSmem("S_LOAD_DWORD", 0x10);
+    Src(load_static, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+    Dst(load_static, 0, OperandField::ScalarGPR, 4);
+
+    GcnInst load_unbounded = MakeSmem("S_LOAD_DWORD", 0x2000);
+    Src(load_unbounded, 0, OperandField::ScalarGPR, 0, ScalarType::Uint64);
+    Dst(load_unbounded, 0, OperandField::ScalarGPR, 5);
+
+    GcnInst mov = Make("V_MOV_B32", Encoding::VOP1, InstCategory::VectorALU);
+    Src(mov, 0, OperandField::ScalarGPR, 5);
+    Dst(mov, 0, OperandField::VectorGPR, 0);
+
+    GcnInst exp = Make("EXP", Encoding::EXP, InstCategory::Export);
+    exp.control.exp.target = 0;
+    exp.control.exp.en = 0xF;
+    exp.control.exp.done = 1;
+    Src(exp, 0, OperandField::VectorGPR, 0);
+    Src(exp, 1, OperandField::VectorGPR, 0);
+    Src(exp, 2, OperandField::VectorGPR, 0);
+    Src(exp, 3, OperandField::VectorGPR, 0);
+
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    if (!BuildPipeline({load_static, load_unbounded, mov, exp, end}, cfg, dominators, tree, ir)) {
+        return;
+    }
+
+    u16 mask = 0;
+    std::array<u32, 16> bytes{};
+    std::string reason;
+    bool has_unbounded = false;
+    Expect(!Vulkan::V2Ready::RootSpans(ir, mask, bytes, reason, nullptr, false, false,
+                                       &has_unbounded),
+           "unbounded ScalarLoad rejected when allow_unbounded=false");
+    Expect(reason == "ready_srt_unbounded", "unbounded ScalarLoad refusal reason");
+
+    mask = 0;
+    bytes.fill(0);
+    reason.clear();
+    has_unbounded = false;
+    Expect(Vulkan::V2Ready::RootSpans(ir, mask, bytes, reason, nullptr, false, true,
+                                      &has_unbounded),
+           "unbounded ScalarLoad admitted when allow_unbounded=true");
+    Expect(has_unbounded, "unbounded ScalarLoad sets has_unbounded=true");
+    Expect((mask & 1u) != 0 && bytes[0] == 0x14u,
+           "static root span still recorded alongside unbounded ScalarLoad");
+
+    const Plan::Plan plan = BuildPlanCompat(ir);
+    Spirv::ReadyInfo ready{};
+    ready.page_shift = 16;
+    ready.flat_roots = true;
+    ready.flat_only = false; // must be disabled when has_unbounded=true
+    ready.dynamic_bda = true;
+    ready.page_cache = true;
+    std::vector<u32> words;
+    Spirv::Error error;
+    const bool ok = GenerateSpirvCompat(ir, cfg, dominators, tree, plan, Spirv::Stage::Fragment,
+                                        words, &error, nullptr, 64, 0, nullptr, nullptr, 0, false,
+                                        false, {}, nullptr, nullptr, false, false, 0, &ready);
+    Expect(ok, "unbounded ScalarLoad compiles in Ready mode with flat_only=false");
+    std::string validation;
+    Expect(ValidateModule(words, validation),
+           ("unbounded ScalarLoad SPIR-V validates: " + validation).c_str());
+}
+
+void TestTraceLanePhiAndSelect() {
+    auto write_lane = [](u32 vdst, u32 sgpr, u32 lane) {
+        GcnInst wl = Make("V_WRITELANE_B32", Encoding::VOP3, InstCategory::VectorALU);
+        Src(wl, 0, OperandField::ScalarGPR, sgpr);
+        Src(wl, 1, OperandField::ConstZero, 0);
+        wl.src[1].code = 128 + lane; // inline constant lane
+        Dst(wl, 0, OperandField::VectorGPR, vdst);
+        return wl;
+    };
+    auto read_lane = [](u32 sdst, u32 vsrc, u32 lane) {
+        GcnInst rl = Make("V_READLANE_B32", Encoding::VOP3, InstCategory::VectorALU);
+        Src(rl, 0, OperandField::VectorGPR, vsrc);
+        Src(rl, 1, OperandField::ConstZero, 0);
+        rl.src[1].code = 128 + lane;
+        Dst(rl, 0, OperandField::ScalarGPR, sdst);
+        return rl;
+    };
+    const GcnInst end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+
+    // 1. Branching (Phi) between V_WRITELANE_B32 and V_READLANE_B32.
+    {
+        std::vector<GcnInst> insts;
+        for (u32 i = 0; i < 4; ++i) {
+            insts.push_back(write_lane(0, 8 + i, i));
+        }
+        insts.push_back(Branch("S_CBRANCH_SCC0", 2));
+        // Fallthrough block writes a different lane (lane 4), forcing a Phi at merge.
+        insts.push_back(write_lane(0, 12, 4));
+        for (u32 i = 0; i < 4; ++i) {
+            insts.push_back(read_lane(16 + i, 0, i));
+        }
+        GcnInst sample = Make("IMAGE_SAMPLE", Encoding::MIMG, InstCategory::VectorMemory);
+        sample.control.mimg.dmask = 0xF;
+        Src(sample, 0, OperandField::VectorGPR, 2);
+        Src(sample, 2, OperandField::ScalarGPR, 4);  // T#
+        Src(sample, 3, OperandField::ScalarGPR, 4);  // S# = s16..s19
+        Dst(sample, 0, OperandField::VectorGPR, 4);
+        insts.push_back(sample);
+        insts.push_back(end);
+
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            const Plan::Plan plan = BuildPlanCompat(ir);
+            Expect(plan.dynamic.empty(), "TraceLane through Phi resolves S# without dynamic");
+        }
+    }
+
+    // 2. Loop Phi cycle between V_WRITELANE_B32 and V_READLANE_B32.
+    {
+        std::vector<GcnInst> insts;
+        for (u32 i = 0; i < 4; ++i) {
+            insts.push_back(write_lane(0, 8 + i, i));
+        }
+        // Loop header (index 4): writes lane 4, branches back to itself (offset -1).
+        insts.push_back(write_lane(0, 12, 4));
+        insts.push_back(Branch("S_CBRANCH_SCC0", -1));
+        for (u32 i = 0; i < 4; ++i) {
+            insts.push_back(read_lane(16 + i, 0, i));
+        }
+        GcnInst sample = Make("IMAGE_SAMPLE", Encoding::MIMG, InstCategory::VectorMemory);
+        sample.control.mimg.dmask = 0xF;
+        Src(sample, 0, OperandField::VectorGPR, 2);
+        Src(sample, 2, OperandField::ScalarGPR, 4);
+        Src(sample, 3, OperandField::ScalarGPR, 4);
+        Dst(sample, 0, OperandField::VectorGPR, 4);
+        insts.push_back(sample);
+        insts.push_back(end);
+
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            const Plan::Plan plan = BuildPlanCompat(ir);
+            Expect(plan.dynamic.empty(), "TraceLane through cyclic Phi resolves S#");
+        }
+    }
+
+    // 3. Op::LaneSelect (V_CNDMASK_B32) between two identical WriteLane chains.
+    {
+        std::vector<GcnInst> insts;
+        for (u32 i = 0; i < 4; ++i) {
+            insts.push_back(write_lane(0, 8 + i, i));
+            insts.push_back(write_lane(1, 8 + i, i));
+        }
+        GcnInst cnd = Make("V_CNDMASK_B32", Encoding::VOP2, InstCategory::VectorALU);
+        Src(cnd, 0, OperandField::VectorGPR, 0);
+        Src(cnd, 1, OperandField::VectorGPR, 1);
+        Src(cnd, 2, OperandField::VccLo, 0, ScalarType::Uint64);
+        Dst(cnd, 0, OperandField::VectorGPR, 3);
+        insts.push_back(cnd);
+        for (u32 i = 0; i < 4; ++i) {
+            insts.push_back(read_lane(16 + i, 3, i));
+        }
+        GcnInst sample = Make("IMAGE_SAMPLE", Encoding::MIMG, InstCategory::VectorMemory);
+        sample.control.mimg.dmask = 0xF;
+        Src(sample, 0, OperandField::VectorGPR, 2);
+        Src(sample, 2, OperandField::ScalarGPR, 4);
+        Src(sample, 3, OperandField::ScalarGPR, 4);
+        Dst(sample, 0, OperandField::VectorGPR, 4);
+        insts.push_back(sample);
+        insts.push_back(end);
+
+        Cfg::Program cfg;
+        Cfg::Dominators dominators;
+        Cfg::Tree tree;
+        Ir::Program ir;
+        if (BuildPipeline(insts, cfg, dominators, tree, ir)) {
+            const Plan::Plan plan = BuildPlanCompat(ir);
+            Expect(plan.dynamic.empty(), "TraceLane through LaneSelect resolves S#");
+        }
+    }
+}
+
 int main() {
     TestReadyModules();
     TestReadyRectQuad();
@@ -7460,6 +7649,8 @@ int main() {
     TestStructuredExecLoopAndSelectiveWave32();
     TestFrontEndCacheAndTranslateOptions();
     TestDeterministicOutput();
+    TestReadyUnboundedScalarLoad();
+    TestTraceLanePhiAndSelect();
     if (failures == 0) {
         std::printf("PASS: SPIR-V generation, SSA words, structured flow and refusal gates\n");
         return 0;

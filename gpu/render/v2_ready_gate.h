@@ -20,9 +20,11 @@ namespace Vulkan::V2Ready {
 bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
                std::array<u32, 16>& bytes, std::string& reason,
                std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans = nullptr,
-               bool allow_nested = false);
+               bool allow_nested = false, bool allow_unbounded = false,
+               bool* out_has_unbounded = nullptr);
 bool RootSpans(const GcnV2::Ps4Abi::IrProgram& program, u16& mask,
                std::array<u32, 16>& bytes, std::string& reason,
                std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans = nullptr,
-               bool allow_nested = false);
+               bool allow_nested = false, bool allow_unbounded = false,
+               bool* out_has_unbounded = nullptr);
 }

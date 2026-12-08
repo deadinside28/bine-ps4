@@ -14,6 +14,7 @@
 #include "shader/runtime_info.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/mem/common.h"
+#include "shader/v2/plan/ready_root_spans.h"
 #include "shader/v2/plan/wave32.h"
 
 namespace Vulkan::ShaderV2 {
@@ -580,7 +581,19 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     options.user_data_vertex = GcnV2::Spirv::IsVertexClass(stage);
     options.buffer_offsets = false;
     options.program_hash = program_hash;
-    options.ready = (stage == GcnV2::Spirv::Stage::Compute) ? nullptr : &ready_info;
+    if (stage != GcnV2::Spirv::Stage::Compute && ready_info.dynamic_bda && ready_info.flat_only) {
+        u16 mask = 0;
+        std::array<uint32_t, 16> bytes{};
+        std::string root_reason;
+        std::vector<GcnV2::Plan::ReadyNestedSrtSpanRaw> nested;
+        bool has_unbounded = false;
+        if (GcnV2::Plan::AnalyzeReadyRootSpans(front.ir, mask, bytes, root_reason, &nested,
+                                               ready_info.nested_srt, true, &has_unbounded) &&
+            has_unbounded) {
+            res.ready_info.flat_only = false;
+        }
+    }
+    options.ready = (stage == GcnV2::Spirv::Stage::Compute) ? nullptr : &res.ready_info;
 
     u32 ud_mask = 0;
     const u32 val_count = front.ir.ValueCount();

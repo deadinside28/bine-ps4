@@ -21,6 +21,7 @@ struct ReadyNestedSrtSpanRaw {
 [[nodiscard]] bool AnalyzeReadyRootSpans(
     const Ps4Abi::IrProgram& program, uint16_t& mask, std::array<uint32_t, 16>& bytes,
     std::string& reason, std::vector<ReadyNestedSrtSpanRaw>* nested_spans = nullptr,
-    bool allow_nested = false);
+    bool allow_nested = false, bool allow_unbounded = false,
+    bool* out_has_unbounded = nullptr);
 
 } // namespace GcnV2::Plan
