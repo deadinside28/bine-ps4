@@ -1442,8 +1442,22 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         (cached_fe != nullptr && cached_fe->front != nullptr)
             ? GcnV2::Translate(*cached_fe->front, stage, options)
             : GcnV2::Translate(code, stage, options);
+    if (ready != nullptr && translation.ok && effective_ready.flat_only) {
+        u16 tmp_mask = 0;
+        std::array<u32, 16> tmp_bytes{};
+        std::string tmp_reason;
+        std::vector<ReadyNestedSrtSpan> tmp_nested;
+        bool post_unbounded = false;
+        if (V2Ready::RootSpans(translation.ir, tmp_mask, tmp_bytes, tmp_reason, &tmp_nested,
+                               effective_ready.nested_srt, effective_ready.dynamic_bda,
+                               &post_unbounded) &&
+            post_unbounded) {
+            effective_ready.flat_only = false;
+            translation = GcnV2::Translate(code, stage, options);
+        }
+    }
     return FinishGenerated(info, translation, user_data_binding, vertex_info, fragment_info,
-                           buffer_offsets, multistage, ready, writable_on);
+                           buffer_offsets, multistage, options.ready, writable_on);
 }
 
 Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translation,
@@ -1521,15 +1535,9 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
                                 ready->dynamic_bda, &post_unbounded)) {
             return result;
         }
-        if (post_unbounded && effective_ready.flat_only) {
-            effective_ready.flat_only = false;
-            translation = GcnV2::Translate(code, stage, options);
-            if (!translation.ok) {
-                result.reason = translation.reason;
-                result.detail = translation.detail;
-                Note(false, result.reason);
-                return result;
-            }
+        if (post_unbounded && ready->flat_only) {
+            result.reason = "ready_srt_unbounded";
+            return result;
         }
     }
     if (ready != nullptr && ready->nested_srt) {
