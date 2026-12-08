@@ -358,7 +358,7 @@ void PipelineCache::StartGplStateFlusher() {
     });
 }
 
-void PipelineCache::RunStartupGplPrecompile() {
+void PipelineCache::RunStartupGplPrecompile(bool show_ui) {
     if (!GplManager::IsEnabledByEnv() || !gpl_manager || !gpl_manager->IsSupported() ||
         !V2Ready::Available()) {
         return;
@@ -373,6 +373,7 @@ void PipelineCache::RunStartupGplPrecompile() {
     opts.has_ready_info = true;
     opts.compile_stage_libraries = !bb_env_off("BB_SHADER_PRECOMPILE_LIBS");
     opts.compile_compute = !bb_env_off("BB_SHADER_PRECOMPILE_COMPUTE");
+    opts.show_ui = show_ui;
     opts.gpl_manager = gpl_manager.get();
     opts.device_handle =
         static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance.GetDevice())));
@@ -389,6 +390,8 @@ void PipelineCache::RunStartupGplPrecompile() {
     const bool async_libs = !bb_env_off("BB_SHADER_PRECOMPILE_ASYNC_LIBS");
 
     if (warm_hit || force_sync) {
+        opts.stop_requested = &gpl_precompile_stop;
+        gpl_precompile_stop.store(false, std::memory_order_release);
         if (populate_v2_modules) {
             opts.on_ready_module = [this](u64 pgm_hash, u32 sw_stage, u64 stage_state_hash,
                                           u32 subgroup_size, u32 ud_mask,

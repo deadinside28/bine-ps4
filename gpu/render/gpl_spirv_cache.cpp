@@ -165,7 +165,8 @@ RuntimeSpirvStore& RuntimeSpirv() {
 void GplSpirvCache::RecordRuntimeEntry(GplSpirvCacheEntry entry) {
     if (entry.spirv.empty() || entry.stage_state_hash == 0 ||
         (entry.stage != GplSpirvCacheEntry::StageFragment &&
-         entry.stage != GplSpirvCacheEntry::StageVertex)) {
+         entry.stage != GplSpirvCacheEntry::StageVertex &&
+         entry.stage != GplSpirvCacheEntry::StageCompute)) {
         return;
     }
     auto& store = RuntimeSpirv();
@@ -292,7 +293,8 @@ bool GplSpirvCache::Load(const std::filesystem::path& path, const GplStateCacheK
         offset += sizeof(GplSpirvRecordHeader);
 
         if ((rec.stage != GplSpirvCacheEntry::StageFragment &&
-             rec.stage != GplSpirvCacheEntry::StageVertex) ||
+             rec.stage != GplSpirvCacheEntry::StageVertex &&
+             rec.stage != GplSpirvCacheEntry::StageCompute) ||
             rec.spirv_bytes == 0 || (rec.spirv_bytes % sizeof(u32)) != 0 ||
             rec.spec_count > GplMaxSpecConstants) {
             LOG_WARNING(Render, "gpl_spirv_cache.bin: invalid record metadata, invalidating");

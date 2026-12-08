@@ -922,19 +922,32 @@ int main() {
 
         Spirv::ReadyInfo ready{};
         ready.page_shift = 16u;
+        ready.gpu_flat_prep = true;
         ready.typed_spec = true;
         ready.typed_hw = true;
         ready.flat_roots = true;
         ready.tsharp_index = true;
 
-        ScopedEnv bda_env{"BB_PASS_PARAMS_BDA", "1"};
-        std::vector<u32> words;
-        Spirv::Error err;
-        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr, 64u,
-                               nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 0u, false, false,
-                               nullptr, nullptr, nullptr, false, false, 0u, &ready),
-               "Ready PS FragCoord.x/y generates: " + err.reason + " " + err.detail);
-        ValidateSpirvModule(words, "Ready_PS_FragCoord_BDA");
+        {
+            ScopedEnv bda_env{"BB_PASS_PARAMS_BDA", "1"};
+            std::vector<u32> words;
+            Spirv::Error err;
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 0u, false, false,
+                                   nullptr, nullptr, nullptr, false, false, 0u, &ready),
+                   "Ready PS FragCoord.x/y (BDA=1) generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(words, "Ready_PS_FragCoord_BDA_1");
+        }
+        {
+            ScopedEnv bda_env{"BB_PASS_PARAMS_BDA", "0"};
+            std::vector<u32> words;
+            Spirv::Error err;
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 0u, false, false,
+                                   nullptr, nullptr, nullptr, false, false, 0u, &ready),
+                   "Ready PS FragCoord.x/y (BDA=0) generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(words, "Ready_PS_FragCoord_BDA_0");
+        }
     }
 
     if (failures != 0) {

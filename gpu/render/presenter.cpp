@@ -163,7 +163,7 @@ Presenter::Presenter(Frontend::WindowSDL& bine_window, BbCp::CommandProcessor* b
     if (sync_precompile && ui_precompile && can_present_ui) {
         std::atomic<bool> precompile_done{false};
         std::thread precompile_thread([this, &precompile_done] {
-            rasterizer->GetPipelineCache().RunStartupGplPrecompile();
+            rasterizer->GetPipelineCache().RunStartupGplPrecompile(true);
             precompile_done.store(true, std::memory_order_release);
         });
         while (!precompile_done.load(std::memory_order_acquire)) {
@@ -178,7 +178,7 @@ Presenter::Presenter(Frontend::WindowSDL& bine_window, BbCp::CommandProcessor* b
             precompile_thread.join();
         }
     } else {
-        rasterizer->GetPipelineCache().RunStartupGplPrecompile();
+        rasterizer->GetPipelineCache().RunStartupGplPrecompile(false);
     }
 }
 

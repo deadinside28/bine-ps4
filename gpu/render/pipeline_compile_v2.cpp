@@ -25,6 +25,7 @@
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_cache_internal.h"
+#include "render/pipeline_common.h"
 #include "render/pipeline_compile_v2_common.h"
 #include "render/pipeline_gpl.h"
 #include "render/pipeline_store.h"
@@ -38,6 +39,7 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_ready_gate.h"
+#include "shader/abi_v2/bindings.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
@@ -427,12 +429,13 @@ namespace {
 bool WarmComputePipelineInDriverCache(const Instance& instance, vk::PipelineCache cache,
                                       vk::ShaderModule mod,
                                       std::span<const ShaderV2::DescriptorBinding> descriptors,
-                                      u32 subgroup_size) {
+                                      u64 pgm_hash, u32 subgroup_size) {
     const vk::Device dev = instance.GetDevice();
     if (!dev || !mod) {
         return false;
     }
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
+    boost::container::small_vector<u32, 16> v2_tables;
     bindings.push_back({
         .binding = ShaderV2::UserDataBinding(u32(Shader::SwStage::Compute)),
         .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -442,6 +445,19 @@ bool WarmComputePipelineInDriverCache(const Instance& instance, vk::PipelineCach
     for (const auto& d : descriptors) {
         if (d.bindless) {
             continue;
+        }
+        if (d.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+            for (u32 i = 0; i < d.dwords && i < d.source.size(); ++i) {
+                if ((d.table_mask & (1u << i)) == 0) {
+                    continue;
+                }
+                const u32 table_binding = Shader::AbiV2::ConstantTableBindingForSlot(
+                    ShaderV2::StageSlot(u32(Shader::SwStage::Compute)), d.source[i]);
+                if (std::find(v2_tables.begin(), v2_tables.end(), table_binding) ==
+                    v2_tables.end()) {
+                    v2_tables.push_back(table_binding);
+                }
+            }
         }
         bindings.push_back({
             .binding = d.binding,
@@ -453,6 +469,14 @@ bool WarmComputePipelineInDriverCache(const Instance& instance, vk::PipelineCach
                           : d.kind == ShaderV2::DescriptorKind::StorageImage
                                 ? vk::DescriptorType::eStorageImage
                                 : vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        });
+    }
+    for (const u32 table_binding : v2_tables) {
+        bindings.push_back({
+            .binding = table_binding,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eCompute,
         });
@@ -482,11 +506,11 @@ bool WarmComputePipelineInDriverCache(const Instance& instance, vk::PipelineCach
     if (pl_res != vk::Result::eSuccess) {
         return false;
     }
-    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo wave_info{};
-    const void* stage_pnext = nullptr;
-    if (subgroup_size == 32 && instance.CanAutoComputeWave32(0)) {
-        wave_info.requiredSubgroupSize = 32;
-        stage_pnext = &wave_info;
+    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo* stage_pnext =
+        Pipelines::ComputeWaveSize(instance, pgm_hash);
+    if (ShaderV2::AutoWave32Enabled() && instance.CanAutoComputeWave32(pgm_hash) &&
+        subgroup_size == 32 && instance.ComputeSubgroupSize(pgm_hash) != 32) {
+        stage_pnext = &Pipelines::Wave32;
     }
     const vk::ComputePipelineCreateInfo ci{
         .stage =
@@ -529,7 +553,7 @@ int PipelineCache::StorePrecompiledComputeV2Module(
     }
     SetObjectName(dev, mod, fmt::format("cs_{:016x}_v2", pgm_hash));
     (void)WarmComputePipelineInDriverCache(instance, *pipeline_cache, mod, descriptors,
-                                           subgroup_size);
+                                           pgm_hash, subgroup_size);
     const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
                              instance.CanAutoComputeWave32(pgm_hash) && subgroup_size == 32 &&
                              instance.ComputeSubgroupSize(pgm_hash) != 32;
@@ -575,19 +599,11 @@ bool PipelineCache::WarmPrecompiledComputeSpirv(u64 pgm_hash, u64 stage_state_ha
     }
     if (mod) {
         return WarmComputePipelineInDriverCache(instance, *pipeline_cache, mod, descriptors,
-                                                subgroup_size);
+                                                pgm_hash, subgroup_size);
     }
-    const vk::Device dev = instance.GetDevice();
-    vk::UniqueShaderModule tmp_mod;
-    {
-        std::vector<u32> words(spirv.begin(), spirv.end());
-        const vk::ShaderModule raw = CompileSPV(words, dev);
-        if (!raw) {
-            return false;
-        }
-        tmp_mod = vk::UniqueShaderModule(raw, dev);
-    }
-    return WarmComputePipelineInDriverCache(instance, *pipeline_cache, *tmp_mod, {}, subgroup_size);
+    // Without the module's descriptor/table bindings in v2_modules, we cannot construct a
+    // matching VkPipelineLayout; skip driver-cache warming instead of creating an invalid layout.
+    return false;
 }
 
 const V2ProgramModule* PipelineCache::FindV2ModuleByKey(u64 key) const {

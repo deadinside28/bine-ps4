@@ -477,7 +477,9 @@ void ShaderProgressLine() {
 }
 
 void StartupPrecompileWindow() {
-    if (!Vulkan::ShaderV2::g_bb_precompile_active.load(std::memory_order_acquire)) {
+    static const bool ui_enabled =
+        !bb_env_off("BB_SHADER_PRECOMPILE_UI") && !bb_env_off("BB_SHADER_PRECOMPILE_SYNC");
+    if (!ui_enabled || !Vulkan::ShaderV2::g_bb_precompile_active.load(std::memory_order_acquire)) {
         return;
     }
     const u32 phase = Vulkan::ShaderV2::g_bb_precompile_phase.load(std::memory_order_relaxed);
@@ -959,7 +961,10 @@ bool Visible() {
         open_requested = true;
     }
     const bool shader_progress = ShaderProgressShown();
+    static const bool precompile_ui_enabled =
+        !bb_env_off("BB_SHADER_PRECOMPILE_UI") && !bb_env_off("BB_SHADER_PRECOMPILE_SYNC");
     const bool startup_precompile =
+        precompile_ui_enabled &&
         Vulkan::ShaderV2::g_bb_precompile_active.load(std::memory_order_acquire);
     // BB_MENU_KEYS_FILE is a scripted test: its tokens are read in Render(), so the overlay must
     // be rendered even while everything is closed (the token is what opens the window).

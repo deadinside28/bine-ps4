@@ -239,7 +239,7 @@ public:
         WarmUp();
         StartShaderImport();
     }
-    void RunStartupGplPrecompile();
+    void RunStartupGplPrecompile(bool show_ui = false);
 
     [[nodiscard]] GplManager* Gpl() noexcept {
         return gpl_manager.get();

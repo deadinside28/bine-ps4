@@ -494,21 +494,30 @@ void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
     ps.spec_values[0] = 99u;
     ps.spirv = {0x07230203u, 0x00010500u, 3u, 4u, 5u};
 
+    GplSpirvCacheEntry cs{};
+    cs.stage = GplSpirvCacheEntry::StageCompute;
+    cs.pgm_hash = 0x5555ULL;
+    cs.stage_state_hash = 0x6666ULL;
+    cs.subgroup_size = 64;
+    cs.spirv = {0x07230203u, 0x00010500u, 6u, 7u, 8u, 9u};
+
     // Include a duplicate of vs to test deduplication
-    const std::vector<GplSpirvCacheEntry> to_save{vs, ps, vs};
+    const std::vector<GplSpirvCacheEntry> to_save{vs, ps, cs, vs};
     Expect(GplSpirvCache::Save(spirv_path, key, to_save), "GplSpirvCache::Save succeeds");
     Expect(GplSpirvCache::IsHeaderValid(spirv_path, key), "IsHeaderValid true for matching key");
 
     std::vector<GplSpirvCacheEntry> loaded;
     Expect(GplSpirvCache::Load(spirv_path, key, loaded), "GplSpirvCache::Load succeeds");
-    ExpectEq(loaded.size(), 2, "Deduplicated entry count == 2");
-    if (loaded.size() == 2) {
+    ExpectEq(loaded.size(), 3, "Deduplicated entry count == 3");
+    if (loaded.size() == 3) {
         ExpectEq(loaded[0].stage, GplSpirvCacheEntry::StageVertex, "Loaded VS stage");
         ExpectEq(loaded[0].spirv.size(), 4, "Loaded VS spirv size");
         ExpectEq(loaded[1].stage, GplSpirvCacheEntry::StageFragment, "Loaded PS stage");
         Expect(loaded[1].sample_shading_enable, "Loaded PS sample_shading_enable");
         Expect(loaded[1].has_spec_constants && loaded[1].spec_values[0] == 99u,
                "Loaded PS spec_values preserved");
+        ExpectEq(loaded[2].stage, GplSpirvCacheEntry::StageCompute, "Loaded CS stage");
+        ExpectEq(loaded[2].spirv.size(), 6, "Loaded CS spirv size");
     }
 
     auto bad_stamp = key;

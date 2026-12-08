@@ -354,6 +354,10 @@ void PrecompileKnownPipelines(const PrecompileOptions& options, const GplStateCa
         return it->second->spirv.data();
     };
 
+    g_bb_precompile_phase.store(3u, std::memory_order_relaxed);
+    g_bb_precompile_done.store(0u, std::memory_order_relaxed);
+    g_bb_precompile_total.store(0u, std::memory_order_relaxed);
+
     const auto t_link = std::chrono::steady_clock::now();
     volatile int32_t stop_val = StopRequested(options) ? 1 : 0;
     uint64_t loaded = 0;
@@ -363,6 +367,8 @@ void PrecompileKnownPipelines(const PrecompileOptions& options, const GplStateCa
         options.pipeline_cache_handle, cache_key.v2_module_version, cache_key.translator_hash,
         cache_key.ready_flags, cache_key.game_scan_fingerprint, num_threads, &stop_val, lookup_fn,
         &index, &loaded, &skipped);
+    g_bb_precompile_total.store(static_cast<u32>(loaded), std::memory_order_relaxed);
+    g_bb_precompile_done.store(static_cast<u32>(compiled + skipped), std::memory_order_relaxed);
     stats.link_opt_ms = BbTime::MillisecondsSince(t_link);
     stats.gpl_pipelines_loaded = loaded;
     stats.gpl_pipelines_compiled = compiled;
@@ -458,16 +464,21 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     const auto t_start = std::chrono::steady_clock::now();
 
     struct PrecompileActiveGuard {
-        PrecompileActiveGuard() {
+        bool active = false;
+        explicit PrecompileActiveGuard(bool show_ui) : active(show_ui) {
             g_bb_precompile_phase.store(1u, std::memory_order_relaxed);
             g_bb_precompile_done.store(0u, std::memory_order_relaxed);
             g_bb_precompile_total.store(0u, std::memory_order_relaxed);
-            g_bb_precompile_active.store(true, std::memory_order_release);
+            if (active) {
+                g_bb_precompile_active.store(true, std::memory_order_release);
+            }
         }
         ~PrecompileActiveGuard() {
-            g_bb_precompile_active.store(false, std::memory_order_release);
+            if (active) {
+                g_bb_precompile_active.store(false, std::memory_order_release);
+            }
         }
-    } active_guard;
+    } active_guard(options.show_ui);
 
     if (StopRequested(options)) {
         stats.stopped = true;
@@ -540,9 +551,6 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 static_cast<u32>(cached_spirv.size()));
 
             // Link known full pipelines with LTO first so gameplay hits optimized pipelines.
-            g_bb_precompile_phase.store(3u, std::memory_order_relaxed);
-            g_bb_precompile_done.store(0u, std::memory_order_relaxed);
-            g_bb_precompile_total.store(0u, std::memory_order_relaxed);
             PrecompileKnownPipelines(options, cache_key, cached_spirv, num_threads, stats);
 
             // The old full sync precompile also built a stage library for every cached module.
@@ -562,6 +570,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 std::atomic<size_t> done_index{0};
                 std::atomic<u64> pre_raster_compiled{0};
                 std::atomic<u64> fragment_shader_compiled{0};
+                std::atomic<u64> compute_compiled{0};
                 std::atomic<bool> stopped{false};
 
                 auto warm_worker = [&] {
@@ -580,7 +589,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             if (options.compile_compute && options.on_compute_warm &&
                                 options.on_compute_warm(e.pgm_hash, e.stage_state_hash,
                                                         e.subgroup_size, e.spirv)) {
-                                // Counted below via compute_compiled if needed.
+                                compute_compiled.fetch_add(1, std::memory_order_relaxed);
                             }
                         } else {
                             const auto stage = (e.stage == SpirvCacheItem::StageVertex)
@@ -601,8 +610,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             }
                         }
                         const size_t done = done_index.fetch_add(1, std::memory_order_relaxed) + 1;
-                        g_bb_precompile_done.store(static_cast<u32>(done),
-                                                   std::memory_order_relaxed);
+                        g_bb_precompile_done.fetch_add(1u, std::memory_order_relaxed);
                         if (done % 500 == 0 || done == cached_spirv.size()) {
                             const unsigned pct =
                                 static_cast<unsigned>((done * 100) / cached_spirv.size());
@@ -629,6 +637,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 stats.pre_raster_compiled = pre_raster_compiled.load(std::memory_order_relaxed);
                 stats.fragment_shader_compiled =
                     fragment_shader_compiled.load(std::memory_order_relaxed);
+                stats.compute_compiled = compute_compiled.load(std::memory_order_relaxed);
                 stats.stopped = stopped.load(std::memory_order_relaxed);
             } else {
                 if (options.compile_compute && options.on_compute_warm) {
@@ -784,7 +793,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             u32 canonical_sg = 0;
             if (prog.stage == GcnV2::Spirv::Stage::Vertex ||
                 prog.stage == GcnV2::Spirv::Stage::Fragment ||
-                prog.stage == GcnV2::Spirv::Stage::Compute) {
+                (prog.stage == GcnV2::Spirv::Stage::Compute && options.compile_compute)) {
                 CanonicalStageCompileResult res = TryCompileCanonicalStageSpirv(
                     *cached, profile, ready_info,
                     prog.has_compute_num_thread ? std::optional{prog.compute_num_thread}
@@ -1085,7 +1094,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 }
             }
             const size_t done = done_index.fetch_add(1, std::memory_order_relaxed) + 1;
-            g_bb_precompile_done.store(static_cast<u32>(done), std::memory_order_relaxed);
+            g_bb_precompile_done.fetch_add(1u, std::memory_order_relaxed);
             if (done % 500 == 0 || done == scanned_programs.size()) {
                 const unsigned pct =
                     static_cast<unsigned>((done * 100) / scanned_programs.size());

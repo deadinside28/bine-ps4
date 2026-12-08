@@ -86,6 +86,9 @@ struct PrecompileOptions {
     /// When true (BB_SHADER_PRECOMPILE_COMPUTE=1, default), precompiles compute SPIR-V and
     /// warms VkPipelineCache / V2 compute modules before gameplay.
     bool compile_compute = true;
+    /// When true, updates `g_bb_precompile_active` so the synchronous startup overlay renders.
+    /// Must remain false for background/async precompilation or when BB_SHADER_PRECOMPILE_UI=0.
+    bool show_ui = false;
     /// Optional callback invoked for each translated Ready VS/PS stage (canonical + gpl_states.bin)
     /// so the host PipelineCache can validate, populate `v2_modules`, and save to `BlobStore`.
     /// Returns 1 if inserted, 0 if already cached, -1 if refused/invalid.
