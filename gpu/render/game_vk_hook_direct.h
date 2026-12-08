@@ -138,6 +138,7 @@ struct HookDirectStateView {
     std::array<u64, 2>* dirty_lines = nullptr;
     u64* non_program_static_version = nullptr;
     u8* shader_reg_override_mask = nullptr;
+    u64* pass_scale_version = nullptr;
 };
 
 /// Exact PM4 packet byte sizes matching `gnm_commands.cpp` and `libSceGnm` (`0` when invalid/variable).

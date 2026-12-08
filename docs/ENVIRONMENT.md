@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (641)
+## Tuning (642)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -471,6 +471,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PASS_RECORD_STREAM` | =1 (default off, with BB_PASS_RECORD_WORKERS): the admission pool publishes the pass stream of the front submission in prefixes as its draws' verdicts arrive, outside its own lock, instead of holding the whole submission and its record work until the fold closes it; stage A waits for the draw's own decided bit (its pass's close) rather than for the whole submission's done signal, within the same 3 ms per-submission budget. =0: the one-shot flush at the submission's end |
 | `BB_PASS_RECORD_VSHARP` | =1 (default off, with BB_PASS_RECORD_SKIP=1): the fold snapshots every replayed draw's vertex V#s while the draw's admission slot is still the draw's, and the replay installs them as its packet V#s: a pool worker never reads the game's SRT tables after the ring was reused (issue #44). A draw whose vertex attributes cannot be read or do not hash to the admission's ReadyFetchSpec is not certified; a pulled vertex module needs no snapshot |
 | `BB_PASS_RECORD_WORKERS` | =1 (default off, with BB_V2_READY_ADMIT_WORKERS and BB_PASS_RECORD_DECIDE/SKIP): the fold hands the pass stream of a submission to the admission pool instead of publishing it on the fold thread: events and draws wait in submission order and the pool publishes them, with each draw's admission bit, right before it signals the submission done. Without it ADMIT_WORKERS keeps its verdicts off the fold whenever a pass consumer is installed |
+| `BB_PASS_SCALE_MEMO_V2` | =0/1 (default 1): key EffectivePassScale per-thread memo on dedicated DcbStream::pass_scale_version instead of full seed_version/dynamic_version so blend/depth/stencil/scissor changes keep memo hits inside a pass; =0 uses legacy seed+dynamic version key |
 | `BB_PASS_SCALE_SLICED_FIX` | =0/1 (default 1): publish stable scene guest dimensions and colour RT addresses in PassEnv and infer unknown target dimensions on sliced DCBs from viewport/scissor and PS/colour output so shadow and offscreen passes resolve 1:1 scale instead of inheriting stale scene scale; =0 disables |
 | `BB_PASS_WORKERS` | =N (default 0 off; needs BB_PASS_MT=1): persistent pass worker pool that validates each pass's guest-memory slices off the draw thread and lets stage B skip the trap-page walk of a ChunkEpoch re-check; 1 = min(4, max(2, hw_threads/4)) threads, N >= 2 = N threads, at most 8 (docs/PASS_MT.md) |
 | `BB_PENDING_DEDUP` | =1: repeated pending notes of one packet by the single writer are raised once |

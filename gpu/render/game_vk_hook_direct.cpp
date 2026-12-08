@@ -173,6 +173,9 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
                 if (info.InSnapshot()) {
                     dst.written_snapshot_words.push_back(bit);
                     ++dst.seed_version;
+    if (dst.pass_scale_version != nullptr) {
+        ++*dst.pass_scale_version;
+    }
                     if (info.HasStaticMask() && StaticSeedWordMask(bit) != 0) {
                         ++dst.static_regs_version;
                         if (dst.non_program_static_version != nullptr) {
@@ -218,6 +221,9 @@ void MarkKnownView(HookDirectStateView& dst, u32 word, u32 count,
         if (!was_known && in_snap) {
             dst.written_snapshot_words.push_back(bit);
             ++dst.seed_version;
+    if (dst.pass_scale_version != nullptr) {
+        ++*dst.pass_scale_version;
+    }
             if (is_static) {
                 ++dst.static_regs_version;
                 if (dst.non_program_static_version != nullptr) {
@@ -419,7 +425,13 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
                 dst.shadow.CompactData()[single_c_first] == values[0]) {
                 SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
                 if (delta != nullptr) {
-                    delta->RecordWrite(first_word, values[0], true);
+                    if (SpanDeltaCompactEnabled() && SpanDeltaBitsetV2Enabled() &&
+                        first_word != BbCp::Reg::VgtDmaBaseHi &&
+                        first_word != BbCp::Reg::CpStrmoutCntl) [[likely]] {
+                        delta->RecordCompactSingleFast(single_c_first, values[0]);
+                    } else {
+                        delta->RecordWrite(first_word, values[0], true);
+                    }
                     if (kRegDirtyInfoTable.entries[single_c_first].IsTargetHint()) {
                         delta->NoteTargetHintReg();
                     }
@@ -461,6 +473,7 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         bool static_reg_changed = false;
         bool non_prog_static_changed = false;
         bool dynamic_reg_changed = false;
+        bool pass_scale_changed = false;
         u32 local_dirty = 0u;
         u16 local_vs_ud = 0u;
         u16 local_ps_ud = 0u;
@@ -468,6 +481,15 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
         const bool fast_subpage_idx =
             hotpath_opt && same_subpage && single_c_base >= Gcn::kCompactShGfxBase;
+        const bool hoist_delta =
+            delta != nullptr && fast_subpage_idx && SpanDeltaCompactEnabled() &&
+            SpanDeltaBitsetV2Enabled() && count <= 64u &&
+            ((single_c_first & 63u) + count <= 64u) &&
+            !(first_word <= BbCp::Reg::VgtDmaBaseHi &&
+              first_word + count > BbCp::Reg::VgtDmaBaseHi) &&
+            !(first_word <= BbCp::Reg::CpStrmoutCntl &&
+              first_word + count > BbCp::Reg::CpStrmoutCntl);
+        bool saw_target_hint = false;
         u32 mod_c_min = ~0u;
         u32 mod_c_max = 0u;
         for (u32 i = 0; i < count; ++i) {
@@ -611,11 +633,26 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
                     seed_changed = true;
                 }
             }
-            if (delta != nullptr) {
+            if ((!was_known || val_changed) &&
+                (word == 0xA08Eu || word == 0xA202u || word == 0xA204u || word == 0xA206u ||
+                 (word >= 0xA10Fu && word <= 0xA114u))) {
+                pass_scale_changed = true;
+            }
+            if (hoist_delta) {
+                if (info.IsTargetHint()) {
+                    saw_target_hint = true;
+                }
+            } else if (delta != nullptr) {
                 delta->RecordWrite(word, new_val, true);
                 if (info.IsTargetHint()) {
                     delta->NoteTargetHintReg();
                 }
+            }
+        }
+        if (hoist_delta) {
+            delta->RecordCompactRangeFast(single_c_first, values, count);
+            if (saw_target_hint) {
+                delta->NoteTargetHintReg();
             }
         }
         if (hotpath_opt && fast_subpage_idx && mod_c_min <= mod_c_max &&
@@ -626,6 +663,10 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         }
         if (seed_changed) {
             ++dst.seed_version;
+        }
+        if ((pass_scale_changed || (local_dirty & DirtyFlags::kPassTargets) != 0u) &&
+            dst.pass_scale_version != nullptr) {
+            ++*dst.pass_scale_version;
         }
         if (static_reg_changed) {
             ++dst.static_regs_version;
@@ -699,6 +740,9 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
     }
     if (seed_changed) {
         ++dst.seed_version;
+        if (dst.pass_scale_version != nullptr) {
+            ++*dst.pass_scale_version;
+        }
     }
     if (static_reg_changed) {
         ++dst.static_regs_version;
@@ -1770,6 +1814,9 @@ void ApplyHookClearState(HookDirectStateView& dst) noexcept {
     }
     dst.clear_state_seen = true;
     ++dst.seed_version;
+    if (dst.pass_scale_version != nullptr) {
+        ++*dst.pass_scale_version;
+    }
     ++dst.static_regs_version;
     if (dst.non_program_static_version != nullptr) {
         ++*dst.non_program_static_version;

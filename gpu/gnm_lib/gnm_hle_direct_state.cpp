@@ -315,17 +315,23 @@ inline void ApplyAllStateWrites(const GnmHleDirectState& st, CompactRegs& target
 
 } // namespace
 
-bool GnmHleDirectRegsEnabled() noexcept {
+std::atomic<int> g_gnm_hle_direct_regs_fast{-1};
+
+bool InitGnmHleDirectRegsSlow() noexcept {
     const int ov = g_enabled_override.load(std::memory_order_relaxed);
     if (ov >= 0) [[unlikely]] {
+        g_gnm_hle_direct_regs_fast.store(ov != 0 ? 1 : 0, std::memory_order_relaxed);
         return ov != 0;
     }
     static const bool enabled = bb_env_on("BB_GNM_HLE_DIRECT_REGS");
+    g_gnm_hle_direct_regs_fast.store(enabled ? 1 : 0, std::memory_order_relaxed);
     return enabled;
 }
 
 void SetGnmHleDirectRegsForTest(int override_mode) noexcept {
     g_enabled_override.store(override_mode, std::memory_order_relaxed);
+    g_gnm_hle_direct_regs_fast.store(override_mode < 0 ? -1 : (override_mode != 0 ? 1 : 0),
+                                     std::memory_order_relaxed);
 }
 
 void GnmHleDirectState::ApplyRegWriteToCompactRegs(CompactRegs& target_regs, RegWrite w) noexcept {
