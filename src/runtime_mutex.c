@@ -53,6 +53,15 @@ static void init_failed(const char *step, int e, int type) {
         fprintf(stderr, "Runtime: scePthreadMutexInit refused at %s: host error %d (type %d, %zu made so far)\n",
                 step, e, type, created);
 }
+static int adaptive_mutex_state = -1;
+static inline int adaptive_mutex_enabled(void) {
+    int v = __atomic_load_n(&adaptive_mutex_state, __ATOMIC_RELAXED);
+    if (__builtin_expect(v >= 0, 1)) return v;
+    const char *e = getenv("BB_RUNTIME_ADAPTIVE_MUTEX");
+    v = !(e && e[0] == '0' && e[1] == '\0');
+    __atomic_store_n(&adaptive_mutex_state, v, __ATOMIC_RELAXED);
+    return v;
+}
 static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *name) {
     (void)name;
     if (!out || (attr && !*attr)) return orbis_error(EINVAL);
@@ -63,7 +72,10 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     pthread_mutexattr_t native_attr;
     int e = pthread_mutexattr_init(&native_attr);
     if (e) { init_failed("pthread_mutexattr_init", e, type); free(mutex); return orbis_error(e); }
-    int native_type = type == 2 ? PTHREAD_MUTEX_RECURSIVE : type == 3 ? PTHREAD_MUTEX_NORMAL : PTHREAD_MUTEX_ERRORCHECK;
+    const int use_adaptive = adaptive_mutex_enabled();
+    int native_type = type == 2 ? PTHREAD_MUTEX_RECURSIVE
+                    : (type == 3 || type == 4) ? (use_adaptive ? PTHREAD_MUTEX_ADAPTIVE_NP : PTHREAD_MUTEX_NORMAL)
+                    : PTHREAD_MUTEX_ERRORCHECK;
     e = pthread_mutexattr_settype(&native_attr, native_type);
     if (e) init_failed("pthread_mutexattr_settype", e, type);
     if (!e && (e = pthread_mutex_init(&mutex->native, &native_attr))) init_failed("pthread_mutex_init", e, type);
@@ -92,6 +104,15 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     int r = pthread_mutex_trylock(&(*mutex)->native);
+    if (r == EBUSY && adaptive_mutex_enabled()) {
+        for (int spin = 0; spin < 24; ++spin) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+            r = pthread_mutex_trylock(&(*mutex)->native);
+            if (r != EBUSY) break;
+        }
+    }
     if (r == EBUSY) { /* contended: timed for the wait profile */
         if (runtime_wait_stats_enabled()) {
             const uint64_t start = runtime_wait_clock();
