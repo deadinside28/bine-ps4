@@ -2361,6 +2361,10 @@ void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
     GpuPrepNoteImageDeleted();
     s.image_refs.erase(found);
     s.image_uids.erase(image_id.index);
+    static const bool gc_fix = !bb_env_off("BB_V2_READY_GC_FIX");
+    if (gc_fix) {
+        BbResources::ReadyValues::NoteImageWritten(image_id.index);
+    }
     SetRegBitLocked(s, image_id.index, false);
     s.registered_image_count.store(u32(s.image_refs.size()), std::memory_order_release);
     // BB_V2_READY_TSHARP_INDEX: the GPU entries above are cleared without an epoch change, so

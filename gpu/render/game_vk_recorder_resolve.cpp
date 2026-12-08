@@ -1095,6 +1095,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             return WitnessCheck::Unresolved;
         }
         if (resource.kind == u8(ShaderV2::DescriptorKind::SampledImage)) {
+            static const bool gc_fix = !bb_env_off("BB_V2_READY_GC_FIX");
             ResCache::ImageKey cache_key{};
             if (res_cache != nullptr) {
                 cache_key = {dwords, expected_spec_key, resource.usage,
@@ -1105,12 +1106,15 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                 u64 cached_gen = 0;
                 u16 cached_slot = Shader::AbiV2::ReadyNoIndex;
                 if (res_cache->LookupImage(cache_key, res_epoch, cached_seq, cached_null,
-                                           out_tags != nullptr ? &cached_tag : nullptr,
+                                           &cached_tag,
                                            out_tags != nullptr ? &cached_gen : nullptr,
                                            host_indices != nullptr ? &cached_slot : nullptr) &&
                     (host_indices == nullptr || cached_null ||
                      cached_slot != Shader::AbiV2::ReadyNoIndex)) {
                     if (!cached_null) {
+                        if (gc_fix && cached_tag != 0) {
+                            V2Ready::NoteImageTagUsed(cached_tag);
+                        }
                         if (out_tags != nullptr && cached_tag != 0) {
                             out_tags->Add(cached_tag, cached_gen);
                         }
@@ -1170,6 +1174,9 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                         host_indices->has_pending = true;
                     }
                     set_host_slot(false, resource.ordinal, memo_slot);
+                }
+                if (gc_fix && lookup.value.memo.image_tag != 0) {
+                    V2Ready::NoteImageTagUsed(lookup.value.memo.image_tag);
                 }
                 if (out_tags != nullptr && lookup.value.memo.image_tag != 0) {
                     out_tags->Add(lookup.value.memo.image_tag, lookup.value.memo.image_gen);
@@ -1448,6 +1455,12 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
             required_seq = std::max(required_seq, e.required_seq);
             if (host_indices != nullptr) {
                 *host_indices = e.host_indices;
+            }
+            static const bool gc_fix = !bb_env_off("BB_V2_READY_GC_FIX");
+            if (gc_fix) {
+                for (u8 i = 0; i < e.res_tags.count; ++i) {
+                    V2Ready::NoteImageTagUsed(e.res_tags.tags[i]);
+                }
             }
             if (out_tags != nullptr) {
                 *out_tags = e.res_tags;

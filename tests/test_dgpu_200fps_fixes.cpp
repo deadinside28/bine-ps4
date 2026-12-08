@@ -9,10 +9,12 @@
 #ifndef BINE_DGPU_STANDALONE_TEST
 #include "buffers/buffer_cache.h"
 #include "platforms/ps4/resources/ready_value_epoch.h"
+#include "render/game_vk_caches.h"
 #include "render/game_vk_recorder.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
 #include "render/worker_command_stream.h"
+#include "shim/bbport_toggles.h"
 #include "textures/image.h"
 #include "textures/image_view.h"
 #endif
@@ -244,6 +246,40 @@ int main() {
     setenv("BB_GAME_VK_INDIRECT_BARRIER_FIX", "1", 1);
     assert(!bb_env_off("BB_GAME_VK_INDIRECT_BARRIER_FIX"));
     unsetenv("BB_GAME_VK_INDIRECT_BARRIER_FIX");
+
+    // BB_V2_READY_GC_FIX: default 1 (on), =0 disables; NoteImageDeleted(id, /*idle_gc=*/true)
+    // bumps ReadyValues::ImageWriteGen(id.index) and invalidates DrawResTags::StillValid()
+    // surgically without bumping global V2Ready epochs, and NoteImageTagUsed updates LRU.
+    unsetenv("BB_V2_READY_GC_FIX");
+    assert(!bb_env_off("BB_V2_READY_GC_FIX"));
+    {
+        Vulkan::GameVkDirect::DrawResTags tags{};
+        tags.Add(r2.image_tag, r2.image_gen);
+        assert(tags.StillValid());
+
+        const std::uint64_t g6_before_del =
+            BbResources::ReadyValues::ImageWriteGen(img6.index + 1u);
+        const std::uint64_t inv_ep_before = Vulkan::V2Ready::InvalidationEpoch();
+        const std::uint32_t cur_ep_before = Vulkan::V2Ready::CurrentEpoch();
+
+        Vulkan::V2Ready::NoteImageDeleted(img5, /*idle_gc=*/true);
+
+        assert(BbResources::ReadyValues::ImageWriteGen(img5.index + 1u) > r2.image_gen);
+        assert(!tags.StillValid());
+        assert(BbResources::ReadyValues::ImageWriteGen(img6.index + 1u) == g6_before_del);
+        assert(Vulkan::V2Ready::InvalidationEpoch() == inv_ep_before);
+        assert(Vulkan::V2Ready::CurrentEpoch() == cur_ep_before);
+
+        const std::uint32_t saved_sec =
+            BbStats::coarse_second.load(std::memory_order_relaxed);
+        BbStats::coarse_second.store(100u, std::memory_order_relaxed);
+        Vulkan::V2Ready::NoteImageDeleted(img6, /*idle_gc=*/true);
+        assert(!Vulkan::V2Ready::IsImageUsedWithinSeconds(img6, 100ull, 20ull));
+        Vulkan::V2Ready::NoteImageTagUsed(img6.index + 1u);
+        assert(Vulkan::V2Ready::IsImageUsedWithinSeconds(img6, 105ull, 20ull));
+        assert(!Vulkan::V2Ready::IsImageUsedWithinSeconds(img6, 125ull, 20ull));
+        BbStats::coarse_second.store(saved_sec, std::memory_order_relaxed);
+    }
 #endif
     std::printf("[PASS] dgpu-200fps-fixes-test: all coherence, ready_tick, and env checks passed\n");
     return 0;
