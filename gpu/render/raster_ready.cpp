@@ -1223,6 +1223,10 @@ u32 Rasterizer::PublishReadyResources() {
                        upscaler->RedirectSampled(image_id, *resolved_view_info, v, l);
             });
 
+        static const bool display_redirect_no_rebind =
+            !bb_env_off("BB_DISPLAY_REDIRECT_NO_REBIND_BUMP");
+        const bool suppress_rebind_gen =
+            display_redirect_no_rebind && upscaler != nullptr && upscaler->IsUiColor(image_id);
         const bool external_view = choice.overridden;
         const VideoCore::ImageViewId bound_view_id =
             (!view_memo.view_id && V2Ready::PartialTexFixEnabled()) ? view.self_id
@@ -1230,7 +1234,7 @@ u32 Rasterizer::PublishReadyResources() {
         const u64 img_uid = image.image_uid;
         if (!choice.view || (!external_view && !bound_view_id)) {
             V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true,
-                                   img_uid);
+                                   img_uid, suppress_rebind_gen);
             if (requeue_written_target) {
                 V2Ready::NoteWrittenTarget(image_id, img_uid);
             }
@@ -1244,14 +1248,14 @@ u32 Rasterizer::PublishReadyResources() {
                                          choice.layout, &created);
         if (bindless_index == Bindless::InvalidIndex) {
             V2Ready::RegisterImage(slot.tsharp, slot.spec_key, 0, image_id, written_target, true,
-                                   img_uid);
+                                   img_uid, suppress_rebind_gen);
             if (requeue_written_target) {
                 V2Ready::NoteWrittenTarget(image_id, img_uid);
             }
             return;
         }
         V2Ready::RegisterImage(slot.tsharp, slot.spec_key, bindless_index, image_id, written_target,
-                               false, img_uid);
+                               false, img_uid, suppress_rebind_gen);
         if (requeue_written_target) {
             V2Ready::NoteWrittenTarget(image_id, img_uid);
         }

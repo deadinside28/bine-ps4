@@ -78,8 +78,8 @@ struct GnmHleExtentHint {
         const u32 unpadded_w = raw_size & 0xFFFFu;
         const u32 unpadded_h = raw_size >> 16;
         if (unpadded_w != 0u && unpadded_h != 0u && unpadded_w <= tile_w &&
-            unpadded_h <= tile_h && (tile_w - unpadded_w) < 128u &&
-            (tile_h - unpadded_h) < 128u) {
+            unpadded_h <= tile_h && unpadded_w * 2u > tile_w &&
+            unpadded_h * 2u > tile_h) {
             return raw_size;
         }
     }

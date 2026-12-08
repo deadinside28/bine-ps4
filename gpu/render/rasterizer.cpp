@@ -2293,6 +2293,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         return true;
     };
+    // Avoid mutating V2Ready::shadow_images (and bumping global image_rebind_gen twice per frame)
+    // when the single display pass redirects ui_color to the upscaled ui_image.
+    static const bool display_redirect_no_rebind =
+        !bb_env_off("BB_DISPLAY_REDIRECT_NO_REBIND_BUMP");
+    if (display_redirect_no_rebind && pipeline->UsesReady() && display_pass &&
+        upscaler != nullptr && upscaler->DisplayRedirectActive()) {
+        (void)use_non_ready_twin();
+    }
     // The light path's pass certified this draw (pass_light.h): its admission, publication and
     // mip-bias state were checked just before the record, and the capture says the pass began.
     if (pipeline->UsesReady() && !PassLight::Active()) {

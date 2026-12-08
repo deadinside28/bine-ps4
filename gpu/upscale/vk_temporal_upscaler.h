@@ -76,6 +76,9 @@ public:
     [[nodiscard]] bool Enabled() const noexcept {
         return (fast_state_word_.load(std::memory_order_relaxed) & kFastEnabled) != 0;
     }
+    [[nodiscard]] bool DisplayRedirectActive() const noexcept {
+        return (fast_state_word_.load(std::memory_order_relaxed) & kFastDisplayRedirect) != 0;
+    }
     /// Available and switched on (menu setting, toggle 1 << 24).
     [[nodiscard]] bool Active() const noexcept {
         return (fast_state_word_.load(std::memory_order_relaxed) & kFastActive) != 0 && !failed;
