@@ -242,13 +242,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                     static_cast<unsigned long long>(key),
                     static_cast<unsigned long long>(info.pgm_hash));
     }
-    const vk::Device device = instance.GetDevice();
-    const vk::ShaderModule module = CompileSPV(generated.spirv, device);
-    SetObjectName(device, module,
-                  fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
-    // A Ready module the game compiled is one of the stages of the full pipelines it records
-    // (`gpl_pipelines.bin`). Keep its exact SPIR-V in the small runtime delta so the next start
-    // LTO-links those pipelines without scanning the game again.
+    const u32 sw_stage = u32(info.sw_stage);
     const bool save_ready = ready && ShaderV2::ReadyModuleCacheWanted();
     if (ready && GplManager::IsEnabledByEnv() &&
         (info.sw_stage == Shader::SwStage::Vertex ||
@@ -263,32 +257,56 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         rec.spirv = save_ready ? generated.spirv : std::move(generated.spirv);
         ShaderV2::GplSpirvCache::RecordRuntimeEntry(std::move(rec));
     }
-    const u32 sw_stage = u32(info.sw_stage);
     const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
                              ShaderV2::AutoWave32StageSupported(sw_stage) &&
                              subgroup_size == 32 && profile.SubgroupSize(sw_stage) != 32;
-    // Kept for the next start; a write failure leaves the translator to run again, not the game.
-    if (!ready || save_ready) {
-        PipelineStore::V2ReadyMetadata ready_meta{};
-        if (save_ready) {
-            ready_meta.ready = true;
-            ready_meta.ready_root_mask = generated.ready_root_mask;
-            ready_meta.ready_cpu_root_mask = generated.ready_cpu_root_mask;
-            ready_meta.ready_const_only_root_mask = generated.ready_const_only_root_mask;
-            ready_meta.ready_root_bytes = generated.ready_root_bytes;
-            ready_meta.ready_nested_srts = generated.ready_nested_srts;
-            ready_meta.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
-            ready_meta.ready_force_degamma = generated.ready_force_degamma;
-            ready_meta.ready_scene_mip_bias = generated.ready_scene_mip_bias;
-            ready_meta.ready_resources = generated.ready_resources;
+    auto build_v2_module = [&](const Shader::Info& mod_info, u64 mod_stage_state,
+                               u32 mod_subgroup_size, bool mod_ready, bool mod_auto_wave32,
+                               ShaderV2::Generated& gen, bool save_module) -> V2ProgramModule {
+        const vk::Device dev = instance.GetDevice();
+        const vk::ShaderModule mod = CompileSPV(gen.spirv, dev);
+        SetObjectName(dev, mod,
+                      fmt::format("{}_v2", GetShaderName(mod_info.hw_stage, mod_info.pgm_hash)));
+        if (save_module) {
+            PipelineStore::V2ReadyMetadata ready_meta{};
+            if (mod_ready) {
+                ready_meta.ready = true;
+                ready_meta.ready_root_mask = gen.ready_root_mask;
+                ready_meta.ready_cpu_root_mask = gen.ready_cpu_root_mask;
+                ready_meta.ready_const_only_root_mask = gen.ready_const_only_root_mask;
+                ready_meta.ready_root_bytes = gen.ready_root_bytes;
+                ready_meta.ready_nested_srts = gen.ready_nested_srts;
+                ready_meta.ready_sharp_ud_mask = gen.ready_sharp_ud_mask;
+                ready_meta.ready_force_degamma = gen.ready_force_degamma;
+                ready_meta.ready_scene_mip_bias = gen.ready_scene_mip_bias;
+                ready_meta.ready_resources = gen.ready_resources;
+            }
+            PipelineStore::SaveShaderV2Module(
+                mod_info, u32(mod_info.sw_stage), mod_stage_state, std::move(gen.spirv),
+                gen.descriptors, gen.interp, gen.motion, gen.table, gen.uses_flat_ud, gen.upscale,
+                gen.table_draw_id, gen.elided_tcs_factors, mod_auto_wave32,
+                mod_ready ? &ready_meta : nullptr);
         }
-        PipelineStore::SaveShaderV2Module(info, sw_stage, stage_state,
-                                          std::move(generated.spirv), generated.descriptors,
-                                          generated.interp, generated.motion, generated.table,
-                                          generated.uses_flat_ud, generated.upscale,
-                                          generated.table_draw_id, generated.elided_tcs_factors,
-                                          auto_wave32, save_ready ? &ready_meta : nullptr);
-    }
+        V2ProgramModule compiled{mod, std::move(gen.descriptors), gen.interp,
+                                 gen.motion, gen.table, gen.uses_flat_ud,
+                                 gen.upscale};
+        compiled.table_draw_id = gen.table_draw_id;
+        compiled.ready = mod_ready;
+        compiled.stage_state = mod_stage_state;
+        compiled.ready_root_mask = gen.ready_root_mask;
+        compiled.ready_cpu_root_mask = gen.ready_cpu_root_mask;
+        compiled.ready_const_only_root_mask = gen.ready_const_only_root_mask;
+        compiled.ready_root_bytes = gen.ready_root_bytes;
+        compiled.ready_nested_srts = std::move(gen.ready_nested_srts);
+        compiled.ready_sharp_ud_mask = gen.ready_sharp_ud_mask;
+        compiled.ready_force_degamma = gen.ready_force_degamma;
+        compiled.ready_scene_mip_bias = gen.ready_scene_mip_bias;
+        compiled.ready_resources = std::move(gen.ready_resources);
+        compiled.elided_tcs_factors = gen.elided_tcs_factors;
+        compiled.subgroup_size = mod_subgroup_size;
+        compiled.auto_wave32 = mod_auto_wave32;
+        return compiled;
+    };
     // The record the module is translated from again (shader_rebuild.cpp): the code, the stage's
     // draw state and the run's switches. An injected module is not recorded: its content comes
     // from the mod's file at run time, and an injected pipeline is never saved either.
@@ -302,12 +320,80 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                          float_modes, generated.bindless, table, code,
                                          generated.table_draw_id, auto_wave32);
     }
-    V2ProgramModule compiled{module, std::move(generated.descriptors), generated.interp,
+    V2ProgramModule compiled = build_v2_module(info, stage_state, subgroup_size, ready, auto_wave32,
+                                               generated, !ready || save_ready);
+    ShaderV2::NoteModuleSubgroupSize(key, subgroup_size, auto_wave32);
+    // BB_GNM_READY_CAPTURE_KEY / BB_V2_READY_DRAW_POOL: publication is not here. Translation
+    // happens before the draw-time gates, and a variant published here could name a pulled stage
+    // the gates then refuse. PipelineCache::ReadyModule publishes the variant that passed them.
+    std::unique_lock lk{v2_mutex};
+    v2_modules.emplace(key, std::move(compiled));
+}
+
+bool PipelineCache::StorePrecompiledReadyV2Module(
+    u64 pgm_hash, u32 sw_stage, u64 stage_state_hash, u32 subgroup_size, u32 ud_mask,
+    const GcnV2::Spirv::VertexStageInfo* vertex, const GcnV2::Spirv::FragmentStageInfo* fragment,
+    const GcnV2::Spirv::ReadyInfo& ready_info, GcnV2::Translation& translation) {
+    if (!ShaderV2::Enabled() || !ShaderV2::ReadyWanted() || !translation.ok ||
+        translation.spirv.empty()) {
+        return false;
+    }
+    if (sw_stage != u32(Shader::SwStage::Vertex) && sw_stage != u32(Shader::SwStage::Fragment)) {
+        return false;
+    }
+    const u64 key = PipelineStore::ShaderV2ModuleKey(
+        ShaderV2::StageHash(pgm_hash, sw_stage, stage_state_hash));
+    {
+        std::shared_lock lk{v2_mutex};
+        if (v2_modules.contains(key)) {
+            return false;
+        }
+    }
+    Shader::Info info{};
+    info.pgm_hash = pgm_hash;
+    info.sw_stage = static_cast<Shader::SwStage>(sw_stage);
+    info.hw_stage = (sw_stage == u32(Shader::SwStage::Vertex)) ? Shader::HwStage::Vertex
+                                                               : Shader::HwStage::Fragment;
+    info.ud_mask.mask = ud_mask;
+    ShaderV2::Generated generated = ShaderV2::FinishGenerated(
+        info, translation, ShaderV2::UserDataBinding(sw_stage), vertex, fragment,
+        /*buffer_offsets=*/false, /*multistage=*/false, &ready_info);
+    if (!generated.ok) {
+        ShaderV2::NoteModuleRefusal(key, generated.detail.empty()
+                                             ? generated.reason
+                                             : generated.reason + ": " + generated.detail);
+        return false;
+    }
+    const vk::Device dev = instance.GetDevice();
+    const vk::ShaderModule mod = CompileSPV(generated.spirv, dev);
+    SetObjectName(dev, mod, fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
+    const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&
+                             ShaderV2::AutoWave32StageSupported(sw_stage) &&
+                             subgroup_size == 32 && profile.SubgroupSize(sw_stage) != 32;
+    if (ShaderV2::ReadyModuleCacheWanted()) {
+        PipelineStore::V2ReadyMetadata ready_meta{};
+        ready_meta.ready = true;
+        ready_meta.ready_root_mask = generated.ready_root_mask;
+        ready_meta.ready_cpu_root_mask = generated.ready_cpu_root_mask;
+        ready_meta.ready_const_only_root_mask = generated.ready_const_only_root_mask;
+        ready_meta.ready_root_bytes = generated.ready_root_bytes;
+        ready_meta.ready_nested_srts = generated.ready_nested_srts;
+        ready_meta.ready_sharp_ud_mask = generated.ready_sharp_ud_mask;
+        ready_meta.ready_force_degamma = generated.ready_force_degamma;
+        ready_meta.ready_scene_mip_bias = generated.ready_scene_mip_bias;
+        ready_meta.ready_resources = generated.ready_resources;
+        PipelineStore::SaveShaderV2Module(
+            info, sw_stage, stage_state_hash, std::move(generated.spirv), generated.descriptors,
+            generated.interp, generated.motion, generated.table, generated.uses_flat_ud,
+            generated.upscale, generated.table_draw_id, generated.elided_tcs_factors, auto_wave32,
+            &ready_meta);
+    }
+    V2ProgramModule compiled{mod, std::move(generated.descriptors), generated.interp,
                              generated.motion, generated.table, generated.uses_flat_ud,
                              generated.upscale};
     compiled.table_draw_id = generated.table_draw_id;
-    compiled.ready = ready;
-    compiled.stage_state = stage_state;
+    compiled.ready = true;
+    compiled.stage_state = stage_state_hash;
     compiled.ready_root_mask = generated.ready_root_mask;
     compiled.ready_cpu_root_mask = generated.ready_cpu_root_mask;
     compiled.ready_const_only_root_mask = generated.ready_const_only_root_mask;
@@ -321,11 +407,14 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     compiled.subgroup_size = subgroup_size;
     compiled.auto_wave32 = auto_wave32;
     ShaderV2::NoteModuleSubgroupSize(key, subgroup_size, auto_wave32);
-    // BB_GNM_READY_CAPTURE_KEY / BB_V2_READY_DRAW_POOL: publication is not here. Translation
-    // happens before the draw-time gates, and a variant published here could name a pulled stage
-    // the gates then refuse. PipelineCache::ReadyModule publishes the variant that passed them.
     std::unique_lock lk{v2_mutex};
-    v2_modules.emplace(key, std::move(compiled));
+    v2_checked.insert(key);
+    auto [it, inserted] = v2_modules.emplace(key, std::move(compiled));
+    if (!inserted) {
+        dev.destroyShaderModule(mod);
+        return false;
+    }
+    return true;
 }
 
 const V2ProgramModule* PipelineCache::FindV2ModuleByKey(u64 key) const {

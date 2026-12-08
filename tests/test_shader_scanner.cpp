@@ -17,15 +17,22 @@
 #include <string_view>
 #include <vector>
 
+#include "common/hash.h"
+#include "platform/ps4_core_api.h"
+#include "platform/ps4_host_bridge.h"
 #include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/shader_scan.h"
 #include "render/shader_scanner.h"
+#include "render/shader_v2.h"
+#include "render/v2_float_modes.h"
 #include "render/v2_frontend_cache.h"
+#include "render/v2_ready_gate.h"
 #include "render/v2_stage_synth.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shader/profile.h"
+#include "shim/bb_env.h"
 #include "vulkan/instance.h"
 #include "vulkan/platform.h"
 
@@ -518,6 +525,67 @@ void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
            "IsHeaderValid false on translator_hash mismatch");
 }
 
+void TestPrecompileDefaultsAndStageHashParity() {
+    // 1. Defaults: SYNC=1, LIBS=1, V2_MODULES=1 (unless explicitly set to 0).
+    for (const char* name : {"BB_SHADER_PRECOMPILE_SYNC", "BB_SHADER_PRECOMPILE_LIBS",
+                             "BB_SHADER_PRECOMPILE_V2_MODULES"}) {
+        unsetenv(name);
+        Expect(!bb_env_off(name), std::string(name) + " defaults to enabled (not off)");
+        setenv(name, "0", 1);
+        Expect(bb_env_off(name), std::string(name) + "=0 disables it");
+        unsetenv(name);
+    }
+
+    // 2. stage_state_hash parity between ShaderScanner (ready_stage_state_hash) and
+    //    PipelineCache::ReadyModule (V2Ready::StageState, including bits 43..46).
+    const auto* ready_ops = BinePs4::Ready();
+    Expect(ready_ops != nullptr && ready_ops->ready_stage_state_hash != nullptr,
+           "BinePs4::Ready()->ready_stage_state_hash available");
+    if (ready_ops == nullptr || ready_ops->ready_stage_state_hash == nullptr) {
+        return;
+    }
+
+    constexpr u64 pgm_hash = 0x123456789abcdef0ULL;
+    constexpr u64 base_sh = 0xdeadbeefcafebabeULL;
+    constexpr u32 subgroup_size = 64u;
+    constexpr u32 page_shift = 16u;
+    const GcnV2::Spirv::FloatModes default_modes{};
+    const u64 fm_hash = Vulkan::ShaderV2::FloatModesHash(default_modes);
+
+    for (const bool needs_buf_off : {false, true}) {
+        for (const Shader::SwStage sw_stage :
+             {Shader::SwStage::Vertex, Shader::SwStage::Fragment}) {
+            const bool allow_images = true;
+            const bool verify = false;
+            const bool scene_mip_bias = (sw_stage == Shader::SwStage::Fragment);
+            const bool multistage = false;
+            const bool flat_only = false;
+
+            const u64 scanner_sh = ready_ops->ready_stage_state_hash(
+                base_sh, pgm_hash, u32(sw_stage), subgroup_size, page_shift,
+                allow_images ? 1 : 0, verify ? 1 : 0, scene_mip_bias ? 1 : 0,
+                multistage ? 1 : 0, flat_only ? 1 : 0, needs_buf_off ? 1 : 0);
+
+            u64 runtime_state = base_sh;
+            runtime_state ^= needs_buf_off ? (1ull << 63) : 0ull;
+            runtime_state = HashCombine(runtime_state, fm_hash);
+            runtime_state = HashCombine(runtime_state, 0ull);
+            runtime_state = HashCombine(runtime_state, 0ull);
+            if (sw_stage == Shader::SwStage::Fragment) {
+                runtime_state =
+                    Vulkan::ShaderV2::BindlessStageStateForFragment(pgm_hash, runtime_state);
+            }
+            runtime_state = HashCombine(runtime_state, u64(subgroup_size));
+            const u64 runtime_sh = Vulkan::V2Ready::StageState(
+                runtime_state, page_shift, allow_images, verify, scene_mip_bias, multistage,
+                flat_only);
+
+            ExpectEq(scanner_sh, runtime_sh,
+                     "ShaderScanner stage_state_hash matches V2Ready::StageState");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -535,6 +603,7 @@ int main() {
     TestGplStateCache(tmp_dir);
     TestGplSpirvCacheAndStamp(tmp_dir);
     TestShaderScanner(tmp_dir);
+    TestPrecompileDefaultsAndStageHashParity();
 
     std::filesystem::remove_all(tmp_dir, ec);
 

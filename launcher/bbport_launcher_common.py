@@ -197,7 +197,7 @@ DEFAULTS = {
     "skip_network_choice": True,
     "fps_mode": "uncap",
     "fps_limit": 0,
-    "shader_precompile_gpl": "auto",
+    "shader_precompile_gpl": "sync",
     "draw_pipe": "",
     "mangohud": False,
     "frame_stats": False,
@@ -454,20 +454,20 @@ def game_environment(s):
     # waits for it (SYNC) instead of compiling behind the first frames. Any other mode is the
     # player's explicit choice: async/sync turn GPL on, off is the rollback
     # (BB_SHADER_PRECOMPILE_GPL=0 even under D1). An env value from the shell or extra_env wins.
-    gpl_mode = s.get("shader_precompile_gpl", "auto")
+    gpl_mode = s.get("shader_precompile_gpl", "sync")
     direct = env.get("BB_GAME_VK_DIRECT") in ("1", "on", "true")
     if gpl_mode == "off":
         env.setdefault("BB_SHADER_PRECOMPILE_GPL", "0")
-    elif gpl_mode == "sync":
+    elif gpl_mode == "async":
         env.setdefault("BB_SHADER_PRECOMPILE_GPL", "1")
-        env.setdefault("BB_SHADER_PRECOMPILE_SYNC", "1")
+        env.setdefault("BB_SHADER_PRECOMPILE_SYNC", "0")
     elif gpl_mode == "auto":
         if direct:
             env.setdefault("BB_SHADER_PRECOMPILE_GPL", "1")
-            env.setdefault("BB_SHADER_PRECOMPILE_SYNC", "1")
+        env.setdefault("BB_SHADER_PRECOMPILE_SYNC", "1")
     else:
         env.setdefault("BB_SHADER_PRECOMPILE_GPL", "1")
-        env.setdefault("BB_SHADER_PRECOMPILE_SYNC", "0")
+        env.setdefault("BB_SHADER_PRECOMPILE_SYNC", "1")
     # BB_DRAW_PIPE from the shell or extra_env wins: an explicit value is a choice the launcher's
     # stored setting must not overwrite. When BB_GAME_VK_DIRECT is on (1/on/true/verify), leave
     # BB_DRAW_PIPE unset unless explicitly provided so DrawPipeWanted() keeps stage B off.
