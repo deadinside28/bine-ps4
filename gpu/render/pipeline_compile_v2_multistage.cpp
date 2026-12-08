@@ -28,6 +28,7 @@
 #include "render/v2_float_modes.h"
 #include "render/v2_ready.h"
 #include "shader/abi_v2/ready.h"
+#include "shader/frontend/copy_shader.h"
 #include "shader/ir/attribute.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
@@ -278,39 +279,6 @@ bool BuildTessellationConfig(const PipelineSelection& selection, TessellationInf
     return true;
 }
 
-bool BuildGeometryConfig(const PipelineSelection& selection, GeometryInfo& geometry,
-                         std::vector<GeometryOutput>& geometry_outputs,
-                         std::string& refuse_reason) {
-    const auto& regs = *selection.regs;
-    const auto* gs = selection.infos[u32(Shader::SwStage::Geometry)];
-    if (gs == nullptr) {
-        refuse_reason = "multistage_missing_geometry";
-        return false;
-    }
-    const auto& gs_runtime = selection.runtime_infos[u32(Shader::SwStage::Geometry)];
-    const auto& copy = gs->gs_copy_data;
-    if (!ToGeometryInput(regs.primitive_type, geometry.in_primitive)) {
-        refuse_reason = "geometry_primitive";
-        return false;
-    }
-    if (!ToGeometryOutput(gs_runtime.hw.gs.out_primitive[0], geometry.out_primitive)) {
-        refuse_reason = "geometry_out_primitive";
-        return false;
-    }
-    geometry.input_vertices = InputVertices(geometry.in_primitive);
-    geometry.output_vertices = gs_runtime.hw.gs.output_vertices;
-    geometry.invocations = gs_runtime.hw.gs.num_invocations;
-    geometry.ring_vertices = copy.output_vertices;
-    geometry.dwords_per_vertex = std::max<u32>(regs.vgt_gs_vert_itemsize[0], copy.num_comps);
-    static const bool ring_offset_fix = !bb_env_off("BB_V2_GS_RING_OFFSET_FIX");
-    if (!BuildGeometryOutputs(copy, geometry.output_vertices, geometry.dwords_per_vertex,
-                              geometry_outputs, refuse_reason, ring_offset_fix)) {
-        return false;
-    }
-    geometry.outputs = geometry_outputs;
-    return true;
-}
-
 struct MultiStageInfos {
     GcnV2::Spirv::VertexStageInfo vs_state{};
     GcnV2::Spirv::VertexStageInfo hs_carrier{};
@@ -379,6 +347,44 @@ bool BuildMultiStageInfos(const PipelineSelection& selection, const Shader::Prof
 }
 
 } // namespace
+
+bool BuildGeometryConfig(const PipelineSelection& selection,
+                         GcnV2::Spirv::GeometryInfo& geometry,
+                         std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs,
+                         std::string& refuse_reason) {
+    const auto& regs = *selection.regs;
+    const auto* gs = selection.infos[u32(Shader::SwStage::Geometry)];
+    if (gs == nullptr) {
+        refuse_reason = "multistage_missing_geometry";
+        return false;
+    }
+    const auto& gs_runtime = selection.runtime_infos[u32(Shader::SwStage::Geometry)];
+    Shader::CopyShaderData parsed_copy{};
+    const Shader::CopyShaderData& copy =
+        (gs->gs_copy_data.output_vertices == 0 && !gs_runtime.hw.gs.vs_copy.empty())
+            ? (parsed_copy = Shader::ParseCopyShader(gs_runtime.hw.gs.vs_copy))
+            : gs->gs_copy_data;
+    if (!ToGeometryInput(regs.primitive_type, geometry.in_primitive)) {
+        refuse_reason = "geometry_primitive";
+        return false;
+    }
+    if (!ToGeometryOutput(gs_runtime.hw.gs.out_primitive[0], geometry.out_primitive)) {
+        refuse_reason = "geometry_out_primitive";
+        return false;
+    }
+    geometry.input_vertices = InputVertices(geometry.in_primitive);
+    geometry.output_vertices = gs_runtime.hw.gs.output_vertices;
+    geometry.invocations = gs_runtime.hw.gs.num_invocations;
+    geometry.ring_vertices = copy.output_vertices;
+    geometry.dwords_per_vertex = std::max<u32>(regs.vgt_gs_vert_itemsize[0], copy.num_comps);
+    static const bool ring_offset_fix = !bb_env_off("BB_V2_GS_RING_OFFSET_FIX");
+    if (!BuildGeometryOutputs(copy, geometry.output_vertices, geometry.dwords_per_vertex,
+                              geometry_outputs, refuse_reason, ring_offset_fix)) {
+        return false;
+    }
+    geometry.outputs = geometry_outputs;
+    return true;
+}
 
 bool PipelineCache::TryV2MultiStageReady(
     PipelineSelection& selection, const std::array<u64, 6>& old_hashes, bool tess_mode,

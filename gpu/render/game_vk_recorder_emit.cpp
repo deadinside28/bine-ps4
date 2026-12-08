@@ -2985,7 +2985,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                  g_buffer_cache->HasMirrorGpuModifiedInRange(va, bytes))) {
                 return false;
             }
-            if (g_buffer_cache != nullptr && g_buffer_cache->HasGpuWrittenInRange(va, bytes)) {
+            static const bool indirect_barrier_fix = !bb_env_off("BB_GAME_VK_INDIRECT_BARRIER_FIX");
+            if (indirect_barrier_fix ||
+                (g_buffer_cache != nullptr && g_buffer_cache->HasGpuWrittenInRange(va, bytes))) {
                 draw_has_indirect_barrier = true;
             }
             RecordedSpan& sp = ctx.build.span;

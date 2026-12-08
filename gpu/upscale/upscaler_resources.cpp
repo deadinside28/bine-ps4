@@ -54,6 +54,13 @@
 
 namespace Vulkan {
 
+void TemporalUpscaler::MarkEnsureResourcesFailed() {
+    static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
+    if (!taa_resize_fix || applied_upscaler == BbSettings::Get().upscaler) {
+        failed = true;
+    }
+}
+
 bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     fsr4_waiting = BbSettings::IsFsr4(BbSettings::Get().upscaler) && !fsr4_failed &&
                    !fsr4->Prepare(applied_preset, ow, oh);
@@ -61,8 +68,11 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     const bool use_fsr4 = UseFsr4() || UseDlss();
     const bool use_taa = BbSettings::Get().upscaler == BbSettings::UpscalerTaa;
     const bool use_spatial = BbSettings::IsSpatial(BbSettings::Get().upscaler);
+    static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
     if (use_taa && (w != ow || h != oh)) {
-        std::printf("TAA: remove BB_RENDER_RES to use native-resolution TAA\n");
+        if (!taa_resize_fix || applied_upscaler == BbSettings::Get().upscaler) {
+            std::printf("TAA: remove BB_RENDER_RES to use native-resolution TAA\n");
+        }
         return false;
     }
     if (resources_ready && w == width && h == height && ow == out_width && oh == out_height &&

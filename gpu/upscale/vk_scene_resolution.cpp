@@ -13,6 +13,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "render/worker_command_stream.h"
 #include "vulkan/shader_module.h"
 #include "textures/texture_cache.h"
 #include "upscale/upscale_vk_helpers.h"
@@ -166,6 +167,7 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
         VideoCore::BumpImageStateEpoch();
         V2Ready::BumpImageRebindGeneration();
         GameVkDirect::InvalidateScenePassEnv();
+        GameVkDirect::ClearPrimaryPassSignatureDirectory();
     }
     recent = {};
     size = next;
