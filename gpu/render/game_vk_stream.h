@@ -621,6 +621,8 @@ namespace Detail {
         statics_ext);
 }
 
+struct StreamElidedTracker;
+
 struct DcbStream {
     Gcn::Regs shadow{};
     CompactKnownMask known{};
@@ -952,6 +954,7 @@ struct DcbStream {
         }
         return true;
     }
+    std::unique_ptr<StreamElidedTracker> elided_tracker{};
 };
 
 /// DB_RENDER_CONTROL bits 0..3 (depth_clear_enable, stencil_clear_enable, depth_copy,
@@ -1151,6 +1154,24 @@ inline bool DeltaFastEnabled() noexcept {
     return on;
 }
 
+[[nodiscard]] inline std::atomic<int>& SpanDeltaCompactOverride() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+
+inline void SetSpanDeltaCompactForTest(int mode) noexcept {
+    SpanDeltaCompactOverride().store(mode, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool SpanDeltaCompactEnabled() noexcept {
+    const int ov = SpanDeltaCompactOverride().load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !bb_env_off("BB_SPAN_DELTA_COMPACT");
+    return on;
+}
+
 /// The register writes one open span must replay when the GPU thread skips its packets. Only
 /// writes up to the LAST accepted draw are committed: packets after it (or the writes of a
 /// rejected draw) are outside the span and the GPU thread walks them itself. Pure, so the
@@ -1186,7 +1207,7 @@ struct SpanDeltaTracker {
     u64 committed_indirect_args = 0;
     std::vector<BbCp::ZeroCp::SpanZeroCpExtentHint> committed_extents{};
 
-    void Clear() noexcept {
+    void ClearPendingOnly() noexcept {
         pending_writes.clear();
         pending_extents.clear();
         pending_has_index_base = false;
@@ -1198,8 +1219,21 @@ struct SpanDeltaTracker {
         pending_has_target_hint_reg = false;
         pending_explicit_vgt_dma_base_hi = false;
         pending_strmout_flush = false;
+        pending_saw_cp_strmout_cntl_ = false;
         pending_has_indirect_args = false;
         pending_indirect_args = 0;
+        u32 pmask = pending_active_subpages_;
+        while (pmask != 0u) {
+            const u32 p = u32(std::countr_zero(pmask));
+            pmask &= pmask - 1u;
+            pending_bits_[p] = 0u;
+        }
+        pending_active_subpages_ = 0u;
+        pending_compact_list_.clear();
+        pending_holes_.clear();
+    }
+    void Clear() noexcept {
+        ClearPendingOnly();
         committed_writes.clear();
         committed_extents.clear();
         committed_has_index_base = false;
@@ -1213,6 +1247,14 @@ struct SpanDeltaTracker {
         committed_strmout_flush = false;
         committed_has_indirect_args = false;
         committed_indirect_args = 0;
+        u32 cmask = committed_active_subpages_;
+        while (cmask != 0u) {
+            const u32 p = u32(std::countr_zero(cmask));
+            cmask &= cmask - 1u;
+            committed_bits_[p] = 0u;
+        }
+        committed_active_subpages_ = 0u;
+        committed_holes_.clear();
     }
     void RecordWrite(u32 word, u32 value, bool explicit_reg_set = false) {
         // Every writer only names words inside the register file (MarkKnown bounds the packet
@@ -1225,8 +1267,35 @@ struct SpanDeltaTracker {
         }
         if (word == BbCp::Reg::CpStrmoutCntl) {
             pending_strmout_flush = false;
+            pending_saw_cp_strmout_cntl_ = true;
         }
-        pending_writes.emplace_back(word, value);
+        if (!SpanDeltaCompactEnabled()) {
+            pending_writes.emplace_back(word, value);
+            return;
+        }
+        const u32 c_idx = Gcn::CompactRegIndex(word);
+        if (c_idx >= Gcn::kCompactShGfxBase) {
+            if (pending_compact_values_.size() != Gcn::Regs::CompactNumWords) [[unlikely]] {
+                pending_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
+                committed_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
+            }
+            const u32 page = c_idx >> 6;
+            const u64 bit = 1ull << (c_idx & 63u);
+            if ((pending_bits_[page] & bit) == 0u) {
+                pending_bits_[page] |= bit;
+                pending_active_subpages_ |= (1u << page);
+                pending_compact_list_.push_back(static_cast<u16>(c_idx));
+            }
+            pending_compact_values_[c_idx] = value;
+        } else {
+            for (auto& kv : pending_holes_) {
+                if (kv.first == word) {
+                    kv.second = value;
+                    return;
+                }
+            }
+            pending_holes_.emplace_back(word, value);
+        }
     }
     void NoteExtentHint(const BbCp::ZeroCp::SpanZeroCpExtentHint& ext) {
         for (auto& e : pending_extents) {
@@ -1257,13 +1326,48 @@ struct SpanDeltaTracker {
     void NoteTargetHintReg() noexcept { pending_has_target_hint_reg = true; }
     /// An accepted draw: everything pending since the previous accepted draw is inside the span.
     void CommitDraw() noexcept {
-        for (const auto& [w, _] : pending_writes) {
-            if (w == BbCp::Reg::CpStrmoutCntl) {
-                committed_strmout_flush = false;
-            }
+        if (pending_saw_cp_strmout_cntl_) {
+            committed_strmout_flush = false;
+            pending_saw_cp_strmout_cntl_ = false;
         }
-        committed_writes.insert(committed_writes.end(), pending_writes.begin(),
-                                pending_writes.end());
+        if (!pending_compact_list_.empty() || !pending_holes_.empty()) {
+            if (committed_compact_values_.size() != Gcn::Regs::CompactNumWords) [[unlikely]] {
+                committed_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
+            }
+            for (const u16 c_idx : pending_compact_list_) {
+                const u32 page = u32(c_idx) >> 6;
+                const u64 bit = 1ull << (c_idx & 63u);
+                committed_bits_[page] |= bit;
+                committed_active_subpages_ |= (1u << page);
+                committed_compact_values_[c_idx] = pending_compact_values_[c_idx];
+                pending_bits_[page] &= ~bit;
+            }
+            pending_compact_list_.clear();
+            pending_active_subpages_ = 0u;
+            for (const auto& [hw, hv] : pending_holes_) {
+                bool found = false;
+                for (auto& ckv : committed_holes_) {
+                    if (ckv.first == hw) {
+                        ckv.second = hv;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    committed_holes_.emplace_back(hw, hv);
+                }
+            }
+            pending_holes_.clear();
+        }
+        if (!pending_writes.empty()) {
+            for (const auto& [w, _] : pending_writes) {
+                if (w == BbCp::Reg::CpStrmoutCntl) {
+                    committed_strmout_flush = false;
+                }
+            }
+            committed_writes.insert(committed_writes.end(), pending_writes.begin(),
+                                    pending_writes.end());
+        }
         for (const auto& ext : pending_extents) {
             bool updated = false;
             for (auto& ce : committed_extents) {
@@ -1323,7 +1427,57 @@ struct SpanDeltaTracker {
         static_assert(Gcn::kCompactShGfxBase == 64u);
         static_assert(Gcn::kCompactNumWords == Gcn::kCompactNumSubPages * 64u);
         out_delta.clear();
-        if (fast && !committed_writes.empty()) {
+        if ((committed_active_subpages_ != 0u || !committed_holes_.empty()) &&
+            committed_writes.empty()) {
+            u32 unique_count = u32(committed_holes_.size());
+            u32 mask = committed_active_subpages_;
+            while (mask != 0u) {
+                const u32 p = u32(std::countr_zero(mask));
+                mask &= mask - 1u;
+                unique_count += u32(std::popcount(committed_bits_[p]));
+            }
+            out_delta.reserve(unique_count);
+            if (committed_holes_.empty()) {
+                u32 pmask = committed_active_subpages_;
+                while (pmask != 0u) {
+                    const u32 p = u32(std::countr_zero(pmask));
+                    pmask &= pmask - 1u;
+                    u64 bits = committed_bits_[p];
+                    const u32 pm4_base = Gcn::kCompactPageToPm4Base[p];
+                    const u32 c_base = p << 6;
+                    while (bits != 0u) {
+                        const u32 b = u32(std::countr_zero(bits));
+                        bits &= bits - 1ull;
+                        out_delta.emplace_back(pm4_base + b, committed_compact_values_[c_base + b]);
+                    }
+                }
+            } else {
+                hole_unique_ = committed_holes_;
+                std::sort(hole_unique_.begin(), hole_unique_.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+                std::size_t hi = 0;
+                u32 pmask = committed_active_subpages_;
+                while (pmask != 0u) {
+                    const u32 p = u32(std::countr_zero(pmask));
+                    pmask &= pmask - 1u;
+                    u64 bits = committed_bits_[p];
+                    const u32 pm4_base = Gcn::kCompactPageToPm4Base[p];
+                    const u32 c_base = p << 6;
+                    while (bits != 0u) {
+                        const u32 b = u32(std::countr_zero(bits));
+                        bits &= bits - 1ull;
+                        const u32 pm4 = pm4_base + b;
+                        while (hi < hole_unique_.size() && hole_unique_[hi].first < pm4) {
+                            out_delta.push_back(hole_unique_[hi++]);
+                        }
+                        out_delta.emplace_back(pm4, committed_compact_values_[c_base + b]);
+                    }
+                }
+                while (hi < hole_unique_.size()) {
+                    out_delta.push_back(hole_unique_[hi++]);
+                }
+            }
+        } else if (fast && !committed_writes.empty()) {
             // Compact 1 792-word value table (~7 KiB) + 28-word dirty bitset (224 B).
             if (compact_values_.size() != Gcn::Regs::CompactNumWords) {
                 compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
@@ -1433,7 +1587,145 @@ struct SpanDeltaTracker {
     std::array<u64, Gcn::kCompactNumSubPages> dirty_bits_{};
     std::vector<u32> compact_values_{};
     std::vector<std::pair<u32, u32>> hole_unique_{};
+
+    /// BB_SPAN_DELTA_COMPACT=1: O(1) per-write compact tables (0 vector growth across draws).
+    std::array<u64, Gcn::kCompactNumSubPages> pending_bits_{};
+    std::array<u64, Gcn::kCompactNumSubPages> committed_bits_{};
+    u32 pending_active_subpages_ = 0u;
+    u32 committed_active_subpages_ = 0u;
+    bool pending_saw_cp_strmout_cntl_ = false;
+    std::vector<u32> pending_compact_values_{};
+    std::vector<u32> committed_compact_values_{};
+    std::vector<u16> pending_compact_list_{};
+    std::vector<std::pair<u32, u32>> pending_holes_{};
+    std::vector<std::pair<u32, u32>> committed_holes_{};
 };
+
+struct AnchoredElidedSegment {
+    u64 start_addr = 0;
+    u64 end_addr = 0;
+    BbCp::ZeroCp::ZeroCpElidedSegment seg{};
+};
+
+/// Captures non-span state-setter mutations on a `DcbStream` under `BB_GNM_DCB_REPLACE=elide`
+/// (`BB_ZERO_CP_ELIDE_SEGMENTS=1`). Heap-allocated on `DcbStream` (0 bytes in `PT_TLS`).
+struct StreamElidedTracker {
+    static constexpr u32 kComputeShBase = 0x2E00u;
+    static constexpr u32 kComputeShEnd = 0x2E50u;
+
+    bool active = false;
+    u64 start_addr = 0;
+    u64 end_addr = 0;
+    u64 preamble_anchor = 0;
+    bool has_clear_state = false;
+    SpanDeltaTracker delta{};
+    std::vector<AnchoredElidedSegment> sealed{};
+
+    void ResetGap() noexcept {
+        active = false;
+        start_addr = 0;
+        end_addr = 0;
+        preamble_anchor = 0;
+        has_clear_state = false;
+        delta.Clear();
+    }
+
+    void ClearAll() noexcept {
+        ResetGap();
+        sealed.clear();
+    }
+
+    void Seal() {
+        if (!active || end_addr <= start_addr || ((end_addr - start_addr) & 3ull) != 0ull) {
+            ResetGap();
+            return;
+        }
+        delta.CommitDraw();
+        std::vector<std::pair<u32, u32>> raw_deltas;
+        bool has_ib = false;
+        u64 final_ib = 0;
+        bool has_it = false;
+        u32 final_it = 0;
+        bool has_ni = false;
+        u32 final_ni = 1u;
+        bool has_th = false;
+        delta.Finalize(raw_deltas, has_ib, final_ib, has_it, final_it, has_ni, final_ni, has_th,
+                       true);
+        (void)has_th;
+        AnchoredElidedSegment out{};
+        out.start_addr = start_addr;
+        out.end_addr = end_addr;
+        out.seg.dwords = static_cast<u32>((end_addr - start_addr) >> 2);
+        out.seg.has_clear_state = has_clear_state;
+        out.seg.has_index_base = has_ib;
+        out.seg.explicit_vgt_dma_base_hi = delta.committed_explicit_vgt_dma_base_hi;
+        out.seg.has_index_type = has_it;
+        out.seg.has_num_instances = has_ni;
+        out.seg.has_strmout_flush = delta.committed_strmout_flush;
+        out.seg.has_indirect_args = delta.committed_has_indirect_args;
+        out.seg.final_index_base = final_ib;
+        out.seg.final_index_type = final_it;
+        out.seg.final_num_instances = final_ni;
+        out.seg.final_indirect_args = delta.committed_indirect_args;
+        out.seg.extent_hints = delta.committed_extents;
+        for (const auto& [word, val] : raw_deltas) {
+            if (word >= kComputeShBase && word < kComputeShEnd) {
+                out.seg.cs_deltas.push_back(BbCp::ZeroCp::ZeroCpElidedCsDelta{
+                    .cs_word = static_cast<std::uint16_t>(word - kComputeShBase),
+                    .reserved = 0u,
+                    .value = val,
+                });
+            } else {
+                out.seg.reg_deltas.push_back(BbCp::ZeroCp::SpanZeroCpRegDelta{
+                    .word = word,
+                    .value = val,
+                });
+            }
+        }
+        sealed.push_back(std::move(out));
+        ResetGap();
+    }
+
+    SpanDeltaTracker* PreparePacket(u64 pkt_addr, u64 cur_preamble_anchor) {
+        if (active && (end_addr != pkt_addr || preamble_anchor != cur_preamble_anchor)) {
+            Seal();
+        }
+        if (!active) {
+            active = true;
+            start_addr = pkt_addr;
+            end_addr = pkt_addr;
+            preamble_anchor = cur_preamble_anchor;
+            has_clear_state = false;
+            delta.Clear();
+        }
+        return &delta;
+    }
+
+    void NoteClearState() noexcept {
+        delta.Clear();
+        has_clear_state = true;
+    }
+
+    void AdvanceEnd(u64 pkt_addr, u32 pkt_bytes) noexcept {
+        if (active && end_addr == pkt_addr) {
+            end_addr = pkt_addr + pkt_bytes;
+        }
+    }
+};
+
+inline StreamElidedTracker& EnsureElidedTracker(DcbStream& s) {
+    if (!s.elided_tracker) {
+        s.elided_tracker = std::make_unique<StreamElidedTracker>();
+    }
+    return *s.elided_tracker;
+}
+
+inline void SealStreamElidedTracker(DcbStream& s) {
+    if (s.elided_tracker && s.elided_tracker->active) {
+        s.elided_tracker->Seal();
+    }
+}
+
 
 /// Whether a continuing stream must reset: a fresh stream, a DCB reusing its buffer from a new
 /// begin pointer, or a cursor that jumped backward (or was never set).

@@ -1324,17 +1324,17 @@ void Scheduler::SyncRecording() {
     recorder_idle_cv.wait(lk, [this] { return RecordingIdle(); });
 }
 
-void Scheduler::EnterDirectMode() {
+bool Scheduler::EnterDirectMode() {
     if (direct_submit_mode || workers.empty()) {
         if (direct_submit_mode && !current_cmdbuf) [[unlikely]] {
             EnsureDirectMainOpen();
         }
-        return;
+        return false;
     }
     if (S().secondary) [[unlikely]] {
         VkGameSecondaries::NoteAbort(VkGameSecondaries::AbortReason::Direct);
         S().secondary_abort = true;
-        return;
+        return false;
     }
     if (tls_stream != nullptr) {
         SealStream(); // a pass worker's segment ends before the direct commands
@@ -1375,7 +1375,7 @@ void Scheduler::EnterDirectMode() {
         direct_segment = true;
         S().dynamic_state.Invalidate();
         CarryResume(false);
-        return;
+        return false;
     }
     SyncRecording();
     direct_mode = true;
@@ -1385,6 +1385,7 @@ void Scheduler::EnterDirectMode() {
         cmdbuf = BeginCommandBuffer(*workers[current_segment % workers.size()]->pool);
     }
     current_cmdbuf = cmdbuf;
+    return true;
 }
 
 void Scheduler::LeaveDirectSegment() {

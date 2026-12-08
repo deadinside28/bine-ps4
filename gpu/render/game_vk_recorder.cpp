@@ -1967,7 +1967,7 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
             if (word >= 0x2E00u && word < 0x2E80u) {
                 if (ctx.build.open && &s == ctx.streams.active && (bb_cpu_deck_opt() == 0)) {
                     CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
-                    view.delta = nullptr;
+                    view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                 }
                 s.MarkDirtyPm4Range(word, 1u);
                 s.shadow.reg_array[word] = w.value;
@@ -1979,7 +1979,7 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
             }
             if (ctx.build.open && &s == ctx.streams.active && breaks_span_word(word, w.value)) {
                 CloseSpanPrimaryAware(ctx, CloseReason::BreaksReg);
-                view.delta = nullptr;
+                view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
             }
             batch_vals[0] = w.value;
             u32 run = 1u;
@@ -2237,7 +2237,8 @@ void WithRawCmdbufDirect(u64 raw_handle, u32 packet_bytes, u32 hook_id, bool pas
 
 template <typename Fn>
 void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential_span_break,
-                      Fn&& fn, bool passive_when_inactive = false) noexcept {
+                      Fn&& fn, bool passive_when_inactive = false,
+                      bool elide_packet = true) noexcept {
     if (dcb_ptr == 0 || BbCp::GnmDirect::IsRawCmdbuf(dcb_ptr) || (dcb_ptr & 7u) != 0) {
         return;
     }
@@ -2281,12 +2282,32 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
             s_fast->walk_cursor == cmdptr &&
             !(potential_span_break && ctx->build.open)) {
             ExtendStreamEnd(*s_fast, endptr);
-            SpanDeltaTracker* const delta = ctx->build.open ? &ctx->build.delta : nullptr;
+            const bool capture_elide_fast =
+                elide_packet && !ctx->build.open && BbCp::ZeroCp::ZeroCpElideSegmentsEnabled();
+            if (!elide_packet && !ctx->build.open) {
+                SealStreamElidedTracker(*s_fast);
+            }
+            if (capture_elide_fast && hook_id == 0x10728D0u) {
+                // Seal any preceding elided segment before CLEAR_STATE so NoteClearState()
+                // never wipes prior compute SH deltas (0x2E00..0x2E4F).
+                SealStreamElidedTracker(*s_fast);
+            }
+            SpanDeltaTracker* const delta =
+                ctx->build.open
+                    ? &ctx->build.delta
+                    : (capture_elide_fast
+                           ? EnsureElidedTracker(*s_fast).PreparePacket(cmdptr, s_fast->walk_begin)
+                           : nullptr);
             HookDirectStateView view = MakeStreamView(*s_fast, delta);
+            if (capture_elide_fast && hook_id == 0x10728D0u) {
+                EnsureElidedTracker(*s_fast).NoteClearState();
+            }
             fn(view, *s_fast, *ctx, beginptr, endptr, cmdptr, false);
-            if (delta != nullptr &&
+            if (ctx->build.open &&
                 cmdptr == ctx->build.span.start_addr + u64(ctx->build.pending_dwords) * 4) {
                 ctx->build.pending_dwords += packet_bytes / 4;
+            } else if (!ctx->build.open && capture_elide_fast) {
+                EnsureElidedTracker(*s_fast).AdvanceEnd(cmdptr, packet_bytes);
             }
             s_fast->ClearLastDrawDedup();
             s_fast->walk_cursor = cmdptr + packet_bytes;
@@ -2313,6 +2334,7 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
             ctx->hd_gap_bytes += (cmdptr - s.walk_cursor);
             ctx->hd_gap_packets += 1;
         }
+        SealStreamElidedTracker(s);
         WalkToStream(*ctx, s, cmdptr);
     }
     // If `WalkToStream` across an inline gap decoded an unhooked draw and opened a hashed span
@@ -2336,9 +2358,22 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
         s.last_hook_id = hook_id;
         return;
     }
+    if (!elide_packet) {
+        SealStreamElidedTracker(s);
+    }
+    const bool was_open_before_fn = (ctx->build.open && &s == ctx->streams.active);
+    const bool elide_seg_on = elide_packet && BbCp::ZeroCp::ZeroCpElideSegmentsEnabled();
+    if (!was_open_before_fn && elide_seg_on && hook_id == 0x10728D0u) {
+        SealStreamElidedTracker(s);
+    }
     SpanDeltaTracker* const delta =
-        (ctx->build.open && &s == ctx->streams.active) ? &ctx->build.delta : nullptr;
+        was_open_before_fn
+            ? &ctx->build.delta
+            : (elide_seg_on ? EnsureElidedTracker(s).PreparePacket(cmdptr, s.walk_begin) : nullptr);
     HookDirectStateView view = MakeStreamView(s, delta);
+    if (!was_open_before_fn && elide_seg_on && hook_id == 0x10728D0u) {
+        EnsureElidedTracker(s).NoteClearState();
+    }
     fn(view, s, *ctx, beginptr, endptr, cmdptr, true);
     if (ctx->build.open && &s == ctx->streams.active) {
         if (cmdptr == ctx->build.span.start_addr + u64(ctx->build.pending_dwords) * 4) {
@@ -2347,6 +2382,8 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
             CloseSpanOtherPrimaryAware(*ctx, OtherClose::NonContig);
             s.preamble.Clear();
         }
+    } else if (elide_seg_on) {
+        EnsureElidedTracker(s).AdvanceEnd(cmdptr, packet_bytes);
     }
     s.ClearLastDrawDedup();
     s.walk_cursor = cmdptr + packet_bytes;
@@ -2387,7 +2424,7 @@ void ObserveHookSetReg(u64 dcb_ptr, u32 packet_bytes, u32 reg_word, u32 value,
                                  &s == ctx.streams.active &&
                                  ShouldBreakSpanOnReg(s, reg_word, value)) {
                                  CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
-                                 view.delta = nullptr;
+                                 view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                              }
                              ApplyHookWriteReg(view, reg_word, value);
                          });
@@ -2413,7 +2450,7 @@ void ObserveHookSetRegPair(u64 dcb_ptr, u32 packet_bytes, u32 first_word, u32 v0
                                  (ShouldBreakSpanOnReg(s, first_word, v0) ||
                                   ShouldBreakSpanOnReg(s, first_word + 1, v1))) {
                                  CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
-                                 view.delta = nullptr;
+                                 view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                              }
                              ApplyHookWriteRegRange(view, first_word, 2, vals);
                          });
@@ -2450,7 +2487,7 @@ void ObserveHookSetUserData(u64 dcb_ptr, u32 packet_bytes, u32 stage, u32 start_
                 bool locked) {
                 if (locked && may_break && ctx.build.open && &s == ctx.streams.active) {
                     CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
-                    view.delta = nullptr;
+                    view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                 }
                 ApplyHookWriteUserData(view, stage, start_slot, count, values, hook_id);
             },
@@ -2475,7 +2512,7 @@ void ObserveHookSetPointerInUserData(u64 dcb_ptr, u32 stage, u32 start_slot, u64
                 bool locked) {
                 if (locked && may_break && ctx.build.open && &s == ctx.streams.active) {
                     CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
-                    view.delta = nullptr;
+                    view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                 }
                 ApplyHookWriteUserData(view, stage, start_slot, 2, vals, 0x1076390u);
             },
@@ -2562,7 +2599,7 @@ void ObserveHookSetPsShader(u64 dcb_ptr, const u32* ps_regs, bool update, bool s
                                  const u32 new_smask = ps_regs == nullptr ? 0xFu : ps_regs[11];
                                  if (ShouldBreakSpanOnReg(s, 0xA08Fu, new_smask)) {
                                      CloseSpanPrimaryAware(ctx, CloseReason::BreaksReg);
-                                     view.delta = nullptr;
+                                     view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                                  }
                              }
                              ApplyHookSetPsShader(view, ps_regs, sdk350, update);
@@ -2774,7 +2811,7 @@ void ObserveHookSetRenderTarget(u64 dcb_ptr, u32 slot, const u32* target, u32 sd
                 if (locked && ctx.build.open && &s == ctx.streams.active &&
                     (!SkipNoopRtCloseEnabled() || !IsNoopSetRenderTarget(s, slot, target, sdk))) {
                     CloseSpanPrimaryAware(ctx, CloseReason::CloseHook);
-                    view.delta = nullptr;
+                    view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                 }
                 ApplyHookSetRenderTarget(view, slot, target, sdk);
                 NoteStreamCbExtent(
@@ -2803,7 +2840,7 @@ void ObserveHookSetDepthRenderTarget(u64 dcb_ptr, const u32* target) noexcept {
                 if (locked && ctx.build.open && &s == ctx.streams.active &&
                     (!SkipNoopRtCloseEnabled() || !IsNoopSetDepthRenderTarget(s, target))) {
                     CloseSpanPrimaryAware(ctx, CloseReason::CloseHook);
-                    view.delta = nullptr;
+                    view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                 }
                 ApplyHookSetDepthRenderTarget(view, target);
                 const bool db_pres =
@@ -2830,7 +2867,9 @@ void ObserveHookSetPredication(u64 dcb_ptr, u32 pred_op) noexcept {
                                  view.delta = nullptr;
                              }
                              s.predicated = (pred_op != 0);
-                         });
+                         },
+                         /*passive_when_inactive=*/false,
+                         /*elide_packet=*/false);
         return;
     }
     WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
@@ -2843,10 +2882,17 @@ void ObserveHookClearState(u64 dcb_ptr, u32 packet_bytes) noexcept {
     if (HookDirectOn()) {
         WithHookDirectOn(dcb_ptr, packet_bytes, 0x10728D0u, true,
                          [&](HookDirectStateView& view, DcbStream& s, GameThreadCtx& ctx, u64, u64,
-                             u64, bool locked) {
+                             u64 cmdptr, bool locked) {
                              if (locked && ctx.build.open && &s == ctx.streams.active) {
                                  CloseSpanPrimaryAware(ctx, CloseReason::ClearState);
-                                 view.delta = nullptr;
+                                 SealStreamElidedTracker(s);
+                                 if (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && cmdptr != 0) {
+                                     StreamElidedTracker& tracker = EnsureElidedTracker(s);
+                                     view.delta = tracker.PreparePacket(cmdptr, s.walk_begin);
+                                     tracker.NoteClearState();
+                                 } else {
+                                     view.delta = nullptr;
+                                 }
                              }
                              s.walk_lost = false;
                              s.ib_declared_indices = 0;
@@ -2876,7 +2922,7 @@ void ObserveHookAdvanceRaw(u64 dcb_ptr, u32 packet_bytes, u32 hook_id) noexcept 
                 [&](HookDirectStateView& view, DcbStream& s, GameThreadCtx&) {
                     s.walk_lost = false;
                     s.MarkAllDirty();
-                    view.delta = nullptr;
+                    view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
                     ApplyHookInitState(view, init_kind);
                 },
                 [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e, u64 c) {
@@ -2911,7 +2957,8 @@ void ObserveHookAdvanceRaw(u64 dcb_ptr, u32 packet_bytes, u32 hook_id) noexcept 
                     view.delta = nullptr;
                 }
             },
-            /*passive_when_inactive=*/is_cs_dcb);
+            /*passive_when_inactive=*/is_cs_dcb,
+            /*elide_packet=*/false);
         return;
     }
     WithHookDirectStream(dcb_ptr, [&](HookDirectStream& hd, const DcbStream& s, u64 b, u64 e,
@@ -3701,6 +3748,12 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
         }
     }
     CloseSpanPrimaryAware(*ctx, CloseReason::Submit);
+    std::vector<AnchoredElidedSegment> submit_elided_anchored;
+    if (stream != nullptr && stream->elided_tracker) {
+        SealStreamElidedTracker(*stream);
+        submit_elided_anchored = std::move(stream->elided_tracker->sealed);
+        stream->elided_tracker->ClearAll();
+    }
     if (stream != nullptr) {
         if (stream->dcb < kImportedStreamKeyBase) {
             BbGnmHle::GnmHleDirectState::ResetDcb(stream->dcb);
@@ -3837,6 +3890,34 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
                 }
             }
             BbCp::ZeroCp::PublishSubmitSpanSlices(guest_dcb_addr, dwords, slices, summaries);
+            if (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled()) {
+                std::vector<BbCp::ZeroCp::ZeroCpElidedSegment> pub_elided;
+                const u64 submit_lo = guest_dcb_addr;
+                const u64 submit_hi = guest_dcb_addr + u64(dwords) * 4ull;
+                for (auto& ae : submit_elided_anchored) {
+                    if (ae.start_addr < submit_lo || ae.end_addr > submit_hi ||
+                        ae.end_addr <= ae.start_addr) {
+                        continue;
+                    }
+                    const u32 el_off = static_cast<u32>((ae.start_addr - submit_lo) >> 2);
+                    const u32 el_end = static_cast<u32>((ae.end_addr - submit_lo) >> 2);
+                    bool overlaps_span = false;
+                    for (const auto& sp : slices) {
+                        if (!(el_end <= sp.dcb_off || el_off >= sp.dcb_off + sp.dwords)) {
+                            overlaps_span = true;
+                            break;
+                        }
+                    }
+                    if (!overlaps_span) {
+                        ae.seg.dcb_off = el_off;
+                        ae.seg.dwords = el_end - el_off;
+                        pub_elided.push_back(std::move(ae.seg));
+                    }
+                }
+                std::sort(pub_elided.begin(), pub_elided.end(),
+                          [](const auto& a, const auto& b) { return a.dcb_off < b.dcb_off; });
+                BbCp::ZeroCp::PublishSubmitElidedSegments(guest_dcb_addr, dwords, pub_elided);
+            }
             if (collect_shadow && !pending_shadow_draws.empty()) {
                 BbCp::ZeroCp::PublishSubmitShadowDraws(pending_shadow_draws, &ConsumeRecordedDraw);
             }
@@ -3856,6 +3937,34 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
             PeekSpansForZeroCp(guest_dcb_addr, dwords, words, submit_stamp, slices, summaries,
                                collect_shadow ? &pending_shadow_draws : nullptr);
             BbCp::ZeroCp::PublishSubmitSpanSlices(guest_dcb_addr, dwords, slices, summaries);
+            if (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled()) {
+                std::vector<BbCp::ZeroCp::ZeroCpElidedSegment> pub_elided;
+                const u64 submit_lo = guest_dcb_addr;
+                const u64 submit_hi = guest_dcb_addr + u64(dwords) * 4ull;
+                for (auto& ae : submit_elided_anchored) {
+                    if (ae.start_addr < submit_lo || ae.end_addr > submit_hi ||
+                        ae.end_addr <= ae.start_addr) {
+                        continue;
+                    }
+                    const u32 el_off = static_cast<u32>((ae.start_addr - submit_lo) >> 2);
+                    const u32 el_end = static_cast<u32>((ae.end_addr - submit_lo) >> 2);
+                    bool overlaps_span = false;
+                    for (const auto& sp : slices) {
+                        if (!(el_end <= sp.dcb_off || el_off >= sp.dcb_off + sp.dwords)) {
+                            overlaps_span = true;
+                            break;
+                        }
+                    }
+                    if (!overlaps_span) {
+                        ae.seg.dcb_off = el_off;
+                        ae.seg.dwords = el_end - el_off;
+                        pub_elided.push_back(std::move(ae.seg));
+                    }
+                }
+                std::sort(pub_elided.begin(), pub_elided.end(),
+                          [](const auto& a, const auto& b) { return a.dcb_off < b.dcb_off; });
+                BbCp::ZeroCp::PublishSubmitElidedSegments(guest_dcb_addr, dwords, pub_elided);
+            }
             if (collect_shadow && !pending_shadow_draws.empty()) {
                 BbCp::ZeroCp::PublishSubmitShadowDraws(pending_shadow_draws, &ConsumeRecordedDraw);
             }

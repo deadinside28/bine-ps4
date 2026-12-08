@@ -302,8 +302,10 @@ public:
             return current_cmdbuf;
         }
         if (!workers.empty() && !direct_mode) {
-            EnterDirectMode();
-            direct_recordings.fetch_add(1, std::memory_order_relaxed);
+            const bool synced = EnterDirectMode();
+            if (synced || !AvoidDirectSyncEnabled()) {
+                direct_recordings.fetch_add(1, std::memory_order_relaxed);
+            }
             TraceDirectRecording(__builtin_return_address(0));
         }
         InvalidateCommandDedup();
@@ -977,6 +979,16 @@ public:
     [[nodiscard]] bool IsDirectSubmitEnabled() const noexcept {
         return direct_submit_mode;
     }
+    [[nodiscard]] bool InDirectSegment() const noexcept {
+        return direct_segment;
+    }
+    [[nodiscard]] bool InDirectMode() const noexcept {
+        return direct_mode;
+    }
+    [[nodiscard]] static bool AvoidDirectSyncEnabled() noexcept {
+        static const bool on = !bb_env_off("BB_SCHED_AVOID_DIRECT_SYNC");
+        return on;
+    }
 
     /// Held around every queue submission and present (the queue is shared). Records its owner
     /// for the GPU watchdog; the queue calls themselves take QueueMutex (submit_mutex.h).
@@ -1053,7 +1065,7 @@ private:
     /// Waits for the recording threads, then records on this thread into the current segment's
     /// command buffer until the next KickRecording(). With BB_ASYNC_SUBMIT, into a
     /// segment of its own instead, without waiting (direct_segment).
-    void EnterDirectMode();
+    bool EnterDirectMode();
 
     /// Ends the direct segment (this thread's command buffer); the next commands go to a new
     /// segment of the recording threads.

@@ -1316,6 +1316,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
             struct SubmitHookScratch {
                 std::vector<ZeroCp::DcbNonDrawRecord> hook_records;
                 std::vector<ZeroCp::CcbHookRecord> ccb_records;
+                std::vector<ZeroCp::ZeroCpElidedSegment> elided_segments;
             };
             static thread_local std::unique_ptr<SubmitHookScratch> tls_hook_scratch;
             if (!tls_hook_scratch) {
@@ -1342,6 +1343,10 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                 span_summaries.clear();
                 (void)ZeroCp::TakePublishedSubmitSpanSlices(
                     guest_dcb_addr, static_cast<u32>(dcb.size()), span_slices, &span_summaries);
+                auto& elided_segments = tls_hook_scratch->elided_segments;
+                elided_segments.clear();
+                (void)ZeroCp::TakePublishedSubmitElidedSegments(
+                    guest_dcb_addr, static_cast<u32>(dcb.size()), elided_segments);
                 // Shadow resync already ran before `PredecodeCcb` so both CE and RMW shadows
                 // recover together once CP retires `submit_rmw_unknown_until_stamp`.
                 const bool use_plan_pool = ZeroCp::PlanPoolEnabled();
@@ -1416,6 +1421,7 @@ void CommandProcessor::SubmitGfx(std::span<const u32> dcb, std::span<const u32> 
                     asm_opts.initial_regs = nullptr;
                     asm_opts.initial_regs_count = 0;
                     asm_opts.span_summaries = span_summaries;
+                    asm_opts.elided_segments = elided_segments;
                     asm_opts.predecoded_ccb = has_predecoded_ccb ? &predecoded_ccb : nullptr;
                     asm_opts.in_flight_tracker = submit_in_flight_tracker.get();
                     asm_opts.peek_lib_set_reg =

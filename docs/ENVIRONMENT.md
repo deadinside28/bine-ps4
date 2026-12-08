@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (626)
+## Tuning (633)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -194,6 +194,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DIRECT_COMPUTE_V2_CACHE` | =1 (default 0, opt-in): allow V2FlatStages() compute shaders into ComputeDispatchCache with cached flat user-data stream slices and single-pass monotonic copy-shader range merging |
 | `BB_DIRECT_IMPORT_LOCKED` | =1: direct memory imports under the lock |
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
+| `BB_DIRTY_FASTPATH_V2` | =0/1 (default 1): preserve external SRT ChunkEpoch stamps across PipeMruCache hits and material changes, expand PipeMruCache to 256 persistent entries on GameThreadCtx keyed by execution-relevant PassEnv fields, and deduplicate consecutive identical upscaler draw notes in the translation layer; =0 restores 16-entry per-span PipeMruCache |
 | `BB_DISPLAY_LUT_HASH` | =hash: shader program hash refused from the v2 ready path as KnownBad (e.g. a display LUT shader) |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
 | `BB_DRAW_PIPE_DRAIN_WAIT` | =1: stage A's Drain sleeps on stage B's progress (an atomic wait, notified only while somebody waits) instead of spinning sched_yield, so the command thread leaves its core to the recording thread during a long compile or upload (default off) |
@@ -316,6 +317,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GNM_LIB_TICKET_OPT` | =0/1 (default 1): skip BbGnmReady and BbGnmShadow NoteLibSetReg ticket writes when no consumer is active (on-demand Ready admission without shadow capture), buffer active tickets in per-thread heap rings drained on submission/query, and shard BbGnmDcbReplace hot counters per thread; =0 keeps direct global atomic updates |
 | `BB_GNM_READY_LIB_TICKET_FAST` | =0/1 (default 1): batch g_lib_set_regs diagnostic counter updates in a 4-byte TLS counter on NoteLibSetReg hits to eliminate cross-core atomic cache-line ping-pong while preserving ticket visibility for ConsumeLibSetReg; =0 keeps per-hit global atomic increments |
 | `BB_GNM_SUBEOP_RECOVER` | =1 (default off): a constant slab flagged as wrapping faster than the GPU (copied for the rest of the session) learns again from the start ~600 submissions after the tick it was flagged at is done |
+| `BB_GPUCOMM_SPAN_FAST` | =0/1 (default 1): enable TryExecuteSpan reg_gen static and dynamic hash memoization on PC and dGPU with PreambleGuard reg_gen tracking, memoize ExecuteGameVkSpan pass-register comparisons by reg_gen, reuse SlotChunk scratch storage without per-span heap allocations, cache GPU command thread identity, and coalesce Zero-CP ApplyRegSegment reg_gen bumps in the translation layer; =0 restores legacy per-span checks |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
 | `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |
@@ -353,6 +355,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HONEST_IDLE_FLUSH` | =0: no flush for an idle GPU |
 | `BB_HONEST_IDLE_US` | =N (default 200): microseconds of GPU idle before the guest may be waiting |
 | `BB_HOOK_DIRECT_DEDUP_DRAW` | =0 (default 1): deduplicate nested/adjacent ObserveImportedDraw calls within the last draw range already observed by ObserveDcbDraw so rejected non-ready draws do not run RecordDrawCore twice |
+| `BB_HOOK_DIRECT_FAST_BATCH` | =0/1 (default 1): fuse contiguous 4-dword SH program and resource writes in HookDirect shader setters and avoid false non_program_static_version bumps on updateVsShader and updatePsShader in the translation layer; =0 restores split batch writes and version bumps |
 | `BB_HOOK_DIRECT_FAST_WRITE` | =1 (default) / =0: fast-path VS/PS UserData and unchanged single-register writes in WriteRegWordBatchView when BB_GAME_VK_DIRECT_HOOK_DIRECT=1 (=0 restores general loop) |
 | `BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE` | =0 (default 1): skip closing the open GameVkDirect span on ReplaceSetRenderTargetFast / ReplaceSetDepthRenderTargetFast when all written target register words are already known and bit-identical in DcbStream::shadow |
 | `BB_HOST_COPY_WAITS` | =all: host copies always wait, as before |
@@ -513,6 +516,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
+| `BB_SCHED_AVOID_DIRECT_SYNC` | =0/1 (default 1): record debug markers asynchronously via Scheduler::Record, leave sticky direct_segment command buffers before and kick chunk handoff after FlushPendingGameVkSpans so span batches record on bb:VkRecorder instead of bb:GpuComm, and count only blocking SyncRecording transitions in recorder syncs in the translation layer; =0 restores legacy CommandBuffer sync counting |
 | `BB_SCHED_CLEAR_NORM` | =0: keep an open render pass's clear flags in the scheduler's stored state (default: zeroed once the pass began, so a later identical state loads instead of clearing again) |
 | `BB_SCHED_KEEP_UNUSED_COLOR_PASS` | =0/1 (default 1): keep an open N-color dynamic render pass (and its writable depth layout) open across clear-free depth-only draws with 0 or unbound null-view color slots when VK_EXT_dynamic_rendering_unused_attachments is supported; =0 ends the color pass |
 | `BB_SEED_DIRTY_PAGES` | =0/1 (default 1): copy only dirty 64-byte register cache lines on GameVkDirect seed-cache misses instead of full sizeof(Gcn::Regs) memcpy, with full reset on CLEAR_STATE or base epoch changes in the translation layer; =0 restores full memcpy |
@@ -529,6 +533,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SNAPSHOT_MATCH_FAST` | =1 (default) / =0: short-circuit equal register words before bitfield unpacking in SnapshotMatchesWrittenStaticsImpl (=0 restores full unpack) |
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
 | `BB_SPAN_ADMIT_FRAME_START` | =0/1 (default 1): publish the live frame jitter phase via PublishGameVkDrawEnv immediately in Rasterizer::OnFrameStart so opening draws of a frame's first scene pass are not rejected by env.frame != BbStats::gpu_frames; =0 disables |
+| `BB_SPAN_DELTA_COMPACT` | =0/1 (default 1): accumulate open-span register deltas in SpanDeltaTracker directly in a 1792-word compact value table and 28-word dirty bitset on GXWorker in the translation layer instead of growing per-draw pending and committed write vectors; =0 restores legacy vector accumulation |
 | `BB_SPAN_NO_UNBOUND_EVICT` | =0/1 (default 1): retain live unbound RecordedSpan entries in hash-mixed SpanBucket stripes in FIFO order instead of overwriting same-address ring rollovers or 128-entry stripe caps before GpuComm consumes them; =0 restores overwrite eviction |
 | `BB_SPEC_MATCH` | =0: shader specializations always built and compared |
 | `BB_SRT_MATERIAL_CACHE` | =0/1 (default 1): validate external SRT table roots via 64 KiB ChunkEpoch stamps in LastDrawToken and cache material descriptor hashes in a 256-slot GameThreadCtx SrtMaterialCache; =0 recomputes ComputeMaterialDescriptorHash per SRT draw |
@@ -567,6 +572,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_AUTO_WAVE32_LOCAL` | =1 (default 0, with BB_V2_AUTO_WAVE32=1): a vertex or fragment program whose only 64-lane dependency is per-lane predication may run with a 32-lane subgroup: the compare's mask is built with OpGroupNonUniformBallot and every transitive reader tests this lane's bit (lane selects, lane regions, memory/export guards, local QuadMask, bitwise combinators). A wave-wide reader keeps Wave64: the scalar mask branches (Vccz/Vccnz/Execz/Execnz), a scalar mask count (S_BCNT1/S_FF1), a mask in a phi, cross-lane value exchange (read/write/read-first lane, mbcnt), GDS append/consume, shared memory, indirect branches, tessellation/geometry stages and compute |
 | `BB_V2_AUTO_WAVE32_SELECTIVE` | =1 (default 0, with BB_V2_AUTO_WAVE32=1): for fragment programs, only select Wave32 when static IR/plan heuristics indicate a benefit (lifted divergent control flow, multi-MRT exports, or high VGPR/instruction pressure); cheap uniform passes stay on Wave64 |
 | `BB_V2_BINDLESS_ALL` | =0 (default 1, with BB_V2_BINDLESS=1): 1-D/3-D/cube and integer sampled images get their own set-1 arrays too, instead of a per-draw set-0 descriptor next to the stage's bindless images; =0 restores the step-1 forms (plain 2-D float, 2-D array, depth compare) |
+| `BB_V2_BIND_TABLES_FAST` | =0/1 (default 1): hoist per-thread MappedRangeThreadCache and Orbis virtual-address mask lookup once per V2BindTables::Resolve call with inline MRU interval checks in the translation layer; =0 restores per-check TLS and contributor mask queries |
 | `BB_V2_BRANCHLESS_TABLE_LOAD` | =0/1 (default 0, opt-in): emit branchless OpSelect+zero_bda table loads and vec4 OpStore in EmitVertexMotion in shader/v2 |
 | `BB_V2_CFG_STRUCT_OPT` | =0 (default 1): disable general loop-guard continuation recovery in BuildStructured and self-identity Phi store elision in state-machine fallback |
 | `BB_V2_COND_WAVE_SYNC` | =0 (default 1): always emit SplitComputeWave LDS phase counters, entry workgroup barrier, and full wave64_scratch reservation on subgroup32 compute dispatches even when the program performs no cross-half lane exchange or dynamic ballot |
@@ -742,6 +748,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP` | =1 (default) / =0 / =off / =dry_run: convenience alias for BB_ZERO_CP_ASSEMBLER when BB_ZERO_CP_ASSEMBLER is unset (=0 / =off rolls back) |
 | `BB_ZERO_CP_ALLOW_UNMET_WAIT` | =0 (default 1): allow unmet WaitRegMem labels inside Zero-CP plans (handled natively by RunZeroCpPlan Status::Wait) unless followed by CondExec or active SetPredication in the same submission |
 | `BB_ZERO_CP_ASSEMBLER` | =1 (default) / =0 / =off / =dry_run: run SubmitGfx Zero-CP assembler with versioned CCB constant-RAM snapshots and uncovered-packet fallback (=dry_run verifies all 5 state domains against live CommandProcessor execution; =1 bypasses PM4 walk on covered submissions; =0 / =off rolls back; falls back to BB_ZERO_CP when unset) |
+| `BB_ZERO_CP_ELIDE_SEGMENTS` | =0/1 (default 1): capture non-span elided register, compute-shader, extent-hint, and CLEAR_STATE mutations per DcbStream under BB_GNM_DCB_REPLACE=elide and replay them in ZeroCpAssembler without reading elided guest PM4 words in the translation layer; =0 disables elided segment publication |
 | `BB_ZERO_CP_FLUSH_SPANS` | =1 (default) / =0: flush pending GameVkDirect spans in RunZeroCpPlan before CcbDump and before EndGraphics/retire_submission to match RunGraphicsImpl and prevent stale mirror BDA reads across submission retirement (=0 restores legacy Zero-CP behavior) |
 | `BB_ZERO_CP_IDLE_SLEEP` | =0 (default 1 with BB_ZERO_CP_ASSEMBLER=1): skip the 200 us busy-spin on bb:GpuComm in WaitForWork so bb:GpuComm sleeps immediately on submit_cv on covered frames |
 | `BB_ZERO_CP_MAX_QUEUE` | =64 (default): bounded non-blocking capacity of ZeroCpSubmitQueue before clean fallback to CommandProcessor |

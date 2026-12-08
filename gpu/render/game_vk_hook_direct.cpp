@@ -1300,15 +1300,26 @@ void ApplyHookWriteUserData(HookDirectStateView& dst, u32 stage, u32 start_slot,
     }
 }
 
+[[nodiscard]] inline bool HookDirectFastBatchEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_HOOK_DIRECT_FAST_BATCH");
+    return on;
+}
+
 void ApplyHookSetVsShader(HookDirectStateView& dst, const u32* vs_regs, u32 modifier,
                           bool update) noexcept {
     if (vs_regs != nullptr && vs_regs[1] == 0u) {
-        const u64 old_vs = dst.shadow.vs_program.Address<u64>();
-        const u32 pgm[2] = {vs_regs[0], 0u};
-        WriteRegWordBatchView(dst, 0x2C48u, 2, pgm, true, true);
+        const bool fast_batch = HookDirectFastBatchEnabled();
+        const u64 old_vs = update ? dst.shadow.vs_program.Address<u64>() : 0ull;
         const u32 rsrc1 = modifier == 0 ? vs_regs[2] : (vs_regs[2] & 0xFCFFFC3Fu) | modifier;
-        const u32 rsrc[2] = {rsrc1, vs_regs[3]};
-        WriteRegWordBatchView(dst, 0x2C4Au, 2, rsrc, true, true);
+        if (fast_batch) {
+            const u32 pgm_rsrc[4] = {vs_regs[0], 0u, rsrc1, vs_regs[3]};
+            WriteRegWordBatchView(dst, 0x2C48u, 4, pgm_rsrc, true, true);
+        } else {
+            const u32 pgm[2] = {vs_regs[0], 0u};
+            WriteRegWordBatchView(dst, 0x2C48u, 2, pgm, true, true);
+            const u32 rsrc[2] = {rsrc1, vs_regs[3]};
+            WriteRegWordBatchView(dst, 0x2C4Au, 2, rsrc, true, true);
+        }
         if (!update) {
             if (dst.shader_reg_override_mask != nullptr &&
                 (*dst.shader_reg_override_mask & 1u) != 0u) {
@@ -1335,8 +1346,12 @@ void ApplyHookSetEmbeddedVsShader(HookDirectStateView& dst, const u32* vs_regs) 
             }
             *dst.shader_reg_override_mask &= ~u8(1u);
         }
-        WriteRegWordBatchView(dst, 0x2C48u, 2, &vs_regs[0], true, true);
-        WriteRegWordBatchView(dst, 0x2C4Au, 2, &vs_regs[2], true, true);
+        if (HookDirectFastBatchEnabled()) {
+            WriteRegWordBatchView(dst, 0x2C48u, 4, &vs_regs[0], true, true);
+        } else {
+            WriteRegWordBatchView(dst, 0x2C48u, 2, &vs_regs[0], true, true);
+            WriteRegWordBatchView(dst, 0x2C4Au, 2, &vs_regs[2], true, true);
+        }
         WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true, true); // PA_CL_VS_OUT_CNTL
         WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true, true); // SPI_VS_OUT_CONFIG
         WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true, true); // SPI_SHADER_POS_FORMAT
@@ -1357,10 +1372,16 @@ void ApplyHookSetPsShader(HookDirectStateView& dst, const u32* ps_regs, bool sdk
             WriteRegWordBatchView(dst, 0xA08Fu, 1, &mask, true); // CB_SHADER_MASK
         }
     } else if (ps_regs[1] == 0u) {
-        const u64 old_ps = dst.shadow.ps_program.Address<u64>();
-        const u32 pgm[2] = {ps_regs[0], 0u};
-        WriteRegWordBatchView(dst, 0x2C08u, 2, pgm, true, true);
-        WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true, true); // RSRC1/2
+        const bool fast_batch = HookDirectFastBatchEnabled();
+        const u64 old_ps = update ? dst.shadow.ps_program.Address<u64>() : 0ull;
+        if (fast_batch) {
+            const u32 pgm_rsrc[4] = {ps_regs[0], 0u, ps_regs[2], ps_regs[3]};
+            WriteRegWordBatchView(dst, 0x2C08u, 4, pgm_rsrc, true, true);
+        } else {
+            const u32 pgm[2] = {ps_regs[0], 0u};
+            WriteRegWordBatchView(dst, 0x2C08u, 2, pgm, true, true);
+            WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true, true); // RSRC1/2
+        }
         if (!update) {
             if (dst.shader_reg_override_mask != nullptr &&
                 (*dst.shader_reg_override_mask & 2u) != 0u) {
@@ -1390,8 +1411,12 @@ void ApplyHookSetEmbeddedPsShader(HookDirectStateView& dst, const u32* ps_regs) 
             }
             *dst.shader_reg_override_mask &= ~u8(2u);
         }
-        WriteRegWordBatchView(dst, 0x2C08u, 2, &ps_regs[0], true, true);
-        WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true, true);
+        if (HookDirectFastBatchEnabled()) {
+            WriteRegWordBatchView(dst, 0x2C08u, 4, &ps_regs[0], true, true);
+        } else {
+            WriteRegWordBatchView(dst, 0x2C08u, 2, &ps_regs[0], true, true);
+            WriteRegWordBatchView(dst, 0x2C0Au, 2, &ps_regs[2], true, true);
+        }
         WriteRegWordBatchView(dst, 0xA1C4u, 2, &ps_regs[4], true, true); // SPI_SHADER_Z/COL_FORMAT
         WriteRegWordBatchView(dst, 0xA1B3u, 2, &ps_regs[6], true, true); // SPI_PS_INPUT_ENA/ADDR
         WriteRegWordBatchView(dst, 0xA1B6u, 1, &ps_regs[8], true, true); // SPI_PS_IN_CONTROL

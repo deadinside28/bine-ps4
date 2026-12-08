@@ -426,6 +426,8 @@ struct AssembleOptions {
     std::span<const CcbHookRecord> ccb_records{};
     /// Optional pre-built `SpanZeroCpSummary` array indexed by `(slice.flags >> 1) - 1`.
     std::span<const SpanZeroCpSummary> span_summaries{};
+    /// Optional non-span elided DCB state segments (`BB_GNM_DCB_REPLACE=elide`).
+    std::span<const ZeroCpElidedSegment> elided_segments{};
     /// Optional single-pass predecoded CCB stream to avoid re-scanning `ccb_words` PM4.
     const PredecodedCcb* predecoded_ccb = nullptr;
     /// Optional recorded draw spans keyed by nested `INDIRECT_BUFFER` guest addresses.

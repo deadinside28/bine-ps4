@@ -73,8 +73,18 @@ struct MappedRangeThreadCache {
     u64 mru2_hi = 0;
     const BineGuestMemoryOps* cached_mem = nullptr;
     const volatile u64* cached_gen_ptr = nullptr;
+    u64 cached_vaddr_mask = 0;
+    bool vaddr_mask_valid = false;
     bool mapped_range_on = true;
     bool mapped_range_valid = false;
+
+    [[nodiscard]] u64 VAddrMask() noexcept {
+        if (!vaddr_mask_valid) [[unlikely]] {
+            cached_vaddr_mask = BbContributors::OrbisVAddrMask();
+            vaddr_mask_valid = true;
+        }
+        return cached_vaddr_mask;
+    }
 
     void ClearIntervals() noexcept {
         mru_lo = 1;
@@ -89,6 +99,7 @@ struct MappedRangeThreadCache {
         generation = 1;
         cached_mem = nullptr;
         cached_gen_ptr = nullptr;
+        vaddr_mask_valid = false;
         mapped_range_valid = false;
         ClearIntervals();
         legacy_gen = 1;
@@ -149,6 +160,33 @@ MappedRangeThreadCache& GetMappedRangeThreadCache() {
 [[nodiscard]] inline bool FastMappedEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_BIND_TABLES_FAST_MAPPED");
     return enabled;
+}
+
+[[nodiscard]] inline bool BindTablesFastEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_V2_BIND_TABLES_FAST");
+    return enabled;
+}
+
+inline bool IsMappedFastWithCache(MappedRangeThreadCache& cache, u64 lo, u32 bytes) noexcept {
+    if (bytes == 0u) {
+        return true;
+    }
+    const u64 hi = lo + u64(bytes);
+    if (hi < lo) {
+        return false;
+    }
+    if (BindTablesFastEnabled() && FastMappedEnabled() && cache.cached_mem != nullptr &&
+        cache.cached_gen_ptr != nullptr && cache.mapped_range_valid && cache.mapped_range_on)
+        [[likely]] {
+        const u64 gen = __atomic_load_n(cache.cached_gen_ptr, __ATOMIC_ACQUIRE);
+        if (gen == cache.generation && (gen & 1ull) == 0ull && gen != 0ull) [[likely]] {
+            if ((lo >= cache.mru_lo && hi <= cache.mru_hi) ||
+                (lo >= cache.mru2_lo && hi <= cache.mru2_hi)) [[likely]] {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
@@ -334,7 +372,15 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
 #ifndef BINE_TASK1_STANDALONE_TEST
 bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
              std::array<u32, 8>& dwords, std::span<const StagedTable> staged) {
-    const u64 address_mask = BbContributors::OrbisVAddrMask();
+    const bool bt_fast = BindTablesFastEnabled();
+    MappedRangeThreadCache* const fast_cache = bt_fast ? &GetMappedRangeThreadCache() : nullptr;
+    const u64 address_mask = bt_fast ? fast_cache->VAddrMask() : BbContributors::OrbisVAddrMask();
+    const auto check_mapped = [fast_cache](u64 lo, u32 bytes) noexcept -> bool {
+        if (fast_cache != nullptr && IsMappedFastWithCache(*fast_cache, lo, bytes)) [[likely]] {
+            return true;
+        }
+        return IsMappedFast(lo, bytes);
+    };
     // The common plan descriptor is a whole sharp stored contiguously in one table (a T#/S# at
     // offsets 0,4,..,28): one mapped-range check and one copy, instead of a word loop per draw.
     const u32 count = std::min<u32>(binding.dwords, 8);
@@ -381,7 +427,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
             }
             const u64 lo = table + base;
             const u32 bytes = count * u32(sizeof(u32));
-            if (lo < table || !IsMappedFast(lo, bytes)) {
+            if (lo < table || !check_mapped(lo, bytes)) {
                 NoteUnreadable(lo, bytes);
                 return false;
             }
@@ -422,7 +468,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     if (range_ok) {
         const u64 lo = table + first;
         const u64 hi = table + last;
-        range_ok = lo >= table && hi > lo && ((hi - lo) <= ~u32{0} ? IsMappedFast(lo, u32(hi - lo)) : BineHost::IsMapped(lo, hi - lo));
+        range_ok = lo >= table && hi > lo && ((hi - lo) <= ~u32{0} ? check_mapped(lo, u32(hi - lo)) : BineHost::IsMapped(lo, hi - lo));
         if (!range_ok) {
             NoteUnreadable(table + first, last - first);
         }
@@ -449,7 +495,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
                 if (!have_staged) {
                     const VAddr srt1 = (u64(flat[root]) | (u64(flat[root + 1]) << 32)) & address_mask;
                     const u64 ptr_addr = srt1 + binding.ptr_offset[i];
-                    if (srt1 == 0 || ptr_addr < srt1 || !IsMappedFast(ptr_addr, 8)) {
+                    if (srt1 == 0 || ptr_addr < srt1 || !check_mapped(ptr_addr, 8)) {
                         NoteUnreadable(ptr_addr, 8);
                         readable = false;
                         continue;
@@ -459,7 +505,7 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
                     srt2 = (u64(ptr_words[0]) | (u64(ptr_words[1]) << 32)) & address_mask;
                 }
                 const u64 word_addr = srt2 + binding.table_offset[i];
-                if (srt2 == 0 || word_addr < srt2 || !IsMappedFast(word_addr, sizeof(u32))) {
+                if (srt2 == 0 || word_addr < srt2 || !check_mapped(word_addr, sizeof(u32))) {
                     NoteUnreadable(word_addr, sizeof(u32));
                     readable = false;
                     continue;

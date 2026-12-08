@@ -426,55 +426,24 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         span.published->pipeline == nullptr) {
         return reject(ExecuteReject::Other);
     }
-    struct PreambleGuard {
-        Gcn::Regs& regs;
-        std::array<std::pair<u32, u32>, 64> stack_undo{};
-        u32 stack_count = 0;
-        std::vector<std::pair<u32, u32>> heap_undo{};
-        bool committed = false;
-
-        PreambleGuard(Gcn::Regs& r, const std::vector<std::pair<u32, u32>>& delta)
-            : regs{r} {
-            for (const auto& [word, value] : delta) {
-                if (word >= Gcn::Regs::NumRegs) {
-                    continue;
-                }
-                const u32 prev = regs.reg_array[word];
-                if (stack_count < stack_undo.size()) {
-                    stack_undo[stack_count++] = {word, prev};
-                } else {
-                    heap_undo.emplace_back(word, prev);
-                }
-                regs.reg_array[word] = value;
-            }
-        }
-        ~PreambleGuard() {
-            if (committed) {
-                return;
-            }
-            for (auto it = heap_undo.rbegin(); it != heap_undo.rend(); ++it) {
-                regs.reg_array[it->first] = it->second;
-            }
-            while (stack_count > 0) {
-                const auto [word, prev] = stack_undo[--stack_count];
-                regs.reg_array[word] = prev;
-            }
-        }
-    } preamble_guard{regs, span.preamble_regs_delta};
+    static const bool gpucomm_span_fast = !bb_env_off("BB_GPUCOMM_SPAN_FAST");
+    PreambleGuard preamble_guard{cp.reg_gen, regs, span.preamble_regs_delta, gpucomm_span_fast};
     // The inherited pass state (target addresses, extents, depth views) is NOT checked here: the
     // primary binds the live views of this frame's targets, the same pipeline is used with
     // double-buffered targets and shadow cascades, and the secondary's inheritance is verified
     // against the live instance in ExecuteGameVkSpan instead.
     u64 live_static = 0;
     u64 live_dynamic = 0;
-    if (span.preamble_regs_delta.empty() && bb_cpu_deck_opt() &&
+    const bool allow_hash_memo =
+        gpucomm_span_fast ? true : (span.preamble_regs_delta.empty() && bb_cpu_deck_opt());
+    if (allow_hash_memo &&
         rasterizer.TryReusePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
                                                live_dynamic)) {
         // Reused cached static & dynamic base hashes while cp.reg_gen is unchanged.
     } else {
         live_static = HashGamePipelineStaticState(regs, u32(regs.primitive_type));
         live_dynamic = HashDynamicBaseState(regs);
-        if (span.preamble_regs_delta.empty() && bb_cpu_deck_opt()) {
+        if (allow_hash_memo) {
             rasterizer.NotePendingGameVkHashes(cp.reg_gen, u32(regs.primitive_type), live_static,
                                                live_dynamic);
         }

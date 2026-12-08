@@ -577,12 +577,42 @@ bool Rasterizer::CanBatchOcclusionEvent() const noexcept {
     return pending_game_vk.occlusion_events.size() < 64;
 }
 
+namespace {
+[[nodiscard]] inline bool GpuCommSpanFastOn() noexcept {
+    static const bool on = !bb_env_off("BB_GPUCOMM_SPAN_FAST");
+    return on;
+}
+} // namespace
+
+bool Rasterizer::IsOnGpuCommThread() const noexcept {
+    if (liverpool == nullptr) {
+        return true;
+    }
+    if (!GpuCommSpanFastOn()) {
+        return std::this_thread::get_id() == liverpool->GetGpuCommandProcessorThread();
+    }
+    struct TlsCommCheck {
+        const BbCp::CommandProcessor* cp = nullptr;
+        std::thread::id cp_tid{};
+        bool valid = false;
+    };
+    static thread_local TlsCommCheck tls_chk{};
+    const auto expected_tid = liverpool->GetGpuCommandProcessorThread();
+    if (tls_chk.valid && tls_chk.cp == liverpool && tls_chk.cp_tid == expected_tid) {
+        static thread_local const std::thread::id self_tid = std::this_thread::get_id();
+        return self_tid == expected_tid;
+    }
+    tls_chk.cp = liverpool;
+    tls_chk.cp_tid = expected_tid;
+    tls_chk.valid = true;
+    return std::this_thread::get_id() == expected_tid;
+}
+
 bool Rasterizer::EnqueuePendingGameVkOcclusion(VAddr address, u32 pairs) {
     if (!CanBatchOcclusionEvent() || pairs == 0) {
         return false;
     }
-    if (liverpool != nullptr &&
-        std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
+    if (!IsOnGpuCommThread()) {
         return false;
     }
     pending_game_vk.occlusion_events.push_back(
@@ -596,8 +626,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     }
     // Only the command processor thread records and recycles here: a game thread's wait/CRC hook
     // must not record into stage A's stream or recycle a secondary the run still owns.
-    if (liverpool != nullptr &&
-        std::this_thread::get_id() != liverpool->GetGpuCommandProcessorThread()) {
+    if (!IsOnGpuCommThread()) {
         return;
     }
     const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::FlushBatch};
@@ -610,6 +639,9 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         pending_game_vk = {};
     }
     pending_game_vk.active = false;
+    if (Scheduler::AvoidDirectSyncEnabled() && scheduler.InDirectSegment()) {
+        scheduler.KickRecording();
+    }
 
     boost::container::small_vector<GameVkDirect::SlotChunk, 16> all_chunks;
     boost::container::small_vector<vk::CommandBuffer, 16> secondaries;
@@ -985,7 +1017,10 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             note_ready_coverage();
             const u64 dispatch_inv_epoch =
                 V2Ready::Available() ? V2Ready::InvalidationEpoch() : live_inv_epoch;
-            std::vector<GameVkDirect::SlotChunk> compute_chunks;
+            std::vector<GameVkDirect::SlotChunk> local_compute_chunks{};
+            auto& compute_chunks =
+                GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_compute_chunks;
+            compute_chunks.clear();
             V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, compute_chunks);
             GameVkDirect::PreDispatchResult pre{};
             if (!compute_chunks.empty()) {
@@ -1073,11 +1108,15 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         }
     }
     GameVkDirect::NoteBatchFlushed(u32(batch.spans.size()), batch.total_chunks, dispatch_count);
+    if (Scheduler::AvoidDirectSyncEnabled()) {
+        scheduler.KickRecording();
+    }
     GameVkDirect::RetireCompleted(scheduler);
     if (GameVkDirect::ExecOptEnabled()) {
         batch.spans.clear();
         batch.target_images.clear();
         batch.occlusion_events.clear();
+        batch.verified_pass_reg_gen = ~0ull;
         batch.active = false;
         spare_game_vk_batch = std::move(batch);
     }
@@ -1214,7 +1253,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
               span.host_resolve_snapshot == V2Ready::ResolveSnapshot(buffer_cache))) &&
             (!pending_game_vk.in_open_pass ||
              (span.dynamic_motion.empty() && span.ce_draws.empty() && [&]() noexcept {
-                 std::vector<GameVkDirect::SlotChunk> join_compute_chunks;
+                 std::vector<GameVkDirect::SlotChunk> local_join_compute_chunks{};
+                 auto& join_compute_chunks =
+                     GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_join_compute_chunks;
+                 join_compute_chunks.clear();
                  V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
                                                                    join_compute_chunks);
                  return GameVkDirect::AreChunksPreDispatched(
@@ -1259,11 +1301,20 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                 pending_game_vk.inf_taa_redirect;
         static const bool inpass_pass_filter =
             !bb_env_off("BB_GAME_VK_DIRECT_INPASS_PASS_FILTER");
-        const bool ok_pass_regs = GameVkDirect::MatchesPassRangeWords(
-            regs, pending_game_vk.pass_regs.data(),
-            GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported(),
-            GameVkDirect::SmaskInPassEnabled(),
-            inpass_pass_filter && GameVkDirect::DbCtlFilterEnabled());
+        bool ok_pass_regs = false;
+        if (GpuCommSpanFastOn() && liverpool != nullptr &&
+            pending_game_vk.verified_pass_reg_gen == liverpool->reg_gen) {
+            ok_pass_regs = true;
+        } else {
+            ok_pass_regs = GameVkDirect::MatchesPassRangeWords(
+                regs, pending_game_vk.pass_regs.data(),
+                GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported(),
+                GameVkDirect::SmaskInPassEnabled(),
+                inpass_pass_filter && GameVkDirect::DbCtlFilterEnabled());
+            if (ok_pass_regs && GpuCommSpanFastOn() && liverpool != nullptr) {
+                pending_game_vk.verified_pass_reg_gen = liverpool->reg_gen;
+            }
+        }
         bool joins = ok_basic && ok_occ && ok_fmt && ok_scale && ok_ready && ok_mrt && ok_depth &&
                      ok_misc && ok_pass_regs;
         if (joins && FastUpscalerEnabled() && !span.upscaler_draws.empty()) {
@@ -1662,6 +1713,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         pending_game_vk.stencil_enable = eff_stencil_enable;
         pending_game_vk.native_viewport = native_viewport;
         GameVkDirect::CopyPassRangeWords(regs, pending_game_vk.pass_regs.data());
+        pending_game_vk.verified_pass_reg_gen =
+            (GpuCommSpanFastOn() && liverpool != nullptr) ? liverpool->reg_gen : ~0ull;
         static const bool want_open_span_reads =
             !GameVkDirect::SpanPoolOptEnabled() ||
             bb_env_on("BB_GAME_VK_DIRECT_DEFER_PREPASS_DMA") != 0 ||
@@ -1723,7 +1776,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                  span.host_resolve_snapshot != V2Ready::ResolveSnapshot(buffer_cache))) {
                 return false;
             }
-            std::vector<GameVkDirect::SlotChunk> open_compute_chunks;
+            std::vector<GameVkDirect::SlotChunk> local_open_compute_chunks{};
+            auto& open_compute_chunks =
+                GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_open_compute_chunks;
+            open_compute_chunks.clear();
             V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
                                                               open_compute_chunks);
             return GameVkDirect::AreChunksPreDispatched(

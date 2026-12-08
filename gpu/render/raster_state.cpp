@@ -544,6 +544,29 @@ enum class MarkerOp { Begin, End, Insert };
 /// Records a debug label (BB_VK_MARKERS=1). The guest's labels are not NUL-terminated.
 void RecordMarker(Scheduler& scheduler, MarkerOp op, std::string_view text,
                   std::optional<u32> color = {}) {
+    if (Scheduler::AvoidDirectSyncEnabled()) {
+        if (op == MarkerOp::End) {
+            scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endDebugUtilsLabelEXT(); });
+            return;
+        }
+        scheduler.Record([label = std::string{text}, op, color](vk::CommandBuffer cmdbuf) {
+            vk::DebugUtilsLabelEXT info{};
+            info.pLabelName = label.c_str();
+            if (color) {
+                const u32 c = *color;
+                info.color = std::array<f32, 4>{f32((c >> 16) & 0xff) / 255.0f,
+                                                f32((c >> 8) & 0xff) / 255.0f,
+                                                f32(c & 0xff) / 255.0f,
+                                                f32((c >> 24) & 0xff) / 255.0f};
+            }
+            if (op == MarkerOp::Begin) {
+                cmdbuf.beginDebugUtilsLabelEXT(info);
+            } else {
+                cmdbuf.insertDebugUtilsLabelEXT(info);
+            }
+        });
+        return;
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
     if (op == MarkerOp::End) {
         cmdbuf.endDebugUtilsLabelEXT();

@@ -21,6 +21,7 @@
 #include "gcn/regs.h"
 #include "render/game_vk_caches.h"
 #include "render/game_vk_directory.h"
+#include "render/game_vk_execute.h"
 #include "render/game_vk_hook_direct.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/game_vk_recorder.h"
@@ -4589,6 +4590,65 @@ void TestStage5DynamicStateHashesMixedWordsAndSpanOcclusion() {
           "subsequent dynamic-only write to PA_SU_SC_MODE_CNTL leaves kStaticRegs clear");
 }
 
+void TestPreambleGuardRollbackMonotonicity() {
+    Gcn::Regs regs{};
+    regs.SetDefaults();
+    const u32 orig_val = regs.reg_array[0xA200u];
+    const u32 mutated_val = orig_val ^ 0x1234u;
+    u64 reg_gen = 100ull;
+    const std::vector<std::pair<u32, u32>> delta = {{0xA200u, mutated_val}};
+
+    {
+        GVK::PreambleGuard guard{reg_gen, regs, delta, /*track_gen=*/true};
+        Check(regs.reg_array[0xA200u] == mutated_val, "preamble guard applies delta");
+        Check(reg_gen == 101ull, "preamble guard bumps reg_gen on mutation");
+    }
+    Check(regs.reg_array[0xA200u] == orig_val, "preamble guard rolls back reg on reject");
+    Check(reg_gen == 102ull, "preamble guard keeps reg_gen strictly monotonic on rollback (no ABA)");
+
+    {
+        GVK::PreambleGuard guard{reg_gen, regs, delta, /*track_gen=*/true};
+        Check(reg_gen == 103ull, "next mutation uses fresh reg_gen");
+        guard.committed = true;
+    }
+    Check(regs.reg_array[0xA200u] == mutated_val, "committed preamble guard keeps reg");
+    Check(reg_gen == 103ull, "committed preamble guard does not bump reg_gen again");
+}
+
+void TestStreamElidedTrackerClearStatePreservesCsDeltas() {
+    GVK::StreamElidedTracker tracker{};
+    constexpr u64 kBegin = 0x10000ull;
+
+    GVK::SpanDeltaTracker* d0 = tracker.PreparePacket(kBegin, kBegin);
+    Check(d0 != nullptr, "PreparePacket returns tracker");
+    d0->Write(0x2E00u, 0xDEADBEEFu);
+    d0->Write(0xA200u, 0xCAFEBABEu);
+    tracker.AdvanceEnd(kBegin, 16u);
+
+    // Seal before CLEAR_STATE so NoteClearState() does not wipe prior compute SH deltas.
+    tracker.Seal();
+    GVK::SpanDeltaTracker* d1 = tracker.PreparePacket(kBegin + 16u, kBegin);
+    Check(d1 != nullptr, "PreparePacket after Seal returns tracker");
+    tracker.NoteClearState();
+    tracker.AdvanceEnd(kBegin + 16u, 8u);
+    tracker.Seal();
+
+    Check(tracker.sealed.size() == 2u, "CLEAR_STATE produces a separate sealed elided segment");
+    if (tracker.sealed.size() == 2u) {
+        const auto& cs_seg = tracker.sealed[0].seg;
+        const auto& clr_seg = tracker.sealed[1].seg;
+        Check(!cs_seg.has_clear_state, "preceding segment does not have clear_state");
+        Check(cs_seg.dwords == 4u, "preceding segment covers 16 bytes");
+        Check(cs_seg.cs_deltas.size() == 1u && cs_seg.cs_deltas[0].cs_word == 0u &&
+                  cs_seg.cs_deltas[0].value == 0xDEADBEEFu,
+              "preceding compute SH delta is preserved across CLEAR_STATE");
+        Check(clr_seg.has_clear_state, "CLEAR_STATE segment has has_clear_state == true");
+        Check(clr_seg.dwords == 2u, "CLEAR_STATE segment covers 8 bytes");
+        Check(clr_seg.cs_deltas.empty() && clr_seg.reg_deltas.empty(),
+              "CLEAR_STATE segment has empty deltas");
+    }
+}
+
 int main() {
     // GetMode caches the first read: make sure these hooks are tested in the default-off state.
 #if defined(_WIN32)
@@ -4669,6 +4729,8 @@ int main() {
     TestMixedHooksGapDrawAndRewind();
     TestPrepBarrierNarrowAndLookahead();
     TestStage5DynamicStateHashesMixedWordsAndSpanOcclusion();
+    TestPreambleGuardRollbackMonotonicity();
+    TestStreamElidedTrackerClearStatePreservesCsDeltas();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return EXIT_FAILURE;

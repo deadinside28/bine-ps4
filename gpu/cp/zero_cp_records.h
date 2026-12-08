@@ -226,6 +226,42 @@ bool TakePublishedSubmitSpanSlices(std::uint64_t guest_dcb_addr, std::uint32_t d
                                    std::vector<ZeroCpSpanSlice>& out_slices,
                                    std::vector<SpanZeroCpSummary>* out_summaries = nullptr) noexcept;
 
+/// Compute SH register delta (`0x2E00 + cs_word`, `cs_word < 80`) inside an elided DCB segment.
+struct ZeroCpElidedCsDelta {
+    std::uint16_t cs_word = 0;
+    std::uint16_t reserved = 0;
+    std::uint32_t value = 0;
+};
+
+/// Non-span elided DCB state mutation slice captured on `DcbStream` under
+/// `BB_GNM_DCB_REPLACE=elide` so `ZeroCpAssembler` conserves `cp.regs`, `ComputeProgram`,
+/// index/instance state, `CLEAR_STATE`, and CB/DB extent hints without reading elided PM4 words.
+struct ZeroCpElidedSegment {
+    std::uint32_t dcb_off = 0;
+    std::uint32_t dwords = 0;
+    bool has_clear_state = false;
+    bool has_index_base = false;
+    bool explicit_vgt_dma_base_hi = false;
+    bool has_index_type = false;
+    bool has_num_instances = false;
+    bool has_strmout_flush = false;
+    bool has_indirect_args = false;
+    std::uint64_t final_index_base = 0;
+    std::uint32_t final_index_type = 0;
+    std::uint32_t final_num_instances = 1u;
+    std::uint64_t final_indirect_args = 0;
+    std::vector<SpanZeroCpRegDelta> reg_deltas{};
+    std::vector<ZeroCpElidedCsDelta> cs_deltas{};
+    std::vector<SpanZeroCpExtentHint> extent_hints{};
+};
+
+[[nodiscard]] bool ZeroCpElideSegmentsEnabled() noexcept;
+void SetZeroCpElideSegmentsForTest(int mode) noexcept;
+void PublishSubmitElidedSegments(std::uint64_t guest_dcb_addr, std::uint32_t dcb_dwords,
+                                 std::span<const ZeroCpElidedSegment> segments) noexcept;
+bool TakePublishedSubmitElidedSegments(std::uint64_t guest_dcb_addr, std::uint32_t dcb_dwords,
+                                       std::vector<ZeroCpElidedSegment>& out_segments) noexcept;
+
 using ConsumeRecordedDrawFn = bool (*)(std::uint64_t packet_addr) noexcept;
 void PublishSubmitShadowDraws(std::span<const std::uint64_t> draw_addrs,
                               ConsumeRecordedDrawFn consume_fn) noexcept;

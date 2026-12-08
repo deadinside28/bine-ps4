@@ -818,7 +818,9 @@ struct GameThreadCtx {
                 has_material_snapshot = false;
                 material_from_draw_cache = false;
                 motion_possible_in_pass = false;
-                pipe_mru.Reset();
+                if (!DirtyFastPathV2Enabled()) {
+                    pipe_mru.Reset();
+                }
             }
         } dirty_fastpath{};
     } build{};
