@@ -1322,6 +1322,7 @@ struct DcbWalkFrame {
     std::size_t span_begin = 0; ///< Range `[span_begin .. span_end)` inside `plan.spans`
     std::size_t span_end = 0;
     std::size_t span_cursor = 0;
+    std::size_t elided_cursor = 0;
 };
 
 struct AssemblerThreadScratch {
@@ -2736,14 +2737,13 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
         }
 
         if (!f.from_ib && ZeroCpElideSegmentsEnabled() && !opts.elided_segments.empty()) {
-            std::size_t el_idx = 0;
-            while (el_idx < opts.elided_segments.size() &&
-                   opts.elided_segments[el_idx].dcb_off < i) {
-                ++el_idx;
+            while (f.elided_cursor < opts.elided_segments.size() &&
+                   opts.elided_segments[f.elided_cursor].dcb_off < i) {
+                ++f.elided_cursor;
             }
-            if (el_idx < opts.elided_segments.size() &&
-                opts.elided_segments[el_idx].dcb_off == i) {
-                const ZeroCpElidedSegment& el = opts.elided_segments[el_idx];
+            if (f.elided_cursor < opts.elided_segments.size() &&
+                opts.elided_segments[f.elided_cursor].dcb_off == i) {
+                const ZeroCpElidedSegment& el = opts.elided_segments[f.elided_cursor];
                 if (el.dwords > 0u && i + el.dwords <= dwords) {
                     bool has_inner_non_draw = false;
                     for (const DcbNonDrawRecord& hr : hook_records) {
@@ -2844,6 +2844,7 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
                         }
                         out_plan.replaced_nop_packets += 1u;
                         f.at = i + el.dwords;
+                        ++f.elided_cursor;
                         continue;
                     }
                 }

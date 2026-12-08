@@ -427,56 +427,7 @@ bool TryExecuteSpan(Rasterizer& rasterizer, BbCp::CommandProcessor& cp, Gcn::Reg
         return reject(ExecuteReject::Other);
     }
     static const bool gpucomm_span_fast = !bb_env_off("BB_GPUCOMM_SPAN_FAST");
-    struct PreambleGuard {
-        BbCp::CommandProcessor& cp;
-        Gcn::Regs& regs;
-        std::array<std::pair<u32, u32>, 64> stack_undo{};
-        u32 stack_count = 0;
-        std::vector<std::pair<u32, u32>> heap_undo{};
-        u64 saved_reg_gen = 0;
-        bool any_mutated = false;
-        bool track_reg_gen = false;
-        bool committed = false;
-
-        PreambleGuard(BbCp::CommandProcessor& c, Gcn::Regs& r,
-                      const std::vector<std::pair<u32, u32>>& delta, bool track_gen)
-            : cp{c}, regs{r}, saved_reg_gen{c.reg_gen}, track_reg_gen{track_gen} {
-            for (const auto& [word, value] : delta) {
-                if (word >= Gcn::Regs::NumRegs) {
-                    continue;
-                }
-                const u32 prev = regs.reg_array[word];
-                if (track_reg_gen && prev == value) {
-                    continue;
-                }
-                if (stack_count < stack_undo.size()) {
-                    stack_undo[stack_count++] = {word, prev};
-                } else {
-                    heap_undo.emplace_back(word, prev);
-                }
-                regs.reg_array[word] = value;
-                any_mutated = true;
-            }
-            if (track_reg_gen && any_mutated) {
-                ++cp.reg_gen;
-            }
-        }
-        ~PreambleGuard() {
-            if (committed) {
-                return;
-            }
-            for (auto it = heap_undo.rbegin(); it != heap_undo.rend(); ++it) {
-                regs.reg_array[it->first] = it->second;
-            }
-            while (stack_count > 0) {
-                const auto [word, prev] = stack_undo[--stack_count];
-                regs.reg_array[word] = prev;
-            }
-            if (track_reg_gen && any_mutated) {
-                cp.reg_gen = saved_reg_gen;
-            }
-        }
-    } preamble_guard{cp, regs, span.preamble_regs_delta, gpucomm_span_fast};
+    PreambleGuard preamble_guard{cp.reg_gen, regs, span.preamble_regs_delta, gpucomm_span_fast};
     // The inherited pass state (target addresses, extents, depth views) is NOT checked here: the
     // primary binds the live views of this frame's targets, the same pipeline is used with
     // double-buffered targets and shadow cascades, and the secondary's inheritance is verified

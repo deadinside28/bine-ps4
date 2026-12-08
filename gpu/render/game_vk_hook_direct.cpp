@@ -1309,7 +1309,7 @@ void ApplyHookSetVsShader(HookDirectStateView& dst, const u32* vs_regs, u32 modi
                           bool update) noexcept {
     if (vs_regs != nullptr && vs_regs[1] == 0u) {
         const bool fast_batch = HookDirectFastBatchEnabled();
-        const u64 old_vs = fast_batch ? 0ull : dst.shadow.vs_program.Address<u64>();
+        const u64 old_vs = update ? dst.shadow.vs_program.Address<u64>() : 0ull;
         const u32 rsrc1 = modifier == 0 ? vs_regs[2] : (vs_regs[2] & 0xFCFFFC3Fu) | modifier;
         if (fast_batch) {
             const u32 pgm_rsrc[4] = {vs_regs[0], 0u, rsrc1, vs_regs[3]};
@@ -1331,7 +1331,7 @@ void ApplyHookSetVsShader(HookDirectStateView& dst, const u32* vs_regs, u32 modi
             WriteRegWordBatchView(dst, 0xA207u, 1, &vs_regs[6], true, true); // PA_CL_VS_OUT_CNTL
             WriteRegWordBatchView(dst, 0xA1B1u, 1, &vs_regs[4], true, true); // SPI_VS_OUT_CONFIG
             WriteRegWordBatchView(dst, 0xA1C3u, 1, &vs_regs[5], true, true); // SPI_SHADER_POS_FORMAT
-        } else if (!fast_batch && dst.shadow.vs_program.Address<u64>() != old_vs &&
+        } else if (dst.shadow.vs_program.Address<u64>() != old_vs &&
                    dst.non_program_static_version != nullptr) {
             ++*dst.non_program_static_version;
         }
@@ -1373,7 +1373,7 @@ void ApplyHookSetPsShader(HookDirectStateView& dst, const u32* ps_regs, bool sdk
         }
     } else if (ps_regs[1] == 0u) {
         const bool fast_batch = HookDirectFastBatchEnabled();
-        const u64 old_ps = fast_batch ? 0ull : dst.shadow.ps_program.Address<u64>();
+        const u64 old_ps = update ? dst.shadow.ps_program.Address<u64>() : 0ull;
         if (fast_batch) {
             const u32 pgm_rsrc[4] = {ps_regs[0], 0u, ps_regs[2], ps_regs[3]};
             WriteRegWordBatchView(dst, 0x2C08u, 4, pgm_rsrc, true, true);
@@ -1396,7 +1396,7 @@ void ApplyHookSetPsShader(HookDirectStateView& dst, const u32* ps_regs, bool sdk
             WriteRegWordBatchView(dst, 0xA1B8u, 1, &ps_regs[9], true, true); // SPI_BARYC_CNTL
             WriteRegWordBatchView(dst, 0xA203u, 1, &ps_regs[10], true, true); // DB_SHADER_CONTROL
             WriteRegWordBatchView(dst, 0xA08Fu, 1, &ps_regs[11], true, true); // CB_SHADER_MASK
-        } else if (!fast_batch && dst.shadow.ps_program.Address<u64>() != old_ps &&
+        } else if (dst.shadow.ps_program.Address<u64>() != old_ps &&
                    dst.non_program_static_version != nullptr) {
             ++*dst.non_program_static_version;
         }

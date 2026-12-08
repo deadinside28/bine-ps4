@@ -1017,7 +1017,9 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             note_ready_coverage();
             const u64 dispatch_inv_epoch =
                 V2Ready::Available() ? V2Ready::InvalidationEpoch() : live_inv_epoch;
-            auto& compute_chunks = scratch_compute_chunks_;
+            std::vector<GameVkDirect::SlotChunk> local_compute_chunks{};
+            auto& compute_chunks =
+                GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_compute_chunks;
             compute_chunks.clear();
             V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, compute_chunks);
             GameVkDirect::PreDispatchResult pre{};
@@ -1251,7 +1253,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
               span.host_resolve_snapshot == V2Ready::ResolveSnapshot(buffer_cache))) &&
             (!pending_game_vk.in_open_pass ||
              (span.dynamic_motion.empty() && span.ce_draws.empty() && [&]() noexcept {
-                 auto& join_compute_chunks = scratch_compute_chunks_;
+                 std::vector<GameVkDirect::SlotChunk> local_join_compute_chunks{};
+                 auto& join_compute_chunks =
+                     GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_join_compute_chunks;
                  join_compute_chunks.clear();
                  V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
                                                                    join_compute_chunks);
@@ -1772,7 +1776,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                  span.host_resolve_snapshot != V2Ready::ResolveSnapshot(buffer_cache))) {
                 return false;
             }
-            auto& open_compute_chunks = scratch_compute_chunks_;
+            std::vector<GameVkDirect::SlotChunk> local_open_compute_chunks{};
+            auto& open_compute_chunks =
+                GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_open_compute_chunks;
             open_compute_chunks.clear();
             V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
                                                               open_compute_chunks);

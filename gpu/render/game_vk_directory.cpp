@@ -309,6 +309,7 @@ void Shutdown() noexcept {
     std::scoped_lock lock{me.publish_mutex};
     // ReadPassEnv stops here; pipeline lookups rely on the caller not racing the clear below.
     me.initialized.store(false, std::memory_order_release);
+    me.generation.fetch_add(1, std::memory_order_release);
     me.storage.clear();
     for (auto& slot : me.entries) {
         slot.value.store(nullptr, std::memory_order_release);

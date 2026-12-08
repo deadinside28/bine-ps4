@@ -4583,8 +4583,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (fp.ps_witness == nullptr && ps != 0) {
                     fp.ps_witness = FindProgramWitness(ps);
                 }
+                const bool witnesses_valid =
+                    (fetch_addr == 0 || (fp.fetch_witness != nullptr && fp.fetch_witness->valid)) &&
+                    (vs == 0 || (fp.vs_witness != nullptr && fp.vs_witness->valid)) &&
+                    (ps == 0 || (fp.ps_witness != nullptr && fp.ps_witness->valid));
                 SrtMaterialExtracted mru_srt{};
-                if (ExtractSrtMaterialInfo(fp.fetch_witness, fp.vs_witness, fp.ps_witness, nullptr,
+                if (witnesses_valid &&
+                    ExtractSrtMaterialInfo(fp.fetch_witness, fp.vs_witness, fp.ps_witness, nullptr,
                                            nullptr, nullptr, 0, 0, 0, vs_ud, ps_ud, {}, {}, {},
                                            mru_srt, direct_bindless_on)) {
                     fp.srt_valid = true;
@@ -4622,8 +4627,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (fp.ps_witness == nullptr && ps != 0) {
                     fp.ps_witness = FindProgramWitness(ps);
                 }
+                const bool witnesses_valid =
+                    (fetch_addr == 0 || (fp.fetch_witness != nullptr && fp.fetch_witness->valid)) &&
+                    (vs == 0 || (fp.vs_witness != nullptr && fp.vs_witness->valid)) &&
+                    (ps == 0 || (fp.ps_witness != nullptr && fp.ps_witness->valid));
                 SrtMaterialExtracted mat_srt{};
-                if (ExtractSrtMaterialInfo(fp.fetch_witness, fp.vs_witness, fp.ps_witness, nullptr,
+                if (witnesses_valid &&
+                    ExtractSrtMaterialInfo(fp.fetch_witness, fp.vs_witness, fp.ps_witness, nullptr,
                                            nullptr, nullptr, 0, 0, 0, vs_ud, ps_ud, {}, {}, {},
                                            mat_srt, direct_bindless_on)) {
                     fp.srt_valid = true;
