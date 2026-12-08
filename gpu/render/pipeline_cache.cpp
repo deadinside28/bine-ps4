@@ -371,7 +371,7 @@ void PipelineCache::RunStartupGplPrecompile() {
     opts.profile = &profile;
     opts.ready_info = ShaderV2::BuildRuntimeReadyInfo(profile);
     opts.has_ready_info = true;
-    opts.compile_stage_libraries = bb_env_on("BB_SHADER_PRECOMPILE_LIBS") != 0;
+    opts.compile_stage_libraries = !bb_env_off("BB_SHADER_PRECOMPILE_LIBS");
     opts.gpl_manager = gpl_manager.get();
     opts.device_handle =
         static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance.GetDevice())));
@@ -380,11 +380,26 @@ void PipelineCache::RunStartupGplPrecompile() {
     opts.pipeline_cache_handle =
         static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkPipelineCache>(*pipeline_cache)));
 
-    const bool force_sync = bb_env_on("BB_SHADER_PRECOMPILE_SYNC");
+    const bool force_sync = !bb_env_off("BB_SHADER_PRECOMPILE_SYNC");
+    const bool populate_v2_modules =
+        !bb_env_off("BB_SHADER_PRECOMPILE_V2_MODULES") && ShaderV2::Enabled() &&
+        ShaderV2::ReadyWanted();
     const bool warm_hit = ShaderV2::ShaderScanner::HasValidWarmCache(opts);
     const bool async_libs = !bb_env_off("BB_SHADER_PRECOMPILE_ASYNC_LIBS");
 
     if (warm_hit || force_sync) {
+        if (populate_v2_modules) {
+            opts.on_ready_module = [this](u64 pgm_hash, u32 sw_stage, u64 stage_state_hash,
+                                          u32 subgroup_size, u32 ud_mask,
+                                          const GcnV2::Spirv::VertexStageInfo* vertex,
+                                          const GcnV2::Spirv::FragmentStageInfo* fragment,
+                                          const GcnV2::Spirv::ReadyInfo& ready_info,
+                                          GcnV2::Translation& translation) {
+                return StorePrecompiledReadyV2Module(pgm_hash, sw_stage, stage_state_hash,
+                                                     subgroup_size, ud_mask, vertex, fragment,
+                                                     ready_info, translation);
+            };
+        }
         std::vector<ShaderV2::SpirvCacheItem> async_items;
         if (warm_hit && !opts.compile_stage_libraries && async_libs) {
             opts.out_async_spirv = &async_items;
@@ -417,7 +432,7 @@ void PipelineCache::RunStartupGplPrecompile() {
         opts.stop_requested = &gpl_precompile_stop;
         gpl_precompile_stop.store(false, std::memory_order_release);
         std::printf("ShaderScanner: cold start, running asynchronously on %u thread(s) "
-                    "(BB_SHADER_PRECOMPILE_SYNC=1 to block)\n",
+                    "(BB_SHADER_PRECOMPILE_SYNC=0 to run asynchronously)\n",
                     opts.num_threads);
         gpl_precompile_thread = std::jthread([this, opts]() {
             Common::SetCurrentThreadName("bb:GplPrecompile");

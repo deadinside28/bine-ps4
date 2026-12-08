@@ -1442,6 +1442,42 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
         (cached_fe != nullptr && cached_fe->front != nullptr)
             ? GcnV2::Translate(*cached_fe->front, stage, options)
             : GcnV2::Translate(code, stage, options);
+    return FinishGenerated(info, translation, user_data_binding, vertex_info, fragment_info,
+                           buffer_offsets, multistage, ready, writable_on);
+}
+
+Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translation,
+                          u32 user_data_binding,
+                          const GcnV2::Spirv::VertexStageInfo* vertex_info,
+                          const GcnV2::Spirv::FragmentStageInfo* fragment_info, bool buffer_offsets,
+                          bool multistage, const GcnV2::Spirv::ReadyInfo* ready,
+                          std::optional<bool> vsharp_writable_override, bool force_validate) {
+    const bool writable_on = vsharp_writable_override.value_or(VsharpWritableOn());
+    Generated result;
+    result.user_data_binding = user_data_binding;
+    const bool fragment_class = info.hw_stage == Shader::HwStage::Fragment;
+    GcnV2::Spirv::Stage stage = GcnV2::Spirv::Stage::Fragment;
+    switch (info.sw_stage) {
+    case Shader::SwStage::TessellationControl:
+        stage = GcnV2::Spirv::Stage::Hull;
+        break;
+    case Shader::SwStage::TessellationEval:
+        stage = GcnV2::Spirv::Stage::Domain;
+        break;
+    case Shader::SwStage::Geometry:
+        stage = GcnV2::Spirv::Stage::Geometry;
+        break;
+    default:
+        if (info.hw_stage == Shader::HwStage::Vertex) {
+            stage = GcnV2::Spirv::Stage::Vertex;
+        } else if (info.hw_stage == Shader::HwStage::Export) {
+            stage = GcnV2::Spirv::Stage::Export;
+        } else if (info.hw_stage == Shader::HwStage::Local) {
+            stage = GcnV2::Spirv::Stage::Local;
+        }
+        break;
+    }
+    const u32 stage_slot = GcnV2::Spirv::BindingSlot(stage);
     result.table = translation.table;
     result.table_draw_id = translation.table_draw_id;
     result.uses_flat_ud = translation.uses_flat_ud;
@@ -1765,7 +1801,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     result.ready_cpu_root_mask &= result.ready_root_mask;
     result.ready_const_only_root_mask = result.ready_root_mask & ~result.ready_cpu_root_mask;
     std::string validation;
-    if (ValidateWanted() && !GcnV2::ValidateModule(translation.spirv, validation)) {
+    if ((force_validate || ValidateWanted()) &&
+        !GcnV2::ValidateModule(translation.spirv, validation)) {
         result.reason = "invalid";
         std::printf("V2 on: program %016llx: invalid module: %s\n",
                     static_cast<unsigned long long>(info.pgm_hash), validation.c_str());

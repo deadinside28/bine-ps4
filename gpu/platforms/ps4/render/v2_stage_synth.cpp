@@ -625,11 +625,12 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         return res;
     }
 
-    const GcnV2::Translation tr = GcnV2::Translate(front, stage, options);
+    GcnV2::Translation tr = GcnV2::Translate(front, stage, options);
     res.ok = tr.ok;
     res.reason = tr.reason;
     res.detail = tr.detail;
     res.spirv = std::move(tr.spirv);
+    res.translation = std::move(tr);
     return res;
 }
 

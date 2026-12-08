@@ -58,6 +58,7 @@ struct CanonicalStageCompileResult {
     std::optional<GcnV2::Spirv::FragmentStageInfo> fragment_info;
     std::optional<GcnV2::Spirv::ComputeInfo> compute_info;
     GcnV2::Spirv::ReadyInfo ready_info{};
+    std::optional<GcnV2::Translation> translation;
 };
 
 /// Synthesizes canonical StageInfo from `front` and compiles a standalone SPIR-V module for

@@ -52,6 +52,10 @@ namespace Serialization {
 struct Archive;
 }
 
+namespace GcnV2 {
+struct Translation;
+} // namespace GcnV2
+
 namespace GcnV2::Inject {
 struct Program;
 }
@@ -518,6 +522,15 @@ private:
                          const GcnV2::Spirv::TessellationInfo* bine_tess = nullptr,
                          const GcnV2::Spirv::GeometryInfo* bine_geometry = nullptr,
                          bool bine_multistage = false, bool ready = false, bool bine_pulled = false);
+    /// Populates `v2_modules`, `v2_checked`, and `BlobStore::ShaderV2Module` from a
+    /// `ShaderScanner` Ready translation without running `GcnV2::Translate` again.
+    /// Returns 1 if inserted, 0 if already cached, -1 if refused/invalid.
+    int StorePrecompiledReadyV2Module(u64 pgm_hash, u32 sw_stage, u64 stage_state_hash,
+                                      u32 subgroup_size, u32 ud_mask,
+                                      const GcnV2::Spirv::VertexStageInfo* vertex,
+                                      const GcnV2::Spirv::FragmentStageInfo* fragment,
+                                      const GcnV2::Spirv::ReadyInfo& ready_info,
+                                      GcnV2::Translation& translation);
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
     [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;

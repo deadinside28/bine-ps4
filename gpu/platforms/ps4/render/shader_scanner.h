@@ -10,10 +10,12 @@
 #include <array>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <vector>
 
 #include "platform/ps4_core_api.h"
 #include "shader/abi_v2/spec_constants.h"
+#include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace Shader {
@@ -74,6 +76,15 @@ struct PrecompileOptions {
     /// Optional output buffer for remaining uncompiled `SpirvCacheItem`s on a warm start when
     /// `compile_stage_libraries == false`, for background low-priority warming.
     std::vector<SpirvCacheItem>* out_async_spirv = nullptr;
+    /// Optional callback invoked for each translated Ready VS/PS stage (canonical + gpl_states.bin)
+    /// so the host PipelineCache can validate, populate `v2_modules`, and save to `BlobStore`.
+    /// Returns 1 if inserted, 0 if already cached, -1 if refused/invalid.
+    using ReadyModuleCallback = std::function<int(
+        u64 pgm_hash, u32 sw_stage, u64 stage_state_hash, u32 subgroup_size, u32 ud_mask,
+        const GcnV2::Spirv::VertexStageInfo* vertex_info,
+        const GcnV2::Spirv::FragmentStageInfo* fragment_info,
+        const GcnV2::Spirv::ReadyInfo& ready_info, GcnV2::Translation& translation)>;
+    ReadyModuleCallback on_ready_module;
 };
 
 struct PrecompileStats {
@@ -95,6 +106,7 @@ struct PrecompileStats {
     u64 gpl_pipelines_loaded = 0;
     u64 gpl_pipelines_compiled = 0;
     u64 gpl_pipelines_skipped = 0;
+    u64 v2_modules_populated = 0;
     u64 failed_programs = 0;
     u64 game_scan_fingerprint = 0;
     double scan_ms = 0.0;

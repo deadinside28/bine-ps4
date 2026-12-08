@@ -41,6 +41,10 @@ struct VertexExportMap;
 struct VertexStageInfo;
 } // namespace GcnV2::Spirv
 
+namespace GcnV2 {
+struct Translation;
+} // namespace GcnV2
+
 namespace GcnV2::Inject {
 struct Program;
 } // namespace GcnV2::Inject
@@ -669,6 +673,19 @@ void NoteRefusal(std::string reason);
                                  bool multistage = false,
                                  const GcnV2::Spirv::ReadyInfo* ready = nullptr,
                                  std::optional<bool> vsharp_writable_override = std::nullopt);
+
+/// Post-processes an already-completed `GcnV2::Translation` (for example from `ShaderScanner`)
+/// into a `Generated` module without running `GcnV2::Translate` again.
+[[nodiscard]] Generated FinishGenerated(const Shader::Info& info,
+                                        GcnV2::Translation& translation,
+                                        u32 user_data_binding = UserDataBindingFragment,
+                                        const GcnV2::Spirv::VertexStageInfo* vertex = nullptr,
+                                        const GcnV2::Spirv::FragmentStageInfo* fragment = nullptr,
+                                        bool buffer_offsets = true,
+                                        bool multistage = false,
+                                        const GcnV2::Spirv::ReadyInfo* ready = nullptr,
+                                        std::optional<bool> vsharp_writable_override = std::nullopt,
+                                        bool force_validate = false);
 
 /// Builds the runtime ReadyInfo matching `CompileV2Module` for the current device/profile.
 [[nodiscard]] GcnV2::Spirv::ReadyInfo BuildRuntimeReadyInfo(const Shader::Profile& profile,

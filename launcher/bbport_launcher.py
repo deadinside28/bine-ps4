@@ -507,12 +507,12 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
             tr("Прекомпиляция шейдеров (GPL)"),
             tr("Убирает фризы от компиляции шейдеров во время игры"),
             [
+                ("sync", "Дождаться при запуске"),
                 ("auto", "Авто"),
                 ("async", "Фоновая"),
-                ("sync", "Дождаться при запуске"),
                 ("off", "Выключена"),
             ],
-            self.settings.get("shader_precompile_gpl", "auto"))
+            self.settings.get("shader_precompile_gpl", "sync"))
         shaders.add(self.gpl_row)
         sec["performance"].add(shaders)
 
