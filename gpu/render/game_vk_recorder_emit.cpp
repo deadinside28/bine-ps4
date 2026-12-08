@@ -1324,7 +1324,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 .ps = ps,
                 .fetch_addr = fetch_addr,
                 .stream_serial = stream.serial,
-                .pass_env_seq = ctx.cached_pass_env_seq,
+                .pass_env_seq = (DirtyFastPathV2Enabled() ? ((u64(env.table_epoch) << 32) ^ u64(env.table_masks) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.bindless_set)) * 0x9E3779B97F4A7C15ull) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.ready_set)) * 0xBF58476D1CE4E5B9ull) ^    (u64(env.active_clip_space) << 8) ^ (env.scene_mip_bias_active ? 1ull : 0ull) ^    (env.ui_phase_active ? 2ull : 0ull) ^ (env.ui_scaled_session ? 4ull : 0ull)) : ctx.cached_pass_env_seq),
                 .directory_generation = live_dir_gen_fp,
                 .non_program_static_version = stream.non_program_static_version,
                 .motion_class = cur_motion_class_fp,
@@ -4218,7 +4218,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         note.pipeline = pub->pipeline;
         const auto& vp = effective->viewports[0];
         note.native_viewport = UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2);
-        span.upscaler_draws.push_back(note);
+        if (!DirtyFastPathV2Enabled() || span.upscaler_draws.empty() ||
+            span.upscaler_draws.back().pipeline != note.pipeline ||
+            span.upscaler_draws.back().native_viewport != note.native_viewport) {
+            span.upscaler_draws.push_back(note);
+        }
     }
     if (sess_verify) {
         // Per-draw entries: a continuing secondary may bind several pipelines, so VerifyPipeline
@@ -4492,11 +4496,17 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     .ps = ps,
                     .fetch_addr = fetch_addr,
                     .stream_serial = stream.serial,
-                    .pass_env_seq = ctx.cached_pass_env_seq,
+                    .pass_env_seq = (DirtyFastPathV2Enabled() ? ((u64(env.table_epoch) << 32) ^ u64(env.table_masks) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.bindless_set)) * 0x9E3779B97F4A7C15ull) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.ready_set)) * 0xBF58476D1CE4E5B9ull) ^    (u64(env.active_clip_space) << 8) ^ (env.scene_mip_bias_active ? 1ull : 0ull) ^    (env.ui_phase_active ? 2ull : 0ull) ^ (env.ui_scaled_session ? 4ull : 0ull)) : ctx.cached_pass_env_seq),
                     .directory_generation = draw_cache_slot->directory_generation,
                     .non_program_static_version = stream.non_program_static_version,
                     .pub = pub,
+                    .fetch_witness = (token_fetch_w != nullptr && token_fetch_w->valid)
+                                         ? token_fetch_w
+                                         : FindFetchWitness(fetch_addr),
                     .vs_witness = cur_vs_witness,
+                    .ps_witness = (token_ps_w != nullptr && token_ps_w->valid)
+                                      ? token_ps_w
+                                      : FindProgramWitness(ps),
                 });
             }
             fp.entry_generation = draw_cache_slot->entry_generation;
@@ -4532,7 +4542,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.key.scene_mip_bias_active = mru_hit_entry->scene_mip_bias_active;
             fp.key.motion_class = mru_hit_entry->motion_class;
             fp.key.stream_serial = mru_hit_entry->stream_serial;
-            fp.key.pass_env_seq = mru_hit_entry->pass_env_seq;
+            fp.key.pass_env_seq = ctx.cached_pass_env_seq;
             fp.key.directory_generation = mru_hit_entry->directory_generation;
             fp.key.static_regs_version = stream.static_regs_version;
             fp.key.vs = mru_hit_entry->vs;
@@ -4550,7 +4560,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.motion_possible_in_pass = mru_hit_entry->motion_possible_in_pass;
             fp.pub = pub;
             fp.draw_cache_slot = nullptr;
+            fp.fetch_witness = mru_hit_entry->fetch_witness;
             fp.vs_witness = mru_hit_entry->vs_witness;
+            fp.ps_witness = mru_hit_entry->ps_witness;
             fp.effective_motion_class = mru_hit_entry->effective_motion_class;
             fp.res_epoch = CaptureResEpoch();
             fp.res_tags = draw_res_tags;
@@ -4561,9 +4573,36 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.material_hash = 0;
             fp.srt_valid = false;
             fp.srt_root_count = 0;
+            if (DirtyFastPathV2Enabled() && sess_srt_cache && fp.key.has_external_table) {
+                if (fp.fetch_witness == nullptr && fetch_addr != 0) {
+                    fp.fetch_witness = FindFetchWitness(fetch_addr);
+                }
+                if (fp.vs_witness == nullptr && vs != 0) {
+                    fp.vs_witness = FindProgramWitness(vs);
+                }
+                if (fp.ps_witness == nullptr && ps != 0) {
+                    fp.ps_witness = FindProgramWitness(ps);
+                }
+                SrtMaterialExtracted mru_srt{};
+                if (ExtractSrtMaterialInfo(fp.fetch_witness, fp.vs_witness, fp.ps_witness, nullptr,
+                                           nullptr, nullptr, 0, 0, 0, vs_ud, ps_ud, {}, {}, {},
+                                           mru_srt, direct_bindless_on)) {
+                    fp.srt_valid = true;
+                    fp.srt_root_count = mru_srt.root_count;
+                    fp.srt_roots = mru_srt.roots;
+                    fp.srt_sizes = mru_srt.sizes;
+                    for (u32 k = 0; k < mru_srt.root_count; ++k) {
+                        fp.srt_epochs[k] =
+                            mru_srt.roots[k] != 0
+                                ? BbMem::ChunkEpoch::StampNow(mru_srt.roots[k], mru_srt.sizes[k])
+                                : 0ull;
+                    }
+                }
+            }
         } else if (!fp_dec.same_material) {
             // Material-independent fast-path draw ran RegisterDrawReadyResources: refresh the
-            // per-span material snapshot so a subsequent clean draw reuses THIS draw's textures.
+            // per-span material snapshot AND external SRT ChunkEpoch stamps so consecutive draws
+            // with this SRT material hit same_material + same_ud directly.
             fp.res_epoch = CaptureResEpoch();
             fp.res_tags = draw_res_tags;
             fp.host_indices = host_indices;
@@ -4573,6 +4612,32 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.material_hash = 0;
             fp.srt_valid = false;
             fp.srt_root_count = 0;
+            if (DirtyFastPathV2Enabled() && sess_srt_cache && fp.key.has_external_table) {
+                if (fp.fetch_witness == nullptr && fetch_addr != 0) {
+                    fp.fetch_witness = FindFetchWitness(fetch_addr);
+                }
+                if (fp.vs_witness == nullptr && vs != 0) {
+                    fp.vs_witness = FindProgramWitness(vs);
+                }
+                if (fp.ps_witness == nullptr && ps != 0) {
+                    fp.ps_witness = FindProgramWitness(ps);
+                }
+                SrtMaterialExtracted mat_srt{};
+                if (ExtractSrtMaterialInfo(fp.fetch_witness, fp.vs_witness, fp.ps_witness, nullptr,
+                                           nullptr, nullptr, 0, 0, 0, vs_ud, ps_ud, {}, {}, {},
+                                           mat_srt, direct_bindless_on)) {
+                    fp.srt_valid = true;
+                    fp.srt_root_count = mat_srt.root_count;
+                    fp.srt_roots = mat_srt.roots;
+                    fp.srt_sizes = mat_srt.sizes;
+                    for (u32 k = 0; k < mat_srt.root_count; ++k) {
+                        fp.srt_epochs[k] =
+                            mat_srt.roots[k] != 0
+                                ? BbMem::ChunkEpoch::StampNow(mat_srt.roots[k], mat_srt.sizes[k])
+                                : 0ull;
+                    }
+                }
+            }
         }
         fp.key.dynamic_version = stream.dynamic_version;
         fp.scene_env_seq = cur_scene_seq;

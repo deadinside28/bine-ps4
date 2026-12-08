@@ -834,6 +834,25 @@ struct DirtyFastPathDecision {
 
 struct PublishedPipeline;
 struct ProgramWitness;
+struct FetchWitness;
+
+[[nodiscard]] inline std::atomic<int>& DirtyFastPathV2Override() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+
+inline void SetDirtyFastPathV2ForTest(int mode) noexcept {
+    DirtyFastPathV2Override().store(mode, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool DirtyFastPathV2Enabled() noexcept {
+    const int ov = DirtyFastPathV2Override().load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !bb_env_off("BB_DIRTY_FASTPATH_V2");
+    return on;
+}
 
 struct PipeMruLookupKey {
     u64 vs = 0;
@@ -869,14 +888,18 @@ struct PipeMruEntry {
     u64 directory_generation = 0;
     u64 non_program_static_version = 0;
     const PublishedPipeline* pub = nullptr;
+    const FetchWitness* fetch_witness = nullptr;
     const ProgramWitness* vs_witness = nullptr;
+    const ProgramWitness* ps_witness = nullptr;
 };
 
-/// 16-entry (4 sets x 4 ways) per-GameThreadCtx pipeline MRU cache for material-independent
-/// `(vs, ps, fetch_addr)` shader switches within a render pass (`non_program_static_version`
-/// unchanged). Heap-allocated inside `GameThreadCtx::build` (0 bytes in PT_TLS).
+/// 256-entry (64 sets x 4 ways under BB_DIRTY_FASTPATH_V2=1; 4 sets x 4 ways when =0)
+/// per-GameThreadCtx pipeline MRU cache for material-independent `(vs, ps, fetch_addr)`
+/// shader switches (`non_program_static_version` unchanged). Heap-allocated inside
+/// `GameThreadCtx::build` (0 bytes in PT_TLS) and preserved across span boundaries when V2=1.
 struct PipeMruCache {
-    static constexpr u32 kSets = 4u;
+    static constexpr u32 kLegacySets = 4u;
+    static constexpr u32 kSets = 64u;
     static constexpr u32 kWays = 4u;
     static constexpr u32 kEntries = kSets * kWays;
 
@@ -887,15 +910,21 @@ struct PipeMruCache {
         for (PipeMruEntry& e : entries) {
             e.valid = false;
             e.pub = nullptr;
+            e.fetch_witness = nullptr;
             e.vs_witness = nullptr;
+            e.ps_witness = nullptr;
         }
         next_victim.fill(0u);
     }
 
-    [[nodiscard]] static constexpr u32 SetIndex(u64 vs, u64 ps, u64 fetch_addr) noexcept {
+    [[nodiscard]] static u32 ActiveSetMask() noexcept {
+        return DirtyFastPathV2Enabled() ? (kSets - 1u) : (kLegacySets - 1u);
+    }
+
+    [[nodiscard]] static u32 SetIndex(u64 vs, u64 ps, u64 fetch_addr) noexcept {
         u64 h = vs ^ (ps * 0x9E3779B97F4A7C15ull) ^ (fetch_addr * 0xBF58476D1CE4E5B9ull);
         h ^= h >> 27;
-        return u32(h) & (kSets - 1u);
+        return u32(h) & ActiveSetMask();
     }
 
     template <typename Pred>
