@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (633)
+## Tuning (634)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -176,6 +176,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CP_COND_EXEC_LEGACY` | =1: read every COND_EXEC with the old 3-body-dword layout (the 4-dword CIK form is read by default) |
 | `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
 | `BB_CP_FAST_LOOP_OPT` | =0/1 (default 1): hoist process-constant GameVkDirect/shadow/verify checks out of the inner PM4 packet loops in RunFastPackets and RunGraphics and skip RunCommands when the command queue is empty; =0 restores per-packet checks |
+| `BB_D1_ALLOW_REDUCED` | =0/1 (default 1): allow GameVkDirect D1 spans when SceneTargets::Reduced() is active (upscaler render resolution below native, e.g. FSR 3.1/FSR 4 Quality..UltraPerf), relying on SceneTargets::SetSize() invalidation of PrimaryPassSignatureDirectory on live resize; =0 falls back to inline draws whenever Reduced() is active |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEDUP_SET0` | =1 (default 0): compare non-empty set-0 push descriptor writes against the previous draw in the same render pass |

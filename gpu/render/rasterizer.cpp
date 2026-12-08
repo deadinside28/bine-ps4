@@ -1145,9 +1145,11 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // The display pass is the frame boundary (V2Ready::OnFrameBoundary and the profiler run
     // there); the game's own recorded draws do not describe it.
     static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
+    static const bool d1_allow_reduced = !bb_env_off("BB_D1_ALLOW_REDUCED");
     if (FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr ||
-        (taa_resize_fix && scene_targets != nullptr && scene_targets->Reduced()) ||
+        (taa_resize_fix && !d1_allow_reduced && scene_targets != nullptr &&
+         scene_targets->Reduced()) ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {
         // This span's fallback runs inline: whatever is pending must execute before it.
