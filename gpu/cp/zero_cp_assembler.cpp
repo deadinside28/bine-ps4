@@ -2735,6 +2735,121 @@ void AssembleSubmissionPlan(std::uint64_t guest_dcb_addr,
             continue;
         }
 
+        if (!f.from_ib && ZeroCpElideSegmentsEnabled() && !opts.elided_segments.empty()) {
+            std::size_t el_idx = 0;
+            while (el_idx < opts.elided_segments.size() &&
+                   opts.elided_segments[el_idx].dcb_off < i) {
+                ++el_idx;
+            }
+            if (el_idx < opts.elided_segments.size() &&
+                opts.elided_segments[el_idx].dcb_off == i) {
+                const ZeroCpElidedSegment& el = opts.elided_segments[el_idx];
+                if (el.dwords > 0u && i + el.dwords <= dwords) {
+                    bool has_inner_non_draw = false;
+                    for (const DcbNonDrawRecord& hr : hook_records) {
+                        if (hr.dcb_off >= i + el.dwords) {
+                            break;
+                        }
+                        if (hr.dcb_off >= i) {
+                            has_inner_non_draw = true;
+                            break;
+                        }
+                    }
+                    if (!has_inner_non_draw) {
+                        const std::uint64_t el_pkt_va = f.guest_va + std::uint64_t(i) * 4u;
+                        if (el.has_clear_state) {
+                            mirror.OnClearState();
+                            std::uint32_t dummy_cs = 0u;
+                            (void)ApplyPacketRegsToSegment(Op::ClearState, &dummy_cs, 1u, 2u, seg,
+                                                           out_plan, word_off, cur_slice_info);
+                        }
+                        bool wrote_cp_strmout_cntl = false;
+                        bool wrote_vgt_dma_index_type = false;
+                        bool wrote_vgt_num_instances = false;
+                        for (const SpanZeroCpRegDelta& rd : el.reg_deltas) {
+                            if (rd.word >= Bank::Sh && rd.word < Bank::Sh + 0x400u) {
+                                const std::uint32_t sh_body[2] = {rd.word - Bank::Sh, rd.value};
+                                mirror.OnSetShReg(el_pkt_va, sh_body, 2u);
+                            } else if (rd.word >= Bank::Context && rd.word < Bank::Context + 0x400u) {
+                                const std::uint32_t ctx_body[2] = {rd.word - Bank::Context, rd.value};
+                                mirror.OnSetContextReg(ctx_body, 2u);
+                            }
+                            if (rd.word >= Bank::Sh + AssembledSubmissionPlan::kComputeShOffset &&
+                                rd.word < Bank::Sh + AssembledSubmissionPlan::kComputeShOffset +
+                                              AssembledSubmissionPlan::kComputeWords) {
+                                const std::uint32_t cs_off =
+                                    rd.word - (Bank::Sh + AssembledSubmissionPlan::kComputeShOffset);
+                                if (cs_off == 0u) {
+                                    cur_dispatch_initiator = rd.value;
+                                }
+                                seg.WriteCs(static_cast<std::uint16_t>(cs_off), rd.value);
+                            } else if (rd.word == Reg::VgtDmaBaseHi && el.has_index_base &&
+                                       !el.explicit_vgt_dma_base_hi) {
+                                continue;
+                            } else if (rd.word == Reg::VgtDmaBase && el.has_index_base) {
+                                continue;
+                            } else {
+                                if (rd.word == Reg::CpStrmoutCntl) {
+                                    wrote_cp_strmout_cntl = true;
+                                } else if (rd.word == Reg::VgtDmaIndexType) {
+                                    wrote_vgt_dma_index_type = true;
+                                } else if (rd.word == Reg::VgtNumInstances) {
+                                    wrote_vgt_num_instances = true;
+                                }
+                                seg.WriteReg(rd.word, rd.value);
+                            }
+                        }
+                        for (const ZeroCpElidedCsDelta& cd : el.cs_deltas) {
+                            if (cd.cs_word < AssembledSubmissionPlan::kComputeWords) {
+                                if (cd.cs_word == 0u) {
+                                    cur_dispatch_initiator = cd.value;
+                                }
+                                seg.WriteCs(cd.cs_word, cd.value);
+                            }
+                        }
+                        if (el.has_index_base) {
+                            seg.WriteReg(Reg::VgtDmaBase,
+                                         static_cast<std::uint32_t>(el.final_index_base));
+                            if (!el.explicit_vgt_dma_base_hi) {
+                                seg.WriteReg(
+                                    Reg::VgtDmaBaseHi,
+                                    (seg.cur_vgt_dma_base_hi & ~0xFFu) |
+                                        (static_cast<std::uint32_t>(el.final_index_base >> 32) &
+                                         0xFFu));
+                            }
+                        }
+                        if (el.has_index_type && !wrote_vgt_dma_index_type) {
+                            seg.WriteReg(Reg::VgtDmaIndexType, el.final_index_type);
+                        }
+                        if (el.has_num_instances && !wrote_vgt_num_instances) {
+                            seg.WriteReg(Reg::VgtNumInstances, el.final_num_instances);
+                        }
+                        if (el.has_strmout_flush && !wrote_cp_strmout_cntl) {
+                            seg.WriteReg(Reg::CpStrmoutCntl, seg.cur_cp_strmout_cntl | 1u);
+                        }
+                        for (const SpanZeroCpExtentHint& ext : el.extent_hints) {
+                            seg.WriteExtent(ext.slot, ext.is_db != 0u, ext.raw_extent);
+                        }
+                        if (el.has_indirect_args) {
+                            cur_indirect_args_addr = el.final_indirect_args;
+                            out_plan.has_final_indirect_args = true;
+                            out_plan.final_indirect_args_addr = el.final_indirect_args;
+                            seg.FlushRegsAndExtents(out_plan, f.base_off + i + el.dwords, cur_slice_info);
+                            push_plan_op(PlanOp{
+                                .kind = PlanOpKind::SetIndirectArgsBase,
+                                .slice_info = cur_slice_info,
+                                .dcb_off = f.base_off + i + el.dwords,
+                                .a0 = el.final_indirect_args,
+                            });
+                        }
+                        out_plan.replaced_nop_packets += 1u;
+                        f.at = i + el.dwords;
+                        continue;
+                    }
+                }
+            }
+        }
+
         const std::uint32_t hdr = frame_words[i];
         const std::uint32_t type = hdr >> 30;
         if (type == 2u) {

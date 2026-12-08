@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 
@@ -51,6 +52,17 @@ struct PublishedSpanBatch {
 };
 
 thread_local PublishedSpanBatch g_tls_published_spans{};
+
+struct PublishedElidedBatch {
+    std::uint64_t dcb_addr = 0;
+    std::uint32_t dcb_dwords = 0;
+    bool valid = false;
+    std::vector<ZeroCpElidedSegment> segments{};
+};
+
+// 8-byte TLS footprint to respect the strict PT_TLS ceiling.
+thread_local std::unique_ptr<PublishedElidedBatch> g_tls_published_elided{};
+std::atomic<int> g_elide_segments_override{-1};
 
 struct ChunkStream {
     std::uint64_t beginptr = 0;
@@ -281,6 +293,54 @@ bool TakePublishedSubmitSpanSlices(std::uint64_t guest_dcb_addr, std::uint32_t d
         g_tls_published_spans.summaries.clear();
     }
     g_tls_published_spans.valid = false;
+    return true;
+}
+
+bool ZeroCpElideSegmentsEnabled() noexcept {
+    const int ov = g_elide_segments_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !bb_env_off("BB_ZERO_CP_ELIDE_SEGMENTS");
+    return on;
+}
+
+void SetZeroCpElideSegmentsForTest(int mode) noexcept {
+    g_elide_segments_override.store(mode, std::memory_order_relaxed);
+}
+
+void PublishSubmitElidedSegments(std::uint64_t guest_dcb_addr, std::uint32_t dcb_dwords,
+                                 std::span<const ZeroCpElidedSegment> segments) noexcept {
+    if (!ZeroCpElideSegmentsEnabled() || segments.empty()) {
+        if (g_tls_published_elided) {
+            g_tls_published_elided->valid = false;
+            g_tls_published_elided->segments.clear();
+        }
+        return;
+    }
+    if (!g_tls_published_elided) {
+        g_tls_published_elided = std::make_unique<PublishedElidedBatch>();
+    }
+    g_tls_published_elided->dcb_addr = guest_dcb_addr;
+    g_tls_published_elided->dcb_dwords = dcb_dwords;
+    g_tls_published_elided->valid = true;
+    g_tls_published_elided->segments.assign(segments.begin(), segments.end());
+}
+
+bool TakePublishedSubmitElidedSegments(std::uint64_t guest_dcb_addr, std::uint32_t dcb_dwords,
+                                       std::vector<ZeroCpElidedSegment>& out_segments) noexcept {
+    out_segments.clear();
+    if (!ZeroCpElideSegmentsEnabled() || !g_tls_published_elided ||
+        !g_tls_published_elided->valid || g_tls_published_elided->dcb_addr != guest_dcb_addr ||
+        g_tls_published_elided->dcb_dwords != dcb_dwords) {
+        if (g_tls_published_elided) {
+            g_tls_published_elided->valid = false;
+            g_tls_published_elided->segments.clear();
+        }
+        return false;
+    }
+    out_segments = std::move(g_tls_published_elided->segments);
+    g_tls_published_elided->valid = false;
     return true;
 }
 

@@ -621,6 +621,8 @@ namespace Detail {
         statics_ext);
 }
 
+struct StreamElidedTracker;
+
 struct DcbStream {
     Gcn::Regs shadow{};
     CompactKnownMask known{};
@@ -952,6 +954,7 @@ struct DcbStream {
         }
         return true;
     }
+    std::unique_ptr<StreamElidedTracker> elided_tracker{};
 };
 
 /// DB_RENDER_CONTROL bits 0..3 (depth_clear_enable, stencil_clear_enable, depth_copy,
@@ -1597,6 +1600,132 @@ struct SpanDeltaTracker {
     std::vector<std::pair<u32, u32>> pending_holes_{};
     std::vector<std::pair<u32, u32>> committed_holes_{};
 };
+
+struct AnchoredElidedSegment {
+    u64 start_addr = 0;
+    u64 end_addr = 0;
+    BbCp::ZeroCp::ZeroCpElidedSegment seg{};
+};
+
+/// Captures non-span state-setter mutations on a `DcbStream` under `BB_GNM_DCB_REPLACE=elide`
+/// (`BB_ZERO_CP_ELIDE_SEGMENTS=1`). Heap-allocated on `DcbStream` (0 bytes in `PT_TLS`).
+struct StreamElidedTracker {
+    static constexpr u32 kComputeShBase = 0x2E00u;
+    static constexpr u32 kComputeShEnd = 0x2E50u;
+
+    bool active = false;
+    u64 start_addr = 0;
+    u64 end_addr = 0;
+    u64 preamble_anchor = 0;
+    bool has_clear_state = false;
+    SpanDeltaTracker delta{};
+    std::vector<AnchoredElidedSegment> sealed{};
+
+    void ResetGap() noexcept {
+        active = false;
+        start_addr = 0;
+        end_addr = 0;
+        preamble_anchor = 0;
+        has_clear_state = false;
+        delta.Clear();
+    }
+
+    void ClearAll() noexcept {
+        ResetGap();
+        sealed.clear();
+    }
+
+    void Seal() {
+        if (!active || end_addr <= start_addr || ((end_addr - start_addr) & 3ull) != 0ull) {
+            ResetGap();
+            return;
+        }
+        delta.CommitDraw();
+        std::vector<std::pair<u32, u32>> raw_deltas;
+        bool has_ib = false;
+        u64 final_ib = 0;
+        bool has_it = false;
+        u32 final_it = 0;
+        bool has_ni = false;
+        u32 final_ni = 1u;
+        bool has_th = false;
+        delta.Finalize(raw_deltas, has_ib, final_ib, has_it, final_it, has_ni, final_ni, has_th,
+                       true);
+        (void)has_th;
+        AnchoredElidedSegment out{};
+        out.start_addr = start_addr;
+        out.end_addr = end_addr;
+        out.seg.dwords = static_cast<u32>((end_addr - start_addr) >> 2);
+        out.seg.has_clear_state = has_clear_state;
+        out.seg.has_index_base = has_ib;
+        out.seg.explicit_vgt_dma_base_hi = delta.committed_explicit_vgt_dma_base_hi;
+        out.seg.has_index_type = has_it;
+        out.seg.has_num_instances = has_ni;
+        out.seg.has_strmout_flush = delta.committed_strmout_flush;
+        out.seg.has_indirect_args = delta.committed_has_indirect_args;
+        out.seg.final_index_base = final_ib;
+        out.seg.final_index_type = final_it;
+        out.seg.final_num_instances = final_ni;
+        out.seg.final_indirect_args = delta.committed_indirect_args;
+        out.seg.extent_hints = delta.committed_extents;
+        for (const auto& [word, val] : raw_deltas) {
+            if (word >= kComputeShBase && word < kComputeShEnd) {
+                out.seg.cs_deltas.push_back(BbCp::ZeroCp::ZeroCpElidedCsDelta{
+                    .cs_word = static_cast<std::uint16_t>(word - kComputeShBase),
+                    .reserved = 0u,
+                    .value = val,
+                });
+            } else {
+                out.seg.reg_deltas.push_back(BbCp::ZeroCp::SpanZeroCpRegDelta{
+                    .word = word,
+                    .value = val,
+                });
+            }
+        }
+        sealed.push_back(std::move(out));
+        ResetGap();
+    }
+
+    SpanDeltaTracker* PreparePacket(u64 pkt_addr, u64 cur_preamble_anchor) {
+        if (active && (end_addr != pkt_addr || preamble_anchor != cur_preamble_anchor)) {
+            Seal();
+        }
+        if (!active) {
+            active = true;
+            start_addr = pkt_addr;
+            end_addr = pkt_addr;
+            preamble_anchor = cur_preamble_anchor;
+            has_clear_state = false;
+            delta.Clear();
+        }
+        return &delta;
+    }
+
+    void NoteClearState() noexcept {
+        delta.Clear();
+        has_clear_state = true;
+    }
+
+    void AdvanceEnd(u64 pkt_addr, u32 pkt_bytes) noexcept {
+        if (active && end_addr == pkt_addr) {
+            end_addr = pkt_addr + pkt_bytes;
+        }
+    }
+};
+
+inline StreamElidedTracker& EnsureElidedTracker(DcbStream& s) {
+    if (!s.elided_tracker) {
+        s.elided_tracker = std::make_unique<StreamElidedTracker>();
+    }
+    return *s.elided_tracker;
+}
+
+inline void SealStreamElidedTracker(DcbStream& s) {
+    if (s.elided_tracker && s.elided_tracker->active) {
+        s.elided_tracker->Seal();
+    }
+}
+
 
 /// Whether a continuing stream must reset: a fresh stream, a DCB reusing its buffer from a new
 /// begin pointer, or a cursor that jumped backward (or was never set).
