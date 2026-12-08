@@ -578,7 +578,7 @@ bool GrowSamplerTableLocked(State& s) {
 
 bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                        u32 bindless_index, VideoCore::ImageId image_id, bool written_target,
-                       u64 image_uid = 0) {
+                       u64 image_uid = 0, bool suppress_rebind_gen = false) {
     if (s.context_unavailable) {
         return false;
     }
@@ -615,7 +615,9 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                         BbResources::ReadyValues::NoteImageWritten(image_id.index);
                     }
                     BbResources::ReadyValues::NoteMemoEpoch();
-                    s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
+                    if (!suppress_rebind_gen) {
+                        s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
+                    }
                 }
                 s.dirty_any = true;
                 UpdatePendingFlushFlagLocked(s);
@@ -1810,7 +1812,7 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept {
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id, bool written_target, bool allow_zero,
-                   u64 image_uid) {
+                   u64 image_uid, bool suppress_rebind_gen) {
     TraceImageKey("register", 0, 0, 0, tsharp, spec_key, int(bindless_index));
     if (!Available() || (!allow_zero && bindless_index == 0) ||
         ReadyIsNullTSharp(tsharp[0], tsharp[1], tsharp[3])) {
@@ -1820,7 +1822,7 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
     std::scoped_lock lock{s.mutex};
     EnsureEpochLocked(s);
     if (!InsertImageLocked(s, tsharp, spec_key, bindless_index, image_id, written_target,
-                           image_uid)) {
+                           image_uid, suppress_rebind_gen)) {
         return;
     }
     // BB_V2_READY_TSHARP_INDEX: the draw's own record path reads this mirror instead of hashing

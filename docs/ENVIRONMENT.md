@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (643)
+## Tuning (644)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -197,6 +197,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_DIRECT_SEGMENT` | =0: the presenter waits for the recording threads instead of taking its own command segment |
 | `BB_DIRTY_FASTPATH_V2` | =0/1 (default 1): preserve external SRT ChunkEpoch stamps across PipeMruCache hits and material changes, expand PipeMruCache to 256 persistent entries on GameThreadCtx keyed by execution-relevant PassEnv fields, and deduplicate consecutive identical upscaler draw notes in the translation layer; =0 restores 16-entry per-span PipeMruCache |
 | `BB_DISPLAY_LUT_HASH` | =hash: shader program hash refused from the v2 ready path as KnownBad (e.g. a display LUT shader) |
+| `BB_DISPLAY_REDIRECT_NO_REBIND_BUMP` | =0/1 (default 1): route the single display pass under upscaler display_redirect to the non-Ready twin so ui_color does not ping-pong bindless slots in V2Ready::shadow_images and bump global image_rebind_gen twice per frame (which rejected 100% of D1 omitted-input spans); =0 restores Ready path on display_redirect |
 | `BB_DRAW_PIPE` | =0 / N: the draw pipeline off, or its depth |
 | `BB_DRAW_PIPE_DRAIN_WAIT` | =1: stage A's Drain sleeps on stage B's progress (an atomic wait, notified only while somebody waits) instead of spinning sched_yield, so the command thread leaves its core to the recording thread during a long compile or upload (default off) |
 | `BB_DRIVER_PCACHE` | =0: no driver VkPipelineCache on disk (user/cache/<serial>/driver.pcache) |

@@ -230,7 +230,11 @@ vk::SamplerReductionMode FilterMode(Gcn::FilterMode mode) {
 
 vk::SamplerMipmapMode MipFilter(Gcn::MipFilter filter) {
     using enum vk::SamplerMipmapMode;
-    static constexpr std::array table = {eNearest, eNearest, eLinear}; // none: the nearest level
+    static constexpr std::array table = {eNearest, eNearest, eLinear, eNearest}; // none/reserved: nearest
+    static RateLimitedLog report{std::chrono::seconds{10}};
+    if (u32(filter) == 3) {
+        LOG_WARNING_RATE(report, Render_Vulkan, "Reserved GCN mip filter 3, using Nearest.");
+    }
     return Lookup(table, u32(filter), "mip filter");
 }
 
