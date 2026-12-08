@@ -692,9 +692,9 @@ struct DrawCache {
 /// masked VS/PS UserData)` material repeats while `ResCache::Epoch`, `DrawResTags`, and external
 /// SRT `ChunkEpoch` stamps still hold.
 struct DrawResCache {
-    static constexpr u32 kSets = 16;
+    static constexpr u32 kSets = 128;
     static constexpr u32 kWays = 4;
-    static constexpr u32 kWitnessSlots = 32;
+    static constexpr u32 kWitnessSlots = 128;
 
     struct WitnessPtrEntry {
         const PublishedPipeline* entry = nullptr;

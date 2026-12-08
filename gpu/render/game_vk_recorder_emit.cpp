@@ -4579,7 +4579,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.material_hash = 0;
             fp.srt_valid = false;
             fp.srt_root_count = 0;
-            if (DirtyFastPathV2Enabled() && sess_srt_cache && fp.key.has_external_table) {
+            static const bool skip_idle_srt_extract = !bb_env_off("BB_GAME_VK_SKIP_IDLE_SRT_EXTRACT");
+            if (!skip_idle_srt_extract && DirtyFastPathV2Enabled() && sess_srt_cache &&
+                fp.key.has_external_table) {
                 if (fp.fetch_witness == nullptr && fetch_addr != 0) {
                     fp.fetch_witness = FindFetchWitness(fetch_addr);
                 }
@@ -4623,7 +4625,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.material_hash = 0;
             fp.srt_valid = false;
             fp.srt_root_count = 0;
-            if (DirtyFastPathV2Enabled() && sess_srt_cache && fp.key.has_external_table) {
+            static const bool skip_idle_srt_extract = !bb_env_off("BB_GAME_VK_SKIP_IDLE_SRT_EXTRACT");
+            if (!skip_idle_srt_extract && DirtyFastPathV2Enabled() && sess_srt_cache &&
+                fp.key.has_external_table) {
                 if (fp.fetch_witness == nullptr && fetch_addr != 0) {
                     fp.fetch_witness = FindFetchWitness(fetch_addr);
                 }
