@@ -280,18 +280,27 @@ inline void WriteUserDataFastView(HookDirectStateView& dst, bool is_vs, u32 star
     u32* const compact = dst.shadow.CompactData();
     SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
     u16 dirty_mask = 0u;
-    for (u32 i = 0; i < count; ++i) {
-        const u32 c_idx = c_base + i;
-        const u32 new_val = values[i];
-        const u64 kbit = u64{1} << (c_idx & 63u);
-        const bool was_known = (kword & kbit) != 0ull;
-        const u32 old_val = compact[c_idx];
-        if (!was_known || old_val != new_val) {
-            kword |= kbit;
-            compact[c_idx] = new_val;
-            dirty_mask |= static_cast<u16>(1u << (start_slot + i));
+    if (delta == nullptr) {
+        for (u32 i = 0; i < count; ++i) {
+            const u32 c_idx = c_base + i;
+            const u32 new_val = values[i];
+            const u64 kbit = u64{1} << (c_idx & 63u);
+            if ((kword & kbit) == 0ull || compact[c_idx] != new_val) {
+                kword |= kbit;
+                compact[c_idx] = new_val;
+                dirty_mask |= static_cast<u16>(1u << (start_slot + i));
+            }
         }
-        if (delta != nullptr) {
+    } else {
+        for (u32 i = 0; i < count; ++i) {
+            const u32 c_idx = c_base + i;
+            const u32 new_val = values[i];
+            const u64 kbit = u64{1} << (c_idx & 63u);
+            if ((kword & kbit) == 0ull || compact[c_idx] != new_val) {
+                kword |= kbit;
+                compact[c_idx] = new_val;
+                dirty_mask |= static_cast<u16>(1u << (start_slot + i));
+            }
             delta->RecordWrite(base_word + start_slot + i, new_val, true);
         }
     }
@@ -325,6 +334,18 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         return;
     }
     count = std::min(count, Gcn::Regs::NumRegs - first_word);
+    const bool fast_write = HookDirectFastWriteEnabled();
+    if (fast_write && GameVkHotpathV2Enabled()) [[likely]] {
+        // Early Fast path 1: VS/PS UserData before subpage/table setup.
+        if (first_word >= 0x2C0Cu && first_word + count <= 0x2C1Cu) {
+            WriteUserDataFastView(dst, false, first_word - 0x2C0Cu, count, values, record_delta);
+            return;
+        }
+        if (first_word >= 0x2C4Cu && first_word + count <= 0x2C5Cu) {
+            WriteUserDataFastView(dst, true, first_word - 0x2C4Cu, count, values, record_delta);
+            return;
+        }
+    }
     const bool hotpath_opt = GameVkHotpathOptEnabled();
     const u32 first_subpage = first_word >> Gcn::kSubPageShift;
     const bool same_subpage = first_subpage == ((first_word + count - 1u) >> Gcn::kSubPageShift);
@@ -333,7 +354,7 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
         (same_subpage && single_c_base >= Gcn::kCompactShGfxBase)
             ? (single_c_base + (first_word & Gcn::kSubPageMask))
             : 0u;
-    if (HookDirectFastWriteEnabled()) [[likely]] {
+    if (fast_write) [[likely]] {
         // Fast path 1: VS/PS UserData (never in kSnapshotRanges, contiguous compact page).
         if (first_word >= 0x2C0Cu && first_word + count <= 0x2C1Cu) {
             WriteUserDataFastView(dst, false, first_word - 0x2C0Cu, count, values, record_delta);

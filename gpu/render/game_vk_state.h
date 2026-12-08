@@ -255,6 +255,17 @@ enum class StaticsMismatchKind : u32 {
     cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
     return on;
 }
+[[nodiscard]] inline bool GameVkHotpathV2Enabled() noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) [[likely]] {
+        return (cur & 1ull) != 0ull;
+    }
+    const bool on = !bb_env_off("BB_GAME_VK_HOTPATH_V2");
+    cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
+    return on;
+}
 
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same

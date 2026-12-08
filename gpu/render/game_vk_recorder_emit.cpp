@@ -2902,6 +2902,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     }
                 }
                 if (!dup && index.va != 0 && index.byte_size != 0 && index.buffer) {
+                    if (GameVkHotpathV2Enabled() && span.mirror_refs.capacity() < 16u) [[unlikely]] {
+                        span.mirror_refs.reserve(16u);
+                    }
                     span.mirror_refs.push_back(
                         {index.va, index.byte_size, index.buffer, index.offset, allow_unsettled});
                 }
@@ -4345,6 +4348,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     }
                 }
                 if (!dup) {
+                    if (GameVkHotpathV2Enabled() && span.mirror_refs.capacity() < 16u) [[unlikely]] {
+                        span.mirror_refs.reserve(16u);
+                    }
                     span.mirror_refs.push_back({hw_vi.vas[i], hw_vi.sizes[i], hw_vb_buffers[i],
                                                 hw_vb_offsets[i], allow_unsettled});
                 }

@@ -1641,7 +1641,10 @@ struct StreamElidedTracker {
             return;
         }
         delta.CommitDraw();
-        std::vector<std::pair<u32, u32>> raw_deltas;
+        const bool v2_opt = GameVkHotpathV2Enabled();
+        std::vector<std::pair<u32, u32>> local_deltas;
+        auto& raw_deltas = v2_opt ? scratch_raw_deltas : local_deltas;
+        raw_deltas.clear();
         bool has_ib = false;
         u64 final_ib = 0;
         bool has_it = false;
@@ -1667,7 +1670,14 @@ struct StreamElidedTracker {
         out.seg.final_index_type = final_it;
         out.seg.final_num_instances = final_ni;
         out.seg.final_indirect_args = delta.committed_indirect_args;
-        out.seg.extent_hints = delta.committed_extents;
+        if (v2_opt) {
+            out.seg.extent_hints = std::move(delta.committed_extents);
+            if (!raw_deltas.empty()) {
+                out.seg.reg_deltas.reserve(raw_deltas.size());
+            }
+        } else {
+            out.seg.extent_hints = delta.committed_extents;
+        }
         for (const auto& [word, val] : raw_deltas) {
             if (word >= kComputeShBase && word < kComputeShEnd) {
                 out.seg.cs_deltas.push_back(BbCp::ZeroCp::ZeroCpElidedCsDelta{
@@ -1685,6 +1695,8 @@ struct StreamElidedTracker {
         sealed.push_back(std::move(out));
         ResetGap();
     }
+
+    std::vector<std::pair<u32, u32>> scratch_raw_deltas{};
 
     SpanDeltaTracker* PreparePacket(u64 pkt_addr, u64 cur_preamble_anchor) {
         if (active && (end_addr != pkt_addr || preamble_anchor != cur_preamble_anchor)) {

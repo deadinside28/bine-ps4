@@ -160,11 +160,31 @@ u64 VerifiedPacketBody(u64 cmdptr) {
     return cmdptr + static_cast<u64>(delta + 8u);
 }
 
+[[nodiscard]] inline bool HookDirectEnabledFast(const BineGameVkDirectOps* gvk) noexcept {
+    if (!gvk) {
+        return false;
+    }
+    if (gvk->hook_direct_enabled_ptr != nullptr) [[likely]] {
+        return *gvk->hook_direct_enabled_ptr != 0;
+    }
+    return gvk->hook_direct_enabled != nullptr && gvk->hook_direct_enabled() != 0;
+}
+
+[[nodiscard]] inline bool GameVkEnabledFast(const BineGameVkDirectOps* gvk) noexcept {
+    if (!gvk) {
+        return false;
+    }
+    if (gvk->enabled_ptr != nullptr) [[likely]] {
+        return *gvk->enabled_ptr != 0;
+    }
+    return gvk->enabled != nullptr && gvk->enabled() != 0;
+}
+
 // BB_GAME_VK_DIRECT: the recorder must know a DCB's range even when its first hook is a late
 // draw; a zero pointer or an unreadable range makes the call a no-op.
 [[nodiscard]] inline bool ShouldNotifyHookDirectObserver() noexcept {
     const auto* const gvk = BinePs4::GameVk();
-    if (!gvk || gvk->hook_direct_enabled() == 0) {
+    if (!HookDirectEnabledFast(gvk)) {
         return false;
     }
     if (BbGnmHle::GnmHleDirectRegsEnabled() && gvk->hook_direct_on() != 0) [[unlikely]] {
@@ -174,9 +194,9 @@ u64 VerifiedPacketBody(u64 cmdptr) {
 }
 
 void NoteDcbRange(u64 dcb_ptr, const DcbState& state) {
-    if ((BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->observe_dcb_range(dcb_ptr, state.beginptr, state.endptr,
-                                              state.cmdptr);
+    const auto* const gvk = BinePs4::GameVk();
+    if (GameVkEnabledFast(gvk)) {
+        gvk->observe_dcb_range(dcb_ptr, state.beginptr, state.endptr, state.cmdptr);
     }
 }
 
@@ -360,7 +380,7 @@ void ObserveDepthTargetCore(u64 rdi, u64 rsi) {
 void ObserveSetVsharpCore(u64 tag, u64 rdi, u64 rsi, u64 rdx, u64 rcx) {
     const auto* const gvk = BinePs4::GameVk();
     const bool direct = (gvk->enabled() != 0);
-    const bool hook_direct = (gvk->hook_direct_enabled() != 0);
+    const bool hook_direct = HookDirectEnabledFast(gvk);
     const bool hook_direct_on = (gvk->hook_direct_on() != 0);
     const bool is_sdk400 = (BbGnmLib::MatchedSdk(tag) == kSdk400);
     if (BbGnmHle::GnmHleDirectRegsEnabled()) [[unlikely]] {
@@ -2659,11 +2679,12 @@ void __attribute__((sysv_abi)) ObserveCcbCallCommandBufferFast(u64, const Core::
 // ---- DispatchCommandBuffer (`dispatch.*`, `0x108a150..0x108ba70`) ----------------------------
 
 void CloseAndAdvanceAcb(u64 rdi, u32 bytes, u32 hook_id) {
-    if ((BinePs4::GameVk()->enabled() != 0)) {
-        BinePs4::GameVk()->close_dcb_span(rdi, 0u, 0u);
+    const auto* const gvk = BinePs4::GameVk();
+    if (GameVkEnabledFast(gvk)) {
+        gvk->close_dcb_span(rdi, 0u, 0u);
     }
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
-        BinePs4::GameVk()->observe_hook_advance_raw(rdi, bytes, hook_id);
+    if (HookDirectEnabledFast(gvk)) {
+        gvk->observe_hook_advance_raw(rdi, bytes, hook_id);
     }
 }
 
@@ -2727,14 +2748,14 @@ void __attribute__((sysv_abi)) ObserveAcbDmaDataFast(u64, const Core::FastEntryA
 // 0x108a240: dispatch.prefetchIntoL2 (7 dwords = 28B; noop DmaData to 0x3022C)
 void ObserveAcbPrefetchIntoL2(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (HookDirectEnabledFast(BinePs4::GameVk())) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 28u, 0x108A240u);
     }
     EmitPrefetchIntoL2Record(r.rdi);
 }
 void __attribute__((sysv_abi)) ObserveAcbPrefetchIntoL2Fast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (HookDirectEnabledFast(BinePs4::GameVk())) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 28u, 0x108A240u);
     }
     EmitPrefetchIntoL2Record(a->rdi);
@@ -2743,13 +2764,13 @@ void __attribute__((sysv_abi)) ObserveAcbPrefetchIntoL2Fast(u64, const Core::Fas
 // 0x108a870 / 0x108a8d0: dispatch.setCsShader* (25 dwords = 100B)
 void ObserveAcbSetCsShader(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSetLibOnlyCore(r.rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (HookDirectEnabledFast(BinePs4::GameVk())) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, 100u, 0x108A870u);
     }
 }
 void __attribute__((sysv_abi)) ObserveAcbSetCsShaderFast(u64, const Core::FastEntryArgs* a) {
     ObserveSetLibOnlyCore(a->rdi);
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (HookDirectEnabledFast(BinePs4::GameVk())) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, 100u, 0x108A870u);
     }
 }
@@ -3060,12 +3081,12 @@ void __attribute__((sysv_abi)) ObserveAcbEventWriteEosFast(u64, const Core::Fast
 
 // 0x108b970: dispatch.insertNop(u32 numDwords [esi])
 void ObserveAcbInsertNop(u32, const Core::GuestRegisterSnapshot& r) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (HookDirectEnabledFast(BinePs4::GameVk())) {
         BinePs4::GameVk()->observe_hook_advance_raw(r.rdi, u32(r.rsi) * 4u, 0x108B970u);
     }
 }
 void __attribute__((sysv_abi)) ObserveAcbInsertNopFast(u64, const Core::FastEntryArgs* a) {
-    if ((BinePs4::GameVk()->hook_direct_enabled() != 0)) {
+    if (HookDirectEnabledFast(BinePs4::GameVk())) {
         BinePs4::GameVk()->observe_hook_advance_raw(a->rdi, u32(a->rsi) * 4u, 0x108B970u);
     }
 }
