@@ -866,12 +866,25 @@ void EmitDispatchIndirectRecord(u64 rdi, u64 rsi) {
         });
 }
 
+[[nodiscard]] inline bool HookDirectSyncAdvanceEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_HOOK_DIRECT_SYNC_ADVANCE");
+    return on;
+}
+
+inline void AdvanceHookDirectSyncRaw(u64 rdi, u32 bytes, u32 hook_id) noexcept {
+    if (HookDirectSyncAdvanceEnabled() && ShouldNotifyHookDirectObserver()) {
+        BinePs4::GameVk()->observe_hook_advance_raw(rdi, bytes, hook_id);
+    }
+}
+
 void ObserveDispatch(u32 tag, const Core::GuestRegisterSnapshot& r) {
     ObserveDispatchCore(kDispatch, r.rdi);
+    AdvanceHookDirectSyncRaw(r.rdi, 28u, 0x1076390u);
     EmitDispatchRecord(tag, r.rdi, r.rsi, r.rdx, r.rcx);
 }
 void __attribute__((sysv_abi)) ObserveDispatchFast(u64 tag, const Core::FastEntryArgs* a) {
     ObserveDispatchCore(kDispatch, a->rdi);
+    AdvanceHookDirectSyncRaw(a->rdi, 28u, 0x1076390u);
     EmitDispatchRecord(tag, a->rdi, a->rsi, a->rdx, a->rcx);
 }
 
@@ -1315,6 +1328,7 @@ void ObserveTriggerEventCore(u64 rdi, u64 rsi) {
         }
     } else {
         ObserveSyncCore(kTriggerEvent, rdi);
+        AdvanceHookDirectSyncRaw(rdi, 8u, 0x1075DA0u);
     }
     EmitTriggerEventRecord(rdi, rsi);
 }
@@ -1327,38 +1341,46 @@ void __attribute__((sysv_abi)) ObserveTriggerEventFast(u64, const Core::FastEntr
 
 void ObserveWriteAtEndOfPipe(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSyncCore(kWriteAtEndOfPipe, r.rdi);
+    AdvanceHookDirectSyncRaw(r.rdi, 24u, 0x1075E90u);
     EmitWriteAtEndOfPipeRecord(r.rdi, r.rsi, r.rcx, r.r8, r.r9);
 }
 void __attribute__((sysv_abi)) ObserveWriteAtEndOfPipeFast(u64, const Core::FastEntryArgs* a) {
     ObserveSyncCore(kWriteAtEndOfPipe, a->rdi);
+    AdvanceHookDirectSyncRaw(a->rdi, 24u, 0x1075E90u);
     EmitWriteAtEndOfPipeRecord(a->rdi, a->rsi, a->rcx, a->r8, a->r9);
 }
 
 void ObserveWaitOnAddress(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSyncCore(kWaitOnAddress, r.rdi);
+    AdvanceHookDirectSyncRaw(r.rdi, 28u, 0x1076030u);
     EmitWaitOnAddressRecord(r.rdi, r.rsi, r.rdx, r.rcx, r.r8);
 }
 void __attribute__((sysv_abi)) ObserveWaitOnAddressFast(u64, const Core::FastEntryArgs* a) {
     ObserveSyncCore(kWaitOnAddress, a->rdi);
+    AdvanceHookDirectSyncRaw(a->rdi, 28u, 0x1076030u);
     EmitWaitOnAddressRecord(a->rdi, a->rsi, a->rdx, a->rcx, a->r8);
 }
 
 void ObserveDmaData(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSyncCore(kDmaData, r.rdi);
+    AdvanceHookDirectSyncRaw(r.rdi, 28u, 0x1076250u);
     EmitDmaDataRecord(r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9);
 }
 void __attribute__((sysv_abi)) ObserveDmaDataFast(u64, const Core::FastEntryArgs* a) {
     ObserveSyncCore(kDmaData, a->rdi);
+    AdvanceHookDirectSyncRaw(a->rdi, 28u, 0x1076250u);
     EmitDmaDataRecord(a->rdi, a->rsi, a->rdx, a->rcx, a->r8, a->r9);
 }
 
 void ObserveFlushShaderCachesAndWait(u32, const Core::GuestRegisterSnapshot& r) {
     ObserveSyncCore(kFlushShaderCachesAndWait, r.rdi);
+    AdvanceHookDirectSyncRaw(r.rdi, 28u, 0x1075E10u);
     EmitAcquireMemRecord(r.rdi, 0x1075E10u);
 }
 void __attribute__((sysv_abi))
 ObserveFlushShaderCachesAndWaitFast(u64, const Core::FastEntryArgs* a) {
     ObserveSyncCore(kFlushShaderCachesAndWait, a->rdi);
+    AdvanceHookDirectSyncRaw(a->rdi, 28u, 0x1075E10u);
     EmitAcquireMemRecord(a->rdi, 0x1075E10u);
 }
 

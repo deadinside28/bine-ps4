@@ -3513,7 +3513,7 @@ void CloseDcbSpan(u64 dcb_ptr) {
     s.ClearLastDrawDedup();
     if (DirectHleActive()) {
         (void)ConsumeAndWalkStream(*ctx, s, dcb_ptr, beginptr, cmdptr, false);
-    } else {
+    } else if (s.walk_cursor != cmdptr) {
         WalkTo(*ctx, cmdptr);
     }
     if (HookDirectVerify()) {
