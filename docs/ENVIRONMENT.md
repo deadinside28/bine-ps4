@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (637)
+## Tuning (638)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -361,6 +361,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HOOK_DIRECT_FAST_BATCH` | =0/1 (default 1): fuse contiguous 4-dword SH program and resource writes in HookDirect shader setters and avoid false non_program_static_version bumps on updateVsShader and updatePsShader in the translation layer; =0 restores split batch writes and version bumps |
 | `BB_HOOK_DIRECT_FAST_WRITE` | =1 (default) / =0: fast-path VS/PS UserData and unchanged single-register writes in WriteRegWordBatchView when BB_GAME_VK_DIRECT_HOOK_DIRECT=1 (=0 restores general loop) |
 | `BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE` | =0 (default 1): skip closing the open GameVkDirect span on ReplaceSetRenderTargetFast / ReplaceSetDepthRenderTargetFast when all written target register words are already known and bit-identical in DcbStream::shadow |
+| `BB_HOOK_DIRECT_SYNC_ADVANCE` | =0/1 (default 1): advance HookDirect walk_cursor across fixed-size sync/dispatch packets (writeAtEndOfPipe, waitOnAddress, dmaData, flushShaderCachesAndWait, triggerEvent, dispatch) to eliminate PM4 WalkTo gap walks; =0 restores legacy gap walks |
 | `BB_HOST_COPY_WAITS` | =all: host copies always wait, as before |
 | `BB_HOST_ONLY_DEFAULT` | =0: none of the game profile's allocations in host memory only |
 | `BB_HOT_EFFECTS` | =0: effect settings applied as patches at start instead of live |
