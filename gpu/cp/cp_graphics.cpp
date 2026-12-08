@@ -953,14 +953,23 @@ CommandProcessor::Status CommandProcessor::RunZeroCpPlan(Work& work) {
                     break;
                 }
             }
+            static const bool coalesce_reg_gen = !bb_env_off("BB_GPUCOMM_SPAN_FAST");
             const std::size_t end = std::size_t(op.aux0) + op.aux1;
+            bool seg_reg_changed = false;
             for (std::size_t k = op.aux0; k < end && k < plan.reg_deltas.size(); ++k) {
                 const auto& d = plan.reg_deltas[k];
                 if (d.word < Gcn::Regs::NumRegs && regs.reg_array[d.word] != d.value) {
                     regs.reg_array[d.word] = d.value;
                     FastMarkWords(pipe_dirty, gfx_touched, d.word, 1);
-                    ++reg_gen;
+                    if (coalesce_reg_gen) {
+                        seg_reg_changed = true;
+                    } else {
+                        ++reg_gen;
+                    }
                 }
+            }
+            if (seg_reg_changed) {
+                ++reg_gen;
             }
             break;
         }

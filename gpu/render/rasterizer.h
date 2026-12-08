@@ -1329,6 +1329,7 @@ private:
         bool stencil_enable = false;
         bool native_viewport = false;
         std::array<u32, GameVkDirect::kPassRangeWordCount> pass_regs{};
+        u64 verified_pass_reg_gen = ~0ull;
         /// BB_V2_JITTER_SHADER: the pass's NDC jitter at the time its span was recorded, so a
         /// flush that opens the run's pass writes the value the draws were recorded with.
         std::array<float, 2> jitter_ndc{0.0f, 0.0f};
@@ -1346,6 +1347,8 @@ private:
     /// false or returns before touching it.
     PendingGameVkBatch pending_game_vk{};
     PendingGameVkBatch spare_game_vk_batch{};
+    std::vector<GameVkDirect::SlotChunk> scratch_compute_chunks_{};
+    [[nodiscard]] bool IsOnGpuCommThread() const noexcept;
     struct {
         u64 reg_gen = ~0ull;
         u32 primitive_type = 0;
