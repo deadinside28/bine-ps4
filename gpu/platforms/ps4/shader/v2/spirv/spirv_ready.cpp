@@ -1450,7 +1450,8 @@ std::array<Sirit::Id, 8> Ps4SpirvContext::ReadySrtWords(const Ir::Inst& inst, co
     // resolved span, so the flat arm reads exactly bytes the CPU resolved.
     if (ready_ != nullptr && ready_->flat_roots) {
         u32 offset_bits = 0;
-        if (WordConstant(offset, offset_bits) && (offset_bits & 3u) == 0) {
+        if (WordConstant(offset, offset_bits) && (offset_bits & 3u) == 0 &&
+            offset_bits <= 4096u - words * 4u) {
             const int root = ReadyRootIndex(inst, mem);
             if (root >= 0) {
                 return ReadyRootWords(u32(root), offset_bits, words, address, uniform);
@@ -1487,7 +1488,8 @@ Sirit::Id Ps4SpirvContext::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& me
         // when its byte offset is 4-byte aligned (constant for an admitted root read).
         if (ready_->flat_roots && bytes == 4) {
             u32 offset_bits = 0;
-            if (WordConstant(offset, offset_bits) && (offset_bits & 3u) == 0) {
+            if (WordConstant(offset, offset_bits) && (offset_bits & 3u) == 0 &&
+                offset_bits <= 4096u - 4u) {
                 const int root = ReadyRootIndex(inst, mem);
                 if (root >= 0) {
                     return ReadyRootWord(u32(root), offset_bits, address, uniform);

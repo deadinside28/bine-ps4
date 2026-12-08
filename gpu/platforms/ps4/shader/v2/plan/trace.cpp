@@ -214,21 +214,138 @@ Origin Tracer::Trace(u32 value) {
 }
 
 Origin Tracer::TraceLane(u32 value, u32 lane, u32 depth) {
-    // A constant-lane read of a vector built by WriteLane is a direct copy of the SGPR/constant
-    // written into that lane: the common "assemble an S# in VGPRs, then read each dword back"
-    // form. Anything else leaves the lane contents unknown.
-    if (depth > 64 || value == NoValue || value >= program.ValueCount()) {
+    static const bool lane_phi_enabled = !bb_env_off("BB_V2_TRACE_LANE_PHI");
+    if (!lane_phi_enabled) {
+        // Legacy behavior (depth limit 64, Copy/Bitcast/WriteLane only)
+        if (depth > 64 || value == NoValue || value >= program.ValueCount()) {
+            return Dynamic(DynamicReason::Vgpr);
+        }
+        const ValueInfo info = program.Value(value);
+        if (info.kind != ValueKind::Inst || info.block == NoBlock) {
+            return Dynamic(DynamicReason::Vgpr);
+        }
+        const Ps4Abi::InstInfo inst = program.Inst(info.block, info.index);
+        const auto args = program.Args(inst);
+        if (inst.op == Op::Copy || inst.op == Op::Bitcast) {
+            return args.empty() ? Dynamic(DynamicReason::Vgpr)
+                                : TraceLane(args[0], lane, depth + 1);
+        }
+        if (inst.op != Op::WriteLane || args.size() < 3) {
+            return Dynamic(DynamicReason::Vgpr);
+        }
+        u64 index = 0;
+        if (!ConstBits(program, args[2], index)) {
+            return Dynamic(DynamicReason::Vgpr);
+        }
+        if ((u32(index) & 63) == lane) {
+            return Trace(args[1]);
+        }
+        return TraceLane(args[0], lane, depth + 1);
+    }
+
+    if (depth > 256 || value == NoValue || value >= program.ValueCount()) {
         return Dynamic(DynamicReason::Vgpr);
     }
+    const u64 key = (u64(value) << 6) | u64(lane & 63u);
+    if (lane_visiting.contains(key)) {
+        return Origin{};
+    }
+    if (const auto it = lane_memo.find(key); it != lane_memo.end()) {
+        return it->second;
+    }
+    lane_visiting.insert(key);
+    const Origin origin = TraceLaneImpl(value, lane, depth);
+    lane_visiting.erase(key);
+    if (origin.kind == RefKind::None) {
+        return depth == 0 ? Dynamic(DynamicReason::Vgpr) : origin;
+    }
+    lane_memo.emplace(key, origin);
+    return origin;
+}
+
+Origin Tracer::TraceLaneImpl(u32 value, u32 lane, u32 depth) {
     const ValueInfo info = program.Value(value);
+    if (info.kind == ValueKind::Entry) {
+        if (info.var != NoVar && GcnReg::IsSgpr(u16(info.var))) {
+            Origin origin;
+            origin.kind = RefKind::UserData;
+            origin.root = GcnReg::SgprIndex(u16(info.var));
+            return origin;
+        }
+        return Dynamic(DynamicReason::Vgpr);
+    }
+    if (info.kind == ValueKind::Phi) {
+        const Ps4Abi::PhiInfo phi = program.Phi(info.block, info.index);
+        const auto phi_incoming = program.Incoming(phi);
+        Origin result{};
+        bool have = false;
+        for (const u32 cfg_pred : predecessors[info.block]) {
+            if (cfg_pred >= phi_incoming.size()) {
+                continue;
+            }
+            const u32 incoming = phi_incoming[cfg_pred];
+            if (incoming == NoValue) {
+                continue;
+            }
+            const Origin next = TraceLane(incoming, lane, depth + 1);
+            if (next.kind == RefKind::None) {
+                continue;
+            }
+            if (next.kind == RefKind::Dynamic) {
+                return next;
+            }
+            if (!have) {
+                result = next;
+                have = true;
+                continue;
+            }
+            if (!SameReference(result, next)) {
+                return Dynamic(DynamicReason::Phi);
+            }
+            result = MergeReference(result, next);
+        }
+        return have ? result : Origin{};
+    }
     if (info.kind != ValueKind::Inst || info.block == NoBlock) {
         return Dynamic(DynamicReason::Vgpr);
+    }
+    if (info.uniform) {
+        const Origin scalar = Trace(value);
+        if (scalar.kind == RefKind::UserData || scalar.kind == RefKind::Immediate) {
+            return scalar;
+        }
     }
     const Ps4Abi::InstInfo inst = program.Inst(info.block, info.index);
     const auto args = program.Args(inst);
     if (inst.op == Op::Copy || inst.op == Op::Bitcast) {
-        return args.empty() ? Dynamic(DynamicReason::Vgpr)
-                            : TraceLane(args[0], lane, depth + 1);
+        if (args.empty()) {
+            return Dynamic(DynamicReason::Vgpr);
+        }
+        const Origin scalar = Trace(args[0]);
+        if (scalar.kind == RefKind::UserData || scalar.kind == RefKind::Immediate) {
+            return scalar;
+        }
+        return TraceLane(args[0], lane, depth + 1);
+    }
+    if ((inst.op == Op::Select || inst.op == Op::LaneSelect) && args.size() >= 3) {
+        const Origin first = TraceLane(args[1], lane, depth + 1);
+        const Origin second = TraceLane(args[2], lane, depth + 1);
+        if (first.kind == RefKind::Dynamic) {
+            return first;
+        }
+        if (second.kind == RefKind::Dynamic) {
+            return second;
+        }
+        if (first.kind == RefKind::None) {
+            return second;
+        }
+        if (second.kind == RefKind::None) {
+            return first;
+        }
+        if (!SameReference(first, second)) {
+            return Dynamic(DynamicReason::Phi);
+        }
+        return MergeReference(first, second);
     }
     if (inst.op != Op::WriteLane || args.size() < 3) {
         return Dynamic(DynamicReason::Vgpr);

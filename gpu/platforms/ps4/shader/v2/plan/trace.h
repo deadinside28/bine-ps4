@@ -8,6 +8,8 @@
 #pragma once
 
 #include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "shader/v2/ps4_core_proxy.h"
@@ -106,6 +108,7 @@ private:
     /// Resolves ReadLane(vector, constant) by walking a WriteLane chain back to the written
     /// operand. A vector that was not built this way has no known lane contents.
     [[nodiscard]] Origin TraceLane(u32 value, u32 lane, u32 depth);
+    [[nodiscard]] Origin TraceLaneImpl(u32 value, u32 lane, u32 depth);
     [[nodiscard]] Origin Combine(const Origin& first, const Origin& next, bool& ok) const;
     [[nodiscard]] static Origin Dynamic(DynamicReason reason);
 
@@ -113,6 +116,8 @@ private:
     std::vector<Origin> memo;
     std::vector<u8> state; ///< 0 unseen, 1 on the current path, 2 done
     std::vector<std::vector<u32>> predecessors; ///< per IR block, CFG block ids
+    std::unordered_map<u64, Origin> lane_memo;
+    std::unordered_set<u64> lane_visiting;
 };
 
 } // namespace GcnV2::Plan

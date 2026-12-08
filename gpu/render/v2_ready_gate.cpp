@@ -140,8 +140,12 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
 bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
                std::array<u32, 16>& bytes, std::string& reason,
                std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans,
-               bool allow_nested) {
+               bool allow_nested, bool allow_unbounded,
+               bool* out_has_unbounded) {
     using namespace GcnV2::Ir;
+    if (out_has_unbounded != nullptr) {
+        *out_has_unbounded = false;
+    }
     const auto def = [&](u32 value) -> const Inst* {
         if (value == NoValue || value >= program.values.size()) return nullptr;
         const auto& info = program.Value(value);
@@ -195,17 +199,42 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
         if (!IsMemoryOp(inst.op) || inst.imm >= program.mem.size()) continue;
         const auto& mem = program.mem[inst.imm];
         if (mem.kind != MemKind::ScalarLoad || mem.resource_arg != NoArg) continue;
-        const auto reject = [&] { reason = "ready_srt_unbounded"; return false; };
-        if (mem.address_arg == NoArg || mem.address_arg >= inst.args.size()) return reject();
+        const auto handle_unbounded = [&]() -> bool {
+            if (allow_unbounded) {
+                if (out_has_unbounded != nullptr) {
+                    *out_has_unbounded = true;
+                }
+                return true;
+            }
+            reason = "ready_srt_unbounded";
+            return false;
+        };
+        if (mem.address_arg == NoArg || mem.address_arg >= inst.args.size()) {
+            if (!handle_unbounded()) return false;
+            continue;
+        }
         const auto* pointer = def(strip(inst.args[mem.address_arg]));
-        if (!pointer || pointer->op != Op::Make64 || pointer->args.size() != 2) return reject();
+        if (!pointer || pointer->op != Op::Make64 || pointer->args.size() != 2) {
+            if (!handle_unbounded()) return false;
+            continue;
+        }
         u64 extent = u64(mem.offset) + u64(mem.words) * 4;
         if (mem.offset_arg != NoArg) {
+            if (mem.offset_arg >= inst.args.size()) {
+                if (!handle_unbounded()) return false;
+                continue;
+            }
             const auto* offset = def(strip(inst.args[mem.offset_arg]));
-            if (!offset || offset->op != Op::Const) return reject();
+            if (!offset || offset->op != Op::Const) {
+                if (!handle_unbounded()) return false;
+                continue;
+            }
             extent += offset->imm;
         }
-        if (extent > 4096) return reject();
+        if (extent > 4096) {
+            if (!handle_unbounded()) return false;
+            continue;
+        }
         const u32 root = sgpr(pointer->args[0]);
         if (root < 15 && sgpr(pointer->args[1]) == root + 1) {
             mask |= u16(1u << root);
@@ -225,7 +254,8 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
                                    });
             if (it == nested_spans->end()) {
                 if (nested_spans->size() >= 8) {
-                    return reject();
+                    if (!handle_unbounded()) return false;
+                    continue;
                 }
                 nested_spans->push_back(ShaderV2::ReadyNestedSrtSpan{
                     .root = u8(r0),
@@ -237,7 +267,8 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
             }
             continue;
         }
-        return reject();
+        if (!handle_unbounded()) return false;
+        continue;
     }
     return true;
 }
@@ -245,10 +276,12 @@ bool RootSpans(const GcnV2::Ir::Program& program, u16& mask,
 bool RootSpans(const GcnV2::Ps4Abi::IrProgram& program, u16& mask,
                std::array<u32, 16>& bytes, std::string& reason,
                std::vector<ShaderV2::ReadyNestedSrtSpan>* nested_spans,
-               bool allow_nested) {
+               bool allow_nested, bool allow_unbounded,
+               bool* out_has_unbounded) {
     std::vector<GcnV2::Plan::ReadyNestedSrtSpanRaw> raw_nested;
     const bool ok = GcnV2::Plan::AnalyzeReadyRootSpans(
-        program, mask, bytes, reason, nested_spans ? &raw_nested : nullptr, allow_nested);
+        program, mask, bytes, reason, nested_spans ? &raw_nested : nullptr, allow_nested,
+        allow_unbounded, out_has_unbounded);
     if (nested_spans != nullptr) {
         nested_spans->clear();
         nested_spans->reserve(raw_nested.size());
