@@ -2894,20 +2894,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             {
                 static const bool safe_promote_ib = !bb_env_off("BB_DGPU_SAFE_PROMOTE");
                 const bool allow_unsettled = index.needs_barrier || !safe_promote_ib;
-                bool dup = false;
-                for (const auto& r : span.mirror_refs) {
-                    if (r.va == index.va && r.size == index.byte_size && r.buffer == index.buffer) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup && index.va != 0 && index.byte_size != 0 && index.buffer) {
-                    if (GameVkHotpathV2Enabled() && span.mirror_refs.capacity() < 16u) [[unlikely]] {
-                        span.mirror_refs.reserve(16u);
-                    }
-                    span.mirror_refs.push_back(
-                        {index.va, index.byte_size, index.buffer, index.offset, allow_unsettled});
-                }
+                ctx.build.AddMirrorRef(index.va, index.byte_size, index.buffer, index.offset,
+                                       allow_unsettled);
             }
             if (sess_report) {
                 NoteZeroAbGpuIbMirrorDraw();
@@ -2960,18 +2948,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 }
                 sp.has_mirror_indirect = true;
                 sp.expected_valid_version = mirror_ver;
-                if (va != 0 && bytes != 0 && out_buf) {
-                    bool dup = false;
-                    for (const auto& r : sp.mirror_refs) {
-                        if (r.va == va && r.size == bytes && r.buffer == out_buf) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup) {
-                        sp.mirror_refs.push_back({va, bytes, out_buf, out_off, true});
-                    }
-                }
+                ctx.build.AddMirrorRef(va, bytes, out_buf, out_off, true);
                 draw_has_indirect_mirror = true;
                 draw_has_indirect_barrier = true;
                 return true;
@@ -4309,18 +4286,25 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             (size - 1 > ~u64{0} - va) ? ~u64{0} : (va + size - 1);
                         const u64 last_block = last_byte >> block_shift;
                         const u64 end_block = last_block == ~u64{0} ? ~u64{0} : last_block + 1;
-                        bool covered = false;
-                        for (RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
-                            if (item.pub == pub && first_block <= item.end_block &&
-                                item.first_block <= end_block) {
-                                item.first_block = std::min(item.first_block, first_block);
-                                item.end_block = std::max(item.end_block, end_block);
-                                covered = true;
-                                break;
+                        if (!GameVkHotpathV3Enabled() || pub != ctx.build.last_hw_vb_pub ||
+                            first_block != ctx.build.last_hw_vb_first_block ||
+                            end_block != ctx.build.last_hw_vb_end_block) {
+                            bool covered = false;
+                            for (RecordedSpan::SpanHwVbPub& item : span.hw_vb_pubs) {
+                                if (item.pub == pub && first_block <= item.end_block &&
+                                    item.first_block <= end_block) {
+                                    item.first_block = std::min(item.first_block, first_block);
+                                    item.end_block = std::max(item.end_block, end_block);
+                                    covered = true;
+                                    break;
+                                }
                             }
-                        }
-                        if (!covered) {
-                            span.hw_vb_pubs.push_back({pub, first_block, end_block});
+                            if (!covered) {
+                                span.hw_vb_pubs.push_back({pub, first_block, end_block});
+                            }
+                            ctx.build.last_hw_vb_pub = pub;
+                            ctx.build.last_hw_vb_first_block = first_block;
+                            ctx.build.last_hw_vb_end_block = end_block;
                         }
                     }
                     has_hw_vb = true;
@@ -4335,25 +4319,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             static const bool safe_promote_vb = !bb_env_off("BB_DGPU_SAFE_PROMOTE");
             const bool allow_unsettled = draw_has_vb_barrier || !safe_promote_vb;
             for (u32 i = 0; i < hw_vi.count; ++i) {
-                if (!hw_vb_is_mirror[i] || hw_vi.vas[i] == 0 || hw_vi.sizes[i] == 0 ||
-                    !hw_vb_buffers[i]) {
+                if (!hw_vb_is_mirror[i]) {
                     continue;
                 }
-                bool dup = false;
-                for (const auto& r : span.mirror_refs) {
-                    if (r.va == hw_vi.vas[i] && r.size == hw_vi.sizes[i] &&
-                        r.buffer == hw_vb_buffers[i]) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    if (GameVkHotpathV2Enabled() && span.mirror_refs.capacity() < 16u) [[unlikely]] {
-                        span.mirror_refs.reserve(16u);
-                    }
-                    span.mirror_refs.push_back({hw_vi.vas[i], hw_vi.sizes[i], hw_vb_buffers[i],
-                                                hw_vb_offsets[i], allow_unsettled});
-                }
+                ctx.build.AddMirrorRef(hw_vi.vas[i], hw_vi.sizes[i], hw_vb_buffers[i],
+                                       hw_vb_offsets[i], allow_unsettled);
             }
         }
         if (sess_report && draw_has_read_vb_mirror) {

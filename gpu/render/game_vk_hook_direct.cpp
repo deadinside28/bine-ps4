@@ -301,7 +301,13 @@ inline void WriteUserDataFastView(HookDirectStateView& dst, bool is_vs, u32 star
                 compact[c_idx] = new_val;
                 dirty_mask |= static_cast<u16>(1u << (start_slot + i));
             }
-            delta->RecordWrite(base_word + start_slot + i, new_val, true);
+        }
+        if (SpanDeltaCompactEnabled() && SpanDeltaBitsetV2Enabled()) [[likely]] {
+            delta->RecordCompactRangeFast(c_base, values, count);
+        } else {
+            for (u32 i = 0; i < count; ++i) {
+                delta->RecordWrite(base_word + start_slot + i, values[i], true);
+            }
         }
     }
     if (dirty_mask != 0u) {
@@ -380,10 +386,27 @@ void WriteRegWordBatchView(HookDirectStateView& dst, u32 first_word, u32 count, 
                 if (all_same) {
                     SpanDeltaTracker* const delta = record_delta ? dst.delta : nullptr;
                     if (delta != nullptr) {
-                        for (u32 i = 0; i < count; ++i) {
-                            delta->RecordWrite(first_word + i, values[i], true);
-                            if (kRegDirtyInfoTable.entries[single_c_first + i].IsTargetHint()) {
-                                delta->NoteTargetHintReg();
+                        const bool bitset_v2 =
+                            SpanDeltaCompactEnabled() && SpanDeltaBitsetV2Enabled() &&
+                            ((single_c_first & 63u) + count <= 64u) &&
+                            !(first_word <= BbCp::Reg::VgtDmaBaseHi &&
+                              first_word + count > BbCp::Reg::VgtDmaBaseHi) &&
+                            !(first_word <= BbCp::Reg::CpStrmoutCntl &&
+                              first_word + count > BbCp::Reg::CpStrmoutCntl);
+                        if (bitset_v2) [[likely]] {
+                            delta->RecordCompactRangeFast(single_c_first, values, count);
+                            for (u32 i = 0; i < count; ++i) {
+                                if (kRegDirtyInfoTable.entries[single_c_first + i].IsTargetHint()) {
+                                    delta->NoteTargetHintReg();
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (u32 i = 0; i < count; ++i) {
+                                delta->RecordWrite(first_word + i, values[i], true);
+                                if (kRegDirtyInfoTable.entries[single_c_first + i].IsTargetHint()) {
+                                    delta->NoteTargetHintReg();
+                                }
                             }
                         }
                     }

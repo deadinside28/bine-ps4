@@ -421,10 +421,17 @@ struct PipeMemo {
 /// If any tracked tag's ImageWriteGen advances, a cached draw entry must re-register.
 struct DrawResTags {
     static constexpr u32 kMaxTags = 16;
-    std::array<u32, kMaxTags> tags{};
-    std::array<u64, kMaxTags> gens{};
+    std::array<u32, kMaxTags> tags;
+    std::array<u64, kMaxTags> gens;
     u8 count = 0;
     bool overflow = false;
+
+    DrawResTags() noexcept : count(0), overflow(false) {}
+
+    void Clear() noexcept {
+        count = 0;
+        overflow = false;
+    }
 
     void Add(u32 tag, u64 gen) noexcept {
         if (tag == 0 || overflow) {

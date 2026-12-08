@@ -1212,6 +1212,7 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_hw_vb_first_block = 0;
     build.last_hw_vb_end_block = 0;
     build.last_emitted_draw_id = ~0u;
+    build.mirror_ref_dedup.Reset();
     build.dirty_fastpath.Reset();
 }
 
