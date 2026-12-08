@@ -664,6 +664,7 @@ struct GameThreadCtx {
         u64 stream_serial = 0;
         u64 seed_version = 0;
         u64 dynamic_version = 0;
+        u64 pass_scale_version = 0;
         const PublishedPipeline* seeded_pub = nullptr;
         u64 seeded_static_version = 0;
         u64 seeded_dynamic_version = 0;
@@ -1636,13 +1637,11 @@ void NoteDrawFate(u64 addr, ZeroAbInlineReason reason) noexcept;
 bool RecordDraw(GameThreadCtx& ctx, const u32* packet, u32 body_words, u64 packet_addr) noexcept;
 GameThreadCtx* CtxForThreadSlow() noexcept;
 inline GameThreadCtx* CtxForThread() noexcept {
-    if (GameVkHotpathOptEnabled()) [[likely]] {
-        const u64 active = g_active_session.load(std::memory_order_acquire);
-        if (active != 0ull && t_ctx_session == active) [[likely]] {
-            GameThreadCtx* const ctx = t_ctx_fast;
-            if (ctx != nullptr && ctx->live.load(std::memory_order_relaxed)) [[likely]] {
-                return ctx;
-            }
+    const u64 active = g_active_session.load(std::memory_order_acquire);
+    if (active != 0ull && t_ctx_session == active) [[likely]] {
+        GameThreadCtx* const ctx = t_ctx_fast;
+        if (ctx != nullptr && ctx->live.load(std::memory_order_relaxed)) [[likely]] {
+            return ctx;
         }
     }
     return CtxForThreadSlow();

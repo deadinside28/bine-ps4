@@ -648,6 +648,9 @@ struct DcbStream {
     /// the stream's known/written bookkeeping was reset. A draw that finds it unchanged reuses
     /// the last seeded register file, its pipeline and its hashes instead of re-running Path B.
     u64 seed_version = 0;
+    /// Bumped only when a register read by EffectivePassScale (RT/DB targets, CB_TARGET_MASK,
+    /// CB_COLOR_CONTROL, PA_CL_CLIP_CNTL, PA_CL_VTE_CNTL, PA_CL_VPORT_0, or ClearState/Reset) changes.
+    u64 pass_scale_version = 0;
     /// Granular versions for BB_GAME_VK_DIRECT_DRAW_CACHE:
     /// `static_regs_version` bumps only when a static pipeline register word/bit changes or becomes
     /// newly known (NOT on program switches or purely dynamic state like cull/depth/stencil/scissor).
@@ -875,6 +878,7 @@ struct DcbStream {
                 if (!was_known && info.InSnapshot()) {
                     written_snapshot_words.push_back(bit);
                     ++seed_version;
+                    ++pass_scale_version;
                     const bool is_static = info.HasStaticMask() && StaticSeedWordMask(bit) != 0 &&
                                            (!dynamic_tmask_active || bit != 0xA08Eu);
                     if (is_static) {
@@ -922,6 +926,7 @@ struct DcbStream {
                 // from now on, and it moves the seed from the template's value to the shadow's
                 // even when the written value equals the default: invalidate the seed.
                 ++seed_version;
+                ++pass_scale_version;
                 const bool is_static = StaticSeedWordMask(bit) != 0 &&
                                        (!dynamic_tmask_active || bit != 0xA08Eu);
                 if (is_static) {
@@ -1304,6 +1309,18 @@ struct SpanDeltaTracker {
             }
             pending_holes_.emplace_back(word, value);
         }
+    }
+    /// Fast single-word write when the compact index `c_idx >= kCompactShGfxBase` is already known
+    /// (and word is neither VgtDmaBaseHi nor CpStrmoutCntl).
+    void RecordCompactSingleFast(u32 c_idx, u32 value) noexcept {
+        if (pending_compact_values_.size() != Gcn::Regs::CompactNumWords) [[unlikely]] {
+            pending_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
+            committed_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
+        }
+        const u32 page = c_idx >> 6;
+        pending_bits_[page] |= (1ull << (c_idx & 63u));
+        pending_active_subpages_ |= (1u << page);
+        pending_compact_values_[c_idx] = value;
     }
     /// Fast contiguous range write inside a single 64-word compact page (never VgtDmaBaseHi or
     /// CpStrmoutCntl — e.g. VS/PS UserData 0x2C0C..0x2C1B / 0x2C4C..0x2C5B).
@@ -1811,6 +1828,7 @@ inline void ResetStreamCursor(DcbStream& stream, u64 beginptr, u64 endptr, u64 c
     stream.has_indirect_args_addr = false;
     stream.preamble.Clear();
     ++stream.seed_version;
+    ++stream.pass_scale_version;
     ++stream.static_regs_version;
     ++stream.dynamic_version;
     stream.MarkAllDirty();
@@ -1833,6 +1851,7 @@ inline void AdvanceStreamChunk(DcbStream& stream, u64 beginptr, u64 endptr, u64 
     stream.written_snapshot_words.clear();
     stream.preamble.Clear();
     ++stream.seed_version;
+    ++stream.pass_scale_version;
     ++stream.static_regs_version;
     ++stream.dynamic_version;
     stream.MarkAllDirty();

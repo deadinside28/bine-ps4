@@ -1693,6 +1693,7 @@ void ApplyToShadow(DcbStream& stream, const u32* packet, u32 body_words, BbCp::O
     }
     if (seed_changed) {
         ++stream.seed_version;
+        ++stream.pass_scale_version;
     }
     if (static_reg_changed) {
         ++stream.static_regs_version;
@@ -1882,6 +1883,7 @@ void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, Bb
         stream.ib_declared_indices = 0;
         stream.MarkAllKnown();
         ++stream.seed_version;
+        ++stream.pass_scale_version;
         ++stream.static_regs_version;
         ++stream.non_program_static_version;
         stream.shader_reg_override_mask = 0;
@@ -1977,6 +1979,7 @@ void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, Bb
             if (!was_known && info.InSnapshot()) {
                 stream.written_snapshot_words.push_back(word);
                 ++stream.seed_version;
+        ++stream.pass_scale_version;
                 const bool is_static = info.HasStaticMask() && StaticSeedWordMask(word) != 0 &&
                                        (!dyn_tmask || word != 0xA08Eu);
                 if (is_static) {
@@ -2135,6 +2138,7 @@ void ApplyToShadow1Pass(DcbStream& stream, const u32* packet, u32 body_words, Bb
     }
     if (seed_changed) {
         ++stream.seed_version;
+        ++stream.pass_scale_version;
     }
     if (static_reg_changed) {
         ++stream.static_regs_version;
@@ -2195,15 +2199,22 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         (is_shadow_regs || ctx.last_seeded_pub != nullptr);
     if (can_memo) {
         const auto& m = ctx.pass_scale_memo;
+        const bool version_match =
+            PassScaleMemoV2Enabled()
+                ? (m.pass_scale_version == stream.pass_scale_version &&
+                   (is_shadow_regs || (m.seeded_pub == ctx.last_seeded_pub &&
+                                       m.seeded_static_version == ctx.last_seeded_static_version)))
+                : (m.seed_version == stream.seed_version &&
+                   m.dynamic_version == stream.dynamic_version &&
+                   (is_shadow_regs ||
+                    (m.seeded_pub == ctx.last_seeded_pub &&
+                     m.seeded_static_version == ctx.last_seeded_static_version &&
+                     m.seeded_dynamic_version == ctx.last_seeded_dynamic_version)));
         if (m.valid && m.pass_env_seq == cur_pass_seq && m.scene_env_seq == cur_scene_seq &&
             m.stream_serial == stream.serial && m.clear_state_seen == stream.clear_state_seen &&
-            m.is_shadow_regs == is_shadow_regs && m.has_ps == has_ps &&
-            m.seed_version == stream.seed_version && m.dynamic_version == stream.dynamic_version &&
+            m.is_shadow_regs == is_shadow_regs && m.has_ps == has_ps && version_match &&
             m.predicted_ui_phase == ctx.predicted_ui_phase &&
             m.ui_phase_overridden_by_scene == ctx.ui_phase_overridden_by_scene &&
-            (is_shadow_regs || (m.seeded_pub == ctx.last_seeded_pub &&
-                                m.seeded_static_version == ctx.last_seeded_static_version &&
-                                m.seeded_dynamic_version == ctx.last_seeded_dynamic_version)) &&
             (!m.could_be_ui_trigger || m.vs_hash == vs_hash)) {
             out_scale = m.scale;
             out_scene_size = m.scene_size;
@@ -2402,6 +2413,7 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         m.stream_serial = stream.serial;
         m.seed_version = stream.seed_version;
         m.dynamic_version = stream.dynamic_version;
+        m.pass_scale_version = stream.pass_scale_version;
         m.seeded_pub = is_shadow_regs ? nullptr : ctx.last_seeded_pub;
         m.seeded_static_version = is_shadow_regs ? 0ull : ctx.last_seeded_static_version;
         m.seeded_dynamic_version = is_shadow_regs ? 0ull : ctx.last_seeded_dynamic_version;

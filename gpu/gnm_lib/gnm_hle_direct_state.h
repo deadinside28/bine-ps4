@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -18,7 +19,17 @@ namespace BbGnmHle {
 using CompactRegs = Gcn::Regs;
 
 /// Returns true when BB_GNM_HLE_DIRECT_REGS=1 is active (default: false; =0 instant rollback).
-[[nodiscard]] bool GnmHleDirectRegsEnabled() noexcept;
+/// Returns true when BB_GNM_HLE_DIRECT_REGS=1 (inlined 1-load fast path for hot GNM hooks).
+extern std::atomic<int> g_gnm_hle_direct_regs_fast;
+[[nodiscard]] bool InitGnmHleDirectRegsSlow() noexcept;
+
+[[nodiscard]] inline bool GnmHleDirectRegsEnabled() noexcept {
+    const int st = g_gnm_hle_direct_regs_fast.load(std::memory_order_relaxed);
+    if (st >= 0) [[likely]] {
+        return st != 0;
+    }
+    return InitGnmHleDirectRegsSlow();
+}
 
 /// Overrides BB_GNM_HLE_DIRECT_REGS for unit tests (-1 = read env, 0 = force off, 1 = force on).
 void SetGnmHleDirectRegsForTest(int override_mode) noexcept;

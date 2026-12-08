@@ -237,7 +237,7 @@ GameThreadCtx* CtxForThreadSlow() noexcept {
     g_registry.push_back(std::move(owned));
     t_ctx_owner = g_registry.back();
     t_ctx_fast = t_ctx_owner.get();
-    t_ctx_session = g_session.load(std::memory_order_acquire);
+    t_ctx_session = GameVkHotpathOptEnabled() ? g_session.load(std::memory_order_acquire) : 0ull;
     for (u32 i = 0; i < kRecordProfCount; ++i) {
         t_ctx_owner->prof_ns[i].store(0, std::memory_order_relaxed);
         t_ctx_owner->prof_calls[i].store(0, std::memory_order_relaxed);
@@ -1627,6 +1627,7 @@ DcbStream* ResolveAddrStream(GameThreadCtx& ctx, u64 ptr, bool is_close) noexcep
     stream->clear_state_seen = false;
     stream->written_snapshot_words.clear();
     ++stream->seed_version;
+    ++stream->pass_scale_version;
     ++stream->static_regs_version; ++stream->non_program_static_version;
     stream->shader_reg_override_mask = 0; stream->dirty_flags |= DirtyFlags::kStaticRegs;
     ++stream->dynamic_version; stream->dirty_flags |= DirtyFlags::kDynamicRegs;
@@ -1701,6 +1702,7 @@ void ObserveDcbRange(u64 dcb_ptr, u64 beginptr, u64 endptr, u64 cmdptr) noexcept
             s->ResetShadowToDefaults();
         }
         ++s->seed_version;
+        ++s->pass_scale_version;
         ++s->static_regs_version; ++s->non_program_static_version;
         s->shader_reg_override_mask = 0; s->dirty_flags |= DirtyFlags::kStaticRegs;
         ++s->dynamic_version; s->dirty_flags |= DirtyFlags::kDynamicRegs;
@@ -1740,6 +1742,7 @@ namespace {
         &s.dirty_lines,
         &s.non_program_static_version,
         &s.shader_reg_override_mask,
+        &s.pass_scale_version,
     };
 }
 
@@ -3606,7 +3609,7 @@ void InitHeadlessRecorderForTest() noexcept {
     g_registry.push_back(owned);
     t_ctx_owner = std::move(owned);
     t_ctx_fast = t_ctx_owner.get();
-    t_ctx_session = sess;
+    t_ctx_session = GameVkHotpathOptEnabled() ? sess : 0ull;
     g_headless_test_mode.store(true, std::memory_order_release);
     g_initialized.store(true, std::memory_order_release);
     g_active_session.store(sess, std::memory_order_release);
@@ -3772,6 +3775,7 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
         stream->written_snapshot_words.clear();
         stream->preamble.Clear();
         ++stream->seed_version;
+    ++stream->pass_scale_version;
         ++stream->static_regs_version; ++stream->non_program_static_version;
         stream->shader_reg_override_mask = 0; stream->dirty_flags |= DirtyFlags::kStaticRegs;
         ++stream->dynamic_version; stream->dirty_flags |= DirtyFlags::kDynamicRegs;

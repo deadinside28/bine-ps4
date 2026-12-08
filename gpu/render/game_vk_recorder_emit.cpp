@@ -1020,6 +1020,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     const bool sess_dirty_fastpath =
         sess_pack ? ((sess_flags & GameThreadCtx::kSessDirtyFastPath) != 0ull)
                   : DirtyFastPathEnabled();
+    const bool sess_dirty_fp_v2 = DirtyFastPathV2Enabled();
     const u64 seed_base_epoch =
         env.invalidation_epoch ^ (u64(env.table_epoch) << 32);
     (void)sess_indirect_span;
@@ -1324,7 +1325,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 .ps = ps,
                 .fetch_addr = fetch_addr,
                 .stream_serial = stream.serial,
-                .pass_env_seq = (DirtyFastPathV2Enabled() ? ((u64(env.table_epoch) << 32) ^ u64(env.table_masks) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.bindless_set)) * 0x9E3779B97F4A7C15ull) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.ready_set)) * 0xBF58476D1CE4E5B9ull) ^    (u64(env.active_clip_space) << 8) ^ (env.scene_mip_bias_active ? 1ull : 0ull) ^    (env.ui_phase_active ? 2ull : 0ull) ^ (env.ui_scaled_session ? 4ull : 0ull)) : ctx.cached_pass_env_seq),
+                .pass_env_seq = (sess_dirty_fp_v2 ? ((u64(env.table_epoch) << 32) ^ u64(env.table_masks) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.bindless_set)) * 0x9E3779B97F4A7C15ull) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.ready_set)) * 0xBF58476D1CE4E5B9ull) ^    (u64(env.active_clip_space) << 8) ^ (env.scene_mip_bias_active ? 1ull : 0ull) ^    (env.ui_phase_active ? 2ull : 0ull) ^ (env.ui_scaled_session ? 4ull : 0ull)) : ctx.cached_pass_env_seq),
                 .directory_generation = live_dir_gen_fp,
                 .non_program_static_version = stream.non_program_static_version,
                 .motion_class = cur_motion_class_fp,
@@ -3087,7 +3088,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 ? &draw_cache_slot->prep_template
                 : nullptr;
         bool direct_bindless_emitted = false;
-        if (direct_bindless_on) {
+        if (direct_bindless_on) [[unlikely]] {
+            const int db_rc = [&]() __attribute__((noinline, cold)) -> int {
             Shader::AbiV2::ReadyGpuDrawRow* const direct_dst =
                 (!pub->multistage && !verify_prep) ? RowPtr(slot) : nullptr;
             V2DirectBindless::DirectEmitParams dparams{};
@@ -3195,18 +3197,22 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
             if (!direct_bindless_emitted && ctx.build.slots.used > 0 &&
                 ctx.build.chunk_inputs_omitted) {
-                // Seal completed direct_ready slots in their own host_prepped chunk so a fallback
-                // draw never causes compute pre-dispatch to read omitted PrepInput slots.
                 if (!SplitHostPrepChunk(ctx, slot)) {
                     ReportDrawReject("limit", nullptr, stream, pub);
                     CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
-                    return reject_fate(ZeroAbInlineReason::RecOther);
+                    return 1;
                 }
                 row = slot;
                 if (pub->multistage && !ReserveMultiRow(slot, row)) {
                     CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
-                    return reject_fate(ZeroAbInlineReason::RecMultistageRow);
+                    return 2;
                 }
+            }
+            return 0;
+            }();
+            if (db_rc != 0) {
+                return reject_fate(db_rc == 1 ? ZeroAbInlineReason::RecOther
+                                              : ZeroAbInlineReason::RecMultistageRow);
             }
         }
         Shader::AbiV2::ReadyGpuPrepInput* input = nullptr;
@@ -3230,7 +3236,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
             return true;
         };
-        if (!direct_bindless_emitted) {
+        if (direct_bindless_on && !direct_bindless_emitted) [[unlikely]] {
             V2DirectBindless::MarkSlotDirectReady(slot, false);
             V2DirectBindless::NoteArenaSlotFallback(slot);
         }
@@ -3747,7 +3753,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 draw_cache_slot->dynamic_serial = stream.serial;
             }
         }
-        if (!draw_cache_hit && !fp_dec.same_pipeline && !sess_gate_filter) {
+        if (!draw_cache_hit && !fp_dec.same_pipeline && !sess_gate_filter) [[unlikely]] {
+            [&]() __attribute__((noinline, cold)) {
             const ProgramWitness* const vs_w = FindProgramWitness(pub->vs_pgm_addr);
             const ProgramWitness* const ps_w = FindProgramWitness(pub->ps_pgm_addr);
             const ProgramWitness* const hs_w = FindProgramWitness(pub->hs_pgm_addr);
@@ -3853,6 +3860,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     token_mat_hash = draw_cache_key.material_hash;
                 }
             }
+            }();
         }
     }
     const bool is_pulled_shader = draw_pipeline != nullptr && draw_pipeline->VertexPulled();
@@ -3887,21 +3895,24 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
     const u32 count = effective->num_indices;
     if (sess_motion_dyn && effective_motion_class == MotionClass::Dynamic &&
-        pub->pipeline != nullptr) {
-        DynamicMotionDraw dyn{};
-        dyn.slot = slot;
-        dyn.pipeline = pub->pipeline;
-        dyn.index_addr = indexed ? index.va : 0;
-        dyn.count = count;
-        dyn.instances = instances;
-        dyn.first_vertex = s32(first_vertex);
-        dyn.first_instance = first_instance;
-        dyn.index_size =
-            indexed ? (index.type == vk::IndexType::eUint16 ? u8(2) : u8(4)) : u8(0);
-        dyn.primitive_restart = effective->enable_primitive_restart != 0;
-        std::copy_n(eff_vs_ud.begin(), std::min<std::size_t>(eff_vs_ud.size(), dyn.vs_ud.size()),
-                    dyn.vs_ud.begin());
-        ctx.build.span.dynamic_motion.push_back(dyn);
+        pub->pipeline != nullptr) [[unlikely]] {
+        [&]() __attribute__((noinline, cold)) {
+            DynamicMotionDraw dyn{};
+            dyn.slot = slot;
+            dyn.pipeline = pub->pipeline;
+            dyn.index_addr = indexed ? index.va : 0;
+            dyn.count = count;
+            dyn.instances = instances;
+            dyn.first_vertex = s32(first_vertex);
+            dyn.first_instance = first_instance;
+            dyn.index_size =
+                indexed ? (index.type == vk::IndexType::eUint16 ? u8(2) : u8(4)) : u8(0);
+            dyn.primitive_restart = effective->enable_primitive_restart != 0;
+            std::copy_n(eff_vs_ud.begin(),
+                        std::min<std::size_t>(eff_vs_ud.size(), dyn.vs_ud.size()),
+                        dyn.vs_ud.begin());
+            ctx.build.span.dynamic_motion.push_back(dyn);
+        }();
     }
     std::array<vk::ColorComponentFlags, Gcn::NUM_COLOR_BUFFERS> live_write_masks =
         fp_dec.same_dynamic ? fp.live_write_masks : pub->write_masks;
@@ -4198,7 +4209,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         note.pipeline = pub->pipeline;
         const auto& vp = effective->viewports[0];
         note.native_viewport = UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2);
-        if (!DirtyFastPathV2Enabled() || span.upscaler_draws.empty() ||
+        if (!sess_dirty_fp_v2 || span.upscaler_draws.empty() ||
             span.upscaler_draws.back().pipeline != note.pipeline ||
             span.upscaler_draws.back().native_viewport != note.native_viewport) {
             span.upscaler_draws.push_back(note);
@@ -4472,7 +4483,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     .ps = ps,
                     .fetch_addr = fetch_addr,
                     .stream_serial = stream.serial,
-                    .pass_env_seq = (DirtyFastPathV2Enabled() ? ((u64(env.table_epoch) << 32) ^ u64(env.table_masks) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.bindless_set)) * 0x9E3779B97F4A7C15ull) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.ready_set)) * 0xBF58476D1CE4E5B9ull) ^    (u64(env.active_clip_space) << 8) ^ (env.scene_mip_bias_active ? 1ull : 0ull) ^    (env.ui_phase_active ? 2ull : 0ull) ^ (env.ui_scaled_session ? 4ull : 0ull)) : ctx.cached_pass_env_seq),
+                    .pass_env_seq = (sess_dirty_fp_v2 ? ((u64(env.table_epoch) << 32) ^ u64(env.table_masks) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.bindless_set)) * 0x9E3779B97F4A7C15ull) ^    (reinterpret_cast<u64>(VkDescriptorSet(env.ready_set)) * 0xBF58476D1CE4E5B9ull) ^    (u64(env.active_clip_space) << 8) ^ (env.scene_mip_bias_active ? 1ull : 0ull) ^    (env.ui_phase_active ? 2ull : 0ull) ^ (env.ui_scaled_session ? 4ull : 0ull)) : ctx.cached_pass_env_seq),
                     .directory_generation = draw_cache_slot->directory_generation,
                     .non_program_static_version = stream.non_program_static_version,
                     .pub = pub,
@@ -4550,7 +4561,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.srt_valid = false;
             fp.srt_root_count = 0;
             static const bool skip_idle_srt_extract = !bb_env_off("BB_GAME_VK_SKIP_IDLE_SRT_EXTRACT");
-            if (!skip_idle_srt_extract && DirtyFastPathV2Enabled() && sess_srt_cache &&
+            if (!skip_idle_srt_extract && sess_dirty_fp_v2 && sess_srt_cache &&
                 fp.key.has_external_table) {
                 if (fp.fetch_witness == nullptr && fetch_addr != 0) {
                     fp.fetch_witness = FindFetchWitness(fetch_addr);
@@ -4596,7 +4607,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             fp.srt_valid = false;
             fp.srt_root_count = 0;
             static const bool skip_idle_srt_extract = !bb_env_off("BB_GAME_VK_SKIP_IDLE_SRT_EXTRACT");
-            if (!skip_idle_srt_extract && DirtyFastPathV2Enabled() && sess_srt_cache &&
+            if (!skip_idle_srt_extract && sess_dirty_fp_v2 && sess_srt_cache &&
                 fp.key.has_external_table) {
                 if (fp.fetch_witness == nullptr && fetch_addr != 0) {
                     fp.fetch_witness = FindFetchWitness(fetch_addr);
