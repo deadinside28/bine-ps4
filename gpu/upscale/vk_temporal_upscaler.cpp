@@ -341,8 +341,14 @@ bool TemporalUpscaler::OnFrameStart() {
             scene.width = std::max(16u, u32(scene.width * fit) & ~1u);
             scene.height = std::max(16u, u32(scene.height * fit) & ~1u);
         }
+        static const bool proxy_epoch_fix = !bb_env_off("BB_SCENE_PROXY_EPOCH_FIX");
+        const bool near_native =
+            proxy_epoch_fix &&
+            std::abs(static_cast<int>(scene.width) - static_cast<int>(native_width)) <= 8 &&
+            std::abs(static_cast<int>(scene.height) - static_cast<int>(native_height)) <= 8;
         const bool native_scene = (wanted == startup_preset && output == startup_output) ||
-                                  (scene.width == native_width && scene.height == native_height);
+                                  (scene.width == native_width && scene.height == native_height) ||
+                                  near_native;
         scene_targets.SetSize(native_scene ? SceneResolution::Size{native_width, native_height}
                                            : scene_size(scene));
         render_width = scene_targets.Size().width;

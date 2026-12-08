@@ -603,8 +603,12 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
         slot->image.Create(ci);
         tracked.insert(dst.image_uid);
     }
+    static const bool proxy_epoch_fix = !bb_env_off("BB_SCENE_PROXY_EPOCH_FIX");
+    const bool was_proxy = dst.scene_proxy;
     dst.scene_proxy = true;
-    VideoCore::BumpImageStateEpoch();
+    if (!proxy_epoch_fix || !was_proxy) {
+        VideoCore::BumpImageStateEpoch();
+    }
     Entry& to = *slot;
     if (from.image.image_ci.extent != to.image.image_ci.extent) {
         return false;
@@ -702,8 +706,12 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
         }
     }
     auto& entry = entries[key];
+    static const bool proxy_epoch_fix = !bb_env_off("BB_SCENE_PROXY_EPOCH_FIX");
+    const bool was_proxy = original.scene_proxy;
     original.scene_proxy = true;
-    VideoCore::BumpImageStateEpoch();
+    if (!proxy_epoch_fix || !was_proxy) {
+        VideoCore::BumpImageStateEpoch();
+    }
     if (!entry) {
         entry = std::make_unique<Entry>();
         entry->source = id;
