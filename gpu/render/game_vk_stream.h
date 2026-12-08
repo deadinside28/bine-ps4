@@ -1172,6 +1172,11 @@ inline void SetSpanDeltaCompactForTest(int mode) noexcept {
     return on;
 }
 
+[[nodiscard]] inline bool SpanDeltaBitsetV2Enabled() noexcept {
+    static const bool on = !bb_env_off("BB_SPAN_DELTA_BITSET_V2");
+    return on;
+}
+
 /// The register writes one open span must replay when the GPU thread skips its packets. Only
 /// writes up to the LAST accepted draw are committed: packets after it (or the writes of a
 /// rejected draw) are outside the span and the GPU thread walks them itself. Pure, so the
@@ -1281,7 +1286,10 @@ struct SpanDeltaTracker {
             }
             const u32 page = c_idx >> 6;
             const u64 bit = 1ull << (c_idx & 63u);
-            if ((pending_bits_[page] & bit) == 0u) {
+            if (SpanDeltaBitsetV2Enabled()) [[likely]] {
+                pending_bits_[page] |= bit;
+                pending_active_subpages_ |= (1u << page);
+            } else if ((pending_bits_[page] & bit) == 0u) {
                 pending_bits_[page] |= bit;
                 pending_active_subpages_ |= (1u << page);
                 pending_compact_list_.push_back(static_cast<u16>(c_idx));
@@ -1296,6 +1304,20 @@ struct SpanDeltaTracker {
             }
             pending_holes_.emplace_back(word, value);
         }
+    }
+    /// Fast contiguous range write inside a single 64-word compact page (never VgtDmaBaseHi or
+    /// CpStrmoutCntl — e.g. VS/PS UserData 0x2C0C..0x2C1B / 0x2C4C..0x2C5B).
+    void RecordCompactRangeFast(u32 c_first, const u32* values, u32 count) noexcept {
+        if (pending_compact_values_.size() != Gcn::Regs::CompactNumWords) [[unlikely]] {
+            pending_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
+            committed_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
+        }
+        const u32 page = c_first >> 6;
+        const u64 mask =
+            (count >= 64u ? ~0ull : ((1ull << count) - 1ull)) << (c_first & 63u);
+        pending_bits_[page] |= mask;
+        pending_active_subpages_ |= (1u << page);
+        std::memcpy(pending_compact_values_.data() + c_first, values, count * sizeof(u32));
     }
     void NoteExtentHint(const BbCp::ZeroCp::SpanZeroCpExtentHint& ext) {
         for (auto& e : pending_extents) {
@@ -1330,20 +1352,42 @@ struct SpanDeltaTracker {
             committed_strmout_flush = false;
             pending_saw_cp_strmout_cntl_ = false;
         }
-        if (!pending_compact_list_.empty() || !pending_holes_.empty()) {
+        if (pending_active_subpages_ != 0u || !pending_compact_list_.empty() ||
+            !pending_holes_.empty()) {
             if (committed_compact_values_.size() != Gcn::Regs::CompactNumWords) [[unlikely]] {
                 committed_compact_values_.resize(Gcn::Regs::CompactNumWords, 0u);
             }
-            for (const u16 c_idx : pending_compact_list_) {
-                const u32 page = u32(c_idx) >> 6;
-                const u64 bit = 1ull << (c_idx & 63u);
-                committed_bits_[page] |= bit;
-                committed_active_subpages_ |= (1u << page);
-                committed_compact_values_[c_idx] = pending_compact_values_[c_idx];
-                pending_bits_[page] &= ~bit;
+            if (SpanDeltaBitsetV2Enabled() && pending_compact_list_.empty()) [[likely]] {
+                u32 pmask = pending_active_subpages_;
+                pending_active_subpages_ = 0u;
+                committed_active_subpages_ |= pmask;
+                while (pmask != 0u) {
+                    const u32 p = static_cast<u32>(std::countr_zero(pmask));
+                    pmask &= pmask - 1u;
+                    u64 bits = pending_bits_[p];
+                    pending_bits_[p] = 0ull;
+                    committed_bits_[p] |= bits;
+                    const u32 c_base = p << 6;
+                    u32* const dst_p = committed_compact_values_.data() + c_base;
+                    const u32* const src_p = pending_compact_values_.data() + c_base;
+                    while (bits != 0ull) {
+                        const u32 b = static_cast<u32>(std::countr_zero(bits));
+                        bits &= bits - 1ull;
+                        dst_p[b] = src_p[b];
+                    }
+                }
+            } else {
+                for (const u16 c_idx : pending_compact_list_) {
+                    const u32 page = u32(c_idx) >> 6;
+                    const u64 bit = 1ull << (c_idx & 63u);
+                    committed_bits_[page] |= bit;
+                    committed_active_subpages_ |= (1u << page);
+                    committed_compact_values_[c_idx] = pending_compact_values_[c_idx];
+                    pending_bits_[page] &= ~bit;
+                }
+                pending_compact_list_.clear();
+                pending_active_subpages_ = 0u;
             }
-            pending_compact_list_.clear();
-            pending_active_subpages_ = 0u;
             for (const auto& [hw, hv] : pending_holes_) {
                 bool found = false;
                 for (auto& ckv : committed_holes_) {

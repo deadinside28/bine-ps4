@@ -266,6 +266,10 @@ enum class StaticsMismatchKind : u32 {
     cached_state.store((u64(ep) << 32) | 2ull | (on ? 1ull : 0ull), std::memory_order_relaxed);
     return on;
 }
+[[nodiscard]] inline bool GameVkHotpathV3Enabled() noexcept {
+    static const bool on = !bb_env_off("BB_GAME_VK_HOTPATH_V3");
+    return on;
+}
 
 /// Whether every written register word that HashStatics consumes equals the snapshot's value.
 /// Address words are compared by their zero-ness only: they are inherited pass state (the same

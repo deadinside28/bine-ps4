@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (638)
+## Tuning (641)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -296,6 +296,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRTY_FASTPATH` | =0 (default 1): enable VKD3D-style per-span dirty-bitmask fast path in GameVkDirect::RecordDrawCore (same-pipeline, same-dynamic, same-VB, and same-UD direct-row reuse within an open span with automatic invalidation on state/epoch/gap changes); =0 restores the previous per-draw path |
 | `BB_GAME_VK_HOTPATH_OPT` | =0/1 (default 1): enable GameVkDirect CPU hotpath optimizations (direct compact SnapshotMatchesWrittenStatics without TLS expansion, multi-word unchanged fast skip and deferred dirty_lines in WriteRegWordBatchView, EffectivePassScale/ScenePassEnv per-thread memoization, precomputed contiguous SRT witness flags, fast CtxForThread TLS pointer, and 64 KiB block-aligned + MRU mirror cache with lock-free empty fast path); =0 restores legacy paths |
 | `BB_GAME_VK_HOTPATH_V2` | =0/1 (default 1): enable GameVkDirect main-thread/GXWorker CPU hotpath v2 optimizations (inline ProfileEnabled/HookDirectEnabledFast, StreamElidedTracker::Seal scratch reuse + move, WriteRegWordBatchView early UserData fast path, FlatChunkSink last-chunk fast skip, mirror_refs pre-reserve); =0 restores legacy paths |
+| `BB_GAME_VK_HOTPATH_V3` | =0/1 (default 1): O(1) generation-stamped mirror_refs dedup in RecordDrawCore (eliminates O(N^2) VB/IB/indirect scans), 1-entry hw_vb_pubs fast-skip on mixed-mirror path, and skip dead stack memset of DrawResTags; =0 disables |
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
 | `BB_GAME_VK_INDIRECT_BARRIER_FIX` | =0/1 (default 1): unconditionally arm the compute-to-indirect barrier (has_indirect_barrier) on in-place DrawIndirect* draws in GameVkDirect::RecordDrawCore so same-frame compute dispatches writing indirect arguments are visible without waiting for GPU-thread HasGpuWrittenInRange tracking; =0 restores HasGpuWrittenInRange-only detection |
@@ -538,6 +539,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SNAPSHOT_MATCH_FAST` | =1 (default) / =0: short-circuit equal register words before bitfield unpacking in SnapshotMatchesWrittenStaticsImpl (=0 restores full unpack) |
 | `BB_SOUND_HACK` | =0: saves left untouched (no sound settings fix) |
 | `BB_SPAN_ADMIT_FRAME_START` | =0/1 (default 1): publish the live frame jitter phase via PublishGameVkDrawEnv immediately in Rasterizer::OnFrameStart so opening draws of a frame's first scene pass are not rejected by env.frame != BbStats::gpu_frames; =0 disables |
+| `BB_SPAN_DELTA_BITSET_V2` | =0/1 (default 1): bitset-only SpanDeltaTracker::RecordWrite/RecordCompactRangeFast/CommitDraw (eliminates pending_compact_list_ and per-dword UserData delta loop); =0 uses legacy pending_compact_list_ |
 | `BB_SPAN_DELTA_COMPACT` | =0/1 (default 1): accumulate open-span register deltas in SpanDeltaTracker directly in a 1792-word compact value table and 28-word dirty bitset on GXWorker in the translation layer instead of growing per-draw pending and committed write vectors; =0 restores legacy vector accumulation |
 | `BB_SPAN_NO_UNBOUND_EVICT` | =0/1 (default 1): retain live unbound RecordedSpan entries in hash-mixed SpanBucket stripes in FIFO order instead of overwriting same-address ring rollovers or 128-entry stripe caps before GpuComm consumes them; =0 restores overwrite eviction |
 | `BB_SPEC_MATCH` | =0: shader specializations always built and compared |
@@ -578,6 +580,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_AUTO_WAVE32_SELECTIVE` | =1 (default 0, with BB_V2_AUTO_WAVE32=1): for fragment programs, only select Wave32 when static IR/plan heuristics indicate a benefit (lifted divergent control flow, multi-MRT exports, or high VGPR/instruction pressure); cheap uniform passes stay on Wave64 |
 | `BB_V2_BINDLESS_ALL` | =0 (default 1, with BB_V2_BINDLESS=1): 1-D/3-D/cube and integer sampled images get their own set-1 arrays too, instead of a per-draw set-0 descriptor next to the stage's bindless images; =0 restores the step-1 forms (plain 2-D float, 2-D array, depth compare) |
 | `BB_V2_BIND_TABLES_FAST` | =0/1 (default 1): hoist per-thread MappedRangeThreadCache and Orbis virtual-address mask lookup once per V2BindTables::Resolve call with inline MRU interval checks in the translation layer; =0 restores per-check TLS and contributor mask queries |
+| `BB_V2_BIND_TABLES_FAST_V2` | =0/1 (default 1): zero-TLS-guard MappedRangeThreadCache, early pure-SGPR exit, inline sorted-range check, and contiguous nested-SRT fast path in V2BindTables::Resolve; =0 uses legacy V2BindTables::Resolve path |
 | `BB_V2_BRANCHLESS_TABLE_LOAD` | =0/1 (default 0, opt-in): emit branchless OpSelect+zero_bda table loads and vec4 OpStore in EmitVertexMotion in shader/v2 |
 | `BB_V2_CFG_STRUCT_OPT` | =0 (default 1): disable general loop-guard continuation recovery in BuildStructured and self-identity Phi store elision in state-machine fallback |
 | `BB_V2_COND_WAVE_SYNC` | =0 (default 1): always emit SplitComputeWave LDS phase counters, entry workgroup barrier, and full wave64_scratch reservation on subgroup32 compute dispatches even when the program performs no cross-half lane exchange or dynamic ballot |

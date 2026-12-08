@@ -754,6 +754,70 @@ struct GameThreadCtx {
         u64 last_hw_vb_end_block = 0;
         u32 last_emitted_draw_id = ~0u;
 
+        /// BB_GAME_VK_HOTPATH_V3: O(1) generation-stamped exact dedup for `span.mirror_refs`
+        /// (replaces O(N^2) linear scan on every VB/IB/indirect draw; 0 B in PT_TLS).
+        struct MirrorRefDedup {
+            static constexpr u32 kSlots = 256u;
+            struct Entry {
+                u32 gen = 0;
+                u64 va = 0;
+                u64 size = 0;
+                u64 buf = 0;
+            };
+            u32 cur_gen = 1u;
+            std::array<Entry, kSlots> slots{};
+
+            void Reset() noexcept {
+                if (++cur_gen == 0u) [[unlikely]] {
+                    cur_gen = 1u;
+                    for (auto& e : slots) {
+                        e.gen = 0u;
+                    }
+                }
+            }
+
+            [[nodiscard]] bool TryMark(u64 va, u64 size, vk::Buffer buffer) noexcept {
+                const u64 b = reinterpret_cast<u64>(static_cast<VkBuffer>(buffer));
+                const u64 h = (va >> 4) ^ (size * 0x9E3779B97F4A7C15ull) ^
+                              (b * 0xBF58476D1CE4E5B9ull);
+                Entry& e = slots[static_cast<u32>((h ^ (h >> 16)) & (kSlots - 1u))];
+                if (e.gen == cur_gen && e.va == va && e.size == size && e.buf == b) {
+                    return false;
+                }
+                e.gen = cur_gen;
+                e.va = va;
+                e.size = size;
+                e.buf = b;
+                return true;
+            }
+        } mirror_ref_dedup{};
+
+        void AddMirrorRef(u64 va, u64 size, vk::Buffer buffer, vk::DeviceSize offset,
+                          bool allow_unsettled) noexcept {
+            if (va == 0 || size == 0 || !buffer) {
+                return;
+            }
+            if (GameVkHotpathV3Enabled()) [[likely]] {
+                if (!mirror_ref_dedup.TryMark(va, size, buffer)) {
+                    return;
+                }
+                if (span.mirror_refs.capacity() < 32u) [[unlikely]] {
+                    span.mirror_refs.reserve(32u);
+                }
+                span.mirror_refs.push_back({va, size, buffer, offset, allow_unsettled});
+                return;
+            }
+            for (const auto& r : span.mirror_refs) {
+                if (r.va == va && r.size == size && r.buffer == buffer) {
+                    return;
+                }
+            }
+            if (GameVkHotpathV2Enabled() && span.mirror_refs.capacity() < 16u) [[unlikely]] {
+                span.mirror_refs.reserve(16u);
+            }
+            span.mirror_refs.push_back({va, size, buffer, offset, allow_unsettled});
+        }
+
         /// BB_GAME_VK_DIRTY_FASTPATH=1: VKD3D-style per-span last-draw cache (heap-allocated inside
         /// GameThreadCtx, 0 bytes in PT_TLS). Reset on span open/close, gap fallback, or reject.
         struct DirtyFastPath {

@@ -71,12 +71,15 @@ struct MappedRangeThreadCache {
         ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0), ~uintptr_t(0)};
     u64 mru2_lo = 1;
     u64 mru2_hi = 0;
+    u64 mru3_lo = 1;
+    u64 mru3_hi = 0;
     const BineGuestMemoryOps* cached_mem = nullptr;
     const volatile u64* cached_gen_ptr = nullptr;
     u64 cached_vaddr_mask = 0;
     bool vaddr_mask_valid = false;
     bool mapped_range_on = true;
     bool mapped_range_valid = false;
+    bool fast_ready = false;
 
     [[nodiscard]] u64 VAddrMask() noexcept {
         if (!vaddr_mask_valid) [[unlikely]] {
@@ -91,6 +94,8 @@ struct MappedRangeThreadCache {
         mru_hi = 0;
         mru2_lo = 1;
         mru2_hi = 0;
+        mru3_lo = 1;
+        mru3_hi = 0;
         count = 0;
         clock = 0;
     }
@@ -101,6 +106,7 @@ struct MappedRangeThreadCache {
         cached_gen_ptr = nullptr;
         vaddr_mask_valid = false;
         mapped_range_valid = false;
+        fast_ready = false;
         ClearIntervals();
         legacy_gen = 1;
         legacy_pages.fill(~uintptr_t(0));
@@ -149,12 +155,23 @@ struct MappedRangeThreadCache {
     }
 };
 
-MappedRangeThreadCache& GetMappedRangeThreadCache() {
+thread_local MappedRangeThreadCache* tls_mapped_range_cache_raw = nullptr;
+
+[[gnu::noinline]] MappedRangeThreadCache& InitMappedRangeThreadCacheSlow() {
     static thread_local std::unique_ptr<MappedRangeThreadCache> tls_cache;
     if (!tls_cache) {
         tls_cache = std::make_unique<MappedRangeThreadCache>();
     }
-    return *tls_cache;
+    tls_mapped_range_cache_raw = tls_cache.get();
+    return *tls_mapped_range_cache_raw;
+}
+
+[[nodiscard]] inline MappedRangeThreadCache& GetMappedRangeThreadCache() noexcept {
+    MappedRangeThreadCache* const p = tls_mapped_range_cache_raw;
+    if (p != nullptr) [[likely]] {
+        return *p;
+    }
+    return InitMappedRangeThreadCacheSlow();
 }
 
 [[nodiscard]] inline bool FastMappedEnabled() noexcept {
@@ -167,6 +184,11 @@ MappedRangeThreadCache& GetMappedRangeThreadCache() {
     return enabled;
 }
 
+[[nodiscard]] inline bool BindTablesFastV2Enabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_V2_BIND_TABLES_FAST_V2");
+    return enabled;
+}
+
 inline bool IsMappedFastWithCache(MappedRangeThreadCache& cache, u64 lo, u32 bytes) noexcept {
     if (bytes == 0u) {
         return true;
@@ -175,14 +197,33 @@ inline bool IsMappedFastWithCache(MappedRangeThreadCache& cache, u64 lo, u32 byt
     if (hi < lo) {
         return false;
     }
-    if (BindTablesFastEnabled() && FastMappedEnabled() && cache.cached_mem != nullptr &&
-        cache.cached_gen_ptr != nullptr && cache.mapped_range_valid && cache.mapped_range_on)
-        [[likely]] {
+    if (cache.fast_ready) [[likely]] {
         const u64 gen = __atomic_load_n(cache.cached_gen_ptr, __ATOMIC_ACQUIRE);
         if (gen == cache.generation && (gen & 1ull) == 0ull && gen != 0ull) [[likely]] {
             if ((lo >= cache.mru_lo && hi <= cache.mru_hi) ||
                 (lo >= cache.mru2_lo && hi <= cache.mru2_hi)) [[likely]] {
                 return true;
+            }
+            if (BindTablesFastV2Enabled()) {
+                if (lo >= cache.mru3_lo && hi <= cache.mru3_hi) {
+                    return true;
+                }
+                for (u32 i = 0; i < cache.count; ++i) {
+                    auto& r = cache.ranges[i];
+                    if (r.lo > lo) {
+                        break;
+                    }
+                    if (hi <= r.hi) {
+                        r.stamp = ++cache.clock;
+                        cache.mru3_lo = cache.mru2_lo;
+                        cache.mru3_hi = cache.mru2_hi;
+                        cache.mru2_lo = cache.mru_lo;
+                        cache.mru2_hi = cache.mru_hi;
+                        cache.mru_lo = r.lo;
+                        cache.mru_hi = r.hi;
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -221,6 +262,9 @@ inline bool IsMappedFast(u64 lo, u32 bytes) noexcept {
         cache.mapped_range_valid = true;
     }
     const bool range_cache_on = cache.mapped_range_on;
+    cache.fast_ready = BindTablesFastEnabled() && FastMappedEnabled() &&
+                       cache.cached_mem != nullptr && cache.cached_gen_ptr != nullptr &&
+                       range_cache_on;
 
     if (FastMappedEnabled() && range_cache_on && gen_ptr != nullptr &&
         generation == cache.generation && (generation & 1ull) == 0ull && generation != 0ull) [[likely]] {
@@ -372,6 +416,21 @@ void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
 #ifndef BINE_TASK1_STANDALONE_TEST
 bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
              std::array<u32, 8>& dwords, std::span<const StagedTable> staged) {
+    const u32 count = std::min<u32>(binding.dwords, 8);
+    const bool bt_fast_v2 = BindTablesFastV2Enabled();
+    if (bt_fast_v2 && binding.table_mask == 0u) {
+        for (u32 i = 0; i < count; ++i) {
+            const u32 src = binding.source[i];
+            if (src == ShaderV2::DescriptorBinding::FlatNone) {
+                dwords[i] = binding.immediate[i];
+            } else if (src < flat.size()) {
+                dwords[i] = flat[src];
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
     const bool bt_fast = BindTablesFastEnabled();
     MappedRangeThreadCache* const fast_cache = bt_fast ? &GetMappedRangeThreadCache() : nullptr;
     const u64 address_mask = bt_fast ? fast_cache->VAddrMask() : BbContributors::OrbisVAddrMask();
@@ -383,16 +442,17 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
     };
     // The common plan descriptor is a whole sharp stored contiguously in one table (a T#/S# at
     // offsets 0,4,..,28): one mapped-range check and one copy, instead of a word loop per draw.
-    const u32 count = std::min<u32>(binding.dwords, 8);
     const u32 full_mask = (1u << count) - 1;
     if (count != 0 && binding.nested_mask == 0 && (binding.table_mask & full_mask) == full_mask) {
         const u32 base = binding.table_offset[0];
         // Stage A snapshotted this root before the constant engine could replace it: no guest
         // read and no mapped-range check (the live words may already be the next draw's).
-        if (const StagedTable* snapshot = FindStaged(staged, binding.source[0]);
-            snapshot != nullptr && u64(base) + u64(count) * sizeof(u32) <= snapshot->size) {
-            std::memcpy(dwords.data(), snapshot->data + base, count * sizeof(u32));
-            return true;
+        if (!staged.empty()) {
+            if (const StagedTable* snapshot = FindStaged(staged, binding.source[0]);
+                snapshot != nullptr && u64(base) + u64(count) * sizeof(u32) <= snapshot->size) {
+                std::memcpy(dwords.data(), snapshot->data + base, count * sizeof(u32));
+                return true;
+            }
         }
         bool contiguous = true;
         if (count == 4) {
@@ -428,6 +488,41 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
             const u64 lo = table + base;
             const u32 bytes = count * u32(sizeof(u32));
             if (lo < table || !check_mapped(lo, bytes)) {
+                NoteUnreadable(lo, bytes);
+                return false;
+            }
+            std::memcpy(dwords.data(), reinterpret_cast<const void*>(lo), bytes);
+            return true;
+        }
+    }
+    // Contiguous nested-SRT fast path (single ptr_addr load + single range check + single memcpy
+    // instead of 4 or 8 redundant nested pointer dereferences per descriptor).
+    if (bt_fast_v2 && count != 0 && staged.empty() &&
+        (binding.nested_mask & full_mask) == full_mask &&
+        (binding.table_mask & full_mask) == full_mask) {
+        const u32 root0 = binding.source[0];
+        const u32 poff0 = binding.ptr_offset[0];
+        const u32 base = binding.table_offset[0];
+        bool same_nested_contig = (root0 + 1 < flat.size());
+        for (u32 i = 1; same_nested_contig && i < count; ++i) {
+            if (binding.source[i] != root0 || binding.ptr_offset[i] != poff0 ||
+                u64(binding.table_offset[i]) != u64(base) + u64(i) * sizeof(u32)) {
+                same_nested_contig = false;
+            }
+        }
+        if (same_nested_contig) {
+            const VAddr srt1 = (u64(flat[root0]) | (u64(flat[root0 + 1]) << 32)) & address_mask;
+            const u64 ptr_addr = srt1 + poff0;
+            if (srt1 == 0 || ptr_addr < srt1 || !check_mapped(ptr_addr, 8)) {
+                NoteUnreadable(ptr_addr, 8);
+                return false;
+            }
+            u32 ptr_words[2];
+            std::memcpy(ptr_words, reinterpret_cast<const void*>(ptr_addr), 8);
+            const u64 srt2 = (u64(ptr_words[0]) | (u64(ptr_words[1]) << 32)) & address_mask;
+            const u64 lo = srt2 + base;
+            const u32 bytes = count * u32(sizeof(u32));
+            if (srt2 == 0 || lo < srt2 || !check_mapped(lo, bytes)) {
                 NoteUnreadable(lo, bytes);
                 return false;
             }
