@@ -66,5 +66,10 @@ void AdoptCachedModule(u64 pgm_hash, u64 stage_state, vk::ShaderModule module,
                        u32 subgroup_size, bool auto_wave32);
 void ForgetCachedModules();
 
+/// Builds the descriptor binding list for a translated V2 compute plan (shared by startup
+/// compute precompilation).
+[[nodiscard]] std::vector<ShaderV2::DescriptorBinding> BuildComputeDescriptors(
+    const GcnV2::Plan::Plan& plan, u64 paged_buffer_mask, const GcnV2::Ps4Abi::IrProgram* ir);
+
 } // namespace ShaderV2Compute
 } // namespace Vulkan

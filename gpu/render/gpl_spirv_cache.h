@@ -14,10 +14,11 @@
 
 namespace Vulkan::ShaderV2 {
 
-/// Cached SPIR-V payload for a single GPL stage library (PreRaster VS or FragmentShader PS).
+/// Cached SPIR-V payload for a single GPL stage library (PreRaster VS, FragmentShader PS, or Compute CS).
 struct GplSpirvCacheEntry {
     static constexpr u8 StageFragment = 0;
     static constexpr u8 StageVertex = 1;
+    static constexpr u8 StageCompute = 2;
 
     u8 stage = StageFragment;
     bool sample_shading_enable = false;

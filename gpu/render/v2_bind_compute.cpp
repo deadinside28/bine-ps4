@@ -31,7 +31,9 @@
 #include "gcn/formats.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
+#include "platforms/ps4/render/gpl_state_cache.h"
 #include "render/pipeline_cache.h"
+#include "render/pipeline_gpl.h"
 #include "render/pipeline_store.h"
 #include "render/raster_internal.h"
 #include "render/shader_v2.h"
@@ -1205,6 +1207,18 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         // preloads it before the pipeline keys are read. The key is stable across runs (the
         // dispatch state and the translator hash are its only inputs).
         const size_t spirv_words = translation.spirv.size();
+        if (GplManager::IsEnabledByEnv()) {
+            ShaderV2::GplStageStateEntry gpl_entry{};
+            gpl_entry.pgm_hash = info->pgm_hash;
+            gpl_entry.sw_stage = u8(Shader::SwStage::Compute);
+            gpl_entry.hw_stage = u8(Shader::HwStage::Compute);
+            gpl_entry.subgroup_size = subgroup_size;
+            gpl_entry.stage_state_hash = state;
+            gpl_entry.float_modes = compute.float_modes;
+            gpl_entry.has_compute = true;
+            gpl_entry.compute = compute;
+            ShaderV2::GplStateCache::Global().RecordStageState(std::move(gpl_entry));
+        }
         PipelineStore::SaveShaderV2Module(
             *info, stage, state, std::move(translation.spirv), entry.descriptors, {}, {}, false,
             true, {}, false, 0, auto_wave32);
@@ -1271,6 +1285,11 @@ void ForgetCachedModules() {
     // has not run yet.
     std::scoped_lock lock{CacheMutex()};
     Cache().clear();
+}
+
+std::vector<ShaderV2::DescriptorBinding> BuildComputeDescriptors(
+    const GcnV2::Plan::Plan& plan, u64 paged_buffer_mask, const GcnV2::Ps4Abi::IrProgram* ir) {
+    return BuildDescriptors(plan, paged_buffer_mask, ir);
 }
 
 } // namespace ShaderV2Compute

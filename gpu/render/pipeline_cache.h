@@ -54,6 +54,9 @@ struct Archive;
 
 namespace GcnV2 {
 struct Translation;
+namespace Spirv {
+struct ComputeInfo;
+} // namespace Spirv
 } // namespace GcnV2
 
 namespace GcnV2::Inject {
@@ -230,11 +233,13 @@ public:
 
     /// Preloads the pipeline cache on disk: after the object motion buffers exist (their
     /// addresses decide whether cached motion shaders are valid).
+    /// `RunStartupGplPrecompile()` is invoked separately from `Presenter::Presenter` after
+    /// `BbOverlay::Init` so the startup ImGui progress bar can render.
     void Preload() {
         WarmUp();
-        RunStartupGplPrecompile();
         StartShaderImport();
     }
+    void RunStartupGplPrecompile(bool show_ui = false);
 
     [[nodiscard]] GplManager* Gpl() noexcept {
         return gpl_manager.get();
@@ -531,6 +536,14 @@ private:
                                       const GcnV2::Spirv::FragmentStageInfo* fragment,
                                       const GcnV2::Spirv::ReadyInfo& ready_info,
                                       GcnV2::Translation& translation);
+    /// Populates `v2_modules`, `ShaderV2Compute`, `PipelineStore`, and warms `DriverPcache`
+    /// from a `ShaderScanner` Compute translation.
+    int StorePrecompiledComputeV2Module(u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
+                                        const GcnV2::Spirv::ComputeInfo& compute_info,
+                                        GcnV2::Translation& translation);
+    /// Warms `DriverPcache` for a cached `StageCompute` SPIR-V module on warm start.
+    bool WarmPrecompiledComputeSpirv(u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
+                                     std::span<const u32> spirv);
     /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
     /// when the translator refused it.
     [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 bine_key) const;
@@ -632,7 +645,6 @@ private:
     std::mutex gpl_flusher_mutex;
     std::condition_variable_any gpl_flusher_wake;
     std::jthread gpl_flusher_thread;
-    void RunStartupGplPrecompile();
     void StartGplStateFlusher();
     Shader::Profile profile{};
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;

@@ -24,9 +24,16 @@ struct Profile;
 
 namespace Vulkan::ShaderV2 {
 
+/// Atomic startup precompilation progress counters observed by BbOverlay (~30 Hz UI loop).
+extern std::atomic<bool> g_bb_precompile_active;
+extern std::atomic<u32> g_bb_precompile_phase;
+extern std::atomic<u32> g_bb_precompile_done;
+extern std::atomic<u32> g_bb_precompile_total;
+
 struct SpirvCacheItem {
     static constexpr u8 StageFragment = 0;
     static constexpr u8 StageVertex = 1;
+    static constexpr u8 StageCompute = 2;
 
     u8 stage = StageFragment;
     bool sample_shading_enable = false;
@@ -76,6 +83,12 @@ struct PrecompileOptions {
     /// Optional output buffer for remaining uncompiled `SpirvCacheItem`s on a warm start when
     /// `compile_stage_libraries == false`, for background low-priority warming.
     std::vector<SpirvCacheItem>* out_async_spirv = nullptr;
+    /// When true (BB_SHADER_PRECOMPILE_COMPUTE=1, default), precompiles compute SPIR-V and
+    /// warms VkPipelineCache / V2 compute modules before gameplay.
+    bool compile_compute = true;
+    /// When true, updates `g_bb_precompile_active` so the synchronous startup overlay renders.
+    /// Must remain false for background/async precompilation or when BB_SHADER_PRECOMPILE_UI=0.
+    bool show_ui = false;
     /// Optional callback invoked for each translated Ready VS/PS stage (canonical + gpl_states.bin)
     /// so the host PipelineCache can validate, populate `v2_modules`, and save to `BlobStore`.
     /// Returns 1 if inserted, 0 if already cached, -1 if refused/invalid.
@@ -85,6 +98,17 @@ struct PrecompileOptions {
         const GcnV2::Spirv::FragmentStageInfo* fragment_info,
         const GcnV2::Spirv::ReadyInfo& ready_info, GcnV2::Translation& translation)>;
     ReadyModuleCallback on_ready_module;
+    /// Optional callback invoked for each translated Compute stage (canonical + gpl_states.bin).
+    /// Returns 1 if inserted, 0 if already cached, -1 if refused/invalid.
+    using ComputeModuleCallback = std::function<int(
+        u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
+        const GcnV2::Spirv::ComputeInfo& compute_info, GcnV2::Translation& translation)>;
+    ComputeModuleCallback on_compute_module;
+    /// Optional callback invoked on warm start for cached `StageCompute` SPIR-V items to warm
+    /// `VkPipelineCache`.
+    using ComputeWarmCallback = std::function<bool(
+        u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size, std::span<const u32> spirv)>;
+    ComputeWarmCallback on_compute_warm;
 };
 
 struct PrecompileStats {

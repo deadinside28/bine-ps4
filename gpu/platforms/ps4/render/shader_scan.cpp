@@ -474,6 +474,68 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
             program.length = length;
             program.header_offset = at;
             program.code_offset = at - offset;
+            // PS4 Gnm::CsShader (type == 4): try extracting m_computeNumThreadX/Y/Z from
+            // ShaderFileHeader ("SHDR") + ShaderCommonData + CsStageRegisters or
+            // ShaderCommonData + CsStageRegisters preceding code_offset.
+            if (program.type == 4u && program.code_offset >= 44u) {
+                const auto valid_threads = [](u32 rx, u32 ry, u32 rz,
+                                              std::array<u32, 3>& out) -> bool {
+                    if ((rx >> 16) != 0 || (ry >> 16) != 0 || (rz >> 16) != 0) {
+                        return false;
+                    }
+                    const u32 nx = rx & 0xFFFFu;
+                    const u32 ny = ry & 0xFFFFu;
+                    const u32 nz = rz & 0xFFFFu;
+                    if (nx < 1u || nx > 1024u || ny < 1u || ny > 1024u || nz < 1u || nz > 1024u) {
+                        return false;
+                    }
+                    if (u64(nx) * ny * nz > 1024ull) {
+                        return false;
+                    }
+                    out = {nx, ny, nz};
+                    return true;
+                };
+                const size_t scan_back = std::min<size_t>(program.code_offset, 512u);
+                // 1) Look for Gnmx::ShaderFileHeader ("SHDR", m_type == 3 for CS) +
+                //    ShaderCommonData (16B) + CsStageRegisters (28B).
+                for (size_t back = 60u; back <= scan_back; back += 4u) {
+                    const size_t pos = program.code_offset - back;
+                    u32 magic = 0;
+                    std::memcpy(&magic, data.data() + pos, sizeof(magic));
+                    if (magic == 0x52444853u && data[pos + 6] == 3u) {
+                        u32 cs_regs[7]{};
+                        std::memcpy(cs_regs, data.data() + pos + 32u, sizeof(cs_regs));
+                        if (valid_threads(cs_regs[4], cs_regs[5], cs_regs[6],
+                                          program.compute_num_thread)) {
+                            program.has_compute_num_thread = true;
+                            break;
+                        }
+                    }
+                }
+                // 2) Fallback: raw Gnm::CsShader (ShaderCommonData 16B + CsStageRegisters 28B)
+                //    where ShaderCommonData.m_shaderSize matches program.length.
+                if (!program.has_compute_num_thread) {
+                    for (size_t back : {size_t{44}, size_t{48}, size_t{64}}) {
+                        if (program.code_offset < back) {
+                            continue;
+                        }
+                        const size_t pos = program.code_offset - back;
+                        u32 common_dw0 = 0;
+                        std::memcpy(&common_dw0, data.data() + pos, sizeof(common_dw0));
+                        const u32 shader_size = common_dw0 & 0x007FFFFFu;
+                        if (shader_size == program.length) {
+                            u32 cs_regs[7]{};
+                            std::memcpy(cs_regs, data.data() + pos + 16u, sizeof(cs_regs));
+                            if (cs_regs[2] != 0u &&
+                                valid_threads(cs_regs[4], cs_regs[5], cs_regs[6],
+                                              program.compute_num_thread)) {
+                                program.has_compute_num_thread = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             return program;
         }
     }

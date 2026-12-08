@@ -31,6 +31,7 @@
 #include "imgui_impl_vulkan.h"
 #include "imgui_internal.h" // RegisterUserTexture: the trophy icons
 #include "vulkan/instance.h"
+#include "platforms/ps4/render/shader_scanner.h"
 #include "render/compile_log.h"
 #include "render/scheduler.h"
 
@@ -472,6 +473,43 @@ void ShaderProgressLine() {
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
     ImGui::TextUnformatted(text.c_str());
+    ImGui::End();
+}
+
+void StartupPrecompileWindow() {
+    static const bool ui_enabled =
+        !bb_env_off("BB_SHADER_PRECOMPILE_UI") && !bb_env_off("BB_SHADER_PRECOMPILE_SYNC");
+    if (!ui_enabled || !Vulkan::ShaderV2::g_bb_precompile_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    const u32 phase = Vulkan::ShaderV2::g_bb_precompile_phase.load(std::memory_order_relaxed);
+    const u32 done = Vulkan::ShaderV2::g_bb_precompile_done.load(std::memory_order_relaxed);
+    const u32 total = Vulkan::ShaderV2::g_bb_precompile_total.load(std::memory_order_relaxed);
+    const char* phase_label = BbSettings::MenuText("Preparing...", "Подготовка...");
+    if (phase == 1u) {
+        phase_label = BbSettings::MenuText("Scanning shader files...", "Сканирование файлов...");
+    } else if (phase == 2u) {
+        phase_label = BbSettings::MenuText("Translating & compiling stage shaders",
+                                           "Компиляция шейдеров");
+    } else if (phase == 3u) {
+        phase_label = BbSettings::MenuText("Linking known pipelines", "Линковка пайплайнов");
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
+                                   viewport->WorkPos.y + viewport->WorkSize.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    ImGui::Begin("##startup_precompile", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing);
+    const std::string header = fmt::format(
+        "{}: {} / {}", BbSettings::MenuText("Compiling shaders", "Компиляция шейдеров"), done,
+        total);
+    ImGui::TextUnformatted(header.c_str());
+    ImGui::TextUnformatted(phase_label);
+    const float frac = total > 0u ? std::clamp(float(done) / float(total), 0.0f, 1.0f) : 0.0f;
+    ImGui::ProgressBar(frac, ImVec2(420.0f * base_scale, 24.0f * base_scale));
     ImGui::End();
 }
 
@@ -923,12 +961,17 @@ bool Visible() {
         open_requested = true;
     }
     const bool shader_progress = ShaderProgressShown();
+    static const bool precompile_ui_enabled =
+        !bb_env_off("BB_SHADER_PRECOMPILE_UI") && !bb_env_off("BB_SHADER_PRECOMPILE_SYNC");
+    const bool startup_precompile =
+        precompile_ui_enabled &&
+        Vulkan::ShaderV2::g_bb_precompile_active.load(std::memory_order_acquire);
     // BB_MENU_KEYS_FILE is a scripted test: its tokens are read in Render(), so the overlay must
     // be rendered even while everything is closed (the token is what opens the window).
     static const bool scripted = bb_env("BB_MENU_KEYS_FILE") != nullptr;
     return initialized &&
            (scripted || menu_open || FrameDebugger::Open() || open_requested || prompt_active ||
-            banner_active || trophy_active || BbSettings::Get().show_fps || shader_progress);
+            banner_active || trophy_active || BbSettings::Get().show_fps || shader_progress || startup_precompile);
 }
 
 bool MenuOpen() {
@@ -1012,6 +1055,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (!menu_open) {
         ShaderProgressLine();
     }
+    StartupPrecompileWindow();
     if (trophy_active) {
         TrophyWindow(io.DeltaTime);
     }

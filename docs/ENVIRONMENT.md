@@ -1246,7 +1246,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (38)
+## Experimental (40)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1285,8 +1285,10 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_PREP_BARRIER_NARROW` | =1: narrow the before-barrier of prep-dispatch (DispatchChunks/DispatchSlotListVk) to Host/Compute -> Compute and include Transfer only when prep_transfer_dirty is set (default: off) |
 | `BB_GPL_LTO` | =1 / =0 (default 1 when BB_SHADER_PRECOMPILE_GPL=1): retain link-time optimization info in GPL libraries and allow LINK_TIME_OPTIMIZATION_BIT_EXT linking |
 | `BB_READY_UNKNOWN_SCOPED` | =1: a CPU fallback command write waits for a queued Ready draw with unresolved reads (unknown_tick) only when the write range has at least one 64 KiB page backed in the Ready page table; outside that window no Ready module - resolved or not - can read the bytes, so the write does not wait (default off: the old global wait) |
+| `BB_SHADER_PRECOMPILE_COMPUTE` | =1 / =0 (default 1): precompile Compute shaders into DriverPcache, ShaderV2Compute, PipelineStore, and GplStateCache during startup ShaderScanner precompilation; =0 is the rollback |
 | `BB_SHADER_PRECOMPILE_GPL` | =1 / =0 (default 1 with BB_GAME_VK_DIRECT=1/on/true, 0 otherwise): VK_EXT_graphics_pipeline_library precompilation and fast-linking; =0 is the rollback |
 | `BB_SHADER_PRECOMPILE_LIBS` | =1 / =0 (default 1): compile a GPL stage library (PreRaster VS + Fragment PS) for every scanned program and observed stage state at startup so gameplay has zero stage-library misses; =0 skips full stage-library precompilation |
 | `BB_SHADER_PRECOMPILE_SYNC` | =1 / =0 (default 1): run ShaderScanner precompilation synchronously before entering the game even on cold start so gameplay has zero warmup compiles; =0 runs cold start asynchronously in the background |
+| `BB_SHADER_PRECOMPILE_UI` | =1 / =0 (default 1): show a centered ImGui progress bar in the window during synchronous startup shader precompilation before gameplay starts; =0 runs precompilation without the UI loop |
 | `BB_SHADER_PRECOMPILE_V2_MODULES` | =1 / =0 (default 1): populate PipelineCache::v2_modules and BlobStore::ShaderV2Module directly from ShaderScanner Ready VS/PS translations so frame 1 has zero Ready module translations; =0 is the rollback |
 | `BB_SYNC_DEPTH_ONLY_PIPELINES` | =0: off (default 1): disable async pipeline skip (AsyncSkippable) for depth-only passes (mrt_mask == 0) so single-shot static shadow cascades compile/wait synchronously instead of being skipped |

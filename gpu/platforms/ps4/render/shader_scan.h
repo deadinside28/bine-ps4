@@ -8,6 +8,7 @@
 // (shader_rebuild_internal.h), so both compute the same hashes as the caches.
 #pragma once
 
+#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -28,6 +29,8 @@ struct Program {
     u32 length = 0;        ///< code bytes
     u64 header_offset = 0; ///< "OrbShdr" in the scanned buffer
     u64 code_offset = 0;   ///< its first instruction in the scanned buffer
+    std::array<u32, 3> compute_num_thread{64u, 1u, 1u};
+    bool has_compute_num_thread = false;
 };
 
 /// The PS4 stage of an OrbShdr type (the mapping the caches' HwStage/SwStage agree with):

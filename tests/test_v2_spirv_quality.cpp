@@ -897,6 +897,59 @@ int main() {
                "BB_V2_PULL_OPT emits 32-bit records<=262144 stride multiply fast path and validates");
     }
 
+    // Ready PS reading FragCoord.x/y with BB_PASS_PARAMS_BDA=1 (uses ReadyPushWord(7) -> ReadyCompactWord(5)).
+    {
+        auto ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        ex.control.exp.target = 0; // MRT0
+        ex.control.exp.en = 0xFu;
+        ex.control.exp.done = 1;
+        ex.control.exp.vm = 1;
+        Src(ex, 0, OperandField::VectorGPR, 0);
+        Src(ex, 1, OperandField::VectorGPR, 1);
+        Src(ex, 2, OperandField::VectorGPR, 0);
+        Src(ex, 3, OperandField::VectorGPR, 1);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        const std::vector<GcnInst> insts{ex, end};
+
+        Ps4Abi::CfgState cfg;
+        Ps4Abi::IrProgram ir;
+        Plan::Plan plan;
+        Expect(BuildGcnPipeline(insts, cfg, ir, plan), "Ready PS FragCoord pipeline");
+
+        Spirv::FragmentStageInfo fs{};
+        fs.pos_x = true;
+        fs.pos_y = true;
+
+        Spirv::ReadyInfo ready{};
+        ready.page_shift = 16u;
+        ready.gpu_flat_prep = true;
+        ready.typed_spec = true;
+        ready.typed_hw = true;
+        ready.flat_roots = true;
+        ready.tsharp_index = true;
+
+        {
+            ScopedEnv bda_env{"BB_PASS_PARAMS_BDA", "1"};
+            std::vector<u32> words;
+            Spirv::Error err;
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 0u, false, false,
+                                   nullptr, nullptr, nullptr, false, false, 0u, &ready),
+                   "Ready PS FragCoord.x/y (BDA=1) generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(words, "Ready_PS_FragCoord_BDA_1");
+        }
+        {
+            ScopedEnv bda_env{"BB_PASS_PARAMS_BDA", "0"};
+            std::vector<u32> words;
+            Spirv::Error err;
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr, 64u,
+                                   nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 0u, false, false,
+                                   nullptr, nullptr, nullptr, false, false, 0u, &ready),
+                   "Ready PS FragCoord.x/y (BDA=0) generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(words, "Ready_PS_FragCoord_BDA_0");
+        }
+    }
+
     if (failures != 0) {
         std::printf("v2-spirv-quality-test: %d failure(s)\n", failures);
         return 1;
