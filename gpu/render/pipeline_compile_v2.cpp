@@ -330,23 +330,23 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     v2_modules.emplace(key, std::move(compiled));
 }
 
-bool PipelineCache::StorePrecompiledReadyV2Module(
+int PipelineCache::StorePrecompiledReadyV2Module(
     u64 pgm_hash, u32 sw_stage, u64 stage_state_hash, u32 subgroup_size, u32 ud_mask,
     const GcnV2::Spirv::VertexStageInfo* vertex, const GcnV2::Spirv::FragmentStageInfo* fragment,
     const GcnV2::Spirv::ReadyInfo& ready_info, GcnV2::Translation& translation) {
     if (!ShaderV2::Enabled() || !ShaderV2::ReadyWanted() || !translation.ok ||
         translation.spirv.empty()) {
-        return false;
+        return -1;
     }
     if (sw_stage != u32(Shader::SwStage::Vertex) && sw_stage != u32(Shader::SwStage::Fragment)) {
-        return false;
+        return -1;
     }
     const u64 key = PipelineStore::ShaderV2ModuleKey(
         ShaderV2::StageHash(pgm_hash, sw_stage, stage_state_hash));
     {
         std::shared_lock lk{v2_mutex};
         if (v2_modules.contains(key)) {
-            return false;
+            return 0;
         }
     }
     Shader::Info info{};
@@ -357,13 +357,16 @@ bool PipelineCache::StorePrecompiledReadyV2Module(
     info.ud_mask.mask = ud_mask;
     ShaderV2::Generated generated = ShaderV2::FinishGenerated(
         info, translation, ShaderV2::UserDataBinding(sw_stage), vertex, fragment,
-        /*buffer_offsets=*/false, /*multistage=*/false, &ready_info);
+        /*buffer_offsets=*/false, /*multistage=*/false, &ready_info, std::nullopt,
+        /*force_validate=*/true);
     if (!generated.ok) {
         ShaderV2::NoteModuleRefusal(key, generated.detail.empty()
                                              ? generated.reason
                                              : generated.reason + ": " + generated.detail);
-        return false;
+        return -1;
     }
+    // Keep translation.spirv intact for ShaderScanner's GPL stage library & SPIR-V cache.
+    translation.spirv = generated.spirv;
     const vk::Device dev = instance.GetDevice();
     const vk::ShaderModule mod = CompileSPV(generated.spirv, dev);
     SetObjectName(dev, mod, fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
@@ -412,9 +415,9 @@ bool PipelineCache::StorePrecompiledReadyV2Module(
     auto [it, inserted] = v2_modules.emplace(key, std::move(compiled));
     if (!inserted) {
         dev.destroyShaderModule(mod);
-        return false;
+        return 0;
     }
-    return true;
+    return 1;
 }
 
 const V2ProgramModule* PipelineCache::FindV2ModuleByKey(u64 key) const {

@@ -77,8 +77,9 @@ struct PrecompileOptions {
     /// `compile_stage_libraries == false`, for background low-priority warming.
     std::vector<SpirvCacheItem>* out_async_spirv = nullptr;
     /// Optional callback invoked for each translated Ready VS/PS stage (canonical + gpl_states.bin)
-    /// so the host PipelineCache can populate `v2_modules` and `BlobStore::ShaderV2Module`.
-    using ReadyModuleCallback = std::function<bool(
+    /// so the host PipelineCache can validate, populate `v2_modules`, and save to `BlobStore`.
+    /// Returns 1 if inserted, 0 if already cached, -1 if refused/invalid.
+    using ReadyModuleCallback = std::function<int(
         u64 pgm_hash, u32 sw_stage, u64 stage_state_hash, u32 subgroup_size, u32 ud_mask,
         const GcnV2::Spirv::VertexStageInfo* vertex_info,
         const GcnV2::Spirv::FragmentStageInfo* fragment_info,

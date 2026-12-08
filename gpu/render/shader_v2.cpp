@@ -1432,7 +1432,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
                           const GcnV2::Spirv::VertexStageInfo* vertex_info,
                           const GcnV2::Spirv::FragmentStageInfo* fragment_info, bool buffer_offsets,
                           bool multistage, const GcnV2::Spirv::ReadyInfo* ready,
-                          std::optional<bool> vsharp_writable_override) {
+                          std::optional<bool> vsharp_writable_override, bool force_validate) {
     const bool writable_on = vsharp_writable_override.value_or(VsharpWritableOn());
     Generated result;
     result.user_data_binding = user_data_binding;
@@ -1768,7 +1768,8 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
     result.ready_cpu_root_mask &= result.ready_root_mask;
     result.ready_const_only_root_mask = result.ready_root_mask & ~result.ready_cpu_root_mask;
     std::string validation;
-    if (ValidateWanted() && !GcnV2::ValidateModule(translation.spirv, validation)) {
+    if ((force_validate || ValidateWanted()) &&
+        !GcnV2::ValidateModule(translation.spirv, validation)) {
         result.reason = "invalid";
         std::printf("V2 on: program %016llx: invalid module: %s\n",
                     static_cast<unsigned long long>(info.pgm_hash), validation.c_str());

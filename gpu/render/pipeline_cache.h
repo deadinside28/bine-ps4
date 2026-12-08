@@ -524,7 +524,8 @@ private:
                          bool bine_multistage = false, bool ready = false, bool bine_pulled = false);
     /// Populates `v2_modules`, `v2_checked`, and `BlobStore::ShaderV2Module` from a
     /// `ShaderScanner` Ready translation without running `GcnV2::Translate` again.
-    bool StorePrecompiledReadyV2Module(u64 pgm_hash, u32 sw_stage, u64 stage_state_hash,
+    /// Returns 1 if inserted, 0 if already cached, -1 if refused/invalid.
+    int StorePrecompiledReadyV2Module(u64 pgm_hash, u32 sw_stage, u64 stage_state_hash,
                                       u32 subgroup_size, u32 ud_mask,
                                       const GcnV2::Spirv::VertexStageInfo* vertex,
                                       const GcnV2::Spirv::FragmentStageInfo* fragment,

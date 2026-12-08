@@ -684,7 +684,8 @@ void NoteRefusal(std::string reason);
                                         bool buffer_offsets = true,
                                         bool multistage = false,
                                         const GcnV2::Spirv::ReadyInfo* ready = nullptr,
-                                        std::optional<bool> vsharp_writable_override = std::nullopt);
+                                        std::optional<bool> vsharp_writable_override = std::nullopt,
+                                        bool force_validate = false);
 
 /// Builds the runtime ReadyInfo matching `CompileV2Module` for the current device/profile.
 [[nodiscard]] GcnV2::Spirv::ReadyInfo BuildRuntimeReadyInfo(const Shader::Profile& profile,
