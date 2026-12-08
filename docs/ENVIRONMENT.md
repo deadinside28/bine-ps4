@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (642)
+## Tuning (643)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -520,6 +520,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
 | `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |
+| `BB_SCENE_PROXY_EPOCH_FIX` | =0/1 (default 1): bump VideoCore::ImageStateEpoch only on first scene_proxy false->true transition in SceneTargets::Get/CopyProxy (prevents ~60/frame D1 execute epoch rejects under Reduced()), and treat <=8px patch-aligned hybrid scene sizes as native_scene; =0 restores unconditional per-Get epoch bumps |
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
