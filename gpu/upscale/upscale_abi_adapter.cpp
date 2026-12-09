@@ -1505,11 +1505,14 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
     t.struct_size = sizeof(t);
     t.abi_version = BINE_GPU_UPSCALE_ABI_VERSION;
     if (!Api()->object_motion_acquire_attachment(backend_, width, height, &t)) return;
-    auto& att = state.color_attachments[state.num_color_attachments++];
+    constexpr u32 slot = Shader::MotionVectors::Output;
+    auto& att = state.color_attachments[slot];
+    att = {};
     att.image_view = vk::ImageView{reinterpret_cast<VkImageView>(t.view)};
     att.image_layout = static_cast<vk::ImageLayout>(t.layout);
     att.is_clear = t.is_clear ? 1u : 0u;
     att.clear_value = {};
+    state.num_color_attachments = std::max<u16>(state.num_color_attachments, slot + 1);
 }
 
 void ObjectMotion::RestoreClear(u32 width, u32 height) {
