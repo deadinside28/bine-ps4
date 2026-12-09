@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (649)
+## Tuning (651)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -366,6 +366,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HOOK_DIRECT_DEDUP_DRAW` | =0 (default 1): deduplicate nested/adjacent ObserveImportedDraw calls within the last draw range already observed by ObserveDcbDraw so rejected non-ready draws do not run RecordDrawCore twice |
 | `BB_HOOK_DIRECT_FAST_BATCH` | =0/1 (default 1): fuse contiguous 4-dword SH program and resource writes in HookDirect shader setters and avoid false non_program_static_version bumps on updateVsShader and updatePsShader in the translation layer; =0 restores split batch writes and version bumps |
 | `BB_HOOK_DIRECT_FAST_WRITE` | =1 (default) / =0: fast-path VS/PS UserData and unchanged single-register writes in WriteRegWordBatchView when BB_GAME_VK_DIRECT_HOOK_DIRECT=1 (=0 restores general loop) |
+| `BB_HOOK_DIRECT_IMPORTED_INVALID_RECOVER` | =0/1 (default 1): on synthetic imported raw-cmdbuf streams (dcb >= kImportedStreamKeyBase) whose endptr is unknown, treat an invalid packet word in WalkToStream as a stream boundary (walk_lost=true, resume at cmdptr) instead of triggering HookDirect session auto-fallback; =0 restores auto-fallback on imported streams |
 | `BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE` | =0 (default 1): skip closing the open GameVkDirect span on ReplaceSetRenderTargetFast / ReplaceSetDepthRenderTargetFast when all written target register words are already known and bit-identical in DcbStream::shadow |
 | `BB_HOOK_DIRECT_SYNC_ADVANCE` | =0/1 (default 1): advance HookDirect walk_cursor across fixed-size sync/dispatch packets (writeAtEndOfPipe, waitOnAddress, dmaData, flushShaderCachesAndWait, triggerEvent, dispatch) to eliminate PM4 WalkTo gap walks; =0 restores legacy gap walks |
 | `BB_HOST_COPY_WAITS` | =all: host copies always wait, as before |
@@ -666,6 +667,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_NESTED_SRT` | =0 (default 1 with BB_V2_READY and BB_V2_READY_FLAT_ROOTS since 2026-11-25): resolve 2nd-level nested SRTs (ud -> SRT1 -> SRT2 -> V#/CB) and extra flat V# slots (8..15) in the v2 plan, BuildFlatRow and ready_flat_prep.comp |
 | `BB_V2_READY_NOTE_BATCH` | =0/1 (default 1): batch V2ReadyReads ring insertions per span under a single note_mutex acquisition in FlushPendingGameVkSpans with adjacent-draw deduplication; =0 calls NoteDraw per draw |
 | `BB_V2_READY_NOTE_BATCH_OPT` | =0 (default 1): batch-accumulate V2ReadyReads::NoteDrawsBatch counters/max_noted, hoist chunk table lookup, expand per-thread chunk/span/draw caches (1024/2048/64 entries) with fast-return span dedup on bb:GpuComm |
+| `BB_V2_READY_NO_LAYOUT_REBIND_BUMP` | =0/1 (default 1): do not bump V2Ready::image_rebind_gen when an existing (tsharp, spec_key) updates its bindless_index due to a pure layout-slot change on the exact same VkImageView, image_id, and image_uid (preserving rebind invalidation for null/partial-mip view replacements and resize); =0 restores legacy unconditional slot-change bump |
 | `BB_V2_READY_ONE_WALK` | =0/1 (default 0, with BB_V2_READY and BB_V2_READY_PAGE_CACHE): a read that stays inside one page resolves the page once and loads both of its aligned dwords through that base; only a read crossing the page boundary walks the next page, and a read that fits in its aligned dword skips the second load. Values and refusals are unchanged |
 | `BB_V2_READY_PAGE_CACHE` | =0/1 (default 0, with BB_V2_READY): the Ready reader resolves a page once and keeps its base in a shader register, and loads the page-table entry as one 64-bit word instead of two 32-bit loads; a hit costs no page-table load and an unmapped page never enters the cache. Values and refusals are unchanged |
 | `BB_V2_READY_PARTIAL_TEX_FIX` | =0/1 (default 1): register partial-mip (resident_level > 0) and replacement ImageViews via ImageView::self_id instead of null bindless slot 0, invalidate per-image ReadyValues/ResolveSnapshot on in-place bindless slot updates and NoteImageModified, and pump remaining partial mip uploads per frame on submit; =0 restores legacy partial-upload binding |

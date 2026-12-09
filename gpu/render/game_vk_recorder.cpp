@@ -953,7 +953,10 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
                 CloseSpanOtherPrimaryAware(ctx, OtherClose::Invalid);
             }
             stream.preamble.Clear();
-            if (HookDirectOn() && HookDirectAutoFallbackEnabled()) {
+            static const bool imported_invalid_recover =
+                !bb_env_off("BB_HOOK_DIRECT_IMPORTED_INVALID_RECOVER");
+            if (HookDirectOn() && HookDirectAutoFallbackEnabled() &&
+                (!imported_invalid_recover || stream.dcb < kImportedStreamKeyBase)) {
                 const u64 addr = reinterpret_cast<u64>(at);
                 const u64 offset = (stream.walk_begin != 0 && addr >= stream.walk_begin)
                                        ? addr - stream.walk_begin

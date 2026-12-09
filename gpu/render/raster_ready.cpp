@@ -1255,7 +1255,8 @@ u32 Rasterizer::PublishReadyResources() {
             return;
         }
         V2Ready::RegisterImage(slot.tsharp, slot.spec_key, bindless_index, image_id, written_target,
-                               false, img_uid, suppress_rebind_gen);
+                               false, img_uid, suppress_rebind_gen,
+                               u64(static_cast<VkImageView>(choice.view)));
         if (requeue_written_target) {
             V2Ready::NoteWrittenTarget(image_id, img_uid);
         }
