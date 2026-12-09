@@ -171,6 +171,16 @@ void CacheStore(RangeSet& set, u32 index, const ResolveKey& key, u64 base, u64 e
     return on;
 }
 
+std::atomic<int> g_vsharp_plan_override{-1};
+
+[[nodiscard]] inline bool VSharpPlanEnabled() noexcept {
+    const int ov = g_vsharp_plan_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    return BB_ENV_CACHED_BOOL("BB_V2_READY_VSHARP_PLAN", true);
+}
+
 struct ThreadState {
     u8* data = nullptr;
     u64 offset = 0;
@@ -436,28 +446,20 @@ void FillRoots(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<c
     }
 }
 
-void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descriptor,
-                   std::span<const u32> ud, std::span<ReadyFlatBufferSlot> out,
-                   std::span<ReadyFlatBufferSlot> out_ext) noexcept {
-    if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
-        return;
-    }
-    const u32 slot = descriptor.table_index;
-    ReadyFlatBufferSlot* dst_slot = nullptr;
+[[nodiscard]] ReadyFlatBufferSlot* SelectVSharpDstSlot(u32 slot,
+                                                 std::span<ReadyFlatBufferSlot> out,
+                                                 std::span<ReadyFlatBufferSlot> out_ext) noexcept {
     if (slot < out.size()) {
-        dst_slot = &out[slot];
-    } else if (slot < out.size() + out_ext.size()) {
-        dst_slot = &out_ext[slot - out.size()];
-    } else {
-        return;
+        return &out[slot];
     }
-    std::array<u32, 8> words{};
-    if (!V2BindTables::Resolve(descriptor, ud, words)) {
-        if (ctx.chunk_sink != nullptr) {
-            ctx.chunk_sink->MarkUnknown(3u); // Unbounded::Resolve
-        }
-        return;
+    if (slot < out.size() + out_ext.size()) {
+        return &out_ext[slot - out.size()];
     }
+    return nullptr;
+}
+
+void FinishFillVSharpSlot(RowContext& ctx, ReadyFlatBufferSlot& slot_out,
+                          const std::array<u32, 8>& words) noexcept {
     Gcn::Buffer sharp;
     std::memcpy(&sharp, words.data(), sizeof(sharp));
     const u64 size = sharp.GetSize();
@@ -477,7 +479,6 @@ void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descripto
         return;
     }
     MaybePromoteFlatRead(ctx, base_va, size);
-    ReadyFlatBufferSlot& slot_out = *dst_slot;
     slot_out.bda_lo = u32(bda);
     slot_out.bda_hi = u32(bda >> 32);
     slot_out.d0 = words[0];
@@ -486,11 +487,59 @@ void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descripto
     ++ctx.vsharp;
 }
 
+void FillVSharpOne(RowContext& ctx, const ShaderV2::DescriptorBinding& descriptor,
+                   std::span<const u32> ud, std::span<ReadyFlatBufferSlot> out,
+                   std::span<ReadyFlatBufferSlot> out_ext,
+                   std::span<const V2BindTables::StagedTable> staged = {}) noexcept {
+    if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+        return;
+    }
+    ReadyFlatBufferSlot* const dst_slot = SelectVSharpDstSlot(descriptor.table_index, out, out_ext);
+    if (dst_slot == nullptr) {
+        return;
+    }
+    std::array<u32, 8> words{};
+    if (!V2BindTables::Resolve(descriptor, ud, words, staged)) {
+        if (ctx.chunk_sink != nullptr) {
+            ctx.chunk_sink->MarkUnknown(3u); // Unbounded::Resolve
+        }
+        return;
+    }
+    FinishFillVSharpSlot(ctx, *dst_slot, words);
+}
+
+void FillVSharpPlanned(RowContext& ctx, const ShaderV2::DescriptorBinding& descriptor,
+                       const V2BindTables::VSharpPlan& plan, std::span<const u32> ud,
+                       std::span<ReadyFlatBufferSlot> out, std::span<ReadyFlatBufferSlot> out_ext,
+                       std::span<const V2BindTables::StagedTable> staged = {}) noexcept {
+    ReadyFlatBufferSlot* const dst_slot = SelectVSharpDstSlot(plan.table_index, out, out_ext);
+    if (dst_slot == nullptr) {
+        return;
+    }
+    std::array<u32, 8> words{};
+    if (!V2BindTables::ResolveVSharpPlan(plan, descriptor, ud, words, staged)) {
+        if (ctx.chunk_sink != nullptr) {
+            ctx.chunk_sink->MarkUnknown(3u); // Unbounded::Resolve
+        }
+        return;
+    }
+    FinishFillVSharpSlot(ctx, *dst_slot, words);
+}
+
 void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<const u32> ud,
                 std::span<ReadyFlatBufferSlot> out,
                 std::span<ReadyFlatBufferSlot> out_ext = {}) noexcept {
     const auto descriptors = pipeline.V2Descriptors(stage);
     if (descriptors.empty()) {
+        return;
+    }
+    if (VSharpPlanEnabled()) {
+        const auto& plans = pipeline.GetV2StageSummary(stage).vsharp_plans;
+        for (const auto& plan : plans) {
+            if (plan.descriptor_idx < descriptors.size()) {
+                FillVSharpPlanned(ctx, descriptors[plan.descriptor_idx], plan, ud, out, out_ext);
+            }
+        }
         return;
     }
     if (FlatVsharpFastEnabled()) {
@@ -1596,6 +1645,66 @@ u64 RecordMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
         return 0;
     }
     return CommitMultiStageFlatRow(buffer_cache, pipeline, vs_ud, ps_ud, aux_index, reserved);
+}
+
+void SetVSharpPlanForTest(int override_mode) noexcept {
+    g_vsharp_plan_override.store(override_mode, std::memory_order_relaxed);
+}
+
+void FillVSharpDescriptorForTest(VideoCore::BufferCache* buffer_cache,
+                                 V2ReadyReads::FlatChunkSink* chunk_sink,
+                                 const ShaderV2::DescriptorBinding& descriptor,
+                                 std::span<const u32> ud, std::span<ReadyFlatBufferSlot> out,
+                                 std::span<ReadyFlatBufferSlot> out_ext,
+                                 std::span<const V2BindTables::StagedTable> staged) noexcept {
+    RowContext ctx{};
+    ctx.buffer_cache = buffer_cache;
+    ctx.chunk_sink = chunk_sink;
+    const V2BindTables::VSharpPlan plan = V2BindTables::BuildVSharpPlan(descriptor, 0u);
+    if (buffer_cache != nullptr) {
+        if (VSharpPlanEnabled()) {
+            FillVSharpPlanned(ctx, descriptor, plan, ud, out, out_ext, staged);
+        } else {
+            FillVSharpOne(ctx, descriptor, ud, out, out_ext, staged);
+        }
+        return;
+    }
+    if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+        return;
+    }
+    ReadyFlatBufferSlot* const dst_slot = SelectVSharpDstSlot(
+        VSharpPlanEnabled() ? plan.table_index : descriptor.table_index, out, out_ext);
+    if (dst_slot == nullptr) {
+        return;
+    }
+    std::array<u32, 8> words{};
+    const bool ok = VSharpPlanEnabled()
+                        ? V2BindTables::ResolveVSharpPlan(plan, descriptor, ud, words, staged)
+                        : V2BindTables::Resolve(descriptor, ud, words, staged);
+    if (!ok) {
+        if (ctx.chunk_sink != nullptr) {
+            ctx.chunk_sink->MarkUnknown(3u);
+        }
+        return;
+    }
+    Gcn::Buffer sharp;
+    std::memcpy(&sharp, words.data(), sizeof(sharp));
+    const u64 size = sharp.GetSize();
+    const VAddr base_va = sharp.base_address & 0xFFFFFFFFFFFFull;
+    if (ctx.chunk_sink != nullptr && base_va != 0 && words[2] != 0 && size != 0) {
+        ctx.chunk_sink->Record(base_va, size, true);
+    }
+    if (size == 0 || size > BbLayer::WholeLimit) {
+        return;
+    }
+    const u32 resolved_dwords = static_cast<u32>(std::min<u64>(size >> 2, 0xFFFFFFull));
+    if (resolved_dwords == 0) {
+        return;
+    }
+    dst_slot->bda_lo = u32(base_va);
+    dst_slot->bda_hi = u32(base_va >> 32);
+    dst_slot->d0 = words[0];
+    dst_slot->d1_tag = (words[1] & 0xFFu) | (resolved_dwords << 8);
 }
 } // namespace Vulkan::V2Ready
 

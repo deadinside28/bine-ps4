@@ -1055,6 +1055,10 @@ struct SpanDeltaTracker;
 __attribute__((visibility("default"))) bool ConsumeHleStreamForTest(
     DcbStream& s, SpanDeltaTracker& out_delta, bool& span_open, u64 dcb_ptr, u64 eff_begin,
     u64 target_cmdptr, bool is_draw) noexcept;
+__attribute__((visibility("default"))) void SetHleExactGapsForTest(int override_mode) noexcept;
+__attribute__((visibility("default"))) bool ConsumeHleStreamExactGapTest(
+    DcbStream& s, SpanDeltaTracker& out_delta, bool& span_open, bool& dirty_fp_valid, u64 dcb_ptr,
+    u64 eff_begin, u64 target_cmdptr, bool is_draw) noexcept;
 
 void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
                          const Gcn::Regs& regs, u32 guest_scene_size = 0) noexcept;

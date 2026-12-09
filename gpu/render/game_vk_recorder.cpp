@@ -14,6 +14,15 @@ std::atomic<bool> g_recorder_shutting_down{false};
 std::mutex g_registry_mutex;
 std::vector<std::shared_ptr<GameThreadCtx>> g_registry;
 std::atomic<u32> g_open_spans_count{0};
+std::atomic<int> g_hle_exact_gaps_override{-1};
+
+[[nodiscard]] bool HleExactGapsEnabled() noexcept {
+    const int ov = g_hle_exact_gaps_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    return BB_ENV_CACHED_BOOL("BB_GNM_HLE_EXACT_GAPS", true);
+}
 const Instance* g_instance = nullptr;
 Scheduler* g_scheduler = nullptr;
 BbLayer::GpuMemory* g_gpu_memory = nullptr;
@@ -791,8 +800,14 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
     if (cmdptr == 0) {
         return;
     }
+    const bool exact_gaps = HleExactGapsEnabled();
     bool is_active = (&stream == ctx.streams.active);
     if (stream.walk_lost) {
+        if (exact_gaps) {
+            ctx.build.dirty_fastpath.Reset();
+            stream.dirty_lines_tracked = false;
+            stream.dirty_lines = {~0ull, ~0ull};
+        }
         stream.walk_lost = false;
         stream.walk_cursor = cmdptr;
         stream.preamble.Clear();
@@ -802,13 +817,30 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
         if (is_active) {
             CloseSpanPrimaryAware(ctx, CloseReason::Rollover);
         }
+        if (exact_gaps) {
+            ctx.build.dirty_fastpath.Reset();
+            stream.dirty_lines_tracked = false;
+            stream.dirty_lines = {~0ull, ~0ull};
+        }
         stream.walk_cursor = cmdptr;
         stream.preamble.Clear();
         return;
     }
     const u32* at = reinterpret_cast<const u32*>(stream.walk_cursor);
     const u32* stop = reinterpret_cast<const u32*>(cmdptr);
-    if (at < stop) {
+    bool exact_gap_ok = exact_gaps && is_active;
+    auto invalidate_gap = [&]() noexcept {
+        if (exact_gap_ok) {
+            exact_gap_ok = false;
+            ctx.build.dirty_fastpath.Reset();
+            stream.dirty_lines_tracked = false;
+            stream.dirty_lines = {~0ull, ~0ull};
+        }
+    };
+    if (at < stop && !exact_gap_ok) {
+        if (exact_gaps) {
+            ctx.build.dirty_fastpath.Reset();
+        }
         stream.dirty_lines_tracked = false;
         stream.dirty_lines = {~0ull, ~0ull};
     }
@@ -828,6 +860,7 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
                 } else {
                     CloseSpanOtherPrimaryAware(ctx, OtherClose::NonContig);
                     stream.preamble.Clear();
+                    invalidate_gap();
                 }
             } else if (is_active && RangeSkipEnabled()) {
                 const u64 filler_addr = reinterpret_cast<u64>(at);
@@ -850,6 +883,7 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
             const u64 packet_addr = reinterpret_cast<u64>(at);
             const BbCp::Op pkt_op = BbCp::Header{at[0]}.Opcode();
             if (&stream != ctx.streams.active) {
+                invalidate_gap();
                 if (pkt_op == BbCp::Op::DrawIndex2 || pkt_op == BbCp::Op::DrawIndexOffset2 ||
                     pkt_op == BbCp::Op::DrawIndexAuto ||
                     (IndirectSpanEnabled() &&
@@ -870,15 +904,51 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
                     continue;
                 }
             }
+            bool pkt_safe = false;
+            u32 dirty_pm4_first = 0;
+            u32 dirty_pm4_count = 0;
+            if (exact_gap_ok && !stream.predicated && (at[0] & 1u) == 0u) {
+                if (pkt_op == BbCp::Op::Nop) {
+                    pkt_safe = true;
+                } else if (pkt_op == BbCp::Op::SetShReg && (at[0] & 2u) == 0u && body_words >= 1u) {
+                    const u32 sh_off = at[1] & 0xFFFFu;
+                    const u32 reg_cnt = body_words - 1u;
+                    if (sh_off < 0x200u && sh_off + reg_cnt <= 0x200u) {
+                        pkt_safe = true;
+                        dirty_pm4_first = BbCp::Bank::Sh + sh_off;
+                        dirty_pm4_count = reg_cnt;
+                    }
+                } else if (pkt_op == BbCp::Op::SetContextReg && body_words >= 1u) {
+                    const u32 ctx_off = at[1] & 0xFFFFu;
+                    const u32 reg_cnt = body_words - 1u;
+                    const u32 first_reg = BbCp::Bank::Context + ctx_off;
+                    if (ctx_off < 0x400u && ctx_off + reg_cnt <= 0x400u &&
+                        first_reg + reg_cnt <= Gcn::Regs::NumRegs) {
+                        pkt_safe = true;
+                        dirty_pm4_first = first_reg;
+                        dirty_pm4_count = reg_cnt;
+                    }
+                }
+            }
+            const bool was_open = ctx.build.open;
             if (!HandlePacket(ctx, stream, packet_addr, at, body_words, u32(stop - at))) {
+                invalidate_gap();
                 stream.walk_lost = true;
                 stream.walk_cursor = reinterpret_cast<u64>(at);
                 return;
+            }
+            if (exact_gap_ok) {
+                if (!pkt_safe || (was_open && !ctx.build.open) || stream.predicated) {
+                    invalidate_gap();
+                } else if (dirty_pm4_count != 0u && stream.dirty_lines_tracked) {
+                    stream.MarkDirtyPm4Range(dirty_pm4_first, dirty_pm4_count);
+                }
             }
             at += 1 + body_words;
             continue;
         }
         case PacketClass::Invalid: {
+            invalidate_gap();
             if (&stream == ctx.streams.active) {
                 CloseSpanOtherPrimaryAware(ctx, OtherClose::Invalid);
             }
@@ -901,6 +971,7 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
             return;
         }
         case PacketClass::Stop:
+            invalidate_gap();
             break;
         }
         break;
@@ -1879,9 +1950,12 @@ bool ConsumeAndWalkStreamImpl(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64
             static_cast<u32>(bufs.inline_buf.size()), bufs.inline_count, bufs.overflow_buf, slice);
     }
 
+    const bool exact_gaps = HleExactGapsEnabled();
     if (!slice.hle_applied) {
         if (s.walk_cursor != target_cmdptr) {
-            ctx.build.dirty_fastpath.Reset();
+            if (!exact_gaps) {
+                ctx.build.dirty_fastpath.Reset();
+            }
             if (HookDirectOn() && s.walk_cursor != 0 && target_cmdptr > s.walk_cursor) {
                 ctx.hd_gap_bytes += (target_cmdptr - s.walk_cursor);
                 ctx.hd_gap_packets += 1;
@@ -1893,7 +1967,9 @@ bool ConsumeAndWalkStreamImpl(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64
 
     // Phase 1: walk any unsynced raw PM4 prefix preceding the contiguous HLE window.
     if (slice.pm4_prefix_begin < slice.pm4_prefix_end) {
-        ctx.build.dirty_fastpath.Reset();
+        if (!exact_gaps) {
+            ctx.build.dirty_fastpath.Reset();
+        }
         if (HookDirectOn() && s.walk_cursor != 0 && slice.pm4_prefix_end > s.walk_cursor) {
             ctx.hd_gap_bytes += (slice.pm4_prefix_end - s.walk_cursor);
             ctx.hd_gap_packets += 1;
@@ -2519,6 +2595,32 @@ bool ConsumeHleStreamForTest(DcbStream& s, SpanDeltaTracker& out_delta, bool& sp
     const bool ok =
         ConsumeAndWalkStream(*ctx, s, dcb_ptr, eff_begin, target_cmdptr, is_draw, true);
     span_open = ctx->build.open;
+    out_delta = std::move(ctx->build.delta);
+    return ok;
+}
+
+void SetHleExactGapsForTest(int override_mode) noexcept {
+    g_hle_exact_gaps_override.store(override_mode, std::memory_order_relaxed);
+}
+
+bool ConsumeHleStreamExactGapTest(DcbStream& s, SpanDeltaTracker& out_delta, bool& span_open,
+                                 bool& dirty_fp_valid, u64 dcb_ptr, u64 eff_begin,
+                                 u64 target_cmdptr, bool is_draw) noexcept {
+    auto ctx = std::make_unique<GameThreadCtx>();
+    ctx->streams.active = &s;
+    ctx->build.open = span_open;
+    ctx->build.dirty_fastpath.key.valid = dirty_fp_valid;
+    if (span_open) {
+        ctx->build.span.start_addr = s.walk_cursor;
+        ctx->build.pending_dwords = 0u;
+        ctx->build.committed_hash = 0u;
+        ctx->build.pending_hash = 0u;
+        ctx->build.delta = std::move(out_delta);
+    }
+    const bool ok =
+        ConsumeAndWalkStream(*ctx, s, dcb_ptr, eff_begin, target_cmdptr, is_draw, true);
+    span_open = ctx->build.open;
+    dirty_fp_valid = ctx->build.dirty_fastpath.key.valid;
     out_delta = std::move(ctx->build.delta);
     return ok;
 }

@@ -11,6 +11,8 @@
 #include <span>
 
 #include "common/types.h"
+#include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
 #include "shader/abi_v2/ready.h"
 
 namespace VideoCore {
@@ -213,6 +215,14 @@ void ComputeDirectFlatLayout(const Pipeline& pipeline, bool want_pull, bool want
                                            const Pipeline& pipeline, std::span<const u32> vs_ud,
                                            std::span<const u32> ps_ud,
                                            const AuxIndexBlock& aux_index, u64 current_tick);
+
+__attribute__((visibility("default"))) void SetVSharpPlanForTest(int override_mode) noexcept;
+__attribute__((visibility("default"))) void FillVSharpDescriptorForTest(
+    VideoCore::BufferCache* buffer_cache, V2ReadyReads::FlatChunkSink* chunk_sink,
+    const ShaderV2::DescriptorBinding& descriptor, std::span<const u32> ud,
+    std::span<Shader::AbiV2::ReadyFlatBufferSlot> out,
+    std::span<Shader::AbiV2::ReadyFlatBufferSlot> out_ext,
+    std::span<const V2BindTables::StagedTable> staged = {}) noexcept;
 
 } // namespace V2Ready
 
