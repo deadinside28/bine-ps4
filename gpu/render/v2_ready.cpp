@@ -166,6 +166,7 @@ struct State {
     std::vector<ReadyImageEntry> shadow_images;
     std::vector<ReadySamplerEntry> shadow_samplers;
     std::vector<VideoCore::ImageId> image_tags;
+    std::vector<u64> image_views;
     std::unordered_map<u32, std::unordered_set<u32>> image_refs;
     std::unordered_map<u32, u64> image_uids;
     std::unordered_set<u64> unready_programs;
@@ -363,6 +364,7 @@ void EnsureEpochLocked(State& s) {
     std::fill(s.shadow_images.begin(), s.shadow_images.end(), ReadyImageEntry{});
     std::fill(s.shadow_samplers.begin(), s.shadow_samplers.end(), ReadySamplerEntry{});
     std::fill(s.image_tags.begin(), s.image_tags.end(), VideoCore::ImageId{});
+    std::fill(s.image_views.begin(), s.image_views.end(), u64{0});
     s.image_refs.clear();
     s.image_uids.clear();
     for (auto& w : s.reg_bits_fast) {
@@ -474,6 +476,7 @@ bool GrowImageTableLocked(State& s) {
     while (new_sets <= ReadyMaxImageSets) {
         std::vector<ReadyImageEntry> new_shadow(u64(new_sets) * ReadyImageWays);
         std::vector<VideoCore::ImageId> new_tags(u64(new_sets) * ReadyImageWays);
+        std::vector<u64> new_views(u64(new_sets) * ReadyImageWays);
         std::vector<u8> counts(new_sets, 0);
         bool overflow = false;
         for (u32 slot = 0; slot < s.shadow_images.size(); ++slot) {
@@ -489,10 +492,12 @@ bool GrowImageTableLocked(State& s) {
             const u32 dst_slot = b * ReadyImageWays + counts[b]++;
             new_shadow[dst_slot] = e;
             new_tags[dst_slot] = s.image_tags[slot];
+            new_views[dst_slot] = s.image_views[slot];
         }
         if (!overflow) {
             s.shadow_images = std::move(new_shadow);
             s.image_tags = std::move(new_tags);
+            s.image_views = std::move(new_views);
             s.image_refs.clear();
             for (auto& w : s.reg_bits_fast) {
                 w.store(0, std::memory_order_release);
@@ -578,7 +583,8 @@ bool GrowSamplerTableLocked(State& s) {
 
 bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                        u32 bindless_index, VideoCore::ImageId image_id, bool written_target,
-                       u64 image_uid = 0, bool suppress_rebind_gen = false) {
+                       u64 image_uid = 0, bool suppress_rebind_gen = false,
+                       u64 view_handle = 0) {
     if (s.context_unavailable) {
         return false;
     }
@@ -599,15 +605,27 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                      s.image_uids[image_id.index] == image_uid);
                 if (e.bindless_index == bindless_index && e.flags == new_flags &&
                     s.image_tags[base + w] == image_id && same_uid) {
+                    if (view_handle != 0) {
+                        s.image_views[base + w] = view_handle;
+                    }
                     return true;
                 }
                 const bool slot_changed = e.bindless_index != bindless_index;
+                const u32 old_bindless = e.bindless_index;
+                const u64 old_view = s.image_views[base + w];
                 const VideoCore::ImageId old_tag = s.image_tags[base + w];
                 e.bindless_index = bindless_index;
                 e.flags = new_flags;
+                s.image_views[base + w] = view_handle;
                 TagImageLocked(s, base + w, image_id, image_uid);
                 NoteBucketDirty(s.dirty_image_buckets, bucket);
                 if (slot_changed && (PartialTexFixEnabled() || DccBarrierFixEnabled())) {
+                    static const bool no_layout_rebind_bump =
+                        !bb_env_off("BB_V2_READY_NO_LAYOUT_REBIND_BUMP");
+                    const bool same_view_relayout =
+                        no_layout_rebind_bump && old_bindless != 0u && bindless_index != 0u &&
+                        view_handle != 0ull && old_view == view_handle &&
+                        old_tag == image_id && same_uid;
                     if (old_tag) {
                         BbResources::ReadyValues::NoteImageWritten(old_tag.index);
                     }
@@ -615,7 +633,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                         BbResources::ReadyValues::NoteImageWritten(image_id.index);
                     }
                     BbResources::ReadyValues::NoteMemoEpoch();
-                    if (!suppress_rebind_gen) {
+                    if (!suppress_rebind_gen && !same_view_relayout) {
                         s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
                     }
                 }
@@ -634,6 +652,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
             dst.bindless_index = bindless_index;
             dst.flags = new_flags;
             dst.epoch = cur_epoch;
+            s.image_views[base + free_way] = view_handle;
             TagImageLocked(s, base + free_way, image_id, image_uid);
             NoteBucketDirty(s.dirty_image_buckets, bucket);
             s.dirty_any = true;
@@ -1112,6 +1131,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
     created->shadow_images.resize(u64(created->image_sets) * ReadyImageWays);
     created->shadow_samplers.resize(u64(created->sampler_sets) * ReadySamplerWays);
     created->image_tags.resize(u64(created->image_sets) * ReadyImageWays);
+    created->image_views.resize(u64(created->image_sets) * ReadyImageWays);
     created->dirty_image_buckets.assign(created->image_sets, 0);
     created->dirty_sampler_buckets.assign(created->sampler_sets, 0);
     created->backed_memo = std::make_unique<std::atomic<u64>[]>(State::kBackedMemoSlots);
@@ -1812,7 +1832,7 @@ void CommitPublishedSeq(u64 max_reg_seq) noexcept {
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id, bool written_target, bool allow_zero,
-                   u64 image_uid, bool suppress_rebind_gen) {
+                   u64 image_uid, bool suppress_rebind_gen, u64 view_handle) {
     TraceImageKey("register", 0, 0, 0, tsharp, spec_key, int(bindless_index));
     if (!Available() || (!allow_zero && bindless_index == 0) ||
         ReadyIsNullTSharp(tsharp[0], tsharp[1], tsharp[3])) {
@@ -1822,7 +1842,7 @@ void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_
     std::scoped_lock lock{s.mutex};
     EnsureEpochLocked(s);
     if (!InsertImageLocked(s, tsharp, spec_key, bindless_index, image_id, written_target,
-                           image_uid, suppress_rebind_gen)) {
+                           image_uid, suppress_rebind_gen, view_handle)) {
         return;
     }
     // BB_V2_READY_TSHARP_INDEX: the draw's own record path reads this mirror instead of hashing
@@ -2356,6 +2376,7 @@ void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
     for (const u32 slot : found->second) {
         s.shadow_images[slot] = {};
         s.image_tags[slot] = {};
+        s.image_views[slot] = 0;
         s.dirty_image_buckets[slot / ReadyImageWays] = 1;
     }
     // BB_V2_GPU_FLAT_PREP: only a real mirror removal can make a compute lookup miss an entry the
@@ -2959,6 +2980,7 @@ bool TestGrowTableForUnitTest(bool images, u32 insert_count, u32& out_sets, bool
     s.current_epoch.store(1, std::memory_order_relaxed);
     s.shadow_images.resize(u64(s.image_sets) * ReadyImageWays);
     s.image_tags.resize(u64(s.image_sets) * ReadyImageWays);
+    s.image_views.resize(u64(s.image_sets) * ReadyImageWays);
     s.dirty_image_buckets.assign(s.image_sets, 0);
     s.shadow_samplers.resize(u64(s.sampler_sets) * ReadySamplerWays);
     s.dirty_sampler_buckets.assign(s.sampler_sets, 0);
@@ -3212,6 +3234,7 @@ void InitializeForUnitTest() noexcept {
         std::memory_order_relaxed);
     created->shadow_images.resize(u64(created->image_sets) * ReadyImageWays);
     created->image_tags.resize(u64(created->image_sets) * ReadyImageWays);
+    created->image_views.resize(u64(created->image_sets) * ReadyImageWays);
     created->dirty_image_buckets.assign(created->image_sets, 0);
     created->shadow_samplers.resize(u64(created->sampler_sets) * ReadySamplerWays);
     created->dirty_sampler_buckets.assign(created->sampler_sets, 0);

@@ -180,7 +180,8 @@ void SetGpuPrepControl(const VideoCore::Buffer* buffer) noexcept;
 
 void RegisterImage(const std::array<u32, 8>& tsharp, u32 spec_key, u32 bindless_index,
                    VideoCore::ImageId image_id = {}, bool written_target = false,
-                   bool allow_zero = false, u64 image_uid = 0, bool suppress_rebind_gen = false);
+                   bool allow_zero = false, u64 image_uid = 0, bool suppress_rebind_gen = false,
+                   u64 view_handle = 0);
 void RegisterSampler(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindless_index,
                      bool allow_zero = false);
 
