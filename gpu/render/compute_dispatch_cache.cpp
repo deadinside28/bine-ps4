@@ -180,6 +180,15 @@ bool ComputeFastpathEnabled() noexcept {
 #endif
 }
 
+bool ComputeFastBindEnabled() noexcept {
+#ifdef BINE_COMPUTE_CACHE_STANDALONE_TEST
+    const char* v = std::getenv("BB_COMPUTE_FAST_BIND");
+    return !(v && v[0] == '0');
+#else
+    return BB_ENV_CACHED_BOOL("BB_COMPUTE_FAST_BIND", true);
+#endif
+}
+
 bool DirectComputeEnabled() noexcept {
 #ifdef BINE_COMPUTE_CACHE_STANDALONE_TEST
     const char* v = std::getenv("BB_DIRECT_COMPUTE");
@@ -217,8 +226,16 @@ bool DirectComputeV2CacheEnabled() noexcept {
 }
 
 bool ComputeMemoAllEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_COMPUTE_MEMO_ALL");
-    return enabled;
+#ifdef BINE_COMPUTE_CACHE_STANDALONE_TEST
+    const char* v = std::getenv("BB_COMPUTE_MEMO_ALL");
+    if (v && v[0] == '0') return false;
+    return (ComputeFastpathEnabled() || ComputeFastBindEnabled()) ? true : (v && v[0] == '1');
+#else
+    if (bb_env_off("BB_COMPUTE_MEMO_ALL")) {
+        return false;
+    }
+    return ComputeFastpathEnabled() || ComputeFastBindEnabled() || bb_env_on("BB_COMPUTE_MEMO_ALL");
+#endif
 }
 
 bool CopyRangesSinglePassEnabled() noexcept {
@@ -266,6 +283,72 @@ bool EvaluateComputeSpecWitness(const ComputeSpecWitnessDesc& desc, std::span<co
     if (!desc.supported) {
         return false;
     }
+
+    // Coalesce `is_mapped` checks per 1-level SRT root SGPR pair so a 13-descriptor shader
+    // reading 52 dwords from one SRT root validates mapping once instead of 52 times.
+    std::array<VAddr, 16> root_bases{};
+    std::array<u32, 16> root_max_bytes{};
+    std::array<u8, 16> root_state{}; // 0 = unused, 1 = used/unverified, 2 = full span mapped
+    if (is_mapped != nullptr) {
+        for (u8 i = 0; i < desc.count; ++i) {
+            const SpecWitnessEntry& e = desc.entries[i];
+            if (e.is_table != 0 && e.ud_slot < 15u) {
+                const u32 end_b = (u32(e.table_dword_offset) + 1u) * sizeof(u32);
+                root_max_bytes[e.ud_slot] = std::max(root_max_bytes[e.ud_slot], end_b);
+                root_state[e.ud_slot] = 1u;
+            }
+        }
+        if (paged_active && desc.paged_count > 0) {
+            for (u8 i = 0; i < desc.paged_count; ++i) {
+                const PagedWitnessBuffer& pb = desc.paged_buffers[i];
+                if (pb.table_mask == 0) {
+                    continue;
+                }
+                for (u32 d = 0; d < 4; ++d) {
+                    if ((pb.immediate_mask & (1u << d)) == 0 && (pb.table_mask & (1u << d)) != 0) {
+                        const u8 slot = pb.ud_slot[d];
+                        if (slot < 15u) {
+                            const u32 end_b = (u32(pb.table_dword_offset[d]) + 1u) * sizeof(u32);
+                            root_max_bytes[slot] = std::max(root_max_bytes[slot], end_b);
+                            root_state[slot] = 1u;
+                        }
+                    }
+                }
+            }
+        }
+        for (u32 s = 0; s < 15u; ++s) {
+            if (root_state[s] == 0u || s + 1u >= user_data.size()) {
+                continue;
+            }
+            const VAddr base =
+                (VAddr(user_data[s]) | (VAddr(user_data[s + 1u]) << 32)) & 0xFFFFFFFFFFFFull;
+            root_bases[s] = base;
+            if (base != 0 && root_max_bytes[s] != 0 && is_mapped(base, root_max_bytes[s])) {
+                root_state[s] = 2u;
+            }
+        }
+    }
+
+    auto read_table_word = [&](u8 slot, u16 dword_off, u32& out_word) noexcept -> bool {
+        if (u32(slot) + 1u >= user_data.size()) {
+            return false;
+        }
+        const VAddr base = (slot < 15u && root_state[slot] != 0u)
+                               ? root_bases[slot]
+                               : ((VAddr(user_data[slot]) | (VAddr(user_data[slot + 1u]) << 32)) &
+                                  0xFFFFFFFFFFFFull);
+        if (base == 0) {
+            return false;
+        }
+        const VAddr addr = base + VAddr(dword_off) * sizeof(u32);
+        const bool pre_verified = (slot < 15u && root_state[slot] == 2u);
+        if (!pre_verified && is_mapped != nullptr && !is_mapped(addr, sizeof(u32))) {
+            return false;
+        }
+        std::memcpy(&out_word, reinterpret_cast<const void*>(addr), sizeof(u32));
+        return true;
+    };
+
     u64 h = 0x517CC1B727220A95ull;
     for (u8 i = 0; i < desc.count; ++i) {
         const SpecWitnessEntry& e = desc.entries[i];
@@ -275,21 +358,8 @@ bool EvaluateComputeSpecWitness(const ComputeSpecWitnessDesc& desc, std::span<co
                 return false;
             }
             word = user_data[e.ud_slot];
-        } else {
-            if (u32(e.ud_slot) + 1u >= user_data.size()) {
-                return false;
-            }
-            const VAddr base =
-                (VAddr(user_data[e.ud_slot]) | (VAddr(user_data[e.ud_slot + 1u]) << 32)) &
-                0xFFFFFFFFFFFFull;
-            if (base == 0) {
-                return false;
-            }
-            const VAddr addr = base + VAddr(e.table_dword_offset) * sizeof(u32);
-            if (is_mapped != nullptr && !is_mapped(addr, sizeof(u32))) {
-                return false;
-            }
-            std::memcpy(&word, reinterpret_cast<const void*>(addr), sizeof(u32));
+        } else if (!read_table_word(e.ud_slot, e.table_dword_offset, word)) {
+            return false;
         }
         h = Mix64(h, u64(word & e.word_mask));
     }
@@ -302,31 +372,31 @@ bool EvaluateComputeSpecWitness(const ComputeSpecWitnessDesc& desc, std::span<co
         for (u8 i = 0; i < desc.paged_count; ++i) {
             const PagedWitnessBuffer& pb = desc.paged_buffers[i];
             std::array<u32, 4> dwords{};
-            for (u32 d = 0; d < 4; ++d) {
-                if ((pb.immediate_mask & (1u << d)) != 0) {
-                    dwords[d] = pb.immediate[d];
-                } else if ((pb.table_mask & (1u << d)) != 0) {
-                    const u8 slot = pb.ud_slot[d];
-                    if (u32(slot) + 1u >= user_data.size()) {
-                        return false;
+            if (pb.immediate_mask == 0 && pb.table_mask == 0x0Fu &&
+                pb.ud_slot[0] < 15u && root_state[pb.ud_slot[0]] == 2u &&
+                pb.ud_slot[1] == pb.ud_slot[0] && pb.ud_slot[2] == pb.ud_slot[0] &&
+                pb.ud_slot[3] == pb.ud_slot[0] &&
+                pb.table_dword_offset[1] == pb.table_dword_offset[0] + 1u &&
+                pb.table_dword_offset[2] == pb.table_dword_offset[0] + 2u &&
+                pb.table_dword_offset[3] == pb.table_dword_offset[0] + 3u) {
+                const VAddr addr =
+                    root_bases[pb.ud_slot[0]] + VAddr(pb.table_dword_offset[0]) * sizeof(u32);
+                std::memcpy(dwords.data(), reinterpret_cast<const void*>(addr), sizeof(dwords));
+            } else {
+                for (u32 d = 0; d < 4; ++d) {
+                    if ((pb.immediate_mask & (1u << d)) != 0) {
+                        dwords[d] = pb.immediate[d];
+                    } else if ((pb.table_mask & (1u << d)) != 0) {
+                        if (!read_table_word(pb.ud_slot[d], pb.table_dword_offset[d], dwords[d])) {
+                            return false;
+                        }
+                    } else {
+                        const u8 slot = pb.ud_slot[d];
+                        if (slot >= user_data.size()) {
+                            return false;
+                        }
+                        dwords[d] = user_data[slot];
                     }
-                    const VAddr base =
-                        (VAddr(user_data[slot]) | (VAddr(user_data[slot + 1u]) << 32)) &
-                        0xFFFFFFFFFFFFull;
-                    if (base == 0) {
-                        return false;
-                    }
-                    const VAddr addr = base + VAddr(pb.table_dword_offset[d]) * sizeof(u32);
-                    if (is_mapped != nullptr && !is_mapped(addr, sizeof(u32))) {
-                        return false;
-                    }
-                    std::memcpy(&dwords[d], reinterpret_cast<const void*>(addr), sizeof(u32));
-                } else {
-                    const u8 slot = pb.ud_slot[d];
-                    if (slot >= user_data.size()) {
-                        return false;
-                    }
-                    dwords[d] = user_data[slot];
                 }
             }
             if (is_paged(dwords, pgm_hash)) {
@@ -586,6 +656,723 @@ bool ExtractCopyShaderSummaryRaw(const CopyControlWord* ctl, u32 groups, u64 src
     }
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Pipeline-Level V2 Compute Binding Plan
+// ---------------------------------------------------------------------------
+
+bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 flat_ssbo_binding,
+                             bool packs_ud, u32 ud_mask, bool stage_uses_dma,
+                             u32 constant_table_binding_base,
+                             std::span<const ComputePlanInputTable> stage_tables,
+                             std::span<const u32> root_max_bytes,
+                             std::span<const ComputePlanInputDesc> descriptors,
+                             ComputeBindingPlan& out_plan) noexcept {
+    out_plan = ComputeBindingPlan{};
+    out_plan.pipeline_key = pipeline_key;
+    out_plan.has_flat_ssbo = has_flat_ssbo;
+    out_plan.flat_ssbo_binding = flat_ssbo_binding;
+    out_plan.uses_dma = stage_uses_dma;
+
+    if (packs_ud) {
+        u32 pending = ud_mask;
+        while (pending != 0 && out_plan.packed_ud_count < 16u) {
+            const u32 reg = static_cast<u32>(__builtin_ctz(pending));
+            pending &= pending - 1u;
+            if (reg < 16u) {
+                out_plan.packed_ud_regs[out_plan.packed_ud_count++] = static_cast<u8>(reg);
+            }
+        }
+    }
+
+    auto find_or_add_srt_root = [&](u8 root_sgpr, u32 end_byte) noexcept -> u8 {
+        for (u32 i = 0; i < out_plan.srt_root_count; ++i) {
+            if (out_plan.srt_roots[i].root_sgpr == root_sgpr) {
+                out_plan.srt_roots[i].max_end_byte =
+                    std::max(out_plan.srt_roots[i].max_end_byte, end_byte);
+                return static_cast<u8>(i);
+            }
+        }
+        if (out_plan.srt_root_count >= ComputeBindingPlan::kMaxPlanSrtRoots) {
+            return 0xFFu;
+        }
+        const u8 idx = static_cast<u8>(out_plan.srt_root_count++);
+        out_plan.srt_roots[idx] = ComputeSrtRootPlan{root_sgpr, end_byte};
+        return idx;
+    };
+
+    auto push_slot = [&](const ComputePlanSlot& slot) noexcept -> bool {
+        if (out_plan.slot_count >= ComputeBindingPlan::kMaxPlanSlots) {
+            return false;
+        }
+        out_plan.slots[out_plan.slot_count++] = slot;
+        return true;
+    };
+
+    if (has_flat_ssbo) {
+        ComputePlanSlot flat_slot{};
+        flat_slot.kind = ComputePlanSlotKind::FlatUserData;
+        flat_slot.dst_binding = flat_ssbo_binding;
+        flat_slot.vk_descriptor_type = 7u;
+        if (!push_slot(flat_slot)) {
+            return false;
+        }
+    }
+
+    u16 desc_ud_mask = 0;
+    for (const auto& tbl : stage_tables) {
+        const u32 aligned_bytes = (tbl.bytes + 3u) & ~3u;
+        const u32 hint = tbl.root < root_max_bytes.size()
+                             ? std::max(aligned_bytes, root_max_bytes[tbl.root])
+                             : aligned_bytes;
+        if (tbl.root < 15u) {
+            desc_ud_mask |= static_cast<u16>(3u << tbl.root);
+        }
+        ComputePlanSlot s{};
+        s.kind = ComputePlanSlotKind::StageConstantTable;
+        s.dst_binding = constant_table_binding_base + tbl.root;
+        s.vk_descriptor_type = 7u;
+        s.const_root_sgpr = static_cast<u8>(tbl.root);
+        s.const_bytes = aligned_bytes;
+        s.const_hint_bytes = hint;
+        if (!push_slot(s)) {
+            return false;
+        }
+    }
+
+    for (u32 idx = 0; idx < descriptors.size(); ++idx) {
+        const auto& d = descriptors[idx];
+        if (d.kind == ComputePlanDescKind::Constants) {
+            const u32 root = d.source[0];
+            if (root < 15u) {
+                desc_ud_mask |= static_cast<u16>(3u << root);
+            }
+            const u32 tbl_bytes = (d.immediate[0] + u32(d.dwords) * sizeof(u32) + 3u) & ~3u;
+            const u32 hint = root < root_max_bytes.size()
+                                 ? std::max(tbl_bytes, root_max_bytes[root])
+                                 : tbl_bytes;
+            ComputePlanSlot s{};
+            s.kind = ComputePlanSlotKind::InlineConstantTable;
+            s.dst_binding = d.binding;
+            s.vk_descriptor_type = 7u;
+            s.desc_index = static_cast<u16>(idx);
+            s.const_root_sgpr = static_cast<u8>(root);
+            s.const_bytes = tbl_bytes;
+            s.const_hint_bytes = hint;
+            if (!push_slot(s)) {
+                return false;
+            }
+            continue;
+        }
+
+        for (u32 w = 0; w < d.dwords && w < 8u; ++w) {
+            if (d.source[w] == ComputePlanInputDesc::kFlatNone) {
+                continue;
+            }
+            if ((d.table_mask & (1u << w)) != 0) {
+                if (d.source[w] < 15u) {
+                    desc_ud_mask |= static_cast<u16>(3u << d.source[w]);
+                }
+            } else if (d.source[w] < 16u) {
+                desc_ud_mask |= static_cast<u16>(1u << d.source[w]);
+            }
+        }
+
+        if (d.kind == ComputePlanDescKind::SampledImage ||
+            d.kind == ComputePlanDescKind::StorageImage ||
+            d.kind == ComputePlanDescKind::Sampler) {
+            out_plan.has_images_or_samplers = true;
+            continue;
+        }
+
+        if (d.kind == ComputePlanDescKind::BdaPageTable) {
+            ComputePlanSlot s{};
+            s.kind = ComputePlanSlotKind::BdaPageTable;
+            s.dst_binding = d.binding;
+            s.vk_descriptor_type = 7u;
+            s.desc_index = static_cast<u16>(idx);
+            s.has_bda_usage = d.has_bda_usage;
+            s.bda_writes = d.bda_writes;
+            if (d.has_bda_usage) {
+                out_plan.uses_dma = true;
+            }
+            if (!push_slot(s)) {
+                return false;
+            }
+            continue;
+        }
+
+        if (d.kind == ComputePlanDescKind::GdsBuffer) {
+            ComputePlanSlot s{};
+            s.kind = ComputePlanSlotKind::GdsBuffer;
+            s.dst_binding = d.binding;
+            s.vk_descriptor_type = 7u;
+            s.desc_index = static_cast<u16>(idx);
+            if (!push_slot(s)) {
+                return false;
+            }
+            continue;
+        }
+
+        // StorageBuffer (V#):
+        ComputePlanSlot s{};
+        s.kind = ComputePlanSlotKind::StorageBuffer;
+        s.dst_binding = d.binding;
+        s.vk_descriptor_type = 7u;
+        s.offset_index = d.offset_index;
+        s.desc_index = static_cast<u16>(idx);
+        s.is_written_base = d.is_written_base;
+        s.is_store = d.is_store;
+        s.is_texel = d.is_formatted;
+        s.is_paged = d.paged;
+        s.dwords = d.dwords;
+        s.table_mask = d.table_mask & 0x0Fu;
+        s.nested_mask = d.nested_mask & 0x0Fu;
+        for (u32 w = 0; w < 4u; ++w) {
+            s.source[w] = d.source[w];
+            s.immediate[w] = d.immediate[w];
+            s.table_offset[w] = d.table_offset[w];
+        }
+
+        if (d.dwords == 4u && s.nested_mask == 0u) {
+            if (s.table_mask == 0u) {
+                if (s.source[0] != ComputePlanInputDesc::kFlatNone &&
+                    s.source[1] == s.source[0] + 1u &&
+                    s.source[2] == s.source[0] + 2u &&
+                    s.source[3] == s.source[0] + 3u) {
+                    s.sharp_source = ComputeSharpSourceKind::DirectUdContig4;
+                } else {
+                    s.sharp_source = ComputeSharpSourceKind::DirectUdMix4;
+                }
+            } else {
+                u32 common_root = ~0u;
+                u32 max_end = 0;
+                bool single_root = true;
+                for (u32 w = 0; w < 4u; ++w) {
+                    if ((s.table_mask & (1u << w)) == 0) {
+                        continue;
+                    }
+                    if (s.source[w] == ComputePlanInputDesc::kFlatNone || s.source[w] >= 15u) {
+                        single_root = false;
+                        break;
+                    }
+                    if (common_root == ~0u) {
+                        common_root = s.source[w];
+                    } else if (common_root != s.source[w]) {
+                        single_root = false;
+                        break;
+                    }
+                    max_end = std::max(max_end, s.table_offset[w] + static_cast<u32>(sizeof(u32)));
+                }
+                if (single_root && common_root != ~0u) {
+                    const u8 srt_idx =
+                        find_or_add_srt_root(static_cast<u8>(common_root), max_end);
+                    if (srt_idx != 0xFFu) {
+                        s.srt_root_idx = srt_idx;
+                        if (s.table_mask == 0x0Fu &&
+                            s.table_offset[1] == s.table_offset[0] + 4u &&
+                            s.table_offset[2] == s.table_offset[0] + 8u &&
+                            s.table_offset[3] == s.table_offset[0] + 12u) {
+                            s.sharp_source = ComputeSharpSourceKind::OneLevelSrtContig4;
+                        } else {
+                            s.sharp_source = ComputeSharpSourceKind::OneLevelSrtMix4;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!push_slot(s)) {
+            return false;
+        }
+    }
+
+    out_plan.descriptor_ud_mask = desc_ud_mask;
+    out_plan.supported = !out_plan.has_images_or_samplers;
+    return out_plan.supported;
+}
+
+void PrepareComputeSrtRoots(
+    const ComputeBindingPlan& plan, std::span<const u32> flat_ud,
+    std::span<const ComputeStagedSrt> staged_srts,
+    std::array<const u8*, ComputeBindingPlan::kMaxPlanSrtRoots>& out_root_ptrs,
+    std::array<u32, ComputeBindingPlan::kMaxPlanSrtRoots>& out_root_verified_bytes,
+    IsMappedFn is_mapped) noexcept {
+    for (u32 i = 0; i < plan.srt_root_count; ++i) {
+        out_root_ptrs[i] = nullptr;
+        out_root_verified_bytes[i] = 0;
+        const ComputeSrtRootPlan& r = plan.srt_roots[i];
+        bool from_staged = false;
+        for (const auto& st : staged_srts) {
+            if (st.root == r.root_sgpr && st.data != nullptr) {
+                out_root_ptrs[i] = st.data;
+                out_root_verified_bytes[i] = st.size;
+                from_staged = true;
+                break;
+            }
+        }
+        if (from_staged) {
+            continue;
+        }
+        if (u32(r.root_sgpr) + 1u >= flat_ud.size()) {
+            continue;
+        }
+        const VAddr base =
+            (VAddr(flat_ud[r.root_sgpr]) | (VAddr(flat_ud[r.root_sgpr + 1u]) << 32)) &
+            0xFFFFFFFFFFFFull;
+        if (base == 0) {
+            continue;
+        }
+        out_root_ptrs[i] = reinterpret_cast<const u8*>(base);
+        if (r.max_end_byte != 0 && (is_mapped == nullptr || is_mapped(base, r.max_end_byte))) {
+            out_root_verified_bytes[i] = r.max_end_byte;
+        }
+    }
+}
+
+bool ResolveComputeSlotSharp4(
+    const ComputePlanSlot& slot, std::span<const u32> flat_ud,
+    std::span<const ComputeStagedSrt> staged_srts,
+    const std::array<const u8*, ComputeBindingPlan::kMaxPlanSrtRoots>& srt_root_ptrs,
+    const std::array<u32, ComputeBindingPlan::kMaxPlanSrtRoots>& srt_root_verified_bytes,
+    std::array<u32, 4>& out_dwords, IsMappedFn is_mapped) noexcept {
+    switch (slot.sharp_source) {
+    case ComputeSharpSourceKind::DirectUdContig4: {
+        const u32 s0 = slot.source[0];
+        if (s0 + 3u >= flat_ud.size()) {
+            out_dwords = {};
+            return false;
+        }
+        std::memcpy(out_dwords.data(), &flat_ud[s0], sizeof(out_dwords));
+        return true;
+    }
+    case ComputeSharpSourceKind::DirectUdMix4: {
+        for (u32 w = 0; w < 4u; ++w) {
+            if (slot.source[w] == ComputePlanInputDesc::kFlatNone) {
+                out_dwords[w] = slot.immediate[w];
+            } else if (slot.source[w] < flat_ud.size()) {
+                out_dwords[w] = flat_ud[slot.source[w]];
+            } else {
+                out_dwords = {};
+                return false;
+            }
+        }
+        return true;
+    }
+    case ComputeSharpSourceKind::OneLevelSrtContig4: {
+        if (slot.srt_root_idx >= ComputeBindingPlan::kMaxPlanSrtRoots) {
+            out_dwords = {};
+            return false;
+        }
+        const u8* const base_ptr = srt_root_ptrs[slot.srt_root_idx];
+        if (base_ptr == nullptr) {
+            out_dwords = {};
+            return false;
+        }
+        const u32 off = slot.table_offset[0];
+        if (off + 16u <= srt_root_verified_bytes[slot.srt_root_idx]) {
+            std::memcpy(out_dwords.data(), base_ptr + off, sizeof(out_dwords));
+            return true;
+        }
+        // If `base_ptr` came from a staged table shorter than `off + 16`, fall back to live guest.
+        const u32 root_sgpr = slot.source[0];
+        bool was_staged = false;
+        for (const auto& st : staged_srts) {
+            if (st.root == root_sgpr && st.data == base_ptr) {
+                was_staged = true;
+                break;
+            }
+        }
+        VAddr live_base = was_staged
+                              ? ((root_sgpr + 1u < flat_ud.size())
+                                     ? ((VAddr(flat_ud[root_sgpr]) |
+                                         (VAddr(flat_ud[root_sgpr + 1u]) << 32)) &
+                                        0xFFFFFFFFFFFFull)
+                                     : VAddr{0})
+                              : reinterpret_cast<VAddr>(base_ptr);
+        if (live_base == 0 || (is_mapped != nullptr && !is_mapped(live_base + off, 16u))) {
+            out_dwords = {};
+            return false;
+        }
+        std::memcpy(out_dwords.data(), reinterpret_cast<const void*>(live_base + off),
+                    sizeof(out_dwords));
+        return true;
+    }
+    case ComputeSharpSourceKind::OneLevelSrtMix4: {
+        if (slot.srt_root_idx >= ComputeBindingPlan::kMaxPlanSrtRoots) {
+            out_dwords = {};
+            return false;
+        }
+        const u8* const base_ptr = srt_root_ptrs[slot.srt_root_idx];
+        const u32 verified = srt_root_verified_bytes[slot.srt_root_idx];
+        for (u32 w = 0; w < 4u; ++w) {
+            if ((slot.table_mask & (1u << w)) == 0) {
+                if (slot.source[w] == ComputePlanInputDesc::kFlatNone) {
+                    out_dwords[w] = slot.immediate[w];
+                } else if (slot.source[w] < flat_ud.size()) {
+                    out_dwords[w] = flat_ud[slot.source[w]];
+                } else {
+                    out_dwords = {};
+                    return false;
+                }
+                continue;
+            }
+            if (base_ptr == nullptr) {
+                out_dwords = {};
+                return false;
+            }
+            const u32 off = slot.table_offset[w];
+            if (off + sizeof(u32) <= verified) {
+                std::memcpy(&out_dwords[w], base_ptr + off, sizeof(u32));
+                continue;
+            }
+            const u32 root_sgpr = slot.source[w];
+            VAddr live_base = (root_sgpr + 1u < flat_ud.size())
+                                  ? ((VAddr(flat_ud[root_sgpr]) |
+                                      (VAddr(flat_ud[root_sgpr + 1u]) << 32)) &
+                                     0xFFFFFFFFFFFFull)
+                                  : VAddr{0};
+            if (live_base == 0 ||
+                (is_mapped != nullptr && !is_mapped(live_base + off, sizeof(u32)))) {
+                out_dwords = {};
+                return false;
+            }
+            std::memcpy(&out_dwords[w], reinterpret_cast<const void*>(live_base + off),
+                        sizeof(u32));
+        }
+        return true;
+    }
+    case ComputeSharpSourceKind::GenericFallback:
+    default:
+        out_dwords = {};
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Epoch-Gated Buffer Resolution & BDA Memo (ComputeBufferMemo)
+// ---------------------------------------------------------------------------
+
+const ComputeBufferMemoEntry* ComputeBufferMemo::Lookup(
+    VAddr guest_addr, u64 guest_size, bool is_written, bool writable_on, u64 cur_binding_gen,
+    u64 cur_tick, u32 cur_second, const ComputeBufferMemoPredicates& preds) noexcept {
+    if (guest_addr == 0 || guest_size == 0) {
+        return nullptr;
+    }
+    auto& set = sets_[SetIndex(guest_addr, guest_size)];
+    for (u32 w = 0; w < kWays; ++w) {
+        auto& e = set.ways[w];
+        if (!e.valid || e.guest_addr != guest_addr || e.guest_size != guest_size) {
+            continue;
+        }
+        if (e.binding_gen != cur_binding_gen || e.coarse_second != cur_second) {
+            continue;
+        }
+        if (is_written) {
+            // CRITICAL SOUNDNESS INVARIANT (RO -> RW upgrade):
+            // An entry populated by a read-only lookup (`!e.write_ready`) MUST MISS when bound
+            // with `is_written == true` so the full writable binder demotes any VRAM mirror,
+            // arms write-tracking, and transitions blocks in-place.
+            if (!writable_on || !e.write_ready || !e.is_in_place || e.is_stream) {
+                return nullptr;
+            }
+            if (preds.is_mirrored != nullptr &&
+                preds.is_mirrored(preds.user, guest_addr, guest_size)) {
+                e.valid = false;
+                return nullptr;
+            }
+            if (preds.has_mirror_gpu_modified != nullptr &&
+                preds.has_mirror_gpu_modified(preds.user, guest_addr, guest_size)) {
+                e.valid = false;
+                return nullptr;
+            }
+            e.tick = cur_tick;
+            set.rr = static_cast<u8>((w + 1u) & (kWays - 1u));
+            return &e;
+        }
+
+        // Read-only lookup (`!is_written`):
+        if (e.write_ready) {
+            if (!preds.allow_write_ready_ro_reuse || !e.is_in_place || e.is_stream) {
+                return nullptr;
+            }
+            if (preds.is_mirrored != nullptr &&
+                preds.is_mirrored(preds.user, guest_addr, guest_size)) {
+                e.valid = false;
+                return nullptr;
+            }
+            if (preds.has_mirror_gpu_modified != nullptr &&
+                preds.has_mirror_gpu_modified(preds.user, guest_addr, guest_size)) {
+                e.valid = false;
+                return nullptr;
+            }
+            e.tick = cur_tick;
+            set.rr = static_cast<u8>((w + 1u) & (kWays - 1u));
+            return &e;
+        }
+
+        if (e.epoch_uses_global && e.tick != cur_tick) {
+            return nullptr;
+        }
+        if (preds.stamp_holds != nullptr &&
+            !preds.stamp_holds(preds.user, e.epoch_stamp, guest_addr, guest_size)) {
+            return nullptr;
+        }
+        if (preds.is_gpu_modified != nullptr &&
+            preds.is_gpu_modified(preds.user, guest_addr, guest_size)) {
+            return nullptr;
+        }
+        if (e.is_in_place && preds.is_mirrored != nullptr &&
+            preds.is_mirrored(preds.user, guest_addr, guest_size)) {
+            e.valid = false;
+            return nullptr;
+        }
+        if (e.is_stream) {
+            if (preds.touch_stream == nullptr ||
+                !preds.touch_stream(preds.user, e.raw_offset, static_cast<u32>(guest_size),
+                                    e.stream_lap, cur_tick)) {
+                return nullptr;
+            }
+        }
+        e.tick = cur_tick;
+        set.rr = static_cast<u8>((w + 1u) & (kWays - 1u));
+        return &e;
+    }
+    return nullptr;
+}
+
+void ComputeBufferMemo::Store(const ComputeBufferMemoEntry& entry) noexcept {
+    if (!entry.valid || entry.guest_addr == 0 || entry.guest_size == 0 ||
+        entry.buffer_ptr == nullptr) {
+        return;
+    }
+    auto& set = sets_[SetIndex(entry.guest_addr, entry.guest_size)];
+    for (u32 w = 0; w < kWays; ++w) {
+        auto& e = set.ways[w];
+        if (e.valid && e.guest_addr == entry.guest_addr && e.guest_size == entry.guest_size) {
+            const bool keep_write_ready =
+                entry.write_ready ||
+                (e.write_ready && e.binding_gen == entry.binding_gen &&
+                 e.buffer_ptr == entry.buffer_ptr && e.raw_offset == entry.raw_offset &&
+                 entry.is_in_place && !entry.is_stream);
+            e = entry;
+            e.write_ready = keep_write_ready;
+            set.rr = static_cast<u8>((w + 1u) & (kWays - 1u));
+            return;
+        }
+    }
+    for (u32 w = 0; w < kWays; ++w) {
+        auto& e = set.ways[w];
+        if (!e.valid || e.binding_gen != entry.binding_gen ||
+            e.coarse_second != entry.coarse_second) {
+            e = entry;
+            set.rr = static_cast<u8>((w + 1u) & (kWays - 1u));
+            return;
+        }
+    }
+    const u32 victim = static_cast<u32>((set.rr++) & (kWays - 1u));
+    set.ways[victim] = entry;
+}
+
+void ComputeBufferMemo::InvalidateRange(VAddr guest_addr, u64 guest_size) noexcept {
+    if (guest_addr == 0 || guest_size == 0) {
+        return;
+    }
+    auto& set = sets_[SetIndex(guest_addr, guest_size)];
+    for (auto& e : set.ways) {
+        if (e.valid && e.guest_addr == guest_addr && e.guest_size == guest_size) {
+            e.valid = false;
+        }
+    }
+}
+
+void ComputeBufferMemo::Clear() noexcept {
+    for (auto& s : sets_) {
+        for (auto& e : s.ways) {
+            e.valid = false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Repeat-Program GetComputePipeline Memo (RepeatComputeProgramMemo)
+// ---------------------------------------------------------------------------
+
+const RepeatComputeProgramEntry* RepeatComputeProgramMemo::Lookup(
+    const RepeatComputeProgramKey& key, std::span<const u32> user_data,
+    const RepeatComputeProgramCallbacks& cb) noexcept {
+    if (key.pgm_addr == 0) {
+        return nullptr;
+    }
+
+    auto check_slot = [&](u32 idx) noexcept -> const RepeatComputeProgramEntry* {
+        RepeatComputeProgramEntry& e = entries_[idx];
+        if (!e.valid || !(e.key == key) || e.pipeline_ptr == nullptr || e.code_dwords == 0) {
+            return nullptr;
+        }
+        const u64 code_bytes = u64(e.code_dwords) * sizeof(u32);
+        if (cb.sync_and_is_mapped != nullptr &&
+            !cb.sync_and_is_mapped(cb.user, key.pgm_addr, code_bytes)) {
+            e.valid = false;
+            return nullptr;
+        }
+        bool code_ok = false;
+        if (e.code_stamp.valid) {
+            const CodeEpochStamp live = ComputeCodeEpochStamp(
+                key.pgm_addr, code_bytes, cb.test_epoch_table, cb.test_epoch_slots, 16);
+            if (live.valid && live.stamp == e.code_stamp.stamp) {
+                code_ok = true;
+            }
+        }
+        if (!code_ok) {
+            if (cb.verify_code_hash == nullptr ||
+                !cb.verify_code_hash(cb.user, key.pgm_addr, code_bytes, e.code_hash)) {
+                e.valid = false;
+                return nullptr;
+            }
+            e.code_stamp = ComputeCodeEpochStamp(key.pgm_addr, code_bytes, cb.test_epoch_table,
+                                                 cb.test_epoch_slots, 16);
+        }
+        if (e.has_spec_witness) {
+            u64 live_witness = 0;
+            if (!EvaluateComputeSpecWitness(e.spec_witness, user_data, e.pgm_hash,
+                                            key.paged_active, live_witness, cb.is_mapped,
+                                            cb.is_paged) ||
+                live_witness != e.spec_witness_hash) {
+                return nullptr;
+            }
+        }
+        last_hit_idx_ = idx;
+        e.last_use = ++clock_;
+        return &e;
+    };
+
+    if (last_hit_idx_ < kSlots) {
+        if (const auto* hit = check_slot(last_hit_idx_)) {
+            return hit;
+        }
+    }
+    for (u32 i = 0; i < kSlots; ++i) {
+        if (i == last_hit_idx_) {
+            continue;
+        }
+        if (const auto* hit = check_slot(i)) {
+            return hit;
+        }
+    }
+    return nullptr;
+}
+
+void RepeatComputeProgramMemo::Store(const RepeatComputeProgramEntry& entry) noexcept {
+    if (!entry.valid || entry.key.pgm_addr == 0 || entry.pipeline_ptr == nullptr ||
+        entry.code_dwords == 0) {
+        return;
+    }
+    u32 target = 0;
+    for (u32 i = 0; i < kSlots; ++i) {
+        const auto& e = entries_[i];
+        if (e.valid && e.key == entry.key && e.has_spec_witness == entry.has_spec_witness &&
+            (!e.has_spec_witness || e.spec_witness_hash == entry.spec_witness_hash)) {
+            entries_[i] = entry;
+            entries_[i].last_use = ++clock_;
+            last_hit_idx_ = i;
+            return;
+        }
+    }
+    for (u32 i = 0; i < kSlots; ++i) {
+        if (!entries_[i].valid) {
+            target = i;
+            entries_[target] = entry;
+            entries_[target].last_use = ++clock_;
+            last_hit_idx_ = target;
+            return;
+        }
+        if (entries_[i].last_use < entries_[target].last_use) {
+            target = i;
+        }
+    }
+    entries_[target] = entry;
+    entries_[target].last_use = ++clock_;
+    last_hit_idx_ = target;
+}
+
+void RepeatComputeProgramMemo::Clear() noexcept {
+    for (auto& e : entries_) {
+        e.valid = false;
+    }
+    last_hit_idx_ = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation ComputeFastBindScratch Coalescing
+// ---------------------------------------------------------------------------
+
+void ComputeFastBindScratch::AddBoundBuffer(const void* buffer_ptr, u64 offset, u32 size,
+                                            bool is_written, VAddr guest) noexcept {
+    if (raw_bound_count < kMaxBoundBuffers) {
+        raw_bound_buffers[raw_bound_count++] =
+            FastBoundBuffer{buffer_ptr, offset, size, is_written, guest};
+    }
+
+    if (buffer_ptr == nullptr) {
+        // Paged binding: coalesce duplicate paged markers keeping write |= is_written.
+        for (u32 i = 0; i < coalesced_bound_count; ++i) {
+            if (coalesced_bound_buffers[i].buffer_ptr == nullptr) {
+                coalesced_bound_buffers[i].is_written |= is_written;
+                return;
+            }
+        }
+        if (coalesced_bound_count < kMaxBoundBuffers) {
+            coalesced_bound_buffers[coalesced_bound_count++] =
+                FastBoundBuffer{nullptr, 0, 0, is_written, 0};
+        }
+        return;
+    }
+
+    // Check recent entries (up to last 4) for exact-range duplicates or contiguous merges.
+    const u32 scan_from = coalesced_bound_count > 4u ? coalesced_bound_count - 4u : 0u;
+    for (u32 i = coalesced_bound_count; i > scan_from; --i) {
+        FastBoundBuffer& prev = coalesced_bound_buffers[i - 1u];
+        if (prev.buffer_ptr != buffer_ptr) {
+            continue;
+        }
+        if (prev.offset == offset && prev.size == size && prev.guest == guest) {
+            prev.is_written |= is_written;
+            return;
+        }
+        if (prev.is_written == is_written) {
+            const u64 prev_end = prev.offset + prev.size;
+            const u64 cur_end = offset + size;
+            const bool overlaps_or_touches = (offset <= prev_end) && (prev.offset <= cur_end);
+            const bool compatible_guest =
+                (prev.guest == 0 && guest == 0) ||
+                (prev.guest != 0 && guest != 0 &&
+                 (prev.guest + (offset - prev.offset) == guest ||
+                  guest + (prev.offset - offset) == prev.guest));
+            if (overlaps_or_touches && compatible_guest) {
+                const u64 new_off = std::min(prev.offset, offset);
+                const u64 new_end = std::max(prev_end, cur_end);
+                if (new_end - new_off <= 0xFFFFFFFFull) {
+                    if (prev.guest != 0 && new_off < prev.offset) {
+                        prev.guest -= (prev.offset - new_off);
+                    }
+                    prev.offset = new_off;
+                    prev.size = static_cast<u32>(new_end - new_off);
+                    return;
+                }
+            }
+        }
+    }
+
+    if (coalesced_bound_count < kMaxBoundBuffers) {
+        coalesced_bound_buffers[coalesced_bound_count++] =
+            FastBoundBuffer{buffer_ptr, offset, size, is_written, guest};
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ComputeDispatchCache
+// ---------------------------------------------------------------------------
 
 ComputeDispatchCache& ComputeDispatchCache::For(const Rasterizer* owner) {
     // Heap-allocated per-Rasterizer cache (no large thread_local storage in PT_TLS).
@@ -893,6 +1680,28 @@ bool ComputeDispatchCache::LookupPublishedProgram(
     return true;
 }
 
+const ComputeBindingPlan* ComputeDispatchCache::FindBindingPlan(
+    const void* pipeline_key, u64 pipeline_cache_epoch) const noexcept {
+    if (pipeline_key == nullptr) {
+        return nullptr;
+    }
+    const auto& slot = (*binding_plans_)[PlanSlot(pipeline_key)];
+    if (slot.valid && slot.plan.pipeline_key == pipeline_key &&
+        slot.pipeline_cache_epoch == pipeline_cache_epoch) {
+        return &slot.plan;
+    }
+    return nullptr;
+}
+
+const ComputeBindingPlan& ComputeDispatchCache::StoreBindingPlan(
+    const ComputeBindingPlan& plan, u64 pipeline_cache_epoch) noexcept {
+    auto& slot = (*binding_plans_)[PlanSlot(plan.pipeline_key)];
+    slot.pipeline_cache_epoch = pipeline_cache_epoch;
+    slot.plan = plan;
+    slot.valid = (plan.pipeline_key != nullptr);
+    return slot.plan;
+}
+
 void ComputeDispatchCache::ClearEntries() noexcept {
     std::scoped_lock lk{cache_mutex_};
     for (auto& s : *sets_storage) {
@@ -906,6 +1715,15 @@ void ComputeDispatchCache::ClearEntries() noexcept {
     for (auto& p : published_programs_) {
         p.valid = false;
     }
+    for (auto& bp : *binding_plans_) {
+        bp.valid = false;
+    }
+    buffer_memo_->Clear();
+    repeat_program_memo_->Clear();
+    fast_bind_scratch_->ResetActivePrefix();
+    for (auto& sm : fast_bind_scratch_->stream_memos) {
+        sm.valid = false;
+    }
 }
 
 ComputeStreamRecordPlan ComputeDispatchCache::PlanStreamRecord(
@@ -917,9 +1735,10 @@ ComputeStreamRecordPlan ComputeDispatchCache::PlanStreamRecord(
                              (cmd_buffer_epoch == bound_cmd_buffer_epoch) &&
                              (record_serial == last_record_serial);
     if (same_stream) {
-        plan.need_bind_pipeline = (pipeline_token != last_pipeline_token);
-        plan.need_push_descriptors =
-            (layout_token != last_layout_token) || (set0_hash != last_set0_hash);
+        plan.need_bind_pipeline = (pipeline_token == 0) || (pipeline_token != last_pipeline_token);
+        plan.need_push_descriptors = (set0_hash == 0) || (last_set0_hash == 0) ||
+                                     (layout_token != last_layout_token) ||
+                                     (set0_hash != last_set0_hash);
     } else {
         plan.need_bind_pipeline = true;
         plan.need_push_descriptors = true;

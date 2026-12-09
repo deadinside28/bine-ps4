@@ -27,7 +27,14 @@
 #include "render/shader_replace.h"
 #include "memory/chunk_epoch.h"
 #include "render/compute_dispatch_cache.h"
+#include "common/alignment.h"
+#include "gnm_lib/bbport_gnm_objects.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_compute.h"
+#include "render/v2_bind_tables.h"
+#include "render/v2_vsharp_bind.h"
+#include "render/v2_vsharp_inplace.h"
+#include "shader/v2/plan/plan.h"
 #include "render/v2_set_skip.h"
 #include "render/skip_census.h"
 #include "render/v2_series.h"
@@ -101,6 +108,10 @@ struct ComputeCacheStats {
     std::atomic<u64> barriers_flushed{0};
     std::atomic<u64> prelude_moved{0};
     std::atomic<u64> kicks{0};
+    std::atomic<u64> repeat_pipe_hits{0};
+    std::atomic<u64> fast_bind_dispatches{0};
+    std::atomic<u64> fast_buf_memo_hits{0};
+    std::atomic<u64> fast_buf_memo_misses{0};
 
     std::atomic<u64> ns_total{0};
     std::atomic<u64> ns_hle{0};
@@ -254,6 +265,67 @@ struct ComputeCacheStats {
     }
 };
 
+struct VkFastComputeWriteScratch {
+    std::array<vk::DescriptorBufferInfo, DirectCompute::ComputeFastBindScratch::kMaxWrites>
+        buf_infos{};
+    std::array<vk::WriteDescriptorSet, DirectCompute::ComputeFastBindScratch::kMaxWrites> writes{};
+    const void* wired_pipeline = nullptr;
+    u64 wired_epoch = 0;
+    u32 wired_count = 0;
+
+    VkFastComputeWriteScratch() noexcept {
+        for (u32 i = 0; i < writes.size(); ++i) {
+            writes[i].sType = vk::StructureType::eWriteDescriptorSet;
+            writes[i].pNext = nullptr;
+            writes[i].dstSet = VK_NULL_HANDLE;
+            writes[i].dstBinding = 0;
+            writes[i].dstArrayElement = 0;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = vk::DescriptorType::eStorageBuffer;
+            writes[i].pImageInfo = nullptr;
+            writes[i].pBufferInfo = &buf_infos[i];
+            writes[i].pTexelBufferView = nullptr;
+        }
+    }
+
+    static VkFastComputeWriteScratch& For(const Rasterizer* owner) {
+        static std::mutex mtx;
+        static std::unordered_map<const Rasterizer*, std::unique_ptr<VkFastComputeWriteScratch>>
+            map;
+        static std::atomic<const Rasterizer*> fast_owner{nullptr};
+        static std::atomic<VkFastComputeWriteScratch*> fast_ptr{nullptr};
+        if (fast_owner.load(std::memory_order_acquire) == owner) {
+            if (auto* p = fast_ptr.load(std::memory_order_relaxed); p != nullptr) {
+                return *p;
+            }
+        }
+        std::scoped_lock lk{mtx};
+        auto& slot = map[owner];
+        if (!slot) {
+            slot = std::make_unique<VkFastComputeWriteScratch>();
+        }
+        fast_ptr.store(slot.get(), std::memory_order_relaxed);
+        fast_owner.store(owner, std::memory_order_release);
+        return *slot;
+    }
+};
+
+Shader::PushData MakeFastComputePushData(const Gcn::Regs& regs) noexcept {
+    const auto& ctl = regs.viewport_control;
+    const auto& vp = regs.viewports[0];
+    Shader::PushData push{};
+    push.xoffset = ctl.xoffset_enable ? vp.xoffset : 0.f;
+    push.xscale = ctl.xscale_enable ? vp.xscale : 1.f;
+    push.yoffset = ctl.yoffset_enable ? vp.yoffset : 0.f;
+    push.yscale = ctl.yscale_enable ? vp.yscale : 1.f;
+    return push;
+}
+
+bool QueryMappedFastAdapter(VAddr addr, u64 size) noexcept {
+    return size <= 0xFFFFFFFFull &&
+           V2BindTables::QueryIsMappedFast(addr, static_cast<u32>(size));
+}
+
 } // namespace
 
 void Rasterizer::DispatchDirect() {
@@ -268,7 +340,122 @@ void Rasterizer::DispatchDirect() {
     const bool stats_on = ComputeCacheStats::Enabled();
     const auto t_pipe0 = stats_on ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    const ComputePipeline* pipeline = nullptr;
+    if (DirectCompute::ComputeFastBindEnabled()) {
+        auto& direct_cache = DirectCompute::ComputeDispatchCache::For(this);
+        const auto& cs_regs = CsRegs();
+        const VAddr pgm_addr = cs_regs.Address<VAddr>();
+        if (pgm_addr != 0) {
+            SkipCensus::SetReason(SkipCensus::Reason::None);
+            if (Shader::DrawSharpsEnabled()) {
+                Shader::CurrentDrawSharps().Reset();
+            }
+            std::array<u32, 2> settings_words{};
+            static_assert(sizeof(cs_regs.settings) == sizeof(settings_words));
+            std::memcpy(settings_words.data(), &cs_regs.settings, sizeof(settings_words));
+            const DirectCompute::RepeatComputeProgramKey rkey{
+                .pgm_addr = pgm_addr,
+                .settings_words = settings_words,
+                .resource_limits = cs_regs.resource_limits,
+                .num_thread_x = cs_regs.num_thread_x.full,
+                .num_thread_y = cs_regs.num_thread_y.full,
+                .num_thread_z = cs_regs.num_thread_z.full,
+                .v2_on = ShaderV2::Enabled() && ShaderV2::ComputeEnabled(),
+                .paged_active = VideoCore::BufferCache::LayerPagedActive(),
+                .pipeline_cache_epoch = pipeline_cache.ComputeMemoEpoch(),
+            };
+            DirectCompute::RepeatComputeProgramCallbacks rcb{};
+            rcb.user = this;
+            rcb.sync_and_is_mapped = [](void* u, VAddr addr, u64 bytes) noexcept -> bool {
+                auto* self = static_cast<Rasterizer*>(u);
+                self->SyncProgramWrites(addr, bytes);
+                return bytes <= 0xFFFFFFFFull &&
+                       V2BindTables::QueryIsMappedFast(addr, static_cast<u32>(bytes));
+            };
+            rcb.verify_code_hash = [](void*, VAddr addr, u64 bytes,
+                                      u64 expected) noexcept -> bool {
+                return XXH3_64bits(reinterpret_cast<const void*>(addr),
+                                   static_cast<std::size_t>(bytes)) == expected;
+            };
+            rcb.is_mapped = &QueryMappedFastAdapter;
+            rcb.is_paged = &ShaderV2Compute::IsComputeSharpPaged;
+            if (const auto* hit = direct_cache.RepeatProgramMemo().Lookup(
+                    rkey, std::span<const u32>{cs_regs.user_data}, rcb)) {
+                pipeline = static_cast<const ComputePipeline*>(hit->pipeline_ptr);
+                auto* info = static_cast<Shader::Info*>(hit->mutable_info_ptr);
+                if (info != nullptr) {
+                    const auto flat_ud = info->FlatUserData();
+                    const bool ud_changed =
+                        flat_ud.size() < cs_regs.user_data.size() ||
+                        std::memcmp(flat_ud.data(), cs_regs.user_data.data(),
+                                    cs_regs.user_data.size() * sizeof(u32)) != 0;
+                    info->pgm_base = pgm_addr;
+                    info->user_data = cs_regs.user_data;
+                    if (ud_changed || flat_ud.empty() ||
+                        info->srt_info.walker_func != nullptr ||
+                        Shader::flat_buf_replay != nullptr ||
+                        Shader::flat_buf_provider != nullptr) {
+                        info->RefreshFlatBuf();
+                    }
+                }
+                if (stats_on) {
+                    ComputeCacheStats::Get().repeat_pipe_hits.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+            } else {
+                pipeline = pipeline_cache.GetComputePipeline();
+                if (pipeline != nullptr && pipeline->V2Stages() != 0) {
+                    const auto code = Gcn::GetParams(cs_regs).code;
+                    const u64 code_bytes = code.size_bytes();
+                    if (!code.empty() && code_bytes <= 0xFFFFFFFFull &&
+                        V2BindTables::QueryIsMappedFast(pgm_addr,
+                                                        static_cast<u32>(code_bytes))) {
+                        auto& mutable_info = const_cast<Shader::Info&>(
+                            pipeline->GetStage(Shader::SwStage::Compute));
+                        const bool legacy_memo =
+                            ShaderV2Compute::CanMemoizeCompute(mutable_info, code);
+                        DirectCompute::ComputeSpecWitnessDesc witness{};
+                        u64 witness_hash = 0;
+                        bool use_witness = false;
+                        if (!legacy_memo && DirectCompute::ComputeMemoAllEnabled()) {
+                            const auto v2_descs =
+                                pipeline->V2Descriptors(u32(Shader::SwStage::Compute));
+                            if (ShaderV2Compute::BuildComputeSpecWitness(mutable_info, v2_descs,
+                                                                         witness) &&
+                                DirectCompute::EvaluateComputeSpecWitness(
+                                    witness, std::span<const u32>{cs_regs.user_data},
+                                    mutable_info.pgm_hash, rkey.paged_active, witness_hash,
+                                    &QueryMappedFastAdapter,
+                                    &ShaderV2Compute::IsComputeSharpPaged)) {
+                                use_witness = true;
+                            }
+                        }
+                        if (legacy_memo || use_witness) {
+                            DirectCompute::RepeatComputeProgramEntry rentry{};
+                            rentry.key = rkey;
+                            rentry.code_dwords = static_cast<u32>(code.size());
+                            rentry.code_hash =
+                                XXH3_64bits(code.data(), static_cast<std::size_t>(code_bytes));
+                            rentry.code_stamp =
+                                DirectCompute::ComputeCodeEpochStamp(pgm_addr, code_bytes);
+                            rentry.pgm_hash = mutable_info.pgm_hash;
+                            rentry.has_spec_witness = use_witness;
+                            rentry.spec_witness_hash = witness_hash;
+                            rentry.spec_witness = witness;
+                            rentry.pipeline_ptr = pipeline;
+                            rentry.mutable_info_ptr = &mutable_info;
+                            rentry.valid = true;
+                            direct_cache.RepeatProgramMemo().Store(rentry);
+                        }
+                    }
+                }
+            }
+        } else {
+            pipeline = pipeline_cache.GetComputePipeline();
+        }
+    } else {
+        pipeline = pipeline_cache.GetComputePipeline();
+    }
     if (stats_on) {
         auto& st = ComputeCacheStats::Get();
         st.get_pipeline_ns.fetch_add(
@@ -1368,6 +1555,1272 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         st.NoteProg(cs.pgm_hash, cache_hit, cache_eligible && !cache_hit, !cache_eligible);
     }
 
+    const bool fast_bind_on = DirectCompute::ComputeFastBindEnabled();
+    static const bool res_stats_env = bb_env_on("BB_RES_STATS") != 0;
+    static const bool table_live_env = bb_env_on("BB_SHADER_V2_TABLE_LIVE") != 0;
+    static const bool stream_stats_env = bb_env_on("BB_STREAM_STATS") != 0;
+    const bool fast_bind_candidate =
+        !cache_hit && fast_bind_on && pipeline->V2Stages() != 0 &&
+        !pipeline->UsesReady() && !pipeline->UsesTable() && !pipeline->HasBindless() &&
+        !pipeline->HasModPush() && pipeline->UsesPushDescriptors() &&
+        !copy_shader && copy_control.buffer == nullptr && !split_verify &&
+        !FrameCapture::Active() && !ShaderReplace::VerifyFor(cs.pgm_hash) &&
+        !V2SetSkip::CensusEnabled() && !BbGnmObjects::Enabled() && !barrier_all_env &&
+        !hle_stats_env && !res_stats_env && !table_live_env &&
+        (!VideoCore::BufferCache::PoolConcurrent() || !DrawPipe::InPassWorker());
+
+    if (fast_bind_candidate) {
+        const u64 cur_pipe_epoch = pipeline_cache.ComputeMemoEpoch();
+        const DirectCompute::ComputeBindingPlan* plan_ptr =
+            direct_cache.FindBindingPlan(pipeline, cur_pipe_epoch);
+        if (plan_ptr == nullptr) {
+            constexpr u32 kComputeStage = u32(Shader::SwStage::Compute);
+            const bool has_flat = (pipeline->V2FlatStages() & (1u << kComputeStage)) != 0;
+            const u32 flat_binding = ShaderV2::UserDataBinding(kComputeStage);
+            const auto& summary = pipeline->GetV2StageSummary(kComputeStage);
+            const auto v2_descs = pipeline->V2Descriptors(kComputeStage);
+            std::array<DirectCompute::ComputePlanInputTable, Shader::NUM_USER_DATA_REGS>
+                in_tables{};
+            const u32 tbl_cnt =
+                std::min<u32>(summary.table_count, u32(in_tables.size()));
+            for (u32 i = 0; i < tbl_cnt; ++i) {
+                in_tables[i] = DirectCompute::ComputePlanInputTable{
+                    .root = summary.tables[i].root,
+                    .bytes = summary.tables[i].bytes,
+                };
+            }
+            std::vector<DirectCompute::ComputePlanInputDesc> in_descs;
+            in_descs.reserve(v2_descs.size());
+            for (const auto& d : v2_descs) {
+                DirectCompute::ComputePlanInputDesc id{};
+                switch (d.kind) {
+                case ShaderV2::DescriptorKind::StorageBuffer:
+                    id.kind = DirectCompute::ComputePlanDescKind::StorageBuffer;
+                    break;
+                case ShaderV2::DescriptorKind::Constants:
+                    id.kind = DirectCompute::ComputePlanDescKind::Constants;
+                    break;
+                case ShaderV2::DescriptorKind::GdsBuffer:
+                    id.kind = DirectCompute::ComputePlanDescKind::GdsBuffer;
+                    break;
+                case ShaderV2::DescriptorKind::BdaPageTable:
+                    id.kind = DirectCompute::ComputePlanDescKind::BdaPageTable;
+                    break;
+                case ShaderV2::DescriptorKind::SampledImage:
+                    id.kind = DirectCompute::ComputePlanDescKind::SampledImage;
+                    break;
+                case ShaderV2::DescriptorKind::StorageImage:
+                    id.kind = DirectCompute::ComputePlanDescKind::StorageImage;
+                    break;
+                case ShaderV2::DescriptorKind::Sampler:
+                default:
+                    id.kind = DirectCompute::ComputePlanDescKind::Sampler;
+                    break;
+                }
+                id.binding = d.binding;
+                id.offset_index = d.offset_index;
+                id.dwords = d.dwords;
+                id.table_mask = d.table_mask;
+                id.nested_mask = d.nested_mask;
+                id.paged = d.paged;
+                id.is_written_base =
+                    (d.usage & u16(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageAtomic)) != 0;
+                id.is_store = (d.usage & u16(GcnV2::Plan::UsageStore)) != 0;
+                id.is_formatted = (d.usage & u16(GcnV2::Plan::UsageFormatted)) != 0;
+                id.has_bda_usage = (d.kind == ShaderV2::DescriptorKind::BdaPageTable) &&
+                                   (d.usage != 0);
+                id.bda_writes =
+                    (d.usage & u16(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
+                                   GcnV2::Plan::UsageAtomic)) != 0;
+                for (u32 w = 0; w < 8u; ++w) {
+                    id.source[w] = (d.source[w] == ShaderV2::DescriptorBinding::FlatNone)
+                                       ? DirectCompute::ComputePlanInputDesc::kFlatNone
+                                       : d.source[w];
+                    id.immediate[w] = d.immediate[w];
+                    id.table_offset[w] = d.table_offset[w];
+                    id.ptr_offset[w] = d.ptr_offset[w];
+                }
+                in_descs.push_back(id);
+            }
+            DirectCompute::ComputeBindingPlan built_plan{};
+            (void)DirectCompute::BuildComputeBindingPlan(
+                pipeline, has_flat, flat_binding, cs.V2PacksUserData(), cs.ud_mask.mask,
+                cs.uses_dma,
+                Shader::AbiV2::ConstantTableBindingForSlot(Shader::AbiV2::StageSlotCompute, 0),
+                std::span<const DirectCompute::ComputePlanInputTable>{in_tables.data(), tbl_cnt},
+                std::span<const u32>{summary.root_max_bytes.data(),
+                                     summary.root_max_bytes.size()},
+                in_descs, built_plan);
+            plan_ptr = &direct_cache.StoreBindingPlan(built_plan, cur_pipe_epoch);
+        }
+
+        if (plan_ptr->supported &&
+            plan_ptr->slot_count <= DirectCompute::ComputeFastBindScratch::kMaxWrites &&
+            plan_ptr->slot_count < instance.MaxPushDescriptors()) {
+            const auto& plan = *plan_ptr;
+            const auto t_fb_bind0 = stats_on ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+            const bool hle_already_checked = std::exchange(ctx.compute_hle_checked, false);
+            if (!hle_already_checked) {
+                static const u32 hle_off = [] {
+                    const char* env = bb_env("BB_HLE_OFF");
+                    return env ? u32(std::strtoul(env, nullptr, 0)) : 0u;
+                }();
+                static const bool copy_log = bb_env("BB_IMAGE_COPY_LOG") != nullptr;
+                if ((hle_off & 1) && copy_log) {
+                    IsComputeImageCopy(pipeline, true);
+                }
+                const bool matched_hle =
+                    (!(hle_off & 1) && IsComputeImageCopy(pipeline)) ||
+                    (!(hle_off & 2) && IsComputeMetaClear(pipeline)) ||
+                    (!(hle_off & 4) && IsComputeImageClear(pipeline));
+                if (matched_hle) {
+                    if (V2SetSkip::SkipEnabled()) {
+                        V2SetSkip::Invalidate();
+                    }
+                    buffer_cache.force_writes_in_place = false;
+                    buffer_cache.precise_writes = nullptr;
+                    buffer_cache.paged_ranges = {};
+                    return;
+                }
+            }
+
+            if (V2SetSkip::SkipEnabled()) {
+                V2SetSkip::Invalidate();
+            }
+            if (stats_on) {
+                ComputeCacheStats::Get().fast_bind_dispatches.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
+
+            auto& scratch = direct_cache.FastBindScratch();
+            auto& vk_scratch = VkFastComputeWriteScratch::For(this);
+            scratch.BeginDispatch();
+
+            Shader::PushData fast_push = MakeFastComputePushData(Regs());
+            if (plan.packed_ud_count > 0) {
+                const auto ud_span = cs.UserData();
+                for (u32 i = 0; i < plan.packed_ud_count; ++i) {
+                    const u8 reg = plan.packed_ud_regs[i];
+                    if (reg < ud_span.size()) {
+                        fast_push.ud_regs[i] = ud_span[reg];
+                    }
+                }
+            }
+
+            const auto flat = cs.FlatUserData();
+            const RingStage* const ring_stage =
+                W().num_ring_stages != 0 ? FindRingStage(cs) : nullptr;
+            std::array<V2BindTables::StagedTable, Shader::NUM_USER_DATA_REGS> staged_storage{};
+            const u32 staged_count =
+                ring_stage != nullptr ? CollectV2StagedTables(ring_stage, staged_storage) : 0u;
+            std::array<DirectCompute::ComputeStagedSrt, Shader::NUM_USER_DATA_REGS>
+                fast_staged{};
+            for (u32 i = 0; i < staged_count; ++i) {
+                fast_staged[i] = DirectCompute::ComputeStagedSrt{
+                    .root = staged_storage[i].root,
+                    .data = staged_storage[i].data,
+                    .size = staged_storage[i].size,
+                };
+            }
+            const std::span<const DirectCompute::ComputeStagedSrt> fast_staged_span{
+                fast_staged.data(), staged_count};
+
+            std::array<const u8*, DirectCompute::ComputeBindingPlan::kMaxPlanSrtRoots>
+                srt_root_ptrs{};
+            std::array<u32, DirectCompute::ComputeBindingPlan::kMaxPlanSrtRoots>
+                srt_root_verified{};
+            if (plan.srt_root_count > 0) {
+                DirectCompute::PrepareComputeSrtRoots(
+                    plan, flat, fast_staged_span, srt_root_ptrs, srt_root_verified,
+                    &QueryMappedFastAdapter);
+            }
+
+            buffer_cache.PrepareBindingLookups();
+            const u64 cur_gen = buffer_cache.BindingGeneration();
+            const u64 cur_tick = scheduler.CurrentTick();
+            const u32 cur_sec = BbStats::coarse_second.load(std::memory_order_relaxed);
+            const u64 alignment = instance.StorageMinAlignment();
+            const bool writable_on = ShaderV2::VsharpWritableOn();
+            const bool fmt_null_on = ShaderV2::VsharpFmtNullOn();
+            const bool count_classes = writable_on || fmt_null_on;
+            const bool can_set0_null = VsharpBind::CanBindSet0Null(instance);
+            auto& stream_buf = buffer_cache.GetStreamBuffer();
+            const auto v2_descs = pipeline->V2Descriptors(u32(Shader::SwStage::Compute));
+
+            static const bool write_shadows_env = bb_env("BB_WRITE_SHADOWS") != nullptr;
+            DirectCompute::ComputeBufferMemoPredicates memo_preds{};
+            memo_preds.user = this;
+            memo_preds.allow_write_ready_ro_reuse =
+                !write_shadows_env && !BbToggle::Experiment(512);
+            memo_preds.stamp_holds = [](void*, u64 stamp, VAddr a, u64 sz) noexcept -> bool {
+                return BbMem::ChunkEpoch::StampHolds(stamp, a, sz);
+            };
+            memo_preds.is_gpu_modified = [](void* u, VAddr a, u64 sz) noexcept -> bool {
+                return static_cast<Rasterizer*>(u)->buffer_cache.IsRegionGpuModified(a, sz);
+            };
+            memo_preds.is_mirrored = [](void*, VAddr a, u64 sz) noexcept -> bool {
+                return VideoCore::BufferCache::LayerMirrored(a, sz);
+            };
+            memo_preds.has_mirror_gpu_modified = [](void* u, VAddr a, u64 sz) noexcept -> bool {
+                return static_cast<Rasterizer*>(u)
+                    ->buffer_cache.HasMirrorGpuModifiedInRange(a, sz);
+            };
+            memo_preds.touch_stream = [](void* u, u64 off, u32 sz, u64 lap,
+                                         u64 tk) noexcept -> bool {
+                return static_cast<Rasterizer*>(u)
+                    ->buffer_cache.GetStreamBuffer()
+                    .Touch(off, sz, lap, tk);
+            };
+
+            const bool bindings_already_wired =
+                (vk_scratch.wired_pipeline == pipeline) &&
+                (vk_scratch.wired_epoch == cur_pipe_epoch) &&
+                (vk_scratch.wired_count == plan.slot_count);
+            bool wire_compact_changed = false;
+            u32 active_writes = 0;
+
+            for (u32 si = 0; si < plan.slot_count; ++si) {
+                const auto& slot = plan.slots[si];
+                switch (slot.kind) {
+                case DirectCompute::ComputePlanSlotKind::FlatUserData: {
+                    vk::Buffer fbuf{};
+                    u64 foff = 0;
+                    u32 fsize = 0;
+                    bool got_ring = false;
+                    if (ring_stage != nullptr) {
+                        for (u32 ri = 0; ri < ring_stage->count; ++ri) {
+                            const RingBinding& rb = ring_stage->bindings[ri];
+                            if (rb.index == FlatRingIndex &&
+                                (rb.direct != nullptr || rb.offset < RingInPlaceDirect)) {
+                                fbuf = RingHandle(rb.ring);
+                                foff = rb.offset;
+                                fsize = rb.size;
+                                got_ring = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!got_ring) {
+                        std::array<u32, Shader::NUM_USER_DATA_REGS> padded;
+                        const u32* data = flat.data();
+                        std::size_t words = flat.size();
+                        if (words < padded.size()) {
+                            std::ranges::copy(flat, padded.begin());
+                            std::fill(padded.begin() + words, padded.end(), 0u);
+                            data = padded.data();
+                            words = padded.size();
+                        }
+                        fsize = static_cast<u32>(words * sizeof(u32));
+                        auto& sm = scratch.stream_memos[0];
+                        const u64 stream_vk = std::bit_cast<u64>(VkBuffer(stream_buf.Handle()));
+                        if (words == 16u) {
+                            if (sm.valid && sm.tag == 1ull && sm.bytes == 64u &&
+                                sm.has_inline_words && sm.vk_buffer == stream_vk &&
+                                std::memcmp(sm.inline_words.data(), data, 64u) == 0 &&
+                                stream_buf.Touch(sm.offset, 64u, sm.stream_lap, cur_tick)) {
+                                fbuf = stream_buf.Handle();
+                                foff = sm.offset;
+                            } else {
+                                foff = stream_buf.Copy(data, 64u, alignment);
+                                fbuf = stream_buf.Handle();
+                                sm.tag = 1ull;
+                                sm.bytes = 64u;
+                                sm.vk_buffer = stream_vk;
+                                sm.offset = foff;
+                                sm.stream_lap = stream_buf.Lap();
+                                std::memcpy(sm.inline_words.data(), data, 64u);
+                                sm.has_inline_words = true;
+                                sm.valid = true;
+                                if (stream_stats_env) {
+                                    BbStats::v2_flat_bytes.fetch_add(64u,
+                                                                     std::memory_order_relaxed);
+                                }
+                            }
+                        } else {
+                            const u64 fhash = XXH3_64bits(data, fsize);
+                            if (sm.valid && sm.tag == 2ull && sm.bytes == fsize &&
+                                sm.content_hash == fhash && sm.vk_buffer == stream_vk &&
+                                stream_buf.Touch(sm.offset, fsize, sm.stream_lap, cur_tick)) {
+                                fbuf = stream_buf.Handle();
+                                foff = sm.offset;
+                            } else {
+                                foff = stream_buf.Copy(data, fsize, alignment);
+                                fbuf = stream_buf.Handle();
+                                sm.tag = 2ull;
+                                sm.bytes = fsize;
+                                sm.vk_buffer = stream_vk;
+                                sm.offset = foff;
+                                sm.stream_lap = stream_buf.Lap();
+                                sm.content_hash = fhash;
+                                sm.has_inline_words = false;
+                                sm.valid = true;
+                                if (stream_stats_env) {
+                                    BbStats::v2_flat_bytes.fetch_add(fsize,
+                                                                     std::memory_order_relaxed);
+                                }
+                            }
+                        }
+                    }
+                    vk_scratch.buf_infos[active_writes] =
+                        vk::DescriptorBufferInfo{fbuf, foff, fsize};
+                    if (!bindings_already_wired || active_writes != si) {
+                        vk_scratch.writes[active_writes].dstBinding = slot.dst_binding;
+                    }
+                    ++active_writes;
+                    break;
+                }
+                case DirectCompute::ComputePlanSlotKind::StageConstantTable:
+                case DirectCompute::ComputePlanSlotKind::InlineConstantTable: {
+                    const u32 root = slot.const_root_sgpr;
+                    const u32 bytes = slot.const_bytes;
+                    const V2RootView root_view =
+                        ring_stage != nullptr ? FindV2Root(cs, root) : V2RootView{};
+                    const bool use_staged_ring =
+                        (slot.kind == DirectCompute::ComputePlanSlotKind::StageConstantTable)
+                            ? (root_view.binding != nullptr && root_view.binding->size >= bytes &&
+                               root_view.binding->offset < RingInPlaceDirect)
+                            : (root_view.binding != nullptr && root_view.binding->size >= bytes &&
+                               root_view.binding->offset < RingInPlaceDirect &&
+                               root_view.data != nullptr);
+                    if (use_staged_ring) {
+                        vk_scratch.buf_infos[active_writes] = vk::DescriptorBufferInfo{
+                            RingHandle(root_view.binding->ring), root_view.binding->offset,
+                            root_view.binding->size};
+                    } else {
+                        VAddr addr = 0;
+                        if (root + 1u < flat.size()) {
+                            addr = (VAddr(flat[root]) | (VAddr(flat[root + 1u]) << 32)) &
+                                   0xFFFFFFFFFFFFull;
+                        }
+                        u64 toff = 0;
+                        const u64 stream_vk = std::bit_cast<u64>(VkBuffer(stream_buf.Handle()));
+                        if (addr != 0 && bytes != 0 &&
+                            V2BindTables::QueryIsMappedFast(addr, bytes)) {
+                            auto& sm = scratch.stream_memos[1u + (si % 7u)];
+                            const u64 tag = (u64(slot.dst_binding) << 8) | u64(root);
+                            bool reused = false;
+                            if (sm.valid && sm.tag == tag && sm.guest_addr == addr &&
+                                sm.bytes >= bytes && sm.vk_buffer == stream_vk &&
+                                stream_buf.Touch(sm.offset, sm.bytes, sm.stream_lap, cur_tick)) {
+                                if (sm.has_inline_words && bytes <= 64u) {
+                                    reused = (std::memcmp(sm.inline_words.data(),
+                                                          reinterpret_cast<const void*>(addr),
+                                                          bytes) == 0);
+                                } else {
+                                    reused = (XXH3_64bits(reinterpret_cast<const void*>(addr),
+                                                          sm.bytes) == sm.content_hash);
+                                }
+                            }
+                            if (reused) {
+                                toff = sm.offset;
+                            } else {
+                                u32 copy_bytes = std::max(bytes, slot.const_hint_bytes);
+                                if (copy_bytes > bytes &&
+                                    !V2BindTables::QueryIsMappedFast(addr, copy_bytes)) {
+                                    copy_bytes = bytes;
+                                }
+                                if (stream_stats_env) {
+                                    BbStats::v2_table_bytes.fetch_add(copy_bytes,
+                                                                      std::memory_order_relaxed);
+                                    BbStats::v2_table_copies.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+                                }
+                                toff = stream_buf.Copy(reinterpret_cast<const void*>(addr),
+                                                       copy_bytes, alignment);
+                                sm.tag = tag;
+                                sm.guest_addr = addr;
+                                sm.bytes = copy_bytes;
+                                sm.vk_buffer = stream_vk;
+                                sm.offset = toff;
+                                sm.stream_lap = stream_buf.Lap();
+                                if (copy_bytes <= 64u) {
+                                    std::memcpy(sm.inline_words.data(),
+                                                reinterpret_cast<const void*>(addr), copy_bytes);
+                                    sm.has_inline_words = true;
+                                } else {
+                                    sm.content_hash = XXH3_64bits(
+                                        reinterpret_cast<const void*>(addr), copy_bytes);
+                                    sm.has_inline_words = false;
+                                }
+                                sm.valid = true;
+                            }
+                        } else {
+                            if (stream_stats_env) {
+                                BbStats::v2_table_bytes.fetch_add(bytes,
+                                                                  std::memory_order_relaxed);
+                                BbStats::v2_table_copies.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            const auto [mapped, offset] = stream_buf.Map(bytes, alignment);
+                            ASSERT_MSG(mapped != nullptr,
+                                       "v2 compute table: no room in the stream buffer");
+                            V2BindTables::Snapshot(
+                                addr, bytes,
+                                std::span<u32>{reinterpret_cast<u32*>(mapped),
+                                               bytes / sizeof(u32)});
+                            stream_buf.Commit();
+                            toff = offset;
+                        }
+                        vk_scratch.buf_infos[active_writes] =
+                            vk::DescriptorBufferInfo{stream_buf.Handle(), toff, bytes};
+                    }
+                    if (!bindings_already_wired || active_writes != si) {
+                        vk_scratch.writes[active_writes].dstBinding = slot.dst_binding;
+                    }
+                    ++active_writes;
+                    break;
+                }
+                case DirectCompute::ComputePlanSlotKind::BdaPageTable: {
+                    const auto* table = buffer_cache.GetBdaPageTableBuffer();
+                    if (table != nullptr) {
+                        vk_scratch.buf_infos[active_writes] =
+                            vk::DescriptorBufferInfo{table->Handle(), 0, table->SizeBytes()};
+                        if (!bindings_already_wired || active_writes != si) {
+                            vk_scratch.writes[active_writes].dstBinding = slot.dst_binding;
+                        }
+                        ++active_writes;
+                    } else {
+                        wire_compact_changed = true;
+                    }
+                    if (slot.has_bda_usage) {
+                        runtime.AccessGlobal(
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            slot.bda_writes ? (vk::AccessFlagBits2::eShaderRead |
+                                               vk::AccessFlagBits2::eShaderWrite)
+                                            : vk::AccessFlagBits2::eShaderRead);
+                        scratch.needs_barrier = true;
+                    }
+                    break;
+                }
+                case DirectCompute::ComputePlanSlotKind::GdsBuffer: {
+                    const auto* gds = buffer_cache.GetGdsBuffer();
+                    vk_scratch.buf_infos[active_writes] =
+                        vk::DescriptorBufferInfo{gds->Handle(), 0, gds->SizeBytes()};
+                    if (!bindings_already_wired || active_writes != si) {
+                        vk_scratch.writes[active_writes].dstBinding = slot.dst_binding;
+                    }
+                    ++active_writes;
+                    if (!scratch.needs_barrier) {
+                        scratch.needs_barrier =
+                            runtime.IsBufferAccessed(gds, 0, gds->SizeBytes());
+                    }
+                    scratch.AddBoundBuffer(gds, 0, static_cast<u32>(gds->SizeBytes()), true, 0);
+                    break;
+                }
+                case DirectCompute::ComputePlanSlotKind::StorageBuffer: {
+                    std::array<u32, 4> sharp_dw{};
+                    bool readable = false;
+                    if (slot.sharp_source !=
+                        DirectCompute::ComputeSharpSourceKind::GenericFallback) {
+                        readable = DirectCompute::ResolveComputeSlotSharp4(
+                            slot, flat, fast_staged_span, srt_root_ptrs, srt_root_verified,
+                            sharp_dw, &QueryMappedFastAdapter);
+                    } else if (slot.desc_index < v2_descs.size()) {
+                        std::array<u32, 8> dw8{};
+                        const auto& raw_res = v2_descs[slot.desc_index];
+                        if (raw_res.table_mask != 0) {
+                            readable = V2BindTables::Resolve(
+                                raw_res, flat, dw8,
+                                std::span<const V2BindTables::StagedTable>{
+                                    staged_storage.data(), staged_count});
+                        } else {
+                            readable = true;
+                            for (u32 w = 0; w < raw_res.dwords && w < 4u; ++w) {
+                                if (raw_res.source[w] ==
+                                    ShaderV2::DescriptorBinding::FlatNone) {
+                                    dw8[w] = raw_res.immediate[w];
+                                } else if (raw_res.source[w] < flat.size()) {
+                                    dw8[w] = flat[raw_res.source[w]];
+                                } else {
+                                    readable = false;
+                                }
+                            }
+                        }
+                        std::memcpy(sharp_dw.data(), dw8.data(), sizeof(sharp_dw));
+                    }
+
+                    Gcn::Buffer sharp{};
+                    std::memcpy(&sharp, sharp_dw.data(), sizeof(sharp));
+                    const bool written = slot.IsWritten(writable_on);
+                    const VAddr base = sharp.base_address;
+                    const bool offset_fits = slot.offset_index < Shader::NUM_BUFFERS;
+
+                    if (slot.is_paged && readable && base != 0 && sharp.GetSize() != 0) {
+                        const u64 guest_size = memory->ClampRangeSize(base, sharp.GetSize());
+                        const auto [record, record_offset] =
+                            buffer_cache.LayerPagedRecord(base, guest_size, written);
+                        if (record != nullptr) {
+                            if (offset_fits) {
+                                fast_push.AddOffset(slot.offset_index, 0);
+                            }
+                            vk_scratch.buf_infos[active_writes] =
+                                vk::DescriptorBufferInfo{record->Handle(), record_offset, 32};
+                            if (!bindings_already_wired || active_writes != si) {
+                                vk_scratch.writes[active_writes].dstBinding = slot.dst_binding;
+                            }
+                            ++active_writes;
+                            scratch.AddBoundBuffer(nullptr, 0, 0, written, 0);
+                            if (written) {
+                                texture_cache.InvalidateMemoryFromGPU(base, guest_size);
+                            }
+                            if (!scratch.needs_barrier) {
+                                scratch.needs_barrier =
+                                    written ||
+                                    runtime.PagedReadNeedsBarrier(base, guest_size);
+                            }
+                            break;
+                        }
+                    }
+
+                    u64 guest_size = 0;
+                    bool bound_ok = false;
+                    if (readable && base != 0 && sharp.GetSize() != 0) {
+                        guest_size = memory->ClampRangeSize(base, sharp.GetSize());
+                        if (guest_size != 0) {
+                            if (!slot.is_texel) {
+                                if (const auto* hit = direct_cache.BufferMemo().Lookup(
+                                        base, guest_size, written, writable_on, cur_gen,
+                                        cur_tick, cur_sec, memo_preds)) {
+                                    if (hit->bound_adjust == 0 || offset_fits) {
+                                        if (stats_on) {
+                                            ComputeCacheStats::Get().fast_buf_memo_hits.fetch_add(
+                                                1, std::memory_order_relaxed);
+                                        }
+                                        const auto* memo_buf =
+                                            static_cast<const VideoCore::Buffer*>(
+                                                hit->buffer_ptr);
+                                        if (written) {
+                                            buffer_cache.NoteVsharpWritableDirect(base,
+                                                                                  guest_size);
+                                            buffer_cache.NoteBoundBufferRead(
+                                                memo_buf, base, static_cast<u32>(guest_size));
+                                            if (count_classes) {
+                                                VsharpInPlace::NoteClassOutcome(
+                                                    VsharpInPlace::ClassKind::Writable, true,
+                                                    false);
+                                            }
+                                            texture_cache.InvalidateMemoryFromGPU(base,
+                                                                                  guest_size);
+                                        } else if (!hit->is_stream) {
+                                            buffer_cache.NoteBoundBufferRead(
+                                                memo_buf, base, static_cast<u32>(guest_size));
+                                        }
+                                        if (offset_fits) {
+                                            fast_push.AddOffset(slot.offset_index,
+                                                                hit->bound_adjust);
+                                        }
+                                        vk_scratch.buf_infos[active_writes] =
+                                            vk::DescriptorBufferInfo{
+                                                vk::Buffer{
+                                                    std::bit_cast<VkBuffer>(hit->vk_buffer)},
+                                                hit->bound_offset, hit->bound_range};
+                                        scratch.AddBoundBuffer(memo_buf, hit->raw_offset,
+                                                               static_cast<u32>(guest_size),
+                                                               written, base);
+                                        if (!scratch.needs_barrier) {
+                                            scratch.needs_barrier = runtime.IsBufferAccessed(
+                                                memo_buf, hit->raw_offset, guest_size, written);
+                                        }
+                                        bound_ok = true;
+                                    }
+                                }
+                            }
+                            if (!bound_ok) {
+                                if (stats_on && !slot.is_texel) {
+                                    ComputeCacheStats::Get().fast_buf_memo_misses.fetch_add(
+                                        1, std::memory_order_relaxed);
+                                }
+                                const auto pre_stamp =
+                                    (!written && !slot.is_texel)
+                                        ? BbMem::ChunkEpoch::CaptureStamp(base, guest_size)
+                                        : BbMem::ChunkEpoch::Stamp{};
+                                const VideoCore::Buffer* bound = nullptr;
+                                u64 raw_offset = 0;
+                                if (written && writable_on) {
+                                    std::tie(bound, raw_offset) =
+                                        VsharpBind::BindWritableInPlace(
+                                            buffer_cache, base, guest_size, slot.is_texel);
+                                } else if (slot.is_texel && !written && fmt_null_on) {
+                                    const VideoCore::Buffer* resolved_buf = nullptr;
+                                    u64 resolved_off = 0;
+                                    if (VsharpInPlace::Resolve(buffer_cache, base, guest_size,
+                                                               false, alignment, &resolved_buf,
+                                                               &resolved_off)) {
+                                        bound = resolved_buf;
+                                        raw_offset = resolved_off;
+                                        std::pair<const VideoCore::Buffer*, u64> vram_copy{};
+                                        VsharpBind::SyncFormattedInPlace(
+                                            buffer_cache, bound, raw_offset, base,
+                                            static_cast<u32>(guest_size), &vram_copy);
+                                        if (vram_copy.first != nullptr) {
+                                            bound = vram_copy.first;
+                                            raw_offset = vram_copy.second;
+                                        }
+                                    } else {
+                                        std::tie(bound, raw_offset) = buffer_cache.ObtainBuffer(
+                                            base, static_cast<u32>(guest_size), false, true);
+                                    }
+                                } else {
+                                    std::tie(bound, raw_offset) = buffer_cache.ObtainBuffer(
+                                        base, static_cast<u32>(guest_size), written, false);
+                                }
+
+                                if (count_classes) {
+                                    if (written) {
+                                        const bool in_place =
+                                            bound != nullptr && bound->is_chunk_buffer &&
+                                            !VideoCore::BufferCache::LayerMirrored(base,
+                                                                                   guest_size);
+                                        VsharpInPlace::NoteClassOutcome(
+                                            VsharpInPlace::ClassKind::Writable, in_place,
+                                            bound != nullptr && !in_place);
+                                    } else if (slot.is_texel) {
+                                        const bool is_stream =
+                                            bound == nullptr || bound == &stream_buf;
+                                        const bool in_place =
+                                            !is_stream && bound->is_chunk_buffer &&
+                                            !VideoCore::BufferCache::LayerMirrored(base,
+                                                                                   guest_size);
+                                        VsharpInPlace::NoteClassOutcome(
+                                            VsharpInPlace::ClassKind::Formatted, in_place,
+                                            !is_stream && !in_place);
+                                    }
+                                }
+
+                                const u64 offset_aligned =
+                                    Common::AlignDown(raw_offset, alignment);
+                                const u64 bound_adjust = raw_offset - offset_aligned;
+                                if (bound != nullptr && bound_adjust < 256u &&
+                                    (bound_adjust == 0u || offset_fits)) {
+                                    if (offset_fits) {
+                                        fast_push.AddOffset(slot.offset_index,
+                                                            static_cast<u32>(bound_adjust));
+                                    }
+                                    const u64 bound_range =
+                                        std::min<u64>(guest_size + bound_adjust,
+                                                      bound->SizeBytes() - offset_aligned);
+                                    vk_scratch.buf_infos[active_writes] =
+                                        vk::DescriptorBufferInfo{bound->Handle(),
+                                                                 offset_aligned, bound_range};
+                                    scratch.AddBoundBuffer(bound, raw_offset,
+                                                           static_cast<u32>(guest_size),
+                                                           written, base);
+                                    if (!scratch.needs_barrier) {
+                                        scratch.needs_barrier = runtime.IsBufferAccessed(
+                                            bound, raw_offset, guest_size, written);
+                                    }
+                                    if (written) {
+                                        texture_cache.InvalidateMemoryFromGPU(base, guest_size);
+                                    }
+                                    if (!slot.is_texel) {
+                                        const bool is_stream = (bound == &stream_buf);
+                                        if (written) {
+                                            if (writable_on && !is_stream &&
+                                                bound->is_chunk_buffer &&
+                                                !VideoCore::BufferCache::LayerMirrored(
+                                                    base, guest_size) &&
+                                                buffer_cache.IsReadBindingReusable(
+                                                    bound, base, guest_size)) {
+                                                DirectCompute::ComputeBufferMemoEntry me{};
+                                                me.guest_addr = base;
+                                                me.guest_size = guest_size;
+                                                me.buffer_ptr = bound;
+                                                me.vk_buffer = std::bit_cast<u64>(
+                                                    VkBuffer(bound->Handle()));
+                                                me.bound_offset = offset_aligned;
+                                                me.bound_range = bound_range;
+                                                me.raw_offset = raw_offset;
+                                                me.bda =
+                                                    bound->BufferDeviceAddress() + raw_offset;
+                                                me.binding_gen = cur_gen;
+                                                me.tick = cur_tick;
+                                                me.coarse_second = cur_sec;
+                                                me.bound_adjust =
+                                                    static_cast<u8>(bound_adjust);
+                                                me.is_in_place = true;
+                                                me.is_stream = false;
+                                                me.write_ready = true;
+                                                me.valid = true;
+                                                direct_cache.BufferMemo().Store(me);
+                                            } else {
+                                                direct_cache.BufferMemo().InvalidateRange(
+                                                    base, guest_size);
+                                            }
+                                        } else if (buffer_cache.IsReadBindingReusable(
+                                                       bound, base, guest_size)) {
+                                            const u64 fin_stamp =
+                                                pre_stamp.Finalize(base, guest_size);
+                                            DirectCompute::ComputeBufferMemoEntry me{};
+                                            me.guest_addr = base;
+                                            me.guest_size = guest_size;
+                                            me.buffer_ptr = bound;
+                                            me.vk_buffer =
+                                                std::bit_cast<u64>(VkBuffer(bound->Handle()));
+                                            me.bound_offset = offset_aligned;
+                                            me.bound_range = bound_range;
+                                            me.raw_offset = raw_offset;
+                                            me.bda = bound->BufferDeviceAddress() + raw_offset;
+                                            me.binding_gen = cur_gen;
+                                            me.epoch_stamp = fin_stamp;
+                                            me.tick = cur_tick;
+                                            me.stream_lap =
+                                                is_stream ? stream_buf.Lap() : 0ull;
+                                            me.coarse_second = cur_sec;
+                                            me.bound_adjust = static_cast<u8>(bound_adjust);
+                                            me.epoch_uses_global =
+                                                (fin_stamp & BbMem::ChunkEpoch::GlobalFlag) !=
+                                                0ull;
+                                            me.is_in_place = bound->is_chunk_buffer;
+                                            me.is_stream = is_stream;
+                                            me.write_ready = false;
+                                            me.valid = true;
+                                            direct_cache.BufferMemo().Store(me);
+                                        } else {
+                                            direct_cache.BufferMemo().InvalidateRange(
+                                                base, guest_size);
+                                        }
+                                    }
+                                    bound_ok = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!bound_ok) {
+                        const bool null_desc =
+                            !readable || base == 0 || !sharp.GetSize() || !guest_size;
+                        const bool use_null = null_desc && can_set0_null;
+                        if (null_desc && count_classes) {
+                            VsharpInPlace::NoteClassOutcome(VsharpInPlace::ClassKind::Null,
+                                                            use_null);
+                        }
+                        if (use_null) {
+                            vk_scratch.buf_infos[active_writes] = vk::DescriptorBufferInfo{
+                                VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE)};
+                        } else {
+                            static constexpr u32 kZeroWord = 0;
+                            const u64 zero_off =
+                                stream_buf.Copy(&kZeroWord, sizeof(kZeroWord), alignment);
+                            vk_scratch.buf_infos[active_writes] = vk::DescriptorBufferInfo{
+                                stream_buf.Handle(), zero_off, sizeof(kZeroWord)};
+                        }
+                    }
+                    if (!bindings_already_wired || active_writes != si) {
+                        vk_scratch.writes[active_writes].dstBinding = slot.dst_binding;
+                    }
+                    ++active_writes;
+                    break;
+                }
+                }
+            }
+
+            if (plan.uses_dma) {
+                buffer_cache.SynchronizeDmaBuffers();
+                fault_process_pending = true;
+            }
+            if (!wire_compact_changed && active_writes == plan.slot_count) {
+                vk_scratch.wired_pipeline = pipeline;
+                vk_scratch.wired_epoch = cur_pipe_epoch;
+                vk_scratch.wired_count = plan.slot_count;
+            } else {
+                vk_scratch.wired_pipeline = nullptr;
+            }
+            scratch.write_count = active_writes;
+
+            if (stats_on) {
+                ComputeCacheStats::Get().ns_bind_res.fetch_add(
+                    u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_fb_bind0)
+                            .count()),
+                    std::memory_order_relaxed);
+            }
+
+            // Populate exact-UD ComputeDispatchCache entry during warmup/probes (!bypass_cache)
+            // so static-UD compute shaders retain full set0_hash deduplication hits.
+            u64 fast_set0_hash = 0;
+            if (!bypass_cache && cache_eligible &&
+                active_writes <= DirectCompute::ComputeDispatchCache::kMaxCachedWrites &&
+                scratch.raw_bound_count <=
+                    DirectCompute::ComputeDispatchCache::kMaxCachedBuffers) {
+                const auto& stage_summary =
+                    pipeline->GetV2StageSummary(u32(Shader::SwStage::Compute));
+                bool srt_ok = stage_summary.table_count <=
+                              DirectCompute::ComputeDispatchCache::kMaxSrtRoots;
+                std::array<DirectCompute::CachedSrtRootStamp,
+                           DirectCompute::ComputeDispatchCache::kMaxSrtRoots>
+                    srt_stamps{};
+                u32 srt_count = 0;
+                if (srt_ok) {
+                    for (u32 i = 0; i < stage_summary.table_count; ++i) {
+                        const u32 root = stage_summary.tables[i].root;
+                        const u32 bytes = (stage_summary.tables[i].bytes + 3u) & ~3u;
+                        if (root + 1u >= flat.size() || bytes == 0) {
+                            srt_ok = false;
+                            break;
+                        }
+                        const VAddr addr =
+                            (VAddr(flat[root]) | (VAddr(flat[root + 1u]) << 32)) &
+                            0xFFFFFFFFFFFFull;
+                        if (addr == 0 || buffer_cache.IsRegionGpuModified(addr, bytes) ||
+                            !BineHost::IsMapped(addr, bytes)) {
+                            srt_ok = false;
+                            break;
+                        }
+                        srt_stamps[srt_count++] = DirectCompute::CachedSrtRootStamp{
+                            .address = addr,
+                            .bytes = bytes,
+                            .epoch_stamp = BbMem::ChunkEpoch::StampNow(addr, bytes),
+                        };
+                    }
+                }
+                bool pop_ok = srt_ok;
+                for (u32 i = 0; i < scratch.raw_bound_count && pop_ok; ++i) {
+                    const auto& b = scratch.raw_bound_buffers[i];
+                    const auto* buf_ptr = static_cast<const VideoCore::Buffer*>(b.buffer_ptr);
+                    if (buf_ptr == &stream_buf) {
+                        pop_ok = false;
+                    } else if (buf_ptr != nullptr && !b.is_written && b.guest != 0 &&
+                               b.size != 0 &&
+                               !buffer_cache.IsReadBindingReusable(buf_ptr, b.guest, b.size)) {
+                        pop_ok = false;
+                    } else if (buf_ptr != nullptr && b.is_written && !buf_ptr->is_chunk_buffer) {
+                        pop_ok = false;
+                    }
+                }
+                for (u32 i = 0; i < active_writes && pop_ok; ++i) {
+                    if (vk_scratch.writes[i].dstBinding == Shader::AbiV2::BdaPageTableBinding) {
+                        pop_ok = false;
+                    }
+                }
+                if (pop_ok) {
+                    u16 desc_mask = 0xFFFFu;
+                    u16 scalar_mask = 0;
+                    std::array<u8, 16> scalar_byte_off{};
+                    bool has_flat_ssbo = plan.has_flat_ssbo;
+                    ComputeDescriptorUdMasks(*pipeline, cs, desc_mask, scalar_mask,
+                                             scalar_byte_off, has_flat_ssbo);
+                    const u64 rel_hash =
+                        DirectCompute::ComputeDispatchCache::HashMaskedUserData(
+                            cs_program.user_data, desc_mask);
+                    const auto cache_lk = direct_cache.Lock();
+                    auto& entry = direct_cache.Allocate(pipeline, rel_hash, desc_mask);
+                    entry.descriptor_ud_mask = desc_mask;
+                    entry.scalar_ud_mask = scalar_mask;
+                    entry.has_flat_ssbo = has_flat_ssbo;
+                    entry.scalar_ud_byte_offset = scalar_byte_off;
+                    entry.buffer_binding_gen = cur_gen;
+                    entry.texture_registry_gen = texture_cache.RegistryGeneration();
+                    entry.texture_sampler_epoch = texture_cache.SamplerEpoch();
+                    entry.image_state_epoch = VideoCore::ImageStateEpoch();
+                    entry.srt_root_count = srt_count;
+                    entry.srt_roots = srt_stamps;
+                    entry.push_size = sizeof(fast_push);
+                    std::memcpy(entry.push_bytes.data(), &fast_push, sizeof(fast_push));
+                    entry.buffer_info_count = active_writes;
+                    entry.write_count = active_writes;
+                    entry.constant_table_count = 0;
+                    entry.image_info_count = 0;
+                    entry.bound_image_count = 0;
+                    const u32 flat_binding_slot =
+                        ShaderV2::UserDataBinding(u32(Shader::SwStage::Compute));
+                    bool flat_ok_entry = !has_flat_ssbo;
+                    for (u32 i = 0; i < active_writes; ++i) {
+                        const auto& bi = vk_scratch.buf_infos[i];
+                        entry.buffer_infos[i] = DirectCompute::CachedBufferInfo{
+                            .vk_buffer = std::bit_cast<u64>(VkBuffer(bi.buffer)),
+                            .offset = bi.offset,
+                            .range = bi.range,
+                        };
+                        DirectCompute::CachedWriteDesc cw{};
+                        cw.dst_binding = vk_scratch.writes[i].dstBinding;
+                        cw.dst_array_element = 0;
+                        cw.descriptor_count = 1;
+                        cw.vk_descriptor_type =
+                            static_cast<u32>(vk::DescriptorType::eStorageBuffer);
+                        cw.info_index = static_cast<u16>(i);
+                        cw.is_image = 0;
+                        if (has_flat_ssbo && cw.dst_binding == flat_binding_slot &&
+                            bi.buffer == stream_buf.Handle()) {
+                            entry.flat_buffer_info_index = static_cast<u16>(i);
+                            entry.flat_size = static_cast<u32>(bi.range);
+                            entry.flat_offset = bi.offset;
+                            entry.flat_stream_lap = stream_buf.Lap();
+                            entry.flat_hash =
+                                XXH3_64bits(flat.data(), flat.size() * sizeof(u32));
+                            flat_ok_entry = true;
+                        }
+                        for (u32 si = 0; si < srt_count; ++si) {
+                            const u32 expected_binding =
+                                Shader::AbiV2::ConstantTableBindingForSlot(
+                                    Shader::AbiV2::StageSlotCompute,
+                                    stage_summary.tables[si].root);
+                            if (cw.dst_binding == expected_binding) {
+                                cw.is_const_table = 1;
+                                const bool is_s = (bi.buffer == stream_buf.Handle());
+                                const auto& r = srt_stamps[si];
+                                entry.constant_tables[entry.constant_table_count++] =
+                                    DirectCompute::CachedConstantTableRef{
+                                        .buffer_info_index = static_cast<u16>(i),
+                                        .srt_root_index = static_cast<u16>(si),
+                                        .bytes = r.bytes,
+                                        .offset = is_s ? bi.offset : 0ull,
+                                        .stream_lap = is_s ? stream_buf.Lap() : ~0ull,
+                                        .content_hash = XXH3_64bits(
+                                            reinterpret_cast<const void*>(r.address), r.bytes),
+                                    };
+                                break;
+                            }
+                        }
+                        entry.writes[i] = cw;
+                    }
+                    if (flat_ok_entry) {
+                        entry.bound_buffer_count = scratch.raw_bound_count;
+                        for (u32 i = 0; i < scratch.raw_bound_count; ++i) {
+                            const auto& b = scratch.raw_bound_buffers[i];
+                            const auto* bp =
+                                static_cast<const VideoCore::Buffer*>(b.buffer_ptr);
+                            const u64 stamp = (!b.is_written && bp != nullptr && b.guest != 0 &&
+                                               b.size != 0)
+                                                  ? BbMem::ChunkEpoch::StampNow(b.guest, b.size)
+                                                  : 0ull;
+                            entry.bound_buffers[i] = DirectCompute::CachedBufferMeta{
+                                .buffer_ptr = bp,
+                                .guest_addr = b.guest,
+                                .offset = b.offset,
+                                .epoch_stamp = stamp,
+                                .size = b.size,
+                                .is_written = b.is_written,
+                                .is_in_place = bp != nullptr && bp->is_chunk_buffer,
+                                .is_paged = bp == nullptr,
+                            };
+                        }
+                        entry.set0_hash =
+                            DirectCompute::ComputeDispatchCache::HashSet0Descriptors(
+                                std::bit_cast<u64>(VkPipelineLayout(pipeline->GetLayout())),
+                                std::span<const DirectCompute::CachedWriteDesc>{
+                                    entry.writes.data(), entry.write_count},
+                                std::span<const DirectCompute::CachedBufferInfo>{
+                                    entry.buffer_infos.data(), entry.buffer_info_count},
+                                std::span<const DirectCompute::CachedImageInfo>{});
+                        fast_set0_hash = entry.set0_hash;
+                        entry.valid = true;
+                        if (stats_on) {
+                            ComputeCacheStats::Get().pop_ok.fetch_add(
+                                1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+
+            ++work_total;
+            const bool skip_barriers_fb = BbToggle::Experiment(128) &&
+                                          BineHost::BufferCopyShader() != 0 &&
+                                          cs.pgm_hash == BineHost::BufferCopyShader();
+            bool prelude_fb = false;
+            if (Scheduler::PassPreludeEnabled() && scheduler.PreludeOpen() &&
+                !skip_barriers_fb && kept_groups == 0 && scratch.raw_bound_count > 0) {
+                boost::container::static_vector<Runtime::PreludeRange,
+                                                Shader::NUM_BUFFERS * Shader::MaxStageTypes>
+                    ranges;
+                for (u32 i = 0; i < scratch.raw_bound_count; ++i) {
+                    const auto& b = scratch.raw_bound_buffers[i];
+                    ranges.push_back({static_cast<const VideoCore::Buffer*>(b.buffer_ptr),
+                                      b.offset, b.size, b.is_written});
+                }
+                prelude_fb = runtime.TakePreludeRanges(ranges);
+            }
+
+            const auto t_fb_bar0 = stats_on ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+            if (scratch.needs_barrier && !skip_barriers_fb && !prelude_fb) {
+                if (stats_on) {
+                    ComputeCacheStats::Get().barriers_flushed.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+                runtime.FlushBarriers();
+            }
+
+            copy_control = {};
+            buffer_cache.force_writes_in_place = false;
+            buffer_cache.precise_writes = nullptr;
+            buffer_cache.paged_ranges = {};
+
+            if (!prelude_fb) {
+                scheduler.EndRendering();
+                mark();
+            } else if (stats_on) {
+                ComputeCacheStats::Get().prelude_moved.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (stats_on) {
+                ComputeCacheStats::Get().ns_barriers.fetch_add(
+                    u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_fb_bar0)
+                            .count()),
+                    std::memory_order_relaxed);
+            }
+
+            {
+                static const char* const log_env = bb_env("BB_DISPATCH_LOG");
+                static const u64 log_only =
+                    log_env ? std::strtoull(log_env, nullptr, 16) : 0ull;
+                static const bool log_on =
+                    log_env && (log_only > 1 || bb_env_on("BB_DISPATCH_LOG"));
+                if (log_on) [[unlikely]] {
+                    if (log_only > 1) {
+                        static u32 told_one = 0;
+                        if (cs.pgm_hash == log_only && told_one++ < 40) {
+                            std::string line;
+                            for (const auto& b : cs.buffers) {
+                                const auto s = b.GetSharp(cs);
+                                line += fmt::format(" [{}{} {:#x}+{}]",
+                                                    b.is_formatted ? "F" : "R",
+                                                    b.is_written ? "W" : "r", s.base_address,
+                                                    s.GetSize());
+                            }
+                            std::printf("Dispatch %016llx x%u y%u z%u barrier %d:%s\n",
+                                        (unsigned long long)cs.pgm_hash, cs_program.dim_x,
+                                        cs_program.dim_y, cs_program.dim_z,
+                                        int(scratch.needs_barrier && !skip_barriers_fb),
+                                        line.c_str());
+                        }
+                    }
+                }
+            }
+
+            std::optional<Scheduler::PreludeCapture> prelude_cap_fb;
+            if (prelude_fb) {
+                prelude_cap_fb.emplace(scheduler);
+            }
+
+            const u32 dim_x = kept_groups ? kept_groups : cs_program.dim_x;
+            const u32 dim_y = cs_program.dim_y;
+            const u32 dim_z = cs_program.dim_z;
+            const Pipeline* const pipe = pipeline;
+            const vk::PipelineLayout layout = pipe->GetLayout();
+
+            const auto t_fb_rec0 = stats_on ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+            if (!prelude_fb) {
+                if (stats_on) {
+                    ComputeCacheStats::Get().single_lambda.fetch_add(1,
+                                                                     std::memory_order_relaxed);
+                }
+                if (fast_set0_hash == 0 && (changed_ud_mask & plan.descriptor_ud_mask) == 0 &&
+                    active_writes > 0) {
+                    const std::span<const vk::WriteDescriptorSet> w_span{
+                        vk_scratch.writes.data(), active_writes};
+                    auto mix64 = [](u64 h, u64 v) noexcept {
+                        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+                        return (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+                    };
+                    u64 h = mix64(0x9E3779B97F4A7C15ull,
+                                  std::bit_cast<u64>(VkPipelineLayout(layout)));
+                    h = mix64(h, w_span.size());
+                    for (const auto& w : w_span) {
+                        h = mix64(h, u64(w.dstBinding) | (u64(1u) << 32) |
+                                         (u64(static_cast<u32>(w.descriptorType)) << 48));
+                        h = mix64(h, std::bit_cast<u64>(VkBuffer(w.pBufferInfo->buffer)));
+                        h = mix64(h, w.pBufferInfo->offset);
+                        h = mix64(h, w.pBufferInfo->range);
+                    }
+                    fast_set0_hash = h;
+                }
+
+                const auto rec_plan = direct_cache.PlanStreamRecord(
+                    scheduler.CurrentTick(), scheduler.RenderPassSerial(),
+                    scheduler.CommandBufferEpoch(), scheduler.RecordSerial(),
+                    reinterpret_cast<std::uintptr_t>(pipe),
+                    std::bit_cast<u64>(VkPipelineLayout(layout)), fast_set0_hash);
+                const bool need_bind = rec_plan.need_bind_pipeline;
+                const bool need_push_desc =
+                    rec_plan.need_push_descriptors && active_writes != 0;
+                if (stats_on) {
+                    if (!need_bind) {
+                        ComputeCacheStats::Get().skip_bind_pipe.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                    if (!need_push_desc) {
+                        ComputeCacheStats::Get().skip_push_desc.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                }
+                const bool emit_crumb =
+                    Breadcrumbs::Enabled() && (Breadcrumbs::DrawCrumbsEnabled() || need_bind);
+
+                auto record_fn = [&](auto&& fn) {
+                    if (emit_crumb) {
+                        const Breadcrumbs::Crumb crumb{
+                            .kind = Breadcrumbs::Kind::Dispatch,
+                            .hash = {cs.pgm_hash, 0},
+                            .program = {cs.ProgramBase(), 0},
+                            .count = {dim_x, dim_y, dim_z},
+                        };
+                        scheduler.RecordCrumb(crumb, std::forward<decltype(fn)>(fn));
+                    } else {
+                        scheduler.Record(std::forward<decltype(fn)>(fn));
+                    }
+                };
+
+                if (!need_push_desc) {
+                    record_fn([layout, fast_push, pipe, need_bind, dim_x, dim_y,
+                               dim_z](vk::CommandBuffer cmdbuf) {
+                        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u,
+                                             sizeof(fast_push), &fast_push);
+                        if (need_bind) {
+                            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,
+                                                pipe->Handle());
+                        }
+                        cmdbuf.dispatch(dim_x, dim_y, dim_z);
+                    });
+                } else if (!scheduler.IsRecordingDeferred()) {
+                    const std::span<const vk::WriteDescriptorSet> writes_span{
+                        vk_scratch.writes.data(), active_writes};
+                    record_fn([&](vk::CommandBuffer cmdbuf) {
+                        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u,
+                                             sizeof(fast_push), &fast_push);
+                        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
+                                                    writes_span);
+                        if (need_bind) {
+                            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,
+                                                pipe->Handle());
+                        }
+                        cmdbuf.dispatch(dim_x, dim_y, dim_z);
+                    });
+                } else {
+                    const std::span<const vk::DescriptorBufferInfo> buf_span{
+                        vk_scratch.buf_infos.data(), active_writes};
+                    const std::span<const vk::WriteDescriptorSet> w_span{
+                        vk_scratch.writes.data(), active_writes};
+                    scheduler.ReserveRecordData(w_span.size_bytes() + buf_span.size_bytes() +
+                                                128u);
+                    const auto recorded = scheduler.RecordData(w_span);
+                    const auto rec_bufs = scheduler.RecordData(buf_span);
+                    auto mut_writes = std::span{
+                        const_cast<vk::WriteDescriptorSet*>(recorded.data()), recorded.size()};
+                    for (u32 i = 0; i < mut_writes.size(); ++i) {
+                        mut_writes[i].pBufferInfo = rec_bufs.data() + i;
+                    }
+                    record_fn([layout, fast_push, recorded, pipe, need_bind, dim_x, dim_y,
+                               dim_z](vk::CommandBuffer cmdbuf) {
+                        cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u,
+                                             sizeof(fast_push), &fast_push);
+                        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
+                                                    recorded);
+                        if (need_bind) {
+                            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,
+                                                pipe->Handle());
+                        }
+                        cmdbuf.dispatch(dim_x, dim_y, dim_z);
+                    });
+                }
+                direct_cache.NoteRecordSerial(scheduler.RecordSerial());
+            } else {
+                direct_cache.InvalidateStreamState();
+                const std::span<const vk::DescriptorBufferInfo> buf_span{
+                    vk_scratch.buf_infos.data(), active_writes};
+                const std::span<const vk::WriteDescriptorSet> w_span{
+                    vk_scratch.writes.data(), active_writes};
+                scheduler.ReserveRecordData(w_span.size_bytes() + buf_span.size_bytes() + 128u);
+                const auto recorded = scheduler.RecordData(w_span);
+                const auto rec_bufs = scheduler.RecordData(buf_span);
+                auto mut_writes = std::span{
+                    const_cast<vk::WriteDescriptorSet*>(recorded.data()), recorded.size()};
+                for (u32 i = 0; i < mut_writes.size(); ++i) {
+                    mut_writes[i].pBufferInfo = rec_bufs.data() + i;
+                }
+                scheduler.Record([layout, fast_push, recorded, pipe, dim_x, dim_y,
+                                  dim_z](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u,
+                                         sizeof(fast_push), &fast_push);
+                    if (!recorded.empty()) {
+                        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
+                                                    recorded);
+                    }
+                    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
+                    cmdbuf.dispatch(dim_x, dim_y, dim_z);
+                });
+            }
+            prelude_cap_fb.reset();
+
+            const auto t_fb_rst0 = stats_on ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+            if (stats_on) {
+                ComputeCacheStats::Get().ns_record.fetch_add(
+                    u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t_fb_rst0 -
+                                                                             t_fb_rec0)
+                            .count()),
+                    std::memory_order_relaxed);
+            }
+
+            static const u64 log_barriers_after_fb = [] {
+                const char* env = bb_env("BB_BARRIER_LOG_AFTER");
+                return env ? std::strtoull(env, nullptr, 16) : 0ull;
+            }();
+            if (log_barriers_after_fb != 0 && cs.pgm_hash == log_barriers_after_fb) [[unlikely]] {
+                Runtime::tls_log_next_flush = true;
+            }
+            if (auto* profiler = GpuProfiler::Get()) {
+                static const bool split = bb_env_on("BB_GPU_PROFILE_SPLIT") != 0;
+                if (split) {
+                    profiler->Mark(cs.pgm_hash ^ 0xAF7Eull, [&] {
+                        return fmt::format("after dispatch cs {:016x}", cs.pgm_hash);
+                    });
+                }
+            }
+
+            // Zero-allocation ResetBindings: register coalesced buffer accesses over the active
+            // prefix 0..coalesced_bound_count and reset scratch counters in O(1).
+            if (!skip_barriers_fb && !prelude_fb) {
+                for (u32 i = 0; i < scratch.coalesced_bound_count; ++i) {
+                    const auto& b = scratch.coalesced_bound_buffers[i];
+                    const auto write_flag =
+                        b.is_written ? vk::AccessFlagBits2::eShaderWrite
+                                     : vk::AccessFlagBits2::eNone;
+                    if (b.buffer_ptr == nullptr) {
+                        runtime.AccessGlobal(vk::PipelineStageFlagBits2::eComputeShader,
+                                             vk::AccessFlagBits2::eShaderRead | write_flag);
+                        if (b.is_written && !writes_known) {
+                            buffer_cache.DropWriteShadows();
+                        }
+                    } else if (b.guest != 0) {
+                        runtime.AccessGuestBuffer(
+                            static_cast<const VideoCore::Buffer*>(b.buffer_ptr), b.offset,
+                            b.size, vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead | write_flag, b.guest);
+                    } else {
+                        runtime.AccessBuffer(
+                            static_cast<const VideoCore::Buffer*>(b.buffer_ptr), b.offset,
+                            b.size, vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead | write_flag);
+                    }
+                }
+            }
+            scratch.ResetActivePrefix();
+
+            if (!direct_compute_on || direct_cache.ShouldKickRecording()) {
+                if (stats_on) {
+                    ComputeCacheStats::Get().kicks.fetch_add(1, std::memory_order_relaxed);
+                }
+                scheduler.KickRecording();
+            }
+            if (stats_on) {
+                const auto t_end = std::chrono::steady_clock::now();
+                auto& st = ComputeCacheStats::Get();
+                st.ns_reset.fetch_add(
+                    u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_fb_rst0)
+                            .count()),
+                    std::memory_order_relaxed);
+                st.ns_total.fetch_add(
+                    u64(std::chrono::duration_cast<std::chrono::nanoseconds>(t_end -
+                                                                             t_rec_start)
+                            .count()),
+                    std::memory_order_relaxed);
+                st.MaybeReport();
+            }
+            return;
+        }
+    }
+
     const auto t_bind0 = stats_on ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
     const bool bound = cache_hit ? true : BindResources(pipeline, ctx);
@@ -1958,13 +3411,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
-    const Breadcrumbs::Crumb crumb{
-        .kind = Breadcrumbs::Kind::Dispatch,
-        .hash = {cs.pgm_hash, 0},
-        .program = {cs.ProgramBase(), 0},
-        .count = {dim_x, dim_y, dim_z},
-    };
     const Pipeline* const pipe = pipeline; // its handle taken where recorded
+    const auto make_dispatch_crumb = [&]() -> Breadcrumbs::Crumb {
+        return Breadcrumbs::Crumb{
+            .kind = Breadcrumbs::Kind::Dispatch,
+            .hash = {cs.pgm_hash, 0},
+            .program = {cs.ProgramBase(), 0},
+            .count = {dim_x, dim_y, dim_z},
+        };
+    };
     const u32 live_write_count =
         deferred_hit_descriptors ? hit_entry->write_count : u32(ctx.set_writes.size());
     const bool single_lambda_ok =
@@ -1978,28 +3433,41 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         if (stats_on) ComputeCacheStats::Get().single_lambda.fetch_add(1, std::memory_order_relaxed);
         const vk::PipelineLayout layout = pipe->GetLayout();
         const u64 set0_hash =
-            cached_set0_hash != 0 ? cached_set0_hash : HashLiveSet0Writes(layout, ctx.set_writes);
+            cached_set0_hash != 0
+                ? cached_set0_hash
+                : ((fast_bind_on && bypass_cache) ? 0ull
+                                                  : HashLiveSet0Writes(layout, ctx.set_writes));
         const auto rec_plan =
-            set0_hash != 0
+            (set0_hash != 0 || fast_bind_on)
                 ? direct_cache.PlanStreamRecord(
                       scheduler.CurrentTick(), scheduler.RenderPassSerial(),
                       scheduler.CommandBufferEpoch(), scheduler.RecordSerial(),
                       reinterpret_cast<std::uintptr_t>(pipe),
                       std::bit_cast<u64>(VkPipelineLayout(layout)), set0_hash)
                 : DirectCompute::ComputeStreamRecordPlan{true, true};
-        if (set0_hash == 0) {
+        if (set0_hash == 0 && !fast_bind_on) {
             direct_cache.InvalidateStreamState();
         }
         const Shader::PushData push = ctx.push_data;
         const bool need_bind = rec_plan.need_bind_pipeline;
         const bool need_push_desc = rec_plan.need_push_descriptors && live_write_count != 0;
+        const bool emit_crumb =
+            Breadcrumbs::Enabled() &&
+            (!fast_bind_on || Breadcrumbs::DrawCrumbsEnabled() || need_bind);
+        auto record_dispatch = [&](auto&& fn) {
+            if (emit_crumb) {
+                scheduler.RecordCrumb(make_dispatch_crumb(), std::forward<decltype(fn)>(fn));
+            } else {
+                scheduler.Record(std::forward<decltype(fn)>(fn));
+            }
+        };
         if (stats_on) {
             if (!need_bind) ComputeCacheStats::Get().skip_bind_pipe.fetch_add(1, std::memory_order_relaxed);
             if (!need_push_desc) ComputeCacheStats::Get().skip_push_desc.fetch_add(1, std::memory_order_relaxed);
         }
         if (!need_push_desc) {
-            scheduler.RecordCrumb(crumb, [layout, push, pipe, need_bind, dim_x, dim_y,
-                                          dim_z](vk::CommandBuffer cmdbuf) {
+            record_dispatch([layout, push, pipe, need_bind, dim_x, dim_y,
+                             dim_z](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push),
                                      &push);
                 if (need_bind) {
@@ -2013,7 +3481,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 deferred_hit_descriptors = false;
             }
             const auto& writes_ref = ctx.set_writes;
-            scheduler.RecordCrumb(crumb, [&](vk::CommandBuffer cmdbuf) {
+            record_dispatch([&](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push),
                                      &push);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes_ref);
@@ -2067,8 +3535,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
             const auto recorded = scheduler.RecordData(
                 std::span<const vk::WriteDescriptorSet>{tmp_writes.data(), entry.write_count});
-            scheduler.RecordCrumb(crumb, [layout, push, recorded, pipe, need_bind, dim_x, dim_y,
-                                          dim_z](vk::CommandBuffer cmdbuf) {
+            record_dispatch([layout, push, recorded, pipe, need_bind, dim_x, dim_y,
+                             dim_z](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push),
                                      &push);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, recorded);
@@ -2108,8 +3576,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     }
                 }
             }
-            scheduler.RecordCrumb(crumb, [layout, push, recorded, pipe, need_bind, dim_x, dim_y,
-                                          dim_z](vk::CommandBuffer cmdbuf) {
+            record_dispatch([layout, push, recorded, pipe, need_bind, dim_x, dim_y,
+                             dim_z](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0u, sizeof(push),
                                      &push);
                 cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, recorded);
@@ -2119,7 +3587,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 cmdbuf.dispatch(dim_x, dim_y, dim_z);
             });
         }
-        if (set0_hash != 0) {
+        if (set0_hash != 0 || fast_bind_on) {
             direct_cache.NoteRecordSerial(scheduler.RecordSerial());
         }
     } else {
@@ -2136,10 +3604,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         if (split_verify) {
             CheckDrawSplit(ctx);
         }
-        scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
-            cmdbuf.dispatch(dim_x, dim_y, dim_z);
-        });
+        if (Breadcrumbs::Enabled()) {
+            scheduler.RecordCrumb(make_dispatch_crumb(), [=](vk::CommandBuffer cmdbuf) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
+                cmdbuf.dispatch(dim_x, dim_y, dim_z);
+            });
+        } else {
+            scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe->Handle());
+                cmdbuf.dispatch(dim_x, dim_y, dim_z);
+            });
+        }
     }
     prelude_capture.reset();
     const auto t_rst0 = stats_on ? std::chrono::steady_clock::now()
@@ -2222,7 +3697,122 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const bool stats_on = ComputeCacheStats::Enabled();
     const auto t_pipe0 = stats_on ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    const ComputePipeline* pipeline = nullptr;
+    if (DirectCompute::ComputeFastBindEnabled()) {
+        auto& direct_cache = DirectCompute::ComputeDispatchCache::For(this);
+        const auto& cs_regs = CsRegs();
+        const VAddr pgm_addr = cs_regs.Address<VAddr>();
+        if (pgm_addr != 0) {
+            SkipCensus::SetReason(SkipCensus::Reason::None);
+            if (Shader::DrawSharpsEnabled()) {
+                Shader::CurrentDrawSharps().Reset();
+            }
+            std::array<u32, 2> settings_words{};
+            static_assert(sizeof(cs_regs.settings) == sizeof(settings_words));
+            std::memcpy(settings_words.data(), &cs_regs.settings, sizeof(settings_words));
+            const DirectCompute::RepeatComputeProgramKey rkey{
+                .pgm_addr = pgm_addr,
+                .settings_words = settings_words,
+                .resource_limits = cs_regs.resource_limits,
+                .num_thread_x = cs_regs.num_thread_x.full,
+                .num_thread_y = cs_regs.num_thread_y.full,
+                .num_thread_z = cs_regs.num_thread_z.full,
+                .v2_on = ShaderV2::Enabled() && ShaderV2::ComputeEnabled(),
+                .paged_active = VideoCore::BufferCache::LayerPagedActive(),
+                .pipeline_cache_epoch = pipeline_cache.ComputeMemoEpoch(),
+            };
+            DirectCompute::RepeatComputeProgramCallbacks rcb{};
+            rcb.user = this;
+            rcb.sync_and_is_mapped = [](void* u, VAddr addr, u64 bytes) noexcept -> bool {
+                auto* self = static_cast<Rasterizer*>(u);
+                self->SyncProgramWrites(addr, bytes);
+                return bytes <= 0xFFFFFFFFull &&
+                       V2BindTables::QueryIsMappedFast(addr, static_cast<u32>(bytes));
+            };
+            rcb.verify_code_hash = [](void*, VAddr addr, u64 bytes,
+                                      u64 expected) noexcept -> bool {
+                return XXH3_64bits(reinterpret_cast<const void*>(addr),
+                                   static_cast<std::size_t>(bytes)) == expected;
+            };
+            rcb.is_mapped = &QueryMappedFastAdapter;
+            rcb.is_paged = &ShaderV2Compute::IsComputeSharpPaged;
+            if (const auto* hit = direct_cache.RepeatProgramMemo().Lookup(
+                    rkey, std::span<const u32>{cs_regs.user_data}, rcb)) {
+                pipeline = static_cast<const ComputePipeline*>(hit->pipeline_ptr);
+                auto* info = static_cast<Shader::Info*>(hit->mutable_info_ptr);
+                if (info != nullptr) {
+                    const auto flat_ud = info->FlatUserData();
+                    const bool ud_changed =
+                        flat_ud.size() < cs_regs.user_data.size() ||
+                        std::memcmp(flat_ud.data(), cs_regs.user_data.data(),
+                                    cs_regs.user_data.size() * sizeof(u32)) != 0;
+                    info->pgm_base = pgm_addr;
+                    info->user_data = cs_regs.user_data;
+                    if (ud_changed || flat_ud.empty() ||
+                        info->srt_info.walker_func != nullptr ||
+                        Shader::flat_buf_replay != nullptr ||
+                        Shader::flat_buf_provider != nullptr) {
+                        info->RefreshFlatBuf();
+                    }
+                }
+                if (stats_on) {
+                    ComputeCacheStats::Get().repeat_pipe_hits.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+            } else {
+                pipeline = pipeline_cache.GetComputePipeline();
+                if (pipeline != nullptr && pipeline->V2Stages() != 0) {
+                    const auto code = Gcn::GetParams(cs_regs).code;
+                    const u64 code_bytes = code.size_bytes();
+                    if (!code.empty() && code_bytes <= 0xFFFFFFFFull &&
+                        V2BindTables::QueryIsMappedFast(pgm_addr,
+                                                        static_cast<u32>(code_bytes))) {
+                        auto& mutable_info = const_cast<Shader::Info&>(
+                            pipeline->GetStage(Shader::SwStage::Compute));
+                        const bool legacy_memo =
+                            ShaderV2Compute::CanMemoizeCompute(mutable_info, code);
+                        DirectCompute::ComputeSpecWitnessDesc witness{};
+                        u64 witness_hash = 0;
+                        bool use_witness = false;
+                        if (!legacy_memo && DirectCompute::ComputeMemoAllEnabled()) {
+                            const auto v2_descs =
+                                pipeline->V2Descriptors(u32(Shader::SwStage::Compute));
+                            if (ShaderV2Compute::BuildComputeSpecWitness(mutable_info, v2_descs,
+                                                                         witness) &&
+                                DirectCompute::EvaluateComputeSpecWitness(
+                                    witness, std::span<const u32>{cs_regs.user_data},
+                                    mutable_info.pgm_hash, rkey.paged_active, witness_hash,
+                                    &QueryMappedFastAdapter,
+                                    &ShaderV2Compute::IsComputeSharpPaged)) {
+                                use_witness = true;
+                            }
+                        }
+                        if (legacy_memo || use_witness) {
+                            DirectCompute::RepeatComputeProgramEntry rentry{};
+                            rentry.key = rkey;
+                            rentry.code_dwords = static_cast<u32>(code.size());
+                            rentry.code_hash =
+                                XXH3_64bits(code.data(), static_cast<std::size_t>(code_bytes));
+                            rentry.code_stamp =
+                                DirectCompute::ComputeCodeEpochStamp(pgm_addr, code_bytes);
+                            rentry.pgm_hash = mutable_info.pgm_hash;
+                            rentry.has_spec_witness = use_witness;
+                            rentry.spec_witness_hash = witness_hash;
+                            rentry.spec_witness = witness;
+                            rentry.pipeline_ptr = pipeline;
+                            rentry.mutable_info_ptr = &mutable_info;
+                            rentry.valid = true;
+                            direct_cache.RepeatProgramMemo().Store(rentry);
+                        }
+                    }
+                }
+            }
+        } else {
+            pipeline = pipeline_cache.GetComputePipeline();
+        }
+    } else {
+        pipeline = pipeline_cache.GetComputePipeline();
+    }
     if (stats_on) {
         auto& st = ComputeCacheStats::Get();
         st.get_pipeline_ns.fetch_add(

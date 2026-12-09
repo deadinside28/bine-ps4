@@ -27,6 +27,8 @@
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
 #include "common/alignment.h"
+#include "memory/chunk_epoch.h"
+#include "render/compute_dispatch_cache.h"
 #include "common/hash.h"
 #include "gcn/formats.h"
 #include "gcn/regs_shader.h"
@@ -933,6 +935,7 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
         return out.AddDirectWord(u8(d.source[w]), mask);
     };
 
+    u32 v2_formatted_buffers = 0;
     for (const auto& d : descriptors) {
         if (d.nested_mask != 0) {
             out.Clear();
@@ -941,6 +944,7 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
         switch (d.kind) {
         case ShaderV2::DescriptorKind::StorageBuffer:
             if ((d.usage & u16(GcnV2::Plan::UsageFormatted)) != 0) {
+                ++v2_formatted_buffers;
                 if (!add_desc_word(d, 2) || !add_desc_word(d, 3)) {
                     out.Clear();
                     return false;
@@ -1000,14 +1004,17 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
         }
     }
     // If the old Info marks formatted buffers that came from an SRT walker outside V2 plan
-    // descriptors, decline witness-based memoization when descriptors are empty.
-    if (descriptors.empty()) {
-        for (const auto& b : info.buffers) {
-            if (b.is_formatted && !b.IsSpecial()) {
-                out.Clear();
-                return false;
-            }
+    // descriptors, decline witness-based memoization so FormatSalt never diverges.
+    u32 info_formatted_buffers = 0;
+    for (const auto& b : info.buffers) {
+        if (b.is_formatted && !b.IsSpecial()) {
+            ++info_formatted_buffers;
         }
+    }
+    if ((descriptors.empty() && info_formatted_buffers != 0) ||
+        (info.srt_info.walker_func != nullptr && info_formatted_buffers > v2_formatted_buffers)) {
+        out.Clear();
+        return false;
     }
     out.supported = true;
     return true;
@@ -1335,20 +1342,52 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     // goes through PushData::buf_offsets, exactly as the old BindGuestBuffer and the v2 draw
     // binder (v2_bind_buffer.cpp) do; the module adds it back (spirv_memory.cpp
     // NodeBufferOffset).
+    const bool fast_bind_on = DirectCompute::ComputeFastBindEnabled();
     std::array<u32, 8> sharp_dwords{};
     bool readable = true;
-    if (resource.table_mask != 0) {
-        // A V# in a guest constant table: read the dwords through the user-data pointer, the
-        // way the old path's SRT walker read them (the draw binder resolves the same words).
-        readable = V2BindTables::Resolve(resource, flat, sharp_dwords);
-    } else {
-        for (u32 i = 0; i < resource.dwords; ++i) {
-            if (resource.source[i] == ShaderV2::DescriptorBinding::FlatNone) {
-                sharp_dwords[i] = resource.immediate[i];
-            } else if (resource.source[i] < flat.size()) {
-                sharp_dwords[i] = flat[resource.source[i]];
-            } else {
-                readable = false;
+    bool fast_resolved = false;
+    if (fast_bind_on && resource.dwords == 4u && resource.nested_mask == 0u) {
+        if (resource.table_mask == 0u &&
+            resource.source[0] != ShaderV2::DescriptorBinding::FlatNone &&
+            resource.source[1] == resource.source[0] + 1u &&
+            resource.source[2] == resource.source[0] + 2u &&
+            resource.source[3] == resource.source[0] + 3u &&
+            resource.source[0] + 3u < flat.size()) {
+            std::memcpy(sharp_dwords.data(), &flat[resource.source[0]], 4u * sizeof(u32));
+            fast_resolved = true;
+        } else if ((resource.table_mask & 0x0Fu) == 0x0Fu && resource.source[0] < 15u &&
+                   resource.source[0] + 1u < flat.size() &&
+                   resource.source[1] == resource.source[0] &&
+                   resource.source[2] == resource.source[0] &&
+                   resource.source[3] == resource.source[0] &&
+                   resource.table_offset[1] == resource.table_offset[0] + 4u &&
+                   resource.table_offset[2] == resource.table_offset[0] + 8u &&
+                   resource.table_offset[3] == resource.table_offset[0] + 12u) {
+            const u32 root = resource.source[0];
+            const VAddr tbl_base =
+                (VAddr(flat[root]) | (VAddr(flat[root + 1u]) << 32)) & 0xFFFFFFFFFFFFull;
+            const u32 off = resource.table_offset[0];
+            if (tbl_base != 0 && V2BindTables::QueryIsMappedFast(tbl_base + off, 16u)) {
+                std::memcpy(sharp_dwords.data(), reinterpret_cast<const void*>(tbl_base + off),
+                            4u * sizeof(u32));
+                fast_resolved = true;
+            }
+        }
+    }
+    if (!fast_resolved) {
+        if (resource.table_mask != 0) {
+            // A V# in a guest constant table: read the dwords through the user-data pointer, the
+            // way the old path's SRT walker read them (the draw binder resolves the same words).
+            readable = V2BindTables::Resolve(resource, flat, sharp_dwords);
+        } else {
+            for (u32 i = 0; i < resource.dwords; ++i) {
+                if (resource.source[i] == ShaderV2::DescriptorBinding::FlatNone) {
+                    sharp_dwords[i] = resource.immediate[i];
+                } else if (resource.source[i] < flat.size()) {
+                    sharp_dwords[i] = flat[resource.source[i]];
+                } else {
+                    readable = false;
+                }
             }
         }
     }
@@ -1419,6 +1458,82 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     if (readable && base != 0 && sharp.GetSize() != 0) {
         guest_size = memory->ClampRangeSize(base, sharp.GetSize());
         if (guest_size != 0) {
+            const bool use_buf_memo =
+                fast_bind_on && !is_texel && copy_control.buffer == nullptr &&
+                (!VideoCore::BufferCache::PoolConcurrent() || !DrawPipe::InPassWorker());
+            DirectCompute::ComputeDispatchCache* direct_cache_ptr = nullptr;
+            u64 memo_gen = 0;
+            u64 memo_tick = 0;
+            u32 memo_sec = 0;
+            if (use_buf_memo) {
+                buffer_cache.PrepareBindingLookups();
+                direct_cache_ptr = &DirectCompute::ComputeDispatchCache::For(this);
+                memo_gen = buffer_cache.BindingGeneration();
+                memo_tick = scheduler.CurrentTick();
+                memo_sec = BbStats::coarse_second.load(std::memory_order_relaxed);
+                static const bool write_shadows_env = bb_env("BB_WRITE_SHADOWS") != nullptr;
+                DirectCompute::ComputeBufferMemoPredicates preds{};
+                preds.user = this;
+                preds.allow_write_ready_ro_reuse =
+                    !write_shadows_env && !BbToggle::Experiment(512);
+                preds.stamp_holds = [](void*, u64 stamp, VAddr a, u64 sz) noexcept -> bool {
+                    return BbMem::ChunkEpoch::StampHolds(stamp, a, sz);
+                };
+                preds.is_gpu_modified = [](void* u, VAddr a, u64 sz) noexcept -> bool {
+                    return static_cast<Rasterizer*>(u)->buffer_cache.IsRegionGpuModified(a, sz);
+                };
+                preds.is_mirrored = [](void*, VAddr a, u64 sz) noexcept -> bool {
+                    return VideoCore::BufferCache::LayerMirrored(a, sz);
+                };
+                preds.has_mirror_gpu_modified = [](void* u, VAddr a, u64 sz) noexcept -> bool {
+                    return static_cast<Rasterizer*>(u)
+                        ->buffer_cache.HasMirrorGpuModifiedInRange(a, sz);
+                };
+                preds.touch_stream = [](void* u, u64 off, u32 sz, u64 lap,
+                                        u64 tk) noexcept -> bool {
+                    return static_cast<Rasterizer*>(u)
+                        ->buffer_cache.GetStreamBuffer()
+                        .Touch(off, sz, lap, tk);
+                };
+                if (const auto* hit = direct_cache_ptr->BufferMemo().Lookup(
+                        base, guest_size, written, writable_on, memo_gen, memo_tick, memo_sec,
+                        preds)) {
+                    const bool offset_fits = resource.offset_index < Shader::NUM_BUFFERS;
+                    if (hit->bound_adjust == 0 || offset_fits) {
+                        const auto* memo_buf =
+                            static_cast<const VideoCore::Buffer*>(hit->buffer_ptr);
+                        if (written) {
+                            buffer_cache.NoteVsharpWritableDirect(base, guest_size);
+                            buffer_cache.NoteBoundBufferRead(memo_buf, base, u32(guest_size));
+                            if (count_classes) {
+                                VsharpInPlace::NoteClassOutcome(
+                                    VsharpInPlace::ClassKind::Writable, true, false);
+                            }
+                            texture_cache.InvalidateMemoryFromGPU(base, guest_size);
+                        } else if (!hit->is_stream) {
+                            buffer_cache.NoteBoundBufferRead(memo_buf, base, u32(guest_size));
+                        }
+                        if (offset_fits) {
+                            ctx.push_data.AddOffset(resource.offset_index, hit->bound_adjust);
+                        }
+                        buffer_infos.emplace_back(
+                            vk::Buffer{std::bit_cast<VkBuffer>(hit->vk_buffer)},
+                            hit->bound_offset, hit->bound_range);
+                        ctx.bound_buffers.emplace_back(memo_buf, hit->raw_offset,
+                                                       u32(guest_size), written, base);
+                        if (!ctx.needs_barrier) {
+                            ctx.needs_barrier = runtime.IsBufferAccessed(
+                                memo_buf, hit->raw_offset, guest_size, written);
+                        }
+                        set_writes[set_write_index++] =
+                            MakeComputeStorageWrite(resource.binding, &buffer_infos.back());
+                        return;
+                    }
+                }
+            }
+            const auto pre_stamp = (!written && use_buf_memo)
+                                       ? BbMem::ChunkEpoch::CaptureStamp(base, guest_size)
+                                       : BbMem::ChunkEpoch::Stamp{};
             if (written && writable_on) {
                 std::tie(bound, bound_offset) =
                     VsharpBind::BindWritableInPlace(buffer_cache, base, guest_size, is_texel);
@@ -1493,6 +1608,62 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
                 bound_offset = offset_aligned;
                 bound_size =
                     std::min<u64>(guest_size + bound_adjust, bound->SizeBytes() - bound_offset);
+                if (use_buf_memo && direct_cache_ptr != nullptr) {
+                    auto& stream_buf = buffer_cache.GetStreamBuffer();
+                    const bool is_stream = (bound == &stream_buf);
+                    if (written) {
+                        if (writable_on && !is_stream && bound->is_chunk_buffer &&
+                            !VideoCore::BufferCache::LayerMirrored(base, guest_size) &&
+                            buffer_cache.IsReadBindingReusable(bound, base, guest_size)) {
+                            DirectCompute::ComputeBufferMemoEntry me{};
+                            me.guest_addr = base;
+                            me.guest_size = guest_size;
+                            me.buffer_ptr = bound;
+                            me.vk_buffer = std::bit_cast<u64>(VkBuffer(bound->Handle()));
+                            me.bound_offset = bound_offset;
+                            me.bound_range = bound_size;
+                            me.raw_offset = guest_offset;
+                            me.bda = bound->BufferDeviceAddress() + guest_offset;
+                            me.binding_gen = memo_gen;
+                            me.tick = memo_tick;
+                            me.coarse_second = memo_sec;
+                            me.bound_adjust = static_cast<u8>(bound_adjust);
+                            me.is_in_place = true;
+                            me.is_stream = false;
+                            me.write_ready = true;
+                            me.valid = true;
+                            direct_cache_ptr->BufferMemo().Store(me);
+                        } else {
+                            direct_cache_ptr->BufferMemo().InvalidateRange(base, guest_size);
+                        }
+                    } else if (buffer_cache.IsReadBindingReusable(bound, base, guest_size)) {
+                        const u64 fin_stamp = pre_stamp.Finalize(base, guest_size);
+                        DirectCompute::ComputeBufferMemoEntry me{};
+                        me.guest_addr = base;
+                        me.guest_size = guest_size;
+                        me.buffer_ptr = bound;
+                        me.vk_buffer = std::bit_cast<u64>(VkBuffer(bound->Handle()));
+                        me.bound_offset = bound_offset;
+                        me.bound_range = bound_size;
+                        me.raw_offset = guest_offset;
+                        me.bda = bound->BufferDeviceAddress() + guest_offset;
+                        me.binding_gen = memo_gen;
+                        me.epoch_stamp = fin_stamp;
+                        me.tick = memo_tick;
+                        me.stream_lap = is_stream ? stream_buf.Lap() : 0ull;
+                        me.coarse_second = memo_sec;
+                        me.bound_adjust = static_cast<u8>(bound_adjust);
+                        me.epoch_uses_global =
+                            (fin_stamp & BbMem::ChunkEpoch::GlobalFlag) != 0ull;
+                        me.is_in_place = bound->is_chunk_buffer;
+                        me.is_stream = is_stream;
+                        me.write_ready = false;
+                        me.valid = true;
+                        direct_cache_ptr->BufferMemo().Store(me);
+                    } else {
+                        direct_cache_ptr->BufferMemo().InvalidateRange(base, guest_size);
+                    }
+                }
             }
         }
     }

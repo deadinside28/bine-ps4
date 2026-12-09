@@ -305,6 +305,9 @@ public:
     }
 
     const ComputePipeline* GetComputePipeline();
+    [[nodiscard]] u64 ComputeMemoEpoch() const noexcept {
+        return compute_memo_epoch_.load(std::memory_order_acquire);
+    }
 
     /// Registers a packet carried to the recording thread (before it clears them): what the
     /// remembered selection compares (pipeline_select_memo.h).
@@ -707,7 +710,9 @@ private:
     std::array<std::array<ComputeMemoEntry, ComputeMemoWays>, ComputeMemoSets> compute_memo{};
     Program* last_compute_program = nullptr;
     std::span<const u32> last_compute_code{};
+    std::atomic<u64> compute_memo_epoch_{1};
     void InvalidateComputeMemo() noexcept {
+        compute_memo_epoch_.fetch_add(1, std::memory_order_acq_rel);
         for (auto& set : compute_memo) {
             for (auto& e : set) {
                 e.valid = false;
