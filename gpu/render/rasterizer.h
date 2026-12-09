@@ -1544,6 +1544,7 @@ private:
         /// mirror generation still match, and otherwise walks the descriptors as before.
         Vulkan::V2Ready::IndexBlock ready_index{};
         Vulkan::V2Ready::AuxIndexBlock ready_aux_index{};
+        bool is_indirect = false;
         Vulkan::V2Ready::ReservedFlatRow ready_flat_row{};
         /// BB_V2_GPU_FLAT_PREP: the compact row this draw reads (a compute dispatch or a host
         /// row); disabled keeps the pushed-block path.

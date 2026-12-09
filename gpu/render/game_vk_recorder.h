@@ -53,6 +53,168 @@ enum class Mode : u8 { Off, On, Verify };
 [[nodiscard]] bool HwVfetchEnabled() noexcept;
 [[nodiscard]] bool HwVfetchTwinEnabled() noexcept;
 [[nodiscard]] bool IndirectSpanEnabled() noexcept;
+[[nodiscard]] bool MultiDrawEnabled() noexcept;
+[[nodiscard]] u32 MaxMultiDrawBatchSize() noexcept;
+
+/// Per-span VK_EXT_multi_draw coalescer (stored inside heap-allocated GameThreadCtx::Build,
+/// 0 bytes in PT_TLS, fixed inline arrays with zero per-draw heap allocations).
+struct MultiDrawCoalescer {
+    static constexpr u32 kMaxBatch = 128u;
+
+    struct DrawParams {
+        vk::Pipeline pipeline{};
+        vk::PipelineLayout layout{};
+        u32 draw_id_offset = 0;
+        bool indexed = false;
+        vk::Buffer index_buffer{};
+        u64 index_offset = 0;
+        vk::IndexType index_type = vk::IndexType::eUint16;
+        u32 count = 0;
+        u32 instances = 0;
+        u32 first_index = 0;
+        u32 first_vertex = 0;
+        u32 first_instance = 0;
+        u32 row = 0;
+    };
+
+    struct Stats {
+        u64 batches = 0;
+        u64 draws = 0;
+        u64 saved_cmds = 0;
+    };
+
+    bool active = false;
+    u32 count = 0;
+    u32 base_row = 0;
+    vk::Pipeline pipeline{};
+    vk::PipelineLayout layout{};
+    u32 draw_id_offset = 0;
+    bool indexed = false;
+    vk::Buffer index_buffer{};
+    u64 index_offset = 0;
+    vk::IndexType index_type = vk::IndexType::eUint16;
+    u32 instances = 0;
+    u32 first_instance = 0;
+    std::array<vk::MultiDrawIndexedInfoEXT, kMaxBatch> indexed_infos{};
+    std::array<vk::MultiDrawInfoEXT, kMaxBatch> direct_infos{};
+
+    void Reset() noexcept {
+        active = false;
+        count = 0;
+    }
+
+    [[nodiscard]] bool HasPending() const noexcept {
+        return active && count != 0u;
+    }
+
+    [[nodiscard]] bool CanAppend(const DrawParams& d, u32 max_batch) const noexcept {
+        if (!active || count == 0u) {
+            return false;
+        }
+        const u32 eff_cap = std::min<u32>(max_batch, kMaxBatch);
+        if (eff_cap < 2u || count >= eff_cap) {
+            return false;
+        }
+        if (pipeline != d.pipeline || layout != d.layout ||
+            draw_id_offset != d.draw_id_offset || indexed != d.indexed ||
+            instances != d.instances || first_instance != d.first_instance) {
+            return false;
+        }
+        if (d.row == Shader::AbiV2::ReadyCompactNoRow ||
+            base_row == Shader::AbiV2::ReadyCompactNoRow ||
+            d.row != base_row + count) {
+            return false;
+        }
+        if (indexed && (index_buffer != d.index_buffer ||
+                        index_offset != d.index_offset ||
+                        index_type != d.index_type)) {
+            return false;
+        }
+        return true;
+    }
+
+    template <typename Sink>
+    void Flush(Sink&& sink, u32& last_emitted_draw_id, bool dedup_draw_id,
+               Stats* out_stats = nullptr) {
+        if (!active || count == 0u) {
+            Reset();
+            return;
+        }
+        const u32 emit_count = count;
+        const u32 emit_base_row = base_row;
+        const vk::PipelineLayout emit_layout = layout;
+        const u32 emit_offset = draw_id_offset;
+        const bool emit_indexed = indexed;
+        const u32 emit_instances = instances;
+        const u32 emit_first_instance = first_instance;
+        active = false;
+        count = 0;
+
+        if (!dedup_draw_id || last_emitted_draw_id != emit_base_row) {
+            sink.PushDrawId(emit_layout, emit_offset, emit_base_row);
+            last_emitted_draw_id = emit_base_row;
+        }
+        if (emit_count == 1u) {
+            if (emit_indexed) {
+                const auto& info = indexed_infos[0];
+                sink.DrawIndexed(info.indexCount, emit_instances, info.firstIndex,
+                                 info.vertexOffset, emit_first_instance);
+            } else {
+                const auto& info = direct_infos[0];
+                sink.Draw(info.vertexCount, emit_instances, info.firstVertex,
+                          emit_first_instance);
+            }
+            return;
+        }
+        if (emit_indexed) {
+            sink.DrawMultiIndexed(emit_count, indexed_infos.data(), emit_instances,
+                                  emit_first_instance);
+        } else {
+            sink.DrawMulti(emit_count, direct_infos.data(), emit_instances,
+                           emit_first_instance);
+        }
+        if (out_stats != nullptr) {
+            out_stats->batches += 1u;
+            out_stats->draws += emit_count;
+            out_stats->saved_cmds += (emit_count - 1u);
+        }
+    }
+
+    template <typename Sink>
+    void AppendOrFlush(const DrawParams& d, u32 max_batch, Sink&& sink,
+                       u32& last_emitted_draw_id, bool dedup_draw_id,
+                       Stats* out_stats = nullptr) {
+        if (!CanAppend(d, max_batch)) {
+            Flush(sink, last_emitted_draw_id, dedup_draw_id, out_stats);
+            active = true;
+            count = 0u;
+            base_row = d.row;
+            pipeline = d.pipeline;
+            layout = d.layout;
+            draw_id_offset = d.draw_id_offset;
+            indexed = d.indexed;
+            index_buffer = d.index_buffer;
+            index_offset = d.index_offset;
+            index_type = d.index_type;
+            instances = d.instances;
+            first_instance = d.first_instance;
+        }
+        if (d.indexed) {
+            auto& dst = indexed_infos[count];
+            dst.firstIndex = d.first_index;
+            dst.indexCount = d.count;
+            dst.vertexOffset = static_cast<s32>(d.first_vertex);
+        } else {
+            auto& dst = direct_infos[count];
+            dst.firstVertex = d.first_vertex;
+            dst.vertexCount = d.count;
+        }
+        ++count;
+        if (std::min<u32>(max_batch, kMaxBatch) < 2u) {
+            Flush(sink, last_emitted_draw_id, dedup_draw_id, out_stats);
+        }
+    }
+};
 
 /// Creates the per-thread context registry, the directory and the prep arena. Called by the
 /// rasterizer once V2Ready (and its compute prep) is up; a no-op while the mode is off.

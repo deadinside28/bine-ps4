@@ -13,6 +13,7 @@
 
 #include "common/types.h"
 #include "textures/types.h"
+#include "shader/v2/spirv/spirv.h"
 #include "vulkan/vk_common.h"
 
 namespace VideoCore {
@@ -150,14 +151,24 @@ void SetFlatRootsUsableForTest(int override_usable) noexcept;
 struct GpuFlatPrepUsableFlag {
     bool usable = false;
     bool pass_params_bda = false;
+    bool multi_draw = false;
+    bool multi_draw_override = false;
+
+    [[nodiscard]] bool MultiDrawActive() const noexcept {
+        if (!usable) {
+            return false;
+        }
+        return multi_draw_override ? multi_draw : GcnV2::Spirv::MultiDrawDefaultActive();
+    }
 
     constexpr operator bool() const noexcept { return usable; }
     explicit constexpr operator int() const noexcept { return usable ? 1 : 0; }
-    explicit constexpr operator u64() const noexcept {
+    explicit operator u64() const noexcept {
         if (!usable) {
             return 0ull;
         }
-        return 1ull | (pass_params_bda ? (1ull << 16) : 0ull);
+        return 1ull | (pass_params_bda ? (1ull << 16) : 0ull) |
+               (MultiDrawActive() ? (1ull << 24) : 0ull);
     }
 };
 

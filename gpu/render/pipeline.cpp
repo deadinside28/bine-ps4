@@ -64,7 +64,8 @@ vk::ShaderStageFlagBits StageBit(Shader::SwStage stage) {
 Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorHeap& desc_heap_,
                    const Shader::Profile& profile_, bool is_compute_)
     : instance{instance_}, scheduler{scheduler_}, profile{profile_}, desc_heap{desc_heap_},
-      is_compute{is_compute_} {}
+      is_compute{is_compute_},
+      ready_compiled_multi_draw{!is_compute_ && GcnV2::Spirv::MultiDrawDefaultActive()} {}
 
 // A deferred compile's worker ends before the pipelines do (PipelineCache::compiler is joined
 // first); a compile dropped at exit leaves the pipeline empty.

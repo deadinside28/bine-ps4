@@ -909,6 +909,18 @@ if (_bine_ps4_full_engine)
     target_link_libraries(task3-draw-fast-inline-push-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME task3-draw-fast-inline-push-test COMMAND task3-draw-fast-inline-push-test)
 
+    add_executable(d1-multidraw-test
+        tests/test_d1_multidraw.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(d1-multidraw-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(d1-multidraw-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(d1-multidraw-test PRIVATE bbgpu Threads::Threads
+        $<$<TARGET_EXISTS:SPIRV-Tools-static>:SPIRV-Tools-static>
+        $<$<TARGET_EXISTS:SPIRV-Tools>:SPIRV-Tools>)
+    add_test(NAME d1-multidraw-test COMMAND d1-multidraw-test)
+
     add_executable(v2-ready-dgpu-coherence-test
         tests/test_v2_ready_dgpu_coherence.cpp
         tests/test_gpu_runtime_stubs.cpp)

@@ -529,10 +529,11 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
                   Shader::SwStage::TessellationControl);
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
+            const bool forward_ready_row = SupportsReadyMultiDraw();
             sdata.tcs = GcnV2::Spirv::EmitAuxTessShader(
                 is_quad_list ? GcnV2::Spirv::AuxTessKind::QuadListTCS
                              : GcnV2::Spirv::AuxTessKind::RectListTCS,
-                fs_info);
+                fs_info, forward_ready_row);
         }
         add_stage(vk::ShaderStageFlagBits::eTessellationControl, CompileSPV(sdata.tcs, device));
     }
@@ -541,9 +542,9 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
                   Shader::SwStage::TessellationEval);
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
-            sdata.tes =
-                GcnV2::Spirv::EmitAuxTessShader(GcnV2::Spirv::AuxTessKind::PassthroughTES,
-                                                fs_info);
+            const bool forward_ready_row = SupportsReadyMultiDraw();
+            sdata.tes = GcnV2::Spirv::EmitAuxTessShader(
+                GcnV2::Spirv::AuxTessKind::PassthroughTES, fs_info, forward_ready_row);
         }
         add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, CompileSPV(sdata.tes, device));
     }

@@ -267,6 +267,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
 
     ScaleToTarget(pipeline, ctx);
+    ctx.is_indirect = true;
     BeginDraw(pipeline, render_state, is_indexed, true, ctx);
     if (!scheduler.SecondaryAborted() && GameVkDirect::Enabled() && pipeline->UsesReady()) {
         const auto& regs = Regs();

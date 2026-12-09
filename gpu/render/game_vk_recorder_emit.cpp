@@ -97,6 +97,7 @@ void RefreshSessionFlags(GameThreadCtx& c, const PassEnv& e) noexcept {
     if (SeedDirtyPagesEnabled()) f |= GameThreadCtx::kSessSeedDirtyPages;
     if (ReadVbMirrorsEnabled()) f |= GameThreadCtx::kSessReadVbMirrors;
     if (DirtyFastPathEnabled()) f |= GameThreadCtx::kSessDirtyFastPath;
+    if (MultiDrawEnabled()) f |= GameThreadCtx::kSessMultiDraw;
     c.session_flags = f;
     c.session_flags_frame = e.frame;
     c.session_flags_inv_epoch = inv_key;
@@ -763,6 +764,7 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
                     ctx.build.has_last_write_masks = false;
                     ctx.build.has_last_index = false;
                     ctx.build.last_emitted_draw_id = ~0u;
+                    ctx.build.multi_draw.Reset();
                     if (bs_vbib_fast) {
                         ctx.build.has_last_vertex_input = false;
                         ctx.build.last_vb_count = 0;
@@ -854,6 +856,7 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
     // emit its bindings even if the previous secondary ended with the same ones.
     ctx.build.has_last_index = false;
     ctx.build.last_emitted_draw_id = ~0u;
+    ctx.build.multi_draw.Reset();
     if (bs_vbib_fast) {
         ctx.build.has_last_vertex_input = false;
         ctx.build.last_vb_count = 0;
@@ -1017,6 +1020,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     const bool sess_read_vb_mirrors =
         sess_pack ? ((sess_flags & GameThreadCtx::kSessReadVbMirrors) != 0ull)
                   : ReadVbMirrorsEnabled();
+    const bool sess_multi_draw =
+        sess_pack ? ((sess_flags & GameThreadCtx::kSessMultiDraw) != 0ull)
+                  : MultiDrawEnabled();
     const bool sess_dirty_fastpath =
         sess_pack ? ((sess_flags & GameThreadCtx::kSessDirtyFastPath) != 0ull)
                   : DirtyFastPathEnabled();
@@ -2681,7 +2687,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
 
     const Pipeline* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
     bool reuse_direct_row = false;
-    if (fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open && ctx.build.cmdbuf &&
+    if (!sess_multi_draw && fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open &&
+        ctx.build.cmdbuf &&
         sess_direct_bindless && sess_host_prep && sess_host_prep_v2 && !pub->multistage &&
         !sess_verify && !ShaderV2::ReadyGpuFlatPrepVerify() && sess_pre_dispatch &&
         g_buffer_cache != nullptr && active_host_indices->CanHostPrep(sess_host_prep_v2) &&
@@ -3942,8 +3949,14 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             [&](const SpanOcclusionEventRecord& rec) {
                 ctx.build.occ_recorded_events.push_back(rec);
             },
-            [&](u32 begin_slot) { cmd.beginQuery(qpool, begin_slot, qflags); },
-            [&](u32 end_slot) { cmd.endQuery(qpool, end_slot); });
+            [&](u32 begin_slot) {
+                FlushPendingMultiDraw(ctx.build);
+                cmd.beginQuery(qpool, begin_slot, qflags);
+            },
+            [&](u32 end_slot) {
+                FlushPendingMultiDraw(ctx.build);
+                cmd.endQuery(qpool, end_slot);
+            });
         if (!occ_ok) {
             CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
             return reject_fate(ZeroAbInlineReason::RecOther);
@@ -3952,11 +3965,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     {
         const RecordProfScope bine_vk_calls{ctx, RecordProf::VkCalls};
         if (ctx.build.last_pipeline != handle) {
+            FlushPendingMultiDraw(ctx.build);
             cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
             ctx.build.last_pipeline = handle;
         }
         if (!skip_open_span_cpass &&
             std::memcmp(&cur_cpass, &ctx.build.last_cpass, sizeof(cur_cpass)) != 0) {
+            FlushPendingMultiDraw(ctx.build);
             if (sess_pass_bda) {
                 u32 pass_slot = 0;
                 u64 pass_bda = 0;
@@ -3980,6 +3995,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
         if (sess_dyn_diff) {
             if (!ctx.build.dyn_state.valid || ctx.build.last_dynamic_hash != dynamic_hash) {
+                FlushPendingMultiDraw(ctx.build);
                 EmitDynamicStateDiff(cmd, *effective, effective_scale.data(), env.caps,
                                      live_write_masks.data(), emit_empty_vi, ctx.build.dyn_state);
                 ctx.build.last_dynamic_hash = dynamic_hash;
@@ -3991,6 +4007,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     (!ctx.build.dyn_state.has_write_masks ||
                      std::memcmp(ctx.build.dyn_state.write_masks.data(), live_write_masks.data(),
                                  sizeof(ctx.build.dyn_state.write_masks)) != 0)) {
+                    FlushPendingMultiDraw(ctx.build);
                     cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, live_write_masks.data());
                     ctx.build.dyn_state.write_masks = live_write_masks;
                     ctx.build.dyn_state.has_write_masks = true;
@@ -3998,6 +4015,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 if (emit_empty_vi && env.caps.dynamic_vertex_input &&
                     ctx.build.dyn_state.vertex_input_mode !=
                         EmittedDynamicState::VertexInputMode::Empty) {
+                    FlushPendingMultiDraw(ctx.build);
                     cmd.setVertexInputEXT({}, {});
                     ctx.build.dyn_state.vertex_input_mode =
                         EmittedDynamicState::VertexInputMode::Empty;
@@ -4005,6 +4023,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 }
             }
         } else if (ctx.build.last_dynamic_hash != dynamic_hash) {
+            FlushPendingMultiDraw(ctx.build);
             EmitDynamicState(cmd, *effective, effective_scale.data(), env.caps,
                              live_write_masks.data(), emit_empty_vi);
             ctx.build.last_dynamic_hash = dynamic_hash;
@@ -4019,11 +4038,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 (!ctx.build.has_last_write_masks ||
                  std::memcmp(ctx.build.last_write_masks.data(), live_write_masks.data(),
                              sizeof(ctx.build.last_write_masks)) != 0)) {
+                FlushPendingMultiDraw(ctx.build);
                 cmd.setColorWriteMaskEXT(0, Gcn::NUM_COLOR_BUFFERS, live_write_masks.data());
                 ctx.build.last_write_masks = live_write_masks;
                 ctx.build.has_last_write_masks = true;
             }
             if (emit_empty_vi && ctx.build.has_last_vertex_input && env.caps.dynamic_vertex_input) {
+                FlushPendingMultiDraw(ctx.build);
                 cmd.setVertexInputEXT({}, {});
                 ctx.build.has_last_vertex_input = false;
                 ctx.build.has_last_resolved_hw_vb = false;
@@ -4038,6 +4059,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     : (!ctx.build.has_last_vertex_input ||
                        ctx.build.last_vertex_input_hash != vi_hash);
             if (need_hw_vi) {
+                FlushPendingMultiDraw(ctx.build);
                 cmd.setVertexInputEXT(hw_vi.count, hw_vi.bindings.data(), hw_vi.count,
                                       hw_vi.attrs.data());
                 ctx.build.last_vertex_input_hash = vi_hash;
@@ -4060,6 +4082,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 }
             }
             if (!vb_same) {
+                FlushPendingMultiDraw(ctx.build);
                 cmd.bindVertexBuffers2(0, hw_vi.count, hw_vb_buffers.data(), hw_vb_offsets.data(),
                                        hw_vb_sizes.data(), nullptr);
                 std::copy_n(hw_vb_buffers.data(), hw_vi.count, ctx.build.last_vb_buffers.data());
@@ -4134,47 +4157,88 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         } else if (!use_hw_vi && !is_pulled_shader) {
             ctx.build.has_last_resolved_hw_vb = false;
         }
-        if (!sess_dirty_fastpath || ctx.build.last_emitted_draw_id != row) {
-            const u32 draw_id_offset = sess_pass_bda
-                                           ? Shader::AbiV2::ReadyInlineCompactDrawIdOffset
-                                           : Shader::AbiV2::ReadyCompactDrawIdOffset;
-            cmd.pushConstants(layout, AllGraphicsStageBits, draw_id_offset, sizeof(u32), &row);
-            ctx.build.last_emitted_draw_id = row;
-        }
         if (indexed) {
             if (!sess_prep_reuse || !ctx.build.has_last_index ||
                 ctx.build.last_index_buffer != index.buffer ||
                 ctx.build.last_index_offset != index.offset ||
                 ctx.build.last_index_type != index.type) {
+                FlushPendingMultiDraw(ctx.build);
                 cmd.bindIndexBuffer(index.buffer, index.offset, index.type);
                 ctx.build.last_index_buffer = index.buffer;
                 ctx.build.last_index_offset = index.offset;
                 ctx.build.last_index_type = index.type;
                 ctx.build.has_last_index = true;
             }
-            if (is_indirect) {
-                if (ind_cnt_buf) {
-                    cmd.drawIndexedIndirectCount(ind_args_buf, ind_args_off, ind_cnt_buf,
-                                                 ind_cnt_off, indirect_spec->max_count,
-                                                 indirect_spec->stride);
-                } else {
-                    cmd.drawIndexedIndirect(ind_args_buf, ind_args_off, indirect_spec->max_count,
-                                            indirect_spec->stride);
-                }
-            } else {
-                cmd.drawIndexed(count, instances, index.first_index, s32(first_vertex),
-                                first_instance);
-            }
-        } else if (is_indirect) {
-            if (ind_cnt_buf) {
-                cmd.drawIndirectCount(ind_args_buf, ind_args_off, ind_cnt_buf, ind_cnt_off,
-                                      indirect_spec->max_count, indirect_spec->stride);
-            } else {
-                cmd.drawIndirect(ind_args_buf, ind_args_off, indirect_spec->max_count,
-                                 indirect_spec->stride);
+        }
+        const u32 draw_id_offset = sess_pass_bda
+                                       ? Shader::AbiV2::ReadyInlineCompactDrawIdOffset
+                                       : Shader::AbiV2::ReadyCompactDrawIdOffset;
+        const bool pipe_supports_md =
+            !pub->multistage && pre_draw_pipeline != nullptr &&
+            pre_draw_pipeline->SupportsReadyMultiDraw();
+        ctx.build.multi_draw_dedup_draw_id = sess_dirty_fastpath;
+        if (sess_multi_draw && !is_indirect && pipe_supports_md) {
+            const u32 md_cap = MaxMultiDrawBatchSize();
+            MultiDrawCoalescer::DrawParams md_draw{};
+            md_draw.pipeline = handle;
+            md_draw.layout = layout;
+            md_draw.draw_id_offset = draw_id_offset;
+            md_draw.indexed = indexed;
+            md_draw.index_buffer = indexed ? index.buffer : vk::Buffer{};
+            md_draw.index_offset = indexed ? index.offset : 0ull;
+            md_draw.index_type = indexed ? index.type : vk::IndexType::eUint16;
+            md_draw.count = count;
+            md_draw.instances = instances;
+            md_draw.first_index = indexed ? index.first_index : 0u;
+            md_draw.first_vertex = first_vertex;
+            md_draw.first_instance = first_instance;
+            md_draw.row = row;
+            MultiDrawCoalescer::Stats md_stats{};
+            ctx.build.multi_draw.AppendOrFlush(md_draw, md_cap, VkCmdMultiDrawSink{cmd},
+                                               ctx.build.last_emitted_draw_id,
+                                               sess_dirty_fastpath, &md_stats);
+            if (md_stats.batches != 0u) {
+                g_count.multidraw_batches.fetch_add(md_stats.batches, std::memory_order_relaxed);
+                g_count.multidraw_draws.fetch_add(md_stats.draws, std::memory_order_relaxed);
+                g_count.multidraw_saved_cmds.fetch_add(md_stats.saved_cmds,
+                                                       std::memory_order_relaxed);
             }
         } else {
-            cmd.draw(count, instances, first_vertex, first_instance);
+            FlushPendingMultiDraw(ctx.build);
+            const u32 push_row =
+                (is_indirect && pipe_supports_md && row != Shader::AbiV2::ReadyCompactNoRow)
+                    ? (row | GcnV2::Spirv::ReadyMultiDrawPinnedRowBit)
+                    : row;
+            if (!sess_dirty_fastpath || ctx.build.last_emitted_draw_id != push_row) {
+                cmd.pushConstants(layout, AllGraphicsStageBits, draw_id_offset, sizeof(u32),
+                                  &push_row);
+                ctx.build.last_emitted_draw_id = push_row;
+            }
+            if (indexed) {
+                if (is_indirect) {
+                    if (ind_cnt_buf) {
+                        cmd.drawIndexedIndirectCount(ind_args_buf, ind_args_off, ind_cnt_buf,
+                                                     ind_cnt_off, indirect_spec->max_count,
+                                                     indirect_spec->stride);
+                    } else {
+                        cmd.drawIndexedIndirect(ind_args_buf, ind_args_off,
+                                                indirect_spec->max_count, indirect_spec->stride);
+                    }
+                } else {
+                    cmd.drawIndexed(count, instances, index.first_index, s32(first_vertex),
+                                    first_instance);
+                }
+            } else if (is_indirect) {
+                if (ind_cnt_buf) {
+                    cmd.drawIndirectCount(ind_args_buf, ind_args_off, ind_cnt_buf, ind_cnt_off,
+                                          indirect_spec->max_count, indirect_spec->stride);
+                } else {
+                    cmd.drawIndirect(ind_args_buf, ind_args_off, indirect_spec->max_count,
+                                     indirect_spec->stride);
+                }
+            } else {
+                cmd.draw(count, instances, first_vertex, first_instance);
+            }
         }
     }
 
