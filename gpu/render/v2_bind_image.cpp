@@ -634,11 +634,12 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // (old-path buffer indices) keeps the old lookup, unless BB_V2_PLAN_RING made stage A index it
     // by the plan descriptor as well. Left null for the BB_GNM object diagnostics (they read the
     // sharp words) and when stage A made no entries for this stage.
-    std::array<const RingBinding*, V2RootRingBase> ring_by_desc{};
+    std::array<const RingBinding*, V2RootRingBase> ring_by_desc;
     const RingBinding* const* ring_by_desc_ptr = nullptr;
     if (ring_stage != nullptr &&
         (stage.buffers.empty() || ring_stage->indexed_by_v2_desc) &&
         !BbGnmObjects::Enabled()) {
+        ring_by_desc.fill(nullptr);
         for (u32 i = 0; i < ring_stage->count; ++i) {
             const RingBinding& binding = ring_stage->bindings[i];
             if (binding.index >= ring_by_desc.size()) {
