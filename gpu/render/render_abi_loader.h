@@ -26,8 +26,9 @@
 namespace Vulkan::RenderAbi {
 
 [[nodiscard]] inline const BineGpuRenderApi* ResolveRenderApiSlow() noexcept {
-    BineGpuRenderGetApiFn getter = &bine_gpu_render_get_api;
+    BineGpuRenderGetApiFn getter = nullptr;
 #if !defined(_WIN32)
+    getter = &bine_gpu_render_get_api;
     if (getter == nullptr) {
         getter = reinterpret_cast<BineGpuRenderGetApiFn>(
             ::dlsym(RTLD_DEFAULT, BINE_GPU_RENDER_ENTRY_SYMBOL));
@@ -43,17 +44,15 @@ namespace Vulkan::RenderAbi {
         }
     }
 #else
-    if (getter == nullptr) {
-        HMODULE mod = ::GetModuleHandleA("bine_core.dll");
-        if (mod == nullptr) {
-            const char* env_path = std::getenv("BINE_CORE_LIB_PATH");
-            mod = ::LoadLibraryA(
-                (env_path != nullptr && env_path[0] != '\0') ? env_path : "bine_core.dll");
-        }
-        if (mod != nullptr) {
-            getter = reinterpret_cast<BineGpuRenderGetApiFn>(
-                reinterpret_cast<void*>(::GetProcAddress(mod, BINE_GPU_RENDER_ENTRY_SYMBOL)));
-        }
+    HMODULE mod = ::GetModuleHandleA("bine_core.dll");
+    if (mod == nullptr) {
+        const char* env_path = std::getenv("BINE_CORE_LIB_PATH");
+        mod = ::LoadLibraryA(
+            (env_path != nullptr && env_path[0] != '\0') ? env_path : "bine_core.dll");
+    }
+    if (mod != nullptr) {
+        getter = reinterpret_cast<BineGpuRenderGetApiFn>(
+            reinterpret_cast<void*>(::GetProcAddress(mod, BINE_GPU_RENDER_ENTRY_SYMBOL)));
     }
 #endif
     const BineGpuRenderApi* api = (getter != nullptr) ? getter() : nullptr;

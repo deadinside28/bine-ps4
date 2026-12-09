@@ -101,8 +101,7 @@ bool Initialize(const Instance& instance) {
 bool Available() {
     const BineGpuBindlessSharedState* st = SharedState();
     return st != nullptr &&
-           std::atomic_ref<const uint32_t>(const_cast<const uint32_t&>(st->available))
-                   .load(std::memory_order_acquire) != 0u;
+           std::atomic_ref<const uint32_t>(st->available).load(std::memory_order_acquire) != 0u;
 }
 
 vk::DescriptorSetLayout Layout() {
@@ -174,18 +173,16 @@ void ReleaseSampler(vk::Sampler sampler) {
 
 u64 ReleaseEpoch() noexcept {
     const BineGpuBindlessSharedState* st = SharedState();
-    return st != nullptr
-               ? std::atomic_ref<const uint64_t>(const_cast<const uint64_t&>(st->release_epoch))
-                     .load(std::memory_order_relaxed)
-               : 1ull;
+    return st != nullptr ? std::atomic_ref<const uint64_t>(st->release_epoch)
+                               .load(std::memory_order_relaxed)
+                         : 1ull;
 }
 
 u64 TableResetEpoch() noexcept {
     const BineGpuBindlessSharedState* st = SharedState();
-    return st != nullptr
-               ? std::atomic_ref<const uint64_t>(const_cast<const uint64_t&>(st->table_reset_epoch))
-                     .load(std::memory_order_relaxed)
-               : 1ull;
+    return st != nullptr ? std::atomic_ref<const uint64_t>(st->table_reset_epoch)
+                               .load(std::memory_order_relaxed)
+                         : 1ull;
 }
 
 void NotifyTick(u64 tick) {
@@ -216,11 +213,9 @@ void PollGpu(Scheduler& scheduler) {
     }
     const u64 target = submitted - 1;
     const BineGpuBindlessSharedState* st = SharedState();
-    const u64 known =
-        st != nullptr
-            ? std::atomic_ref<const uint64_t>(const_cast<const uint64_t&>(st->gpu_tick))
-                  .load(std::memory_order_relaxed)
-            : 0ull;
+    const u64 known = st != nullptr ? std::atomic_ref<const uint64_t>(st->gpu_tick)
+                                          .load(std::memory_order_relaxed)
+                                    : 0ull;
     if (known >= target || !scheduler.IsFree(known + 1)) {
         return;
     }

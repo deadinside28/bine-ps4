@@ -612,9 +612,9 @@ static inline void bine_gpu_game_secondaries_counters_init(BineGpuGameSecondarie
 typedef struct BINE_ALIGNAS(64) BineGpuBreadcrumbsSharedState {
     uint32_t struct_size;
     uint32_t abi_version;
-    volatile uint32_t enabled;
-    volatile uint32_t draw_crumbs_enabled;
-    volatile uint32_t internal_crumbs_enabled;
+    uint32_t enabled;
+    uint32_t draw_crumbs_enabled;
+    uint32_t internal_crumbs_enabled;
     uint32_t reserved[11];
 } BineGpuBreadcrumbsSharedState;
 
@@ -774,14 +774,14 @@ static inline void bine_gpu_crumb_init(BineGpuCrumb *c) {
 typedef struct BINE_ALIGNAS(64) BineGpuBindlessSharedState {
     uint32_t struct_size;
     uint32_t abi_version;
-    volatile uint32_t available;
-    volatile uint32_t ready_tick_wanted;
+    uint32_t available;
+    uint32_t ready_tick_wanted;
     BineGpuVkDescriptorSetLayout layout;
     BineGpuVkDescriptorSet set;
-    volatile uint64_t release_epoch;
-    volatile uint64_t table_reset_epoch;
-    volatile uint64_t tick;
-    volatile uint64_t gpu_tick;
+    uint64_t release_epoch;
+    uint64_t table_reset_epoch;
+    uint64_t tick;
+    uint64_t gpu_tick;
 } BineGpuBindlessSharedState;
 
 BINE_STATIC_ASSERT(sizeof(BineGpuBindlessSharedState) == 64u,
