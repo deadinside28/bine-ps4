@@ -21,8 +21,22 @@ fi
 [[ -f out/bb-probe && -f out/gpu/libbbgpu.so && -f out/bb-gpu-capabilities && -f out/build-id ]] ||
     { echo 'Build first: bash build.sh' >&2; exit 1; }
 # FSR 4 (v07) models are local assets (ignored by git) that release AppImages carry.
-compgen -G 'fsr4_shaders/*.spv' > /dev/null ||
-    { echo 'No FSR 4 (v07) model shaders (fsr4_shaders/*.spv): run tools/fetch_fsr4_assets.sh first' >&2; exit 1; }
+# Nix builtins.path does not dereference symlinks outside the source tree, so if fsr4_shaders is
+# missing or is a symlink, copy the local assets from BINE_FSR4_SHADERS_DIR or sibling checkouts.
+if [[ -L fsr4_shaders ]] || ! compgen -G 'fsr4_shaders/*.spv' > /dev/null; then
+    fsr4_src=
+    for cand in "${BINE_FSR4_SHADERS_DIR:-}" "$PWD/../bine/fsr4_shaders" "$PWD/../../bine/fsr4_shaders" "$HOME/Games/bine/fsr4_shaders"; do
+        if [[ -n $cand && -d $cand ]] && compgen -G "$cand/*.spv" > /dev/null; then
+            fsr4_src=$cand
+            break
+        fi
+    done
+    [[ -n $fsr4_src ]] ||
+        { echo 'No FSR 4 (v07) model shaders (fsr4_shaders/*.spv): run tools/fetch_fsr4_assets.sh first' >&2; exit 1; }
+    rm -rf fsr4_shaders
+    mkdir -p fsr4_shaders
+    cp -rL "$fsr4_src"/. fsr4_shaders/
+fi
 root=$PWD
 # The three repositories' licences and the vendored components' texts, staged outside the Nix
 # source tree and passed to packaging/default.nix. bine and bine-sdk are read from the installed
