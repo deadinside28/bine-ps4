@@ -940,6 +940,16 @@ if (_bine_ps4_full_engine)
     target_include_directories(shader-scanner-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(shader-scanner-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME shader-scanner-test COMMAND shader-scanner-test)
+
+    add_executable(upscale-adapter-test
+        tests/test_upscale_adapter.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(upscale-adapter-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(upscale-adapter-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(upscale-adapter-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME upscale-adapter-test COMMAND upscale-adapter-test)
 endif()
 
 add_executable(task1-sys-sync-zerocp-test

@@ -29,12 +29,14 @@
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "render/bindless.h"
+#include "render/game_vk_recorder.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
 #include "render/vk_frame_capture.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_submit_sync.h"
+#include "render/worker_command_stream.h"
 #include "shim/bb_env.h"
 #include "shim/bine_host_bridge.h"
 #include "textures/texture_cache.h"
@@ -1131,7 +1133,17 @@ void CameraMotion::PrintState(int frame) const {
 }
 
 void CameraMotion::OnConstants(const float* data) {
-    if (!Enabled() || !data || side_pass) return;
+    if (!Enabled() || !data) return;
+    // Scene constants: far plane 3000, 1/far, and the render size.
+    if (data[0] != 3000.0f || data[4] < 64.0f || data[5] < 64.0f ||
+        std::abs(data[1] * data[0] - 1.0f) > 1e-3f) {
+        return;
+    }
+    legacy_seen = true;
+    if ((pass_has_camera && !pass_universal) || side_pass) {
+        return;
+    }
+    pass_universal = false;
     static const bool frame_log = bb_env("BB_CAMERA_FRAME_LOG") != nullptr;
     if (frame_log) {
         std::printf("Camera frame %llu:",
@@ -1142,25 +1154,20 @@ void CameraMotion::OnConstants(const float* data) {
         }
         std::printf("\n");
     }
-    // Bloodborne 864-byte scene camera UBO signature: 3x4 view at [0..11], 3x4 inv_view at [12..23],
-    // 4x4 projection at [24..39] or viewport dimensions.
-    V2Camera::Camera parsed{};
-    if (!V2Camera::FromViewAndProjection(data, data + 24, parsed)) {
-        return;
-    }
-    legacy_seen = true;
+    std::memcpy(pass_camera.view.data(), data + 8, 12 * sizeof(float));
+    std::memcpy(pass_camera.inv_view.data(), data + 180, 12 * sizeof(float));
     static const bool own_inverse = [] {
         const char* env = bb_env("BB_CAMERA_INVERSE");
         return env && std::strcmp(env, "own") == 0;
     }();
-    const auto computed_inverse = CameraMatrices::InverseAffine(parsed.view);
+    const auto computed_inverse = CameraMatrices::InverseAffine(pass_camera.view);
     float inverse_gap = 0.0f;
     for (int i = 0; i < 12; ++i) {
-        inverse_gap = std::max(inverse_gap, std::abs(computed_inverse[i] - parsed.inv_view[i]));
+        inverse_gap = std::max(inverse_gap, std::abs(computed_inverse[i] - pass_camera.inv_view[i]));
     }
-    const auto game_inverse = parsed.inv_view;
+    const auto game_inverse = pass_camera.inv_view;
     if (own_inverse != BbToggle::Disabled(BbToggle::CameraOwnInverse)) {
-        parsed.inv_view = computed_inverse;
+        pass_camera.inv_view = computed_inverse;
     }
     static const bool camera_log = bb_env("BB_CAMERA_LOG") != nullptr;
     if (camera_log) {
@@ -1183,31 +1190,50 @@ void CameraMotion::OnConstants(const float* data) {
                     : (std::strcmp(env, "up") == 0 ? -1.0f
                                                    : (std::strcmp(env, "down") == 0 ? 1.0f : 0.0f));
     }();
-    if (forced_y != 0.0f) {
-        parsed.proj[1] = forced_y * std::abs(parsed.proj[1]);
+    const float y_sign = (forced_y != 0.0f ? forced_y : gbuffer_y_sign) *
+                         (BbToggle::Disabled(BbToggle::CameraYFlip) ? -1.0f : 1.0f);
+    pass_camera.proj = {data[52] * gbuffer_x_sign, data[57] * y_sign, data[62], data[63]};
+    {
+        static int last_sign = 0;
+        const int sign = (data[57] < 0.0f ? -2 : 2) + (gbuffer_y_sign < 0.0f ? -1 : 1);
+        if (sign != last_sign) {
+            last_sign = sign;
+            std::printf("Camera motion: projection x %.4f y %.4f z %.6f %.6f, G-buffer viewport y "
+                        "%s: screen y follows view %s\n",
+                        data[52], data[57], data[62], data[63],
+                        gbuffer_y_sign < 0.0f ? "flipped" : "not flipped",
+                        pass_camera.proj[1] < 0.0f ? "-y" : "+y");
+        }
     }
-    pass_camera = {parsed.view, parsed.inv_view, parsed.proj, true};
+    pass_camera.valid = pass_camera.proj[0] != 0.0f && pass_camera.proj[1] != 0.0f;
+    const std::array<u32, 2> size{u32(data[4]), u32(data[5])};
+    if (size != render_size) {
+        std::printf("Camera motion: scene render size %ux%u\n", size[0], size[1]);
+        render_size = size;
+    }
     pass_has_camera = true;
-    pass_universal = false;
-    if (data[48] > 64.0f && data[48] <= 8192.0f && data[49] > 64.0f && data[49] <= 8192.0f) {
-        render_size = {u32(std::lround(data[48])), u32(std::lround(data[49]))};
-    }
+    frame_has_camera = true;
 }
 
 void CameraMotion::OnUniversalCamera(const V2Camera::Camera& cam) {
     if (!Enabled() || !cam.valid || side_pass) return;
     const auto mode = V2Camera::GetMode();
     if (mode == V2Camera::Mode::Off) return;
+    const float y_sign = gbuffer_y_sign * (BbToggle::Disabled(BbToggle::CameraYFlip) ? -1.0f : 1.0f);
+    Camera signed_cam{cam.view, cam.inv_view, cam.proj, true};
+    signed_cam.proj[0] *= gbuffer_x_sign;
+    signed_cam.proj[1] *= y_sign;
     if (mode == V2Camera::Mode::Verify) {
         if (!verify_pass_has) {
             verify_pass = cam;
             verify_pass_has = true;
         }
-        if (legacy_seen) return;
+        return;
     }
     if (pass_has_camera) return;
-    pass_camera = {cam.view, cam.inv_view, cam.proj, true};
+    pass_camera = signed_cam;
     pass_has_camera = true;
+    frame_has_camera = true;
     pass_universal = true;
 }
 
@@ -1264,8 +1290,6 @@ void CameraMotion::CommitFrameCamera() {
     if (!pass_has_camera || !pass_camera.valid) return;
     previous = current;
     current = pass_camera;
-    current.proj[0] *= gbuffer_x_sign;
-    current.proj[1] *= gbuffer_y_sign;
     frame_has_camera = true;
 
     const float pos[3] = {current.inv_view[3], current.inv_view[7], current.inv_view[11]};
@@ -1586,7 +1610,7 @@ SceneTargets::SceneTargets(const Instance& inst, Scheduler& sched, Runtime& rt,
     : SceneTargets(inst, sched, rt, [&tc](VideoCore::ImageId id, u64 uid) -> VideoCore::Image* {
           if (!id) return nullptr;
           auto& im = tc.GetImage(id);
-          return im.image_uid == uid ? &im : nullptr;
+          return (uid == 0 || im.image_uid == uid) ? &im : nullptr;
       }) {}
 
 SceneTargets::SceneTargets(const Instance& inst, Scheduler& sched, Runtime& rt, Lookup lk)
@@ -1611,7 +1635,19 @@ void SceneTargets::SyncCachedState() noexcept {
 
 bool SceneTargets::SetSize(SceneResolution::Size next) {
     if (!backend_) return false;
+    if (next == size) return false;
+    ResolveAll();
     const bool changed = Api()->scene_targets_set_size(backend_, next.width, next.height) != 0;
+    if (changed) {
+        uid_to_id_.clear();
+        static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
+        if (taa_resize_fix) {
+            VideoCore::BumpImageStateEpoch();
+            V2Ready::BumpImageRebindGeneration();
+            GameVkDirect::InvalidateScenePassEnv();
+            GameVkDirect::ClearPrimaryPassSignatureDirectory();
+        }
+    }
     SyncCachedState();
     return changed;
 }
@@ -1668,11 +1704,9 @@ bool SceneTargets::Tracks(u64 image_uid) const {
 
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
                                               const VideoCore::ImageViewInfo& info) {
+    if (!backend_) return {};
     auto* img = lookup(id, 0);
-    if (!img) {
-        for (u64 uid = 0; uid == 0; ++uid) {}
-    }
-    // Lookup by id via texture cache lambda: pass expected uid if known
+    if (!img) return {};
     VideoCore::Image& native_img = *img;
     uid_to_id_[native_img.image_uid] = id;
     const auto nd = PackNativeImage(native_img);
@@ -1706,7 +1740,10 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
 SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id, const VideoCore::ImageViewInfo& info,
                                         vk::PipelineStageFlags2 dst_stages,
                                         vk::AccessFlags2 dst_access) {
-    VideoCore::Image& native_img = *lookup(id, 0);
+    if (!backend_) return {};
+    auto* img = lookup(id, 0);
+    if (!img) return {};
+    VideoCore::Image& native_img = *img;
     uid_to_id_[native_img.image_uid] = id;
     const auto nd = PackNativeImage(native_img);
     const auto vd = PackSceneView(info);
@@ -1729,7 +1766,7 @@ SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id, const VideoCore::
                         shader_res ? vk::AccessFlagBits2::eShaderRead
                                    : vk::AccessFlagBits2::eTransferRead);
         runtime.FlushBarriers();
-        Api()->scene_targets_record_copy(backend_, &nd, info.range.base.level, 0);
+        Api()->scene_targets_record_copy(backend_, &nd, 0, 0);
         copying = false;
         Api()->scene_targets_read(backend_, &nd, ps.width, ps.height, &vd,
                                   static_cast<uint64_t>(dst_stages),

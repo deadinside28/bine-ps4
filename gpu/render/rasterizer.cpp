@@ -1518,11 +1518,11 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             ctx.push_data.motion_param = 0;
         }
         PrepareRenderState(pipeline, ctx);
+        NoteUpscalerSpan(span, ctx);
+        state = BeginRendering(pipeline, ctx);
         if (GameVkDirect::UpscalerEnabled()) {
             CaptureSceneCameraConstants(*pipeline);
         }
-        NoteUpscalerSpan(span, ctx);
-        state = BeginRendering(pipeline, ctx);
         if ((__atomic_load_n(&frame_fast_flags_, __ATOMIC_RELAXED) & kRasterFastInfTaaActive) != 0u &&
             inf_taa_fsr != nullptr && !inf_taa_fsr->Active()) {
             RefreshFrameFastFlags();
