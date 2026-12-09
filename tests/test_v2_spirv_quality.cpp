@@ -928,24 +928,47 @@ int main() {
         ready.flat_roots = true;
         ready.tsharp_index = true;
 
+        auto has_op_name = [](std::span<const u32> spv_words, std::string_view name) {
+            for (size_t i = 5; i < spv_words.size();) {
+                const u32 wc = spv_words[i] >> 16;
+                const u16 op = u16(spv_words[i] & 0xFFFFu);
+                if (wc == 0 || i + wc > spv_words.size()) {
+                    break;
+                }
+                if (op == u16(spv::Op::OpName) && wc >= 3) {
+                    const char* s = reinterpret_cast<const char*>(&spv_words[i + 2]);
+                    if (std::string_view(s) == name) {
+                        return true;
+                    }
+                }
+                i += wc;
+            }
+            return false;
+        };
+
         {
-            ScopedEnv bda_env{"BB_PASS_PARAMS_BDA", "1"};
+            ready.SetPassParamsBda(true);
             std::vector<u32> words;
             Spirv::Error err;
             Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr, 64u,
                                    nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 0u, false, false,
                                    nullptr, nullptr, nullptr, false, false, 0u, &ready),
                    "Ready PS FragCoord.x/y (BDA=1) generates: " + err.reason + " " + err.detail);
+            Expect(has_op_name(words, "ReadyInlineCompactPush") &&
+                       has_op_name(words, "ReadyCompactPassParamsBda"),
+                   "Ready PS FragCoord.x/y (BDA=1) uses ReadyInlineCompactPush + ReadyCompactPassParamsBda");
             ValidateSpirvModule(words, "Ready_PS_FragCoord_BDA_1");
         }
         {
-            ScopedEnv bda_env{"BB_PASS_PARAMS_BDA", "0"};
+            ready.SetPassParamsBda(false);
             std::vector<u32> words;
             Spirv::Error err;
             Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, words, &err, nullptr, 64u,
                                    nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 0u, false, false,
                                    nullptr, nullptr, nullptr, false, false, 0u, &ready),
                    "Ready PS FragCoord.x/y (BDA=0) generates: " + err.reason + " " + err.detail);
+            Expect(has_op_name(words, "ReadyCompactPassPush"),
+                   "Ready PS FragCoord.x/y (BDA=0) uses ReadyCompactPassPush");
             ValidateSpirvModule(words, "Ready_PS_FragCoord_BDA_0");
         }
     }

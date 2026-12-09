@@ -29,6 +29,15 @@ enum class HookDirectMode : u8 { Off, On, Verify };
 [[nodiscard]] bool HookDirectOn() noexcept;
 void SetHookDirectModeForTest(int override_mode) noexcept; // -1 = env, 0 = Off, 1 = On, 2 = Verify
 
+/// `BB_HOOK_DIRECT_AUTO_FALLBACK` (default 1; =0 rollback).
+[[nodiscard]] bool HookDirectAutoFallbackEnabled() noexcept;
+void SetHookDirectAutoFallbackForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on
+[[nodiscard]] bool HookDirectAutoDisabled() noexcept;
+void TriggerHookDirectAutoFallback(const char* reason, u64 detail_a = 0,
+                                   u64 detail_b = 0) noexcept;
+void ResetHookDirectAutoFallbackForTest() noexcept;
+void RegisterHookDirectEnabledFlagPtr(int32_t* flag_ptr) noexcept;
+
 /// `BB_HOOK_DIRECT_DEDUP_DRAW` (default 1; =0 rollback).
 [[nodiscard]] bool HookDirectDedupDrawEnabled() noexcept;
 void SetHookDirectDedupDrawForTest(int override_mode) noexcept; // -1 = env, 0 = off, 1 = on

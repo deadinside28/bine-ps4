@@ -73,8 +73,11 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     int e = pthread_mutexattr_init(&native_attr);
     if (e) { init_failed("pthread_mutexattr_init", e, type); free(mutex); return orbis_error(e); }
     const int use_adaptive = adaptive_mutex_enabled();
+    /* Keep PS4 type 4 (ADAPTIVE_NP) on ERRORCHECK so self-relock returns EDEADLK
+     * instead of self-deadlocking in glibc NORMAL/ADAPTIVE_NP (e.g. inFAMOUS startup);
+     * userspace spin in mutex_lock still applies when adaptive_mutex_enabled() is on. */
     int native_type = type == 2 ? PTHREAD_MUTEX_RECURSIVE
-                    : (type == 3 || type == 4) ? (use_adaptive ? PTHREAD_MUTEX_ADAPTIVE_NP : PTHREAD_MUTEX_NORMAL)
+                    : type == 3 ? (use_adaptive ? PTHREAD_MUTEX_ADAPTIVE_NP : PTHREAD_MUTEX_NORMAL)
                     : PTHREAD_MUTEX_ERRORCHECK;
     e = pthread_mutexattr_settype(&native_attr, native_type);
     if (e) init_failed("pthread_mutexattr_settype", e, type);

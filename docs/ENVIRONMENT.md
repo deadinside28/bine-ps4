@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (648)
+## Tuning (649)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -362,6 +362,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_HONEST_IDLE_BACKLOG` | =bytes (default 64 KiB): queued draws that make an idle GPU get a flush |
 | `BB_HONEST_IDLE_FLUSH` | =0: no flush for an idle GPU |
 | `BB_HONEST_IDLE_US` | =N (default 200): microseconds of GPU idle before the guest may be waiting |
+| `BB_HOOK_DIRECT_AUTO_FALLBACK` | =0/1 (default 1): automatically disable HookDirect for the session and fall back to pure PM4 WalkTo if WalkToStream encounters an invalid packet word under HookDirectOn() or if PM4-gap draws/bytes exceed 50% after warmup (>=256 draws or >=256 KiB); =0 disables auto-fallback |
 | `BB_HOOK_DIRECT_DEDUP_DRAW` | =0 (default 1): deduplicate nested/adjacent ObserveImportedDraw calls within the last draw range already observed by ObserveDcbDraw so rejected non-ready draws do not run RecordDrawCore twice |
 | `BB_HOOK_DIRECT_FAST_BATCH` | =0/1 (default 1): fuse contiguous 4-dword SH program and resource writes in HookDirect shader setters and avoid false non_program_static_version bumps on updateVsShader and updatePsShader in the translation layer; =0 restores split batch writes and version bumps |
 | `BB_HOOK_DIRECT_FAST_WRITE` | =1 (default) / =0: fast-path VS/PS UserData and unchanged single-register writes in WriteRegWordBatchView when BB_GAME_VK_DIRECT_HOOK_DIRECT=1 (=0 restores general loop) |

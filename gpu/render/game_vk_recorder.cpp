@@ -953,6 +953,16 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
                 CloseSpanOtherPrimaryAware(ctx, OtherClose::Invalid);
             }
             stream.preamble.Clear();
+            if (HookDirectOn() && HookDirectAutoFallbackEnabled()) {
+                const u64 addr = reinterpret_cast<u64>(at);
+                const u64 offset = (stream.walk_begin != 0 && addr >= stream.walk_begin)
+                                       ? addr - stream.walk_begin
+                                       : 0;
+                TriggerHookDirectAutoFallback("invalid packet word", *at, offset);
+                stream.walk_lost = false;
+                stream.walk_cursor = cmdptr;
+                return;
+            }
             static const bool report = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
             static std::atomic<u32> printed_invalid{0};
             if (report && printed_invalid.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -2520,6 +2530,9 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
         }
         SealStreamElidedTracker(s);
         WalkToStream(*ctx, s, cmdptr);
+        if (!HookDirectOn()) {
+            return;
+        }
     }
     // If `WalkToStream` across an inline gap decoded an unhooked draw and opened a hashed span
     // (`committed_hash != 0`), leave `walk_cursor` at `cmdptr` so `WalkTo` hashes the upcoming
@@ -2575,6 +2588,9 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
     ctx->hd_covered_bytes += packet_bytes;
     if (ctx->hd_covered_bytes >= 65536) {
         FlushHookDirectThreadCounters(*ctx);
+        if (!HookDirectOn() && ctx->build.open && ctx->build.committed_hash == 0) {
+            CloseSpanPrimaryAware(*ctx, CloseReason::CloseHook);
+        }
     }
 }
 
@@ -3390,6 +3406,9 @@ void ObserveDcbDraw(u64 dcb_ptr, u32 method, u64 beginptr, u64 endptr, u64 cmdpt
             if (ctx->hd_direct_draws + ctx->hd_fallback_draws >= 64 ||
                 ctx->hd_covered_bytes >= 65536) {
                 FlushHookDirectThreadCounters(*ctx);
+                if (!HookDirectOn() && ctx->build.open && ctx->build.committed_hash == 0) {
+                    CloseSpanPrimaryAware(*ctx, CloseReason::CloseHook);
+                }
             }
         }
         return;
