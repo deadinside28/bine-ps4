@@ -199,14 +199,14 @@ struct ReadyGpuFlatPrepFlag {
     explicit constexpr operator int() const noexcept { return Enabled() ? 1 : 0; }
 
     /// ComputeGplStateReadyFlags shifts u64(ready.gpu_flat_prep) by 14: bit 0 lands on bit 14,
-    /// bit 10 lands on unused bit 24 (12-byte BDA push), and bit 11 lands on unused bit 25
-    /// (BB_GAME_VK_DIRECT_MULTI_DRAW gl_DrawID + Location 29 flat row varying).
+    /// bit 10 lands on unused bit 24 (12-byte BDA push), and bit 16 lands on unused bit 30
+    /// (BB_GAME_VK_DIRECT_MULTI_DRAW gl_DrawID + Location 29 flat row varying; bits 15..29 are taken).
     explicit operator u64() const noexcept {
         if (!Enabled()) {
             return 0ull;
         }
         return 1ull | (PassParamsBdaActive() ? (1ull << 10) : 0ull) |
-               (MultiDrawActive() ? (1ull << 11) : 0ull);
+               (MultiDrawActive() ? (1ull << 16) : 0ull);
     }
 };
 static_assert(sizeof(ReadyGpuFlatPrepFlag) == 1);

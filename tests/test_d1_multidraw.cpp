@@ -544,7 +544,7 @@ void TestCacheKeysAndRuntimeState() {
     assert(gpl_off.Enabled() && gpl_off.PassParamsBdaActive() && !gpl_off.MultiDrawActive());
     assert(gpl_on.Enabled() && gpl_on.PassParamsBdaActive() && gpl_on.MultiDrawActive());
     assert(u64(gpl_off) == (1ull | (1ull << 10)));
-    assert(u64(gpl_on) == (1ull | (1ull << 10) | (1ull << 11)));
+    assert(u64(gpl_on) == (1ull | (1ull << 10) | (1ull << 16)));
     assert(u64(gpl_off) != u64(gpl_on));
 
     GcnV2::Spirv::SetMultiDrawRuntimeUsable(true);

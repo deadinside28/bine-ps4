@@ -1203,6 +1203,7 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
     }
     const bool multi_draw_usable =
         !bb_env_off("BB_GAME_VK_DIRECT_MULTI_DRAW") &&
+        V2Ready::GpuFlatPrepUsable() &&
         instance.IsMultiDrawSupported() &&
         instance.SupportsShaderDrawParameters() &&
         instance.MaxMultiDrawCount() >= 2u;
