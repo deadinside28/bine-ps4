@@ -344,6 +344,9 @@ bool BindableSources(const GcnV2::Plan::Resource& resource, u32 count, std::stri
 /// The old compute path binds LDS as a storage buffer and GDS from its own buffer; v2 declares
 /// LDS as Workgroup storage (no descriptor) and GDS at a plan slot, so both are accepted here.
 bool IsDynamicComputeResource(const GcnV2::Plan::Resource& resource) {
+    if (!bb_env_on("BB_V2_COMPUTE_DYNAMIC_BDA")) {
+        return false;
+    }
     using Kind = GcnV2::Plan::ResourceKind;
     if (resource.kind == Kind::Constant) {
         return resource.ref != GcnV2::Plan::RefKind::UserData || resource.source_count != 1 ||
@@ -363,6 +366,10 @@ bool IsDynamicComputeResource(const GcnV2::Plan::Resource& resource) {
 
 bool ComputePlanUsesDynamicBda(const GcnV2::Plan::Plan& plan, const GcnV2::Ps4Abi::IrProgram* ir,
                                bool& out_writes) {
+    if (!bb_env_on("BB_V2_COMPUTE_DYNAMIC_BDA")) {
+        out_writes = false;
+        return false;
+    }
     using Kind = GcnV2::Plan::ResourceKind;
     out_writes = false;
     bool any_dynamic = false;
@@ -510,10 +517,10 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(
         if (ordinal_kind) {
             ++ordinal;
         }
+        const u32 this_buffer = resource.kind == Kind::Buffer ? buffer_ordinal++ : 0;
         if (resource.kind == Kind::Shared || IsDynamicComputeResource(resource)) {
             continue;
         }
-        const u32 this_buffer = resource.kind == Kind::Buffer ? buffer_ordinal++ : 0;
         ShaderV2::DescriptorBinding descriptor{};
         descriptor.binding = resource.slot;
         descriptor.dwords = u8(resource.dwords);

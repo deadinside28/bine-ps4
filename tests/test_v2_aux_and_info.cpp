@@ -1123,7 +1123,15 @@ void TestTask3ComputePlanDynamic() {
     Append(dyn_cs, Sopp(OpS_END_PGM));
 
     cs_opts.program_hash = 0xD74AC0DE02ull;
+    const auto dyn_tr_off = GcnV2::Translate(dyn_cs, GcnV2::Spirv::Stage::Compute, cs_opts);
+    Expect(!dyn_tr_off.ok,
+           "Task 3b: CS with runtime-dynamic V# is gated off when BB_V2_COMPUTE_DYNAMIC_BDA=0");
+
+    setenv("BB_V2_COMPUTE_DYNAMIC_BDA", "1", 1);
+    bb_env_invalidate_cache();
     const auto dyn_tr = GcnV2::Translate(dyn_cs, GcnV2::Spirv::Stage::Compute, cs_opts);
+    unsetenv("BB_V2_COMPUTE_DYNAMIC_BDA");
+    bb_env_invalidate_cache();
     Expect(dyn_tr.ok, "Task 3b: CS with genuine runtime-dynamic V# load/store/atomic translates");
     Expect(!dyn_tr.plan.dynamic.empty(), "Task 3b: plan records genuine DynamicUse");
     if (dyn_tr.ok) {

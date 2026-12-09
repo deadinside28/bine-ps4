@@ -49,15 +49,8 @@ constexpr EnvDefault InfamousEnvDefaults[] = {
 extern const Profile InfamousProfile = {
     .name = "inFAMOUS Second Son",
     .serials = Serials,
-    // The v2 compute modules write wrong buffer data here: the removed v1-vs-v2 verifier on the
-    // bridge reported, for example, cs 58652d72: 2596 of 3936 written bytes differ, one buffer's
-    // dwords get stray high bits (old 00000051, v2 2b380051). With compute v2 the game dies within
-    // seconds of the bridge level load (guest signal 11 at a fixed offset with a garbage address,
-    // or a host fault in BufferCache::GetArena); BB_SHADER_V2_COMPUTE=0 stops it. A deny list
-    // built from the crashing run does not: the compute program hashes differ between runs.
-    // Keep the game's dispatches on the old pipeline until the translation is fixed;
-    // BB_SHADER_V2_COMPUTE=1 forces them back for a bisection.
-    .shader_v2_compute = false,
+    // v2 compute is the sole SPIR-V compute emitter now that v1 is removed.
+    .shader_v2_compute = true,
     .replacement_shaders = InfReplacementShaders,
     .display_fsr1 = true,
     .display_bgra = true,
