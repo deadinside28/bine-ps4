@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (652)
+## Tuning (654)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -523,10 +523,12 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
 | `BB_RUNTIME_ADAPTIVE_MUTEX` | =0/1 (default 1): use PTHREAD_MUTEX_ADAPTIVE_NP for PS4 normal/adaptive mutexes and short 24-iter pause+trylock spin before futex wait; =0 disables |
 | `BB_RUNTIME_FAST_SYNC` | =0/1 (default 1): per-semaphore locks with O(1) ID lookup, per-thread cached condition variables, cached BB_TRACE_SEMA, gated sync stats counters, and waiter-gated event-flag broadcasts in PS4 sync HLE; =0 restores legacy global-lock and stats behavior |
+| `BB_SCENE_COPY_PROXY` | =0: disable proxy-to-proxy image copies in SceneTargets |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
 | `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |
 | `BB_SCENE_PROXY_EPOCH_FIX` | =0/1 (default 1): bump VideoCore::ImageStateEpoch only on first scene_proxy false->true transition in SceneTargets::Get/CopyProxy (prevents ~60/frame D1 execute epoch rejects under Reduced()), and treat <=8px patch-aligned hybrid scene sizes as native_scene; =0 restores unconditional per-Get epoch bumps |
+| `BB_SCENE_SAMPLE_DEPTH` | =0: do not sample depth proxies in shaders |
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |
@@ -777,7 +779,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
 | `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
-## Diagnostics (431)
+## Diagnostics (432)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -910,6 +912,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_FREE_CHECK` | =1: guest heap corruption diagnostic around the free list |
 | `BB_FSR411_POSTPASS` | =lds / orig: FSR 4.1.1 post pass variant |
 | `BB_FSR4_MODEL_CYCLE` | =N: the FSR 4 model switched to the next one every N frames |
+| `BB_FSR4_MOTION_Y_FLIP` | =1: flip motion vector Y passed to FSR 4 |
 | `BB_FSR4_PROFILE` | =1: FSR 4.1.1 GPU time per pass every 300 frames |
 | `BB_FSR4_STATS` | =1: driver statistics of every FSR 4 pass (fsr4-bench --stats) |
 | `BB_GAME_ASSERT_STOP` | =1: the game's known harmless asserts stop it, as before |

@@ -118,7 +118,7 @@ license_files=(
     "cpp-httplib|MIT|$root|gpu/third_party/httplib/LICENSE|LICENSE"
     "wepoll|BSD-2-Clause|$root|gpu/third_party/wepoll/LICENSE|LICENSE"
     "LibAtrac9|MIT|$root|third_party/LibAtrac9/LICENSE|LICENSE"
-    "DLSS-bridge|MIT|$root|gpu/dlss_bridge/LICENSE.txt|LICENSE.txt"
+    "DLSS-bridge|MIT|$core_src|gpu/dlss_bridge/LICENSE.txt|LICENSE.txt"
     "DejaVu-fonts|Bitstream-Vera|$root|gpu/third_party/fonts/LICENSE-DejaVu.txt|LICENSE-DejaVu.txt"
     "Mesa-GCN-tables|MIT|$root|tools/gcn_gen/LICENSE-MESA-MIT.txt|LICENSE-MESA-MIT.txt"
     "Mesa-ACO-tables|MIT|$root|tools/gcn_gen/LICENSE-ACO-MIT.txt|LICENSE-ACO-MIT.txt"

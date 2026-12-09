@@ -10,6 +10,7 @@
  *   frontend.h            platform/CPU frontend <-> core ABI (BineFrontendModule)
  *   shader_frontend_abi.h external shader frontend ABI (RegisterModel, IShaderFrontend vtable)
  *   gpu_vulkan_abi.h      platform-neutral Vulkan core backend ABI (BineGpuVulkanApi)
+ *   gpu_upscale_abi.h     platform-neutral upscaling, frame-gen, post & capture ABI (BineGpuUpscaleApi)
  *
  * See docs/DEV_SDK.md. */
 #ifndef BINE_SDK_H
@@ -22,5 +23,6 @@
 #include "frontend.h"
 #include "shader_frontend_abi.h"
 #include "gpu_vulkan_abi.h"
+#include "gpu_upscale_abi.h"
 
 #endif /* BINE_SDK_H */

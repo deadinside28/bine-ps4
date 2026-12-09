@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <bine/gpu_upscale_abi.h>
 #include "common/types.h"
 #include "vulkan/vk_common.h"
 #include "upscale/vk_dlss.h"
@@ -376,86 +377,14 @@ private:
     };
     std::mutex display_mutex;
     int present_dump_remaining = 0, present_dump_index = 0;
-    std::unordered_map<VAddr, DisplayImage> displays;
-    FfxVkPortableUpscaleContext* context = nullptr;
-    bool resources_ready = false; ///< images below match width/height/out size
-    bool resources_fsr4 = false;  ///< made for FSR 4 (no FSR 3 context)
-    bool resources_taa = false;
-    bool resources_spatial = false;
-    std::unique_ptr<Fsr4Upscaler> fsr4;
+    BineUpscalerHandle backend_ = nullptr;
+    vk::Image ui_image_handle_{};
     std::unique_ptr<class FrameGeneration> frame_generation;
-    /// anti_aliasing=smaa without an upscaler (RunSmaa); made on first use.
-    std::unique_ptr<class Smaa> smaa;
-    bool smaa_done = false; ///< this frame's SMAA ran at the game's own size (OnDraw)
-    vk::Image pending_interpolation{}; ///< OnDisplayPassStart's frame, for RunPendingInterpolation
+    bool smaa_done = false;
+    vk::Image pending_interpolation{};
     VAddr pending_display = 0;
-    bool hudless_taken = false; ///< this frame's UI-less image went to frame generation
-    /// Inputs of this frame's scaled run, for frame generation (CaptureFrameGenScene).
-    void CaptureFrameGenScene(vk::Image depth_image, vk::Format depth_format, u32 w, u32 h, u32 ow,
-                              u32 oh, float frame_ms, bool frame_reset);
-    bool fsr4_failed = false;
-    /// The FSR 4 model for this preset and output is still being built (#213): FSR 3.1 meanwhile.
-    bool fsr4_waiting = false;
-    bool dlss_failed = false;
-    VideoCore::HostImage motion_image;
-    VideoCore::HostImage output_image;
-    vk::UniqueImageView motion_view;
-    vk::UniqueImageView output_view;
-    VideoCore::HostImage opaque_image;   ///< scene color before the blended draws
-    VideoCore::HostImage reactive_image; ///< R8 reactive mask
-    vk::UniqueImageView opaque_view;
-    vk::UniqueImageView reactive_view;
-    vk::UniqueDescriptorSetLayout reactive_desc_layout;
-    vk::UniquePipelineLayout reactive_pipeline_layout;
-    vk::UniquePipeline reactive_pipeline;
-    vk::UniqueDescriptorSetLayout merge_desc_layout;
-    vk::UniquePipelineLayout merge_pipeline_layout;
-    vk::UniquePipeline merge_pipeline;
-    std::array<VideoCore::HostImage, 2> taa_history;
-    std::array<vk::UniqueImageView, 2> taa_history_views;
-    u32 taa_next = 0;
-    vk::UniqueSampler taa_sampler;
-    vk::UniqueDescriptorSetLayout taa_desc_layout;
-    vk::UniquePipelineLayout taa_pipeline_layout;
-    vk::UniquePipeline taa_pipeline;
-    vk::UniqueDescriptorSetLayout taa_sharpen_desc_layout;
-    vk::UniquePipelineLayout taa_sharpen_pipeline_layout;
-    vk::UniquePipeline taa_sharpen_pipeline;
-    vk::UniquePipeline taa_sharpen_ldr_pipeline;
-    // FSR 1 (upscaler fsr1): EASU, then the RCAS pass above (ExtraSharpen).
-    vk::UniqueSampler easu_sampler;
-    vk::UniqueDescriptorSetLayout easu_desc_layout;
-    vk::UniquePipelineLayout easu_pipeline_layout;
-    vk::UniquePipeline easu_pipeline;
-    void RecordEasu(vk::CommandBuffer cmdbuf, vk::ImageView color, u32 w, u32 h, u32 iw, u32 ih,
-                    u32 ow, u32 oh);
-    // bbport: FSR 4 in linear light on the scaled presets (fsr4_color.comp): the decoded input
-    // and the passes that decode it and encode the output again.
-    VideoCore::HostImage fsr4_linear_image;
-    bool fsr4_linear_frame = false; ///< this frame's FSR 4 input was decoded (and the output encoded)
-    vk::UniqueImageView fsr4_linear_view;
-    vk::UniqueDescriptorSetLayout fsr4_decode_desc_layout;
-    vk::UniquePipelineLayout fsr4_decode_pipeline_layout;
-    vk::UniquePipeline fsr4_decode_pipeline;
-    vk::UniqueDescriptorSetLayout fsr4_encode_desc_layout;
-    vk::UniquePipelineLayout fsr4_encode_pipeline_layout;
-    vk::UniquePipeline fsr4_encode_pipeline;
-    vk::UniquePipeline fsr4_encode_to_ui_pipeline;
-    vk::UniqueImageView ui_encode_view;
-    vk::UniqueSampler fsr4_linear_sampler;
-    vk::UniqueDescriptorSetLayout fsr4_reactive_desc_layout;
-    vk::UniquePipelineLayout fsr4_reactive_pipeline_layout;
-    vk::UniquePipeline fsr4_reactive_pipeline;
-    /// bbport: FSR 4 takes no reactive mask: its output is blended with `color` (the frame it
-    /// upscaled, render size, General layout, same colour space as the output) where the mask
-    /// marks blended effects (fsr4_reactive.comp). Recorded after FSR 4 into `cmdbuf`.
-    void RecordFsr4Reactive(vk::CommandBuffer cmdbuf, vk::ImageView color, u32 w, u32 h, u32 ow,
-                            u32 oh);
-    // ExtraSharpen: a copy of the upscaled frame (RCAS reads neighbours) and the target views.
-    VideoCore::HostImage extra_sharpen_image;
-    vk::UniqueImageView extra_sharpen_view;
-    u32 extra_sharpen_width = 0, extra_sharpen_height = 0;
-    vk::UniqueImageView ui_storage_view;
+    bool hudless_taken = false;
+    void SyncStatusFromBackend();
 };
 
 } // namespace Vulkan

@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "upscale/scene_resolution.h"
+#include <bine/gpu_upscale_abi.h>
 #include "textures/image.h"
 
 namespace VideoCore { class TextureCache; }
@@ -83,9 +84,7 @@ public:
         return generation;
     }
     /// Whether NativeAccess has work for this image (a reduced-size proxy exists).
-    [[nodiscard]] bool Tracks(u64 image_uid) const {
-        return !copying && tracked.contains(image_uid);
-    }
+    [[nodiscard]] bool Tracks(u64 image_uid) const;
     /// A whole-image copy from `src` to `dst` (same size and format, colour, one level) while
     /// `src`'s proxy holds its current content: the proxies are copied (dst gets one) and
     /// `dst`'s native image is left to resolve on a native access, instead of resolving `src`
@@ -99,62 +98,16 @@ public:
     /// after a live preset change: black glows and lamp travel fades, so only for diagnostics).
     bool sampled_access = false;
 private:
-    struct Entry {
-        VideoCore::ImageId source{};
-        u64 uid = 0;
-        u32 level = 0; ///< mip level of the native image this proxy stands for
-        VideoCore::HostImage image;
-        std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
-        vk::ImageLayout layout = vk::ImageLayout::eUndefined;
-        SceneResolution::Coherence state;
-        ~Entry();
-    };
-    static constexpr u64 Key(u64 uid, u32 level) {
-        return uid << 4 | level;
-    }
-    Entry& Get(VideoCore::ImageId, u32 level = 0);
-    vk::ImageView View(Entry&, const VideoCore::Image&, const VideoCore::ImageViewInfo&);
-    void Copy(Entry&, VideoCore::Image&, bool to_native);
-    /// CopyProxy of a depth proxy into a colour one (R32F): through this buffer, as Vulkan
-    /// copies no image between depth and colour aspects.
-    VkBuffer depth_copy_buffer{};
-    struct VmaAllocation_T* depth_copy_allocation{};
-    vk::DeviceSize depth_copy_size = 0;
-    // Depth/stencil formats without blit support (D32S8 on RADV) are resampled by a
-    // fullscreen draw writing gl_FragDepth and, with stencil export, the stencil value.
-    vk::FormatFeatureFlags Features(vk::Format) const;
-    bool Blittable(vk::Format) const;
-    bool ShaderResampled(const VideoCore::Image&) const;
-    void Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,
-                  vk::Extent2D dst_size);
-    vk::Pipeline ResamplePipeline(vk::Format, bool stencil);
-    void CreateResampleResources();
-    void Transition(Entry&, vk::ImageAspectFlags, vk::ImageLayout,
-                    vk::PipelineStageFlags2, vk::AccessFlags2);
+    void SyncCachedState() noexcept;
     const Instance& instance;
     Scheduler& scheduler;
     Runtime& runtime;
     Lookup lookup;
-    SceneResolution::Size size;
-    SceneResolution::Size native; ///< 1920x1080 by default (SceneResolution::Size{})
-    std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
-    std::unordered_set<u64> tracked; ///< uids with proxies
+    BineSceneTargetsHandle backend_ = nullptr;
+    std::unordered_map<u64, VideoCore::ImageId> uid_to_id_;
+    SceneResolution::Size size{};
+    SceneResolution::Size native{};
     bool copying = false;
-    bool force_stencil_bits = false; ///< test the portable resampler on any driver
-    /// No stencil export and no D32S8 blit (GeForce GTX 10): depth resampled alone, the stencil
-    /// cleared (BB_SCENE_STENCIL_ZERO=0: no depth proxies there, the scene stays native). The
-    /// game clears the stencil when the scene starts and reads it only inside the scene; one draw
-    /// instead of the eight-draw stencil reconstruction (slower than no proxies at all).
-    bool stencil_zero = false;
     u64 generation = 0;
-    mutable std::unordered_map<vk::Format, vk::FormatFeatureFlags> format_features;
-    mutable std::array<vk::FormatFeatureFlags, 256> format_table{};
-    mutable std::array<bool, 256> format_known{};
-    std::array<std::pair<u64, Entry*>, 8> recent{}; ///< last entries by Key
-    u32 recent_next = 0;
-    vk::UniqueShaderModule fs_tri_vert, depth_frag, depth_stencil_frag, stencil_bits_frag;
-    vk::UniqueDescriptorSetLayout resample_set_layout;
-    vk::UniquePipelineLayout resample_layout;
-    std::vector<std::pair<std::pair<vk::Format, bool>, vk::UniquePipeline>> resample_pipelines;
 };
 } // namespace Vulkan

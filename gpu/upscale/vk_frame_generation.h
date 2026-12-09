@@ -41,7 +41,7 @@
 #include "textures/image.h"
 #include "upscale/vk_dlss.h"
 #include "vulkan/vk_common.h"
-#include "ffx_vk_portable.h" // after vk_common: its Vulkan configuration first
+#include <bine/gpu_upscale_abi.h>
 
 
 namespace Vulkan {
@@ -52,6 +52,7 @@ class FgAmd;
 
 class FrameGeneration {
 public:
+    [[nodiscard]] BineFrameGenHandle RawAbiHandle() const noexcept { return backend_; }
     /// Frames generated per game frame at most (DLSS 4x).
     static constexpr u32 MaxGenerated = 3;
 
@@ -134,136 +135,11 @@ public:
     }
 
 private:
-    std::mutex lut_mutex;
-    vk::ImageView lut_view{};
-    vk::Sampler lut_sampler{};
-    vk::ImageLayout lut_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    u64 lut_frame = ~0ull;
-    vk::UniqueDescriptorSetLayout lut_desc_layout;
-    vk::UniquePipelineLayout lut_pipeline_layout;
-    vk::UniquePipeline lut_pipeline;
-    bool EnsureLutPipeline();
-    void RecordLut(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageView target, u32 w, u32 h,
-                   vk::ImageView view, vk::Sampler sampler, vk::ImageLayout layout);
-
-    bool EnsureContext(u32 render_width, u32 render_height, u32 width, u32 height, vk::Format format);
-    bool EnsureDlss(u32 render_width, u32 render_height, u32 width, u32 height, vk::Format format);
-    bool EnsureAmd(u32 render_width, u32 render_height, u32 width, u32 height, vk::Format format);
-    void Destroy();
-    /// A target for generated frame `index`, made at the scene's size and format.
-    struct Target;
-    Target& EnsureTarget(u32 index);
-    /// The scene image's view (DLSS reads it through one), kept for the image handle.
-    vk::ImageView ColorView(vk::Image image, vk::Format format);
-    void RecordFsr(vk::Image color, u64 id, bool reset, Target& target);
-    /// Asynchronous FSR 3.1 (Interpolate): copies, submits the frame and queues a job.
-    void InterpolateAsync(vk::Image color, u64 id, bool reset);
-    void WorkerLoop(std::stop_token stop);
-    /// The worker is idle and the compute queue finished everything submitted (before a context
-    /// or image the generation uses is destroyed).
-    void WaitAsyncIdle();
-    /// Creation info with both queue families' access when asynchronous.
-    vk::ImageCreateInfo Shared(vk::ImageCreateInfo info) const;
-    void RecordDlss(vk::Image color, u64 id, bool reset, u32 count);
-    void RecordAmd(vk::Image color, u64 id, bool reset, Target& target);
-    /// The provider failed for good: off, with the reason in the settings (the menu shows it).
-    void Fail(int provider, const char* reason);
-
+    void SyncSettingsFromMenu() const;
     const Instance& instance;
     Scheduler& scheduler;
-    bool supported = false;     ///< FSR 3.1 frame generation (the GPU's capabilities)
-    int dlss_max_count = 0;     ///< DLSS Frame Generation: frames per pair (0: unavailable)
-    std::atomic<bool> fsr_failed{false};
-    std::atomic<bool> dlss_failed{false};
-    std::unique_ptr<FgAmd> amd; ///< AMD's frame generation DLL (FrameGenFsrAmd)
-    std::atomic<bool> amd_failed{false};
-    int last_provider = 0; ///< of the last captured scene (a change starts over)
-
-    FfxVkPortableFrameGenerationContext* context = nullptr;
-    u32 context_render_w = 0, context_render_h = 0, context_w = 0, context_h = 0;
-    vk::Format context_format{};
-    /// DLSS: the feature made (or to be made in the next recorded generation).
-    std::optional<Dlss::FrameGenDesc> dlss_desc;
-    bool dlss_create_pending = false;
-
-    Scene scene{};
-    bool scene_captured = false; ///< this frame's, not yet interpolated
-    u64 frame_id = 0;
-    bool reset_next = true;
-    u64 scene_id = 0;        ///< the captured scene's frame id (its Prepare's and Dispatch's)
-    bool scene_reset = true; ///< it starts over (nothing before it to interpolate from)
-    /// A frame's inputs. Asynchronous: two sets, the compute queue may still read the last
-    /// frame's while this one's are copied (`compute_value`: its interpolation's).
-    struct Inputs {
-        /// The scene's depth, copied at the capture (the game reuses its depth buffer before the
-        /// display pass, where the generation runs). `depth_copy_view`: its depth aspect (DLSS).
-        VideoCore::HostImage depth_copy;
-        vk::UniqueImageView depth_copy_view;
-        VideoCore::HostImage hudless; ///< the frame without its UI (CaptureHudless)
-        vk::UniqueImageView hudless_view;
-        vk::Format depth_copy_format{};
-        u32 depth_copy_w = 0, depth_copy_h = 0;
-        /// Asynchronous: the frame with its UI and the motion vectors (the next frame reuses both).
-        VideoCore::HostImage color_copy, motion_copy;
-        u64 compute_value = 0;
-    };
-    std::array<Inputs, 2> inputs;
-    u32 in_slot = 0; ///< the captured scene's
-    Inputs& In() {
-        return inputs[in_slot];
-    }
-    bool hudless_ready = false; ///< taken for the captured scene
-    vk::Image color_viewed{};
-    vk::Format color_view_format{};
-    vk::UniqueImageView color_view;
-
-    struct Target {
-        VideoCore::HostImage image;
-        vk::UniqueImageView view;
-        vk::Format format{};
-        u32 width = 0, height = 0;
-        u64 frame = 0;
-        bool ready = false;
-        /// Asynchronous: written at `compute_value`; the frame ids it was last handed to the
-        /// presenter for and given back for; its last reader (`release_semaphore` at
-        /// `release_value`).
-        u64 compute_value = 0;
-        u64 handed = 0, released = 0;
-        vk::Semaphore release_semaphore{};
-        u64 release_value = 0;
-    };
-    std::mutex targets_mutex;
-    std::array<Target, MaxGenerated> targets;
-
-    // Asynchronous generation.
+    BineFrameGenHandle backend_ = nullptr;
     bool async = false;
-    std::array<u32, 2> families{};
-    vk::UniqueSemaphore compute_semaphore; ///< timeline: one value per interpolation
-    u64 compute_issued = 0;                ///< the last value handed to a job
-    vk::UniqueCommandPool compute_pool;
-    std::array<vk::CommandBuffer, 3> compute_cmdbufs{};
-    u32 next_target = 0;
-    struct Job {
-        FfxVkPortableFrameGenerationPrepareInfo prepare;
-        FfxVkPortableImage source;
-        FfxVkPortableFrameGenerationDispatchInfo dispatch;
-        u64 graphics_tick;
-        u64 value;
-        u32 target;
-        u64 wait_handed; ///< the target's last hand-out before: given back first
-        vk::Image color, out;
-        u32 width, height;
-    };
-    std::mutex job_mutex;
-    std::condition_variable_any job_cv;   ///< a job queued, a target given back, the worker idle
-    std::deque<Job> jobs;
-    /// FSR 3.1: the interpolation of the captured scene from `color` and `motion` into `target`.
-    Job BuildFsr(vk::Image color, vk::Image motion, u64 id, bool reset, Target& target);
-    /// Records `job` (graphics or compute queue).
-    void RecordJob(vk::CommandBuffer cmdbuf, Job& job);
-    bool worker_busy = false;
-    std::jthread worker;
-    std::optional<Output> async_output; ///< made by the last Interpolate, for TakeOutputs
 };
 
 } // namespace Vulkan
