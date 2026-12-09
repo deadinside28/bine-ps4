@@ -122,6 +122,7 @@ Display::Display(u32 width, u32 height)
     main_port.resolution.pane_height = s32(height);
 
     deadline_wait_ = bb_env_on("BB_VBLANK_DEADLINE_WAIT") != 0;
+    decouple_flip_ = !bb_env_off("BB_VBLANK_DECOUPLE_FLIP");
     honest_flips_ = bb_env_on("BB_HONEST_FLIPS") != 0;
     pace_catchup_ = bb_env_on("BB_PACE_CATCHUP") != 0;
     frame_stats_enabled_ = FrameStatsEnabled();
@@ -1064,10 +1065,11 @@ void Display::VblankThread(std::stop_token stop) {
     };
     auto next_flip = std::chrono::steady_clock::now();
     std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n", vblank_hz, frame_limit);
-    // With a frame limit or the uncapped presets a flip is shown as soon as it arrives (and its
-    // slot allows), between vblanks, instead of at the next vblank.
+    // With decouple_flip_, a frame limit, or the uncapped presets, a flip is shown as soon as it
+    // arrives (and its slot allows), between vblanks, instead of at the next vblank.
     const auto immediate_flips = [&] {
-        return frame_limit != 0 || BbFrameRate::Limit() > 0 || BinePs4::IsUncappedVblank();
+        return decouple_flip_ || frame_limit != 0 || BbFrameRate::Limit() > 0 ||
+               BinePs4::IsUncappedVblank();
     };
     const auto flip = [&](const Request& request, std::chrono::steady_clock::time_point now) {
         if (const auto frame_period = period_now(); frame_period.count()) {
@@ -1109,13 +1111,24 @@ void Display::VblankThread(std::stop_token stop) {
             continue;
         }
         // Until the next vblank: flips as they come.
-        while (!stop.stop_requested()) {
+        while (!stop.stop_requested() && !stop_requested_.load(std::memory_order_relaxed)) {
+            if (std::chrono::steady_clock::now() >= tick_deadline) {
+                break;
+            }
             {
                 std::unique_lock lock{request_mutex};
-                if (!BinePs4::WaitUntil(request_cv, lock, tick_deadline,
-                                        [this] { return !requests.empty(); })) {
+                const u64 epoch_snapshot = state_epoch_;
+                if (!BinePs4::WaitUntil(request_cv, lock, tick_deadline, [&] {
+                        return stop.stop_requested() ||
+                               stop_requested_.load(std::memory_order_relaxed) ||
+                               state_epoch_ != epoch_snapshot || !requests.empty();
+                    })) {
                     break;
                 }
+            }
+            if (stop.stop_requested() || stop_requested_.load(std::memory_order_relaxed) ||
+                !immediate_flips() || port.flip_rate.load(std::memory_order_acquire) != 0) {
+                break;
             }
             vblank_wakeups_.store(++local_wakeups, std::memory_order_relaxed);
             if (std::chrono::steady_clock::now() < next_flip) {
@@ -1222,7 +1235,8 @@ void Display::VblankThreadDeadlineWait(std::stop_token stop) {
             }
         }
 
-        const bool imm_flips = (frame_limit != 0) || (live_limit > 0) || uncapped_vblank;
+        const bool imm_flips =
+            decouple_flip_ || (frame_limit != 0) || (live_limit > 0) || uncapped_vblank;
         const int flip_rate = std::max(0, port.flip_rate.load(std::memory_order_acquire));
         const bool vblank_observed =
             port.has_vblank_equeue_listeners.load(std::memory_order_acquire) ||
