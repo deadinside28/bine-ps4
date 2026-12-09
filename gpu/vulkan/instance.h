@@ -77,8 +77,24 @@ public:
     u32 GetComputeQueueFamilyIndex() const noexcept {
         return caps_.compute_family;
     }
-    std::mutex& AsyncComputeMutex() const noexcept {
-        return async_compute_mutex_;
+    struct AsyncComputeLock {
+        const BineGpuVulkanApi* api{nullptr};
+        BineVkInstanceHandle handle{nullptr};
+        void lock() const noexcept {
+            if (api != nullptr && api->instance_lock_async_compute != nullptr &&
+                handle != nullptr) {
+                api->instance_lock_async_compute(handle);
+            }
+        }
+        void unlock() const noexcept {
+            if (api != nullptr && api->instance_unlock_async_compute != nullptr &&
+                handle != nullptr) {
+                api->instance_unlock_async_compute(handle);
+            }
+        }
+    };
+    AsyncComputeLock& AsyncComputeMutex() const noexcept {
+        return async_compute_lock_;
     }
 
     const vk::PhysicalDeviceProperties& GetProperties() const noexcept {
@@ -519,7 +535,7 @@ private:
     vk::PhysicalDeviceVulkan12Properties vk12_props_{};
     std::array<u64, kFastFormatCount> fast_format_features_{};
     std::array<u64, kFastFormatCount / 64u> fast_format_valid_{};
-    mutable std::mutex async_compute_mutex_;
+    mutable AsyncComputeLock async_compute_lock_{};
 };
 
 void VmaDeviceUsage(u64& bine_blockBytes, u64& bine_allocationBytes);

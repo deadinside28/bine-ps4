@@ -4,8 +4,10 @@
 // instance/surface helpers, debug object naming, and breadcrumb-integrated `Check<>`.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include <bine/gpu_vulkan_abi.h>
 #include <fmt/format.h>
@@ -38,11 +40,16 @@ template <VulkanHandleType Handle>
 void SetObjectName(vk::Device bine_device, const Handle& bine_handle, std::string_view bine_name) {
     const BineGpuVulkanApi* api = bine_gpu_vulkan_get_api();
     const std::string bine_terminated{bine_name};
+    const auto native = static_cast<typename Handle::NativeType>(bine_handle);
+    u64 raw_handle = 0;
+    if constexpr (std::is_pointer_v<decltype(native)>) {
+        raw_handle = static_cast<u64>(reinterpret_cast<std::uintptr_t>(native));
+    } else {
+        raw_handle = static_cast<u64>(native);
+    }
     const vk::Result bine_result = static_cast<vk::Result>(api->set_object_name(
         static_cast<BineGpuVkDevice>(static_cast<VkDevice>(bine_device)),
-        static_cast<int32_t>(Handle::objectType),
-        reinterpret_cast<u64>(static_cast<typename Handle::NativeType>(bine_handle)),
-        bine_terminated.c_str()));
+        static_cast<int32_t>(Handle::objectType), raw_handle, bine_terminated.c_str()));
     if (bine_result != vk::Result::eSuccess) {
         LOG_DEBUG(Render_Vulkan, "Could not set object debug name: {}", vk::to_string(bine_result));
     }

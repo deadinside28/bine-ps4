@@ -19,6 +19,7 @@
 #include "buffers/buffer.h"
 #include "common/assert.h"
 #include "core/emulator_settings.h"
+#include "platform/ps4_core_api.h"
 #include "render/direct_submit_batch.h"
 #include "render/gcn_to_vk.h"
 #include "render/scheduler.h"
@@ -55,12 +56,33 @@ namespace {
     return api;
 }
 
-[[nodiscard]] BineVkTriState ReadEnvTriState(const char* name) {
+[[nodiscard]] BineVkTriState ReadEnvTriState(const char* name, bool require_one = false) {
     const char* val = bb_env(name);
     if (val == nullptr || val[0] == '\0') {
         return BINE_VK_TRISTATE_AUTO;
     }
-    return val[0] == '0' ? BINE_VK_TRISTATE_OFF : BINE_VK_TRISTATE_ON;
+    if (val[0] == '1') {
+        return BINE_VK_TRISTATE_ON;
+    }
+    if (val[0] == '0') {
+        return BINE_VK_TRISTATE_OFF;
+    }
+    return require_one ? BINE_VK_TRISTATE_OFF : BINE_VK_TRISTATE_ON;
+}
+
+void EnsureLoaderDispatcherInitialized() {
+    if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr != nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    static vk::detail::DynamicLoader loader;
+#else
+    static vk::detail::DynamicLoader loader{"libvulkan.so.1"};
+#endif
+    const auto gipa = loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+    if (gipa != nullptr) {
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(gipa);
+    }
 }
 
 [[nodiscard]] uint32_t ReadNvLimitsModeFromEnv() {
@@ -96,12 +118,17 @@ uint32_t OnQueryExtraInstanceExtensions(void*, const char** out_names, uint32_t 
 
 uint32_t OnQueryExtraDeviceExtensions(void*, BineGpuVkInstance inst, BineGpuVkPhysicalDevice phys,
                                       const char** out_names, uint32_t max_names) {
+    EnsureLoaderDispatcherInitialized();
+    const vk::Instance vk_inst{static_cast<VkInstance>(inst)};
+    if (vk_inst && !VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr) {
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(vk_inst);
+    }
     Dlss* dlss = Dlss::Get();
     if (dlss == nullptr) {
         return 0u;
     }
     std::vector<const char*> exts;
-    dlss->AppendDeviceExtensions(vk::Instance{static_cast<VkInstance>(inst)},
+    dlss->AppendDeviceExtensions(vk_inst,
                                  vk::PhysicalDevice{static_cast<VkPhysicalDevice>(phys)}, exts);
     const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(exts.size()), max_names);
     for (uint32_t i = 0; i < n; ++i) {
@@ -119,10 +146,19 @@ void OnExtraDeviceExtensionsFailed(void*, int32_t) {
 
 void OnDeviceCreatedHook(void*, BineGpuVkInstance inst, BineGpuVkPhysicalDevice phys,
                          BineGpuVkDevice dev) {
+    EnsureLoaderDispatcherInitialized();
+    const vk::Instance vk_inst{static_cast<VkInstance>(inst)};
+    const vk::Device vk_dev{static_cast<VkDevice>(dev)};
+    if (vk_inst) {
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(vk_inst);
+    }
+    if (vk_dev) {
+        VULKAN_HPP_DEFAULT_DISPATCHER.init(vk_dev);
+    }
     if (Dlss* dlss = Dlss::Get()) {
-        dlss->Initialize(vk::Instance{static_cast<VkInstance>(inst)},
+        dlss->Initialize(vk_inst,
                          vk::PhysicalDevice{static_cast<VkPhysicalDevice>(phys)},
-                         vk::Device{static_cast<VkDevice>(dev)});
+                         vk_dev);
     }
 }
 
@@ -191,25 +227,25 @@ void PopulateBaseInstanceConfig(BineVkInstanceConfig& cfg, Frontend::WindowSyste
     cfg.validation_sync = EmulatorSettings.IsVkValidationSyncEnabled() ? 1u : 0u;
     cfg.hdr_allowed = EmulatorSettings.IsHdrAllowed() ? 1u : 0u;
     cfg.nv_limits_mode = ReadNvLimitsModeFromEnv();
-    cfg.imitate_nvidia = ReadEnvTriState("BB_IMITATE_NVIDIA");
+    cfg.imitate_nvidia = ReadEnvTriState("BB_IMITATE_NVIDIA", true);
     if (cfg.imitate_nvidia == BINE_VK_TRISTATE_ON || cfg.nv_limits_mode != BINE_VK_NV_LIMITS_OFF) {
 #ifndef _WIN32
         setenv("BB_BREADCRUMB_READS", "1", 0);
 #endif
     }
     cfg.unified_memory_override = ReadEnvTriState("BB_UNIFIED_MEMORY");
-    cfg.anti_lag = ReadEnvTriState("BB_ANTI_LAG");
+    cfg.anti_lag = ReadEnvTriState("BB_ANTI_LAG", true);
     cfg.bundled_vk_layer_path = bb_env("BB_BUNDLED_VK_LAYER_PATH");
     cfg.readback_queue = ReadEnvTriState("BB_READBACK_QUEUE");
-    cfg.async_compute_queue = ReadEnvTriState("BB_FG_ASYNC");
+    cfg.async_compute_queue = ReadEnvTriState("BB_FG_ASYNC", true);
     cfg.robustness = ReadEnvTriState("BB_ROBUSTNESS");
     cfg.bindless_wanted = ReadEnvTriState("BB_V2_BINDLESS");
     cfg.gpl_wanted = bb_gpl_precompile_enabled() != 0 ? BINE_VK_TRISTATE_ON : BINE_VK_TRISTATE_OFF;
     cfg.multi_draw_wanted = !bb_env_off("BB_MULTI_DRAW") ? BINE_VK_TRISTATE_ON : BINE_VK_TRISTATE_OFF;
     cfg.shader_stats_wanted =
         BbShaderStats::Enabled() ? BINE_VK_TRISTATE_ON : BINE_VK_TRISTATE_OFF;
-    cfg.guest_uncached = ReadEnvTriState("BB_GUEST_UNCACHED");
-    cfg.big_alloc_stacks = ReadEnvTriState("BB_BIG_ALLOC_STACKS");
+    cfg.guest_uncached = ReadEnvTriState("BB_GUEST_UNCACHED", true);
+    cfg.big_alloc_stacks = ReadEnvTriState("BB_BIG_ALLOC_STACKS", true);
     cfg.wave_override_spec = bb_env("BB_V2_WAVE");
     cfg.compute_wave64_hashes = bb_env("BB_V2_WAVE64_COMPUTE");
     cfg.bindless_image_capacity_total = Shader::AbiV2::BindlessImageCapacityTotal;
@@ -233,6 +269,13 @@ void PopulateBaseInstanceConfig(BineVkInstanceConfig& cfg, Frontend::WindowSyste
     cfg.on_shader_stats_available = &OnShaderStatsAvailableHook;
     cfg.on_device_memory_event = &OnDeviceMemoryEventHook;
     cfg.on_device_lost = &OnDeviceLostHook;
+    if (const BineCoreApi* core_api = BinePs4::CoreApi()) {
+        cfg.env_ops = core_api->env_ops;
+        cfg.log_sink = core_api->log_sink;
+    }
+    if (cfg.env_ops == nullptr) {
+        cfg.env_ops = bb_env_bine_ops();
+    }
 }
 
 std::atomic<BineVkInstanceHandle> g_active_instance_handle{nullptr};
@@ -243,6 +286,7 @@ std::atomic<BineVkInstanceHandle> g_active_instance_handle{nullptr};
 
 vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool enable_validation) {
     const BineGpuVulkanApi* api = RequireVulkanApi();
+    EnsureLoaderDispatcherInitialized();
     BineVkInstanceConfig cfg{};
     PopulateBaseInstanceConfig(cfg, window_type, enable_validation);
 
@@ -280,9 +324,11 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& w
 
 vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance) {
     const BineGpuVulkanApi* api = RequireVulkanApi();
+    const BineCoreApi* core_api = BinePs4::CoreApi();
+    const BineLogSink* log_sink = core_api ? core_api->log_sink : nullptr;
     uint64_t raw_u64 = 0ull;
     const vk::Result res = static_cast<vk::Result>(api->create_debug_messenger(
-        static_cast<BineGpuVkInstance>(static_cast<VkInstance>(instance)), nullptr, &raw_u64));
+        static_cast<BineGpuVkInstance>(static_cast<VkInstance>(instance)), log_sink, &raw_u64));
     Check<"create the debug messenger">(res);
     VkDebugUtilsMessengerEXT raw{};
     std::memcpy(&raw, &raw_u64, sizeof(raw));
@@ -302,6 +348,7 @@ Instance::Instance(s32 bine_deviceIndex, bool bine_validation)
 Instance::Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex,
                    bool bine_validation)
     : api_{RequireVulkanApi()} {
+    EnsureLoaderDispatcherInitialized();
     BineVkInstanceConfig cfg{};
     PopulateBaseInstanceConfig(cfg, bine_windowInfo.type, bine_validation);
     cfg.device_index = bine_deviceIndex;
@@ -335,6 +382,7 @@ Instance::Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_d
 
     const vk::Result res = static_cast<vk::Result>(api_->instance_create(&cfg, &handle_, &caps_));
     Check<"create the Vulkan device">(res);
+    async_compute_lock_ = AsyncComputeLock{api_, handle_};
 
     (void)api_->instance_copy_vk_structs(handle_, &properties_, sizeof(properties_),
                                          &memory_properties_, sizeof(memory_properties_),
@@ -559,7 +607,7 @@ StagingBufferPool::StagingBufferPool(const Instance& vk_instance, Scheduler& sch
     bine_vk_staging_pool_config_init(&cfg);
     const char* env_keep = bb_env("BB_STAGING_KEEP_MB");
     const u64 keep_mb = env_keep ? std::strtoull(env_keep, nullptr, 10) : 512ull;
-    cfg.keep_upload_bytes = keep_mb << 20;
+    cfg.keep_upload_bytes = (env_keep && keep_mb == 0ull) ? UINT64_MAX : (keep_mb << 20);
     const char* env_ttl = bb_env("BB_STAGING_VRAM_IDLE_MS");
     cfg.vram_idle_ttl_ms =
         (env_ttl && *env_ttl) ? static_cast<int64_t>(std::strtoll(env_ttl, nullptr, 10)) : 3000ll;
