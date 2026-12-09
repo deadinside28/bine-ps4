@@ -216,13 +216,15 @@ inline u32 AppendRunValues(GnmHleDirectState& st, const u32* values, u32 count) 
     if (st.overflow_values.empty() &&
         st.inline_val_count + count <= GnmHleDirectState::kInlineWrites) [[likely]] {
         const u32 offset = st.inline_val_count;
-        std::memcpy(st.inline_values.data() + offset, values, count * sizeof(u32));
+        std::memcpy(st.inline_storage.runs.inline_values.data() + offset, values,
+                    count * sizeof(u32));
         st.inline_val_count = offset + count;
         return offset;
     }
     if (st.overflow_values.empty() && st.inline_val_count != 0u) {
-        st.overflow_values.assign(st.inline_values.begin(),
-                                  st.inline_values.begin() + st.inline_val_count);
+        st.overflow_values.assign(st.inline_storage.runs.inline_values.begin(),
+                                  st.inline_storage.runs.inline_values.begin() +
+                                      st.inline_val_count);
     }
     const u32 offset = static_cast<u32>(st.overflow_values.size());
     st.overflow_values.insert(st.overflow_values.end(), values, values + count);
@@ -231,12 +233,12 @@ inline u32 AppendRunValues(GnmHleDirectState& st, const u32* values, u32 count) 
 
 inline void AppendRunEntry(GnmHleDirectState& st, RegRun run) noexcept {
     if (st.overflow_runs.empty() && st.inline_run_count < GnmHleDirectState::kInlineRuns) [[likely]] {
-        st.inline_runs[st.inline_run_count++] = run;
+        st.inline_storage.runs.inline_runs[st.inline_run_count++] = run;
         return;
     }
     if (st.overflow_runs.empty() && st.inline_run_count != 0u) {
-        st.overflow_runs.assign(st.inline_runs.begin(),
-                                st.inline_runs.begin() + st.inline_run_count);
+        st.overflow_runs.assign(st.inline_storage.runs.inline_runs.begin(),
+                                st.inline_storage.runs.inline_runs.begin() + st.inline_run_count);
     }
     st.overflow_runs.push_back(run);
 }
@@ -246,7 +248,7 @@ inline void AppendRunEntry(GnmHleDirectState& st, RegRun run) noexcept {
         return &st.overflow_runs.back();
     }
     if (st.inline_run_count != 0u) {
-        return &st.inline_runs[st.inline_run_count - 1u];
+        return &st.inline_storage.runs.inline_runs[st.inline_run_count - 1u];
     }
     return nullptr;
 }
@@ -271,7 +273,7 @@ inline void AppendWrite(GnmHleDirectState& st, u16 reg_offset, u32 value) noexce
         return;
     }
     if (st.inline_count < GnmHleDirectState::kInlineWrites) [[likely]] {
-        st.inline_writes[st.inline_count++] = RegWrite{reg_offset, value};
+        st.inline_storage.inline_writes[st.inline_count++] = RegWrite{reg_offset, value};
     } else {
         st.overflow_writes.push_back(RegWrite{reg_offset, value});
     }
@@ -292,8 +294,9 @@ inline void AppendWriteRange(GnmHleDirectState& st, u32 first_reg, const u32* va
             }
         }
         RegRun* tail = TailRun(st);
-        const bool same_cs_bucket =
-            IsCsShWord(first_reg) == IsCsShWord(first_reg + count - 1u);
+        const bool range_all_cs = first_reg >= 0x2E00u && first_reg + count <= 0x2E80u;
+        const bool range_no_cs = !(first_reg < 0x2E80u && first_reg + count > 0x2E00u);
+        const bool same_cs_bucket = range_all_cs || range_no_cs;
         if (same_cs_bucket && tail != nullptr && tail->start_reg < RegOp::kLimitPm4Word &&
             u32(tail->start_reg) + u32(tail->count) == first_reg &&
             u32(tail->count) + count <= 0xFFFFu &&
@@ -391,12 +394,14 @@ inline void FinishPacketUpdate(GnmHleDirectState& st, u64 cmdptr, u32 packet_byt
 
 inline void ApplyAllStateWrites(const GnmHleDirectState& st, CompactRegs& target_regs) noexcept {
     if (st.inline_run_count != 0u || !st.overflow_runs.empty()) {
-        const RegRun* const runs =
-            st.overflow_runs.empty() ? st.inline_runs.data() : st.overflow_runs.data();
+        const RegRun* const runs = st.overflow_runs.empty()
+                                       ? st.inline_storage.runs.inline_runs.data()
+                                       : st.overflow_runs.data();
         const std::size_t run_count =
             st.overflow_runs.empty() ? st.inline_run_count : st.overflow_runs.size();
-        const u32* const vals =
-            st.overflow_values.empty() ? st.inline_values.data() : st.overflow_values.data();
+        const u32* const vals = st.overflow_values.empty()
+                                    ? st.inline_storage.runs.inline_values.data()
+                                    : st.overflow_values.data();
         for (std::size_t i = 0; i < run_count; ++i) {
             const RegRun r = runs[i];
             if (r.start_reg < RegOp::kLimitPm4Word) [[likely]] {
@@ -412,7 +417,8 @@ inline void ApplyAllStateWrites(const GnmHleDirectState& st, CompactRegs& target
     }
     const u32 n = st.inline_count;
     for (u32 i = 0; i < n; ++i) {
-        GnmHleDirectState::ApplyRegWriteToCompactRegs(target_regs, st.inline_writes[i]);
+        GnmHleDirectState::ApplyRegWriteToCompactRegs(target_regs,
+                                                      st.inline_storage.inline_writes[i]);
     }
     for (const RegWrite& w : st.overflow_writes) {
         GnmHleDirectState::ApplyRegWriteToCompactRegs(target_regs, w);
@@ -1015,7 +1021,8 @@ void GnmHleDirectState::OnSetContextRegRange(u64 dcb_ptr, u32 first_reg_offset, 
     if (!GnmHleDirectRegsEnabled()) [[likely]] {
         return;
     }
-    if (values == nullptr || count == 0u || first_reg_offset + count > RegOp::kLimitPm4Word) {
+    if (values == nullptr || count == 0u || first_reg_offset >= RegOp::kLimitPm4Word ||
+        count > RegOp::kLimitPm4Word - first_reg_offset) {
         return;
     }
     const DcbHeaderSnapshot hdr = ReadDcbHeader(dcb_ptr);
@@ -1316,12 +1323,14 @@ bool GnmHleDirectState::ConsumeDirectDeltaForStream(
 
     // Copy accumulated RegWrites out under the per-slot lock.
     if (st.inline_run_count != 0u || !st.overflow_runs.empty()) {
-        const RegRun* const runs =
-            st.overflow_runs.empty() ? st.inline_runs.data() : st.overflow_runs.data();
+        const RegRun* const runs = st.overflow_runs.empty()
+                                       ? st.inline_storage.runs.inline_runs.data()
+                                       : st.overflow_runs.data();
         const std::size_t run_count =
             st.overflow_runs.empty() ? st.inline_run_count : st.overflow_runs.size();
-        const u32* const vals =
-            st.overflow_values.empty() ? st.inline_values.data() : st.overflow_values.data();
+        const u32* const vals = st.overflow_values.empty()
+                                    ? st.inline_storage.runs.inline_values.data()
+                                    : st.overflow_values.data();
         const u32 total_vals = st.overflow_values.empty()
                                    ? st.inline_val_count
                                    : static_cast<u32>(st.overflow_values.size());
@@ -1349,13 +1358,14 @@ bool GnmHleDirectState::ConsumeDirectDeltaForStream(
         const u32 n_inline = st.inline_count;
         if (n_inline <= inline_cap && st.overflow_writes.empty()) [[likely]] {
             if (n_inline != 0u) {
-                std::memcpy(inline_out, st.inline_writes.data(), n_inline * sizeof(RegWrite));
+                std::memcpy(inline_out, st.inline_storage.inline_writes.data(),
+                            n_inline * sizeof(RegWrite));
             }
             out_inline_count = n_inline;
         } else {
             overflow_out.reserve(n_inline + st.overflow_writes.size());
-            overflow_out.insert(overflow_out.end(), st.inline_writes.begin(),
-                                st.inline_writes.begin() + n_inline);
+            overflow_out.insert(overflow_out.end(), st.inline_storage.inline_writes.begin(),
+                                st.inline_storage.inline_writes.begin() + n_inline);
             overflow_out.insert(overflow_out.end(), st.overflow_writes.begin(),
                                 st.overflow_writes.end());
         }
@@ -1479,26 +1489,27 @@ bool GnmHleDirectState::ConsumeDirectDeltaForStreamRuns(
     // Copy accumulated RegRuns and flat values out under the per-slot lock.
     if (st.overflow_runs.empty() && st.inline_run_count <= inline_runs_cap) [[likely]] {
         if (st.inline_run_count != 0u) {
-            std::memcpy(inline_runs_out, st.inline_runs.data(),
+            std::memcpy(inline_runs_out, st.inline_storage.runs.inline_runs.data(),
                         st.inline_run_count * sizeof(RegRun));
         }
         out_inline_run_count = st.inline_run_count;
     } else if (st.overflow_runs.empty()) {
-        overflow_runs_out.assign(st.inline_runs.begin(),
-                                 st.inline_runs.begin() + st.inline_run_count);
+        overflow_runs_out.assign(st.inline_storage.runs.inline_runs.begin(),
+                                 st.inline_storage.runs.inline_runs.begin() + st.inline_run_count);
     } else {
         overflow_runs_out = st.overflow_runs;
     }
 
     if (st.overflow_values.empty() && st.inline_val_count <= inline_vals_cap) [[likely]] {
         if (st.inline_val_count != 0u) {
-            std::memcpy(inline_vals_out, st.inline_values.data(),
+            std::memcpy(inline_vals_out, st.inline_storage.runs.inline_values.data(),
                         st.inline_val_count * sizeof(u32));
         }
         out_inline_val_count = st.inline_val_count;
     } else if (st.overflow_values.empty()) {
-        overflow_vals_out.assign(st.inline_values.begin(),
-                                 st.inline_values.begin() + st.inline_val_count);
+        overflow_vals_out.assign(st.inline_storage.runs.inline_values.begin(),
+                                 st.inline_storage.runs.inline_values.begin() +
+                                     st.inline_val_count);
     } else {
         overflow_vals_out = st.overflow_values;
     }

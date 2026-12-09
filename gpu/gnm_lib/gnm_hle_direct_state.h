@@ -50,17 +50,21 @@ extern std::atomic<int> g_gnm_hle_reg_runs_fast;
 __attribute__((visibility("default"))) void SetGnmHleRegRunsForTest(int override_mode) noexcept;
 
 /// Compact single-dword register write entry (or special register op when reg_offset >= 0xF000).
+/// Kept trivially default-constructible to avoid stack zero-initialization on hot paths.
 struct RegWrite {
-    u16 reg_offset = 0;
-    u32 value = 0;
+    u16 reg_offset;
+    u32 value;
 };
+static_assert(std::is_trivial_v<RegWrite>);
 
 /// Contiguous register run (or single-entry special RegOp when start_reg >= 0xF000).
+/// Kept trivially default-constructible to avoid stack zero-initialization on hot paths.
 struct RegRun {
-    u16 start_reg = 0;
-    u16 count = 0;
-    u32 value_offset = 0;
+    u16 start_reg;
+    u16 count;
+    u32 value_offset;
 };
+static_assert(std::is_trivial_v<RegRun>);
 
 namespace RegOp {
 inline constexpr u16 kLimitPm4Word = 0xD000u;
@@ -204,14 +208,20 @@ struct __attribute__((visibility("default"))) GnmHleDirectState {
     bool hle_valid = true;
 
     GnmHleRegDelta reg_delta{};
-    std::array<RegWrite, kInlineWrites> inline_writes{};
+    struct RunStorage {
+        std::array<RegRun, kInlineRuns> inline_runs;
+        std::array<u32, kInlineWrites> inline_values;
+    };
+    union InlineStorage {
+        std::array<RegWrite, kInlineWrites> inline_writes;
+        RunStorage runs;
+        InlineStorage() noexcept {}
+    };
+    InlineStorage inline_storage;
     u32 inline_count = 0;
-    std::vector<RegWrite> overflow_writes{};
-
-    std::array<RegRun, kInlineRuns> inline_runs{};
-    std::array<u32, kInlineWrites> inline_values{};
     u32 inline_run_count = 0;
     u32 inline_val_count = 0;
+    std::vector<RegWrite> overflow_writes{};
     std::vector<RegRun> overflow_runs{};
     std::vector<u32> overflow_values{};
 

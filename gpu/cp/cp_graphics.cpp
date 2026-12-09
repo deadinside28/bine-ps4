@@ -440,11 +440,18 @@ void CommandProcessor::EndGraphics(Work& work) {
             if (end == raw || *end != '\0') {
                 return default_us * 1000ull;
             }
+            constexpr unsigned long long kMaxUs = (~0ull) / 1000ull;
+            if (parsed > kMaxUs) {
+                return ~0ull;
+            }
             return u64(parsed) * 1000ull;
         }();
         bool sample_rusage = true;
         if (rusage_interval_ns > 0) {
-            const u64 now_ns = u64(std::chrono::steady_clock::now().time_since_epoch().count());
+            const u64 now_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
             if (last_rusage_ns != 0 && now_ns - last_rusage_ns < rusage_interval_ns) {
                 sample_rusage = false;
             } else {

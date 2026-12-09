@@ -383,7 +383,7 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
                  delta(snap.t_vk_free, log_vf) / 1e6,
                  static_cast<unsigned long long>(delta(snap.n_vk_free, log_vfn)),
                  static_cast<unsigned long long>(
-                     delta(snap.recorded_submissions, log_vk_submits)));
+                     delta(snap.n_vk_submit, log_vk_submits)));
     static u32 unflushed = 0;
     if (++unflushed >= 120) {
         std::fflush(frame_log);

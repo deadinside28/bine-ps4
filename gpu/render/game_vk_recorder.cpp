@@ -1426,9 +1426,6 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
         return;
     }
     const u64 frame = g_frame_index.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (FrameFatesEnabled()) {
-        OnFrameFatesBoundary(frame);
-    }
     const bool pool_opt = SpanPoolOptEnabled();
     for (SpanBucket& bucket : *g_spans) {
         std::scoped_lock lock{bucket.mutex};
@@ -1468,6 +1465,9 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
     }
     RetireCompleted(scheduler, true);
     RetireCompletedOcclusionSlots(scheduler, false);
+    if (FrameFatesEnabled()) {
+        OnFrameFatesBoundary(frame);
+    }
 }
 
 /// Switches to the stream for `dcb_ptr` and applies the observer's pointers. A stream that is
@@ -1847,58 +1847,37 @@ void BindUnhashedSpansForSubmitInBuckets(u64 guest_dcb_addr, u32 dwords,
     }
 }
 
-bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beginptr,
-                          u64 target_cmdptr, bool is_draw,
-                          bool force_hle_for_test = false) noexcept {
-    if (target_cmdptr == 0) {
-        return false;
-    }
-    if ((!force_hle_for_test && !DirectHleActive()) || dcb_ptr == 0 ||
-        dcb_ptr >= kImportedStreamKeyBase || BbCp::GnmDirect::IsRawCmdbuf(dcb_ptr)) {
-        const bool exact = (!s.walk_lost && s.walk_cursor == target_cmdptr);
-        if (!exact && !s.walk_lost) {
-            ctx.build.dirty_fastpath.Reset();
-            if (HookDirectOn() && s.walk_cursor != 0 && target_cmdptr > s.walk_cursor) {
-                ctx.hd_gap_bytes += (target_cmdptr - s.walk_cursor);
-                ctx.hd_gap_packets += 1;
-            }
-            WalkToStream(ctx, s, target_cmdptr);
-        }
-        return exact && !s.walk_lost;
-    }
-
-    const u64 eff_begin = (beginptr != 0u) ? beginptr : s.walk_begin;
-    if (s.walk_lost) {
-        BbGnmHle::GnmHleDirectState::NoteRangeConsumed(dcb_ptr, eff_begin, target_cmdptr);
-        if (!is_draw) {
-            WalkToStream(ctx, s, target_cmdptr);
-        }
-        return false;
-    }
-
-    const bool use_reg_runs = BbGnmHle::GnmHleRegRunsEnabled();
-    std::array<BbGnmHle::RegWrite, BbGnmHle::GnmHleDirectState::kInlineWrites> inline_buf;
-    u32 inline_count = 0u;
-    std::vector<BbGnmHle::RegWrite> overflow_buf{};
-
-    std::array<BbGnmHle::RegRun, BbGnmHle::GnmHleDirectState::kInlineRuns> inline_runs;
-    u32 inline_run_count = 0u;
-    std::vector<BbGnmHle::RegRun> overflow_runs{};
-    std::array<u32, BbGnmHle::GnmHleDirectState::kInlineWrites> inline_vals;
-    u32 inline_val_count = 0u;
-    std::vector<u32> overflow_vals{};
+template <bool UseRegRuns>
+bool ConsumeAndWalkStreamImpl(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 eff_begin,
+                              u64 target_cmdptr, bool is_draw) noexcept {
+    struct RunBuffers {
+        std::array<BbGnmHle::RegRun, BbGnmHle::GnmHleDirectState::kInlineRuns> inline_runs;
+        std::array<u32, BbGnmHle::GnmHleDirectState::kInlineWrites> inline_vals;
+        u32 inline_run_count = 0u;
+        u32 inline_val_count = 0u;
+        std::vector<BbGnmHle::RegRun> overflow_runs;
+        std::vector<u32> overflow_vals;
+    };
+    struct WriteBuffers {
+        std::array<BbGnmHle::RegWrite, BbGnmHle::GnmHleDirectState::kInlineWrites> inline_buf;
+        u32 inline_count = 0u;
+        std::vector<BbGnmHle::RegWrite> overflow_buf;
+    };
+    std::conditional_t<UseRegRuns, RunBuffers, WriteBuffers> bufs;
 
     BbGnmHle::ConsumedDirectSlice slice{};
-    const bool zero_pm4 =
-        use_reg_runs
-            ? BbGnmHle::GnmHleDirectState::ConsumeDirectDeltaForStreamRuns(
-                  dcb_ptr, eff_begin, s.walk_cursor, target_cmdptr, is_draw, inline_runs.data(),
-                  static_cast<u32>(inline_runs.size()), inline_run_count, overflow_runs,
-                  inline_vals.data(), static_cast<u32>(inline_vals.size()), inline_val_count,
-                  overflow_vals, slice)
-            : BbGnmHle::GnmHleDirectState::ConsumeDirectDeltaForStream(
-                  dcb_ptr, eff_begin, s.walk_cursor, target_cmdptr, is_draw, inline_buf.data(),
-                  static_cast<u32>(inline_buf.size()), inline_count, overflow_buf, slice);
+    bool zero_pm4 = false;
+    if constexpr (UseRegRuns) {
+        zero_pm4 = BbGnmHle::GnmHleDirectState::ConsumeDirectDeltaForStreamRuns(
+            dcb_ptr, eff_begin, s.walk_cursor, target_cmdptr, is_draw, bufs.inline_runs.data(),
+            static_cast<u32>(bufs.inline_runs.size()), bufs.inline_run_count, bufs.overflow_runs,
+            bufs.inline_vals.data(), static_cast<u32>(bufs.inline_vals.size()),
+            bufs.inline_val_count, bufs.overflow_vals, slice);
+    } else {
+        zero_pm4 = BbGnmHle::GnmHleDirectState::ConsumeDirectDeltaForStream(
+            dcb_ptr, eff_begin, s.walk_cursor, target_cmdptr, is_draw, bufs.inline_buf.data(),
+            static_cast<u32>(bufs.inline_buf.size()), bufs.inline_count, bufs.overflow_buf, slice);
+    }
 
     if (!slice.hle_applied) {
         if (s.walk_cursor != target_cmdptr) {
@@ -2051,13 +2030,14 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
         }
     };
 
-    if (use_reg_runs) {
+    if constexpr (UseRegRuns) {
         const BbGnmHle::RegRun* const runs =
-            overflow_runs.empty() ? inline_runs.data() : overflow_runs.data();
+            bufs.overflow_runs.empty() ? bufs.inline_runs.data() : bufs.overflow_runs.data();
         const std::size_t run_count =
-            overflow_runs.empty() ? static_cast<std::size_t>(inline_run_count)
-                                  : overflow_runs.size();
-        const u32* const vals = overflow_vals.empty() ? inline_vals.data() : overflow_vals.data();
+            bufs.overflow_runs.empty() ? static_cast<std::size_t>(bufs.inline_run_count)
+                                       : bufs.overflow_runs.size();
+        const u32* const vals =
+            bufs.overflow_vals.empty() ? bufs.inline_vals.data() : bufs.overflow_vals.data();
         std::size_t idx = 0;
         while (idx < run_count) {
             const BbGnmHle::RegRun r = runs[idx];
@@ -2110,9 +2090,10 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
         }
     } else {
         const BbGnmHle::RegWrite* const writes =
-            overflow_buf.empty() ? inline_buf.data() : overflow_buf.data();
+            bufs.overflow_buf.empty() ? bufs.inline_buf.data() : bufs.overflow_buf.data();
         const std::size_t write_count =
-            overflow_buf.empty() ? static_cast<std::size_t>(inline_count) : overflow_buf.size();
+            bufs.overflow_buf.empty() ? static_cast<std::size_t>(bufs.inline_count)
+                                      : bufs.overflow_buf.size();
         std::array<u32, 32> batch_vals{};
         std::size_t idx = 0;
         while (idx < write_count) {
@@ -2198,6 +2179,41 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
         WalkToStream(ctx, s, slice.pm4_fallback_end);
     }
     return zero_pm4 && !s.walk_lost;
+}
+
+bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beginptr,
+                          u64 target_cmdptr, bool is_draw,
+                          bool force_hle_for_test = false) noexcept {
+    if (target_cmdptr == 0) {
+        return false;
+    }
+    if ((!force_hle_for_test && !DirectHleActive()) || dcb_ptr == 0 ||
+        dcb_ptr >= kImportedStreamKeyBase || BbCp::GnmDirect::IsRawCmdbuf(dcb_ptr)) {
+        const bool exact = (!s.walk_lost && s.walk_cursor == target_cmdptr);
+        if (!exact && !s.walk_lost) {
+            ctx.build.dirty_fastpath.Reset();
+            if (HookDirectOn() && s.walk_cursor != 0 && target_cmdptr > s.walk_cursor) {
+                ctx.hd_gap_bytes += (target_cmdptr - s.walk_cursor);
+                ctx.hd_gap_packets += 1;
+            }
+            WalkToStream(ctx, s, target_cmdptr);
+        }
+        return exact && !s.walk_lost;
+    }
+
+    const u64 eff_begin = (beginptr != 0u) ? beginptr : s.walk_begin;
+    if (s.walk_lost) {
+        BbGnmHle::GnmHleDirectState::NoteRangeConsumed(dcb_ptr, eff_begin, target_cmdptr);
+        if (!is_draw) {
+            WalkToStream(ctx, s, target_cmdptr);
+        }
+        return false;
+    }
+
+    if (BbGnmHle::GnmHleRegRunsEnabled()) [[likely]] {
+        return ConsumeAndWalkStreamImpl<true>(ctx, s, dcb_ptr, eff_begin, target_cmdptr, is_draw);
+    }
+    return ConsumeAndWalkStreamImpl<false>(ctx, s, dcb_ptr, eff_begin, target_cmdptr, is_draw);
 }
 
 template <typename CheckBreakFn, typename ApplyFn, typename HdVerifyFn>

@@ -12,6 +12,52 @@
 #include <ctime>
 
 namespace Vulkan::GameVkDirect {
+namespace {
+struct FrameFatesPrevState {
+    bool initialized = false;
+    std::chrono::steady_clock::time_point last_time{};
+    std::chrono::steady_clock::time_point last_log{};
+    u64 gpu_ns = 0;
+    u64 span_draws = 0;
+    u64 non_span_draws = 0;
+    u64 rec_env = 0;
+    u64 rec_pipe = 0;
+    u64 rec_index = 0;
+    u64 rec_vfetch = 0;
+    u64 rec_limit = 0;
+    u64 rec_state = 0;
+    std::array<u64, 9> close_reasons{};
+    u64 exec_hash_static = 0;
+    u64 exec_hash_dynamic = 0;
+    u64 exec_mem = 0;
+    u64 exec_epoch = 0;
+    u64 exec_ready_seq = 0;
+    u64 exec_formats = 0;
+    u64 exec_other = 0;
+    u64 spans_evicted = 0;
+};
+
+FrameFatesPrevState g_frame_fates_prev{};
+
+void ResetFrameFatesPrevGCounts() noexcept {
+    g_frame_fates_prev.rec_env = 0;
+    g_frame_fates_prev.rec_pipe = 0;
+    g_frame_fates_prev.rec_index = 0;
+    g_frame_fates_prev.rec_vfetch = 0;
+    g_frame_fates_prev.rec_limit = 0;
+    g_frame_fates_prev.rec_state = 0;
+    g_frame_fates_prev.close_reasons.fill(0);
+    g_frame_fates_prev.exec_hash_static = 0;
+    g_frame_fates_prev.exec_hash_dynamic = 0;
+    g_frame_fates_prev.exec_mem = 0;
+    g_frame_fates_prev.exec_epoch = 0;
+    g_frame_fates_prev.exec_ready_seq = 0;
+    g_frame_fates_prev.exec_formats = 0;
+    g_frame_fates_prev.exec_other = 0;
+    g_frame_fates_prev.spans_evicted = 0;
+}
+} // namespace
+
 namespace Detail {
 
 void NoteMissPair(u64 vs, u64 ps) noexcept {
@@ -790,6 +836,7 @@ void Report() noexcept {
                     (unsigned long long)g_count.breaks_prevented_cb_smask.exchange(
                         0, std::memory_order_relaxed));
     }
+    ResetFrameFatesPrevGCounts();
 }
 
 void NoteExecuteReject(ExecuteReject reason) noexcept {
@@ -1642,34 +1689,11 @@ std::string FormatFrameFatesLine(const FrameFatesSnapshot& s) {
     return out;
 }
 
-void OnFrameFatesBoundary(u64 frame) noexcept {
-    using Clock = std::chrono::steady_clock;
-    struct PrevState {
-        bool initialized = false;
-        Clock::time_point last_time{};
-        Clock::time_point last_log{};
-        u64 gpu_ns = 0;
-        u64 span_draws = 0;
-        u64 non_span_draws = 0;
-        u64 rec_env = 0;
-        u64 rec_pipe = 0;
-        u64 rec_index = 0;
-        u64 rec_vfetch = 0;
-        u64 rec_limit = 0;
-        u64 rec_state = 0;
-        std::array<u64, 9> close_reasons{};
-        u64 exec_hash_static = 0;
-        u64 exec_hash_dynamic = 0;
-        u64 exec_mem = 0;
-        u64 exec_epoch = 0;
-        u64 exec_ready_seq = 0;
-        u64 exec_formats = 0;
-        u64 exec_other = 0;
-        u64 spans_evicted = 0;
-    };
-    static PrevState prev{};
+FrameFatesSnapshot ComputeFrameFatesSnapshot(u64 frame,
+                                                 std::chrono::steady_clock::time_point now,
+                                                 bool& out_initialized) noexcept {
+    FrameFatesPrevState& prev = g_frame_fates_prev;
 
-    const auto now = Clock::now();
     u64 now_gpu_ns = 0;
 #ifndef _WIN32
     if (timespec ts{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
@@ -1726,7 +1750,8 @@ void OnFrameFatesBoundary(u64 frame) noexcept {
         prev.exec_formats = cur_exec_fmt;
         prev.exec_other = cur_exec_other;
         prev.spans_evicted = cur_evicted;
-        return;
+        out_initialized = false;
+        return FrameFatesSnapshot{};
     }
 
     FrameFatesSnapshot snap{};
@@ -1753,16 +1778,51 @@ void OnFrameFatesBoundary(u64 frame) noexcept {
     snap.exec_formats = delta(cur_exec_fmt, prev.exec_formats);
     snap.exec_other = delta(cur_exec_other, prev.exec_other);
     snap.spans_evicted = delta(cur_evicted, prev.spans_evicted);
+    out_initialized = true;
+    return snap;
+}
+
+void OnFrameFatesBoundary(u64 frame) noexcept {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    bool initialized = false;
+    const FrameFatesSnapshot snap = ComputeFrameFatesSnapshot(frame, now, initialized);
+    if (!initialized) {
+        return;
+    }
 
     const u64 min_nonspan = FrameFatesMinNonSpan();
     if (snap.non_span_draws < min_nonspan && snap.frame_ms < 11.0) {
         return;
     }
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - prev.last_log).count() < 50) {
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_frame_fates_prev.last_log)
+            .count() < 50) {
         return;
     }
-    prev.last_log = now;
+    g_frame_fates_prev.last_log = now;
     LOG_INFO(Render, "GameVK frame_fates: {}", FormatFrameFatesLine(snap));
+}
+
+FrameFatesSnapshot StepFrameFatesForTest(u64 frame, u64 add_exec_epoch, u64 add_rec_pipe,
+                                         u64 add_evicted, bool simulate_report_reset) noexcept {
+    if (add_exec_epoch != 0) {
+        g_count.exec_epoch.fetch_add(add_exec_epoch, std::memory_order_relaxed);
+    }
+    if (add_rec_pipe != 0) {
+        g_count.spans_rejected_pipeline.fetch_add(add_rec_pipe, std::memory_order_relaxed);
+    }
+    if (add_evicted != 0) {
+        g_count.spans_evicted.fetch_add(add_evicted, std::memory_order_relaxed);
+    }
+    if (simulate_report_reset) {
+        (void)g_count.exec_epoch.exchange(0, std::memory_order_relaxed);
+        (void)g_count.spans_rejected_pipeline.exchange(0, std::memory_order_relaxed);
+        (void)g_count.spans_evicted.exchange(0, std::memory_order_relaxed);
+        ResetFrameFatesPrevGCounts();
+        return FrameFatesSnapshot{};
+    }
+    bool initialized = false;
+    return ComputeFrameFatesSnapshot(frame, std::chrono::steady_clock::now(), initialized);
 }
 
 } // namespace Vulkan::GameVkDirect

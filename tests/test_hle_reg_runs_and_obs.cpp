@@ -121,6 +121,26 @@ void TestGnmHleRegRunsEquivalence() {
                                                dcb.beginptr, dcb.cmdptr, false);
         res.span_open_after_cs = span_open;
 
+        // Phase D: overflow inline_runs (>96 runs with <192 values) + duplicate register overwrites
+        for (u32 i = 0; i < 110u; ++i) {
+            GnmHleDirectState::OnSetContextReg(dcb_ptr, 0xA100u + i * 2u, 0x7000u + i, 12u);
+            dcb.cmdptr += 12u;
+        }
+        // Overwrite same register twice in a row, and overwrite inside a prior range.
+        GnmHleDirectState::OnSetContextReg(dcb_ptr, 0xA1F0u, 0x11111111u, 12u);
+        dcb.cmdptr += 12u;
+        GnmHleDirectState::OnSetContextReg(dcb_ptr, 0xA1F0u, 0x22222222u, 12u);
+        dcb.cmdptr += 12u;
+        const u32 range_vals[4] = {0x10u, 0x20u, 0x30u, 0x40u};
+        GnmHleDirectState::OnSetContextRegRange(dcb_ptr, 0xA1E0u, range_vals, 4u, 24u);
+        dcb.cmdptr += 24u;
+        GnmHleDirectState::OnSetContextReg(dcb_ptr, 0xA1E1u, 0x99999999u, 12u);
+        dcb.cmdptr += 12u;
+        span_open = true;
+        const bool ok4 = GVK::ConsumeHleStreamForTest(*res.stream, res.delta, span_open, dcb_ptr,
+                                                      dcb.beginptr, dcb.cmdptr, false);
+        res.ok3 = res.ok3 && ok4;
+
         return res;
     };
 
@@ -155,6 +175,9 @@ void TestGnmHleRegRunsEquivalence() {
           "HLE reg runs: delta index_base, strmout_flush, target_hint, and extents match");
     Check(r0.delta.pending_writes == r1.delta.pending_writes,
           "HLE reg runs: delta pending_writes are bit-identical");
+    Check(r1.stream->shadow.reg_array[0xA1F0u] == 0x22222222u &&
+              r1.stream->shadow.reg_array[0xA1E1u] == 0x99999999u,
+          "HLE reg runs: duplicate register overwrites keep last-write-wins value");
 
     BbGnmHle::SetGnmHleDirectRegsForTest(-1);
     BbGnmHle::SetGnmHleRegRunsForTest(-1);
@@ -182,6 +205,16 @@ void TestFrameFatesFormattingAndDefaults() {
               line.find("exec_epoch=2") != std::string::npos &&
               line.find("rec_env=") == std::string::npos,
           "FormatFrameFatesLine includes non-zero deltas and omits zero fields");
+
+    // Verify Report() counter reset does not cause OnFrameFatesBoundary() to undercount next frame.
+    (void)GVK::StepFrameFatesForTest(1u, 0u, 0u, 0u, false); // initialize baseline
+    const GVK::FrameFatesSnapshot f2 = GVK::StepFrameFatesForTest(2u, 2u, 5u, 3u, false);
+    Check(f2.exec_epoch == 2u && f2.rec_pipe == 5u && f2.spans_evicted == 3u,
+          "StepFrameFatesForTest captures pre-report deltas");
+    (void)GVK::StepFrameFatesForTest(3u, 0u, 0u, 0u, true); // simulate Report() exchange(0)
+    const GVK::FrameFatesSnapshot f4 = GVK::StepFrameFatesForTest(4u, 2u, 5u, 3u, false);
+    Check(f4.exec_epoch == 2u && f4.rec_pipe == 5u && f4.spans_evicted == 3u,
+          "StepFrameFatesForTest preserves deltas after Report() reset");
 }
 } // namespace
 
