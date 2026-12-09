@@ -1870,6 +1870,7 @@ void PopulateCoreApiTables(BineCoreApi& api) {
     bine_game_vk_direct_ops_init(&g_game_vk_ops);
     g_gvd_enabled_flag = Vulkan::GameVkDirect::Enabled() ? 1 : 0;
     g_gvd_hook_direct_flag = Vulkan::GameVkDirect::HookDirectEnabled() ? 1 : 0;
+    Vulkan::GameVkDirect::RegisterHookDirectEnabledFlagPtr(&g_gvd_hook_direct_flag);
     g_game_vk_ops.enabled_ptr = &g_gvd_enabled_flag;
     g_game_vk_ops.hook_direct_enabled_ptr = &g_gvd_hook_direct_flag;
     g_game_vk_ops.enabled = GvdEnabled;

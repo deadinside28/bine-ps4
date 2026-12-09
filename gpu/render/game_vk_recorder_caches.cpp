@@ -954,7 +954,11 @@ void PeekSpansForZeroCp(u64 guest_dcb_addr, u32 dwords, const u32* dcb_words, u6
             if (submit_stamp != 0) {
                 sp.bound_stamp = submit_stamp;
             }
-        } else if (sp.packets_hash == 0 && (HookDirectOn() || (Enabled() && BbGnmHle::GnmHleDirectRegsEnabled() && !VerifyMode() && !HookDirectVerify())) && submit_stamp != 0) {
+        } else if (sp.packets_hash == 0 && sp.first_word == 0 && sp.last_word == 0 &&
+                   (HookDirectOn() || HookDirectAutoDisabled() ||
+                    (Enabled() && BbGnmHle::GnmHleDirectRegsEnabled() && !VerifyMode() &&
+                     !HookDirectVerify())) &&
+                   submit_stamp != 0) {
             sp.bound_stamp = submit_stamp;
             if (remove_unbound) {
                 RemoveUnboundSpan(sp.start_addr);

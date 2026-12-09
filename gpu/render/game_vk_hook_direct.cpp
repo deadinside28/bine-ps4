@@ -1048,6 +1048,10 @@ std::atomic<int> g_hd_mode_override{-1};
 std::atomic<int> g_hd_dedup_draw_override{-1};
 std::atomic<int> g_hd_skip_noop_rt_override{-1};
 std::atomic<int> g_dirty_fastpath_override{-1};
+std::atomic<int> g_hd_auto_fallback_override{-1};
+std::atomic<bool> g_hook_direct_auto_disabled{false};
+std::atomic<bool> g_hd_auto_fallback_warned{false};
+std::atomic<int32_t*> g_hd_enabled_flag_ptr{nullptr};
 } // namespace
 
 void SetHookDirectModeForTest(int override_mode) noexcept {
@@ -1068,6 +1072,9 @@ HookDirectMode GetHookDirectMode() noexcept {
 }
 
 bool HookDirectEnabled() noexcept {
+    if (g_hook_direct_auto_disabled.load(std::memory_order_relaxed)) [[unlikely]] {
+        return false;
+    }
     if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
         return GetHookDirectMode() != HookDirectMode::Off;
     }
@@ -1084,11 +1091,57 @@ bool HookDirectVerify() noexcept {
 }
 
 bool HookDirectOn() noexcept {
+    if (g_hook_direct_auto_disabled.load(std::memory_order_relaxed)) [[unlikely]] {
+        return false;
+    }
     if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
         return GetHookDirectMode() == HookDirectMode::On;
     }
     static const bool direct_on = Enabled() && GetHookDirectMode() == HookDirectMode::On;
     return direct_on;
+}
+
+bool HookDirectAutoFallbackEnabled() noexcept {
+    const int ov = g_hd_auto_fallback_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool on = !::bb_env_off("BB_HOOK_DIRECT_AUTO_FALLBACK");
+    return on;
+}
+
+void SetHookDirectAutoFallbackForTest(int override_mode) noexcept {
+    g_hd_auto_fallback_override.store(override_mode, std::memory_order_relaxed);
+}
+
+bool HookDirectAutoDisabled() noexcept {
+    return g_hook_direct_auto_disabled.load(std::memory_order_acquire);
+}
+
+void RegisterHookDirectEnabledFlagPtr(int32_t* flag_ptr) noexcept {
+    g_hd_enabled_flag_ptr.store(flag_ptr, std::memory_order_release);
+}
+
+void TriggerHookDirectAutoFallback(const char* reason, u64 detail_a, u64 detail_b) noexcept {
+    if (!HookDirectAutoFallbackEnabled()) {
+        return;
+    }
+    g_hook_direct_auto_disabled.store(true, std::memory_order_release);
+    if (int32_t* const p = g_hd_enabled_flag_ptr.load(std::memory_order_acquire); p != nullptr) {
+        std::atomic_ref<int32_t>{*p}.store(0, std::memory_order_release);
+    }
+    if (!g_hd_auto_fallback_warned.exchange(true, std::memory_order_relaxed)) {
+        std::printf("Game VK direct: disabling HookDirect (%s, %#llx / %#llx); "
+                    "falling back to PM4 WalkTo for this session\n",
+                    reason != nullptr ? reason : "unknown",
+                    static_cast<unsigned long long>(detail_a),
+                    static_cast<unsigned long long>(detail_b));
+    }
+}
+
+void ResetHookDirectAutoFallbackForTest() noexcept {
+    g_hook_direct_auto_disabled.store(false, std::memory_order_release);
+    g_hd_auto_fallback_warned.store(false, std::memory_order_release);
 }
 
 bool HookDirectDedupDrawEnabled() noexcept {
@@ -1166,6 +1219,21 @@ void AddHookDirectBatchStats(u64 covered_bytes, u64 gap_bytes, u64 gap_packets,
     if (fallback_draws != 0) {
         g_hd_fallback_draws.fetch_add(fallback_draws, std::memory_order_relaxed);
     }
+    if (HookDirectOn() && HookDirectAutoFallbackEnabled()) {
+        const u64 direct = g_hd_direct_draws.load(std::memory_order_relaxed);
+        const u64 fallback = g_hd_fallback_draws.load(std::memory_order_relaxed);
+        const u64 total_draws = direct + fallback;
+        if (total_draws >= 256u && fallback * 2u > total_draws) {
+            TriggerHookDirectAutoFallback("PM4-gap draws > 50%", fallback, total_draws);
+        } else {
+            const u64 covered = g_hd_covered_bytes.load(std::memory_order_relaxed);
+            const u64 gap = g_hd_gap_bytes.load(std::memory_order_relaxed);
+            const u64 total_bytes = covered + gap;
+            if (total_bytes >= (256ull * 1024ull) && gap * 2u > total_bytes) {
+                TriggerHookDirectAutoFallback("PM4-gap bytes > 50%", gap, total_bytes);
+            }
+        }
+    }
 }
 
 HookDirectStats GetHookDirectStats() noexcept {
@@ -1205,7 +1273,7 @@ void ResetHookDirectCountersForTest() noexcept {
 }
 
 void ReportHookDirect() noexcept {
-    if (!HookDirectEnabled()) {
+    if (!HookDirectEnabled() && !HookDirectAutoDisabled()) {
         return;
     }
     const HookDirectStats s = GetHookDirectStats();
@@ -1218,7 +1286,7 @@ void ReportHookDirect() noexcept {
     std::printf("Game VK direct hook-direct (%s): draws %llu direct / %llu fallback (%.2f%%), "
                 "bytes %llu covered / %llu gap (%.2f%%, %llu gap pkts), "
                 "verify checks %llu, mismatches %llu (fields %llu)\n",
-                HookDirectVerify() ? "verify" : "on",
+                HookDirectVerify() ? "verify" : (HookDirectAutoDisabled() ? "auto-fallback" : "on"),
                 static_cast<unsigned long long>(s.direct_draws),
                 static_cast<unsigned long long>(s.fallback_draws), draw_cov,
                 static_cast<unsigned long long>(s.covered_bytes),
