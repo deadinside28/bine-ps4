@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (655)
+## Tuning (656)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -262,6 +262,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_LAST_TOKEN` | =0/1 (default 1, with BB_GAME_VK_DIRECT_DRAW_CACHE): O(1) last-entry token fast path in RecordDrawCore using per-slot VS/PS UD dependency masks so flat/BDA CBV address updates reuse the last DrawCache entry without recomputing ComputeMaterialDescriptorHash or probing the set; =0 disables |
 | `BB_GAME_VK_DIRECT_MIRROR_RANGE_CHECK` | =0/1 (default 1): when global Layer ValidVersion() moves between D1 span recording and execution, re-verify only the span's own recorded mirror VB/IB/indirect bindings instead of rejecting all mirror spans; =0 rejects on any global ValidVersion() mismatch |
 | `BB_GAME_VK_DIRECT_MULTISTAGE` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 admit multi-stage Ready pipelines (ES/GS/LS/HS) in BB_GAME_VK_DIRECT, keying by (vs/ls/es, hs, ds, gs, ps) and filling aux_ud in ReadyGpuPrepInput |
+| `BB_GAME_VK_DIRECT_MULTI_DRAW` | =0/1 (default 1 when VK_EXT_multi_draw and shaderDrawParameters are supported): coalesce consecutive compatible D1 Ready draws into vkCmdDrawMultiIndexedEXT / vkCmdDrawMultiEXT with base_row_id + gl_DrawID ReadyGpuDrawRow indexing; =0 restores single-draw recording |
 | `BB_GAME_VK_DIRECT_NONREADY_ADMIT` | =1 (default 0): admit Ready stages whose CE-tainted roots are GPU-only constant tables (not T#/S#, formatted V#, motion V#, or pulled vertex fetch roots read on CPU) |
 | `BB_GAME_VK_DIRECT_OMITTED_REPREP` | =0/1 (default 1): when a host-prepped span with omitted PrepInput sees a changed ResolveSnapshot while invalidation_epoch and ImageRebindGeneration still hold, re-resolve its flat buffer BDAs in place on bb:GpuComm instead of rejecting the span to inline |
 | `BB_GAME_VK_DIRECT_PIPE_MEMO` | =0 (default 1): memoize per-GX-thread pipeline directory lookups (exact Path A and template candidates Path B) keyed by DirectoryGeneration() (default: on) |

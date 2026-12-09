@@ -1011,7 +1011,12 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
         cpass.rows_base_bda_lo = u32(rows_base);
         cpass.rows_base_bda_hi = u32(rows_base >> 32);
         V2Ready::MarkBoundThisPass();
-        V2Ready::RecordCompactPushes(scheduler, cpass, row_id);
+        const u32 pushed_row_id =
+            (ctx.is_indirect && pipeline.SupportsReadyMultiDraw() &&
+             row_id != Shader::AbiV2::ReadyCompactNoRow)
+                ? (row_id | GcnV2::Spirv::ReadyMultiDrawPinnedRowBit)
+                : row_id;
+        V2Ready::RecordCompactPushes(scheduler, cpass, pushed_row_id);
         V2ReadyCeRing::TouchActiveSegments(scheduler.CurrentTick());
         V2ReadyReads::NoteDraw(pipeline, push.vs_ud, push.ps_ud, scheduler.CurrentTick());
         BbStats::v2_ready_draws.fetch_add(1, std::memory_order_relaxed);

@@ -973,6 +973,96 @@ int main() {
         }
     }
 
+    // BB_GAME_VK_DIRECT_MULTI_DRAW: Ready VS (base_row_id + gl_DrawID -> Flat Location 29) + Ready PS.
+    {
+        Spirv::ResetMultiDrawRuntimeUsable();
+        auto vs_ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        vs_ex.control.exp.target = 12;
+        vs_ex.control.exp.en = 0xFu;
+        vs_ex.control.exp.done = 1;
+        Src(vs_ex, 0, OperandField::VectorGPR, 4);
+        Src(vs_ex, 1, OperandField::VectorGPR, 5);
+        Src(vs_ex, 2, OperandField::VectorGPR, 6);
+        Src(vs_ex, 3, OperandField::VectorGPR, 7);
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+
+        Ps4Abi::CfgState vs_cfg;
+        Ps4Abi::IrProgram vs_ir;
+        Plan::Plan vs_plan;
+        Expect(BuildGcnPipeline(std::array<GcnInst, 2>{vs_ex, end}, vs_cfg, vs_ir, vs_plan),
+               "MultiDraw VS pipeline");
+
+        Spirv::VertexStageInfo vs{};
+        vs.num_input_vgprs = 1u;
+        Spirv::PulledVertexAttribute pattr{};
+        pattr.dest_vgpr = 4u;
+        pattr.sgpr_base = 2u;
+        pattr.dword_offset = 0u;
+        pattr.data_format = 14u;
+        pattr.num_format = 7u;
+        vs.pulled.push_back(pattr);
+
+        auto ps_add = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Dst(ps_add, 0, OperandField::VectorGPR, 0, ScalarType::Float32);
+        Src(ps_add, 0, OperandField::ScalarGPR, 0, ScalarType::Float32);
+        Src(ps_add, 1, OperandField::VectorGPR, 0, ScalarType::Float32);
+        auto ps_ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        ps_ex.control.exp.target = 0;
+        ps_ex.control.exp.en = 0xFu;
+        ps_ex.control.exp.done = 1;
+        ps_ex.control.exp.vm = 1;
+        Src(ps_ex, 0, OperandField::VectorGPR, 0);
+        Src(ps_ex, 1, OperandField::VectorGPR, 1);
+        Src(ps_ex, 2, OperandField::VectorGPR, 0);
+        Src(ps_ex, 3, OperandField::VectorGPR, 1);
+
+        Ps4Abi::CfgState ps_cfg;
+        Ps4Abi::IrProgram ps_ir;
+        Plan::Plan ps_plan;
+        Expect(BuildGcnPipeline(std::array<GcnInst, 3>{ps_add, ps_ex, end}, ps_cfg, ps_ir, ps_plan),
+               "MultiDraw PS pipeline");
+
+        Spirv::FragmentStageInfo fs{};
+        fs.pos_x = true;
+        fs.pos_y = true;
+
+        Spirv::ReadyInfo r_off{};
+        r_off.page_shift = 16u;
+        r_off.gpu_flat_prep = Spirv::ReadyGpuFlatPrepFlag{true, true, false};
+        r_off.typed_spec = true;
+        r_off.typed_hw = true;
+        r_off.flat_roots = true;
+        r_off.tsharp_index = true;
+        r_off.uniform_flat = true;
+
+        Spirv::ReadyInfo r_on = r_off;
+        r_on.SetMultiDraw(true);
+
+        std::vector<u32> vs_w_off, vs_w_on, ps_w_off, ps_w_on;
+        Spirv::Error err{};
+        Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, vs_w_off, &err, nullptr,
+                               64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr, 0u, false, false,
+                               nullptr, nullptr, nullptr, false, false, 0u, &r_off),
+               "MultiDraw=0 VS generates");
+        Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, vs_w_on, &err, nullptr,
+                               64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr, 0u, false, false,
+                               nullptr, nullptr, nullptr, false, false, 0u, &r_on),
+               "MultiDraw=1 VS generates: " + err.reason + " " + err.detail);
+        ValidateSpirvModule(vs_w_on, "Ready_VS_MultiDraw_1");
+        Expect(vs_w_on != vs_w_off, "MultiDraw=1 VS differs from MultiDraw=0 VS");
+
+        Expect(Spirv::Generate(ps_ir, ps_cfg, ps_plan, Spirv::Stage::Fragment, ps_w_off, &err, nullptr,
+                               64u, nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 1u, false, false,
+                               nullptr, nullptr, nullptr, false, false, 0u, &r_off),
+               "MultiDraw=0 PS generates");
+        Expect(Spirv::Generate(ps_ir, ps_cfg, ps_plan, Spirv::Stage::Fragment, ps_w_on, &err, nullptr,
+                               64u, nullptr, nullptr, nullptr, 65535u, nullptr, &fs, 1u, false, false,
+                               nullptr, nullptr, nullptr, false, false, 0u, &r_on),
+               "MultiDraw=1 PS generates: " + err.reason + " " + err.detail);
+        ValidateSpirvModule(ps_w_on, "Ready_PS_MultiDraw_1");
+        Expect(ps_w_on != ps_w_off, "MultiDraw=1 PS differs from MultiDraw=0 PS");
+    }
+
     if (failures != 0) {
         std::printf("v2-spirv-quality-test: %d failure(s)\n", failures);
         return 1;

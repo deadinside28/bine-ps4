@@ -250,6 +250,15 @@ public:
                                        (1u << u32(Shader::SwStage::Geometry));
         return UsesReady() && (v2_stages & kAuxStagesMask) != 0;
     }
+    [[nodiscard]] bool SupportsReadyMultiDraw() const noexcept {
+        if (ready_multi_draw_override >= 0) {
+            return ready_multi_draw_override != 0;
+        }
+        return !is_compute && UsesReady() && !IsMultiStageReady() && ready_compiled_multi_draw;
+    }
+    void SetSupportsReadyMultiDrawForTest(int override_val) noexcept {
+        ready_multi_draw_override = static_cast<s8>(override_val);
+    }
     [[nodiscard]] bool VertexPulled() const noexcept {
         return (v2_stages & Shader::AbiV2::VertexPullStageBit) != 0;
     }
@@ -425,6 +434,8 @@ protected:
     mutable vk::Pipeline ready_handle_{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool is_compute;
+    bool ready_compiled_multi_draw = false;
+    s8 ready_multi_draw_override = -1;
     bool uses_push_descriptors{};
     u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
     u32 v2_storage_buffer_stages = 0; ///< v2 stages with V# StorageBuffer or written buffers

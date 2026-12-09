@@ -1110,6 +1110,19 @@ Ps4SpirvContext::Ps4SpirvContext(
       vertex_{vertex}, fragment_{fragment}, injection_{injection}, bindless_{bindless},
       bindless_all_{bindless_all}, table_{table}, table_draw_id_{table_draw_id && table},
       ready_{ready}, upscale_{upscale} {
+    if (ready != nullptr && ready->gpu_flat_prep && ready->MultiDrawActive() &&
+        !ready->multistage && (stage == Stage::Vertex || stage == Stage::Fragment)) {
+        // Under VK_EXT_multi_draw, hardware waves (e.g. NGG vertex subgroups and small-triangle
+        // fragment subgroups) may pack invocations from adjacent sub-draws with distinct row IDs.
+        // Disable subgroup lane-0 broadcasts on per-draw row data and force NonUniform indexing
+        // on bindless descriptors so mixed-draw subgroups remain bit-accurate.
+        effective_ready_ = *ready;
+        effective_ready_.uniform_flat = false;
+        effective_ready_.uniform_reads = false;
+        effective_ready_.uniform_index = false;
+        ready_ = &effective_ready_;
+        ready_multi_draw_ = true;
+    }
     image_specs_.assign(plan.resources.size(), nullptr);
     const std::vector<ImageSpecialization>* images =
         vertex_ != nullptr     ? &vertex_->images
@@ -1155,10 +1168,159 @@ Ps4SpirvContext::Ps4SpirvContext(
 }
 
 bool Ps4SpirvContext::CheckPreconditions() {
+    if (ready_multi_draw_) {
+        if (stage_ == Stage::Vertex) {
+            const u32 shift =
+                (vertex_ != nullptr && vertex_->clip_distance_emulation) ? 1u : 0u;
+            const u32 mem_count = program_.MemCount();
+            for (u32 i = 0; i < mem_count; ++i) {
+                const Ir::MemInfo mem = program_.Mem(i);
+                if (mem.kind == Ir::MemKind::Export && mem.exp_target >= 32u && mem.exp_target < 64u) {
+                    const u32 declared = (u32(mem.exp_target) - 32u) + shift;
+                    if (declared == ReadyMultiDrawRowLocation) {
+                        return Fail("ready_row_location",
+                                    std::to_string(ReadyMultiDrawRowLocation));
+                    }
+                }
+            }
+        } else if (stage_ == Stage::Fragment) {
+            const u32 shift =
+                (fragment_ != nullptr && fragment_->clip_distance_emulation) ? 1u : 0u;
+            if (fragment_ != nullptr) {
+                const u32 count =
+                    std::min<u32>(fragment_->num_inputs, u32(fragment_->inputs.size()));
+                for (u32 i = 0; i < count; ++i) {
+                    if (!fragment_->inputs[i].is_default &&
+                        fragment_->inputs[i].location + shift == ReadyMultiDrawRowLocation) {
+                        return Fail("ready_row_location",
+                                    std::to_string(ReadyMultiDrawRowLocation));
+                    }
+                }
+            }
+            const u32 mem_count = program_.MemCount();
+            for (u32 i = 0; i < mem_count; ++i) {
+                const Ir::MemInfo mem = program_.Mem(i);
+                if (mem.kind == Ir::MemKind::Interp) {
+                    const u32 loc = (fragment_ != nullptr && mem.attr < fragment_->inputs.size() &&
+                                     !fragment_->inputs[mem.attr].is_default)
+                                        ? fragment_->inputs[mem.attr].location
+                                        : u32(mem.attr);
+                    if (loc + shift == ReadyMultiDrawRowLocation)
+                    return Fail("ready_row_location",
+                                std::to_string(ReadyMultiDrawRowLocation));
+                }
+            }
+        }
+    }
     if (ready_ != nullptr && !CheckReady()) {
         return false;
     }
     return true;
+}
+
+void Ps4SpirvContext::DeclareReadyMultiDraw() {
+    if (!ready_multi_draw_ || ready_ == nullptr) {
+        return;
+    }
+    const Sirit::Id u32_type = T(Basic::U32);
+    const Sirit::Id push_var = ReadyPush();
+    ready_md_push_var_id_ = push_var.value;
+    const u32 draw_member = ready_->PassParamsBdaActive() ? 1u : 12u;
+    ready_md_draw_member_const_id_ = ConstU32(draw_member).value;
+    if (stage_ == Stage::Vertex) {
+        ready_md_row_io_var_ = module_.AddGlobalVariable(
+            Ptr(spv::StorageClass::Output, u32_type), spv::StorageClass::Output);
+        module_.Name(ready_md_row_io_var_, "ready_row_out");
+        module_.Decorate(ready_md_row_io_var_, spv::Decoration::Location,
+                         ReadyMultiDrawRowLocation);
+        module_.Decorate(ready_md_row_io_var_, spv::Decoration::Flat);
+        AddInterface(ready_md_row_io_var_);
+
+        const Sirit::Id fn_type = module_.TypeFunction(u32_type);
+        ready_md_row_fn_ =
+            module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
+        module_.Name(ready_md_row_fn_, "ready_effective_draw_row");
+        module_.AddLabel(module_.OpLabel());
+        const Sirit::Id b1 = T(Basic::Bool);
+        const Sirit::Id pushed = ReadyCompactWord(12u);
+        ready_md_raw_load_id_ = pushed.value;
+        const Sirit::Id draw_idx = VertexBuiltin(spv::BuiltIn::DrawIndex);
+        const Sirit::Id is_no_row =
+            module_.OpIEqual(b1, pushed, ConstU32(::Shader::AbiV2::ReadyCompactNoRow));
+        const Sirit::Id pinned_bits =
+            module_.OpBitwiseAnd(u32_type, pushed, ConstU32(ReadyMultiDrawPinnedRowBit));
+        const Sirit::Id is_pinned = module_.OpINotEqual(b1, pinned_bits, ConstU32(0u));
+        const Sirit::Id unpinned =
+            module_.OpBitwiseAnd(u32_type, pushed, ConstU32(~ReadyMultiDrawPinnedRowBit));
+        const Sirit::Id sum = module_.OpIAdd(u32_type, pushed, draw_idx);
+        const Sirit::Id resolved = module_.OpSelect(
+            u32_type, is_no_row, ConstU32(::Shader::AbiV2::ReadyCompactNoRow),
+            module_.OpSelect(u32_type, is_pinned, unpinned, sum));
+        module_.OpReturnValue(resolved);
+        module_.OpFunctionEnd();
+    } else if (stage_ == Stage::Fragment) {
+        ready_md_row_io_var_ = module_.AddGlobalVariable(
+            Ptr(spv::StorageClass::Input, u32_type), spv::StorageClass::Input);
+        module_.Name(ready_md_row_io_var_, "ready_row_in");
+        module_.Decorate(ready_md_row_io_var_, spv::Decoration::Location,
+                         ReadyMultiDrawRowLocation);
+        module_.Decorate(ready_md_row_io_var_, spv::Decoration::Flat);
+        AddInterface(ready_md_row_io_var_);
+    }
+}
+
+void Ps4SpirvContext::PostProcessMultiDrawSpirv(std::vector<u32>& words) const {
+    if (!ready_multi_draw_ || words.size() <= 5u || ready_md_push_var_id_ == 0u ||
+        ready_md_draw_member_const_id_ == 0u) {
+        return;
+    }
+    std::vector<u32> draw_id_access_chains;
+    std::size_t i = 5u;
+    while (i < words.size()) {
+        const u32 wc = words[i] >> 16;
+        const u32 op = words[i] & 0xFFFFu;
+        if (wc == 0u || i + wc > words.size()) {
+            break;
+        }
+        if (op == static_cast<u32>(spv::Op::OpAccessChain) && wc == 5u &&
+            words[i + 3u] == ready_md_push_var_id_ &&
+            words[i + 4u] == ready_md_draw_member_const_id_) {
+            draw_id_access_chains.push_back(words[i + 2u]);
+        }
+        i += wc;
+    }
+    if (draw_id_access_chains.empty()) {
+        return;
+    }
+    const auto is_draw_ac = [&](u32 id) noexcept {
+        for (const u32 ac : draw_id_access_chains) {
+            if (ac == id) {
+                return true;
+            }
+        }
+        return false;
+    };
+    i = 5u;
+    while (i < words.size()) {
+        const u32 wc = words[i] >> 16;
+        const u32 op = words[i] & 0xFFFFu;
+        if (wc == 0u || i + wc > words.size()) {
+            break;
+        }
+        if (op == static_cast<u32>(spv::Op::OpLoad) && wc == 4u) {
+            const u32 res_id = words[i + 2u];
+            const u32 ptr_id = words[i + 3u];
+            if (is_draw_ac(ptr_id) && res_id != ready_md_raw_load_id_) {
+                if (stage_ == Stage::Vertex && ready_md_row_fn_.value != 0u) {
+                    words[i] = (4u << 16) | static_cast<u32>(spv::Op::OpFunctionCall);
+                    words[i + 3u] = ready_md_row_fn_.value;
+                } else if (stage_ == Stage::Fragment && ready_md_row_io_var_.value != 0u) {
+                    words[i + 3u] = ready_md_row_io_var_.value;
+                }
+            }
+        }
+        i += wc;
+    }
 }
 
 bool Ps4SpirvContext::RequiresPhysicalStorageBuffer() const noexcept {
@@ -1237,6 +1399,9 @@ void Ps4SpirvContext::PrepareModule() {
 }
 
 void Ps4SpirvContext::DeclareFunctions() {
+    if (ready_multi_draw_) {
+        DeclareReadyMultiDraw();
+    }
     if (ready_ != nullptr) {
         DeclareReadyReader();
         DeclareReadyIndexPick();
@@ -1268,6 +1433,11 @@ void Ps4SpirvContext::DeclareEntryLocals() {
 }
 
 void Ps4SpirvContext::EmitEntryPrologue() {
+    if (ready_multi_draw_ && stage_ == Stage::Vertex &&
+        ready_md_row_fn_.value != 0u && ready_md_row_io_var_.value != 0u) {
+        const Sirit::Id row_val = module_.OpFunctionCall(T(Basic::U32), ready_md_row_fn_);
+        module_.OpStore(ready_md_row_io_var_, row_val);
+    }
     if (ready_ != nullptr) {
         EmitReadyFlatPrologue();
     }
@@ -2339,7 +2509,174 @@ BindlessInfo BindlessInfoFor(const Plan::Plan& plan) {
     return info;
 }
 
-std::vector<u32> EmitAuxTessShader(AuxTessKind kind, const Shader::HwFragmentRuntimeInfo& fs_info) {
+namespace {
+
+void PatchAuxTessForwardReadyRow(std::vector<u32>& words, AuxTessKind kind) {
+    if (words.size() <= 5u) {
+        return;
+    }
+    const bool is_tcs = (kind != AuxTessKind::PassthroughTES);
+    u32 bound = words[3];
+    u32 t_u32 = 0;
+    u32 t_s32 = 0;
+    u32 c_zero_s32 = 0;
+    u32 var_invoc_id = 0;
+
+    std::vector<std::pair<u32, u32>> builtin_decs;
+    std::size_t entry_point_idx = 0;
+    std::size_t last_decorate_end = 0;
+    std::size_t first_function_idx = 0;
+    std::size_t first_return_idx = 0;
+
+    std::size_t i = 5u;
+    while (i < words.size()) {
+        const u32 wc = words[i] >> 16;
+        const u32 op = words[i] & 0xFFFFu;
+        if (wc == 0u || i + wc > words.size()) {
+            return;
+        }
+        if (op == static_cast<u32>(spv::Op::OpEntryPoint) && entry_point_idx == 0u) {
+            entry_point_idx = i;
+        } else if (op == static_cast<u32>(spv::Op::OpDecorate) ||
+                   op == static_cast<u32>(spv::Op::OpMemberDecorate)) {
+            last_decorate_end = i + wc;
+            if (op == static_cast<u32>(spv::Op::OpDecorate) && wc >= 4u &&
+                words[i + 2u] == static_cast<u32>(spv::Decoration::BuiltIn)) {
+                builtin_decs.emplace_back(words[i + 1u], words[i + 3u]);
+            }
+        } else if (op == static_cast<u32>(spv::Op::OpTypeInt) && wc == 4u && words[i + 2u] == 32u) {
+            if (words[i + 3u] == 0u && t_u32 == 0u) {
+                t_u32 = words[i + 1u];
+            } else if (words[i + 3u] == 1u && t_s32 == 0u) {
+                t_s32 = words[i + 1u];
+            }
+        } else if (op == static_cast<u32>(spv::Op::OpConstant) && wc == 4u &&
+                   words[i + 1u] == t_s32 && words[i + 3u] == 0u && c_zero_s32 == 0u) {
+            c_zero_s32 = words[i + 2u];
+        } else if (op == static_cast<u32>(spv::Op::OpFunction) && first_function_idx == 0u) {
+            first_function_idx = i;
+        } else if (op == static_cast<u32>(spv::Op::OpReturn) && first_return_idx == 0u) {
+            first_return_idx = i;
+        }
+        i += wc;
+    }
+    for (const auto& [target, bi] : builtin_decs) {
+        if (bi == static_cast<u32>(spv::BuiltIn::InvocationId)) {
+            var_invoc_id = target;
+            break;
+        }
+    }
+    if (t_u32 == 0u || t_s32 == 0u || c_zero_s32 == 0u || entry_point_idx == 0u ||
+        last_decorate_end == 0u || first_function_idx == 0u || first_return_idx == 0u ||
+        (is_tcs && var_invoc_id == 0u)) {
+        return;
+    }
+
+    const auto alloc_id = [&]() noexcept { return bound++; };
+    const auto spv_op = [](spv::Op op, u32 wc) noexcept {
+        return (wc << 16) | static_cast<u32>(op);
+    };
+
+    const u32 c32_id = alloc_id();
+    const u32 arr_in_id = alloc_id();
+    const u32 ptr_in_arr_id = alloc_id();
+    const u32 ptr_in_u32_id = alloc_id();
+    const u32 in_row_var_id = alloc_id();
+
+    u32 c4_id = 0;
+    u32 arr_out_id = 0;
+    u32 ptr_out_arr_id = 0;
+    if (is_tcs) {
+        c4_id = alloc_id();
+        arr_out_id = alloc_id();
+        ptr_out_arr_id = alloc_id();
+    }
+    const u32 ptr_out_u32_id = alloc_id();
+    const u32 out_row_var_id = alloc_id();
+
+    const u32 ac_in0_id = alloc_id();
+    const u32 row0_id = alloc_id();
+    const u32 inv_load_id = is_tcs ? alloc_id() : 0u;
+    const u32 ac_out_id = is_tcs ? alloc_id() : 0u;
+
+    std::vector<u32> dec_words{
+        spv_op(spv::Op::OpDecorate, 4u), in_row_var_id,
+        static_cast<u32>(spv::Decoration::Location), ReadyMultiDrawRowLocation,
+        spv_op(spv::Op::OpDecorate, 3u), in_row_var_id,
+        static_cast<u32>(spv::Decoration::Flat),
+        spv_op(spv::Op::OpDecorate, 4u), out_row_var_id,
+        static_cast<u32>(spv::Decoration::Location), ReadyMultiDrawRowLocation,
+        spv_op(spv::Op::OpDecorate, 3u), out_row_var_id,
+        static_cast<u32>(spv::Decoration::Flat),
+    };
+
+    std::vector<u32> decl_words{
+        spv_op(spv::Op::OpConstant, 4u), t_u32, c32_id, 32u,
+        spv_op(spv::Op::OpTypeArray, 4u), arr_in_id, t_u32, c32_id,
+        spv_op(spv::Op::OpTypePointer, 4u), ptr_in_arr_id,
+        static_cast<u32>(spv::StorageClass::Input), arr_in_id,
+        spv_op(spv::Op::OpTypePointer, 4u), ptr_in_u32_id,
+        static_cast<u32>(spv::StorageClass::Input), t_u32,
+        spv_op(spv::Op::OpVariable, 4u), ptr_in_arr_id, in_row_var_id,
+        static_cast<u32>(spv::StorageClass::Input),
+    };
+    if (is_tcs) {
+        decl_words.insert(decl_words.end(), {
+            spv_op(spv::Op::OpConstant, 4u), t_u32, c4_id, 4u,
+            spv_op(spv::Op::OpTypeArray, 4u), arr_out_id, t_u32, c4_id,
+            spv_op(spv::Op::OpTypePointer, 4u), ptr_out_arr_id,
+            static_cast<u32>(spv::StorageClass::Output), arr_out_id,
+            spv_op(spv::Op::OpTypePointer, 4u), ptr_out_u32_id,
+            static_cast<u32>(spv::StorageClass::Output), t_u32,
+            spv_op(spv::Op::OpVariable, 4u), ptr_out_arr_id, out_row_var_id,
+            static_cast<u32>(spv::StorageClass::Output),
+        });
+    } else {
+        decl_words.insert(decl_words.end(), {
+            spv_op(spv::Op::OpTypePointer, 4u), ptr_out_u32_id,
+            static_cast<u32>(spv::StorageClass::Output), t_u32,
+            spv_op(spv::Op::OpVariable, 4u), ptr_out_u32_id, out_row_var_id,
+            static_cast<u32>(spv::StorageClass::Output),
+        });
+    }
+
+    std::vector<u32> body_words{
+        spv_op(spv::Op::OpAccessChain, 5u), ptr_in_u32_id, ac_in0_id, in_row_var_id, c_zero_s32,
+        spv_op(spv::Op::OpLoad, 4u), t_u32, row0_id, ac_in0_id,
+    };
+    if (is_tcs) {
+        body_words.insert(body_words.end(), {
+            spv_op(spv::Op::OpLoad, 4u), t_s32, inv_load_id, var_invoc_id,
+            spv_op(spv::Op::OpAccessChain, 5u), ptr_out_u32_id, ac_out_id, out_row_var_id,
+            inv_load_id,
+            spv_op(spv::Op::OpStore, 3u), ac_out_id, row0_id,
+        });
+    } else {
+        body_words.insert(body_words.end(), {
+            spv_op(spv::Op::OpStore, 3u), out_row_var_id, row0_id,
+        });
+    }
+
+    // Insert from back to front so earlier indices stay exact.
+    words.insert(words.begin() + static_cast<std::ptrdiff_t>(first_return_idx),
+                 body_words.begin(), body_words.end());
+    words.insert(words.begin() + static_cast<std::ptrdiff_t>(first_function_idx),
+                 decl_words.begin(), decl_words.end());
+    words.insert(words.begin() + static_cast<std::ptrdiff_t>(last_decorate_end),
+                 dec_words.begin(), dec_words.end());
+
+    const u32 ep_wc = words[entry_point_idx] >> 16;
+    words[entry_point_idx] = spv_op(spv::Op::OpEntryPoint, ep_wc + 2u);
+    const std::array<u32, 2> ep_add{in_row_var_id, out_row_var_id};
+    words.insert(words.begin() + static_cast<std::ptrdiff_t>(entry_point_idx + ep_wc),
+                 ep_add.begin(), ep_add.end());
+    words[3] = bound;
+}
+
+} // namespace
+
+std::vector<u32> EmitAuxTessShader(AuxTessKind kind, const Shader::HwFragmentRuntimeInfo& fs_info,
+                                   bool forward_ready_row) {
     std::vector<u32> locations;
     locations.reserve(fs_info.num_inputs);
     for (u32 k = 0; k < fs_info.num_inputs; ++k) {
@@ -2347,7 +2684,11 @@ std::vector<u32> EmitAuxTessShader(AuxTessKind kind, const Shader::HwFragmentRun
             locations.push_back(fs_info.inputs[k].param_index);
         }
     }
-    return Ps4Abi::EmitAuxTessWords(u8(kind), std::span<const u32>(locations));
+    std::vector<u32> words = Ps4Abi::EmitAuxTessWords(u8(kind), std::span<const u32>(locations));
+    if (forward_ready_row) {
+        PatchAuxTessForwardReadyRow(words, kind);
+    }
+    return words;
 }
 
 std::vector<u32> EmitDiscardFragmentShader(const Shader::OutputMaps& outputs) {
@@ -2756,6 +3097,9 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
             error->reason = err_reason;
             error->detail = err_detail;
         }
+    }
+    if (ok != 0) {
+        ps4_ctx.PostProcessMultiDrawSpirv(out);
     }
     return ok != 0;
 }
