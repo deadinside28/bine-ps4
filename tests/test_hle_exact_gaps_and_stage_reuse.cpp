@@ -6,10 +6,6 @@
 
 #include "cp/cp_pm4.h"
 #include "gnm_lib/gnm_hle_direct_state.h"
-#include "memory/chunk_epoch.h"
-#include "render/bindless.h"
-#include "render/game_vk_caches.h"
-#include "render/game_vk_directory.h"
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_stream.h"
 #include "render/v2_ready.h"
@@ -215,212 +211,6 @@ void TestExactGaps() {
     GVK::SetHleExactGapsForTest(-1);
 }
 
-void TestStageResReuse() {
-    using GVK::DrawResTags;
-    using GVK::HostRowIndices;
-    using GVK::ResCache;
-    using GVK::ProgramWitness;
-    using GVK::WitnessResource;
-
-    const ResCache::Epoch epoch{
-        .table_epoch = Vulkan::V2Ready::CurrentEpoch(),
-        .invalidation_epoch = Vulkan::V2Ready::InvalidationEpoch(),
-        .release_epoch = Vulkan::Bindless::TableResetEpoch(),
-    };
-
-    // Build a VS witness with 1 direct-UD SampledImage (ordinal 0, UD slots 0..7).
-    ProgramWitness vs_wit{};
-    vs_wit.valid = true;
-    vs_wit.ready_res_cacheable = true;
-    vs_wit.ready_res_ud_mask = 0x00FFu;
-    {
-        WitnessResource r{};
-        r.kind = u8(Vulkan::ShaderV2::DescriptorKind::SampledImage);
-        r.dwords = 8;
-        r.usage = 1;
-        r.table_mask = 0;
-        r.bindless_kind = 1;
-        r.ordinal = 0;
-        r.expected_spec_key = 0x101u;
-        for (u32 i = 0; i < 8; ++i) {
-            r.source[i] = i;
-        }
-        vs_wit.ready_resources.push_back(r);
-    }
-
-    // Build a PS witness with 1 direct-UD SampledImage (ordinal 1, UD slots 0..7).
-    ProgramWitness ps_wit_a{};
-    ps_wit_a.valid = true;
-    ps_wit_a.ready_res_cacheable = true;
-    ps_wit_a.ready_res_ud_mask = 0x00FFu;
-    {
-        WitnessResource r{};
-        r.kind = u8(Vulkan::ShaderV2::DescriptorKind::SampledImage);
-        r.dwords = 8;
-        r.usage = 1;
-        r.table_mask = 0;
-        r.bindless_kind = 1;
-        r.ordinal = 1;
-        r.expected_spec_key = 0x202u;
-        for (u32 i = 0; i < 8; ++i) {
-            r.source[i] = i;
-        }
-        ps_wit_a.ready_resources.push_back(r);
-    }
-
-    // Second PS witness (simulates PS material change while VS stays the same).
-    ProgramWitness ps_wit_b = ps_wit_a;
-    ps_wit_b.ready_resources[0].ordinal = 2;
-    ps_wit_b.ready_resources[0].expected_spec_key = 0x303u;
-
-    const std::array<u32, 16> vs_ud{10, 11, 12, 13, 14, 15, 16, 17};
-    const std::array<u32, 16> ps_ud_a{20, 21, 22, 23, 24, 25, 26, 27};
-    const std::array<u32, 16> ps_ud_b{30, 31, 32, 33, 34, 35, 36, 37};
-    const std::array<u32, 1> vs_spec{0x101u};
-    const std::array<u32, 1> ps_spec_a{0x202u};
-    const std::array<u32, 1> ps_spec_b{0x303u};
-
-    const auto seed_res_cache = [&](ResCache& rc) {
-        const ResCache::ImageKey vs_key{{10, 11, 12, 13, 14, 15, 16, 17}, 0x101u, 1, 1, false};
-        rc.StoreImage(vs_key, epoch, /*image_tag=*/17u,
-                      BbResources::ReadyValues::ImageWriteGen(17u), /*required_seq=*/111ull, false,
-                      /*table_slot=*/5u);
-        const ResCache::ImageKey ps_key_a{{20, 21, 22, 23, 24, 25, 26, 27}, 0x202u, 1, 1, false};
-        rc.StoreImage(ps_key_a, epoch, /*image_tag=*/18u,
-                      BbResources::ReadyValues::ImageWriteGen(18u), /*required_seq=*/222ull, false,
-                      /*table_slot=*/6u);
-        const ResCache::ImageKey ps_key_b{{30, 31, 32, 33, 34, 35, 36, 37}, 0x303u, 1, 1, false};
-        rc.StoreImage(ps_key_b, epoch, /*image_tag=*/19u,
-                      BbResources::ReadyValues::ImageWriteGen(19u), /*required_seq=*/333ull, false,
-                      /*table_slot=*/7u);
-    };
-
-    // Equivalence: BB_GAME_VK_STAGE_RES_REUSE=0 vs =1 (including PS change with same VS).
-    ResCache rc_off{};
-    seed_res_cache(rc_off);
-    ResCache rc_on{};
-    seed_res_cache(rc_on);
-
-    const auto run_pair = [&](int mode, ResCache& rc, const ProgramWitness& ps_w,
-                              std::span<const u32> ps_s, std::span<const u32> ps_u, u64& out_seq,
-                              u32& out_imgs, u32& out_smps, DrawResTags& out_tags,
-                              HostRowIndices& out_host) {
-        GVK::SetStageResReuseForTest(mode);
-        out_seq = 0;
-        out_imgs = 0;
-        out_smps = 0;
-        out_tags.Clear();
-        out_host = HostRowIndices{};
-        const int r1 = GVK::RegisterStageResReuseForTest(
-            vs_wit, vs_spec, vs_ud, 8u, rc, out_seq, out_imgs, out_smps, &out_tags, &out_host);
-        const int r2 = GVK::RegisterStageResReuseForTest(
-            ps_w, ps_s, ps_u, 0u, rc, out_seq, out_imgs, out_smps, &out_tags, &out_host);
-        return r1 == 0 && r2 == 0;
-    };
-
-    u64 seq0 = 0, seq1 = 0;
-    u32 img0 = 0, img1 = 0, smp0 = 0, smp1 = 0;
-    DrawResTags tags0{}, tags1{};
-    HostRowIndices host0{}, host1{};
-
-    // Draw 1: VS + PS_A
-    Check(run_pair(0, rc_off, ps_wit_a, ps_spec_a, ps_ud_a, seq0, img0, smp0, tags0, host0),
-          "stage_reuse: draw1 mode=0 ok");
-    Check(run_pair(1, rc_on, ps_wit_a, ps_spec_a, ps_ud_a, seq1, img1, smp1, tags1, host1),
-          "stage_reuse: draw1 mode=1 ok");
-    Check(seq0 == seq1 && img0 == img1 && smp0 == smp1 && tags0.count == tags1.count &&
-              host0.images == host1.images,
-          "stage_reuse: draw1 mode=0 vs =1 equivalent");
-
-    // Draw 2: same VS, changed PS_B -> VS hits StageResCache, PS_B misses and resolves.
-    // Also verify GC-touch on VS hit by advancing BbStats::coarse_second.
-    BbStats::coarse_second.store(55u, std::memory_order_relaxed);
-    Check(run_pair(0, rc_off, ps_wit_b, ps_spec_b, ps_ud_b, seq0, img0, smp0, tags0, host0),
-          "stage_reuse: draw2 mode=0 ok");
-    Check(run_pair(1, rc_on, ps_wit_b, ps_spec_b, ps_ud_b, seq1, img1, smp1, tags1, host1),
-          "stage_reuse: draw2 mode=1 ok");
-    Check(seq0 == seq1 && seq1 == 333ull && img0 == img1 && img1 == 2u &&
-              host0.images == host1.images && host1.images[8] == 5u && host1.images[2] == 7u,
-          "stage_reuse: draw2 (PS changed, VS reused) mode=0 vs =1 equivalent");
-    Check(Vulkan::V2Ready::IsImageUsedWithinSeconds(VideoCore::ImageId{16u}, 55u, 0u),
-          "stage_reuse: GC NoteImageTagUsed called on VS StageResCache hit");
-
-    // Epoch change -> StageResCache miss: store updated VS entry under new epoch and verify miss.
-    // Simulate by changing ImageWriteGen or ResCache entry with a new SRT stamp:
-    // Here we test SRT stamp invalidation on a witness with an external SRT root.
-    static u64 mock_begin = 0;
-    static u64 mock_end = 0;
-    std::array<u32, 8> srt_buf{40, 41, 42, 43, 44, 45, 46, 47};
-    mock_begin = reinterpret_cast<u64>(srt_buf.data());
-    mock_end = mock_begin + sizeof(srt_buf);
-    BineGuestMemoryOps mem_ops{};
-    bine_guest_memory_ops_init(&mem_ops);
-    mem_ops.is_mapped = +[](std::uint64_t address, std::uint64_t size) -> int {
-        return address >= mock_begin && address + size <= mock_end;
-    };
-    mem_ops.memory_generation = +[]() -> const std::uint64_t* {
-        static const std::uint64_t gen = 2;
-        return &gen;
-    };
-    BineHost::RegisterGuestMemory(&mem_ops);
-    const u64 srt_va = reinterpret_cast<u64>(srt_buf.data());
-    ProgramWitness srt_wit{};
-    srt_wit.valid = true;
-    srt_wit.ready_res_cacheable = true;
-    srt_wit.ready_res_ud_mask = 0x0003u;
-    srt_wit.ready_res_table_root_count = 1;
-    srt_wit.ready_res_table_roots[0] = 0;
-    srt_wit.ready_res_table_min_off[0] = 0;
-    srt_wit.ready_res_table_end_off[0] = 32;
-    {
-        WitnessResource r{};
-        r.kind = u8(Vulkan::ShaderV2::DescriptorKind::SampledImage);
-        r.dwords = 8;
-        r.usage = 1;
-        r.table_mask = 0xFFu;
-        r.bindless_kind = 1;
-        r.ordinal = 0;
-        r.expected_spec_key = 0x404u;
-        for (u32 i = 0; i < 8; ++i) {
-            r.source[i] = 0;
-            r.table_offset[i] = i * 4u;
-        }
-        srt_wit.ready_resources.push_back(r);
-    }
-    const std::array<u32, 16> srt_ud{u32(srt_va), u32(srt_va >> 32)};
-    const std::array<u32, 1> srt_spec{0x404u};
-    const ResCache::ImageKey srt_key1{{40, 41, 42, 43, 44, 45, 46, 47}, 0x404u, 1, 1, false};
-    rc_on.StoreImage(srt_key1, epoch, 20u, BbResources::ReadyValues::ImageWriteGen(20u), 444ull,
-                     false, 8u);
-    u64 srt_seq = 0;
-    u32 srt_img = 0, srt_smp = 0;
-    DrawResTags srt_tags{};
-    HostRowIndices srt_host{};
-    GVK::SetStageResReuseForTest(1);
-    Check(GVK::RegisterStageResReuseForTest(srt_wit, srt_spec, srt_ud, 8u, rc_on, srt_seq,
-                                            srt_img, srt_smp, &srt_tags, &srt_host) == 0 &&
-              srt_seq == 444ull,
-          "stage_reuse: SRT initial populate ok");
-
-    // Mutate SRT memory + invalidate ChunkEpoch -> must miss StageResCache and pick up 555ull.
-    srt_buf = {50, 51, 52, 53, 54, 55, 56, 57};
-    BbMem::cpu_change_epoch.fetch_add(1, std::memory_order_release);
-    const ResCache::ImageKey srt_key2{{50, 51, 52, 53, 54, 55, 56, 57}, 0x404u, 1, 1, false};
-    rc_on.StoreImage(srt_key2, epoch, 21u, BbResources::ReadyValues::ImageWriteGen(21u), 555ull,
-                     false, 9u);
-    srt_seq = 0;
-    srt_img = 0;
-    srt_smp = 0;
-    srt_tags.Clear();
-    srt_host = HostRowIndices{};
-    Check(GVK::RegisterStageResReuseForTest(srt_wit, srt_spec, srt_ud, 8u, rc_on, srt_seq,
-                                            srt_img, srt_smp, &srt_tags, &srt_host) == 0 &&
-              srt_seq == 555ull && srt_host.images[8] == 9u,
-          "stage_reuse: SRT stamp invalidation forces StageResCache miss");
-
-    GVK::SetStageResReuseForTest(-1);
-}
-
 void TestVSharpPlan() {
     using Vulkan::ShaderV2::DescriptorBinding;
     using Vulkan::ShaderV2::DescriptorKind;
@@ -575,12 +365,10 @@ void TestVSharpPlan() {
 
     SetVSharpPlanForTest(-1);
 }
-
 } // namespace
 
 int main() {
     TestExactGaps();
-    TestStageResReuse();
     TestVSharpPlan();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);

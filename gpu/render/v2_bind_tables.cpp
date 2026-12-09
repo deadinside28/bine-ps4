@@ -732,10 +732,9 @@ bool ResolveVSharpPlan(const VSharpPlan& plan, const ShaderV2::DescriptorBinding
             return false;
         }
         const u64 lo = table + u64(base);
-        const bool mapped = (fast_cache != nullptr && IsMappedFastWithCache(*fast_cache, lo, bytes))
-                                ? true
-                                : IsMappedFast(lo, bytes);
-        if (lo < table || !mapped) {
+        if (lo < table ||
+            !((fast_cache != nullptr && IsMappedFastWithCache(*fast_cache, lo, bytes)) ||
+              IsMappedFast(lo, bytes))) {
             NoteUnreadable(lo, bytes);
             return false;
         }

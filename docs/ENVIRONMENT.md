@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (649)
+## Tuning (648)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -307,7 +307,6 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_PUBLISH_UI_MOTION_FIX` | =0/1 (default 1): do not publish an ObjectMotion history slot (when W().motion_draw is true) into D1 env.ui_motion_param so non-motion D1 spans (clouds, fog, HUD) never inherit a bogus UI-edge parameter; =0 restores legacy raw ctx.push_data.motion_param publication |
 | `BB_GAME_VK_RESET_MOTION_PARAM` | =0/1 (default 1): reset ctx.push_data.motion_param to 0 before ExecuteGameVkSpan so a preceding inline object-motion draw slot never leaks into static D1 spans via PatchSpanPassParams or PublishGameVkDrawEnv; =0 keeps stale ctx.push_data.motion_param |
 | `BB_GAME_VK_SKIP_IDLE_SRT_EXTRACT` | =0/1 (default 1): skip redundant ExtractSrtMaterialInfo + ChunkEpoch::StampNow on material-independent dirty_fastpath/pipe_mru hits (relies on 512-slot DrawResCache); =0 restores legacy per-draw SRT extraction |
-| `BB_GAME_VK_STAGE_RES_REUSE` | =0/1 (default 1): cache per-stage (VS/PS) RegisterOneStageResources results in heap-owned ResCache so PS material changes reuse unchanged VS stage resources; =0 disables per-stage reuse |
 | `BB_GARLIC_VRAM` | =0 / 1: VRAM copies of the game's GPU memory off / on (default: on discrete GPUs) |
 | `BB_GCN_NAN` | =1: the PS4 GPU's rules for NaN and infinity in shaders (min/max/med3, the clamp modifier, legacy MAC/MAD, clamped rcp/rsq, negated compares) |
 | `BB_GC_BUDGET_MB` | =N: texture cache budget in MiB, as on integrated GPUs |

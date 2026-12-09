@@ -910,7 +910,7 @@ void WalkToStream(GameThreadCtx& ctx, DcbStream& stream, u64 cmdptr) noexcept {
             if (exact_gap_ok && !stream.predicated && (at[0] & 1u) == 0u) {
                 if (pkt_op == BbCp::Op::Nop) {
                     pkt_safe = true;
-                } else if (pkt_op == BbCp::Op::SetShReg && body_words >= 1u) {
+                } else if (pkt_op == BbCp::Op::SetShReg && (at[0] & 2u) == 0u && body_words >= 1u) {
                     const u32 sh_off = at[1] & 0xFFFFu;
                     const u32 reg_cnt = body_words - 1u;
                     if (sh_off < 0x200u && sh_off + reg_cnt <= 0x200u) {

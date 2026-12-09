@@ -1059,15 +1059,6 @@ __attribute__((visibility("default"))) void SetHleExactGapsForTest(int override_
 __attribute__((visibility("default"))) bool ConsumeHleStreamExactGapTest(
     DcbStream& s, SpanDeltaTracker& out_delta, bool& span_open, bool& dirty_fp_valid, u64 dcb_ptr,
     u64 eff_begin, u64 target_cmdptr, bool is_draw) noexcept;
-__attribute__((visibility("default"))) void SetStageResReuseForTest(int override_mode) noexcept;
-struct ResCache;
-struct ProgramWitness;
-struct DrawResTags;
-struct HostRowIndices;
-__attribute__((visibility("default"))) int RegisterStageResReuseForTest(
-    const ProgramWitness& witness, std::span<const u32> expected_spec_keys,
-    std::span<const u32> ud, u32 stage_image_base, ResCache& res_cache, u64& required_seq,
-    u32& images, u32& samplers, DrawResTags* out_tags, HostRowIndices* host_indices) noexcept;
 
 void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
                          const Gcn::Regs& regs, u32 guest_scene_size = 0) noexcept;
