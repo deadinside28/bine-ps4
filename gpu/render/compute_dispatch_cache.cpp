@@ -667,7 +667,13 @@ bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 f
                              std::span<const ComputePlanInputTable> stage_tables,
                              std::span<const u32> root_max_bytes,
                              std::span<const ComputePlanInputDesc> descriptors,
-                             ComputeBindingPlan& out_plan) noexcept {
+                             ComputeBindingPlan& out_plan, const char** out_reason) noexcept {
+    auto set_reason = [&](const char* r) noexcept {
+        if (out_reason != nullptr) {
+            *out_reason = r;
+        }
+    };
+    set_reason("ok");
     out_plan = ComputeBindingPlan{};
     out_plan.pipeline_key = pipeline_key;
     out_plan.has_flat_ssbo = has_flat_ssbo;
@@ -715,6 +721,7 @@ bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 f
         flat_slot.dst_binding = flat_ssbo_binding;
         flat_slot.vk_descriptor_type = 7u;
         if (!push_slot(flat_slot)) {
+            set_reason("slot_overflow_flat");
             return false;
         }
     }
@@ -736,6 +743,7 @@ bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 f
         s.const_bytes = aligned_bytes;
         s.const_hint_bytes = hint;
         if (!push_slot(s)) {
+            set_reason("slot_overflow_stage_tbl");
             return false;
         }
     }
@@ -760,6 +768,7 @@ bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 f
             s.const_bytes = tbl_bytes;
             s.const_hint_bytes = hint;
             if (!push_slot(s)) {
+                set_reason("slot_overflow_inline_const");
                 return false;
             }
             continue;
@@ -797,6 +806,7 @@ bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 f
                 out_plan.uses_dma = true;
             }
             if (!push_slot(s)) {
+                set_reason("slot_overflow_bda");
                 return false;
             }
             continue;
@@ -809,6 +819,7 @@ bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 f
             s.vk_descriptor_type = 7u;
             s.desc_index = static_cast<u16>(idx);
             if (!push_slot(s)) {
+                set_reason("slot_overflow_gds");
                 return false;
             }
             continue;
@@ -883,12 +894,16 @@ bool BuildComputeBindingPlan(const void* pipeline_key, bool has_flat_ssbo, u32 f
         }
 
         if (!push_slot(s)) {
+            set_reason("slot_overflow_ssbo");
             return false;
         }
     }
 
     out_plan.descriptor_ud_mask = desc_ud_mask;
     out_plan.supported = !out_plan.has_images_or_samplers;
+    if (out_plan.has_images_or_samplers) {
+        set_reason("has_images_or_samplers");
+    }
     return out_plan.supported;
 }
 
@@ -1200,20 +1215,48 @@ void ComputeBufferMemo::Clear() noexcept {
 
 const RepeatComputeProgramEntry* RepeatComputeProgramMemo::Lookup(
     const RepeatComputeProgramKey& key, std::span<const u32> user_data,
-    const RepeatComputeProgramCallbacks& cb) noexcept {
+    const RepeatComputeProgramCallbacks& cb, RepeatMemoMissReason* out_miss_reason) noexcept {
+    auto set_miss = [&](RepeatMemoMissReason r) noexcept {
+        if (out_miss_reason != nullptr) {
+            *out_miss_reason = r;
+        }
+    };
     if (key.pgm_addr == 0) {
+        set_miss(RepeatMemoMissReason::InvalidAddr);
         return nullptr;
     }
 
+    RepeatMemoMissReason slot_miss = RepeatMemoMissReason::EmptyOrEvicted;
     auto check_slot = [&](u32 idx) noexcept -> const RepeatComputeProgramEntry* {
         RepeatComputeProgramEntry& e = entries_[idx];
-        if (!e.valid || !(e.key == key) || e.pipeline_ptr == nullptr || e.code_dwords == 0) {
+        if (!e.valid || e.pipeline_ptr == nullptr || e.code_dwords == 0) {
+            return nullptr;
+        }
+        if (!(e.key == key)) {
+            if (e.key.pgm_addr == key.pgm_addr) {
+                if (e.key.pipeline_cache_epoch != key.pipeline_cache_epoch) {
+                    slot_miss = RepeatMemoMissReason::KeyEpoch;
+                } else if (e.key.paged_active != key.paged_active) {
+                    slot_miss = RepeatMemoMissReason::KeyPaged;
+                } else if (e.key.num_thread_x != key.num_thread_x ||
+                           e.key.num_thread_y != key.num_thread_y ||
+                           e.key.num_thread_z != key.num_thread_z) {
+                    slot_miss = RepeatMemoMissReason::KeyThreads;
+                } else if (e.key.settings_words != key.settings_words) {
+                    slot_miss = RepeatMemoMissReason::KeySettings;
+                } else if (e.key.resource_limits != key.resource_limits) {
+                    slot_miss = RepeatMemoMissReason::KeyRsrc;
+                } else {
+                    slot_miss = RepeatMemoMissReason::KeyV2;
+                }
+            }
             return nullptr;
         }
         const u64 code_bytes = u64(e.code_dwords) * sizeof(u32);
         if (cb.sync_and_is_mapped != nullptr &&
             !cb.sync_and_is_mapped(cb.user, key.pgm_addr, code_bytes)) {
             e.valid = false;
+            slot_miss = RepeatMemoMissReason::Unmapped;
             return nullptr;
         }
         bool code_ok = false;
@@ -1228,6 +1271,7 @@ const RepeatComputeProgramEntry* RepeatComputeProgramMemo::Lookup(
             if (cb.verify_code_hash == nullptr ||
                 !cb.verify_code_hash(cb.user, key.pgm_addr, code_bytes, e.code_hash)) {
                 e.valid = false;
+                slot_miss = RepeatMemoMissReason::CodeHash;
                 return nullptr;
             }
             e.code_stamp = ComputeCodeEpochStamp(key.pgm_addr, code_bytes, cb.test_epoch_table,
@@ -1237,13 +1281,18 @@ const RepeatComputeProgramEntry* RepeatComputeProgramMemo::Lookup(
             u64 live_witness = 0;
             if (!EvaluateComputeSpecWitness(e.spec_witness, user_data, e.pgm_hash,
                                             key.paged_active, live_witness, cb.is_mapped,
-                                            cb.is_paged) ||
-                live_witness != e.spec_witness_hash) {
+                                            cb.is_paged)) {
+                slot_miss = RepeatMemoMissReason::WitnessEval;
+                return nullptr;
+            }
+            if (live_witness != e.spec_witness_hash) {
+                slot_miss = RepeatMemoMissReason::WitnessHash;
                 return nullptr;
             }
         }
         last_hit_idx_ = idx;
         e.last_use = ++clock_;
+        set_miss(RepeatMemoMissReason::None);
         return &e;
     };
 
@@ -1260,6 +1309,7 @@ const RepeatComputeProgramEntry* RepeatComputeProgramMemo::Lookup(
             return hit;
         }
     }
+    set_miss(slot_miss);
     return nullptr;
 }
 

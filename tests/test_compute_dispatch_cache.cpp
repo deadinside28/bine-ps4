@@ -1403,6 +1403,57 @@ void TestRepeatComputeProgramMemoAndWidePagedWitness() {
     srt_words[3] = 0x00080000u;
     assert(memo.Lookup(key, ud, cb) != nullptr);
 
+    // Non-format bits in word 3 (e.g. mtype/element_size/index_stride) and non-paged num_records
+    // changes (word 2) must NOT invalidate when masked with 0xC007FFFFu!
+    {
+        ComputeSpecWitnessDesc masked_w{};
+        assert(masked_w.AddTableWord(0, 3u, 0xC007FFFFu));
+        masked_w.supported = true;
+        srt_words[2] = 1024u;
+        srt_words[3] = 0x00080000u;
+        u64 h0 = 0;
+        assert(EvaluateComputeSpecWitness(masked_w, ud, 0x1313ULL, false, h0, &TestCountingMapped,
+                                          &TestPagedClassifier));
+        srt_words[2] = 4096u;
+        srt_words[3] = 0x0FF80000u; // only non-format bits (19..27) changed
+        u64 h1 = 0;
+        assert(EvaluateComputeSpecWitness(masked_w, ud, 0x1313ULL, false, h1, &TestCountingMapped,
+                                          &TestPagedClassifier));
+        assert(h1 == h0);
+        srt_words[3] = 0x0FF81000u; // num_format bit changed
+        u64 h2 = 0;
+        assert(EvaluateComputeSpecWitness(masked_w, ud, 0x1313ULL, false, h2, &TestCountingMapped,
+                                          &TestPagedClassifier));
+        assert(h2 != h0);
+        srt_words[2] = 4096u;
+        srt_words[3] = 0x00080000u;
+    }
+
+    // RepeatComputeProgramMemo holds >8 (up to kSlots=32) distinct programs without eviction.
+    {
+        RepeatComputeProgramMemo wide_memo;
+        for (u32 p = 0; p < 24; ++p) {
+            auto pk = key;
+            pk.pgm_addr += u64(p + 1u) * 0x1000ull;
+            wide_memo.Store(RepeatComputeProgramEntry{
+                .key = pk,
+                .code_dwords = code_dwords,
+                .code_hash = 0x9988776655443322ull,
+                .code_stamp = code_stamp,
+                .pgm_hash = 0x2000ULL + p,
+                .has_spec_witness = false,
+                .pipeline_ptr = fake_compute_pipe,
+                .mutable_info_ptr = fake_info_ptr,
+                .valid = true,
+            });
+        }
+        for (u32 p = 0; p < 24; ++p) {
+            auto pk = key;
+            pk.pgm_addr += u64(p + 1u) * 0x1000ull;
+            assert(wide_memo.Lookup(pk, ud, cb) != nullptr);
+        }
+    }
+
     // Changing shader address, workgroup dimensions, shared memory (settings_words), or
     // PipelineCache::ComputeMemoEpoch() MUST invalidate!
     {

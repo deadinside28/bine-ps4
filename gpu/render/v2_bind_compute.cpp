@@ -912,7 +912,14 @@ bool IsComputeSharpPaged(const std::array<u32, 4>& sharp_dwords, u64 pgm_hash) n
 
 bool BuildComputeSpecWitness(const Shader::Info& info,
                              std::span<const ShaderV2::DescriptorBinding> descriptors,
-                             DirectCompute::ComputeSpecWitnessDesc& out) noexcept {
+                             DirectCompute::ComputeSpecWitnessDesc& out,
+                             const char** out_reason) noexcept {
+    auto set_reason = [&](const char* r) noexcept {
+        if (out_reason != nullptr) {
+            *out_reason = r;
+        }
+    };
+    set_reason("ok");
     out.Clear();
     auto add_desc_word = [&](const ShaderV2::DescriptorBinding& d, u32 w,
                              u32 mask = 0xFFFFFFFFu) -> bool {
@@ -925,19 +932,30 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
         if ((d.table_mask & (1u << w)) != 0) {
             if (d.source[w] >= 15u || (d.table_offset[w] & 3u) != 0 ||
                 d.table_offset[w] / 4u > 0xFFFFu) {
+                set_reason("add_word_table_oob");
                 return false;
             }
-            return out.AddTableWord(u8(d.source[w]), u16(d.table_offset[w] / 4u), mask);
+            if (!out.AddTableWord(u8(d.source[w]), u16(d.table_offset[w] / 4u), mask)) {
+                set_reason("add_word_table_full");
+                return false;
+            }
+            return true;
         }
         if (d.source[w] >= 16u) {
+            set_reason("add_word_direct_oob");
             return false; // flattened non-table SRT slot
         }
-        return out.AddDirectWord(u8(d.source[w]), mask);
+        if (!out.AddDirectWord(u8(d.source[w]), mask)) {
+            set_reason("add_word_direct_full");
+            return false;
+        }
+        return true;
     };
 
     u32 v2_formatted_buffers = 0;
     for (const auto& d : descriptors) {
         if (d.nested_mask != 0) {
+            set_reason("nested_mask");
             out.Clear();
             return false;
         }
@@ -945,13 +963,18 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
         case ShaderV2::DescriptorKind::StorageBuffer:
             if ((d.usage & u16(GcnV2::Plan::UsageFormatted)) != 0) {
                 ++v2_formatted_buffers;
-                if (!add_desc_word(d, 2) || !add_desc_word(d, 3)) {
+                // FormatOfSharp only reads V# word 3 bits: dst_sel (0..11), num_format (12..14),
+                // data_format (15..18), and type (30..31). Word 2 (num_records) changes per-draw
+                // and must not bust the specialization witness.
+                constexpr u32 kBufferFormatWord3Mask = 0xC007FFFFu;
+                if (!add_desc_word(d, 3, kBufferFormatWord3Mask)) {
                     out.Clear();
                     return false;
                 }
             }
             if (d.dwords == 4) {
                 if (out.paged_count >= DirectCompute::kMaxPagedWitnessBuffers) {
+                    set_reason("paged_overflow");
                     out.Clear();
                     return false;
                 }
@@ -964,6 +987,7 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
                     } else if ((d.table_mask & (1u << w)) != 0) {
                         if (d.source[w] >= 15u || (d.table_offset[w] & 3u) != 0 ||
                             d.table_offset[w] / 4u > 0xFFFFu) {
+                            set_reason("paged_table_oob");
                             out.Clear();
                             return false;
                         }
@@ -971,6 +995,7 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
                         pb.table_dword_offset[w] = u16(d.table_offset[w] / 4u);
                     } else {
                         if (d.source[w] >= 16u) {
+                            set_reason("paged_direct_oob");
                             out.Clear();
                             return false;
                         }
@@ -997,6 +1022,7 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
             }
             break;
         case ShaderV2::DescriptorKind::BdaPageTable:
+            set_reason("bda_page_table");
             out.Clear();
             return false;
         default:
@@ -1013,6 +1039,7 @@ bool BuildComputeSpecWitness(const Shader::Info& info,
     }
     if ((descriptors.empty() && info_formatted_buffers != 0) ||
         (info.srt_info.walker_func != nullptr && info_formatted_buffers > v2_formatted_buffers)) {
+        set_reason("info_formatted_mismatch");
         out.Clear();
         return false;
     }

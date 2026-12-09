@@ -377,7 +377,8 @@ struct ComputeBindingPlan {
     const void* pipeline_key, bool has_flat_ssbo, u32 flat_ssbo_binding, bool packs_ud,
     u32 ud_mask, bool stage_uses_dma, u32 constant_table_binding_base,
     std::span<const ComputePlanInputTable> stage_tables, std::span<const u32> root_max_bytes,
-    std::span<const ComputePlanInputDesc> descriptors, ComputeBindingPlan& out_plan) noexcept;
+    std::span<const ComputePlanInputDesc> descriptors, ComputeBindingPlan& out_plan,
+    const char** out_reason = nullptr) noexcept;
 
 struct ComputeStagedSrt {
     u32 root = 0;
@@ -511,13 +512,30 @@ struct RepeatComputeProgramCallbacks {
     u64 test_epoch_slots = 0;
 };
 
+enum class RepeatMemoMissReason : u8 {
+    None = 0,
+    InvalidAddr,
+    EmptyOrEvicted,
+    KeyEpoch,
+    KeyPaged,
+    KeyThreads,
+    KeySettings,
+    KeyRsrc,
+    KeyV2,
+    Unmapped,
+    CodeHash,
+    WitnessEval,
+    WitnessHash,
+};
+
 class RepeatComputeProgramMemo {
 public:
-    static constexpr u32 kSlots = 8;
+    static constexpr u32 kSlots = 32;
 
     [[nodiscard]] const RepeatComputeProgramEntry* Lookup(
         const RepeatComputeProgramKey& key, std::span<const u32> user_data,
-        const RepeatComputeProgramCallbacks& cb) noexcept;
+        const RepeatComputeProgramCallbacks& cb,
+        RepeatMemoMissReason* out_miss_reason = nullptr) noexcept;
 
     void Store(const RepeatComputeProgramEntry& entry) noexcept;
 

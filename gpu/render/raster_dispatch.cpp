@@ -16,6 +16,7 @@
 #include <set>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include "common/thread.h"
 #include <string>
 #include <filesystem>
@@ -108,10 +109,79 @@ struct ComputeCacheStats {
     std::atomic<u64> barriers_flushed{0};
     std::atomic<u64> prelude_moved{0};
     std::atomic<u64> kicks{0};
+    std::atomic<u64> repeat_pipe_lookups{0};
     std::atomic<u64> repeat_pipe_hits{0};
+    std::atomic<u64> repeat_miss_empty{0};
+    std::atomic<u64> repeat_miss_key_epoch{0};
+    std::atomic<u64> repeat_miss_key_other{0};
+    std::atomic<u64> repeat_miss_unmapped{0};
+    std::atomic<u64> repeat_miss_code_hash{0};
+    std::atomic<u64> repeat_miss_witness_eval{0};
+    std::atomic<u64> repeat_miss_witness_hash{0};
     std::atomic<u64> fast_bind_dispatches{0};
     std::atomic<u64> fast_buf_memo_hits{0};
     std::atomic<u64> fast_buf_memo_misses{0};
+
+    std::mutex diag_mutex;
+    std::unordered_set<u64> diag_seen;
+
+    bool ShouldLogDiagOnce(u64 key) noexcept {
+        std::scoped_lock lk{diag_mutex};
+        return diag_seen.insert(key).second;
+    }
+
+    static const char* MissReasonName(DirectCompute::RepeatMemoMissReason r) noexcept {
+        using R = DirectCompute::RepeatMemoMissReason;
+        switch (r) {
+        case R::None: return "none";
+        case R::InvalidAddr: return "invalid_addr";
+        case R::EmptyOrEvicted: return "empty_or_evicted";
+        case R::KeyEpoch: return "key_epoch";
+        case R::KeyPaged: return "key_paged";
+        case R::KeyThreads: return "key_threads";
+        case R::KeySettings: return "key_settings";
+        case R::KeyRsrc: return "key_rsrc";
+        case R::KeyV2: return "key_v2";
+        case R::Unmapped: return "unmapped";
+        case R::CodeHash: return "code_hash";
+        case R::WitnessEval: return "witness_eval";
+        case R::WitnessHash: return "witness_hash";
+        }
+        return "unknown";
+    }
+
+    void NoteRepeatMiss(DirectCompute::RepeatMemoMissReason r) noexcept {
+        using R = DirectCompute::RepeatMemoMissReason;
+        switch (r) {
+        case R::EmptyOrEvicted:
+            repeat_miss_empty.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case R::KeyEpoch:
+            repeat_miss_key_epoch.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case R::KeyPaged:
+        case R::KeyThreads:
+        case R::KeySettings:
+        case R::KeyRsrc:
+        case R::KeyV2:
+            repeat_miss_key_other.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case R::Unmapped:
+            repeat_miss_unmapped.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case R::CodeHash:
+            repeat_miss_code_hash.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case R::WitnessEval:
+            repeat_miss_witness_eval.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case R::WitnessHash:
+            repeat_miss_witness_hash.fetch_add(1, std::memory_order_relaxed);
+            break;
+        default:
+            break;
+        }
+    }
 
     std::atomic<u64> ns_total{0};
     std::atomic<u64> ns_hle{0};
@@ -236,6 +306,21 @@ struct ComputeCacheStats {
             (unsigned long long)pop_write_ptr.exchange(0, std::memory_order_relaxed),
             (unsigned long long)pop_no_flat.exchange(0, std::memory_order_relaxed));
         std::printf(
+            "  RepeatMemo: lookups=%llu hits=%llu (empty=%llu key_ep=%llu key_oth=%llu unmap=%llu "
+            "code=%llu wit_eval=%llu wit_hash=%llu) | fast_bind=%llu buf_memo=%llu/%llu\n",
+            (unsigned long long)repeat_pipe_lookups.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_pipe_hits.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_miss_empty.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_miss_key_epoch.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_miss_key_other.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_miss_unmapped.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_miss_code_hash.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_miss_witness_eval.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)repeat_miss_witness_hash.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)fast_bind_dispatches.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)fast_buf_memo_hits.exchange(0, std::memory_order_relaxed),
+            (unsigned long long)fast_buf_memo_misses.exchange(0, std::memory_order_relaxed));
+        std::printf(
             "  Phase ms (us/call): total=%.1f(%.1f) hle=%.1f(%.1f) lookup=%.1f(%.1f) bind=%.1f(%.1f) "
             "pop=%.1f(%.1f) bar=%.1f(%.1f) rec=%.1f(%.1f) rst=%.1f(%.1f)\n",
             ns_total.load(std::memory_order_relaxed) * 1e-6, ns_total.exchange(0, std::memory_order_relaxed) * 1e-3 * inv_n,
@@ -326,6 +411,80 @@ bool QueryMappedFastAdapter(VAddr addr, u64 size) noexcept {
            V2BindTables::QueryIsMappedFast(addr, static_cast<u32>(size));
 }
 
+struct V2DescCounts {
+    u32 ssbo = 0;
+    u32 sampled_img = 0;
+    u32 storage_img = 0;
+    u32 sampler = 0;
+    u32 constants = 0;
+    u32 bda = 0;
+    u32 gds = 0;
+    u32 nested = 0;
+};
+
+V2DescCounts CountV2Descs(std::span<const ShaderV2::DescriptorBinding> descs) noexcept {
+    V2DescCounts c{};
+    for (const auto& d : descs) {
+        if (d.nested_mask != 0) {
+            ++c.nested;
+        }
+        switch (d.kind) {
+        case ShaderV2::DescriptorKind::StorageBuffer: ++c.ssbo; break;
+        case ShaderV2::DescriptorKind::SampledImage: ++c.sampled_img; break;
+        case ShaderV2::DescriptorKind::StorageImage: ++c.storage_img; break;
+        case ShaderV2::DescriptorKind::Sampler: ++c.sampler; break;
+        case ShaderV2::DescriptorKind::Constants: ++c.constants; break;
+        case ShaderV2::DescriptorKind::BdaPageTable: ++c.bda; break;
+        case ShaderV2::DescriptorKind::GdsBuffer: ++c.gds; break;
+        }
+    }
+    return c;
+}
+
+void LogRepeatStoreDiag(u64 pgm_hash, bool legacy_memo, bool build_ok, const char* build_reason,
+                        bool eval_ok, bool mapped_ok,
+                        std::span<const ShaderV2::DescriptorBinding> descs) noexcept {
+    auto& st = ComputeCacheStats::Get();
+    if (!st.ShouldLogDiagOnce(pgm_hash ^ 0x11111111ull)) {
+        return;
+    }
+    const auto c = CountV2Descs(descs);
+    std::printf(
+        "[ComputeDiag] RepeatStore pgm=%016llx legacy=%d mapped=%d build_ok=%d(%s) eval_ok=%d "
+        "descs=%zu(ssbo=%u,simg=%u,stimg=%u,samp=%u,const=%u,bda=%u,gds=%u,nested=%u)\n",
+        (unsigned long long)pgm_hash, legacy_memo ? 1 : 0, mapped_ok ? 1 : 0, build_ok ? 1 : 0,
+        build_reason ? build_reason : "?", eval_ok ? 1 : 0, descs.size(), c.ssbo, c.sampled_img,
+        c.storage_img, c.sampler, c.constants, c.bda, c.gds, c.nested);
+}
+
+void LogRepeatMissDiag(u64 pgm_hash, DirectCompute::RepeatMemoMissReason r) noexcept {
+    auto& st = ComputeCacheStats::Get();
+    if (!st.ShouldLogDiagOnce(pgm_hash ^ (u64(r) << 56) ^ 0x22222222ull)) {
+        return;
+    }
+    std::printf("[ComputeDiag] RepeatMiss pgm=%016llx reason=%s\n", (unsigned long long)pgm_hash,
+                ComputeCacheStats::MissReasonName(r));
+}
+
+void LogBindingPlanDiag(u64 pgm_hash, bool built_ok, const char* reason,
+                        const DirectCompute::ComputeBindingPlan& plan, u32 tbl_cnt,
+                        u32 max_writes, u32 max_push_desc,
+                        std::span<const ShaderV2::DescriptorBinding> descs) noexcept {
+    auto& st = ComputeCacheStats::Get();
+    if (!st.ShouldLogDiagOnce(pgm_hash ^ 0x33333333ull)) {
+        return;
+    }
+    const auto c = CountV2Descs(descs);
+    std::printf(
+        "[ComputeDiag] PlanBuild pgm=%016llx ok=%d sup=%d reason=%s slots=%u/%u(push<%u) "
+        "srt_roots=%u flat=%d tbls=%u descs=%zu(ssbo=%u,simg=%u,stimg=%u,samp=%u,const=%u,"
+        "bda=%u,gds=%u,nested=%u)\n",
+        (unsigned long long)pgm_hash, built_ok ? 1 : 0, plan.supported ? 1 : 0,
+        reason ? reason : "?", plan.slot_count, max_writes, max_push_desc, plan.srt_root_count,
+        plan.has_flat_ssbo ? 1 : 0, tbl_cnt, descs.size(), c.ssbo, c.sampled_img, c.storage_img,
+        c.sampler, c.constants, c.bda, c.gds, c.nested);
+}
+
 } // namespace
 
 void Rasterizer::DispatchDirect() {
@@ -379,8 +538,15 @@ void Rasterizer::DispatchDirect() {
             };
             rcb.is_mapped = &QueryMappedFastAdapter;
             rcb.is_paged = &ShaderV2Compute::IsComputeSharpPaged;
+            DirectCompute::RepeatMemoMissReason miss_reason =
+                DirectCompute::RepeatMemoMissReason::None;
+            if (stats_on) {
+                ComputeCacheStats::Get().repeat_pipe_lookups.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+            }
             if (const auto* hit = direct_cache.RepeatProgramMemo().Lookup(
-                    rkey, std::span<const u32>{cs_regs.user_data}, rcb)) {
+                    rkey, std::span<const u32>{cs_regs.user_data}, rcb,
+                    stats_on ? &miss_reason : nullptr)) {
                 pipeline = static_cast<const ComputePipeline*>(hit->pipeline_ptr);
                 auto* info = static_cast<Shader::Info*>(hit->mutable_info_ptr);
                 if (info != nullptr) {
@@ -406,25 +572,37 @@ void Rasterizer::DispatchDirect() {
                         1, std::memory_order_relaxed);
                 }
             } else {
+                if (stats_on) {
+                    ComputeCacheStats::Get().NoteRepeatMiss(miss_reason);
+                }
                 pipeline = pipeline_cache.GetComputePipeline();
                 if (pipeline != nullptr && pipeline->V2Stages() != 0) {
+                    auto& mutable_info = const_cast<Shader::Info&>(
+                        pipeline->GetStage(Shader::SwStage::Compute));
+                    if (stats_on) {
+                        LogRepeatMissDiag(mutable_info.pgm_hash, miss_reason);
+                    }
                     const auto code = Gcn::GetParams(cs_regs).code;
                     const u64 code_bytes = code.size_bytes();
-                    if (!code.empty() && code_bytes <= 0xFFFFFFFFull &&
+                    const bool mapped_ok =
+                        !code.empty() && code_bytes <= 0xFFFFFFFFull &&
                         V2BindTables::QueryIsMappedFast(pgm_addr,
-                                                        static_cast<u32>(code_bytes))) {
-                        auto& mutable_info = const_cast<Shader::Info&>(
-                            pipeline->GetStage(Shader::SwStage::Compute));
+                                                        static_cast<u32>(code_bytes));
+                    if (mapped_ok) {
                         const bool legacy_memo =
                             ShaderV2Compute::CanMemoizeCompute(mutable_info, code);
                         DirectCompute::ComputeSpecWitnessDesc witness{};
                         u64 witness_hash = 0;
                         bool use_witness = false;
+                        bool build_ok = false;
+                        const char* build_reason = "skipped";
                         if (!legacy_memo && DirectCompute::ComputeMemoAllEnabled()) {
                             const auto v2_descs =
                                 pipeline->V2Descriptors(u32(Shader::SwStage::Compute));
-                            if (ShaderV2Compute::BuildComputeSpecWitness(mutable_info, v2_descs,
-                                                                         witness) &&
+                            build_ok = ShaderV2Compute::BuildComputeSpecWitness(
+                                mutable_info, v2_descs, witness,
+                                stats_on ? &build_reason : nullptr);
+                            if (build_ok &&
                                 DirectCompute::EvaluateComputeSpecWitness(
                                     witness, std::span<const u32>{cs_regs.user_data},
                                     mutable_info.pgm_hash, rkey.paged_active, witness_hash,
@@ -432,6 +610,12 @@ void Rasterizer::DispatchDirect() {
                                     &ShaderV2Compute::IsComputeSharpPaged)) {
                                 use_witness = true;
                             }
+                        }
+                        if (stats_on) {
+                            LogRepeatStoreDiag(
+                                mutable_info.pgm_hash, legacy_memo, build_ok, build_reason,
+                                use_witness, mapped_ok,
+                                pipeline->V2Descriptors(u32(Shader::SwStage::Compute)));
                         }
                         if (legacy_memo || use_witness) {
                             DirectCompute::RepeatComputeProgramEntry rentry{};
@@ -1646,14 +1830,20 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 in_descs.push_back(id);
             }
             DirectCompute::ComputeBindingPlan built_plan{};
-            (void)DirectCompute::BuildComputeBindingPlan(
+            const char* plan_reason = "ok";
+            const bool plan_built = DirectCompute::BuildComputeBindingPlan(
                 pipeline, has_flat, flat_binding, cs.V2PacksUserData(), cs.ud_mask.mask,
                 cs.uses_dma,
                 Shader::AbiV2::ConstantTableBindingForSlot(Shader::AbiV2::StageSlotCompute, 0),
                 std::span<const DirectCompute::ComputePlanInputTable>{in_tables.data(), tbl_cnt},
                 std::span<const u32>{summary.root_max_bytes.data(),
                                      summary.root_max_bytes.size()},
-                in_descs, built_plan);
+                in_descs, built_plan, stats_on ? &plan_reason : nullptr);
+            if (stats_on) {
+                LogBindingPlanDiag(cs.pgm_hash, plan_built, plan_reason, built_plan, tbl_cnt,
+                                   DirectCompute::ComputeFastBindScratch::kMaxWrites,
+                                   instance.MaxPushDescriptors(), v2_descs);
+            }
             plan_ptr = &direct_cache.StoreBindingPlan(built_plan, cur_pipe_epoch);
         }
 
@@ -3763,8 +3953,15 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
             };
             rcb.is_mapped = &QueryMappedFastAdapter;
             rcb.is_paged = &ShaderV2Compute::IsComputeSharpPaged;
+            DirectCompute::RepeatMemoMissReason miss_reason =
+                DirectCompute::RepeatMemoMissReason::None;
+            if (stats_on) {
+                ComputeCacheStats::Get().repeat_pipe_lookups.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+            }
             if (const auto* hit = direct_cache.RepeatProgramMemo().Lookup(
-                    rkey, std::span<const u32>{cs_regs.user_data}, rcb)) {
+                    rkey, std::span<const u32>{cs_regs.user_data}, rcb,
+                    stats_on ? &miss_reason : nullptr)) {
                 pipeline = static_cast<const ComputePipeline*>(hit->pipeline_ptr);
                 auto* info = static_cast<Shader::Info*>(hit->mutable_info_ptr);
                 if (info != nullptr) {
@@ -3790,25 +3987,37 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
                         1, std::memory_order_relaxed);
                 }
             } else {
+                if (stats_on) {
+                    ComputeCacheStats::Get().NoteRepeatMiss(miss_reason);
+                }
                 pipeline = pipeline_cache.GetComputePipeline();
                 if (pipeline != nullptr && pipeline->V2Stages() != 0) {
+                    auto& mutable_info = const_cast<Shader::Info&>(
+                        pipeline->GetStage(Shader::SwStage::Compute));
+                    if (stats_on) {
+                        LogRepeatMissDiag(mutable_info.pgm_hash, miss_reason);
+                    }
                     const auto code = Gcn::GetParams(cs_regs).code;
                     const u64 code_bytes = code.size_bytes();
-                    if (!code.empty() && code_bytes <= 0xFFFFFFFFull &&
+                    const bool mapped_ok =
+                        !code.empty() && code_bytes <= 0xFFFFFFFFull &&
                         V2BindTables::QueryIsMappedFast(pgm_addr,
-                                                        static_cast<u32>(code_bytes))) {
-                        auto& mutable_info = const_cast<Shader::Info&>(
-                            pipeline->GetStage(Shader::SwStage::Compute));
+                                                        static_cast<u32>(code_bytes));
+                    if (mapped_ok) {
                         const bool legacy_memo =
                             ShaderV2Compute::CanMemoizeCompute(mutable_info, code);
                         DirectCompute::ComputeSpecWitnessDesc witness{};
                         u64 witness_hash = 0;
                         bool use_witness = false;
+                        bool build_ok = false;
+                        const char* build_reason = "skipped";
                         if (!legacy_memo && DirectCompute::ComputeMemoAllEnabled()) {
                             const auto v2_descs =
                                 pipeline->V2Descriptors(u32(Shader::SwStage::Compute));
-                            if (ShaderV2Compute::BuildComputeSpecWitness(mutable_info, v2_descs,
-                                                                         witness) &&
+                            build_ok = ShaderV2Compute::BuildComputeSpecWitness(
+                                mutable_info, v2_descs, witness,
+                                stats_on ? &build_reason : nullptr);
+                            if (build_ok &&
                                 DirectCompute::EvaluateComputeSpecWitness(
                                     witness, std::span<const u32>{cs_regs.user_data},
                                     mutable_info.pgm_hash, rkey.paged_active, witness_hash,
@@ -3816,6 +4025,12 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
                                     &ShaderV2Compute::IsComputeSharpPaged)) {
                                 use_witness = true;
                             }
+                        }
+                        if (stats_on) {
+                            LogRepeatStoreDiag(
+                                mutable_info.pgm_hash, legacy_memo, build_ok, build_reason,
+                                use_witness, mapped_ok,
+                                pipeline->V2Descriptors(u32(Shader::SwStage::Compute)));
                         }
                         if (legacy_memo || use_witness) {
                             DirectCompute::RepeatComputeProgramEntry rentry{};
