@@ -1272,7 +1272,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (40)
+## Experimental (41)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1318,3 +1318,4 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_SHADER_PRECOMPILE_UI` | =1 / =0 (default 1): show a centered ImGui progress bar in the window during synchronous startup shader precompilation before gameplay starts; =0 runs precompilation without the UI loop |
 | `BB_SHADER_PRECOMPILE_V2_MODULES` | =1 / =0 (default 1): populate PipelineCache::v2_modules and BlobStore::ShaderV2Module directly from ShaderScanner Ready VS/PS translations so frame 1 has zero Ready module translations; =0 is the rollback |
 | `BB_SYNC_DEPTH_ONLY_PIPELINES` | =0: off (default 1): disable async pipeline skip (AsyncSkippable) for depth-only passes (mrt_mask == 0) so single-shot static shadow cascades compile/wait synchronously instead of being skipped |
+| `BB_V2_COMPUTE_DYNAMIC_BDA` | =1 (default 0): enable runtime-dynamic paged V#/constant BDA lowering for non-Ready v2 compute shaders (opt-in until SRT compute-table lowering is verified hang-free on all titles) |

@@ -362,6 +362,9 @@ bool LocalConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 dep
 }
 
 [[nodiscard]] bool IsDynamicComputePlanResource(const Plan::Resource& res) noexcept {
+    if (!bb_env_on("BB_V2_COMPUTE_DYNAMIC_BDA")) {
+        return false;
+    }
     if (res.kind == Plan::ResourceKind::Constant) {
         return res.ref != Plan::RefKind::UserData || res.source_count != 1 ||
                res.sources[0].kind != Plan::RefKind::UserData ||
@@ -1133,7 +1136,7 @@ Ps4SpirvContext::Ps4SpirvContext(
         }
     }
     dynamic_slots_.assign(plan.resources.size(), 0);
-    if (stage_ == Stage::Compute && ready_ == nullptr) {
+    if (stage_ == Stage::Compute && ready_ == nullptr && bb_env_on("BB_V2_COMPUTE_DYNAMIC_BDA")) {
         for (const auto& dyn : plan.dynamic) {
             if (dyn.kind == Plan::ResourceKind::Constant ||
                 dyn.kind == Plan::ResourceKind::Buffer) {
