@@ -2,8 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/game_vk_recorder_internal.h"
 
+#include "common/logging/log.h"
 #include "gnm_lib/bbport_gnm_lib.h"
 #include "platform/game_vk_pm4_profile.h"
+#include "shim/bbport_toggles.h"
+
+#include <chrono>
+#include <cstdio>
+#include <ctime>
 
 namespace Vulkan::GameVkDirect {
 namespace Detail {
@@ -1568,6 +1574,195 @@ bool TryComputeDrawWitnessForTest(u64 vs_pgm_addr, u64 ps_pgm_addr, u64 fetch_ad
                                   u64& out_witness) noexcept {
     return TryComputeDrawWitness(vs_pgm_addr, ps_pgm_addr, 0, 0, 0, fetch_addr, vs_ud, ps_ud, {},
                                  {}, {}, nullptr, out_witness) == WitnessCheck::Match;
+}
+
+bool FrameFatesEnabled() noexcept {
+    static const bool enabled = bb_env_on("BB_GAME_VK_FRAME_FATES");
+    return enabled;
+}
+
+u64 FrameFatesMinNonSpan() noexcept {
+    static const u64 min_nonspan = []() -> u64 {
+        const char* raw = bb_env("BB_GAME_VK_FRAME_FATES_MIN_NONSPAN");
+        if (raw == nullptr || raw[0] < '0' || raw[0] > '9') {
+            return 150;
+        }
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(raw, &end, 10);
+        if (end == raw || *end != '\0') {
+            return 150;
+        }
+        return u64(parsed);
+    }();
+    return min_nonspan;
+}
+
+std::string FormatFrameFatesLine(const FrameFatesSnapshot& s) {
+    std::string out;
+    char hdr[192];
+    std::snprintf(hdr, sizeof(hdr),
+                  "frame=%llu frame_ms=%.2f gpucomm_ms=%.2f span=%llu non_span=%llu",
+                  static_cast<unsigned long long>(s.frame), s.frame_ms, s.gpucomm_ms,
+                  static_cast<unsigned long long>(s.span_draws),
+                  static_cast<unsigned long long>(s.non_span_draws));
+    out = hdr;
+
+    const auto append_kv = [&out](const char* key, u64 val) {
+        if (val == 0) {
+            return;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " %s=%llu", key, static_cast<unsigned long long>(val));
+        out += buf;
+    };
+
+    append_kv("rec_env", s.rec_env);
+    append_kv("rec_pipe", s.rec_pipe);
+    append_kv("rec_idx", s.rec_index);
+    append_kv("rec_vfetch", s.rec_vfetch);
+    append_kv("rec_limit", s.rec_limit);
+    append_kv("rec_state", s.rec_state);
+
+    static constexpr const char* kCloseNames[9] = {
+        "close_BreaksOp", "close_BreaksReg", "close_DrawReject",
+        "close_EnvChange", "close_Submit",   "close_CloseHook",
+        "close_Rollover",  "close_ClearState", "close_Other"};
+    for (std::size_t i = 0; i < 9; ++i) {
+        append_kv(kCloseNames[i], s.close_reasons[i]);
+    }
+
+    append_kv("exec_static", s.exec_hash_static);
+    append_kv("exec_dyn", s.exec_hash_dynamic);
+    append_kv("exec_mem", s.exec_mem);
+    append_kv("exec_epoch", s.exec_epoch);
+    append_kv("exec_rseq", s.exec_ready_seq);
+    append_kv("exec_fmt", s.exec_formats);
+    append_kv("exec_other", s.exec_other);
+    append_kv("evicted", s.spans_evicted);
+    return out;
+}
+
+void OnFrameFatesBoundary(u64 frame) noexcept {
+    using Clock = std::chrono::steady_clock;
+    struct PrevState {
+        bool initialized = false;
+        Clock::time_point last_time{};
+        Clock::time_point last_log{};
+        u64 gpu_ns = 0;
+        u64 span_draws = 0;
+        u64 non_span_draws = 0;
+        u64 rec_env = 0;
+        u64 rec_pipe = 0;
+        u64 rec_index = 0;
+        u64 rec_vfetch = 0;
+        u64 rec_limit = 0;
+        u64 rec_state = 0;
+        std::array<u64, 9> close_reasons{};
+        u64 exec_hash_static = 0;
+        u64 exec_hash_dynamic = 0;
+        u64 exec_mem = 0;
+        u64 exec_epoch = 0;
+        u64 exec_ready_seq = 0;
+        u64 exec_formats = 0;
+        u64 exec_other = 0;
+        u64 spans_evicted = 0;
+    };
+    static PrevState prev{};
+
+    const auto now = Clock::now();
+    u64 now_gpu_ns = 0;
+#ifndef _WIN32
+    if (timespec ts{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        now_gpu_ns = u64(ts.tv_sec) * 1'000'000'000ull + u64(ts.tv_nsec);
+    }
+#endif
+
+    const auto delta = [](u64 cur, u64& last) noexcept -> u64 {
+        const u64 d = cur >= last ? cur - last : cur;
+        last = cur;
+        return d;
+    };
+
+    const u64 cur_span = BbStats::span_draws.load(std::memory_order_relaxed);
+    const u64 cur_non_span = BbStats::draws.load(std::memory_order_relaxed);
+    const u64 cur_rec_env = g_count.spans_rejected_env.load(std::memory_order_relaxed);
+    const u64 cur_rec_pipe = g_count.spans_rejected_pipeline.load(std::memory_order_relaxed);
+    const u64 cur_rec_index = g_count.spans_rejected_index.load(std::memory_order_relaxed);
+    const u64 cur_rec_vfetch = g_count.spans_rejected_vfetch.load(std::memory_order_relaxed);
+    const u64 cur_rec_limit = g_count.spans_rejected_limit.load(std::memory_order_relaxed);
+    const u64 cur_rec_state = g_count.spans_rejected_state.load(std::memory_order_relaxed);
+    std::array<u64, 9> cur_close{};
+    for (std::size_t i = 0; i < 9; ++i) {
+        cur_close[i] = g_count.close_reasons[i].load(std::memory_order_relaxed);
+    }
+    const u64 cur_exec_static = g_count.exec_hash_static.load(std::memory_order_relaxed);
+    const u64 cur_exec_dyn = g_count.exec_hash_dynamic.load(std::memory_order_relaxed);
+    const u64 cur_exec_mem = g_count.exec_mem.load(std::memory_order_relaxed);
+    const u64 cur_exec_epoch = g_count.exec_epoch.load(std::memory_order_relaxed);
+    const u64 cur_exec_rseq = g_count.exec_ready_seq.load(std::memory_order_relaxed);
+    const u64 cur_exec_fmt = g_count.exec_formats.load(std::memory_order_relaxed);
+    const u64 cur_exec_other = g_count.exec_other.load(std::memory_order_relaxed);
+    const u64 cur_evicted = g_count.spans_evicted.load(std::memory_order_relaxed);
+
+    if (!prev.initialized) {
+        prev.initialized = true;
+        prev.last_time = now;
+        prev.last_log = now - std::chrono::seconds(1);
+        prev.gpu_ns = now_gpu_ns;
+        prev.span_draws = cur_span;
+        prev.non_span_draws = cur_non_span;
+        prev.rec_env = cur_rec_env;
+        prev.rec_pipe = cur_rec_pipe;
+        prev.rec_index = cur_rec_index;
+        prev.rec_vfetch = cur_rec_vfetch;
+        prev.rec_limit = cur_rec_limit;
+        prev.rec_state = cur_rec_state;
+        prev.close_reasons = cur_close;
+        prev.exec_hash_static = cur_exec_static;
+        prev.exec_hash_dynamic = cur_exec_dyn;
+        prev.exec_mem = cur_exec_mem;
+        prev.exec_epoch = cur_exec_epoch;
+        prev.exec_ready_seq = cur_exec_rseq;
+        prev.exec_formats = cur_exec_fmt;
+        prev.exec_other = cur_exec_other;
+        prev.spans_evicted = cur_evicted;
+        return;
+    }
+
+    FrameFatesSnapshot snap{};
+    snap.frame = frame;
+    snap.frame_ms = std::chrono::duration<double, std::milli>(now - prev.last_time).count();
+    prev.last_time = now;
+    snap.gpucomm_ms = double(delta(now_gpu_ns, prev.gpu_ns)) / 1e6;
+    snap.span_draws = delta(cur_span, prev.span_draws);
+    snap.non_span_draws = delta(cur_non_span, prev.non_span_draws);
+    snap.rec_env = delta(cur_rec_env, prev.rec_env);
+    snap.rec_pipe = delta(cur_rec_pipe, prev.rec_pipe);
+    snap.rec_index = delta(cur_rec_index, prev.rec_index);
+    snap.rec_vfetch = delta(cur_rec_vfetch, prev.rec_vfetch);
+    snap.rec_limit = delta(cur_rec_limit, prev.rec_limit);
+    snap.rec_state = delta(cur_rec_state, prev.rec_state);
+    for (std::size_t i = 0; i < 9; ++i) {
+        snap.close_reasons[i] = delta(cur_close[i], prev.close_reasons[i]);
+    }
+    snap.exec_hash_static = delta(cur_exec_static, prev.exec_hash_static);
+    snap.exec_hash_dynamic = delta(cur_exec_dyn, prev.exec_hash_dynamic);
+    snap.exec_mem = delta(cur_exec_mem, prev.exec_mem);
+    snap.exec_epoch = delta(cur_exec_epoch, prev.exec_epoch);
+    snap.exec_ready_seq = delta(cur_exec_rseq, prev.exec_ready_seq);
+    snap.exec_formats = delta(cur_exec_fmt, prev.exec_formats);
+    snap.exec_other = delta(cur_exec_other, prev.exec_other);
+    snap.spans_evicted = delta(cur_evicted, prev.spans_evicted);
+
+    const u64 min_nonspan = FrameFatesMinNonSpan();
+    if (snap.non_span_draws < min_nonspan && snap.frame_ms < 11.0) {
+        return;
+    }
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - prev.last_log).count() < 50) {
+        return;
+    }
+    prev.last_log = now;
+    LOG_INFO(Render, "GameVK frame_fates: {}", FormatFrameFatesLine(snap));
 }
 
 } // namespace Vulkan::GameVkDirect

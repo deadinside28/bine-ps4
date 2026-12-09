@@ -1014,6 +1014,45 @@ void Report() noexcept;
 [[nodiscard]] bool RecordDrawDeltaEnabled() noexcept;
 [[nodiscard]] bool SrtMaterialCacheEnabled() noexcept;
 
+/// BB_GAME_VK_FRAME_FATES=1: per-frame 1% low diagnostics (zero overhead when 0).
+struct FrameFatesSnapshot {
+    u64 frame = 0;
+    double frame_ms = 0.0;
+    double gpucomm_ms = 0.0;
+    u64 span_draws = 0;
+    u64 non_span_draws = 0;
+    // Record rejects
+    u64 rec_env = 0;
+    u64 rec_pipe = 0;
+    u64 rec_index = 0;
+    u64 rec_vfetch = 0;
+    u64 rec_limit = 0;
+    u64 rec_state = 0;
+    // Close reasons (9)
+    std::array<u64, 9> close_reasons{};
+    // Execute rejects
+    u64 exec_hash_static = 0;
+    u64 exec_hash_dynamic = 0;
+    u64 exec_mem = 0;
+    u64 exec_epoch = 0;
+    u64 exec_ready_seq = 0;
+    u64 exec_formats = 0;
+    u64 exec_other = 0;
+    u64 spans_evicted = 0;
+};
+
+__attribute__((visibility("default"))) [[nodiscard]] bool FrameFatesEnabled() noexcept;
+__attribute__((visibility("default"))) [[nodiscard]] u64 FrameFatesMinNonSpan() noexcept;
+__attribute__((visibility("default"))) [[nodiscard]] std::string FormatFrameFatesLine(const FrameFatesSnapshot& s);
+void OnFrameFatesBoundary(u64 frame) noexcept;
+
+/// Unit-test entrypoint: runs ConsumeAndWalkStream on a synthetic DcbStream + open span state.
+struct DcbStream;
+struct SpanDeltaTracker;
+__attribute__((visibility("default"))) bool ConsumeHleStreamForTest(
+    DcbStream& s, SpanDeltaTracker& out_delta, bool& span_open, u64 dcb_ptr, u64 eff_begin,
+    u64 target_cmdptr, bool is_draw) noexcept;
+
 void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
                          const Gcn::Regs& regs, u32 guest_scene_size = 0) noexcept;
 void InvalidateScenePassEnv() noexcept;
