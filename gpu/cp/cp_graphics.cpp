@@ -429,10 +429,30 @@ void CommandProcessor::EndGraphics(Work& work) {
     }
     if (BinePs4::Stats::LoadU64(BINE_STAT_ENABLED) != 0) {
         BinePs4::Stats::Add(BINE_STAT_SUBMISSIONS, 1);
+        static const u64 rusage_interval_ns = []() -> u64 {
+            const u64 default_us = bb_cpu_deck_opt() ? 500'000ull : 50'000ull;
+            const char* raw = bb_env("BB_CP_RUSAGE_INTERVAL_US");
+            if (raw == nullptr || raw[0] < '0' || raw[0] > '9') {
+                return default_us * 1000ull;
+            }
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(raw, &end, 10);
+            if (end == raw || *end != '\0') {
+                return default_us * 1000ull;
+            }
+            constexpr unsigned long long kMaxUs = (~0ull) / 1000ull;
+            if (parsed > kMaxUs) {
+                return ~0ull;
+            }
+            return u64(parsed) * 1000ull;
+        }();
         bool sample_rusage = true;
-        if (bb_cpu_deck_opt()) {
-            const u64 now_ns = u64(std::chrono::steady_clock::now().time_since_epoch().count());
-            if (now_ns - last_rusage_ns < 500'000'000ull) {
+        if (rusage_interval_ns > 0) {
+            const u64 now_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            if (last_rusage_ns != 0 && now_ns - last_rusage_ns < rusage_interval_ns) {
                 sample_rusage = false;
             } else {
                 last_rusage_ns = now_ns;

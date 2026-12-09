@@ -87,6 +87,7 @@ struct DirectStateTable {
 };
 
 std::atomic<int> g_enabled_override{-1};
+std::atomic<int> g_reg_runs_override{-1};
 std::atomic<DirectStateTable*> g_table{nullptr};
 
 std::atomic<u64> g_hle_draws_zero_pm4{0};
@@ -207,12 +208,72 @@ private:
     return {};
 }
 
+[[nodiscard]] constexpr bool IsCsShWord(u32 reg_offset) noexcept {
+    return reg_offset >= 0x2E00u && reg_offset < 0x2E80u;
+}
+
+inline u32 AppendRunValues(GnmHleDirectState& st, const u32* values, u32 count) noexcept {
+    if (st.overflow_values.empty() &&
+        st.inline_val_count + count <= GnmHleDirectState::kInlineWrites) [[likely]] {
+        const u32 offset = st.inline_val_count;
+        std::memcpy(st.inline_storage.runs.inline_values.data() + offset, values,
+                    count * sizeof(u32));
+        st.inline_val_count = offset + count;
+        return offset;
+    }
+    if (st.overflow_values.empty() && st.inline_val_count != 0u) {
+        st.overflow_values.assign(st.inline_storage.runs.inline_values.begin(),
+                                  st.inline_storage.runs.inline_values.begin() +
+                                      st.inline_val_count);
+    }
+    const u32 offset = static_cast<u32>(st.overflow_values.size());
+    st.overflow_values.insert(st.overflow_values.end(), values, values + count);
+    return offset;
+}
+
+inline void AppendRunEntry(GnmHleDirectState& st, RegRun run) noexcept {
+    if (st.overflow_runs.empty() && st.inline_run_count < GnmHleDirectState::kInlineRuns) [[likely]] {
+        st.inline_storage.runs.inline_runs[st.inline_run_count++] = run;
+        return;
+    }
+    if (st.overflow_runs.empty() && st.inline_run_count != 0u) {
+        st.overflow_runs.assign(st.inline_storage.runs.inline_runs.begin(),
+                                st.inline_storage.runs.inline_runs.begin() + st.inline_run_count);
+    }
+    st.overflow_runs.push_back(run);
+}
+
+[[nodiscard]] inline RegRun* TailRun(GnmHleDirectState& st) noexcept {
+    if (!st.overflow_runs.empty()) {
+        return &st.overflow_runs.back();
+    }
+    if (st.inline_run_count != 0u) {
+        return &st.inline_storage.runs.inline_runs[st.inline_run_count - 1u];
+    }
+    return nullptr;
+}
+
 inline void AppendWrite(GnmHleDirectState& st, u16 reg_offset, u32 value) noexcept {
     if (reg_offset < RegOp::kLimitPm4Word && IsTargetHintWord(reg_offset)) {
         st.reg_delta.has_target_hint_reg = true;
     }
+    if (GnmHleRegRunsEnabled()) [[likely]] {
+        RegRun* tail = TailRun(st);
+        if (tail != nullptr && reg_offset < RegOp::kLimitPm4Word &&
+            tail->start_reg < RegOp::kLimitPm4Word &&
+            u32(tail->start_reg) + u32(tail->count) == u32(reg_offset) &&
+            tail->count < 0xFFFFu &&
+            IsCsShWord(reg_offset) == IsCsShWord(tail->start_reg)) {
+            (void)AppendRunValues(st, &value, 1u);
+            ++tail->count;
+        } else {
+            const u32 offset = AppendRunValues(st, &value, 1u);
+            AppendRunEntry(st, RegRun{reg_offset, 1u, offset});
+        }
+        return;
+    }
     if (st.inline_count < GnmHleDirectState::kInlineWrites) [[likely]] {
-        st.inline_writes[st.inline_count++] = RegWrite{reg_offset, value};
+        st.inline_storage.inline_writes[st.inline_count++] = RegWrite{reg_offset, value};
     } else {
         st.overflow_writes.push_back(RegWrite{reg_offset, value});
     }
@@ -220,6 +281,34 @@ inline void AppendWrite(GnmHleDirectState& st, u16 reg_offset, u32 value) noexce
 
 inline void AppendWriteRange(GnmHleDirectState& st, u32 first_reg, const u32* values,
                              u32 count) noexcept {
+    if (count == 0u) {
+        return;
+    }
+    if (GnmHleRegRunsEnabled()) [[likely]] {
+        if (first_reg <= 0xA38Fu && first_reg + count > 0xA010u) {
+            for (u32 i = 0; i < count; ++i) {
+                if (IsTargetHintWord(first_reg + i)) {
+                    st.reg_delta.has_target_hint_reg = true;
+                    break;
+                }
+            }
+        }
+        RegRun* tail = TailRun(st);
+        const bool range_all_cs = first_reg >= 0x2E00u && first_reg + count <= 0x2E80u;
+        const bool range_no_cs = !(first_reg < 0x2E80u && first_reg + count > 0x2E00u);
+        const bool same_cs_bucket = range_all_cs || range_no_cs;
+        if (same_cs_bucket && tail != nullptr && tail->start_reg < RegOp::kLimitPm4Word &&
+            u32(tail->start_reg) + u32(tail->count) == first_reg &&
+            u32(tail->count) + count <= 0xFFFFu &&
+            IsCsShWord(first_reg) == IsCsShWord(tail->start_reg)) {
+            (void)AppendRunValues(st, values, count);
+            tail->count = static_cast<u16>(tail->count + count);
+        } else {
+            const u32 offset = AppendRunValues(st, values, count);
+            AppendRunEntry(st, RegRun{static_cast<u16>(first_reg), static_cast<u16>(count), offset});
+        }
+        return;
+    }
     for (u32 i = 0; i < count; ++i) {
         AppendWrite(st, static_cast<u16>(first_reg + i), values[i]);
     }
@@ -304,9 +393,32 @@ inline void FinishPacketUpdate(GnmHleDirectState& st, u64 cmdptr, u32 packet_byt
 }
 
 inline void ApplyAllStateWrites(const GnmHleDirectState& st, CompactRegs& target_regs) noexcept {
+    if (st.inline_run_count != 0u || !st.overflow_runs.empty()) {
+        const RegRun* const runs = st.overflow_runs.empty()
+                                       ? st.inline_storage.runs.inline_runs.data()
+                                       : st.overflow_runs.data();
+        const std::size_t run_count =
+            st.overflow_runs.empty() ? st.inline_run_count : st.overflow_runs.size();
+        const u32* const vals = st.overflow_values.empty()
+                                    ? st.inline_storage.runs.inline_values.data()
+                                    : st.overflow_values.data();
+        for (std::size_t i = 0; i < run_count; ++i) {
+            const RegRun r = runs[i];
+            if (r.start_reg < RegOp::kLimitPm4Word) [[likely]] {
+                for (u32 j = 0; j < r.count; ++j) {
+                    target_regs.reg_array[r.start_reg + j] = vals[r.value_offset + j];
+                }
+            } else {
+                GnmHleDirectState::ApplyRegWriteToCompactRegs(
+                    target_regs, RegWrite{r.start_reg, vals[r.value_offset]});
+            }
+        }
+        return;
+    }
     const u32 n = st.inline_count;
     for (u32 i = 0; i < n; ++i) {
-        GnmHleDirectState::ApplyRegWriteToCompactRegs(target_regs, st.inline_writes[i]);
+        GnmHleDirectState::ApplyRegWriteToCompactRegs(target_regs,
+                                                      st.inline_storage.inline_writes[i]);
     }
     for (const RegWrite& w : st.overflow_writes) {
         GnmHleDirectState::ApplyRegWriteToCompactRegs(target_regs, w);
@@ -316,6 +428,7 @@ inline void ApplyAllStateWrites(const GnmHleDirectState& st, CompactRegs& target
 } // namespace
 
 std::atomic<int> g_gnm_hle_direct_regs_fast{-1};
+std::atomic<int> g_gnm_hle_reg_runs_fast{-1};
 
 bool InitGnmHleDirectRegsSlow() noexcept {
     const int ov = g_enabled_override.load(std::memory_order_relaxed);
@@ -332,6 +445,29 @@ void SetGnmHleDirectRegsForTest(int override_mode) noexcept {
     g_enabled_override.store(override_mode, std::memory_order_relaxed);
     g_gnm_hle_direct_regs_fast.store(override_mode < 0 ? -1 : (override_mode != 0 ? 1 : 0),
                                      std::memory_order_relaxed);
+}
+
+bool InitGnmHleRegRunsSlow() noexcept {
+    const int ov = g_reg_runs_override.load(std::memory_order_relaxed);
+    if (ov >= 0) [[unlikely]] {
+        g_gnm_hle_reg_runs_fast.store(ov != 0 ? 1 : 0, std::memory_order_relaxed);
+        return ov != 0;
+    }
+    static const bool enabled = []() {
+        const char* raw = bb_env("BB_GNM_HLE_REG_RUNS");
+        if (raw == nullptr || *raw == '\0') {
+            return true;
+        }
+        return !(raw[0] == '0' || std::strcmp(raw, "off") == 0 || std::strcmp(raw, "false") == 0);
+    }();
+    g_gnm_hle_reg_runs_fast.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    return enabled;
+}
+
+void SetGnmHleRegRunsForTest(int override_mode) noexcept {
+    g_reg_runs_override.store(override_mode, std::memory_order_relaxed);
+    g_gnm_hle_reg_runs_fast.store(override_mode < 0 ? -1 : (override_mode != 0 ? 1 : 0),
+                                  std::memory_order_relaxed);
 }
 
 void GnmHleDirectState::ApplyRegWriteToCompactRegs(CompactRegs& target_regs, RegWrite w) noexcept {
@@ -885,7 +1021,8 @@ void GnmHleDirectState::OnSetContextRegRange(u64 dcb_ptr, u32 first_reg_offset, 
     if (!GnmHleDirectRegsEnabled()) [[likely]] {
         return;
     }
-    if (values == nullptr || count == 0u || first_reg_offset + count > RegOp::kLimitPm4Word) {
+    if (values == nullptr || count == 0u || first_reg_offset >= RegOp::kLimitPm4Word ||
+        count > RegOp::kLimitPm4Word - first_reg_offset) {
         return;
     }
     const DcbHeaderSnapshot hdr = ReadDcbHeader(dcb_ptr);
@@ -1185,18 +1322,196 @@ bool GnmHleDirectState::ConsumeDirectDeltaForStream(
     }
 
     // Copy accumulated RegWrites out under the per-slot lock.
-    const u32 n_inline = st.inline_count;
-    if (n_inline <= inline_cap && st.overflow_writes.empty()) [[likely]] {
-        if (n_inline != 0u) {
-            std::memcpy(inline_out, st.inline_writes.data(), n_inline * sizeof(RegWrite));
+    if (st.inline_run_count != 0u || !st.overflow_runs.empty()) {
+        const RegRun* const runs = st.overflow_runs.empty()
+                                       ? st.inline_storage.runs.inline_runs.data()
+                                       : st.overflow_runs.data();
+        const std::size_t run_count =
+            st.overflow_runs.empty() ? st.inline_run_count : st.overflow_runs.size();
+        const u32* const vals = st.overflow_values.empty()
+                                    ? st.inline_storage.runs.inline_values.data()
+                                    : st.overflow_values.data();
+        const u32 total_vals = st.overflow_values.empty()
+                                   ? st.inline_val_count
+                                   : static_cast<u32>(st.overflow_values.size());
+        if (total_vals <= inline_cap) {
+            u32 out_i = 0u;
+            for (std::size_t r = 0; r < run_count; ++r) {
+                const RegRun run = runs[r];
+                for (u32 j = 0; j < run.count; ++j) {
+                    inline_out[out_i++] =
+                        RegWrite{static_cast<u16>(run.start_reg + j), vals[run.value_offset + j]};
+                }
+            }
+            out_inline_count = out_i;
+        } else {
+            overflow_out.reserve(total_vals);
+            for (std::size_t r = 0; r < run_count; ++r) {
+                const RegRun run = runs[r];
+                for (u32 j = 0; j < run.count; ++j) {
+                    overflow_out.push_back(
+                        RegWrite{static_cast<u16>(run.start_reg + j), vals[run.value_offset + j]});
+                }
+            }
         }
-        out_inline_count = n_inline;
     } else {
-        overflow_out.reserve(n_inline + st.overflow_writes.size());
-        overflow_out.insert(overflow_out.end(), st.inline_writes.begin(),
-                            st.inline_writes.begin() + n_inline);
-        overflow_out.insert(overflow_out.end(), st.overflow_writes.begin(),
-                            st.overflow_writes.end());
+        const u32 n_inline = st.inline_count;
+        if (n_inline <= inline_cap && st.overflow_writes.empty()) [[likely]] {
+            if (n_inline != 0u) {
+                std::memcpy(inline_out, st.inline_storage.inline_writes.data(),
+                            n_inline * sizeof(RegWrite));
+            }
+            out_inline_count = n_inline;
+        } else {
+            overflow_out.reserve(n_inline + st.overflow_writes.size());
+            overflow_out.insert(overflow_out.end(), st.inline_storage.inline_writes.begin(),
+                                st.inline_storage.inline_writes.begin() + n_inline);
+            overflow_out.insert(overflow_out.end(), st.overflow_writes.begin(),
+                                st.overflow_writes.end());
+        }
+    }
+
+    out_slice.hle_applied = true;
+    out_slice.pm4_prefix_begin = fallback_start;
+    out_slice.pm4_prefix_end = (fallback_start < hle_beg) ? hle_beg : fallback_start;
+    out_slice.hle_begin = hle_beg;
+    out_slice.hle_end = hle_end;
+    out_slice.pm4_fallback_begin = hle_end;
+    out_slice.pm4_fallback_end = target_cmdptr;
+    out_slice.hle_dwords = st.hle_covered_dwords;
+    out_slice.delta_meta = st.reg_delta;
+
+    const u32 skipped = st.hle_covered_dwords;
+    st.ClearWrites();
+    st.raw_prefix_begin = 0u;
+    st.raw_prefix_end = 0u;
+    st.seg_begin_cmdptr = target_cmdptr;
+    st.hle_synced_cmdptr = target_cmdptr;
+    st.hle_valid = true;
+    ++st.seq;
+
+    if (skipped != 0u) {
+        g_hle_pm4_dwords_skipped.fetch_add(skipped, std::memory_order_relaxed);
+    }
+    const bool has_pm4_gap = (out_slice.pm4_prefix_begin < out_slice.pm4_prefix_end) ||
+                             (out_slice.pm4_fallback_begin < out_slice.pm4_fallback_end);
+    if (is_draw) {
+        if (!has_pm4_gap) {
+            g_hle_draws_zero_pm4.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            g_hle_draws_partial_pm4.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    return !has_pm4_gap;
+}
+
+bool GnmHleDirectState::ConsumeDirectDeltaForStreamRuns(
+    u64 dcb_ptr, u64 stream_beginptr, u64 stream_walk_cursor, u64 target_cmdptr, bool is_draw,
+    RegRun* inline_runs_out, u32 inline_runs_cap, u32& out_inline_run_count,
+    std::vector<RegRun>& overflow_runs_out, u32* inline_vals_out, u32 inline_vals_cap,
+    u32& out_inline_val_count, std::vector<u32>& overflow_vals_out,
+    ConsumedDirectSlice& out_slice) noexcept {
+    out_inline_run_count = 0u;
+    out_inline_val_count = 0u;
+    overflow_runs_out.clear();
+    overflow_vals_out.clear();
+    out_slice = ConsumedDirectSlice{};
+    const u64 fallback_start =
+        (stream_walk_cursor != 0u && stream_walk_cursor <= target_cmdptr)
+            ? stream_walk_cursor
+            : ((stream_beginptr != 0u && stream_beginptr <= target_cmdptr) ? stream_beginptr
+                                                                           : target_cmdptr);
+
+    if (!GnmHleDirectRegsEnabled() || dcb_ptr == 0u || target_cmdptr == 0u) [[likely]] {
+        out_slice.pm4_fallback_begin = fallback_start;
+        out_slice.pm4_fallback_end = target_cmdptr;
+        return false;
+    }
+
+    DirectStateTable* tbl = GetOrCreateTable();
+    ScopedSlotLock lk = AcquireOrCreateLockedSlot(*tbl, dcb_ptr);
+    if (!lk) {
+        out_slice.pm4_fallback_begin = fallback_start;
+        out_slice.pm4_fallback_end = target_cmdptr;
+        if (is_draw) {
+            g_hle_draws_full_pm4.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return false;
+    }
+
+    GnmHleDirectState& st = lk.Get()->state;
+    const bool uninit = (st.seg_begin_cmdptr == 0u && st.hle_synced_cmdptr == 0u);
+    const bool chunk_mismatch = (stream_beginptr != 0u && st.dcb_base != stream_beginptr);
+    if (uninit || chunk_mismatch || target_cmdptr < st.seg_begin_cmdptr || !st.hle_valid ||
+        st.hle_synced_cmdptr > target_cmdptr || stream_walk_cursor > st.seg_begin_cmdptr) {
+        st.dcb_base = stream_beginptr;
+        st.ClearWrites();
+        st.raw_prefix_begin = 0u;
+        st.raw_prefix_end = 0u;
+        st.seg_begin_cmdptr = target_cmdptr;
+        st.hle_synced_cmdptr = target_cmdptr;
+        st.hle_valid = true;
+        ++st.seq;
+        out_slice.pm4_fallback_begin = fallback_start;
+        out_slice.pm4_fallback_end = target_cmdptr;
+        if (is_draw) {
+            if (fallback_start == target_cmdptr) {
+                g_hle_draws_zero_pm4.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                g_hle_draws_full_pm4.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        return fallback_start == target_cmdptr;
+    }
+
+    const u64 hle_beg = st.seg_begin_cmdptr;
+    const u64 hle_end = st.hle_synced_cmdptr;
+    if (hle_end == hle_beg) {
+        st.ClearWrites();
+        st.raw_prefix_begin = 0u;
+        st.raw_prefix_end = 0u;
+        st.seg_begin_cmdptr = target_cmdptr;
+        st.hle_synced_cmdptr = target_cmdptr;
+        st.hle_valid = true;
+        ++st.seq;
+        out_slice.pm4_fallback_begin = fallback_start;
+        out_slice.pm4_fallback_end = target_cmdptr;
+        if (is_draw) {
+            if (fallback_start == target_cmdptr) {
+                g_hle_draws_zero_pm4.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                g_hle_draws_full_pm4.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        return fallback_start == target_cmdptr;
+    }
+
+    // Copy accumulated RegRuns and flat values out under the per-slot lock.
+    if (st.overflow_runs.empty() && st.inline_run_count <= inline_runs_cap) [[likely]] {
+        if (st.inline_run_count != 0u) {
+            std::memcpy(inline_runs_out, st.inline_storage.runs.inline_runs.data(),
+                        st.inline_run_count * sizeof(RegRun));
+        }
+        out_inline_run_count = st.inline_run_count;
+    } else if (st.overflow_runs.empty()) {
+        overflow_runs_out.assign(st.inline_storage.runs.inline_runs.begin(),
+                                 st.inline_storage.runs.inline_runs.begin() + st.inline_run_count);
+    } else {
+        overflow_runs_out = st.overflow_runs;
+    }
+
+    if (st.overflow_values.empty() && st.inline_val_count <= inline_vals_cap) [[likely]] {
+        if (st.inline_val_count != 0u) {
+            std::memcpy(inline_vals_out, st.inline_storage.runs.inline_values.data(),
+                        st.inline_val_count * sizeof(u32));
+        }
+        out_inline_val_count = st.inline_val_count;
+    } else if (st.overflow_values.empty()) {
+        overflow_vals_out.assign(st.inline_storage.runs.inline_values.begin(),
+                                 st.inline_storage.runs.inline_values.begin() +
+                                     st.inline_val_count);
+    } else {
+        overflow_vals_out = st.overflow_values;
     }
 
     out_slice.hle_applied = true;

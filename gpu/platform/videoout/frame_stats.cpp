@@ -331,7 +331,8 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
                                "images,image_mb,buffer_mb,protect_ms,resident_ms,create_ms,"
                                "refresh_ms,write_fault_ms,read_faults,guest_copy_mb,draws,"
                                "dispatches,submissions,compiles,kernel_ms,alloc_mb,"
-                               "free_mb,stage_a_ms,stage_b_ms,vk_alloc_ms,vk_alloc_n,vk_free_ms,vk_free_n\n");
+                               "free_mb,stage_a_ms,stage_b_ms,vk_alloc_ms,vk_alloc_n,vk_free_ms,"
+                               "vk_free_n,vk_submits\n");
         }
         return file;
     }();
@@ -342,7 +343,7 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
     static u64 log_twf, log_tick, log_present, log_compiles, log_rf;
     static u64 log_alloc, log_free;
     static u64 log_stage_a, log_stage_b;
-    static u64 log_va, log_vf, log_van, log_vfn;
+    static u64 log_va, log_vf, log_van, log_vfn, log_vk_submits;
     static const double stage_ms =
         1e3 / double(std::max<u64>(BinePs4::Host::TscFrequency(), 1));
     const u64 tick = snap.tick_wait_ns, present = snap.present_wait_ns;
@@ -355,7 +356,7 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
     };
     std::fprintf(frame_log,
                  "%.4f,%.2f,%.2f,%.2f,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,"
-                 "%.2f,%llu,%llu,%llu,%llu,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%llu,%.2f,%llu\n",
+                 "%.2f,%llu,%llu,%llu,%llu,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%llu,%.2f,%llu,%llu\n",
                  std::chrono::duration<double>(now - log_start).count(), frame_ms,
                  delta(present, log_present) / 1e6, delta(tick, log_tick) / 1e6,
                  last.gpu_ns ? (c.gpu_ns - last.gpu_ns) / 1e6 : 0.0,
@@ -380,7 +381,9 @@ void WriteFrameLog(Clock::time_point now, double frame_ms, const FlipCounters& c
                  delta(snap.t_vk_alloc, log_va) / 1e6,
                  static_cast<unsigned long long>(delta(snap.n_vk_alloc, log_van)),
                  delta(snap.t_vk_free, log_vf) / 1e6,
-                 static_cast<unsigned long long>(delta(snap.n_vk_free, log_vfn)));
+                 static_cast<unsigned long long>(delta(snap.n_vk_free, log_vfn)),
+                 static_cast<unsigned long long>(
+                     delta(snap.n_vk_submit, log_vk_submits)));
     static u32 unflushed = 0;
     if (++unflushed >= 120) {
         std::fflush(frame_log);

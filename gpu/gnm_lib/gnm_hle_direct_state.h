@@ -32,13 +32,39 @@ extern std::atomic<int> g_gnm_hle_direct_regs_fast;
 }
 
 /// Overrides BB_GNM_HLE_DIRECT_REGS for unit tests (-1 = read env, 0 = force off, 1 = force on).
-void SetGnmHleDirectRegsForTest(int override_mode) noexcept;
+__attribute__((visibility("default"))) void SetGnmHleDirectRegsForTest(int override_mode) noexcept;
+
+/// Returns true when BB_GNM_HLE_REG_RUNS=1 is active (default: true; =0 rollback to RegWrite).
+extern std::atomic<int> g_gnm_hle_reg_runs_fast;
+[[nodiscard]] bool InitGnmHleRegRunsSlow() noexcept;
+
+[[nodiscard]] inline bool GnmHleRegRunsEnabled() noexcept {
+    const int st = g_gnm_hle_reg_runs_fast.load(std::memory_order_relaxed);
+    if (st >= 0) [[likely]] {
+        return st != 0;
+    }
+    return InitGnmHleRegRunsSlow();
+}
+
+/// Overrides BB_GNM_HLE_REG_RUNS for unit tests (-1 = read env, 0 = force off, 1 = force on).
+__attribute__((visibility("default"))) void SetGnmHleRegRunsForTest(int override_mode) noexcept;
 
 /// Compact single-dword register write entry (or special register op when reg_offset >= 0xF000).
+/// Kept trivially default-constructible to avoid stack zero-initialization on hot paths.
 struct RegWrite {
-    u16 reg_offset = 0;
-    u32 value = 0;
+    u16 reg_offset;
+    u32 value;
 };
+static_assert(std::is_trivial_v<RegWrite>);
+
+/// Contiguous register run (or single-entry special RegOp when start_reg >= 0xF000).
+/// Kept trivially default-constructible to avoid stack zero-initialization on hot paths.
+struct RegRun {
+    u16 start_reg;
+    u16 count;
+    u32 value_offset;
+};
+static_assert(std::is_trivial_v<RegRun>);
 
 namespace RegOp {
 inline constexpr u16 kLimitPm4Word = 0xD000u;
@@ -167,8 +193,9 @@ struct ConsumedDirectSlice {
 };
 
 /// Per-DCB direct HLE state and static hot-path entrypoints (heap-backed, 0 bytes in PT_TLS).
-struct GnmHleDirectState {
+struct __attribute__((visibility("default"))) GnmHleDirectState {
     static constexpr u32 kInlineWrites = 192u;
+    static constexpr u32 kInlineRuns = 96u;
 
     u64 dcb_ptr = 0;
     u64 dcb_base = 0;
@@ -181,19 +208,37 @@ struct GnmHleDirectState {
     bool hle_valid = true;
 
     GnmHleRegDelta reg_delta{};
-    std::array<RegWrite, kInlineWrites> inline_writes{};
+    struct RunStorage {
+        std::array<RegRun, kInlineRuns> inline_runs;
+        std::array<u32, kInlineWrites> inline_values;
+    };
+    union InlineStorage {
+        std::array<RegWrite, kInlineWrites> inline_writes;
+        RunStorage runs;
+        InlineStorage() noexcept {}
+    };
+    InlineStorage inline_storage;
     u32 inline_count = 0;
+    u32 inline_run_count = 0;
+    u32 inline_val_count = 0;
     std::vector<RegWrite> overflow_writes{};
+    std::vector<RegRun> overflow_runs{};
+    std::vector<u32> overflow_values{};
 
     void ClearWrites() noexcept {
         reg_delta.Clear();
         inline_count = 0;
         overflow_writes.clear();
+        inline_run_count = 0;
+        inline_val_count = 0;
+        overflow_runs.clear();
+        overflow_values.clear();
         hle_covered_dwords = 0;
     }
 
     [[nodiscard]] bool HasWrites() const noexcept {
-        return inline_count != 0 || !overflow_writes.empty() || reg_delta.has_predication;
+        return inline_count != 0 || !overflow_writes.empty() || inline_run_count != 0 ||
+               !overflow_runs.empty() || reg_delta.has_predication;
     }
 
     // ---- Hot HLE Producer Entrypoints ---------------------------------------------------------
@@ -295,6 +340,14 @@ struct GnmHleDirectState {
                                             u32& out_inline_count,
                                             std::vector<RegWrite>& overflow_out,
                                             ConsumedDirectSlice& out_slice) noexcept;
+
+    /// Extracts dense RegRun + flat values for GameVkRecorder::DcbStream when BB_GNM_HLE_REG_RUNS=1.
+    static bool ConsumeDirectDeltaForStreamRuns(
+        u64 dcb_ptr, u64 stream_beginptr, u64 stream_walk_cursor, u64 target_cmdptr, bool is_draw,
+        RegRun* inline_runs_out, u32 inline_runs_cap, u32& out_inline_run_count,
+        std::vector<RegRun>& overflow_runs_out, u32* inline_vals_out, u32 inline_vals_cap,
+        u32& out_inline_val_count, std::vector<u32>& overflow_vals_out,
+        ConsumedDirectSlice& out_slice) noexcept;
 
     // ---- Telemetry & Test Helpers -------------------------------------------------------------
 
