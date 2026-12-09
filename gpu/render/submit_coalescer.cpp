@@ -1,31 +1,46 @@
 // SPDX-License-Identifier: MPL-2.0
-// SubmitCoalescer implementation: lock-free-readable GPU label table and submission-boundary
-// coalescing policy for the PS4-to-Vulkan translation layer.
+// SubmitCoalescer & PendingGpuLabelTable adapter over `BineGpuRenderApi` (`libbine_core.so`).
 
 #include "render/submit_coalescer.h"
 
 #include <algorithm>
-#include <cstdlib>
 
+#include "render/render_abi_loader.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan {
 
 namespace {
 
-inline void CpuRelax() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#endif
+int32_t IsGpuIdleTrampoline(void* user_data) noexcept {
+    try {
+        const auto* in = static_cast<const BoundaryInputs*>(user_data);
+        return (in != nullptr && in->is_gpu_idle_fn && in->is_gpu_idle_fn()) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
-constexpr std::uint32_t kUrgentCpuBoundaryMask =
-    static_cast<std::uint32_t>(CpuBoundaryKind::GuestWait) |
-    static_cast<std::uint32_t>(CpuBoundaryKind::SubmitDone) |
-    static_cast<std::uint32_t>(CpuBoundaryKind::WaitRegMemStall) |
-    static_cast<std::uint32_t>(CpuBoundaryKind::CpPause);
+int32_t IsGpuDrainingTrampoline(void* user_data) noexcept {
+    try {
+        const auto* in = static_cast<const BoundaryInputs*>(user_data);
+        return (in != nullptr && in->is_gpu_draining_fn && in->is_gpu_draining_fn()) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+BineGpuSubmitCoalescerConfig ToAbiConfig(const SubmitCoalescerConfig& cfg) noexcept {
+    BineGpuSubmitCoalescerConfig abi{};
+    bine_gpu_submit_coalescer_config_init(&abi);
+    abi.enabled = cfg.enabled ? 1u : 0u;
+    abi.eop_latency_flush = cfg.eop_latency_flush ? 1u : 0u;
+    abi.max_units = cfg.max_units;
+    abi.idle_min_units = cfg.idle_min_units;
+    abi.small_submit_units = cfg.small_submit_units;
+    abi.max_coalesce_us = cfg.max_coalesce_us;
+    return abi;
+}
 
 } // namespace
 
@@ -47,217 +62,60 @@ SubmitCoalescerConfig SubmitCoalescerConfig::FromEnv() noexcept {
     return live;
 }
 
-PendingGpuLabelTable::PendingGpuLabelTable() noexcept {
-    for (auto& slot : hash_table_) {
-        slot.store(kEmptySlot, std::memory_order_relaxed);
-    }
-}
+PendingGpuLabelTable::PendingGpuLabelTable() noexcept
+    : handle_{RenderAbi::RequireRenderApi()->label_table_create()} {}
 
-void PendingGpuLabelTable::LockWriter() noexcept {
-    while (write_lock_.test_and_set(std::memory_order_acquire)) {
-        CpuRelax();
-    }
-}
-
-void PendingGpuLabelTable::UnlockWriter() noexcept {
-    write_lock_.clear(std::memory_order_release);
-}
-
-void PendingGpuLabelTable::RemoveFromHash(std::uint64_t address,
-                                          std::uint16_t expected_ring_idx) noexcept {
-    std::uint32_t slot = HashAddr(address);
-    for (std::uint32_t probe = 0; probe < kHashSize; ++probe) {
-        const std::uint16_t cur = hash_table_[slot].load(std::memory_order_relaxed);
-        if (cur == kEmptySlot) {
-            return;
-        }
-        if (cur == expected_ring_idx) {
-            std::uint32_t hole = slot;
-            std::uint32_t next = (hole + 1u) & kHashMask;
-            for (std::uint32_t step = 0; step < kHashSize; ++step) {
-                const std::uint16_t next_idx = hash_table_[next].load(std::memory_order_relaxed);
-                if (next_idx == kEmptySlot) {
-                    hash_table_[hole].store(kEmptySlot, std::memory_order_relaxed);
-                    return;
-                }
-                const std::uint64_t next_addr =
-                    ring_[next_idx].address.load(std::memory_order_relaxed);
-                const std::uint32_t ideal = HashAddr(next_addr);
-                const std::uint32_t dist_next = (next - ideal) & kHashMask;
-                const std::uint32_t dist_hole = (hole - ideal) & kHashMask;
-                if (dist_hole < dist_next) {
-                    hash_table_[hole].store(next_idx, std::memory_order_relaxed);
-                    hole = next;
-                }
-                next = (next + 1u) & kHashMask;
-            }
-            hash_table_[hole].store(kEmptySlot, std::memory_order_relaxed);
-            return;
-        }
-        slot = (slot + 1u) & kHashMask;
+PendingGpuLabelTable::~PendingGpuLabelTable() {
+    if (handle_ != nullptr) {
+        RenderAbi::RequireRenderApi()->label_table_destroy(handle_);
+        handle_ = nullptr;
     }
 }
 
 void PendingGpuLabelTable::Record(std::uint64_t address, std::uint64_t value,
                                   std::uint64_t tick) noexcept {
-    if (address == 0) {
-        return;
-    }
-    LockWriter();
-    const std::uint64_t v = seq_lock_.load(std::memory_order_relaxed);
-    seq_lock_.store(v + 1u, std::memory_order_release);
-
-    const std::uint64_t seq = ++next_seq_;
-    const std::uint16_t ring_idx = static_cast<std::uint16_t>((seq - 1u) & kRingMask);
-
-    // Evict overwritten ring entry if it still owns a hash slot.
-    const std::uint64_t old_seq = ring_[ring_idx].seq.load(std::memory_order_relaxed);
-    if (old_seq != 0) {
-        const std::uint64_t old_addr = ring_[ring_idx].address.load(std::memory_order_relaxed);
-        if (old_addr != 0 && old_addr != address) {
-            RemoveFromHash(old_addr, ring_idx);
-        }
-    }
-
-    ring_[ring_idx].address.store(address, std::memory_order_relaxed);
-    ring_[ring_idx].value.store(value, std::memory_order_relaxed);
-    ring_[ring_idx].tick.store(tick, std::memory_order_relaxed);
-    ring_[ring_idx].seq.store(seq, std::memory_order_relaxed);
-
-    // Upsert `address -> ring_idx` in the open-addressed table.
-    std::uint32_t slot = HashAddr(address);
-    for (std::uint32_t probe = 0; probe < kHashSize; ++probe) {
-        const std::uint16_t cur = hash_table_[slot].load(std::memory_order_relaxed);
-        if (cur == kEmptySlot) {
-            hash_table_[slot].store(ring_idx, std::memory_order_relaxed);
-            break;
-        }
-        if (cur == ring_idx ||
-            ring_[cur].address.load(std::memory_order_relaxed) == address) {
-            hash_table_[slot].store(ring_idx, std::memory_order_relaxed);
-            break;
-        }
-        slot = (slot + 1u) & kHashMask;
-    }
-
-    seq_lock_.store(v + 2u, std::memory_order_release);
-    UnlockWriter();
+    RenderAbi::RequireRenderApi()->label_table_record(handle_, address, value, tick);
 }
 
 bool PendingGpuLabelTable::LookupLatest(std::uint64_t address, std::uint64_t completed_tick,
                                         std::uint64_t& out_value,
                                         std::uint64_t* out_tick) const noexcept {
-    if (address == 0) {
+    uint64_t val = 0;
+    uint64_t tick = 0;
+    const int32_t found = RenderAbi::RequireRenderApi()->label_table_lookup_latest(
+        handle_, address, completed_tick, &val, out_tick != nullptr ? &tick : nullptr);
+    if (found == 0) {
         return false;
     }
-    for (;;) {
-        const std::uint64_t s1 = seq_lock_.load(std::memory_order_acquire);
-        if ((s1 & 1u) != 0u) {
-            CpuRelax();
-            continue;
-        }
-
-        bool found = false;
-        std::uint64_t candidate_val = 0;
-        std::uint64_t candidate_tick = 0;
-
-        std::uint32_t slot = HashAddr(address);
-        for (std::uint32_t probe = 0; probe < kHashSize; ++probe) {
-            const std::uint16_t idx = hash_table_[slot].load(std::memory_order_relaxed);
-            if (idx == kEmptySlot) {
-                break;
-            }
-            if (idx < kRingSize) {
-                const std::uint64_t e_seq = ring_[idx].seq.load(std::memory_order_relaxed);
-                const std::uint64_t e_addr = ring_[idx].address.load(std::memory_order_relaxed);
-                if (e_seq != 0 && e_addr == address) {
-                    candidate_val = ring_[idx].value.load(std::memory_order_relaxed);
-                    candidate_tick = ring_[idx].tick.load(std::memory_order_relaxed);
-                    found = true;
-                    break;
-                }
-            }
-            slot = (slot + 1u) & kHashMask;
-        }
-
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const std::uint64_t s2 = seq_lock_.load(std::memory_order_relaxed);
-        if (s1 != s2) {
-            CpuRelax();
-            continue;
-        }
-
-        if (!found || candidate_tick <= completed_tick) {
-            return false;
-        }
-        out_value = candidate_val;
-        if (out_tick != nullptr) {
-            *out_tick = candidate_tick;
-        }
-        return true;
+    out_value = val;
+    if (out_tick != nullptr) {
+        *out_tick = tick;
     }
+    return true;
 }
 
 void PendingGpuLabelTable::Clear() noexcept {
-    LockWriter();
-    const std::uint64_t v = seq_lock_.load(std::memory_order_relaxed);
-    seq_lock_.store(v + 1u, std::memory_order_release);
-
-    next_seq_ = 0;
-    for (auto& entry : ring_) {
-        entry.address.store(0, std::memory_order_relaxed);
-        entry.value.store(0, std::memory_order_relaxed);
-        entry.tick.store(0, std::memory_order_relaxed);
-        entry.seq.store(0, std::memory_order_relaxed);
-    }
-    for (auto& slot : hash_table_) {
-        slot.store(kEmptySlot, std::memory_order_relaxed);
-    }
-
-    seq_lock_.store(v + 2u, std::memory_order_release);
-    UnlockWriter();
+    RenderAbi::RequireRenderApi()->label_table_clear(handle_);
 }
 
-SubmitCoalescer::SubmitCoalescer() noexcept : config_(SubmitCoalescerConfig::FromEnv()) {}
+SubmitCoalescer::SubmitCoalescer() noexcept : SubmitCoalescer(SubmitCoalescerConfig::FromEnv()) {}
 
-SubmitCoalescer::SubmitCoalescer(SubmitCoalescerConfig config) noexcept : config_(config) {}
+SubmitCoalescer::SubmitCoalescer(SubmitCoalescerConfig config) noexcept : config_{config} {
+    const BineGpuSubmitCoalescerConfig abi_cfg = ToAbiConfig(config_);
+    handle_ = RenderAbi::RequireRenderApi()->submit_coalescer_create(&abi_cfg);
+}
 
-std::uint64_t SubmitCoalescer::EnsureFirstUnflushedNs(std::uint64_t current_tick,
-                                                      std::uint64_t now_ns) noexcept {
-    const std::uint64_t tracked_tick = unflushed_tick_.load(std::memory_order_acquire);
-    if (tracked_tick != current_tick) {
-        unflushed_tick_.store(current_tick, std::memory_order_release);
-        unflushed_gpu_labels_.store(0, std::memory_order_release);
-        first_unflushed_ns_.store(now_ns, std::memory_order_release);
-        unflushed_deadline_ns_.store(now_ns + config_.MaxCoalesceNs(), std::memory_order_release);
-        return now_ns;
+SubmitCoalescer::~SubmitCoalescer() {
+    if (handle_ != nullptr) {
+        RenderAbi::RequireRenderApi()->submit_coalescer_destroy(handle_);
+        handle_ = nullptr;
     }
-    const std::uint64_t first = first_unflushed_ns_.load(std::memory_order_acquire);
-    if (first == 0 && now_ns != 0) {
-        first_unflushed_ns_.store(now_ns, std::memory_order_release);
-        unflushed_deadline_ns_.store(now_ns + config_.MaxCoalesceNs(), std::memory_order_release);
-        return now_ns;
-    }
-    return first;
 }
 
 void SubmitCoalescer::RecordGpuLabel(std::uint64_t address, std::uint64_t value,
                                      std::uint64_t tick, std::uint64_t now_ns) noexcept {
-    label_table_.Record(address, value, tick);
-    const std::uint64_t tracked_tick = unflushed_tick_.load(std::memory_order_acquire);
-    if (tracked_tick != tick) {
-        unflushed_tick_.store(tick, std::memory_order_release);
-        first_unflushed_ns_.store(now_ns, std::memory_order_release);
-        unflushed_deadline_ns_.store(now_ns + config_.MaxCoalesceNs(), std::memory_order_release);
-        unflushed_gpu_labels_.store(1u, std::memory_order_release);
-    } else {
-        if (first_unflushed_ns_.load(std::memory_order_acquire) == 0 && now_ns != 0) {
-            first_unflushed_ns_.store(now_ns, std::memory_order_release);
-            unflushed_deadline_ns_.store(now_ns + config_.MaxCoalesceNs(),
-                                         std::memory_order_release);
-        }
-        unflushed_gpu_labels_.fetch_add(1u, std::memory_order_acq_rel);
-    }
+    RenderAbi::RequireRenderApi()->submit_coalescer_record_gpu_label(handle_, address, value, tick,
+                                                                     now_ns);
 }
 
 void SubmitCoalescer::MarkCpuObservedBoundary(std::uint64_t tick, CpuBoundaryKind kind) noexcept {
@@ -266,167 +124,150 @@ void SubmitCoalescer::MarkCpuObservedBoundary(std::uint64_t tick, CpuBoundaryKin
 
 void SubmitCoalescer::MarkCpuObservedBoundaryMask(std::uint64_t tick,
                                                   std::uint32_t mask) noexcept {
-    if (mask == 0u) {
-        return;
-    }
-    const std::uint64_t prev_tick = cpu_boundary_tick_.load(std::memory_order_acquire);
-    if (prev_tick != tick) {
-        cpu_boundary_tick_.store(tick, std::memory_order_release);
-        cpu_boundary_flags_.store(mask, std::memory_order_release);
-    } else {
-        cpu_boundary_flags_.fetch_or(mask, std::memory_order_acq_rel);
-    }
+    RenderAbi::RequireRenderApi()->submit_coalescer_mark_cpu_boundary_mask(handle_, tick, mask);
 }
 
 std::uint32_t SubmitCoalescer::CpuObservedBoundaryFlags(
     std::uint64_t current_tick) const noexcept {
-    if (cpu_boundary_tick_.load(std::memory_order_acquire) != current_tick) {
-        return 0u;
-    }
-    return cpu_boundary_flags_.load(std::memory_order_acquire);
+    return RenderAbi::RequireRenderApi()->submit_coalescer_get_cpu_boundary_flags(handle_,
+                                                                                  current_tick);
 }
 
 bool SubmitCoalescer::LookupLatestGpuLabel(std::uint64_t address, std::uint64_t completed_tick,
                                            std::uint64_t& out_value,
                                            std::uint64_t* out_tick) const noexcept {
-    const std::uint64_t effective_completed =
-        std::max(completed_tick, completed_tick_.load(std::memory_order_acquire));
-    return label_table_.LookupLatest(address, effective_completed, out_value, out_tick);
+    uint64_t val = 0;
+    uint64_t tick = 0;
+    const int32_t ok = RenderAbi::RequireRenderApi()->submit_coalescer_lookup_latest_gpu_label(
+        handle_, address, completed_tick, /*use_internal_completed=*/0, &val,
+        out_tick != nullptr ? &tick : nullptr);
+    if (ok == 0) {
+        return false;
+    }
+    out_value = val;
+    if (out_tick != nullptr) {
+        *out_tick = tick;
+    }
+    return true;
 }
 
 bool SubmitCoalescer::LookupLatestGpuLabel(std::uint64_t address, std::uint64_t& out_value,
                                            std::uint64_t* out_tick) const noexcept {
-    return label_table_.LookupLatest(address, completed_tick_.load(std::memory_order_acquire),
-                                     out_value, out_tick);
+    uint64_t val = 0;
+    uint64_t tick = 0;
+    const int32_t ok = RenderAbi::RequireRenderApi()->submit_coalescer_lookup_latest_gpu_label(
+        handle_, address, 0ull, /*use_internal_completed=*/1, &val,
+        out_tick != nullptr ? &tick : nullptr);
+    if (ok == 0) {
+        return false;
+    }
+    out_value = val;
+    if (out_tick != nullptr) {
+        *out_tick = tick;
+    }
+    return true;
 }
 
 void SubmitCoalescer::OnTickCompleted(std::uint64_t completed_tick) noexcept {
-    std::uint64_t cur = completed_tick_.load(std::memory_order_relaxed);
-    while (completed_tick > cur &&
-           !completed_tick_.compare_exchange_weak(cur, completed_tick, std::memory_order_release,
-                                                  std::memory_order_relaxed)) {
-    }
+    RenderAbi::RequireRenderApi()->submit_coalescer_on_tick_completed(handle_, completed_tick);
+}
+
+std::uint64_t SubmitCoalescer::CompletedTick() const noexcept {
+    return RenderAbi::RequireRenderApi()->submit_coalescer_get_completed_tick(handle_);
 }
 
 bool SubmitCoalescer::HasUnsubmitted(std::uint64_t current_tick) const noexcept {
-    return unflushed_tick_.load(std::memory_order_acquire) == current_tick &&
-           unflushed_gpu_labels_.load(std::memory_order_acquire) != 0;
+    return RenderAbi::RequireRenderApi()->submit_coalescer_has_unsubmitted(handle_, current_tick) !=
+           0;
 }
 
 std::uint32_t SubmitCoalescer::UnsubmittedGpuLabelCount(std::uint64_t current_tick) const noexcept {
-    if (unflushed_tick_.load(std::memory_order_acquire) != current_tick) {
-        return 0;
-    }
-    return unflushed_gpu_labels_.load(std::memory_order_acquire);
+    return RenderAbi::RequireRenderApi()->submit_coalescer_unsubmitted_gpu_label_count(
+        handle_, current_tick);
 }
 
 std::uint64_t SubmitCoalescer::UnflushedDeadlineNs(std::uint64_t current_tick) const noexcept {
-    if (unflushed_tick_.load(std::memory_order_acquire) != current_tick) {
-        return 0;
-    }
-    return unflushed_deadline_ns_.load(std::memory_order_acquire);
+    return RenderAbi::RequireRenderApi()->submit_coalescer_unflushed_deadline_ns(handle_,
+                                                                                 current_tick);
 }
 
-void SubmitCoalescer::OnFlushed(std::uint64_t next_tick, std::uint64_t /*now_ns*/) noexcept {
-    unflushed_tick_.store(next_tick, std::memory_order_release);
-    unflushed_gpu_labels_.store(0, std::memory_order_release);
-    first_unflushed_ns_.store(0, std::memory_order_release);
-    unflushed_deadline_ns_.store(0, std::memory_order_release);
-    cpu_boundary_tick_.store(next_tick, std::memory_order_release);
-    cpu_boundary_flags_.store(0, std::memory_order_release);
+void SubmitCoalescer::OnFlushed(std::uint64_t next_tick, std::uint64_t now_ns) noexcept {
+    RenderAbi::RequireRenderApi()->submit_coalescer_on_flushed(handle_, next_tick, now_ns);
 }
 
 void SubmitCoalescer::NoteFlushTelemetry(std::uint32_t recorded_units,
                                          bool eop_latency_triggered) noexcept {
-    if (eop_latency_triggered) {
-        eop_latency_flushes_.fetch_add(1u, std::memory_order_relaxed);
-    }
-    if (recorded_units < config_.small_submit_units) {
-        small_submits_.fetch_add(1u, std::memory_order_relaxed);
-    }
+    RenderAbi::RequireRenderApi()->submit_coalescer_note_flush_telemetry(
+        handle_, recorded_units, eop_latency_triggered ? 1 : 0);
 }
 
-FlushDecision SubmitCoalescer::DecideBoundary(const BoundaryInputs& in) noexcept {
+std::uint64_t SubmitCoalescer::EopLatencyFlushes() const noexcept {
+    uint64_t eop = 0;
+    RenderAbi::RequireRenderApi()->submit_coalescer_get_telemetry(handle_, /*reset=*/0, &eop,
+                                                                  nullptr);
+    return eop;
+}
+
+std::uint64_t SubmitCoalescer::SmallSubmits() const noexcept {
+    uint64_t small = 0;
+    RenderAbi::RequireRenderApi()->submit_coalescer_get_telemetry(handle_, /*reset=*/0, nullptr,
+                                                                  &small);
+    return small;
+}
+
+void SubmitCoalescer::ExchangeTelemetry(std::uint64_t& out_eop_flushes,
+                                        std::uint64_t& out_small_submits) noexcept {
+    uint64_t eop = 0;
+    uint64_t small = 0;
+    RenderAbi::RequireRenderApi()->submit_coalescer_get_telemetry(handle_, /*reset=*/1, &eop,
+                                                                  &small);
+    out_eop_flushes = eop;
+    out_small_submits = small;
+}
+
+void SubmitCoalescer::SetPendingCpuSignals(std::uint32_t count) noexcept {
+    RenderAbi::RequireRenderApi()->submit_coalescer_set_pending_cpu_signals(handle_, count);
+}
+
+std::uint32_t SubmitCoalescer::PendingCpuSignals() const noexcept {
+    return RenderAbi::RequireRenderApi()->submit_coalescer_get_pending_cpu_signals(handle_);
+}
+
+FlushDecision SubmitCoalescer::DecideBoundary(const BoundaryInputs& in) {
+    BineGpuBoundaryInputs abi_in{};
+    bine_gpu_boundary_inputs_init(&abi_in);
+    abi_in.current_tick = in.current_tick;
+    abi_in.now_ns = in.now_ns;
+    abi_in.recorded_units = in.recorded_units;
+    abi_in.unsubmitted_gpu_labels = in.unsubmitted_gpu_labels;
+    abi_in.more_queued_submits = in.more_queued_submits;
+    uint32_t flags = BINE_GPU_BOUNDARY_INPUT_NONE;
+    if (in.has_cpu_signals) {
+        flags |= BINE_GPU_BOUNDARY_INPUT_HAS_CPU_SIGNALS;
+    }
     if (in.explicit_sync) {
-        return {FlushAction::FlushNow, FlushReason::ExplicitSync, 0};
+        flags |= BINE_GPU_BOUNDARY_INPUT_EXPLICIT_SYNC;
     }
-
-    const bool latency_opt = config_.eop_latency_flush || in.eop_latency_flush;
-    const std::uint32_t gpu_labels =
-        std::max(in.unsubmitted_gpu_labels, UnsubmittedGpuLabelCount(in.current_tick));
-    const std::uint32_t boundary_flags =
-        latency_opt ? CpuObservedBoundaryFlags(in.current_tick) : 0u;
-    const bool has_cpu_dep =
-        latency_opt && (in.cpu_observed_boundary || boundary_flags != 0u);
-    const bool has_work =
-        (in.recorded_units > 0) || (gpu_labels > 0) || in.has_cpu_signals || has_cpu_dep;
-    if (!has_work) {
-        return {FlushAction::Defer, FlushReason::None, 0};
+    if (in.eop_latency_flush) {
+        flags |= BINE_GPU_BOUNDARY_INPUT_EOP_LATENCY_FLUSH;
     }
-
-    // Urgent guest wait (`SubmitDone`, `WaitGpuIdle`, `sceKernelWaitEqueue`, `WaitRegMem` stall,
-    // or CP pause): push accumulated commands immediately even if queued submits remain.
-    if (latency_opt && (boundary_flags & kUrgentCpuBoundaryMask) != 0u) {
-        return {FlushAction::FlushNow, FlushReason::CpuObservedBoundary, 0};
+    if (in.cpu_observed_boundary) {
+        flags |= BINE_GPU_BOUNDARY_INPUT_CPU_OBSERVED_BOUNDARY;
     }
+    abi_in.flags = flags;
+    abi_in.is_gpu_idle_fn = in.is_gpu_idle_fn ? &IsGpuIdleTrampoline : nullptr;
+    abi_in.is_gpu_draining_fn = in.is_gpu_draining_fn ? &IsGpuDrainingTrampoline : nullptr;
+    abi_in.user_data = const_cast<BoundaryInputs*>(&in);
 
-    const std::uint64_t first_ns = EnsureFirstUnflushedNs(in.current_tick, in.now_ns);
-    const std::uint64_t max_ns = config_.MaxCoalesceNs();
-    const std::uint64_t deadline_ns = first_ns + max_ns;
-    const std::uint64_t elapsed_ns = (in.now_ns >= first_ns) ? (in.now_ns - first_ns) : 0ull;
-
-    if (in.recorded_units >= config_.max_units) {
-        return {FlushAction::FlushNow, FlushReason::MaxUnits, 0};
-    }
-
-    if (in.more_queued_submits > 0) {
-        if (in.recorded_units >= config_.idle_min_units && in.is_gpu_idle_fn &&
-            in.is_gpu_idle_fn()) {
-            return {FlushAction::FlushNow, FlushReason::GpuIdle, 0};
-        }
-        if (latency_opt && (in.has_cpu_signals || has_cpu_dep)) {
-            if (in.is_gpu_idle_fn && in.is_gpu_idle_fn()) {
-                return {FlushAction::FlushNow, FlushReason::GpuIdle, 0};
-            }
-            if (in.is_gpu_draining_fn && in.is_gpu_draining_fn()) {
-                return {FlushAction::FlushNow, FlushReason::GpuDraining, 0};
-            }
-        }
-        unflushed_deadline_ns_.store(deadline_ns, std::memory_order_release);
-        return {FlushAction::Defer, FlushReason::None, deadline_ns};
-    }
-
-    if (elapsed_ns >= max_ns) {
-        return {FlushAction::FlushNow, FlushReason::MaxCoalesceWindow, 0};
-    }
-
-    if (latency_opt) {
-        // No more guest submissions queued: flush immediately on pending IRQ / CPU-observed
-        // boundaries, or when unsubmitted EOP/GPU-markers exist and the GPU queue is idle or
-        // draining (bypassing `idle_min_units` and the 2 ms / 6 ms wait windows).
-        if (in.has_cpu_signals || has_cpu_dep) {
-            return {FlushAction::FlushNow, FlushReason::CpuObservedBoundary, 0};
-        }
-        if (gpu_labels > 0 || in.recorded_units >= config_.idle_min_units) {
-            if (in.is_gpu_idle_fn && in.is_gpu_idle_fn()) {
-                return {FlushAction::FlushNow, FlushReason::GpuIdle, 0};
-            }
-            if (gpu_labels > 0 && in.is_gpu_draining_fn && in.is_gpu_draining_fn()) {
-                return {FlushAction::FlushNow, FlushReason::GpuDraining, 0};
-            }
-        }
-        unflushed_deadline_ns_.store(deadline_ns, std::memory_order_release);
-        return {FlushAction::Defer, FlushReason::None, deadline_ns};
-    }
-
-    // Queue is momentarily empty (AfterBatch): flush immediately only when the GPU is idle and
-    // enough work has accumulated; otherwise arm the anti-spin-wait deadline.
-    if (in.recorded_units >= config_.idle_min_units && in.is_gpu_idle_fn && in.is_gpu_idle_fn()) {
-        return {FlushAction::FlushNow, FlushReason::GpuIdle, 0};
-    }
-
-    unflushed_deadline_ns_.store(deadline_ns, std::memory_order_release);
-    return {FlushAction::Defer, FlushReason::None, deadline_ns};
+    BineGpuFlushDecision abi_out{};
+    bine_gpu_flush_decision_init(&abi_out);
+    (void)RenderAbi::RequireRenderApi()->submit_coalescer_decide_boundary(handle_, &abi_in,
+                                                                          &abi_out);
+    FlushDecision out{};
+    out.action = static_cast<FlushAction>(abi_out.action);
+    out.reason = static_cast<FlushReason>(abi_out.reason);
+    out.next_wakeup_ns = abi_out.next_wakeup_ns;
+    return out;
 }
 
 } // namespace Vulkan

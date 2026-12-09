@@ -50,14 +50,31 @@
 /* Additional non-dispatchable Vulkan handles used by upscaling/LUT/profiling passes:
  * 8 bytes on both 64-bit (`struct Vk*_T *`) and 32-bit (`uint64_t`), matching
  * `VK_DEFINE_NON_DISPATCHABLE_HANDLE` in `<vulkan/vulkan_core.h>`. */
+#ifndef BINE_GPU_VK_SAMPLER_DEFINED
+#define BINE_GPU_VK_SAMPLER_DEFINED 1
 #if BINE_IS_64BIT
 typedef struct VkSampler_T *BineGpuVkSampler;
-typedef struct VkQueryPool_T *BineGpuVkQueryPool;
-typedef struct VkPipeline_T *BineGpuVkPipeline;
 #else
 typedef uint64_t BineGpuVkSampler;
+#endif
+#endif
+
+#ifndef BINE_GPU_VK_QUERY_POOL_DEFINED
+#define BINE_GPU_VK_QUERY_POOL_DEFINED 1
+#if BINE_IS_64BIT
+typedef struct VkQueryPool_T *BineGpuVkQueryPool;
+#else
 typedef uint64_t BineGpuVkQueryPool;
+#endif
+#endif
+
+#ifndef BINE_GPU_VK_PIPELINE_DEFINED
+#define BINE_GPU_VK_PIPELINE_DEFINED 1
+#if BINE_IS_64BIT
+typedef struct VkPipeline_T *BineGpuVkPipeline;
+#else
 typedef uint64_t BineGpuVkPipeline;
+#endif
 #endif
 
 BINE_EXTERN_C_BEGIN

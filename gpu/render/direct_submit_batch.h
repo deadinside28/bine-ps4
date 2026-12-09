@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 // DirectSubmitBatch + DirectSubmitBatchRing + DirectSubmitPool + SubmitLatencyTrace:
-// 16-slot reusable primary command-buffer batch pool recorded directly on the producer thread
-// (bb:GpuComm) and handed over lock-free SPSC rings to the lightweight bb:VkSubmit queue-submit
-// and timeline-retirement thread for the translation layer runtime.
+// thin C++ adapter over `bine-sdk/include/bine/gpu_render_abi.h` for `DirectSubmitPool` and
+// `SubmitLatencyTrace`, keeping inline `DirectSubmitBatch`, `DirectSubmitBatchRing`, and
+// `ExecuteDirectSubmitBatchSlices` zero-copy on the producer/worker hot paths.
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <span>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <bine/gpu_render_abi.h>
 #include <boost/container/small_vector.hpp>
 
 #include "common/types.h"
@@ -26,10 +25,10 @@
 
 namespace Vulkan {
 
-inline constexpr u32 kBatchPoolSize = 16u;
+inline constexpr u32 kBatchPoolSize = BINE_GPU_DIRECT_BATCH_POOL_SIZE;
 inline constexpr u32 kHarvestWatermark = kBatchPoolSize / 2u;
-inline constexpr u32 kDirectSubmitRingSize = 32u;
-inline constexpr u32 kLatencyBoundLowBurst = 2u;
+inline constexpr u32 kDirectSubmitRingSize = BINE_GPU_DIRECT_SUBMIT_RING_SIZE;
+inline constexpr u32 kLatencyBoundLowBurst = BINE_GPU_LATENCY_BOUND_LOW_BURST;
 
 /// Queries `BB_VK_DIRECT_SUBMIT` (`=0` by default, opt-in `=1`) via the seqlock env cache.
 [[nodiscard]] bool DirectSubmitEnabled() noexcept;
@@ -55,21 +54,20 @@ void SetSubmitLatencyBoundForTest(int mode) noexcept;
 /// Overrides `SubmitLatencyTraceEnabled()` in unit tests (`-1`: env, `0`: off, `1`: on).
 void SetSubmitLatencyTraceForTest(int mode) noexcept;
 
-/// Low-overhead lock-free critical-path latency breakdown for `VkSubmit` and WSI presentation
-/// boundaries (`BB_SUBMIT_LATENCY_TRACE=1`; zero heap allocations, zero TLS).
+/// Low-overhead lock-free critical-path latency breakdown delegated to `BineCore::Render`.
 namespace SubmitLatencyTrace {
 
 enum class Metric : u32 {
-    RingQueue = 0,      ///< `ring_q_us`: EnqueueSubmit -> pop on `bb:VkSubmit`
-    WaitCopy,           ///< `wait_copy_us`: `BbCopy::WaitAsync()`
-    SubmitLock,         ///< `submit_lock_us`: wait for `submit_mutex` + `QueueMutex()`
-    VkSubmit,           ///< `vk_submit_us`: driver `vkQueueSubmit2`
-    SubmitToNotify,     ///< `submit_to_notify_us`: `vkQueueSubmit2` return -> `NoteSubmitted` + deferred
-    WsiAcquire,         ///< `wsi_acquire_us`: `vkAcquireNextImageKHR`
-    WaitSubmitted,      ///< `wait_submitted_us`: `Presenter` wait in `WaitSubmitted`
-    WaitFramePool,      ///< `wait_frame_pool_us`: `GetRenderFrame` (`free_cv` + `present_done` fence)
-    WsiPresent,         ///< `wsi_present_us`: `vkQueuePresentKHR`
-    InterSubmitGap,     ///< `inter_submit_gap_us`: previous `submit2` return -> next enqueue/submit
+    RingQueue = 0,
+    WaitCopy,
+    SubmitLock,
+    VkSubmit,
+    SubmitToNotify,
+    WsiAcquire,
+    WaitSubmitted,
+    WaitFramePool,
+    WsiPresent,
+    InterSubmitGap,
     Count,
 };
 
@@ -114,7 +112,6 @@ void ResetForTest() noexcept;
 } // namespace SubmitLatencyTrace
 
 /// Monotonic lock-free watermark helper used by `Scheduler::NoteSubmitted` and unit tests.
-/// Advances `target` to `max(target, candidate)` and returns `true` iff `target` increased.
 inline bool AdvanceSubmittedWatermark(std::atomic<u64>& target, u64 candidate,
                                       std::memory_order success_order = std::memory_order_release) noexcept {
     u64 noted = target.load(std::memory_order_relaxed);
@@ -127,25 +124,17 @@ inline bool AdvanceSubmittedWatermark(std::atomic<u64>& target, u64 candidate,
     return false;
 }
 
-/// Reusable per-submission command-pool & primary command-buffer bundle (`DXVK` `DxvkCommandList` /
-/// `Mesa Zink` `zink_batch_state` hybrid).
-///
-/// Vulkan synchronization invariant (`VUID-vkResetCommandPool-commandPool-00040`):
-/// - `vkResetCommandPool` on `pool`, `vkBeginCommandBuffer`, `vkCmd*`, and `vkEndCommandBuffer` on
-///   `pre_cmdbuf` / `main_cmdbuf` execute strictly on the single producer thread (`bb:GpuComm`),
-///   and ONLY after `bb:VkSubmit` has confirmed GPU completion of `timeline_tick`.
+/// Reusable per-submission command-pool & primary command-buffer bundle.
 struct DirectSubmitBatch {
     vk::CommandPool pool{};
-    vk::CommandBuffer pre_cmdbuf{};   // барьеры / загрузки / пролог
-    vk::CommandBuffer main_cmdbuf{};  // основной поток команд
+    vk::CommandBuffer pre_cmdbuf{};
+    vk::CommandBuffer main_cmdbuf{};
     u64 timeline_tick = 0;
     bool pre_used = false;
     bool main_open = false;
-    // Внешние primary CB (подготовка под Волну 5 Задача 3: порядок сабмита сохраняется!)
     boost::container::small_vector<vk::CommandBuffer, 16> extra_primary_cbs;
-    std::vector<std::function<void()>> deferred_cleanups; // вызываются после завершения timeline_tick
+    std::vector<std::function<void()>> deferred_cleanups;
 
-    // Internal ordering & pool-reuse state (preserves strict pre -> main_0 -> extra -> main_1 ...):
     u32 pool_index = 0;
     u64 batch_seq = 0;
     u64 enqueue_ts_ns = 0;
@@ -188,7 +177,6 @@ struct DirectSubmitBatch {
         deferred_cleanups.clear();
     }
 
-    /// Resets per-submission state on the producer thread right after `vkResetCommandPool(pool)`.
     void PrepareAfterPoolReset() noexcept {
         timeline_tick = 0;
         batch_seq = 0;
@@ -209,7 +197,6 @@ struct DirectSubmitBatch {
         final_submit_cbs.clear();
     }
 
-    /// Opens `pre_cmdbuf` on first prelude write within this batch (producer thread only).
     template <typename BeginFn>
     vk::CommandBuffer EnsurePreOpen(BeginFn&& begin_fn) {
         if (!pre_open) {
@@ -221,8 +208,6 @@ struct DirectSubmitBatch {
         return pre_cmdbuf;
     }
 
-    /// Ensures an active `main_cmdbuf` is open for recording (allocating/reusing a continuation
-    /// primary CB from `pool` if an earlier `main_cmdbuf` was closed before `extra_primary_cbs`).
     template <typename AllocFn, typename BeginFn>
     vk::CommandBuffer EnsureMainOpen(AllocFn&& alloc_fn, BeginFn&& begin_fn) {
         if (main_open) {
@@ -246,8 +231,6 @@ struct DirectSubmitBatch {
         return main_cmdbuf;
     }
 
-    /// Closes any currently open `main_cmdbuf` segment and appends external primary command buffers
-    /// in exact stream order so subsequent `EnsureMainOpen` commands execute strictly after `cbs`.
     template <typename EndMainFn>
     void AppendExternalPrimaryCommandBuffers(std::span<const vk::CommandBuffer> cbs,
                                              EndMainFn&& end_main_fn) {
@@ -276,9 +259,6 @@ struct DirectSubmitBatch {
         }
     }
 
-    /// Closes `pre_cmdbuf` (if `pre_used`) and `main_cmdbuf` (if `main_open`) on the producer
-    /// thread and materializes the exact submission sequence:
-    ///   `pre_cmdbuf` -> `main_cmdbuf (0)` -> `extra_primary_cbs` -> `main_cmdbuf (1)` -> ...
     template <typename EndPreFn, typename EndMainFn>
     std::span<const vk::CommandBuffer> Finalize(EndPreFn&& end_pre_fn, EndMainFn&& end_main_fn) {
         final_submit_cbs.clear();
@@ -331,20 +311,6 @@ struct DirectSubmitSliceOutcome {
     std::size_t submitted_cb_count = 0;
 };
 
-/// Partitions `batches[0 .. count)` into `vkQueueSubmit2` slices respecting `before_submit` and
-/// `fence` boundaries (plus urgent/frame-end prefix splits under `latency_bound == true`).
-///
-/// Vulkan & concurrency invariants:
-/// - When `latency_bound == true` (`BB_SUBMIT_LATENCY_BOUND=1`), each slice acquires external queue
-///   synchronization via `with_submit_locks`, runs `submit_slice_locked(begin, end, fence, ...)`,
-///   and releases those locks BEFORE invoking `publish_slice(begin, end, slice_max_tick, post_ns)`
-///   (`NoteSubmitted` + `RunSubmissionDeferredBatch`).
-/// - `publish_slice` is invoked ONLY for contiguous prefixes whose `submit2` returned `eSuccess`,
-///   strictly monotonically without ever skipping an earlier producer tick.
-/// - If any slice returns a non-`eSuccess` result (such as `eErrorDeviceLost`), all unsubmitted
-///   batches `[failed_slice_begin .. count)` are marked `submit_aborted = true`, their
-///   `before_submit` lists are cleared via `clear_before_submit`, and `publish_slice` is NOT
-///   called for the failed or unsubmitted tail.
 template <typename HasBeforeSubmitFn, typename GetFenceFn, typename ShouldSplitAfterFn,
           typename WithSubmitLocksFn, typename SubmitSliceLockedFn, typename ClearBeforeSubmitFn,
           typename PublishSliceFn>
@@ -420,8 +386,6 @@ DirectSubmitSliceOutcome ExecuteDirectSubmitBatchSlices(
         return outcome;
     }
 
-    // Legacy `BB_SUBMIT_LATENCY_BOUND=0`: execute all planned slices under a single lock scope
-    // before publishing the completed prefix.
     u64 last_post_submit_ns = 0ull;
     const vk::Result res = with_submit_locks(0u, count, trace_latency, [&]() {
         vk::Result sub_res = vk::Result::eSuccess;
@@ -469,7 +433,6 @@ public:
     DirectSubmitBatchRing(const DirectSubmitBatchRing&) = delete;
     DirectSubmitBatchRing& operator=(const DirectSubmitBatchRing&) = delete;
 
-    /// Single-producer non-blocking push. Returns `false` only if all `kCapacity` slots are full.
     [[nodiscard]] bool TryPush(DirectSubmitBatch* batch,
                                std::memory_order publish_order = std::memory_order_release) noexcept {
         const u32 tail = tail_.load(std::memory_order_relaxed);
@@ -482,7 +445,6 @@ public:
         return true;
     }
 
-    /// Single-consumer non-blocking pop. Returns `false` when the ring is empty.
     [[nodiscard]] bool TryPop(DirectSubmitBatch*& out_batch,
                               std::memory_order check_order = std::memory_order_acquire) noexcept {
         const u32 head = head_.load(std::memory_order_relaxed);
@@ -519,30 +481,18 @@ private:
     alignas(64) std::array<DirectSubmitBatch*, kCapacity> slots_{};
 };
 
-/// Backend hooks decoupling `DirectSubmitPool`'s SPSC + `bb:VkSubmit` state machine from raw
-/// Vulkan driver calls so both `Vulkan::Scheduler` and headless CPU unit tests run identical code.
 struct DirectSubmitHooks {
-    /// Invoked strictly on the producer thread when recycling a previously submitted batch,
-    /// AFTER `bb:VkSubmit` has confirmed `completed_tick >= batch.timeline_tick`.
     std::function<void(DirectSubmitBatch&)> reset_pool{};
-    /// Invoked strictly on `bb:VkSubmit` to issue a single-batch `vkQueueSubmit2` (`BB_SUBMIT_COALESCE_MULTI=0`).
     std::function<void(DirectSubmitBatch&)> submit_batch{};
-    /// Invoked strictly on `bb:VkSubmit` to issue one coalesced `vkQueueSubmit2` across a burst of
-    /// ready batches (`1 .. kBatchPoolSize`) under `BB_SUBMIT_COALESCE_MULTI=1`.
     std::function<void(std::span<DirectSubmitBatch* const>)> submit_batches{};
-    /// Non-blocking query of the latest GPU-completed timeline semaphore value.
     std::function<u64()> query_completed_tick{};
-    /// Blocking host wait until the GPU timeline semaphore reaches at least `tick`.
     std::function<void(u64)> wait_for_tick{};
-    /// Optional lock-free query returning `true` when `Present`, `WaitSubmitted`, or EOP waiters
-    /// are actively blocked waiting for an unsubmitted batch (`BB_SUBMIT_LATENCY_BOUND=1`).
     std::function<bool()> has_urgent_waiter{};
-    /// Optional one-time thread initialization callback on `bb:VkSubmit` entry.
     std::function<void()> on_worker_start{};
 };
 
-/// Manages the 16-slot `DirectSubmitBatch` pool, lock-free `submit_ring` and `free_ring`, and the
-/// `bb:VkSubmit` submission/retirement thread.
+/// Thin C++ adapter delegating the 16-slot SPSC `bb:VkSubmit` submission/retirement state machine
+/// to `BineCore::Render::DirectSubmitPool` via `BineGpuRenderApi`.
 class DirectSubmitPool {
 public:
     DirectSubmitPool() noexcept;
@@ -552,10 +502,8 @@ public:
     DirectSubmitPool(const DirectSubmitPool&) = delete;
     DirectSubmitPool& operator=(const DirectSubmitPool&) = delete;
 
-    /// Initializes callbacks (if default-constructed) and starts the `bb:VkSubmit` worker thread.
     void Start(DirectSubmitHooks hooks);
 
-    /// Accesses batch slot `index` (`0 .. kBatchPoolSize - 1`) for initial handle setup / teardown.
     [[nodiscard]] DirectSubmitBatch& BatchAt(u32 index) noexcept {
         return batches_[index];
     }
@@ -563,104 +511,51 @@ public:
         return batches_[index];
     }
 
-    /// Producer thread: pops the next completed batch from `free_ring` (waiting only when all 16
-    /// batches are in flight) and runs `reset_pool` on the producer thread if needed.
     [[nodiscard]] DirectSubmitBatch* AcquireFreeBatch();
-
-    /// Producer thread: enqueues a finalized `DirectSubmitBatch` into `submit_ring` and wakes
-    /// `bb:VkSubmit` ONLY when the consumer thread is currently sleeping.
     void EnqueueSubmit(DirectSubmitBatch* batch);
-
-    /// Ensures `bb:VkSubmit` is awake if sleeping.
     void WakeConsumer() noexcept;
-
-    /// Drains `submit_ring` and waits until all in-flight batches have finished on GPU, executed
-    /// their `deferred_cleanups`, and returned to `free_ring`.
     void Drain();
-
-    /// Drains all work and cleanly stops + joins `bb:VkSubmit`. Idempotent.
     void Shutdown();
 
-    [[nodiscard]] u32 QueuedSubmitCount() const noexcept {
-        return submit_ring_.Size();
-    }
-    [[nodiscard]] u32 FreeBatchCount() const noexcept {
-        return free_ring_.Size();
-    }
-    [[nodiscard]] u64 PendingBatchCount() const noexcept {
-        return pending_batches_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] u64 SubmittedBatchCount() const noexcept {
-        return submitted_batches_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] u64 SubmittedMultiCallCount() const noexcept {
-        return submitted_multi_calls_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] u64 RetiredBatchCount() const noexcept {
-        return retired_batches_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] u64 LastRetiredTick() const noexcept {
-        return last_retired_tick_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] u64 ConsumerWakeups() const noexcept {
-        return consumer_wakeups_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] u64 ConsumerPollWakeups() const noexcept {
-        return consumer_poll_wakeups_.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] u64 HarvestCallCount() const noexcept {
-        return harvest_calls_.load(std::memory_order_relaxed);
-    }
+    [[nodiscard]] u32 QueuedSubmitCount() const noexcept;
+    [[nodiscard]] u32 FreeBatchCount() const noexcept;
+    [[nodiscard]] u64 PendingBatchCount() const noexcept;
+    [[nodiscard]] u64 SubmittedBatchCount() const noexcept;
+    [[nodiscard]] u64 SubmittedMultiCallCount() const noexcept;
+    [[nodiscard]] u64 RetiredBatchCount() const noexcept;
+    [[nodiscard]] u64 LastRetiredTick() const noexcept;
+    [[nodiscard]] u64 ConsumerWakeups() const noexcept;
+    [[nodiscard]] u64 ConsumerPollWakeups() const noexcept;
+    [[nodiscard]] u64 HarvestCallCount() const noexcept;
     [[nodiscard]] std::thread::id WorkerThreadId() const noexcept {
         return worker_tid_.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] BineGpuDirectSubmitPoolHandle AbiHandle() const noexcept {
+        return handle_;
+    }
+
 private:
-    static constexpr u32 kWakeConsumerSleeping = 1u << 0;
-    static constexpr u32 kWakeWorkPending = 1u << 1;
+    static void ResetPoolTrampoline(void* user_data, uint32_t batch_index);
+    static void SubmitSingleTrampoline(void* user_data, uint32_t batch_index,
+                                       uint64_t enqueue_ts_ns, uint32_t* inout_aborted);
+    static void SubmitMultiTrampoline(void* user_data, const uint32_t* batch_indices,
+                                      const uint64_t* enqueue_ts_ns, uint32_t count,
+                                      uint32_t* out_aborted_mask);
+    static void RetireBatchTrampoline(void* user_data, uint32_t batch_index);
+    static uint64_t QueryCompletedTickTrampoline(void* user_data);
+    static void WaitForTickTrampoline(void* user_data, uint64_t target_tick);
+    static int32_t HasUrgentWaiterTrampoline(void* user_data);
+    static void OnWorkerStartTrampoline(void* user_data);
+    static uint32_t QueryModesTrampoline(void* user_data);
 
-    static constexpr u32 kRetireHasWaiters = 1u << 0;
-    static constexpr u32 kRetireBatchFreed = 1u << 1;
-
-    void WorkerLoop();
-    u32 HarvestCompletedNonBlocking();
-    void WaitAndRetireOldest();
-    void RetireFrontBatchNoNotify(DirectSubmitBatch* batch);
-    void NotifyFreeWaitersIfNeeded();
+    [[nodiscard]] BineGpuDirectSubmitStats ReadStats() const noexcept;
 
     std::array<DirectSubmitBatch, kBatchPoolSize> batches_{};
-    DirectSubmitBatchRing submit_ring_{};
-    DirectSubmitBatchRing free_ring_{};
-
-    // Consumer-owned fixed-capacity FIFO of submitted, not-yet-retired batches (`0` heap allocs):
-    std::array<DirectSubmitBatch*, kBatchPoolSize> in_flight_{};
-    u32 in_flight_head_ = 0;
-    u32 in_flight_tail_ = 0;
-    u32 in_flight_count_ = 0;
-
     DirectSubmitHooks hooks_{};
-    std::mutex wake_mutex_;
-    std::condition_variable submit_cv_;
-    std::condition_variable free_cv_;
-
-    alignas(64) std::atomic<u32> wake_state_{0};
-    alignas(64) std::atomic<u32> retire_state_{0};
-    std::atomic<u32> producer_waiting_free_{0};
-    std::atomic<u32> drain_waiters_{0};
+    BineGpuDirectSubmitPoolHandle handle_{nullptr};
     std::atomic<bool> started_{false};
-    std::atomic<bool> stop_requested_{false};
-
-    alignas(64) std::atomic<u64> pending_batches_{0};
-    std::atomic<u64> submitted_batches_{0};
-    std::atomic<u64> submitted_multi_calls_{0};
-    std::atomic<u64> retired_batches_{0};
-    std::atomic<u64> last_retired_tick_{0};
-    std::atomic<u64> consumer_wakeups_{0};
-    std::atomic<u64> consumer_poll_wakeups_{0};
-    std::atomic<u64> harvest_calls_{0};
-
     std::atomic<std::thread::id> worker_tid_{};
-    std::thread submit_thread_;
 };
 
 } // namespace Vulkan

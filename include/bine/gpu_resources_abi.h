@@ -41,16 +41,40 @@
 #include "gpu_vulkan_abi.h"
 
 /* Additional non-dispatchable Vulkan handles used by GPU resources (8 bytes on 32-bit & 64-bit). */
+#ifndef BINE_GPU_VK_SAMPLER_DEFINED
+#define BINE_GPU_VK_SAMPLER_DEFINED 1
 #if BINE_IS_64BIT
 typedef struct VkSampler_T *BineGpuVkSampler;
-typedef struct VkPipeline_T *BineGpuVkPipeline;
-typedef struct VkPipelineLayout_T *BineGpuVkPipelineLayout;
-typedef struct VkFence_T *BineGpuVkFence;
 #else
 typedef uint64_t BineGpuVkSampler;
+#endif
+#endif
+
+#ifndef BINE_GPU_VK_PIPELINE_DEFINED
+#define BINE_GPU_VK_PIPELINE_DEFINED 1
+#if BINE_IS_64BIT
+typedef struct VkPipeline_T *BineGpuVkPipeline;
+#else
 typedef uint64_t BineGpuVkPipeline;
+#endif
+#endif
+
+#ifndef BINE_GPU_VK_PIPELINE_LAYOUT_DEFINED
+#define BINE_GPU_VK_PIPELINE_LAYOUT_DEFINED 1
+#if BINE_IS_64BIT
+typedef struct VkPipelineLayout_T *BineGpuVkPipelineLayout;
+#else
 typedef uint64_t BineGpuVkPipelineLayout;
+#endif
+#endif
+
+#ifndef BINE_GPU_VK_FENCE_DEFINED
+#define BINE_GPU_VK_FENCE_DEFINED 1
+#if BINE_IS_64BIT
+typedef struct VkFence_T *BineGpuVkFence;
+#else
 typedef uint64_t BineGpuVkFence;
+#endif
 #endif
 
 BINE_EXTERN_C_BEGIN

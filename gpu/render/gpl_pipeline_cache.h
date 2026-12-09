@@ -1,16 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport render: self-learning disk cache of observed full GPL pipeline states
-// (`user/cache/<serial>/gpl_pipelines.bin`). Records (VI, PreRaster, FS, FO) keys and
-// non-key descriptors on runtime misses so startup precompilation can LTO-link them
-// in parallel before gameplay.
+// bbport render: thin C++ adapter over `bine-sdk/include/bine/gpu_render_abi.h` for
+// `GplPipelineStateCache` (`user/cache/<serial>/gpl_pipelines.bin`).
 #pragma once
 
 #include <array>
 #include <filesystem>
-#include <mutex>
-#include <unordered_set>
 #include <vector>
+
+#include <bine/gpu_render_abi.h>
 
 #include "common/types.h"
 #include "render/gpl_cache_key.h"
@@ -33,10 +31,16 @@ struct GplPipelineStateEntry {
     GplFragmentOutputDesc fo_desc{};
 };
 
-/// Thread-safe, deduplicating disk cache of observed full GPL pipeline states.
 class GplPipelineStateCache {
 public:
-    GplPipelineStateCache() = default;
+    struct BorrowTag {};
+
+    GplPipelineStateCache();
+    GplPipelineStateCache(BineGpuGplPipelineCacheHandle borrowed, BorrowTag) noexcept;
+    ~GplPipelineStateCache();
+
+    GplPipelineStateCache(const GplPipelineStateCache&) = delete;
+    GplPipelineStateCache& operator=(const GplPipelineStateCache&) = delete;
 
     [[nodiscard]] static GplPipelineStateCache& Global();
     [[nodiscard]] static std::filesystem::path DefaultPath();
@@ -53,14 +57,8 @@ public:
     void Clear();
 
 private:
-    static GplFullPipelineKey MakeDedupKey(const GplPipelineStateEntry& entry) noexcept;
-
-    mutable std::mutex mutex_;
-    mutable std::mutex save_mutex_;
-    std::vector<GplPipelineStateEntry> entries_;
-    std::unordered_set<GplFullPipelineKey, GplFullPipelineKeyHash> seen_;
-    u64 generation_ = 0;
-    bool dirty_ = false;
+    BineGpuGplPipelineCacheHandle handle_{nullptr};
+    bool owns_{false};
 };
 
 } // namespace Vulkan

@@ -969,6 +969,15 @@ if (NOT TARGET Vulkan::Headers)
     find_package(Vulkan REQUIRED)
 endif()
 
+if (NOT TARGET bine::core)
+    find_package(BineCore CONFIG QUIET)
+endif()
+if (TARGET bine::core)
+    set(BINE_PS4_RENDER_ABI_LIBS bine::core ${CMAKE_DL_LIBS})
+else()
+    set(BINE_PS4_RENDER_ABI_LIBS ${CMAKE_DL_LIBS})
+endif()
+
 add_executable(wave5-direct-submit-and-zcp-pool-test
     tests/test_wave5_direct_submit_and_zcp_pool.cpp
     gpu/render/direct_submit_batch.cpp
@@ -987,7 +996,8 @@ target_link_libraries(wave5-direct-submit-and-zcp-pool-test PRIVATE
     Boost::headers
     fmt::fmt
     Threads::Threads
-    Vulkan::Headers)
+    Vulkan::Headers
+    ${BINE_PS4_RENDER_ABI_LIBS})
 add_test(NAME wave5-direct-submit-and-zcp-pool-test COMMAND wave5-direct-submit-and-zcp-pool-test)
 
 add_executable(wave5-inline-eop-dma-target-dir-test
@@ -1042,7 +1052,7 @@ target_include_directories(wave6-zero-overhead-primary-pool-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
-target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads ${BINE_PS4_RENDER_ABI_LIBS})
 add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)
 
 add_executable(wave7b-async-submit-present-test
@@ -1061,7 +1071,8 @@ target_include_directories(wave7b-async-submit-present-test PRIVATE
 target_link_libraries(wave7b-async-submit-present-test PRIVATE
     Boost::headers
     Threads::Threads
-    Vulkan::Headers)
+    Vulkan::Headers
+    ${BINE_PS4_RENDER_ABI_LIBS})
 add_test(NAME wave7b-async-submit-present-test COMMAND wave7b-async-submit-present-test)
 
 add_executable(wave6-direct-hle-no-pm4-test
@@ -1202,7 +1213,8 @@ target_include_directories(wave9a-eop-flip-latency-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave9a-eop-flip-latency-test PRIVATE
     fmt::fmt
-    Threads::Threads)
+    Threads::Threads
+    ${BINE_PS4_RENDER_ABI_LIBS})
 add_test(NAME wave9a-eop-flip-latency-test COMMAND wave9a-eop-flip-latency-test)
 
 add_executable(wave9b-vblank-deadline-test
@@ -1262,7 +1274,7 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
     target_link_libraries(wave9c-submit-latency-and-dedup-test PRIVATE
-        Boost::headers fmt::fmt Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+        Boost::headers fmt::fmt Vulkan::Headers PkgConfig::XXHASH Threads::Threads ${BINE_PS4_RENDER_ABI_LIBS})
 endif()
 add_test(NAME wave9c-submit-latency-and-dedup-test COMMAND wave9c-submit-latency-and-dedup-test)
 
