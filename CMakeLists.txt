@@ -40,7 +40,7 @@ if (NOT BINE_SDK_INCLUDE_DIR)
     find_package(BineSdk CONFIG QUIET)
     if (TARGET bine::sdk)
         get_target_property(BINE_SDK_INCLUDE_DIR bine::sdk INTERFACE_INCLUDE_DIRECTORIES)
-    elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/bine/frontend.h")
+    elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/bine/gpu_vulkan_abi.h")
         set(BINE_SDK_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
     endif()
 endif()
@@ -333,7 +333,7 @@ endif()
 set(_bine_ps4_full_engine OFF)
 if (BINE_PS4_BUILD_FULL_ENGINE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/rasterizer.cpp")
     find_package(BineCore CONFIG QUIET)
-    if (TARGET bine::shader_core)
+    if (TARGET bine::shader_core AND TARGET bine::core)
         set(_bine_ps4_full_engine ON)
     else()
         message(FATAL_ERROR "BineCore not found. Pass -DBINE_CORE_DIR=/path/to/bine-install or configure with -DBINE_PS4_BUILD_FULL_ENGINE=OFF to build libbine_ps4.so only.")
@@ -557,8 +557,11 @@ if (_bine_ps4_full_engine)
     file(GLOB BBGPU_COMMON_SOURCES CONFIGURE_DEPENDS gpu/common/*.cpp gpu/common/logging/*.cpp)
     file(GLOB BBGPU_SHIM_SOURCES CONFIGURE_DEPENDS gpu/shim/*.cpp gpu/shim/*/*.cpp)
     file(GLOB BBGPU_LAYER_SOURCES CONFIGURE_DEPENDS gpu/layer/*.cpp)
-    file(GLOB BBGPU_CORE_MEM_TEX_BUF_VK_SOURCES CONFIGURE_DEPENDS
-        gpu/memory/*.cpp gpu/textures/*.cpp gpu/buffers/*.cpp gpu/vulkan/*.cpp)
+    file(GLOB BBGPU_CORE_MEM_TEX_BUF_SOURCES CONFIGURE_DEPENDS
+        gpu/memory/*.cpp gpu/textures/*.cpp gpu/buffers/*.cpp)
+    set(BBGPU_VULKAN_ADAPTER_SOURCES
+        gpu/vulkan/vk_common.cpp
+        gpu/vulkan/vulkan_abi_adapter.cpp)
     file(GLOB BBGPU_RENDER_SOURCES CONFIGURE_DEPENDS gpu/render/*.cpp)
     list(APPEND BBGPU_RENDER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/direct_submit_batch.cpp)
     list(APPEND BBGPU_RENDER_SOURCES
@@ -596,7 +599,8 @@ if (_bine_ps4_full_engine)
         ${GAME_SOURCES}
         ${CP_ONLY_SOURCES}
         ${GCN_SOURCES}
-        ${BBGPU_CORE_MEM_TEX_BUF_VK_SOURCES}
+        ${BBGPU_CORE_MEM_TEX_BUF_SOURCES}
+        ${BBGPU_VULKAN_ADAPTER_SOURCES}
         ${BBGPU_RENDER_SOURCES}
         ${BBGPU_PS4_RENDER_SOURCES}
         ${PS4_RESOURCES_SOURCES}
@@ -675,6 +679,7 @@ if (_bine_ps4_full_engine)
         endif()
     endif()
     target_link_libraries(bbgpu PUBLIC
+        bine::core
         bine_ps4_shader
         Vulkan::Headers
         fmt::fmt

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport vulkan: command buffers for submissions, reused once the GPU is done with the
-// submission that last used them (grown four at a time).
+// bbport vulkan: thin C++ adapters over `bine-sdk/include/bine/gpu_vulkan_abi.h` for primary and
+// secondary transient command buffer pools.
 #pragma once
 
-#include <vector>
+#include <bine/gpu_vulkan_abi.h>
 
 #include "common/types.h"
 #include "vulkan/vk_common.h"
@@ -17,51 +17,50 @@ class Semaphore;
 class CommandPool {
 public:
     CommandPool(const Instance& instance, Semaphore* timeline);
-    ~CommandPool();
+    ~CommandPool() {
+        if (handle_ != nullptr && api_ != nullptr) {
+            api_->command_pool_destroy(handle_);
+        }
+    }
 
-    /// A command buffer free for the current submission.
-    vk::CommandBuffer Commit();
+    CommandPool(const CommandPool&) = delete;
+    CommandPool& operator=(const CommandPool&) = delete;
+
+    [[nodiscard]] vk::CommandBuffer Commit() {
+        return vk::CommandBuffer{
+            static_cast<VkCommandBuffer>(api_->command_pool_commit(handle_))};
+    }
 
 private:
-    struct Entry {
-        vk::CommandBuffer buffer;
-        u64 tick; ///< the submission that used it last
-    };
-    void Grow();
-
-    const Instance& instance;
-    Semaphore* timeline;
-    vk::UniqueCommandPool pool;
-    std::vector<Entry> entries;
-    size_t next = 0; ///< where the search starts: buffers are reused in turn
+    const BineGpuVulkanApi* api_{nullptr};
+    BineVkCommandPoolHandle handle_{nullptr};
 };
 
-/// BB_VK_GAME_SECONDARIES: one thread's secondary command buffers, reused once the submission
-/// that executed them has finished (work_semaphore tick). A buffer recorded but never executed
-/// is returned by Release and reused at once; a pool must be used by one thread at a time.
 class SecondaryCommandPool {
 public:
     SecondaryCommandPool(const Instance& instance, Semaphore* timeline);
-    ~SecondaryCommandPool();
+    ~SecondaryCommandPool() {
+        if (handle_ != nullptr && api_ != nullptr) {
+            api_->secondary_command_pool_destroy(handle_);
+        }
+    }
 
-    /// A secondary command buffer free for the current submission (in the initial state).
-    vk::CommandBuffer Commit();
-    /// A buffer that was committed but its recording was dropped: no GPU work names it.
-    void Release(vk::CommandBuffer buffer);
+    SecondaryCommandPool(const SecondaryCommandPool&) = delete;
+    SecondaryCommandPool& operator=(const SecondaryCommandPool&) = delete;
+
+    [[nodiscard]] vk::CommandBuffer Commit() {
+        return vk::CommandBuffer{
+            static_cast<VkCommandBuffer>(api_->secondary_command_pool_commit(handle_))};
+    }
+
+    void Release(vk::CommandBuffer buffer) {
+        api_->secondary_command_pool_release(
+            handle_, static_cast<BineGpuVkCommandBuffer>(static_cast<VkCommandBuffer>(buffer)));
+    }
 
 private:
-    struct Entry {
-        vk::CommandBuffer buffer;
-        u64 tick; ///< the submission that executed it last (0: never handed to the GPU)
-        bool free = true;
-    };
-    void Grow();
-
-    const Instance& instance;
-    Semaphore* timeline;
-    vk::UniqueCommandPool pool;
-    std::vector<Entry> entries;
-    size_t next = 0;
+    const BineGpuVulkanApi* api_{nullptr};
+    BineVkSecondaryCommandPoolHandle handle_{nullptr};
 };
 
 } // namespace Vulkan

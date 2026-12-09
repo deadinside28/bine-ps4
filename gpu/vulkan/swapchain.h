@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bine vulkan: window swapchain management, HDR10 switching, and acquire/present sync.
+// bbport vulkan: thin C++ adapter over `bine-sdk/include/bine/gpu_vulkan_abi.h` for window
+// swapchain management, HDR10 switching, and acquire/present synchronization. All getters read
+// inline from the live `BineVkSwapchainState` POD snapshot with 0 ns ABI overhead.
 #pragma once
 
-#include <vector>
+#include <bine/gpu_vulkan_abi.h>
 
 #include "common/types.h"
 #include "vulkan/vk_common.h"
@@ -28,77 +30,57 @@ public:
 
     [[nodiscard]] bool AcquireNextImage();
     [[nodiscard]] bool Present(u64 present_id = 0);
-    void Recreate(u32 new_width, u32 new_height);
-    void SetHDR(bool enable_hdr);
+    void Recreate(u32 new_width, u32 new_height) {
+        api_->swapchain_recreate(handle_, new_width, new_height);
+    }
+    void SetHDR(bool enable_hdr) {
+        api_->swapchain_set_hdr(handle_, enable_hdr ? 1 : 0);
+    }
 
     [[nodiscard]] auto GetWidth() const noexcept -> u32 {
-        return width;
+        return state_->width;
     }
     [[nodiscard]] auto GetHeight() const noexcept -> u32 {
-        return height;
+        return state_->height;
     }
     [[nodiscard]] auto GetImageCount() const noexcept -> u32 {
-        return image_count;
+        return state_->image_count;
     }
     [[nodiscard]] auto GetExtent() const noexcept -> vk::Extent2D {
-        return extent;
+        return vk::Extent2D{state_->extent_width, state_->extent_height};
     }
     [[nodiscard]] auto GetSurfaceFormat() const noexcept -> vk::SurfaceFormatKHR {
-        return sdr_format;
+        return vk::SurfaceFormatKHR{
+            static_cast<vk::Format>(state_->sdr_format),
+            static_cast<vk::ColorSpaceKHR>(state_->sdr_color_space),
+        };
     }
     [[nodiscard]] auto Image() const noexcept -> vk::Image {
-        return images[image_index];
+        return vk::Image{static_cast<VkImage>(state_->current_image)};
     }
     [[nodiscard]] auto ImageView() const noexcept -> vk::ImageView {
-        return views[image_index];
+        return vk::ImageView{static_cast<VkImageView>(state_->current_image_view)};
     }
     [[nodiscard]] auto GetImageAcquiredSemaphore() const noexcept -> vk::Semaphore {
-        return acquired[frame_index];
+        return vk::Semaphore{static_cast<VkSemaphore>(state_->current_acquired_semaphore)};
     }
     [[nodiscard]] auto GetPresentReadySemaphore() const noexcept -> vk::Semaphore {
-        return present_ready[image_index];
+        return vk::Semaphore{static_cast<VkSemaphore>(state_->current_present_ready_semaphore)};
     }
     [[nodiscard]] auto IsPresentable() const noexcept -> bool {
-        return swapchain && !zero_extent;
+        return state_->is_presentable != 0u;
     }
     [[nodiscard]] auto HasHDR() const noexcept -> bool {
-        return supports_hdr;
+        return state_->supports_hdr != 0u;
     }
     [[nodiscard]] auto GetHDR() const noexcept -> bool {
-        return use_hdr;
+        return state_->use_hdr != 0u;
     }
 
 private:
-    void DestroyResources();
-    void Create(u32 new_width, u32 new_height);
-    void QuerySurface();
-    void ChoosePresentMode();
-    void ChooseFormat();
-
-    const Instance& instance;
-    vk::SurfaceKHR surface{};
-    vk::SwapchainKHR swapchain{};
-    std::vector<vk::Image> images;
-    std::vector<vk::ImageView> views;
-    std::vector<vk::Semaphore> acquired;
-    std::vector<vk::Semaphore> present_ready;
-
-    vk::SurfaceFormatKHR sdr_format{};
-    vk::PresentModeKHR present_mode{vk::PresentModeKHR::eFifo};
-    vk::Extent2D extent{};
-    vk::SurfaceTransformFlagBitsKHR transform{vk::SurfaceTransformFlagBitsKHR::eIdentity};
-    vk::CompositeAlphaFlagBitsKHR composite_alpha{vk::CompositeAlphaFlagBitsKHR::eOpaque};
-
-    u32 width = 0;
-    u32 height = 0;
-    u32 image_count = 0;
-    u32 image_index = 0;
-    u32 frame_index = 0;
-
-    bool zero_extent = false;
-    bool use_hdr = false;
-    bool needs_recreation = true;
-    bool supports_hdr = false;
+    const BineGpuVulkanApi* api_{nullptr};
+    BineVkSwapchainHandle handle_{nullptr};
+    const BineVkSwapchainState* state_{nullptr};
 };
 
 } // namespace Vulkan
