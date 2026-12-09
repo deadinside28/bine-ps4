@@ -1367,22 +1367,23 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     // override keeps the two passes on the same list (the V# words it reads for the stride and
     // the record count still describe the same 12-byte entries). Compare the sharp, not the
     // slot: only that buffer is the control list.
-    const Gcn::Buffer control_sharp =
-        !stage.buffers.empty() && !stage.buffers[0].IsSpecial()
-            ? stage.buffers[0].GetSharp(stage)
-            : Gcn::Buffer::Null();
-    if (copy_control.buffer != nullptr &&
-        std::memcmp(&sharp, &control_sharp, sizeof(sharp)) == 0) {
-        // The control list binds at its own offset, so its push-block byte is zero; the array
-        // holds one byte per buffer of the dispatch (dense ordinal), not per plan slot.
-        if (resource.offset_index < Shader::NUM_BUFFERS) {
-            ctx.push_data.AddOffset(resource.offset_index, 0);
+    if (copy_control.buffer != nullptr) {
+        const Gcn::Buffer control_sharp =
+            !stage.buffers.empty() && !stage.buffers[0].IsSpecial()
+                ? stage.buffers[0].GetSharp(stage)
+                : Gcn::Buffer::Null();
+        if (std::memcmp(&sharp, &control_sharp, sizeof(sharp)) == 0) {
+            // The control list binds at its own offset, so its push-block byte is zero; the array
+            // holds one byte per buffer of the dispatch (dense ordinal), not per plan slot.
+            if (resource.offset_index < Shader::NUM_BUFFERS) {
+                ctx.push_data.AddOffset(resource.offset_index, 0);
+            }
+            buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
+                                      copy_control.size);
+            set_writes[set_write_index++] =
+                MakeComputeStorageWrite(resource.binding, &buffer_infos.back());
+            return;
         }
-        buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
-                                  copy_control.size);
-        set_writes[set_write_index++] =
-            MakeComputeStorageWrite(resource.binding, &buffer_infos.back());
-        return;
     }
     const VideoCore::Buffer* bound = nullptr;
     u64 bound_offset = 0;

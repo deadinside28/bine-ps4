@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -471,6 +472,71 @@ void TestPartialMaskSpreadAcrossSets() {
     std::printf("PASS: TestPartialMaskSpreadAcrossSets\n");
 }
 
+void TestExpandedCapacityAndConstantTableHash() {
+    assert(ComputeFastpathEnabled());
+    // 1024-slot cache (256 sets x 4 ways): 300 distinct partial-mask entries for one pipeline
+    // should fit with high retention (>250 hits) instead of thrashing a 128-slot cache.
+    auto cache = std::make_unique<ComputeDispatchCache>();
+    const void* const pipe = reinterpret_cast<const void*>(0x8800ull);
+    constexpr u16 kMask = 0x0003u;
+    for (u32 i = 0; i < 300; ++i) {
+        std::array<u32, 16> ud{};
+        ud[0] = 0x1000u + i;
+        ud[1] = 0x2000u + i * 7u;
+        const u64 rel = ComputeDispatchCache::HashMaskedUserData(ud, kMask);
+        auto& e = cache->Allocate(pipe, rel, kMask);
+        e.descriptor_ud_mask = kMask;
+        e.buffer_binding_gen = 1;
+        e.constant_table_count = 1;
+        e.constant_tables[0] = CachedConstantTableRef{
+            .buffer_info_index = 0,
+            .srt_root_index = 0,
+            .bytes = 128,
+            .offset = u64(i) * 256ull,
+            .stream_lap = 1,
+            .content_hash = 0xCAFE0000ull + i,
+        };
+        e.buffer_info_count = 1;
+        e.buffer_infos[0] = CachedBufferInfo{0x1111ull, u64(i) * 256ull, 128};
+        e.write_count = 1;
+        e.writes[0] = CachedWriteDesc{1000, 0, 1, 7, 0, 0, 1};
+        e.set0_hash = ComputeDispatchCache::HashSet0Descriptors(
+            0x9999ull, std::span<const CachedWriteDesc>{e.writes.data(), 1},
+            std::span<const CachedBufferInfo>{e.buffer_infos.data(), 1},
+            std::span<const CachedImageInfo>{});
+        e.valid = true;
+    }
+    u32 hits = 0;
+    for (u32 i = 0; i < 300; ++i) {
+        std::array<u32, 16> ud{};
+        ud[0] = 0x1000u + i;
+        ud[1] = 0x2000u + i * 7u;
+        auto* hit = cache->Lookup(pipe, ud, 1, 1, 1);
+        if (hit != nullptr && hit->constant_table_count == 1 && hit->writes[0].is_const_table == 1) {
+            ++hits;
+        }
+    }
+    assert(hits >= 250);
+    // Adaptive miss filter: 64 consecutive misses trigger bypass except every 256th probe,
+    // and NoteCacheHit resets the streak back to 0.
+    const void* const miss_pipe = reinterpret_cast<const void*>(0x9900ull);
+    for (u32 i = 0; i < 64; ++i) {
+        assert(!cache->ShouldBypassCache(miss_pipe));
+        cache->NoteCacheMiss(miss_pipe);
+    }
+    u32 bypassed = 0;
+    for (u32 i = 0; i < 256; ++i) {
+        if (cache->ShouldBypassCache(miss_pipe)) {
+            ++bypassed;
+        }
+    }
+    assert(bypassed == 255);
+    cache->NoteCacheHit(miss_pipe);
+    assert(!cache->ShouldBypassCache(miss_pipe));
+    std::printf("PASS: TestExpandedCapacityAndConstantTableHash (%u/300 hits, bypass=%u/256)\n",
+                hits, bypassed);
+}
+
 } // namespace
 
 int main() {
@@ -485,6 +551,7 @@ int main() {
     TestStreamDeduplicationAndInvalidation();
     TestBarrierPreservationOnCacheHit();
     TestPartialMaskSpreadAcrossSets();
+    TestExpandedCapacityAndConstantTableHash();
     {
         // Regression test (B.6.2): interleaved A -> B -> A where global DirtyTracker sees
         // changed_ud_mask == 0 on A's second dispatch after B happened to share the last UD word!

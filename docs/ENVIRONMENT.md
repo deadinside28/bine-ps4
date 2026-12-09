@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (654)
+## Tuning (655)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -151,6 +151,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CHUNK_UPLOADS` | =0: uploads through CPU staging instead of binding guest memory in place |
 | `BB_CMD_DEDUP` | =0 (default 1): disable epoch-scoped deduplication of redundant graphics pipeline, push-constant, vertex-input and vertex/index-buffer commands |
 | `BB_COMMIT_IMPORT_LOCKED` | =1: guest memory commits import under the lock |
+| `BB_COMPUTE_FASTPATH` | =0/1 (default 1): enable ComputeDispatchCache fastpath (1024-slot cache, V2 compute constant-table/SRT slice caching, and DirectCompute/DirectComputeFast/DirectComputeV2Cache defaults unless explicitly disabled); =0 restores legacy opt-in and 128-slot behavior |
 | `BB_COMPUTE_MEMO_ALL` | =1 (default 0, opt-in): extend ComputePipelineMemo to all V2 compute shaders (including PagedBuffer, images, samplers, and formatted V#) via ComputeSpecWitness and O(1) ChunkEpoch code stamps |
 | `BB_COMPUTE_MERGE_RADIX` | =0 (default 1): use 8-bit LSD radix sort with sorted fast-path instead of std::sort in DirectCompute MergeIntervalsToAddrSize; =0 restores std::sort |
 | `BB_COMPUTE_PIPE_MEMO` | =0 (default 1): 4-way per-PipelineCache ComputePipelineMemo keyed by (pgm_addr, settings, resource_limits, num_thread_x/y/z, v2_on, paged_active) to bypass program binary hashing and mutex lookups across repeated compute dispatches |
@@ -779,7 +780,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
 | `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
-## Diagnostics (432)
+## Diagnostics (433)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -816,6 +817,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_CLOTH_TIME` | =0: the cloth's and plants' step follows the frame's time at once, not a steady one |
 | `BB_COHERENCE_CENSUS` | =1: memory coherence census (with BB_GNM_LIB): object classes, write paths and the cost of write tracking, printed with the registry report |
 | `BB_COMPILE_TRACE` | =1: every shader and pipeline compiled during the session |
+| `BB_COMPUTE_CACHE_STATS` | =0/1 (default 0): print periodic ComputeDispatchCache hit/miss, invalidation, eligibility, and per-phase timing breakdown in DispatchDirect/DispatchRecord |
 | `BB_CONSTRAM_WAIT_LOG` | set: constant RAM dumps that waited for the GPU, sampled |
 | `BB_COPY_SHADER_TRACE` | set: the copy shader's buffers every 2 s |
 | `BB_COPY_WHERE` | =1: the copy shader's sources and destinations per frame, VRAM or in place (log lines) |

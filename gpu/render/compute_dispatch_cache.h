@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -23,8 +24,13 @@ class Rasterizer;
 
 namespace DirectCompute {
 
-/// BB_DIRECT_COMPUTE (default 1): enables ComputeDispatchCache, single-lambda compute recording,
-/// intra-series bindPipeline/pushDescriptorSetKHR deduplication, and batched KickRecording.
+/// BB_COMPUTE_FASTPATH (default 1): enables 1024-slot ComputeDispatchCache, V2 compute
+/// constant-table/SRT slice caching, and DirectCompute defaults unless explicitly disabled.
+[[nodiscard]] bool ComputeFastpathEnabled() noexcept;
+
+/// BB_DIRECT_COMPUTE (default 1 when BB_COMPUTE_FASTPATH=1): enables ComputeDispatchCache,
+/// single-lambda compute recording, intra-series bindPipeline/pushDescriptorSetKHR deduplication,
+/// and batched KickRecording.
 [[nodiscard]] bool DirectComputeEnabled() noexcept;
 
 /// BB_DIRECT_COMPUTE_FAST (default 1): spreads partial-mask ComputeDispatchCache entries across
@@ -296,6 +302,15 @@ struct CachedSrtRootStamp {
     u64 epoch_stamp = 0;
 };
 
+struct CachedConstantTableRef {
+    u16 buffer_info_index = 0xFFFFu;
+    u16 srt_root_index = 0xFFFFu;
+    u32 bytes = 0;
+    u64 offset = 0;
+    u64 stream_lap = 0;
+    u64 content_hash = 0;
+};
+
 struct ComputeStreamRecordPlan {
     bool need_bind_pipeline = true;
     bool need_push_descriptors = true;
@@ -303,9 +318,9 @@ struct ComputeStreamRecordPlan {
 
 class ComputeDispatchCache {
 public:
-    static constexpr u32 kSets = 32;
+    static constexpr u32 kSets = 256;
     static constexpr u32 kWays = 4;
-    static constexpr u32 kPipelineMaskSlots = 64;
+    static constexpr u32 kPipelineMaskSlots = 256;
     static constexpr u32 kMaxCachedBuffers = 32;
     static constexpr u32 kMaxCachedImages = 16;
     static constexpr u32 kMaxCachedWrites = 48;
@@ -332,6 +347,8 @@ public:
         u64 image_state_epoch = 0;
         u32 srt_root_count = 0;
         std::array<CachedSrtRootStamp, kMaxSrtRoots> srt_roots{};
+        u32 constant_table_count = 0;
+        std::array<CachedConstantTableRef, kMaxSrtRoots> constant_tables{};
 
         // Cached push constant block (raw 128-byte Shader::PushData image)
         std::array<u8, kPushDataMaxBytes> push_bytes{};
@@ -411,6 +428,13 @@ public:
         return std::unique_lock<std::mutex>{cache_mutex_};
     }
 
+    /// Returns true when `pipeline_key` has a sustained miss streak (>= 16) and should bypass
+    /// cache lookup/population (probing once every 64 dispatches to detect phase changes).
+    [[nodiscard]] bool ShouldBypassCache(const void* pipeline_key) noexcept;
+
+    void NoteCacheHit(const void* pipeline_key) noexcept;
+    void NoteCacheMiss(const void* pipeline_key) noexcept;
+
     /// Applies partial inline scalar push-constant updates to `entry` for any changed slots in
     /// `changed_ud_mask & entry.scalar_ud_mask` without invalidating set-0 descriptors.
     static void ApplyScalarPushUpdates(Entry& entry, const std::array<u32, 16>& cur_ud,
@@ -483,9 +507,12 @@ private:
         const void* pipeline_key = nullptr;
         u16 descriptor_ud_mask = 0xFFFFu;
         bool valid = false;
+        u16 miss_streak = 0;
+        u16 probe_tick = 0;
     };
 
-    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::unique_ptr<std::array<std::array<Entry, kWays>, kSets>> sets_storage =
+        std::make_unique<std::array<std::array<Entry, kWays>, kSets>>();
     std::array<PipelineMaskSlot, kPipelineMaskSlots> pipeline_masks{};
     u64 lru_clock = 0;
 

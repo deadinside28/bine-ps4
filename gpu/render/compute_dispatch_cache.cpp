@@ -170,19 +170,50 @@ void CoarsenMergedAddrSize(const CopyRangeList& fine_addr_size, u64 coarse_gap,
 
 } // namespace
 
-bool DirectComputeEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_DIRECT_COMPUTE");
+bool ComputeFastpathEnabled() noexcept {
+#ifdef BINE_COMPUTE_CACHE_STANDALONE_TEST
+    const char* v = std::getenv("BB_COMPUTE_FASTPATH");
+    return !(v && v[0] == '0');
+#else
+    static const bool enabled = !bb_env_off("BB_COMPUTE_FASTPATH");
     return enabled;
+#endif
+}
+
+bool DirectComputeEnabled() noexcept {
+#ifdef BINE_COMPUTE_CACHE_STANDALONE_TEST
+    const char* v = std::getenv("BB_DIRECT_COMPUTE");
+    if (v && v[0] == '0') return false;
+    return ComputeFastpathEnabled() ? true : (v && v[0] == '1');
+#else
+    static const bool enabled = ComputeFastpathEnabled() ? !bb_env_off("BB_DIRECT_COMPUTE")
+                                                         : bb_env_on("BB_DIRECT_COMPUTE");
+    return enabled;
+#endif
 }
 
 bool DirectComputeFastEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_DIRECT_COMPUTE_FAST");
+#ifdef BINE_COMPUTE_CACHE_STANDALONE_TEST
+    const char* v = std::getenv("BB_DIRECT_COMPUTE_FAST");
+    if (v && v[0] == '0') return false;
+    return ComputeFastpathEnabled() ? true : (v && v[0] == '1');
+#else
+    static const bool enabled = ComputeFastpathEnabled() ? !bb_env_off("BB_DIRECT_COMPUTE_FAST")
+                                                         : bb_env_on("BB_DIRECT_COMPUTE_FAST");
     return enabled;
+#endif
 }
 
 bool DirectComputeV2CacheEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_DIRECT_COMPUTE_V2_CACHE");
+#ifdef BINE_COMPUTE_CACHE_STANDALONE_TEST
+    const char* v = std::getenv("BB_DIRECT_COMPUTE_V2_CACHE");
+    if (v && v[0] == '0') return false;
+    return ComputeFastpathEnabled() ? true : (v && v[0] == '1');
+#else
+    static const bool enabled = ComputeFastpathEnabled() ? !bb_env_off("BB_DIRECT_COMPUTE_V2_CACHE")
+                                                         : bb_env_on("BB_DIRECT_COMPUTE_V2_CACHE");
     return enabled;
+#endif
 }
 
 bool ComputeMemoAllEnabled() noexcept {
@@ -630,7 +661,7 @@ ComputeDispatchCache::Entry* ComputeDispatchCache::Lookup(
             const u16 cached_mask = mslot.descriptor_ud_mask;
             const u64 h = HashMaskedUserData(user_data, cached_mask);
             const u32 s = SetIndex(pipeline_key, h);
-            for (auto& e : sets[s]) {
+            for (auto& e : (*sets_storage)[s]) {
                 if (!e.valid || e.pipeline_key != pipeline_key) {
                     continue;
                 }
@@ -657,7 +688,7 @@ ComputeDispatchCache::Entry* ComputeDispatchCache::Lookup(
     const u64 full_hash = HashMaskedUserData(user_data, 0xFFFFu);
     const u32 primary_set = SetIndex(pipeline_key, full_hash);
     auto check_set = [&](u32 s) -> Entry* {
-        for (auto& e : sets[s]) {
+        for (auto& e : (*sets_storage)[s]) {
             if (!e.valid || e.pipeline_key != pipeline_key) {
                 continue;
             }
@@ -693,6 +724,46 @@ ComputeDispatchCache::Entry* ComputeDispatchCache::Lookup(
     return nullptr;
 }
 
+bool ComputeDispatchCache::ShouldBypassCache(const void* pipeline_key) noexcept {
+    if (!ComputeFastpathEnabled() || pipeline_key == nullptr) {
+        return false;
+    }
+    auto& mslot = pipeline_masks[MaskSlot(pipeline_key)];
+    if (!mslot.valid || mslot.pipeline_key != pipeline_key || mslot.miss_streak < 64u) {
+        return false;
+    }
+    ++mslot.probe_tick;
+    return (mslot.probe_tick & 255u) != 0u;
+}
+
+void ComputeDispatchCache::NoteCacheHit(const void* pipeline_key) noexcept {
+    if (pipeline_key == nullptr) {
+        return;
+    }
+    auto& mslot = pipeline_masks[MaskSlot(pipeline_key)];
+    if (mslot.valid && mslot.pipeline_key == pipeline_key) {
+        mslot.miss_streak = 0;
+    }
+}
+
+void ComputeDispatchCache::NoteCacheMiss(const void* pipeline_key) noexcept {
+    if (pipeline_key == nullptr) {
+        return;
+    }
+    auto& mslot = pipeline_masks[MaskSlot(pipeline_key)];
+    if (!mslot.valid || mslot.pipeline_key != pipeline_key) {
+        mslot.pipeline_key = pipeline_key;
+        mslot.descriptor_ud_mask = 0xFFFFu;
+        mslot.valid = true;
+        mslot.miss_streak = 1;
+        mslot.probe_tick = 0;
+        return;
+    }
+    if (mslot.miss_streak < 0xFFFFu) {
+        ++mslot.miss_streak;
+    }
+}
+
 void ComputeDispatchCache::ApplyScalarPushUpdates(Entry& entry, const std::array<u32, 16>& cur_ud,
                                                   u16 changed_ud_mask) noexcept {
     (void)changed_ud_mask;
@@ -716,8 +787,12 @@ ComputeDispatchCache::Entry& ComputeDispatchCache::Allocate(const void* pipeline
                                                             u16 descriptor_ud_mask) noexcept {
     const bool fast = DirectComputeFastEnabled();
     if (fast) {
-        pipeline_masks[MaskSlot(pipeline_key)] =
-            PipelineMaskSlot{pipeline_key, descriptor_ud_mask, true};
+        auto& mslot = pipeline_masks[MaskSlot(pipeline_key)];
+        const u16 prev_streak =
+            (mslot.valid && mslot.pipeline_key == pipeline_key) ? mslot.miss_streak : 0u;
+        const u16 prev_probe =
+            (mslot.valid && mslot.pipeline_key == pipeline_key) ? mslot.probe_tick : 0u;
+        mslot = PipelineMaskSlot{pipeline_key, descriptor_ud_mask, true, prev_streak, prev_probe};
     }
     // With DirectComputeFastEnabled(), pipeline_masks lets Lookup compute the exact set index
     // for partial-mask pipelines so entries spread across all kSets instead of colliding in one.
@@ -726,7 +801,7 @@ ComputeDispatchCache::Entry& ComputeDispatchCache::Allocate(const void* pipeline
             ? SetIndex(pipeline_key, relevant_ud_hash)
             : static_cast<u32>((reinterpret_cast<std::uintptr_t>(pipeline_key) >> 4) &
                                (kSets - 1u));
-    auto& ways = sets[s];
+    auto& ways = (*sets_storage)[s];
     Entry* victim = &ways[0];
     for (auto& e : ways) {
         if (!e.valid) {
@@ -820,7 +895,7 @@ bool ComputeDispatchCache::LookupPublishedProgram(
 
 void ComputeDispatchCache::ClearEntries() noexcept {
     std::scoped_lock lk{cache_mutex_};
-    for (auto& s : sets) {
+    for (auto& s : *sets_storage) {
         for (auto& e : s) {
             e.valid = false;
         }
