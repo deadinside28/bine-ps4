@@ -397,6 +397,9 @@ void Rasterizer::DispatchDirect() {
                         Shader::flat_buf_provider != nullptr) {
                         info->RefreshFlatBuf();
                     }
+                    if (pipeline != nullptr && pipeline->V2Stages() != 0) {
+                        const_cast<ComputePipeline*>(pipeline)->RebindComputeInfo(*info);
+                    }
                 }
                 if (stats_on) {
                     ComputeCacheStats::Get().repeat_pipe_hits.fetch_add(
@@ -1737,8 +1740,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
 
             buffer_cache.PrepareBindingLookups();
-            const u64 cur_gen = buffer_cache.BindingGeneration();
-            const u64 cur_tick = scheduler.CurrentTick();
+            u64 cur_gen = buffer_cache.BindingGeneration();
+            u64 cur_tick = scheduler.CurrentTick();
             const u32 cur_sec = BbStats::coarse_second.load(std::memory_order_relaxed);
             const u64 alignment = instance.StorageMinAlignment();
             const bool writable_on = ShaderV2::VsharpWritableOn();
@@ -1779,6 +1782,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 (vk_scratch.wired_count == plan.slot_count);
             bool wire_compact_changed = false;
             u32 active_writes = 0;
+            u64 flat_stream_lap = 0;
+            std::array<u64, DirectCompute::ComputeFastBindScratch::kMaxWrites> slot_stream_laps{};
+            slot_stream_laps.fill(~0ull);
 
             for (u32 si = 0; si < plan.slot_count; ++si) {
                 const auto& slot = plan.slots[si];
@@ -1821,6 +1827,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                 stream_buf.Touch(sm.offset, 64u, sm.stream_lap, cur_tick)) {
                                 fbuf = stream_buf.Handle();
                                 foff = sm.offset;
+                                flat_stream_lap = sm.stream_lap;
                             } else {
                                 foff = stream_buf.Copy(data, 64u, alignment);
                                 fbuf = stream_buf.Handle();
@@ -1829,6 +1836,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                 sm.vk_buffer = stream_vk;
                                 sm.offset = foff;
                                 sm.stream_lap = stream_buf.Lap();
+                                flat_stream_lap = sm.stream_lap;
                                 std::memcpy(sm.inline_words.data(), data, 64u);
                                 sm.has_inline_words = true;
                                 sm.valid = true;
@@ -1844,6 +1852,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                 stream_buf.Touch(sm.offset, fsize, sm.stream_lap, cur_tick)) {
                                 fbuf = stream_buf.Handle();
                                 foff = sm.offset;
+                                flat_stream_lap = sm.stream_lap;
                             } else {
                                 foff = stream_buf.Copy(data, fsize, alignment);
                                 fbuf = stream_buf.Handle();
@@ -1852,6 +1861,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                 sm.vk_buffer = stream_vk;
                                 sm.offset = foff;
                                 sm.stream_lap = stream_buf.Lap();
+                                flat_stream_lap = sm.stream_lap;
                                 sm.content_hash = fhash;
                                 sm.has_inline_words = false;
                                 sm.valid = true;
@@ -1908,12 +1918,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                                           reinterpret_cast<const void*>(addr),
                                                           bytes) == 0);
                                 } else {
-                                    reused = (XXH3_64bits(reinterpret_cast<const void*>(addr),
+                                    reused = (sm.bytes == bytes ||
+                                              V2BindTables::QueryIsMappedFast(addr, sm.bytes)) &&
+                                             (XXH3_64bits(reinterpret_cast<const void*>(addr),
                                                           sm.bytes) == sm.content_hash);
                                 }
                             }
                             if (reused) {
                                 toff = sm.offset;
+                                if (active_writes < slot_stream_laps.size()) {
+                                    slot_stream_laps[active_writes] = sm.stream_lap;
+                                }
                             } else {
                                 u32 copy_bytes = std::max(bytes, slot.const_hint_bytes);
                                 if (copy_bytes > bytes &&
@@ -1934,6 +1949,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                 sm.vk_buffer = stream_vk;
                                 sm.offset = toff;
                                 sm.stream_lap = stream_buf.Lap();
+                                if (active_writes < slot_stream_laps.size()) {
+                                    slot_stream_laps[active_writes] = sm.stream_lap;
+                                }
                                 if (copy_bytes <= 64u) {
                                     std::memcpy(sm.inline_words.data(),
                                                 reinterpret_cast<const void*>(addr), copy_bytes);
@@ -1959,6 +1977,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                 std::span<u32>{reinterpret_cast<u32*>(mapped),
                                                bytes / sizeof(u32)});
                             stream_buf.Commit();
+                            if (active_writes < slot_stream_laps.size()) {
+                                slot_stream_laps[active_writes] = stream_buf.Lap();
+                            }
                             toff = offset;
                         }
                         vk_scratch.buf_infos[active_writes] =
@@ -2049,6 +2070,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                         const u64 guest_size = memory->ClampRangeSize(base, sharp.GetSize());
                         const auto [record, record_offset] =
                             buffer_cache.LayerPagedRecord(base, guest_size, written);
+                        cur_gen = buffer_cache.BindingGeneration();
+                        cur_tick = scheduler.CurrentTick();
                         if (record != nullptr) {
                             if (offset_fits) {
                                 fast_push.AddOffset(slot.offset_index, 0);
@@ -2164,6 +2187,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                     std::tie(bound, raw_offset) = buffer_cache.ObtainBuffer(
                                         base, static_cast<u32>(guest_size), written, false);
                                 }
+                                cur_gen = buffer_cache.BindingGeneration();
+                                cur_tick = scheduler.CurrentTick();
 
                                 if (count_classes) {
                                     if (written) {
@@ -2444,7 +2469,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                             entry.flat_buffer_info_index = static_cast<u16>(i);
                             entry.flat_size = static_cast<u32>(bi.range);
                             entry.flat_offset = bi.offset;
-                            entry.flat_stream_lap = stream_buf.Lap();
+                            entry.flat_stream_lap = flat_stream_lap;
                             entry.flat_hash =
                                 XXH3_64bits(flat.data(), flat.size() * sizeof(u32));
                             flat_ok_entry = true;
@@ -2464,7 +2489,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                         .srt_root_index = static_cast<u16>(si),
                                         .bytes = r.bytes,
                                         .offset = is_s ? bi.offset : 0ull,
-                                        .stream_lap = is_s ? stream_buf.Lap() : ~0ull,
+                                        .stream_lap = (is_s && i < slot_stream_laps.size())
+                                                          ? slot_stream_laps[i]
+                                                          : ~0ull,
                                         .content_hash = XXH3_64bits(
                                             reinterpret_cast<const void*>(r.address), r.bytes),
                                     };
@@ -2611,7 +2638,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                         vk_scratch.writes.data(), active_writes};
                     auto mix64 = [](u64 h, u64 v) noexcept {
                         h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-                        return (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+                        return h;
                     };
                     u64 h = mix64(0x9E3779B97F4A7C15ull,
                                   std::bit_cast<u64>(VkPipelineLayout(layout)));
@@ -3753,6 +3780,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
                         Shader::flat_buf_replay != nullptr ||
                         Shader::flat_buf_provider != nullptr) {
                         info->RefreshFlatBuf();
+                    }
+                    if (pipeline != nullptr && pipeline->V2Stages() != 0) {
+                        const_cast<ComputePipeline*>(pipeline)->RebindComputeInfo(*info);
                     }
                 }
                 if (stats_on) {

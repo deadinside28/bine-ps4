@@ -621,7 +621,7 @@ struct FastStreamSliceMemo {
 /// hazard-tracking ranges.
 struct ComputeFastBindScratch {
     static constexpr u32 kMaxWrites = 64;
-    static constexpr u32 kMaxBoundBuffers = 40;
+    static constexpr u32 kMaxBoundBuffers = kMaxWrites;
     static constexpr u32 kMaxStreamMemos = 8;
 
     u32 write_count = 0;

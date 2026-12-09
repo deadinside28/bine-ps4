@@ -1609,6 +1609,8 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
                 bound_size =
                     std::min<u64>(guest_size + bound_adjust, bound->SizeBytes() - bound_offset);
                 if (use_buf_memo && direct_cache_ptr != nullptr) {
+                    memo_gen = buffer_cache.BindingGeneration();
+                    memo_tick = scheduler.CurrentTick();
                     auto& stream_buf = buffer_cache.GetStreamBuffer();
                     const bool is_stream = (bound == &stream_buf);
                     if (written) {
