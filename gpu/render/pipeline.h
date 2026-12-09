@@ -23,6 +23,7 @@
 #include "gcn/regs_raster.h"
 #include "gcn/regs_targets.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
 #include "render/v2_material_memo.h"
 #include "render/v2_set_skip.h"
 #include "shader/abi_v2/bindless.h"
@@ -192,6 +193,8 @@ public:
         /// The plan descriptors that are not sampled images or samplers, in descriptor order.
         /// The binder's fast paths walk only these to bind tables, buffers and GDS.
         std::vector<u16> non_image_descriptors;
+        /// Precomputed V# source plans for StorageBuffer descriptors (BB_V2_READY_VSHARP_PLAN).
+        std::vector<V2BindTables::VSharpPlan> vsharp_plans;
     };
 
     /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).

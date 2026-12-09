@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (648)
+## Tuning (649)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -698,6 +698,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_UNIFORM_INDEX` | =0/1 (default 0, with BB_V2_READY): a Ready T#/S# bindless index whose sharp operands are all statically wave uniform (GCN descriptors are SGPRs) is broadcast through the subgroup's first lane and not decorated NonUniform; the driver then keeps the bindless array access on its scalar path instead of wrapping every sample in a divergence waterfall. A sharp operand that is not statically uniform keeps the old NonUniform decoration. Changes the module, so it is part of the stage state |
 | `BB_V2_READY_UNIFORM_READS` | =0/1 (default 0, with BB_V2_READY; on in the BB_V2_READY=full preset since 2026-11-22): a scalar (S_LOAD/SRT) read broadcasts its address and value through the subgroup's first lane; values and refusals are unchanged |
 | `BB_V2_READY_VERTEX_PULL` | =0/1 (default 0, with BB_V2_READY): a Ready vertex module loads its fetch-shader attributes itself through the guest page table (V# read and data/number format decoded at run time) instead of Vulkan vertex input; the draw resolves and binds no vertex buffers. Only while every V# of the draw uses a decoded format (8..32-bit unorm/snorm/scaled/int, float 16/32, 10_11_11). Up to 2026-11-23 BB_GAME_VK_DIRECT=1 turned this on for every Ready pipeline, so inline draws paid the pull too; now a D1 catalog publication builds a pulled twin and the inline draw keeps the hardware fetch, and =1 is the explicit every-selection pull |
+| `BB_V2_READY_VSHARP_PLAN` | =0/1 (default 1): precompute V# descriptor source plan (direct UD / 1-level SRT / fallback) per pipeline stage in V2StageSummary and execute it in V2Ready::FillVSharp; =0 delegates every V# to V2BindTables::Resolve |
 | `BB_V2_READY_WAIT_FAST_SKIP` | =0/1 (default 1): O(1) fast-skip for V2ReadyReads::NewestOver via lock-free max_noted<=done check, 64-bit coarse 64 MiB region bitmap with [min_va, max_va) bounds, and 40-byte TLS negative cache for repeated non-overlapping CPU writes; =0 disables |
 | `BB_V2_READY_WRITE_WAIT` | =0/1 (default 1 when BB_V2_READY is active): a CPU fallback of an ordered command write (DMA fill/copy, WRITE_DATA, GPU clock copy) waits only for the newest queued Ready draw whose SRT roots or raw V# buffers overlap it; =0 finishes the GPU before every such write |
 | `BB_V2_READ_TICK_SPAN_DEDUP` | =1 (default when BB_V2_DIRECT_BINDLESS_FAST=1): deduplicate 64 KiB read chunks per span on worker threads and update chunk_read_tick in one O(1) batch on submit; =0 restores per-draw NoteDrawChunkTicksImpl |

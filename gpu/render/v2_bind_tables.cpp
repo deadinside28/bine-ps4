@@ -632,6 +632,123 @@ bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> fl
 
 #endif // !BINE_TASK1_STANDALONE_TEST
 
+#ifndef BINE_TASK1_STANDALONE_TEST
+VSharpPlan BuildVSharpPlan(const ShaderV2::DescriptorBinding& binding,
+                           u16 descriptor_idx) noexcept {
+    VSharpPlan plan{};
+    plan.descriptor_idx = descriptor_idx;
+    plan.table_index = binding.table_index;
+    const u32 count = std::min<u32>(binding.dwords, 8u);
+    plan.count = static_cast<u8>(count);
+    if (count == 0u || binding.nested_mask != 0u) {
+        plan.kind = VSharpPlanKind::Fallback;
+        return plan;
+    }
+    if (binding.table_mask == 0u) {
+        const u32 r0 = binding.source[0];
+        bool contig = (r0 != ShaderV2::DescriptorBinding::FlatNone);
+        for (u32 i = 1; contig && i < count; ++i) {
+            if (binding.source[i] != r0 + i) {
+                contig = false;
+            }
+        }
+        if (contig && r0 <= 0xFFu) {
+            plan.kind = VSharpPlanKind::DirectUdContig;
+            plan.root = static_cast<u8>(r0);
+        } else {
+            plan.kind = VSharpPlanKind::DirectUd;
+        }
+        return plan;
+    }
+    const u32 full_mask = (1u << count) - 1u;
+    if ((binding.table_mask & full_mask) == full_mask) {
+        const u32 r0 = binding.source[0];
+        const u32 base = binding.table_offset[0];
+        bool ok = (r0 <= 0xFFu);
+        for (u32 i = 1; ok && i < count; ++i) {
+            if (binding.source[i] != r0 ||
+                u64(binding.table_offset[i]) != u64(base) + u64(i) * sizeof(u32)) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            plan.kind = VSharpPlanKind::OneLevelSrt;
+            plan.root = static_cast<u8>(r0);
+            plan.offset = base;
+            return plan;
+        }
+    }
+    plan.kind = VSharpPlanKind::Fallback;
+    return plan;
+}
+
+bool ResolveVSharpPlan(const VSharpPlan& plan, const ShaderV2::DescriptorBinding& binding,
+                       std::span<const u32> flat, std::array<u32, 8>& dwords,
+                       std::span<const StagedTable> staged) noexcept {
+    const u32 count = plan.count;
+    switch (plan.kind) {
+    case VSharpPlanKind::DirectUdContig: {
+        const u32 root = plan.root;
+        if (u64(root) + u64(count) > flat.size()) {
+            return false;
+        }
+        std::memcpy(dwords.data(), flat.data() + root, count * sizeof(u32));
+        return true;
+    }
+    case VSharpPlanKind::DirectUd: {
+        for (u32 i = 0; i < count; ++i) {
+            const u32 src = binding.source[i];
+            if (src == ShaderV2::DescriptorBinding::FlatNone) {
+                dwords[i] = binding.immediate[i];
+            } else if (src < flat.size()) {
+                dwords[i] = flat[src];
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    case VSharpPlanKind::OneLevelSrt: {
+        const u32 root = plan.root;
+        const u32 base = plan.offset;
+        const u32 bytes = count * u32(sizeof(u32));
+        if (!staged.empty()) {
+            if (const StagedTable* snapshot = FindStaged(staged, root);
+                snapshot != nullptr && u64(base) + u64(bytes) <= snapshot->size) {
+                std::memcpy(dwords.data(), snapshot->data + base, bytes);
+                return true;
+            }
+        }
+        if (root + 1u >= flat.size()) {
+            return false;
+        }
+        const bool bt_fast = BindTablesFastEnabled();
+        MappedRangeThreadCache* const fast_cache =
+            bt_fast ? &GetMappedRangeThreadCache() : nullptr;
+        const u64 address_mask =
+            bt_fast ? fast_cache->VAddrMask() : BbContributors::OrbisVAddrMask();
+        const VAddr table = (u64(flat[root]) | (u64(flat[root + 1u]) << 32)) & address_mask;
+        if (table == 0) {
+            return false;
+        }
+        const u64 lo = table + u64(base);
+        const bool mapped = (fast_cache != nullptr && IsMappedFastWithCache(*fast_cache, lo, bytes))
+                                ? true
+                                : IsMappedFast(lo, bytes);
+        if (lo < table || !mapped) {
+            NoteUnreadable(lo, bytes);
+            return false;
+        }
+        std::memcpy(dwords.data(), reinterpret_cast<const void*>(lo), bytes);
+        return true;
+    }
+    case VSharpPlanKind::Fallback:
+    default:
+        return Resolve(binding, flat, dwords, staged);
+    }
+}
+#endif
+
 bool QueryIsMappedFast(VAddr address, u32 bytes) noexcept {
     return IsMappedFast(address, bytes);
 }

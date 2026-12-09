@@ -115,12 +115,16 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         bool material_all_bindless = true;
         bool material_flat_ok = true;
         for (const auto& resource : stage_descriptors) {
+            const u16 desc_idx = u16(&resource - stage_descriptors.data());
             if (resource.kind != ShaderV2::DescriptorKind::SampledImage &&
                 resource.kind != ShaderV2::DescriptorKind::Sampler) {
                 // The binder's fast paths must bind tables, buffers and GDS without walking the
                 // image descriptors again: keep the descriptor order, only the indices.
-                summary.non_image_descriptors.push_back(
-                    u16(&resource - stage_descriptors.data()));
+                summary.non_image_descriptors.push_back(desc_idx);
+            }
+            if (resource.kind == ShaderV2::DescriptorKind::StorageBuffer) {
+                summary.vsharp_plans.push_back(
+                    V2BindTables::BuildVSharpPlan(resource, desc_idx));
             }
             if (!resource.bindless) {
                 ++summary.non_bindless_count;

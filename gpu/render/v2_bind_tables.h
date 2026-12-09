@@ -44,6 +44,33 @@ struct StagedTable {
 /// rewrites for later draws.
 void Snapshot(VAddr address, u32 bytes, std::span<u32> out);
 
+/// Precomputed V# descriptor source plan for a StorageBuffer binding (BB_V2_READY_VSHARP_PLAN).
+enum class VSharpPlanKind : u8 {
+    Fallback = 0,
+    DirectUd = 1,
+    DirectUdContig = 2,
+    OneLevelSrt = 3,
+};
+
+struct VSharpPlan {
+    u16 descriptor_idx = 0;
+    u16 table_index = 0;
+    VSharpPlanKind kind = VSharpPlanKind::Fallback;
+    u8 count = 0;
+    u8 root = 0;
+    u32 offset = 0;
+};
+
+#ifndef BINE_TASK1_STANDALONE_TEST
+[[nodiscard]] VSharpPlan BuildVSharpPlan(const ShaderV2::DescriptorBinding& binding,
+                                         u16 descriptor_idx) noexcept;
+
+[[nodiscard]] bool ResolveVSharpPlan(const VSharpPlan& plan,
+                                     const ShaderV2::DescriptorBinding& binding,
+                                     std::span<const u32> flat, std::array<u32, 8>& dwords,
+                                     std::span<const StagedTable> staged = {}) noexcept;
+#endif
+
 /// BB_MAPPED_RANGE_CACHE (default 1): fast interval + MRU mapped-range query for guest tables.
 [[nodiscard]] bool QueryIsMappedFast(VAddr address, u32 bytes) noexcept;
 void ResetMappedRangeCacheForTest() noexcept;

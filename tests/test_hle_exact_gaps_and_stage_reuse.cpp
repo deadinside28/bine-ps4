@@ -13,6 +13,8 @@
 #include "render/game_vk_recorder.h"
 #include "render/game_vk_stream.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_flat.h"
+#include "render/v2_ready_reads.h"
 #include "shim/bbport_toggles.h"
 
 namespace GVK = Vulkan::GameVkDirect;
@@ -419,11 +421,167 @@ void TestStageResReuse() {
     GVK::SetStageResReuseForTest(-1);
 }
 
+void TestVSharpPlan() {
+    using Vulkan::ShaderV2::DescriptorBinding;
+    using Vulkan::ShaderV2::DescriptorKind;
+    using Vulkan::V2BindTables::BuildVSharpPlan;
+    using Vulkan::V2BindTables::StagedTable;
+    using Vulkan::V2BindTables::VSharpPlanKind;
+    using Vulkan::V2Ready::FillVSharpDescriptorForTest;
+    using Vulkan::V2ReadyReads::FlatChunkSink;
+    using Vulkan::V2ReadyReads::SpanChunkDedupSet;
+    using Vulkan::V2ReadyReads::SpanDedupReadSummary;
+    using Vulkan::V2Ready::SetVSharpPlanForTest;
+    using Shader::AbiV2::ReadyFlatBufferSlot;
+
+    // Helper to build a valid 4-dword Gcn::Buffer V# (stride=4, num_records=16 -> size=64B).
+    const auto make_vsharp = [](u64 base_va, u32 stride, u32 num_records) {
+        std::array<u32, 4> w{};
+        w[0] = u32(base_va);
+        w[1] = u32((base_va >> 32) & 0xFFFFu) | ((stride & 0x3FFFu) << 16);
+        w[2] = num_records;
+        w[3] = 0x00020000u; // non-zero word3
+        return w;
+    };
+
+    // Host backing memory for 1-level SRT and 2-level nested SRT.
+    struct GuestBuf {
+        std::array<u32, 64> srt1{};
+        std::array<u32, 64> srt2{};
+    };
+    GuestBuf guest{};
+    static u64 g_begin = 0;
+    static u64 g_end = 0;
+    g_begin = reinterpret_cast<u64>(&guest);
+    g_end = g_begin + sizeof(guest);
+    BineGuestMemoryOps mem_ops{};
+    bine_guest_memory_ops_init(&mem_ops);
+    mem_ops.is_mapped = +[](std::uint64_t address, std::uint64_t size) -> int {
+        return address >= g_begin && address + size <= g_end;
+    };
+    mem_ops.memory_generation = +[]() -> const std::uint64_t* {
+        static const std::uint64_t gen = 3;
+        return &gen;
+    };
+    BineHost::RegisterGuestMemory(&mem_ops);
+
+    const auto run_compare = [&](const char* label, const DescriptorBinding& desc,
+                                 std::span<const u32> ud, std::span<const StagedTable> staged,
+                                 bool expect_unknown, bool expect_recorded) {
+        std::array<ReadyFlatBufferSlot, 8> out0{}, out1{};
+        std::array<ReadyFlatBufferSlot, 8> ext0{}, ext1{};
+        SpanChunkDedupSet dedup0{}, dedup1{};
+        SpanDedupReadSummary sum0{}, sum1{};
+        FlatChunkSink sink0{&dedup0, &sum0};
+        FlatChunkSink sink1{&dedup1, &sum1};
+        SetVSharpPlanForTest(0);
+        FillVSharpDescriptorForTest(nullptr, &sink0, desc, ud, out0, ext0, staged);
+        SetVSharpPlanForTest(1);
+        FillVSharpDescriptorForTest(nullptr, &sink1, desc, ud, out1, ext1, staged);
+
+        const bool slots_eq =
+            std::memcmp(out0.data(), out1.data(), sizeof(out0)) == 0 &&
+            std::memcmp(ext0.data(), ext1.data(), sizeof(ext0)) == 0;
+        const bool sink_eq = sum0.has_unknown == sum1.has_unknown &&
+                             sum0.unknown_reason == sum1.unknown_reason &&
+                             sum0.unique_chunks == sum1.unique_chunks &&
+                             sink0.saw_vsharp == sink1.saw_vsharp;
+        Check(slots_eq, label);
+        Check(sink_eq, label);
+        Check(sum1.has_unknown == expect_unknown, label);
+        Check((!sum1.unique_chunks.empty()) == expect_recorded, label);
+    };
+
+    // 1. Direct contiguous UD (table_mask == 0, source = 2..5).
+    {
+        DescriptorBinding desc{};
+        desc.kind = DescriptorKind::StorageBuffer;
+        desc.dwords = 4;
+        desc.table_index = 1;
+        for (u32 i = 0; i < 4; ++i) {
+            desc.source[i] = 2u + i;
+        }
+        Check(BuildVSharpPlan(desc, 0u).kind == VSharpPlanKind::DirectUdContig,
+              "vsharp_plan: DirectUdContig classified");
+        const auto v = make_vsharp(0x10001000ull, 4u, 16u);
+        const std::array<u32, 16> ud{0, 0, v[0], v[1], v[2], v[3]};
+        run_compare("vsharp_plan: DirectUdContig eq", desc, ud, {}, false, true);
+    }
+
+    // 2. 1-level SRT (contiguous table_offset 16..28, root = 0).
+    {
+        DescriptorBinding desc{};
+        desc.kind = DescriptorKind::StorageBuffer;
+        desc.dwords = 4;
+        desc.table_index = 9; // goes to out_ext[1]
+        desc.table_mask = 0xFu;
+        for (u32 i = 0; i < 4; ++i) {
+            desc.source[i] = 0u;
+            desc.table_offset[i] = 16u + i * 4u;
+        }
+        Check(BuildVSharpPlan(desc, 0u).kind == VSharpPlanKind::OneLevelSrt,
+              "vsharp_plan: OneLevelSrt classified");
+        const auto v = make_vsharp(0x20002000ull, 8u, 8u);
+        for (u32 i = 0; i < 4; ++i) {
+            guest.srt1[4u + i] = v[i];
+        }
+        const u64 srt1_va = reinterpret_cast<u64>(guest.srt1.data());
+        const std::array<u32, 16> ud{u32(srt1_va), u32(srt1_va >> 32)};
+        run_compare("vsharp_plan: OneLevelSrt eq", desc, ud, {}, false, true);
+
+        // 3. Staged data priority over guest memory (even when UD points to unmapped 0xDEAD0000).
+        const auto v_staged = make_vsharp(0x30003000ull, 4u, 32u);
+        std::array<u32, 8> staged_buf{};
+        for (u32 i = 0; i < 4; ++i) {
+            staged_buf[4u + i] = v_staged[i];
+        }
+        const StagedTable staged_tbl{
+            .root = 0u,
+            .data = reinterpret_cast<const u8*>(staged_buf.data()),
+            .size = sizeof(staged_buf),
+        };
+        const std::array<u32, 16> bad_ud{0xDEAD0000u, 0u};
+        run_compare("vsharp_plan: Staged priority eq", desc, bad_ud,
+                    std::span<const StagedTable>{&staged_tbl, 1u}, false, true);
+
+        // 4. Unmapped / overflow -> MarkUnknown(3).
+        run_compare("vsharp_plan: Unmapped -> MarkUnknown eq", desc, bad_ud, {}, true, false);
+    }
+
+    // 5. Complex fallback: 2-level nested SRT (nested_mask != 0) -> Fallback -> V2BindTables::Resolve.
+    {
+        DescriptorBinding desc{};
+        desc.kind = DescriptorKind::StorageBuffer;
+        desc.dwords = 4;
+        desc.table_index = 2;
+        desc.table_mask = 0xFu;
+        desc.nested_mask = 0xFu;
+        const u64 srt2_va = reinterpret_cast<u64>(guest.srt2.data());
+        guest.srt1[0] = u32(srt2_va);
+        guest.srt1[1] = u32(srt2_va >> 32);
+        const auto v = make_vsharp(0x40004000ull, 4u, 64u);
+        for (u32 i = 0; i < 4; ++i) {
+            guest.srt2[2u + i] = v[i];
+            desc.source[i] = 0u;
+            desc.ptr_offset[i] = 0u;
+            desc.table_offset[i] = 8u + i * 4u;
+        }
+        Check(BuildVSharpPlan(desc, 0u).kind == VSharpPlanKind::Fallback,
+              "vsharp_plan: Nested SRT -> Fallback classified");
+        const u64 srt1_va = reinterpret_cast<u64>(guest.srt1.data());
+        const std::array<u32, 16> ud{u32(srt1_va), u32(srt1_va >> 32)};
+        run_compare("vsharp_plan: Nested SRT Fallback eq", desc, ud, {}, false, true);
+    }
+
+    SetVSharpPlanForTest(-1);
+}
+
 } // namespace
 
 int main() {
     TestExactGaps();
     TestStageResReuse();
+    TestVSharpPlan();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
         return 1;
