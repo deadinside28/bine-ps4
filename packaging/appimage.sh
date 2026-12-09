@@ -47,7 +47,7 @@ needed_dirs() {
 {
     echo '['
     for elf in out/bb-probe out/bb-gpu-capabilities out/gpu/libbbgpu.so \
-        $(ls out/libbbport_dlss.so 2>/dev/null); do
+        $(ls out/gpu/libbine_core.so out/libbbport_dlss.so 2>/dev/null); do
         needed_dirs "$elf"
     done | grep -o '^/nix/store/[^/]*' | sort -u | grep -v -- '-nix-shell$' | sed 's/.*/  "&"/'
     echo ']'

@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport vulkan: the Vulkan instance (with validation and crash diagnostic layers on request),
-// window surfaces (X11 and Wayland), debug names of objects, and checked results.
+// bbport vulkan: thin C++ adapter over `bine-sdk/include/bine/gpu_vulkan_abi.h` for Vulkan
+// instance/surface helpers, debug object naming, and breadcrumb-integrated `Check<>`.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
+#include <bine/gpu_vulkan_abi.h>
 #include <fmt/format.h>
 
 #include "common/assert.h"
@@ -25,23 +28,28 @@ namespace Vulkan {
 
 constexpr u32 TargetVulkanApiVersion = VK_API_VERSION_1_3;
 
-vk::UniqueInstance CreateInstance(Frontend::WindowSystemType bine_windowType, bool bine_enableValidation);
+vk::UniqueInstance CreateInstance(Frontend::WindowSystemType bine_windowType,
+                                  bool bine_enableValidation);
 vk::SurfaceKHR CreateSurface(vk::Instance bine_instance, const Frontend::WindowSDL& bine_window);
-/// Validation and driver messages into the log.
 vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance bine_instance);
 
 template <typename T>
 concept VulkanHandleType = vk::isVulkanHandleType<T>::value;
 
-/// Names the object for debuggers and validation messages (when debug utils are there).
 template <VulkanHandleType Handle>
 void SetObjectName(vk::Device bine_device, const Handle& bine_handle, std::string_view bine_name) {
+    const BineGpuVulkanApi* api = bine_gpu_vulkan_get_api();
     const std::string bine_terminated{bine_name};
-    const vk::Result bine_result = bine_device.setDebugUtilsObjectNameEXT({
-        .objectType = Handle::objectType,
-        .objectHandle = reinterpret_cast<u64>(static_cast<typename Handle::NativeType>(bine_handle)),
-        .pObjectName = bine_terminated.c_str(),
-    });
+    const auto native = static_cast<typename Handle::NativeType>(bine_handle);
+    u64 raw_handle = 0;
+    if constexpr (std::is_pointer_v<decltype(native)>) {
+        raw_handle = static_cast<u64>(reinterpret_cast<std::uintptr_t>(native));
+    } else {
+        raw_handle = static_cast<u64>(native);
+    }
+    const vk::Result bine_result = static_cast<vk::Result>(api->set_object_name(
+        static_cast<BineGpuVkDevice>(static_cast<VkDevice>(bine_device)),
+        static_cast<int32_t>(Handle::objectType), raw_handle, bine_terminated.c_str()));
     if (bine_result != vk::Result::eSuccess) {
         LOG_DEBUG(Render_Vulkan, "Could not set object debug name: {}", vk::to_string(bine_result));
     }
@@ -49,10 +57,10 @@ void SetObjectName(vk::Device bine_device, const Handle& bine_handle, std::strin
 template <VulkanHandleType Handle, typename... Args>
 void SetObjectName(vk::Device bine_device, const Handle& bine_handle, const char* bine_format,
                    const Args&... bine_args) {
-    SetObjectName(bine_device, bine_handle, std::string_view{fmt::vformat(bine_format, fmt::make_format_args(bine_args...))});
+    SetObjectName(bine_device, bine_handle,
+                  std::string_view{fmt::vformat(bine_format, fmt::make_format_args(bine_args...))});
 }
 
-/// Stops the port on a failed call (a lost device with a report of the GPU's last steps).
 template <StringLiteral what = "">
 void Check(vk::Result bine_result) {
     if (bine_result == vk::Result::eErrorDeviceLost) {

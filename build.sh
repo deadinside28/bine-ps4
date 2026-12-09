@@ -62,6 +62,14 @@ for artifact in bb-probe bb-gpu-capabilities sema-test; do
     [[ -f "$BUILD_DIR/$artifact" ]] && cp -f "$BUILD_DIR/$artifact" "$ROOT/out/"
 done
 [[ -f "$BUILD_DIR/libbbgpu.so" ]] && cp -f "$BUILD_DIR/libbbgpu.so" "$ROOT/out/gpu/"
+if [[ -n "${BINE_CORE_DIR:-}" ]]; then
+    for _core_lib in "$BINE_CORE_DIR/lib64/libbine_core.so" "$BINE_CORE_DIR/lib/libbine_core.so" "$BINE_CORE_DIR/libbine_core.so"; do
+        if [[ -f "$_core_lib" ]]; then
+            cp -fL "$_core_lib" "$ROOT/out/gpu/libbine_core.so"
+            break
+        fi
+    done
+fi
 if [[ -f "$ROOT/scripts/build_identity.py" ]]; then
     python3 "$ROOT/scripts/build_identity.py" create --root "$ROOT" --out "$ROOT/out/build-id"
 fi

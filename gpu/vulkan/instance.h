@@ -1,20 +1,21 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport vulkan: the Vulkan instance, the chosen GPU and the logical device with what the port
-// enables on it: queues (graphics and present, a readback queue of a compute family), the VMA
-// allocator, and the device's capabilities as the renderer and the shader translator ask them.
+// bbport vulkan: thin C++ adapter over `bine-sdk/include/bine/gpu_vulkan_abi.h` for `Instance`.
+// All handle, queue, limit, feature, and extension queries read inline from the cached C99 POD
+// `BineVkDeviceCaps` snapshot (~0 ns overhead, zero direct C++ includes of `bine`).
 #pragma once
 
-#include "vulkan/platform.h"
+#include <array>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#include <bine/gpu_vulkan_abi.h>
+
 #include "common/types.h"
 #include "shim/bb_env.h"
-
-#include <string>
-#include <vector>
-#include <mutex>
-#include <unordered_map>
-#include <string_view>
-#include <cstdlib>
+#include "vulkan/platform.h"
 
 namespace Frontend {
 class WindowSDL;
@@ -27,622 +28,517 @@ namespace Vulkan {
 
 class Instance {
 public:
-    /// The device for the window (`device_index` < 0: the best GPU).
     Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation = false);
-    /// A device without a window, for the renderer's regression tests.
     Instance(s32 bine_deviceIndex, bool bine_validation);
     ~Instance();
     Instance(const Instance&) = delete;
     Instance& operator=(const Instance&) = delete;
 
-    vk::Instance GetInstance() const {
-        return *instance;
-    }
-    vk::Device GetDevice() const {
-        return *device;
-    }
-    vk::PhysicalDevice GetPhysicalDevice() const {
-        return physical_device;
-    }
-    VmaAllocator GetAllocator() const {
-        return allocator;
+    [[nodiscard]] BineVkInstanceHandle AbiHandle() const noexcept {
+        return handle_;
     }
 
-    // Queues. Presenting goes through the graphics queue.
+    vk::Instance GetInstance() const noexcept {
+        return vk::Instance{static_cast<VkInstance>(caps_.instance)};
+    }
+    vk::Device GetDevice() const noexcept {
+        return vk::Device{static_cast<VkDevice>(caps_.device)};
+    }
+    vk::PhysicalDevice GetPhysicalDevice() const noexcept {
+        return vk::PhysicalDevice{static_cast<VkPhysicalDevice>(caps_.physical_device)};
+    }
+    VmaAllocator GetAllocator() const noexcept {
+        return reinterpret_cast<VmaAllocator>(caps_.allocator);
+    }
+
+    // Queues.
     static constexpr u32 NoFamily = ~0u;
-    u32 GetGraphicsQueueFamilyIndex() const {
-        return graphics_family;
+    u32 GetGraphicsQueueFamilyIndex() const noexcept {
+        return caps_.graphics_family;
     }
-    u32 GetPresentQueueFamilyIndex() const {
-        return graphics_family;
+    u32 GetPresentQueueFamilyIndex() const noexcept {
+        return caps_.present_family;
     }
-    vk::Queue GetGraphicsQueue() const {
-        return graphics_queue;
+    vk::Queue GetGraphicsQueue() const noexcept {
+        return vk::Queue{static_cast<VkQueue>(caps_.graphics_queue)};
     }
-    vk::Queue GetPresentQueue() const {
-        return graphics_queue;
+    vk::Queue GetPresentQueue() const noexcept {
+        return vk::Queue{static_cast<VkQueue>(caps_.present_queue)};
     }
-    /// A queue of a compute family without graphics (null when there is none or with
-    /// BB_READBACK_QUEUE=0), for reading back finished GPU writes without waiting behind frames.
-    vk::Queue GetReadbackQueue() const {
-        return readback_queue;
+    vk::Queue GetReadbackQueue() const noexcept {
+        return vk::Queue{static_cast<VkQueue>(caps_.readback_queue)};
     }
-    u32 GetReadbackQueueFamilyIndex() const {
-        return readback_family;
+    u32 GetReadbackQueueFamilyIndex() const noexcept {
+        return caps_.readback_family;
     }
-    /// A second queue of that compute family for asynchronous compute (frame generation runs
-    /// there beside the next frame's graphics work): null when the family has one queue only or
-    /// unless BB_FG_ASYNC=1 (off by default: no gain measured). Submissions to it lock AsyncComputeMutex().
-    vk::Queue GetAsyncComputeQueue() const {
-        return async_compute_queue;
+    vk::Queue GetAsyncComputeQueue() const noexcept {
+        return vk::Queue{static_cast<VkQueue>(caps_.async_compute_queue)};
     }
-    u32 GetComputeQueueFamilyIndex() const {
-        return compute_family;
+    u32 GetComputeQueueFamilyIndex() const noexcept {
+        return caps_.compute_family;
     }
-    std::mutex& AsyncComputeMutex() const {
-        return async_compute_mutex;
+    struct AsyncComputeLock {
+        const BineGpuVulkanApi* api{nullptr};
+        BineVkInstanceHandle handle{nullptr};
+        void lock() const noexcept {
+            if (api != nullptr && api->instance_lock_async_compute != nullptr &&
+                handle != nullptr) {
+                api->instance_lock_async_compute(handle);
+            }
+        }
+        void unlock() const noexcept {
+            if (api != nullptr && api->instance_unlock_async_compute != nullptr &&
+                handle != nullptr) {
+                api->instance_unlock_async_compute(handle);
+            }
+        }
+    };
+    AsyncComputeLock& AsyncComputeMutex() const noexcept {
+        return async_compute_lock_;
     }
 
     const vk::PhysicalDeviceProperties& GetProperties() const noexcept {
-        return properties;
+        return properties_;
     }
-    // Identity.
-    u32 GetVendorID() const {
-        return properties.vendorID;
+    u32 GetVendorID() const noexcept {
+        return caps_.vendor_id;
     }
-    vk::DriverId GetDriverID() const {
-        return driver_id;
+    vk::DriverId GetDriverID() const noexcept {
+        return static_cast<vk::DriverId>(caps_.driver_id);
     }
-    u32 ApiVersion() const {
-        return properties.apiVersion;
+    u32 ApiVersion() const noexcept {
+        return caps_.api_version;
     }
-    /// AMD GCN 3/4 (GFX8: Polaris, Tonga, Fiji, Carrizo, Stoney): RADV puts the chip in the device
-    /// name ("... (RADV POLARIS10)"). The proprietary and PAL drivers name the card only.
-    bool IsAmdGfx8() const {
-        if (properties.vendorID != 0x1002) {
-            return false;
-        }
-        const std::string_view bine_name{properties.deviceName.data()};
-        for (const std::string_view bine_chip :
-             {"POLARIS", "TONGA", "FIJI", "ICELAND", "CARRIZO", "STONEY", "VEGAM"}) {
-            if (bine_name.find(bine_chip) != std::string_view::npos) {
-                return true;
-            }
-        }
-        return false;
+    bool IsAmdGfx8() const noexcept {
+        return HasFeat(BINE_VK_FEAT_IS_AMD_GFX8);
     }
-    /// Unified memory: the GPU shares the system's memory (integrated GPUs, Steam Deck, ARM
-    /// handhelds, Apple silicon). The game's memory is then read in place, without VRAM mirrors
-    /// (docs/unified_memory.md). BB_UNIFIED_MEMORY=1/0 overrides the device type (a driver that
-    /// reports another, ports to other systems).
-    bool IsIntegrated() const {
-        static const int bine_forced = [] {
-            const char* bine_env = bb_env("BB_UNIFIED_MEMORY");
-            return bine_env && *bine_env ? (bine_env[0] == '1' ? 1 : 0) : -1;
-        }();
-        return bine_forced >= 0 ? bine_forced == 1
-                           : properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+    bool IsIntegrated() const noexcept {
+        return HasFeat(BINE_VK_FEAT_IS_INTEGRATED);
     }
 
     // Limits.
-    float MaxSamplerAnisotropy() const {
-        return properties.limits.maxSamplerAnisotropy;
+    float MaxSamplerAnisotropy() const noexcept {
+        return caps_.max_sampler_anisotropy;
     }
-    float MaxSamplerLodBias() const {
-        return properties.limits.maxSamplerLodBias;
+    float MaxSamplerLodBias() const noexcept {
+        return caps_.max_sampler_lod_bias;
     }
-    u32 MaxComputeSharedMemorySize() const {
-        return properties.limits.maxComputeSharedMemorySize;
+    u32 MaxComputeSharedMemorySize() const noexcept {
+        return caps_.max_compute_shared_memory_size;
     }
-    /// The subgroup size the port builds for: the driver's, or 32 under BB_EMULATE_NV_LIMITS
-    /// (NVIDIA's). The shader translators and the pipeline cache's profile take it from here; the
-    /// pipelines' required size is WaveSize(), which asks the driver which stages accept it.
-    u32 SubgroupSize() const {
-        return subgroup_size;
+    u32 SubgroupSize() const noexcept {
+        return caps_.subgroup_size;
     }
-    /// Match the requirement actually attached by Pipelines::WaveSize, including stages
-    /// on which the driver only accepts its native default (RADV vertex/tess/geometry).
-    u32 SubgroupSize(vk::ShaderStageFlagBits stage) const {
+    u32 SubgroupSize(vk::ShaderStageFlagBits stage) const noexcept {
         const u32 bine_forced = ForcedWaveSize(stage);
         if (bine_forced != 0) {
             return bine_forced;
         }
-        if (emulates_nv_limits) {
-            return IsSubgroupSize32Supported(stage) ? 32u : vk11_props.subgroupSize;
+        if (EmulatesNvidiaLimits()) {
+            return IsSubgroupSize32Supported(stage) ? 32u : caps_.native_subgroup_size;
         }
-        return IsSubgroupSize64Supported(stage) ? 64u : vk11_props.subgroupSize;
+        return IsSubgroupSize64Supported(stage) ? 64u : caps_.native_subgroup_size;
     }
-    /// BB_V2_WAVE (diagnostic): the subgroup size this stage's pipelines and modules are built
-    /// for, overriding the profile; 0 leaves the profile's choice. A value the driver cannot
-    /// force for this stage is ignored (WaveSize returns null there).
-    u32 ForcedWaveSize(vk::ShaderStageFlagBits stage) const;
-    /// BB_V2_WAVE64_COMPUTE (diagnostic): this program's compute module and pipeline use a
-    /// 64-lane subgroup even where the profile (or BB_V2_WAVE) says 32. False when the driver
-    /// cannot force 64 for compute, so the module and the pipeline stay on the same size.
-    bool ForcesComputeWave64(u64 program_hash) const;
-    /// The compute subgroup size of one program: the per-program override first, then the
-    /// stage's usual choice (profile and BB_V2_WAVE).
-    u32 ComputeSubgroupSize(u64 program_hash) const;
-    /// BB_V2_AUTO_WAVE32: true when this stage's driver accepts requiredSubgroupSize=32 and no
-    /// explicit wave override (BB_V2_WAVE or BB_EMULATE_NV_LIMITS) forces a size for the stage.
-    bool CanAutoWave32(vk::ShaderStageFlagBits stage) const {
-        return ForcedWaveSize(stage) == 0 && !emulates_nv_limits &&
+    u32 ForcedWaveSize(vk::ShaderStageFlagBits stage) const noexcept {
+        return api_->instance_forced_wave_size(
+            handle_, static_cast<uint32_t>(static_cast<VkShaderStageFlagBits>(stage)));
+    }
+    bool ForcesComputeWave64(u64 program_hash) const noexcept {
+        return api_->instance_forces_compute_wave64(handle_, program_hash) != 0;
+    }
+    u32 ComputeSubgroupSize(u64 program_hash) const noexcept {
+        return api_->instance_compute_subgroup_size(handle_, program_hash);
+    }
+    bool CanAutoWave32(vk::ShaderStageFlagBits stage) const noexcept {
+        return ForcedWaveSize(stage) == 0 && !EmulatesNvidiaLimits() &&
                SubgroupSize(stage) != 32u && IsSubgroupSize32Supported(stage);
     }
-    /// BB_V2_AUTO_WAVE32 for compute: also respects BB_V2_WAVE64_COMPUTE.
-    bool CanAutoComputeWave32(u64 program_hash) const {
+    bool CanAutoComputeWave32(u64 program_hash) const noexcept {
         return !ForcesComputeWave64(program_hash) &&
                CanAutoWave32(vk::ShaderStageFlagBits::eCompute);
     }
-    vk::DeviceSize NonCoherentAtomSize() const {
-        return properties.limits.nonCoherentAtomSize;
+    vk::DeviceSize NonCoherentAtomSize() const noexcept {
+        return caps_.non_coherent_atom_size;
     }
-    vk::DeviceSize StorageMinAlignment() const {
-        return properties.limits.minStorageBufferOffsetAlignment;
+    vk::DeviceSize StorageMinAlignment() const noexcept {
+        return caps_.min_storage_buffer_offset_alignment;
     }
-    vk::DeviceSize UniformMinAlignment() const {
-        return properties.limits.minUniformBufferOffsetAlignment;
+    vk::DeviceSize UniformMinAlignment() const noexcept {
+        return caps_.min_uniform_buffer_offset_alignment;
     }
-    u32 MaxPushDescriptors() const {
-        return max_push_descriptors;
+    u32 MaxPushDescriptors() const noexcept {
+        return caps_.max_push_descriptors;
     }
-    u32 MaxPushConstants() const {
-        return properties.limits.maxPushConstantsSize;
+    u32 MaxPushConstants() const noexcept {
+        return caps_.max_push_constants_size;
     }
-    u32 GetMaxFramebufferHeight() const {
-        return properties.limits.maxFramebufferHeight;
+    u32 GetMaxFramebufferHeight() const noexcept {
+        return caps_.max_framebuffer_height;
     }
-    u32 GetMaxFramebufferWidth() const {
-        return properties.limits.maxFramebufferWidth;
+    u32 GetMaxFramebufferWidth() const noexcept {
+        return caps_.max_framebuffer_width;
     }
-    u32 GetMaxViewportHeight() const {
-        return properties.limits.maxViewportDimensions[1];
+    u32 GetMaxViewportHeight() const noexcept {
+        return caps_.max_viewport_height;
     }
-    u32 GetMaxViewportWidth() const {
-        return properties.limits.maxViewportDimensions[0];
+    u32 GetMaxViewportWidth() const noexcept {
+        return caps_.max_viewport_width;
     }
-    u32 GetMaxVertexInputBindingStride() const {
-        return properties.limits.maxVertexInputBindingStride;
+    u32 GetMaxVertexInputBindingStride() const noexcept {
+        return caps_.max_vertex_input_binding_stride;
     }
-    u32 GetMaxSamplerAllocationCount() const {
-        // KosmicKrisp fails sampler creation past 1024 unique samplers whatever it reports.
-        const u32 bine_reported = properties.limits.maxSamplerAllocationCount;
-        return driver_id == vk::DriverId::eMesaKosmickrisp ? 1024u : bine_reported;
+    u32 GetMaxSamplerAllocationCount() const noexcept {
+        return caps_.max_sampler_allocation_count;
     }
-    vk::SampleCountFlags GetDepthSampleCounts() const {
-        return properties.limits.framebufferDepthSampleCounts &
-               properties.limits.framebufferStencilSampleCounts;
+    vk::SampleCountFlags GetDepthSampleCounts() const noexcept {
+        return static_cast<vk::SampleCountFlags>(caps_.depth_sample_counts);
     }
-    vk::SampleCountFlags GetColorSampleCounts() const {
-        return properties.limits.framebufferColorSampleCounts;
+    vk::SampleCountFlags GetColorSampleCounts() const noexcept {
+        return static_cast<vk::SampleCountFlags>(caps_.color_sample_counts);
     }
     const vk::PhysicalDeviceMemoryProperties& GetMemoryProperties() const noexcept {
-        return memory_properties;
+        return memory_properties_;
     }
     const vk::PhysicalDeviceVulkan12Properties& GetVk12Properties() const noexcept {
-        return vk12_props;
+        return vk12_props_;
     }
 
     // Core features.
-    bool IsStorageImageWriteWithoutFormatEnabled() const {
-        return features.shaderStorageImageWriteWithoutFormat;
+    bool IsStorageImageWriteWithoutFormatEnabled() const noexcept {
+        return HasFeat(BINE_VK_FEAT_STORAGE_IMAGE_WRITE_WITHOUT_FMT);
     }
-    bool IsAnisotropicFilteringSupported() const {
-        return features.samplerAnisotropy;
+    bool IsAnisotropicFilteringSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SAMPLER_ANISOTROPY);
     }
-    bool IsDepthBoundsSupported() const {
-        return features.depthBounds;
+    bool IsDepthBoundsSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_DEPTH_BOUNDS);
     }
-    bool IsShaderInt16Supported() const {
-        return features.shaderInt16;
+    bool IsShaderInt16Supported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHADER_INT16);
     }
-    bool IsShaderInt64Supported() const {
-        return features.shaderInt64;
+    bool IsShaderInt64Supported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHADER_INT64);
     }
-    bool IsShaderFloat64Supported() const {
-        return features.shaderFloat64;
+    bool IsShaderFloat64Supported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHADER_FLOAT64);
     }
-    /// VK_EXT_descriptor_indexing enabled for the v2 bindless set (BB_V2_BINDLESS).
-    bool SupportsBindless() const {
-        return bindless;
+    bool SupportsBindless() const noexcept {
+        return HasFeat(BINE_VK_FEAT_BINDLESS);
     }
-    /// VK_KHR_buffer_device_address enabled for the v2 per-draw table (BB_V2_TABLE).
-    bool SupportsBufferDeviceAddress() const {
-        return vk12_features.bufferDeviceAddress;
+    bool SupportsBufferDeviceAddress() const noexcept {
+        return HasFeat(BINE_VK_FEAT_BUFFER_DEVICE_ADDRESS);
     }
-    /// shaderDrawParameters (Vulkan 1.1) enabled: a v2 table module may read gl_DrawID.
-    bool SupportsShaderDrawParameters() const {
-        return vk11_features.shaderDrawParameters;
+    bool SupportsShaderDrawParameters() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHADER_DRAW_PARAMETERS);
     }
-    bool IsOcclusionQueryPrecise() const {
-        return features.occlusionQueryPrecise;
+    bool IsOcclusionQueryPrecise() const noexcept {
+        return HasFeat(BINE_VK_FEAT_OCCLUSION_QUERY_PRECISE);
     }
-    bool IsInheritedQueriesSupported() const {
-        return features.inheritedQueries;
+    bool IsInheritedQueriesSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_INHERITED_QUERIES);
     }
-    bool IsGeometryStageSupported() const {
-        return features.geometryShader;
+    bool IsGeometryStageSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_GEOMETRY_SHADER);
     }
-    bool IsTessellationSupported() const {
-        return features.tessellationShader;
+    bool IsTessellationSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_TESSELLATION_SHADER);
     }
-    bool IsLogicOpSupported() const {
-        return features.logicOp;
+    bool IsLogicOpSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_LOGIC_OP);
     }
-    bool IsShaderFloat16Supported() const {
-        return vk12_features.shaderFloat16;
+    bool IsShaderFloat16Supported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHADER_FLOAT16);
     }
-    /// Low latency (NVIDIA Reflex): VK_NV_low_latency2 with VK_KHR_present_id are enabled.
-    bool HasLowLatency() const {
-        return ext.low_latency2;
+    bool HasLowLatency() const noexcept {
+        return HasExt(BINE_VK_EXT_LOW_LATENCY2);
     }
-    /// Low latency (AMD Anti-Lag 2): VK_AMD_anti_lag is enabled (not with VK_NV_low_latency2).
-    bool HasAntiLag() const {
-        return ext.anti_lag;
+    bool HasAntiLag() const noexcept {
+        return HasExt(BINE_VK_EXT_ANTI_LAG);
     }
-    /// Buffers can be given the device address they had in an earlier session (the object motion
-    /// buffers: shaders embedding their addresses stay the same, and cached, across sessions).
-    bool HasBufferAddressReplay() const {
-        return vk12_features.bufferDeviceAddressCaptureReplay;
+    bool HasBufferAddressReplay() const noexcept {
+        return HasFeat(BINE_VK_FEAT_BUFFER_ADDRESS_REPLAY);
     }
-    bool HasPresentId() const {
-        return ext.present_id;
+    bool HasPresentId() const noexcept {
+        return HasExt(BINE_VK_EXT_PRESENT_ID);
     }
-    bool IsShaderFloat16Enabled() const {
-        return vk12_features.shaderFloat16;
+    bool IsShaderFloat16Enabled() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHADER_FLOAT16);
     }
-    bool IsShaderInt8Supported() const {
-        return vk12_features.shaderInt8;
+    bool IsShaderInt8Supported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHADER_INT8);
     }
-    bool IsBufferInt64AtomicsSupported() const {
-        return vk12_features.shaderBufferInt64Atomics;
+    bool IsBufferInt64AtomicsSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_BUFFER_INT64_ATOMICS);
     }
-    bool IsSharedInt64AtomicsSupported() const {
-        return vk12_features.shaderSharedInt64Atomics;
+    bool IsSharedInt64AtomicsSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SHARED_INT64_ATOMICS);
     }
-    bool IsSubgroupSizeControlEnabled() const {
-        return vk13_features.subgroupSizeControl;
+    bool IsSubgroupSizeControlEnabled() const noexcept {
+        return HasFeat(BINE_VK_FEAT_SUBGROUP_SIZE_CONTROL);
     }
-    bool IsSubgroupSize32Supported(vk::ShaderStageFlagBits bine_stage) const {
+    bool IsSubgroupSize32Supported(vk::ShaderStageFlagBits bine_stage) const noexcept {
         return SupportsForcedSubgroupLanes(32u, bine_stage);
     }
-    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits bine_stage) const {
+    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits bine_stage) const noexcept {
         return SupportsForcedSubgroupLanes(64u, bine_stage);
     }
-    /// BB_EMULATE_NV_LIMITS: the device is treated as NVIDIA's (see vulkan/nv_emulation.h).
-    bool EmulatesNvidiaLimits() const {
-        return emulates_nv_limits;
+    bool EmulatesNvidiaLimits() const noexcept {
+        return HasFeat(BINE_VK_FEAT_EMULATES_NV_LIMITS);
     }
-    /// Stage bit names of VkPhysicalDeviceSubgroupSizeControlProperties::
-    /// requiredSubgroupSizeStages, for the startup line of the emulation.
     std::string RequiredSubgroupStagesString() const;
 
-    /// True when both robustBufferAccess2 and nullDescriptor are enabled on the device (false
-    /// with BB_ROBUSTNESS=0); set-0 VK_NULL_HANDLE storage-buffer binding relies on this.
     [[nodiscard]] bool IsRobustBufferAccess2Enabled() const noexcept {
-        return robust_buffer_access2;
+        return HasFeat(BINE_VK_FEAT_ROBUST_BUFFER_ACCESS2);
     }
-
-    /// True when the Vulkan instance was created with validation layers enabled.
     [[nodiscard]] bool IsValidationEnabled() const noexcept {
-        return validation_enabled;
+        return HasFeat(BINE_VK_FEAT_VALIDATION_ENABLED);
     }
-
-    /// VK_EXT_dynamic_rendering_unused_attachments enabled on the device.
     [[nodiscard]] bool HasDynamicRenderingUnusedAttachments() const noexcept {
-        return ext.dynamic_rendering_unused_attachments;
+        return HasExt(BINE_VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACH);
     }
 
     // Extensions.
-    bool IsMaintenance8Supported() const {
-        return ext.maintenance_8;
+    bool IsMaintenance8Supported() const noexcept {
+        return HasExt(BINE_VK_EXT_MAINTENANCE_8);
     }
-    bool IsDeviceFaultSupported() const {
-        return ext.device_fault;
+    bool IsDeviceFaultSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DEVICE_FAULT);
     }
-    bool IsBufferMarkerSupported() const {
-        return ext.buffer_marker;
+    bool IsBufferMarkerSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_BUFFER_MARKER);
     }
     [[nodiscard]] bool IsBufferMarker2Supported() const noexcept {
-        return buffer_marker_2;
+        return HasFeat(BINE_VK_FEAT_BUFFER_MARKER_2);
     }
-    bool IsAttachmentFeedbackLoopLayoutSupported() const {
-        return ext.feedback_loop;
+    bool IsAttachmentFeedbackLoopLayoutSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_FEEDBACK_LOOP);
     }
-    bool IsCustomBorderColorSupported() const {
-        return ext.custom_border_color;
+    bool IsCustomBorderColorSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_CUSTOM_BORDER_COLOR);
     }
-    bool IsShaderStencilExportSupported() const {
-        return ext.stencil_export;
+    bool IsShaderStencilExportSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_STENCIL_EXPORT);
     }
-    bool IsDepthClipControlSupported() const {
-        return ext.depth_clip_control;
+    bool IsDepthClipControlSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DEPTH_CLIP_CONTROL);
     }
-    bool IsDepthClipEnableSupported() const {
-        return ext.depth_clip_enable;
+    bool IsDepthClipEnableSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DEPTH_CLIP_ENABLE);
     }
-    bool IsDepthRangeUnrestrictedSupported() const {
-        return ext.depth_range_unrestricted;
+    bool IsDepthRangeUnrestrictedSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DEPTH_RANGE_UNRESTRICTED);
     }
-    bool IsExtendedDynamicState3Supported() const {
-        return ext.dynamic_state_3;
+    bool IsExtendedDynamicState3Supported() const noexcept {
+        return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3);
     }
-    bool IsDynamicColorWriteMaskSupported() const {
-        return ext.dynamic_state_3 && dynamic_color_write_mask;
+    bool IsDynamicColorWriteMaskSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3) &&
+               HasFeat(BINE_VK_FEAT_DYNAMIC_COLOR_WRITE_MASK);
     }
-    bool IsDynamicDepthClipEnableSupported() const {
-        return ext.dynamic_state_3 && dynamic_depth_clip_enable && ext.depth_clip_enable;
+    bool IsDynamicDepthClipEnableSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3) &&
+               HasFeat(BINE_VK_FEAT_DYNAMIC_DEPTH_CLIP_ENABLE) &&
+               HasExt(BINE_VK_EXT_DEPTH_CLIP_ENABLE);
     }
-    bool IsDynamicDepthClipNegativeOneToOneSupported() const {
-        return ext.dynamic_state_3 && dynamic_depth_clip_negative_one_to_one &&
-               ext.depth_clip_control;
+    bool IsDynamicDepthClipNegativeOneToOneSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3) &&
+               HasFeat(BINE_VK_FEAT_DYNAMIC_DEPTH_CLIP_NEG_ONE_ONE) &&
+               HasExt(BINE_VK_EXT_DEPTH_CLIP_CONTROL);
     }
-    bool IsDynamicDepthClampEnableSupported() const {
-        return ext.dynamic_state_3 && dynamic_depth_clamp_enable;
+    bool IsDynamicDepthClampEnableSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3) &&
+               HasFeat(BINE_VK_FEAT_DYNAMIC_DEPTH_CLAMP_ENABLE);
     }
-    /// VK_KHR_maintenance7: one dynamic-rendering instance may carry inline commands and
-    /// executeCommands together, so a game's recorded secondary joins an open pass instead of
-    /// forcing a pass break.
     bool HasMaintenance7() const noexcept {
-        return ext.maintenance_7;
+        return HasExt(BINE_VK_EXT_MAINTENANCE_7);
     }
-    bool IsVertexInputDynamicState() const {
-        return ext.vertex_input_dynamic_state;
+    bool IsVertexInputDynamicState() const noexcept {
+        return HasExt(BINE_VK_EXT_VERTEX_INPUT_DYNAMIC_STATE);
     }
     bool IsGraphicsPipelineLibrarySupported() const noexcept {
-        return ext.graphics_pipeline_library;
+        return HasExt(BINE_VK_EXT_GRAPHICS_PIPELINE_LIBRARY);
     }
     bool IsGplFastLinkingSupported() const noexcept {
-        return ext.graphics_pipeline_library && gpl_fast_linking;
+        return HasExt(BINE_VK_EXT_GRAPHICS_PIPELINE_LIBRARY) &&
+               HasFeat(BINE_VK_FEAT_GPL_FAST_LINKING);
     }
     bool IsGplIndependentInterpolationSupported() const noexcept {
-        return ext.graphics_pipeline_library && gpl_independent_interpolation;
+        return HasExt(BINE_VK_EXT_GRAPHICS_PIPELINE_LIBRARY) &&
+               HasFeat(BINE_VK_FEAT_GPL_INDEPENDENT_INTERPOLATION);
     }
-    bool IsMultiDrawSupported() const {
-        return ext.multi_draw;
+    bool IsMultiDrawSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_MULTI_DRAW);
     }
-    u32 MaxMultiDrawCount() const {
-        return max_multi_draw_count;
+    u32 MaxMultiDrawCount() const noexcept {
+        return caps_.max_multi_draw_count;
     }
-    bool IsFragmentShaderBarycentricSupported() const {
-        return ext.barycentric;
+    bool IsFragmentShaderBarycentricSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_BARYCENTRIC);
     }
-    bool IsAmdShaderExplicitVertexParameterSupported() const {
-        return ext.explicit_vertex_parameter;
+    bool IsAmdShaderExplicitVertexParameterSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_EXPLICIT_VERTEX_PARAMETER);
     }
-    bool IsListRestartSupported() const {
-        return ext.list_restart && list_restart;
+    bool IsListRestartSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_LIST_RESTART) && HasFeat(BINE_VK_FEAT_LIST_RESTART);
     }
-    bool IsPatchListRestartSupported() const {
-        return ext.list_restart && patch_list_restart;
+    bool IsPatchListRestartSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_LIST_RESTART) && HasFeat(BINE_VK_FEAT_PATCH_LIST_RESTART);
     }
-    bool IsProvokingVertexSupported() const {
-        return ext.provoking_vertex;
+    bool IsProvokingVertexSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_PROVOKING_VERTEX);
     }
-    bool IsImageLoadStoreLodSupported() const {
-        return ext.image_load_store_lod;
+    bool IsImageLoadStoreLodSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_IMAGE_LOAD_STORE_LOD);
     }
-    bool IsAmdGcnShaderSupported() const {
-        return ext.amd_gcn_shader;
+    bool IsAmdGcnShaderSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_AMD_GCN_SHADER);
     }
-    bool IsAmdShaderTrinaryMinMaxSupported() const {
-        return ext.trinary_minmax;
+    bool IsAmdShaderTrinaryMinMaxSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_TRINARY_MINMAX);
     }
-    bool IsShaderAtomicFloatBuffer32MinMaxSupported() const {
-        return ext.atomic_float2 && atomic_float_buffer_minmax;
+    bool IsShaderAtomicFloatBuffer32MinMaxSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_ATOMIC_FLOAT2) &&
+               HasFeat(BINE_VK_FEAT_ATOMIC_FLOAT_BUFFER_MINMAX);
     }
-    bool IsShaderAtomicFloatImage32MinMaxSupported() const {
-        return ext.atomic_float2 && atomic_float_image_minmax;
+    bool IsShaderAtomicFloatImage32MinMaxSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_ATOMIC_FLOAT2) &&
+               HasFeat(BINE_VK_FEAT_ATOMIC_FLOAT_IMAGE_MINMAX);
     }
-    bool IsWorkgroupMemoryExplicitLayoutSupported() const {
-        return ext.workgroup_layout && workgroup_layout_16bit;
+    bool IsWorkgroupMemoryExplicitLayoutSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_WORKGROUP_LAYOUT) &&
+               HasFeat(BINE_VK_FEAT_WORKGROUP_LAYOUT_16BIT);
     }
-    bool IsMixedDepthSamplesSupported() const {
-        return ext.nv_mixed_samples || ext.amd_mixed_samples;
+    bool IsMixedDepthSamplesSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_NV_MIXED_SAMPLES) || HasExt(BINE_VK_EXT_AMD_MIXED_SAMPLES);
     }
-    bool IsMixedAnySamplesSupported() const {
-        return ext.amd_mixed_samples;
+    bool IsMixedAnySamplesSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_AMD_MIXED_SAMPLES);
     }
-    bool Is2dViewOf3dSupported() const {
-        return ext.view_2d_of_3d && view_2d_of_3d;
+    bool Is2dViewOf3dSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_VIEW_2D_OF_3D) && HasFeat(BINE_VK_FEAT_VIEW_2D_OF_3D);
     }
-    bool IsImageViewMinLodSupported() const {
-        return ext.image_view_min_lod;
+    bool IsImageViewMinLodSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_IMAGE_VIEW_MIN_LOD);
     }
-    bool IsBlockTexelViewSupported() const {
-        return block_texel_view;
+    bool IsBlockTexelViewSupported() const noexcept {
+        return HasFeat(BINE_VK_FEAT_BLOCK_TEXEL_VIEW);
     }
-    bool IsShaderSubgroupClockSupported() const {
-        return ext.shader_clock && subgroup_clock;
+    bool IsShaderSubgroupClockSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_SHADER_CLOCK) && HasFeat(BINE_VK_FEAT_SUBGROUP_CLOCK);
     }
-    /// Guest memory can be exported as a dma-buf (BbGuestMemory).
-    bool IsGuestMemoryExportSupported() const {
-        return ext.memory_fd && ext.dma_buf;
+    bool IsGuestMemoryExportSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_MEMORY_FD) && HasExt(BINE_VK_EXT_DMA_BUF);
     }
-    /// Host memory can be imported (VK_EXT_external_memory_host; BbGuestMemory).
-    bool IsHostMemoryImportSupported() const {
-        return ext.memory_host;
+    bool IsHostMemoryImportSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_MEMORY_HOST);
     }
-    /// BB_GUEST_UNCACHED=1 (AMD, diagnostic): the GPU reads the game's memory past its caches
-    /// (VK_AMD_device_coherent_memory), as NVIDIA reads imported host memory.
-    bool IsGuestUncached() const {
-        return ext.guest_uncached;
+    bool IsGuestUncached() const noexcept {
+        return HasExt(BINE_VK_EXT_GUEST_UNCACHED);
     }
 
     // Upscalers.
-    /// FSR 4 v07 INT8/DOT4: Float16, Int8, Int16, int8 dot products, linear compute derivatives,
-    /// extended storage image formats.
-    bool IsFsr4Int8Supported() const {
-        const bool scalar_types =
-            vk12_features.shaderFloat16 && vk12_features.shaderInt8 && features.shaderInt16;
-        const bool dot_and_storage =
-            vk13_features.shaderIntegerDotProduct && features.shaderStorageImageExtendedFormats;
-        return scalar_types && dot_and_storage && ext.compute_derivatives && derivatives_linear;
+    bool IsFsr4Int8Supported() const noexcept {
+        constexpr u64 kReqFeats = BINE_VK_FEAT_SHADER_FLOAT16 | BINE_VK_FEAT_SHADER_INT8 |
+                                  BINE_VK_FEAT_SHADER_INT16 |
+                                  BINE_VK_FEAT_SHADER_INTEGER_DOT_PRODUCT |
+                                  BINE_VK_FEAT_STORAGE_IMAGE_EXTENDED_FORMATS |
+                                  BINE_VK_FEAT_DERIVATIVES_LINEAR;
+        return (caps_.core_feature_flags & kReqFeats) == kReqFeats &&
+               HasExt(BINE_VK_EXT_COMPUTE_DERIVATIVES);
     }
-    bool IsFsr411Supported() const {
-        return IsFsr4Int8Supported() && ext.mixed_float_dot;
+    bool IsFsr411Supported() const noexcept {
+        return IsFsr4Int8Supported() && HasExt(BINE_VK_EXT_MIXED_FLOAT_DOT);
     }
-    bool IsFsr411MatrixSupported() const {
-        const bool coop_ok = ext.cooperative_matrix && vk12_features.vulkanMemoryModel;
-        const bool subgroup_ok = vk13_features.subgroupSizeControl &&
-                                 vk13_features.computeFullSubgroups &&
-                                 vk12_features.storageBuffer8BitAccess;
-        return IsFsr411Supported() && coop_ok && subgroup_ok;
+    bool IsFsr411MatrixSupported() const noexcept {
+        constexpr u64 kMatFeats = BINE_VK_FEAT_VULKAN_MEMORY_MODEL |
+                                  BINE_VK_FEAT_SUBGROUP_SIZE_CONTROL |
+                                  BINE_VK_FEAT_COMPUTE_FULL_SUBGROUPS |
+                                  BINE_VK_FEAT_STORAGE_BUFFER_8BIT;
+        return IsFsr411Supported() && HasExt(BINE_VK_EXT_COOPERATIVE_MATRIX) &&
+               (caps_.core_feature_flags & kMatFeats) == kMatFeats;
     }
-    /// FSR 4.1.1's FP8 matrix variant (RDNA4).
-    bool IsFsr411Fp8Supported() const {
-        return IsFsr411MatrixSupported() && ext.float8;
+    bool IsFsr411Fp8Supported() const noexcept {
+        return IsFsr411MatrixSupported() && HasExt(BINE_VK_EXT_FLOAT8);
     }
-    /// FP8 cooperative matrices (RDNA4): AMD's own FP8 FSR 4 model (upscaler fsr_amd).
-    bool IsFloat8MatrixSupported() const {
-        return ext.float8;
+    bool IsFloat8MatrixSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_FLOAT8);
     }
 
     // Memory.
-    bool CanReportMemoryUsage() const {
-        return ext.memory_budget;
+    bool CanReportMemoryUsage() const noexcept {
+        return HasExt(BINE_VK_EXT_MEMORY_BUDGET);
     }
-    /// Bytes in use in the heaps the port counts (device local; all on integrated GPUs).
-    [[nodiscard]] u64 GetDeviceMemoryUsage() const;
-    /// The driver's current budget of those heaps (other processes' use taken out).
-    [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const;
-    /// What the port plans to use at most (taken at startup).
-    [[nodiscard]] u64 GetTotalMemoryBudget() const {
-        return total_memory_budget;
+    [[nodiscard]] u64 GetDeviceMemoryUsage() const {
+        return api_->instance_get_device_memory_usage(handle_);
+    }
+    [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const {
+        return api_->instance_get_device_memory_budget_now(handle_);
+    }
+    [[nodiscard]] u64 GetTotalMemoryBudget() const noexcept {
+        return caps_.total_memory_budget;
     }
 
     // Formats.
-    /// `bine_format`, or a stand-in with the features when it lacks them.
     [[nodiscard]] vk::Format GetSupportedFormat(vk::Format bine_format,
-                                                vk::FormatFeatureFlags2 bine_flags) const;
-    /// True when the device offers `bine_flags` on `bine_format`.
-    [[nodiscard]] bool IsFormatSupported(vk::Format bine_format, vk::FormatFeatureFlags2 bine_flags) const;
-    /// vkGetPhysicalDeviceImageFormatProperties2 by its arguments: the driver call does not
-    /// return quickly and a format's answer does not change, while an image of one is made for
-    /// every guest surface (textures/image.cpp).
+                                                vk::FormatFeatureFlags2 bine_flags) const {
+        if (IsFormatSupported(bine_format, bine_flags)) [[likely]] {
+            return bine_format;
+        }
+        return static_cast<vk::Format>(api_->instance_get_supported_format(
+            handle_, static_cast<uint32_t>(bine_format),
+            static_cast<uint64_t>(static_cast<VkFormatFeatureFlags2>(bine_flags))));
+    }
+    [[nodiscard]] bool IsFormatSupported(vk::Format bine_format,
+                                         vk::FormatFeatureFlags2 bine_flags) const {
+        if (bine_format == vk::Format::eUndefined) {
+            return true;
+        }
+        const u32 idx = static_cast<u32>(bine_format);
+        if (idx < kFastFormatCount &&
+            ((fast_format_valid_[idx >> 6] & (1ull << (idx & 63u))) != 0ull)) [[likely]] {
+            const u64 req = static_cast<u64>(static_cast<VkFormatFeatureFlags2>(bine_flags));
+            return (fast_format_features_[idx] & req) == req;
+        }
+        return api_->instance_is_format_supported(
+                   handle_, idx,
+                   static_cast<uint64_t>(static_cast<VkFormatFeatureFlags2>(bine_flags))) != 0;
+    }
     [[nodiscard]] vk::ResultValue<vk::ImageFormatProperties2> GetImageFormatProperties(
-        vk::Format bine_format, vk::ImageType bine_type, vk::ImageTiling bine_tiling, vk::ImageUsageFlags bine_usage,
-        vk::ImageCreateFlags bine_flags) const;
+        vk::Format bine_format, vk::ImageType bine_type, vk::ImageTiling bine_tiling,
+        vk::ImageUsageFlags bine_usage, vk::ImageCreateFlags bine_flags) const;
 
 private:
-    bool SupportsForcedSubgroupLanes(u32 lanes, vk::ShaderStageFlagBits stage) const noexcept {
-        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= lanes &&
-               vk13_props.maxSubgroupSize >= lanes &&
-               static_cast<bool>(vk13_props.requiredSubgroupSizeStages & stage);
+    static constexpr u32 kFastFormatCount = 256u;
+
+    Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex,
+             bool bine_validation);
+
+    [[nodiscard]] bool HasFeat(u64 bit) const noexcept {
+        return (caps_.core_feature_flags & bit) != 0ull;
     }
-    struct ImageFormatKey {
-        vk::Format format;
-        vk::ImageType type;
-        vk::ImageTiling tiling;
-        vk::ImageUsageFlags usage;
-        vk::ImageCreateFlags flags;
-        bool operator==(const ImageFormatKey&) const = default;
-    };
-    struct ImageFormatKeyHash {
-        std::size_t operator()(const ImageFormatKey& key) const noexcept {
-            u64 acc = 0xcbf29ce484222325ull;
-            const auto feed = [&acc](u32 part) noexcept {
-                acc ^= static_cast<u64>(part);
-                acc *= 0x100000001b3ull;
-            };
-            feed(static_cast<u32>(key.format));
-            feed(static_cast<u32>(key.type));
-            feed(static_cast<u32>(key.tiling));
-            feed(static_cast<u32>(static_cast<VkImageUsageFlags>(key.usage)));
-            feed(static_cast<u32>(static_cast<VkImageCreateFlags>(key.flags)));
-            return static_cast<std::size_t>(acc ^ (acc >> 32));
-        }
-    };
-    struct ImageFormatValue {
-        vk::Result result;
-        vk::ImageFormatProperties properties;
-    };
+    [[nodiscard]] bool HasExt(u64 bit) const noexcept {
+        return (caps_.ext_flags & bit) != 0ull;
+    }
+    [[nodiscard]] bool SupportsForcedSubgroupLanes(
+        u32 lanes, vk::ShaderStageFlagBits stage) const noexcept {
+        const u32 bit = static_cast<u32>(static_cast<VkShaderStageFlagBits>(stage));
+        return HasFeat(BINE_VK_FEAT_SUBGROUP_SIZE_CONTROL) && caps_.min_subgroup_size <= lanes &&
+               caps_.max_subgroup_size >= lanes &&
+               (caps_.required_subgroup_size_stages & bit) != 0u;
+    }
 
-    Instance(const Frontend::WindowSystemInfo& bine_windowInfo, s32 bine_deviceIndex, bool bine_validation);
-    void PickPhysicalDevice(s32 bine_deviceIndex);
-    void ReadProperties();
-    void CreateDevice();
-    void CreateAllocator();
-    void ComputeMemoryBudget();
-    void ReadFormats();
-    vk::FormatFeatureFlags2 FormatFeatures(vk::Format bine_format) const;
-
-    /// Extensions enabled on the device.
-    struct Extensions {
-        bool maintenance_5, maintenance_7, maintenance_8, buffer_marker, feedback_loop,
-            depth_range_unrestricted,
-            dynamic_state_3, custom_border_color, depth_clip_control, depth_clip_enable,
-            vertex_input_dynamic_state, list_restart, explicit_vertex_parameter, barycentric,
-            provoking_vertex, stencil_export, image_load_store_lod, amd_gcn_shader,
-            trinary_minmax, nv_mixed_samples, amd_mixed_samples, atomic_float, atomic_float2,
-            workgroup_layout, view_2d_of_3d, image_view_min_lod, memory_budget, memory_fd,
-            dma_buf, memory_host, compute_derivatives, mixed_float_dot, cooperative_matrix,
-            float8, shader_clock, guest_uncached, present_id, low_latency2, anti_lag,
-            device_fault, multi_draw, dynamic_rendering_unused_attachments,
-            graphics_pipeline_library;
-    };
-
-    vk::UniqueInstance instance;
-    vk::UniqueDebugUtilsMessengerEXT debug_callback;
-    vk::PhysicalDevice physical_device;
-    vk::UniqueDevice device;
-    VmaAllocator allocator{};
-    vk::Queue async_compute_queue;
-    vk::Queue readback_queue;
-    vk::Queue graphics_queue;
-    u32 compute_family = NoFamily;
-    u32 readback_family = NoFamily;
-    u32 graphics_family = 0;
-    mutable std::mutex async_compute_mutex;
-
-    vk::DriverId driver_id{};
-    u32 subgroup_size = 0;
-    bool emulates_nv_limits = false;
-    u32 max_push_descriptors = 0;
-    u32 max_multi_draw_count = 0;
-    vk::PhysicalDeviceVulkan13Properties vk13_props;
-    vk::PhysicalDeviceVulkan12Properties vk12_props;
-    vk::PhysicalDeviceVulkan11Properties vk11_props;
-    vk::PhysicalDeviceMemoryProperties memory_properties;
-    vk::PhysicalDeviceProperties properties;
-    vk::PhysicalDeviceVulkan13Features vk13_features;
-    vk::PhysicalDeviceVulkan12Features vk12_features;
-    vk::PhysicalDeviceVulkan11Features vk11_features;
-    vk::PhysicalDeviceFeatures features;
-    Extensions ext{};
-    // Features of extensions the renderer checks one by one.
-    bool bindless = false;
-    bool block_texel_view = false;
-    bool list_restart = false;
-    bool patch_list_restart = false;
-    bool view_2d_of_3d = false;
-    bool subgroup_clock = false;
-    bool derivatives_linear = false;
-    bool robust_buffer_access2 = false;
-    bool workgroup_layout_16bit = false;
-    bool atomic_float_buffer_minmax = false;
-    bool atomic_float_image_minmax = false;
-    bool dynamic_color_write_mask = false;
-    bool dynamic_depth_clip_enable = false;
-    bool dynamic_depth_clamp_enable = false;
-    bool dynamic_depth_clip_negative_one_to_one = false;
-    bool validation_enabled = false;
-    bool gpl_fast_linking = false;
-    bool gpl_independent_interpolation = false;
-    bool buffer_marker_2 = false;
-
-    std::vector<u32> counted_heaps; ///< the heaps of the usage and budget figures
-    u64 total_memory_budget = 0;
-    mutable std::mutex image_format_mutex;
-    std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
-    std::vector<std::string> available_extensions;
-    mutable std::unordered_map<ImageFormatKey, ImageFormatValue, ImageFormatKeyHash>
-        image_format_cache;
+    const BineGpuVulkanApi* api_{nullptr};
+    BineVkInstanceHandle handle_{nullptr};
+    BineVkDeviceCaps caps_{};
+    vk::PhysicalDeviceProperties properties_{};
+    vk::PhysicalDeviceMemoryProperties memory_properties_{};
+    vk::PhysicalDeviceVulkan12Properties vk12_props_{};
+    std::array<u64, kFastFormatCount> fast_format_features_{};
+    std::array<u64, kFastFormatCount / 64u> fast_format_valid_{};
+    mutable AsyncComputeLock async_compute_lock_{};
 };
 
-/// Memory statistics: device-local VMA blocks and the allocations in them (the difference is
-/// free space VMA keeps).
 void VmaDeviceUsage(u64& bine_blockBytes, u64& bine_allocationBytes);
-void VmaDeviceBudget(u64& bine_usageBytes, u64& bine_budgetBytes); ///< the driver's VRAM usage, budget
+void VmaDeviceBudget(u64& bine_usageBytes, u64& bine_budgetBytes);
 
 } // namespace Vulkan
