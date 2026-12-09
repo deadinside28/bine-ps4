@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include <bine/gpu_resources_abi.h>
+
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
@@ -1743,7 +1745,15 @@ void PopulateCoreApiTables(BineCoreApi& api) {
     g_coherence_ops.chunk_limit = BbMem::ChunkEpoch::Limit;
     g_coherence_ops.chunk_epoch_table =
         reinterpret_cast<const volatile uint32_t* const*>(&BbMem::ChunkEpoch::table);
-    g_coherence_ops.cpu_change_epoch = reinterpret_cast<const volatile uint64_t*>(&BbMem::cpu_change_epoch);
+    if (const BineGpuResourcesApi* res_api = bine_gpu_resources_get_api();
+        bine_gpu_resources_api_usable(res_api) != 0 && res_api->chunk_epoch_get_shared != nullptr) {
+        if (BineGpuChunkEpochSharedState* sh = res_api->chunk_epoch_get_shared()) {
+            BbMem::BindSharedCpuChangeEpoch(
+                reinterpret_cast<std::atomic<u64>*>(&sh->cpu_change_epoch));
+        }
+    }
+    g_coherence_ops.cpu_change_epoch =
+        reinterpret_cast<const volatile uint64_t*>(BbMem::CpuChangeEpochAtomicPtr());
     static int32_t g_chunk_mode = static_cast<int32_t>(BbMem::ChunkEpoch::GetMode());
     g_chunk_mode = static_cast<int32_t>(BbMem::ChunkEpoch::GetMode());
     g_coherence_ops.chunk_epoch_mode = &g_chunk_mode;

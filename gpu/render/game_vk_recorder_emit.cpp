@@ -2691,7 +2691,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         const u64 live_inv_fp = V2Ready::InvalidationEpoch();
         const u64 live_snap_fp = V2Ready::ResolveSnapshot(*g_buffer_cache);
         const u64 live_bgen_fp = V2DirectBindless::CurrentBindlessGen();
-        const u64 live_cpu_fp = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        const u64 live_cpu_fp = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
         const u64 live_gpu_fp = g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0ull;
         if (live_inv_fp == fp.last_direct_inv_epoch &&
             live_snap_fp == fp.last_direct_resolve_snapshot &&
@@ -3103,7 +3103,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             dparams.bindless_gen = V2DirectBindless::CurrentBindlessGen();
             dparams.invalidation_epoch = cur_inv;
             dparams.resolve_snapshot = cur_snapshot;
-            dparams.cpu_change_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+            dparams.cpu_change_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
             dparams.gpu_written_ver =
                 g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0ull;
             dparams.host_ok = direct_bindless_eligible && direct_dst != nullptr;
@@ -3378,7 +3378,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                    : nullptr;
                     const bool tpl_ext_on = sess_tpl_ext;
                     const u64 cur_cpu_epoch =
-                        BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+                        BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
                     const u64 cur_gpu_ver =
                         g_gpu_memory != nullptr ? g_gpu_memory->SourceVersion() : 0ull;
                     const auto diff_ud_mask = [](std::span<const u32> live,

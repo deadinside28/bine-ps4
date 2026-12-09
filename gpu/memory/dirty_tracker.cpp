@@ -55,8 +55,8 @@ BineGpuDirtyTrackerConfig BuildConfig() noexcept {
 
 DirtyTracker::DirtyTracker(PageWatch& watch) : api_{RequireResourcesApi()} {
     const BineGpuDirtyTrackerConfig cfg = BuildConfig();
-    last_readbacks_mode_ = cfg.readbacks_mode;
-    last_hot_pages_ = cfg.hot_pages_enabled;
+    last_readbacks_mode_.store(cfg.readbacks_mode, std::memory_order_relaxed);
+    last_hot_pages_.store(cfg.hot_pages_enabled, std::memory_order_relaxed);
     const int32_t rc = api_->dirty_tracker_create(watch.AbiHandle(), &cfg, &handle_);
     ASSERT_MSG(rc == 0 && handle_ != nullptr, "dirty_tracker_create failed ({})", rc);
 }
@@ -71,9 +71,11 @@ DirtyTracker::~DirtyTracker() {
 void DirtyTracker::RefreshRuntimeSettings() {
     const uint32_t rb = CurrentReadbacksMode();
     const uint32_t hp = CurrentHotPagesEnabled();
-    if (rb != last_readbacks_mode_ || hp != last_hot_pages_) {
-        last_readbacks_mode_ = rb;
-        last_hot_pages_ = hp;
+    const uint32_t prev_rb = last_readbacks_mode_.load(std::memory_order_relaxed);
+    const uint32_t prev_hp = last_hot_pages_.load(std::memory_order_relaxed);
+    if (rb != prev_rb || hp != prev_hp) {
+        last_readbacks_mode_.store(rb, std::memory_order_relaxed);
+        last_hot_pages_.store(hp, std::memory_order_relaxed);
         const BineGpuDirtyTrackerConfig cfg = BuildConfig();
         api_->dirty_tracker_update_config(handle_, &cfg);
     }
@@ -89,7 +91,7 @@ bool DirtyTracker::IsRegionGpuModified(VAddr address, u64 size) {
 
 void DirtyTracker::MarkRegionAsCpuModified(VAddr address, u64 size) {
     RefreshRuntimeSettings();
-    cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
+    BumpCpuChangeEpoch();
     api_->dirty_tracker_change(handle_, address, size, 0, 1);
 }
 
@@ -99,14 +101,14 @@ void DirtyTracker::UnmarkRegionAsGpuModified(VAddr address, u64 size) {
 }
 
 void DirtyTracker::ExtendWriteFault(VAddr window, u64 size) {
-    cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
+    BumpCpuChangeEpoch();
     api_->dirty_tracker_extend_write_fault(handle_, window, size);
 }
 
 void DirtyTracker::InvalidateRaw(VAddr address, u64 size, BineGpuActionFn on_flush,
                                  void* user_data) {
     RefreshRuntimeSettings();
-    cpu_change_epoch.fetch_add(1, std::memory_order_acq_rel);
+    BumpCpuChangeEpoch();
     api_->dirty_tracker_invalidate(handle_, address, size, on_flush, user_data);
 }
 

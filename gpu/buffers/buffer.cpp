@@ -326,8 +326,8 @@ std::pair<u8*, u64> StreamBuffer::Map(u64 size, u64 alignment, bool allow_wait) 
     if (api_->stream_buffer_map(stream_handle_, size, alignment, allow_wait ? 1 : 0, &res) != 0) {
         return {nullptr, 0ull};
     }
+    cached_last_tick_ = res.last_tick;
     cached_lap_ = res.lap;
-    api_->stream_buffer_get_cursors(stream_handle_, &cached_last_tick_, &cached_lap_);
     RecordStreamStats(mem_type, size_bytes, size, res);
     return {res.mapped, res.offset};
 }
@@ -343,9 +343,30 @@ std::optional<u64> StreamBuffer::Reserve(u64 size, u64 alignment, bool allow_wai
         0) {
         return std::nullopt;
     }
-    api_->stream_buffer_get_cursors(stream_handle_, &cached_last_tick_, &cached_lap_);
+    cached_last_tick_ = res.last_tick;
+    cached_lap_ = res.lap;
     RecordStreamStats(mem_type, size_bytes, size, res);
     return res.offset;
+}
+
+void StreamBuffer::Flush(u64 offset, u64 size) {
+    if (mapped_data.empty()) {
+        return;
+    }
+    if (!is_coherent) {
+        if (api_ != nullptr && stream_handle_ != nullptr && api_->stream_buffer_flush != nullptr) {
+            api_->stream_buffer_flush(stream_handle_, offset, size);
+        }
+    } else if (NeedsWriteCombineDrain(true, is_coherent, is_host_cached)) {
+        DrainHostWriteCombine();
+    }
+}
+
+void StreamBuffer::Invalidate(u64 offset, u64 size) {
+    if (!mapped_data.empty() && !is_coherent && api_ != nullptr && stream_handle_ != nullptr &&
+        api_->stream_buffer_invalidate != nullptr) {
+        api_->stream_buffer_invalidate(stream_handle_, offset, size);
+    }
 }
 
 u64 StreamBuffer::LastTick() const noexcept {

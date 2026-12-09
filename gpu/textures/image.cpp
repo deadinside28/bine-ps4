@@ -161,6 +161,16 @@ void RecordBarrierDiagnostics(const ImageInfo& info, bool is_partial, bool was_e
         return;
     }
     last_flush = now;
+    std::printf("BarrierStats (10s, %zu images):\n", entries.size());
+    for (const auto& [k, e] : entries) {
+        (void)k;
+        std::printf("  %s: calls=%llu partial=%llu visited=%llu fills=%llu\n", e.label.c_str(),
+                    static_cast<unsigned long long>(e.calls),
+                    static_cast<unsigned long long>(e.partial),
+                    static_cast<unsigned long long>(e.visited),
+                    static_cast<unsigned long long>(e.fills));
+    }
+    std::fflush(stdout);
     entries.clear();
 }
 
@@ -265,7 +275,9 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info,
                "image allocation failed ({})", rc);
     image = vk::Image{static_cast<VkImage>(st.vk_image)};
     size_bytes = st.size_bytes;
-    BbStats::image_new_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+    if ((st.flags & BINE_GPU_HOST_IMAGE_REUSED) == 0u) {
+        BbStats::image_new_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+    }
     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
 }
 

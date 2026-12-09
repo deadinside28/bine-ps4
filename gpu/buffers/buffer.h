@@ -69,7 +69,7 @@ struct Buffer {
     Buffer(const Vulkan::Instance& bine_instance, u64 bine_sizeBytes, vk::DeviceMemory bine_memory,
            std::string_view bine_debugName);
     explicit Buffer(const BineGpuBufferState& borrowed_state) noexcept;
-    ~Buffer();
+    virtual ~Buffer();
 
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
@@ -99,8 +99,8 @@ struct Buffer {
         return size_bytes;
     }
 
-    void Flush(u64 bine_offset, u64 bine_size);
-    void Invalidate(u64 bine_offset, u64 bine_size);
+    virtual void Flush(u64 bine_offset, u64 bine_size);
+    virtual void Invalidate(u64 bine_offset, u64 bine_size);
 
     std::span<u8> mapped_data{};
     bool is_coherent{};
@@ -123,10 +123,13 @@ protected:
 struct StreamBuffer : public Buffer {
     StreamBuffer(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
                  MemoryType bine_memType, u64 bine_sizeBytes);
-    ~StreamBuffer();
+    ~StreamBuffer() override;
 
     StreamBuffer(const StreamBuffer&) = delete;
     StreamBuffer& operator=(const StreamBuffer&) = delete;
+
+    void Flush(u64 bine_offset, u64 bine_size) override;
+    void Invalidate(u64 bine_offset, u64 bine_size) override;
 
     std::pair<u8*, u64> Map(u64 bine_size, u64 bine_alignment = 0, bool bine_allowWait = true);
     void Commit();

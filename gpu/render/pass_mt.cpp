@@ -301,7 +301,7 @@ bool PreflightHolds(u64 stored, VAddr address, u64 size, u64 generation) {
         // The worker saw the slice's stamp hold with its range write-trapped (Covers and Trapped),
         // and a lifted trap bumps its chunks: comparing the digest alone is what is left to do.
         const bool holds = (stored & BbMem::ChunkEpoch::GlobalFlag)
-                               ? stored == (BbMem::cpu_change_epoch.load(std::memory_order_acquire) |
+                               ? stored == (BbMem::LoadCpuChangeEpoch(std::memory_order_acquire) |
                                             BbMem::ChunkEpoch::GlobalFlag)
                                : BbMem::ChunkEpoch::Digest(address, size) == stored;
         if (holds) {

@@ -924,7 +924,7 @@ void TestSpanDedupMruFourChunks2000DrawsAndRepeatedDrawSkip() {
 
         // Bump `cpu_change_epoch`: next draw must re-walk (hitting MRU for the 4 unchanged chunks)
         // and re-seed the memo.
-        BbMem::cpu_change_epoch.fetch_add(1ull, std::memory_order_acq_rel);
+        BbMem::BumpCpuChangeEpoch();
         CollectDrawChunksIntoSpan(dedup, summary, pipe, vs_ud, ps_ud, true);
         assert(summary.total_draws == 2001u);
         assert(dedup.skipped_draw_walks == 1999u);

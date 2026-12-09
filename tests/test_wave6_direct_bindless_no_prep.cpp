@@ -594,9 +594,9 @@ void TestBitwiseRowParityAndActivePrefix() {
     // Modify guest SRT table in place and bump ChunkEpoch + cpu_change_epoch: cache must detect!
     std::memcpy(reinterpret_cast<void*>(srt_a + 32u), sharp_b, sizeof(sharp_b));
     BbMem::ChunkEpoch::Init();
-    BbMem::cpu_change_epoch.fetch_add(1ull, std::memory_order_acq_rel);
+    BbMem::BumpCpuChangeEpoch();
     BbMem::ChunkEpoch::Bump(srt_a + 32u, 16u);
-    params.cpu_change_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire) + 1ull;
+    params.cpu_change_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire) + 1ull;
     params.arena_slot = 6u;
     DirectEmitResult srt_mod_res{};
     Expect(TryEmitDirectBindlessRow(cache, params, dst_row, &srt_mod_res),

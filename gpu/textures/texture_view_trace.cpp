@@ -87,7 +87,7 @@ Lookup LookupView(u64 bine_view) noexcept {
     }
     BineGpuViewTraceLookup abi_lk{};
     bine_gpu_view_trace_lookup_init(&abi_lk);
-    if (EnsureTraceApi()->view_trace_lookup(bine_view, &abi_lk) == 0 || abi_lk.known == 0u) {
+    if (EnsureTraceApi()->view_trace_lookup(bine_view, &abi_lk) != 0 || abi_lk.known == 0u) {
         return out;
     }
     out.info.view = abi_lk.info.view;

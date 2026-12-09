@@ -73,10 +73,6 @@ typedef struct BineGpuImageView_T *BineGpuImageViewHandle;
 typedef struct BineGpuSampler_T *BineGpuSamplerHandle;
 typedef struct BineGpuBlitter_T *BineGpuBlitterHandle;
 typedef struct BineGpuComputeTiler_T *BineGpuComputeTilerHandle;
-typedef struct BineGpuImageRegistry_T *BineGpuImageRegistryHandle;
-typedef struct BineGpuRangeGen_T *BineGpuRangeGenHandle;
-typedef struct BineGpuImageContentCell_T *BineGpuImageContentCellHandle;
-typedef struct BineGpuImageContentTxn_T *BineGpuImageContentTxnHandle;
 
 /* --- Enumerations ----------------------------------------------------------------------------- */
 
@@ -182,10 +178,11 @@ typedef struct BineGpuChunkEpochOps {
     uint32_t abi_version;
     BINE_PTR_FIELD(void *, user_data);
     BINE_PTR_FIELD(BineGpuTrapCoveredFn, is_trapped);
+    BINE_PTR_FIELD(const uint64_t *, guest_submit_stamp);
 } BineGpuChunkEpochOps;
 
-BINE_STATIC_ASSERT(sizeof(BineGpuChunkEpochOps) == 24u,
-                   "BineGpuChunkEpochOps must be 24 bytes");
+BINE_STATIC_ASSERT(sizeof(BineGpuChunkEpochOps) == 32u,
+                   "BineGpuChunkEpochOps must be 32 bytes");
 
 static inline void bine_gpu_chunk_epoch_ops_init(BineGpuChunkEpochOps *out) {
     if (!out) {
@@ -423,10 +420,11 @@ typedef struct BineGpuStreamMapResult {
     uint64_t wait_ns;
     uint32_t waited;
     uint32_t wrapped;
+    uint64_t last_tick;
 } BineGpuStreamMapResult;
 
-BINE_STATIC_ASSERT(sizeof(BineGpuStreamMapResult) == 48u,
-                   "BineGpuStreamMapResult must be 48 bytes");
+BINE_STATIC_ASSERT(sizeof(BineGpuStreamMapResult) == 56u,
+                   "BineGpuStreamMapResult must be 56 bytes");
 
 static inline void bine_gpu_stream_map_result_init(BineGpuStreamMapResult *out) {
     if (!out) {
@@ -551,6 +549,8 @@ static inline void bine_gpu_host_image_config_init(BineGpuHostImageConfig *out) 
     out->array_layers = 1u;
     out->samples = 1u;
 }
+
+#define BINE_GPU_HOST_IMAGE_REUSED (1u << 0)
 
 /* POD mirror cached inline by frontend `HostImage` wrappers for ~0 ns hot-path getters. */
 typedef struct BineGpuHostImageState {
@@ -1050,6 +1050,10 @@ typedef int32_t (*BineGpuStreamBufferTouchFn)(BineGpuStreamBufferHandle stream, 
                                               uint64_t size, uint64_t expected_lap, uint64_t tick);
 typedef void (*BineGpuStreamBufferGetCursorsFn)(BineGpuStreamBufferHandle stream,
                                                 uint64_t *out_last_tick, uint64_t *out_lap);
+typedef void (*BineGpuStreamBufferFlushFn)(BineGpuStreamBufferHandle stream, uint64_t offset,
+                                           uint64_t size);
+typedef void (*BineGpuStreamBufferInvalidateFn)(BineGpuStreamBufferHandle stream, uint64_t offset,
+                                                uint64_t size);
 
 typedef int32_t (*BineGpuFaultBufferCreateFn)(BineVkInstanceHandle instance,
                                               const BineGpuFaultBufferConfig *config,
@@ -1171,7 +1175,7 @@ typedef struct BineGpuResourcesApi {
     uint32_t struct_size;
     uint32_t abi_version;
 
-    /* 1. Memory Coherence (21 entrypoints) */
+    /* 1. Memory Coherence (24 entrypoints) */
     BINE_PTR_FIELD(BineGpuChunkEpochInitFn, chunk_epoch_init);
     BINE_PTR_FIELD(BineGpuChunkEpochGetSharedFn, chunk_epoch_get_shared);
     BINE_PTR_FIELD(BineGpuChunkEpochBumpFn, chunk_epoch_bump);
@@ -1200,7 +1204,7 @@ typedef struct BineGpuResourcesApi {
     BINE_PTR_FIELD(BineGpuWriteTicksNoteFn, write_ticks_note);
     BINE_PTR_FIELD(BineGpuWriteTicksNewestFn, write_ticks_newest);
 
-    /* 2. GPU Buffers (19 entrypoints) */
+    /* 2. GPU Buffers (20 entrypoints) */
     BINE_PTR_FIELD(BineGpuDrainHostWriteCombineFn, drain_host_write_combine);
     BINE_PTR_FIELD(BineGpuBufferCreateFn, buffer_create);
     BINE_PTR_FIELD(BineGpuBufferCreateExternalFn, buffer_create_external);
@@ -1216,13 +1220,15 @@ typedef struct BineGpuResourcesApi {
     BINE_PTR_FIELD(BineGpuStreamBufferReserveFn, stream_buffer_reserve);
     BINE_PTR_FIELD(BineGpuStreamBufferTouchFn, stream_buffer_touch);
     BINE_PTR_FIELD(BineGpuStreamBufferGetCursorsFn, stream_buffer_get_cursors);
+    BINE_PTR_FIELD(BineGpuStreamBufferFlushFn, stream_buffer_flush);
+    BINE_PTR_FIELD(BineGpuStreamBufferInvalidateFn, stream_buffer_invalidate);
 
     BINE_PTR_FIELD(BineGpuFaultBufferCreateFn, fault_buffer_create);
     BINE_PTR_FIELD(BineGpuFaultBufferDestroyFn, fault_buffer_destroy);
     BINE_PTR_FIELD(BineGpuFaultBufferBeginScanFn, fault_buffer_begin_scan);
     BINE_PTR_FIELD(BineGpuFaultBufferCollectSlotFn, fault_buffer_collect_slot);
 
-    /* 3. GPU Textures (46 entrypoints) */
+    /* 3. GPU Textures (48 entrypoints) */
     BINE_PTR_FIELD(BineGpuImageSetPolicyFn, image_set_policy);
     BINE_PTR_FIELD(BineGpuImageTrimRecycledFn, image_trim_recycled);
     BINE_PTR_FIELD(BineGpuImageSparesStartFn, image_spares_start);
@@ -1282,15 +1288,15 @@ typedef struct BineGpuResourcesApi {
     BINE_PTR_FIELD(BineGpuTexReplaceWriteDdsFn, tex_replace_write_dds);
 } BineGpuResourcesApi;
 
-/* 8 + (24 + 18 + 48) * 8 = 8 + 90 * 8 = 728 bytes. */
-BINE_STATIC_ASSERT(sizeof(BineGpuResourcesApi) == 728u,
-                   "BineGpuResourcesApi must be 728 bytes");
+/* 8 + (24 + 20 + 48) * 8 = 8 + 92 * 8 = 744 bytes. */
+BINE_STATIC_ASSERT(sizeof(BineGpuResourcesApi) == 744u,
+                   "BineGpuResourcesApi must be 744 bytes");
 BINE_STATIC_ASSERT(offsetof(BineGpuResourcesApi, drain_host_write_combine) == 200u,
                    "BineGpuResourcesApi::drain_host_write_combine must be at offset 200");
-BINE_STATIC_ASSERT(offsetof(BineGpuResourcesApi, image_set_policy) == 344u,
-                   "BineGpuResourcesApi::image_set_policy must be at offset 344");
-BINE_STATIC_ASSERT(offsetof(BineGpuResourcesApi, tex_replace_write_dds) == 720u,
-                   "BineGpuResourcesApi::tex_replace_write_dds must be at offset 720");
+BINE_STATIC_ASSERT(offsetof(BineGpuResourcesApi, image_set_policy) == 360u,
+                   "BineGpuResourcesApi::image_set_policy must be at offset 360");
+BINE_STATIC_ASSERT(offsetof(BineGpuResourcesApi, tex_replace_write_dds) == 736u,
+                   "BineGpuResourcesApi::tex_replace_write_dds must be at offset 736");
 
 static inline void bine_gpu_resources_api_init(BineGpuResourcesApi *out) {
     if (!out) {

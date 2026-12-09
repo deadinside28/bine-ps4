@@ -89,11 +89,16 @@ Mode GetMode() {
 }
 
 void Init() {
-    if (GetMode() == Mode::Off || table != nullptr) {
-        return;
-    }
 #ifndef BINE_PS4_CHUNK_EPOCH_STANDALONE
     if (const BineGpuResourcesApi* api = ResourcesApi()) {
+        if (api->chunk_epoch_get_shared != nullptr) {
+            if (BineGpuChunkEpochSharedState* sh = api->chunk_epoch_get_shared()) {
+                BindSharedCpuChangeEpoch(reinterpret_cast<std::atomic<u64>*>(&sh->cpu_change_epoch));
+            }
+        }
+        if (GetMode() == Mode::Off || table != nullptr) {
+            return;
+        }
         BineGpuChunkEpochConfig cfg{};
         bine_gpu_chunk_epoch_config_init(&cfg);
         cfg.mode = (GetMode() == Mode::Shadow) ? BINE_GPU_CHUNK_EPOCH_SHADOW
@@ -107,18 +112,25 @@ void Init() {
         ops.is_trapped = [](void*, uint64_t addr, uint64_t sz) -> int32_t {
             return BineHost::TrapCovered(addr, sz);
         };
+        ops.guest_submit_stamp = reinterpret_cast<const uint64_t*>(&BbStats::guest_submit_stamp);
 
         BineGpuChunkEpochSharedState* shared = nullptr;
-        if (api->chunk_epoch_init(&cfg, &ops, &shared) == 0 && shared != nullptr &&
-            shared->table != nullptr) {
-            table = reinterpret_cast<std::atomic<u32>*>(shared->table);
-            if (GetMode() == Mode::Shadow) {
-                std::atexit([] { PrintShadow("exit"); });
+        if (api->chunk_epoch_init(&cfg, &ops, &shared) == 0 && shared != nullptr) {
+            BindSharedCpuChangeEpoch(
+                reinterpret_cast<std::atomic<u64>*>(&shared->cpu_change_epoch));
+            if (shared->table != nullptr) {
+                table = reinterpret_cast<std::atomic<u32>*>(shared->table);
+                if (GetMode() == Mode::Shadow) {
+                    std::atexit([] { PrintShadow("exit"); });
+                }
+                return;
             }
-            return;
         }
     }
 #else
+    if (GetMode() == Mode::Off || table != nullptr) {
+        return;
+    }
     (void)UntrappedCacheEnabled();
 #endif
     void* const memory = mmap(nullptr, Slots * sizeof(u32), PROT_READ | PROT_WRITE,

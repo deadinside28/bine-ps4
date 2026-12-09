@@ -1781,7 +1781,7 @@ void CollectDrawChunksIntoSpan(SpanChunkDedupSet& dedup, SpanDedupReadSummary& s
     u64 srt_sum = 0ull;
     bool srt_sum_ok = false;
     if (bounded_dedup && !pipeline.IsMultiStageReady()) {
-        cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        cpu_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
         if (dedup.last_draw_valid && dedup.last_draw_pipeline == &pipeline &&
             dedup.last_draw_cpu_epoch == cpu_epoch &&
             dedup.last_draw_inc_vi == include_vertex_inputs &&
@@ -1887,14 +1887,14 @@ void NoteDraw(const Pipeline& pipeline, const std::array<u32, 16>& vs_ud,
         return;
     }
     if (ChunkTicksEnabled()) {
-        const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        const u64 cpu_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
         ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
         flt.mapped_cache.BeginBatch();
         NoteDrawChunkTicksImpl(s, flt, pipeline, vs_ud, ps_ud, tick, include_vertex_inputs,
                                ce_redirected_mask, cpu_epoch);
         return;
     }
-    const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+    const u64 cpu_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
     std::scoped_lock note_lock{s.note_mutex};
     const u64 head = s.head.load(std::memory_order_relaxed);
     PopulateRingEntryLocked(s, head, pipeline, vs_ud, ps_ud, tick, include_vertex_inputs,
@@ -1928,7 +1928,7 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
         return;
     }
     if (ChunkTicksEnabled()) {
-        const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+        const u64 cpu_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
         ChunkNoteThreadFilter& flt = GetChunkNoteThreadFilter();
         flt.mapped_cache.BeginBatch();
         if (batch_opt) {
@@ -1976,7 +1976,7 @@ void NoteDrawsBatch(std::span<const GameVkDirect::ReadyDrawReads> draws, u64 tic
         }
         return;
     }
-    const u64 cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+    const u64 cpu_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
     std::scoped_lock note_lock{s.note_mutex};
     u64 head = s.head.load(std::memory_order_relaxed);
     const GameVkDirect::ReadyDrawReads* prev = nullptr;
@@ -2096,7 +2096,7 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
             s.skipped.fetch_add(skipped_count, std::memory_order_relaxed);
         }
     }
-    const u64 cur_cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+    const u64 cur_cpu_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
     VAddr probe = 0;
     u64 probe_tick = 0;
     u64 granules_added = 0;
@@ -2186,7 +2186,7 @@ u64 NewestOver(Scheduler& scheduler, VAddr address, u64 size) {
         if (can_refine) {
             u64 exact_newest = 0;
             const VAddr end = address + size;
-            const u64 refine_cpu_epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+            const u64 refine_cpu_epoch = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire);
             for (const Entry& re : s.refine_scratch) {
                 if (re.tick <= exact_newest) {
                     continue;

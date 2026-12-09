@@ -4,6 +4,7 @@
 // `DirtyTracker` (4 MiB region CPU/GPU page-dirty bitmap & hot-page tracker).
 #pragma once
 
+#include <atomic>
 #include <utility>
 
 #include <bine/gpu_resources_abi.h>
@@ -68,8 +69,8 @@ private:
 
     const BineGpuResourcesApi* api_{nullptr};
     BineGpuDirtyTrackerHandle handle_{nullptr};
-    uint32_t last_readbacks_mode_{0xFFFFFFFFu};
-    uint32_t last_hot_pages_{0xFFFFFFFFu};
+    std::atomic<uint32_t> last_readbacks_mode_{0xFFFFFFFFu};
+    std::atomic<uint32_t> last_hot_pages_{0xFFFFFFFFu};
 };
 
 } // namespace BbMem

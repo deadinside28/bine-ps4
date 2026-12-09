@@ -422,10 +422,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr bine_deviceAdd
                                        bine_memo.key.generation == layer_generation.load(std::memory_order_relaxed);
         const bool bine_othersMatch = bine_addrGenMatch && bine_memo.key.second == bine_curSecond;
         if (bine_memo.shadow) {
-            ShadowBindMemo(bine_memo, bine_deviceAddr, bine_size,
-                           bine_othersMatch && bine_memo.key.epoch == BbMem::cpu_change_epoch.load(
-                                                                 std::memory_order_acquire),
-                           bine_othersMatch);
+            ShadowBindMemo(
+                bine_memo, bine_deviceAddr, bine_size,
+                bine_othersMatch &&
+                    bine_memo.key.epoch == BbMem::LoadCpuChangeEpoch(std::memory_order_acquire),
+                bine_othersMatch);
         }
         if (bine_othersMatch && BindMemoHolds(bine_memo.key, bine_deviceAddr, bine_size)) {
             (bine_memo.value.vram ? BbStats::bound_vram_bytes : BbStats::bound_in_place_bytes)
