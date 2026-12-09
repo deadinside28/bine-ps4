@@ -28,7 +28,7 @@ namespace Vulkan {
 
 class Instance {
 public:
-    [[nodiscard]] BineVkInstanceHandle RawAbiHandle() const noexcept { return AbiHandle; }
+    [[nodiscard]] BineVkInstanceHandle RawAbiHandle() const noexcept { return AbiHandle(); }
     Instance(Frontend::WindowSDL& bine_window, s32 bine_deviceIndex, bool bine_validation = false);
     Instance(s32 bine_deviceIndex, bool bine_validation);
     ~Instance();

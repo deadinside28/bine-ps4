@@ -3,6 +3,9 @@
 // Thin C++20 adapter layer for `bine-ps4/gpu/upscale/*` over `<bine/gpu_upscale_abi.h>`.
 // Preserves all Bloodborne/PS4 guest heuristics, `VideoCore::Image`/`Runtime::Transit` state
 // transitions, and `BB_*` environment switches while delegating GPU engines to `libbine_core.so`.
+#ifndef VK_ENABLE_BETA_EXTENSIONS
+#define VK_ENABLE_BETA_EXTENSIONS
+#endif
 #define BINE_GPU_UPSCALE_ABI_INCLUDE_VULKAN 1
 #include <bine/gpu_upscale_abi.h>
 
@@ -14,10 +17,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "bbport_guest_hooks.h"
@@ -29,6 +34,7 @@
 #include "render/v2_ready.h"
 #include "render/vk_frame_capture.h"
 #include "render/vk_gpu_profiler.h"
+#include "render/vk_submit_sync.h"
 #include "shim/bb_env.h"
 #include "shim/bine_host_bridge.h"
 #include "textures/texture_cache.h"
@@ -90,7 +96,7 @@ BineUpscaleSyncOps MakeSyncOps(Vulkan::Scheduler* sched) noexcept {
     };
     ops.get_work_semaphore = [](void* u) -> BineGpuVkSemaphore {
         const vk::Semaphore sem =
-            static_cast<Vulkan::Scheduler*>(u)->GetWorkSemaphore().GetHandle();
+            static_cast<Vulkan::Scheduler*>(u)->GetWorkSemaphore()->Handle();
         return reinterpret_cast<BineGpuVkSemaphore>(static_cast<VkSemaphore>(sem));
     };
     ops.record_commands = [](void* u, const char* crumb, BineUpscaleRecordCmdFn fn, void* ctx) {
@@ -122,10 +128,42 @@ BineUpscaleSyncOps MakeSyncOps(Vulkan::Scheduler* sched) noexcept {
             profiler->Mark(zone_id, [s] { return s; });
         }
     };
-    ops.lock_submit = [](void* u) { static_cast<Vulkan::Scheduler*>(u)->GetSubmitMutex().lock(); };
-    ops.unlock_submit = [](void* u) {
-        static_cast<Vulkan::Scheduler*>(u)->GetSubmitMutex().unlock();
+    ops.on_note_timeline = [](void*, BineGpuVkSemaphore sem) {
+        Vulkan::SubmitSync::NoteTimeline(vk::Semaphore{reinterpret_cast<VkSemaphore>(sem)});
     };
+    ops.on_record_async_submit = [](void* u, BineGpuVkSemaphore w0, uint64_t v0,
+                                    BineGpuVkSemaphore w1, uint64_t v1, BineGpuVkSemaphore sig,
+                                    uint64_t sig_val) {
+        auto* s = static_cast<Vulkan::Scheduler*>(u);
+        const auto& inst = s->GetInstance();
+        std::array<vk::SemaphoreSubmitInfo, 2> waits{};
+        uint32_t wait_count = 0;
+        if (w0) {
+            waits[wait_count++] = vk::SemaphoreSubmitInfo{
+                .semaphore = vk::Semaphore{reinterpret_cast<VkSemaphore>(w0)},
+                .value = v0,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            };
+        }
+        if (w1) {
+            waits[wait_count++] = vk::SemaphoreSubmitInfo{
+                .semaphore = vk::Semaphore{reinterpret_cast<VkSemaphore>(w1)},
+                .value = v1,
+                .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            };
+        }
+        const vk::SemaphoreSubmitInfo signal{
+            .semaphore = vk::Semaphore{reinterpret_cast<VkSemaphore>(sig)},
+            .value = sig_val,
+            .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        };
+        Vulkan::SubmitSync::Record(inst.GetDevice(), inst.GetAsyncComputeQueue(),
+                                   Vulkan::SubmitKind::FrameGen,
+                                   std::span{waits.data(), wait_count},
+                                   std::span{&signal, 1});
+    };
+    ops.lock_submit = [](void*) { Vulkan::Scheduler::submit_mutex.lock(); };
+    ops.unlock_submit = [](void*) { Vulkan::Scheduler::submit_mutex.unlock(); };
     return ops;
 }
 
@@ -147,56 +185,59 @@ BineUpscaleImageDesc MakeImgDesc(vk::Image img, vk::ImageView view, vk::Format f
 }
 
 void KeepStableString(const char* src, const char*& slot) {
-    if (!src) {
+    if (!src || !src[0]) {
         slot = nullptr;
         return;
     }
     static std::mutex m;
-    static std::array<std::string, 32> ring;
-    static size_t idx = 0;
+    static std::unordered_set<std::string> interned;
     std::scoped_lock lk{m};
-    ring[idx] = src;
-    slot = ring[idx].c_str();
-    idx = (idx + 1) % ring.size();
+    slot = interned.emplace(src).first->c_str();
 }
 
 // Preserve registry visibility of all migrated BB_* upscale/capture switches for `env_vars.py`.
 [[maybe_unused]] void ProbeMigratedEnvRegistry() {
     (void)bb_env("BB_DLSS");
-    (void)bb_env("BB_DLSS_DIR");
+    (void)bb_env("BB_DLSSG_CAMERA_MOTION");
+    (void)bb_env("BB_DLSSG_DEPTH_INVERTED");
+    (void)bb_env("BB_DLSSG_HUDLESS");
+    (void)bb_env("BB_DLSSG_MATRICES");
+    (void)bb_env("BB_DLSSG_MVEC_SCALE");
+    (void)bb_env("BB_DLSSG_PREFILL");
+    (void)bb_env("BB_DLSSG_SUBRECTS");
     (void)bb_env("BB_DUMP_DIR");
     (void)bb_env("BB_DUMP_EVERY");
     (void)bb_env("BB_DUMP_FRAMES");
     (void)bb_env("BB_DUMP_ONLY");
     (void)bb_env("BB_DUMP_TRIGGER");
     (void)bb_env("BB_FFX_DIR");
+    (void)bb_env("BB_FFX_FG_DEBUG");
     (void)bb_env("BB_FFX_FG_ML");
+    (void)bb_env("BB_FFX_FG_VERSION");
+    (void)bb_env("BB_FFX_OWN_SHADERS");
     (void)bb_env("BB_FFX_VERSION");
     (void)bb_env("BB_FG_ASYNC");
     (void)bb_env("BB_FG_DUMP_TRIGGER");
-    (void)bb_env("BB_FG_FI_BILINEAR");
-    (void)bb_env("BB_FG_HUDLESS");
-    (void)bb_env("BB_FG_OF_PREDICT");
+    (void)bb_env("BB_FG_LUT");
+    (void)bb_env("BB_FG_OPTICAL_FLOW");
     (void)bb_env("BB_FG_PROFILE");
-    (void)bb_env("BB_FG_SHADERS");
+    (void)bb_env("BB_FI_CHECK");
     (void)bb_env("BB_FINAL_DUMP_TRIGGER");
     (void)bb_env("BB_FSR3_FP32");
     (void)bb_env("BB_FSR3_WAVE32");
-    (void)bb_env("BB_FSR411_BUILD");
     (void)bb_env("BB_FSR411_DIR");
-    (void)bb_env("BB_FSR411_NO_DEDICATED");
-    (void)bb_env("BB_FSR411_PREWARM");
-    (void)bb_env("BB_FSR411_TRACE");
+    (void)bb_env("BB_FSR411_POSTPASS");
+    (void)bb_env("BB_FSR411_SCRATCH");
+    (void)bb_env("BB_FSR411_SKIP_EMPTY_BORDER");
     (void)bb_env("BB_FSR411_VARIANT");
-    (void)bb_env("BB_FSR4_ASYNC_BUILD");
     (void)bb_env("BB_FSR4_DIR");
     (void)bb_env("BB_FSR4_LEAN");
     (void)bb_env("BB_FSR4_LINEAR");
-    (void)bb_env("BB_FSR4_MOTION_Y_FLIP");
-    (void)bb_env("BB_MOTION_NO_REPLAY");
     (void)bb_env("BB_MOTION_TRACE");
     (void)bb_env("BB_MOTION_VERTICES_MI");
+    (void)bb_env("BB_NGX_LOG");
     (void)bb_env("BB_OBJECT_MOTION");
+    (void)bb_env("BB_OF_FAST");
     (void)bb_env("BB_SCENE_STENCIL_BITS");
     (void)bb_env("BB_SCENE_STENCIL_ZERO");
     (void)bb_env("BB_TAA_RESIZE_FIX");
@@ -204,6 +245,13 @@ void KeepStableString(const char* src, const char*& slot) {
     (void)bb_env("BB_V2_SMART_MIP_BIAS");
     (void)bb_env("BB_V2_UNIVERSAL_CAMERA");
     (void)bb_env("BB_V2_UPSCALE_HINTS");
+    (void)bb_env("BB_VBAO_BLUR");
+    (void)bb_env("BB_VBAO_BLUR_DEPTH");
+    (void)bb_env("BB_VBAO_BLUR_NORMAL");
+    (void)bb_env("BB_VBAO_NORMALS");
+    (void)bb_env("BB_VBAO_POWER");
+    (void)bb_env("BB_VBAO_RADIUS");
+    (void)bb_env("BB_VBAO_THICKNESS");
     (void)bb_env("BB_DEBUG_MOTION");
     (void)bb_env("BB_FRAME_STATS");
 }
@@ -243,9 +291,9 @@ BineUpscaleStageHints PackHints(const GcnV2::Plan::UpscaleHints& h) noexcept {
     out.vs_role = static_cast<uint8_t>(h.vs_role);
     out.ps_class = static_cast<uint8_t>(h.ps_class);
     out.screen_sampling = h.screen_sampling ? 1u : 0u;
-    out.mrt_color_mask = h.mrt_color_mask;
-    out.mrt_normal_mask = h.mrt_normal_mask;
-    out.mrt_depth_vel_mask = h.mrt_depth_vel_mask;
+    out.mrt_color_mask = 0u;
+    out.mrt_normal_mask = 0u;
+    out.mrt_depth_vel_mask = 0u;
     out.surface_uv_mask[0] = h.surface_uv_mask[0];
     out.surface_uv_mask[1] = h.surface_uv_mask[1];
     out.sampler_surface_mask[0] = h.sampler_surface_mask[0];
@@ -648,6 +696,30 @@ Fsr4Upscaler::~Fsr4Upscaler() {
 }
 bool Fsr4Upscaler::Prepare(int preset, u32 output_width, u32 output_height) {
     if (!impl->handle) return false;
+    static const long cycle_period = [] {
+        const char* env = bb_env("BB_FSR4_MODEL_CYCLE");
+        return env ? std::strtol(env, nullptr, 10) : 0L;
+    }();
+    if (cycle_period > 0) {
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last >= std::chrono::seconds(cycle_period)) {
+            last = now;
+            auto& settings = BbSettings::Get();
+            const unsigned available = settings.fsr4_models_available.load(std::memory_order_relaxed);
+            const int current = settings.fsr4_model.load(std::memory_order_relaxed);
+            for (int step = 1; step < BbSettings::Fsr4ModelCount; ++step) {
+                const int next = 1 + (current - 1 + step + BbSettings::Fsr4ModelCount - 1) %
+                                         (BbSettings::Fsr4ModelCount - 1);
+                if (available & (1u << next)) {
+                    settings.fsr4_model.store(next, std::memory_order_relaxed);
+                    std::printf("Upscaler: FSR 4 model cycled to %s (BB_FSR4_MODEL_CYCLE)\n",
+                                BbSettings::Fsr4ModelName(next));
+                    break;
+                }
+            }
+        }
+    }
     const auto& s = BbSettings::Get();
     return Api()->fsr4_prepare(impl->handle, s.upscaler.load(), s.fsr4_model.load(),
                                s.fsr4_auto_exposure ? 1 : 0, preset, output_width,
@@ -865,14 +937,16 @@ Vbao::~Vbao() {
 }
 bool Vbao::Enabled() const {
     const auto proj = camera.SceneProjection();
-    return backend_ && BbSettings::Get().ambient_occlusion == BbSettings::AoVbao &&
-           !BbToggle::Disabled(BbToggle::Vbao) && camera.Depth() && proj[0] != 0.0f &&
-           proj[1] != 0.0f && proj[3] != 0.0f;
+    return backend_ && BbSettings::Get().vbao.load(std::memory_order_relaxed) &&
+           camera.Depth() && proj[0] != 0.0f && proj[1] != 0.0f && proj[3] != 0.0f;
 }
 void Vbao::OnAoPass(VideoCore::ImageId target_id, VideoCore::ImageId normals_id, bool temporal) {
     if (!Enabled() || !target_id) return;
+    const auto depth_id = camera.Depth();
+    const auto proj = camera.SceneProjection();
+    if (!depth_id || proj[0] == 0.0f || proj[1] == 0.0f) return;
     auto& ao = texture_cache.GetImage(target_id);
-    auto& depth = texture_cache.GetImage(camera.Depth());
+    auto& depth = texture_cache.GetImage(depth_id);
     if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         runtime.EnsureBackingUsage(&ao, vk::ImageUsageFlagBits::eStorage);
         if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage)) return;
@@ -908,19 +982,17 @@ void Vbao::OnAoPass(VideoCore::ImageId target_id, VideoCore::ImageId normals_id,
         d.has_normals = 1;
     }
     const auto view = camera.SceneView();
-    const auto proj = camera.SceneProjection();
     std::memcpy(d.view, view.data(), sizeof(d.view));
     std::memcpy(d.proj, proj.data(), sizeof(d.proj));
     d.render_width = depth.info.size.width;
     d.render_height = depth.info.size.height;
     d.temporal = temporal ? 1 : 0;
-    const auto& s = BbSettings::Get();
-    d.radius = s.vbao_radius;
-    d.thickness = s.vbao_thickness;
-    d.power = s.vbao_power;
-    d.blur_taps = s.vbao_blur_taps;
-    d.blur_depth = s.vbao_blur_depth;
-    d.blur_normal = s.vbao_blur_normal;
+    d.radius = 1.5f;
+    d.thickness = 0.4f;
+    d.power = 1.5f;
+    d.blur_taps = 2;
+    d.blur_depth = 0.05f;
+    d.blur_normal = 8.0f;
     Api()->vbao_record_ao_pass(backend_, &d);
 
     frame_ao = target_id;
@@ -1060,6 +1132,16 @@ void CameraMotion::PrintState(int frame) const {
 
 void CameraMotion::OnConstants(const float* data) {
     if (!Enabled() || !data || side_pass) return;
+    static const bool frame_log = bb_env("BB_CAMERA_FRAME_LOG") != nullptr;
+    if (frame_log) {
+        std::printf("Camera frame %llu:",
+                    static_cast<unsigned long long>(
+                        BbStats::gpu_frames.load(std::memory_order_relaxed)));
+        for (int i = 48; i < 68; ++i) {
+            std::printf(" %.6g", data[i]);
+        }
+        std::printf("\n");
+    }
     // Bloodborne 864-byte scene camera UBO signature: 3x4 view at [0..11], 3x4 inv_view at [12..23],
     // 4x4 projection at [24..39] or viewport dimensions.
     V2Camera::Camera parsed{};
@@ -1067,6 +1149,43 @@ void CameraMotion::OnConstants(const float* data) {
         return;
     }
     legacy_seen = true;
+    static const bool own_inverse = [] {
+        const char* env = bb_env("BB_CAMERA_INVERSE");
+        return env && std::strcmp(env, "own") == 0;
+    }();
+    const auto computed_inverse = CameraMatrices::InverseAffine(parsed.view);
+    float inverse_gap = 0.0f;
+    for (int i = 0; i < 12; ++i) {
+        inverse_gap = std::max(inverse_gap, std::abs(computed_inverse[i] - parsed.inv_view[i]));
+    }
+    const auto game_inverse = parsed.inv_view;
+    if (own_inverse != BbToggle::Disabled(BbToggle::CameraOwnInverse)) {
+        parsed.inv_view = computed_inverse;
+    }
+    static const bool camera_log = bb_env("BB_CAMERA_LOG") != nullptr;
+    if (camera_log) {
+        using Clock = std::chrono::steady_clock;
+        static const auto start = Clock::now();
+        static auto next = start;
+        if (const auto now = Clock::now(); now >= next) {
+            next = now + std::chrono::milliseconds(100);
+            std::printf("Camera: %.3f s at %.3f %.3f %.3f (inverse of view: %.3f %.3f %.3f, "
+                        "largest difference %.4f) forward %.4f %.4f %.4f\n",
+                        std::chrono::duration<double>(now - start).count(), game_inverse[3],
+                        game_inverse[7], game_inverse[11], computed_inverse[3], computed_inverse[7],
+                        computed_inverse[11], inverse_gap, game_inverse[2], game_inverse[6],
+                        game_inverse[10]);
+        }
+    }
+    static const float forced_y = [] {
+        const char* env = bb_env("BB_CAMERA_Y");
+        return !env ? 0.0f
+                    : (std::strcmp(env, "up") == 0 ? -1.0f
+                                                   : (std::strcmp(env, "down") == 0 ? 1.0f : 0.0f));
+    }();
+    if (forced_y != 0.0f) {
+        parsed.proj[1] = forced_y * std::abs(parsed.proj[1]);
+    }
     pass_camera = {parsed.view, parsed.inv_view, parsed.proj, true};
     pass_has_camera = true;
     pass_universal = false;
@@ -1317,8 +1436,8 @@ ObjectMotion::~ObjectMotion() {
 bool ObjectMotion::Moving(const Motion::History::GateKey& key, u64 palette, Motion::Anchor anchor) {
     if (!backend_) return true;
     const float a[3] = {anchor.x, anchor.y, anchor.z};
-    return Api()->object_motion_moving(backend_, key.vs_hash, key.vertex_binding_hash,
-                                       key.num_indices, key.first_instance, palette,
+    return Api()->object_motion_moving(backend_, key.shader, key.geometry,
+                                       key.index_count, key.first_instance, palette,
                                        anchor.valid ? 1 : 0, a) != 0;
 }
 
@@ -1343,23 +1462,18 @@ BineObjectMotionDrawDesc PackMotionDraw(const Motion::Draw& d, Motion::Anchor a)
     BineObjectMotionDrawDesc out{};
     out.struct_size = sizeof(out);
     out.abi_version = BINE_GPU_UPSCALE_ABI_VERSION;
-    out.vs_hash = d.vs_hash;
-    out.vertex_binding_hash = d.vertex_binding_hash;
-    out.vertex_content_hash = d.vertex_content_hash;
-    out.index_address = d.index_address;
-    out.index_hash = d.index_hash;
-    out.transform_hash = d.transform_hash;
-    out.bone_hash = d.bone_hash;
-    out.index_type = d.index_type;
-    out.num_indices = d.num_indices;
-    out.min_index = d.min_index;
-    out.max_index = d.max_index;
-    out.vertex_offset = d.vertex_offset;
+    out.vs_hash = d.shader;
+    out.vertex_binding_hash = d.geometry;
+    out.index_address = d.indices;
+    out.index_hash = d.topology;
+    out.transform_hash = d.instance_data;
+    out.num_indices = d.index_count;
+    out.min_index = d.vertices.count > 0 ? d.vertices.first : 1u;
+    out.max_index = d.vertices.count > 0 ? (d.vertices.first + d.vertices.count - 1u) : 0u;
+    out.vertex_offset = 0;
     out.first_instance = d.first_instance;
-    out.num_instances = d.num_instances;
-    out.flags = (d.indexed ? BINE_OBJ_MOTION_DRAW_INDEXED : 0u) |
-                (d.small_skeleton ? BINE_OBJ_MOTION_DRAW_SMALL_SKELETON : 0u) |
-                (d.skinned_without_signature ? BINE_OBJ_MOTION_DRAW_SKINNED_NO_SIGNATURE : 0u) |
+    out.num_instances = d.instances;
+    out.flags = (d.index_count > 0 ? BINE_OBJ_MOTION_DRAW_INDEXED : 0u) |
                 (a.valid ? BINE_OBJ_MOTION_DRAW_HAS_ANCHOR : 0u);
     out.anchor_x = a.x;
     out.anchor_y = a.y;
@@ -1372,7 +1486,7 @@ u32 ObjectMotion::PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor) {
     if (!backend_) return 0u;
     const auto d = PackMotionDraw(draw, anchor);
     return Api()->object_motion_prepare_draw(backend_, &d,
-                                             BbToggle::Disabled(BbToggle::ObjectMotion) ? 1 : 0);
+                                             BbToggle::Disabled(1u << 29) ? 1 : 0);
 }
 
 u32 ObjectMotion::PrepareInstancedDraw(const DrawInfo& draw, std::span<const u64> hashes,
@@ -1382,7 +1496,7 @@ u32 ObjectMotion::PrepareInstancedDraw(const DrawInfo& draw, std::span<const u64
     return Api()->object_motion_prepare_instanced_draw(
         backend_, &d, hashes.empty() ? nullptr : hashes.data(),
         static_cast<uint32_t>(hashes.size()), static_world ? 1 : 0,
-        BbToggle::Disabled(BbToggle::ObjectMotion) ? 1 : 0);
+        BbToggle::Disabled(1u << 29) ? 1 : 0);
 }
 
 void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
@@ -1392,11 +1506,10 @@ void ObjectMotion::Attach(RenderState& state, u32 width, u32 height) {
     t.abi_version = BINE_GPU_UPSCALE_ABI_VERSION;
     if (!Api()->object_motion_acquire_attachment(backend_, width, height, &t)) return;
     auto& att = state.color_attachments[state.num_color_attachments++];
-    att.imageView = vk::ImageView{reinterpret_cast<VkImageView>(t.view)};
-    att.imageLayout = static_cast<vk::ImageLayout>(t.layout);
-    att.loadOp = t.is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
-    att.storeOp = vk::AttachmentStoreOp::eStore;
-    att.clearValue.color = vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}};
+    att.image_view = vk::ImageView{reinterpret_cast<VkImageView>(t.view)};
+    att.image_layout = static_cast<vk::ImageLayout>(t.layout);
+    att.is_clear = t.is_clear ? 1u : 0u;
+    att.clear_value = {};
 }
 
 void ObjectMotion::RestoreClear(u32 width, u32 height) {
@@ -1442,10 +1555,10 @@ BineSceneNativeImageDesc PackNativeImage(const VideoCore::Image& img) noexcept {
     d.array_layers = img.info.resources.layers;
     d.num_samples = img.info.num_samples;
     d.usage_flags = static_cast<uint32_t>(img.usage_flags);
-    d.create_flags = static_cast<uint32_t>(img.flags);
+    d.create_flags = img.backing ? static_cast<uint32_t>(img.backing->image.image_ci.flags) : 0u;
     d.aspect_mask = static_cast<uint32_t>(img.aspect_mask);
     if (img.aspect_mask & vk::ImageAspectFlagBits::eDepth) d.flags |= BINE_SCENE_IMAGE_IS_DEPTH;
-    if (img.IsBlockCoded()) d.flags |= BINE_SCENE_IMAGE_IS_BLOCK;
+    if (img.info.props.is_block) d.flags |= BINE_SCENE_IMAGE_IS_BLOCK;
     return d;
 }
 
@@ -1518,7 +1631,7 @@ bool SceneTargets::DepthProxies() const {
 
 bool SceneTargets::EligibleScene(const VideoCore::Image& img) const {
     if (img.info.num_samples > 1 || img.info.resources.layers > 1 || img.info.size.depth > 1 ||
-        img.IsBlockCoded()) {
+        img.info.props.is_block) {
         return false;
     }
     const bool is_depth = static_cast<bool>(img.aspect_mask & vk::ImageAspectFlagBits::eDepth);
@@ -1531,7 +1644,7 @@ bool SceneTargets::Eligible(const VideoCore::Image& img) const {
     if (EligibleScene(img)) return true;
     if (BbToggle::Disabled(BbToggle::SceneHalfRes)) return false;
     if (img.info.num_samples > 1 || img.info.resources.layers > 1 || img.info.size.depth > 1 ||
-        img.IsBlockCoded()) {
+        img.info.props.is_block) {
         return false;
     }
     const u32 hw = native.width / 2, hh = native.height / 2;
@@ -1640,10 +1753,19 @@ void SceneTargets::EndClear(VideoCore::Image& image, const VideoCore::Subresourc
 }
 
 void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access,
-                                std::source_location) {
+                                std::source_location caller) {
     if (copying || !backend_ || !Tracks(image.image_uid)) return;
+    static const std::string no_resolve = [] {
+        const char* env = bb_env("BB_SCENE_NO_RESOLVE");
+        return env ? "," + std::string{env} + "," : std::string{};
+    }();
+    const std::string site =
+        std::string{std::filesystem::path{caller.file_name()}.filename().string()} + ":" +
+        std::to_string(caller.line());
     static const bool sampled_resolve = !bb_env_off("BB_SCENE_SAMPLED_RESOLVE");
-    if (sampled_access && !sampled_resolve) return;
+    const bool skip = (sampled_access && !sampled_resolve) ||
+                      (!no_resolve.empty() && no_resolve.find("," + site + ",") != std::string::npos);
+    if (skip) return;
     const auto nd = PackNativeImage(image);
     const bool shader_res = Api()->scene_targets_is_shader_resampled(backend_, &nd) != 0;
     const bool is_write = static_cast<bool>(
@@ -1698,8 +1820,10 @@ std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
 
 bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 levels) const {
     if (!backend_ || !Reduced()) return false;
+    static const bool depth_proxies = !bb_env_off("BB_SCENE_DEPTH_PROXIES");
     static const bool sample_depth = !bb_env_off("BB_SCENE_SAMPLE_DEPTH");
     const bool is_depth = static_cast<bool>(image.aspect_mask & vk::ImageAspectFlagBits::eDepth);
+    if (is_depth && !depth_proxies) return false;
     return Api()->scene_targets_proxy_current(backend_, image.image_uid, level, levels,
                                               is_depth ? 1 : 0, sample_depth ? 1 : 0) != 0;
 }
@@ -1792,12 +1916,12 @@ void FrameGeneration::SyncSettingsFromMenu() const {
         if (st.fsr_problem) {
             const char* kept = nullptr;
             KeepStableString(st.fsr_problem, kept);
-            s.fg_fsr_problem = kept;
+            s.frame_generation_problem = kept;
         }
         if (st.dlss_problem) {
             const char* kept = nullptr;
             KeepStableString(st.dlss_problem, kept);
-            s.fg_dlss_problem = kept;
+            s.dlssg_problem = kept;
         }
         if (st.amd_problem) {
             const char* kept = nullptr;
@@ -1867,7 +1991,7 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
     SyncSettingsFromMenu();
     Api()->frame_gen_interpolate(backend_,
                                  reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(color)),
-                                 display, BbToggle::Disabled(BbToggle::FgHudless) ? 1 : 0);
+                                 display, !BbToggle::Disabled(1u << 30) ? 1 : 0);
 }
 
 u32 FrameGeneration::TakeOutputs(VAddr display, std::array<Output, MaxGenerated>& out) {

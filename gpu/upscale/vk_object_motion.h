@@ -80,52 +80,5 @@ private:
     u64 frame = 0;
     Motion::IndexRangeCache index_ranges;
 };
-    static constexpr u32 MaxTargets = 4;
-
-    [[nodiscard]] const Target* Find(u32 width, u32 height) const noexcept {
-        for (const auto& target : targets) {
-            if (target.image && target.width == width && target.height == height) {
-                return &target;
-            }
-        }
-        return nullptr;
-    }
-    /// The image of this size, created when missing (replacing the one used longest ago; it is
-    /// destroyed once the GPU is done with it, without waiting).
-    Target& GetTarget(u32 width, u32 height);
-
-    const Instance& instance;
-    Scheduler& scheduler;
-    bool enabled = false;
-
-    // Parameter ring (host visible): FrameSlots frames of ParamsPerFrame entries (two u32x4),
-    // element 0 all zero (motion off).
-    static constexpr u32 FrameSlots = Shader::MotionVectors::FrameSlots;
-    static constexpr u32 ParamsPerFrame = Shader::MotionVectors::ParamsPerFrame;
-    static constexpr u32 TableEntriesPerFrame = Shader::MotionVectors::TableEntriesPerFrame;
-    // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
-    // 4 Mi; 1 Mi on cards with 4 GB or less (128 MiB of VRAM there, 32: a scene draws ~1.3 Mi, the
-    // rest falls back to camera motion). BB_MOTION_VERTICES_MI=N: N Mi.
-    const u32 PositionsPerFrame;
-    Motion::History history{PositionsPerFrame};
-    Motion::IndexRangeCache index_ranges;
-    std::array<u64, FrameSlots> params_ticks{};
-    vk::Buffer params_buffer{};
-    VmaAllocation params_allocation{};
-    u32* params_mapped{};
-    vk::Buffer positions_buffer{};
-    VmaAllocation positions_allocation{};
-    /// With buffer address replay (Instance::HasBufferAddressReplay) the two buffers have their
-    /// own memory instead of VMA allocations.
-    VkDeviceMemory params_memory{}, positions_memory{};
-
-    u64 frame = 0;
-    bool tracing = false;
-    u32 params_used = 0;
-    u32 table_used = 0;
-    std::vector<u32> instance_table; ///< scratch of PrepareInstancedDraw
-    std::array<Target, MaxTargets> targets;
-    const Target* read_target = nullptr; ///< of the last PrepareRead
-};
 
 } // namespace Vulkan
