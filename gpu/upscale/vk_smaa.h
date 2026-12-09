@@ -8,7 +8,7 @@
 
 #include "common/types.h"
 #include "vulkan/vk_common.h"
-#include "textures/image.h"
+#include <bine/gpu_upscale_abi.h>
 
 namespace Vulkan {
 
@@ -25,29 +25,12 @@ public:
     /// readable by any later command. False: nothing recorded.
     bool Record(vk::ImageView color_view, vk::ImageLayout color_layout, u32 width, u32 height);
 
-    [[nodiscard]] vk::Image Output() const {
-        return vk::Image(output_image);
-    }
+    [[nodiscard]] vk::Image Output() const;
 
 private:
-    bool EnsureImages(u32 width, u32 height);
-    void UploadLookupTextures();
-
     const Instance& instance;
     Scheduler& scheduler;
-    vk::UniqueSampler linear_sampler;
-    vk::UniqueSampler point_sampler;
-    vk::UniqueDescriptorSetLayout desc_layout;
-    vk::UniquePipelineLayout pipeline_layout;
-    vk::UniquePipeline edges_pipeline;
-    vk::UniquePipeline weights_pipeline;
-    vk::UniquePipeline blend_pipeline;
-    VideoCore::HostImage area_image, search_image; ///< SMAA's precomputed lookup textures
-    vk::UniqueImageView area_view, search_view;
-    bool uploaded = false;
-    VideoCore::HostImage edges_image, weights_image, output_image;
-    vk::UniqueImageView edges_view, weights_view, output_view;
-    u32 image_width = 0, image_height = 0;
+    BineSmaaHandle backend_ = nullptr;
 };
 
 } // namespace Vulkan

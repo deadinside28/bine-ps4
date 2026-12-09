@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <bine/gpu_upscale_abi.h>
 #include "common/types.h"
 #include "vulkan/vk_common.h"
 #include "upscale/vk_dlss.h"
@@ -376,18 +377,15 @@ private:
     };
     std::mutex display_mutex;
     int present_dump_remaining = 0, present_dump_index = 0;
-    std::unordered_map<VAddr, DisplayImage> displays;
-    FfxVkPortableUpscaleContext* context = nullptr;
-    bool resources_ready = false; ///< images below match width/height/out size
-    bool resources_fsr4 = false;  ///< made for FSR 4 (no FSR 3 context)
-    bool resources_taa = false;
-    bool resources_spatial = false;
-    std::unique_ptr<Fsr4Upscaler> fsr4;
+    BineUpscalerHandle backend_ = nullptr;
+    vk::Image ui_image_handle_{};
     std::unique_ptr<class FrameGeneration> frame_generation;
-    /// anti_aliasing=smaa without an upscaler (RunSmaa); made on first use.
-    std::unique_ptr<class Smaa> smaa;
-    bool smaa_done = false; ///< this frame's SMAA ran at the game's own size (OnDraw)
-    vk::Image pending_interpolation{}; ///< OnDisplayPassStart's frame, for RunPendingInterpolation
+    bool smaa_done = false;
+    vk::Image pending_interpolation{};
+    VAddr pending_display = 0;
+    bool hudless_taken = false;
+    void SyncStatusFromBackend();
+}; ///< OnDisplayPassStart's frame, for RunPendingInterpolation
     VAddr pending_display = 0;
     bool hudless_taken = false; ///< this frame's UI-less image went to frame generation
     /// Inputs of this frame's scaled run, for frame generation (CaptureFrameGenScene).

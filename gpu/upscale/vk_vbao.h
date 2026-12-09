@@ -11,6 +11,7 @@
 
 #include "common/types.h"
 #include "vulkan/vk_common.h"
+#include <bine/gpu_upscale_abi.h>
 #include "textures/image.h"
 
 namespace VideoCore {
@@ -69,19 +70,10 @@ private:
     VideoCore::TextureCache& texture_cache;
     Runtime& runtime;
     const CameraMotion& camera;
-    vk::UniqueDescriptorSetLayout desc_layout;
-    vk::UniquePipelineLayout pipeline_layout;
-    vk::UniquePipeline pipeline;           ///< the raw AO and view depth
-    vk::UniquePipeline blur_pipeline;      ///< denoise into R8 at the scene size
-    vk::UniquePipeline blur_rgba_pipeline; ///< into the red channel of the half-size RGBA8
-    VideoCore::HostImage raw_image;      ///< RGBA16F: raw AO, view z, normal xy
-    vk::UniqueImageView raw_view;
-    u32 raw_width = 0, raw_height = 0;
-    vk::UniquePipeline view_pipeline; ///< the AO-only debug view
-    VideoCore::ImageId frame_ao;      ///< this frame's AO target, for the debug view
+    BineVbaoHandle backend_ = nullptr;
+    VideoCore::ImageId frame_ao{};
     u32 frame_ao_width = 0, frame_ao_height = 0;
-    bool view_drawn = false; ///< the AO view went into the upscaler's output this frame
-    u32 frame = 0;
+    bool view_drawn = false;
 };
 
 } // namespace Vulkan

@@ -41,7 +41,7 @@
 #include "textures/image.h"
 #include "upscale/vk_dlss.h"
 #include "vulkan/vk_common.h"
-#include "ffx_vk_portable.h" // after vk_common: its Vulkan configuration first
+#include <bine/gpu_upscale_abi.h>
 
 
 namespace Vulkan {
@@ -52,6 +52,7 @@ class FgAmd;
 
 class FrameGeneration {
 public:
+    [[nodiscard]] BineFrameGenHandle RawAbiHandle() const noexcept { return backend_; }
     /// Frames generated per game frame at most (DLSS 4x).
     static constexpr u32 MaxGenerated = 3;
 
@@ -134,8 +135,12 @@ public:
     }
 
 private:
-    std::mutex lut_mutex;
-    vk::ImageView lut_view{};
+    void SyncSettingsFromMenu() const;
+    const Instance& instance;
+    Scheduler& scheduler;
+    BineFrameGenHandle backend_ = nullptr;
+    bool async = false;
+};
     vk::Sampler lut_sampler{};
     vk::ImageLayout lut_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
     u64 lut_frame = ~0ull;

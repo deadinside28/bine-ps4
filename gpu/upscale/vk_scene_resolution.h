@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "upscale/scene_resolution.h"
+#include <bine/gpu_upscale_abi.h>
 #include "textures/image.h"
 
 namespace VideoCore { class TextureCache; }
@@ -83,9 +84,7 @@ public:
         return generation;
     }
     /// Whether NativeAccess has work for this image (a reduced-size proxy exists).
-    [[nodiscard]] bool Tracks(u64 image_uid) const {
-        return !copying && tracked.contains(image_uid);
-    }
+    [[nodiscard]] bool Tracks(u64 image_uid) const;
     /// A whole-image copy from `src` to `dst` (same size and format, colour, one level) while
     /// `src`'s proxy holds its current content: the proxies are copied (dst gets one) and
     /// `dst`'s native image is left to resolve on a native access, instead of resolving `src`
@@ -99,8 +98,18 @@ public:
     /// after a live preset change: black glows and lamp travel fades, so only for diagnostics).
     bool sampled_access = false;
 private:
-    struct Entry {
-        VideoCore::ImageId source{};
+    void SyncCachedState() noexcept;
+    const Instance& instance;
+    Scheduler& scheduler;
+    Runtime& runtime;
+    Lookup lookup;
+    BineSceneTargetsHandle backend_ = nullptr;
+    std::unordered_map<u64, VideoCore::ImageId> uid_to_id_;
+    SceneResolution::Size size{};
+    SceneResolution::Size native{};
+    bool copying = false;
+    u64 generation = 0;
+};
         u64 uid = 0;
         u32 level = 0; ///< mip level of the native image this proxy stands for
         VideoCore::HostImage image;

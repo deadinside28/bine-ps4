@@ -15,6 +15,7 @@
 #include "shader/runtime_info.h"
 #include "upscale/motion_history.h"
 
+#include <bine/gpu_upscale_abi.h>
 #include "common/types.h"
 #include "vulkan/vk_common.h"
 #include "textures/image.h"
@@ -43,10 +44,7 @@ public:
     /// no procedural offset in the vertex program.
     u32 PrepareInstancedDraw(const DrawInfo& draw, std::span<const u64> hashes, bool static_world);
     /// Small skeletons: whether the bone palette changed (Motion::History::Moving).
-    bool Moving(const Motion::History::GateKey& key, u64 palette, Motion::Anchor anchor = {}) {
-        std::scoped_lock lock{mutex};
-        return history.Moving(key, palette, anchor);
-    }
+    bool Moving(const Motion::History::GateKey& key, u64 palette, Motion::Anchor anchor = {});
     /// Index range and topology hash of an indexed draw, reused across frames.
     template <class Scan>
     Motion::IndexRangeCache::Result IndexRange(const Motion::IndexRangeCache::Key& key,
@@ -64,42 +62,24 @@ public:
     void OnFrameStart();
     /// BB_MOTION_TRACE=<file> (diagnostics): the frame after the file appears prints its motion draws.
     [[nodiscard]] bool Tracing() const noexcept { return tracing; }
-    void InvalidateHistory() {
-        std::scoped_lock lock{mutex};
-        history.NextFrame();
-        history.NextFrame();
-    }
+    void InvalidateHistory();
 
     /// The motion image for the compose pass (layout General after this call) and whether it
     /// holds this frame's vectors at `width` x `height`.
     vk::ImageView PrepareRead(u32 width, u32 height, bool& valid);
     /// The image of the last PrepareRead (layout General), or null.
-    [[nodiscard]] vk::ImageView View() const noexcept {
-        return read_target && read_target->view ? *read_target->view : vk::ImageView{};
-    }
-    [[nodiscard]] vk::Image Image(u32 width, u32 height) const noexcept {
-        const Target* target = Find(width, height);
-        return target && target->written ? vk::Image(target->image) : vk::Image{};
-    }
+    [[nodiscard]] vk::ImageView View() const noexcept;
+    [[nodiscard]] vk::Image Image(u32 width, u32 height) const noexcept;
 
 private:
-    /// The params (host) and positions (device) buffers; at last session's addresses when the
-    /// device can replay them.
-    bool CreateBuffers(vk::DeviceSize params_size, vk::DeviceSize positions_size, void*& mapped,
-                       u64& params_address, u64& positions_address);
-
-    /// bbport: a motion image per render-target size. Scenes with G-buffer passes at two sizes
-    /// (a reduced proxy and the full target) shared one image: every switch recreated it after
-    /// a full GPU wait (Scheduler::Finish), twice a frame — ~70% of the draw recording thread's
-    /// time and an idle GPU — and threw this frame's vectors away.
-    struct Target {
-        VideoCore::HostImage image;
-        vk::UniqueImageView view;
-        u32 width = 0, height = 0;
-        bool written = false; ///< this frame's vectors are in the image
-        vk::ImageLayout layout = vk::ImageLayout::eUndefined;
-        u64 used_frame = 0;
-    };
+    const Instance& instance;
+    Scheduler& scheduler;
+    BineObjectMotionHandle backend_ = nullptr;
+    bool enabled = false;
+    bool tracing = false;
+    u64 frame = 0;
+    Motion::IndexRangeCache index_ranges;
+};
     static constexpr u32 MaxTargets = 4;
 
     [[nodiscard]] const Target* Find(u32 width, u32 height) const noexcept {

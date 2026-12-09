@@ -393,10 +393,6 @@ if (_bine_ps4_full_engine)
     target_compile_options(bbport_lua PRIVATE -w)
     set_target_properties(bbport_lua PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-    set(FFX_VK_PORTABLE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(FFX_VK_PORTABLE_BUILD_PROBE OFF CACHE BOOL "" FORCE)
-    add_subdirectory(gpu/third_party/fsr-vulkan EXCLUDE_FROM_ALL)
-
     set(BBGPU_SHADER_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/bbgpu_generated/include)
     set(BBGPU_OWN_SHADER_DIR ${BBGPU_SHADER_INCLUDE}/bbgpu/shaders)
     set(BBGPU_SHADER_HEADERS "")
@@ -423,29 +419,12 @@ if (_bine_ps4_full_engine)
     add_bbgpu_own_shader(buffers/shaders/fault_scan.comp fault_scan_comp)
     add_bbgpu_own_shader(render/shaders/fullscreen.vert fullscreen_vert)
     add_bbgpu_own_shader(render/shaders/present_encode.frag present_encode_frag)
-    add_bbgpu_own_shader(upscale/shaders/camera_motion.comp camera_motion_comp)
-    add_bbgpu_own_shader(upscale/shaders/vbao.comp vbao_comp)
-    add_bbgpu_own_shader(upscale/shaders/vbao_blur.comp vbao_blur_comp)
-    add_bbgpu_own_shader(upscale/shaders/vbao_blur.comp vbao_blur_rgba_comp OUTPUT_RGBA=1)
-    add_bbgpu_own_shader(upscale/shaders/vbao_view.comp vbao_view_comp)
-    add_bbgpu_own_shader(upscale/shaders/upscale_merge.comp upscale_merge_comp)
-    add_bbgpu_own_shader(upscale/shaders/upscale_reactive.comp upscale_reactive_comp)
-    add_bbgpu_own_shader(upscale/shaders/taa.comp taa_comp)
-    add_bbgpu_own_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_comp)
     add_bbgpu_own_shader(games/shaders/inf_particle_sort.comp inf_particle_sort_comp)
     add_bbgpu_own_shader(games/shaders/inf_particle_sort.comp inf_particle_sort_verify_comp INF_SORT_VERIFY=1)
     add_bbgpu_own_shader(upscale/shaders/fsr1_easu.comp fsr1_easu_comp)
-    add_bbgpu_own_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_ldr_comp LDR_OUTPUT=1)
     add_bbgpu_own_shader(upscale/shaders/taa_sharpen.comp inf_fsr1_rcas_comp LDR_OUTPUT=1 INPUT_RGBA16F=1)
     add_bbgpu_own_shader(upscale/shaders/fsr4_color.comp fsr4_decode_comp)
-    add_bbgpu_own_shader(upscale/shaders/fsr4_color.comp fsr4_encode_comp ENCODE=1)
-    add_bbgpu_own_shader(upscale/shaders/fsr4_color.comp fsr4_encode_to_ui_comp ENCODE_TO_UI=1)
-    add_bbgpu_own_shader(upscale/shaders/fsr4_reactive.comp fsr4_reactive_comp)
     add_bbgpu_own_shader(upscale/shaders/inf_taa_fsr_store.comp inf_taa_fsr_store_comp)
-    add_bbgpu_own_shader(upscale/shaders/fg_display_lut.comp fg_display_lut_comp)
-    add_bbgpu_own_shader(upscale/shaders/smaa.comp smaa_edges_comp PASS=0)
-    add_bbgpu_own_shader(upscale/shaders/smaa.comp smaa_weights_comp PASS=1)
-    add_bbgpu_own_shader(upscale/shaders/smaa.comp smaa_blend_comp PASS=2)
     add_bbgpu_own_shader(render/shaders/buffer_multi_copy.comp buffer_multi_copy_comp)
     add_bbgpu_own_shader(render/shaders/atlas_decode.comp atlas_decode_comp)
     add_bbgpu_own_shader(render/shaders/occlusion_resolve.comp occlusion_resolve_comp)
@@ -453,43 +432,11 @@ if (_bine_ps4_full_engine)
     add_bbgpu_own_shader(render/shaders/indirect_guard.comp indirect_guard_comp)
     add_bbgpu_own_shader(render/shaders/indirect_draw_guard.comp indirect_draw_guard_comp)
     add_bbgpu_own_shader(render/shaders/ready_flat_prep.comp ready_flat_prep_comp)
-    add_bbgpu_own_shader(upscale/shaders/depth_resample.frag depth_resample_frag)
-    add_bbgpu_own_shader(upscale/shaders/depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
-    add_bbgpu_own_shader(upscale/shaders/depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
-    add_bbgpu_own_shader(upscale/shaders/camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
     foreach(BPP IN ITEMS 8 16 32 64 96 128)
         add_bbgpu_own_shader(textures/shaders/detile.comp detile_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
         add_bbgpu_own_shader(textures/shaders/detile.comp detile_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
     endforeach()
 
-    set(FFX_GPU_DIR ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/fsr-vulkan/upstream/ffx-1.1.4/sdk/include/FidelityFX/gpu)
-    file(GLOB_RECURSE FFX_OWN_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/ffx/*.h)
-    function(add_bbgpu_ffx_shader FILENAME SHADER_NAME)
-        set(OUT ${BBGPU_OWN_SHADER_DIR}/${SHADER_NAME}.h)
-        string(TOUPPER ${SHADER_NAME} SYMBOL)
-        set(DEFINES ${ARGN})
-        list(TRANSFORM DEFINES PREPEND "-D")
-        add_custom_command(OUTPUT ${OUT}
-            COMMAND ${CMAKE_COMMAND} -E make_directory ${BBGPU_OWN_SHADER_DIR}
-            COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.2 -S comp -Os -o ${OUT} --vn ${SYMBOL}
-                    -DFFX_GPU=1 -DFFX_GLSL=1 ${DEFINES}
-                    -I${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/ffx -I${FFX_GPU_DIR}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME}
-            COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu/render/shaders/header.cmake
-            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME} ${FFX_OWN_HEADERS} VERBATIM)
-        list(APPEND BBGPU_SHADER_HEADERS ${OUT})
-        set(BBGPU_SHADER_HEADERS ${BBGPU_SHADER_HEADERS} PARENT_SCOPE)
-    endfunction()
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5 FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_hdr FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16 FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_hdr FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_fast FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 BB_OF_LEVEL0_PREDICT=1)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_hdr_fast FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1 BB_OF_LEVEL0_PREDICT=1)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_fast FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 BB_OF_LEVEL0_PREDICT=1)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_hdr_fast FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1 BB_OF_LEVEL0_PREDICT=1)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/fi_interpolation.comp ffx_fi_interpolation FFX_HALF=0)
-    add_bbgpu_ffx_shader(upscale/shaders/ffx/fi_interpolation.comp ffx_fi_interpolation_check FFX_HALF=0 BB_FI_HARDWARE_BILINEAR=2)
 
     file(GLOB_RECURSE V2_TRANSLATOR_INPUTS CONFIGURE_DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4/shader/*.cpp
@@ -577,12 +524,7 @@ if (_bine_ps4_full_engine)
         gpu/platforms/ps4/render/inf_display_fsr1.cpp)
     file(GLOB BBGPU_UPSCALE_SOURCES CONFIGURE_DEPENDS gpu/upscale/*.cpp gpu/upscale/fsr411/*.cpp)
     set(BBGPU_CAPTURE_SOURCES
-        gpu/capture/binecap.cpp
-        gpu/capture/binecap_file.cpp
-        gpu/capture/binecap_header.cpp
-        gpu/capture/binecap_serialize.cpp
-        gpu/capture/btrace.cpp
-        gpu/capture/image_diff.cpp)
+        gpu/capture/capture_abi_adapter.cpp)
 
     if (WIN32)
         set(BBGPU_LIBRARY_TYPE STATIC)
@@ -694,7 +636,6 @@ if (_bine_ps4_full_engine)
         Zydis::Zydis)
     target_link_libraries(bbgpu PRIVATE
         bbport_lua
-        ffx-vulkan::portable
         ffx-vulkan::fsr4-v07-vulkan)
     if (NOT WIN32)
         target_link_libraries(bbgpu PUBLIC PkgConfig::X11)

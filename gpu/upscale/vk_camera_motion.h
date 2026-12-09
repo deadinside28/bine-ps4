@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include <bine/gpu_upscale_abi.h>
+#include <cstring>
 #include "common/types.h"
 #include "vulkan/vk_common.h"
 #include "buffers/buffer.h"
@@ -29,6 +31,23 @@ class ObjectMotion;
 
 class CameraMotion {
 public:
+    [[nodiscard]] BineCameraMotionHandle RawAbiHandle() const noexcept { return backend_; }
+    void CommitForUpscaler() { CommitFrameCamera(); }
+    [[nodiscard]] std::array<float, 2> PreviousJitter() const noexcept { return previous_jitter; }
+    [[nodiscard]] BineCameraPoseDesc CurrentPoseAbi() const noexcept {
+        BineCameraPoseDesc d{sizeof(d), BINE_GPU_UPSCALE_ABI_VERSION, {}, {}, {}, current.valid ? 1 : 0, 1};
+        std::memcpy(d.view, current.view.data(), sizeof(d.view));
+        std::memcpy(d.inv_view, current.inv_view.data(), sizeof(d.inv_view));
+        std::memcpy(d.proj, current.proj.data(), sizeof(d.proj));
+        return d;
+    }
+    [[nodiscard]] BineCameraPoseDesc PreviousPoseAbi() const noexcept {
+        BineCameraPoseDesc d{sizeof(d), BINE_GPU_UPSCALE_ABI_VERSION, {}, {}, {}, previous.valid ? 1 : 0, 1};
+        std::memcpy(d.view, previous.view.data(), sizeof(d.view));
+        std::memcpy(d.inv_view, previous.inv_view.data(), sizeof(d.inv_view));
+        std::memcpy(d.proj, previous.proj.data(), sizeof(d.proj));
+        return d;
+    }
     CameraMotion(const Instance& instance, Scheduler& scheduler,
                  VideoCore::TextureCache& texture_cache, Runtime& runtime);
     ~CameraMotion();
@@ -174,9 +193,7 @@ private:
     Runtime& runtime;
     bool debug_overlay = false;
     bool for_upscaler = false;
-    vk::UniqueDescriptorSetLayout motion_desc_layout;
-    vk::UniquePipelineLayout motion_pipeline_layout;
-    vk::UniquePipeline motion_pipeline;
+    BineCameraMotionHandle backend_ = nullptr;
 
     ObjectMotion* object_motion = nullptr;
     Camera current, previous;
@@ -207,12 +224,6 @@ private:
     float gbuffer_x_sign = 1.0f; ///< bbport: signs of the G-buffer viewport scales (OnGBufferPass)
     float gbuffer_y_sign = 1.0f;
 
-    vk::UniqueDescriptorSetLayout desc_layout;
-    vk::UniquePipelineLayout pipeline_layout;
-    vk::UniquePipeline overlay_pipeline;
-    /// Debug: the last two finished frames (RGBA8 packed), for the reprojection check.
-    std::unique_ptr<VideoCore::Buffer> frames[2];
-    u32 frame_index = 0;
 };
 
 } // namespace Vulkan
