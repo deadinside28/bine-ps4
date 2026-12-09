@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (646)
+## Tuning (647)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -319,6 +319,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GNM_DCB_REPLACE_NOP_GUARD` | =0 (default 1): write an 8-byte PM4 IT_NOP guard header (magic 0x6875BEEF) at the start of each elided command-buffer slice in BB_GNM_DCB_REPLACE=elide mode for fallback safety |
 | `BB_GNM_DIRECT_CONSTS` | =0: off; =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B), forced on discrete GPUs too; =uma (default): the same only where small reads are in place (integrated/UMA); =shadow keeps the ring copy and samples the decision |
 | `BB_GNM_HLE_DIRECT_REGS` | =0/1 (default 0, opt-in): bypass reverse PM4 packet parsing on the libGnm HLE hot path in the translation layer by recording per-DCB register deltas via the hle_synced_cmdptr watermark with automatic PM4 fallback on direct guest DCB writes; =0 disables for instant rollback |
+| `BB_GNM_HLE_EXACT_GAPS` | =0/1 (default 1): preserve dirty_fastpath and exact dirty_lines across provably safe PM4 gap prefixes (IT_NOP/filler and side-effect-free graphics SetShReg/SetContextReg); =0 restores full reset on any PM4 gap |
 | `BB_GNM_HLE_REG_RUNS` | =0/1 (default 1): accumulate dense contiguous register runs in Direct HLE and pass them directly to ApplyHookWriteRegRange without RegWrite re-scanning or batch_vals copying; =0 restores per-register RegWrite |
 | `BB_GNM_LIB_ADMIT_CONTRACTS` | =0/1 (default 0, on in the BB_V2_READY=full preset, with BB_V2_READY): O(1) Ready draw admission contracts from intercepted libGnm and libc. A table that lies in the submitted command buffer, a called buffer, or a slice dcb.allocateFromCommandBuffer handed out (recorded per frame epoch, forgotten two GPU frame boundaries later or when a mapping goes away) is admitted without the 64 KiB mprotect trap, the chunk epoch or the global GPU-write counter, judged over the span the draw reads from it; it is refused if a GPU command write (WRITE_DATA/DMA/COPY/labels/clocks, exact page bitmap, noted before the write lands) or a CE dump (64-byte lines, tainted from the submission's CCB walk, which writes no guest memory) touched it, asked again after the admission read the table and again at BeginDraw. External pointers keep full trap protection. Game-thread T#/S# hooks prewarm pure derivations from a guarded read of the sharp. =0 keeps the prior path: the only code that runs without the flag is one relaxed-atomic test, plus the constant engine now handling SET_BASE/DUMP_CONST_RAM_OFFSET instead of aborting |
 | `BB_GNM_LIB_TICKET_OPT` | =0/1 (default 1): skip BbGnmReady and BbGnmShadow NoteLibSetReg ticket writes when no consumer is active (on-demand Ready admission without shadow capture), buffer active tickets in per-thread heap rings drained on submission/query, and shard BbGnmDcbReplace hot counters per thread; =0 keeps direct global atomic updates |

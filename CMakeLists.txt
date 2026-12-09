@@ -1308,4 +1308,14 @@ if (TARGET bbgpu)
     target_include_directories(hle-reg-runs-and-obs-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(hle-reg-runs-and-obs-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME hle-reg-runs-and-obs-test COMMAND hle-reg-runs-and-obs-test)
+
+    add_executable(hle-exact-gaps-and-stage-reuse-test
+        tests/test_hle_exact_gaps_and_stage_reuse.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(hle-exact-gaps-and-stage-reuse-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(hle-exact-gaps-and-stage-reuse-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(hle-exact-gaps-and-stage-reuse-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME hle-exact-gaps-and-stage-reuse-test COMMAND hle-exact-gaps-and-stage-reuse-test)
 endif()
