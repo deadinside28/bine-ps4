@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (656)
+## Tuning (657)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -152,6 +152,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CMD_DEDUP` | =0 (default 1): disable epoch-scoped deduplication of redundant graphics pipeline, push-constant, vertex-input and vertex/index-buffer commands |
 | `BB_COMMIT_IMPORT_LOCKED` | =1: guest memory commits import under the lock |
 | `BB_COMPUTE_FASTPATH` | =0/1 (default 1): enable ComputeDispatchCache fastpath (1024-slot cache, V2 compute constant-table/SRT slice caching, and DirectCompute/DirectComputeFast/DirectComputeV2Cache defaults unless explicitly disabled); =0 restores legacy opt-in and 128-slot behavior |
+| `BB_COMPUTE_FAST_BIND` | =0/1 (default 1): enable pipeline-level V2 compute descriptor binding templates, epoch-gated ObtainBuffer/BDA memoization with RO->RW write-tracking, repeat-program GetComputePipeline memoization, and zero-allocation compute scratch bindings; =0 restores per-dispatch generic V2 descriptor binding |
 | `BB_COMPUTE_MEMO_ALL` | =1 (default 0, opt-in): extend ComputePipelineMemo to all V2 compute shaders (including PagedBuffer, images, samplers, and formatted V#) via ComputeSpecWitness and O(1) ChunkEpoch code stamps |
 | `BB_COMPUTE_MERGE_RADIX` | =0 (default 1): use 8-bit LSD radix sort with sorted fast-path instead of std::sort in DirectCompute MergeIntervalsToAddrSize; =0 restores std::sort |
 | `BB_COMPUTE_PIPE_MEMO` | =0 (default 1): 4-way per-PipelineCache ComputePipelineMemo keyed by (pgm_addr, settings, resource_limits, num_thread_x/y/z, v2_on, paged_active) to bypass program binary hashing and mutex lookups across repeated compute dispatches |

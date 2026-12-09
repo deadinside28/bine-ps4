@@ -44,7 +44,7 @@ namespace ShaderV2Compute {
 /// ComputePipelineMemo can validate format/image/sampler/paged specializations in O(1).
 [[nodiscard]] bool BuildComputeSpecWitness(
     const Shader::Info& info, std::span<const ShaderV2::DescriptorBinding> descriptors,
-    DirectCompute::ComputeSpecWitnessDesc& out) noexcept;
+    DirectCompute::ComputeSpecWitnessDesc& out, const char** out_reason = nullptr) noexcept;
 
 /// Evaluates Shader::IsPagedBuffer for a 4-dword V# sharp (callback for ComputeSpecWitness).
 [[nodiscard]] bool IsComputeSharpPaged(const std::array<u32, 4>& sharp_dwords,
