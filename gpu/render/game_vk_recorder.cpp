@@ -1426,6 +1426,9 @@ void OnFrameBoundary(Scheduler& scheduler) noexcept {
         return;
     }
     const u64 frame = g_frame_index.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (FrameFatesEnabled()) {
+        OnFrameFatesBoundary(frame);
+    }
     const bool pool_opt = SpanPoolOptEnabled();
     for (SpanBucket& bucket : *g_spans) {
         std::scoped_lock lock{bucket.mutex};
@@ -1845,12 +1848,13 @@ void BindUnhashedSpansForSubmitInBuckets(u64 guest_dcb_addr, u32 dwords,
 }
 
 bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beginptr,
-                          u64 target_cmdptr, bool is_draw) noexcept {
+                          u64 target_cmdptr, bool is_draw,
+                          bool force_hle_for_test = false) noexcept {
     if (target_cmdptr == 0) {
         return false;
     }
-    if (!DirectHleActive() || dcb_ptr == 0 || dcb_ptr >= kImportedStreamKeyBase ||
-        BbCp::GnmDirect::IsRawCmdbuf(dcb_ptr)) {
+    if ((!force_hle_for_test && !DirectHleActive()) || dcb_ptr == 0 ||
+        dcb_ptr >= kImportedStreamKeyBase || BbCp::GnmDirect::IsRawCmdbuf(dcb_ptr)) {
         const bool exact = (!s.walk_lost && s.walk_cursor == target_cmdptr);
         if (!exact && !s.walk_lost) {
             ctx.build.dirty_fastpath.Reset();
@@ -1872,13 +1876,29 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
         return false;
     }
 
-    std::array<BbGnmHle::RegWrite, BbGnmHle::GnmHleDirectState::kInlineWrites> inline_buf{};
+    const bool use_reg_runs = BbGnmHle::GnmHleRegRunsEnabled();
+    std::array<BbGnmHle::RegWrite, BbGnmHle::GnmHleDirectState::kInlineWrites> inline_buf;
     u32 inline_count = 0u;
     std::vector<BbGnmHle::RegWrite> overflow_buf{};
+
+    std::array<BbGnmHle::RegRun, BbGnmHle::GnmHleDirectState::kInlineRuns> inline_runs;
+    u32 inline_run_count = 0u;
+    std::vector<BbGnmHle::RegRun> overflow_runs{};
+    std::array<u32, BbGnmHle::GnmHleDirectState::kInlineWrites> inline_vals;
+    u32 inline_val_count = 0u;
+    std::vector<u32> overflow_vals{};
+
     BbGnmHle::ConsumedDirectSlice slice{};
-    const bool zero_pm4 = BbGnmHle::GnmHleDirectState::ConsumeDirectDeltaForStream(
-        dcb_ptr, eff_begin, s.walk_cursor, target_cmdptr, is_draw, inline_buf.data(),
-        static_cast<u32>(inline_buf.size()), inline_count, overflow_buf, slice);
+    const bool zero_pm4 =
+        use_reg_runs
+            ? BbGnmHle::GnmHleDirectState::ConsumeDirectDeltaForStreamRuns(
+                  dcb_ptr, eff_begin, s.walk_cursor, target_cmdptr, is_draw, inline_runs.data(),
+                  static_cast<u32>(inline_runs.size()), inline_run_count, overflow_runs,
+                  inline_vals.data(), static_cast<u32>(inline_vals.size()), inline_val_count,
+                  overflow_vals, slice)
+            : BbGnmHle::GnmHleDirectState::ConsumeDirectDeltaForStream(
+                  dcb_ptr, eff_begin, s.walk_cursor, target_cmdptr, is_draw, inline_buf.data(),
+                  static_cast<u32>(inline_buf.size()), inline_count, overflow_buf, slice);
 
     if (!slice.hle_applied) {
         if (s.walk_cursor != target_cmdptr) {
@@ -1942,11 +1962,6 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
         }
     }
 
-    const BbGnmHle::RegWrite* const writes =
-        overflow_buf.empty() ? inline_buf.data() : overflow_buf.data();
-    const std::size_t write_count =
-        overflow_buf.empty() ? static_cast<std::size_t>(inline_count) : overflow_buf.size();
-
     HookDirectStateView view = MakeStreamView(
         s, (ctx.build.open && &s == ctx.streams.active) ? &ctx.build.delta : nullptr);
     const auto breaks_span_word = [&](u32 reg_word, u32 val) noexcept {
@@ -1961,94 +1976,66 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
         return false;
     };
 
-    std::array<u32, 32> batch_vals{};
-    std::size_t idx = 0;
-    while (idx < write_count) {
-        const BbGnmHle::RegWrite w = writes[idx];
-        if (w.reg_offset < BbGnmHle::RegOp::kLimitPm4Word) [[likely]] {
-            const u32 word = w.reg_offset;
-            if (word >= 0x2E00u && word < 0x2E80u) {
-                if (ctx.build.open && &s == ctx.streams.active && (bb_cpu_deck_opt() == 0)) {
-                    CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
-                    view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
-                }
-                s.MarkDirtyPm4Range(word, 1u);
-                s.shadow.reg_array[word] = w.value;
-                if (view.delta != nullptr && word < 0x2E50u) {
-                    view.delta->RecordWrite(word, w.value, true);
-                }
-                ++idx;
-                continue;
-            }
-            if (ctx.build.open && &s == ctx.streams.active && breaks_span_word(word, w.value)) {
-                CloseSpanPrimaryAware(ctx, CloseReason::BreaksReg);
-                view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0) ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin) : nullptr;
-            }
-            batch_vals[0] = w.value;
-            u32 run = 1u;
-            while (run < batch_vals.size() && (idx + run) < write_count) {
-                const BbGnmHle::RegWrite nw = writes[idx + run];
-                const u32 next_word = word + run;
-                if (nw.reg_offset != next_word || (next_word >= 0x2E00u && next_word < 0x2E80u)) {
-                    break;
-                }
-                if (ctx.build.open && &s == ctx.streams.active &&
-                    breaks_span_word(next_word, nw.value)) {
-                    break;
-                }
-                batch_vals[run++] = nw.value;
-            }
-            ApplyHookWriteRegRange(view, word, run, batch_vals.data());
-            if (word <= 0xA204u && 0xA204u < word + run) {
-                s.last_clip_space = static_cast<u8>((s.shadow.reg_array[0xA204u] >> 19) & 1u);
-                s.has_clip_space = true;
-            }
-            if (view.delta != nullptr &&
-                ((word <= BbCp::Reg::VgtDmaBaseHi && BbCp::Reg::VgtDmaBaseHi < word + run) ||
-                 (word <= BbCp::Reg::VgtDmaBase && BbCp::Reg::VgtDmaBase < word + run))) {
-                view.delta->NoteIndexBase(s.shadow.index_base_address.Address<u64>());
-            }
-            idx += run;
-            continue;
+    const auto refresh_delta = [&]() noexcept {
+        view.delta = (BbCp::ZeroCp::ZeroCpElideSegmentsEnabled() && s.walk_cursor != 0)
+                         ? EnsureElidedTracker(s).PreparePacket(s.walk_cursor, s.walk_begin)
+                         : nullptr;
+    };
+    const auto apply_cs_sh_word = [&](u32 word, u32 val) noexcept {
+        if (ctx.build.open && &s == ctx.streams.active && (bb_cpu_deck_opt() == 0)) {
+            CloseSpanPrimaryAware(ctx, CloseReason::BreaksOp);
+            refresh_delta();
         }
-
-        switch (w.reg_offset) {
+        s.MarkDirtyPm4Range(word, 1u);
+        s.shadow.reg_array[word] = val;
+        if (view.delta != nullptr && word < 0x2E50u) {
+            view.delta->RecordWrite(word, val, true);
+        }
+    };
+    const auto post_apply_range = [&](u32 word, u32 run) noexcept {
+        if (word <= 0xA204u && 0xA204u < word + run) {
+            s.last_clip_space = static_cast<u8>((s.shadow.reg_array[0xA204u] >> 19) & 1u);
+            s.has_clip_space = true;
+        }
+        if (view.delta != nullptr &&
+            ((word <= BbCp::Reg::VgtDmaBaseHi && BbCp::Reg::VgtDmaBaseHi < word + run) ||
+             (word <= BbCp::Reg::VgtDmaBase && BbCp::Reg::VgtDmaBase < word + run))) {
+            view.delta->NoteIndexBase(s.shadow.index_base_address.Address<u64>());
+        }
+    };
+    const auto apply_special_op = [&](u16 op, u32 val, bool has_next, u16 next_op,
+                                      u32 next_val) noexcept -> u32 {
+        switch (op) {
         case BbGnmHle::RegOp::kIndexBaseLo:
-            if ((idx + 1u) < write_count &&
-                writes[idx + 1u].reg_offset == BbGnmHle::RegOp::kVgtDmaBaseHiByte) {
-                const u64 ib_addr = static_cast<u64>(w.value) |
-                                    (static_cast<u64>(writes[idx + 1u].value & 0xFFu) << 32);
+            if (has_next && next_op == BbGnmHle::RegOp::kVgtDmaBaseHiByte) {
+                const u64 ib_addr =
+                    static_cast<u64>(val) | (static_cast<u64>(next_val & 0xFFu) << 32);
                 s.ib_declared_indices = 0;
                 ApplyHookSetIndexBuffer(view, ib_addr);
-                idx += 2u;
-            } else {
-                ApplyHookWriteReg(view, BbCp::Reg::VgtDmaBase, w.value);
-                if (view.delta != nullptr) {
-                    view.delta->NoteIndexBase(s.shadow.index_base_address.Address<u64>());
-                }
-                ++idx;
+                return 2u;
             }
-            break;
+            ApplyHookWriteReg(view, BbCp::Reg::VgtDmaBase, val);
+            if (view.delta != nullptr) {
+                view.delta->NoteIndexBase(s.shadow.index_base_address.Address<u64>());
+            }
+            return 1u;
         case BbGnmHle::RegOp::kVgtDmaBaseHiByte: {
             const u32 hi =
-                (s.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] & ~0xFFu) | (w.value & 0xFFu);
+                (s.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] & ~0xFFu) | (val & 0xFFu);
             s.shadow.reg_array[BbCp::Reg::VgtDmaBaseHi] = hi;
             s.MarkKnown(BbCp::Reg::VgtDmaBaseHi, 1u);
             if (view.delta != nullptr) {
                 view.delta->RecordWrite(BbCp::Reg::VgtDmaBaseHi, hi);
                 view.delta->NoteIndexBase(s.shadow.index_base_address.Address<u64>());
             }
-            ++idx;
-            break;
+            return 1u;
         }
         case BbGnmHle::RegOp::kIndexType:
-            ApplyHookSetIndexSize(view, w.value);
-            ++idx;
-            break;
+            ApplyHookSetIndexSize(view, val);
+            return 1u;
         case BbGnmHle::RegOp::kNumInstances:
-            ApplyHookSetNumInstances(view, w.value);
-            ++idx;
-            break;
+            ApplyHookSetNumInstances(view, val);
+            return 1u;
         case BbGnmHle::RegOp::kStreamoutFlush: {
             s.MarkDirtyPm4Range(BbCp::Reg::CpStrmoutCntl, 1u);
             const u32 v = s.shadow.reg_array[BbCp::Reg::CpStrmoutCntl] | 1u;
@@ -2057,12 +2044,114 @@ bool ConsumeAndWalkStream(GameThreadCtx& ctx, DcbStream& s, u64 dcb_ptr, u64 beg
                 view.delta->RecordWrite(BbCp::Reg::CpStrmoutCntl, v);
                 view.delta->NoteStrmoutFlush();
             }
-            ++idx;
-            break;
+            return 1u;
         }
         default:
-            ++idx;
-            break;
+            return 1u;
+        }
+    };
+
+    if (use_reg_runs) {
+        const BbGnmHle::RegRun* const runs =
+            overflow_runs.empty() ? inline_runs.data() : overflow_runs.data();
+        const std::size_t run_count =
+            overflow_runs.empty() ? static_cast<std::size_t>(inline_run_count)
+                                  : overflow_runs.size();
+        const u32* const vals = overflow_vals.empty() ? inline_vals.data() : overflow_vals.data();
+        std::size_t idx = 0;
+        while (idx < run_count) {
+            const BbGnmHle::RegRun r = runs[idx];
+            if (r.start_reg < BbGnmHle::RegOp::kLimitPm4Word) [[likely]] {
+                u32 cur_word = r.start_reg;
+                u32 rem = r.count;
+                const u32* cur_vals = vals + r.value_offset;
+                while (rem > 0u) {
+                    if (cur_word >= 0x2E00u && cur_word < 0x2E80u) {
+                        apply_cs_sh_word(cur_word, cur_vals[0]);
+                        ++cur_word;
+                        ++cur_vals;
+                        --rem;
+                        continue;
+                    }
+                    const bool span_active = (ctx.build.open && &s == ctx.streams.active);
+                    if (span_active && breaks_span_word(cur_word, cur_vals[0])) {
+                        CloseSpanPrimaryAware(ctx, CloseReason::BreaksReg);
+                        refresh_delta();
+                    }
+                    const bool still_active = (ctx.build.open && &s == ctx.streams.active);
+                    u32 sub_run = 1u;
+                    if (!still_active && !(cur_word < 0x2E80u && cur_word + rem > 0x2E00u)) {
+                        sub_run = rem;
+                    } else {
+                        while (sub_run < rem) {
+                            const u32 next_word = cur_word + sub_run;
+                            if (next_word >= 0x2E00u && next_word < 0x2E80u) {
+                                break;
+                            }
+                            if (still_active && breaks_span_word(next_word, cur_vals[sub_run])) {
+                                break;
+                            }
+                            ++sub_run;
+                        }
+                    }
+                    ApplyHookWriteRegRange(view, cur_word, sub_run, cur_vals);
+                    post_apply_range(cur_word, sub_run);
+                    cur_word += sub_run;
+                    cur_vals += sub_run;
+                    rem -= sub_run;
+                }
+                ++idx;
+                continue;
+            }
+            const bool has_next = (idx + 1u) < run_count;
+            const u16 next_op = has_next ? runs[idx + 1u].start_reg : 0u;
+            const u32 next_val = has_next ? vals[runs[idx + 1u].value_offset] : 0u;
+            idx += apply_special_op(r.start_reg, vals[r.value_offset], has_next, next_op, next_val);
+        }
+    } else {
+        const BbGnmHle::RegWrite* const writes =
+            overflow_buf.empty() ? inline_buf.data() : overflow_buf.data();
+        const std::size_t write_count =
+            overflow_buf.empty() ? static_cast<std::size_t>(inline_count) : overflow_buf.size();
+        std::array<u32, 32> batch_vals{};
+        std::size_t idx = 0;
+        while (idx < write_count) {
+            const BbGnmHle::RegWrite w = writes[idx];
+            if (w.reg_offset < BbGnmHle::RegOp::kLimitPm4Word) [[likely]] {
+                const u32 word = w.reg_offset;
+                if (word >= 0x2E00u && word < 0x2E80u) {
+                    apply_cs_sh_word(word, w.value);
+                    ++idx;
+                    continue;
+                }
+                if (ctx.build.open && &s == ctx.streams.active && breaks_span_word(word, w.value)) {
+                    CloseSpanPrimaryAware(ctx, CloseReason::BreaksReg);
+                    refresh_delta();
+                }
+                batch_vals[0] = w.value;
+                u32 run = 1u;
+                while (run < batch_vals.size() && (idx + run) < write_count) {
+                    const BbGnmHle::RegWrite nw = writes[idx + run];
+                    const u32 next_word = word + run;
+                    if (nw.reg_offset != next_word ||
+                        (next_word >= 0x2E00u && next_word < 0x2E80u)) {
+                        break;
+                    }
+                    if (ctx.build.open && &s == ctx.streams.active &&
+                        breaks_span_word(next_word, nw.value)) {
+                        break;
+                    }
+                    batch_vals[run++] = nw.value;
+                }
+                ApplyHookWriteRegRange(view, word, run, batch_vals.data());
+                post_apply_range(word, run);
+                idx += run;
+                continue;
+            }
+            const bool has_next = (idx + 1u) < write_count;
+            const u16 next_op = has_next ? writes[idx + 1u].reg_offset : 0u;
+            const u32 next_val = has_next ? writes[idx + 1u].value : 0u;
+            idx += apply_special_op(w.reg_offset, w.value, has_next, next_op, next_val);
         }
     }
 
@@ -2398,6 +2487,25 @@ void WithHookDirectOn(u64 dcb_ptr, u32 packet_bytes, u32 hook_id, bool potential
 }
 
 } // namespace
+
+bool ConsumeHleStreamForTest(DcbStream& s, SpanDeltaTracker& out_delta, bool& span_open, u64 dcb_ptr,
+                             u64 eff_begin, u64 target_cmdptr, bool is_draw) noexcept {
+    auto ctx = std::make_unique<GameThreadCtx>();
+    ctx->streams.active = &s;
+    ctx->build.open = span_open;
+    if (span_open) {
+        ctx->build.span.start_addr = s.walk_cursor;
+        ctx->build.pending_dwords = 0u;
+        ctx->build.committed_hash = 0u;
+        ctx->build.pending_hash = 0u;
+        ctx->build.delta = std::move(out_delta);
+    }
+    const bool ok =
+        ConsumeAndWalkStream(*ctx, s, dcb_ptr, eff_begin, target_cmdptr, is_draw, true);
+    span_open = ctx->build.open;
+    out_delta = std::move(ctx->build.delta);
+    return ok;
+}
 
 void ObserveHookSetReg(u64 dcb_ptr, u32 packet_bytes, u32 reg_word, u32 value,
                        u32 hook_id) noexcept {

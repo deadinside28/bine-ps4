@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (644)
+## Tuning (646)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -176,6 +176,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CP_COND_EXEC_LEGACY` | =1: read every COND_EXEC with the old 3-body-dword layout (the 4-dword CIK form is read by default) |
 | `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
 | `BB_CP_FAST_LOOP_OPT` | =0/1 (default 1): hoist process-constant GameVkDirect/shadow/verify checks out of the inner PM4 packet loops in RunFastPackets and RunGraphics and skip RunCommands when the command queue is empty; =0 restores per-packet checks |
+| `BB_CP_RUSAGE_INTERVAL_US` | =us (default 50000 on PC, 500000 with BB_CPU_DECK_OPT=1): minimum interval in microseconds between CP getrusage(RUSAGE_THREAD) samples when BB_FRAME_STATS=1; =0 samples on every guest submission |
 | `BB_D1_ALLOW_REDUCED` | =0/1 (default 1): allow GameVkDirect D1 spans when SceneTargets::Reduced() is active (upscaler render resolution below native, e.g. FSR 3.1/FSR 4 Quality..UltraPerf), relying on SceneTargets::SetSize() invalidation of PrimaryPassSignatureDirectory on live resize; =0 falls back to inline draws whenever Reduced() is active |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
@@ -318,6 +319,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GNM_DCB_REPLACE_NOP_GUARD` | =0 (default 1): write an 8-byte PM4 IT_NOP guard header (magic 0x6875BEEF) at the start of each elided command-buffer slice in BB_GNM_DCB_REPLACE=elide mode for fallback safety |
 | `BB_GNM_DIRECT_CONSTS` | =0: off; =1: small read-only constants are bound where the guest's memory is, resolved on stage A from the constant-ring tracking of the libGnm layer (needs BB_LAYER_MEMORY; no ring memcpy, no ObtainBuffer on stage B), forced on discrete GPUs too; =uma (default): the same only where small reads are in place (integrated/UMA); =shadow keeps the ring copy and samples the decision |
 | `BB_GNM_HLE_DIRECT_REGS` | =0/1 (default 0, opt-in): bypass reverse PM4 packet parsing on the libGnm HLE hot path in the translation layer by recording per-DCB register deltas via the hle_synced_cmdptr watermark with automatic PM4 fallback on direct guest DCB writes; =0 disables for instant rollback |
+| `BB_GNM_HLE_REG_RUNS` | =0/1 (default 1): accumulate dense contiguous register runs in Direct HLE and pass them directly to ApplyHookWriteRegRange without RegWrite re-scanning or batch_vals copying; =0 restores per-register RegWrite |
 | `BB_GNM_LIB_ADMIT_CONTRACTS` | =0/1 (default 0, on in the BB_V2_READY=full preset, with BB_V2_READY): O(1) Ready draw admission contracts from intercepted libGnm and libc. A table that lies in the submitted command buffer, a called buffer, or a slice dcb.allocateFromCommandBuffer handed out (recorded per frame epoch, forgotten two GPU frame boundaries later or when a mapping goes away) is admitted without the 64 KiB mprotect trap, the chunk epoch or the global GPU-write counter, judged over the span the draw reads from it; it is refused if a GPU command write (WRITE_DATA/DMA/COPY/labels/clocks, exact page bitmap, noted before the write lands) or a CE dump (64-byte lines, tainted from the submission's CCB walk, which writes no guest memory) touched it, asked again after the admission read the table and again at BeginDraw. External pointers keep full trap protection. Game-thread T#/S# hooks prewarm pure derivations from a guarded read of the sharp. =0 keeps the prior path: the only code that runs without the flag is one relaxed-atomic test, plus the constant engine now handling SET_BASE/DUMP_CONST_RAM_OFFSET instead of aborting |
 | `BB_GNM_LIB_TICKET_OPT` | =0/1 (default 1): skip BbGnmReady and BbGnmShadow NoteLibSetReg ticket writes when no consumer is active (on-demand Ready admission without shadow capture), buffer active tickets in per-thread heap rings drained on submission/query, and shard BbGnmDcbReplace hot counters per thread; =0 keeps direct global atomic updates |
 | `BB_GNM_READY_LIB_TICKET_FAST` | =0/1 (default 1): batch g_lib_set_regs diagnostic counter updates in a 4-byte TLS counter on NoteLibSetReg hits to eliminate cross-core atomic cache-line ping-pong while preserving ticket visibility for ConsumeLibSetReg; =0 keeps per-hit global atomic increments |
@@ -769,7 +771,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_ZERO_CP_STRICT_COMPUTE_SYNC` | =0 (default 1): enforce chronological compute-dispatch barriers before early COND_EXEC and SET_PREDICATION evaluation in Zero-CP assembler |
 | `BB_ZERO_CP_TRACKER_RING` | =0 (default 1): use O(1) power-of-two SubmitSlot hash-ring and monotonic entry ring in ZeroCpInFlightTracker instead of linear deque scans and erase_if shifts |
 
-## Diagnostics (429)
+## Diagnostics (431)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -915,6 +917,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_GAME_VK_DIRECT_PROFILE_CPU` | =1 (Linux, with BB_GAME_VK_DIRECT_PROFILE): time game-thread draw recording with thread CPU clocks and report exclusive RecordDraw scopes |
 | `BB_GAME_VK_DIRECT_REPORT` | =1: game-side recorder span/draw/fallback counters every 5 s |
 | `BB_GAME_VK_DIRECT_TICK_CHECK` | =1 (with BB_GAME_VK_DIRECT_SUBMIT_TICK=1; the recording tick of the old path is not a submitted one): assert that a recycled secondary's retirement tick is a submission already handed to the queue, and that a reused buffer's tick finished on the GPU (default: off) |
+| `BB_GAME_VK_FRAME_FATES` | =1 (default 0): log per-frame 1% low GameVkDirect draw fate deltas (record rejects, span close reasons, execute rejects) on frames with non-span draws >= BB_GAME_VK_FRAME_FATES_MIN_NONSPAN or frame_ms >= 11.0 |
+| `BB_GAME_VK_FRAME_FATES_MIN_NONSPAN` | =N (default 150): minimum non-span draws in a frame to trigger BB_GAME_VK_FRAME_FATES logging |
 | `BB_GARLIC_VRAM_RANGE` | =begin:end: VRAM copies only for guest addresses in that range |
 | `BB_GC_TRIGGER_MB` | =N: the texture collector starts at N MiB (tests) |
 | `BB_GNM_BUILD_CENSUS` | =1: at each libGnm draw import (sceGnmDrawIndex*), on the game's thread: how much of a draw's pipeline state the command buffer has set by then (run lengths, CLEAR_STATE, VS/PS/CB0/DB set in the run), every 5 s |

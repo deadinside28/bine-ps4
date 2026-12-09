@@ -1298,4 +1298,14 @@ if (TARGET bbgpu)
         v2-aux-and-info-test
         v2-ready-cache-and-dynamic-bda-test
         PROPERTIES ENVIRONMENT "BB_SHADER_V2_VALIDATE=1")
+
+    add_executable(hle-reg-runs-and-obs-test
+        tests/test_hle_reg_runs_and_obs.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(hle-reg-runs-and-obs-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(hle-reg-runs-and-obs-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(hle-reg-runs-and-obs-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME hle-reg-runs-and-obs-test COMMAND hle-reg-runs-and-obs-test)
 endif()
