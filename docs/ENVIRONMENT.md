@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (651)
+## Tuning (652)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -736,6 +736,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VBAO_RADIUS` | =metres (default 1.5): VBAO radius |
 | `BB_VBAO_THICKNESS` | =metres (default 0.4): VBAO assumed thickness |
 | `BB_VBLANK_DEADLINE_WAIT` | =0/1 (default 0, opt-in): sleep bb:Vblank on absolute event deadlines via condition-variable wait_until without the 200 us active-yield tail and lazily materialize VblankStatus ticks when no vblank observers are active in the translation layer; =0 restores periodic vblank ticking |
+| `BB_VBLANK_DECOUPLE_FLIP` | =0/1 (default 1): complete VideoOut flips immediately upon arrival when flip_rate==0 (respecting BB_FPS_LIMIT) instead of quantizing to the guest vblank tick grid while keeping guest vblank counters and events at BB_VBLANK_HZ; =0 restores legacy vblank-coupled flip timing |
 | `BB_VB_IB_RANGE_MEMO` | =0 (default 1): disable reusing a draw's vertex and index range lookups (BufferCache::ObtainBuffer) while the range's ChunkEpoch stamp, BindingGeneration and pass generation are unchanged; a hit still notes the in-place read and the access barrier |
 | `BB_VERTEX_LAYOUT_MEMO` | =0: ResolveVertexBuffers recomputes the draw's vertex input layout (GetVertexInputs, merged stream ranges, stream range indices) at every draw; =verify checks every cache hit against the full computation (default on) |
 | `BB_VERTEX_READ_COPY` | =1 (experimental): vertex data bound in place copied into VRAM for the vertices each draw reads (once per guest submission) |

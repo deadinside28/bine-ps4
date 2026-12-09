@@ -146,6 +146,7 @@ private:
     void RunPresenter(std::function<void()> work, bool only_if_idle = false);
 
     bool deadline_wait_ = false;
+    bool decouple_flip_ = true;
     bool honest_flips_ = false;
     bool pace_catchup_ = false;
     bool frame_stats_enabled_ = false;

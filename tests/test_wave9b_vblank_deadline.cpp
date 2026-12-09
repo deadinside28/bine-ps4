@@ -1016,9 +1016,10 @@ void Test60Hz120HzAndFixedFpsLimit() {
     SetEnvVar("BB_HONEST_FLIPS", "0");
     BbFrameRate::SetLimit(0);
 
-    // 6A. Pure 120 Hz vblank-locked mode (emu_flags = 0, frame_limit = 0, flip_rate = 0):
+    // 6A. Pure 120 Hz vblank-locked mode (BB_VBLANK_DECOUPLE_FLIP=0, emu_flags=0, frame_limit=0, flip_rate=0):
     //     idle -> 0 wakeups; flips align to ~8.33 ms vblanks; VblankStatus grows at 120 Hz.
     {
+        SetEnvVar("BB_VBLANK_DECOUPLE_FLIP", "0");
         g_host.ResetCounters();
         g_host.vblank_hz.store(120u, std::memory_order_release);
         g_host.frame_limit.store(0u, std::memory_order_release);
@@ -1054,6 +1055,7 @@ void Test60Hz120HzAndFixedFpsLimit() {
         assert(vb1.process_time > vb0.process_time);
         assert(vb1.tsc > vb0.tsc);
         BbVideoOut::ShutdownVideoOut();
+        SetEnvVar("BB_VBLANK_DECOUPLE_FLIP", nullptr);
     }
 
     // 6B. 60 Hz vblank + fixed BB_FPS_LIMIT=60 (emu_flags = 0, frame_limit = 60).
@@ -1097,6 +1099,123 @@ void Test60Hz120HzAndFixedFpsLimit() {
     SetEnvVar("BB_VBLANK_DEADLINE_WAIT", nullptr);
 }
 
+void TestDecoupleFlipFromVblank() {
+    SetEnvVar("BB_PRESENT_THREAD", "1");
+    SetEnvVar("BB_HONEST_FLIPS", "0");
+    BbFrameRate::SetLimit(0);
+
+    for (const char* deadline_wait : {"0", "1"}) {
+        SetEnvVar("BB_VBLANK_DEADLINE_WAIT", deadline_wait);
+
+        // 7A. Default BB_VBLANK_DECOUPLE_FLIP=1 at 60 Hz, flip_rate=0, frame_limit=0, emu_flags=0:
+        //     flips complete immediately (< 5 ms) without waiting for 16.67 ms vblank ticks,
+        //     while vblank_status.count keeps ticking strictly at 60 Hz.
+        {
+            SetEnvVar("BB_VBLANK_DECOUPLE_FLIP", nullptr);
+            g_host.ResetCounters();
+            g_host.vblank_hz.store(60u, std::memory_order_release);
+            g_host.frame_limit.store(0u, std::memory_order_release);
+            g_host.emu_flags.store(0u, std::memory_order_release);
+
+            GuestApi api;
+            api.Init();
+            const s32 handle = api.OpenAndRegisterTwoBuffers();
+
+            // Wait for initial vblank tick to settle, then submit a flip mid-period.
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            const auto t_single0 = SteadyClock::now();
+            assert(api.vo_submit_flip(handle, 0, 1, 901) == 0);
+            WaitUntilFlipCount(api, handle, 1);
+            const auto single_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t_single0)
+                    .count();
+            assert(single_ms < 5);
+
+            // Submit 3 more flips back-to-back: must all finish in < 10 ms (not >= 33 ms).
+            const auto t_burst0 = SteadyClock::now();
+            for (int i = 0; i < 3; ++i) {
+                assert(api.vo_submit_flip(handle, (i + 1) & 1, 1, 902 + i) == 0);
+                WaitUntilFlipCount(api, handle, static_cast<u64>(i + 2));
+            }
+            const auto burst_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t_burst0)
+                    .count();
+            assert(burst_ms < 10);
+
+            // Verify guest vblank_status.count stays on the 60 Hz pace (~5 ticks in 85 ms).
+            BbVideoOut::VblankStatus vb0{};
+            assert(api.vo_get_vblank_status(handle, &vb0) == 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(85));
+            BbVideoOut::VblankStatus vb1{};
+            assert(api.vo_get_vblank_status(handle, &vb1) == 0);
+            const u64 vb_delta = vb1.count - vb0.count;
+            assert(vb_delta >= 3 && vb_delta <= 8);
+
+            BbVideoOut::ShutdownVideoOut();
+        }
+
+        // 7B. BB_VBLANK_DECOUPLE_FLIP=0 at 60 Hz, flip_rate=0: legacy vblank-coupled timing.
+        {
+            SetEnvVar("BB_VBLANK_DECOUPLE_FLIP", "0");
+            g_host.ResetCounters();
+            g_host.vblank_hz.store(60u, std::memory_order_release);
+            g_host.frame_limit.store(0u, std::memory_order_release);
+            g_host.emu_flags.store(0u, std::memory_order_release);
+
+            GuestApi api;
+            api.Init();
+            const s32 handle = api.OpenAndRegisterTwoBuffers();
+
+            const auto t0 = SteadyClock::now();
+            for (int i = 0; i < 4; ++i) {
+                assert(api.vo_submit_flip(handle, i & 1, 1, 910 + i) == 0);
+                WaitUntilFlipCount(api, handle, static_cast<u64>(i + 1));
+            }
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t0)
+                    .count();
+            // 3 full 60 Hz vblank intervals (~50 ms) + first partial vblank => >= 35 ms.
+            assert(elapsed_ms >= 35 && elapsed_ms <= 140);
+
+            BbVideoOut::ShutdownVideoOut();
+            SetEnvVar("BB_VBLANK_DECOUPLE_FLIP", nullptr);
+        }
+
+        // 7C. BB_VBLANK_DECOUPLE_FLIP=1 with flip_rate=1 at 60 Hz: still waits (flip_rate + 1) vblanks.
+        {
+            SetEnvVar("BB_VBLANK_DECOUPLE_FLIP", nullptr);
+            g_host.ResetCounters();
+            g_host.vblank_hz.store(60u, std::memory_order_release);
+            g_host.frame_limit.store(0u, std::memory_order_release);
+            g_host.emu_flags.store(0u, std::memory_order_release);
+
+            GuestApi api;
+            api.Init();
+            const s32 handle = api.OpenAndRegisterTwoBuffers();
+            assert(api.vo_set_flip_rate(handle, 1) == 0);
+
+            assert(api.vo_submit_flip(handle, 0, 1, 920) == 0);
+            WaitUntilFlipCount(api, handle, 1);
+
+            const auto t0 = SteadyClock::now();
+            assert(api.vo_submit_flip(handle, 1, 1, 921) == 0);
+            WaitUntilFlipCount(api, handle, 2);
+            assert(api.vo_submit_flip(handle, 0, 1, 922) == 0);
+            WaitUntilFlipCount(api, handle, 3);
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t0)
+                    .count();
+            // 2 flip intervals * (flip_rate + 1 = 2 vblanks) at 60 Hz (~66.7 ms) => >= 50 ms.
+            assert(elapsed_ms >= 50 && elapsed_ms <= 150);
+
+            BbVideoOut::ShutdownVideoOut();
+        }
+    }
+
+    SetEnvVar("BB_VBLANK_DEADLINE_WAIT", nullptr);
+    SetEnvVar("BB_VBLANK_DECOUPLE_FLIP", nullptr);
+}
+
 } // namespace
 
 namespace Libraries::Kernel {
@@ -1135,6 +1254,9 @@ int main() {
 
     Test60Hz120HzAndFixedFpsLimit();
     std::printf("[PASS] 6. 60 Hz & 120 Hz vblank-locked and fixed BB_FPS_LIMIT modes\n");
+
+    TestDecoupleFlipFromVblank();
+    std::printf("[PASS] 7. BB_VBLANK_DECOUPLE_FLIP=1 immediate flips at 60 Hz, =0 fallback, & flip_rate>=1\n");
 
     return 0;
 }

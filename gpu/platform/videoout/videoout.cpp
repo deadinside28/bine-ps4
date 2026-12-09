@@ -194,7 +194,7 @@ s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
         display->MaterializeVblankTicksLocked(*port, std::chrono::steady_clock::now());
     }
     const s32 prev_rate = port->flip_rate.exchange(next_rate, std::memory_order_acq_rel);
-    if (prev_rate != next_rate && display->IsDeadlineWaitEnabled()) {
+    if (prev_rate != next_rate) {
         display->NotifyVblankStateChanged();
     }
     return BbErr::Ok;
