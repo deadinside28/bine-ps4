@@ -50,7 +50,7 @@
 #include <ucontext.h>
 #include "common/signal_context.h"
 #include "core/signals.h"
-#include <vk_mem_alloc.h>
+#include <bine/gpu_resources_abi.h>
 #include "buffers/buffer_cache_internal.h"
 
 namespace VideoCore {
@@ -64,8 +64,10 @@ thread_local bool readback_is_write = false;
 class FastReadback {
 public:
     explicit FastReadback(const Vulkan::Instance& bine_instance)
-        : device{bine_instance.GetDevice()}, queue{bine_instance.GetReadbackQueue()},
-          allocator{bine_instance.GetAllocator()} {
+        : instance_{bine_instance},
+          device{bine_instance.GetDevice()},
+          queue{bine_instance.GetReadbackQueue()},
+          api_{bine_gpu_resources_get_api()} {
         if (!queue) {
             return;
         }
@@ -81,13 +83,14 @@ public:
         fence = Vulkan::Check(device.createFenceUnique({}));
     }
     ~FastReadback() {
-        if (buffer) {
-            vmaDestroyBuffer(allocator, buffer, allocation);
+        if (api_ != nullptr && buf_handle_ != nullptr) {
+            api_->buffer_destroy(buf_handle_);
+            buf_handle_ = nullptr;
         }
     }
 
     [[nodiscard]] bool Available() const noexcept {
-        return bool(queue);
+        return bool(queue) && bine_gpu_resources_api_usable(api_) != 0;
     }
 
     /// Copies `copies` (destination offsets from 0) of `arena` once `semaphore` reaches `tick`;
@@ -99,7 +102,7 @@ public:
         }
         Vulkan::Check(cmdbuf.reset());
         Vulkan::Check(cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
-        cmdbuf.copyBuffer(bine_arena->Handle(), vk::Buffer{buffer}, bine_copies);
+        cmdbuf.copyBuffer(bine_arena->Handle(), buffer, bine_copies);
         const vk::MemoryBarrier2 bine_toHost{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -138,7 +141,7 @@ public:
         if (bine_result != vk::Result::eSuccess) {
             return nullptr;
         }
-        vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+        api_->buffer_invalidate(buf_handle_, 0ull, capacity);
         return mapped;
     }
 
@@ -147,42 +150,49 @@ private:
         if (bine_size <= capacity) {
             return true;
         }
-        if (buffer) {
-            vmaDestroyBuffer(allocator, buffer, allocation);
-            buffer = VK_NULL_HANDLE;
+        if (bine_gpu_resources_api_usable(api_) == 0) {
+            return false;
+        }
+        if (buf_handle_ != nullptr) {
+            api_->buffer_destroy(buf_handle_);
+            buf_handle_ = nullptr;
+            buffer = vk::Buffer{};
+            mapped = nullptr;
             capacity = 0;
         }
         const u64 bine_newCapacity = std::max<u64>(std::bit_ceil(bine_size), 1_MB);
-        const VkBufferCreateInfo bine_bufferCi{
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = bine_newCapacity,
-            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        };
-        const VmaAllocationCreateInfo bine_allocCi{
-            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
-                     VMA_ALLOCATION_CREATE_MAPPED_BIT,
-            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-        };
-        VmaAllocationInfo bine_info{};
-        if (vmaCreateBuffer(allocator, &bine_bufferCi, &bine_allocCi, &buffer, &allocation, &bine_info) !=
-            VK_SUCCESS) {
-            buffer = VK_NULL_HANDLE;
+        BineGpuBufferConfig cfg{};
+        bine_gpu_buffer_config_init(&cfg);
+        cfg.size_bytes = bine_newCapacity;
+        cfg.memory_type = BINE_GPU_MEM_HOST_CACHED;
+        cfg.usage_flags = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+        BineGpuBufferState st{};
+        bine_gpu_buffer_state_init(&st);
+        if (api_->buffer_create(instance_.AbiHandle(), &cfg, &buf_handle_, &st) != 0 ||
+            buf_handle_ == nullptr || st.valid == 0u || st.vk_buffer == nullptr ||
+            st.mapped_data == nullptr) {
+            if (buf_handle_ != nullptr) {
+                api_->buffer_destroy(buf_handle_);
+                buf_handle_ = nullptr;
+            }
             return false;
         }
-        mapped = static_cast<u8*>(bine_info.pMappedData);
+        buffer = vk::Buffer{static_cast<VkBuffer>(st.vk_buffer)};
+        mapped = static_cast<u8*>(st.mapped_data);
         capacity = bine_newCapacity;
         return true;
     }
 
+    const Vulkan::Instance& instance_;
     vk::Device device;
     vk::Queue queue;
-    VmaAllocator allocator;
+    const BineGpuResourcesApi* api_{nullptr};
     vk::UniqueCommandPool pool;
     vk::CommandBuffer cmdbuf;
     vk::UniqueFence fence;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VmaAllocation allocation = nullptr;
+    BineGpuBufferHandle buf_handle_{nullptr};
+    vk::Buffer buffer{};
     u8* mapped = nullptr;
     u64 capacity = 0;
 };

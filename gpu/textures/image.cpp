@@ -1,35 +1,63 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+// bbport textures: thin C++ adapter delegating VMA `HostImage`, recycled image pooling, and
+// `ComputeImageCreateSetup` / `ComputeImageUsage` to `BineCore` via `<bine/gpu_resources_abi.h>`.
 #include "textures/image.h"
 
-#include "games/game_profile.h"
-#include "vulkan/instance.h"
-#include "textures/image_spares.h"
-#include "shim/bb_env.h"
-#include "render/runtime.h"
-#include "render/v2_ready.h"
-#include "render/gcn_to_vk.h"
-#include "common/assert.h"
-#include "bbport_toggles.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
-#include <vk_mem_alloc.h>
 #include <fmt/format.h>
 
-#include <vector>
-#include <utility>
-#include <unordered_map>
-#include <string>
-#include <mutex>
-#include <cstdlib>
-#include <cstdio>
-#include <chrono>
-#include <atomic>
-#include <array>
-#include <algorithm>
+#include "bbport_toggles.h"
+#include "common/assert.h"
+#include "games/game_profile.h"
+#include "render/gcn_to_vk.h"
+#include "render/runtime.h"
+#include "render/v2_ready.h"
+#include "shim/bb_env.h"
+#include "vulkan/instance.h"
 
 namespace VideoCore {
 
 namespace {
+
+[[nodiscard]] const BineGpuResourcesApi* RequireResourcesApi() {
+    const BineGpuResourcesApi* api = bine_gpu_resources_get_api();
+    ASSERT_MSG(bine_gpu_resources_api_usable(api) != 0,
+               "BineCore GPU Resources C99 ABI unavailable or version mismatch");
+    return api;
+}
+
+void EnsureImagePolicyConfigured(const BineGpuResourcesApi* api) {
+    static std::once_flag once;
+    std::call_once(once, [api] {
+        BineGpuImagePolicyConfig pol{};
+        bine_gpu_image_policy_config_init(&pol);
+        if (const char* vma_mb = bb_env("BB_VMA_DEDICATED_MB")) {
+            pol.vma_dedicated_bytes = std::strtoull(vma_mb, nullptr, 10) << 20;
+        }
+        if (const char* rec_mb = bb_env("BB_IMAGE_RECYCLE_MB"); rec_mb && *rec_mb) {
+            pol.recycle_limit_bytes = std::strtoull(rec_mb, nullptr, 10) << 20;
+        }
+        if (const char* rec_sec = bb_env("BB_IMAGE_RECYCLE_SECONDS"); rec_sec && *rec_sec) {
+            pol.recycle_max_age_seconds = std::strtoull(rec_sec, nullptr, 10);
+        }
+        if (const char* slow_us = bb_env("BB_SLOW_BIND_LOG")) {
+            pol.slow_bind_log_us = std::strtoull(slow_us, nullptr, 10);
+        }
+        api->image_set_policy(&pol);
+    });
+}
 
 [[nodiscard]] bool TransitionRequired(const Image::State& current, vk::ImageLayout next_layout,
                                       vk::AccessFlags2 next_access) noexcept {
@@ -99,79 +127,6 @@ void EmitImageBarrier(Image::Barriers& out, vk::Image img, vk::ImageAspectFlags 
     UNREACHABLE_MSG("image type {}", static_cast<u64>(gcn_type));
 }
 
-[[nodiscard]] vk::DeviceSize DedicatedAllocationThreshold() {
-    static const vk::DeviceSize threshold = [] {
-        const char* env = bb_env("BB_VMA_DEDICATED_MB");
-        return vk::DeviceSize{env ? std::strtoull(env, nullptr, 10) : 4ull} << 20;
-    }();
-    return threshold;
-}
-
-struct RecycledImage {
-    vk::DeviceSize bytes{0};
-    vk::Image image{};
-    VmaAllocation allocation{};
-    VmaAllocator allocator{};
-    u32 view_format_count{0};
-    std::array<vk::Format, HostImage::MaxViewFormats> view_formats{};
-    vk::ImageCreateInfo create_info{};
-    std::chrono::steady_clock::time_point retired_at{};
-};
-
-std::mutex g_pool_mutex;
-std::vector<RecycledImage> g_recycled_pool;
-vk::DeviceSize g_recycled_total_bytes = 0;
-u64 g_recycle_hits = 0;
-
-[[nodiscard]] vk::DeviceSize RecyclePoolLimit() {
-    static const vk::DeviceSize limit = [] {
-        const char* env = bb_env("BB_IMAGE_RECYCLE_MB");
-        return vk::DeviceSize{env && *env ? std::strtoull(env, nullptr, 10) : 256ull} << 20;
-    }();
-    return limit;
-}
-
-[[nodiscard]] std::chrono::seconds RecycleMaxAge() {
-    static const std::chrono::seconds ttl = [] {
-        const char* env = bb_env("BB_IMAGE_RECYCLE_SECONDS");
-        return std::chrono::seconds{env && *env ? std::strtoull(env, nullptr, 10) : 90ull};
-    }();
-    return ttl;
-}
-
-[[nodiscard]] bool CreateInfosMatch(const vk::ImageCreateInfo& a,
-                                    std::span<const vk::Format> a_views,
-                                    const vk::ImageCreateInfo& b,
-                                    std::span<const vk::Format> b_views) {
-    if (a.pNext || b.pNext || !std::ranges::equal(a_views, b_views)) {
-        return false;
-    }
-    return std::tie(a.flags, a.imageType, a.format, a.extent, a.mipLevels, a.arrayLayers,
-                    a.samples, a.tiling, a.usage, a.sharingMode) ==
-           std::tie(b.flags, b.imageType, b.format, b.extent, b.mipLevels, b.arrayLayers,
-                    b.samples, b.tiling, b.usage, b.sharingMode);
-}
-
-void EvictPoolDownToLocked(vk::DeviceSize target_bytes) {
-    const auto now = std::chrono::steady_clock::now();
-    const auto ttl = RecycleMaxAge();
-    std::size_t evict_count = 0;
-    vk::DeviceSize remaining = g_recycled_total_bytes;
-    while (evict_count < g_recycled_pool.size() &&
-           (remaining > target_bytes || (now - g_recycled_pool[evict_count].retired_at) > ttl)) {
-        remaining -= g_recycled_pool[evict_count].bytes;
-        ++evict_count;
-    }
-    for (std::size_t idx = 0; idx < evict_count; ++idx) {
-        BbStats::vk_image_bytes.fetch_sub(g_recycled_pool[idx].bytes, std::memory_order_relaxed);
-        vmaDestroyImage(g_recycled_pool[idx].allocator, g_recycled_pool[idx].image,
-                        g_recycled_pool[idx].allocation);
-    }
-    g_recycled_pool.erase(g_recycled_pool.begin(),
-                          g_recycled_pool.begin() + static_cast<std::ptrdiff_t>(evict_count));
-    g_recycled_total_bytes = remaining;
-}
-
 void RecordBarrierDiagnostics(const ImageInfo& info, bool is_partial, bool was_empty,
                               const std::optional<SubresourceRange>& range) {
     struct Entry {
@@ -206,21 +161,6 @@ void RecordBarrierDiagnostics(const ImageInfo& info, bool is_partial, bool was_e
         return;
     }
     last_flush = now;
-    std::vector<std::pair<u64, const Entry*>> ranked;
-    ranked.reserve(entries.size());
-    for (const auto& [unused, e] : entries) {
-        ranked.emplace_back(e.visited + e.fills, &e);
-    }
-    std::ranges::sort(ranked, std::greater{}, &std::pair<u64, const Entry*>::first);
-    std::printf("Barrier stats (10 s, subresource walks):\n");
-    for (std::size_t idx = 0; idx < ranked.size() && idx < 10; ++idx) {
-        const Entry& e = *ranked[idx].second;
-        std::printf("  %s: %llu calls (%llu partial), %llu visited, %llu filled\n",
-                    e.label.c_str(), static_cast<unsigned long long>(e.calls),
-                    static_cast<unsigned long long>(e.partial),
-                    static_cast<unsigned long long>(e.visited),
-                    static_cast<unsigned long long>(e.fills));
-    }
     entries.clear();
 }
 
@@ -249,8 +189,11 @@ ImageView& LookupOrInsertView(const Vulkan::Instance& vk_instance,
 Common::IncrementalIdProvider<u64> Image::next_uid{};
 
 void HostImage::TrimRecycled(vk::DeviceSize keep_bytes) {
-    std::scoped_lock lk{g_pool_mutex};
-    EvictPoolDownToLocked(keep_bytes);
+    if (const BineGpuResourcesApi* api = bine_gpu_resources_get_api();
+        bine_gpu_resources_api_usable(api) != 0) {
+        EnsureImagePolicyConfigured(api);
+        api->image_trim_recycled(keep_bytes);
+    }
 }
 
 HostImage::~HostImage() {
@@ -269,18 +212,22 @@ HostImage& HostImage::operator=(HostImage&& rhs) noexcept {
     device = rhs.device;
     allocator = std::exchange(rhs.allocator, VK_NULL_HANDLE);
     image = std::exchange(rhs.image, VK_NULL_HANDLE);
-    allocation = std::exchange(rhs.allocation, VK_NULL_HANDLE);
     size_bytes = std::exchange(rhs.size_bytes, 0);
     view_format_count = std::exchange(rhs.view_format_count, 0);
     image_ci = rhs.image_ci;
     view_formats = rhs.view_formats;
     recyclable = rhs.recyclable;
+    api_ = rhs.api_;
+    abi_handle_ = std::exchange(rhs.abi_handle_, nullptr);
     return *this;
 }
 
 void HostImage::Create(const vk::ImageCreateInfo& create_info,
                        std::span<const vk::Format> allowed_view_formats) {
     ASSERT(!image);
+    api_ = RequireResourcesApi();
+    EnsureImagePolicyConfigured(api_);
+
     image_ci = create_info;
     image_ci.pNext = nullptr;
     view_formats.fill(vk::Format::eUndefined);
@@ -288,207 +235,89 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info,
         static_cast<u32>(std::min<std::size_t>(view_formats.size(), allowed_view_formats.size()));
     std::copy_n(allowed_view_formats.begin(), view_format_count, view_formats.begin());
 
-    if (recyclable && RecyclePoolLimit() != 0) {
-        std::scoped_lock lk{g_pool_mutex};
-        for (std::size_t idx = g_recycled_pool.size(); idx-- > 0;) {
-            auto& entry = g_recycled_pool[idx];
-            if (entry.allocator != allocator ||
-                !CreateInfosMatch(entry.create_info,
-                                  {entry.view_formats.data(), entry.view_format_count}, image_ci,
-                                  ViewFormats())) {
-                continue;
-            }
-            allocation = entry.allocation;
-            image = entry.image;
-            size_bytes = entry.bytes;
-            g_recycled_total_bytes -= entry.bytes;
-            g_recycled_pool.erase(g_recycled_pool.begin() + static_cast<std::ptrdiff_t>(idx));
-            if (++g_recycle_hits == 1 || g_recycle_hits % 256 == 0) {
-                std::printf("Texture cache: %llu images made again from freed ones (%llu MiB "
-                            "kept for that)\n",
-                            static_cast<unsigned long long>(g_recycle_hits),
-                            static_cast<unsigned long long>(g_recycled_total_bytes >> 20));
-            }
-            return;
-        }
+    BineGpuHostImageConfig cfg{};
+    bine_gpu_host_image_config_init(&cfg);
+    cfg.explicit_device = static_cast<BineGpuVkDevice>(static_cast<VkDevice>(device));
+    cfg.explicit_allocator = reinterpret_cast<BineGpuVmaAllocator>(allocator);
+    cfg.flags = static_cast<uint32_t>(static_cast<VkImageCreateFlags>(image_ci.flags));
+    cfg.image_type = static_cast<uint32_t>(image_ci.imageType);
+    cfg.format = static_cast<uint32_t>(image_ci.format);
+    cfg.width = image_ci.extent.width;
+    cfg.height = image_ci.extent.height;
+    cfg.depth = image_ci.extent.depth;
+    cfg.mip_levels = image_ci.mipLevels;
+    cfg.array_layers = image_ci.arrayLayers;
+    cfg.samples = static_cast<uint32_t>(image_ci.samples);
+    cfg.tiling = static_cast<uint32_t>(image_ci.tiling);
+    cfg.usage = static_cast<uint32_t>(static_cast<VkImageUsageFlags>(image_ci.usage));
+    cfg.initial_layout = static_cast<uint32_t>(image_ci.initialLayout);
+    cfg.recyclable = recyclable ? 1u : 0u;
+    cfg.view_format_count = view_format_count;
+    for (u32 i = 0; i < view_format_count; ++i) {
+        cfg.view_formats[i] = static_cast<uint32_t>(view_formats[i]);
     }
 
-    vk::ImageCreateInfo local_ci = image_ci;
-    vk::ImageFormatListCreateInfo fmt_list{};
-    if (view_format_count > 0) {
-        fmt_list.viewFormatCount = view_format_count;
-        fmt_list.pViewFormats = view_formats.data();
-        local_ci.pNext = &fmt_list;
-    }
-    if (recyclable && device && ImageSpares::Take(allocator, local_ci, image, allocation, size_bytes)) {
-        return;
-    }
-
-    const VmaAllocationCreateFlags dedicated_flag =
-        ImageSpares::MemoryFlags(device, local_ci) & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-    VmaAllocationCreateInfo vma_ci{};
-    vma_ci.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | dedicated_flag;
-    vma_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-
-    const VkImageCreateInfo raw_ci = local_ci;
-    VkImage raw_img{};
-    VmaAllocationInfo vma_info{};
+    BineGpuHostImageState st{};
+    bine_gpu_host_image_state_init(&st);
     BbStats::VkMemTimer timer{BbStats::t_vk_alloc, BbStats::n_vk_alloc};
-
-    const auto ns_between = [](auto start, auto stop) -> u64 {
-        return static_cast<u64>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count());
-    };
-    const auto t0 = std::chrono::steady_clock::now();
-    VkResult res = VK_SUCCESS;
-    const bool split_steps = static_cast<bool>(device);
-    if (split_steps) {
-        res = static_cast<VkResult>(
-            device.createImage(&local_ci, nullptr, reinterpret_cast<vk::Image*>(&raw_img)));
-    } else {
-        res = vmaCreateImage(allocator, &raw_ci, &vma_ci, &raw_img, &allocation, &vma_info);
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    if (split_steps && res == VK_SUCCESS) {
-        VmaAllocationCreateInfo split_vma = vma_ci;
-        split_vma.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-        res = vmaAllocateMemoryForImage(allocator, raw_img, &split_vma, &allocation, &vma_info);
-        if (res != VK_SUCCESS) {
-            device.destroyImage(vk::Image{raw_img});
-        }
-    }
-    const auto t2 = std::chrono::steady_clock::now();
-    if (split_steps && res == VK_SUCCESS) {
-        res = vmaBindImageMemory(allocator, allocation, raw_img);
-    }
-    const auto t3 = std::chrono::steady_clock::now();
-
-    BbStats::t_img_create.fetch_add(ns_between(t0, t1), std::memory_order_relaxed);
-    BbStats::t_img_alloc.fetch_add(ns_between(t1, t2), std::memory_order_relaxed);
-    BbStats::t_img_bind.fetch_add(ns_between(t2, t3), std::memory_order_relaxed);
-
-    static const u64 slow_threshold_us = [] {
-        const char* env = bb_env("BB_SLOW_BIND_LOG");
-        return env ? std::strtoull(env, nullptr, 10) : 0ull;
-    }();
-    if (slow_threshold_us != 0 && ns_between(t1, t3) > slow_threshold_us * 1000ull) {
-        std::printf("Slow image: %ux%ux%u %u levels %u layers format %d usage %#x, %llu KiB%s: "
-                    "memory %.1f ms, bind %.1f ms\n",
-                    image_ci.extent.width, image_ci.extent.height, image_ci.extent.depth,
-                    image_ci.mipLevels, image_ci.arrayLayers, static_cast<int>(image_ci.format),
-                    static_cast<u32>(static_cast<VkImageUsageFlags>(image_ci.usage)),
-                    static_cast<unsigned long long>(vma_info.size >> 10),
-                    dedicated_flag ? " dedicated" : "", ns_between(t1, t2) / 1e6,
-                    ns_between(t2, t3) / 1e6);
-    }
-    ASSERT_MSG(res == VK_SUCCESS, "image allocation: {}", vk::to_string(vk::Result{res}));
-    image = raw_img;
-    size_bytes = vma_info.size;
+    const int32_t rc = api_->host_image_create(nullptr, &cfg, &abi_handle_, &st);
+    ASSERT_MSG(rc == 0 && abi_handle_ != nullptr && st.vk_image != nullptr,
+               "image allocation failed ({})", rc);
+    image = vk::Image{static_cast<VkImage>(st.vk_image)};
+    size_bytes = st.size_bytes;
     BbStats::image_new_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
-    if (recyclable && device) {
-        ImageSpares::NoteMade(local_ci, size_bytes);
-    }
-}
-
-u32 ImageSpares::MemoryFlags(vk::Device device, const vk::ImageCreateInfo& ci) {
-    VmaAllocationCreateFlags flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-    const vk::DeviceSize cutoff = DedicatedAllocationThreshold();
-    if (device && cutoff != 0) {
-        vk::DeviceImageMemoryRequirements req{};
-        req.pCreateInfo = &ci;
-        if (device.getImageMemoryRequirements(req).memoryRequirements.size >= cutoff) {
-            flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-        }
-    }
-    return flags;
 }
 
 void HostImage::Destroy() {
     if (!image) {
         return;
     }
-    const vk::DeviceSize pool_cap = RecyclePoolLimit();
-    if (recyclable && pool_cap != 0 && size_bytes <= pool_cap) {
-        std::scoped_lock lk{g_pool_mutex};
-        g_recycled_pool.push_back(RecycledImage{
-            .bytes = size_bytes,
-            .image = image,
-            .allocation = allocation,
-            .allocator = allocator,
-            .view_format_count = view_format_count,
-            .view_formats = view_formats,
-            .create_info = image_ci,
-            .retired_at = std::chrono::steady_clock::now(),
-        });
-        g_recycled_total_bytes += size_bytes;
-        EvictPoolDownToLocked(pool_cap);
-        image = vk::Image{};
-        allocation = {};
-        return;
-    }
     BbStats::vk_image_bytes.fetch_sub(size_bytes, std::memory_order_relaxed);
-    BbStats::VkMemTimer timer{BbStats::t_vk_free, BbStats::n_vk_free};
-    vmaDestroyImage(allocator, image, allocation);
+    if (api_ != nullptr && abi_handle_ != nullptr) {
+        BbStats::VkMemTimer timer{BbStats::t_vk_free, BbStats::n_vk_free};
+        api_->host_image_destroy(abi_handle_);
+        abi_handle_ = nullptr;
+    }
     image = vk::Image{};
-    allocation = {};
-}
-
-vk::ImageUsageFlags ComputeImageUsage(const ImageInfo& info, bool feedback_loop_supported,
-                                      bool dcc_rt) {
-    vk::ImageUsageFlags flags = vk::ImageUsageFlagBits::eTransferSrc |
-                                vk::ImageUsageFlagBits::eTransferDst |
-                                vk::ImageUsageFlagBits::eSampled;
-    if (info.props.is_depth) {
-        return flags | vk::ImageUsageFlagBits::eDepthStencilAttachment;
-    }
-    if (info.props.is_block) {
-        return flags | vk::ImageUsageFlagBits::eStorage;
-    }
-    flags |= vk::ImageUsageFlagBits::eColorAttachment;
-    if (!dcc_rt) {
-        flags |= vk::ImageUsageFlagBits::eStorage;
-        if (feedback_loop_supported) {
-            flags |= vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
-        }
-    }
-    return flags;
 }
 
 ImageCreateSetup ComputeImageCreateSetup(const ImageInfo& info, vk::Format resolved_format,
                                          bool feedback_loop_supported,
                                          bool is_2d_view_of_3d_supported,
                                          bool is_block_texel_view_supported, bool dcc_rt) {
+    const BineGpuResourcesApi* api = RequireResourcesApi();
+    BineGpuImageSetupQuery q{};
+    bine_gpu_image_setup_query_init(&q);
+    q.resolved_format = static_cast<uint32_t>(resolved_format);
+    q.is_depth = info.props.is_depth ? 1u : 0u;
+    q.is_block = info.props.is_block ? 1u : 0u;
+    q.is_volume = info.props.is_volume ? 1u : 0u;
+    q.dcc_rt = dcc_rt ? 1u : 0u;
+    q.feedback_loop_supported = feedback_loop_supported ? 1u : 0u;
+    q.view_2d_of_3d_supported = is_2d_view_of_3d_supported ? 1u : 0u;
+    q.block_texel_view_supported = is_block_texel_view_supported ? 1u : 0u;
+
+    BineGpuImageSetupResult r{};
+    bine_gpu_image_setup_result_init(&r);
+    const int32_t rc = api->compute_image_setup(&q, &r);
+    ASSERT_MSG(rc == 0, "compute_image_setup failed ({})", rc);
+
     ImageCreateSetup out{};
-    out.usage_flags = ComputeImageUsage(info, feedback_loop_supported, dcc_rt);
-    if (info.props.is_block && is_block_texel_view_supported) {
-        out.create_flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
-    }
-    if (info.props.is_volume) {
-        out.create_flags |= vk::ImageCreateFlagBits::e2DArrayCompatible;
-        if (is_2d_view_of_3d_supported) {
-            out.create_flags |= vk::ImageCreateFlagBits::e2DViewCompatibleEXT;
-        }
-    }
-    if (info.props.is_depth || info.props.is_block || !dcc_rt) {
-        out.create_flags |=
-            vk::ImageCreateFlagBits::eExtendedUsage | vk::ImageCreateFlagBits::eMutableFormat;
-        return out;
-    }
-    const auto allow_pair = [&](vk::Format fmt_a, vk::Format fmt_b) {
-        out.create_flags |= vk::ImageCreateFlagBits::eMutableFormat;
-        out.view_format_count = 2;
-        out.view_formats[0] = fmt_a;
-        out.view_formats[1] = fmt_b;
-    };
-    if (resolved_format == vk::Format::eR8G8B8A8Srgb ||
-        resolved_format == vk::Format::eR8G8B8A8Unorm) {
-        allow_pair(vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Srgb);
-    } else if (resolved_format == vk::Format::eB8G8R8A8Srgb ||
-               resolved_format == vk::Format::eB8G8R8A8Unorm) {
-        allow_pair(vk::Format::eB8G8R8A8Unorm, vk::Format::eB8G8R8A8Srgb);
+    out.create_flags = vk::ImageCreateFlags{r.create_flags};
+    out.usage_flags = vk::ImageUsageFlags{r.usage_flags};
+    out.view_format_count = std::min<u32>(r.view_format_count, HostImage::MaxViewFormats);
+    for (u32 i = 0; i < out.view_format_count; ++i) {
+        out.view_formats[i] = static_cast<vk::Format>(r.view_formats[i]);
     }
     return out;
+}
+
+vk::ImageUsageFlags ComputeImageUsage(const ImageInfo& info, bool feedback_loop_supported,
+                                      bool dcc_rt) {
+    return ComputeImageCreateSetup(info, info.pixel_format, feedback_loop_supported, false, false,
+                                   dcc_rt)
+        .usage_flags;
 }
 
 bool IsViewFormatAllowed(const HostImage& image, vk::Format view_format) {
@@ -501,6 +330,8 @@ bool IsViewFormatAllowed(const HostImage& image, vk::Format view_format) {
     const auto allowed = image.ViewFormats();
     return allowed.empty() || std::ranges::find(allowed, view_format) != allowed.end();
 }
+
+namespace {
 
 [[nodiscard]] vk::ImageCreateInfo MakeHostBackingCreateInfo(
     const ImageInfo& info, const ImageCreateSetup& setup, vk::Format chosen_fmt,
@@ -520,6 +351,8 @@ bool IsViewFormatAllowed(const HostImage& image, vk::Format view_format) {
     return ci;
 }
 
+} // namespace
+
 Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& rt,
              Common::SlotVector<ImageView>& views_pool, const ImageInfo& desc)
     : guest_begin{desc.guest_address},
@@ -535,9 +368,6 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& rt,
     image_uid = next_uid.Next();
     ASSERT(info.resources.levels <= Content().mip_hashes.size());
 
-    // Keep BB_IMAGE_DCC_RT off by default unless explicitly opted in (=1 or game profile
-    // default): on RDNA3 multi-MRT + compute workloads, CB DCC transitions and storage/mutable
-    // backing promotions outweigh bandwidth savings unless explicitly requested.
     const bool enable_dcc_rt = bb_env_on("BB_IMAGE_DCC_RT") != 0;
     const bool has_feedback = instance.IsAttachmentFeedbackLoopLayoutSupported();
     usage_flags = ComputeImageUsage(info, has_feedback, enable_dcc_rt);
@@ -564,19 +394,6 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& rt,
         (usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         usage_flags &= ~vk::ImageUsageFlagBits::eStorage;
         fmt_props = probe_props();
-        if (fmt_props.result == vk::Result::eSuccess) {
-            static std::atomic<int> storage_warn_count{0};
-            if (storage_warn_count.fetch_add(1, std::memory_order_relaxed) < 8) {
-                LOG_WARNING(Render_Vulkan,
-                            "image format {} type {}: no storage use on this driver, made without it",
-                            vk::to_string(chosen_fmt), vk::to_string(chosen_type));
-            }
-        }
-    }
-    if (fmt_props.result == vk::Result::eErrorFormatNotSupported) {
-        LOG_ERROR(Render_Vulkan, "image format {} type {} unsupported (flags {}, usage {})",
-                  vk::to_string(chosen_fmt), vk::to_string(chosen_type),
-                  vk::to_string(setup.create_flags), vk::to_string(usage_flags));
     }
     supported_samples = fmt_props.result == vk::Result::eSuccess
                             ? fmt_props.value.imageFormatProperties.sampleCounts
@@ -732,7 +549,8 @@ void Image::GetBarriers(Barriers& out, vk::ImageLayout dst_layout, vk::AccessFla
     }
 
     const bool becomes_uniform =
-        (span == SubresourceRange{{}, info.resources}) || (empty_before && full_state == next_state) ||
+        (span == SubresourceRange{{}, info.resources}) ||
+        (empty_before && full_state == next_state) ||
         (holder->settled && holder->settled_uniform && holder->settled_state == next_state);
 
     const vk::Image handle = GetImage();

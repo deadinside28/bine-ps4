@@ -1,25 +1,37 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+// bbport textures: thin C++ adapter translating PS4 GCN view descriptors into
+// `bine-sdk/include/bine/gpu_resources_abi.h` `BineGpuImageViewConfig`.
 #include "textures/image_view.h"
 
-#include "vulkan/instance.h"
-#include "textures/texture_view_trace.h"
-#include "textures/image.h"
-#include "shader/resource.h"
-#include "render/gcn_to_vk.h"
-#include "common/logging/log.h"
-
-#include <utility>
-#include <cstdint>
-#include <bit>
-#include <array>
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <string>
+#include <utility>
+
+#include <fmt/format.h>
+
+#include "common/assert.h"
+#include "common/logging/log.h"
+#include "render/gcn_to_vk.h"
+#include "shader/resource.h"
+#include "textures/image.h"
+#include "textures/texture_view_trace.h"
+#include "vulkan/instance.h"
 
 namespace VideoCore {
 
 namespace {
 
 namespace GcnVk = Vulkan::GcnToVk;
+
+[[nodiscard]] const BineGpuResourcesApi* RequireResourcesApi() {
+    const BineGpuResourcesApi* api = bine_gpu_resources_get_api();
+    ASSERT_MSG(bine_gpu_resources_api_usable(api) != 0,
+               "BineCore GPU Resources C99 ABI unavailable or version mismatch");
+    return api;
+}
 
 [[nodiscard]] vk::ImageViewType TranslateViewType(Gcn::ImageType kind) {
     using Gcn::ImageType;
@@ -86,56 +98,6 @@ struct ResolvedViewFormat {
     return {fmt, aspect};
 }
 
-void RecordViewTrace(vk::ImageView handle, const Image& image, vk::Format actual_format) {
-    if (!TextureViewTrace::Enabled()) {
-        return;
-    }
-    TextureViewTrace::RegisterView(TextureViewTrace::ViewInfo{
-        .view = ViewHandleU64(handle),
-        .image_uid = image.image_uid,
-        .address = image.info.guest_address,
-        .htile = image.info.meta_info.htile_addr,
-        .cmask = image.info.meta_info.cmask_addr,
-        .fmask = image.info.meta_info.fmask_addr,
-        .guest_size = image.info.guest_size,
-        .format = static_cast<u32>(actual_format),
-        .width = image.info.size.width,
-        .height = image.info.size.height,
-        .depth = image.info.size.depth,
-        .usage = static_cast<u32>(image.usage_flags),
-        .samples = image.info.num_samples,
-        .created_pass = TextureViewTrace::CurrentPass(),
-    });
-}
-
-[[nodiscard]] vk::ImageSubresourceRange MakeViewSubresourceRange(
-    vk::ImageAspectFlags aspect, const SubresourceRange& range) noexcept {
-    vk::ImageSubresourceRange out{};
-    out.levelCount = range.extent.levels;
-    out.baseMipLevel = range.base.level;
-    out.layerCount = range.extent.layers;
-    out.baseArrayLayer = range.base.layer;
-    out.aspectMask = aspect;
-    return out;
-}
-
-[[nodiscard]] vk::UniqueImageView BuildUniqueImageView(vk::Device dev, vk::Format format,
-                                                       vk::ImageAspectFlags aspect,
-                                                       const Image& target_image,
-                                                       const ImageViewInfo& info,
-                                                       const void* pnext) {
-    vk::ImageViewCreateInfo create_info{};
-    create_info.pNext = pnext;
-    create_info.format = format;
-    create_info.viewType = TranslateViewType(info.type);
-    create_info.image = target_image.GetImage();
-    create_info.components = info.mapping;
-    create_info.subresourceRange = MakeViewSubresourceRange(aspect, info.range);
-    auto [res, handle] = dev.createImageViewUnique(create_info);
-    ASSERT_MSG(res == vk::Result::eSuccess, "image view: {}", vk::to_string(res));
-    return std::move(handle);
-}
-
 } // namespace
 
 ImageViewInfo::ImageViewInfo(const Gcn::DepthBuffer& depth_buf, Gcn::DepthView depth_view,
@@ -184,52 +146,107 @@ ImageViewInfo::ImageViewInfo(const Gcn::Image& gcn_image,
 
 ImageView::ImageView(const Vulkan::Instance& vk_instance, const ImageViewInfo& view_info,
                      const Image& target_image)
-    : info{view_info} {
+    : info{view_info}, api_{RequireResourcesApi()} {
     if (!CheckViewCompatibility(info.type, target_image.info.type)) {
         LOG_ERROR(Render_Vulkan, "image view type {} does not fit image type {}",
                   static_cast<u64>(info.type), static_cast<u64>(target_image.info.type));
     }
 
-    const vk::ImageUsageFlags view_usage = [&] {
-        const vk::ImageUsageFlags raw = target_image.GetViewUsage();
-        return info.is_storage ? raw : (raw & ~vk::ImageUsageFlagBits::eStorage);
-    }();
-    vk::ImageViewMinLodCreateInfoEXT min_lod_ext{};
-    const bool has_min_lod = info.min_lod != 0 && vk_instance.IsImageViewMinLodSupported();
-    if (has_min_lod) {
-        const u32 highest_mip = info.range.base.level + info.range.extent.levels - 1;
-        min_lod_ext.minLod =
-            std::min(static_cast<float>(info.min_lod) * (1.0f / 256.0f),
-                     static_cast<float>(highest_mip));
-    }
-    vk::ImageViewUsageCreateInfo usage_ext{};
-    usage_ext.pNext = has_min_lod ? &min_lod_ext : nullptr;
-    usage_ext.usage = view_usage;
-
     const auto [fmt, aspect] = ResolveAspectAndFormat(target_image, info.format);
-    const vk::Format supported_fmt =
-        vk_instance.GetSupportedFormat(fmt, target_image.GetViewFormatFeatures());
-
-    image_view = BuildUniqueImageView(vk_instance.GetDevice(), supported_fmt, aspect, target_image,
-                                      info, &usage_ext);
-
-    RecordViewTrace(*image_view, target_image, supported_fmt);
-
     const char* aspect_tag = (aspect & vk::ImageAspectFlagBits::eDepth)     ? "depth"
                              : (aspect & vk::ImageAspectFlagBits::eStencil) ? "stencil"
                                                                             : "color";
-    const u32 mip_end = info.range.base.level + info.range.extent.levels - 1u;
-    const u32 layer_end = info.range.base.layer + info.range.extent.layers - 1u;
-    const std::string debug_name = fmt::format(
-        "view {}x{}x{} {:#x}+{:#x} levels {}..{} layers {}..{} {}",
-        target_image.info.size.width, target_image.info.size.height, target_image.info.size.depth,
+    const std::string debug_label = fmt::format(
+        "view {}x{}x{} ({}) {:#x}:{:#x} [{}:{} {}:{}]", target_image.info.size.width,
+        target_image.info.size.height, target_image.info.size.depth, aspect_tag,
         target_image.info.guest_address, target_image.info.guest_size, info.range.base.level,
-        mip_end, info.range.base.layer, layer_end, aspect_tag);
-    Vulkan::SetObjectName(vk_instance.GetDevice(), *image_view, "{}", debug_name);
+        info.range.base.level + info.range.extent.levels - 1, info.range.base.layer,
+        info.range.base.layer + info.range.extent.layers - 1);
+
+    BineGpuImageViewConfig cfg{};
+    bine_gpu_image_view_config_init(&cfg);
+    cfg.image = static_cast<BineGpuVkImage>(static_cast<VkImage>(target_image.GetImage()));
+    cfg.format_features = static_cast<uint64_t>(
+        static_cast<VkFormatFeatureFlags2>(target_image.GetViewFormatFeatures()));
+    cfg.view_type = static_cast<uint32_t>(TranslateViewType(info.type));
+    cfg.format = static_cast<uint32_t>(fmt);
+    cfg.aspect_mask = static_cast<uint32_t>(static_cast<VkImageAspectFlags>(aspect));
+    cfg.image_usage =
+        static_cast<uint32_t>(static_cast<VkImageUsageFlags>(target_image.GetViewUsage()));
+    cfg.base_mip_level = info.range.base.level;
+    cfg.level_count = info.range.extent.levels;
+    cfg.base_array_layer = info.range.base.layer;
+    cfg.layer_count = info.range.extent.layers;
+    cfg.swizzle_r = static_cast<uint32_t>(info.mapping.r);
+    cfg.swizzle_g = static_cast<uint32_t>(info.mapping.g);
+    cfg.swizzle_b = static_cast<uint32_t>(info.mapping.b);
+    cfg.swizzle_a = static_cast<uint32_t>(info.mapping.a);
+    cfg.min_lod_fixed_4_8 = info.min_lod;
+    cfg.is_storage = info.is_storage ? 1u : 0u;
+    cfg.debug_name = debug_label.c_str();
+
+    BineGpuImageViewState st{};
+    bine_gpu_image_view_state_init(&st);
+    const int32_t rc =
+        api_->image_view_create(vk_instance.AbiHandle(), &cfg, &abi_handle_, &st);
+    ASSERT_MSG(rc == 0 && abi_handle_ != nullptr && st.vk_image_view != nullptr,
+               "image_view_create failed ({})", rc);
+    image_view.raw = vk::ImageView{static_cast<VkImageView>(st.vk_image_view)};
+
+    if (TextureViewTrace::Enabled()) {
+        TextureViewTrace::RegisterView(TextureViewTrace::ViewInfo{
+            .view = ViewHandleU64(image_view.raw),
+            .image_uid = target_image.image_uid,
+            .address = target_image.info.guest_address,
+            .htile = target_image.info.meta_info.htile_addr,
+            .cmask = target_image.info.meta_info.cmask_addr,
+            .fmask = target_image.info.meta_info.fmask_addr,
+            .guest_size = target_image.info.guest_size,
+            .format = st.actual_format,
+            .width = target_image.info.size.width,
+            .height = target_image.info.size.height,
+            .depth = target_image.info.size.depth,
+            .usage = static_cast<u32>(target_image.usage_flags),
+            .samples = target_image.info.num_samples,
+            .created_pass = TextureViewTrace::CurrentPass(),
+        });
+    }
+}
+
+ImageView::ImageView(ImageView&& other) noexcept
+    : info{other.info},
+      image_view{std::exchange(other.image_view, {})},
+      self_id{other.self_id},
+      api_{other.api_},
+      abi_handle_{std::exchange(other.abi_handle_, nullptr)} {}
+
+ImageView& ImageView::operator=(ImageView&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    if (image_view.raw && TextureViewTrace::Enabled()) {
+        TextureViewTrace::UnregisterView(ViewHandleU64(image_view.raw));
+    }
+    if (api_ != nullptr && abi_handle_ != nullptr) {
+        api_->image_view_destroy(abi_handle_);
+    }
+    info = other.info;
+    image_view = std::exchange(other.image_view, {});
+    self_id = other.self_id;
+    api_ = other.api_;
+    abi_handle_ = std::exchange(other.abi_handle_, nullptr);
+    return *this;
 }
 
 ImageView::~ImageView() {
-    TextureViewTrace::UnregisterView(ViewHandleU64(image_view.get()));
+    if (image_view.raw && TextureViewTrace::Enabled()) {
+        TextureViewTrace::UnregisterView(ViewHandleU64(image_view.raw));
+    }
+    if (api_ != nullptr && abi_handle_ != nullptr) {
+        api_->image_view_destroy(abi_handle_);
+        abi_handle_ = nullptr;
+    }
+    image_view.raw = vk::ImageView{};
 }
 
 } // namespace VideoCore

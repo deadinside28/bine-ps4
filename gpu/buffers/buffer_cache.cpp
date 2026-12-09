@@ -51,7 +51,6 @@
 #include <ucontext.h>
 #include "common/signal_context.h"
 #include "core/signals.h"
-#include <vk_mem_alloc.h>
 
 /// The layer's memory module asks the runtime where direct memory is mapped.
 static bool LayerTranslate(uint64_t bine_va, uint64_t* bine_phys, uint64_t* bine_end) {

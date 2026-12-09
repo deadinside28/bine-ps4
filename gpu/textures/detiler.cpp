@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+// bbport textures: PS4 GCN surface tiler/detiler adapter delegating Vulkan compute pipeline
+// management and dispatch to `BineCore` via `bine-sdk/include/bine/gpu_resources_abi.h`.
 #include "textures/detiler.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <string>
 
 #include "bbgpu/shaders/detile_macro_128_comp.h"
 #include "bbgpu/shaders/detile_macro_16_comp.h"
@@ -18,18 +22,23 @@
 #include "bbgpu/shaders/detile_micro_8_comp.h"
 #include "bbgpu/shaders/detile_micro_96_comp.h"
 #include "common/assert.h"
-#include "common/logging/log.h"
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/vk_gpu_profiler.h"
 #include "textures/image.h"
 #include "textures/image_info.h"
 #include "vulkan/instance.h"
-#include "vulkan/shader_module.h"
 
 namespace VideoCore {
 
 namespace {
+
+[[nodiscard]] const BineGpuResourcesApi* RequireResourcesApi() {
+    const BineGpuResourcesApi* api = bine_gpu_resources_get_api();
+    ASSERT_MSG(bine_gpu_resources_api_usable(api) != 0,
+               "BineCore GPU Resources C99 ABI unavailable or version mismatch");
+    return api;
+}
 
 struct LevelTableData {
     u32 bank_swizzle;
@@ -60,16 +69,6 @@ struct LevelTableData {
     UNREACHABLE_MSG("tiling of {}-bit texels", bpp);
 }
 
-[[nodiscard]] vk::WriteDescriptorSet MakeBufferWrite(u32 binding_idx, vk::DescriptorType kind,
-                                                     const vk::DescriptorBufferInfo& buf_info) {
-    vk::WriteDescriptorSet write{};
-    write.dstBinding = binding_idx;
-    write.descriptorCount = 1u;
-    write.descriptorType = kind;
-    write.pBufferInfo = &buf_info;
-    return write;
-}
-
 class ScopedProfilerSection {
 public:
     ScopedProfilerSection(Vulkan::GpuProfiler* prof, const ImageInfo& info) : profiler_{prof} {
@@ -98,105 +97,20 @@ private:
 
 Detiler::Detiler(const Vulkan::Instance& vk_instance, Vulkan::Scheduler& sched,
                  Vulkan::Runtime& rt, StreamBuffer& stream)
-    : instance{vk_instance}, scheduler{sched}, runtime{rt}, stream_buffer{stream} {
-    const vk::Device dev = instance.GetDevice();
-    const auto make_binding = [](u32 slot, vk::DescriptorType kind) {
-        vk::DescriptorSetLayoutBinding b{};
-        b.binding = slot;
-        b.descriptorType = kind;
-        b.descriptorCount = 1u;
-        b.stageFlags = vk::ShaderStageFlagBits::eCompute;
-        return b;
-    };
-    const std::array<vk::DescriptorSetLayoutBinding, 3> bindings = {
-        make_binding(0u, vk::DescriptorType::eStorageBuffer),
-        make_binding(1u, vk::DescriptorType::eStorageBuffer),
-        make_binding(2u, vk::DescriptorType::eUniformBuffer),
-    };
-    vk::DescriptorSetLayoutCreateInfo dsl_ci{};
-    dsl_ci.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
-    dsl_ci.bindingCount = static_cast<u32>(bindings.size());
-    dsl_ci.pBindings = bindings.data();
-    auto dsl_res = dev.createDescriptorSetLayoutUnique(dsl_ci);
-    ASSERT_MSG(dsl_res.result == vk::Result::eSuccess, "detiler set layout: {}",
-               vk::to_string(dsl_res.result));
-    set_layout = std::move(dsl_res.value);
-
-    const vk::DescriptorSetLayout raw_dsl = *set_layout;
-    vk::PipelineLayoutCreateInfo pl_ci{};
-    pl_ci.setLayoutCount = 1u;
-    pl_ci.pSetLayouts = &raw_dsl;
-    auto pl_res = dev.createPipelineLayoutUnique(pl_ci);
-    ASSERT_MSG(pl_res.result == vk::Result::eSuccess, "detiler pipeline layout: {}",
-               vk::to_string(pl_res.result));
-    pipeline_layout = std::move(pl_res.value);
+    : instance{vk_instance},
+      scheduler{sched},
+      runtime{rt},
+      stream_buffer{stream},
+      api_{RequireResourcesApi()} {
+    const int32_t rc = api_->compute_tiler_create(instance.AbiHandle(), &handle_);
+    ASSERT_MSG(rc == 0 && handle_ != nullptr, "compute_tiler_create failed ({})", rc);
 }
 
-Detiler::~Detiler() = default;
-
-vk::Pipeline Detiler::Pipeline(const ImageInfo& info, bool tiler) {
-    const Key lookup{info.tile_mode, info.num_bits, info.num_samples, tiler};
-    if (const auto it = pipelines.find(lookup); it != pipelines.end()) {
-        return *it->second;
+Detiler::~Detiler() {
+    if (api_ != nullptr && handle_ != nullptr) {
+        api_->compute_tiler_destroy(handle_);
+        handle_ = nullptr;
     }
-
-    const auto micro = Gcn::GetMicroTileMode(info.tile_mode);
-    const bool is_macro = Gcn::IsMacroTiled(info.array_mode);
-    std::array<u32, 12> spec_vals{
-        info.num_samples,
-        static_cast<u32>(micro),
-        Gcn::GetMicroTileThickness(info.array_mode),
-        static_cast<u32>(tiler),
-    };
-    if (is_macro) {
-        const auto macro =
-            Gcn::CalculateMacrotileMode(info.tile_mode, info.num_bits, info.num_samples);
-        const u32 bank_count = Gcn::GetNumBanks(macro);
-        spec_vals[4] = static_cast<u32>(info.array_mode);
-        spec_vals[5] = static_cast<u32>(Gcn::GetPipeConfig(info.tile_mode));
-        spec_vals[6] = Gcn::GetBankWidth(macro);
-        spec_vals[7] = Gcn::GetBankHeight(macro);
-        spec_vals[8] = bank_count;
-        spec_vals[9] = static_cast<u32>(std::bit_width(bank_count) - 1);
-        spec_vals[10] =
-            Gcn::CalculateTileSplit(info.tile_mode, info.array_mode, micro, info.num_bits);
-        spec_vals[11] = Gcn::GetMacrotileAspect(macro);
-    }
-
-    std::array<vk::SpecializationMapEntry, 12> map_entries{};
-    for (u32 idx = 0; idx < map_entries.size(); ++idx) {
-        map_entries[idx].constantID = idx;
-        map_entries[idx].offset = idx * u32{sizeof(u32)};
-        map_entries[idx].size = sizeof(u32);
-    }
-    const u32 spec_count = is_macro ? 12u : 4u;
-    vk::SpecializationInfo spec_info{};
-    spec_info.mapEntryCount = spec_count;
-    spec_info.pMapEntries = map_entries.data();
-    spec_info.dataSize = spec_count * sizeof(u32);
-    spec_info.pData = spec_vals.data();
-
-    const vk::Device dev = instance.GetDevice();
-    const vk::ShaderModule shader_mod =
-        Vulkan::CompileSPV(SelectDetileShader(info.num_bits, is_macro), dev);
-    const auto debug_label = fmt::format("{} {}-bit {}", Gcn::NameOf(info.tile_mode), info.num_bits,
-                                         tiler ? "tiler" : "detiler");
-    LOG_INFO(Render_Vulkan, "Creating tiling pipeline {}", debug_label);
-    Vulkan::SetObjectName(dev, shader_mod, debug_label);
-
-    vk::ComputePipelineCreateInfo cp_ci{};
-    cp_ci.stage.stage = vk::ShaderStageFlagBits::eCompute;
-    cp_ci.stage.module = shader_mod;
-    cp_ci.stage.pName = "main";
-    cp_ci.stage.pSpecializationInfo = &spec_info;
-    cp_ci.layout = *pipeline_layout;
-
-    auto [res, created] = dev.createComputePipelineUnique(VK_NULL_HANDLE, cp_ci);
-    dev.destroyShaderModule(shader_mod);
-    ASSERT_MSG(res == vk::Result::eSuccess, "tiling pipeline: {}", vk::to_string(res));
-    const vk::Pipeline handle = *created;
-    pipelines.emplace(lookup, std::move(created));
-    return handle;
 }
 
 vk::DescriptorBufferInfo Detiler::LevelTable(const ImageInfo& info, u32 num_levels,
@@ -218,22 +132,76 @@ vk::DescriptorBufferInfo Detiler::LevelTable(const ImageInfo& info, u32 num_leve
     return vk::DescriptorBufferInfo{stream_buffer.Handle(), offset, sizeof(payload)};
 }
 
-void Detiler::Dispatch(vk::Pipeline pipeline, const vk::DescriptorBufferInfo& tiled,
+void Detiler::Dispatch(const ImageInfo& info, bool tiler,
+                       const vk::DescriptorBufferInfo& tiled,
                        const vk::DescriptorBufferInfo& linear,
                        const vk::DescriptorBufferInfo& levels, u32 texels) {
-    const vk::PipelineLayout layout = *pipeline_layout;
-    const u32 groups = texels / 64u;
-    scheduler.RecordCrumb({.name = "tiling"}, [pipeline, layout, tiled, linear, levels, groups](
-                                                  vk::CommandBuffer cmd) {
-        const std::array writes = {
-            MakeBufferWrite(0u, vk::DescriptorType::eStorageBuffer, tiled),
-            MakeBufferWrite(1u, vk::DescriptorType::eStorageBuffer, linear),
-            MakeBufferWrite(2u, vk::DescriptorType::eUniformBuffer, levels),
-        };
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0u, writes);
-        cmd.dispatch(groups, 1u, 1u);
-    });
+    const auto micro = Gcn::GetMicroTileMode(info.tile_mode);
+    const bool is_macro = Gcn::IsMacroTiled(info.array_mode);
+    std::array<uint32_t, 12> spec_vals{
+        info.num_samples,
+        static_cast<uint32_t>(micro),
+        Gcn::GetMicroTileThickness(info.array_mode),
+        static_cast<uint32_t>(tiler),
+    };
+    if (is_macro) {
+        const auto macro =
+            Gcn::CalculateMacrotileMode(info.tile_mode, info.num_bits, info.num_samples);
+        const u32 bank_count = Gcn::GetNumBanks(macro);
+        spec_vals[4] = static_cast<uint32_t>(info.array_mode);
+        spec_vals[5] = static_cast<uint32_t>(Gcn::GetPipeConfig(info.tile_mode));
+        spec_vals[6] = Gcn::GetBankWidth(macro);
+        spec_vals[7] = Gcn::GetBankHeight(macro);
+        spec_vals[8] = bank_count;
+        spec_vals[9] = static_cast<uint32_t>(std::bit_width(bank_count) - 1);
+        spec_vals[10] =
+            Gcn::CalculateTileSplit(info.tile_mode, info.array_mode, micro, info.num_bits);
+        spec_vals[11] = Gcn::GetMacrotileAspect(macro);
+    }
+
+    const uint32_t spec_count = is_macro ? 12u : 4u;
+    const std::span<const u32> spv = SelectDetileShader(info.num_bits, is_macro);
+    const uint64_t pipeline_key =
+        (static_cast<uint64_t>(info.tile_mode) & 0xFFull) |
+        ((static_cast<uint64_t>(info.array_mode) & 0xFFull) << 8) |
+        ((static_cast<uint64_t>(info.num_bits) & 0xFFFFull) << 16) |
+        ((static_cast<uint64_t>(info.num_samples) & 0xFFull) << 32) |
+        (static_cast<uint64_t>(tiler ? 1u : 0u) << 40);
+    const std::string debug_label = fmt::format("{} {}-bit {}", Gcn::NameOf(info.tile_mode),
+                                                info.num_bits, tiler ? "tiler" : "detiler");
+    const uint32_t groups = texels / 64u;
+    const BineGpuResourcesApi* api = api_;
+    const BineGpuComputeTilerHandle h = handle_;
+
+    scheduler.RecordCrumb(
+        {.name = "tiling"},
+        [api, h, pipeline_key, spv, spec_vals, spec_count, groups, tiled, linear, levels,
+         debug_label](vk::CommandBuffer cmd) {
+            BineGpuComputeTilerDispatch d{};
+            bine_gpu_compute_tiler_dispatch_init(&d);
+            d.pipeline_key = pipeline_key;
+            d.spv_words = spv.data();
+            d.spv_word_count = spv.size();
+            d.spec_constants = spec_vals.data();
+            d.spec_constant_count = spec_count;
+            d.group_count_x = groups;
+            d.tiled_buffer =
+                static_cast<BineGpuVkBuffer>(static_cast<VkBuffer>(tiled.buffer));
+            d.tiled_offset = tiled.offset;
+            d.tiled_range = tiled.range;
+            d.linear_buffer =
+                static_cast<BineGpuVkBuffer>(static_cast<VkBuffer>(linear.buffer));
+            d.linear_offset = linear.offset;
+            d.linear_range = linear.range;
+            d.levels_ubo_buffer =
+                static_cast<BineGpuVkBuffer>(static_cast<VkBuffer>(levels.buffer));
+            d.levels_ubo_offset = levels.offset;
+            d.levels_ubo_range = levels.range;
+            d.debug_name = debug_label.c_str();
+            const int32_t rc = api->compute_tiler_record(
+                h, static_cast<BineGpuVkCommandBuffer>(static_cast<VkCommandBuffer>(cmd)), &d);
+            ASSERT_MSG(rc == 0, "compute_tiler_record failed ({})", rc);
+        });
 }
 
 std::pair<const Buffer*, u64> Detiler::DetileImage(const Buffer* in_buffer, u64 in_offset,
@@ -251,7 +219,7 @@ std::pair<const Buffer*, u64> Detiler::DetileImage(const Buffer* in_buffer, u64 
     runtime.FlushBarriers();
     const vk::DescriptorBufferInfo src_desc{in_buffer->Handle(), in_offset, info.guest_size};
     const vk::DescriptorBufferInfo dst_desc{dst.buffer->Handle(), dst.offset, out_bytes};
-    Dispatch(Pipeline(info, false), src_desc, dst_desc, lvl_desc,
+    Dispatch(info, false, src_desc, dst_desc, lvl_desc,
              static_cast<u32>(out_bytes / (info.num_bits / 8u)));
     runtime.AccessBuffer(in_buffer, in_offset, info.guest_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
@@ -309,7 +277,7 @@ std::pair<const Buffer*, u64> Detiler::TileImage(Image& image,
 
     const vk::DescriptorBufferInfo tiled_desc{tile_target_buf->Handle(), tile_target_off,
                                               info.guest_size};
-    Dispatch(Pipeline(info, true), tiled_desc, lin_desc, lvl_desc, texel_count);
+    Dispatch(info, true, tiled_desc, lin_desc, lvl_desc, texel_count);
     runtime.AccessBuffer(tile_target_buf, tile_target_off, info.guest_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);

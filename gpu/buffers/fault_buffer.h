@@ -1,15 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport buffers: shaders that reach memory through device addresses mark the pages the buffer
-// cache does not hold in a bit buffer; once per submission the bits are collected on the GPU
-// (buffers/shaders/fault_scan.comp) into a host buffer, and the pages are brought in when the GPU
-// is done with it.
+// bbport buffers: thin C++ adapter over `bine-sdk/include/bine/gpu_resources_abi.h` for `FaultBuffer`.
 #pragma once
 
-#include <array>
+#include <bine/gpu_resources_abi.h>
 
 #include "buffers/buffer.h"
-#include "buffers/range_set.h"
 
 namespace VideoCore {
 
@@ -19,29 +15,22 @@ class FaultBuffer {
 public:
     FaultBuffer(const Vulkan::Instance& bine_instance, Vulkan::Scheduler& bine_scheduler,
                 BufferCache& bine_bufferCache, u32 bine_pageBits, u64 bine_numPages);
+    ~FaultBuffer();
+
+    FaultBuffer(const FaultBuffer&) = delete;
+    FaultBuffer& operator=(const FaultBuffer&) = delete;
 
     [[nodiscard]] Buffer* GetFaultBuffer() noexcept {
-        return &bits;
+        return &bits_mirror_;
     }
-    /// Collects the marked pages (results read back when the GPU finishes them).
     void ProcessFaultBuffer();
 
 private:
-    static constexpr size_t MaxPendingReads = 8;
-
-    Vulkan::Scheduler& scheduler;
-    BufferCache& buffer_cache;
-    u64 page_size;
-    u64 num_pages;
-    u64 bits_size;
-    Buffer bits;     ///< one bit per page
-    Buffer readback; ///< MaxPendingReads areas of a count and page addresses
-    std::array<u64, MaxPendingReads> area_ticks{};
-    u32 next_area = 0;
-    RangeSet faulted;
-    vk::UniqueDescriptorSetLayout set_layout;
-    vk::UniquePipelineLayout pipeline_layout;
-    vk::UniquePipeline pipeline;
+    Vulkan::Scheduler& scheduler_;
+    BufferCache& buffer_cache_;
+    const BineGpuResourcesApi* api_{nullptr};
+    BineGpuFaultBufferHandle handle_{nullptr};
+    Buffer bits_mirror_;
 };
 
 } // namespace VideoCore
