@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bine textures: view metadata and RAII VkImageView handle wrapper.
+// bine textures: thin C++ adapter over `bine-sdk/include/bine/gpu_resources_abi.h` for `ImageView`,
+// keeping GCN descriptor constructors in `bine-ps4` and ~0 ns inline `VkImageView` reads.
 #pragma once
+
+#include <utility>
+
+#include <bine/gpu_resources_abi.h>
 
 #include "gcn/regs_targets.h"
 #include "gcn/sharps.h"
@@ -33,13 +38,26 @@ struct ImageViewInfo {
     vk::Format format = vk::Format::eR8G8B8A8Unorm;
     SubresourceRange range{};
     vk::ComponentMapping mapping{};
-    u32 min_lod = 0; // 4.8 fixed-point minimum LOD clamp
+    u32 min_lod = 0;
     bool is_storage = false;
 };
 
+struct ImageViewHandleMirror {
+    vk::ImageView raw{};
+    [[nodiscard]] vk::ImageView operator*() const noexcept {
+        return raw;
+    }
+    [[nodiscard]] vk::ImageView get() const noexcept {
+        return raw;
+    }
+    explicit operator bool() const noexcept {
+        return static_cast<bool>(raw);
+    }
+};
+
 struct ImageView {
-    ImageView(ImageView&&) noexcept = default;
-    ImageView& operator=(ImageView&&) noexcept = default;
+    ImageView(ImageView&& other) noexcept;
+    ImageView& operator=(ImageView&& other) noexcept;
     ImageView(const ImageView&) = delete;
     ImageView& operator=(const ImageView&) = delete;
 
@@ -48,8 +66,12 @@ struct ImageView {
     ~ImageView();
 
     ImageViewInfo info{};
-    vk::UniqueImageView image_view{};
+    ImageViewHandleMirror image_view{};
     ImageViewId self_id{};
+
+private:
+    const BineGpuResourcesApi* api_{nullptr};
+    BineGpuImageViewHandle abi_handle_{nullptr};
 };
 
 } // namespace VideoCore

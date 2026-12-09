@@ -16,6 +16,7 @@
 #include <mutex>
 #include <vector>
 
+#include <bine/gpu_resources_abi.h>
 #include "buffers/gpu_write_epoch.h"
 #include "bbport_toggles.h"
 #include "common/types.h"
@@ -35,89 +36,43 @@ namespace VideoCore {
 struct GpuWriteTicks {
     static constexpr u64 FineShift = 16, CoarseShift = 20;
     static constexpr u64 FineLimit = 16_MB;
-    static constexpr u64 AddressBits = 40, LeafBits = 12, LeafMask = (1ull << LeafBits) - 1;
-    struct Table {
-        explicit Table(u64 shift_)
-            : shift{shift_}, leaves((1ull << (AddressBits - shift_)) >> LeafBits) {}
-        u64 shift;
-        /// Page -> tick of the newest write; a leaf of 4096 pages is made at its first write.
-        std::vector<std::atomic<std::atomic<u64>*>> leaves;
-        std::atomic<u64>* Leaf(u64 page) const {
-            return leaves[page >> LeafBits].load(std::memory_order_acquire);
-        }
-    };
-    Table fine{FineShift};   ///< 64 KiB pages
-    Table coarse{CoarseShift}; ///< 1 MiB pages (writes over FineLimit)
-    std::mutex mutex;          ///< leaf creation
-    void Note(u64 address, u64 size, u64 tick) {
-        if (size == 0 || (address + size - 1) >> AddressBits) {
-            return;
-        }
-        // A buffer bound by several stages of one draw is noted once: the pages already carry
-        // this tick. Only the same thread's immediately previous note to this table is
-        // remembered (PreciseWriteTicks has a page table of its own); any other note in between
-        // makes the next one walk the pages again.
-        static thread_local const GpuWriteTicks* last_table = nullptr;
-        static thread_local u64 last_address = ~u64{0}, last_size = 0, last_tick = 0;
-        if (last_table == this && address == last_address && size == last_size &&
-            tick == last_tick) {
-            return;
-        }
-        last_table = this;
-        last_address = address;
-        last_size = size;
-        last_tick = tick;
-        BbGpuWriteEpoch::Bump();
-        auto& table = size <= FineLimit ? fine : coarse;
-        for (u64 page = address >> table.shift; page <= (address + size - 1) >> table.shift;
-             ++page) {
-            std::atomic<u64>* leaf = table.Leaf(page);
-            if (!leaf) {
-                std::scoped_lock lk{mutex};
-                leaf = table.Leaf(page);
-                if (!leaf) {
-                    leaf = new std::atomic<u64>[1ull << LeafBits]{};
-                    table.leaves[page >> LeafBits].store(leaf, std::memory_order_release);
-                }
-            }
-            leaf[page & LeafMask].store(tick, std::memory_order_release);
+    const BineGpuResourcesApi* api{nullptr};
+    BineGpuWriteTicksHandle handle{nullptr};
+
+    explicit GpuWriteTicks(bool precise = false) {
+        api = bine_gpu_resources_get_api();
+        if (bine_gpu_resources_api_usable(api) != 0) {
+            (void)api->write_ticks_create(precise ? 1 : 0, &handle);
         }
     }
-    /// The newest write tick in the range, 0 when none is known.
+    ~GpuWriteTicks() {
+        if (api != nullptr && handle != nullptr) {
+            api->write_ticks_destroy(handle);
+        }
+    }
+    void Note(u64 address, u64 size, u64 tick) {
+        if (size == 0 || api == nullptr || handle == nullptr) {
+            return;
+        }
+        BbGpuWriteEpoch::Bump();
+        api->write_ticks_note(handle, address, size, tick);
+    }
     u64 Newest(u64 address, u64 size) const {
-        if (size == 0 || (address + size - 1) >> AddressBits) {
-            return 0;
-        }
-        u64 newest = 0;
-        for (const Table* table : {&fine, &coarse}) {
-            const u64 last = (address + size - 1) >> table->shift;
-            for (u64 page = address >> table->shift; page <= last; ++page) {
-                if (const std::atomic<u64>* leaf = table->Leaf(page)) {
-                    newest = std::max(newest, leaf[page & LeafMask].load(std::memory_order_acquire));
-                } else {
-                    page |= LeafMask; // nothing written in this leaf
-                }
-            }
-        }
-        return newest;
+        return (size != 0 && api != nullptr && handle != nullptr)
+                   ? api->write_ticks_newest(handle, address, size)
+                   : 0ull;
     }
 };
 inline GpuWriteTicks& WriteTicks() {
-    static GpuWriteTicks write_ticks;
+    static GpuWriteTicks write_ticks{false};
     return write_ticks;
 }
 
-// bbport: GPU writes known to the byte (the copy shader's control list, CopyShaderDestinations): a
-// few KiB at a time anywhere in 3.5 GiB, ~4000 times a second. In 64 KiB pages they marked the
-// constants beside them as written by the GPU: bound in place instead of copied, a later constant
-// RAM dump changed them before the GPU read them (single frames with another draw's quad).
-// Small queries look at 256-byte granules (hashed; a collision only says "written" more often),
-// larger ones at 64 KiB pages of their own.
 struct PreciseWriteTicks {
     static constexpr u64 Shift = 8, Bits = 20;
     static constexpr u64 SmallLimit = 16_KB;
     std::vector<std::atomic<u64>> granules = std::vector<std::atomic<u64>>(1ull << Bits);
-    GpuWriteTicks pages;
+    GpuWriteTicks pages{false};
     static u64 Slot(u64 granule) {
         return (granule * 0x9E3779B97F4A7C15ull) >> (64 - Bits);
     }
@@ -137,9 +92,6 @@ struct PreciseWriteTicks {
         if (size == 0) {
             return 0;
         }
-        // Every write is noted in its 64 KiB pages too: nothing there, nothing in the granules (most
-        // constant bindings: one lookup instead of up to 64 scattered ones, 2 % of the recording
-        // thread). A granule's tick above its page's is another address's (a hash collision).
         const u64 page = pages.Newest(address, size);
         if (page == 0 || size > SmallLimit) {
             return page;

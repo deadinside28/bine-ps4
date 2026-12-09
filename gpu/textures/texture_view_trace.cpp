@@ -1,61 +1,52 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// BB_PASS_TRACE: the view registry behind the GPU-hang report (texture_view_trace.h).
+// BB_PASS_TRACE: thin C++ adapter delegating view tombstone registry operations to `BineCore`
+// via `bine-sdk/include/bine/gpu_resources_abi.h`.
 #include "textures/texture_view_trace.h"
 
-#include <atomic>
 #include <mutex>
-#include <unordered_map>
 
+#include <bine/gpu_resources_abi.h>
+
+#include "common/assert.h"
 #include "shim/bb_env.h"
 
 namespace VideoCore::TextureViewTrace {
 
 namespace {
 
-constexpr size_t MaxEntries = 16384;
-
-struct Entry {
-    ViewInfo info;
-    bool freed = false;
-    u32 freed_pass = 0;
-    u32 previous_freed_pass = 0;
-};
-
-std::mutex g_mutex;
-std::unordered_map<u64, Entry> g_views;
-std::atomic<u32> g_pass{1};
-
-void PruneLocked() {
-    if (g_views.size() <= MaxEntries) {
-        return;
-    }
-    for (auto it = g_views.begin(); it != g_views.end();) {
-        if (it->second.freed) {
-            it = g_views.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    if (g_views.size() > MaxEntries * 2) {
-        g_views.clear();
-    }
+[[nodiscard]] const BineGpuResourcesApi* EnsureTraceApi() noexcept {
+    static std::once_flag once;
+    static const BineGpuResourcesApi* cached_api = nullptr;
+    static bool cached_on = false;
+    std::call_once(once, [] {
+        cached_on = bb_env_on("BB_PASS_TRACE") != 0;
+        const BineGpuResourcesApi* api = bine_gpu_resources_get_api();
+        ASSERT_MSG(bine_gpu_resources_api_usable(api) != 0,
+                   "BineCore GPU Resources C99 ABI unavailable or version mismatch");
+        cached_api = api;
+        cached_api->view_trace_set_enabled(cached_on ? 1 : 0);
+    });
+    return cached_api;
 }
 
 } // namespace
 
 bool Enabled() noexcept {
-    static const bool on = bb_env_on("BB_PASS_TRACE") != 0;
+    static const bool on = [] {
+        const BineGpuResourcesApi* api = EnsureTraceApi();
+        return api->view_trace_is_enabled() != 0;
+    }();
     return on;
 }
 
 u32 CurrentPass() noexcept {
-    return g_pass.load(std::memory_order_relaxed);
+    return EnsureTraceApi()->view_trace_current_pass();
 }
 
 void NextPass() noexcept {
     if (Enabled()) {
-        g_pass.fetch_add(1, std::memory_order_relaxed);
+        EnsureTraceApi()->view_trace_next_pass();
     }
 }
 
@@ -63,54 +54,62 @@ void RegisterView(const ViewInfo& bine_info) noexcept {
     if (!Enabled() || bine_info.view == 0) {
         return;
     }
-    std::scoped_lock lock{g_mutex};
-    Entry& entry = g_views[bine_info.view];
-    if (entry.freed) {
-        entry.previous_freed_pass = entry.freed_pass;
-    }
-    entry.info = bine_info;
-    entry.freed = false;
-    entry.freed_pass = 0;
-    PruneLocked();
+    BineGpuViewTraceInfo abi_info{};
+    bine_gpu_view_trace_info_init(&abi_info);
+    abi_info.view = bine_info.view;
+    abi_info.image_uid = bine_info.image_uid;
+    abi_info.address = bine_info.address;
+    abi_info.htile = bine_info.htile;
+    abi_info.cmask = bine_info.cmask;
+    abi_info.fmask = bine_info.fmask;
+    abi_info.guest_size = bine_info.guest_size;
+    abi_info.format = bine_info.format;
+    abi_info.width = bine_info.width;
+    abi_info.height = bine_info.height;
+    abi_info.depth = bine_info.depth;
+    abi_info.usage = bine_info.usage;
+    abi_info.samples = bine_info.samples;
+    abi_info.created_pass = bine_info.created_pass;
+    EnsureTraceApi()->view_trace_register(&abi_info);
 }
 
 void UnregisterView(u64 bine_view) noexcept {
     if (!Enabled() || bine_view == 0) {
         return;
     }
-    std::scoped_lock lock{g_mutex};
-    const auto it = g_views.find(bine_view);
-    if (it == g_views.end()) {
-        return;
-    }
-    it->second.freed = true;
-    it->second.freed_pass = g_pass.load(std::memory_order_relaxed);
+    EnsureTraceApi()->view_trace_unregister(bine_view);
 }
 
 Lookup LookupView(u64 bine_view) noexcept {
-    Lookup out;
+    Lookup out{};
     if (!Enabled() || bine_view == 0) {
         return out;
     }
-    std::scoped_lock lock{g_mutex};
-    const auto it = g_views.find(bine_view);
-    if (it == g_views.end()) {
+    BineGpuViewTraceLookup abi_lk{};
+    bine_gpu_view_trace_lookup_init(&abi_lk);
+    if (EnsureTraceApi()->view_trace_lookup(bine_view, &abi_lk) != 0 || abi_lk.known == 0u) {
         return out;
     }
-    const u32 pass = g_pass.load(std::memory_order_relaxed);
-    const Entry& entry = it->second;
-    out.info = entry.info;
-    out.known = true;
-    out.freed = entry.freed;
-    out.age = entry.info.created_pass < pass ? pass - entry.info.created_pass : 0;
-    out.freed_age = entry.freed && entry.freed_pass < pass ? pass - entry.freed_pass : 0;
-    out.reused = entry.previous_freed_pass != 0;
-    // The header's contract: the passes between the destroy and the new create, not since the
-    // destroy until now (the current registration may be thousands of passes old).
-    out.previous_freed_age =
-        out.reused && entry.info.created_pass > entry.previous_freed_pass
-            ? entry.info.created_pass - entry.previous_freed_pass
-            : 0;
+    out.info.view = abi_lk.info.view;
+    out.info.image_uid = abi_lk.info.image_uid;
+    out.info.address = abi_lk.info.address;
+    out.info.htile = abi_lk.info.htile;
+    out.info.cmask = abi_lk.info.cmask;
+    out.info.fmask = abi_lk.info.fmask;
+    out.info.guest_size = abi_lk.info.guest_size;
+    out.info.format = abi_lk.info.format;
+    out.info.width = abi_lk.info.width;
+    out.info.height = abi_lk.info.height;
+    out.info.depth = abi_lk.info.depth;
+    out.info.usage = abi_lk.info.usage;
+    out.info.samples = abi_lk.info.samples;
+    out.info.created_pass = abi_lk.info.created_pass;
+    out.known = abi_lk.known != 0u;
+    out.freed = abi_lk.freed != 0u;
+    out.reused = abi_lk.reused != 0u;
+    out.age = abi_lk.age;
+    out.freed_age = abi_lk.freed_age;
+    out.previous_freed_age = abi_lk.previous_freed_age;
     return out;
 }
 

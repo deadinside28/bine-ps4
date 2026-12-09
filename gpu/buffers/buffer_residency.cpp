@@ -51,7 +51,6 @@
 #include <ucontext.h>
 #include "common/signal_context.h"
 #include "core/signals.h"
-#include <vk_mem_alloc.h>
 #include "buffers/buffer_cache_internal.h"
 
 namespace VideoCore {

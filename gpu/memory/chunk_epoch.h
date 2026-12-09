@@ -17,7 +17,28 @@ namespace BbMem {
 /// Counts every change that marks pages CPU-modified anywhere (bumped before the bits are set,
 /// as a guest write's fault comes before its store): a reading binding found settled at one
 /// value needs no upload check while it holds (BufferCache's binding memo).
-inline std::atomic<u64> cpu_change_epoch{0};
+/// Backed by `BineGpuChunkEpochSharedState::cpu_change_epoch` when `libbine_core.so` is loaded.
+inline std::atomic<u64> fallback_cpu_change_epoch{0};
+inline std::atomic<u64>* cpu_change_epoch_ptr = &fallback_cpu_change_epoch;
+
+inline void BindSharedCpuChangeEpoch(std::atomic<u64>* shared_epoch) noexcept {
+    if (shared_epoch != nullptr) {
+        cpu_change_epoch_ptr = shared_epoch;
+    }
+}
+
+[[nodiscard]] inline u64 LoadCpuChangeEpoch(
+    std::memory_order order = std::memory_order_acquire) noexcept {
+    return cpu_change_epoch_ptr->load(order);
+}
+
+inline void BumpCpuChangeEpoch() noexcept {
+    cpu_change_epoch_ptr->fetch_add(1, std::memory_order_acq_rel);
+}
+
+[[nodiscard]] inline const std::atomic<u64>* CpuChangeEpochAtomicPtr() noexcept {
+    return cpu_change_epoch_ptr;
+}
 
 namespace ChunkEpoch {
 
@@ -92,7 +113,7 @@ struct Stamp {
 };
 
 inline Stamp CaptureStamp(VAddr address, u64 size) {
-    Stamp s{.global = cpu_change_epoch.load(std::memory_order_acquire)};
+    Stamp s{.global = LoadCpuChangeEpoch(std::memory_order_acquire)};
     if (GetMode() != Mode::Off && Covers(address, size)) {
         s.digest = Digest(address, size);
         s.chunks = true;
@@ -109,10 +130,10 @@ inline u64 StampNow(VAddr address, u64 size) {
 /// Whether a stored stamp (from Stamp::Finalize / StampNow) still holds for [address, address + size).
 inline bool StampHolds(u64 stored, VAddr address, u64 size) {
     if (GetMode() != Mode::On) {
-        return stored == cpu_change_epoch.load(std::memory_order_acquire);
+        return stored == LoadCpuChangeEpoch(std::memory_order_acquire);
     }
     if (stored & GlobalFlag) {
-        return stored == (cpu_change_epoch.load(std::memory_order_acquire) | GlobalFlag);
+        return stored == (LoadCpuChangeEpoch(std::memory_order_acquire) | GlobalFlag);
     }
     return Covers(address, size) && Trapped(address, size) && stored == Digest(address, size);
 }

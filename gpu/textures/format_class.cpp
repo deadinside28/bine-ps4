@@ -1,29 +1,19 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+// bbport textures: thin C++ adapter delegating format compatibility checks to
+// `bine-sdk/include/bine/gpu_resources_abi.h`.
 #include "textures/format_class.h"
 
-#include <cstring>
-
-#include <vulkan/vulkan_format_traits.hpp>
+#include <bine/gpu_resources_abi.h>
 
 namespace VideoCore {
 
 bool IsVulkanFormatCompatible(vk::Format base, vk::Format view) {
-    // An undefined view format takes any image; an undefined image has no views.
-    if (base == view || view == vk::Format::eUndefined) {
-        return true;
+    const BineGpuResourcesApi* api = bine_gpu_resources_get_api();
+    if (bine_gpu_resources_api_usable(api) == 0) {
+        return base == view || view == vk::Format::eUndefined;
     }
-    if (base == vk::Format::eUndefined) {
-        return false;
-    }
-    const char* base_class = vk::compatibilityClass(base);
-    const char* view_class = vk::compatibilityClass(view);
-    if (base_class == view_class || std::strcmp(base_class, view_class) == 0) {
-        return true;
-    }
-    // BC images also take uncompressed views of their block size (block-texel views).
-    return std::strcmp(vk::compressionScheme(base), "BC") == 0 && !vk::isCompressed(view) &&
-           vk::blockSize(base) == vk::blockSize(view);
+    return api->is_format_compatible(static_cast<uint32_t>(base), static_cast<uint32_t>(view)) != 0;
 }
 
 } // namespace VideoCore

@@ -52,7 +52,6 @@
 #include <ucontext.h>
 #include "common/signal_context.h"
 #include "core/signals.h"
-#include <vk_mem_alloc.h>
 #include "buffers/buffer_cache_internal.h"
 #include "render/pass_pool_caches_lock.h"
 

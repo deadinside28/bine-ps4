@@ -507,7 +507,7 @@ bool BufferCache::BindMemoFastVerify() {
 }
 
 BufferCache::BindMemoStamp BufferCache::BindMemoStampNow(VAddr address, u64 size) {
-    BindMemoStamp stamp{.global = BbMem::cpu_change_epoch.load(std::memory_order_acquire)};
+    BindMemoStamp stamp{.global = BbMem::LoadCpuChangeEpoch(std::memory_order_acquire)};
     if (BbMem::ChunkEpoch::GetMode() != BbMem::ChunkEpoch::Mode::Off &&
         BbMem::ChunkEpoch::Covers(address, size)) {
         stamp.digest = BbMem::ChunkEpoch::Digest(address, size);
@@ -594,7 +594,7 @@ void BufferCache::ShadowBindMemo(const BindMemoSlotRef& memo, VAddr address, u64
     }
     const u64 stored = *memo.shadow;
     const bool chunk_hit = (stored & CE::GlobalFlag)
-                               ? stored == (BbMem::cpu_change_epoch.load(std::memory_order_acquire) |
+                               ? stored == (BbMem::LoadCpuChangeEpoch(std::memory_order_acquire) |
                                             CE::GlobalFlag)
                                : CE::Covers(address, size) && CE::Trapped(address, size) &&
                                      stored == CE::Digest(address, size);
